@@ -176,6 +176,51 @@ describe("package.json overrides vs direct dependencies", () => {
     }
   });
 
+  it("keeps the Dec 2026 high advisory floors", () => {
+    // Published 2026-12-01 and failing the audit matrix on 2026-12-02:
+    // cross-spawn GHSA-ghv9-86vm-4v8m (>=7.0.0 <7.1.0), minimatch
+    // GHSA-cf2h-pxjq-68xw (>=11.0.0 <=11.0.6, fixed in 11.0.7; 11.0.8 also
+    // clears the two medium advisories that still include 11.0.7), ws
+    // GHSA-37g9-w4hg-h9qr (>=8.0.0 <8.23.0). Root audit omits dev, but the
+    // same copies sit in the root dev tree (eslint, happy-dom) and the
+    // floors apply there too.
+    const floors: { dir: string; name: string; floor: string }[] = [
+      { dir: ".", name: "cross-spawn", floor: "7.1.0" },
+      { dir: ".", name: "minimatch", floor: "11.0.8" },
+      { dir: ".", name: "ws", floor: "8.23.0" },
+      { dir: "zapier", name: "cross-spawn", floor: "7.1.0" },
+      { dir: "zapier", name: "minimatch", floor: "11.0.8" },
+      { dir: "cloudflare/email-worker", name: "ws", floor: "8.23.0" },
+      { dir: "vps/voice-bridge", name: "ws", floor: "8.23.0" }
+    ];
+    const behind: string[] = [];
+    for (const { dir, name, floor } of floors) {
+      const lockPath = dir === "." ? join(ROOT, "package-lock.json") : join(ROOT, dir, "package-lock.json");
+      const versions = lockedVersions(lockPath, name);
+      expect(versions.length, `${dir} lockfile has no ${name}`).toBeGreaterThan(0);
+      for (const version of versions) {
+        if (!versionAtLeast(version, floor)) behind.push(`${dir} ${name}@${version} < ${floor}`);
+      }
+    }
+    // GHSA-25mm-r35j-6hgm is tar >=7.5.22 <8.0.0. The only forward fix is
+    // tar 8, which removes Node.js streams. pacote pipes tar.x() and tar.c(),
+    // and node-gyp pipelines into tar.extract(), so 8 is not safe here.
+    // 7.5.21 is the last 7.x outside that range (and the GHSA-r292 floor).
+    const tarVersions = lockedVersions(join(ROOT, "zapier/package-lock.json"), "tar");
+    expect(tarVersions, "zapier lockfile has no tar").not.toEqual([]);
+    for (const version of tarVersions) {
+      if (version !== "7.5.21") behind.push(`zapier tar@${version} is not the pinned 7.5.21`);
+    }
+    const zapier = loadPkg(join(ROOT, "zapier/package.json"));
+    const rootPkg = loadPkg(join(ROOT, "package.json"));
+    const email = loadPkg(join(ROOT, "cloudflare/email-worker/package.json"));
+    expect(zapier.overrides?.tar).toBe("7.5.21");
+    expect(zapier.overrides?.minimatch).toBe("^11.0.8");
+    expect(rootPkg.overrides?.minimatch).toBe("^11.0.8");
+    expect(email.overrides?.ws).toBe("^8.23.0");
+    expect(behind, behind.join("\n")).toEqual([]);
+  });
+
   it("resolves the email-worker sharp copy to the librsvg patched floor", () => {
     // GHSA-wq5f-xc86-pv6w (CVE-2026-96889) is sharp <0.35.5. miniflare pins
     // 0.35.4 exactly, and the email-worker override is what moves that copy.

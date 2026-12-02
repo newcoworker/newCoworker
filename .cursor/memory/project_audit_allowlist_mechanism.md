@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: b59ec4b9-01b8-4bc1-8f5c-2729fd0f5600
-  modified: 2026-10-24T01:05:00.000Z
+  modified: 2026-12-02T01:10:00.000Z
 ---
 
 Since 2026-08-07 the audit workflow runs
@@ -101,3 +101,37 @@ content-encodings, affected `>=6.23.0 <6.29.1`) and
 The zapier tree was on 6.29.0 through the `^6.28.1` override. The floor
 is now `^6.29.1`. Root is already on 8.12.2 and `cloudflare/email-worker`
 is already on 7.30.1. Keep the caret on 6.x. Do not allowlist it.
+
+**Cleared 2026-12-02:** four high+ advisories published 2026-12-01 failed
+`audit (zapier)` and `audit (cloudflare/email-worker)` (run 46777729105).
+Root `audit (.)` omits dev and stayed clean. The other audited trees did
+not report them.
+
+- `cross-spawn` GHSA-ghv9-86vm-4v8m (critical, `>=7.0.0 <7.1.0`). Parents
+  already allow 7.1 (`execa` `^7.0.6` / `^7.0.3` in zapier, `eslint`
+  `^7.0.6` at the root). `npm update cross-spawn` reaches 7.1.2. No
+  override. Do not allowlist it.
+- `minimatch` GHSA-cf2h-pxjq-68xw (high, `>=11.0.0 <=11.0.6`, fixed in
+  11.0.7). 11.0.8 also clears two medium advisories that still include
+  11.0.7 (GHSA-c859-jr93-m5j4, GHSA-hqmv-qgp3-jx75). The root and zapier
+  floors are `^11.0.8` (was `^11.0.1` / `>=11.0.1`, resolved 11.0.4).
+  Caret stays on 11.x. Do not allowlist it.
+- `ws` GHSA-37g9-w4hg-h9qr (high, `>=8.0.0 <8.23.0`). `miniflare` pins
+  `8.21.0` exactly in `cloudflare/email-worker`, so the override is
+  `^8.23.0`. Root `happy-dom` already asks for `^8.21.0`, so `npm update
+  ws` is enough there. `vps/voice-bridge` was already on `^8.23.0`. Do
+  not allowlist it.
+- `tar` GHSA-25mm-r35j-6hgm (high, `>=7.5.22 <8.0.0`). The only forward
+  fix is tar 8, which removes Node.js streams. `pacote` pipes `tar.x()`
+  and `tar.c()`, and `node-gyp` pipelines into `tar.extract()`, both in
+  the zapier CLI dev tree. The override is the exact pin `7.5.21`, the
+  last 7.x outside that range and still the GHSA-r292 floor. Do not
+  widen it back to `>=7.5.21` (that floated to 7.5.22). Do not allowlist
+  GHSA-25mm while 7.5.21 is installed: the advisory is gone from the
+  audit. Do not add an unpatched-release-watch row for tar 8. `npm view
+  tar version` is already 8.x, so the Monday watch would open an issue
+  asking for the bump this pin refuses. Later GitHub advisories that
+  cover all of `>=7.5.5 <8` (GHSA-4pf9-5fpx-xmr6, GHSA-3wwj-8j6r-q339)
+  were not in the npm audit database on 2026-12-02. Allowlist those only
+  once npm audit reports them. The stale-entry ratchet fails an entry
+  npm does not report.
