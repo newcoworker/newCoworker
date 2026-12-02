@@ -237,8 +237,9 @@ describe("non-deterministic voicemail pauses the silence clock", () => {
     // NCPO fix brief, PR #2388 (1): a tenant without deterministicVoicemail
     // gets a script back from voicemail_reached at 20 s and the model reads
     // it aloud with no caller speech; the 30 s clock must not fire at 30 s
-    // while the script plays. The pause lands the moment the script is
-    // handed over, not when the call ends.
+    // while the script plays. The pause lands at acceptance, before the
+    // record RPC, and the script handover keeps it; it is never lifted
+    // mid-read.
     const setAt = BRIDGE_SRC.indexOf("voicemailScriptGiven = true;");
     expect(setAt).toBeGreaterThan(-1);
     const afterSet = BRIDGE_SRC.slice(setAt, setAt + 600);
@@ -291,6 +292,45 @@ describe("deterministic voicemail pauses before the record RPC", () => {
     const failureBranch = BRIDGE_SRC.slice(Math.max(0, detailAt - 500), detailAt);
     expect(failureBranch).toContain("voicemailReachedAccepted = false;");
     expect(failureBranch).toContain("syncSilencePause();");
+  });
+});
+
+describe("non-deterministic voicemail pauses before the record RPC", () => {
+  it("pauses synchronously when voicemail_reached is accepted", () => {
+    // NCPO fix brief follow-up, PR #2388: on the non-deterministic path the
+    // pause only ran after voicemail.execute() resolved, so an armed timer
+    // could fire during the record RPC and cut the leg before the script is
+    // read. The pause must land the moment the verdict is accepted, before
+    // the async record. Hand case: timer due in 200 ms, execute takes 1 s,
+    // hangup must not fire.
+    const handlerAt = BRIDGE_SRC.indexOf(
+      "Answered on its own task so the model's turn completes promptly"
+    );
+    expect(handlerAt).toBeGreaterThan(-1);
+    const asyncAt = BRIDGE_SRC.indexOf("void (async () => {", handlerAt);
+    expect(asyncAt).toBeGreaterThan(handlerAt);
+    const beforeAsync = BRIDGE_SRC.slice(handlerAt, asyncAt);
+    expect(beforeAsync).toContain("voicemailReachedAccepted = true;");
+    expect(beforeAsync).toContain("syncSilencePause();");
+  });
+
+  it("no-script and failure cases lift the pause with a fresh clock", () => {
+    // NCPO fix brief follow-up, PR #2388: when execute() returns no script
+    // and no other side is leaving one (or the record fails), no voicemail
+    // is being left, so the pause the acceptance set must lift and the
+    // clock restart fresh, or the leg would sit paused with nothing to
+    // leave and the model's end_call would race a stale timer.
+    const setAt = BRIDGE_SRC.indexOf("voicemailAlreadyBeingLeft = true;");
+    expect(setAt).toBeGreaterThan(-1);
+    const responseAt = BRIDGE_SRC.indexOf(
+      "sendToolResponse(call.id, name, {",
+      setAt
+    );
+    expect(responseAt).toBeGreaterThan(setAt);
+    const afterSet = BRIDGE_SRC.slice(setAt, responseAt);
+    expect(afterSet).toContain("} else {");
+    expect(afterSet).toContain("voicemailReachedAccepted = false;");
+    expect(afterSet).toContain("syncSilencePause();");
   });
 });
 
