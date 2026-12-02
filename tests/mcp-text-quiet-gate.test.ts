@@ -44,13 +44,14 @@ const booking = (startIso: string): UpcomingAttendeeBooking => ({
  */
 function makeDb(
   contactRow: { timezone?: string | null; email?: string | null } | null,
-  inserted: unknown[] = []
+  inserted: unknown[] = [],
+  readError: unknown = null
 ) {
   const builder: Record<string, unknown> = {};
   builder.select = vi.fn(() => builder);
   builder.eq = vi.fn(() => builder);
   builder.or = vi.fn(() => builder);
-  builder.maybeSingle = vi.fn(async () => ({ data: contactRow, error: null }));
+  builder.maybeSingle = vi.fn(async () => ({ data: contactRow, error: readError }));
   builder.insert = vi.fn((row: unknown) => {
     inserted.push(row);
     return builder;
@@ -329,7 +330,7 @@ describe("zone and time helpers", () => {
   });
 
   it("zonedWallTimeUtc returns an invalid Date for an invalid date", () => {
-    expect(zonedWallTimeUtc(new Date("not-a-date"), "America/New_York").getTime()).toBeNaN();
+    expect(zonedWallTimeUtc("not-a-date", "00:00", "America/New_York").getTime()).toBeNaN();
   });
 
   it("formatLocalLabel returns the input unchanged for an invalid ISO", () => {
@@ -346,10 +347,10 @@ describe("decideMcpTextQuiet coverage", () => {
       text: "Hi",
       db: db as never,
       deps: {
-        isQuietEnabled: () => true,
+        isQuietEnabled: async () => true,
         getBusinessTz: async () => "Also/Bogus",
-        reminderLeadMinutes: () => 60,
-        findBookings: () => [],
+        reminderLeadMinutes: async () => 60,
+        findBookings: async () => [],
         nowMs: Date.parse("2026-11-23T06:10:00.000Z")
       }
     });
@@ -368,10 +369,10 @@ describe("decideMcpTextQuiet coverage", () => {
       text: "Hi",
       db: db as never,
       deps: {
-        isQuietEnabled: () => true,
+        isQuietEnabled: async () => true,
         getBusinessTz: async () => "America/Los_Angeles",
-        reminderLeadMinutes: () => 60,
-        findBookings: () => [],
+        reminderLeadMinutes: async () => 60,
+        findBookings: async () => [],
         nowMs: SIX_TEN_EASTERN
       }
     });
@@ -416,12 +417,12 @@ describe("decideMcpTextQuiet lead-minutes failure", () => {
       text: "See you at 10:30 AM.",
       db: db as never,
       deps: {
-        isQuietEnabled: () => true,
+        isQuietEnabled: async () => true,
         getBusinessTz: async () => "America/New_York",
         reminderLeadMinutes: async () => {
           throw new Error("flows unreadable");
         },
-        findBookings: () => [{ startUtc: "2026-11-23T15:30:00.000Z" }],
+        findBookings: async () => [{ startUtc: "2026-11-23T15:30:00.000Z" }],
         nowMs: Date.parse("2026-11-23T17:00:00.000Z")
       }
     });
