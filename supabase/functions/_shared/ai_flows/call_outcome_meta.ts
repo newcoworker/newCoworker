@@ -67,7 +67,15 @@ export const CALL_REASON = {
    * Telnyx 10010: the number has no valid LRN. Permanent. The step does
    * not retry, and later steps in the flow still run.
    */
-  NUMBER_NOT_REACHABLE: "number_not_reachable"
+  NUMBER_NOT_REACHABLE: "number_not_reachable",
+  /**
+   * The voice bridge hung the leg up after 30 s with no caller speech (or
+   * 120 s after the last caller turn on a gatekeeper hold). The lead
+   * answered the phone but never engaged, so for cadence purposes it is a
+   * no-answer, and the reason tells the team (and the flow's own copy) the
+   * line was silent rather than ringing out.
+   */
+  SILENT: "silent"
 } as const;
 
 export type CallOutcomeReason = (typeof CALL_REASON)[keyof typeof CALL_REASON];
@@ -105,6 +113,7 @@ export function callOutcomeLabel(
     return "could not call: all phone lines were busy";
   }
   if (reason === CALL_REASON.NUMBER_NOT_REACHABLE) return "number not reachable";
+  if (reason === CALL_REASON.SILENT) return "no answer: nobody spoke";
   switch (outcome) {
     case "transferred":
       return "connected you live";
