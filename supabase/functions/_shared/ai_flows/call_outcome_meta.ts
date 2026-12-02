@@ -69,6 +69,13 @@ export const CALL_REASON = {
    */
   NUMBER_NOT_REACHABLE: "number_not_reachable",
   /**
+   * A transfer to a teammate failed while the lead was confirmed live on
+   * the line. The AI must never read the voicemail script to a live lead;
+   * it apologizes and offers a callback time instead, and the call logs
+   * with this reason so the summary and owner SMS say so.
+   */
+  TRANSFER_FAILED_LIVE_LEAD: "transfer_failed_live_lead",
+  /**
    * The voice bridge hung the leg up after 30 s with no caller speech (or
    * 120 s after the last caller turn on a gatekeeper hold). The lead
    * answered the phone but never engaged, so for cadence purposes it is a
@@ -113,6 +120,9 @@ export function callOutcomeLabel(
     return "could not call: all phone lines were busy";
   }
   if (reason === CALL_REASON.NUMBER_NOT_REACHABLE) return "number not reachable";
+  if (reason === CALL_REASON.TRANSFER_FAILED_LIVE_LEAD) {
+    return "transfer failed, lead was live";
+  }
   if (reason === CALL_REASON.SILENT) return "no answer: nobody spoke";
   switch (outcome) {
     case "transferred":

@@ -74,6 +74,10 @@ import {
   type IvrPressSource
 } from "./ivr-gate-press.js";
 import { decideTransferStart } from "./transfer-gate.js";
+import {
+  callerIsLive,
+  VOICEMAIL_REFUSAL_AFTER_FAILED_TRANSFER
+} from "./transfer-live-lead.js";
 import { createChunkHold, parseGoAwayTimeLeftMs } from "./early-session.js";
 import {
   createSilenceHangupTracker,
@@ -708,6 +712,17 @@ export type GeminiBridgeOptions = {
   silenceHangupAfterSpeechMs?: number;
   onSilenceHangup?: (info: { atMs: number }) => Promise<void> | void;
   /**
+   * Fired the moment a transfer fails while the caller is live on the
+   * line (the `transferFailedLiveLead` flag is armed). The host stamps
+   * the failure so call-end logs `transfer_failed_live_lead` instead of
+   * a normal answered call. Fires from the one place the flag is armed,
+   * so a throw inside `transfer.execute` (converted to ok:false by the
+   * catch) stamps exactly like an ok:false return; `caller_gone` and
+   * machine-greeting calls never arm the flag, so they never fire this.
+   * Errors are caught and logged by the bridge.
+   */
+  onTransferFailedLive?: () => Promise<void> | void;
+  /**
    * Wall clock when the phone call started (dial or call.initiated). Used for
    * the setupComplete timing log. Defaults to now.
    */
@@ -999,6 +1014,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   let transferInFlight = false;
   let transferAttemptCount = 0;
   let transferLastExhaustedAtMs: number | null = null;
+  // Set the moment a transfer fails while the caller is live on the line
+  // (the caller has spoken). From then on `voicemail_reached` refuses:
+  // a live lead must never be read the voicemail script (Amy 621a5b0d,
+  // Clever, Nov 26 2026). The model apologizes and offers a callback time
+  // instead.
+  let transferFailedLiveLead = false;
   const transferAbort = new AbortController();
   const abortTransfer = () => {
     if (!transferAbort.signal.aborted) transferAbort.abort();
@@ -2788,6 +2809,40 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           }
           transferInFlight = false;
           if (!result.ok) transferLastExhaustedAtMs = Date.now();
+          // A transfer that fails while the caller is live on the line
+          // (they have spoken) arms the voicemail refusal: from here on
+          // `voicemail_reached` refuses instead of handing the model the
+          // script to read to a live lead. `caller_gone` is not armed:
+          // the caller has hung up, so there is no live lead to protect.
+          // A machine greeting is speech on the leg but not a live lead:
+          // once machine detection has fired (a machine phrase was heard
+          // or a voicemail verdict was accepted), the turns do not count
+          // and the refusal stays disarmed, so the model can still read
+          // the voicemail script to the recording. The transfer gate
+          // itself does not stop a transfer on a machine (it only tracks
+          // in-flight, cooldown and attempts), so this check is what
+          // keeps a machine greeting from looking live.
+          if (
+            !result.ok &&
+            result.detail !== "caller_gone" &&
+            callerIsLive(
+              callerSpeech.turns(),
+              heardMachinePhrase || voicemailReachedAccepted
+            )
+          ) {
+            transferFailedLiveLead = true;
+            // Stamp from the one place the flag is armed: the execute
+            // paths used to stamp on their ok:false returns, but a throw
+            // skips them (the catch above converts it to ok:false here),
+            // so call-end read no transfer_failed and logged a normal
+            // answered call. The RPC merge makes a second stamp harmless,
+            // so this is the only stamp site now.
+            try {
+              await opts.onTransferFailedLive?.();
+            } catch (err) {
+              console.error("gemini-bridge: onTransferFailedLive threw", err);
+            }
+          }
           sendToolResponse(call.id, name, {
             ok: result.ok,
             detail: result.detail ?? (result.ok ? "transfer initiated" : "transfer failed")
@@ -2950,6 +3005,19 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             detail: "the call is already ending: leave no message and say nothing"
           });
           emitDiag("voice_bridge_voicemail_after_end_call", {});
+          continue;
+        }
+        // A transfer that failed while the caller was live on the line means
+        // there is no voicemail to leave: the caller is on the line. Refuse
+        // outright so the model can never be handed the script to read to a
+        // live lead (Amy 621a5b0d, Clever, Nov 26 2026). The model apologizes
+        // and offers a callback time instead.
+        if (transferFailedLiveLead) {
+          sendToolResponse(call.id, name, {
+            ok: false,
+            detail: VOICEMAIL_REFUSAL_AFTER_FAILED_TRANSFER
+          });
+          emitDiag("voice_bridge_voicemail_after_failed_transfer", {});
           continue;
         }
         // A gated session is ANSWERED INTO a recording by design: the partner's

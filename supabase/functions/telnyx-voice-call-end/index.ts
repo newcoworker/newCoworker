@@ -2159,6 +2159,7 @@ async function handleHandoffLifecycle(
     } | null;
     const obCtx = (obSess?.context ?? {}) as {
       transfer_initiated?: unknown;
+      transfer_failed?: unknown;
       flow_run?: FlowRunLink;
       machine_detected?: unknown;
       voicemail_spoken?: unknown;
@@ -2303,6 +2304,14 @@ async function handleHandoffLifecycle(
         answered,
         callerSpoke
       });
+      // A transfer that failed while the lead was confirmed live (they
+      // spoke) is not a voicemail: the bridge stamped transfer_failed
+      // and the lead answered, so the summary and owner SMS must say
+      // the transfer failed, not that voicemail was reached (Amy
+      // 621a5b0d, Clever, Nov 26 2026). The reason wins over the
+      // machine/voicemail reason, because a live lead contradicts it.
+      const transferFailedLiveLead =
+        obCtx.transfer_failed === true && outcome === "answered" && callerSpoke === true;
       // SILENCE HANGUP: the bridge hung up after 30 s with no caller speech
       // (or 120 s after the last caller turn on a gatekeeper hold). The
       // outcome is already no_answer via derivePlaceCallOutcome; the reason
@@ -2310,14 +2319,16 @@ async function handleHandoffLifecycle(
       // rather than ringing out. Only when the stamp is present: a missing
       // stamp never claims silence that did not happen.
       const silenceHangup = obCtx.silence_hangup === true;
-      const reason = machine
-        ? // Both ride no_answer; the reason is what tells the team (and the
-          // flow's own copy) whether the lead has actually heard from us.
-          spoken
-          ? CALL_REASON.VOICEMAIL_LEFT
-          : CALL_REASON.VOICEMAIL_NO_MESSAGE
-        : outcome === "no_answer" && silenceHangup
-          ? CALL_REASON.SILENT
+      const reason = transferFailedLiveLead
+        ? CALL_REASON.TRANSFER_FAILED_LIVE_LEAD
+        : machine
+          ? // Both ride no_answer; the reason is what tells the team (and the
+            // flow's own copy) whether the lead has actually heard from us.
+            spoken
+            ? CALL_REASON.VOICEMAIL_LEFT
+            : CALL_REASON.VOICEMAIL_NO_MESSAGE
+          : outcome === "no_answer" && silenceHangup
+            ? CALL_REASON.SILENT
           : undefined;
       await resumeFlowRunWithCallOutcome(supabase, obCtx.flow_run, outcome, reason);
     }
