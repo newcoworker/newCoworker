@@ -655,6 +655,30 @@ describe("summarizeCallTranscript", () => {
     expect(instruction).toContain("Do not describe the lead as the caller");
   });
 
+  it("falls back to the default instruction when the claim session has no context", async () => {
+    const generate = generateOk();
+    const { db } = makeDb({
+      row: {
+        data: { ...COMPLETED_ROW, call_control_id: "cc-null-context-1" },
+        error: null
+      },
+      session: {
+        data: { context: null },
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true);
+    const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
+    const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";
+    expect(instruction).not.toContain("transfer partner's automated claim line");
+    expect(instruction).toContain("traceable to something the caller actually said");
+  });
+
   it("uses the default instruction for an ordinary call with no claim signals", async () => {
     const generate = generateOk();
     const { db } = makeDb({
