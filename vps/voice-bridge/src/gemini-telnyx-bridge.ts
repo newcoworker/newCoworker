@@ -68,10 +68,16 @@ import { liveTranscriptionConfig } from "./asr-language-hints.js";
 import { createBookingSlotLog } from "./booking-slot-log.js";
 import {
   decideIvrPress,
+  partnerContinuedAfterPress,
+  turnsAtPressAfterAccept,
   IVR_REFALLBACK_MS,
   type IvrPressSource
 } from "./ivr-gate-press.js";
 import { decideTransferStart } from "./transfer-gate.js";
+import {
+  callerIsLive,
+  VOICEMAIL_REFUSAL_AFTER_FAILED_TRANSFER
+} from "./transfer-live-lead.js";
 import { createChunkHold, parseGoAwayTimeLeftMs } from "./early-session.js";
 import {
   createSilenceHangupTracker,
@@ -706,6 +712,17 @@ export type GeminiBridgeOptions = {
   silenceHangupAfterSpeechMs?: number;
   onSilenceHangup?: (info: { atMs: number }) => Promise<void> | void;
   /**
+   * Fired the moment a transfer fails while the caller is live on the
+   * line (the `transferFailedLiveLead` flag is armed). The host stamps
+   * the failure so call-end logs `transfer_failed_live_lead` instead of
+   * a normal answered call. Fires from the one place the flag is armed,
+   * so a throw inside `transfer.execute` (converted to ok:false by the
+   * catch) stamps exactly like an ok:false return; `caller_gone` and
+   * machine-greeting calls never arm the flag, so they never fire this.
+   * Errors are caught and logged by the bridge.
+   */
+  onTransferFailedLive?: () => Promise<void> | void;
+  /**
    * Wall clock when the phone call started (dial or call.initiated). Used for
    * the setupComplete timing log. Defaults to now.
    */
@@ -926,6 +943,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    * index.ts to meter the spend into the shared AI budget.
    */
   getUsage: () => GeminiLiveUsage | null;
+  /**
+   * IVR gate outcome for the owner summary: whether a gate was armed,
+   * whether a digit press went through, and whether the partner kept
+   * talking after the press (the only observable sign it accepted).
+   */
+  getIvrGateOutcome: () => { armed: boolean; pressed: boolean; partnerContinued: boolean };
 }> {
   // Version is pinned in gemini-client.ts. Live.connect copies it into the
   // websocket service name, so a later SDK default (3.0.0 uses v1) cannot
@@ -991,6 +1014,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   let transferInFlight = false;
   let transferAttemptCount = 0;
   let transferLastExhaustedAtMs: number | null = null;
+  // Set the moment a transfer fails while the caller is live on the line
+  // (the caller has spoken). From then on `voicemail_reached` refuses:
+  // a live lead must never be read the voicemail script (Amy 621a5b0d,
+  // Clever, Nov 26 2026). The model apologizes and offers a callback time
+  // instead.
+  let transferFailedLiveLead = false;
   const transferAbort = new AbortController();
   const abortTransfer = () => {
     if (!transferAbort.signal.aborted) transferAbort.abort();
@@ -1553,6 +1582,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // the authored digit would send the WRONG key into the menu.
   let lastOkAcceptDigits: string | null = null;
   let ivrRefallbackArmed = false;
+  // Monotonic completed caller turns at the FIRST successful accept press,
+  // plus one when a turn was still being transcribed at press time. The
+  // partner accepting the claim is observable only as caller speech AFTER
+  // the press: the announcement asks for the digit and then stops, so a
+  // turn that completes past this count means the partner proceeded. The
+  // pending turn counts as pre-press speech (the model usually presses
+  // while the claim prompt is still being transcribed), and the count is
+  // monotonic because the kept array caps at 20 turns and its length would
+  // stall there. Later presses (the blind refallback re-press) must not
+  // move it: see turnsAtPressAfterAccept.
+  let callerTurnsAtLastPress = 0;
 
   /** The opening line, shared so no cue can quote a different one. */
   const intakeOpenerText = (): string =>
@@ -1669,6 +1709,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         });
         return false;
       }
+      // Snapshot on the FIRST accepted press only (acceptPressCount is
+      // still the count before this press here): the blind 9 s refallback
+      // re-press must not move it, or confirmation speech between the
+      // first press and the re-press reads as pre-press and the summary
+      // says "Claim confirmed: unclear" instead of yes.
+      callerTurnsAtLastPress = turnsAtPressAfterAccept({
+        priorAcceptPressCount: acceptPressCount,
+        completedCount: callerSpeech.completedCount(),
+        pendingTurn: callerSpeech.pendingTurn(),
+        previousTurnsAtLastPress: callerTurnsAtLastPress
+      });
       acceptPressCount += 1;
       lastAcceptPressAtMs = Date.now();
       lastOkAcceptDigits = digits;
@@ -2758,6 +2809,40 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           }
           transferInFlight = false;
           if (!result.ok) transferLastExhaustedAtMs = Date.now();
+          // A transfer that fails while the caller is live on the line
+          // (they have spoken) arms the voicemail refusal: from here on
+          // `voicemail_reached` refuses instead of handing the model the
+          // script to read to a live lead. `caller_gone` is not armed:
+          // the caller has hung up, so there is no live lead to protect.
+          // A machine greeting is speech on the leg but not a live lead:
+          // once machine detection has fired (a machine phrase was heard
+          // or a voicemail verdict was accepted), the turns do not count
+          // and the refusal stays disarmed, so the model can still read
+          // the voicemail script to the recording. The transfer gate
+          // itself does not stop a transfer on a machine (it only tracks
+          // in-flight, cooldown and attempts), so this check is what
+          // keeps a machine greeting from looking live.
+          if (
+            !result.ok &&
+            result.detail !== "caller_gone" &&
+            callerIsLive(
+              callerSpeech.turns(),
+              heardMachinePhrase || voicemailReachedAccepted
+            )
+          ) {
+            transferFailedLiveLead = true;
+            // Stamp from the one place the flag is armed: the execute
+            // paths used to stamp on their ok:false returns, but a throw
+            // skips them (the catch above converts it to ok:false here),
+            // so call-end read no transfer_failed and logged a normal
+            // answered call. The RPC merge makes a second stamp harmless,
+            // so this is the only stamp site now.
+            try {
+              await opts.onTransferFailedLive?.();
+            } catch (err) {
+              console.error("gemini-bridge: onTransferFailedLive threw", err);
+            }
+          }
           sendToolResponse(call.id, name, {
             ok: result.ok,
             detail: result.detail ?? (result.ok ? "transfer initiated" : "transfer failed")
@@ -2920,6 +3005,19 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             detail: "the call is already ending: leave no message and say nothing"
           });
           emitDiag("voice_bridge_voicemail_after_end_call", {});
+          continue;
+        }
+        // A transfer that failed while the caller was live on the line means
+        // there is no voicemail to leave: the caller is on the line. Refuse
+        // outright so the model can never be handed the script to read to a
+        // live lead (Amy 621a5b0d, Clever, Nov 26 2026). The model apologizes
+        // and offers a callback time instead.
+        if (transferFailedLiveLead) {
+          sendToolResponse(call.id, name, {
+            ok: false,
+            detail: VOICEMAIL_REFUSAL_AFTER_FAILED_TRANSFER
+          });
+          emitDiag("voice_bridge_voicemail_after_failed_transfer", {});
           continue;
         }
         // A gated session is ANSWERED INTO a recording by design: the partner's
@@ -3745,6 +3843,20 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     teardown,
     attachTelnyxSocket,
     getLead: () => ({ ...leadData }),
-    getUsage: () => latestUsage
+    getUsage: () => latestUsage,
+    /**
+     * IVR gate outcome for the owner summary: whether a gate was armed,
+     * whether a digit press went through, and whether the partner kept
+     * talking after the press (the only observable sign it accepted).
+     */
+    getIvrGateOutcome: () => ({
+      armed: Boolean(ivrGate),
+      pressed: acceptPressCount > 0,
+      partnerContinued: partnerContinuedAfterPress({
+        acceptPressCount,
+        completedCount: callerSpeech.completedCount(),
+        turnsAtLastPress: callerTurnsAtLastPress
+      })
+    })
   };
 }

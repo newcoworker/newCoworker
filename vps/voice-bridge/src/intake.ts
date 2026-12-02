@@ -808,6 +808,12 @@ export interface IntakeAlertContext {
    * Read off the session so the owner SMS can append it. Not a model prompt.
    */
   noAnswerSummaryNote?: string;
+  /**
+   * Text identifying the partner's alert SMS (e.g. "HomeLight Referral"),
+   * authored on the takeover as `brief_sms_contains`. Read off the session
+   * so the owner summary can name the partner without hardcoding it.
+   */
+  briefSmsContains?: string;
   machineDetected: boolean;
   voicemailSpoken: boolean;
   /**
@@ -885,15 +891,106 @@ export function extractIntakeAlertContext(ctx: unknown): IntakeAlertContext {
   const note = typeof ai.context_note === "string" ? ai.context_note.trim() : "";
   const noAnswer =
     typeof c.no_answer_summary_note === "string" ? c.no_answer_summary_note.trim() : "";
+  const briefLabel =
+    typeof ai.brief_sms_contains === "string" ? ai.brief_sms_contains.trim() : "";
   const spoken = c.voicemail_spoken === true;
   return {
     ...(note ? { contextNote: note } : {}),
     ...(noAnswer ? { noAnswerSummaryNote: noAnswer } : {}),
+    ...(briefLabel ? { briefSmsContains: briefLabel } : {}),
     machineDetected: c.machine_detected === true,
     voicemailSpoken: spoken,
     voicemailBeingLeft: !spoken && c.voicemail_claimed === true,
     voicemailCutShort: c.voicemail_cut_short === true
   };
+}
+
+/**
+ * Whether the partner accepted the claim: the gate digit went through and
+ * the partner kept the call going afterwards. A press with nobody speaking
+ * after it is not an acceptance, it is an open question.
+ */
+export type ClaimConfirmation = "yes" | "no" | "unclear";
+
+export function resolveClaimConfirmation(gate: {
+  armed: boolean;
+  pressed: boolean;
+  partnerContinued: boolean;
+}): ClaimConfirmation {
+  if (gate.pressed && gate.partnerContinued) return "yes";
+  if (!gate.pressed) return "no";
+  return "unclear";
+}
+
+/**
+ * The partner name for a claim-call summary, from the takeover's routing
+ * label (`brief_sms_contains`, e.g. "HomeLight Referral"). The label names
+ * the partner's alert, so a trailing generic word ("Referral", "Alert",
+ * "Lead") is dropped and only the partner stays. Returns "" when there is
+ * no label to read a partner from.
+ */
+export function partnerNameFromRoutingLabel(label?: string): string {
+  const text = (label ?? "").trim();
+  if (!text) return "";
+  return text.replace(/\s+(referral|alert|lead)$/i, "").trim();
+}
+
+export interface ClaimCallSummary {
+  partnerName: string;
+  leadLabel: string;
+  confirmed: ClaimConfirmation;
+}
+
+/**
+ * Whether the AI captured any lead field on the call: a non-empty
+ * `capture_lead` value. Blank values are not captured fields: the AI
+ * learned nothing from them.
+ */
+function hasCapturedLeadFields(fields?: CapturedLead | null): boolean {
+  if (!fields) return false;
+  return Object.values(fields).some((v) => typeof v === "string" && v.trim() !== "");
+}
+
+/**
+ * Decide whether an inbound owner summary is a claim call, and if so what
+ * it says. A claim callback is an AI-first session: either the ivr_gate
+ * press-digit path was configured, or the flow briefed the AI for a claim
+ * on this partner line (the live context note names a claim AND the
+ * takeover carries the partner's routing label). A note naming a claim
+ * alone is not enough: a real lead calling to file an insurance claim
+ * names a claim too. Outbound calls are never claim callbacks: the
+ * platform dialed the lead itself. The gate outcome decides the
+ * confirmation; when it is unavailable the confirmation is honestly
+ * "unclear" rather than a guessed "no". A captured lead field vetoes the
+ * claim classification either way: the armed gate is also the HomeLight
+ * live-transfer path (the AI presses 1 on the partner prompt, then the
+ * partner connects the seller), so a field the AI captured means a seller
+ * spoke and the owner keeps the live-transfer alert and the captured-lead
+ * block. Only a call with nothing captured is a claim callback.
+ */
+export function resolveOwnerSummaryClaimCall(input: {
+  callDirection?: "inbound" | "outbound";
+  ivrGateArmed: boolean;
+  contextNote?: string;
+  briefSmsContains?: string;
+  gate?: { armed: boolean; pressed: boolean; partnerContinued: boolean } | null;
+  leadLabel: string;
+  capturedLeadFields?: CapturedLead | null;
+}): ClaimCallSummary | null {
+  if (input.callDirection === "outbound") return null;
+  if (hasCapturedLeadFields(input.capturedLeadFields)) return null;
+  const briefedForClaim = /\bclaim\b/i.test(input.contextNote ?? "");
+  // A note naming a claim is only a partner claim line when the takeover
+  // also carries the partner's routing label: a real lead calling to file
+  // an insurance claim names a claim too, with no gate and no label.
+  const hasRoutingLabel = (input.briefSmsContains ?? "").trim() !== "";
+  if (!input.ivrGateArmed && !(briefedForClaim && hasRoutingLabel)) return null;
+  const partnerName =
+    partnerNameFromRoutingLabel(input.briefSmsContains) || "Transfer partner";
+  const confirmed = input.gate
+    ? resolveClaimConfirmation(input.gate)
+    : "unclear";
+  return { partnerName, leadLabel: input.leadLabel.trim() || "the referral", confirmed };
 }
 
 /**
@@ -2281,8 +2378,17 @@ export function composeIntakeLeadSms(input: {
    * standard lead type and address. Omitted leaves older callers unchanged.
    */
   runVars?: Record<string, unknown>;
+  /**
+   * AI-first claim callback (inbound only): the caller was the partner's
+   * claim line, not the lead. Renders the claim-call summary instead of
+   * the live-transfer alert: no missed-handoff header, no captured-lead
+   * block, no "Transferred via" line, no quoting the partner's prompt as
+   * the lead. Ignored on outbound calls.
+   */
+  claimCall?: ClaimCallSummary;
 }): string {
   const outbound = input.callDirection === "outbound";
+  const claim = !outbound && input.claimCall ? input.claimCall : undefined;
   // A transfer that reached the client's mailbox has no lead to hand over, so
   // the standard inbound header ("I captured this on the call") describes a
   // conversation that did not happen. Measured 2026-08-28: 5 of the 8
@@ -2290,12 +2396,17 @@ export function composeIntakeLeadSms(input: {
   // every one of them alerted under that header with an empty capture.
   const reachedMachine = input.voicemail?.detected === true;
   const lines: string[] = [
-    outbound
-      ? `${input.businessName}: AI follow-up call summary (AI intake).`
-      : reachedMachine
-        ? `${input.businessName}: Live-transfer referral (AI intake), the client's line went to voicemail, so there was nobody to capture.`
-        : `${input.businessName}: New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call.`
+    claim
+      ? `${input.businessName}: ${claim.partnerName} claim call for ${claim.leadLabel}. Our AI answered ${claim.partnerName}'s claim call.`
+      : outbound
+        ? `${input.businessName}: AI follow-up call summary (AI intake).`
+        : reachedMachine
+          ? `${input.businessName}: Live-transfer referral (AI intake), the client's line went to voicemail, so there was nobody to capture.`
+          : `${input.businessName}: New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call.`
   ];
+  if (claim) {
+    lines.push(`Claim confirmed: ${claim.confirmed}`);
+  }
   if (input.voicemail?.detected) {
     // A voicemail is a no-live-answer: the lead's follow-up text, when the
     // flow has one, has not been sent yet (this SMS goes out at hangup). The
@@ -2360,7 +2471,11 @@ export function composeIntakeLeadSms(input: {
   // fields (capture_lead honors the chain's ai_takeover.capture_fields, so the
   // SMS must surface whatever the AI stored, not just the standard five).
   // The same lines ride the digest below, so the two can never disagree.
-  const capturedLines = renderedCapturedFieldLines(input.lead, input.runVars);
+  // A claim call has no captured lead to show: the caller was the
+  // partner's claim system, so the captured block stays out entirely.
+  // Otherwise the captured fields render with the run vars, so a
+  // heard-on-the-call street outranks the briefing street (#2397).
+  const capturedLines = claim ? [] : renderedCapturedFieldLines(input.lead, input.runVars);
   lines.push(...capturedLines);
   // The flow's own briefing, verbatim, and OUTBOUND ONLY. On an outbound
   // `place_ai_call` the note is the flow's rendered `contextTemplate` (name,
@@ -2384,7 +2499,9 @@ export function composeIntakeLeadSms(input: {
       )}`
     );
   }
-  if (input.transferFromE164 && input.transferFromE164.trim()) {
+  // The transfer partner's line is the caller on a claim call, not a
+  // transfer to label, so the line stays out there too.
+  if (!claim && input.transferFromE164 && input.transferFromE164.trim()) {
     lines.push(`Transferred via: ${input.transferFromE164.trim()}`);
   }
   if (input.transcript.trim()) {
