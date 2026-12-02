@@ -389,7 +389,7 @@ import {
   FIRST_TOUCH_DEFER_REASON,
   firstTouchWindowDecision
 } from "../_shared/ai_flows/quiet_hours.ts";
-import { firstTouchGateApplies, runHasFirstTouch } from "../_shared/ai_flows/first_touch.ts";
+import { firstTouchGateApplies, isLeadFacingSmsStep, runHasFirstTouch } from "../_shared/ai_flows/first_touch.ts";
 import {
   capacityRetryCountVar,
   capacityRetryPlan
@@ -808,6 +808,13 @@ type Scope = {
    * id. Never persisted (buildContext keeps vars/trigger only).
    */
   locationTimezoneCache?: Map<string, string | null>;
+  /**
+   * Flat step indexes whose send_sms step is lead-facing (not an internal
+   * teammate/employee/owner send), computed once per claim from the current
+   * flow definition. The first-touch lookup uses it to count only lead
+   * texts as a first touch. Derived only; buildContext omits it.
+   */
+  leadFacingSmsStepIndexes?: ReadonlySet<number>;
   // Does this flow deal in lead phone numbers anywhere in its DEFINITION?
   // Read once per claim (flowDealsInLeadPhone), because the alternative,
   // asking the variable bag, only becomes true once the extracting step has
@@ -1480,6 +1487,17 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // _shared/ai_flows/branching.ts). For flows without branch steps this is
   // exactly def.steps, index for index.
   const flat = flattenSteps(def.steps);
+
+  // Flat step indexes whose send_sms step is lead-facing: the first-touch
+  // lookup counts only those as a first touch on the lead, so a done
+  // internal teammate text does not consume the lead's first text.
+  // Computed from the current definition each claim, so a flow edited
+  // while the run waited uses the new layout (same as the resume marker).
+  const leadFacingSmsStepIndexes = new Set<number>();
+  flat.forEach((s, i) => {
+    if (isLeadFacingSmsStep(s)) leadFacingSmsStepIndexes.add(i);
+  });
+  scope.leadFacingSmsStepIndexes = leadFacingSmsStepIndexes;
 
   // The booking precheck gate (options.skipIfBooked, default true). A flow
   // that opts out never runs the check and never jumps or suppresses on a
@@ -4731,7 +4749,7 @@ async function runStep(
                 timezone: resolveRecipientZone(scope, step.callWindow.timezone)
               }).allowed
             : false;
-      if (!stepDefersNow && !(await runHasFirstTouch(supabase, run.id, step.type))) {
+      if (!stepDefersNow && !(await runHasFirstTouch(supabase, run.id, step.type, scope.leadFacingSmsStepIndexes))) {
         const zone = resolveRecipientZone(scope);
         const decision = firstTouchWindowDecision(Date.now(), zone, stepWindow);
         if (!decision.allowed) {

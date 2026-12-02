@@ -5,10 +5,14 @@
  * carries a stricter window of its own. Text and call are separate firsts:
  * a sent text does not consume the first call, and vice versa.
  *
- * A touch counts as sent when a step row for this run and step type is
- * done, or (for texts) when an sms_outbound_log row exists for the run.
- * A pending (deferred) step is NOT a completed touch, so a run parked by
- * the window keeps gating its next first-touch attempt until one lands.
+ * A touch counts as sent when a lead-facing step row for this run and step
+ * type is done, or (for texts) when an ai_flow sms_outbound_log row exists
+ * for the run. Internal sends do not count: an owner_notify / agent_offer
+ * log row is an owner/agent alert, and a done send_sms step to a teammate
+ * (toAgentName / toAgentNameVar, employee ref, owner-facing) is staff
+ * traffic, not a touch on the lead. A pending (deferred) step is NOT a
+ * completed touch, so a run parked by the window keeps gating its next
+ * first-touch attempt until one lands.
  *
  * Fails safe: on any lookup error this returns false (no touch found), so
  * the gate applies and only delays a later touch, rather than skipping the
@@ -104,9 +108,31 @@ export async function runHasFirstTouch(
       .eq("run_id", runId)
       .eq("step_type", kind)
       .eq("status", "done")
-      .limit(1);
+      // All done rows, not just the first: the lead-facing filter below
+      // needs every candidate, and a run's done rows for one step type
+      // are a handful (a flow's sends), so 100 is a generous cap.
+      .limit(100);
     if (stepErr) return false;
-    if (Array.isArray(stepRows) && stepRows.length > 0) return true;
+    if (Array.isArray(stepRows) && stepRows.length > 0) {
+      if (kind === "send_sms" && leadFacingSmsStepIndexes) {
+        // Only lead-facing send_sms steps count as a first touch. A done
+        // internal teammate text is staff traffic, not a touch on the
+        // lead, so it must not consume the lead's first text. step_index
+        // maps to the flow's flattened step order; a row whose index is
+        // not in the lead-facing set (an internal step, or a step from a
+        // pre-edit layout) does not count, and a row with no usable index
+        // cannot prove a lead touch either. When no lead-facing row is
+        // found the log fallback below still runs.
+        for (const row of stepRows) {
+          const stepIndex = (row as { step_index?: unknown }).step_index;
+          if (typeof stepIndex === "number" && leadFacingSmsStepIndexes.has(stepIndex)) {
+            return true;
+          }
+        }
+      } else {
+        return true;
+      }
+    }
     // Belt-and-braces for sends that left no done step row. Residency:
     // sms_outbound_log is a PURGED table, but this is the run's own send
     // from minutes ago, inside the 72h purge keep floor, so central is
@@ -118,6 +144,10 @@ export async function runHasFirstTouch(
         .from("sms_outbound_log")
         .select("id")
         .eq("run_id", runId)
+        // Only lead-facing sends count. logOutboundSms writes run_id for
+        // owner_notify and agent_offer rows too, and an owner alert logged
+        // first would otherwise mark the lead's first touch as taken.
+        .eq("source", "ai_flow")
         .limit(1);
       if (smsErr) return false;
       if (Array.isArray(smsRows) && smsRows.length > 0) return true;
