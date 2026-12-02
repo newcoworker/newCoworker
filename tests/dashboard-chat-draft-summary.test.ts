@@ -145,3 +145,69 @@ describe("describeAiFlowDraft", () => {
     expect(describeAiFlowDraft(definition)).toContain("1. Do math.");
   });
 });
+
+describe("describeAiFlowDraft remaining triggers and steps", () => {
+  it.each([
+    ["email", "When an email arrives."],
+    ["tenant_email", "When an email arrives in the AI mailbox."],
+    ["webhook", "When a webhook POST arrives."],
+    ["calendar", "When a calendar event matches."],
+    ["voice", "When a call comes in."],
+    ["contact_created", "When a new contact is added."],
+    ["tag_changed", "When a contact tag changes."],
+    ["owner_assigned", "When an owner is assigned."],
+    ["birthday", "On a contact birthday."],
+    ["inbound_call_completed", "When an inbound call ends."]
+  ])("renders the %s trigger", (channel, expected) => {
+    const definition = { version: 1, trigger: { channel }, steps: [] } as AiFlowDefinition;
+    expect(describeAiFlowDraft(definition)).toContain(`Trigger: ${expected}`);
+  });
+
+  it("renders an unknown trigger channel and a bare sleep step", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "custom_event" },
+      steps: [{ id: "s1", type: "sleep" }]
+    } as AiFlowDefinition;
+    const summary = describeAiFlowDraft(definition);
+    expect(summary).toContain("Trigger: When a custom_event event arrives.");
+    expect(summary).toContain("1. Wait.");
+  });
+
+  it("renders a schedule trigger with no time and no days", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "schedule" },
+      steps: [{ id: "s1", type: "send_sms", body: "Hi." }]
+    } as AiFlowDefinition;
+    const summary = describeAiFlowDraft(definition);
+    expect(summary).toContain("Trigger: Daily at .");
+    expect(summary).toContain('1. Send a text to the lead: "Hi."');
+  });
+
+  it("renders a branch with no else steps", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        {
+          id: "s1",
+          type: "branch",
+          question: "Did they reply?",
+          branches: [
+            {
+              id: "b1",
+              label: "yes",
+              condition: { field: "vars.reply_text", op: "exists" },
+              steps: [{ id: "s2", type: "notify_owner", message: "They replied." }]
+            }
+          ],
+          else: []
+        }
+      ]
+    } as AiFlowDefinition;
+    const summary = describeAiFlowDraft(definition);
+    expect(summary).toContain('1. Branch on "Did they reply?":');
+    expect(summary).not.toContain("Otherwise:");
+  });
+});

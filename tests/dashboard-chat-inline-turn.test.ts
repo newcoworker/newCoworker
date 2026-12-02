@@ -38,6 +38,7 @@ import type { GeminiChatStepParams, GeminiChatStepResult } from "@/lib/gemini-ch
 import {
   CHAT_ATTACHMENT_MAX_TEXT_CHARS,
   buildAttachmentParts,
+  ownerMessageAsksToBookOrConfirmSlot,
   runInlineChatTurn,
   type InlineTurnAttachment
 } from "@/lib/dashboard-chat/inline-turn";
@@ -2840,5 +2841,26 @@ describe("owner booking-check gate: only booking asks run the availability guard
     expect(res.content).not.toContain(
       "Done, I've prepared a draft for you. Open it from the card below to review and save."
     );
+  });
+});
+
+describe("ownerMessageAsksToBookOrConfirmSlot", () => {
+  it.each([
+    ["book Pat at 3 PM", true],
+    ["schedule her for tomorrow at 10am", true],
+    ["confirm the appointment with the client at noon", true],
+    ["is 2pm free for him", true],
+    ["that works, book them at 4:30", true],
+    ["3pm works for the lead", true],
+    ["reschedule Dr. Smith to 11:00", true],
+    ["is the customer available at midnight", true],
+    ["book at 3 PM", false],
+    ["book Pat", false],
+    ["what time does the flow send", false],
+    ["I have no idea what the draft says or when it sends", false],
+    ["book Monday at 3 PM", false],
+    ["schedule January at 3 PM", false]
+  ])("%s -> %s", (message, expected) => {
+    expect(ownerMessageAsksToBookOrConfirmSlot(message)).toBe(expected);
   });
 });
