@@ -331,6 +331,62 @@ describe("describeAiFlowDraft step recipients and voice direction", () => {
   });
 });
 
+describe("describeAiFlowDraft outbound voice auto-dial schedules", () => {
+  it("renders an outbound daily schedule with days of the week", () => {
+    const definition = {
+      version: 1,
+      trigger: {
+        channel: "voice",
+        direction: "outbound",
+        time: "09:00",
+        timezone: "America/Phoenix",
+        daysOfWeek: [1, 2, 3, 4, 5]
+      },
+      steps: []
+    } as AiFlowDefinition;
+    expect(describeAiFlowDraft(definition)).toContain(
+      "Trigger: Daily at 9:00 AM America/Phoenix (Mon, Tue, Wed, Thu, Fri)."
+    );
+  });
+
+  it("renders an outbound daily schedule with no days", () => {
+    const definition = {
+      version: 1,
+      trigger: {
+        channel: "voice",
+        direction: "outbound",
+        time: "09:00",
+        timezone: "America/Phoenix"
+      },
+      steps: []
+    } as AiFlowDefinition;
+    expect(describeAiFlowDraft(definition)).toContain("Trigger: Daily at 9:00 AM America/Phoenix.");
+  });
+
+  it("renders an outbound interval schedule", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "voice", direction: "outbound", everyMinutes: 60 },
+      steps: []
+    } as AiFlowDefinition;
+    expect(describeAiFlowDraft(definition)).toContain("Trigger: Every 60 minutes.");
+  });
+
+  it("keeps an outbound trigger with no schedule manual-only", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "voice", direction: "outbound" },
+      steps: []
+    } as AiFlowDefinition;
+    expect(describeAiFlowDraft(definition)).toContain("Trigger: When an outbound call is placed.");
+  });
+
+  it("keeps an inbound voice trigger unchanged", () => {
+    const definition = { version: 1, trigger: { channel: "voice" }, steps: [] } as AiFlowDefinition;
+    expect(describeAiFlowDraft(definition)).toContain("Trigger: When a call comes in.");
+  });
+});
+
 describe("describeAiFlowDraft send windows and plain labels", () => {
   it("states the send windows for quietHours, a call window, and the flow window", () => {
     const definition = {
