@@ -132,47 +132,56 @@ function followupGreetingName(businessName: string): string {
 }
 
 /**
- * Verticals whose prospects are trades or home services. Their follow-up
- * talks about a homeowner calling, never about an agency's clients.
- * Verticals are the tenant's own search terms, stored lowercased; match
- * after the same normalization so "HVAC" and "  Roofing  " still land here.
+ * Word stems for trades and home services. Verticals are the tenant's own
+ * free-text search terms, so match stems inside the normalized string
+ * rather than an exact set: "Roofing Contractors", "HVAC contractor" and
+ * "fence company" all land here.
  */
-const TRADE_VERTICALS: ReadonlySet<string> = new Set([
-  "roofing",
-  "roofer",
-  "roofers",
-  "fence",
-  "fences",
-  "fencing",
-  "landscaping",
-  "landscaper",
-  "landscapers",
-  "hvac"
-]);
+const TRADE_STEMS: readonly string[] = [
+  "roof",
+  "fenc",
+  "landscap",
+  "hvac",
+  "plumb",
+  "electric",
+  "paint",
+  "pest",
+  "solar",
+  "garage",
+  "concrete",
+  "tree"
+];
 
-/** Verticals that are agencies or marketers: keep the agency wording. */
-const AGENCY_VERTICALS: ReadonlySet<string> = new Set([
-  "agency",
+/** Word stems for agencies and marketers: keep the agency wording. */
+const AGENCY_STEMS: readonly string[] = [
+  "agenc",
   "marketing",
-  "digital marketing",
-  "advertising",
-  "ad agency",
-  "media buying",
-  "lead generation"
-]);
+  "advertis",
+  "media buy",
+  "lead gen"
+];
+
+/** True when any stem appears in the normalized vertical. */
+function matchesStem(key: string, stems: readonly string[]): boolean {
+  return stems.some((stem) => key.includes(stem));
+}
 
 /**
  * The day-10 question, fitted to the prospect's industry. Trades and home
  * services get the homeowner line, agency and marketing verticals keep the
  * agency wording, and anything unknown or missing gets neutral copy that
  * mentions no client and no Meta leads. Plain mapping, no generated copy.
+ * A vertical matching both stem lists (for example "marketing for roofers")
+ * gets neutral copy.
  */
 function followupLiveAnswerLine(vertical: string | null | undefined): string {
   const key = vertical?.trim().toLowerCase() ?? "";
-  if (TRADE_VERTICALS.has(key)) {
+  const isTrade = matchesStem(key, TRADE_STEMS);
+  const isAgency = matchesStem(key, AGENCY_STEMS);
+  if (isTrade && !isAgency) {
     return "whether a homeowner who calls while you're on a job gets a live answer";
   }
-  if (AGENCY_VERTICALS.has(key)) {
+  if (isAgency && !isTrade) {
     return "whether your clients' Meta leads get a live answer in the first few minutes";
   }
   return "whether a new customer who calls gets a live answer";
