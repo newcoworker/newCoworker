@@ -590,9 +590,11 @@ export async function contactBookingContextForPhone(
     let canceledAnswer: ContactBookingContext | null = null;
     // Whether any account's bookings could not be determined: a refused
     // active listing, or an account whose user URI never resolved so its
-    // scan never ran. A determined canceled match still wins over this;
-    // otherwise the whole answer is unknown, not a known no-booking
-    // (brief 5).
+    // scan never ran. A canceled match only wins when every active listing
+    // was determined; when any account is undetermined the whole answer
+    // is unknown, not a known no-booking (brief 6): the upcoming bookings
+    // were never listed, so a canceled match cannot prove there is no
+    // upcoming visit.
     let sawUnknown = false;
     for (const scanConn of conns) {
     const userUri = await resolveCalendlyUserUri(
@@ -674,7 +676,7 @@ export async function contactBookingContextForPhone(
       }
     }
     }
-    return canceledAnswer ?? (sawUnknown ? UNKNOWN : NONE);
+    return sawUnknown ? UNKNOWN : (canceledAnswer ?? NONE);
   } catch (err) {
     logger.warn("contact booking context: lookup failed (answering unknown)", {
       businessId,

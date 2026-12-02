@@ -637,10 +637,14 @@ async function fetchContactBookingLine(
   timezone: string | null
 ): Promise<{ line: string | null; rescheduleUrl: string | null; status: string | null }> {
   // "unknown" on every cannot-determine path (no base or secret, a
-  // non-ok response, a thrown fetch): the caller maps it to
+  // non-ok response, a thrown fetch, a body that fails to parse, or a
+  // parsed body with no data.status): the caller maps it to
   // hasUpcomingBooking undefined, so the presence guard fails open
-  // instead of refusing a reply on a guess (brief 3, fix 4). A successful
-  // response with a null status still means no booking.
+  // instead of refusing a reply on a guess (brief 3, fix 4; brief 6 for
+  // the success-shaped misses). A successful response with a null status
+  // is a miss, not a known no-booking: hasUpcomingBookingFromStatus(null)
+  // returns false, which would let the guard refuse a real in-person
+  // appointment as a phantom visit.
   const empty = { line: null, rescheduleUrl: null, status: "unknown" };
   const base = (
     Deno.env.get("AIFLOW_PLATFORM_URL") ??
@@ -675,7 +679,7 @@ async function fetchContactBookingLine(
     return {
       line: typeof line === "string" && line.trim() ? line.trim() : null,
       rescheduleUrl: typeof rescheduleUrl === "string" && rescheduleUrl.trim() ? rescheduleUrl.trim() : null,
-      status: typeof status === "string" && status.trim() ? status.trim() : null
+      status: typeof status === "string" && status.trim() ? status.trim() : "unknown"
     };
   } catch (e) {
     console.error("contact booking context unreachable", e);

@@ -126,11 +126,11 @@ export function smsBodyIncompleteReason(body: string): string | null {
  * minutes", "today", "there", "to your", "shortly", "soon"): "We'll be
  * there for you whenever you need us" is reassurance, not a visit.
  * "Outside" needs an allowed follower (your, the door, the house, the
- * building, the gate, the front, now, or end of sentence): "outside our
- * hours" is a schedule, not a visit. "Over budget / the quote / $" is a
- * cost statement, not a visit. A thing as subject ("your proposal is on
- * the way", "the market is heading over $500k") never matches: the
- * subject must be a person.
+ * building, the gate, the front, now, right now, or end of sentence):
+ * "outside our hours" is a schedule, not a visit. "Over budget / the
+ * quote / $" is a cost statement, not a visit. A thing as subject
+ * ("your proposal is on the way", "the market is heading over $500k")
+ * never matches: the subject must be a person.
  *
  * The subject group is built per call: generic person subjects plus the
  * owner and team first names the caller supplies. A bare first name only
@@ -243,14 +243,14 @@ const VIRTUAL_CONTEXT = /\b(zoom|video call|on the (phone|call)|virtually)\b/;
 const TIME_PLACE_CUE =
   /\b(?:at\s+(?:\d|your\s+(?:office|house|place|home)|the\s+(?:office|house|place|home))|in\s+\d+\s+minutes?|tomorrow\b|today\b|there\b|to\s+your\b|shortly\b|soon\b)/;
 /**
- * What may follow "outside" (brief 4, fix 3): your, the door, the house,
- * the building, the gate, the front, now, or the end of the sentence (a
- * comma is a clause boundary, so "waiting outside, come to the door"
- * still counts). "Outside of", "outside our/the (hours, scope, area,
- * budget)" never count.
+ * What may follow "outside" (brief 4, fix 3; brief 6 adds "right now"):
+ * your, the door, the house, the building, the gate, the front, now,
+ * right now, or the end of the sentence (a comma is a clause boundary,
+ * so "waiting outside, come to the door" still counts). "Outside of",
+ * "outside our/the (hours, scope, area, budget)" never count.
  */
 const OUTSIDE_FOLLOWER =
-  /^\s*(?:[,;]|$|your\b|the\s+(?:door|house|building|gate|front)\b|now\b)/;
+  /^\s*(?:[,;]|$|your\b|the\s+(?:door|house|building|gate|front)\b|(?:right\s+)?now\b)/;
 /**
  * "Over budget / over the quote / over $" is a cost statement, not a
  * visit (brief 4, fix 4). Checked right after a match ending in "over".
