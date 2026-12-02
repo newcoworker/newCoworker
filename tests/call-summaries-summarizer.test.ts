@@ -40,7 +40,6 @@ import { meterGeminiSpendForBusiness } from "@/lib/billing/ai-spend-meter";
 import { logger } from "@/lib/logger";
 import { NO_EM_DASH_PROMPT_LINE } from "../supabase/functions/_shared/sms_prompt_lines";
 import { WARM_CALL_SUMMARY_INSTRUCTION } from "../supabase/functions/_shared/ai_flows/warm_call";
-import { CLAIM_CALL_SUMMARY_INSTRUCTION } from "@/lib/call-summaries/warm-delivery";
 
 type DbResult = { data: unknown; error: { message: string } | null };
 
@@ -644,7 +643,11 @@ describe("summarizeCallTranscript", () => {
     });
     expect(result.ok).toBe(true);
     expect(generate).toHaveBeenCalledWith(
-      expect.objectContaining({ systemInstruction: CLAIM_CALL_SUMMARY_INSTRUCTION })
+      expect.objectContaining({
+        systemInstruction: expect.stringContaining(
+          "transfer partner's automated claim line"
+        )
+      })
     );
     const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
     const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";

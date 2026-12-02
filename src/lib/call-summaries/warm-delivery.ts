@@ -39,7 +39,7 @@ type Db = any;
  * for a call where the seller never spoke. This instruction frames the
  * summary around the partner claiming the referral instead.
  */
-export const CLAIM_CALL_SUMMARY_INSTRUCTION = `You summarize one phone call between a business's AI phone assistant and a transfer partner's automated claim line.
+const CLAIM_CALL_SUMMARY_INSTRUCTION = `You summarize one phone call between a business's AI phone assistant and a transfer partner's automated claim line.
 
 The caller was the partner's claim system, not the lead. The partner called to claim a referral for a lead: the AI answered the partner's claim call, the partner read the referral details, and the claim was confirmed or not. Do not describe the lead as the caller and do not say the lead called. Name the partner when the transcript states it.
 
