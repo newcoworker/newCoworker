@@ -74,7 +74,8 @@ const BRAND_MARKER_START_RE = /^<!--\s*[\w-]+-brand:[^>]*:start\s*-->$/;
 /** Any brand-block marker line (start or end), e.g. `<!-- vfm-brand:soul:end -->`. */
 const BRAND_MARKER_RE = /^<!--\s*[\w-]+-brand:[^>]*\s*-->$/;
 
-function brandFromHeading(heading: string | null): string | null {
+/** The brand a heading marks, or null when it marks none. Exported for tests. */
+export function brandFromHeading(heading: string | null): string | null {
   if (!heading) return null;
   const match = BRAND_SECTION_HEADING_RE.exec(heading);
   if (!match) return null;
@@ -103,7 +104,15 @@ export function splitBrandSections(md: string): BrandSection[] {
     const headingMatch = HEADING_RE.exec(line);
     if (headingMatch) {
       const prev = groups[groups.length - 1];
-      if (prev && prev.heading === null && prev.lines.every((l) => l.trim() === "")) {
+      // A heading joins the preceding group when that group is only blank
+      // lines and/or brand-marker lines: the marker-delimited block and its
+      // heading are one section (the brand comes from the heading inside
+      // it), not a dangling marker section plus a separate heading section.
+      if (
+        prev &&
+        prev.heading === null &&
+        prev.lines.every((l) => l.trim() === "" || BRAND_MARKER_RE.test(l))
+      ) {
         prev.heading = headingMatch[1].trim();
         prev.lines.push(line);
         continue;
