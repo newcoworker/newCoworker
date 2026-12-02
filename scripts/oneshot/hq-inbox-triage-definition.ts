@@ -437,25 +437,21 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
               }
             ]
           },
-          {
-            id: "b_vendor",
-            label: "Vendor/partner: alert only",
-            condition: { var: "email_kind", equals: "vendor_partner" },
-            steps: [
-              {
-                // NOTIFY ONLY, deliberately. A vendor or partner follow-up is
-                // never answered by the flow: no drafter, no gate, no send.
-                // The Nov 20 2026 Luis Casas thread is why this arm exists:
-                // his follow-ups were classified sales_lead and drafted
-                // replies as if he were a new prospect. He gets a text and a
-                // HQ/Partner label, and Brian answers him himself.
-                id: "s_notify_partner",
-                type: "notify_owner",
-                cooldown: THREAD_COOLDOWN,
-                message: `Partner or vendor email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}}`
-              }
-            ]
-          },
+          /**
+           * NO VENDOR ARM, deliberately. Vendor and partner mail is label
+           * only: it takes the silent else path below and is filed by
+           * s_org_partner under HQ/Partner.
+           *
+           * The Nov 20 2026 Luis Casas thread is why vendor mail is never
+           * drafted or answered by the flow: his follow-ups were classified
+           * sales_lead and drafted replies as if he were a new prospect. No
+           * drafter, no gate, no send. The arm that used to sit here texted
+           * Brian as well, and that texting was removed Dec 1 2026: two
+           * texts went out on partner mail that day (a Zapier docs update
+           * and a one-word "Stop" reply to our own cold outreach), and
+           * Brian's rule is SMS only for things he must decide right now.
+           * He answers partner mail himself, from the labeled inbox.
+           */
           {
             id: "b_support",
             label: "Support: alert only",
@@ -483,8 +479,8 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
             ]
           }
         ],
-        // automated_notice and the reserved "unclear" land here: filed by the
-        // organize steps below, and silent.
+        // automated_notice, vendor_partner, and the reserved "unclear" land
+        // here: filed by the organize steps below, and silent.
         else: []
       },
       /**
