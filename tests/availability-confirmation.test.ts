@@ -203,6 +203,57 @@ describe("availability confirmation guard", () => {
     expect(replyAssertsExistingBooking("Your call can't be at 11:30 AM")).toBe(false);
   });
 
+  it("drops incidental clocks in the asserted sentence when picking the clocks to check (fix brief 3)", () => {
+    // A closing time, an open-until time, an arrive-by time, or an
+    // around time in the asserted sentence is not the booking: it must
+    // not be one of the clocks the guard checks, or it could satisfy
+    // the any-match on its own.
+    const closed = assertedBookingInstants(
+      "See you tomorrow at 2 PM (we close at 5 PM).",
+      "America/New_York",
+      NOW
+    );
+    expect(closed.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    const openUntil = assertedBookingInstants(
+      "See you tomorrow at 2 PM, we are open until 5 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(openUntil.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    const arriveBy = assertedBookingInstants(
+      "See you tomorrow at 2 PM, please arrive by 1:45 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(arriveBy.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    const around = assertedBookingInstants(
+      "See you tomorrow at 2 PM, around 1:50 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(around.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    // An open-hours range is none of the four phrases, so its clocks
+    // stay: the guard's any-match handles them instead.
+    const range = assertedBookingInstants(
+      "We are open 9 AM to 5 PM, see you tomorrow at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(range.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T13:00:00.000Z",
+      "2026-10-27T21:00:00.000Z",
+      "2026-10-27T18:00:00.000Z"
+    ]);
+  });
+
   it("takes the asserted clock only, not every clock in the reply (fix brief 2)", () => {
     // "We close at 5 PM." is a second clock in another sentence: it
     // must not block a real 11:30 AM booking.

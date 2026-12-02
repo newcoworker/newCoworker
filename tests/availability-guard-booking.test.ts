@@ -426,6 +426,145 @@ describe("availability guard asserted booking time (Connor, KYP Ads Nov 26)", ()
     expect(findUpcomingBookings).not.toHaveBeenCalled();
   });
 
+  it("passes the asserted time when the same sentence also names the closing time (fix brief 3)", async () => {
+    // 'See you tomorrow at 2 PM (we close at 5 PM).' with a 2 PM
+    // booking: the 5 PM closing clock must not block the real booking.
+    const findSlots = vi.fn(openSlots());
+    const findUpcomingBookings = vi.fn(async () => [{ startIso: "2026-11-27T19:00:00.000Z" }]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "See you tomorrow at 2 PM (we close at 5 PM).",
+        customerText: CONNOR_ASK,
+        now: CONNOR_NOW,
+        timezone: "America/New_York",
+        customerPhone: "+15551234567"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never
+      }
+    );
+    expect(result).toEqual({
+      reply: "See you tomorrow at 2 PM (we close at 5 PM).",
+      rewritten: false,
+      reason: "existing_booking"
+    });
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("passes the asserted time when the same sentence also names the open hours (fix brief 3)", async () => {
+    // 'We are open 9 AM to 5 PM, see you tomorrow at 2 PM.' with a 2 PM
+    // booking: the 9 AM and 5 PM hours clocks must not block it.
+    const findSlots = vi.fn(openSlots());
+    const findUpcomingBookings = vi.fn(async () => [{ startIso: "2026-11-27T19:00:00.000Z" }]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "We are open 9 AM to 5 PM, see you tomorrow at 2 PM.",
+        customerText: CONNOR_ASK,
+        now: CONNOR_NOW,
+        timezone: "America/New_York",
+        customerPhone: "+15551234567"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never
+      }
+    );
+    expect(result).toEqual({
+      reply: "We are open 9 AM to 5 PM, see you tomorrow at 2 PM.",
+      rewritten: false,
+      reason: "existing_booking"
+    });
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("still rewrites the same sentences when no booking backs the asserted time (fix brief 3)", async () => {
+    const findSlots = vi.fn(openSlots());
+    const findUpcomingBookings = vi.fn(async () => []);
+    for (const reply of [
+      "See you tomorrow at 2 PM (we close at 5 PM).",
+      "We are open 9 AM to 5 PM, see you tomorrow at 2 PM."
+    ]) {
+      const result = await guardOutgoingTimeConfirmation(
+        {
+          businessId: BIZ,
+          reply,
+          customerText: CONNOR_ASK,
+          now: CONNOR_NOW,
+          timezone: "America/New_York",
+          customerPhone: "+15551234567"
+        },
+        {
+          findSlots: findSlots as never,
+          findUpcomingBookings: findUpcomingBookings as never
+        }
+      );
+      expect(result.rewritten).toBe(true);
+      expect(result.reason).toBe("no_upcoming_booking");
+      expect(result.reply).not.toContain("2 PM");
+    }
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("still rewrites a wrong asserted time even when an extra clock is present (fix brief 3)", async () => {
+    // A 2 PM booking does not back a 3 PM assertion, with or without
+    // the closing-time clock alongside it.
+    const findSlots = vi.fn(openSlots());
+    const findUpcomingBookings = vi.fn(async () => [{ startIso: "2026-11-27T19:00:00.000Z" }]);
+    for (const reply of [
+      "See you tomorrow at 3 PM (we close at 5 PM).",
+      "See you tomorrow at 3 PM."
+    ]) {
+      const result = await guardOutgoingTimeConfirmation(
+        {
+          businessId: BIZ,
+          reply,
+          customerText: CONNOR_ASK,
+          now: CONNOR_NOW,
+          timezone: "America/New_York",
+          customerPhone: "+15551234567"
+        },
+        {
+          findSlots: findSlots as never,
+          findUpcomingBookings: findUpcomingBookings as never
+        }
+      );
+      expect(result.rewritten).toBe(true);
+      expect(result.reason).toBe("no_upcoming_booking");
+      expect(result.reply).not.toContain("3 PM");
+    }
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("does not let a closing-time booking satisfy a wrong asserted time (fix brief 3)", async () => {
+    // The 5 PM clock is the closing time, not the booking: with only a
+    // 5 PM booking on file, 'See you tomorrow at 2 PM (we close at
+    // 5 PM).' must still rewrite. This pins the incidental-clock
+    // dropping: without it, the any-match would pass on the 5 PM clock.
+    const findSlots = vi.fn(openSlots());
+    const findUpcomingBookings = vi.fn(async () => [{ startIso: "2026-11-27T22:00:00.000Z" }]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "See you tomorrow at 2 PM (we close at 5 PM).",
+        customerText: CONNOR_ASK,
+        now: CONNOR_NOW,
+        timezone: "America/New_York",
+        customerPhone: "+15551234567"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("no_upcoming_booking");
+    expect(result.reply).not.toContain("2 PM");
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
   it("passes the asserted time when a second clock in another sentence is not booked (fix brief 2)", async () => {
     // "We close at 5 PM." is a second clock in another sentence: only
     // the asserted sentence's clock must match a booking.
