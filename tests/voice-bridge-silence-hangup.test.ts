@@ -201,6 +201,131 @@ describe("silence hangup pauses during machine windows", () => {
   });
 });
 
+describe("silence tracker reports the last caller speech time", () => {
+  it("is null before the caller ever speaks", () => {
+    const tracker = createSilenceHangupTracker({ startedAtMs: 0 });
+    expect(tracker.lastCallerSpeechAtMs()).toBeNull();
+  });
+
+  it("records the speech time and only actual speech moves it", () => {
+    // Pat Example, synthetic: the caller spoke at t=10 s, then the leg
+    // entered a machine window and resumed at t=100 s. The resume restarts
+    // the clock, but it is not caller speech: the reported last-speech time
+    // stays at the real speech, so a hangup recheck can tell speech that
+    // arrived after the timer fired from speech that predates it.
+    const tracker = createSilenceHangupTracker({ startedAtMs: 0 });
+    tracker.noteCallerSpeech(10_000);
+    expect(tracker.lastCallerSpeechAtMs()).toBe(10_000);
+    tracker.pause();
+    tracker.resume(100_000);
+    expect(tracker.lastCallerSpeechAtMs()).toBe(10_000);
+    tracker.noteCallerSpeech(150_000);
+    expect(tracker.lastCallerSpeechAtMs()).toBe(150_000);
+  });
+
+  it("machine audio during a pause is not caller speech", () => {
+    const tracker = createSilenceHangupTracker({ startedAtMs: 0 });
+    tracker.pause();
+    tracker.noteCallerSpeech(10_000);
+    expect(tracker.lastCallerSpeechAtMs()).toBeNull();
+    expect(tracker.hasCallerSpoken()).toBe(false);
+  });
+});
+
+describe("non-deterministic voicemail pauses the silence clock", () => {
+  it("a script handover pauses the clock", () => {
+    // NCPO fix brief, PR #2388 (1): a tenant without deterministicVoicemail
+    // gets a script back from voicemail_reached at 20 s and the model reads
+    // it aloud with no caller speech; the 30 s clock must not fire at 30 s
+    // while the script plays. The pause lands the moment the script is
+    // handed over, not when the call ends.
+    const setAt = BRIDGE_SRC.indexOf("voicemailScriptGiven = true;");
+    expect(setAt).toBeGreaterThan(-1);
+    const afterSet = BRIDGE_SRC.slice(setAt, setAt + 400);
+    expect(afterSet).toContain("syncSilencePause()");
+  });
+
+  it("a lost claim pauses the clock too", () => {
+    // NCPO fix brief, PR #2388 (1): when the OTHER path holds the speak
+    // claim and is already leaving the message, the leg is in voicemail
+    // mode until that side ends the call, so the clock pauses the same way.
+    expect(BRIDGE_SRC).toContain("voicemailAlreadyBeingLeft = true;");
+    const setAt = BRIDGE_SRC.indexOf("voicemailAlreadyBeingLeft = true;");
+    const afterSet = BRIDGE_SRC.slice(setAt, setAt + 300);
+    expect(afterSet).toContain("syncSilencePause()");
+  });
+
+  it("the machine window covers the script and lost-claim cases", () => {
+    const windowAt = BRIDGE_SRC.indexOf("const machineWindow =");
+    expect(windowAt).toBeGreaterThan(-1);
+    const windowSlice = BRIDGE_SRC.slice(windowAt, windowAt + 300);
+    expect(windowSlice).toContain("voicemailScriptGiven");
+    expect(windowSlice).toContain("voicemailAlreadyBeingLeft");
+  });
+});
+
+describe("deterministic voicemail pauses before the record RPC", () => {
+  it("pauses synchronously when voicemail_reached is accepted", () => {
+    // NCPO fix brief, PR #2388 (2): on the deterministic path the pause
+    // only ran after voicemail.execute() resolved, so an armed timer could
+    // fire during that call. The pause must land the moment the verdict is
+    // accepted, before the async record. Hand case: timer due in 200 ms,
+    // execute takes 1 s, hangup must not fire.
+    const branchAt = BRIDGE_SRC.indexOf("if (opts.deterministicVoicemail) {");
+    expect(branchAt).toBeGreaterThan(-1);
+    const asyncAt = BRIDGE_SRC.indexOf("void (async () => {", branchAt);
+    expect(asyncAt).toBeGreaterThan(branchAt);
+    const beforeAsync = BRIDGE_SRC.slice(branchAt, asyncAt);
+    expect(beforeAsync).toContain("voicemailReachedAccepted = true;");
+    expect(beforeAsync).toContain("syncSilencePause();");
+  });
+
+  it("resumes with a fresh clock when the record fails", () => {
+    // NCPO fix brief, PR #2388 (2): a failed record means no voicemail is
+    // being left, so the pause must lift and the clock restart fresh, or
+    // the leg would sit paused with nothing to leave.
+    const detailAt = BRIDGE_SRC.indexOf(
+      'detail: "voicemail record failed: say nothing and call end_call now"'
+    );
+    expect(detailAt).toBeGreaterThan(-1);
+    const failureBranch = BRIDGE_SRC.slice(Math.max(0, detailAt - 500), detailAt);
+    expect(failureBranch).toContain("voicemailReachedAccepted = false;");
+    expect(failureBranch).toContain("syncSilencePause();");
+  });
+});
+
+describe("silence hangup rechecks after the onSilenceHangup await", () => {
+  it("aborts when speech or a pause lands during the await", () => {
+    // NCPO fix brief, PR #2388 (3): after the timer fires, the callback
+    // awaits onSilenceHangup (a Supabase RPC) then hangs up without
+    // rechecking. Hand cases: speech arrives during the await, and a
+    // voicemail pause lands during it; neither may hang up.
+    const awaitAt = BRIDGE_SRC.indexOf("await opts.onSilenceHangup?.({ atMs })");
+    expect(awaitAt).toBeGreaterThan(-1);
+    const executeAt = BRIDGE_SRC.indexOf("opts.hangup.execute", awaitAt);
+    expect(executeAt).toBeGreaterThan(awaitAt);
+    const between = BRIDGE_SRC.slice(awaitAt, executeAt);
+    expect(between).toContain("silenceHangupAborted(atMs)");
+  });
+
+  it("rechecks immediately before hangup.execute", () => {
+    const executeAt = BRIDGE_SRC.indexOf('await opts.hangup.execute({ reason: "silence" })');
+    expect(executeAt).toBeGreaterThan(-1);
+    const beforeExecute = BRIDGE_SRC.slice(Math.max(0, executeAt - 500), executeAt);
+    expect(beforeExecute).toContain("silenceHangupAborted(atMs)");
+  });
+
+  it("the recheck covers ended, paused, speech since the fire, and a live clock", () => {
+    const helperAt = BRIDGE_SRC.indexOf("function silenceHangupAborted(");
+    expect(helperAt).toBeGreaterThan(-1);
+    const helper = BRIDGE_SRC.slice(helperAt, helperAt + 800);
+    expect(helper).toContain("ended");
+    expect(helper).toContain("isPaused()");
+    expect(helper).toContain("lastCallerSpeechAtMs()");
+    expect(helper).toContain("msUntilHangup(Date.now())");
+  });
+});
+
 describe("bridge pauses the silence timer in machine windows", () => {
   it("reconciles the tracker with voicemail mode and IVR gates", () => {
     expect(BRIDGE_SRC).toContain("syncSilencePause");
