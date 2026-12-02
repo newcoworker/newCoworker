@@ -34,7 +34,17 @@ const SENTINELS = new Set([
   // address, a city, a type, or a source, so it counts as missing
   // everywhere a sentinel does.
   "the area",
-  "in the area"
+  "in the area",
+  // NCPO fix brief 16 (Dec 2): more filler phrasings for the same gap,
+  // all generic location words the model uses when it has no city.
+  "nearby",
+  "around your neighborhood",
+  "your area",
+  "around here",
+  "your neighborhood",
+  "the neighborhood",
+  "this area",
+  "that area"
 ]);
 
 const LEAD_TYPE_KEYS = [
@@ -89,7 +99,13 @@ const EXTRA_FIELDS: Record<
 
 const EXTRA_ORDER: ExtraAlertField[] = ["price", "phone", "email", "source"];
 
-function isSentinel(value: string): boolean {
+/**
+ * A captured or extracted value that means "unknown": the model's filler
+ * ("the area") alongside the existing sentinels. Shared by the template
+ * renderer so a sentinel location drops its prepositional phrase instead
+ * of printing the placeholder ("your move", not "your move in the area").
+ */
+export function isSentinel(value: string): boolean {
   return SENTINELS.has(value.trim().toLowerCase());
 }
 
