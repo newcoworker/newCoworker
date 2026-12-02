@@ -1,8 +1,11 @@
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   decideIvrPress,
   partnerContinuedAfterPress,
   snapshotCallerTurnsAtPress,
+  turnsAtPressAfterAccept,
   IVR_REPRESS_COOLDOWN_MS,
   IVR_REFALLBACK_MS,
   IVR_MAX_ACCEPT_PRESSES
@@ -259,5 +262,80 @@ describe("partnerContinuedAfterPress", () => {
     expect(
       partnerContinuedAfterPress({ acceptPressCount: 1, completedCount: 0, turnsAtLastPress: 0 })
     ).toBe(false);
+  });
+});
+
+/**
+ * pressAcceptDigit used to overwrite callerTurnsAtLastPress on EVERY
+ * successful press, including the blind 9 s refallback re-press. The
+ * confirmation speech between the first press and the re-press was then
+ * folded into the pre-press count, so at hangup the completed count only
+ * met the snapshot and the summary said "Claim confirmed: unclear" instead
+ * of yes. The snapshot is taken on the first accepted press only; later
+ * presses keep it.
+ */
+describe("turnsAtPressAfterAccept", () => {
+  const callerFrame = (text: string, turnComplete = false) => ({
+    serverContent: { inputTranscription: { text }, turnComplete }
+  });
+
+  it("first press, partner speaks, re-press, hangup gives partnerContinued true", () => {
+    const log = createCallerSpeechLog();
+    log.ingest(callerFrame("Thank you for calling HomeLight. Press 1 to accept"));
+    // First press, while the announcement is still being transcribed: the
+    // pending prompt counts as pre-press speech.
+    let atPress = turnsAtPressAfterAccept({
+      priorAcceptPressCount: 0,
+      completedCount: log.completedCount(),
+      pendingTurn: log.pendingTurn(),
+      previousTurnsAtLastPress: 0
+    });
+    expect(atPress).toBe(1);
+    // The announcement turn closes, then the partner confirms out loud.
+    log.ingest(callerFrame("", true));
+    log.ingest(callerFrame("Thanks, connecting you to the seller now", true));
+    expect(log.completedCount()).toBe(2);
+    // The blind refallback re-press must NOT move the snapshot.
+    atPress = turnsAtPressAfterAccept({
+      priorAcceptPressCount: 1,
+      completedCount: log.completedCount(),
+      pendingTurn: log.pendingTurn(),
+      previousTurnsAtLastPress: atPress
+    });
+    expect(atPress).toBe(1);
+    // Hangup: the partner kept talking after the first press.
+    const outcome = {
+      armed: true,
+      pressed: true,
+      partnerContinued: partnerContinuedAfterPress({
+        acceptPressCount: 2,
+        completedCount: log.completedCount(),
+        turnsAtLastPress: atPress
+      })
+    };
+    expect(outcome.partnerContinued).toBe(true);
+    expect(resolveClaimConfirmation(outcome)).toBe("yes");
+  });
+
+  it("a later press keeps the first snapshot even with newer speech pending", () => {
+    // A re-press after more turns completed, with a turn still in flight,
+    // must not re-snapshot: the first snapshot stands.
+    expect(
+      turnsAtPressAfterAccept({
+        priorAcceptPressCount: 2,
+        completedCount: 5,
+        pendingTurn: "unfinished",
+        previousTurnsAtLastPress: 3
+      })
+    ).toBe(3);
+  });
+
+  it("the bridge routes the press snapshot through turnsAtPressAfterAccept", () => {
+    const bridgeSrc = readFileSync(
+      join(__dirname, "..", "vps", "voice-bridge", "src", "gemini-telnyx-bridge.ts"),
+      "utf8"
+    );
+    expect(bridgeSrc).toContain("turnsAtPressAfterAccept");
+    expect(bridgeSrc).not.toContain("callerTurnsAtLastPress = snapshotCallerTurnsAtPress");
   });
 });
