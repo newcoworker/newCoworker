@@ -160,24 +160,72 @@ function isWrongPersonClaim(normalized: string, match: RegExpExecArray): boolean
 }
 
 /** True when the turn asks whether this is a wrong number, rather than saying it is one. */
-function isWrongNumberQuestion(normalized: string): boolean {
-  return /\bis (this|that) the wrong (number|person|name)\b/.test(normalized);
+function isWrongNumberQuestionClause(clause: string): boolean {
+  return /\bis (this|that) the wrong (number|person|name)\b/.test(clause);
+}
+
+/**
+ * Drop the clauses that ask whether this is a wrong number, keeping the
+ * delimiters so the remaining clauses keep their boundaries. A question
+ * must not cancel a later confirmation in the same turn: "Is this the
+ * wrong number? Yes, you have the wrong number." still flags, because
+ * only the question clause is dropped. A bare question ("Is this the
+ * wrong number?") leaves nothing behind and does not flag.
+ */
+function dropWrongNumberQuestionClauses(normalized: string): string {
+  const parts = normalized.split(/([.,!?;:])/);
+  const kept: string[] = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    const clause = parts[i];
+    const delimiter = i + 1 < parts.length ? parts[i + 1] : "";
+    if (isWrongNumberQuestionClause(clause)) {
+      kept.push(delimiter);
+      continue;
+    }
+    kept.push(clause + delimiter);
+  }
+  return kept.join("");
 }
 
 /**
  * Patterns that say the call reached the wrong person without using the
  * words "wrong number" or "wrong person". The negation guard
- * does not apply to them: "not my number" and "not the right person" are
- * themselves the claim.
+ * does not apply to them: "not my number" is itself the claim.
+ * "Not the right person" is gated separately (see
+ * isNotTheRightPersonClaim): a live lead redirecting ("I'm not the
+ * right person to talk to, my husband handles this") must not flag.
  */
 const WRONG_PERSON_OTHER_PATTERNS: RegExp[] = [
-  /\bnot the right person\b/,
   /\bnot the person (you'?re|you are) (looking for|trying to reach)\b/,
   /\bno one (here )?by that name\b/,
   /\bnobody (here )?by that name\b/,
   /\b(is not|isn'?t) (his|her|their|my|our) (number|phone)\b/,
   /\bnot my number\b/
 ];
+
+const NOT_THE_RIGHT_PERSON = /\bnot the right person\b/g;
+
+/**
+ * True when a "not the right person" match is the caller saying the call
+ * reached the wrong person, rather than saying they are the wrong person
+ * to talk to. Gated like "wrong person": it never counts when it follows
+ * "I'm"/"I am" or is followed by "to talk to", "to ask", "for that" or
+ * "for this". It still counts when the turn also says it is a wrong
+ * number ("you have the wrong number, I'm not the right person"), or
+ * when the whole short turn is the claim ("Not the right person.").
+ */
+function isNotTheRightPersonClaim(normalized: string): boolean {
+  NOT_THE_RIGHT_PERSON.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = NOT_THE_RIGHT_PERSON.exec(normalized)) !== null) {
+    const before = normalized.slice(0, match.index);
+    const after = normalized.slice(match.index + match[0].length);
+    if (/\b(i'?m|i am)\s*$/.test(before)) continue;
+    if (/^\s*(to talk to|to ask|for that|for this)\b/.test(after)) continue;
+    return true;
+  }
+  return false;
+}
 
 /** True when one line of caller speech says this is the wrong number. */
 function isWrongPersonText(text: string): boolean {
@@ -189,19 +237,25 @@ function isWrongPersonText(text: string): boolean {
     .replace(/\s+/g, " ")
     .trim();
   if (!normalized) return false;
-  if (isWrongNumberQuestion(normalized)) return false;
+  // Drop the question clauses first, then evaluate what is left: a
+  // question must not cancel a later confirmation in the same turn.
+  const remaining = dropWrongNumberQuestionClauses(normalized);
+  if (!remaining.replace(/^[.,!?;:\s]+|[.,!?;:\s]+$/g, "").trim()) return false;
   // A wrong-phrase match only counts when it is not negated in its own
   // clause. If every match is negated, the other patterns still get a say.
   // A "wrong person" match counts only when it is a claim the call
   // reached the wrong person (see isWrongPersonClaim).
   WRONG_PHRASE.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = WRONG_PHRASE.exec(normalized)) !== null) {
-    if (isNegatedWrongPhrase(normalized, match.index, match.index + match[0].length)) continue;
-    if (match[1] === "person" && !isWrongPersonClaim(normalized, match)) continue;
+  while ((match = WRONG_PHRASE.exec(remaining)) !== null) {
+    if (isNegatedWrongPhrase(remaining, match.index, match.index + match[0].length)) continue;
+    if (match[1] === "person" && !isWrongPersonClaim(remaining, match)) continue;
     return true;
   }
-  return WRONG_PERSON_OTHER_PATTERNS.some((pattern) => pattern.test(normalized));
+  return (
+    isNotTheRightPersonClaim(remaining) ||
+    WRONG_PERSON_OTHER_PATTERNS.some((pattern) => pattern.test(remaining))
+  );
 }
 
 /** True when any caller turn says this is the wrong number. */
@@ -213,9 +267,12 @@ function callerSaidWrongPerson(turns: Array<{ content?: string | null }>): boole
  * True when the caller said on this leg that the call reached the wrong
  * person. Null when the transcript cannot be read (missing row, failed
  * read, still in progress after the settle reads): unknown, never a
- * wrong number, so a racing hangup can never flag a good number. Shares
- * the settle read with callerSpokeOnCall: a wrong-person statement needs
- * caller speech, and the same finalized turns decide both.
+ * wrong number, so a racing hangup can never flag a good number. It has
+ * its own settle read (see readSettledCallerTurnsForWrongPerson): a
+ * wrong-number line racing the hangup is missed if an earlier "hello"
+ * decides first, so the row is re-read until completed before deciding.
+ * callerSpokeOnCall keeps the shared settle with its early return on
+ * saved speech, because any caller turn already proves the caller spoke.
  */
 export async function wrongPersonOnCall(
   supabase: AnyClient,
@@ -229,13 +286,45 @@ export async function wrongPersonOnCall(
     sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   }
   try {
-    const turns = await readSettledCallerTurns(supabase, callControlId, sleep);
+    const turns = await readSettledCallerTurnsForWrongPerson(supabase, callControlId, sleep);
     if (turns === null) return null;
     return callerSaidWrongPerson(turns);
   } catch (e) {
     console.error("call_outcome: wrong person check threw", e);
     return null;
   }
+}
+
+/**
+ * The caller turns for a call, settled for the wrong-person check: a
+ * completed row's turns decide, an errored row is unknown, an in_progress
+ * row is re-read until completed before deciding, and null when the row
+ * never settles. Unlike readSettledCallerTurns there is no early return
+ * on saved speech: a wrong-number line can still arrive while the row
+ * is in progress, so only the final turns decide.
+ */
+async function readSettledCallerTurnsForWrongPerson(
+  supabase: AnyClient,
+  callControlId: string,
+  sleep: (ms: number) => Promise<void>
+): Promise<Array<{ content?: string | null }> | null> {
+  const transcript = await readTranscriptRow(supabase, callControlId);
+  if (!transcript) return null;
+  if (transcript.status === "completed") {
+    return await readCallerTurns(supabase, transcript.id);
+  }
+  if (transcript.status === "errored") return null;
+  if (transcript.status !== "in_progress") return null;
+  for (let attempt = 0; attempt < TRANSCRIPT_SETTLE_READS; attempt++) {
+    await sleep(TRANSCRIPT_SETTLE_DELAY_MS);
+    const settled = await readTranscriptRow(supabase, callControlId);
+    if (!settled) return null;
+    if (settled.status === "completed") {
+      return await readCallerTurns(supabase, settled.id);
+    }
+    if (settled.status === "errored") return null;
+  }
+  return null;
 }
 
 /**

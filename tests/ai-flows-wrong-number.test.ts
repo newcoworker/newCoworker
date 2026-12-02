@@ -49,7 +49,11 @@ function transcriptClient(
  * a wrong-number line on re-read.
  */
 function transcriptClientSequence(
-  steps: Array<{ status: string; turns: Array<{ content?: string | null }> }>
+  steps: Array<{
+    status: string;
+    turns: Array<{ content?: string | null }>;
+    hasRow?: boolean;
+  }>
 ) {
   let step = 0;
   const chain = (result: unknown) => ({
@@ -63,7 +67,10 @@ function transcriptClientSequence(
       if (table === "voice_call_transcripts") {
         const s = steps[Math.min(step, steps.length - 1)];
         step++;
-        return chain({ data: { id: "t1", status: s.status }, error: null });
+        return chain({
+          data: s.hasRow === false ? null : { id: "t1", status: s.status },
+          error: null
+        });
       }
       const s = steps[Math.min(Math.max(step - 1, 0), steps.length - 1)];
       return chain({ data: s.turns, error: null });
@@ -113,6 +120,7 @@ describe("wrongPersonOnCall", () => {
     "I'm not the right person for that",
     "I'm not the right person for this",
     "I am not the right person to talk to",
+    "He's not the right person to talk to, let me get my wife",
     "I'm not the right person, you want my brother"
   ])("does not flag a live lead redirecting with 'not the right person': %s", async (text) => {
     const db = transcriptClient([{ content: text }]);
@@ -173,6 +181,35 @@ describe("wrongPersonOnCall", () => {
   // unknown, never a wrong number: the caller's words may still arrive.
   it("is null when an in_progress row holding only 'hello' never settles", async () => {
     const db = transcriptClient([{ content: "hello" }], "in_progress");
+    await expect(wrongPersonOnCall(db, CALL, { sleep: async () => {} })).resolves.toBeNull();
+  });
+
+  // The settle's other unknowns: an errored row, a row with no usable
+  // status, a row that errors on re-read, and a row that disappears on
+  // re-read are all unknown, never a wrong number.
+  it("is null when the transcript row is errored", async () => {
+    const db = transcriptClient([{ content: "wrong number" }], "errored");
+    await expect(wrongPersonOnCall(db, CALL, { sleep: async () => {} })).resolves.toBeNull();
+  });
+
+  it("is null when the transcript row has no status", async () => {
+    const db = transcriptClient([{ content: "wrong number" }], null);
+    await expect(wrongPersonOnCall(db, CALL, { sleep: async () => {} })).resolves.toBeNull();
+  });
+
+  it("is null when the row errors while settling", async () => {
+    const db = transcriptClientSequence([
+      { status: "in_progress", turns: [{ content: "hello" }] },
+      { status: "errored", turns: [] }
+    ]);
+    await expect(wrongPersonOnCall(db, CALL, { sleep: async () => {} })).resolves.toBeNull();
+  });
+
+  it("is null when the row disappears while settling", async () => {
+    const db = transcriptClientSequence([
+      { status: "in_progress", turns: [{ content: "hello" }] },
+      { status: "completed", turns: [], hasRow: false }
+    ]);
     await expect(wrongPersonOnCall(db, CALL, { sleep: async () => {} })).resolves.toBeNull();
   });
 

@@ -112,10 +112,13 @@ export const HOME_VALUE_LINE =
  * for. Never promise that the team will reach out: a wrong number is not
  * a lead to follow up with. Apologize briefly and end the call. (Ray
  * Gonzales, Nov 20 2026: the AI promised "the team will reach out" to the
- * wrong person, then dialed the same number again.)
+ * wrong person, then dialed the same number again.) But a household
+ * member who can fetch the person is not a wrong number: "I'm not Ray,
+ * let me get him" is a gatekeeper, not a dead end, so ask for the person
+ * (or wait) and do not end the call.
  */
 export const WRONG_PERSON_LINE =
-  "If the person says this is the wrong number, or that they are not the person you asked for, apologize briefly, do not promise that the team will reach out or any follow-up, and end the call politely.";
+  "If the person says this is the wrong number, that nobody by that name is there, or that they don't know the person, apologize briefly, do not promise that the team will reach out or any follow-up, and end the call politely. If they are a household member who can fetch the person you asked for or relay a message to them, ask for the person (or wait) and do not end the call.";
 
 /**
  * Recognize a bridged leg that reached a machine instead of the seller.
