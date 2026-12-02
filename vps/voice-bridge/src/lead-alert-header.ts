@@ -143,7 +143,7 @@ function readCanonicalLeadType(vars: Record<string, unknown>): LeadTypeLabel {
   return canonicalLeadType(readString(vars, LEAD_TYPE_KEYS));
 }
 
-function readLeadAddress(vars: Record<string, unknown>): string {
+export function readLeadAddress(vars: Record<string, unknown>): string {
   const candidates: string[] = [];
   for (const key of ADDRESS_KEYS) {
     const value = vars[key];
@@ -185,7 +185,12 @@ function hasLeadContext(vars: Record<string, unknown>): boolean {
 }
 
 const LEAD_TYPE_LINE = /^lead type\s*:/i;
-const ADDRESS_LINE = /^address\s*:/i;
+// An Address line, plain or labeled as heard on the call. The labeled
+// form is a street the call captured when nothing was on file, and the
+// header must still see it as the Address line (so a coarse run address
+// is not added as a second line next to it). Lockstep with the shared
+// header in supabase/functions/_shared/ai_flows/lead_alert_header.ts.
+const ADDRESS_LINE = /^address(?:\s*\(heard on the call\))?\s*:/i;
 const SOURCE_LINE = /^(source|lead source)\s*:/i;
 const STAR_LINE = /^\*{8,}\s*$/;
 
