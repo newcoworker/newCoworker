@@ -1,0 +1,57 @@
+/**
+ * First-touch lookup for the platform default first-touch window (9 AM to
+ * 8 PM lead local): a run's first outbound text / first outbound AI call
+ * holds to 9 AM when the lead's local time is outside 9-8, unless the step
+ * carries a stricter window of its own. Text and call are separate firsts:
+ * a sent text does not consume the first call, and vice versa.
+ *
+ * A touch counts as sent when a step row for this run and step type is
+ * done, or (for texts) when an sms_outbound_log row exists for the run.
+ * A pending (deferred) step is NOT a completed touch, so a run parked by
+ * the window keeps gating its next first-touch attempt until one lands.
+ *
+ * Fails safe: on any lookup error this returns false (no touch found), so
+ * the gate applies and only delays a later touch, rather than skipping the
+ * gate and risking an early first touch.
+ *
+ * The client type is a minimal structural subset of the Supabase client,
+ * following contact_ref.ts, so this module is unit-testable with a fake
+ * (see tests/ai-flows-first-touch.test.ts).
+ */
+export type FirstTouchQuery = {
+  eq(column: string, value: unknown): FirstTouchQuery;
+  limit(n: number): PromiseLike<{ data: unknown; error: { message: string } | null }>;
+};
+export type FirstTouchSupabase = {
+  from(table: string): { select(columns: string): FirstTouchQuery };
+};
+
+export async function runHasFirstTouch(
+  db: FirstTouchSupabase,
+  runId: string,
+  kind: "send_sms" | "place_ai_call"
+): Promise<boolean> {
+  try {
+    const { data: stepRows, error: stepErr } = await db
+      .from("ai_flow_run_steps")
+      .select("step_index")
+      .eq("run_id", runId)
+      .eq("step_type", kind)
+      .eq("status", "done")
+      .limit(1);
+    if (stepErr) return false;
+    if (Array.isArray(stepRows) && stepRows.length > 0) return true;
+    if (kind === "send_sms") {
+      const { data: smsRows, error: smsErr } = await db
+        .from("sms_outbound_log")
+        .select("id")
+        .eq("run_id", runId)
+        .limit(1);
+      if (smsErr) return false;
+      if (Array.isArray(smsRows) && smsRows.length > 0) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}

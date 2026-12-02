@@ -385,8 +385,11 @@ import {
   offerRespondByMs,
   parseHHMM,
   smsQuietDecision,
-  timeWindowDecision
+  timeWindowDecision,
+  FIRST_TOUCH_DEFER_REASON,
+  firstTouchWindowDecision
 } from "../_shared/ai_flows/quiet_hours.ts";
+import { runHasFirstTouch } from "../_shared/ai_flows/first_touch.ts";
 import {
   capacityRetryCountVar,
   capacityRetryPlan
@@ -4664,6 +4667,49 @@ async function runStep(
           resumeAtMs: applyResumeJitter(decision.resumeAtMs, WINDOW_RESUME_JITTER_MS),
           reason: "flow_time_window"
         };
+      }
+    }
+  }
+  // Platform default first-touch window (9 AM to 8 PM lead local): the first
+  // outbound text / first outbound AI call of a run holds to 9 AM when the
+  // lead's local time is before 9 AM or after 8 PM, unless the step carries
+  // a stricter window of its own (a step window fully inside 9-8 governs on
+  // its own; a looser one is narrowed for the first touch only). Owner and
+  // staff alerts are exempt by construction (they are not send_sms or
+  // place_ai_call steps), and internal teammate texts are exempt (they are
+  // staff notifications, not a first touch on the lead). The zone is the
+  // lead's resolved clock (contact, then location, then business). The
+  // dynamic roster-phone internal case is not detectable from the step
+  // (the planner resolves it to a plain phone), so it gates like a lead
+  // text; that only delays it, it never sends early, and the flow window
+  // has the same limitation.
+  if (step.type === "send_sms" || step.type === "place_ai_call") {
+    const internalSend =
+      step.type === "send_sms" &&
+      (Boolean(step.toAgentName) ||
+        Boolean(step.toAgentNameVar) ||
+        step.toRef?.source === "employee" ||
+        step.ownerFacing === true);
+    if (!internalSend) {
+      const stepWindow =
+        step.type === "send_sms"
+          ? step.quietHours
+            ? { start: step.quietHours.resumeAt, end: step.quietHours.noSendAfter }
+            : null
+          : step.callWindow
+            ? { start: step.callWindow.start, end: step.callWindow.end }
+            : null;
+      if (!(await runHasFirstTouch(supabase, run.id, step.type))) {
+        const zone = resolveRecipientZone(scope);
+        const decision = firstTouchWindowDecision(Date.now(), zone, stepWindow);
+        if (!decision.allowed) {
+          return {
+            kind: "defer",
+            resumeAtMs: applyResumeJitter(decision.resumeAtMs, WINDOW_RESUME_JITTER_MS),
+            reason: FIRST_TOUCH_DEFER_REASON,
+            event: "ai_flow_run_deferred_first_touch"
+          };
+        }
       }
     }
   }

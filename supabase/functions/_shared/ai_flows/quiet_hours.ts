@@ -243,6 +243,63 @@ export function timeWindowDecision(nowMs: number, cfg: FlowTimeWindowConfig): Ti
  * `rand` is injected for tests; defaults to Math.random. Non-positive
  * maxJitterMs returns the instant unchanged.
  */
+/**
+ * Platform default first-touch window: 9 AM to 8 PM lead local time.
+ *
+ * The first outbound text / first outbound AI call of a run holds to 9 AM
+ * when the lead's local time is before 9 AM or after 8 PM, unless the step
+ * carries a stricter window of its own (a step window fully inside 9-8
+ * governs on its own). A step window looser than 9-8 is narrowed for the
+ * first touch only. Owner and staff alerts are exempt by construction
+ * (they are not send_sms/place_ai_call steps). The zone is the lead's
+ * resolved clock (contact, then location, then business); area-code
+ * inference is not built on main yet (see #2307), so a lead known only by
+ * area code falls back to the business zone.
+ *
+ * Fails open like the rest of this module: an unresolvable zone, or a
+ * malformed step window, lets the send proceed (the step's own gate still
+ * applies).
+ */
+export const FIRST_TOUCH_WINDOW_START = "09:00";
+export const FIRST_TOUCH_WINDOW_END = "20:00";
+export const FIRST_TOUCH_WINDOW_START_MIN = 9 * 60;
+export const FIRST_TOUCH_WINDOW_END_MIN = 20 * 60;
+export const FIRST_TOUCH_DEFER_REASON = "first_touch_window";
+
+/**
+ * A step's own allowed window as HH:MM bounds: send_sms quietHours as
+ * [resumeAt, noSendAfter], place_ai_call callWindow as [start, end].
+ */
+export type FirstTouchStepWindow = { start: string; end: string };
+
+export function firstTouchWindowDecision(
+  nowMs: number,
+  timeZone: string,
+  stepWindow?: FirstTouchStepWindow | null
+): TimeWindowDecision {
+  if (stepWindow) {
+    const start = parseHHMM(stepWindow.start);
+    const end = parseHHMM(stepWindow.end);
+    // A stricter window (fully inside 9-8) governs on its own; the default
+    // does not apply. A malformed or overnight window falls through to the
+    // default instead of disabling it.
+    if (
+      start !== null &&
+      end !== null &&
+      start < end &&
+      start >= FIRST_TOUCH_WINDOW_START_MIN &&
+      end <= FIRST_TOUCH_WINDOW_END_MIN
+    ) {
+      return { allowed: true };
+    }
+  }
+  return timeWindowDecision(nowMs, {
+    timezone: timeZone,
+    start: FIRST_TOUCH_WINDOW_START,
+    end: FIRST_TOUCH_WINDOW_END
+  });
+}
+
 export function applyResumeJitter(
   resumeAtMs: number,
   maxJitterMs: number,

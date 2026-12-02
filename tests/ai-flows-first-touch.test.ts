@@ -15,8 +15,8 @@ import {
   PRE_SEND_DEFER_REASONS,
   isPreSendDeferReason
 } from "../supabase/functions/_shared/ai_flows/skip_if_booked";
+import { FIRST_TOUCH_DEFER_REASON } from "../supabase/functions/_shared/ai_flows/quiet_hours";
 import {
-  FIRST_TOUCH_DEFER_REASON,
   runHasFirstTouch,
   type FirstTouchSupabase
 } from "../supabase/functions/_shared/ai_flows/first_touch";
@@ -48,6 +48,30 @@ function fakeDb(stepRows: Row[], smsRows: Row[]): FirstTouchSupabase {
     from(table: string) {
       const rows = table === "ai_flow_run_steps" ? stepRows : table === "sms_outbound_log" ? smsRows : [];
       return { select: (_columns: string) => new FakeQuery(rows) };
+    }
+  };
+}
+
+/** Chainable fake whose limit() reports an error for one table only. */
+class ErrorQuery {
+  private err: boolean;
+  constructor(err: boolean) {
+    this.err = err;
+  }
+  eq(_column: string, _value: unknown): ErrorQuery {
+    return this;
+  }
+  limit(_n: number): PromiseLike<{ data: null; error: { message: string } | null }> {
+    return Promise.resolve({ data: null, error: this.err ? { message: "boom" } : null });
+  }
+}
+function errorDb(which: "steps" | "sms"): FirstTouchSupabase {
+  return {
+    from(table: string) {
+      const err =
+        (table === "ai_flow_run_steps" && which === "steps") ||
+        (table === "sms_outbound_log" && which === "sms");
+      return { select: (_columns: string) => new ErrorQuery(err) };
     }
   };
 }
@@ -136,6 +160,38 @@ describe("runHasFirstTouch", () => {
     };
     expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(false);
   });
+
+  it("fails safe (no touch) when a lookup throws", async () => {
+    const db: FirstTouchSupabase = {
+      from() {
+        return {
+          select() {
+            return {
+              eq() {
+                throw new Error("boom");
+              }
+            } as never;
+          }
+        };
+      }
+    };
+    expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(false);
+  });
+
+  it("a step-query error object fails safe (no touch)", async () => {
+    // Unlike the throw case above, this exercises the `stepErr` return:
+    // the query chain works, but limit() reports an error.
+    const db = errorDb("steps");
+    expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(false);
+    expect(await runHasFirstTouch(db, RUN, "place_ai_call")).toBe(false);
+  });
+
+  it("an sms-log query error object fails safe (no touch)", async () => {
+    // The step query succeeds with no rows, so the sms lookup runs and
+    // errors; the `smsErr` return keeps the gate on.
+    const db = errorDb("sms");
+    expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(false);
+  });
 });
 
 describe("first_touch_window is a pre-send defer reason", () => {
@@ -154,7 +210,10 @@ describe("runStep first-touch gate wiring", () => {
     const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
     expect(worker).toContain("runHasFirstTouch");
     expect(worker).toContain("firstTouchWindowDecision");
-    expect(worker).toContain("first_touch_window");
+    // The worker defers with the FIRST_TOUCH_DEFER_REASON constant (defined
+    // as "first_touch_window" in quiet_hours.ts); the literal is pinned by
+    // the reason-constant test above, not by the worker source.
+    expect(worker).toContain("FIRST_TOUCH_DEFER_REASON");
     // The gate lives in runStep, after the flow time-window gate, so a step
     // that would skip anyway never parks the run and the flow window still
     // applies first.

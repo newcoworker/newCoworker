@@ -640,4 +640,21 @@ describe("firstTouchWindowDecision", () => {
     const d = firstTouchWindowDecision(torNov25(1, 22), TOR, { start: "25:00", end: "20:00" });
     expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 14, 0) });
   });
+
+  it("a malformed end falls back to the default", () => {
+    const d = firstTouchWindowDecision(torNov25(1, 22), TOR, { start: "10:00", end: "25:00" });
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 14, 0) });
+  });
+
+  it("an overnight step window falls back to the default", () => {
+    const d = firstTouchWindowDecision(torNov25(1, 22), TOR, { start: "20:00", end: "09:00" });
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 14, 0) });
+  });
+
+  it("a step window ending after 8 PM is narrowed for the first touch only", () => {
+    // 10:00-22:00 starts inside 9-8 but ends after it, so the default
+    // narrows it: 1:22 AM defers to 9:00 AM.
+    const d = firstTouchWindowDecision(torNov25(1, 22), TOR, { start: "10:00", end: "22:00" });
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 14, 0) });
+  });
 });
