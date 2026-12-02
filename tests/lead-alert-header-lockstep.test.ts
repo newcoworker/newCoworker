@@ -42,6 +42,12 @@ const FIXTURES: {
     body: "Address: Florence, AZ 85132\n\nHello",
     vars: { lead_address: "12357 N Hohokam Rd, Florence, AZ 85132" }
   },
+  // A heard-on-the-call Address line is still the Address line: the header
+  // keeps it and does not add a coarse run address beside it.
+  {
+    body: "Address (heard on the call): 123 Main St\n\nHello",
+    vars: { city: "Mesa", state: "AZ", zip: "85209" }
+  },
   { body: "Callback: +14805550100", vars: { lead_price: "$1M", lead_email: "a@b.co" }, extra: ["price", "email", "phone"] },
   { body: "Lead type: Buyer\nLead type: Seller", vars: {} },
   // omitUnknownLeadType: a batch run with no lead context gains no line.

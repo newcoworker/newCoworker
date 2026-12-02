@@ -777,7 +777,7 @@ async function nudgeForBusiness(
     );
     const body = assembleBody(
       tenant,
-      followupParagraphs(step, prospect.business_name),
+      followupParagraphs(step, prospect.business_name, prospect.vertical),
       unsubscribeUrl,
       followupAssembleOptions(step)
     );
