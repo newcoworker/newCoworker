@@ -243,10 +243,14 @@ src/lib/ai-flows/email-poll.ts :: EMAIL_POLL_PAGE_SIZE
 src/lib/ai-flows/email-poll.ts :: EMAIL_SEEN_RETENTION_MINUTES
 src/lib/ai-flows/email-poll.ts :: EmailThreadHistory
 src/lib/ai-flows/email-poll.ts :: fetchEmailThreadHistory
+src/lib/ai-flows/email-poll.ts :: gmailIcsText
 src/lib/ai-flows/email-poll.ts :: isOwnOutboundSender
 src/lib/ai-flows/email-poll.ts :: markGmailMessageHandled
 src/lib/ai-flows/email-poll.ts :: priorLogRowsAsThreadContext
 src/lib/ai-flows/email-poll.ts :: threadsWeHaveRepliedOn
+src/lib/ai-flows/invite-time.ts :: InviteStart
+src/lib/ai-flows/invite-time.ts :: formatInviteStartLocal
+src/lib/ai-flows/invite-time.ts :: parseInviteStart
 src/lib/ai-flows/lead-backlog.ts :: DEFAULT_BACKLOG_SOURCE
 src/lib/ai-flows/lead-backlog.ts :: DEFAULT_DRIP_INTERVAL_SECONDS
 src/lib/ai-flows/lead-backlog.ts :: LeadBacklogRowOutcome
