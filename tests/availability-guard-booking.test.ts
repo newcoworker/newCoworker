@@ -446,6 +446,78 @@ describe("availability guard asserted booking time (Connor, KYP Ads Nov 26)", ()
     expect(result.reason).toBe("no_upcoming_booking");
     expect(notifyTeam).toHaveBeenCalledWith(BIZ, "no_upcoming_booking");
   });
+
+  it("still returns the rewrite when the team alert throws a non-Error", async () => {
+    const findSlots = vi.fn(openSlots());
+    const findUpcomingBookings = vi.fn(async () => []);
+    const notifyTeam = vi.fn(async () => {
+      throw "pager down";
+    });
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: CONNOR_REPLY,
+        customerText: CONNOR_ASK,
+        now: CONNOR_NOW,
+        timezone: "America/New_York",
+        customerPhone: "+15551234567"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never,
+        notifyTeam: notifyTeam as never
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("no_upcoming_booking");
+    expect(notifyTeam).toHaveBeenCalledWith(BIZ, "no_upcoming_booking");
+  });
+
+  it("fails closed when the booking lookup throws a non-Error", async () => {
+    const findSlots = vi.fn(openSlots());
+    const findUpcomingBookings = vi.fn(async () => {
+      throw "ledger down";
+    });
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: CONNOR_REPLY,
+        customerText: CONNOR_ASK,
+        now: CONNOR_NOW,
+        timezone: "America/New_York",
+        customerPhone: "+15551234567"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("booking_lookup_failed");
+    expect(result.reply).not.toContain("11:30");
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("uses the platform booking lookup when no booking finder is injected", async () => {
+    findUpcomingMock.mockReset().mockResolvedValue([{ startIso: CONNOR_BOOKING }]);
+    const findSlots = vi.fn(openSlots());
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: CONNOR_REPLY,
+        customerText: CONNOR_ASK,
+        now: CONNOR_NOW,
+        timezone: "America/New_York",
+        customerPhone: "+15551234567"
+      },
+      {
+        findSlots: findSlots as never
+      }
+    );
+    expect(result).toEqual({ reply: CONNOR_REPLY, rewritten: false, reason: "existing_booking" });
+    expect(findUpcomingMock).toHaveBeenCalled();
+    expect(findSlots).not.toHaveBeenCalled();
+  });
 });
 
 describe("availability guard rewrite alerts", () => {
