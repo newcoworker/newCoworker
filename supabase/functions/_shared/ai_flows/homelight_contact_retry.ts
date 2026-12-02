@@ -20,9 +20,12 @@
 import {
   isCoarsePostalAddress,
   isEmptyExtracted,
+  leadNoticeVar,
   mergeExtractedValue,
-  realSellerPhone
+  realSellerPhone,
+  TEAM_PHONE_SLOT
 } from "./referral_identity.ts";
+import { HOMELIGHT_CLAIM_CONFIRMED } from "./homelight_claim.ts";
 
 /** Thirty minutes, wall clock from the first miss. Named so the cutoff is one place. */
 export const HOMELIGHT_CONTACT_RETRY_WINDOW_MS = 30 * 60 * 1000;
@@ -37,6 +40,23 @@ export const HOMELIGHT_CONTACT_RETRY_STARTED_VAR = "__hl_contact_retry_started_a
 export const HOMELIGHT_CONTACT_RETRY_ATTEMPT_VAR = "__hl_contact_retry_attempt";
 /** Set when the window ended without phone, email, and a street. Skips the details texts. */
 export const HOMELIGHT_CONTACT_MISSING_VAR = "contact_details_missing";
+/** Stamped when the late-delivery hook has sent the owner and team texts once. */
+export const HOMELIGHT_LATE_DETAILS_SENT_VAR = "__hl_late_details_sent";
+/** What an offer or reminder prints for a contact field HomeLight has not sent yet. */
+export const HOMELIGHT_CONTACT_PENDING_TEXT = "pending from HomeLight";
+/**
+ * The Contact Details click's alternates on attempts 1 and later. The
+ * portal shows Contact Details, then Copy Contact Info with Email, Phone,
+ * and the Contact card; when the panel button is gone, either of these
+ * opens the same contact. Lockstep with the render service's clickContactCard
+ * ("Contact card" label) and clickAttemptTargets (tries alternates in order).
+ */
+export const HOMELIGHT_CONTACT_DETAILS_ALTERNATES = [
+  "Copy Contact Info",
+  "Contact card"
+] as const;
+/** The referral email comes from a homelight.com sender. */
+export const HOMELIGHT_CONTACT_EMAIL_FROM = "homelight.com";
 
 const CONTACT_FIELD_NAMES = ["lead_phone", "lead_email", "lead_address"] as const;
 
@@ -76,6 +96,79 @@ export function isReferralsRowTarget(target: string | null | undefined): boolean
   return typeof target === "string" && target.includes("referralsList-row");
 }
 
+/**
+ * The referrals list row click for a lead's first name. Lockstep with the
+ * flow definition's referralRowSelector (amy-homelight-portal-note-definition):
+ * the row is found by the client name it shows.
+ */
+export function referralRowTarget(firstName: string | null | undefined): string {
+  const name = String(firstName ?? "").trim();
+  if (!name) return "";
+  return `[data-test="referralsList-row"]:has([data-test="referralsList-rowClientName"]:has-text("${name}"))`;
+}
+
+/**
+ * The Contact Details browse: referrals row, then the Contact Details control.
+ * Also true for a bare action list: a row click plus a Contact Details click.
+ */
+export function isHomeLightContactBrowseActions(
+  actions: Array<{ kind?: string; target?: string }> | null | undefined
+): boolean {
+  const list = actions ?? [];
+  const row = list.some(
+    (action) => action?.kind === "click_selector" && isReferralsRowTarget(action?.target)
+  );
+  const details = list.some(
+    (action) =>
+      action?.kind === "click_text" &&
+      typeof action?.target === "string" &&
+      action.target.trim().toLowerCase() === "contact details"
+  );
+  return row && details;
+}
+
+/**
+ * A street-like line, ported from the render service's looksLikeStreet
+ * (actions.mjs). A house number plus a street name is a street; a price, a
+ * ZIP and state, or a city alone is not. A 5-digit house number must stay,
+ * so only a trailing ZIP is stripped.
+ */
+function looksLikeStreetLine(line: string | null | undefined): boolean {
+  const trimmed = String(line ?? "").trim();
+  if (!trimmed || trimmed.includes("@") || trimmed.startsWith("$")) return false;
+  if (/^\d{5}(?:-\d{4})?\s+[A-Za-z]{2}$/.test(trimmed)) return false;
+  const withoutZip = trimmed.replace(/,?\s*\b(?:[A-Z]{2}\s+)?\d{5}(?:-\d{4})?\s*$/i, "").trim();
+  if (!/\d/.test(withoutZip)) return false;
+  return /\d{1,6}\s+[A-Za-z]/.test(withoutZip);
+}
+
+/**
+ * The full street from the lead's row on the Referrals list page text. The
+ * row shows the client name, then the street, then city and ZIP; the
+ * Contact Details panel may not show the street at all, so the row is the
+ * fallback. Returns "" when the row or the street is not there.
+ */
+export function homeLightListRowStreet(
+  pageText: string | null | undefined,
+  firstName: string | null | undefined
+): string {
+  const name = String(firstName ?? "").trim();
+  if (!name) return "";
+  const lines = String(pageText ?? "").split(/\n/);
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const nameRe = new RegExp(`\\b${escaped}\\b`, "i");
+  for (let i = 0; i < lines.length; i++) {
+    if (!nameRe.test(lines[i])) continue;
+    for (let j = i + 1; j < lines.length && j <= i + 4; j++) {
+      const candidate = lines[j].trim();
+      if (!candidate) continue;
+      if (looksLikeStreetLine(candidate)) return candidate;
+      if (nameRe.test(candidate)) break;
+    }
+    return "";
+  }
+  return "";
+}
 /**
  * Direct referral URL. The list row is the normal open. This is the fallback
  * when that click never becomes actionable. Lockstep with actions.mjs.
@@ -173,6 +266,119 @@ export function flowHasDetailsNotify(definition: { steps?: unknown } | null | un
   return found;
 }
 
+/**
+ * The tenant mailbox connection the flow's email steps read from. Only the
+ * connection id is reused: the retry no longer reuses the tenant's
+ * notification email step (its fields and lookback describe the alert,
+ * which usually has no phone). The first email_extract step's connection
+ * is the flow's mailbox; every HomeLight email step reads the same one.
+ */
+export function findHomeLightMailboxConnectionId(
+  definition: { steps?: unknown } | null | undefined
+): string | null {
+  let found: string | null = null;
+  walkSteps(definition?.steps, (step) => {
+    if (found) return;
+    if (step.type !== "email_extract") return;
+    if (typeof step.connectionId === "string" && step.connectionId.trim()) {
+      found = step.connectionId;
+    }
+  });
+  return found;
+}
+
+export type HomeLightContactEmailField = { name: string; description: string };
+
+/**
+ * Engine-owned field descriptions for the HomeLight CONTACT email
+ * ("Contact information for <first name>", Client Details block). Written
+ * for that email, not the notification email: the notification email
+ * usually has no phone, no email, and no street, so a description that
+ * says so would make the extractor answer none from the right email too.
+ */
+export const HOMELIGHT_CONTACT_EMAIL_FIELDS: readonly HomeLightContactEmailField[] = [
+  {
+    name: "lead_phone",
+    description:
+      "The client's phone number from the HomeLight 'Contact information for ...' email's Client Details section. Read the Client Details block of the contact email, not the notification email. Answer none when the email has no phone."
+  },
+  {
+    name: "lead_email",
+    description:
+      "The client's email address from the HomeLight 'Contact information for ...' email's Client Details section. Read the Client Details block of the contact email, not the notification email. Answer none when the email has no email."
+  },
+  {
+    name: "lead_address",
+    description:
+      "The client's full street address from the HomeLight 'Contact information for ...' email's Client Details section, including the street number and street, plus city, state, and ZIP when shown. Read the Client Details block of the contact email, not the notification email. Answer none when the email has no street."
+  }
+];
+
+/** The subject HomeLight sends the contact on. */
+export function homeLightContactEmailSubject(firstName: string | null | undefined): string {
+  const name = String(firstName ?? "").trim();
+  return name ? `Contact information for ${name}` : "Contact information for";
+}
+
+/** True when the subject is the contact email for this lead. */
+export function isHomeLightContactEmailSubject(
+  subject: string | null | undefined,
+  firstName: string | null | undefined
+): boolean {
+  const text = String(subject ?? "").trim();
+  if (!/^contact information for\s+/i.test(text)) return false;
+  const name = String(firstName ?? "").trim();
+  if (!name) return false;
+  return text.toLowerCase().includes(name.toLowerCase());
+}
+
+export type HomeLightContactMessage = {
+  subject: string;
+  receivedAt?: string;
+};
+
+function contactMessageMs(message: HomeLightContactMessage): number {
+  const ms = message.receivedAt ? Date.parse(message.receivedAt) : Number.NaN;
+  return Number.isFinite(ms) ? ms : -Infinity;
+}
+
+/**
+ * The contact email first, then everything else newest first. A
+ * notification email can arrive after the contact email (a duplicate
+ * alert), so recency alone would pick the wrong message; the subject is
+ * what says "this one has the contact".
+ */
+export function orderHomeLightContactMessages<T extends HomeLightContactMessage>(
+  messages: readonly T[],
+  firstName: string | null | undefined
+): T[] {
+  const contact: T[] = [];
+  const rest: T[] = [];
+  for (const message of messages) {
+    if (isHomeLightContactEmailSubject(message.subject, firstName)) contact.push(message);
+    else rest.push(message);
+  }
+  const newestFirst = (a: T, b: T) => contactMessageMs(b) - contactMessageMs(a);
+  return [...contact.sort(newestFirst), ...rest.sort(newestFirst)];
+}
+
+/**
+ * Lookback for the engine email read, anchored at the retry window's
+ * start instead of now: a contact email that arrived before the first
+ * attempt (4:36 PM, first retry 4:37 PM) must still be in range on a
+ * later attempt (5:09 PM). Ten minutes minimum covers the alert and the
+ * contact email on the first attempt; the cap keeps a long window from
+ * reaching an older lead with the same first name.
+ */
+export function homeLightContactEmailLookbackMinutes(
+  nowMs: number,
+  startedAtMs: number | null
+): number {
+  const start = startedAtMs ?? nowMs;
+  const minutes = Math.ceil((nowMs - start) / 60_000) + 10;
+  return Math.min(120, Math.max(10, minutes));
+}
+
 function realEmail(value: unknown): string {
   if (typeof value !== "string" || isEmptyExtracted(value)) return "";
   const email = value.trim();
@@ -199,6 +405,63 @@ export function contactDetailsComplete(vars: Record<string, unknown> | null | un
     email,
     address
   };
+}
+
+/** True when the HomeLight claim is confirmed for this run. */
+export function homeLightClaimConfirmed(vars: Record<string, unknown> | null | undefined): boolean {
+  return vars?.claim_state === HOMELIGHT_CLAIM_CONFIRMED;
+}
+
+/** The reminder line for a confirmed HomeLight claim, else an empty string. */
+export function homeLightReminderClaimLine(vars: Record<string, unknown> | null | undefined): string {
+  return homeLightClaimConfirmed(vars) ? "HomeLight claim confirmed." : "";
+}
+
+/**
+ * While the HomeLight contact details are still missing (or the retry is
+ * still running), an offer or reminder must say the details are pending
+ * from HomeLight, never "none". Only the labeled Phone, Email, and Address
+ * values are rewritten; a bare "To: none" and any other text stay untouched.
+ */
+export function reconcileHomeLightPendingContact(
+  text: string | null | undefined,
+  vars: Record<string, unknown> | null | undefined
+): string {
+  if (typeof text !== "string" || text.length === 0) return text ?? "";
+  const missing = vars?.[HOMELIGHT_CONTACT_MISSING_VAR] === "yes";
+  const retrying = !isEmptyExtracted(vars?.[HOMELIGHT_CONTACT_RETRY_STARTED_VAR]);
+  if (!missing && !retrying) return text;
+  return text.replace(
+    /\b(phone|email|address): none(?=[\s,.;\n]|$)/gi,
+    (_match, label: string) => `${label}: ${HOMELIGHT_CONTACT_PENDING_TEXT}`
+  );
+}
+
+/** The one-line late-delivery text, sent once when the details arrive late. */
+export function lateHomeLightDetailsText(vars: Record<string, unknown> | null | undefined): string {
+  const bag = vars ?? {};
+  const first = String(bag.lead_first_name ?? "").trim();
+  const facts = contactDetailsComplete(bag);
+  const portal = typeof bag.leadUrl === "string" ? bag.leadUrl.trim() : "";
+  const base =
+    `HomeLight contact details for ${first} are in: ` +
+    `Phone ${facts.phone}, Email ${facts.email}, Address ${facts.address}`;
+  return portal ? `${base}, Portal ${portal}` : base;
+}
+
+/**
+ * True when a run that already told the team the details were missing now
+ * has a complete contact and has not yet sent the late-delivery texts, and
+ * no teammate already got the details through a claim notice. The sent
+ * stamp is what makes the late delivery fire exactly once per run.
+ */
+export function homeLightLateDetailsReady(vars: Record<string, unknown> | null | undefined): boolean {
+  const bag = vars ?? {};
+  if (bag[HOMELIGHT_CONTACT_MISSING_VAR] !== "yes") return false;
+  if (!contactDetailsComplete(bag).complete) return false;
+  if (!isEmptyExtracted(bag[HOMELIGHT_LATE_DETAILS_SENT_VAR])) return false;
+  if (!isEmptyExtracted(bag[leadNoticeVar(TEAM_PHONE_SLOT)])) return false;
+  return true;
 }
 
 const ABSORB_FIELDS = ["lead_phone", "lead_email", "lead_address"] as const;
@@ -348,28 +611,65 @@ export function decideHomeLightContactRetry(input: {
 }
 
 /**
- * Later attempts open the referral URL directly and skip the list row, so an
- * older renderer that ignores `referralId` still navigates there.
+ * Later attempts open the referral URL directly, and still click the
+ * referrals list row before Contact Details. Joseph King, run 6a736349:
+ * the referralId URL lands on the Referrals list with no detail panel
+ * open, so dropping the row click (as attempts 1 and later used to do)
+ * left "Contact Details" nowhere on the page and every attempt failed
+ * with ai_flow_browse_action_missing_control. The Contact Details click
+ * also carries "Copy Contact Info" and the Contact card as alternates,
+ * so a panel whose button is gone still opens the same contact. The
+ * navbar click stays dropped: the referral URL already is the list.
  */
-export function contactBrowseRequest<T extends { kind: string; target: string }>(args: {
+export function contactBrowseRequest<T extends { kind: string; target: string; alternateTargets?: string[] }>(args: {
   url: string;
   actions: T[];
   attempt: number;
   referralId: string;
-}): { url: string; actions: T[]; referralId: string } {
+  firstName?: string;
+}): { url: string; actions: (T & { alternateTargets?: string[] })[]; referralId: string } {
   const detail = referralDetailUrl(args.referralId);
   if (args.attempt <= 0 || !detail) {
     return { url: args.url, actions: args.actions, referralId: args.referralId };
   }
-  const actions = args.actions.filter((action) => {
-    if (action.kind === "click_selector" && isReferralsRowTarget(action.target)) return false;
-    if (action.kind === "click_selector" && action.target.includes("navbar")) return false;
-    return true;
+  const isDetails = (action: T): boolean =>
+    action.kind === "click_text" &&
+    typeof action.target === "string" &&
+    action.target.trim().toLowerCase() === "contact details";
+  const isRow = (action: T): boolean =>
+    action.kind === "click_selector" && isReferralsRowTarget(action.target);
+  const withAlternates = (action: T): T => ({
+    ...action,
+    alternateTargets: [...HOMELIGHT_CONTACT_DETAILS_ALTERNATES]
   });
-  const kept =
-    actions.length > 0
-      ? actions
-      : ([{ kind: "click_text", target: "Contact Details", value: "" }] as unknown as T[]);
+  const kept: T[] = [];
+  for (const action of args.actions) {
+    if (action.kind === "click_selector" && action.target.includes("navbar")) continue;
+    kept.push(isDetails(action) ? withAlternates(action) : action);
+  }
+  if (!kept.some(isRow)) {
+    const rowTarget = referralRowTarget(args.firstName);
+    if (rowTarget) {
+      const row = { kind: "click_selector", target: rowTarget, value: "" } as unknown as T;
+      const at = kept.findIndex(isDetails);
+      if (at >= 0) kept.splice(at, 0, row);
+      else kept.push(row);
+    }
+  }
+  if (!kept.some(isDetails)) {
+    kept.push({
+      kind: "click_text",
+      target: "Contact Details",
+      value: "",
+      alternateTargets: [...HOMELIGHT_CONTACT_DETAILS_ALTERNATES]
+    } as unknown as T);
+  }
+  const rowAt = kept.findIndex(isRow);
+  const detailsAt = kept.findIndex(isDetails);
+  if (rowAt > detailsAt && rowAt >= 0 && detailsAt >= 0) {
+    const [row] = kept.splice(rowAt, 1);
+    kept.splice(detailsAt, 0, row);
+  }
   return { url: detail, actions: kept, referralId: args.referralId };
 }
 
