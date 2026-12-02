@@ -61,6 +61,32 @@ describe("callerIsLive", () => {
   });
 });
 
+describe("callerIsLive ignores turns once machine detection has fired", () => {
+  // Hand case (NCPO, Dec 2): the caller's only transcript turns are a
+  // machine greeting, followed by a failed transfer. The greeting is
+  // speech on the leg, so without machine detection it counts as live;
+  // once machine detection has fired, the leg is a recording, not a
+  // live lead, so the turns must not arm the voicemail refusal.
+  const machineGreeting = [
+    "You have reached the voicemail of Pat Example. Please leave a message after the tone."
+  ];
+
+  it("is not live when the only turns are a machine greeting and machine detection fired", () => {
+    expect(callerIsLive(machineGreeting, true)).toBe(false);
+  });
+
+  it("is not live when machine detection fired even if a turn sounds human", () => {
+    expect(callerIsLive(["Hello, this is Pat"], true)).toBe(false);
+  });
+
+  it("still counts a machine greeting when machine detection has not fired", () => {
+    // The greeting alone does not prove a machine; the detection flag is
+    // the authority, so without it the turn still counts.
+    expect(callerIsLive(machineGreeting)).toBe(true);
+    expect(callerIsLive(machineGreeting, false)).toBe(true);
+  });
+});
+
 describe("transferFailedDetail", () => {
   it.each(["nobody_answered", "dials_refused", "telnyx_error"] as const)(
     "tells the model the caller is live, never the voicemail script, for %s",
