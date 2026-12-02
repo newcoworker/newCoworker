@@ -202,22 +202,44 @@ describe("package.json overrides vs direct dependencies", () => {
         if (!versionAtLeast(version, floor)) behind.push(`${dir} ${name}@${version} < ${floor}`);
       }
     }
-    // GHSA-25mm-r35j-6hgm is tar >=7.5.22 <8.0.0. The only forward fix is
-    // tar 8, which removes Node.js streams. pacote pipes tar.x() and tar.c(),
-    // and node-gyp pipelines into tar.extract(), so 8 is not safe here.
-    // 7.5.21 is the last 7.x outside that range (and the GHSA-r292 floor).
-    const tarVersions = lockedVersions(join(ROOT, "zapier/package-lock.json"), "tar");
-    expect(tarVersions, "zapier lockfile has no tar").not.toEqual([]);
-    for (const version of tarVersions) {
-      if (version !== "7.5.21") behind.push(`zapier tar@${version} is not the pinned 7.5.21`);
-    }
     const zapier = loadPkg(join(ROOT, "zapier/package.json"));
     const rootPkg = loadPkg(join(ROOT, "package.json"));
     const email = loadPkg(join(ROOT, "cloudflare/email-worker/package.json"));
-    expect(zapier.overrides?.tar).toBe("7.5.21");
     expect(zapier.overrides?.minimatch).toBe("^11.0.8");
     expect(rootPkg.overrides?.minimatch).toBe("^11.0.8");
     expect(email.overrides?.ws).toBe("^8.23.0");
+    expect(behind, behind.join("\n")).toEqual([]);
+  });
+
+  it("pins every tar copy at 8.0.2, the first release outside the Dec 2 advisories", () => {
+    // npm audit on 2026-12-02 reported 13 high advisories against zapier
+    // tar 7.5.21 (published that morning, before #2374 merged). Eleven
+    // are fixed in 8.0.0. GHSA-ph3c-p786-j4rp is fixed in 7.5.24, which
+    // is still inside the rest. GHSA-7c32-79xj-j3jp is fixed in 8.0.2.
+    // npm audit is still high at 8.0.0 and 8.0.1, and clean at 8.0.2.
+    // No other lockfile resolves tar. The exact pin stops a regen from
+    // floating into a later major.
+    const locks: string[] = [];
+    function walk(dir: string): void {
+      for (const name of readdirSync(dir)) {
+        if (SKIP_DIRS.has(name)) continue;
+        const full = join(dir, name);
+        if (statSync(full).isDirectory()) walk(full);
+        else if (name === "package-lock.json") locks.push(full);
+      }
+    }
+    walk(ROOT);
+    const behind: string[] = [];
+    const seen: string[] = [];
+    for (const lockPath of locks) {
+      const rel = lockPath.slice(ROOT.length + 1);
+      for (const version of lockedVersions(lockPath, "tar")) {
+        seen.push(`${rel}@${version}`);
+        if (version !== "8.0.2") behind.push(`${rel} tar@${version} is not the pinned 8.0.2`);
+      }
+    }
+    expect(seen.length, `a lockfile must resolve tar, or this floor is untested (saw ${seen.join(", ")})`).toBeGreaterThan(0);
+    expect(loadPkg(join(ROOT, "zapier/package.json")).overrides?.tar).toBe("8.0.2");
     expect(behind, behind.join("\n")).toEqual([]);
   });
 
