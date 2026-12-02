@@ -31,7 +31,6 @@ const SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MERGE_SHA = "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm";
 // A main tip one commit past the merge commit: main is ahead of it.
 const NEW_TIP = "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn";
-const AUTHOR_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com";
 const REPO = "owner/repo";
 
 const sandboxes: string[] = [];
@@ -509,7 +508,8 @@ describe("cursor-automerge.sh", () => {
     const res = run(sb, { HEAD_BRANCH: "fix-something" });
     expect(res.status).toBe(0);
     expect(res.out).toMatch(/Squash-merging PR #11/);
-    expect(res.merges).toMatch(/pr merge 11 .*--squash.*--delete-branch.*--author-email/);
+    expect(res.merges).toMatch(/pr merge 11 .*--squash.*--delete-branch/);
+    expect(res.merges).not.toMatch(/--author-email/);
     expect(res.workflows).toMatch(/workflow run CI /);
   });
 
@@ -531,7 +531,8 @@ describe("cursor-automerge.sh", () => {
     expect(res.status).toBe(0);
     expect(res.out).toMatch(/Squash-merging PR #42/);
     expect(res.out).toMatch(/lupe SUCCESS/);
-    expect(res.merges).toMatch(/pr merge 42 .*--squash.*--delete-branch.*--author-email/);
+    expect(res.merges).toMatch(/pr merge 42 .*--squash.*--delete-branch/);
+    expect(res.merges).not.toMatch(/--author-email/);
     expect(res.workflows).toMatch(/workflow run CI /);
     expect(res.workflows).toMatch(/--ref main/);
   });
@@ -666,7 +667,8 @@ describe("cursor-automerge.sh", () => {
     expect(res.out).toMatch(/merge state is not computed yet/);
     expect(res.out).toMatch(/merge state computed: mergeStateStatus=CLEAN/);
     expect(res.out).toMatch(/Squash-merging PR #50/);
-    expect(res.merges).toMatch(/pr merge 50 .*--squash.*--delete-branch.*--author-email/);
+    expect(res.merges).toMatch(/pr merge 50 .*--squash.*--delete-branch/);
+    expect(res.merges).not.toMatch(/--author-email/);
     expect(res.workflows).toMatch(/workflow run CI /);
     const views = readFileSync(join(sb.dir, "view-count"), "utf8").trim();
     expect(Number(views)).toBeGreaterThanOrEqual(3);
@@ -753,7 +755,8 @@ describe("cursor-automerge.sh", () => {
     expect(res.status).toBe(0);
     expect(res.out).toMatch(/lupe SUCCESS/);
     expect(res.out).not.toMatch(/fallback/);
-    expect(res.merges).toMatch(/pr merge 30 .*--squash.*--author-email/);
+    expect(res.merges).toMatch(/pr merge 30 .*--squash/);
+    expect(res.merges).not.toMatch(/--author-email/);
     expect(res.workflows).toMatch(/workflow run CI /);
   });
 
@@ -966,7 +969,7 @@ describe("cursor-automerge.sh", () => {
     expect(res.merges).toMatch(/pr merge 18 /);
     expect(res.merges).toMatch(/--squash/);
     expect(res.merges).toMatch(/--delete-branch/);
-    expect(res.merges).toMatch(/--author-email/);
+    expect(res.merges).not.toMatch(/--author-email/);
     expect(res.workflows).toMatch(/workflow run CI /);
     expect(res.workflows).toMatch(/--ref main/);
   });
@@ -1008,7 +1011,8 @@ describe("cursor-automerge.sh", () => {
     expect(res.out).toMatch(/lupe SUCCESS/);
     expect(res.out).not.toMatch(/fallback/);
     expect(res.out).not.toMatch(/Bugbot SUCCESS,/);
-    expect(res.merges).toMatch(/pr merge 22 .*--squash.*--delete-branch.*--author-email/);
+    expect(res.merges).toMatch(/pr merge 22 .*--squash.*--delete-branch/);
+    expect(res.merges).not.toMatch(/--author-email/);
     expect(res.workflows).toMatch(/workflow run CI /);
     const views = readFileSync(join(sb.dir, "view-count"), "utf8").trim();
     expect(Number(views)).toBeGreaterThanOrEqual(2);
@@ -1219,23 +1223,23 @@ describe("cursor-automerge.sh", () => {
     expect(res.workflows).toBe("");
   });
 
-  // Bot-authored squash merges: the squash commit must be authored by
-  // github-actions[bot], not the human PR author, or Vercel's private-repo
-  // author check blocks about one in five production deploys. gh pr merge
-  // --author-email maps to GraphQL mergePullRequest.authorEmail; if GitHub
-  // rejects it, the job fails loudly instead of silently falling back to
-  // a human-authored squash.
-  it("squash-merges with --author-email set to the github-actions[bot] address", () => {
+  // The bot-author approach was rejected by GitHub: run 46788138168
+  // (Dec 1) failed with "GraphQL: Invalid email address
+  // (mergePullRequest)" because the github-actions[bot] noreply address
+  // is not a verified email of the merging actor. The script no longer
+  // passes --author-email, so the squash is authored by the merging
+  // actor. Vercel's private-repo author check needs a different fix,
+  // tracked separately.
+  it("squash-merges without --author-email", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 110);
     const res = run(sb);
     expect(res.status).toBe(0);
-    expect(res.merges).toMatch(
-      /pr merge 110 .*--squash.*--delete-branch.*--author-email 41898282\+github-actions\[bot\]@users\.noreply\.github\.com/
-    );
+    expect(res.merges).toMatch(/pr merge 110 .*--squash.*--delete-branch/);
+    expect(res.merges).not.toMatch(/--author-email/);
   });
 
-  it("fails the job with a clear message when GitHub rejects the bot author email", () => {
+  it("treats an authorEmail merge error as a generic non-retryable error", () => {
     const sb = makeSandbox();
     seedGreenPr(sb, 111);
     writeFileSync(
@@ -1244,8 +1248,8 @@ describe("cursor-automerge.sh", () => {
     );
     const res = run(sb);
     expect(res.status).toBe(1);
-    expect(res.out).toMatch(/author email/);
-    expect(res.out).toMatch(/refusing to fall back/);
+    expect(res.out).toMatch(/Non-retryable merge error/);
+    expect(res.out).not.toMatch(/refusing to fall back/);
     expect(res.merges).toBe("");
     expect(res.workflows).toBe("");
     expect(readFileSyncExists(join(sb.dir, "merge-attempts")).trim()).toBe("1");
