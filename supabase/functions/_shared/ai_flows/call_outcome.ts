@@ -229,18 +229,36 @@ const NOT_THE_RIGHT_PERSON_REDIRECT_CUES: RegExp[] = [
 
 /**
  * What else in the same turn makes "not the right person" a wrong-person
- * claim: the turn also says it is a wrong number, wrong person, or wrong
- * house, says "you've/you have (got) (the|a) wrong" or "you called (the)
- * wrong", or says nobody by that name is there. The bare "you have" and
- * "you called" are NOT cues: "you have to talk to Ray" and "you called
- * at a bad time" are redirects, not wrong-number claims.
+ * claim: the turn also says it is a wrong house, says "you've/you have
+ * (got) (the|a) wrong" or "you called (the) wrong", or says nobody by
+ * that name is there. Wrong (number|person) is deliberately NOT here:
+ * the main WRONG_PHRASE loop already returns true for any un-negated
+ * wrong number or person before this arm runs, so a co-claim match on
+ * one would only ever fire for a NEGATED one ("it's not the wrong
+ * number"), which must not flag. The bare "you have" and "you called"
+ * are NOT cues: "you have to talk to Ray" and "you called at a bad
+ * time" are redirects, not wrong-number claims. Each cue is checked
+ * per match with the same negation gate as the main loop (see
+ * isNegatedWrongPhrase): a negated cue ("you don't have the wrong
+ * house", "it's not the wrong house") does not count.
  */
 const NOT_THE_RIGHT_PERSON_WRONG_NUMBER_CLAIMS: RegExp[] = [
-  /\bwrong (number|person|house)\b/,
-  /\byou('ve| have) (got )?(the |a )?wrong\b/,
-  /\byou called (the )?wrong\b/,
-  /\b(no one|nobody) (here )?by that name\b/
+  /\bwrong house\b/g,
+  /\byou('ve| have) (got )?(the |a )?wrong\b/g,
+  /\byou called (the )?wrong\b/g,
+  /\b(no one|nobody) (here )?by that name\b/g
 ];
+
+/**
+ * The whole short turn is the claim, allowing leading filler ("sorry",
+ * "oh sorry", "oh", "no", "um", "hi") with the usual punctuation, as
+ * the wrong-person arm already does for "sorry, wrong person".
+ * "Sorry, not the right person." flags; "Sorry, not the right person,
+ * you have to call Ray." does not, because the turn does not end at
+ * the claim.
+ */
+const NOT_THE_RIGHT_PERSON_WHOLE_TURN =
+  /^(?:(?:sorry|oh sorry|oh|no|um|hi)[.,!?\s]+)*not the right person$/;
 
 /**
  * True when a "not the right person" match is the caller saying the call
@@ -249,12 +267,16 @@ const NOT_THE_RIGHT_PERSON_WRONG_NUMBER_CLAIMS: RegExp[] = [
  * a match preceded by "I'm"/"I am" or followed by one of those phrases
  * is skipped, and only a match that survives the veto can count. It
  * counts only when the whole short turn is the claim ("Not the right
- * person.") or the same turn also carries a tight wrong-number claim
- * ("you have the wrong number, I'm not the right person", "you called
- * the wrong house"). It never counts when the turn has a redirect cue:
- * a live lead redirecting ("Not the right person, let me get my
- * husband.", "He's not the right person, I'll get him.") must not flag
- * the number.
+ * person.", "Sorry, not the right person.") or the same turn also
+ * carries a tight wrong-number claim ("you have the wrong number, I'm
+ * not the right person", "you called the wrong house"). A co-claim
+ * counts only when it is not negated in its own clause (see
+ * isNegatedWrongPhrase): "it's not the wrong number" and "you don't
+ * have the wrong house" do not count, and a negated match never cancels
+ * an un-negated one later in the same turn. It never counts when the
+ * turn has a redirect cue: a live lead redirecting ("Not the right
+ * person, let me get my husband.", "He's not the right person, I'll
+ * get him.") must not flag the number.
  */
 function isNotTheRightPersonClaim(normalized: string): boolean {
   NOT_THE_RIGHT_PERSON.lastIndex = 0;
@@ -271,8 +293,20 @@ function isNotTheRightPersonClaim(normalized: string): boolean {
   if (!eligible) return false;
   if (NOT_THE_RIGHT_PERSON_REDIRECT_CUES.some((cue) => cue.test(normalized))) return false;
   const whole = normalized.replace(/^[.,!?\s]+|[.,!?\s]+$/g, "");
-  if (whole === "not the right person") return true;
-  return NOT_THE_RIGHT_PERSON_WRONG_NUMBER_CLAIMS.some((cue) => cue.test(normalized));
+  if (NOT_THE_RIGHT_PERSON_WHOLE_TURN.test(whole)) return true;
+  for (const cue of NOT_THE_RIGHT_PERSON_WRONG_NUMBER_CLAIMS) {
+    cue.lastIndex = 0;
+    let cueMatch: RegExpExecArray | null;
+    while ((cueMatch = cue.exec(normalized)) !== null) {
+      if (
+        isNegatedWrongPhrase(normalized, cueMatch.index, cueMatch.index + cueMatch[0].length)
+      ) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
 }
 
 /** True when one line of caller speech says this is the wrong number. */
