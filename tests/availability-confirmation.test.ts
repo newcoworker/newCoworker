@@ -184,16 +184,40 @@ describe("availability confirmation guard", () => {
     expect(replyAssertsExistingBooking("Pick a time that works for you")).toBe(false);
   });
 
-  it("runs the availability check on an asserted booking time", () => {
-    expect(
-      replyNeedsAvailabilityCheck("See you tomorrow at 11:30 AM Eastern", "What are your fees?")
-    ).toBe(true);
-    expect(
-      replyNeedsAvailabilityCheck("Your call is at 11:30 AM Eastern", "What are your fees?")
-    ).toBe(true);
-    expect(
-      replyNeedsAvailabilityCheck("Talk to you at 11:30 AM Eastern", "What are your fees?")
-    ).toBe(true);
+  it("keeps the availability check off an asserted booking time; the SMS path triggers on it separately", () => {
+    // Fix brief 1: replyNeedsAvailabilityCheck stays as on main, so the
+    // voice path (confirmationViolates) never treats a spoken asserted
+    // time as unverified. The asserted-booking trigger lives only in
+    // the SMS path (sms-inbound-worker routing and the availability
+    // guard), through the separate replyAssertsExistingBooking
+    // predicate. The Connor bug was a text; voice behavior must not
+    // change.
+    for (const reply of [
+      "See you tomorrow at 11:30 AM Eastern",
+      "Your call is at 11:30 AM Eastern",
+      "Talk to you at 11:30 AM Eastern"
+    ]) {
+      expect(replyNeedsAvailabilityCheck(reply, "What are your fees?")).toBe(false);
+      expect(replyAssertsExistingBooking(reply)).toBe(true);
+    }
+  });
+
+  it("still rewrites an asserted booking time when the evidence is unverified (SMS fail-closed fallback)", () => {
+    // Fix brief 1: the sms-inbound-worker falls back to
+    // applyAvailabilityEvidence with unverified evidence when the
+    // platform route is unreachable. An asserted time must still
+    // rewrite there, even though replyNeedsAvailabilityCheck no longer
+    // fires on it: the asserted trigger is a separate SMS-only
+    // predicate, and this function is the SMS path's fallback.
+    const rewritten = applyAvailabilityEvidence({
+      reply: "See you tomorrow at 11:30 AM Eastern",
+      customerText: "What are your fees?",
+      evidence: { status: "unverified", detail: "guard_unreachable" },
+      businessTimezone: "America/New_York",
+      now: NOW
+    });
+    expect(rewritten.rewritten).toBe(true);
+    expect(rewritten.reply).toBe(UNVERIFIED_TIME_REPLY);
   });
 
   it("treats a booking page as a mention even when the sentence is not a confirmation", () => {
@@ -551,6 +575,28 @@ describe("availability confirmation guard", () => {
       confirmationViolates(
         "I can't confirm that time until I can see an open slot.",
         offered,
+        [],
+        "America/New_York",
+        NOW
+      )
+    ).toBe(false);
+    // Fix brief 1: a spoken reminder or confirmation that states a
+    // booked time is not a violation, exactly as on main. The voice
+    // path has no live booking lookup to pass it, and the Connor bug
+    // was a text, so voice behavior must not change.
+    expect(
+      confirmationViolates(
+        "Hi, this is a reminder that your appointment is at 2 PM tomorrow.",
+        "Hello?",
+        [],
+        "America/New_York",
+        NOW
+      )
+    ).toBe(false);
+    expect(
+      confirmationViolates(
+        "See you tomorrow at 11:30 AM Eastern",
+        "What are your fees?",
         [],
         "America/New_York",
         NOW
