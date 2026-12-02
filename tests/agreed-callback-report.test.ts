@@ -5,8 +5,6 @@ import {
   type AgreedCallbackReportFetch
 } from "../supabase/functions/_shared/ai_flows/agreed_callback_report";
 
-// Nov 23 2026, 12:00 Phoenix: "tomorrow morning" is Nov 24, 09:00 Phoenix.
-const NOW = new Date("2026-11-23T19:00:00.000Z");
 const BASE = "https://app.example.com";
 const TOKEN = "gw-token";
 const ARGS = {
@@ -15,7 +13,6 @@ const ARGS = {
   reply: "Tomorrow morning works, I'll call you then.",
   leadText: "Can you call me tomorrow morning?",
   jobId: "job-1",
-  businessTimezone: "America/Phoenix",
   isStaff: false
 };
 
@@ -49,7 +46,7 @@ function hungFetch(): { fetchImpl: AgreedCallbackReportFetch; calls: FetchCall[]
 describe("reportAgreedCallback", () => {
   it("posts the agreement to the agreed-callback route", async () => {
     const { fetchImpl, calls } = capturingFetch();
-    await reportAgreedCallback({ fetchImpl, base: BASE, token: TOKEN, now: NOW }, ARGS);
+    await reportAgreedCallback({ fetchImpl, base: BASE, token: TOKEN }, ARGS);
     expect(calls).toHaveLength(1);
     expect(calls[0]?.url).toBe(`${BASE}/api/internal/agreed-callback`);
     expect(calls[0]?.init?.method).toBe("POST");
@@ -69,12 +66,26 @@ describe("reportAgreedCallback", () => {
     expect(AGREED_CALLBACK_REPORT_TIMEOUT_MS).toBe(8_000);
   });
 
+  it("posts a 'today' time that is past on the business clock", async () => {
+    // The pre-filter is zone independent: a "today at 9 am" that is
+    // already past in UTC (and past on a business clock ahead of the
+    // contact) may still be ahead for the contact, so the report must
+    // not drop it here. The recorder applies the contact zone and does
+    // the due-time past check; this post is the recorder's to drop.
+    const { fetchImpl, calls } = capturingFetch();
+    await reportAgreedCallback(
+      { fetchImpl, base: BASE, token: TOKEN },
+      { ...ARGS, reply: "I will call you today at 9 am." }
+    );
+    expect(calls).toHaveLength(1);
+  });
+
   it("a hung fetch is aborted and the report returns normally", async () => {
     const { fetchImpl, calls } = hungFetch();
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       await reportAgreedCallback(
-        { fetchImpl, base: BASE, token: TOKEN, now: NOW, timeoutMs: 25 },
+        { fetchImpl, base: BASE, token: TOKEN, timeoutMs: 25 },
         ARGS
       );
       // No throw: the delivered-reply path that awaits this keeps going.
@@ -97,7 +108,7 @@ describe("reportAgreedCallback", () => {
     };
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      await reportAgreedCallback({ fetchImpl, base: BASE, token: TOKEN, now: NOW }, ARGS);
+      await reportAgreedCallback({ fetchImpl, base: BASE, token: TOKEN }, ARGS);
       expect(errorSpy).toHaveBeenCalledWith("agreed-callback report", "boom");
     } finally {
       errorSpy.mockRestore();
@@ -110,7 +121,7 @@ describe("reportAgreedCallback", () => {
     };
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      await reportAgreedCallback({ fetchImpl, base: BASE, token: TOKEN, now: NOW }, ARGS);
+      await reportAgreedCallback({ fetchImpl, base: BASE, token: TOKEN }, ARGS);
       expect(errorSpy).toHaveBeenCalledWith("agreed-callback report", "boom");
     } finally {
       errorSpy.mockRestore();
@@ -119,7 +130,7 @@ describe("reportAgreedCallback", () => {
 
   it("never posts for staff, a missing contact, a blank reply, or no agreement", async () => {
     const { fetchImpl, calls } = capturingFetch();
-    const deps = { fetchImpl, base: BASE, token: TOKEN, now: NOW };
+    const deps = { fetchImpl, base: BASE, token: TOKEN };
     await reportAgreedCallback(deps, { ...ARGS, isStaff: true });
     await reportAgreedCallback(deps, { ...ARGS, contactE164: "" });
     await reportAgreedCallback(deps, { ...ARGS, reply: "   " });
@@ -129,14 +140,8 @@ describe("reportAgreedCallback", () => {
 
   it("never posts when the deployment cannot report", async () => {
     const { fetchImpl, calls } = capturingFetch();
-    await reportAgreedCallback({ fetchImpl, base: "", token: TOKEN, now: NOW }, ARGS);
-    await reportAgreedCallback({ fetchImpl, base: BASE, token: "", now: NOW }, ARGS);
+    await reportAgreedCallback({ fetchImpl, base: "", token: TOKEN }, ARGS);
+    await reportAgreedCallback({ fetchImpl, base: BASE, token: "" }, ARGS);
     expect(calls).toHaveLength(0);
-  });
-
-  it("uses the current time when no now is given", async () => {
-    const { fetchImpl, calls } = capturingFetch();
-    await reportAgreedCallback({ fetchImpl, base: BASE, token: TOKEN }, ARGS);
-    expect(calls).toHaveLength(1);
   });
 });

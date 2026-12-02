@@ -46,7 +46,8 @@ function makeDb(results: Result[]) {
       "order",
       "limit",
       "in",
-      "filter"
+      "filter",
+      "ilike"
     ]) {
       builder[m] = () => builder;
     }
@@ -71,6 +72,7 @@ function makeDb(results: Result[]) {
       return builder;
     };
     builder.maybeSingle = async () => next();
+    builder.single = async () => next();
     builder.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
       Promise.resolve(next()).then(resolve, reject);
     return builder;
@@ -249,6 +251,93 @@ describe("handleInboundCallCompleted", () => {
     // transcript-turns query and the script count is unchanged.
     expect(script.calls[1]).toBe("voice_call_transcript_turns");
     expect(script.taken()).toBe(17);
+  });
+
+  it("does not turn a showing agreement into a callback to-do", async () => {
+    // An earlier caller turn mentioned a call, but the turn right
+    // before the AI reply is about the showing: the bare "works" line
+    // is a showing agreement, not a callback, so the hook costs no
+    // query and creates no to-do.
+    const script = makeDb([
+      transcript(),
+      {
+        data: [
+          { content: "thanks for the call earlier", role: "caller", turn_index: 0 },
+          { content: "can we do the showing?", role: "caller", turn_index: 1 },
+          {
+            content: "Tomorrow morning works for the showing.",
+            role: "assistant",
+            turn_index: 2
+          }
+        ],
+        error: null
+      },
+      ...exclusions({ contact: contact({ display_name: "Ada", email: "ada@example.com" }) }),
+      contact({ display_name: "Ada", email: "ada@example.com", tags: [] }),
+      ok,
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result).toEqual({ action: "enrolled", reason: "enrolled", enqueued: 1 });
+    expect(vi.mocked(dispatchUrgentNotification)).not.toHaveBeenCalled();
+    expect(script.taken()).toBe(17);
+  });
+
+  it("creates a callback to-do when the preceding turn asked for a call", async () => {
+    const script = makeDb([
+      transcript(),
+      {
+        data: [
+          { content: "yes call me", role: "caller", turn_index: 0 },
+          { content: "Tomorrow morning works", role: "assistant", turn_index: 1 }
+        ],
+        error: null
+      },
+      ...exclusions({ contact: contact({ display_name: "Ada", email: "ada@example.com" }) }),
+      contact({ display_name: "Ada", email: "ada@example.com", tags: [] }),
+      ok,
+      { data: { timezone: "America/Phoenix" }, error: null },
+      { data: { owner_employee_id: null, timezone: null }, error: null },
+      { data: [], error: null },
+      { data: { id: "c1" }, error: null },
+      {
+        data: {
+          id: "todo-1",
+          business_id: BIZ,
+          contact_id: "c1",
+          deal_id: null,
+          title: "Call Ada back",
+          details: "[agreed-callback] Tomorrow morning works. (via call)",
+          assignee_employee_id: null,
+          due_at: "2026-10-26T16:00:00.000Z",
+          completed_at: null,
+          completed_by: null,
+          created_at: "2026-10-26T00:00:00.000Z",
+          updated_at: "2026-10-26T00:00:00.000Z"
+        },
+        error: null
+      },
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result).toEqual({ action: "enrolled", reason: "enrolled", enqueued: 1 });
+    expect(vi.mocked(dispatchUrgentNotification)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(dispatchUrgentNotification).mock.calls[0][0].kind).toBe(
+      "agreed_callback"
+    );
+    expect(script.taken()).toBe(22);
   });
 
   it("reads the transcript from central when the caller number is already on file", async () => {

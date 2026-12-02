@@ -573,6 +573,52 @@ describe("parseAgreedCallback NCPO fix brief (Dec 2)", () => {
   });
 });
 
+describe("parseAgreedCallback NCPO fix brief follow-up (Dec 2)", () => {
+  it("gates a bare 'works' line on the immediately preceding caller turn only", () => {
+    // The showing case: an earlier caller turn mentioned a call, but the
+    // turn right before the AI reply is about the showing, so no callback.
+    expect(
+      hasAgreedCallback(
+        ["Tomorrow morning works for the showing."],
+        [],
+        () => ["can we do the showing?"]
+      )
+    ).toBe(false);
+    expect(
+      parseAgreedCallback(["Tomorrow morning works for the showing."], NOW, TZ, {
+        leadTextsForTurn: () => ["can we do the showing?"]
+      })
+    ).toBeNull();
+    // The same line counts when the preceding turn asked for a call.
+    const parsed = parseAgreedCallback(["Tomorrow morning works."], NOW, TZ, {
+      leadTextsForTurn: () => ["yes call me"]
+    });
+    expect(parsed?.dueAt).toBe("2026-11-24T16:00:00.000Z");
+  });
+
+  it("prefers the anchor after the agreement phrase in one sentence", () => {
+    // "today at 3 PM" sits before the agreement phrase; the callback is
+    // the "tomorrow morning" after it.
+    expect(
+      parseAgreedCallback(
+        ["It's late today at 3 PM already, but I'll call you tomorrow morning."],
+        NOW,
+        TZ
+      )?.dueAt
+    ).toBe("2026-11-24T16:00:00.000Z");
+    expect(
+      parseAgreedCallback(["Stay warm tonight, I'll call you tomorrow morning."], NOW, TZ)
+        ?.dueAt
+    ).toBe("2026-11-24T16:00:00.000Z");
+  });
+
+  it("still takes an anchor before the agreement phrase when none follows it", () => {
+    expect(
+      parseAgreedCallback(["Tomorrow morning, I'll call you then."], NOW, TZ)?.dueAt
+    ).toBe("2026-11-24T16:00:00.000Z");
+  });
+});
+
 describe("recordAgreedCallback", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -641,6 +687,39 @@ describe("recordAgreedCallback", () => {
     });
     expect(result.created).toBe(false);
     expect(vi.mocked(dispatchUrgentNotification)).not.toHaveBeenCalled();
+  });
+
+  it("uses the per-turn lead text when the call source passes one", async () => {
+    // The showing case: the preceding caller turn is about the showing,
+    // so the bare "works" line is not a callback.
+    const showing = makeDb([businessTz()]);
+    const showingResult = await recordAgreedCallback(showing.db, {
+      ...callInput,
+      aiTexts: ["Tomorrow morning works for the showing."],
+      leadTextsForTurn: () => ["can we do the showing?"]
+    });
+    expect(showingResult.created).toBe(false);
+    expect(showingResult.reason).toBe("no_agreement");
+    expect(vi.mocked(dispatchUrgentNotification)).not.toHaveBeenCalled();
+
+    // The same line counts when the preceding turn asked for a call.
+    const { db } = makeDb([
+      businessTz(),
+      contactOwner(OWNER),
+      member(true),
+      noDupe(),
+      refExists(),
+      refExists(),
+      createdTodo()
+    ]);
+    const result = await recordAgreedCallback(db, {
+      ...callInput,
+      aiTexts: ["Tomorrow morning works."],
+      leadTextsForTurn: () => ["yes call me"]
+    });
+    expect(result.created).toBe(true);
+    expect(result.dueAt).toBe("2026-11-24T16:00:00.000Z");
+    expect(vi.mocked(dispatchUrgentNotification)).toHaveBeenCalledTimes(1);
   });
 
   it("a second identical agreement creates no second todo and no second alert", async () => {
