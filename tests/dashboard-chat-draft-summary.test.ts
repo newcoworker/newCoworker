@@ -120,7 +120,7 @@ describe("describeAiFlowDraft", () => {
             {
               id: "b1",
               label: "yes",
-              condition: { field: "vars.reply_text", op: "exists" },
+              condition: { var: "vars.reply_text", contains: "yes" },
               steps: [{ id: "s2", type: "notify_owner", message: "They replied." }]
             }
           ],
@@ -168,7 +168,7 @@ describe("describeAiFlowDraft remaining triggers and steps", () => {
       version: 1,
       trigger: { channel: "custom_event" },
       steps: [{ id: "s1", type: "sleep" }]
-    } as AiFlowDefinition;
+    } as unknown as AiFlowDefinition;
     const summary = describeAiFlowDraft(definition);
     expect(summary).toContain("Trigger: When a custom_event event arrives.");
     expect(summary).toContain("1. Wait.");
@@ -198,7 +198,7 @@ describe("describeAiFlowDraft remaining triggers and steps", () => {
             {
               id: "b1",
               label: "yes",
-              condition: { field: "vars.reply_text", op: "exists" },
+              condition: { var: "vars.reply_text", contains: "yes" },
               steps: [{ id: "s2", type: "notify_owner", message: "They replied." }]
             }
           ],
