@@ -211,3 +211,55 @@ describe("describeAiFlowDraft remaining triggers and steps", () => {
     expect(summary).not.toContain("Otherwise:");
   });
 });
+
+describe("describeAiFlowDraft uncovered branches", () => {
+  it("renders noon and midnight as 12-hour times, and a sleep with no timezone", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "schedule", time: "12:00", timezone: "America/Phoenix" },
+      steps: [{ id: "s1", type: "sleep", untilTime: "00:30" }]
+    } as AiFlowDefinition;
+    const summary = describeAiFlowDraft(definition);
+    expect(summary).toContain("Trigger: Daily at 12:00 PM America/Phoenix.");
+    expect(summary).toContain("1. Wait until 12:30 AM.");
+  });
+
+  it("truncates a step body longer than 80 characters", () => {
+    const longBody =
+      "This is a very long text message body that goes on and on past eighty characters for sure.";
+    const definition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [{ id: "s1", type: "send_sms", to: "+14805551234", body: longBody }]
+    } as AiFlowDefinition;
+    const summary = describeAiFlowDraft(definition);
+    expect(summary).toContain(
+      '1. Send a text to +14805551234: "This is a very long text message body that goes on and on past eighty characters..."'
+    );
+  });
+
+  it("renders a group-thread text and the whatsapp recipient fallbacks", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        { id: "s1", type: "send_sms", replyToGroup: true, body: "Hi all." },
+        { id: "s2", type: "send_whatsapp", toAgentName: "Pat", body: "Hello." },
+        { id: "s3", type: "send_whatsapp", body: "Hello." }
+      ]
+    } as AiFlowDefinition;
+    const summary = describeAiFlowDraft(definition);
+    expect(summary).toContain('1. Send a text to the group thread: "Hi all."');
+    expect(summary).toContain('2. Send a WhatsApp message to Pat: "Hello."');
+    expect(summary).toContain('3. Send a WhatsApp message to the lead: "Hello."');
+  });
+
+  it("renders a wait-for-reply step with no timeout as the 1440 default", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [{ id: "s1", type: "wait_for_reply", phoneVar: "lead_phone" }]
+    } as AiFlowDefinition;
+    expect(describeAiFlowDraft(definition)).toContain("1. Wait up to 1440 minutes for a reply.");
+  });
+});

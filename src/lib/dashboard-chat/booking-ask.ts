@@ -31,7 +31,7 @@ export function ownerMessageAsksToBookOrConfirmSlot(userMessage: string): boolea
   if (!hasClock) return false;
   if (/\b(?:him|her|them|his|their)\b/i.test(text)) return true;
   if (/\b(?:client|lead|customer|patient|guest)\b/i.test(text)) return true;
-  if (/\b(?:mr|mrs|ms|dr)\.?\s+[A-Z]/.test(text)) return true;
+  if (/\b(?:mr|mrs|ms|dr)\.?\s+[A-Z]/i.test(text)) return true;
   const words = text.split(/\s+/);
   const NON_NAME = new Set([
     "monday",
