@@ -1,6 +1,10 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 import { GOAL_NOT_MET_SKIP } from "../../supabase/functions/_shared/ai_flows/goal_events";
+import {
+  HOMELIGHT_CONTACT_MISSING_VAR,
+  HOMELIGHT_LATE_DETAILS_SENT_VAR
+} from "../../supabase/functions/_shared/ai_flows/homelight_contact_retry";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   ageRun,
@@ -836,5 +840,123 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     ]);
     expect((steps[1].result as { skipped?: string }).skipped).toBe("today_on_another_day");
     expect(await outboundTo(biz)).toEqual([]);
+  });
+});
+
+describe("HomeLight late details park at the last step", () => {
+  const OWNER_CELL = "+16194800100";
+  const TEAM_CELL = "+16194800200";
+  const BUSINESS_DID = "+16028053377";
+  const JOSEPH_EMAIL = "joseph.king@example.com";
+  const JOSEPH_ADDRESS = "1234 E Main St, Mesa, AZ 85205";
+
+  /** Phoenix hour now, as a zero-padded "HH:00" wall time. */
+  function phoenixHour(offset: number): string {
+    const hour = Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Phoenix",
+        hour: "numeric",
+        hourCycle: "h23"
+      }).format(new Date())
+    );
+    return `${(((hour + offset) % 24 + 24) % 24).toString().padStart(2, "0")}:00`;
+  }
+
+  /** A one-hour Phoenix window that ended two hours ago: closed right now. */
+  function closedWindow(): { timezone: string; start: string; end: string } {
+    return { timezone: "America/Phoenix", start: phoenixHour(-3), end: phoenixHour(-2) };
+  }
+
+  /** A three-hour Phoenix window around now: open right now. */
+  function openWindow(): { timezone: string; start: string; end: string } {
+    return { timezone: "America/Phoenix", start: phoenixHour(-1), end: phoenixHour(2) };
+  }
+
+  /** The extract-only flow, with a flow-level time window. */
+  function hlDef(timeWindow: { timezone: string; start: string; end: string }): Record<string, unknown> {
+    const def = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      options: { suppressDefaultReply: false },
+      timeWindow,
+      steps: [
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [{ name: "lead_phone", description: "The lead's phone number" }]
+        }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    return def;
+  }
+
+  async function outboundTo(biz: string): Promise<string[]> {
+    const { data, error } = await db
+      .from("sms_outbound_log")
+      .select("to_e164")
+      .eq("business_id", biz);
+    if (error) throw new Error(`sms_outbound_log read: ${error.message}`);
+    return (data ?? []).map((r) => (r as { to_e164: string }).to_e164);
+  }
+
+  it("parks at the last step and still sends on resume", async () => {
+    const biz = await seedBusiness(db, "IT homelight late details last step");
+    const { error: telnyxErr } = await db.from("business_telnyx_settings").insert({
+      business_id: biz,
+      telnyx_messaging_profile_id: "itest-profile",
+      telnyx_sms_from_e164: BUSINESS_DID,
+      forward_to_e164: OWNER_CELL
+    });
+    if (telnyxErr) throw new Error(`telnyx settings: ${telnyxErr.message}`);
+    const { data: member, error: rosterErr } = await db
+      .from("ai_flow_team_members")
+      .insert({ business_id: biz, name: "Team Tess", phone_e164: TEAM_CELL, active: true })
+      .select("id")
+      .single();
+    if (rosterErr) throw new Error(`roster: ${rosterErr.message}`);
+    await seedContact(db, biz, LEAD, { owner_employee_id: member.id });
+
+    const flowId = await createFlow(db, biz, hlDef(closedWindow()));
+    const runVars = {
+      lead_first_name: "Joseph",
+      lead_phone: LEAD,
+      lead_email: JOSEPH_EMAIL,
+      lead_address: JOSEPH_ADDRESS,
+      [HOMELIGHT_CONTACT_MISSING_VAR]: "yes"
+    };
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, runVars);
+
+    // The extract step is the only step, so the park lands at
+    // current_step == step count and the run must not complete yet.
+    await tickWorker();
+    const parked = await getRun(db, runId);
+    expect(parked.status).toBe("queued");
+    expect(parked.current_step).toBe(1);
+    expect(parked.earliest_claim_at).not.toBeNull();
+    expect(new Date(parked.earliest_claim_at!).getTime()).toBeGreaterThan(Date.now());
+    expect(await outboundTo(biz)).toEqual([]);
+
+    // Reopen the window and resume: the run must send both texts once,
+    // stamp the sent var, clear the missing flag, and complete.
+    const { error: flowErr } = await db
+      .from("ai_flows")
+      .update({ definition: hlDef(openWindow()) })
+      .eq("id", flowId);
+    if (flowErr) throw new Error(`flow update: ${flowErr.message}`);
+    await ageRun(db, runId, { earliest_claim_at: minutesAgo(1) });
+    for (let i = 0; i < 10; i++) {
+      await tickWorker();
+      if ((await getRun(db, runId)).status !== "queued") break;
+    }
+    const done = await getRun(db, runId);
+    expect(done.status).toBe("done");
+    const sent = await outboundTo(biz);
+    expect(sent).toHaveLength(2);
+    expect(sent).toContain(OWNER_CELL);
+    expect(sent).toContain(TEAM_CELL);
+    const vars = done.context.vars as Record<string, unknown>;
+    expect(vars[HOMELIGHT_LATE_DETAILS_SENT_VAR]).toBe("late_details_sent");
+    expect(vars[HOMELIGHT_CONTACT_MISSING_VAR]).toBeUndefined();
   });
 });

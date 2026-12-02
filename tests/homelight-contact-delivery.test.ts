@@ -169,6 +169,37 @@ describe("HomeLight contact delivery: portal retry keeps the row open", () => {
     ).toBe("");
   });
 
+  it("a row without a street never takes the next client's street", () => {
+    // The target row has no street: the scan stops at the next client's
+    // name instead of walking into their row and returning their street.
+    expect(
+      homeLightListRowStreet("Joseph King\nMesa, AZ 85201\nJoan Lee\n9 Elm Rd", "Joseph")
+    ).toBe("");
+    expect(
+      homeLightListRowStreet(
+        "Joseph King\n123 Main St\nMesa, AZ 85201\nJoan Lee\n9 Elm Rd",
+        "Joseph"
+      )
+    ).toBe("123 Main St");
+    expect(
+      homeLightListRowStreet("Joan Lee\n9 Elm Rd\nJoseph King\nMesa, AZ", "Joseph")
+    ).toBe("");
+    // A status line and an action line inside the row are not client rows,
+    // so the scan walks past them and still stops at the next client name.
+    expect(
+      homeLightListRowStreet(
+        "Joseph King\nMesa, AZ 85201\nSelling\nJoan Lee\n9 Elm Rd",
+        "Joseph"
+      )
+    ).toBe("");
+    expect(
+      homeLightListRowStreet(
+        "Joseph King\nMesa, AZ 85201\nContact referral\nJoan Lee\n9 Elm Rd",
+        "Joseph"
+      )
+    ).toBe("");
+  });
+
   it("recognizes the contact browse shape for the row-street scan", () => {
     expect(isHomeLightContactBrowseActions([ROW, DETAILS])).toBe(true);
     expect(isHomeLightContactBrowseActions([DETAILS])).toBe(false);
@@ -368,6 +399,13 @@ describe("HomeLight contact delivery: coverage for the late-delivery helpers", (
     expect(referralRowTarget("   ")).toBe("");
     expect(referralRowTarget("Joseph")).toBe(
       '[data-test="referralsList-row"]:has([data-test="referralsList-rowClientName"]:has-text("Joseph"))'
+    );
+  });
+
+  it("referralRowTarget escapes a double quote in the first name", () => {
+    // A name with a double quote must not break the has-text selector.
+    expect(referralRowTarget('O"Brien')).toBe(
+      '[data-test="referralsList-row"]:has([data-test="referralsList-rowClientName"]:has-text("O\\"Brien"))'
     );
   });
 
