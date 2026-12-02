@@ -146,7 +146,7 @@ describe("parseInviteStart: unparseable keeps its zone label", () => {
       },
       PHOENIX
     );
-    expect(text).toBe('Invite: "Wed 25 Nov 2026 25:99 (GMT+8)"');
+    expect(text).toBe('Invite: "Wed 25 Nov 2026 at 25:99 (GMT+8)"');
     expect(text).toContain("GMT+8");
   });
 
@@ -158,7 +158,7 @@ describe("parseInviteStart: unparseable keeps its zone label", () => {
       },
       PHOENIX
     );
-    expect(text).toBe('Invite: "Wed 25 Nov 2026 00:00 (XYZ)"');
+    expect(text).toBe('Invite: "Wed 25 Nov 2026 00:00 to 00:30 (XYZ)"');
   });
 });
 
