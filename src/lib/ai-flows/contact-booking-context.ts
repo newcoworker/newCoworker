@@ -25,6 +25,15 @@
  *                  fix 1): the lookup never ran, so "none" would be a
  *                  guess. The line is null, like none, so the preamble
  *                  is unaffected.
+ *   - unknown:     the lookup could not determine the state at all
+ *                  (a thrown error, a refused / not-ok lookup, no
+ *                  calendar connection, or no identifiers to match on).
+ *                  Callers that refuse on "no booking" must treat this
+ *                  as unknown, not as none (brief 5): a real in-person
+ *                  appointment on Cal, Vagaro or Acuity during a
+ *                  transient failure would otherwise be refused, retried
+ *                  and dead-lettered as a phantom visit. The line is
+ *                  null, like none, so the preamble is unaffected.
  *
  * The ACTIVE-booking lookup is the shared attendee-bookings adapter
  * (`lookupProviderBookingsForAttendee`, detail mode, one listing,
@@ -43,7 +52,7 @@
  * `old_invitee` equivalent, and Acuity moves an appointment in place under
  * the same id), so a moved appointment reads as `booked` at its new time.
  * Acuity's canceled state comes from its canceled-only listing. Everything
- * here FAILS OPEN to `none`: a provider hiccup must never delay or block a
+ * here FAILS OPEN to `unknown`: a provider hiccup must never delay or block a
  * reply. Consumed by POST /api/internal/contact-booking-context
  * (cron-bearer), which the sms-inbound-worker calls best-effort per
  * customer turn.
@@ -100,7 +109,8 @@ export type ContactBookingStatus =
   | "rescheduled"
   | "canceled"
   | "none"
-  | "unsupported";
+  | "unsupported"
+  | "unknown";
 
 export type ContactBookingContext = {
   status: ContactBookingStatus;
@@ -120,6 +130,9 @@ export type ContactBookingContextDeps = AttendeeBookingDeps & {
 };
 
 const NONE: ContactBookingContext = { status: "none", line: null };
+
+/** A lookup that could not determine the state at all (brief 5). */
+const UNKNOWN: ContactBookingContext = { status: "unknown", line: null };
 
 type ListedEvent = { uri: string; name: string; start_time: string };
 
@@ -239,7 +252,7 @@ function formatBookingStartLocal(startIso: string, timezone: string | null | und
 
 /** The preamble line for each status that carries one (exported for the route tests). */
 export function bookingContextLine(
-  status: Exclude<ContactBookingStatus, "none" | "unsupported">,
+  status: Exclude<ContactBookingStatus, "none" | "unsupported" | "unknown">,
   event: { name: string; startIso: string },
   opts: { rescheduledAway?: boolean; timezone?: string | null; rescheduleUrl?: string | null } = {}
 ): string {
@@ -352,7 +365,9 @@ export async function vagaroBookingContextForContact(
     deps,
     { mode: "detail" }
   );
-  if (!upcoming.ok) return NONE;
+  // A refused upcoming lookup cannot determine the state (brief 5): the
+  // contact may hold a real in-person appointment the lookup never saw.
+  if (!upcoming.ok) return UNKNOWN;
   const active: UpcomingAttendeeBooking | undefined = upcoming.bookings[0];
   if (active) {
     return {
@@ -368,7 +383,7 @@ export async function vagaroBookingContextForContact(
   const vagaroConn = await getVagaroConnection(businessId);
   /* c8 ignore next 3 -- the adapter above already answered not_connected for
      a missing row; this re-read only guards a row deleted mid-lookup. */
-  if (!vagaroConn) return NONE;
+  if (!vagaroConn) return UNKNOWN;
 
   const nowMs = Date.now();
   const dayMs = 24 * 60 * 60_000;
@@ -427,7 +442,9 @@ export async function acuityBookingContextForContact(
     deps,
     { mode: "detail" }
   );
-  if (!upcoming.ok) return NONE;
+  // A refused upcoming lookup cannot determine the state (brief 5): the
+  // contact may hold a real in-person appointment the lookup never saw.
+  if (!upcoming.ok) return UNKNOWN;
   const active: UpcomingAttendeeBooking | undefined = upcoming.bookings[0];
   if (active) {
     return {
@@ -444,7 +461,7 @@ export async function acuityBookingContextForContact(
   // (the adapter's seam is listAcuityUpcoming, not this connection getter),
   // so it also guards a row deleted mid-lookup without a coverage carve-out.
   const acuityConn = await getAcuityConnection(businessId);
-  if (!acuityConn) return NONE;
+  if (!acuityConn) return UNKNOWN;
 
   const nowMs = Date.now();
   const dayMs = 24 * 60 * 60_000;
@@ -484,7 +501,7 @@ export async function acuityBookingContextForContact(
 /**
  * The texter's booking state on the connected provider (Calendly, Vagaro or
  * Acuity), as one preamble-ready line. Never throws; every failure mode
- * answers `none`.
+ * answers `unknown`.
  */
 export async function contactBookingContextForPhone(
   businessId: string,
@@ -502,10 +519,12 @@ export async function contactBookingContextForPhone(
 
   try {
     const conn = await resolveConnection(businessId);
-    if (!conn || !hasAttendeeBookingAdapter(conn.provider)) return NONE;
+    // No calendar connection at all: nothing can be determined (brief 5).
+    if (!conn || !hasAttendeeBookingAdapter(conn.provider)) return UNKNOWN;
     const db = client ?? (await createSupabaseServiceClient());
     const ids = await contactIdentifiers(db, businessId, phoneE164);
-    if (ids.phoneDigits.length === 0 && !ids.email) return NONE;
+    // No identifiers to match on: the lookup cannot run (brief 5).
+    if (ids.phoneDigits.length === 0 && !ids.email) return UNKNOWN;
 
     if (conn.provider === "vagaro") {
       return await vagaroBookingContextForContact(businessId, conn, ids, deps, timezone ?? null);
@@ -521,7 +540,8 @@ export async function contactBookingContextForPhone(
         deps,
         { mode: "detail" }
       );
-      if (!upcoming.ok) return NONE;
+      // A refused Cal lookup cannot determine the state (brief 5).
+      if (!upcoming.ok) return UNKNOWN;
       const active = upcoming.bookings[0];
       if (!active) return NONE;
       return {
@@ -561,12 +581,19 @@ export async function contactBookingContextForPhone(
     // booking (booked beats canceled across accounts).
     const conns = await listConnections(businessId);
     // Never fall back to `[conn]`: that primary may already be flagged
-    // needs_reauth. Empty list → no Calendly scan this turn.
-    if (conns.length === 0) return NONE;
+    // needs_reauth. Empty list → no Calendly scan this turn, so nothing
+    // is known (brief 5).
+    if (conns.length === 0) return UNKNOWN;
 
     const nowMs = Date.now();
     const budget = { remaining: BOOKING_CONTEXT_INVITEE_FETCH_CAP };
     let canceledAnswer: ContactBookingContext | null = null;
+    // Whether any account's bookings could not be determined: a refused
+    // active listing, or an account whose user URI never resolved so its
+    // scan never ran. A determined canceled match still wins over this;
+    // otherwise the whole answer is unknown, not a known no-booking
+    // (brief 5).
+    let sawUnknown = false;
     for (const scanConn of conns) {
     const userUri = await resolveCalendlyUserUri(
       businessId,
@@ -575,7 +602,10 @@ export async function contactBookingContextForPhone(
       getCachedUserUri,
       persistUserUri
     );
-    if (!userUri) continue;
+    if (!userUri) {
+      sawUnknown = true;
+      continue;
+    }
 
     // Upcoming active booking first, the strongest, most actionable state.
     // The shared adapter's detail mode is this module's original scan: ONE
@@ -591,8 +621,11 @@ export async function contactBookingContextForPhone(
       deps,
       { mode: "detail", budget, calendlyUserUri: userUri }
     );
-    // A refused active listing reads as "no active found" (the canceled
-    // scan below still runs), the pre-extraction scan behaved the same.
+    // A refused active listing reads as "no active found" for this
+    // account (the canceled scan below still runs), the pre-extraction
+    // scan behaved the same; but the account's bookings are undetermined,
+    // so a clean scan on every account is what earns "none" (brief 5).
+    if (!activeRes.ok) sawUnknown = true;
     const active = activeRes.ok ? activeRes.bookings[0] : undefined;
     if (active && Date.parse(active.startIso) > nowMs) {
       // `rescheduled` (Calendly `old_invitee`) marks this booking as the
@@ -641,12 +674,12 @@ export async function contactBookingContextForPhone(
       }
     }
     }
-    return canceledAnswer ?? NONE;
+    return canceledAnswer ?? (sawUnknown ? UNKNOWN : NONE);
   } catch (err) {
-    logger.warn("contact booking context: lookup failed (answering none)", {
+    logger.warn("contact booking context: lookup failed (answering unknown)", {
       businessId,
       error: err instanceof Error ? err.message : String(err)
     });
-    return NONE;
+    return UNKNOWN;
   }
 }
