@@ -95,3 +95,31 @@ export function prependAssignedAgentToLadder(
     ...targets
   ];
 }
+
+/**
+ * End the ladder at the business owner. When the assigned teammate is
+ * unreachable, the ladder tries the next step and keeps going until the
+ * owner rings last, before giving up: the owner is the final rung, not an
+ * optional extra. The owner is appended after rotation and after the
+ * assigned-agent move, so they never take the rotation stamp and never
+ * disturb the authored order; they pass through the same availability
+ * filter as every other rung, so time off still skips them.
+ *
+ * The owner is matched by phone only (a contact rung, no roster row to
+ * stamp), so when their number is already on the ladder they ring once,
+ * in place. A null owner or an owner with no number is a no-op. Never
+ * mutates the input.
+ */
+export function appendOwnerToLadder(
+  targets: readonly ReachLadderTarget[],
+  owner: { name: string; e164: string } | null
+): ReachLadderTarget[] {
+  if (!owner) return [...targets];
+  const ownerE164 = owner.e164.trim();
+  if (!ownerE164) return [...targets];
+  if (targets.some((t) => t.e164 === ownerE164)) return [...targets];
+  return [
+    ...targets,
+    { name: owner.name, e164: ownerE164, refId: "", source: "contact" as const }
+  ];
+}
