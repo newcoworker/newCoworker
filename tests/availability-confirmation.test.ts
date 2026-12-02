@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import {
   applyAvailabilityEvidence,
+  assertedBookingInstants,
   availabilityCustomerText,
   AVAILABILITY_SUPPRESSED_CUE,
   confirmationViolates,
@@ -184,6 +185,74 @@ describe("availability confirmation guard", () => {
     expect(replyAssertsExistingBooking("Pick a time that works for you")).toBe(false);
   });
 
+  it("does not let \"can't wait\" count as a denial of the asserted time (fix brief 2)", () => {
+    // "I can't wait to see you tomorrow at 11:30 AM!" is excitement
+    // about the booked time, not a denial of it: DENIAL_RE hits
+    // "can't", so without the strip the asserted time skipped the
+    // booking check entirely and an unbacked time passed.
+    expect(replyAssertsExistingBooking("I can't wait to see you tomorrow at 11:30 AM!")).toBe(true);
+    expect(replyAssertsExistingBooking("I cannot wait to see you tomorrow at 11:30 AM!")).toBe(
+      true
+    );
+    expect(replyAssertsExistingBooking("I can’t wait to see you tomorrow at 11:30 AM!")).toBe(
+      true
+    );
+    // A real denial still skips the check, even next to excitement.
+    expect(replyAssertsExistingBooking("Your call is not at 11:30 AM")).toBe(false);
+    expect(replyAssertsExistingBooking("I can't wait, your call is not at 11:30 AM")).toBe(false);
+    expect(replyAssertsExistingBooking("Your call can't be at 11:30 AM")).toBe(false);
+  });
+
+  it("takes the asserted clock only, not every clock in the reply (fix brief 2)", () => {
+    // "We close at 5 PM." is a second clock in another sentence: it
+    // must not block a real 11:30 AM booking.
+    const parsed = assertedBookingInstants(
+      "See you tomorrow at 11:30 AM. We close at 5 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(parsed.ambiguous).toBe(false);
+    expect(parsed.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T15:30:00.000Z"
+    ]);
+    expect(parsed.zone).toBe("America/New_York");
+    // Two asserted sentences both count: both clocks must match a booking.
+    const both = assertedBookingInstants(
+      "See you tomorrow at 11:30 AM. Your call is at 2 PM tomorrow.",
+      "America/New_York",
+      NOW
+    );
+    expect(both.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T15:30:00.000Z",
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    // A day cue from another sentence still resolves the asserted clock.
+    const cued = assertedBookingInstants(
+      "Tomorrow is the day. See you at 11:30 AM.",
+      "America/New_York",
+      NOW
+    );
+    expect(cued.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T15:30:00.000Z"
+    ]);
+    // No asserted sentence: no instants, not ambiguous.
+    expect(assertedBookingInstants("What time works for you?", "America/New_York", NOW)).toEqual({
+      ambiguous: false,
+      instants: [],
+      zone: null
+    });
+    // A bare clock in the asserted sentence is ambiguous, as before.
+    const bare = assertedBookingInstants("See you at 11", "America/New_York", NOW);
+    expect(bare.ambiguous).toBe(true);
+    expect(bare.instants).toEqual([]);
+    // No zone anywhere and no business zone: the zone stays null.
+    const noZone = assertedBookingInstants("See you tomorrow at 11:30 AM", null, NOW);
+    expect(noZone.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T15:30:00.000Z"
+    ]);
+    expect(noZone.zone).toBe(null);
+  });
+
   it("keeps the availability check off an asserted booking time; the SMS path triggers on it separately", () => {
     // Fix brief 1: replyNeedsAvailabilityCheck stays as on main, so the
     // voice path (confirmationViolates) never treats a spoken asserted
@@ -195,7 +264,10 @@ describe("availability confirmation guard", () => {
     for (const reply of [
       "See you tomorrow at 11:30 AM Eastern",
       "Your call is at 11:30 AM Eastern",
-      "Talk to you at 11:30 AM Eastern"
+      "Talk to you at 11:30 AM Eastern",
+      // "Can't wait" is excitement, not a denial: the asserted predicate
+      // catches it (fix brief 2) while the voice check stays silent.
+      "I can't wait to see you tomorrow at 11:30 AM!"
     ]) {
       expect(replyNeedsAvailabilityCheck(reply, "What are your fees?")).toBe(false);
       expect(replyAssertsExistingBooking(reply)).toBe(true);

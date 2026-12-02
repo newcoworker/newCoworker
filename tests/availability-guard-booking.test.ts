@@ -349,7 +349,11 @@ describe("availability guard asserted booking time (Connor, KYP Ads Nov 26)", ()
     expect(findSlots).not.toHaveBeenCalled();
   });
 
-  it("fails closed when the lead has no phone or email to look bookings up against", async () => {
+  it("passes the asserted time through when the lead has no phone or email to look bookings up against (fix brief 2)", async () => {
+    // Web chat has no identity: the booking cannot be proven or
+    // disproven, so the reply passes through instead of handing the
+    // visitor the booking-page reply. Lead SMS with a phone or email
+    // keeps the fail-closed behavior above.
     const findSlots = vi.fn(openSlots());
     const findUpcomingBookings = vi.fn(async () => [{ startIso: CONNOR_BOOKING }]);
     const result = await guardOutgoingTimeConfirmation(
@@ -365,10 +369,7 @@ describe("availability guard asserted booking time (Connor, KYP Ads Nov 26)", ()
         findUpcomingBookings: findUpcomingBookings as never
       }
     );
-    expect(result.rewritten).toBe(true);
-    expect(result.reason).toBe("no_upcoming_booking");
-    expect(result.reply).not.toContain("11:30");
-    expect(result.reply).toContain("booking page");
+    expect(result).toEqual({ reply: CONNOR_REPLY, rewritten: false, reason: "no_identity_to_check" });
     expect(findSlots).not.toHaveBeenCalled();
     expect(findUpcomingBookings).not.toHaveBeenCalled();
   });
@@ -396,7 +397,10 @@ describe("availability guard asserted booking time (Connor, KYP Ads Nov 26)", ()
     expect(findUpcomingBookings).not.toHaveBeenCalled();
   });
 
-  it("does not alert the team when the asserted rewrite is owner-facing", async () => {
+  it("never rewrites an asserted time in owner chat (fix brief 2)", async () => {
+    // Owner chat must never be rewritten by this check: the reply is
+    // owner-facing, and the owner is stating their own booking. No
+    // alert fires either: there is no lead here to hand off.
     const findSlots = vi.fn(openSlots());
     const findUpcomingBookings = vi.fn(async () => []);
     const notifyTeam = vi.fn(async () => {});
@@ -416,9 +420,108 @@ describe("availability guard asserted booking time (Connor, KYP Ads Nov 26)", ()
         notifyTeam: notifyTeam as never
       }
     );
+    expect(result).toEqual({ reply: CONNOR_REPLY, rewritten: false, reason: "owner_audience" });
+    expect(notifyTeam).not.toHaveBeenCalled();
+    expect(findSlots).not.toHaveBeenCalled();
+    expect(findUpcomingBookings).not.toHaveBeenCalled();
+  });
+
+  it("passes the asserted time when a second clock in another sentence is not booked (fix brief 2)", async () => {
+    // "We close at 5 PM." is a second clock in another sentence: only
+    // the asserted sentence's clock must match a booking.
+    const findSlots = vi.fn(openSlots());
+    const findUpcomingBookings = vi.fn(async () => [{ startIso: CONNOR_BOOKING }]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "See you tomorrow at 11:30 AM. We close at 5 PM.",
+        customerText: CONNOR_ASK,
+        now: CONNOR_NOW,
+        timezone: "America/New_York",
+        customerPhone: "+15551234567"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never
+      }
+    );
+    expect(result).toEqual({
+      reply: "See you tomorrow at 11:30 AM. We close at 5 PM.",
+      rewritten: false,
+      reason: "existing_booking"
+    });
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("still blocks the asserted time when only the other clock is booked (fix brief 2)", async () => {
+    // The 5 PM booking does not back the asserted 11:30 AM time: the
+    // asserted clock, not just any clock, must match.
+    const findSlots = vi.fn(openSlots());
+    const findUpcomingBookings = vi.fn(async () => [{ startIso: "2026-11-26T22:00:00.000Z" }]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "See you tomorrow at 11:30 AM. We close at 5 PM.",
+        customerText: CONNOR_ASK,
+        now: CONNOR_NOW,
+        timezone: "America/New_York",
+        customerPhone: "+15551234567"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never
+      }
+    );
     expect(result.rewritten).toBe(true);
     expect(result.reason).toBe("no_upcoming_booking");
-    expect(notifyTeam).not.toHaveBeenCalled();
+    expect(result.reply).not.toContain("11:30");
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("checks \"can't wait\" against the booking instead of passing it through (fix brief 2)", async () => {
+    // "I can't wait to see you tomorrow at 11:30 AM!" is excitement,
+    // not a denial: without the fix it returned not_a_confirmation and
+    // an unbacked time passed.
+    const findSlots = vi.fn(openSlots());
+    const findUpcomingBookings = vi.fn(async () => []);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "I can't wait to see you tomorrow at 11:30 AM!",
+        customerText: CONNOR_ASK,
+        now: CONNOR_NOW,
+        timezone: "America/New_York",
+        customerPhone: "+15551234567"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("no_upcoming_booking");
+    expect(result.reply).not.toContain("11:30");
+    expect(findSlots).not.toHaveBeenCalled();
+
+    const backed = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "I can't wait to see you tomorrow at 11:30 AM!",
+        customerText: CONNOR_ASK,
+        now: CONNOR_NOW,
+        timezone: "America/New_York",
+        customerPhone: "+15551234567"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: vi.fn(async () => [{ startIso: CONNOR_BOOKING }]) as never
+      }
+    );
+    expect(backed).toEqual({
+      reply: "I can't wait to see you tomorrow at 11:30 AM!",
+      rewritten: false,
+      reason: "existing_booking"
+    });
   });
 
   it("still returns the rewrite when the team alert throws", async () => {
