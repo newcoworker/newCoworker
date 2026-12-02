@@ -200,6 +200,43 @@ describe("HomeLight contact delivery: portal retry keeps the row open", () => {
     ).toBe("");
   });
 
+  it("a streetless row stops at the city line for any next-client name", () => {
+    // The row layout is client name, then street, then city and ZIP, so the
+    // scan stops at the FIRST city/state/ZIP line instead of guessing
+    // whether the next line is a client name. A name the old shape check
+    // missed (a capital inside a word, an apostrophe, all caps, one word,
+    // lowercase particles) must not leak the next client's street.
+    const streetless = (nextName: string) =>
+      `Joseph King\nMesa, AZ 85201\n${nextName}\n9 Elm Rd`;
+    expect(homeLightListRowStreet(streetless("Ryan McDonald"), "Joseph")).toBe("");
+    expect(homeLightListRowStreet(streetless("Pat O'Brien"), "Joseph")).toBe("");
+    expect(homeLightListRowStreet(streetless("JOAN LEE"), "Joseph")).toBe("");
+    expect(homeLightListRowStreet(streetless("Cher"), "Joseph")).toBe("");
+    expect(homeLightListRowStreet(streetless("Maria de la Cruz"), "Joseph")).toBe("");
+    // A status or action line before the city line does not hide it.
+    expect(
+      homeLightListRowStreet(
+        "Joseph King\nContact referral\nMesa, AZ 85201\nJoan Lee\n9 Elm Rd",
+        "Joseph"
+      )
+    ).toBe("");
+    // A street after a status line is still found.
+    expect(
+      homeLightListRowStreet("Joseph King\nSelling\n123 Main St\nMesa, AZ 85201", "Joseph")
+    ).toBe("123 Main St");
+    // The street before the city line still wins over the next row.
+    expect(
+      homeLightListRowStreet(
+        "Joseph King\n123 Main St\nMesa, AZ 85201\nJoan Lee\n9 Elm Rd",
+        "Joseph"
+      )
+    ).toBe("123 Main St");
+    // The next row's street never counts when the target row is streetless.
+    expect(
+      homeLightListRowStreet("Joan Lee\n9 Elm Rd\nJoseph King\nMesa, AZ", "Joseph")
+    ).toBe("");
+  });
+
   it("recognizes the contact browse shape for the row-street scan", () => {
     expect(isHomeLightContactBrowseActions([ROW, DETAILS])).toBe(true);
     expect(isHomeLightContactBrowseActions([DETAILS])).toBe(false);
