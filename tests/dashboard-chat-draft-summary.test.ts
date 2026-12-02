@@ -104,7 +104,7 @@ describe("describeAiFlowDraft", () => {
     const summary = describeAiFlowDraft(definition);
     expect(summary).toContain('1. Send a WhatsApp message to +14805551234: "Hello on WhatsApp."');
     expect(summary).toContain('2. Notify the lead owner: "Your lead replied."');
-    expect(summary).toContain("3. Call {{lead_phone}} (AI call).");
+    expect(summary).toContain("3. Call the lead's phone (AI call).");
   });
 
   it("renders branch arms and the else steps indented", () => {
@@ -261,5 +261,86 @@ describe("describeAiFlowDraft uncovered branches", () => {
       steps: [{ id: "s1", type: "wait_for_reply", phoneVar: "lead_phone" }]
     } as AiFlowDefinition;
     expect(describeAiFlowDraft(definition)).toContain("1. Wait up to 1440 minutes for a reply.");
+  });
+});
+
+describe("describeAiFlowDraft send windows and plain labels", () => {
+  it("states the send windows for quietHours, a call window, and the flow window", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      timeWindow: { timezone: "America/Denver", start: "09:00", end: "20:00" },
+      steps: [
+        {
+          id: "s1",
+          type: "send_sms",
+          to: "+14805551234",
+          body: "Hi.",
+          quietHours: { timezone: "America/Denver", noSendAfter: "20:00", resumeAt: "09:00" }
+        },
+        {
+          id: "s2",
+          type: "place_ai_call",
+          toVar: "lead_phone",
+          personaTemplate: "Hi.",
+          callWindow: { timezone: "America/Denver", start: "09:00", end: "17:00" }
+        }
+      ]
+    } as AiFlowDefinition;
+    const summary = describeAiFlowDraft(definition);
+    expect(summary).toContain("Texts only go out between 9:00 AM and 8:00 PM America/Denver.");
+    expect(summary).toContain("Calls only go out between 9:00 AM and 5:00 PM America/Denver.");
+    expect(summary).toContain("Messages only go out between 9:00 AM and 8:00 PM America/Denver.");
+  });
+
+  it("states the window for a quiet-hours text inside a branch arm", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        {
+          id: "s1",
+          type: "branch",
+          question: "Did they reply?",
+          branches: [
+            {
+              id: "b1",
+              label: "yes",
+              condition: { var: "vars.reply_text", contains: "yes" },
+              steps: [
+                {
+                  id: "s2",
+                  type: "send_sms",
+                  to: "+14805551234",
+                  body: "Hi.",
+                  quietHours: { timezone: "America/Denver", noSendAfter: "20:00", resumeAt: "09:00" }
+                }
+              ]
+            }
+          ],
+          else: []
+        }
+      ]
+    } as AiFlowDefinition;
+    expect(describeAiFlowDraft(definition)).toContain(
+      "Texts only go out between 9:00 AM and 8:00 PM America/Denver."
+    );
+  });
+
+  it("shows plain labels instead of raw placeholders", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        { id: "s1", type: "send_sms", to: "+14805551234", body: "Hi {{lead_first_name}}!" },
+        { id: "s2", type: "send_sms", to: "{{lead_phone}}", body: "Reach us at {{lead_email}}." },
+        { id: "s3", type: "place_ai_call", toVar: "lead_phone", personaTemplate: "Hi." }
+      ]
+    } as AiFlowDefinition;
+    const summary = describeAiFlowDraft(definition);
+    expect(summary).toContain('1. Send a text to +14805551234: "Hi the lead!"');
+    expect(summary).toContain('2. Send a text to the lead\'s phone: "Reach us at lead email."');
+    expect(summary).toContain("3. Call the lead's phone (AI call).");
+    expect(summary).not.toContain("{{");
   });
 });

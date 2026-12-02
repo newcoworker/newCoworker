@@ -42,6 +42,7 @@ import {
   type InlineTurnAttachment
 } from "@/lib/dashboard-chat/inline-turn";
 import { ownerMessageAsksToBookOrConfirmSlot } from "@/lib/dashboard-chat/booking-ask";
+import { describeAiFlowDraft } from "@/lib/dashboard-chat/draft-summary";
 import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 
@@ -489,7 +490,8 @@ describe("runInlineChatTurn, creation tools", () => {
     const res = await runInlineChatTurn(baseArgs(), { chatStep, compileFlow });
     expect(res).toEqual({
       ok: true,
-      content: "Drafted! Open it in the builder.",
+      content:
+        "Drafted! Open it in the builder.\n\nTrigger: Manual only (Run now button).\nSteps:\n1. Notify the owner: \"hi\"",
       drafts: [{ kind: "aiflow", definition: VALID_DEFINITION, warnings: ["check step 2"] }]
     });
     expect(compileFlow).toHaveBeenCalledWith({ businessId: BIZ, description: "text every new lead" });
@@ -499,6 +501,43 @@ describe("runInlineChatTurn, creation tools", () => {
     expect(secondContents[2].parts[0]).toMatchObject({
       functionResponse: { name: "create_aiflow" }
     });
+  });
+
+  it("create_aiflow: appends the draft summary once when the model wrap-up is non-empty", async () => {
+    const compileFlow = vi.fn(async () => ({
+      ok: true as const,
+      definition: VALID_DEFINITION,
+      warnings: [] as string[]
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("create_aiflow", { description: "text every new lead" }))
+      .mockResolvedValueOnce(textStep("Drafted! Open it in the builder."));
+    const res = await runInlineChatTurn(baseArgs(), { chatStep, compileFlow });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toContain("Drafted! Open it in the builder.");
+    expect(res.content).toContain("Trigger: Manual only (Run now button).");
+    expect(res.content).toContain('1. Notify the owner: "hi"');
+    expect(res.content.match(/Trigger: Manual only/g)).toHaveLength(1);
+  });
+
+  it("create_aiflow: does not repeat the summary when the model already stated it", async () => {
+    const compileFlow = vi.fn(async () => ({
+      ok: true as const,
+      definition: VALID_DEFINITION,
+      warnings: [] as string[]
+    }));
+    const summary = describeAiFlowDraft(VALID_DEFINITION);
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("create_aiflow", { description: "text every new lead" }))
+      .mockResolvedValueOnce(textStep(`Drafted! Here it is:\n\n${summary}`));
+    const res = await runInlineChatTurn(baseArgs(), { chatStep, compileFlow });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(`Drafted! Here it is:\n\n${summary}`);
+    expect(res.content.match(/Trigger: Manual only/g)).toHaveLength(1);
   });
 
   it("create_aiflow: surfaces a compile failure into the tool response", async () => {
