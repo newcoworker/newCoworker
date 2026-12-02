@@ -236,6 +236,29 @@ describe("decideMcpTextQuiet", () => {
     expect(findBookings).not.toHaveBeenCalled();
   });
 
+  it("a question offering a new booking is held, never skipped as a duplicate", async () => {
+    // NCPO's hand case: the lead has a booking within 48 hours and an
+    // unsent reminder, so the old code skipped "Want to book another
+    // appointment?" as a reminder duplicate. A question offering a new
+    // booking is not a confirmation of the existing one, so it holds to
+    // 9:00 AM like any other text.
+    const findBookings = vi.fn(async () => [booking("2026-11-23T15:30:00.000Z")]);
+    const out = await decide({
+      text: "Want to book another appointment?",
+      deps: baseDeps({
+        nowMs: SIX_TEN_EASTERN,
+        reminderLeadMinutes: vi.fn(async () => 60),
+        findBookings
+      })
+    });
+    expect(out.action).toBe("schedule");
+    if (out.action !== "schedule") return;
+    expect(out.sendAtIso).toBe("2026-11-23T14:00:00.000Z");
+    // The gate short-circuits: a question is not a confirmation, so it
+    // never spends a booking lookup.
+    expect(findBookings).not.toHaveBeenCalled();
+  });
+
   it("a confirmation whose reminder already went out is not skipped", async () => {
     // Booking at 7:00 AM Eastern, 60-minute lead: the reminder went out at
     // 6:00 AM Eastern, before now (6:10 AM), so the MCP text is the only
@@ -322,6 +345,32 @@ describe("looksLikeBookingConfirmation", () => {
       false
     );
     expect(looksLikeBookingConfirmation("Reminder: we moved your call to 10:30 AM")).toBe(false);
+  });
+
+  it("a question or an offer of a new booking is never a reminder duplicate", () => {
+    // NCPO's hand case: with the toggle on and a lead who has a booking
+    // within 48 hours and an unsent reminder, "Want to book another
+    // appointment?" was skipped as a reminder duplicate because
+    // CONFIRMATION_WORDS matches the bare word "appointment". A question
+    // asks for a booking the reminder flow does not know about, and an
+    // offer of a new booking is not a confirmation of the existing one.
+    expect(looksLikeBookingConfirmation("Want to book another appointment?")).toBe(false);
+    expect(looksLikeBookingConfirmation("Would you like to book a session?")).toBe(false);
+    expect(looksLikeBookingConfirmation("Want to schedule another visit?")).toBe(false);
+    expect(looksLikeBookingConfirmation("Interested in a new appointment?")).toBe(false);
+    expect(looksLikeBookingConfirmation("Want to reschedule?")).toBe(false);
+    // The same offers without a question mark are not duplicates either.
+    expect(looksLikeBookingConfirmation("Book another appointment with us")).toBe(false);
+    expect(looksLikeBookingConfirmation("You can book a new session anytime")).toBe(false);
+    expect(looksLikeBookingConfirmation("Schedule another visit when you're ready")).toBe(false);
+    expect(looksLikeBookingConfirmation("We have a new appointment slot open")).toBe(false);
+    expect(looksLikeBookingConfirmation("Reschedule your appointment here")).toBe(false);
+    // And the three positives stay duplicates.
+    expect(looksLikeBookingConfirmation("your call is at 10:30 AM")).toBe(true);
+    expect(looksLikeBookingConfirmation("Confirming your call tomorrow at 3pm")).toBe(true);
+    expect(looksLikeBookingConfirmation("Reminder: your appointment is tomorrow at 2 PM")).toBe(
+      true
+    );
   });
 });
 
