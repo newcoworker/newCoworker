@@ -148,18 +148,21 @@ export function looksLikeStreetLine(line: string | null | undefined): boolean {
 }
 
 /**
- * A line that begins a different client row: two or more capitalized
- * words, no digits, no comma. City and ZIP lines carry a comma or a
- * state code, price lines carry digits, and status or action lines
- * ("Selling", "Contact referral") are one word or start lowercase, so
- * none of them read as a client name.
+ * A city or state/ZIP line ends the target row: the row layout is client
+ * name, then street, then city and ZIP, so once the city line shows up no
+ * street follows in this row. A line with a comma followed by a two-letter
+ * state, a two-letter state followed by a 5-digit ZIP, or a bare ZIP line.
+ * A ZIP-and-state line ("85205 AZ") is not one: the real street after it
+ * still wins. Guessing client names is not how this stops: any name shape
+ * (a capital inside a word, an apostrophe, all caps, one word, lowercase
+ * particles) reads as a name, so the city line is the boundary instead.
  */
-function looksLikePersonNameLine(line: string): boolean {
+function looksLikeCityStateZipLine(line: string): boolean {
   const trimmed = line.trim();
-  if (!trimmed || /\d/.test(trimmed) || trimmed.includes(",")) return false;
-  const words = trimmed.split(/\s+/);
-  if (words.length < 2) return false;
-  return words.every((word) => /^[A-Z][a-z]+(?:[-'][A-Za-z]+)*$/.test(word));
+  if (/^\d{5}(?:-\d{4})?$/.test(trimmed)) return true;
+  if (/,\s*[A-Za-z]{2}\b/.test(trimmed)) return true;
+  if (/\b[A-Za-z]{2}\s+\d{5}(?:-\d{4})?\b/.test(trimmed)) return true;
+  return false;
 }
 
 /**
@@ -184,10 +187,12 @@ export function homeLightListRowStreet(
       if (!candidate) continue;
       if (looksLikeStreetLine(candidate)) return candidate;
       if (nameRe.test(candidate)) break;
-      // The scan stays inside the target row: a line that begins a
-      // different client row ends it, so a row without a street never
-      // takes the next client's street.
-      if (looksLikePersonNameLine(candidate)) break;
+      // The scan stays inside the target row: the first city or state/ZIP
+      // line ends it, so a row without a street never takes the next
+      // client's street. Status or action lines ("Selling",
+      // "Contact referral") are not city lines, so the scan walks past
+      // them and still finds a street after one.
+      if (looksLikeCityStateZipLine(candidate)) break;
     }
     return "";
   }

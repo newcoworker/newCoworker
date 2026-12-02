@@ -235,6 +235,18 @@ describe("HomeLight contact delivery: portal retry keeps the row open", () => {
     expect(
       homeLightListRowStreet("Joan Lee\n9 Elm Rd\nJoseph King\nMesa, AZ", "Joseph")
     ).toBe("");
+    // The other city-line shapes stop the scan the same way: a bare ZIP
+    // line, and a state followed by a ZIP with no comma.
+    expect(
+      homeLightListRowStreet("Joseph King\n85201\nJoan Lee\n9 Elm Rd", "Joseph")
+    ).toBe("");
+    expect(
+      homeLightListRowStreet("Joseph King\nAZ 85201\nJoan Lee\n9 Elm Rd", "Joseph")
+    ).toBe("");
+    // A blank line inside the row is skipped, not a boundary.
+    expect(
+      homeLightListRowStreet("Joseph King\n\n123 Main St\nMesa, AZ 85201", "Joseph")
+    ).toBe("123 Main St");
   });
 
   it("recognizes the contact browse shape for the row-street scan", () => {
