@@ -210,6 +210,7 @@ import {
 } from "../_shared/voice_outbound.ts";
 import { rotateReachOrder } from "../_shared/ai_flows/reach_rotation.ts";
 import {
+  appendOwnerToLadder,
   prependAssignedAgentToLadder,
   selectReachStampMemberId,
   type ReachLadderTarget
@@ -13299,6 +13300,22 @@ async function placeAiCallStep(
         targets = prependAssignedAgentToLadder(targets, agent);
       }
     }
+    // End the ladder at the business owner. When the assigned teammate is
+    // unreachable, the ladder tries the next step and keeps going until
+    // the owner rings last, before giving up (Amy 621a5b0d, Clever, Nov 26
+    // 2026: the transfer to Gabrielle Mota failed and nobody else was
+    // tried). Appended after rotation and after the assigned-agent move,
+    // so the owner never takes the rotation stamp and never disturbs the
+    // authored order; they pass through the same availability filter as
+    // every other rung, so time off still skips them. When their number
+    // is already on the ladder they ring once, in place.
+    const ownerName = await businessOwnerName(supabase, run.business_id);
+    targets = appendOwnerToLadder(
+      targets,
+      availability.ownerE164
+        ? { name: ownerName || "Business owner", e164: availability.ownerE164 }
+        : null
+    );
     // Rotate the full authored list first, then drop anyone not on the
     // active, available roster. Filtering first would pull the last resort
     // into the rotation window. Preferred windows do not reshuffle this
