@@ -74,11 +74,11 @@ export async function recordAgreedCallback(
     if (bizError) return { created: false, reason: "business_lookup_failed" };
     const timeZone = asString(biz, "timezone");
 
-    const parsed = parseAgreedCallback(input.aiTexts, now, timeZone);
     // hasAgreedCallback already proved an agreement exists, and the parse
     // uses the same predicate on the same turns, so this is never null
     // here. (The null return is for the worker, which has no pre-check.)
-    const dueAt = parsed!.dueAt;
+    const parsed = parseAgreedCallback(input.aiTexts, now, timeZone)!;
+    const dueAt = parsed.dueAt;
 
     // The lead owner, when the contact has one and that roster member is
     // still active. An inactive owner, or no owner at all, leaves the
