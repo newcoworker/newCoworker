@@ -66,7 +66,7 @@ function baseDeps(overrides: Partial<McpTextQuietDeps> = {}): McpTextQuietDeps {
     getBusinessTz: vi.fn(async () => "America/Phoenix"),
     reminderLeadMinutes: vi.fn(async () => 60),
     findBookings: vi.fn(async () => []),
-    checkOptOut: vi.fn(async () => ({ ok: true, optedOut: false })),
+    checkOptOut: vi.fn(async () => ({ ok: true as const, optedOut: false })),
     nowMs: NOON_EASTERN,
     ...overrides
   };
@@ -266,7 +266,7 @@ describe("queueHeldMcpText", () => {
       text: "Hi, quick note",
       sendAtIso: "2026-11-23T14:00:00.000Z",
       db: db as never,
-      deps: { checkOptOut: vi.fn(async () => ({ ok: true, optedOut: false })) }
+      deps: { checkOptOut: vi.fn(async () => ({ ok: true as const, optedOut: false })) }
     });
     expect(out).toEqual({ id: "sched-1" });
     expect(inserted).toEqual([
@@ -289,7 +289,7 @@ describe("queueHeldMcpText", () => {
         text: "Hi",
         sendAtIso: "2026-11-23T14:00:00.000Z",
         db: db as never,
-        deps: { checkOptOut: vi.fn(async () => ({ ok: true, optedOut: true })) }
+        deps: { checkOptOut: vi.fn(async () => ({ ok: true as const, optedOut: true })) }
       })
     ).rejects.toThrow(/opted out/);
   });
@@ -303,7 +303,7 @@ describe("queueHeldMcpText", () => {
         text: "Hi",
         sendAtIso: "2026-11-23T14:00:00.000Z",
         db: db as never,
-        deps: { checkOptOut: vi.fn(async () => ({ ok: false, error: "db down" })) }
+        deps: { checkOptOut: vi.fn(async () => ({ ok: false as const, error: "db down" })) }
       })
     ).rejects.toThrow(/do-not-text list could not be checked/);
   });
@@ -402,7 +402,7 @@ describe("queueHeldMcpText coverage", () => {
         text: "Hi",
         sendAtIso: "2026-11-23T14:00:00.000Z",
         db: db as never,
-        deps: { checkOptOut: vi.fn(async () => ({ ok: true, optedOut: false })) }
+        deps: { checkOptOut: vi.fn(async () => ({ ok: true as const, optedOut: false })) }
       })
     ).rejects.toThrow(/could not be queued: insert blew up/);
   });
@@ -422,7 +422,7 @@ describe("decideMcpTextQuiet lead-minutes failure", () => {
         reminderLeadMinutes: async () => {
           throw new Error("flows unreadable");
         },
-        findBookings: async () => [{ startUtc: "2026-11-23T15:30:00.000Z" }],
+        findBookings: async () => [booking("2026-11-23T15:30:00.000Z")],
         nowMs: Date.parse("2026-11-23T17:00:00.000Z")
       }
     });
@@ -447,7 +447,7 @@ describe("queueHeldMcpText insert without an error object", () => {
         text: "Hi",
         sendAtIso: "2026-11-23T14:00:00.000Z",
         db: db as never,
-        deps: { checkOptOut: vi.fn(async () => ({ ok: true, optedOut: false })) }
+        deps: { checkOptOut: vi.fn(async () => ({ ok: true as const, optedOut: false })) }
       })
     ).rejects.toThrow(/could not be queued: insert failed/);
   });

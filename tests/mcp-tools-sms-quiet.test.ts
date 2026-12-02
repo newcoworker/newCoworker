@@ -57,7 +57,7 @@ function mockDb() {
   return { from: vi.fn(() => ({ insert: insertMock })) };
 }
 
-const AUTH = { businessId: "b1" };
+const AUTH = { userId: "user-1", email: "owner@biz.com" };
 
 describe("send_sms with the MCP text quiet toggle ON", () => {
   beforeEach(() => {
