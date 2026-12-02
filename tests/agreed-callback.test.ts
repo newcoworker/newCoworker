@@ -520,6 +520,59 @@ describe("parseAgreedCallback brief 9 gaps", () => {
   });
 });
 
+describe("parseAgreedCallback NCPO fix brief (Dec 2)", () => {
+  it("takes the anchor from the agreement sentence, not a sign-off 'tonight'", () => {
+    // "Stay warm tonight!" and "Have a great evening tonight!" are
+    // sign-offs, not the callback: the agreement sentence says tomorrow.
+    const morning = parseAgreedCallback(
+      ["Tomorrow morning works, I'll call you then. Stay warm tonight!"],
+      NOW,
+      TZ
+    );
+    expect(morning?.dueAt).toBe("2026-11-24T16:00:00.000Z");
+    expect(morning?.agreedText).toBe("Tomorrow morning works, I'll call you then");
+    const afternoon = parseAgreedCallback(
+      ["Tomorrow afternoon works, I'll call you then. Have a great evening tonight!"],
+      NOW,
+      TZ
+    );
+    expect(afternoon?.dueAt).toBe("2026-11-24T21:00:00.000Z");
+    expect(afternoon?.agreedText).toBe("Tomorrow afternoon works, I'll call you then");
+  });
+
+  it("keeps a 'tomorrow at' anchor when a later sentence says 'tonight'", () => {
+    const parsed = parseAgreedCallback(
+      ["I'll call you tomorrow at 2 PM. Talk tonight if anything changes."],
+      NOW,
+      TZ
+    );
+    expect(parsed?.dueAt).toBe("2026-11-24T21:00:00.000Z");
+    expect(parsed?.agreedText).toBe("I'll call you tomorrow at 2 PM");
+  });
+
+  it("still maps a bare 'tonight' agreement to 18:00 today", () => {
+    expect(parseAgreedCallback(["Great, I'll call you tonight."], NOW, TZ)?.dueAt).toBe(
+      "2026-11-24T01:00:00.000Z"
+    );
+  });
+
+  it("falls back to the whole turn when the agreement sentence has no anchor", () => {
+    // The anchor lives in a sentence with no agreement phrase, so the
+    // agreement sentence has none and the whole turn is scanned.
+    const parsed = parseAgreedCallback(
+      ["I'll call you. Tomorrow at 2 PM works for me?"],
+      NOW,
+      TZ
+    );
+    expect(parsed?.dueAt).toBe("2026-11-24T21:00:00.000Z");
+  });
+
+  it("takes the anchor from a later agreement sentence when the first has none", () => {
+    const parsed = parseAgreedCallback(["I'll call you. Tomorrow morning works."], NOW, TZ);
+    expect(parsed?.dueAt).toBe("2026-11-24T16:00:00.000Z");
+  });
+});
+
 describe("recordAgreedCallback", () => {
   beforeEach(() => {
     vi.clearAllMocks();
