@@ -586,7 +586,9 @@ describe("smsBodyPhysicalPresenceClaim", () => {
     "James will drop by later today.",
     "I'll be there at 3pm.",
     "He is coming to your house.",
-    "I'm on my way!"
+    "I'm on my way!",
+    // The one bare phrase: nothing but a person waits outside.
+    "I'm waiting outside, come to the door."
   ])("claims a visit: %s", (body) => {
     expect(smsBodyPhysicalPresenceClaim(body)).toBe("physical_presence_claim");
   });
@@ -605,6 +607,8 @@ describe("smsBodyPhysicalPresenceClaim", () => {
     "The market is heading over $500k.",
     // The idiom is not a visit.
     "We fell head over heels for the new design.",
+    // A negation before the bare phrase breaks it, like the anchored ones.
+    "I'm not waiting outside, James will email the proposal.",
     "Someone from the team will follow up shortly."
   ])("makes no claim: %s", (body) => {
     expect(smsBodyPhysicalPresenceClaim(body)).toBeNull();
