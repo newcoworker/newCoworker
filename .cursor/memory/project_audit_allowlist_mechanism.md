@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: b59ec4b9-01b8-4bc1-8f5c-2729fd0f5600
-  modified: 2026-12-02T01:10:00.000Z
+  modified: 2026-12-02T07:30:00.000Z
 ---
 
 Since 2026-08-07 the audit workflow runs
@@ -121,17 +121,30 @@ not report them.
   `^8.23.0`. Root `happy-dom` already asks for `^8.21.0`, so `npm update
   ws` is enough there. `vps/voice-bridge` was already on `^8.23.0`. Do
   not allowlist it.
-- `tar` GHSA-25mm-r35j-6hgm (high, `>=7.5.22 <8.0.0`). The only forward
-  fix is tar 8, which removes Node.js streams. `pacote` pipes `tar.x()`
-  and `tar.c()`, and `node-gyp` pipelines into `tar.extract()`, both in
-  the zapier CLI dev tree. The override is the exact pin `7.5.21`, the
-  last 7.x outside that range and still the GHSA-r292 floor. Do not
-  widen it back to `>=7.5.21` (that floated to 7.5.22). Do not allowlist
-  GHSA-25mm while 7.5.21 is installed: the advisory is gone from the
-  audit. Do not add an unpatched-release-watch row for tar 8. `npm view
-  tar version` is already 8.x, so the Monday watch would open an issue
-  asking for the bump this pin refuses. Later GitHub advisories that
-  cover all of `>=7.5.5 <8` (GHSA-4pf9-5fpx-xmr6, GHSA-3wwj-8j6r-q339)
-  were not in the npm audit database on 2026-12-02. Allowlist those only
-  once npm audit reports them. The stale-entry ratchet fails an entry
-  npm does not report.
+- `tar` GHSA-25mm-r35j-6hgm (high, `>=7.5.22 <8.0.0`) was cleared that
+  morning by the exact pin `7.5.21`. That pin does not survive the later
+  note the same day: npm audit then reported 13 high advisories that all
+  include 7.5.21. Do not restore `7.5.21`.
+
+**Cleared 2026-12-02 (tar 8.0.2):** `audit (zapier)` failed on 13 high
+advisories against tar 7.5.21. They were published 2026-12-02 00:54 to
+01:45 UTC, before #2374's commit at 06:24 UTC, and were not in the npm
+audit database when that PR's audit ran. A direct `tar` install confirms
+the floor: 7.5.21, 7.5.24, 8.0.0, and 8.0.1 still fail high+. 8.0.2,
+8.0.3, 8.0.4, and 8.0.5 are clean. 8.0.2 is the lowest clean release.
+Eleven of the thirteen are fixed in 8.0.0 (GHSA-mhqm-9wj8-w7r4,
+GHSA-jmj2-9c5q-vw73, GHSA-hqgx-p3r3-2cfg, GHSA-gvrf-jx37-rjv5,
+GHSA-4pf9-5fpx-xmr6, GHSA-3wwj-8j6r-q339, GHSA-wpwg-r92p-fjjh,
+GHSA-rgjp-p5j7-w36x, GHSA-qv2w-fc3h-pm27, GHSA-mpg7-vg3p-wc3m,
+GHSA-ffhw-4r4q-5cwv). GHSA-ph3c-p786-j4rp is fixed in 7.5.24, which
+does not clear the rest. GHSA-25mm-r35j-6hgm (`>=7.5.22 <8.0.0`) is
+also gone at 8.0.0. GHSA-7c32-79xj-j3jp (path-reservation memory) is
+fixed in 8.0.2. No other lockfile resolves
+tar. The zapier override is the exact pin `8.0.2`. Do not allowlist
+them. Do not add an unpatched-release-watch row: `npm view tar version`
+is already 8.0.5, and a row asking for that bump is not what the audit
+requires. tar 8 removes Node.js streams (`tar.x()` returns a promise).
+`pacote` 21 pipes `tar.x()`, and `node-gyp` 12 pipelines into
+`tar.extract()`. Those calls are yeoman generator install (`fly-import`)
+and node-gyp header download, not `zapier validate` or the integration
+tests. Do not drop back to 7.5.21.
