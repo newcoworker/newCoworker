@@ -39,12 +39,12 @@ import type { createSupabaseServiceClient } from "@/lib/supabase/server";
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
 /** The hold window, lead local: 9:00 AM to 8:00 PM. */
-export const MCP_TEXT_QUIET_START_HOUR = 9;
-export const MCP_TEXT_QUIET_END_HOUR = 20;
+const MCP_TEXT_QUIET_START_HOUR = 9;
+const MCP_TEXT_QUIET_END_HOUR = 20;
 /** How far ahead a booking may start and still be the one an MCP text is about. */
-export const MCP_TEXT_DUPLICATE_BOOKING_HORIZON_HOURS = 48;
+const MCP_TEXT_DUPLICATE_BOOKING_HORIZON_HOURS = 48;
 /** Who queued a held MCP text, so the dashboard queue can tell it apart. */
-export const MCP_TEXT_QUIET_CREATED_BY = "mcp";
+const MCP_TEXT_QUIET_CREATED_BY = "mcp";
 
 export type McpTextQuietDecision =
   | { action: "send" }
@@ -92,7 +92,7 @@ export function isValidIanaZone(timeZone: string): boolean {
  * a failed send. Also returns the contact email when the row has one, so
  * the booking lookup can match on email as well as phone.
  */
-export async function resolveLeadZone(
+async function resolveLeadZone(
   businessId: string,
   phoneE164: string,
   db: SupabaseClient,
