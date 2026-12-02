@@ -4,6 +4,8 @@ import { BusinessProfileForm } from "@/components/dashboard/BusinessProfileForm"
 import { DialHeadroomCard } from "@/components/dashboard/DialHeadroomCard";
 import { LeadFollowUpCard } from "@/components/dashboard/LeadFollowUpCard";
 import { getBusinessConfig } from "@/lib/db/configs";
+import { McpTextQuietToggle } from "@/components/dashboard/McpTextQuietToggle";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
   HQ_QUESTIONNAIRE_PATH,
   HQ_QUIET_HOURS,
@@ -27,6 +29,23 @@ export default async function BusinessSettingsPage() {
   const { business, isOwner } = await loadSettingsContext();
   const telnyxSettings = business ? await getBusinessTelnyxSettings(business.id) : null;
   const config = business ? await getBusinessConfig(business.id) : null;
+  // Separate from the settings-context read: a missing column (a preview
+  // running before migration 20261202093654) must not blank this page.
+  // Unreadable means the column default, which is off.
+  let mcpTextQuietEnabled = false;
+  if (business) {
+    const client = await createSupabaseServiceClient();
+    const { data: flagRow, error: flagError } = await client
+      .from("businesses")
+      .select("mcp_sms_quiet_hours_enabled")
+      .eq("id", business.id)
+      .maybeSingle();
+    if (!flagError && flagRow) {
+      mcpTextQuietEnabled =
+        (flagRow as { mcp_sms_quiet_hours_enabled?: boolean | null })
+          .mcp_sms_quiet_hours_enabled === true;
+    }
+  }
   const savedCadence = parseLeadFollowUpCadence(config?.lead_follow_up_cadence);
   const isHq = business?.id === HQ_BUSINESS_ID;
   const hqSchedule = isHq ? hqDecayCadence() : null;
@@ -76,6 +95,10 @@ export default async function BusinessSettingsPage() {
             savedCadence?.quietHours.noSendAfter ?? (isHq ? HQ_QUIET_HOURS.noSendAfter : "20:00")
           }
         />
+      )}
+
+      {business && (
+        <McpTextQuietToggle businessId={business.id} initialEnabled={mcpTextQuietEnabled} />
       )}
 
       {business && (
