@@ -199,12 +199,22 @@ const CONFIRMATION_WORDS =
  * reminder flow does not know about, so it is never a reminder duplicate. */
 const RESCHEDULE_WORDS =
   /\b(moved|rescheduled|changed|cancelled|canceled)\b|\bnew time\b/i;
+/** A question or an offer of a new booking: the text asks for or offers a
+ * booking the reminder flow does not know about, so it is never a reminder
+ * duplicate. "book a" is word-bounded, so "book an appointment" does not
+ * match it; "reschedule" is listed even though RESCHEDULE_WORDS already
+ * catches "rescheduled", because the bare verb is an offer too. */
+const NEW_BOOKING_WORDS =
+  /\b(book another|book a|schedule another|new appointment|reschedule)\b/i;
 
 export function looksLikeBookingConfirmation(text: string): boolean {
   const body = text.toLowerCase();
   // A reschedule, change, or cancel is new information, never a duplicate
   // of the reminder the flow will send for the old time.
   if (RESCHEDULE_WORDS.test(body)) return false;
+  // A question asks for something, and an offer of a new booking is not a
+  // confirmation of the existing one, so neither is a reminder duplicate.
+  if (body.includes("?") || NEW_BOOKING_WORDS.test(body)) return false;
   if (CONFIRMATION_WORDS.test(body)) return true;
   // A bare time plus a call or visit word is a confirmation in practice
   // ("your call is at 10:30 AM"), while a time alone is not.
