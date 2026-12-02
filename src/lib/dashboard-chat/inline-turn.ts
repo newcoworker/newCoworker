@@ -1412,6 +1412,24 @@ export async function runInlineChatTurn(
       fallback = parts.join("\n\n");
     }
   }
+  // A turn that created flow drafts must state the trigger, steps and
+  // send times in the reply itself, even when the model wrote a
+  // non-empty wrap-up: the deterministic summary used to run only in
+  // the empty-reply fallback above, so a model reply never carried it
+  // (BA Fitness, Nov 21 2026: Brett asked what a draft sends and
+  // when). Append each draft's summary once, only when the reply does
+  // not already carry it. The fallback above already includes it when
+  // it built the reply, so the check keeps a single copy there too.
+  // Fallback is never empty here when a flow draft exists: the empty
+  // case with drafts always took the fallback branch, which states the
+  // draft, so the join below never leads with a blank line.
+  const flowDrafts = drafts.filter((d) => d.kind === "aiflow");
+  for (const draft of flowDrafts) {
+    const summary = describeAiFlowDraft(draft.definition);
+    if (!fallback.includes(summary)) {
+      fallback = `${fallback}\n\n${summary}`;
+    }
+  }
   let knownContactPhones: string[] = [];
   if (args.coworkerDid && replyMightNameATestNumber(fallback)) {
     try {

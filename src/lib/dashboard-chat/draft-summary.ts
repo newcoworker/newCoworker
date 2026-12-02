@@ -23,9 +23,21 @@ function formatHhmm(hhmm: string): string {
 
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
+/** Plain label for a template var the owner never sees raw. */
+function plainLabelForVar(name: string): string {
+  if (name === "lead_first_name") return "the lead";
+  if (name === "lead_phone") return "the lead's phone";
+  return name.replace(/_/g, " ");
+}
+
+/** Replace {{var}} placeholders with plain labels so the owner never sees raw template syntax. */
+function withoutPlaceholders(text: string): string {
+  return text.replace(/\{\{([^{}]+)\}\}/g, (_match, name: string) => plainLabelForVar(name.trim()));
+}
+
 /** Shorten a step body to one line for the summary. */
 function snippet(text: string, max = 80): string {
-  const oneLine = text.replace(/\s+/g, " ").trim();
+  const oneLine = withoutPlaceholders(text).replace(/\s+/g, " ").trim();
   return oneLine.length > max ? `${oneLine.slice(0, max)}...` : oneLine;
 }
 
@@ -76,14 +88,14 @@ function describeStep(step: FlowStep, depth = 0): string {
     case "send_sms": {
       const to =
         step.to ?? step.toAgentName ?? (step.replyToGroup ? "the group thread" : "the lead");
-      return `${indent}Send a text to ${to}: "${snippet(step.body)}"`;
+      return `${indent}Send a text to ${withoutPlaceholders(to)}: "${snippet(step.body)}"`;
     }
     case "send_whatsapp": {
       const to = step.to ?? step.toAgentName ?? "the lead";
-      return `${indent}Send a WhatsApp message to ${to}: "${snippet(step.body)}"`;
+      return `${indent}Send a WhatsApp message to ${withoutPlaceholders(to)}: "${snippet(step.body)}"`;
     }
     case "send_email":
-      return `${indent}Send an email to ${step.to}: "${snippet(step.subject)}"`;
+      return `${indent}Send an email to ${withoutPlaceholders(step.to)}: "${snippet(step.subject)}"`;
     case "notify_owner":
       return `${indent}Notify the owner: "${snippet(step.message)}"`;
     case "notify_lead_owner":
@@ -102,7 +114,7 @@ function describeStep(step: FlowStep, depth = 0): string {
     case "follow_up_cadence":
       return `${indent}Run the follow-up cadence${step.source === "inline" ? " (inline schedule)" : " (business schedule)"}.`;
     case "place_ai_call":
-      return `${indent}Call {{${step.toVar}}} (AI call).`;
+      return `${indent}Call ${withoutPlaceholders(`{{${step.toVar}}}`)} (AI call).`;
     case "check_calendar":
       return `${indent}Check the calendar for an existing booking.`;
     case "approval_gate":
@@ -129,13 +141,52 @@ function describeStep(step: FlowStep, depth = 0): string {
 }
 
 /**
+ * One send-window line per step or flow window that carries one: a
+ * send_sms quietHours window (texts go out outside it), a place_ai_call
+ * callWindow, and the flow-level timeWindow. Branch arms are walked too,
+ * so a windowed step nested in an arm is still stated.
+ */
+function collectSendWindows(definition: AiFlowDefinition): string[] {
+  const lines: string[] = [];
+  if (definition.timeWindow) {
+    const w = definition.timeWindow;
+    lines.push(
+      `Messages only go out between ${formatHhmm(w.start)} and ${formatHhmm(w.end)} ${w.timezone}.`
+    );
+  }
+  const walk = (steps: FlowStep[]): void => {
+    for (const step of steps) {
+      if (step.type === "send_sms" && step.quietHours) {
+        const q = step.quietHours;
+        lines.push(
+          `Texts only go out between ${formatHhmm(q.resumeAt)} and ${formatHhmm(q.noSendAfter)} ${q.timezone}.`
+        );
+      } else if (step.type === "place_ai_call" && step.callWindow) {
+        const w = step.callWindow;
+        lines.push(
+          `Calls only go out between ${formatHhmm(w.start)} and ${formatHhmm(w.end)} ${w.timezone}.`
+        );
+      } else if (step.type === "branch") {
+        for (const arm of step.branches) walk(arm.steps);
+        walk(step.else);
+      }
+    }
+  };
+  walk(definition.steps);
+  return lines;
+}
+
+/**
  * Trigger, each step in order, and the send times, from the definition.
- * One line per step; branch arms list their nested steps indented.
+ * One line per step; branch arms list their nested steps indented. Any
+ * send window (step quietHours, call window, flow window) gets its own
+ * line after the steps, in 12-hour times with the zone.
  */
 export function describeAiFlowDraft(definition: AiFlowDefinition): string {
   const lines = [`Trigger: ${describeTrigger(definition)}`, "Steps:"];
   definition.steps.forEach((step, index) => {
     lines.push(`${index + 1}. ${describeStep(step)}`);
   });
+  lines.push(...collectSendWindows(definition));
   return lines.join("\n");
 }
