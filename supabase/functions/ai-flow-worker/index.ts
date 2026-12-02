@@ -389,7 +389,7 @@ import {
   FIRST_TOUCH_DEFER_REASON,
   firstTouchWindowDecision
 } from "../_shared/ai_flows/quiet_hours.ts";
-import { runHasFirstTouch } from "../_shared/ai_flows/first_touch.ts";
+import { firstTouchGateApplies, runHasFirstTouch } from "../_shared/ai_flows/first_touch.ts";
 import {
   capacityRetryCountVar,
   capacityRetryPlan
@@ -4670,11 +4670,18 @@ async function runStep(
       }
     }
   }
-  // Platform default first-touch window (9 AM to 8 PM lead local): the first
-  // outbound text / first outbound AI call of a run holds to 9 AM when the
-  // lead's local time is before 9 AM or after 8 PM, unless the step carries
-  // a stricter window of its own (a step window fully inside 9-8 governs on
-  // its own; a looser one is narrowed for the first touch only). Owner and
+  // Platform default first-touch window (9 AM to 8 PM lead local), scoped to
+  // cold outreach: only a run whose trigger is a new-lead intake (webhook /
+  // contact_created) holds its first outbound text / first outbound AI call
+  // to 9 AM when the lead's local time is before 9 AM or after 8 PM, unless
+  // the step carries a stricter window of its own (a step window fully inside
+  // 9-8 governs on its own; a looser one is narrowed for the first touch
+  // only). Inbound-triggered replies and booking/reminder-triggered flows
+  // (calendar) are exempt: those sends are transactional (a BA Fitness
+  // appointment reminder, a KYP pre-call reminder, a VFM booking follow-up
+  // confirmation, a reply to an inbound text/call), and the gate must never
+  // delay them. A run whose trigger type cannot classify (no channel, e.g.
+  // the sms-inbound hook stores none) fails open the same way. Owner and
   // staff alerts are exempt by construction (they are not send_sms or
   // place_ai_call steps), and internal teammate texts are exempt (they are
   // staff notifications, not a first touch on the lead). The zone is the
@@ -4683,7 +4690,10 @@ async function runStep(
   // (the planner resolves it to a plain phone), so it gates like a lead
   // text; that only delays it, it never sends early, and the flow window
   // has the same limitation.
-  if (step.type === "send_sms" || step.type === "place_ai_call") {
+  if (
+    firstTouchGateApplies(scope.trigger) &&
+    (step.type === "send_sms" || step.type === "place_ai_call")
+  ) {
     const internalSend =
       step.type === "send_sms" &&
       (Boolean(step.toAgentName) ||

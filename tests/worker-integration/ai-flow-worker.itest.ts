@@ -479,22 +479,6 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     return recipientQuietHoursIn("America/Los_Angeles");
   }
 
-  /**
-   * Current hour (0-23) in a zone, for time-aware expectations: the platform
-   * default first-touch window (9 AM to 8 PM lead local) makes a first
-   * send's outcome depend on the deciding clock's hour, so a test that pins
-   * the outcome must branch on it instead of assuming a send.
-   */
-  function hourInZoneNow(timeZone: string): number {
-    return Number(
-      new Intl.DateTimeFormat("en-US", {
-        timeZone,
-        hour: "numeric",
-        hourCycle: "h23"
-      }).format(new Date())
-    );
-  }
-
   async function outboundTo(biz: string): Promise<string[]> {
     const { data, error } = await db
       .from("sms_outbound_log")
@@ -541,31 +525,18 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     // The new phone has no stored zone, so quiet hours fall through to the
     // business clock (New York, outside the window) instead of deferring on
     // the first phone's Los Angeles clock. The platform default first-touch
-    // window (9-8 lead local) now also gates this first send on the business
-    // clock: it goes out when New York is inside 9-8, and defers with
-    // first_touch_window when it is outside. Either outcome proves the
-    // business clock decided: on the Los Angeles clock the step's own gate
-    // would have deferred with sms_quiet_hours.
-    const nyHour = hourInZoneNow("America/New_York");
-    if (nyHour >= 9 && nyHour < 20) {
-      expect(run.status).toBe("done");
-      const steps = await getSteps(db, runId);
-      expect(steps.map((s) => [s.step_type, s.status])).toEqual([
-        ["extract_text", "done"],
-        ["send_sms", "done"]
-      ]);
-      expect(await outboundTo(biz)).toEqual([LEAD]);
-    } else {
-      expect(run.status).toBe("queued");
-      expect(run.earliest_claim_at).not.toBeNull();
-      const steps = await getSteps(db, runId);
-      expect(steps.map((s) => [s.step_type, s.status])).toEqual([
-        ["extract_text", "done"],
-        ["send_sms", "pending"]
-      ]);
-      expect((steps[1].result as { reason?: string }).reason).toBe("first_touch_window");
-      expect(await outboundTo(biz)).toEqual([]);
-    }
+    // window does not gate this first send: an sms-triggered run is not
+    // cold outreach, so the step's own quiet-hours gate decides on the
+    // business clock and the send goes out. That still proves the business
+    // clock decided: on the Los Angeles clock the step's own gate would have
+    // deferred with sms_quiet_hours.
+    expect(run.status).toBe("done");
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([
+      ["extract_text", "done"],
+      ["send_sms", "done"]
+    ]);
+    expect(await outboundTo(biz)).toEqual([LEAD]);
   });
 
   it("does not borrow the clock of a send_sms toRef contact when a phone key exists", async () => {
@@ -612,31 +583,19 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     expect(run.context.vars?.lead_phone).toBe(LEAD);
     // The phone key names the recipient, so the toRef contact's Los Angeles
     // clock must not decide quiet hours; the business clock does, and the
-    // send goes out to the toRef contact when New York is inside the
-    // platform default first-touch window (9-8 lead local). Outside 9-8 the
-    // first touch defers with first_touch_window instead. Either outcome
-    // proves the business clock decided: on the Los Angeles clock the step's
-    // own gate would have deferred with sms_quiet_hours.
-    const nyHour = hourInZoneNow("America/New_York");
-    if (nyHour >= 9 && nyHour < 20) {
-      expect(run.status).toBe("done");
-      const steps = await getSteps(db, runId);
-      expect(steps.map((s) => [s.step_type, s.status])).toEqual([
-        ["extract_text", "done"],
-        ["send_sms", "done"]
-      ]);
-      expect(await outboundTo(biz)).toEqual([OTHER]);
-    } else {
-      expect(run.status).toBe("queued");
-      expect(run.earliest_claim_at).not.toBeNull();
-      const steps = await getSteps(db, runId);
-      expect(steps.map((s) => [s.step_type, s.status])).toEqual([
-        ["extract_text", "done"],
-        ["send_sms", "pending"]
-      ]);
-      expect((steps[1].result as { reason?: string }).reason).toBe("first_touch_window");
-      expect(await outboundTo(biz)).toEqual([]);
-    }
+    // send goes out to the toRef contact. The platform default first-touch
+    // window does not gate this first send: an sms-triggered run is not
+    // cold outreach, so the step's own quiet-hours gate decides on the
+    // business clock. That still proves the business clock decided: on the
+    // Los Angeles clock the step's own gate would have deferred with
+    // sms_quiet_hours.
+    expect(run.status).toBe("done");
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([
+      ["extract_text", "done"],
+      ["send_sms", "done"]
+    ]);
+    expect(await outboundTo(biz)).toEqual([OTHER]);
   });
 
   it("a sentinel lead_phone does not clear the trigger sender's zone", async () => {

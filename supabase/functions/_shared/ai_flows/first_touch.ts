@@ -26,6 +26,37 @@ export type FirstTouchSupabase = {
   from(table: string): { select(columns: string): FirstTouchQuery };
 };
 
+/**
+ * Trigger channels whose runs are cold outreach: the run's first text/call
+ * is a first contact with a new lead, so the platform default first-touch
+ * window (9 AM to 8 PM lead local) applies to it.
+ *
+ *   - webhook: an external lead source posted a new lead (Meta Lead Ads via
+ *     a Zapier/Make bridge, ...).
+ *   - contact_created: a new contact landed (dashboard, CSV/lead import, or
+ *     a flow's upsert_customer step).
+ *
+ * Every other trigger type is NOT cold outreach: an inbound reply (sms /
+ * email / tenant_email / inbound_call_completed), a booking or reminder
+ * (calendar), a schedule sweep, a manual run, a birthday greeting, or a
+ * contact-event follow-up is a reply or a transactional send to someone
+ * already in the system, so the gate must not delay it. A trigger that
+ * carries no channel (the telnyx-sms-inbound hook stores none) or an
+ * unknown one FAILS OPEN (no gate): the gate is a courtesy window for
+ * cold outreach, never a reason to strand a send we cannot classify.
+ */
+export const FIRST_TOUCH_COLD_OUTREACH_CHANNELS: readonly string[] = [
+  "webhook",
+  "contact_created"
+];
+
+export function firstTouchGateApplies(
+  trigger: { channel?: unknown } | null | undefined
+): boolean {
+  if (!trigger || typeof trigger.channel !== "string") return false;
+  return FIRST_TOUCH_COLD_OUTREACH_CHANNELS.includes(trigger.channel);
+}
+
 export async function runHasFirstTouch(
   db: FirstTouchSupabase,
   runId: string,
