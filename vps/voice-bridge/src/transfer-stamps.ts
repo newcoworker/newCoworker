@@ -13,28 +13,23 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 /**
  * Stamp `transfer_initiated: true` on the handoff session context so
  * telnyx-voice-call-end derives the "transferred" outcome at hangup even if
- * the direct run resume below never landed. Read-modify-write is fine here:
- * the bridge is the only writer of this flag, once, on its own session.
+ * the direct run resume below never landed. Uses the atomic
+ * `voice_session_context_merge` RPC, like the other stamps on this shared
+ * row (machine_detected, voicemail_spoken, silence_hangup, transfer_failed):
+ * a read-modify-write here could overwrite a stamp that landed between the
+ * select and the update, and call-end reads those stamps to pick the outcome
+ * and reason. Never throws: logs the RPC error and returns.
  */
 export async function stampTransferInitiated(
   supabase: SupabaseClient,
   callControlId: string
 ): Promise<void> {
   try {
-    const { data } = await supabase
-      .from("voice_handoff_sessions")
-      .select("context")
-      .eq("call_control_id", callControlId)
-      .maybeSingle();
-    const ctx =
-      (data as { context?: Record<string, unknown> } | null)?.context &&
-      typeof (data as { context?: unknown }).context === "object"
-        ? ((data as { context: Record<string, unknown> }).context)
-        : {};
-    await supabase
-      .from("voice_handoff_sessions")
-      .update({ context: { ...ctx, transfer_initiated: true } })
-      .eq("call_control_id", callControlId);
+    const { error } = await supabase.rpc("voice_session_context_merge", {
+      p_call_control_id: callControlId,
+      p_patch: { transfer_initiated: true }
+    });
+    if (error) console.error("voice-bridge: transfer_initiated stamp failed", error);
   } catch (err) {
     console.error("voice-bridge: transfer_initiated stamp failed", err);
   }
