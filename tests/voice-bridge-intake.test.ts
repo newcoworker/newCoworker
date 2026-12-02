@@ -604,7 +604,7 @@ describe("composeIntakeLeadSms", () => {
     expect(text).toContain("Lead type: Buyer");
   });
 
-  it("prints Lead type Unknown and no Address line when the run vars are empty", () => {
+  it("omits the Lead type line and the Address line when the run vars are empty", () => {
     const text = composeIntakeLeadSms({
       businessName: "Acme",
       lead: { name: "Sam" },
@@ -612,7 +612,7 @@ describe("composeIntakeLeadSms", () => {
       maxChars: 3000,
       runVars: {}
     });
-    expect(text.startsWith("Lead type: Unknown\n")).toBe(true);
+    expect(text).not.toContain("Lead type:");
     expect(text.split("\n").some((line) => /^address\s*:/i.test(line))).toBe(false);
   });
 
@@ -796,7 +796,7 @@ describe("composeIntakeLeadSms", () => {
       maxChars: 3000,
       runVars: {}
     });
-    expect(text).toContain("Lead type: Unknown");
+    expect(text).not.toContain("Lead type:");
     const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
     expect(digest).not.toContain("Lead type:");
     expect(digest).toContain("They said: I want to sell my house.");
