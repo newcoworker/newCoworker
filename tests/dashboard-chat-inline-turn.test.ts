@@ -2903,3 +2903,71 @@ describe("ownerMessageAsksToBookOrConfirmSlot", () => {
     expect(ownerMessageAsksToBookOrConfirmSlot(message)).toBe(expected);
   });
 });
+
+describe("runInlineChatTurn, flow draft summaries survive the availability guard (brief 21)", () => {
+  // The summary carries a 9:00 AM send time (schedule trigger) and a
+  // "booked" goal line, exactly the clocks and wording the guard reads
+  // as a slot claim when they sit in the reply it guards.
+  const SUMMARY_DEFINITION = parseAiFlowDefinition({
+    version: 1,
+    trigger: {
+      channel: "schedule",
+      time: "09:00",
+      timezone: "America/Phoenix",
+      daysOfWeek: [1, 2, 3, 4, 5]
+    },
+    steps: [{ id: "s1", type: "goal", label: "Booked", events: [{ kind: "appointment_booked" }] }]
+  });
+
+  function draftTurn(wrapUp: string) {
+    const compileFlow = vi.fn(async () => ({
+      ok: true as const,
+      definition: SUMMARY_DEFINITION,
+      warnings: [] as string[]
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("create_aiflow", { description: "follow up after booking" }))
+      .mockResolvedValueOnce(textStep(wrapUp));
+    return runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] book Sam at 2pm and set up a follow-up flow" }),
+      { chatStep, compileFlow }
+    );
+  }
+
+  it("keeps the full draft summary when the guard rewrites the model text", async () => {
+    const summary = describeAiFlowDraft(SUMMARY_DEFINITION);
+    expect(summary).toContain("9:00 AM");
+    expect(summary).toContain("booked");
+    const res = await draftTurn("Sam is booked for 2pm.");
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    // The guard rewrote the model text (the slot claim is unverified).
+    expect(res.content).not.toContain("Sam is booked for 2pm");
+    expect(res.content).toContain("booking page");
+    // The deterministic summary survives the rewrite, in full.
+    expect(res.content).toContain(summary);
+  });
+
+  it("a guard rewrite yields guard text plus the summary, once", async () => {
+    const summary = describeAiFlowDraft(SUMMARY_DEFINITION);
+    const res = await draftTurn("Sam is booked for 2pm.");
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toContain("booking page");
+    expect(res.content).toContain(summary);
+    expect(res.content.split(summary).length - 1).toBe(1);
+  });
+
+  it("no draft: a guard rewrite behaves exactly as before", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep("Sam is booked for 2pm."));
+    const res = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] book Sam at 2pm" }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).not.toContain("Sam is booked for 2pm");
+    expect(res.content).toContain("booking page");
+  });
+});

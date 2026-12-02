@@ -1464,6 +1464,64 @@ describe("describeAiFlowDraft call and voice steps (brief 20)", () => {
   });
 });
 
+describe("describeAiFlowDraft reach teammate pre-alert (brief 21)", () => {
+  function definitionWithStep(step: unknown): AiFlowDefinition {
+    return { version: 1, trigger: { channel: "manual" }, steps: [step] } as AiFlowDefinition;
+  }
+
+  it("renders place_ai_call reachTeammate preSmsTemplate inside the reach part", () => {
+    const summary = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "place_ai_call",
+        toVar: "lead_phone",
+        reachTeammate: {
+          refs: [
+            { source: "employee", id: "88888888-8888-4888-8888-888888888888", label: "Pat" }
+          ],
+          preSmsTemplate: "Lead calling: {{lead_name}}"
+        }
+      })
+    );
+    expect(summary).toContain("reach Pat");
+    expect(summary).toContain(
+      'each teammate is texted as their phone rings: "Lead calling: lead name"'
+    );
+  });
+
+  it("renders place_ai_call reachTeammate without preSmsTemplate exactly as before", () => {
+    const summary = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "place_ai_call",
+        toVar: "lead_phone",
+        reachTeammate: {
+          refs: [
+            { source: "employee", id: "88888888-8888-4888-8888-888888888888", label: "Pat" }
+          ],
+          ringSeconds: 20
+        }
+      })
+    );
+    expect(summary).toContain("1. Call the lead's phone (AI call) (reach Pat, 20s each).");
+    expect(summary).not.toContain("texted as their phone rings");
+  });
+
+  it("still renders place_ai_call transfer preSmsTemplate as a pre-alert", () => {
+    const summary = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "place_ai_call",
+        toVar: "lead_phone",
+        transfer: { toE164: "+14155550000", preSmsTemplate: "Transferring now." }
+      })
+    );
+    expect(summary).toContain(
+      '1. Call the lead\'s phone (AI call) (transfer to +14155550000) (pre-alert: "Transferring now.").'
+    );
+  });
+});
+
 describe("describeAiFlowDraft coverage edges (brief 20)", () => {
   function definitionWithStep(step: unknown): AiFlowDefinition {
     return { version: 1, trigger: { channel: "manual" }, steps: [step] } as AiFlowDefinition;
