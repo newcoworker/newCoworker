@@ -387,3 +387,136 @@ describe("parseInviteStart edge cases", () => {
     expect(inviteStartLocalText(msg, PHOENIX)).toBeNull();
   });
 });
+
+describe("parseInviteStart: a leading VTIMEZONE must not win the DTSTART", () => {
+  // A VTIMEZONE block carries its own DTSTART anchor (16010101T000000).
+  // parseDtstart must scope to the VEVENT, so an invite whose ICS opens
+  // with a VTIMEZONE renders the event start, never "1 Jan 1601 00:00".
+  const VTIMEZONE =
+    "BEGIN:VTIMEZONE\r\nTZID:Asia/Manila\r\nBEGIN:STANDARD\r\n" +
+    "DTSTART:16010101T000000\r\nTZOFFSETFROM:+0800\r\nTZOFFSETTO:+0800\r\n" +
+    "END:STANDARD\r\nEND:VTIMEZONE\r\n";
+  const vevent = (lines: string) =>
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" + VTIMEZONE + lines + "END:VCALENDAR";
+  const ics = (subject: string, icsText: string, bodyText = "See the attached invite.") => ({
+    subject,
+    bodyText,
+    icsText
+  });
+
+  it("ignores the VTIMEZONE DTSTART for a TZID event start", () => {
+    const parsed = parseInviteStart(
+      ics(
+        "Invitation: KYP strategy call",
+        vevent(
+          "BEGIN:VEVENT\r\nDTSTART;TZID=Asia/Manila:20261125T000000\r\n" +
+            "DTEND;TZID=Asia/Manila:20261125T003000\r\nSUMMARY:KYP strategy call\r\nEND:VEVENT\r\n"
+        )
+      )
+    );
+    expect(parsed?.status).toBe("parsed");
+    if (parsed?.status === "parsed") {
+      expect(parsed.startUtc.toISOString()).toBe("2026-11-24T16:00:00.000Z");
+      expect(parsed.zoneLabel).toBe("Asia/Manila");
+    }
+  });
+
+  it("ignores the VTIMEZONE DTSTART for a UTC event start", () => {
+    expect(
+      inviteStartLocalText(
+        ics(
+          "Invitation: KYP strategy call",
+          vevent(
+            "BEGIN:VEVENT\r\nDTSTART:20261125T000000Z\r\n" +
+              "DTEND:20261125T003000Z\r\nSUMMARY:KYP strategy call\r\nEND:VEVENT\r\n"
+          )
+        ),
+        PHOENIX
+      )
+    ).toBe("Invite: Tue Nov 24, 5:00 PM MST");
+  });
+
+  it("ignores the VTIMEZONE DTSTART for a floating event start", () => {
+    const parsed = parseInviteStart(
+      ics(
+        "Invitation: KYP strategy call",
+        vevent("BEGIN:VEVENT\r\nDTSTART:20261125T000000\r\nEND:VEVENT\r\n")
+      )
+    );
+    expect(parsed).toEqual({ status: "unparseable", raw: "25 Nov 2026 00:00" });
+  });
+
+  it("takes the first VEVENT when there are two", () => {
+    expect(
+      inviteStartLocalText(
+        ics(
+          "Invitation: KYP strategy call",
+          vevent(
+            "BEGIN:VEVENT\r\nDTSTART:20261125T000000Z\r\nEND:VEVENT\r\n" +
+              "BEGIN:VEVENT\r\nDTSTART:20261126T000000Z\r\nEND:VEVENT\r\n"
+          )
+        ),
+        PHOENIX
+      )
+    ).toBe("Invite: Tue Nov 24, 5:00 PM MST");
+  });
+
+  it("falls back to prose when there is no VEVENT", () => {
+    expect(
+      inviteStartLocalText(
+        {
+          subject: "Invitation: KYP strategy call",
+          bodyText: "When: Wed 25 Nov 2026 00:00 to 00:30 (GMT+8)",
+          icsText:
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" + VTIMEZONE + "END:VCALENDAR"
+        },
+        PHOENIX
+      )
+    ).toBe("Invite: Tue Nov 24, 9:00 AM MST");
+  });
+
+  it("reads a folded DTSTART inside the VEVENT", () => {
+    const parsed = parseInviteStart(
+      ics(
+        "Invitation: KYP strategy call",
+        vevent(
+          "BEGIN:VEVENT\r\nDTSTART;TZID=Asia/Manila:20261125T00\r\n 0000\r\n" +
+            "END:VEVENT\r\n"
+        )
+      )
+    );
+    expect(parsed?.status).toBe("parsed");
+    if (parsed?.status === "parsed") {
+      expect(parsed.startUtc.toISOString()).toBe("2026-11-24T16:00:00.000Z");
+    }
+  });
+
+  it("skips a RECURRENCE-ID-only VEVENT for the next one with a DTSTART", () => {
+    expect(
+      inviteStartLocalText(
+        ics(
+          "Invitation: KYP strategy call",
+          vevent(
+            "BEGIN:VEVENT\r\nRECURRENCE-ID;TZID=Asia/Manila:20261125T000000\r\n" +
+              "END:VEVENT\r\n" +
+              "BEGIN:VEVENT\r\nDTSTART;TZID=Asia/Manila:20261126T000000\r\nEND:VEVENT\r\n"
+          )
+        ),
+        PHOENIX
+      )
+    ).toBe("Invite: Wed Nov 25, 9:00 AM MST");
+  });
+
+  it("falls back to prose when the VEVENT has no DTSTART at all", () => {
+    expect(
+      inviteStartLocalText(
+        {
+          subject: "Invitation: KYP strategy call",
+          bodyText: "When: Wed 25 Nov 2026 00:00 to 00:30 (GMT+8)",
+          icsText: vevent("BEGIN:VEVENT\r\nSUMMARY:KYP strategy call\r\nEND:VEVENT\r\n")
+        },
+        PHOENIX
+      )
+    ).toBe("Invite: Tue Nov 24, 9:00 AM MST");
+  });
+});
