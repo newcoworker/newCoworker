@@ -41,6 +41,7 @@ import { logger } from "@/lib/logger";
 // missing it entirely.
 import { NO_EM_DASH_PROMPT_LINE } from "../../../supabase/functions/_shared/sms_prompt_lines";
 import {
+  claimSummaryInstructionFor,
   deliverWarmCallSummary,
   warmSummaryInstructionFor
 } from "@/lib/call-summaries/warm-delivery";
@@ -254,8 +255,12 @@ export async function summarizeCallTranscript(
   const configured = process.env.GEMINI_CALL_SUMMARY_MODEL?.trim();
   const model = configured?.length ? configured : CALL_SUMMARY_DEFAULT_MODEL;
   const callControlId = typeof row.call_control_id === "string" ? row.call_control_id : "";
+  // A claim callback is not a warm call and not an ordinary lead call: the
+  // caller was the partner's claim line, so its instruction wins over the
+  // warm one, which would frame the summary as two people on a call.
+  const claimInstruction = await claimSummaryInstructionFor(db, callControlId);
   const warmInstruction = await warmSummaryInstructionFor(db, callControlId);
-  const systemInstruction = warmInstruction ?? SYSTEM_INSTRUCTION;
+  const systemInstruction = claimInstruction ?? warmInstruction ?? SYSTEM_INSTRUCTION;
   const userText = `Call transcript:\n${clampTranscriptText(transcriptText)}`;
   const inputChars = systemInstruction.length + userText.length;
 

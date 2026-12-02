@@ -47,7 +47,8 @@ describe("callOutcomeLabel", () => {
     [CALL_REASON.NO_CALLEE_PHONE, "did not call: no usable phone number"],
     [CALL_REASON.CARRIER_CAPACITY, "could not call: all phone lines were busy"],
     [CALL_REASON.NUMBER_NOT_REACHABLE, "number not reachable"],
-    [CALL_REASON.WRONG_NUMBER, "reached the wrong person"]
+    [CALL_REASON.WRONG_NUMBER, "reached the wrong person"],
+    [CALL_REASON.SILENT, "no answer: nobody spoke"]
   ])("explains %s", (reason, expected) => {
     expect(callOutcomeLabel("not_placed", reason)).toBe(expected);
   });
