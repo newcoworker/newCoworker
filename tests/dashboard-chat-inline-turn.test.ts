@@ -38,10 +38,10 @@ import type { GeminiChatStepParams, GeminiChatStepResult } from "@/lib/gemini-ch
 import {
   CHAT_ATTACHMENT_MAX_TEXT_CHARS,
   buildAttachmentParts,
-  ownerMessageAsksToBookOrConfirmSlot,
   runInlineChatTurn,
   type InlineTurnAttachment
 } from "@/lib/dashboard-chat/inline-turn";
+import { ownerMessageAsksToBookOrConfirmSlot } from "@/lib/dashboard-chat/booking-ask";
 import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 
