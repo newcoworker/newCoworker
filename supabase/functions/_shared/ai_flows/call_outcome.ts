@@ -206,25 +206,55 @@ const WRONG_PERSON_OTHER_PATTERNS: RegExp[] = [
 const NOT_THE_RIGHT_PERSON = /\bnot the right person\b/g;
 
 /**
+ * Redirect cues: the caller is fetching the person ("let me get my
+ * husband", "I'll get him"), asking the AI to wait ("hold on", "one
+ * moment"), or naming the household member who can take the call ("my
+ * husband", "he is here"). Any of these anywhere in the turn means the
+ * caller is redirecting, not saying the call reached the wrong person.
+ * "He's/she's/he is/she is not" is a cue too: the "not" belongs to
+ * someone else, not the speaker.
+ */
+const NOT_THE_RIGHT_PERSON_REDIRECT_CUES: RegExp[] = [
+  /\blet me get\b/,
+  /\bi'?ll get\b/,
+  /\bhold on\b/,
+  /\bhang on\b/,
+  /\bone moment\b/,
+  /\bone sec(ond)?\b/,
+  /\b(he|she)( is|'?s) not\b/,
+  /\bmy (husband|wife|brother|son)\b/,
+  /\bis here\b/,
+  /\bis home\b/
+];
+
+/**
+ * What else in the same turn makes "not the right person" a wrong-person
+ * claim: the turn also says it is a wrong number or wrong person, says
+ * "you have" or "you called", or says nobody by that name is there.
+ */
+const NOT_THE_RIGHT_PERSON_WRONG_NUMBER_CLAIMS: RegExp[] = [
+  /\bwrong (number|person)\b/,
+  /\byou (have|called)\b/,
+  /\b(no one|nobody) by that name\b/
+];
+
+/**
  * True when a "not the right person" match is the caller saying the call
- * reached the wrong person, rather than saying they are the wrong person
- * to talk to. Gated like "wrong person": it never counts when it follows
- * "I'm"/"I am" or is followed by "to talk to", "to ask", "for that" or
- * "for this". It still counts when the turn also says it is a wrong
- * number ("you have the wrong number, I'm not the right person"), or
- * when the whole short turn is the claim ("Not the right person.").
+ * reached the wrong person. It counts only when the whole short turn is
+ * the claim ("Not the right person.") or the same turn also says it is a
+ * wrong number ("you have the wrong number, I'm not the right person",
+ * "you called earlier, I'm not the right person"). It never counts when
+ * the turn has a redirect cue: a live lead redirecting ("Not the right
+ * person, let me get my husband.", "He's not the right person, I'll get
+ * him.") must not flag the number.
  */
 function isNotTheRightPersonClaim(normalized: string): boolean {
   NOT_THE_RIGHT_PERSON.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = NOT_THE_RIGHT_PERSON.exec(normalized)) !== null) {
-    const before = normalized.slice(0, match.index);
-    const after = normalized.slice(match.index + match[0].length);
-    if (/\b(i'?m|i am)\s*$/.test(before)) continue;
-    if (/^\s*(to talk to|to ask|for that|for this)\b/.test(after)) continue;
-    return true;
-  }
-  return false;
+  if (NOT_THE_RIGHT_PERSON.exec(normalized) === null) return false;
+  if (NOT_THE_RIGHT_PERSON_REDIRECT_CUES.some((cue) => cue.test(normalized))) return false;
+  const whole = normalized.replace(/^[.,!?\s]+|[.,!?\s]+$/g, "");
+  if (whole === "not the right person") return true;
+  return NOT_THE_RIGHT_PERSON_WRONG_NUMBER_CLAIMS.some((cue) => cue.test(normalized));
 }
 
 /** True when one line of caller speech says this is the wrong number. */
