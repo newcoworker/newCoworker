@@ -6,6 +6,7 @@ import {
   calendarEventStartMs,
   calendarReminderHoldDecision,
   calendarReminderSendDecision,
+  dailyWindowsOverlap,
   firstTouchWindowDecision,
   formatInTimeZone,
   inDailyWindow,
@@ -13,6 +14,7 @@ import {
   offerRespondByMs,
   parseHHMM,
   smsQuietDecision,
+  timeWindowDecision,
   zonedCalendarDate,
   zonedClock
 } from "../supabase/functions/_shared/ai_flows/quiet_hours";
@@ -646,15 +648,215 @@ describe("firstTouchWindowDecision", () => {
     expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 14, 0) });
   });
 
-  it("an overnight step window falls back to the default", () => {
-    const d = firstTouchWindowDecision(torNov25(1, 22), TOR, { start: "20:00", end: "09:00" });
-    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 14, 0) });
+  it("an overnight step window with no 9-8 overlap governs on its own", () => {
+    // 8 PM-9 AM touches 9-8 at both boundaries but never overlaps it, so
+    // the tenant's window governs: 1:22 AM is inside it and sends, 2 PM
+    // resumes at its 8 PM open instead of 9 AM.
+    const overnight = { start: "20:00", end: "09:00" };
+    expect(firstTouchWindowDecision(torNov25(1, 22), TOR, overnight)).toEqual({ allowed: true });
+    expect(firstTouchWindowDecision(torNov25(14, 0), TOR, overnight)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 1, 0)
+    });
   });
 
   it("a step window ending after 8 PM is narrowed for the first touch only", () => {
     // 10:00-22:00 starts inside 9-8 but ends after it, so the default
-    // narrows it: 1:22 AM defers to 9:00 AM.
+    // narrows it to the intersection. The resume is the later open
+    // (10 AM), not 9 AM: at 9 AM the step window is still closed, so a
+    // 9 AM resume would be pushed straight back to 10 AM by the step's
+    // own gate.
     const d = firstTouchWindowDecision(torNov25(1, 22), TOR, { start: "10:00", end: "22:00" });
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 15, 0) });
+  });
+
+  it("a disjoint step window governs: 8:30-10 PM sends at 9 PM, parks to 8:30 PM at 2 PM", () => {
+    const evening = { start: "20:30", end: "22:00" };
+    // Inside the tenant's window the first touch sends, even though the
+    // 9-8 default is closed.
+    expect(firstTouchWindowDecision(torNov25(21, 0), TOR, evening)).toEqual({ allowed: true });
+    // Outside it the run resumes at the step window's open, not 9 AM.
+    expect(firstTouchWindowDecision(torNov25(14, 0), TOR, evening)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 1, 30)
+    });
+    // At the window's close the next open is tomorrow evening.
+    expect(firstTouchWindowDecision(torNov25(22, 0), TOR, evening)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 27, 1, 30)
+    });
+  });
+
+  it("an overnight disjoint step window governs: 10 PM-6 AM sends at 11 PM and 5 AM", () => {
+    const overnight = { start: "22:00", end: "06:00" };
+    expect(firstTouchWindowDecision(torNov25(23, 0), TOR, overnight)).toEqual({ allowed: true });
+    // 5 AM next day is still inside the overnight window.
+    expect(firstTouchWindowDecision(Date.UTC(2026, 10, 26, 10, 0), TOR, overnight)).toEqual({
+      allowed: true
+    });
+    // Outside it the run resumes at the window's 10 PM open, not 9 AM.
+    expect(firstTouchWindowDecision(torNov25(14, 0), TOR, overnight)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 3, 0)
+    });
+    expect(firstTouchWindowDecision(torNov25(7, 0), TOR, overnight)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 3, 0)
+    });
+  });
+
+  it("a resume the step window would push back falls through to the step window", () => {
+    // 6-10 PM overlaps 9-8, so the default narrows it, but the default's
+    // 9 AM resume falls outside the step window: the run resumes at the
+    // step window's open (6 PM next day), not 9 AM.
+    expect(firstTouchWindowDecision(torNov25(21, 0), TOR, { start: "18:00", end: "22:00" })).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 23, 0)
+    });
+  });
+
+  it("a zero-length step window falls back to the default", () => {
+    const d = firstTouchWindowDecision(torNov25(1, 22), TOR, { start: "10:00", end: "10:00" });
     expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 14, 0) });
+  });
+});
+
+describe("dailyWindowsOverlap", () => {
+  it("overlapping daytime windows overlap", () => {
+    expect(dailyWindowsOverlap(540, 1200, 510, 1320)).toBe(true);
+    expect(dailyWindowsOverlap(540, 1200, 600, 700)).toBe(true);
+  });
+
+  it("disjoint daytime windows do not overlap", () => {
+    expect(dailyWindowsOverlap(540, 1200, 1230, 1320)).toBe(false);
+    expect(dailyWindowsOverlap(1230, 1320, 540, 1200)).toBe(false);
+  });
+
+  it("windows that only touch at a boundary do not overlap", () => {
+    expect(dailyWindowsOverlap(1200, 540, 540, 1200)).toBe(false);
+    expect(dailyWindowsOverlap(540, 1200, 1200, 1320)).toBe(false);
+  });
+
+  it("overnight windows overlap where their spans meet", () => {
+    expect(dailyWindowsOverlap(1320, 360, 0, 600)).toBe(true);
+    expect(dailyWindowsOverlap(540, 1200, 1140, 600)).toBe(true);
+    expect(dailyWindowsOverlap(1200, 360, 540, 1200)).toBe(false);
+  });
+
+  it("a zero-length window overlaps nothing", () => {
+    expect(dailyWindowsOverlap(600, 600, 540, 1200)).toBe(false);
+    expect(dailyWindowsOverlap(540, 1200, 600, 600)).toBe(false);
+  });
+});
+
+describe("disjoint step window: the two-hop sequence terminates in a send", () => {
+  const TOR = "America/Toronto";
+  function torNov25(hour: number, minute: number): number {
+    return Date.UTC(2026, 10, 25, hour + 5, minute, 0);
+  }
+
+  type Hop = { gate: "step" | "first-touch"; resumeAtMs: number };
+
+  /**
+   * Simulate the worker's two-gate sequence for one send_sms step: the
+   * step's own quiet-hours gate first, then the first-touch gate. Each hop
+   * advances `now` to the deferring gate's resume; the run sends when both
+   * gates allow. Bounded so a looping pair of windows fails the test
+   * (sentAtMs null) instead of hanging it.
+   */
+  function simulateSmsFirstTouch(
+    startMs: number,
+    quietHours: { noSendAfter: string; resumeAt: string },
+    maxHops = 6
+  ): { hops: Hop[]; sentAtMs: number | null } {
+    const stepWindow = { start: quietHours.resumeAt, end: quietHours.noSendAfter };
+    let now = startMs;
+    const hops: Hop[] = [];
+    for (let i = 0; i < maxHops; i++) {
+      const step = smsQuietDecision(now, {
+        timezone: TOR,
+        noSendAfter: quietHours.noSendAfter,
+        resumeAt: quietHours.resumeAt
+      });
+      if (!step.allowed) {
+        hops.push({ gate: "step", resumeAtMs: step.resumeAtMs });
+        now = step.resumeAtMs;
+        continue;
+      }
+      const first = firstTouchWindowDecision(now, TOR, stepWindow);
+      if (!first.allowed) {
+        hops.push({ gate: "first-touch", resumeAtMs: first.resumeAtMs });
+        now = first.resumeAtMs;
+        continue;
+      }
+      return { hops, sentAtMs: now };
+    }
+    return { hops, sentAtMs: null };
+  }
+
+  /**
+   * Same sequence for a place_ai_call step with a callWindow.
+   */
+  function simulateCallFirstTouch(
+    startMs: number,
+    callWindow: { start: string; end: string },
+    maxHops = 6
+  ): { hops: Hop[]; sentAtMs: number | null } {
+    let now = startMs;
+    const hops: Hop[] = [];
+    for (let i = 0; i < maxHops; i++) {
+      const step = timeWindowDecision(now, { timezone: TOR, ...callWindow });
+      if (!step.allowed) {
+        hops.push({ gate: "step", resumeAtMs: step.resumeAtMs });
+        now = step.resumeAtMs;
+        continue;
+      }
+      const first = firstTouchWindowDecision(now, TOR, callWindow);
+      if (!first.allowed) {
+        hops.push({ gate: "first-touch", resumeAtMs: first.resumeAtMs });
+        now = first.resumeAtMs;
+        continue;
+      }
+      return { hops, sentAtMs: now };
+    }
+    return { hops, sentAtMs: null };
+  }
+
+  it("evening window 8:30-10 PM: 2 PM parks to 8:30 PM, then sends", () => {
+    const { hops, sentAtMs } = simulateSmsFirstTouch(torNov25(14, 0), {
+      noSendAfter: "22:00",
+      resumeAt: "20:30"
+    });
+    expect(hops).toEqual([{ gate: "step", resumeAtMs: Date.UTC(2026, 10, 26, 1, 30) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 1, 30));
+  });
+
+  it("overnight window 10 PM-6 AM: 2 PM parks to 10 PM, then sends", () => {
+    const { hops, sentAtMs } = simulateSmsFirstTouch(torNov25(14, 0), {
+      noSendAfter: "06:00",
+      resumeAt: "22:00"
+    });
+    expect(hops).toEqual([{ gate: "step", resumeAtMs: Date.UTC(2026, 10, 26, 3, 0) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 3, 0));
+  });
+
+  it("overlapping call window 6-10 PM at 9 PM: one first-touch hop to 6 PM next day, then sends", () => {
+    const { hops, sentAtMs } = simulateCallFirstTouch(torNov25(21, 0), {
+      start: "18:00",
+      end: "22:00"
+    });
+    // The first-touch resume is the step window's open, not 9 AM: a 9 AM
+    // resume would be pushed straight back to 6 PM by the step's own gate.
+    expect(hops).toEqual([{ gate: "first-touch", resumeAtMs: Date.UTC(2026, 10, 26, 23, 0) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 23, 0));
+  });
+
+  it("overlapping window 8:30 AM-10 PM at 9 PM: one first-touch hop to 9 AM, then sends", () => {
+    const { hops, sentAtMs } = simulateSmsFirstTouch(torNov25(21, 0), {
+      noSendAfter: "22:00",
+      resumeAt: "08:30"
+    });
+    expect(hops).toEqual([{ gate: "first-touch", resumeAtMs: Date.UTC(2026, 10, 26, 14, 0) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 14, 0));
   });
 });
