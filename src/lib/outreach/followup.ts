@@ -131,7 +131,58 @@ function followupGreetingName(businessName: string): string {
   return businessName.trim() || "there";
 }
 
-export function followupParagraphs(step: FollowupStep, businessName: string): string[] {
+/**
+ * Verticals whose prospects are trades or home services. Their follow-up
+ * talks about a homeowner calling, never about an agency's clients.
+ * Verticals are the tenant's own search terms, stored lowercased; match
+ * after the same normalization so "HVAC" and "  Roofing  " still land here.
+ */
+const TRADE_VERTICALS: ReadonlySet<string> = new Set([
+  "roofing",
+  "roofer",
+  "roofers",
+  "fence",
+  "fences",
+  "fencing",
+  "landscaping",
+  "landscaper",
+  "landscapers",
+  "hvac"
+]);
+
+/** Verticals that are agencies or marketers: keep the agency wording. */
+const AGENCY_VERTICALS: ReadonlySet<string> = new Set([
+  "agency",
+  "marketing",
+  "digital marketing",
+  "advertising",
+  "ad agency",
+  "media buying",
+  "lead generation"
+]);
+
+/**
+ * The day-10 question, fitted to the prospect's industry. Trades and home
+ * services get the homeowner line, agency and marketing verticals keep the
+ * agency wording, and anything unknown or missing gets neutral copy that
+ * mentions no client and no Meta leads. Plain mapping, no generated copy.
+ */
+function followupLiveAnswerLine(vertical: string | null | undefined): string {
+  const key = vertical?.trim().toLowerCase() ?? "";
+  if (TRADE_VERTICALS.has(key)) {
+    return "whether a homeowner who calls while you're on a job gets a live answer";
+  }
+  if (AGENCY_VERTICALS.has(key)) {
+    return "whether your clients' Meta leads get a live answer in the first few minutes";
+  }
+  return "whether a new customer who calls gets a live answer";
+}
+
+export function followupParagraphs(
+  step: FollowupStep,
+  businessName: string,
+  vertical?: string | null
+): string[] {
   const name = followupGreetingName(businessName);
   if (step === 1) {
     return [
@@ -142,7 +193,7 @@ export function followupParagraphs(step: FollowupStep, businessName: string): st
   }
   return [
     `Hi ${name},`,
-    "If a full look is too much, the only question that matters is whether your clients' Meta leads get a live answer in the first few minutes.",
+    `If a full look is too much, the only question that matters is ${followupLiveAnswerLine(vertical)}.`,
     "Relevant?"
   ];
 }
