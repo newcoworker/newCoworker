@@ -1200,28 +1200,22 @@ async function stampTransferInitiated(
  * live" instead of the voicemail reason the old flow recorded. Only
  * stamped for a genuine failure (nobody answered, dials refused, Telnyx
  * error): never for `caller_gone`, where the lead has already hung up.
- * Read-modify-write is fine here: the bridge is the only writer of this
- * flag, once per call, on its own session.
+ * Uses the atomic `voice_session_context_merge` RPC, like the other
+ * stamps on this shared row (machine_detected, voicemail_spoken,
+ * silence_hangup): a read-modify-write here could overwrite a stamp
+ * that landed between the select and the update, and call-end reads
+ * those stamps to pick the outcome and reason.
  */
 async function stampTransferFailed(
   supabase: SupabaseClient,
   callControlId: string
 ): Promise<void> {
   try {
-    const { data } = await supabase
-      .from("voice_handoff_sessions")
-      .select("context")
-      .eq("call_control_id", callControlId)
-      .maybeSingle();
-    const ctx =
-      (data as { context?: Record<string, unknown> } | null)?.context &&
-      typeof (data as { context?: unknown }).context === "object"
-        ? ((data as { context: Record<string, unknown> }).context)
-        : {};
-    await supabase
-      .from("voice_handoff_sessions")
-      .update({ context: { ...ctx, transfer_failed: true } })
-      .eq("call_control_id", callControlId);
+    const { error } = await supabase.rpc("voice_session_context_merge", {
+      p_call_control_id: callControlId,
+      p_patch: { transfer_failed: true }
+    });
+    if (error) console.error("voice-bridge: transfer_failed stamp failed", error);
   } catch (err) {
     console.error("voice-bridge: transfer_failed stamp failed", err);
   }
