@@ -108,8 +108,72 @@ const PROSE_RE = new RegExp(
   "i"
 );
 
-/** An ICS DTSTART line, with an optional TZID parameter. */
+/** A DTSTART line, with an optional TZID parameter. */
 const DTSTART_RE = /DTSTART(?:;TZID=([^:;\r\n]+))?:(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z)?/i;
+
+/** A VEVENT block, from its BEGIN to its END line. */
+const VEVENT_RE = /BEGIN:VEVENT([\s\S]*?)END:VEVENT/gi;
+
+/** A VTIMEZONE block, from its BEGIN to its END line. */
+const VTIMEZONE_RE = /BEGIN:VTIMEZONE[\s\S]*?END:VTIMEZONE/gi;
+
+/** The DTSTART match inside one block, as an InviteStart. */
+function parseDtstartMatch(m: RegExpMatchArray): InviteStart {
+  const [, tzid, y, mo, d, h, mi, s, z] = m;
+  const year = Number(y);
+  const month = Number(mo) - 1;
+  const day = Number(d);
+  const hour = Number(h);
+  const minute = Number(mi);
+  if (!validWallTime(year, month, day, hour, minute)) {
+    return {
+      status: "unparseable",
+      raw: `${day} ${monthName(month)} ${year} ${h}:${mi}:${s}`
+    };
+  }
+  if (z) {
+    return {
+      status: "parsed",
+      startUtc: new Date(Date.UTC(year, month, day, hour, minute, Number(s))),
+      zoneLabel: "UTC"
+    };
+  }
+  if (tzid) {
+    const zone = tzid.trim();
+    const startUtc = zonedWallToUtc(year, month, day, hour, minute, zone);
+    if (!startUtc) return { status: "unparseable", raw: `${day} ${monthName(month)} ${year} ${h}:${mi} (${zone})` };
+    return { status: "parsed", startUtc, zoneLabel: zone };
+  }
+  // Floating DTSTART: a wall time with no zone attached. Nothing to convert
+  // against, so quote the time rather than guess a clock.
+  return {
+    status: "unparseable",
+    raw: `${day} ${monthName(month)} ${year} ${h}:${mi}`
+  };
+}
+
+function parseDtstart(ics: string): InviteStart | null {
+  if (!ics) return null;
+  const unfolded = ics.replace(/\r\n[ \t]/g, "").replace(/\n[ \t]/g, "");
+  // A DTSTART belongs to the event it starts. A leading BEGIN:VTIMEZONE
+  // block carries its own DTSTART anchor (16010101T000000), which matched
+  // first over the whole text and rendered "Invite: 1 Jan 1601 00:00".
+  // So scope the match to the VEVENT blocks, in order: the first block
+  // with a DTSTART wins, a RECURRENCE-ID-only block is skipped for the
+  // next one, and a VEVENT with no DTSTART at all yields no ICS result
+  // so the prose fallback still runs.
+  const vevents = [...unfolded.matchAll(VEVENT_RE)];
+  for (const vevent of vevents) {
+    const m = vevent[1].match(DTSTART_RE);
+    if (m) return parseDtstartMatch(m);
+  }
+  if (vevents.length > 0) return null;
+  // No VEVENT at all: a bare DTSTART inlined in the body still counts,
+  // but a VTIMEZONE anchor must not.
+  const m = unfolded.replace(VTIMEZONE_RE, "").match(DTSTART_RE);
+  if (!m) return null;
+  return parseDtstartMatch(m);
+}
 
 function daysInMonth(year: number, month: number): number {
   return new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
@@ -202,44 +266,6 @@ function zonedWallToUtc(
   /* c8 ignore next -- off1 already proved Intl accepts this zone at a nearby instant, so off2 cannot fail */
   if (off2 === null) return null;
   return new Date(wallAsUtc - off2 * 60000);
-}
-
-function parseDtstart(ics: string): InviteStart | null {
-  if (!ics) return null;
-  const unfolded = ics.replace(/\r\n[ \t]/g, "").replace(/\n[ \t]/g, "");
-  const m = unfolded.match(DTSTART_RE);
-  if (!m) return null;
-  const [, tzid, y, mo, d, h, mi, s, z] = m;
-  const year = Number(y);
-  const month = Number(mo) - 1;
-  const day = Number(d);
-  const hour = Number(h);
-  const minute = Number(mi);
-  if (!validWallTime(year, month, day, hour, minute)) {
-    return {
-      status: "unparseable",
-      raw: `${day} ${monthName(month)} ${year} ${h}:${mi}:${s}`
-    };
-  }
-  if (z) {
-    return {
-      status: "parsed",
-      startUtc: new Date(Date.UTC(year, month, day, hour, minute, Number(s))),
-      zoneLabel: "UTC"
-    };
-  }
-  if (tzid) {
-    const zone = tzid.trim();
-    const startUtc = zonedWallToUtc(year, month, day, hour, minute, zone);
-    if (!startUtc) return { status: "unparseable", raw: `${day} ${monthName(month)} ${year} ${h}:${mi} (${zone})` };
-    return { status: "parsed", startUtc, zoneLabel: zone };
-  }
-  // Floating DTSTART: a wall time with no zone attached. Nothing to convert
-  // against, so quote the time rather than guess a clock.
-  return {
-    status: "unparseable",
-    raw: `${day} ${monthName(month)} ${year} ${h}:${mi}`
-  };
 }
 
 function monthName(month: number): string {
