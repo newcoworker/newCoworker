@@ -200,6 +200,65 @@ describe("wrongPersonOnCall", () => {
     await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
   });
 
+  // The co-claim negation gate (thread PRRT_kwDOOKLE_c6-4eEB): "not the
+  // right person" plus a NEGATED wrong-number claim must not flag. The
+  // co-claim list drops wrong (number|person) entirely (the main
+  // WRONG_PHRASE loop already returns true for any un-negated wrong
+  // number or person before this arm runs), and the kept cues (wrong
+  // house, "you have/you've got the wrong", "you called the wrong",
+  // nobody by that name) are vetoed when a negation sits in the same
+  // clause before the cue.
+  it.each([
+    "Not the right person, but it's not the wrong number.",
+    "Not the right person, this is not a wrong number.",
+    "Not the right person, no wrong number here.",
+    "Not the right person, it isn't the wrong number.",
+    "Not the right person, you don't have the wrong number.",
+    "Not the right person, you haven't got the wrong number.",
+    "Not the right person, you don't have the wrong house.",
+    "Not the right person, it's not the wrong house."
+  ])("does not flag 'not the right person' with a negated co-claim: %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
+  });
+
+  // ...but a negated co-claim must not cancel an un-negated one later in
+  // the same turn, and the kept cues still count when un-negated.
+  it.each([
+    "Not the right person, you've got the wrong number.",
+    "Not the right person, it's not the wrong house, you called the wrong house."
+  ])("still flags 'not the right person' with an un-negated co-claim: %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
+  });
+
+  // The sorry-prefix whole-turn claim (thread PRRT_kwDOOKLE_c6-4eEJ):
+  // "Sorry, not the right person." must flag, as the wrong-person arm
+  // already does for "sorry, wrong person". Leading filler (sorry, oh
+  // sorry, oh, no, um, hi) before the whole-turn claim is allowed.
+  it.each([
+    "Sorry, not the right person.",
+    "Sorry, not the right person!",
+    "Oh, sorry, not the right person.",
+    "No, not the right person.",
+    "Um, not the right person.",
+    "Hi, not the right person."
+  ])("still flags a whole-turn 'not the right person' with leading filler: %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
+  });
+
+  // ...but filler plus trailing content is not a whole-turn claim, and
+  // a redirect cue still vetoes it.
+  it.each([
+    "Sorry, not the right person, you have to call Ray.",
+    "Sorry, he's not the right person. Hold on, let me get Ray.",
+    "Sorry, not the right person, my brother handles it"
+  ])("does not flag a filler 'not the right person' with trailing content or a redirect: %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
+  });
+
   // The reproduced thread: a redirect turn followed by the right person
   // picking up ("Hi, this is Ray") must not flag the number. The
   // redirect turn no longer flags, so there is nothing for the later
