@@ -110,4 +110,82 @@ describe("filterBrandSections", () => {
     expect(out).not.toContain("VFM facts.");
     expect(out).toContain("Applies to both brands.");
   });
+
+  // A sub-heading under a brand section stays inside that brand's section:
+  // "### Pricing" under "## Second business: Vantage Flow Media" is VFM
+  // content, not a new unbranded section (NCPO fix brief, Dec 2 5:14 AM).
+  const NESTED_BRAND_DOC = [
+    "## Second business: Vantage Flow Media",
+    "VFM is month-to-month.",
+    "",
+    "### Pricing",
+    "VFM costs $999 no contracts.",
+    "",
+    "## Hours",
+    "Open 9 to 5."
+  ].join("\n");
+
+  const TWO_LEVEL_NESTED_DOC = [
+    "## Second business: Vantage Flow Media",
+    "VFM facts.",
+    "",
+    "### Pricing",
+    "VFM costs $999.",
+    "",
+    "#### Details",
+    "VFM details here.",
+    "",
+    "## Hours",
+    "Open 9 to 5."
+  ].join("\n");
+
+  it("drops sub-heading content under a brand section for the other brand, keeps it for its own brand", () => {
+    const kyp = filterBrandSections(NESTED_BRAND_DOC, "KYP Ads");
+    expect(kyp).not.toContain("VFM costs $999");
+    expect(kyp).not.toContain("month-to-month");
+    expect(kyp).not.toContain("Second business: Vantage Flow Media");
+    const vfm = filterBrandSections(NESTED_BRAND_DOC, "Vantage Flow Media");
+    expect(vfm).toContain("VFM costs $999 no contracts.");
+    expect(vfm).toContain("VFM is month-to-month.");
+  });
+
+  it("a same-level or shallower heading ends the brand section and later unbranded content is kept", () => {
+    const sameLevel = filterBrandSections(NESTED_BRAND_DOC, "KYP Ads");
+    expect(sameLevel).not.toContain("VFM costs $999");
+    expect(sameLevel).toContain("Open 9 to 5.");
+
+    const shallower = [
+      "## Second business: Vantage Flow Media",
+      "VFM facts.",
+      "",
+      "### Pricing",
+      "VFM costs $999.",
+      "",
+      "# Overview",
+      "Shared overview."
+    ].join("\n");
+    const out = filterBrandSections(shallower, "KYP Ads");
+    expect(out).not.toContain("VFM costs");
+    expect(out).toContain("Shared overview.");
+  });
+
+  it("keeps two levels of nesting inside the brand section", () => {
+    const kyp = filterBrandSections(TWO_LEVEL_NESTED_DOC, "KYP Ads");
+    expect(kyp).not.toContain("VFM costs");
+    expect(kyp).not.toContain("VFM details here.");
+    expect(kyp).toContain("Open 9 to 5.");
+    const vfm = filterBrandSections(TWO_LEVEL_NESTED_DOC, "Vantage Flow Media");
+    expect(vfm).toContain("VFM costs $999.");
+    expect(vfm).toContain("VFM details here.");
+  });
+
+  it("an unknown brand drops the whole nested block", () => {
+    for (const brand of [null, undefined, ""]) {
+      const out = filterBrandSections(TWO_LEVEL_NESTED_DOC, brand);
+      expect(out).not.toContain("VFM facts.");
+      expect(out).not.toContain("VFM costs");
+      expect(out).not.toContain("VFM details here.");
+      expect(out).toContain("Open 9 to 5.");
+    }
+  });
 });
