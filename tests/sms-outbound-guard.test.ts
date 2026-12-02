@@ -643,6 +643,14 @@ describe("smsBodyPhysicalPresenceClaim", () => {
   ])("makes no claim: %s", (body) => {
     expect(smsBodyPhysicalPresenceClaim(body)).toBeNull();
   });
+
+  it("ignores a supplied name that is blank or not a name, and still catches a valid one", () => {
+    expect(
+      smsBodyPhysicalPresenceClaim("Brian is heading over now.", {
+        personNames: ["", "J.", "Brian"]
+      })
+    ).toBe("physical_presence_claim");
+  });
 });
 
 describe("guardLeadOutboundSms with hasUpcomingBooking", () => {
@@ -655,6 +663,17 @@ describe("guardLeadOutboundSms with hasUpcomingBooking", () => {
       toE164: "+14167260345",
       body: claim,
       hasUpcomingBooking: false
+    });
+    expect(out).toEqual({ ok: false, reason: "physical_presence_claim" });
+  });
+
+  it("refuses a named visit claim when the caller supplies the name", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: "Brian is heading over now.",
+      hasUpcomingBooking: false,
+      personNames: ["Brian"]
     });
     expect(out).toEqual({ ok: false, reason: "physical_presence_claim" });
   });
