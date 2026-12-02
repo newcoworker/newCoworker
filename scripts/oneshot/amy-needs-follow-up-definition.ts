@@ -47,8 +47,11 @@
  * ("source: Clever", fallback "source: unknown"); `lead_site_ref` is the
  * phrase spoken TO the lead ("your inquiry through Clever", fallback "your
  * recent inquiry"), so the sentence stays grammatical when nothing is known.
- * The intent and city fallbacks ("your move", "the area") already compose in
- * place, and the fallback case is the COMMON one, not the edge: lead_city
+ * The intent fallback ("your move") composes in place, and the city fallback
+ * ("the area") no longer prints at all: since the Dec 2 2026
+ * no-in-the-area-filler fix, the platform drops the prepositional phrase
+ * when the city is the sentinel, so the fallback reads "about your move".
+ * The fallback case is the COMMON one, not the edge: lead_city
  * fell back on 14 of 14 in-flight runs on 2026-08-27.
  *
  * Pure: no I/O, no Supabase. The applier owns reading, validating and writing.
