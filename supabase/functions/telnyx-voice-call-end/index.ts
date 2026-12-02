@@ -2167,6 +2167,7 @@ async function handleHandoffLifecycle(
       voicemail_speak_ended_status?: unknown;
       voicemail_speak_restarted?: unknown;
       voicemail?: { script?: unknown };
+      silence_hangup?: unknown;
     };
     await supabase
       .from("voice_handoff_sessions")
@@ -2302,18 +2303,23 @@ async function handleHandoffLifecycle(
         answered,
         callerSpoke
       });
-      await resumeFlowRunWithCallOutcome(
-        supabase,
-        obCtx.flow_run,
-        outcome,
-        machine
-          ? // Both ride no_answer; the reason is what tells the team (and the
-            // flow's own copy) whether the lead has actually heard from us.
-            spoken
-            ? CALL_REASON.VOICEMAIL_LEFT
-            : CALL_REASON.VOICEMAIL_NO_MESSAGE
-          : undefined
-      );
+      // SILENCE HANGUP: the bridge hung up after 30 s with no caller speech
+      // (or 120 s after the last caller turn on a gatekeeper hold). The
+      // outcome is already no_answer via derivePlaceCallOutcome; the reason
+      // is what tells the team (and the flow's own copy) the line was silent
+      // rather than ringing out. Only when the stamp is present: a missing
+      // stamp never claims silence that did not happen.
+      const silenceHangup = obCtx.silence_hangup === true;
+      const reason = machine
+        ? // Both ride no_answer; the reason is what tells the team (and the
+          // flow's own copy) whether the lead has actually heard from us.
+          spoken
+          ? CALL_REASON.VOICEMAIL_LEFT
+          : CALL_REASON.VOICEMAIL_NO_MESSAGE
+        : outcome === "no_answer" && silenceHangup
+          ? CALL_REASON.SILENT
+          : undefined;
+      await resumeFlowRunWithCallOutcome(supabase, obCtx.flow_run, outcome, reason);
     }
     if (!answered) {
       // A machine that picks up has answer_issued_at set, so it is not this
