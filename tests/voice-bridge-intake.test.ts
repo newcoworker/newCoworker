@@ -19,6 +19,7 @@ import {
   OUTBOUND_VOICEMAIL_TOOL_LINE,
   OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC,
   resolveVoicemailOutcome,
+  resolveClaimConfirmation,
   roboticScreenerLine,
   STAR_ROW,
   streetAddressInText,
@@ -1105,6 +1106,98 @@ describe("composeIntakeLeadSms", () => {
     // The standard header stamps "Lead type: Seller" at the top, so the
     // inserted address lands right after it.
     expect(text.split("\n")[1]).toBe("Address: 72 Farnsworth Drive, Mesa AZ 85209");
+  });
+});
+
+describe("composeIntakeLeadSms: AI-first claim callback", () => {
+  // Replay of the Dec 1 HomeLight claim call (Amy Laidlaw Real Estate):
+  // the AI answered HomeLight's claim line, pressed digit 1 at the ivr
+  // gate, and the partner's prompt read as if it were the lead. The
+  // summary must say it was a claim call, never a missed warm handoff.
+  const claimArgs = {
+    businessName: "Amy Laidlaw Real Estate",
+    lead: { name: "Joseph K", phone: "+15551112222" },
+    transferFromE164: "+14159851909",
+    transcript:
+      "Client: This is HomeLight. Press 1 to accept this referral.\nAI: [pressed 1]\nClient: Joseph K is looking to sell a home.",
+    maxChars: 3000
+  };
+
+  it("uses the claim-call header and claim line when the digit was pressed", () => {
+    const text = composeIntakeLeadSms({
+      ...claimArgs,
+      claimCall: { partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "yes" }
+    });
+    expect(text).toContain(
+      "Amy Laidlaw Real Estate: HomeLight claim call for Joseph K. Our AI answered HomeLight's claim call."
+    );
+    expect(text).toContain("Claim confirmed: yes");
+    expect(text).not.toContain("missed the warm handoff");
+    expect(text).not.toContain("Transferred via");
+    // The partner's prompt is not quoted as the lead, and the captured
+    // lead block does not ride along: the caller was the claim system.
+    expect(text).not.toContain("Name: Joseph K");
+    expect(text).not.toContain("Callback: +15551112222");
+    expect(text).toContain("Transcript:");
+  });
+
+  it("says the claim was not confirmed when the prompt never came", () => {
+    const text = composeIntakeLeadSms({
+      ...claimArgs,
+      transcript: "Client: Welcome to HomeLight.",
+      claimCall: { partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "no" }
+    });
+    expect(text).toContain("Claim confirmed: no");
+    expect(text).not.toContain("missed the warm handoff");
+    expect(text).not.toContain("Transferred via");
+  });
+
+  it("says the claim is unclear when the digit was pressed but acceptance is unknown", () => {
+    const text = composeIntakeLeadSms({
+      ...claimArgs,
+      claimCall: { partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "unclear" }
+    });
+    expect(text).toContain("Claim confirmed: unclear");
+    expect(text).not.toContain("missed the warm handoff");
+    expect(text).not.toContain("Transferred via");
+  });
+
+  it("keeps an ordinary live transfer from the same line unchanged", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: { name: "Joseph K", phone: "+15551112222" },
+      transferFromE164: "+14159851909",
+      transcript: "AI: Hi\nClient: I want to sell my home.",
+      maxChars: 3000
+    });
+    expect(text).toContain(
+      "New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call."
+    );
+    expect(text).toContain("Transferred via: +14159851909");
+    expect(text).toContain("Name: Joseph K");
+  });
+});
+
+describe("resolveClaimConfirmation", () => {
+  it("is yes when the digit was pressed and the partner kept talking", () => {
+    expect(
+      resolveClaimConfirmation({ armed: true, pressed: true, partnerContinued: true })
+    ).toBe("yes");
+  });
+
+  it("is no when no digit was ever pressed", () => {
+    expect(
+      resolveClaimConfirmation({ armed: true, pressed: false, partnerContinued: false })
+    ).toBe("no");
+    expect(
+      resolveClaimConfirmation({ armed: false, pressed: false, partnerContinued: false })
+    ).toBe("no");
+  });
+
+  it("is unclear when the digit was pressed but nobody spoke after", () => {
+    expect(
+      resolveClaimConfirmation({ armed: true, pressed: true, partnerContinued: false })
+    ).toBe("unclear");
   });
 });
 
