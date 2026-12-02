@@ -974,12 +974,18 @@ function insertAddressLine(body: string, street: string): string {
  * No Address line: insert one after the Lead type line. A coarse one
  * (city and ZIP only, from the run vars): replace it with the street. A
  * real street stays: the capture and the run vars outrank the briefing.
+ * That includes a heard-on-the-call street: it is a real captured street,
+ * so the briefing street never replaces it and no second Address line is
+ * added. The labeled form is matched in both the find and the strip, so
+ * the value is read from the line, not from the label.
  */
+const ADDRESS_LINE_RE = /^address(?:\s*\(heard on the call\))?\s*:/i;
+
 function replaceCoarseAddressLine(body: string, street: string): string {
   const lines = body.split("\n");
-  const addressIdx = lines.findIndex((line) => /^address\s*:/i.test(line.trim()));
+  const addressIdx = lines.findIndex((line) => ADDRESS_LINE_RE.test(line.trim()));
   if (addressIdx < 0) return insertAddressLine(body, street);
-  const current = lines[addressIdx].replace(/^address\s*:/i, "").trim();
+  const current = lines[addressIdx].replace(ADDRESS_LINE_RE, "").trim();
   if (!isCoarsePostalAddress(current)) return body;
   lines[addressIdx] = `Address: ${street}`;
   return lines.join("\n");
