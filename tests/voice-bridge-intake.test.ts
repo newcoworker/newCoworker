@@ -1272,6 +1272,22 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     expect(text).not.toContain("Address: 4821 E Calle Ventura");
   });
 
+  it("keeps a heard-on-the-call street over the briefing street", () => {
+    // Outbound, captured street, briefing street, no runVars address: the
+    // capture outranks the briefing, so the briefing street must not
+    // replace the heard-on-the-call line, and there is exactly one Address
+    // line. (NCPO fix brief, PR #2397: replaceCoarseAddressLine missed the
+    // labeled form, so it inserted a second Address line next to it.)
+    const text = composeIntakeLeadSms({
+      ...base,
+      lead: { name: "Sam", address: "123 Main St" },
+      flowContextNote: "Sam, 456 Oak Ave, Phoenix, AZ 85018, seller via RealEstateAgents.com."
+    });
+    const addresses = text.split("\n").filter((line) => /address/i.test(line));
+    expect(addresses).toEqual(["Address (heard on the call): 123 Main St"]);
+    expect(text).not.toContain("Address: 456 Oak Ave");
+  });
+
   it("does not invent an address from a briefing with no street in it", () => {
     const text = composeIntakeLeadSms({
       ...base,
