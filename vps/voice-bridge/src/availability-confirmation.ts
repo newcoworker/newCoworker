@@ -544,15 +544,59 @@ const ASSERTED_BOOKING_RES = [
   /\byour (?:call|appointment|meeting|session|visit)\b[^.?!]{0,40}\b(?:is|was)\b[^.?!]{0,30}\b(?:at|scheduled for)\b/i
 ];
 
+/**
+ * "Can't wait" / "cannot wait" is excitement about the booked time, not
+ * a denial of it (fix brief 2): "I can't wait to see you tomorrow at
+ * 11:30 AM!" must still run through the booking check, or an unbacked
+ * time passes. The strip runs only for the denial test inside the
+ * asserted-booking predicate; DENIAL_RE itself is untouched, so the
+ * voice path (replyNeedsAvailabilityCheck) stays exactly as on main.
+ * The curly and modifier apostrophes match the spelling fold used
+ * elsewhere in this module.
+ */
+const CANT_WAIT_RE = /\bcan(?:not|['\u2019\u02BC]?t)\s+wait\b/gi;
+
+function isAssertedBookingSentence(sentence: string): boolean {
+  const trimmed = sentence.trim();
+  if (trimmed.endsWith("?")) return false;
+  if (DENIAL_RE.test(trimmed.replace(CANT_WAIT_RE, ""))) return false;
+  if (INVITATION_RE.test(trimmed)) return false;
+  if (!hasClock(trimmed)) return false;
+  return ASSERTED_BOOKING_RES.some((re) => re.test(trimmed));
+}
+
 export function replyAssertsExistingBooking(reply: string): boolean {
-  return sentences(reply).some((sentence) => {
-    const trimmed = sentence.trim();
-    if (trimmed.endsWith("?")) return false;
-    if (DENIAL_RE.test(trimmed)) return false;
-    if (INVITATION_RE.test(trimmed)) return false;
-    if (!hasClock(trimmed)) return false;
-    return ASSERTED_BOOKING_RES.some((re) => re.test(trimmed));
-  });
+  return sentences(reply).some(isAssertedBookingSentence);
+}
+
+/**
+ * Instants of the asserted sentence(s) only: a second clock in another
+ * sentence ("We close at 5 PM.") must not block a real booking (fix
+ * brief 2). The day cue still comes from the whole reply, so "Tomorrow
+ * works. See you at 11:30 AM." still resolves the day; only the clocks
+ * are scoped to the asserted sentences. The zone is not carried: a zone
+ * named in another sentence must not override the business zone for the
+ * asserted clock, the way the whole-reply parse's proximity window
+ * already keeps it from doing.
+ */
+export function assertedBookingInstants(
+  reply: string,
+  businessTimezone: string | null,
+  now: Date
+): ParsedRequest {
+  const asserted = sentences(reply).filter(isAssertedBookingSentence);
+  if (asserted.length === 0) return { ambiguous: false, instants: [], zone: null };
+  const cues: InstantCues = { day: latestDay(reply) };
+  let ambiguous = false;
+  const instants: number[] = [];
+  let zone: string | null = null;
+  for (const sentence of asserted) {
+    const parsed = parseRequestedInstants(sentence, businessTimezone, now, cues);
+    if (parsed.ambiguous) ambiguous = true;
+    instants.push(...parsed.instants);
+    zone = zone ?? parsed.zone;
+  }
+  return { ambiguous, instants: [...new Set(instants)], zone };
 }
 
 /**

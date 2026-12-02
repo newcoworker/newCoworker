@@ -245,11 +245,12 @@ describe("availability confirmation guard", () => {
     const bare = assertedBookingInstants("See you at 11", "America/New_York", NOW);
     expect(bare.ambiguous).toBe(true);
     expect(bare.instants).toEqual([]);
-    // No zone anywhere and no business zone: the zone stays null.
+    // No zone anywhere and no business zone: the clock cannot resolve,
+    // so the asserted time is ambiguous, exactly as the whole-reply
+    // parse reports it, and the zone stays null.
     const noZone = assertedBookingInstants("See you tomorrow at 11:30 AM", null, NOW);
-    expect(noZone.instants.map((ms) => new Date(ms).toISOString())).toEqual([
-      "2026-10-27T15:30:00.000Z"
-    ]);
+    expect(noZone.ambiguous).toBe(true);
+    expect(noZone.instants).toEqual([]);
     expect(noZone.zone).toBe(null);
   });
 

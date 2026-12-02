@@ -14,6 +14,7 @@ import { getBusinessTimezone } from "@/lib/db/businesses";
 import { logger } from "@/lib/logger";
 import {
   applyAvailabilityEvidence,
+  assertedBookingInstants,
   currentCustomerTurn,
   customerTurnClaimsExistingBooking,
   parseCustomerTurn,
@@ -608,10 +609,15 @@ function existingBookingMatches(
  * booking lookup decides. No matching booking rewrites the reply to the
  * booking-page handover with reason "no_upcoming_booking", and a lookup
  * error fails closed the same way with reason "booking_lookup_failed"
- * (Connor, KYP Ads Nov 26). No identity to look up, or an asserted time
- * that does not parse, also fails closed: nothing can prove the booking.
- * A matching booking passes the reply untouched with reason
- * "existing_booking", and no slot lookup runs in any of these cases.
+ * (Connor, KYP Ads Nov 26). An asserted time that does not parse also
+ * fails closed: nothing can prove the booking. Two cases pass through
+ * instead (fix brief 2): owner chat is never rewritten by this check,
+ * and web chat with no identity cannot be proven or disproven, so it
+ * passes the reply through with reason "no_identity_to_check" rather
+ * than handing the visitor the booking-page reply. Lead SMS with a
+ * phone or email keeps the fail-closed behavior. A matching booking
+ * passes the reply untouched with reason "existing_booking", and no
+ * slot lookup runs in any of these cases.
  */
 async function checkAssertedBooking(
   args: {
@@ -630,7 +636,9 @@ async function checkAssertedBooking(
     reason
   });
   const alert = async (reason: string): Promise<void> => {
-    if (args.audience === "owner") return;
+    // No owner check here: owner audience returns before any rewrite
+    // above, so this alert only ever fires for a lead-facing rewrite.
+    // The slot path's finish() keeps its own owner check.
     const notify = deps?.notifyTeam ?? notifyAvailabilityHandoff;
     try {
       await notify(args.businessId, reason);
@@ -641,11 +649,27 @@ async function checkAssertedBooking(
       });
     }
   };
+  // Owner chat is never rewritten by this check: the reply is
+  // owner-facing, and the owner is stating their own booking.
+  if (args.audience === "owner") {
+    return {
+      result: { reply: args.reply, rewritten: false, reason: "owner_audience" },
+      bookingLookup: "skipped"
+    };
+  }
   const identifiers = attendeeIdentifiers(args);
-  if (!identifiers || replyParsed.ambiguous || replyParsed.instants.length === 0) {
+  // No identity to look up: web chat cannot be proven or disproven, so
+  // the reply passes through instead of failing closed.
+  if (!identifiers) {
+    return {
+      result: { reply: args.reply, rewritten: false, reason: "no_identity_to_check" },
+      bookingLookup: "skipped"
+    };
+  }
+  if (replyParsed.ambiguous || replyParsed.instants.length === 0) {
     const result = rewrite("no_upcoming_booking");
     await alert(result.reason);
-    return { result, bookingLookup: identifiers ? "none" : "skipped" };
+    return { result, bookingLookup: "none" };
   }
   const lookup = deps?.findUpcomingBookings ?? findUpcomingBookingsForAttendee;
   let bookings: UpcomingAttendeeBooking[] = [];
@@ -856,9 +880,12 @@ export async function guardOutgoingTimeConfirmation(
   // the lead already holds a booking at that time. An open slot does not
   // prove a booking exists, so this never falls through to the slot check.
   // The booking lookup decides, and a lookup error fails closed
-  // (Connor, KYP Ads Nov 26).
+  // (Connor, KYP Ads Nov 26). Only the asserted sentence's clocks are
+  // checked: a second clock in another sentence ("We close at 5 PM.")
+  // must not block a real booking (fix brief 2).
   if (replyAssertsExistingBooking(args.reply)) {
-    const asserted = await checkAssertedBooking(args, replyParsed, deps);
+    const assertedParsed = assertedBookingInstants(args.reply, businessTimezone, now);
+    const asserted = await checkAssertedBooking(args, assertedParsed, deps);
     logDecision(asserted.result, asserted.bookingLookup);
     return asserted.result;
   }
