@@ -582,17 +582,24 @@ export function replyAssertsExistingBooking(reply: string): boolean {
  * brief 4). The range alternative comes first: "open 9 AM to 5 PM"
  * starts with "open" plus a clock, so the plain "open at" arm would
  * otherwise blank only "open 9 AM" and leave the 5 PM clock behind.
+ * The range arm covers an optional "at" or "from" and an optional
+ * weekday or day range ("Mon", "Mon-Fri") between "open(s)" and the
+ * first clock, and accepts "to", a hyphen, or a dash between the two
+ * clocks (the dash forms are written as unicode escapes so the
+ * source carries no literal dash glyph). It only matches an open
+ * phrase: an appointment range with no "open" ("see you at 9 AM to
+ * 10 AM") still counts as the booking.
  * The range arm keeps its separators to single optional whitespace
  * matches: a `\s*` before the optional meridiem followed by `\s+to`
  * lets the two runs split a long run of spaces many ways, which
  * CodeQL flags as a polynomial regular expression on uncontrolled
  * input (the sentence is model output). A single optional `\s?`
- * before each meridiem and around "to" cannot split a long run, so
- * the range match stays linear, and compact clocks ("9am to 5pm")
- * are blanked just like spaced ones ("9 AM to 5 PM").
+ * before each meridiem and around the separator cannot split a long
+ * run, so the range match stays linear, and compact clocks ("9am to
+ * 5pm") are blanked just like spaced ones ("9 AM to 5 PM").
  */
 const HOURS_CLOCK_RE =
-  /\bopen\s+(?:from )?\d{1,2}(?::[0-5]\d)?(?:\s?(?:a\.m\.|p\.m\.|am|pm))?\s?to\s?\d{1,2}(?::[0-5]\d)?(?:\s?(?:a\.m\.|p\.m\.|am|pm))?\b|\b(?:open\s+until|opens?\s+at|closes?\s+at|arrive\s+by|around)\s+\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)?\b/gi;
+  /\bopens?\s+(?:(?:at|from)\s?)?(?:(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:\s?-\s?(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Mon|Tue|Wed|Thu|Fri|Sat|Sun))?\s?)?\d{1,2}(?::[0-5]\d)?(?:\s?(?:a\.m\.|p\.m\.|am|pm))?\s?(?:to|-|\u2013|\u2014)\s?\d{1,2}(?::[0-5]\d)?(?:\s?(?:a\.m\.|p\.m\.|am|pm))?\b|\b(?:open\s+until|opens?\s+at|closes?\s+at|arrive\s+by|around)\s+\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)?\b/gi;
 
 /** One asserted sentence's clocks after the hours phrases are blanked out, in sentence order. */
 export interface AssertedBookingGroups {
