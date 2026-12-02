@@ -74,7 +74,15 @@ export const CALL_REASON = {
    * it apologizes and offers a callback time instead, and the call logs
    * with this reason so the summary and owner SMS say so.
    */
-  TRANSFER_FAILED_LIVE_LEAD: "transfer_failed_live_lead"
+  TRANSFER_FAILED_LIVE_LEAD: "transfer_failed_live_lead",
+  /**
+   * The voice bridge hung the leg up after 30 s with no caller speech (or
+   * 120 s after the last caller turn on a gatekeeper hold). The lead
+   * answered the phone but never engaged, so for cadence purposes it is a
+   * no-answer, and the reason tells the team (and the flow's own copy) the
+   * line was silent rather than ringing out.
+   */
+  SILENT: "silent"
 } as const;
 
 export type CallOutcomeReason = (typeof CALL_REASON)[keyof typeof CALL_REASON];
@@ -115,6 +123,7 @@ export function callOutcomeLabel(
   if (reason === CALL_REASON.TRANSFER_FAILED_LIVE_LEAD) {
     return "transfer failed, lead was live";
   }
+  if (reason === CALL_REASON.SILENT) return "no answer: nobody spoke";
   switch (outcome) {
     case "transferred":
       return "connected you live";
