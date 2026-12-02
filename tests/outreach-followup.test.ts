@@ -79,8 +79,8 @@ describe("body and CTA", () => {
     expect(body.toLowerCase()).not.toMatch(/checking in|i wrote|just following up/);
   });
 
-  it("uses the day-10 lower-door ask", () => {
-    const body = followupParagraphs(2, "Acme HVAC").join("\n");
+  it("uses the day-10 lower-door ask for agency verticals", () => {
+    const body = followupParagraphs(2, "Acme", "agency").join("\n");
     expect(body).toContain("Meta leads");
     expect(body).toContain("Relevant?");
   });
@@ -88,6 +88,76 @@ describe("body and CTA", () => {
   it("never puts the booking link on day-3 and always asks for it on day-10", () => {
     expect(followupAssembleOptions(1)).toEqual({ bookingLink: false });
     expect(followupAssembleOptions(2)).toEqual({ bookingLink: true });
+  });
+});
+
+describe("day-10 copy by vertical", () => {
+  it("talks about the homeowner, never Meta leads, for trades and home services", () => {
+    for (const vertical of ["roofing", "fence", "landscaping", "HVAC", "  Roofing  "]) {
+      const body = followupParagraphs(2, "Acme", vertical).join("\n");
+      expect(body).toContain(
+        "whether a homeowner who calls while you're on a job gets a live answer"
+      );
+      expect(body).not.toContain("Meta leads");
+      expect(body).not.toContain("your clients'");
+    }
+  });
+
+  it("keeps the agency wording for agency and marketing verticals", () => {
+    for (const vertical of ["agency", "marketing"]) {
+      const body = followupParagraphs(2, "Acme", vertical).join("\n");
+      expect(body).toContain(
+        "whether your clients' Meta leads get a live answer in the first few minutes"
+      );
+    }
+  });
+
+  it("uses neutral copy for unknown, blank, or missing verticals", () => {
+    for (const vertical of ["law", "", null, undefined]) {
+      const body = followupParagraphs(2, "Acme", vertical).join("\n");
+      expect(body).toContain("whether a new customer who calls gets a live answer");
+      expect(body).not.toContain("Meta leads");
+      expect(body).not.toContain("your clients'");
+    }
+  });
+
+  it("keeps the day-3 Instant Form angle for trades", () => {
+    const body = followupParagraphs(1, "Acme Roofing", "roofing").join("\n");
+    expect(body).toContain("Instant Form");
+    expect(body).toContain("Worth a look?");
+  });
+});
+
+describe("day-10 copy by vertical word stems", () => {
+  const HOMEOWNER =
+    "whether a homeowner who calls while you're on a job gets a live answer";
+  const AGENCY =
+    "whether your clients' Meta leads get a live answer in the first few minutes";
+  const NEUTRAL = "whether a new customer who calls gets a live answer";
+
+  it("matches trade stems inside free-text search terms", () => {
+    for (const vertical of ["Roofing Contractors", "HVAC contractor", "  fence company "]) {
+      const body = followupParagraphs(2, "Acme", vertical).join("\n");
+      expect(body).toContain(HOMEOWNER);
+      expect(body).not.toContain("Meta leads");
+      expect(body).not.toContain("your clients'");
+    }
+  });
+
+  it("matches agency stems inside free-text search terms", () => {
+    for (const vertical of ["digital marketing agency", "marketing agencies"]) {
+      const body = followupParagraphs(2, "Acme", vertical).join("\n");
+      expect(body).toContain(AGENCY);
+    }
+  });
+
+  it("goes neutral when both stems or neither stem appear", () => {
+    for (const vertical of ["marketing for roofers", "law firm", "", null, undefined]) {
+      const body = followupParagraphs(2, "Acme", vertical).join("\n");
+      expect(body).toContain(NEUTRAL);
+      expect(body).not.toContain("Meta leads");
+      expect(body).not.toContain("your clients'");
+    }
   });
 });
 
