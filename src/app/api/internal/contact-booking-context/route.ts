@@ -8,7 +8,9 @@
  * "booking status" line (upcoming booking, rescheduled booking, or a recent
  * cancel) so the model stops confidently denying reschedules it cannot see
  * (KYP / Tim Tsai, Jul 20 2026). Tenants without a supported booking
- * provider answer none after a cheap connection lookup.
+ * provider answer none after a cheap connection lookup; workspace-provider
+ * tenants (Google, Microsoft, CalDAV) answer "unsupported" instead, so a
+ * caller that refuses on "no booking" can fail open (brief 4, fix 1).
  *
  * Auth, two accepted callers (mirrors /api/internal/meter-gemini-spend):
  *   - `Authorization: Bearer <INTERNAL_CRON_SECRET>`, the sms-inbound-worker

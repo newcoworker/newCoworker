@@ -34,7 +34,17 @@ const SENTINELS = new Set([
   // address, a city, a type, or a source, so it counts as missing
   // everywhere a sentinel does.
   "the area",
-  "in the area"
+  "in the area",
+  // NCPO fix brief 16 (Dec 2): more filler phrasings for the same gap,
+  // all generic location words the model uses when it has no city.
+  "nearby",
+  "around your neighborhood",
+  "your area",
+  "around here",
+  "your neighborhood",
+  "the neighborhood",
+  "this area",
+  "that area"
 ]);
 
 const LEAD_TYPE_KEYS = [
@@ -89,7 +99,13 @@ const EXTRA_FIELDS: Record<
 
 const EXTRA_ORDER: ExtraAlertField[] = ["price", "phone", "email", "source"];
 
-function isSentinel(value: string): boolean {
+/**
+ * A captured or extracted value that means "unknown": the model's filler
+ * ("the area") alongside the existing sentinels. Shared by the template
+ * renderer so a sentinel location drops its prepositional phrase instead
+ * of printing the placeholder ("your move", not "your move in the area").
+ */
+export function isSentinel(value: string): boolean {
   return SENTINELS.has(value.trim().toLowerCase());
 }
 
@@ -197,7 +213,11 @@ export function hasLeadContext(vars: Record<string, unknown>): boolean {
 }
 
 const LEAD_TYPE_LINE = /^lead type\s*:/i;
-const ADDRESS_LINE = /^address\s*:/i;
+// An Address line, plain or labeled as heard on the call. The labeled
+// form is a street the call captured when nothing was on file, and the
+// header must still see it as the Address line (so a coarse run address
+// is not added as a second line next to it).
+const ADDRESS_LINE = /^address(?:\s*\(heard on the call\))?\s*:/i;
 const SOURCE_LINE = /^(source|lead source)\s*:/i;
 const STAR_LINE = /^\*{8,}\s*$/;
 

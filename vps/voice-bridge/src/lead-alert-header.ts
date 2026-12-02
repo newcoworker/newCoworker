@@ -23,7 +23,17 @@ const SENTINELS = new Set([
   // address, a city, a type, or a source, so it counts as missing
   // everywhere a sentinel does.
   "the area",
-  "in the area"
+  "in the area",
+  // NCPO fix brief 16 (Dec 2): more filler phrasings for the same gap,
+  // all generic location words the model uses when it has no city.
+  "nearby",
+  "around your neighborhood",
+  "your area",
+  "around here",
+  "your neighborhood",
+  "the neighborhood",
+  "this area",
+  "that area"
 ]);
 
 const LEAD_TYPE_KEYS = [
@@ -170,7 +180,7 @@ function readCanonicalLeadType(vars: Record<string, unknown>): LeadTypeLabel {
   return "";
 }
 
-function readLeadAddress(vars: Record<string, unknown>): string {
+export function readLeadAddress(vars: Record<string, unknown>): string {
   const candidates: string[] = [];
   for (const key of ADDRESS_KEYS) {
     const value = vars[key];
@@ -212,7 +222,12 @@ function hasLeadContext(vars: Record<string, unknown>): boolean {
 }
 
 const LEAD_TYPE_LINE = /^lead type\s*:/i;
-const ADDRESS_LINE = /^address\s*:/i;
+// An Address line, plain or labeled as heard on the call. The labeled
+// form is a street the call captured when nothing was on file, and the
+// header must still see it as the Address line (so a coarse run address
+// is not added as a second line next to it). Lockstep with the shared
+// header in supabase/functions/_shared/ai_flows/lead_alert_header.ts.
+const ADDRESS_LINE = /^address(?:\s*\(heard on the call\))?\s*:/i;
 const SOURCE_LINE = /^(source|lead source)\s*:/i;
 const STAR_LINE = /^\*{8,}\s*$/;
 

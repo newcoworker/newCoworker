@@ -2670,7 +2670,22 @@ async function bootGeminiCall(args: {
                 );
                 recordDiag("voice_bridge_beep_speak", { outcome });
               }
-            : undefined
+            : undefined,
+        // SILENCE HANGUP: stamp the session context so the call-end webhook
+        // can record the outcome as no-answer, silent (the bridge itself
+        // only knows it hung up; the cadence reason lives in the webhook).
+        // Best-effort like confirmSpoken: a missing stamp only re-opens the
+        // plain no-answer label, it never claims silence that did not happen.
+        onSilenceHangup: async ({ atMs }) => {
+          const { error } = await supabase.rpc("voice_session_context_merge", {
+            p_call_control_id: callControlId,
+            p_patch: {
+              silence_hangup: true,
+              silence_hangup_at: new Date(atMs).toISOString()
+            }
+          });
+          if (error) console.error("voice-bridge: silence_hangup stamp failed", error);
+        }
       });
       onTelnyxGemini = bridge.onTelnyxMessage;
       geminiTeardown = bridge.teardown;
