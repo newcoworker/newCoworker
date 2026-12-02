@@ -5,6 +5,7 @@ import {
   applyLeadOptOutFooter,
   bodyHasOptOutInstruction,
   guardLeadOutboundSms,
+  hasUpcomingBookingFromStatus,
   isSmsControlToken,
   leadThreadHasOptOutFooter,
   smsBodyIncompleteReason,
@@ -577,20 +578,40 @@ describe("smsBodyPhysicalPresenceClaim", () => {
     // The incident itself: Maryam accepted the Compass Rose proposal and
     // was told "He is heading over now." for a remote agency, 2026-11-26.
     "You bet, Maryam. He is heading over now.",
-    "James is on his way, he will be there in 20 minutes.",
     "I'm outside now, come to the door.",
-    "James is coming over this afternoon.",
     "I'll stop by tomorrow to drop off the paperwork.",
     "He's arriving now.",
     "We are heading over to your place.",
-    "James will drop by later today.",
     "I'll be there at 3pm.",
     "He is coming to your house.",
     "I'm on my way!",
     // The one bare phrase: nothing but a person waits outside.
-    "I'm waiting outside, come to the door."
+    "I'm waiting outside, come to the door.",
+    // Generic person subjects, no name list needed (brief 3, fix 1).
+    "Someone from our team is heading over now.",
+    "Our technician is on the way!",
+    // New claims (brief 3, fix 2).
+    "He'll be right over.",
+    "He will be at your office at 3.",
+    // Will-be-there with a time or place cue (brief 3, fix 3).
+    "We'll be there at 3.",
+    "We'll be there tomorrow at 3.",
+    "We'll be there in 20 minutes."
   ])("claims a visit: %s", (body) => {
     expect(smsBodyPhysicalPresenceClaim(body)).toBe("physical_presence_claim");
+  });
+
+  it.each([
+    // A bare first name only counts when the caller supplies it: the
+    // worker passes the owner and team first names (brief 3, fix 1).
+    // James is KYP's owner, so the worker passes "James" for KYP turns.
+    ["James is on his way, he will be there in 20 minutes.", ["James"]],
+    ["James is coming over this afternoon.", ["James"]],
+    ["James will drop by later today.", ["James"]],
+    ["Brian is heading over now.", ["Brian"]],
+    ["Sarah is on her way to you.", ["Sarah"]]
+  ])("claims a visit for a supplied name: %s", (body, personNames) => {
+    expect(smsBodyPhysicalPresenceClaim(body, { personNames })).toBe("physical_presence_claim");
   });
 
   it.each([
@@ -602,14 +623,23 @@ describe("smsBodyPhysicalPresenceClaim", () => {
     // Virtual: a phone or video call is not in person.
     "James will be there on the Zoom call at 3pm.",
     "James will not be there in person, the call is on Zoom.",
+    "I'll be there on the Zoom call at 3.",
     // Thing subjects never match: a proposal or a market is not a person.
     "Your proposal is on the way to your inbox.",
     "The market is heading over $500k.",
+    "The package is on its way to you.",
+    "The email is heading over to your inbox.",
     // The idiom is not a visit.
     "We fell head over heels for the new design.",
     // A negation before the bare phrase breaks it, like the anchored ones.
     "I'm not waiting outside, James will email the proposal.",
-    "Someone from the team will follow up shortly."
+    "Someone from the team will follow up shortly.",
+    // Will-be-there with no time or place cue is not a visit claim
+    // (brief 3, fix 3).
+    "We'll be there for you whenever you need us.",
+    // A bare first name with no supplied name list is not a person
+    // subject: the hardcoded owner name is gone (brief 3, fix 1).
+    "James is coming over this afternoon."
   ])("makes no claim: %s", (body) => {
     expect(smsBodyPhysicalPresenceClaim(body)).toBeNull();
   });
@@ -659,6 +689,19 @@ describe("guardLeadOutboundSms with hasUpcomingBooking", () => {
     expect(out).toEqual({ ok: true, text: `${claim} ${STOP_SUFFIX}` });
   });
 
+  it("a failed booking fetch leaves the guard off (unknown booking state)", async () => {
+    // fetchContactBookingLine returns status "unknown" on its error paths;
+    // the worker maps that to hasUpcomingBooking undefined, so the guard
+    // must not refuse a claim it cannot verify (brief 3, fix 4).
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: claim,
+      hasUpcomingBooking: hasUpcomingBookingFromStatus("unknown")
+    });
+    expect(out).toEqual({ ok: true, text: `${claim} ${STOP_SUFFIX}` });
+  });
+
   it("lets a clean body through when no booking exists", async () => {
     const out = await guardLeadOutboundSms(db({}), {
       businessId: biz,
@@ -680,5 +723,21 @@ describe("guardLeadOutboundSms with hasUpcomingBooking", () => {
       hasUpcomingBooking: false
     });
     expect(out).toEqual({ ok: false, reason: "dangling_word" });
+  });
+});
+
+describe("hasUpcomingBookingFromStatus", () => {
+  it("maps booked and rescheduled to true", () => {
+    expect(hasUpcomingBookingFromStatus("booked")).toBe(true);
+    expect(hasUpcomingBookingFromStatus("rescheduled")).toBe(true);
+  });
+
+  it("maps a missing or canceled booking to false", () => {
+    expect(hasUpcomingBookingFromStatus(null)).toBe(false);
+    expect(hasUpcomingBookingFromStatus("canceled")).toBe(false);
+  });
+
+  it("maps an unknown booking state to undefined, so the guard fails open", () => {
+    expect(hasUpcomingBookingFromStatus("unknown")).toBeUndefined();
   });
 });
