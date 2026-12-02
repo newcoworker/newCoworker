@@ -70,6 +70,32 @@ export function snapshotCallerTurnsAtPress(args: {
 }
 
 /**
+ * The snapshot taken when an accept press lands. Only the FIRST accepted
+ * press snapshots: the blind 9 s refallback re-press must not move it.
+ * Confirmation speech between the first press and the re-press is
+ * post-press speech, and re-snapshotting at the re-press would fold it
+ * into the pre-press count, so at hangup the completed count would only
+ * meet the snapshot and the summary would say "Claim confirmed: unclear"
+ * instead of yes.
+ */
+export function turnsAtPressAfterAccept(args: {
+  /** Telnyx-OK accept presses already landed BEFORE this one. */
+  priorAcceptPressCount: number;
+  /** Monotonic completed-turn count, never the capped array length. */
+  completedCount: number;
+  /** The utterance still being transcribed, or "" when none is in flight. */
+  pendingTurn: string;
+  /** The snapshot from the first press, or 0 when no press has landed. */
+  previousTurnsAtLastPress: number;
+}): number {
+  if (args.priorAcceptPressCount > 0) return args.previousTurnsAtLastPress;
+  return snapshotCallerTurnsAtPress({
+    completedCount: args.completedCount,
+    pendingTurn: args.pendingTurn
+  });
+}
+
+/**
  * Whether the partner kept talking after the accept press: true only when
  * a turn that began after the press completes. A pending turn that was
  * already in flight at press time closing does not count (the snapshot
