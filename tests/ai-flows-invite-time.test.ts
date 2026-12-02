@@ -106,13 +106,16 @@ describe("parseInviteStart: invite signals", () => {
     ).toBe("parsed");
   });
 
-  it("detects a GMT offset in the body even without an invite subject", () => {
+  it("returns null for a GMT offset in the body without an invite subject or ICS", () => {
+    // A date and time in the body alone is not an invite: without an
+    // invite subject or an ICS part the prose fallback does not run, so
+    // a newsletter that mentions a webinar time renders no invite line.
     expect(
       parseInviteStart({
         subject: "KYP strategy call",
         bodyText: "When: Wed 25 Nov 2026 00:00 to 00:30 (GMT+8)"
-      })?.status
-    ).toBe("parsed");
+      })
+    ).toBeNull();
   });
 
   it("converts a GMT-7 wall time", () => {

@@ -300,11 +300,16 @@ export function parseInviteStart(input: InviteStartInput): InviteStart | null {
   const fromIcs = parseDtstart(icsText ?? "") ?? parseDtstart(bodyText);
   if (fromIcs) return fromIcs;
 
-  const fromProse = parseProse(bodyText);
-  if (fromProse) return fromProse;
+  // The prose fallback only runs for mail that looks like an invite: an
+  // invite subject, or an ICS part. A newsletter that merely mentions a
+  // date and time in its body is not an invite.
+  if (isInviteSubject || hasIcs) {
+    const fromProse = parseProse(bodyText);
+    if (fromProse) return fromProse;
+  }
 
-  if (!isInviteSubject && !hasIcs) return null;
-  // It looks like an invite but names no parseable time: nothing to render.
+  // It looks like an invite but names no parseable time, or it is not an
+  // invite at all: nothing to render.
   return null;
 }
 
