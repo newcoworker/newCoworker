@@ -570,6 +570,20 @@ export function replyAssertsExistingBooking(reply: string): boolean {
 }
 
 /**
+ * Clocks that are not the booking, named by the phrase in front of them:
+ * a closing time ("we close at 5 PM"), an open-until time, an
+ * arrive-by time, or an around time. These are blanked out of the
+ * asserted sentence (same length, so day and zone positions do not
+ * move) instead of counting as asserted times: without this, the
+ * any-match in the guard could pass on the closing clock alone when
+ * the asserted time itself has no booking. An open-hours range ("open
+ * 9 AM to 5 PM") is none of these phrases, so its clocks stay and the
+ * any-match handles them instead.
+ */
+const INCIDENTAL_CLOCK_RE =
+  /\b(?:close\s+at|open\s+until|arrive\s+by|around)\s+\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)?\b/gi;
+
+/**
  * Instants of the asserted sentence(s) only: a second clock in another
  * sentence ("We close at 5 PM.") must not block a real booking (fix
  * brief 2). The day cue still comes from the whole reply, so "Tomorrow
@@ -577,7 +591,9 @@ export function replyAssertsExistingBooking(reply: string): boolean {
  * are scoped to the asserted sentences. The zone is not carried: a zone
  * named in another sentence must not override the business zone for the
  * asserted clock, the way the whole-reply parse's proximity window
- * already keeps it from doing.
+ * already keeps it from doing. Clocks named by an incidental phrase in
+ * the same sentence (fix brief 3) are blanked out before parsing, so
+ * they never count as asserted times.
  */
 export function assertedBookingInstants(
   reply: string,
@@ -591,7 +607,8 @@ export function assertedBookingInstants(
   const instants: number[] = [];
   let zone: string | null = null;
   for (const sentence of asserted) {
-    const parsed = parseRequestedInstants(sentence, businessTimezone, now, cues);
+    const cleaned = sentence.replace(INCIDENTAL_CLOCK_RE, (match) => " ".repeat(match.length));
+    const parsed = parseRequestedInstants(cleaned, businessTimezone, now, cues);
     if (parsed.ambiguous) ambiguous = true;
     instants.push(...parsed.instants);
     zone = zone ?? parsed.zone;

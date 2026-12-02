@@ -580,26 +580,52 @@ function naiveWallMs(startIso: string, zone: string): number | null {
   return date ? date.getTime() : null;
 }
 
+/** True when one instant is the start of one of the lead's own upcoming bookings. */
+function bookingMatchesInstant(
+  bookings: UpcomingAttendeeBooking[],
+  instant: number,
+  zone?: string | null
+): boolean {
+  return bookings.some((booking) => {
+    const ms = Date.parse(booking.startIso);
+    if (Number.isFinite(ms) && Math.abs(ms - instant) <= MATCH_MS) return true;
+    /* c8 ignore next -- a wall-clock match with a UTC mismatch only happens in a DST fold: the same wall minute in one zone is the same instant otherwise, and the UTC check above already covers sub-two-minute differences */
+    if (zone && sameWallClock(booking.startIso, instant, zone)) return true;
+    /* c8 ignore next -- the parser only yields instants with a zone, so zone is never null here */
+    if (zone) {
+      const wallMs = naiveWallMs(booking.startIso, zone);
+      if (wallMs !== null && Math.abs(wallMs - instant) <= MATCH_MS) return true;
+    }
+    return false;
+  });
+}
+
 function existingBookingMatches(
   bookings: UpcomingAttendeeBooking[],
   instants: number[],
   zone?: string | null
 ): boolean {
   if (instants.length === 0) return bookings.length > 0;
-  return instants.every((instant) =>
-    bookings.some((booking) => {
-      const ms = Date.parse(booking.startIso);
-      if (Number.isFinite(ms) && Math.abs(ms - instant) <= MATCH_MS) return true;
-      /* c8 ignore next -- a wall-clock match with a UTC mismatch only happens in a DST fold: the same wall minute in one zone is the same instant otherwise, and the UTC check above already covers sub-two-minute differences */
-      if (zone && sameWallClock(booking.startIso, instant, zone)) return true;
-      /* c8 ignore next -- the parser only yields instants with a zone, so zone is never null here */
-      if (zone) {
-        const wallMs = naiveWallMs(booking.startIso, zone);
-        if (wallMs !== null && Math.abs(wallMs - instant) <= MATCH_MS) return true;
-      }
-      return false;
-    })
-  );
+  return instants.every((instant) => bookingMatchesInstant(bookings, instant, zone));
+}
+
+/**
+ * True when at least one asserted instant is the start of one of the
+ * lead's own upcoming bookings. The asserted sentence can carry other
+ * clocks that are not the booking ("we close at 5 PM", "open 9 AM to
+ * 5 PM"): those must not block the real one, so one match passes and
+ * only no match at all rewrites (fix brief 3). The other callers keep
+ * the every-instant rule: confirming two times when only one is booked
+ * still needs the slot check for the other.
+ */
+function existingBookingMatchesAny(
+  bookings: UpcomingAttendeeBooking[],
+  instants: number[],
+  zone?: string | null
+): boolean {
+  // No empty guard: [].some() is false, which is the fail-closed answer
+  // for no instants, and the caller already rewrites on empty instants.
+  return instants.some((instant) => bookingMatchesInstant(bookings, instant, zone));
 }
 
 /**
@@ -617,7 +643,10 @@ function existingBookingMatches(
  * than handing the visitor the booking-page reply. Lead SMS with a
  * phone or email keeps the fail-closed behavior. A matching booking
  * passes the reply untouched with reason "existing_booking", and no
- * slot lookup runs in any of these cases.
+ * slot lookup runs in any of these cases. One of the asserted
+ * sentence's clocks matching is enough to pass (fix brief 3): the
+ * sentence can carry other clocks that are not the booking, and only
+ * no match at all rewrites.
  */
 async function checkAssertedBooking(
   args: {
@@ -684,7 +713,10 @@ async function checkAssertedBooking(
     await alert(result.reason);
     return { result, bookingLookup: "failed" };
   }
-  if (existingBookingMatches(bookings, replyParsed.instants, replyParsed.zone)) {
+  // One match passes: the asserted sentence can carry other clocks
+  // that are not the booking ("we close at 5 PM", "open 9 AM to 5 PM"),
+  // so only no match at all rewrites (fix brief 3).
+  if (existingBookingMatchesAny(bookings, replyParsed.instants, replyParsed.zone)) {
     logger.info("availability confirmation passed on existing booking", {
       businessId: args.businessId
     });
