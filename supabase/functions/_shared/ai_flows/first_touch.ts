@@ -6,9 +6,13 @@
  * a sent text does not consume the first call, and vice versa.
  *
  * A touch counts as sent when a lead-facing step row for this run and step
- * type is done, or (for texts) when an ai_flow sms_outbound_log row exists
- * for the run. Internal sends do not count: an owner_notify / agent_offer
- * log row is an owner/agent alert, and a done send_sms step to a teammate
+ * type is done. For texts, an ai_flow sms_outbound_log row also counts,
+ * but only when the caller did NOT pass the lead-facing step layout: once
+ * the layout is known the step rows are authoritative, because sendSmsStep
+ * logs every send_sms step with source "ai_flow", internal ones included,
+ * so a teammate's log row would otherwise count as the lead's first touch.
+ * Internal sends do not count: an owner_notify / agent_offer log row is
+ * an owner/agent alert, and a done send_sms step to a teammate
  * (toAgentName / toAgentNameVar, employee ref, owner-facing) is staff
  * traffic, not a touch on the lead. A pending (deferred) step is NOT a
  * completed touch, so a run parked by the window keeps gating its next
@@ -121,8 +125,7 @@ export async function runHasFirstTouch(
         // maps to the flow's flattened step order; a row whose index is
         // not in the lead-facing set (an internal step, or a step from a
         // pre-edit layout) does not count, and a row with no usable index
-        // cannot prove a lead touch either. When no lead-facing row is
-        // found the log fallback below still runs.
+        // cannot prove a lead touch either.
         for (const row of stepRows) {
           const stepIndex = (row as { step_index?: unknown }).step_index;
           if (typeof stepIndex === "number" && leadFacingSmsStepIndexes.has(stepIndex)) {
@@ -133,7 +136,17 @@ export async function runHasFirstTouch(
         return true;
       }
     }
-    // Belt-and-braces for sends that left no done step row. Residency:
+    // When the caller passed the lead-facing step layout, the step rows
+    // are authoritative and the log fallback below does NOT run:
+    // sendSmsStep logs every send_sms step with source "ai_flow",
+    // internal ones included (internalAgentSend), so a teammate's log row
+    // would otherwise count as the lead's first touch and skip the gate
+    // for the lead's cold text. A lead send that left no step row keeps
+    // the gate on (it only delays a later touch, never sends one early),
+    // the fail-safe direction.
+    if (kind === "send_sms" && leadFacingSmsStepIndexes) return false;
+    // Belt-and-braces for sends that left no done step row, for callers
+    // without a step layout to consult. Residency:
     // sms_outbound_log is a PURGED table, but this is the run's own send
     // from minutes ago, inside the 72h purge keep floor, so central is
     // complete for it; see the PURGED_READ_ENGINE_CENTRAL entry in

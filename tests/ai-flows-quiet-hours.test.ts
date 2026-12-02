@@ -793,6 +793,19 @@ describe("firstTouchWindowDecision", () => {
     );
     expect(d).toEqual({ allowed: true });
   });
+
+  it("an unresolvable lead zone fails open even with a readable step window zone", () => {
+    // The step window reads fine in Phoenix, but the 9-8 default cannot
+    // be read in the lead zone, so the decision lets the send proceed;
+    // the step's own gate still applies.
+    const d = firstTouchWindowDecision(
+      etNov25(21, 0),
+      "Not/AZone",
+      { start: "20:30", end: "22:00" },
+      PHX
+    );
+    expect(d).toEqual({ allowed: true });
+  });
 });
 
 describe("dailyWindowsOverlap", () => {

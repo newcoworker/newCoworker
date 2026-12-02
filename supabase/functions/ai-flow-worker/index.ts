@@ -190,6 +190,7 @@ import {
   SHARE_URL_TOKEN,
   emailExtractTransportOutcome,
   planStep,
+  resolveCallWindowZone,
   resolveOfferWindow,
   resolveRecipientZone,
   stepOverridesFlowTimeWindow,
@@ -4728,6 +4729,23 @@ async function runStep(
           : step.callWindow
             ? { start: step.callWindow.start, end: step.callWindow.end }
             : null;
+      // The step window's own zone: the zone its own gate reads it in.
+      // send_sms quietHours resolve like the planner (a typed zone wins);
+      // place_ai_call callWindows resolve with the contact's own zone
+      // winning (resolveCallWindowZone, the Nov 23 rule), the same
+      // resolution the call's own enforcement uses. The first-touch
+      // decision reads the step window in this zone and the 9-8 default
+      // in the lead zone; without it a window like 20:30-22:00
+      // America/Phoenix with a lead in Eastern ping-pongs between the
+      // two gates.
+      const stepWindowZone =
+        step.type === "send_sms"
+          ? step.quietHours
+            ? resolveRecipientZone(scope, step.quietHours.timezone)
+            : undefined
+          : step.callWindow
+            ? resolveCallWindowZone(scope, step.callWindow.timezone)
+            : undefined;
       // The step's own window runs first when it would defer right now: the
       // tenant-authored window keeps its own reason and resume, and the
       // first-touch decision agrees with it (a disjoint step window governs
@@ -4748,12 +4766,18 @@ async function runStep(
           : step.callWindow
             ? !timeWindowDecision(Date.now(), {
                 ...step.callWindow,
-                timezone: resolveRecipientZone(scope, step.callWindow.timezone)
+                // The call's own window enforcement resolves the same way
+                // (resolveCallWindowZone, Nov 23 rule: the contact's own
+                // zone wins over a zone typed into the step). The
+                // stand-aside check must agree with it, or a typed zone
+                // and a contact zone would defer at different times for
+                // the same window.
+                timezone: resolveCallWindowZone(scope, step.callWindow.timezone)
               }).allowed
             : false;
       if (!stepDefersNow && !(await runHasFirstTouch(supabase, run.id, step.type, scope.leadFacingSmsStepIndexes))) {
         const zone = resolveRecipientZone(scope);
-        const decision = firstTouchWindowDecision(Date.now(), zone, stepWindow);
+        const decision = firstTouchWindowDecision(Date.now(), zone, stepWindow, stepWindowZone);
         if (!decision.allowed) {
           return {
             kind: "defer",

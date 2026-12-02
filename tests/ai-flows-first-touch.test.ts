@@ -444,7 +444,9 @@ describe("runStep first-touch gate wiring", () => {
     const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
     const runStep = worker.indexOf("async function runStep(");
     const gate = worker.indexOf("runHasFirstTouch(supabase, run.id", runStep);
-    const block = worker.slice(gate - 2000, gate + 500);
+    // Wide enough to reach the gate's outer if (step.type checks) past
+    // the step-window and stand-aside lines between it and the lookup.
+    const block = worker.slice(gate - 3200, gate + 500);
     // Only send_sms and place_ai_call reach the gate; notify_owner and
     // notify_lead_owner never do.
     expect(block).toContain('step.type === "send_sms"');
