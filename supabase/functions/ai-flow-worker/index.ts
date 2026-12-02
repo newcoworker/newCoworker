@@ -276,6 +276,7 @@ import {
   homeLightListRowStreet,
   homeLightReminderClaimLine,
   isHomeLightContactDetailsStep,
+  isHomeLightContactEmailSubject,
   isHomeLightDetailsNotify,
   lateHomeLightDetailsText,
   readContactRetryState,
@@ -2391,65 +2392,6 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         scope.vars[leadNoticeVar(TEAM_PHONE_SLOT)] = step.id;
       }
     }
-    // HomeLight late delivery: a run that already told the team the contact
-    // details were missing, and now has a complete contact from a later
-    // step, sends the details to the owner and the team exactly once.
-    // Best-effort: a hook failure must never break the run. When the flow
-    // window is closed, the hook parks instead of sending: the run defers
-    // until the next open slot and resumes at the NEXT step (this step
-    // already completed, so it is recorded done, not re-run), and the
-    // hook sends once the run resumes inside the window.
-    if (outcome.kind === "ok" && !outcome.skipped) {
-      try {
-        const late = await maybeSendLateHomeLightDetails(supabase, run, scope);
-        if (late.parked && late.resumeAtMs !== undefined) {
-          const resumeIso = new Date(late.resumeAtMs).toISOString();
-          await recordStep(supabase, run, index, step, "done", outcome.result);
-          // Park the whole run until the resume time: the claim RPC skips
-          // queued runs whose earliest_claim_at is in the future. Give
-          // back the attempt the claim charged, waiting out the window is
-          // not a failure and must not drain any budget.
-          stampResumeMarker(index + 1);
-          const parked = await updateRun(supabase, run.id, {
-            status: "queued",
-            current_step: index + 1,
-            context: buildContext(scope, approval, routing),
-            earliest_claim_at: resumeIso,
-            claimed_at: null,
-            attempt_count: Math.max(0, run.attempt_count - 1)
-          });
-          if (!parked) {
-            // Owner stopped the run while this step executed; the re-queue
-            // lost to the cancel, so don't log/telemeter a deferral that
-            // never landed.
-            await stoppedMidExecutionLog(supabase, run, index);
-            return;
-          }
-          await telemetryRecord(supabase, "ai_flow_run_deferred_quiet_hours", {
-            run_id: run.id,
-            business_id: run.business_id,
-            step_index: index,
-            resume_at: resumeIso
-          });
-          await systemLog(supabase, {
-            businessId: run.business_id,
-            source: "aiflow",
-            level: "info",
-            event: "ai_flow_run_deferred_quiet_hours",
-            message: `Run deferred until ${resumeIso} (flow_time_window)`,
-            payload: {
-              run_id: run.id,
-              flow_id: run.flow_id,
-              step_index: index,
-              resume_at: resumeIso
-            }
-          });
-          return;
-        }
-      } catch (e) {
-        console.error("late HomeLight details delivery failed", e);
-      }
-    }
     if (outcome.kind === "fail") {
       const channel = typeof scope.trigger.channel === "string" ? scope.trigger.channel : null;
       const windowText =
@@ -3111,6 +3053,67 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       current_step: index,
       context: buildContext(scope, approval, routing)
     });
+    // HomeLight late delivery, after the epilogue: a run that already told
+    // the team the contact details were missing, and now has a complete
+    // contact from a later step, sends the details to the owner and the
+    // team exactly once. Best-effort: a hook failure must never break the
+    // run. When the flow window is closed, the hook parks instead of
+    // sending: the run defers until the next open slot and resumes at the
+    // computed next index (after the endRun jump and the skipNextStep
+    // skipping above, so a parked run never replays steps it should not
+    // or runs steps an approval skipped), and the hook sends once the run
+    // resumes inside the window. The step already completed, so it is
+    // recorded done above, not re-recorded here.
+    if (outcome.kind === "ok" && !outcome.skipped) {
+      try {
+        const late = await maybeSendLateHomeLightDetails(supabase, run, scope);
+        if (late.parked && late.resumeAtMs !== undefined) {
+          const resumeIso = new Date(late.resumeAtMs).toISOString();
+          // Park the whole run until the resume time: the claim RPC skips
+          // queued runs whose earliest_claim_at is in the future. Give
+          // back the attempt the claim charged, waiting out the window is
+          // not a failure and must not drain any budget.
+          stampResumeMarker(index);
+          const parked = await updateRun(supabase, run.id, {
+            status: "queued",
+            current_step: index,
+            context: buildContext(scope, approval, routing),
+            earliest_claim_at: resumeIso,
+            claimed_at: null,
+            attempt_count: Math.max(0, run.attempt_count - 1)
+          });
+          if (!parked) {
+            // Owner stopped the run while this step executed; the re-queue
+            // lost to the cancel, so don't log/telemeter a deferral that
+            // never landed.
+            await stoppedMidExecutionLog(supabase, run, index);
+            return;
+          }
+          await telemetryRecord(supabase, "ai_flow_run_deferred_quiet_hours", {
+            run_id: run.id,
+            business_id: run.business_id,
+            step_index: index,
+            resume_at: resumeIso
+          });
+          await systemLog(supabase, {
+            businessId: run.business_id,
+            source: "aiflow",
+            level: "info",
+            event: "ai_flow_run_deferred_quiet_hours",
+            message: `Run deferred until ${resumeIso} (flow_time_window)`,
+            payload: {
+              run_id: run.id,
+              flow_id: run.flow_id,
+              step_index: index,
+              resume_at: resumeIso
+            }
+          });
+          return;
+        }
+      } catch (e) {
+        console.error("late HomeLight details delivery failed", e);
+      }
+    }
   }
 
   // A park that lands at or past the last step still has to deliver: the
@@ -3118,7 +3121,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // here before the run completes. When the window is still closed it
   // parks again at the same position; otherwise it sends once (the sent
   // stamp makes that exactly once per run) or does nothing when no late
-  // delivery is pending. Best-effort, like the in-loop call: a hook
+  // delivery is pending. Best-effort, like the post-epilogue call: a hook
   // failure must never break the run.
   try {
     const late = await maybeSendLateHomeLightDetails(supabase, run, scope);
@@ -7062,6 +7065,7 @@ async function tryHomeLightContactEmail(
     let messageCount = 0;
     let chosenSubject = "";
     let chosenReceivedAt = "";
+    let skippedSubject = "";
     try {
       const outcome = await emailExtractStep(supabase, run, scope, action);
       if (outcome.kind === "ok") {
@@ -7075,11 +7079,20 @@ async function tryHomeLightContactEmail(
               })
             : undefined;
         if (result?.found === true) {
-          messageCount = 1;
-          chosenSubject = typeof result.subject === "string" ? result.subject : "";
-          chosenReceivedAt = typeof result.receivedAt === "string" ? result.receivedAt : "";
+          const subject = typeof result.subject === "string" ? result.subject : "";
+          // The fetch matcher is substring: a bare-first-name query can
+          // return another lead's contact email (Josephine for Joseph).
+          // Never absorb from a message that does not name this lead as a
+          // whole word; skip it and log it as a miss instead.
+          if (isHomeLightContactEmailSubject(subject, firstName)) {
+            messageCount = 1;
+            chosenSubject = subject;
+            chosenReceivedAt = typeof result.receivedAt === "string" ? result.receivedAt : "";
+            absorbHomeLightContactFacts(scope.vars, result?.vars);
+          } else {
+            skippedSubject = subject;
+          }
         }
-        absorbHomeLightContactFacts(scope.vars, result?.vars);
       }
       if (outcome.kind === "fail" && contactBrowseFailureIsTerminal(outcome.error)) {
         throw new Error(outcome.error);
@@ -7101,6 +7114,7 @@ async function tryHomeLightContactEmail(
         query,
         message_count: messageCount,
         chosen_subject: chosenSubject,
+        ...(skippedSubject ? { skipped_subject: skippedSubject } : {}),
         received_at: chosenReceivedAt,
         fields_filled: {
           phone: facts.phone.length > 0,

@@ -396,6 +396,11 @@ export function homeLightContactEmailSubject(firstName: string | null | undefine
   return name ? `Contact information for ${name}` : "Contact information for";
 }
 
+/** Escape a first name for a RegExp: O'Brien, Mary-Kate, and the like. */
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /** True when the subject is the contact email for this lead. */
 export function isHomeLightContactEmailSubject(
   subject: string | null | undefined,
@@ -405,7 +410,13 @@ export function isHomeLightContactEmailSubject(
   if (!/^contact information for\s+/i.test(text)) return false;
   const name = String(firstName ?? "").trim();
   if (!name) return false;
-  return text.toLowerCase().includes(name.toLowerCase());
+  // Whole word on both sides: Joseph must not match Josephine, and Jo
+  // must not match Joseph, or another lead's phone, email, and address
+  // would fill this lead's contact_details. A hyphen counts as a word
+  // character for the boundary, so a hyphenated first name does not match
+  // its own prefix, and an apostrophe inside the name is matched literally.
+  const pattern = new RegExp(`(?<![\\w-])${escapeRegExp(name)}(?![\\w-])`, "i");
+  return pattern.test(text);
 }
 
 export type HomeLightContactMessage = {
