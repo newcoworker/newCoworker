@@ -105,6 +105,15 @@ function to24Hour(hour12: number, ampm: string): number | null {
   return hour12 === 12 ? 0 : hour12;
 }
 
+/** Trailing sentence punctuation stripped, by a plain loop: the regex form
+ * `[.!?]+$` is a polynomial-time match on uncontrolled text (CodeQL
+ * js/polynomial-redos), so the punctuation strip must not be a regex. */
+function stripTrailingPunctuation(s: string): string {
+  let end = s.length;
+  while (end > 0 && ".!?".includes(s[end - 1])) end--;
+  return s.slice(0, end);
+}
+
 /** The sentence a match sits in, trailing sentence punctuation stripped. */
 function sentenceAround(text: string, index: number): string {
   const sentences = text.split(/(?<=[.!?])\s+/);
@@ -113,11 +122,11 @@ function sentenceAround(text: string, index: number): string {
     const start = text.indexOf(sentence, offset);
     const end = start + sentence.length;
     if (index >= start && index < end) {
-      return sentence.trim().replace(/[.!?]+$/, "").trim();
+      return stripTrailingPunctuation(sentence.trim()).trim();
     }
     offset = end;
   }
-  return text.trim().replace(/[.!?]+$/, "").trim();
+  return stripTrailingPunctuation(text.trim()).trim();
 }
 
 type Anchor = { hour: number; minute: number; index: number };
