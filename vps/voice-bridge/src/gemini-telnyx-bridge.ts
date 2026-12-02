@@ -1396,6 +1396,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           modelAudioMuted = false;
           iosScreening = true;
           voicemailReachedAccepted = false;
+          // SILENCE HANGUP: the verdict was withdrawn, a live person may be
+          // on the line; resume with a fresh clock and re-arm the timer.
+          syncSilencePause();
           emitDiag("voice_bridge_voicemail_mute_lifted", {});
           try {
             session.sendRealtimeInput({ text: VOICEMAIL_MUTE_LIFTED_CUE });
@@ -1630,6 +1633,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     acceptPressInFlight = true;
     acceptAttemptCount += 1;
     if (!decision.repress) acceptPressed = true;
+    // SILENCE HANGUP: the IVR gate cleared, a live person may be on the
+    // line; resume with a fresh clock and re-arm the timer.
+    syncSilencePause();
     try {
       const result = await opts.dtmf.execute(digits).catch((err) => ({
         ok: false,
@@ -1641,6 +1647,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         // rate-limits a failing retry loop the same as a successful one; the
         // attempt cap above bounds it outright.
         if (!decision.repress) acceptPressed = false;
+        // SILENCE HANGUP: the press failed, the IVR gate is still active;
+        // pause the clock again so the retry wait never trips the 30 s hangup.
+        syncSilencePause();
         lastAcceptPressAtMs = Date.now();
         console.error("gemini-bridge: accept digit failed", { source, detail: result.detail });
         emitDiag("voice_bridge_ivr_gate_press_failed", {
@@ -1780,6 +1789,13 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     if (!ended) {
       ended = true;
       clearTimers();
+      // SILENCE HANGUP: the standalone timer is not in `timers`, so clear it
+      // explicitly; a late fire after teardown is a no-op via the `ended`
+      // guard, but no timer should be pending once the leg is torn down.
+      if (silenceTimer) {
+        clearTimeout(silenceTimer);
+        silenceTimer = null;
+      }
       try {
         session.sendRealtimeInput({ audioStreamEnd: true });
       } catch {
@@ -2977,6 +2993,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               // capability's own read is belt to this ordering's braces.
               if (firstDeterministicReport) startVoicemailResolutionPoll();
               voicemailReachedAccepted = true;
+              // SILENCE HANGUP: the leg is now in voicemail mode; pause the
+              // silence timer so the beep wait + script playout never trip
+              // the 30 s hangup.
+              syncSilencePause();
               sendToolResponse(call.id, name, {
                 ok: true,
                 detail: VOICEMAIL_DETERMINISTIC_TOOL_REPLY
@@ -3230,10 +3250,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    * SILENCE HANGUP. Arms (or re-arms) the standalone silence timer from the
    * tracker's remaining time. Standalone, not in `timers`, like end_call's
    * hangup timer: the leg must be hung up even if the Live session drops
-   * mid-wait, and the `ended` guard makes a late fire a no-op.
+   * mid-wait, and the `ended` guard makes a late fire a no-op. Never arms
+   * while the tracker is paused (voicemail mode, IVR gate): the machine
+   * window does not burn the silence budget.
    */
   function armSilenceTimer(): void {
-    if (!silenceTracker || ended) return;
+    if (!silenceTracker || ended || silenceTracker.isPaused()) return;
     if (silenceTimer) clearTimeout(silenceTimer);
     const delayMs = Math.max(0, silenceTracker.msUntilHangup(Date.now()));
     silenceTimer = setTimeout(() => {
@@ -3268,9 +3290,35 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
 
   /** Caller speech resets the silence clock (and re-arms the timer). */
   function noteCallerSpeechForSilence(nowMs: number): void {
-    if (!silenceTracker || ended) return;
+    if (!silenceTracker || ended || silenceTracker.isPaused()) return;
     silenceTracker.noteCallerSpeech(nowMs);
     armSilenceTimer();
+  }
+
+  /**
+   * SILENCE HANGUP PAUSE. Reconciles the tracker with the machine windows:
+   * voicemail mode (the model called voicemail_reached and the platform is
+   * leaving the script) or an IVR gate (the model is pressing digits to
+   * accept a referral). A machine window pauses the clock and clears the
+   * timer, so a voicemail leave or a long IVR announcement never trips the
+   * 30 s hangup; when the window closes the clock restarts fresh and the
+   * timer re-arms (a live person who picks up after screening gets a full
+   * 30 s). Machine/IVR audio is not caller speech, so it neither resets
+   * the clock nor keeps the call alive.
+   */
+  function syncSilencePause(): void {
+    if (!silenceTracker || ended) return;
+    const machineWindow = voicemailReachedAccepted || (ivrGate != null && !acceptPressed);
+    if (machineWindow && !silenceTracker.isPaused()) {
+      silenceTracker.pause();
+      if (silenceTimer) {
+        clearTimeout(silenceTimer);
+        silenceTimer = null;
+      }
+    } else if (!machineWindow && silenceTracker.isPaused()) {
+      silenceTracker.resume(Date.now());
+      armSilenceTimer();
+    }
   }
 
   let sessionClockArmed = false;
@@ -3286,6 +3334,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         afterSpeechMs: opts.silenceHangupAfterSpeechMs ?? SILENCE_HANGUP_AFTER_SPEECH_MS,
         startedAtMs: Date.now()
       });
+      // An IVR gate already active pauses the tracker before the timer arms.
+      syncSilencePause();
       armSilenceTimer();
     }
     // A ring must not consume the call cap or press IVR digits before answer.

@@ -21,6 +21,15 @@
  * Pure time arithmetic, no timers, no I/O: the bridge owns the setTimeout
  * and calls noteCallerSpeech whenever a transcription frame carries caller
  * text. Tests drive it with explicit timestamps.
+ *
+ * MACHINE WINDOWS (NCPO fix brief 10). The clock pauses while the leg is
+ * in voicemail mode or an IVR gate: the platform is leaving a script into
+ * a mailbox, or the model is pressing digits to accept a referral, and
+ * neither is a live person going silent. Machine/IVR audio transcribed
+ * during a pause is not caller speech: it neither resets the clock nor
+ * marks the caller as having spoken. On resume the clock restarts fresh
+ * from the resume (a live person who picks up after screening gets a full
+ * 30 s), so the machine window never counts toward the silence budget.
  */
 
 /** No caller speech ever: hang up after this long. */
@@ -45,6 +54,12 @@ export type SilenceHangupTracker = {
   isDue: (nowMs: number) => boolean;
   /** Whether the caller has spoken at least once on this call. */
   hasCallerSpoken: () => boolean;
+  /** Pause the clock (voicemail mode, IVR gate): never due while paused. */
+  pause: () => void;
+  /** Resume with a fresh clock from `nowMs` (the machine window does not count). */
+  resume: (nowMs: number) => void;
+  /** Whether the clock is paused. */
+  isPaused: () => boolean;
 };
 
 export function createSilenceHangupTracker(
@@ -52,16 +67,20 @@ export function createSilenceHangupTracker(
 ): SilenceHangupTracker {
   const silenceMs = opts.silenceMs ?? SILENCE_HANGUP_MS;
   const afterSpeechMs = opts.afterSpeechMs ?? SILENCE_HANGUP_AFTER_SPEECH_MS;
-  const startedAtMs = opts.startedAtMs;
+  let startedAtMs = opts.startedAtMs;
   let lastCallerSpeechAtMs: number | null = null;
+  let paused = false;
 
   const msUntilHangup = (nowMs: number): number => {
+    if (paused) return Number.POSITIVE_INFINITY;
     if (lastCallerSpeechAtMs === null) return startedAtMs + silenceMs - nowMs;
     return lastCallerSpeechAtMs + afterSpeechMs - nowMs;
   };
 
   return {
     noteCallerSpeech(nowMs: number) {
+      // Machine/IVR audio transcribed during a pause is not caller speech.
+      if (paused) return;
       lastCallerSpeechAtMs = nowMs;
     },
     msUntilHangup,
@@ -70,6 +89,19 @@ export function createSilenceHangupTracker(
     },
     hasCallerSpoken() {
       return lastCallerSpeechAtMs !== null;
+    },
+    pause() {
+      paused = true;
+    },
+    resume(nowMs: number) {
+      paused = false;
+      // Fresh clock from the resume: the machine window never counts toward
+      // the silence budget, whether or not the caller had spoken before it.
+      if (lastCallerSpeechAtMs === null) startedAtMs = nowMs;
+      else lastCallerSpeechAtMs = nowMs;
+    },
+    isPaused() {
+      return paused;
     }
   };
 }
