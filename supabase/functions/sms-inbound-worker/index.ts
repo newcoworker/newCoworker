@@ -1093,9 +1093,9 @@ async function finalizeDeliveredReply(
 /**
  * A callback the AI agreed to in a delivered reply is a dated to-do.
  * Staff-gated: only a lead reply can promise a callback to a lead. The
- * shared parser runs first so the app route is only called when an
- * agreement is actually there; the route re-parses and dedupes, so a
- * retried post is safe. Best-effort: a failure here never blocks the
+ * shared shape check runs first so the app route is only called when an
+ * agreement is actually there; the route re-parses with the contact zone
+ * and dedupes, so a retried post is safe. Best-effort: a failure here never blocks the
  * send that already happened, and never throws. The POST lives in the
  * shared module so its 8 s timeout is testable from vitest; this is a
  * thin wrapper that only resolves the deployment's base URL and token.
@@ -1107,7 +1107,6 @@ async function reportAgreedCallback(args: {
   /** The lead's message this reply answers; gates "tomorrow ... works". */
   leadText: string;
   jobId: string;
-  businessTimezone: string | null;
   isStaff: boolean;
 }): Promise<void> {
   await reportAgreedCallbackShared(
@@ -4255,7 +4254,6 @@ serve(async (req: Request) => {
         reply,
         leadText: userText,
         jobId: job.id,
-        businessTimezone,
         isStaff
       });
       await telemetryRecord(supabase, "sms_inbound_worker_sent", {
@@ -4297,7 +4295,6 @@ serve(async (req: Request) => {
             reply,
             leadText: userText,
             jobId: job.id,
-            businessTimezone,
             isStaff
           });
           await systemLog(supabase, {

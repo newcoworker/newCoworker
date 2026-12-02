@@ -33,6 +33,12 @@ export type AgreedCallbackInput = {
   aiTexts: string[];
   /** What the lead said just before the AI reply; gates "tomorrow ... works". */
   leadTexts?: string[];
+  /**
+   * Per-AI-turn lead texts; when given, it replaces leadTexts for that
+   * turn. The call hook passes only the caller turn immediately before
+   * each AI turn.
+   */
+  leadTextsForTurn?: (turnIndex: number) => string[];
   source: "call" | "sms";
   sourceId: string;
   now?: Date;
@@ -64,7 +70,7 @@ export async function recordAgreedCallback(
     // No agreement, no queries: the common path (and every existing
     // call-end test) costs nothing here. The full parse below still runs
     // once an agreement is in shape, to resolve the due instant.
-    if (!hasAgreedCallback(input.aiTexts, leadTexts)) {
+    if (!hasAgreedCallback(input.aiTexts, leadTexts, input.leadTextsForTurn)) {
       return { created: false, reason: "no_agreement" };
     }
 
@@ -100,7 +106,8 @@ export async function recordAgreedCallback(
     // in the day): that is no agreement to record, not an error.
     const parsed = parseAgreedCallback(input.aiTexts, now, businessZone, {
       contactZone,
-      leadTexts
+      leadTexts,
+      leadTextsForTurn: input.leadTextsForTurn
     });
     if (!parsed) return { created: false, reason: "no_agreement" };
     const dueAt = parsed.dueAt;

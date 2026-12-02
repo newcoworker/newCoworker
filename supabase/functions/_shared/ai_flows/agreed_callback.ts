@@ -52,6 +52,14 @@ export type AgreedCallbackOptions = {
   contactZone?: string | null;
   /** What the lead said just before the AI reply; gates "tomorrow ... works". */
   leadTexts?: string[];
+  /**
+   * Per-AI-turn lead texts; when given, it replaces leadTexts for that
+   * turn. The call hook passes only the caller turn immediately before
+   * each AI turn (the same one-message shape the SMS path uses), so a
+   * "call" mentioned earlier in the call cannot turn a showing
+   * agreement into a callback.
+   */
+  leadTextsForTurn?: (turnIndex: number) => string[];
 };
 
 /** "Tomorrow morning" is 09:00 business time, afternoon 14:00, evening 18:00. */
@@ -271,12 +279,26 @@ function agreementMatchIndices(text: string): number[] {
  * must not steal the anchor from the "Tomorrow morning works" sentence
  * that carries the agreement, so the agreement sentence is tried first,
  * in text order, and only a turn whose agreement sentences hold no
- * anchor falls back to the whole-turn scan.
+ * anchor falls back to the whole-turn scan. Inside the sentence, an
+ * anchor after the agreement phrase wins over one before it ("It's late
+ * today at 3 PM already, but I'll call you tomorrow morning" is a
+ * tomorrow-morning callback, not a 3 PM one); when no anchor follows
+ * the phrase, the whole sentence is scanned.
  */
 function anchorInAgreementSentence(text: string): Anchor | null {
   for (const index of agreementMatchIndices(text)) {
     const { start, end } = sentenceSpan(text, index);
-    const anchor = findAnchor(text.slice(start, end));
+    const sentence = text.slice(start, end);
+    const phraseOffset = index - start;
+    const afterPhrase = findAnchor(sentence.slice(phraseOffset));
+    if (afterPhrase) {
+      return {
+        ...afterPhrase,
+        index: afterPhrase.index + phraseOffset + start,
+        end: afterPhrase.end + phraseOffset + start
+      };
+    }
+    const anchor = findAnchor(sentence);
     if (anchor) {
       return { ...anchor, index: anchor.index + start, end: anchor.end + start };
     }
@@ -422,10 +444,15 @@ function agreeingAnchor(text: string, leadTexts: string[]): Anchor | null {
  * costs no query at all. A "today" anchor that is already past still
  * counts here; the full parse drops it once the due instant is known.
  */
-export function hasAgreedCallback(aiTexts: string[], leadTexts: string[] = []): boolean {
-  for (const text of aiTexts) {
+export function hasAgreedCallback(
+  aiTexts: string[],
+  leadTexts: string[] = [],
+  leadTextsForTurn?: (turnIndex: number) => string[]
+): boolean {
+  for (let i = 0; i < aiTexts.length; i++) {
+    const text = aiTexts[i];
     if (typeof text !== "string" || text.trim().length === 0) continue;
-    if (agreeingAnchor(text, leadTexts)) return true;
+    if (agreeingAnchor(text, leadTextsForTurn?.(i) ?? leadTexts)) return true;
   }
   return false;
 }
@@ -446,9 +473,10 @@ export function parseAgreedCallback(
 ): AgreedCallbackParse | null {
   const contactZone = options.contactZone ?? null;
   const leadTexts = options.leadTexts ?? [];
-  for (const text of aiTexts) {
+  for (let i = 0; i < aiTexts.length; i++) {
+    const text = aiTexts[i];
     if (typeof text !== "string" || text.trim().length === 0) continue;
-    const anchor = agreeingAnchor(text, leadTexts);
+    const anchor = agreeingAnchor(text, options.leadTextsForTurn?.(i) ?? leadTexts);
     if (!anchor) continue;
     const zone = detectNamedZone(text, anchor.end) ?? contactZone ?? timeZone ?? "UTC";
     const daysAhead = anchor.day === "today" ? 0 : 1;

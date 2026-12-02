@@ -9,6 +9,12 @@
  * module is pure except for the injected fetch, like every other
  * `_shared` module.
  *
+ * The pre-filter is zone independent: hasAgreedCallback checks only the
+ * shape (agreement + anchor). A "today" or "tonight" time that is past
+ * on the business clock may still be ahead for the contact, so the
+ * report must not drop it here; the recorder applies the contact zone
+ * and does the due-time past check, and a retried post is safe.
+ *
  * Best-effort by design: the report is awaited inline on the
  * delivered-reply path, so a hung POST must never stall the reply. The
  * POST times out after 8 s, like the worker's other app calls, and any
@@ -17,7 +23,7 @@
  * Deno-compatible, no imports: fetch, AbortSignal, Intl and Date only.
  */
 
-import { parseAgreedCallback } from "./agreed_callback.ts";
+import { hasAgreedCallback } from "./agreed_callback.ts";
 
 /** The report POST times out after 8 s, like the worker's other app calls. */
 export const AGREED_CALLBACK_REPORT_TIMEOUT_MS = 8_000;
@@ -41,7 +47,6 @@ export type AgreedCallbackReportArgs = {
   /** The lead's message this reply answers; gates "tomorrow ... works". */
   leadText: string;
   jobId: string;
-  businessTimezone: string | null;
   isStaff: boolean;
 };
 
@@ -52,8 +57,6 @@ export type AgreedCallbackReportDeps = {
   base: string;
   /** Gateway token; empty means this deployment cannot report. */
   token: string;
-  /** Override for tests; defaults to `new Date()`. */
-  now?: Date;
   /** Override for tests; defaults to AGREED_CALLBACK_REPORT_TIMEOUT_MS. */
   timeoutMs?: number;
 };
@@ -72,10 +75,7 @@ export async function reportAgreedCallback(
   if (!args.contactE164 || args.reply.trim().length === 0) return;
   if (!deps.base || !deps.token) return;
   try {
-    const parsed = parseAgreedCallback([args.reply], deps.now ?? new Date(), args.businessTimezone, {
-      leadTexts: [args.leadText]
-    });
-    if (!parsed) return;
+    if (!hasAgreedCallback([args.reply], [args.leadText])) return;
     await deps.fetchImpl(`${deps.base}/api/internal/agreed-callback`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${deps.token}` },

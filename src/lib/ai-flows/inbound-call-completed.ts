@@ -145,24 +145,48 @@ async function loadTranscript(
  * scripted-query tests keep their exact counts). A row's role decides its
  * side; a non-string body reads as empty, same as the old caller-only
  * load. A row with no role, or any role but assistant, is a caller turn.
+ * Rows carry turn_index (monotonic per transcript), so the pairing is
+ * transcript order, not insertion luck: precedingCaller[i] is the caller
+ * turn immediately before assistant turn i, or "" when the AI spoke
+ * first. A bare "tomorrow ... works" is gated on that one turn only, so
+ * a "call" mentioned earlier in the call cannot turn a showing
+ * agreement into a callback. Rows without turn_index (older reads) keep
+ * their returned order.
  */
 async function loadTranscriptTurns(
   db: AnyClient,
   transcriptId: string
-): Promise<{ caller: string[]; assistant: string[] }> {
+): Promise<{ caller: string[]; assistant: string[]; precedingCaller: string[] }> {
   const { data, error } = await db
     .from("voice_call_transcript_turns")
-    .select("content, role")
-    .eq("transcript_id", transcriptId);
+    .select("content, role, turn_index")
+    .eq("transcript_id", transcriptId)
+    .order("turn_index", { ascending: true });
   if (error) throw new Error(error.message);
+  const rows = (data ?? []) as Array<{
+    content?: string | null;
+    role?: string | null;
+    turn_index?: unknown;
+  }>;
+  const ordered =
+    rows.every((row) => typeof row.turn_index === "number")
+      ? [...rows].sort((a, b) => (a.turn_index as number) - (b.turn_index as number))
+      : rows;
   const caller: string[] = [];
   const assistant: string[] = [];
-  for (const row of (data ?? []) as Array<{ content?: string | null; role?: string | null }>) {
+  const precedingCaller: string[] = [];
+  let lastCaller = "";
+  for (const row of ordered) {
     const content = typeof row.content === "string" ? row.content : "";
-    if (row.role === "assistant") assistant.push(content);
-    else caller.push(content);
+    if (row.role === "assistant") {
+      assistant.push(content);
+      precedingCaller.push(lastCaller);
+    } else {
+      caller.push(content);
+      lastCaller = content;
+    }
   }
-  return { caller, assistant };
+  return { caller, assistant, precedingCaller };
 }
 
 function phoneList(rows: Array<Record<string, unknown>>, key: string): Array<string | null> {
@@ -460,10 +484,12 @@ export async function handleInboundCallCompleted(
 
   let turns: string[];
   let aiTurns: string[] = [];
+  let precedingCaller: string[] = [];
   try {
     const loaded = await loadTranscriptTurns(db, input.transcriptId);
     turns = loaded.caller;
     aiTurns = loaded.assistant;
+    precedingCaller = loaded.precedingCaller;
   } catch (err) {
     console.error("inbound-call-completed: turns", errText(err));
     return skipped("turns_unreadable");
@@ -562,7 +588,12 @@ export async function handleInboundCallCompleted(
       contactE164: phone,
       contactName: realName(fresh.displayName),
       aiTexts: aiTurns,
-      leadTexts: turns,
+      // Only the caller turn immediately before each AI turn gates a
+      // bare "tomorrow ... works": the whole call over-gates it.
+      leadTextsForTurn: (index) => {
+        const prev = precedingCaller[index];
+        return prev ? [prev] : [];
+      },
       source: "call",
       sourceId: input.transcriptId,
       now: new Date(nowMs)

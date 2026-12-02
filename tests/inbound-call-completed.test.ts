@@ -289,6 +289,37 @@ describe("handleInboundCallCompleted", () => {
     expect(script.taken()).toBe(17);
   });
 
+  it("gates a bare 'works' line on nothing when the AI spoke first", async () => {
+    // The first AI turn has no preceding caller turn, so its lead text
+    // is empty and the bare "works" line is not a callback, even though
+    // a later caller turn mentions a call.
+    const script = makeDb([
+      transcript(),
+      {
+        data: [
+          { content: "Tomorrow morning works.", role: "assistant", turn_index: 0 },
+          { content: "yes call me", role: "caller", turn_index: 1 },
+          { content: "I will call you then.", role: "assistant", turn_index: 2 }
+        ],
+        error: null
+      },
+      ...exclusions({ contact: contact({ display_name: "Ada", email: "ada@example.com" }) }),
+      contact({ display_name: "Ada", email: "ada@example.com", tags: [] }),
+      ok,
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result).toEqual({ action: "enrolled", reason: "enrolled", enqueued: 1 });
+    expect(vi.mocked(dispatchUrgentNotification)).not.toHaveBeenCalled();
+    expect(script.taken()).toBe(17);
+  });
+
   it("creates a callback to-do when the preceding turn asked for a call", async () => {
     const script = makeDb([
       transcript(),

@@ -5,7 +5,7 @@ vi.mock("@/lib/notifications/dispatch", () => ({
 }));
 
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
-import { parseAgreedCallback } from "../supabase/functions/_shared/ai_flows/agreed_callback";
+import { hasAgreedCallback, parseAgreedCallback } from "../supabase/functions/_shared/ai_flows/agreed_callback";
 import { recordAgreedCallback } from "@/lib/ai-flows/agreed-callback";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
