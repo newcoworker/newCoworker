@@ -514,6 +514,21 @@ describe("scheduled SMS dispatch", () => {
     });
   });
 
+  it("cancels a row to a number flagged unreachable after a wrong-person call", async () => {
+    const flagged = makeSupabase({
+      contacts: { data: [{ phone_unreachable_at: "2026-11-20T00:00:00.000Z" }], error: null }
+    });
+    expect((await processDueScheduledSms(flagged.supabase, baseOpts)).outcomes[0]).toEqual({
+      id: "sched-1",
+      status: "canceled",
+      detail: "phone_unreachable"
+    });
+    expect(flagged.update).toHaveBeenCalledWith({
+      status: "canceled",
+      error: "phone_unreachable"
+    });
+  });
+
   it("fails the row when messaging is not configured", async () => {
     const noKey = makeSupabase({});
     expect(

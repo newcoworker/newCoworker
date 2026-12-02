@@ -1,0 +1,194 @@
+import { describe, expect, it } from "vitest";
+import { callDialGuard } from "../supabase/functions/_shared/ai_flows/call_guards";
+import { CALL_REASON } from "../supabase/functions/_shared/ai_flows/call_outcome_meta";
+import { wrongPersonOnCall } from "../supabase/functions/_shared/ai_flows/call_outcome";
+import {
+  flagContactPhoneUnreachable,
+  isContactPhoneUnreachable
+} from "../supabase/functions/_shared/phone_unreachable";
+
+const BIZ = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
+const PHONE = "+16025550123";
+const CALL = "v3:wrong-number-test";
+const NOW = Date.parse("2026-11-20T17:00:00.000Z");
+
+/**
+ * A stand-in for the transcript tables, mirroring the
+ * tests/voice-call-end-ringout.test.ts harness: one transcript row for the
+ * call, then its caller turns.
+ */
+function transcriptClient(
+  turns: Array<{ content?: string | null }>,
+  status: string | null = "completed",
+  hasRow = true
+) {
+  const chain = (result: unknown) => ({
+    select: () => chain(result),
+    eq: () => chain(result),
+    limit: () => Promise.resolve(result),
+    maybeSingle: () => Promise.resolve(result)
+  });
+  return {
+    from: (table: string) => {
+      if (table === "voice_call_transcripts") {
+        return chain({
+          data: hasRow ? { id: "t1", status } : null,
+          error: null
+        });
+      }
+      return chain({ data: turns, error: null });
+    }
+  };
+}
+
+describe("wrongPersonOnCall", () => {
+  it.each([
+    "I think you have the wrong number",
+    "You've got the wrong person",
+    "I'm not Ray, you have the wrong number",
+    "There's no one here by that name",
+    "You called the wrong number",
+    "I'm not the right person, you want my brother",
+    "This isn't his number anymore",
+    "Wrong number, please take us off your list"
+  ])("hears a wrong-person call in %s", async (text) => {
+    const db = transcriptClient([{ content: "Hello?" }, { content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
+  });
+
+  it.each([
+    "That's the wrong time for me, call back later",
+    "You have the wrong address, we moved",
+    "I'm not interested right now",
+    "Please stop calling me",
+    "Can you call back tomorrow?",
+    "Hello, who is this?"
+  ])("does not fire on ordinary speech: %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
+  });
+
+  // A normal no-answer leaves no caller turns: nothing to misread, and the
+  // flag must stay clear so the retry ladder keeps working.
+  it("is false when the caller never spoke", async () => {
+    const db = transcriptClient([]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
+  });
+
+  it("is null when the transcript row is missing", async () => {
+    const db = transcriptClient([{ content: "wrong number" }], "completed", false);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBeNull();
+  });
+
+  it("is null when the transcript is still in progress after the settle reads", async () => {
+    // No caller turn has been saved yet, so there is nothing to decide on:
+    // the caller's words may still arrive. A saved turn decides right away
+    // whatever the status (see the next test); only an empty transcript
+    // stays unknown.
+    const db = transcriptClient([], "in_progress");
+    await expect(wrongPersonOnCall(db, CALL, { sleep: async () => {} })).resolves.toBeNull();
+  });
+
+  it("reads a saved wrong-person turn right away, even while the row is still in progress", async () => {
+    const db = transcriptClient([{ content: "wrong number" }], "in_progress");
+    await expect(wrongPersonOnCall(db, CALL, { sleep: async () => {} })).resolves.toBe(true);
+  });
+});
+
+/**
+ * One fake contacts table shared by the flag write and the guard read, so
+ * the test proves the composition the brief asks for: a wrong-person
+ * outcome flags the number, and the next call step to that number is
+ * skipped. The dial-log count stays at zero throughout.
+ */
+function wrongNumberStore() {
+  let flaggedAt: string | null = null;
+  let flaggedReason: string | null = null;
+  const client = {
+    rpc: (fn: string) => {
+      if (fn === "sms_is_opted_out") return Promise.resolve({ data: false, error: null });
+      return Promise.resolve({ data: null, error: { message: `unexpected rpc ${fn}` } });
+    },
+    from: (table: string) => {
+      if (table === "voice_outbound_dial_log") {
+        const builder: Record<string, unknown> = {};
+        builder.select = () => builder;
+        builder.eq = () => builder;
+        builder.in = () => builder;
+        builder.gte = () => Promise.resolve({ count: 0, error: null });
+        return builder;
+      }
+      let cols = "";
+      let patch: Record<string, unknown> | null = null;
+      const chain: Record<string, unknown> = {};
+      chain.select = (c: string) => {
+        if (patch) {
+          return Promise.resolve({ data: [{ id: "c1" }], error: null });
+        }
+        cols = c;
+        return chain;
+      };
+      chain.eq = () => chain;
+      chain.or = () => chain;
+      chain.limit = () => {
+        if (cols === "phone_unreachable_at") {
+          return Promise.resolve({
+            data: flaggedAt ? [{ phone_unreachable_at: flaggedAt }] : [],
+            error: null
+          });
+        }
+        return Promise.resolve({ data: [], error: null });
+      };
+      chain.update = (p: Record<string, unknown>) => {
+        patch = p;
+        flaggedAt = typeof p.phone_unreachable_at === "string" ? p.phone_unreachable_at : null;
+        flaggedReason =
+          typeof p.phone_unreachable_reason === "string" ? p.phone_unreachable_reason : null;
+        return chain;
+      };
+      chain.insert = (row: Record<string, unknown>) => {
+        flaggedAt =
+          typeof row.phone_unreachable_at === "string" ? row.phone_unreachable_at : flaggedAt;
+        flaggedReason =
+          typeof row.phone_unreachable_reason === "string"
+            ? row.phone_unreachable_reason
+            : flaggedReason;
+        return Promise.resolve({ data: null, error: null });
+      };
+      return chain;
+    }
+  };
+  return {
+    client,
+    flagged: () => ({ at: flaggedAt, reason: flaggedReason })
+  };
+}
+
+describe("wrong-person outcome stops the retries", () => {
+  it("flags the number with reason wrong_number and skips the next call step", async () => {
+    const store = wrongNumberStore();
+    const flagged = await flagContactPhoneUnreachable(
+      store.client,
+      BIZ,
+      PHONE,
+      CALL_REASON.WRONG_NUMBER
+    );
+    expect(flagged).toBe("updated");
+    expect(store.flagged().reason).toBe("wrong_number");
+    expect(typeof store.flagged().at).toBe("string");
+    await expect(isContactPhoneUnreachable(store.client, BIZ, PHONE)).resolves.toBe(true);
+    await expect(
+      callDialGuard(store.client, { businessId: BIZ, toE164: PHONE, nowMs: NOW })
+    ).resolves.toEqual({ allowed: false, reason: CALL_REASON.NUMBER_NOT_REACHABLE });
+  });
+
+  // The guard refuses on the flag alone, whatever reason stamped it: a
+  // carrier-dead number and a wrong number are both permanent.
+  it("the guard refuses a wrong_number flag exactly like a carrier-dead one", async () => {
+    const store = wrongNumberStore();
+    await flagContactPhoneUnreachable(store.client, BIZ, PHONE, "wrong_number");
+    await expect(
+      callDialGuard(store.client, { businessId: BIZ, toE164: PHONE, nowMs: NOW })
+    ).resolves.toEqual({ allowed: false, reason: CALL_REASON.NUMBER_NOT_REACHABLE });
+  });
+});

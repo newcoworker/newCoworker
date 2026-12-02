@@ -23,7 +23,8 @@ import {
   STAR_ROW,
   streetAddressInText,
   TRANSFER_PARTNER_MENU_LINE,
-  voicemailMessageBeingLeft
+  voicemailMessageBeingLeft,
+  WRONG_PERSON_LINE
 } from "../vps/voice-bridge/src/intake";
 import { looksMachineGenerated as bridgeLooksMachineGenerated } from "../vps/voice-bridge/src/machine-phrases";
 import { looksMachineGenerated as edgeLooksMachineGenerated } from "../supabase/functions/_shared/call_integrity.ts";
@@ -161,6 +162,28 @@ describe("intakeSystemInstruction", () => {
     // Capture still works for the fields the flow configured.
     expect(instr).toContain("name, timeframe");
     expect(instr).toContain("capture_lead");
+  });
+
+  // Ray Gonzales, Nov 20 2026: the AI reached the wrong person, promised
+  // "the team will reach out", and the flow dialed the same number again.
+  // A wrong number is not a lead to nurture: no follow-up promise, end
+  // the call, and the platform flags the number from the transcript.
+  it("an outbound call never promises follow-up to a wrong person", () => {
+    const outbound = intakeSystemInstruction(
+      "Amy Laidlaw",
+      "Hi, quick call from Amy's office!",
+      null,
+      ["name", "timeframe"],
+      false,
+      undefined,
+      true
+    );
+    expect(outbound).toContain(WRONG_PERSON_LINE);
+    const transfer = intakeSystemInstruction("Acme", undefined, null, [], false, {});
+    expect(transfer).toContain(WRONG_PERSON_LINE);
+    // An inbound caller is the lead themself: the rule has no one to fire on.
+    const inbound = intakeSystemInstruction("Acme", undefined, null, []);
+    expect(inbound).not.toContain(WRONG_PERSON_LINE);
   });
 
   it("outbound collect lists drop 'phone' (defaults and explicit), degrading to notes", () => {
