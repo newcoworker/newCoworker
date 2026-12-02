@@ -9,6 +9,9 @@ describe("resolveNotificationCategory", () => {
     expect(resolveNotificationCategory("voice_capture")).toBe("leads");
     expect(resolveNotificationCategory("silent_inbound_call")).toBe("leads");
     expect(resolveNotificationCategory("link_click")).toBe("leads");
+    // An agreed callback is a lead event: an owner who muted "leads"
+    // must not be paged for the owner alert (the to-do is still created).
+    expect(resolveNotificationCategory("agreed_callback")).toBe("leads");
   });
 
   it("maps team-notify kinds to team", () => {

@@ -28,6 +28,7 @@ type Result = { data?: unknown; error?: { message?: string; code?: string } | nu
 function makeDb(results: Result[]) {
   const calls: string[] = [];
   const selects: string[] = [];
+  const inserts: unknown[] = [];
   let i = 0;
   const next = () => {
     const row = results[i++] ?? { data: null, error: null };
@@ -39,6 +40,10 @@ function makeDb(results: Result[]) {
     for (const m of ["insert", "update", "eq", "neq", "not", "order", "limit", "in", "filter", "is", "ilike", "gte", "or"]) {
       builder[m] = () => builder;
     }
+    builder.insert = (row: unknown) => {
+      inserts.push(row);
+      return builder;
+    };
     builder.select = (cols: string) => {
       selects.push(`${table}:${cols}`);
       return builder;
@@ -49,7 +54,7 @@ function makeDb(results: Result[]) {
       Promise.resolve(next()).then(resolve, reject);
     return builder;
   };
-  return { db: { from }, calls, selects, taken: () => i };
+  return { db: { from }, calls, selects, inserts, taken: () => i };
 }
 
 const ok = { data: null, error: null };
@@ -60,6 +65,10 @@ function businessTz(timezone: string | null = TZ) {
 
 function contactOwner(ownerId: string | null) {
   return { data: { owner_employee_id: ownerId }, error: null };
+}
+
+function contactOwnerWithTz(ownerId: string | null, timezone: string | null) {
+  return { data: { owner_employee_id: ownerId, timezone }, error: null };
 }
 
 function member(active: boolean) {
@@ -168,12 +177,19 @@ describe("parseAgreedCallback", () => {
   });
 
   it("falls back to UTC when the timezone is unknown", () => {
-    const parsed = parseAgreedCallback(["Tomorrow morning works."], NOW, null);
+    // The bare "works" line needs a call in the lead's previous message
+    // to count (brief 8); the lead asked for a call here, so the UTC
+    // fallback itself is what this test exercises.
+    const parsed = parseAgreedCallback(["Tomorrow morning works."], NOW, null, {
+      leadTexts: ["Can you call me tomorrow morning?"]
+    });
     expect(parsed?.dueAt).toBe("2026-11-24T09:00:00.000Z");
   });
 
   it("falls back to UTC when the timezone is invalid", () => {
-    const parsed = parseAgreedCallback(["Tomorrow morning works."], NOW, "Mars/Olympus");
+    const parsed = parseAgreedCallback(["Tomorrow morning works."], NOW, "Mars/Olympus", {
+      leadTexts: ["Can you call me tomorrow morning?"]
+    });
     expect(parsed?.dueAt).toBe("2026-11-24T09:00:00.000Z");
   });
 
@@ -209,6 +225,162 @@ describe("parseAgreedCallback", () => {
   it("skips empty and non-string turns", () => {
     const parsed = parseAgreedCallback(
       ["", null as unknown as string, "Tomorrow morning works."],
+      NOW,
+      TZ,
+      { leadTexts: ["Can you call me tomorrow morning?"] }
+    );
+    expect(parsed?.dueAt).toBe("2026-11-24T16:00:00.000Z");
+  });
+});
+
+describe("parseAgreedCallback brief 8 gaps", () => {
+  it("a 'tomorrow ... works' line with no call in it is not an agreement", () => {
+    // Brief 8 (1): the showing, appointment and store-visit lines all
+    // promise something else, and the bare line promises nothing at all.
+    expect(
+      parseAgreedCallback(
+        ["Tomorrow morning works for a showing, I'll send the booking link."],
+        NOW,
+        TZ
+      )
+    ).toBeNull();
+    expect(parseAgreedCallback(["Tomorrow morning works!"], NOW, TZ)).toBeNull();
+    expect(
+      parseAgreedCallback(["Tomorrow afternoon works for an appointment."], NOW, TZ)
+    ).toBeNull();
+    expect(
+      parseAgreedCallback(["Tomorrow evening works for a store visit."], NOW, TZ)
+    ).toBeNull();
+  });
+
+  it("the 'works' line counts when the lead's previous message asked for a call", () => {
+    const parsed = parseAgreedCallback(["Tomorrow morning works!"], NOW, TZ, {
+      leadTexts: ["Can you call me tomorrow morning?"]
+    });
+    expect(parsed?.dueAt).toBe("2026-11-24T16:00:00.000Z");
+    expect(parsed?.zoneUsed).toBe(TZ);
+  });
+
+  it("the 'works' line does not count when the lead asked about something else", () => {
+    expect(
+      parseAgreedCallback(["Tomorrow morning works for a showing."], NOW, TZ, {
+        leadTexts: ["I need a showing tomorrow morning."]
+      })
+    ).toBeNull();
+  });
+
+  it("the 'works' line counts when the same turn mentions the call", () => {
+    const parsed = parseAgreedCallback(
+      ["Tomorrow morning works for the call."],
+      NOW,
+      TZ
+    );
+    expect(parsed?.dueAt).toBe("2026-11-24T16:00:00.000Z");
+  });
+
+  it("ignores non-string lead texts", () => {
+    expect(
+      parseAgreedCallback(["Tomorrow morning works!"], NOW, TZ, {
+        leadTexts: [null as unknown as string]
+      })
+    ).toBeNull();
+  });
+
+  it("uses a zone named in the AI text over the business zone", () => {
+    const parsed = parseAgreedCallback(
+      ["I will call you tomorrow at 2:30 PM Eastern."],
+      NOW,
+      TZ
+    );
+    expect(parsed?.dueAt).toBe("2026-11-24T19:30:00.000Z");
+    expect(parsed?.zoneUsed).toBe("America/New_York");
+    expect(
+      parseAgreedCallback(["I will call you tomorrow at 2:30 PM Pacific."], NOW, TZ)
+        ?.dueAt
+    ).toBe("2026-11-24T22:30:00.000Z");
+  });
+
+  it("a named zone beats the contact zone", () => {
+    const parsed = parseAgreedCallback(
+      ["I will call you tomorrow at 2:30 PM Eastern."],
+      NOW,
+      TZ,
+      { contactZone: "America/Los_Angeles" }
+    );
+    expect(parsed?.dueAt).toBe("2026-11-24T19:30:00.000Z");
+    expect(parsed?.zoneUsed).toBe("America/New_York");
+  });
+
+  it("falls back to the contact zone when the AI names none", () => {
+    const parsed = parseAgreedCallback(
+      ["Tomorrow morning works, I will call you then."],
+      NOW,
+      TZ,
+      { contactZone: "America/New_York" }
+    );
+    expect(parsed?.dueAt).toBe("2026-11-24T14:00:00.000Z");
+    expect(parsed?.zoneUsed).toBe("America/New_York");
+  });
+
+  it("conditional wording is not an agreement", () => {
+    expect(
+      parseAgreedCallback(["I will call you tomorrow morning if you are free."], NOW, TZ)
+    ).toBeNull();
+    expect(
+      parseAgreedCallback(["Would you like me to call you tomorrow morning?"], NOW, TZ)
+    ).toBeNull();
+    expect(
+      parseAgreedCallback(["I will call you tomorrow at 2 PM only if that works."], NOW, TZ)
+    ).toBeNull();
+    expect(
+      parseAgreedCallback(["I will call you tomorrow morning unless something comes up."], NOW, TZ)
+    ).toBeNull();
+  });
+
+  it("a conditional in another sentence does not veto the agreement", () => {
+    // "Would you like" in the agreement's own sentence vetoes; "if you"
+    // in an unrelated sentence does not.
+    expect(
+      parseAgreedCallback(
+        ["Tomorrow morning works. Would you like me to call you then?"],
+        NOW,
+        TZ
+      )
+    ).toBeNull();
+    expect(
+      parseAgreedCallback(
+        ["Tomorrow morning works. Let me know if you need anything."],
+        NOW,
+        TZ
+      )?.dueAt
+    ).toBe("2026-11-24T16:00:00.000Z");
+  });
+
+  it("maps 'today at H[:MM] am/pm' to that clock time today", () => {
+    expect(
+      parseAgreedCallback(["I will call you today at 2 pm."], NOW, TZ)?.dueAt
+    ).toBe("2026-11-23T21:00:00.000Z");
+    expect(
+      parseAgreedCallback(["I will call you today at 2:30 pm."], NOW, TZ)?.dueAt
+    ).toBe("2026-11-23T21:30:00.000Z");
+  });
+
+  it("maps 'tonight' to 18:00 today", () => {
+    expect(parseAgreedCallback(["I will call you tonight."], NOW, TZ)?.dueAt).toBe(
+      "2026-11-24T01:00:00.000Z"
+    );
+  });
+
+  it("returns null for a 'today' time that is already past", () => {
+    expect(parseAgreedCallback(["I will call you today at 9 am."], NOW, TZ)).toBeNull();
+    expect(
+      parseAgreedCallback(["I will call you today at 25 am."], NOW, TZ)
+    ).toBeNull();
+  });
+
+  it("skips a past 'today' turn and parses a later one", () => {
+    const parsed = parseAgreedCallback(
+      ["I will call you today at 9 am.", "I will call you tomorrow morning."],
       NOW,
       TZ
     );
@@ -452,5 +624,73 @@ describe("recordAgreedCallback", () => {
       aiTexts: ["", null as unknown as string, "Tomorrow morning works. I will call you then."]
     });
     expect(result.created).toBe(true);
+  });
+
+  it("a bare 'works' line creates nothing without a call in the lead's message", async () => {
+    const { db } = makeDb([businessTz()]);
+    const result = await recordAgreedCallback(db, {
+      ...callInput,
+      aiTexts: ["Tomorrow morning works!"]
+    });
+    expect(result.created).toBe(false);
+    expect(result.reason).toBe("no_agreement");
+    expect(vi.mocked(dispatchUrgentNotification)).not.toHaveBeenCalled();
+  });
+
+  it("a bare 'works' line creates a task when the lead asked for a call", async () => {
+    const { db } = makeDb([
+      businessTz(),
+      contactOwner(OWNER),
+      member(true),
+      noDupe(),
+      refExists(),
+      refExists(),
+      createdTodo()
+    ]);
+    const result = await recordAgreedCallback(db, {
+      ...callInput,
+      aiTexts: ["Tomorrow morning works!"],
+      leadTexts: ["Can you call me tomorrow morning?"]
+    });
+    expect(result.created).toBe(true);
+    expect(result.dueAt).toBe("2026-11-24T16:00:00.000Z");
+  });
+
+  it("uses the contact zone when the AI names none, and states it in the todo", async () => {
+    const { db, inserts } = makeDb([
+      businessTz(),
+      contactOwnerWithTz(OWNER, "America/New_York"),
+      member(true),
+      noDupe(),
+      refExists(),
+      refExists(),
+      createdTodo()
+    ]);
+    const result = await recordAgreedCallback(db, callInput);
+    expect(result.created).toBe(true);
+    expect(result.dueAt).toBe("2026-11-24T14:00:00.000Z");
+    const details = (inserts[0] as { details?: unknown }).details;
+    expect(typeof details).toBe("string");
+    expect(details as string).toContain("America/New_York");
+  });
+
+  it("uses a zone named in the AI text over the contact zone, and states it", async () => {
+    const { db, inserts } = makeDb([
+      businessTz(),
+      contactOwnerWithTz(OWNER, "America/Los_Angeles"),
+      member(true),
+      noDupe(),
+      refExists(),
+      refExists(),
+      createdTodo()
+    ]);
+    const result = await recordAgreedCallback(db, {
+      ...callInput,
+      aiTexts: ["I will call you tomorrow at 2:30 PM Eastern."]
+    });
+    expect(result.created).toBe(true);
+    expect(result.dueAt).toBe("2026-11-24T19:30:00.000Z");
+    const details = (inserts[0] as { details?: unknown }).details;
+    expect(details as string).toContain("America/New_York");
   });
 });
