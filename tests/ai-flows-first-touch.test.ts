@@ -15,8 +15,12 @@ import {
   PRE_SEND_DEFER_REASONS,
   isPreSendDeferReason
 } from "../supabase/functions/_shared/ai_flows/skip_if_booked";
-import { FIRST_TOUCH_DEFER_REASON } from "../supabase/functions/_shared/ai_flows/quiet_hours";
 import {
+  FIRST_TOUCH_DEFER_REASON,
+  firstTouchWindowDecision
+} from "../supabase/functions/_shared/ai_flows/quiet_hours";
+import {
+  firstTouchGateApplies,
   runHasFirstTouch,
   type FirstTouchSupabase
 } from "../supabase/functions/_shared/ai_flows/first_touch";
@@ -205,6 +209,95 @@ describe("first_touch_window is a pre-send defer reason", () => {
   });
 });
 
+describe("firstTouchGateApplies (cold-outreach scoping)", () => {
+  // Nov 25, 2026 is after DST ends (Nov 1), so Toronto and New York are
+  // both EST (UTC-5). Local (h, m) on Nov 25 = UTC (h + 5, m); Date.UTC
+  // normalizes an hour past 24 onto the next day. Same fixed clocks as the
+  // Kyle/Joanne replays in tests/ai-flows-quiet-hours.test.ts.
+  const TOR = "America/Toronto";
+  const ET = "America/New_York";
+  function torNov25(hour: number, minute: number): number {
+    return Date.UTC(2026, 10, 25, hour + 5, minute, 0);
+  }
+  function etNov25(hour: number, minute: number): number {
+    return Date.UTC(2026, 10, 25, hour + 5, minute, 0);
+  }
+
+  it("7 AM reminder sends now: a calendar trigger is exempt from the gate", () => {
+    // A BA Fitness appointment reminder (or a KYP pre-call reminder) at
+    // 7 AM is transactional, not cold outreach. The 9-8 window alone WOULD
+    // defer it to 9 AM; the exemption is what lets it send now.
+    expect(firstTouchGateApplies({ channel: "calendar" })).toBe(false);
+    expect(firstTouchWindowDecision(etNov25(7, 0), ET)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 25, 14, 0)
+    });
+  });
+
+  it("9 PM inbound reply sends now: an sms trigger is exempt, and a trigger with no channel fails open", () => {
+    // A reply to an inbound text at 9 PM must go out now. The 9-8 window
+    // alone WOULD defer it to 9 AM tomorrow; the exemption is what lets it
+    // send. The telnyx-sms-inbound hook stores no channel on the trigger
+    // record, so a missing channel must fail open the same way.
+    expect(firstTouchGateApplies({ channel: "sms" })).toBe(false);
+    expect(firstTouchGateApplies({})).toBe(false);
+    expect(firstTouchGateApplies(null)).toBe(false);
+    expect(firstTouchGateApplies(undefined)).toBe(false);
+    expect(firstTouchWindowDecision(etNov25(21, 0), ET)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 14, 0)
+    });
+  });
+
+  it("11 PM new-lead intake text still defers: webhook and contact_created gate", () => {
+    // New-lead intake is cold outreach, so the gate still applies: an
+    // 11 PM first text holds to 9 AM tomorrow.
+    expect(firstTouchGateApplies({ channel: "webhook" })).toBe(true);
+    expect(firstTouchGateApplies({ channel: "contact_created" })).toBe(true);
+    expect(firstTouchWindowDecision(etNov25(23, 0), ET)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 14, 0)
+    });
+  });
+
+  it("Kyle/Joanne replays still pass: cold-outreach runs defer exactly as replayed", () => {
+    // The replays pin firstTouchWindowDecision; this pins that the gate
+    // still reaches that decision for a cold-outreach trigger.
+    expect(firstTouchGateApplies({ channel: "webhook" })).toBe(true);
+    expect(firstTouchWindowDecision(torNov25(1, 22), TOR)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 25, 14, 0)
+    });
+    expect(firstTouchWindowDecision(etNov25(22, 34), ET)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 14, 0)
+    });
+  });
+
+  it("every other trigger type is exempt, and an unclassifiable channel fails open", () => {
+    // Inbound replies, booking/reminder flows, manual runs, schedule
+    // sweeps, birthday greetings, and contact-event follow-ups are not
+    // cold outreach. An unknown channel cannot be classified as cold
+    // outreach, so it fails open too.
+    for (const channel of [
+      "email",
+      "tenant_email",
+      "inbound_call_completed",
+      "voice",
+      "manual",
+      "schedule",
+      "birthday",
+      "tag_changed",
+      "owner_assigned"
+    ]) {
+      expect(firstTouchGateApplies({ channel })).toBe(false);
+    }
+    expect(firstTouchGateApplies({ channel: "not_a_trigger" })).toBe(false);
+    expect(firstTouchGateApplies({ channel: 7 })).toBe(false);
+    expect(firstTouchGateApplies({ channel: null })).toBe(false);
+  });
+});
+
 describe("runStep first-touch gate wiring", () => {
   it("the worker gates the first send_sms / place_ai_call on the 9-8 default", () => {
     const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
@@ -224,6 +317,13 @@ describe("runStep first-touch gate wiring", () => {
     const flowWindow = worker.indexOf("scope.timeWindow &&", runStep);
     expect(flowWindow).toBeGreaterThan(-1);
     expect(flowWindow).toBeLessThan(gate);
+    // The gate is scoped to cold outreach: the worker asks
+    // firstTouchGateApplies about the run trigger before it ever looks at
+    // the window, so inbound replies and booking/reminder flows skip it.
+    expect(worker).toContain("firstTouchGateApplies");
+    const classifier = worker.indexOf("firstTouchGateApplies(scope.trigger", runStep);
+    expect(classifier).toBeGreaterThan(-1);
+    expect(classifier).toBeLessThan(gate);
   });
 
   it("owner/staff alerts and internal teammate texts are exempt from the gate", () => {
