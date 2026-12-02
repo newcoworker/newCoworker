@@ -199,6 +199,7 @@ function zonedWallToUtc(
   if (off1 === null) return null;
   const utc1 = wallAsUtc - off1 * 60000;
   const off2 = timeZoneOffsetMinutes(zone, new Date(utc1));
+  /* c8 ignore next -- off1 already proved Intl accepts this zone at a nearby instant, so off2 cannot fail */
   if (off2 === null) return null;
   return new Date(wallAsUtc - off2 * 60000);
 }
@@ -271,6 +272,7 @@ function parseProse(text: string): InviteStart | null {
   const zone = zoneLabel.trim();
   if (isValidIanaTimezone(zone)) {
     const startUtc = zonedWallToUtc(year, month, day, hour, minute, zone);
+    /* c8 ignore next -- isValidIanaTimezone already accepted this zone, so zonedWallToUtc cannot fail here */
     if (!startUtc) return { status: "unparseable", raw: raw.trim() };
     return { status: "parsed", startUtc, zoneLabel: zone };
   }
@@ -328,6 +330,7 @@ export function formatInviteStartLocal(
       minute: "2-digit",
       timeZoneName: "short"
     }).formatToParts(start.startUtc);
+    /* c8 ignore next -- formatToParts always yields every requested part type in en-US, so the "" fallback never runs */
     const get = (type: Intl.DateTimeFormatPartTypes) =>
       parts.find((p) => p.type === type)?.value ?? "";
     return (
@@ -335,6 +338,7 @@ export function formatInviteStartLocal(
       `${get("hour")}:${get("minute")} ${get("dayPeriod")} ${get("timeZoneName")}`
     );
   } catch {
+    /* c8 ignore next -- isValidIanaTimezone gates the zone with the same Intl check, so formatToParts cannot throw here */
     return null;
   }
 }

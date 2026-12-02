@@ -186,3 +186,165 @@ describe("inviteStartLocalText: business timezone", () => {
     }
   });
 });
+
+describe("parseInviteStart edge cases", () => {
+  it("renders a 2:30 PM prose time as 11:30 PM Phoenix the day before", () => {
+    expect(
+      inviteStartLocalText(
+        {
+          subject: "Invitation: KYP Ads Free Strategy Call",
+          bodyText: "When: Wed 25 Nov 2026 2:30 PM to 3:00 PM (GMT+8)"
+        },
+        PHOENIX
+      )
+    ).toBe("Invite: Tue Nov 24, 11:30 PM MST");
+  });
+
+  it("renders a 2:30 AM prose time as 11:30 AM Phoenix the day before", () => {
+    expect(
+      inviteStartLocalText(
+        {
+          subject: "Invitation: KYP Ads Free Strategy Call",
+          bodyText: "When: Wed 25 Nov 2026 2:30 AM to 3:00 AM (GMT+8)"
+        },
+        PHOENIX
+      )
+    ).toBe("Invite: Tue Nov 24, 11:30 AM MST");
+  });
+
+  it("renders noon prose as 9:00 PM Phoenix the day before", () => {
+    expect(
+      inviteStartLocalText(
+        {
+          subject: "Invitation: KYP Ads Free Strategy Call",
+          bodyText: "When: Wed 25 Nov 2026 12:00 PM to 12:30 PM (GMT+8)"
+        },
+        PHOENIX
+      )
+    ).toBe("Invite: Tue Nov 24, 9:00 PM MST");
+  });
+
+  it("renders midnight prose as 9:00 AM Phoenix the day before", () => {
+    expect(
+      inviteStartLocalText(
+        {
+          subject: "Invitation: KYP Ads Free Strategy Call",
+          bodyText: "When: Wed 25 Nov 2026 12:00 AM to 12:30 AM (GMT+8)"
+        },
+        PHOENIX
+      )
+    ).toBe("Invite: Tue Nov 24, 9:00 AM MST");
+  });
+
+  it("leaves a GMT offset past +14 unparseable", () => {
+    const parsed = parseInviteStart({
+      subject: "Invitation: KYP Ads Free Strategy Call",
+      bodyText: "When: Wed 25 Nov 2026 00:00 (GMT+15)"
+    });
+    expect(parsed).toEqual({
+      status: "unparseable",
+      raw: "Wed 25 Nov 2026 00:00 (GMT+15)"
+    });
+  });
+
+  it("leaves a GMT offset with minutes past 59 unparseable", () => {
+    const parsed = parseInviteStart({
+      subject: "Invitation: KYP Ads Free Strategy Call",
+      bodyText: "When: Wed 25 Nov 2026 00:00 (GMT+8:99)"
+    });
+    expect(parsed).toEqual({
+      status: "unparseable",
+      raw: "Wed 25 Nov 2026 00:00 (GMT+8:99)"
+    });
+  });
+
+  it("renders a US abbreviation prose time in Phoenix time", () => {
+    expect(
+      inviteStartLocalText(
+        {
+          subject: "Invitation: KYP Ads Free Strategy Call",
+          bodyText: "When: Wed 25 Nov 2026 00:00 (EST)"
+        },
+        PHOENIX
+      )
+    ).toBe("Invite: Tue Nov 24, 10:00 PM MST");
+  });
+
+  it("renders a prose time in a named IANA zone in Phoenix time", () => {
+    const parsed = parseInviteStart({
+      subject: "Invitation: KYP Ads Free Strategy Call",
+      bodyText: "When: Wed 25 Nov 2026 00:00 (America/New_York)"
+    });
+    expect(parsed).toEqual({
+      status: "parsed",
+      startUtc: new Date("2026-11-25T05:00:00.000Z"),
+      zoneLabel: "America/New_York"
+    });
+    expect(
+      inviteStartLocalText(
+        {
+          subject: "Invitation: KYP Ads Free Strategy Call",
+          bodyText: "When: Wed 25 Nov 2026 00:00 (America/New_York)"
+        },
+        PHOENIX
+      )
+    ).toBe("Invite: Tue Nov 24, 10:00 PM MST");
+  });
+
+  it("leaves a DTSTART with an impossible hour unparseable", () => {
+    const parsed = parseInviteStart({
+      subject: "Invitation: KYP Ads Free Strategy Call",
+      bodyText: "See the attached invite.",
+      icsText: "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20261125T250000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    });
+    expect(parsed).toEqual({
+      status: "unparseable",
+      raw: "25 Nov 2026 25:00:00"
+    });
+  });
+
+  it("leaves a DTSTART with an impossible month unparseable", () => {
+    const parsed = parseInviteStart({
+      subject: "Invitation: KYP Ads Free Strategy Call",
+      bodyText: "See the attached invite.",
+      icsText: "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20261325T000000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    });
+    expect(parsed).toEqual({
+      status: "unparseable",
+      raw: "25  2026 00:00:00"
+    });
+  });
+
+  it("leaves a DTSTART with a bogus TZID unparseable", () => {
+    const parsed = parseInviteStart({
+      subject: "Invitation: KYP Ads Free Strategy Call",
+      bodyText: "See the attached invite.",
+      icsText: "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART;TZID=Bogus/Zone:20261125T000000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    });
+    expect(parsed).toEqual({
+      status: "unparseable",
+      raw: "25 Nov 2026 00:00 (Bogus/Zone)"
+    });
+  });
+
+  it("leaves a floating DTSTART with no zone unparseable", () => {
+    const parsed = parseInviteStart({
+      subject: "Invitation: KYP Ads Free Strategy Call",
+      bodyText: "See the attached invite.",
+      icsText: "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20261125T000000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    });
+    expect(parsed).toEqual({
+      status: "unparseable",
+      raw: "25 Nov 2026 00:00"
+    });
+  });
+
+  it("returns null for an invite with no parseable time anywhere", () => {
+    const msg = {
+      subject: "Invitation: Team sync",
+      bodyText: "Hi, let's find a time next week."
+    };
+    expect(parseInviteStart(msg)).toBeNull();
+    expect(inviteStartLocalText(msg, PHOENIX)).toBeNull();
+  });
+});

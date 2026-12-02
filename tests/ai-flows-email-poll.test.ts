@@ -448,6 +448,54 @@ describe("pollEmailTriggers", () => {
     );
   });
 
+  it("still enqueues when the business timezone lookup throws an Error", async () => {
+    vi.mocked(getBusinessTimezone).mockRejectedValueOnce(
+      new Error("timezone store down")
+    );
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce({
+        data: {
+          internalDate: "1760000000000",
+          payload: {
+            headers: [
+              { name: "From", value: "calendar@kypads.com" },
+              { name: "Subject", value: "Invitation: KYP Ads Free Strategy Call" }
+            ],
+            mimeType: "text/plain",
+            body: { data: b64url("Wed 25 Nov 2026 00:00 to 00:30 (GMT+8)") }
+          }
+        }
+      } as never);
+    await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger).not.toHaveProperty(
+      "invite_start_local"
+    );
+  });
+
+  it("still enqueues when the business timezone lookup rejects with a plain string", async () => {
+    vi.mocked(getBusinessTimezone).mockRejectedValueOnce("timezone store down");
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce({
+        data: {
+          internalDate: "1760000000000",
+          payload: {
+            headers: [
+              { name: "From", value: "calendar@kypads.com" },
+              { name: "Subject", value: "Invitation: KYP Ads Free Strategy Call" }
+            ],
+            mimeType: "text/plain",
+            body: { data: b64url("Wed 25 Nov 2026 00:00 to 00:30 (GMT+8)") }
+          }
+        }
+      } as never);
+    await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger).not.toHaveProperty(
+      "invite_start_local"
+    );
+  });
+
   it("puts the email_log row id in the trigger scope, and links the run back", async () => {
     /**
      * The gap that shipped a broken reply. {{trigger.email_log_id}} is what a
