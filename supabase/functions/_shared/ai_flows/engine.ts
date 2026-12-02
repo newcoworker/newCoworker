@@ -22,6 +22,7 @@ import {
   reminderScopeForTemplate
 } from "./reminder_clock.ts";
 import { reconcileNoPhoneClaim } from "./referral_identity.ts";
+import { isSentinel } from "./lead_alert_header.ts";
 import type {
   AiFlowDefinition,
   CorrelationMessage,
@@ -162,9 +163,12 @@ export function evaluateSmsTrigger(
 
 const PLACEHOLDER_RE = /\{\{\s*([\w.]+)\s*\}\}/g;
 // collapseEmpty variant: also captures any whitespace immediately BEFORE the
-// placeholder, so an emptied placeholder can take that whitespace with it
-// instead of leaving a gap ("Hi  <empty>!" → "Hi!").
-const PLACEHOLDER_WITH_WS_RE = /(\s*)\{\{\s*([\w.]+)\s*\}\}/g;
+// placeholder, plus an optional location preposition ("in", "at", ...), so an
+// emptied placeholder can take that whitespace and preposition with it
+// instead of leaving a gap ("Hi  <empty>!" → "Hi!"; "your move in
+// <empty>" → "your move").
+const PLACEHOLDER_WITH_WS_RE =
+  /(\s*)((?:\b(?:in|at|near|from|to|around)\b\s+)?)\{\{\s*([\w.]+)\s*\}\}/g;
 
 /** Resolve a dotted path (e.g. "vars.seller_phone") against a scope object. */
 export function resolvePath(scope: Record<string, unknown>, path: string): unknown {
@@ -257,9 +261,15 @@ export function renderTemplate(
   const source = reconcileNoPhoneClaim(template, vars);
   const rendered = !opts?.collapseEmpty
     ? source.replace(PLACEHOLDER_RE, (_full, path: string) => placeholderValue(active, path))
-    : source.replace(PLACEHOLDER_WITH_WS_RE, (_full, ws: string, path: string) => {
+    : source.replace(PLACEHOLDER_WITH_WS_RE, (_full, ws: string, prep: string, path: string) => {
         const value = placeholderValue(active, path);
-        return value === "" ? "" : ws + value;
+        if (value === "") return "";
+        // A sentinel location ("the area", "unknown", ...) drops the whole
+        // prepositional phrase ("your move in {{vars.lead_city}}" reads
+        // "your move"), but a bare sentinel with no preposition ("Details:
+        // none") still renders literally.
+        if (prep !== "" && isSentinel(value)) return "";
+        return ws + prep + value;
       });
   return clock ? applyCoupleOfHours(rendered, clock.phrase) : rendered;
 }
