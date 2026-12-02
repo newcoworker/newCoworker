@@ -137,3 +137,81 @@ describe("call-end records a silence hangup as no-answer, silent", () => {
     expect(CALL_END_SRC).toContain("CALL_REASON.SILENT");
   });
 });
+
+describe("silence hangup pauses during machine windows", () => {
+  it("a voicemail leave is not cut at 30 s", () => {
+    // Pat Example, synthetic: the model called voicemail_reached and the
+    // platform is leaving the script. The 30 s clock must not fire while
+    // the leg is in voicemail mode, however long the beep + playout take.
+    const tracker = createSilenceHangupTracker({ startedAtMs: 0 });
+    tracker.pause();
+    expect(tracker.isPaused()).toBe(true);
+    expect(tracker.isDue(30_000)).toBe(false);
+    expect(tracker.isDue(90_000)).toBe(false);
+    expect(tracker.msUntilHangup(30_000)).toBe(Number.POSITIVE_INFINITY);
+  });
+
+  it("a beep-only mailbox does not count as caller speech", () => {
+    // Pat Example, synthetic: a mailbox with no greeting, just a beep.
+    // Machine audio transcribed during the pause must not reset the clock
+    // and must not mark the caller as having spoken.
+    const tracker = createSilenceHangupTracker({ startedAtMs: 0 });
+    tracker.pause();
+    tracker.noteCallerSpeech(10_000);
+    tracker.resume(20_000);
+    expect(tracker.isPaused()).toBe(false);
+    expect(tracker.hasCallerSpoken()).toBe(false);
+    expect(tracker.isDue(49_999)).toBe(false);
+    expect(tracker.isDue(50_000)).toBe(true);
+  });
+
+  it("an IVR menu is not cut at 30 s", () => {
+    // Pat Example, synthetic: the leg hit an IVR menu ("press 1 to
+    // accept") and the model is pressing digits. The menu audio and the
+    // wait for the digit press must not burn the 30 s, and once the gate
+    // clears the caller still gets a fresh 30 s.
+    const tracker = createSilenceHangupTracker({ startedAtMs: 0 });
+    tracker.pause();
+    tracker.resume(25_000);
+    expect(tracker.isDue(30_000)).toBe(false);
+    expect(tracker.isDue(54_999)).toBe(false);
+    expect(tracker.isDue(55_000)).toBe(true);
+  });
+
+  it("a gatekeeper hold resumes with the post-speech cap", () => {
+    // Pat Example, synthetic: the caller spoke at t=10 s, then the leg
+    // entered a machine window. On resume the 120 s hold cap restarts from
+    // the resume, not from the pre-pause speech.
+    const tracker = createSilenceHangupTracker({ startedAtMs: 0 });
+    tracker.noteCallerSpeech(10_000);
+    tracker.pause();
+    tracker.resume(100_000);
+    expect(tracker.hasCallerSpoken()).toBe(true);
+    expect(tracker.isDue(219_999)).toBe(false);
+    expect(tracker.isDue(220_000)).toBe(true);
+  });
+
+  it("isPaused reports the pause state", () => {
+    const tracker = createSilenceHangupTracker({ startedAtMs: 0 });
+    expect(tracker.isPaused()).toBe(false);
+    tracker.pause();
+    expect(tracker.isPaused()).toBe(true);
+    tracker.resume(10_000);
+    expect(tracker.isPaused()).toBe(false);
+  });
+});
+
+describe("bridge pauses the silence timer in machine windows", () => {
+  it("reconciles the tracker with voicemail mode and IVR gates", () => {
+    expect(BRIDGE_SRC).toContain("syncSilencePause");
+    expect(BRIDGE_SRC).toContain("voicemailReachedAccepted || (ivrGate");
+  });
+
+  it("never treats machine or IVR audio as caller speech", () => {
+    expect(BRIDGE_SRC).toContain("isPaused()");
+  });
+
+  it("clears the standalone silence timer in teardown", () => {
+    expect(BRIDGE_SRC).toContain("silenceTimer = null");
+  });
+});
