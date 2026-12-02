@@ -264,6 +264,73 @@ describe("describeAiFlowDraft uncovered branches", () => {
   });
 });
 
+describe("describeAiFlowDraft step recipients and voice direction", () => {
+  it("renders each send_sms recipient field", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        { id: "s1", type: "send_sms", to: "+14805551234", body: "To the number." },
+        { id: "s2", type: "send_sms", toAgentName: "Pat", body: "To Pat." },
+        { id: "s3", type: "send_sms", toAgentNameVar: "claimed_agent", body: "To the claimer." },
+        {
+          id: "s4",
+          type: "send_sms",
+          toRef: { source: "employee", id: "11111111-1111-4111-8111-111111111111" },
+          body: "To the saved contact."
+        },
+        { id: "s5", type: "send_sms", replyToGroup: true, body: "To the group." },
+        { id: "s6", type: "send_sms", body: "To the lead." }
+      ]
+    } as AiFlowDefinition;
+    const summary = describeAiFlowDraft(definition);
+    expect(summary).toContain('1. Send a text to +14805551234: "To the number."');
+    expect(summary).toContain('2. Send a text to Pat: "To Pat."');
+    expect(summary).toContain('3. Send a text to the teammate named in claimed agent: "To the claimer."');
+    expect(summary).toContain('4. Send a text to the saved contact: "To the saved contact."');
+    expect(summary).toContain('5. Send a text to the group thread: "To the group."');
+    expect(summary).toContain('6. Send a text to the lead: "To the lead."');
+  });
+
+  it("renders each send_whatsapp recipient field", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        { id: "s1", type: "send_whatsapp", to: "+14805551234", body: "To the number." },
+        { id: "s2", type: "send_whatsapp", toAgentName: "Pat", body: "To Pat." },
+        { id: "s3", type: "send_whatsapp", toAgentNameVar: "claimed_agent", body: "To the claimer." },
+        {
+          id: "s4",
+          type: "send_whatsapp",
+          toRef: { source: "contact", id: "22222222-2222-4222-8222-222222222222" },
+          body: "To the saved contact."
+        },
+        { id: "s5", type: "send_whatsapp", body: "To the lead." }
+      ]
+    } as AiFlowDefinition;
+    const summary = describeAiFlowDraft(definition);
+    expect(summary).toContain('1. Send a WhatsApp message to +14805551234: "To the number."');
+    expect(summary).toContain('2. Send a WhatsApp message to Pat: "To Pat."');
+    expect(summary).toContain(
+      '3. Send a WhatsApp message to the teammate named in claimed agent: "To the claimer."'
+    );
+    expect(summary).toContain('4. Send a WhatsApp message to the saved contact: "To the saved contact."');
+    expect(summary).toContain('5. Send a WhatsApp message to the lead: "To the lead."');
+  });
+
+  it("renders inbound and outbound voice triggers", () => {
+    const inbound = { version: 1, trigger: { channel: "voice" }, steps: [] } as AiFlowDefinition;
+    expect(describeAiFlowDraft(inbound)).toContain("Trigger: When a call comes in.");
+    const outbound = {
+      version: 1,
+      trigger: { channel: "voice", direction: "outbound" },
+      steps: []
+    } as AiFlowDefinition;
+    expect(describeAiFlowDraft(outbound)).toContain("Trigger: When an outbound call is placed.");
+  });
+});
+
 describe("describeAiFlowDraft send windows and plain labels", () => {
   it("states the send windows for quietHours, a call window, and the flow window", () => {
     const definition = {
