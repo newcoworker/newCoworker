@@ -77,16 +77,18 @@ describe("reportAgreedCallback", () => {
         { fetchImpl, base: BASE, token: TOKEN, now: NOW, timeoutMs: 25 },
         ARGS
       );
+      // No throw: the delivered-reply path that awaits this keeps going.
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.init?.signal?.aborted).toBe(true);
+      expect(errorSpy).toHaveBeenCalledWith(
+        "agreed-callback report",
+        // The abort reason's message: "The operation was aborted due to
+        // timeout" (its name is TimeoutError).
+        expect.stringContaining("timeout")
+      );
     } finally {
       errorSpy.mockRestore();
     }
-    // No throw: the delivered-reply path that awaits this keeps going.
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.init?.signal?.aborted).toBe(true);
-    expect(errorSpy).toHaveBeenCalledWith(
-      "agreed-callback report",
-      expect.stringContaining("TimeoutError")
-    );
   });
 
   it("a fetch failure is best-effort, never a throw", async () => {
@@ -96,10 +98,10 @@ describe("reportAgreedCallback", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       await reportAgreedCallback({ fetchImpl, base: BASE, token: TOKEN, now: NOW }, ARGS);
+      expect(errorSpy).toHaveBeenCalledWith("agreed-callback report", "boom");
     } finally {
       errorSpy.mockRestore();
     }
-    expect(errorSpy).toHaveBeenCalledWith("agreed-callback report", "boom");
   });
 
   it("a non-Error rejection is logged as a string", async () => {
@@ -109,10 +111,10 @@ describe("reportAgreedCallback", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       await reportAgreedCallback({ fetchImpl, base: BASE, token: TOKEN, now: NOW }, ARGS);
+      expect(errorSpy).toHaveBeenCalledWith("agreed-callback report", "boom");
     } finally {
       errorSpy.mockRestore();
     }
-    expect(errorSpy).toHaveBeenCalledWith("agreed-callback report", "boom");
   });
 
   it("never posts for staff, a missing contact, a blank reply, or no agreement", async () => {

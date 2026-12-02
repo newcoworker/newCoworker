@@ -49,7 +49,7 @@ import {
   formatFlowAnswerNote,
   loadFlowRunContextDetailed
 } from "../_shared/ai_flows/run_context.ts";
-import { parseAgreedCallback } from "../_shared/ai_flows/agreed_callback.ts";
+import { reportAgreedCallback as reportAgreedCallbackShared } from "../_shared/ai_flows/agreed_callback_report.ts";
 import { loadContactTimeline, loadOwnerManualContext, loadOwnerOfferLines } from "../_shared/contact_context.ts";
 import {
   directHandlingTurnLine,
@@ -1096,7 +1096,9 @@ async function finalizeDeliveredReply(
  * shared parser runs first so the app route is only called when an
  * agreement is actually there; the route re-parses and dedupes, so a
  * retried post is safe. Best-effort: a failure here never blocks the
- * send that already happened, and never throws.
+ * send that already happened, and never throws. The POST lives in the
+ * shared module so its 8 s timeout is testable from vitest; this is a
+ * thin wrapper that only resolves the deployment's base URL and token.
  */
 async function reportAgreedCallback(args: {
   businessId: string;
@@ -1108,30 +1110,14 @@ async function reportAgreedCallback(args: {
   businessTimezone: string | null;
   isStaff: boolean;
 }): Promise<void> {
-  if (args.isStaff) return;
-  if (!args.contactE164 || args.reply.trim().length === 0) return;
-  const base = platformBaseUrl();
-  const token = Deno.env.get("ROWBOAT_GATEWAY_TOKEN") ?? "";
-  if (!base || !token) return;
-  try {
-    const parsed = parseAgreedCallback([args.reply], new Date(), args.businessTimezone, {
-      leadTexts: [args.leadText]
-    });
-    if (!parsed) return;
-    await fetch(`${base}/api/internal/agreed-callback`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({
-        businessId: args.businessId,
-        contactE164: args.contactE164,
-        aiText: args.reply,
-        leadText: args.leadText,
-        jobId: args.jobId
-      })
-    });
-  } catch (e) {
-    console.error("agreed-callback report", e instanceof Error ? e.message : String(e));
-  }
+  await reportAgreedCallbackShared(
+    {
+      fetchImpl: fetch,
+      base: platformBaseUrl(),
+      token: Deno.env.get("ROWBOAT_GATEWAY_TOKEN") ?? ""
+    },
+    args
+  );
 }
 
 serve(async (req: Request) => {

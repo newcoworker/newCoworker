@@ -222,14 +222,14 @@ function stripTrailingPunctuation(s: string): string {
 }
 
 /**
- * The sentence a match sits in, trailing sentence punctuation stripped.
- * Walks the terminator-plus-whitespace boundaries: the sentence holding
- * `index` starts just after the previous boundary and ends at the first
- * terminator at or after `index` (or the end of the text). No fallback
- * branch: `index` is always inside the text, so a containing sentence
- * always exists, which keeps the 100% coverage gate green.
+ * The span [start, end) of the sentence holding `index` in `text`. The
+ * sentence starts just after the previous terminator-plus-whitespace
+ * boundary and ends at the first terminator at or after `index` (or the
+ * end of the text). No fallback branch: `index` is always inside the
+ * text, so a containing sentence always exists, which keeps the 100%
+ * coverage gate green.
  */
-function sentenceAround(text: string, index: number): string {
+function sentenceSpan(text: string, index: number): { start: number; end: number } {
   let start = 0;
   let end = text.length;
   const boundary = /[.!?]\s+/g;
@@ -241,7 +241,47 @@ function sentenceAround(text: string, index: number): string {
     }
     start = m.index + m[0].length;
   }
+  return { start, end };
+}
+
+/**
+ * The sentence a match sits in, trailing sentence punctuation stripped.
+ */
+function sentenceAround(text: string, index: number): string {
+  const { start, end } = sentenceSpan(text, index);
   return stripTrailingPunctuation(text.slice(start, end)).trim();
+}
+
+/** Every index where an agreement phrase starts, in text order. */
+function agreementMatchIndices(text: string): number[] {
+  const indices: number[] = [];
+  for (const re of [...CALL_AGREEMENT_RES, WORKS_RE]) {
+    const global = new RegExp(re.source, "gi");
+    let m: RegExpExecArray | null;
+    while ((m = global.exec(text)) !== null) {
+      indices.push(m.index);
+    }
+  }
+  return indices.sort((a, b) => a - b);
+}
+
+/**
+ * The anchor in an agreement sentence, if any, with indices offset back
+ * to the whole turn. A "tonight" in a sign-off ("Stay warm tonight!")
+ * must not steal the anchor from the "Tomorrow morning works" sentence
+ * that carries the agreement, so the agreement sentence is tried first,
+ * in text order, and only a turn whose agreement sentences hold no
+ * anchor falls back to the whole-turn scan.
+ */
+function anchorInAgreementSentence(text: string): Anchor | null {
+  for (const index of agreementMatchIndices(text)) {
+    const { start, end } = sentenceSpan(text, index);
+    const anchor = findAnchor(text.slice(start, end));
+    if (anchor) {
+      return { ...anchor, index: anchor.index + start, end: anchor.end + start };
+    }
+  }
+  return null;
 }
 
 type Anchor = {
@@ -364,7 +404,11 @@ function sentenceHasConditional(sentence: string): boolean {
  * sentence ("Let me know if you need anything") does not.
  */
 function agreeingAnchor(text: string, leadTexts: string[]): Anchor | null {
-  const anchor = findAnchor(text);
+  // The anchor belongs to the agreement sentence first: a "tonight" in a
+  // sign-off must not outrank the "tomorrow morning" the agreement
+  // itself names. Only when no agreement sentence holds an anchor does
+  // the whole turn get scanned.
+  const anchor = anchorInAgreementSentence(text) ?? findAnchor(text);
   if (!anchor || !hasAgreement(text, leadTexts)) return null;
   if (sentenceHasConditional(sentenceAround(text, anchor.index))) return null;
   if (agreementSentences(text).some(sentenceHasConditional)) return null;
