@@ -960,3 +960,301 @@ describe("HomeLight late details park at the last step", () => {
     expect(vars[HOMELIGHT_CONTACT_MISSING_VAR]).toBeUndefined();
   });
 });
+
+describe("HomeLight late details park after the epilogue", () => {
+  const OWNER_CELL = "+16194800100";
+  const TEAM_CELL = "+16194800200";
+  const BUSINESS_DID = "+16028053377";
+  const JOSEPH_EMAIL = "joseph.king@example.com";
+  const JOSEPH_ADDRESS = "1234 E Main St, Mesa, AZ 85205";
+
+  /** Phoenix hour now, as a zero-padded "HH:00" wall time. */
+  function phoenixHour(offset: number): string {
+    const hour = Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Phoenix",
+        hour: "numeric",
+        hourCycle: "h23"
+      }).format(new Date())
+    );
+    return `${(((hour + offset) % 24 + 24) % 24).toString().padStart(2, "0")}:00`;
+  }
+
+  /** A one-hour Phoenix window that ended two hours ago: closed right now. */
+  function closedWindow(): { timezone: string; start: string; end: string } {
+    return { timezone: "America/Phoenix", start: phoenixHour(-3), end: phoenixHour(-2) };
+  }
+
+  /** A three-hour Phoenix window around now: open right now. */
+  function openWindow(): { timezone: string; start: string; end: string } {
+    return { timezone: "America/Phoenix", start: phoenixHour(-1), end: phoenixHour(2) };
+  }
+
+  async function outboundTo(biz: string): Promise<string[]> {
+    const { data, error } = await db
+      .from("sms_outbound_log")
+      .select("to_e164")
+      .eq("business_id", biz);
+    if (error) throw new Error(`sms_outbound_log read: ${error.message}`);
+    return (data ?? []).map((r) => (r as { to_e164: string }).to_e164);
+  }
+
+  async function seedHomeLightBiz(name: string): Promise<{ biz: string; memberId: string }> {
+    const biz = await seedBusiness(db, name);
+    const { error: telnyxErr } = await db.from("business_telnyx_settings").insert({
+      business_id: biz,
+      telnyx_messaging_profile_id: "itest-profile",
+      telnyx_sms_from_e164: BUSINESS_DID,
+      forward_to_e164: OWNER_CELL
+    });
+    if (telnyxErr) throw new Error(`telnyx settings: ${telnyxErr.message}`);
+    const { data: member, error: rosterErr } = await db
+      .from("ai_flow_team_members")
+      .insert({ business_id: biz, name: "Team Tess", phone_e164: TEAM_CELL, active: true })
+      .select("id")
+      .single();
+    if (rosterErr) throw new Error(`roster: ${rosterErr.message}`);
+    await seedContact(db, biz, LEAD, { owner_employee_id: member.id });
+    return { biz, memberId: member.id };
+  }
+
+  /** The run already told the team the details were missing, and now has them. */
+  function readyVars(): Record<string, unknown> {
+    return {
+      lead_first_name: "Joseph",
+      lead_name: "Joseph King",
+      lead_phone: LEAD,
+      lead_email: JOSEPH_EMAIL,
+      lead_address: JOSEPH_ADDRESS,
+      [HOMELIGHT_CONTACT_MISSING_VAR]: "yes"
+    };
+  }
+
+  it("a step with skipNextStep that trips the park resumes after the skipped steps", async () => {
+    const { biz } = await seedHomeLightBiz("IT homelight park skipNextStep");
+    const def = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      options: { suppressDefaultReply: false },
+      timeWindow: closedWindow(),
+      steps: [
+        {
+          id: "gate",
+          type: "approval_gate",
+          prompt: "Approve the follow-up?",
+          guardsNextSteps: 1
+        },
+        { id: "guarded", type: "goal", label: "Guarded", events: [{ kind: "replied" }] },
+        { id: "after", type: "goal", label: "After", events: [{ kind: "replied" }] }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runVars = readyVars();
+    // The owner already answered "skip" at the gate: the guarded step must
+    // be recorded skipped by the epilogue before the run parks.
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, runVars, {
+      context: { trigger: TRIGGER, vars: runVars, approval: { decision: "skip" } }
+    });
+
+    await tickWorker();
+    const parked = await getRun(db, runId);
+    expect(parked.status).toBe("queued");
+    // The park re-queues AFTER the guarded step, not at it: the epilogue
+    // recorded the guarded step skipped before the park.
+    expect(parked.current_step).toBe(2);
+    expect(parked.earliest_claim_at).not.toBeNull();
+    const parkedSteps = await getSteps(db, runId);
+    expect(parkedSteps.map((s) => [s.step_type, s.status])).toEqual([
+      ["approval_gate", "done"],
+      ["goal", "skipped"]
+    ]);
+    expect((parkedSteps[1].result as { skipped?: string }).skipped).toBe("approval_skipped");
+    expect(await outboundTo(biz)).toEqual([]);
+
+    // Reopen the window and resume: the run continues after the guarded
+    // step, delivers the late details once, and completes.
+    const { error: flowErr } = await db
+      .from("ai_flows")
+      .update({
+        definition: {
+          version: 1,
+          trigger: { channel: "sms", conditions: [] },
+          options: { suppressDefaultReply: false },
+          timeWindow: openWindow(),
+          steps: def.steps
+        }
+      })
+      .eq("id", flowId);
+    if (flowErr) throw new Error(`flow update: ${flowErr.message}`);
+    await ageRun(db, runId, { earliest_claim_at: minutesAgo(1) });
+    for (let i = 0; i < 10; i++) {
+      await tickWorker();
+      if ((await getRun(db, runId)).status !== "queued") break;
+    }
+    const done = await getRun(db, runId);
+    expect(done.status).toBe("done");
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([
+      ["approval_gate", "done"],
+      ["goal", "skipped"],
+      ["goal", "skipped"]
+    ]);
+    expect((steps[1].result as { skipped?: string }).skipped).toBe("approval_skipped");
+    expect((steps[2].result as { skipped?: string }).skipped).toBe(GOAL_NOT_MET_SKIP);
+    const sent = await outboundTo(biz);
+    expect(sent).toHaveLength(2);
+    expect(sent).toContain(OWNER_CELL);
+    expect(sent).toContain(TEAM_CELL);
+    const vars = done.context.vars as Record<string, unknown>;
+    expect(vars[HOMELIGHT_LATE_DETAILS_SENT_VAR]).toBe("late_details_sent");
+    expect(vars[HOMELIGHT_CONTACT_MISSING_VAR]).toBeUndefined();
+  });
+
+  it("a step with endRun that trips the park ends the run and still delivers once", async () => {
+    const { biz } = await seedHomeLightBiz("IT homelight park endRun");
+    const def = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      options: { suppressDefaultReply: false },
+      timeWindow: closedWindow(),
+      steps: [
+        {
+          id: "route",
+          type: "route_to_team",
+          offerTemplate: "Lead for you",
+          ownerFallbackTemplate: "Back to you"
+        },
+        { id: "after", type: "goal", label: "After", events: [{ kind: "replied" }] }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runVars = readyVars();
+    // A teammate claimed late (after the offer window lapsed): the route
+    // step finalizes with endRun, so the steps after it must never replay.
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, runVars, {
+      context: {
+        trigger: TRIGGER,
+        vars: runVars,
+        routing: {
+          last_event: "claim",
+          late_claim: true,
+          claimed_by: TEAM_CELL,
+          claimed_name: "Team Tess"
+        }
+      }
+    });
+
+    await tickWorker();
+    const parked = await getRun(db, runId);
+    expect(parked.status).toBe("queued");
+    // The park re-queues at the end of the run (the endRun jump), not at
+    // the step after route_to_team: nothing after it may replay.
+    expect(parked.current_step).toBe(2);
+    expect(parked.earliest_claim_at).not.toBeNull();
+    const parkedSteps = await getSteps(db, runId);
+    expect(parkedSteps.map((s) => [s.step_type, s.status])).toEqual([["route_to_team", "done"]]);
+    // The late-claim owner notice went out during the route step.
+    expect(await outboundTo(biz)).toEqual([OWNER_CELL]);
+
+    // Reopen the window and resume: the run ends without replaying the
+    // step after route_to_team, and the late details still go out once.
+    const { error: flowErr } = await db
+      .from("ai_flows")
+      .update({
+        definition: {
+          version: 1,
+          trigger: { channel: "sms", conditions: [] },
+          options: { suppressDefaultReply: false },
+          timeWindow: openWindow(),
+          steps: def.steps
+        }
+      })
+      .eq("id", flowId);
+    if (flowErr) throw new Error(`flow update: ${flowErr.message}`);
+    await ageRun(db, runId, { earliest_claim_at: minutesAgo(1) });
+    for (let i = 0; i < 10; i++) {
+      await tickWorker();
+      if ((await getRun(db, runId)).status !== "queued") break;
+    }
+    const done = await getRun(db, runId);
+    expect(done.status).toBe("done");
+    expect(done.current_step).toBe(2);
+    const steps = await getSteps(db, runId);
+    // The step after route_to_team never ran: no replay.
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([["route_to_team", "done"]]);
+    const sent = await outboundTo(biz);
+    // Late-claim notice to the owner, then the late details to owner + team.
+    expect(sent).toHaveLength(3);
+    expect(sent.filter((to) => to === OWNER_CELL)).toHaveLength(2);
+    expect(sent).toContain(TEAM_CELL);
+    const vars = done.context.vars as Record<string, unknown>;
+    expect(vars[HOMELIGHT_LATE_DETAILS_SENT_VAR]).toBe("late_details_sent");
+    expect(vars[HOMELIGHT_CONTACT_MISSING_VAR]).toBeUndefined();
+  });
+
+  it("a normal step parks at index+1 as today", async () => {
+    const { biz } = await seedHomeLightBiz("IT homelight park normal step");
+    const def = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      options: { suppressDefaultReply: false },
+      timeWindow: closedWindow(),
+      steps: [
+        {
+          id: "extract",
+          type: "extract_text",
+          fields: [{ name: "lead_phone", description: "The lead's phone number" }]
+        },
+        { id: "after", type: "update_contact", addTags: ["ParkAfter"], phoneVar: "lead_phone" }
+      ]
+    };
+    parseAiFlowDefinition(def);
+    const flowId = await createFlow(db, biz, def);
+    const runId = await enqueueRun(db, flowId, biz, TRIGGER, readyVars());
+
+    await tickWorker();
+    const parked = await getRun(db, runId);
+    expect(parked.status).toBe("queued");
+    expect(parked.current_step).toBe(1);
+    expect(parked.earliest_claim_at).not.toBeNull();
+    expect(await outboundTo(biz)).toEqual([]);
+
+    // Reopen the window and resume: the next step runs, the late details
+    // go out once, and the run completes.
+    const { error: flowErr } = await db
+      .from("ai_flows")
+      .update({
+        definition: {
+          version: 1,
+          trigger: { channel: "sms", conditions: [] },
+          options: { suppressDefaultReply: false },
+          timeWindow: openWindow(),
+          steps: def.steps
+        }
+      })
+      .eq("id", flowId);
+    if (flowErr) throw new Error(`flow update: ${flowErr.message}`);
+    await ageRun(db, runId, { earliest_claim_at: minutesAgo(1) });
+    for (let i = 0; i < 10; i++) {
+      await tickWorker();
+      if ((await getRun(db, runId)).status !== "queued") break;
+    }
+    const done = await getRun(db, runId);
+    expect(done.status).toBe("done");
+    const steps = await getSteps(db, runId);
+    expect(steps.map((s) => [s.step_type, s.status])).toEqual([
+      ["extract_text", "done"],
+      ["update_contact", "done"]
+    ]);
+    expect(await getContactTags(db, biz, LEAD)).toContain("ParkAfter");
+    const sent = await outboundTo(biz);
+    expect(sent).toHaveLength(2);
+    expect(sent).toContain(OWNER_CELL);
+    expect(sent).toContain(TEAM_CELL);
+    const vars = done.context.vars as Record<string, unknown>;
+    expect(vars[HOMELIGHT_LATE_DETAILS_SENT_VAR]).toBe("late_details_sent");
+    expect(vars[HOMELIGHT_CONTACT_MISSING_VAR]).toBeUndefined();
+  });
+});

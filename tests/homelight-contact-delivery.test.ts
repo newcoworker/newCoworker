@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { reminderText } from "../supabase/functions/_shared/ai_flows/offer_reminders";
 import {
@@ -110,6 +111,22 @@ const LATER_NOTIFICATION_EMAIL = {
   from: "platform-support@homelight.com",
   bodyText: "Joseph K. Selling for $357,500 Mesa, AZ. Contact referral.",
   receivedAt: "2026-12-01T23:40:00.000Z"
+};
+
+/** A contact email for a different Joseph-prefixed lead: Josephine King.
+ * Newer than Joseph's contact email, so recency alone would pick it. */
+const JOSEPHINE_EMAIL = {
+  id: "contact-josephine",
+  subject: "Contact information for Josephine King",
+  from: "HomeLight Support <platform-support@homelight.com>",
+  bodyText:
+    "Client Details\n" +
+    "Name: Josephine King\n" +
+    "Phone: +14805550200\n" +
+    "Email: josephine.king@example.com\n" +
+    "Address: 99 W Oak Ave, Phoenix, AZ 85001\n" +
+    "Claimed By Amy Laidlaw",
+  receivedAt: "2026-12-01T23:38:00.000Z"
 };
 
 describe("HomeLight contact delivery: portal retry keeps the row open", () => {
@@ -276,6 +293,37 @@ describe("HomeLight contact delivery: the email retry reads the contact email", 
       "notif-440",
       "notif-432"
     ]);
+  });
+
+  it("matches the first name as a whole word, not a prefix", () => {
+    // Joseph must not match Josephine, and Jo must not match Joseph: a
+    // substring match would fill this lead's contact_details from another
+    // lead's email and text it to the owner and team.
+    expect(isHomeLightContactEmailSubject("Contact information for Josephine King", "Joseph")).toBe(
+      false
+    );
+    expect(isHomeLightContactEmailSubject("Contact information for Joseph King", "Joseph")).toBe(
+      true
+    );
+    expect(isHomeLightContactEmailSubject("Contact information for Joseph King", "Jo")).toBe(
+      false
+    );
+    // An apostrophe or a hyphen inside the name still matches the name
+    // itself, but a first-name prefix of a hyphenated name does not.
+    expect(isHomeLightContactEmailSubject("Contact information for O'Brien", "O'Brien")).toBe(
+      true
+    );
+    expect(
+      isHomeLightContactEmailSubject("Contact information for Mary-Kate Olsen", "Mary-Kate")
+    ).toBe(true);
+    expect(isHomeLightContactEmailSubject("Contact information for Mary-Kate Olsen", "Mary")).toBe(
+      false
+    );
+  });
+
+  it("the picker never takes Josephine's email for Joseph, even when it is newer", () => {
+    const ordered = orderHomeLightContactMessages([JOSEPHINE_EMAIL, CONTACT_EMAIL], "Joseph");
+    expect(ordered.map((m) => m.id)).toEqual(["contact-436", "contact-josephine"]);
   });
 
   it("the contact email completes the contact and the notification does not", () => {
@@ -718,5 +766,84 @@ describe("HomeLight contact delivery: late details park outside the window", () 
     expect(
       decideHomeLightLateDetailsSend(Date.parse("2026-12-02T10:00:00.000Z"), undefined, PHOENIX_WINDOW)
     ).toEqual({ kind: "not_ready" });
+  });
+});
+
+describe("HomeLight contact delivery: the worker fetch filters by whole word (source pin)", () => {
+  /**
+   * The worker is Deno-side and outside `npx tsc --noEmit` and the vitest
+   * coverage gate, so these pins are the CI guard for the structural claim,
+   * matching the style of tests/ai-flows-customer-called-diversion.test.ts.
+   * The bug they pin: the mailbox fetch matcher is substring, so a
+   * bare-first-name query ("Joseph") returns another lead's contact email
+   * ("Contact information for Josephine King") and its phone, email, and
+   * address fill this lead's contact_details.
+   */
+  const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+  const fnStart = worker.indexOf("async function tryHomeLightContactEmail");
+  const fnEnd = worker.indexOf("\nasync function ", fnStart + 1);
+  const fn = worker.slice(fnStart, fnEnd);
+
+  it("accepts a fetched message only when its subject names the lead as a whole word", () => {
+    expect(fnStart).toBeGreaterThan(-1);
+    expect(fn).toContain("if (isHomeLightContactEmailSubject(subject, firstName)) {");
+    // The absorb happens inside the whole-word gate, not unconditionally:
+    // a message that fails the test must never fill the contact.
+    const gateAt = fn.indexOf("if (isHomeLightContactEmailSubject(subject, firstName)) {");
+    const absorbAt = fn.indexOf("absorbHomeLightContactFacts(scope.vars, result?.vars);");
+    expect(absorbAt).toBeGreaterThan(gateAt);
+    // A rejected message is logged as a miss, not counted as chosen.
+    expect(fn).toContain("skipped_subject");
+    expect(fn).toContain("skippedSubject = subject;");
+  });
+});
+
+describe("HomeLight late details: the park runs after the step epilogue (source pin)", () => {
+  /**
+   * The worker is Deno-side and outside `npx tsc --noEmit` and the vitest
+   * coverage gate, so these pins are the CI guard for the structural claim,
+   * matching the style of tests/ai-flows-customer-called-diversion.test.ts.
+   * The bug they pin: the late-details park returned right after a step
+   * completed, re-queuing at current_step index+1 and skipping the normal
+   * ok-step epilogue (the endRun jump, the skipNextStep skipping of guarded
+   * steps, untextableSmsOwnerFollowUp, and the branch diversion). A step
+   * with endRun (late claim route_to_team) or skipNextStep (approval skip)
+   * that tripped the park therefore replayed steps it should not, or ran
+   * steps an approval skipped.
+   */
+  const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+  const runStart = worker.indexOf("async function executeRun");
+  const runEnd = worker.indexOf("\nasync function ", runStart + 1);
+  const run = worker.slice(runStart, runEnd);
+  /** The in-loop late-details hook: the first call site inside executeRun. */
+  const hookAt = run.indexOf("maybeSendLateHomeLightDetails(supabase, run, scope)");
+  /** The epilogue's endRun jump and skipNextStep handling. */
+  const endRunAt = run.indexOf("if (outcome.endRun) {");
+  const skipAt = run.indexOf("} else if (outcome.skipNextStep) {");
+  /** The park block: from the hook call through its deferral log. */
+  const parkLogAt = run.indexOf("await systemLog(supabase, {", hookAt);
+  const parkReturnAt = run.indexOf("return;", parkLogAt);
+  const parkBlock = run.slice(hookAt, parkReturnAt);
+
+  it("runs the park after the epilogue, not right after the step", () => {
+    expect(runStart).toBeGreaterThan(-1);
+    expect(hookAt).toBeGreaterThan(-1);
+    expect(endRunAt).toBeGreaterThan(-1);
+    expect(skipAt).toBeGreaterThan(-1);
+    // The hook call site sits after the endRun jump and the skipNextStep
+    // handling, so both are honored before the run parks.
+    expect(hookAt).toBeGreaterThan(endRunAt);
+    expect(hookAt).toBeGreaterThan(skipAt);
+  });
+
+  it("re-queues at the computed next index, not index + 1", () => {
+    expect(parkBlock).toContain("current_step: index,");
+    expect(parkBlock).not.toContain("current_step: index + 1,");
+  });
+
+  it("keeps the end-of-run hook for a park that lands at the end", () => {
+    // Two call sites: the in-loop hook and the hook after the loop.
+    const calls = worker.split("maybeSendLateHomeLightDetails(supabase, run, scope)").length - 1;
+    expect(calls).toBe(2);
   });
 });
