@@ -709,4 +709,37 @@ describe("summarizeCallTranscript", () => {
     expect(instruction).not.toContain("the partner's claim system, not the lead");
     expect(instruction).toContain("traceable to something the caller actually said");
   });
+
+  it("uses the default instruction for an insurance-claim note with no gate and no routing label", async () => {
+    // NCPO probed it: a real lead calling to file a roof damage insurance
+    // claim must not get the partner claim-call summary. The note alone,
+    // with no ivr gate and no partner routing label, is not a claim call.
+    const generate = generateOk();
+    const { db } = makeDb({
+      row: {
+        data: { ...COMPLETED_ROW, call_control_id: "cc-insurance-note-1" },
+        error: null
+      },
+      session: {
+        data: {
+          context: {
+            ai_takeover: {
+              context_note: "Caller wants to file a roof damage insurance claim."
+            }
+          }
+        },
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true);
+    const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
+    const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";
+    expect(instruction).not.toContain("the partner's claim system, not the lead");
+    expect(instruction).toContain("traceable to something the caller actually said");
+  });
 });

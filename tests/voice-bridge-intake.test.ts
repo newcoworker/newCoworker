@@ -1265,6 +1265,34 @@ describe("resolveOwnerSummaryClaimCall", () => {
       })
     ).toBeNull();
   });
+
+  it("returns null for an insurance-claim note with no gate and no routing label", () => {
+    // NCPO probed it: an inbound call whose context note says the caller
+    // wants to file a roof damage insurance claim is a real lead, not a
+    // partner claim line. With no ivr gate and no partner routing label,
+    // the note alone must not make it a claim call, so the owner gets the
+    // normal alert instead.
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: false,
+        contextNote: "Caller wants to file a roof damage insurance claim.",
+        gate: { armed: false, pressed: false, partnerContinued: false },
+        leadLabel: "Pat Example"
+      })
+    ).toBeNull();
+    // A blank routing label is no label at all.
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: false,
+        contextNote: "Caller wants to file a roof damage insurance claim.",
+        briefSmsContains: "   ",
+        gate: { armed: false, pressed: false, partnerContinued: false },
+        leadLabel: "Pat Example"
+      })
+    ).toBeNull();
+  });
 });
 
 describe("partnerNameFromRoutingLabel", () => {
