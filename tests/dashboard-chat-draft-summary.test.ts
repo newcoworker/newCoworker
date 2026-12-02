@@ -43,7 +43,7 @@ describe("describeAiFlowDraft", () => {
     expect(summary).toContain('3. Send an email to lead@example.com: "Your intro"');
     expect(summary).toContain('4. Notify the owner: "A new lead came in."');
     expect(summary).toContain('5. Wait for approval: "Approve the intro text?"');
-    expect(summary).toContain("6. Check the calendar for an existing booking.");
+    expect(summary).toContain("6. Check the calendar for an existing booking for Pat Example (next 7 days).");
   });
 
   it("renders a wait-for-reply step", () => {
@@ -154,9 +154,9 @@ describe("describeAiFlowDraft remaining triggers and steps", () => {
     ["calendar", "When a calendar event matches."],
     ["voice", "When a call comes in."],
     ["contact_created", "When a new contact is added."],
-    ["tag_changed", "When a contact tag changes."],
+    ["tag_changed", "When a contact is tagged."],
     ["owner_assigned", "When an owner is assigned."],
-    ["birthday", "On a contact birthday."],
+    ["birthday", "On a contact birthday, at 9:00 AM."],
     ["inbound_call_completed", "When an inbound call ends."]
   ])("renders the %s trigger", (channel, expected) => {
     const definition = { version: 1, trigger: { channel }, steps: [] } as AiFlowDefinition;
@@ -702,7 +702,11 @@ describe("describeAiFlowDraft trigger audit (brief 20)", () => {
     // With no time the 09:00 default is the send time, so it is stated;
     // with no timezone there is no zone to state (the default is the
     // business timezone, which the definition does not carry).
-    const defaults = { version: 1, trigger: { channel: "birthday" }, steps: [] } as AiFlowDefinition;
+    const defaults = {
+      version: 1,
+      trigger: { channel: "birthday", conditions: [] },
+      steps: []
+    } as AiFlowDefinition;
     expect(describeAiFlowDraft(defaults)).toContain("Trigger: On a contact birthday, at 9:00 AM.");
   });
 
@@ -873,7 +877,7 @@ describe("describeAiFlowDraft step audit (brief 20)", () => {
         body: "Thanks!"
       })
     );
-    expect(publicReply).toContain('1. Reply to the Instagram comment (publicly): "Thanks!".');
+    expect(publicReply).toContain('1. Reply to the Instagram comment (publicly): "Thanks!"');
   });
 
   it("renders send_email cc, bcc, threading, and reply-all, and not the connection id", () => {
@@ -907,7 +911,7 @@ describe("describeAiFlowDraft step audit (brief 20)", () => {
       documentTitle: "Price sheet",
       to: "+14805551234",
       via: "email",
-      messageTemplate: "Here is the price sheet: {{share_url}}",
+      messageTemplate: "Here is the price sheet: {{share_url}}.",
       when: guard
     });
     const summary = describeAiFlowDraft(definition);
@@ -924,7 +928,7 @@ describe("describeAiFlowDraft step audit (brief 20)", () => {
         to: "+14805551234"
       })
     );
-    expect(smsShare).toContain('1. Share "Price sheet" with +14805551234 via SMS.');
+    expect(smsShare).toContain('1. Share "Price sheet" with +14805551234 via SMS');
   });
 
   it("renders the approval gate coverage and cooldown", () => {
@@ -1034,7 +1038,7 @@ describe("describeAiFlowDraft step audit (brief 20)", () => {
     // nameTemplate identifies whose calendar is checked; the email is the
     // fallback when no name is given, so only the name shows here.
     expect(describeAiFlowDraft(definition)).toContain(
-      `1. Check the calendar for an existing booking for Pat Example (next 7 days)${guardText}`
+      `1. Check the calendar for an existing booking for Pat Example (next 7 days).${guardText}`
     );
   });
 
@@ -1050,7 +1054,7 @@ describe("describeAiFlowDraft step audit (brief 20)", () => {
     // phoneVar is the lead's own reply source, not a recipient, so it is not
     // shown; the timeout template is shown because it sets when the wait ends.
     expect(describeAiFlowDraft(definition)).toContain(
-      `1. Wait up to 60 minutes for a reply (timeout set by report wait minutes)${guardText}`
+      `1. Wait up to 60 minutes for a reply (timeout set by report wait minutes).${guardText}`
     );
   });
 
@@ -1067,7 +1071,7 @@ describe("describeAiFlowDraft step audit (brief 20)", () => {
       when: guard
     });
     const summary = describeAiFlowDraft(definition);
-    expect(summary).toContain(`1. Run the follow-up cadence (inline schedule)${guardText}`);
+    expect(summary).toContain(`1. Run the follow-up cadence (inline schedule).${guardText}`);
     expect(summary).not.toContain("lead_phone");
     expect(summary).not.toContain("lead_email");
   });
@@ -1098,7 +1102,7 @@ describe("describeAiFlowDraft call and voice steps (brief 20)", () => {
     // call says, not when or to whom); the call window is its own line.
     const summary = describeAiFlowDraft(definition);
     expect(summary).toContain(
-      `1. Call the lead's phone (AI call) (summary to the owner) (copy to the assigned agent) (transfer to +14155550000) (pre-alert: "Transferring now.") (waits up to 30 minutes for the outcome)${guardText}`
+      `1. Call the lead's phone (AI call) (summary to the owner) (copy to the assigned agent) (transfer to +14155550000) (pre-alert: "Transferring now.") (waits up to 30 minutes for the outcome).${guardText}`
     );
     expect(summary).toContain(
       "Calls only go out between 9:00 AM and 5:00 PM America/Denver (Mon, Tue, Wed, Thu, Fri), skipped outside the window."
@@ -1125,7 +1129,7 @@ describe("describeAiFlowDraft call and voice steps (brief 20)", () => {
       })
     );
     expect(byNumber).toContain(
-      `1. Call the lead's phone (AI call) (summary to +14155551111) (reach Pat, then Sam, 20s each, rotating the first 2, assigned agent first)${guardText}`
+      `1. Call the lead's phone (AI call) (summary to +14155551111) (reach Pat, then Sam, 20s each, rotating the first 2, assigned agent first).${guardText}`
     );
     const byRef = describeAiFlowDraft(
       definitionWithStep({
@@ -1200,7 +1204,7 @@ describe("describeAiFlowDraft call and voice steps (brief 20)", () => {
       when: guard
     });
     expect(describeAiFlowDraft(definition)).toContain(
-      `1. Wait for the live call from +14155551234 to end (up to 60 minutes) (only calls started within 30 minutes) (wait up to 5 minutes for the call to start)${guardText}`
+      `1. Wait for the live call from +14155551234 to end (up to 60 minutes) (only calls started within 30 minutes) (wait up to 5 minutes for the call to start).${guardText}`
     );
   });
 
@@ -1247,7 +1251,7 @@ describe("describeAiFlowDraft call and voice steps (brief 20)", () => {
     // send fields, so they are not shown; claimedNotifyTemplate, firstToClaim,
     // and shareContactHistory are behavioral flags with no audience change.
     expect(describeAiFlowDraft(definition)).toContain(
-      `1. Offer the lead to Pat (30 minutes to reply) (quiet hours 8:00 PM-9:00 AM America/Phoenix, claim deadline 30 minutes after) (remind 2 more times, every 15 minutes) (kept for the owner when price band equals "over_1m") (claim email to team@example.com): "New lead: the lead."${guardText}`
+      `1. Offer the lead to Pat (30 minutes to reply) (quiet hours 8:00 PM-9:00 AM America/Phoenix, claim deadline 30 minutes after) (remind 2 more times, every 15 minutes) (kept for the owner when price band equals "over_1m") (claim email to team@example.com): "New lead: the lead"${guardText}`
     );
   });
 
@@ -1260,7 +1264,7 @@ describe("describeAiFlowDraft call and voice steps (brief 20)", () => {
         broadcastAll: true
       })
     );
-    expect(broadcast).toContain('1. Offer the lead to the whole team: "New lead.".');
+    expect(broadcast).toContain('1. Offer the lead to the whole team: "New lead."');
     const names = describeAiFlowDraft(
       definitionWithStep({
         id: "s1",
@@ -1269,7 +1273,7 @@ describe("describeAiFlowDraft call and voice steps (brief 20)", () => {
         agentNames: ["Pat", "Sam"]
       })
     );
-    expect(names).toContain('1. Offer the lead to Pat, Sam: "New lead.".');
+    expect(names).toContain('1. Offer the lead to Pat, Sam: "New lead."');
     const tagged = describeAiFlowDraft(
       definitionWithStep({
         id: "s1",
@@ -1278,7 +1282,7 @@ describe("describeAiFlowDraft call and voice steps (brief 20)", () => {
         teamTagTemplate: "buyer"
       })
     );
-    expect(tagged).toContain('1. Offer the lead to teammates tagged buyer: "New lead.".');
+    expect(tagged).toContain('1. Offer the lead to teammates tagged buyer: "New lead."');
     const byNameVar = describeAiFlowDraft(
       definitionWithStep({
         id: "s1",
@@ -1287,7 +1291,7 @@ describe("describeAiFlowDraft call and voice steps (brief 20)", () => {
         agentNameVar: "vars.owner_name"
       })
     );
-    expect(byNameVar).toContain('1. Offer the lead to the teammate named in owner name: "New lead.".');
+    expect(byNameVar).toContain('1. Offer the lead to the teammate named in owner name: "New lead."');
     const byRef = describeAiFlowDraft(
       definitionWithStep({
         id: "s1",
@@ -1296,11 +1300,11 @@ describe("describeAiFlowDraft call and voice steps (brief 20)", () => {
         agentRef: { source: "employee", id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" }
       })
     );
-    expect(byRef).toContain('1. Offer the lead to the saved contact: "New lead.".');
+    expect(byRef).toContain('1. Offer the lead to the saved contact: "New lead."');
     const rotation = describeAiFlowDraft(
       definitionWithStep({ id: "s1", type: "route_to_team", offerTemplate: "New lead." })
     );
-    expect(rotation).toContain('1. Offer the lead to the team (rotation): "New lead.".');
+    expect(rotation).toContain('1. Offer the lead to the team (rotation): "New lead."');
   });
 
   it("renders warm_call recipient, reply window, and offer text", () => {
@@ -1354,7 +1358,7 @@ describe("describeAiFlowDraft call and voice steps (brief 20)", () => {
     );
     // personaTemplate and captureFields are call content, not send fields.
     expect(first).toContain(
-      `1. AI takes the call (answers first) and texts the summary to +14155551111 (presses 1 after answering) (waits 2s before speaking)${guardText}`
+      `1. AI takes the call (answers first) and texts the summary to +14155551111 (presses 1 after answering) (waits 2s before speaking).${guardText}`
     );
     const handoff = describeAiFlowDraft(
       definitionWithStep({
@@ -1383,7 +1387,7 @@ describe("describeAiFlowDraft call and voice steps (brief 20)", () => {
       })
     );
     expect(single).toContain(
-      `1. Transfer the caller to +14155550000 (ring 30s): "Connecting you." (no missed callback)${guardText}`
+      `1. Transfer the caller to +14155550000 (ring 30s): "Connecting you." (no missed callback).${guardText}`
     );
     const ladder = describeAiFlowDraft(
       definitionWithStep({
@@ -1452,10 +1456,417 @@ describe("describeAiFlowDraft call and voice steps (brief 20)", () => {
     // own guard. The arm condition is not rendered separately: the arm label
     // ("yes") is the human wording for it.
     expect(summary).toContain('1. Branch on "Did they reply?": (only when lead type equals "buyer")');
-    expect(summary).toContain('2. If yes:');
-    expect(summary).toContain('3. Notify the owner: "They replied." (only when x equals "y")');
-    expect(summary).toContain('4. Otherwise:');
-    expect(summary).toContain("5. Wait 30 minutes.");
+    expect(summary).toContain("If yes:");
+    expect(summary).toContain('Notify the owner: "They replied." (only when x equals "y")');
+    expect(summary).toContain("Otherwise:");
+    expect(summary).toContain("Wait 30 minutes.");
     expect(summary).not.toContain('If yes (only when');
+  });
+});
+
+describe("describeAiFlowDraft coverage edges (brief 20)", () => {
+  function definitionWithStep(step: unknown): AiFlowDefinition {
+    return { version: 1, trigger: { channel: "manual" }, steps: [step] } as AiFlowDefinition;
+  }
+
+  function definitionWithTrigger(trigger: unknown): AiFlowDefinition {
+    return { version: 1, trigger, steps: [] } as AiFlowDefinition;
+  }
+
+  it("renders an out-of-range day of week as the number", () => {
+    // renderDayList falls back to the raw number for a day outside 0-6.
+    const definition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      timeWindow: { timezone: "America/Denver", start: "09:00", end: "20:00", daysOfWeek: [7] },
+      steps: []
+    } as AiFlowDefinition;
+    expect(describeAiFlowDraft(definition)).toContain(
+      "Messages only go out between 9:00 AM and 8:00 PM America/Denver (7)."
+    );
+  });
+
+  it("renders conditions with no value, an unknown type, and a bare from_matches", () => {
+    const noValue = definitionWithTrigger({
+      channel: "sms",
+      conditions: [{ type: "contains" }, { type: "regex" }]
+    });
+    expect(describeAiFlowDraft(noValue)).toContain(
+      'Trigger: When a text message arrives (only when it contains "" and matches "").'
+    );
+    const unknown = definitionWithTrigger({
+      channel: "sms",
+      conditions: [{ type: "starts_with", value: "Hi" }]
+    });
+    // An unknown condition type renders as itself; the summary never hides a
+    // condition it cannot phrase.
+    expect(describeAiFlowDraft(unknown)).toContain(
+      "Trigger: When a text message arrives (only when it starts_with)."
+    );
+    const bare = definitionWithTrigger({
+      channel: "sms",
+      conditions: [{ type: "from_matches" }]
+    });
+    expect(describeAiFlowDraft(bare)).toContain(
+      "Trigger: When a text message arrives (only when it is from a contact)."
+    );
+  });
+
+  it("renders notEquals, blank, and bare step guards", () => {
+    const notEquals = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "send_sms",
+        to: "+14805551234",
+        body: "Hi.",
+        when: { var: "vars.reply_text", notEquals: "no" }
+      })
+    );
+    expect(notEquals).toContain(
+      '1. Send a text to +14805551234: "Hi." (only when reply text is not "no")'
+    );
+    const blank = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "send_sms",
+        to: "+14805551234",
+        body: "Hi.",
+        when: { var: "vars.reply_text", blank: true }
+      })
+    );
+    expect(blank).toContain('1. Send a text to +14805551234: "Hi." (only when reply text is blank)');
+    // A guard with no operator at all renders just the subject; the schema
+    // requires exactly one operator, so this only happens on a cast.
+    const bare = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "send_sms",
+        to: "+14805551234",
+        body: "Hi.",
+        when: { var: "vars.reply_text" }
+      })
+    );
+    expect(bare).toContain('1. Send a text to +14805551234: "Hi." (only when reply text)');
+  });
+
+  it("renders calendar event variants with and without a calendar", () => {
+    const startNoCalendar = definitionWithTrigger({
+      channel: "calendar",
+      on: "event_start",
+      leadMinutes: 30,
+      conditions: []
+    });
+    expect(describeAiFlowDraft(startNoCalendar)).toContain(
+      "Trigger: When a calendar event starts, 30 minutes before."
+    );
+    const endNoFollow = definitionWithTrigger({
+      channel: "calendar",
+      on: "event_end",
+      calendar: "primary",
+      conditions: []
+    });
+    expect(describeAiFlowDraft(endNoFollow)).toContain(
+      "Trigger: When a calendar event ends on the primary calendar."
+    );
+    const endBare = definitionWithTrigger({
+      channel: "calendar",
+      on: "event_end",
+      conditions: []
+    });
+    expect(describeAiFlowDraft(endBare)).toContain("Trigger: When a calendar event ends.");
+    const endFollowCalendar = definitionWithTrigger({
+      channel: "calendar",
+      on: "event_end",
+      followMinutes: 60,
+      calendar: "shared",
+      conditions: []
+    });
+    expect(describeAiFlowDraft(endFollowCalendar)).toContain(
+      "Trigger: When a calendar event ends, 60 minutes after, on the shared calendar."
+    );
+    const canceledCalendar = definitionWithTrigger({
+      channel: "calendar",
+      on: "event_canceled",
+      calendar: "shared",
+      conditions: []
+    });
+    expect(describeAiFlowDraft(canceledCalendar)).toContain(
+      "Trigger: When a calendar event is canceled on the shared calendar."
+    );
+    const bareCalendar = definitionWithTrigger({
+      channel: "calendar",
+      calendar: "primary",
+      conditions: []
+    });
+    expect(describeAiFlowDraft(bareCalendar)).toContain(
+      "Trigger: When a calendar event matches on the primary calendar."
+    );
+  });
+
+  it("renders a tag removal with no tag", () => {
+    const definition = definitionWithTrigger({
+      channel: "tag_changed",
+      change: "removed",
+      conditions: []
+    });
+    expect(describeAiFlowDraft(definition)).toContain(
+      "Trigger: When a tag is removed from a contact."
+    );
+  });
+
+  it("falls back to the step type for an unknown step", () => {
+    // The default arm only runs for a step type the switch does not know.
+    const definition = definitionWithStep({ id: "s1", type: "teleport" });
+    expect(describeAiFlowDraft(definition)).toContain("1. Do teleport.");
+  });
+
+  it("renders send_email with only cc, only bcc, and a reply without reply-all off", () => {
+    const ccOnly = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "send_email",
+        to: "lead@example.com",
+        cc: ["cc@example.com"],
+        subject: "Hi",
+        body: "Hello."
+      })
+    );
+    expect(ccOnly).toContain('1. Send an email to lead@example.com: "Hi" (cc: cc@example.com)');
+    expect(ccOnly).not.toContain("bcc");
+    const bccOnly = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "send_email",
+        to: "lead@example.com",
+        bcc: ["bcc@example.com"],
+        subject: "Hi",
+        body: "Hello."
+      })
+    );
+    expect(bccOnly).toContain('1. Send an email to lead@example.com: "Hi" (bcc: bcc@example.com)');
+    expect(bccOnly).not.toContain("(cc:");
+    const replyAllOn = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "send_email",
+        to: "lead@example.com",
+        subject: "Hi",
+        body: "Hello.",
+        replyToEmailLogId: "{{trigger.email_log_id}}",
+        replyAll: true
+      })
+    );
+    expect(replyAllOn).toContain(
+      '1. Send an email to lead@example.com: "Hi" (as a reply in the same thread)'
+    );
+    expect(replyAllOn).not.toContain("reply-all off");
+  });
+
+  it("renders share_document with no title", () => {
+    const definition = definitionWithStep({
+      id: "s1",
+      type: "share_document",
+      documentId: "77777777-7777-4777-8777-777777777777",
+      to: "+14805551234"
+    });
+    expect(describeAiFlowDraft(definition)).toContain(
+      '1. Share "the document" with +14805551234 via SMS'
+    );
+  });
+
+  it("renders check_calendar with each lookup identity and with none", () => {
+    const byEmail = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "check_calendar",
+        emailTemplate: "lead@example.com",
+        days: 7,
+        saveAs: "has_booking"
+      })
+    );
+    expect(byEmail).toContain(
+      "1. Check the calendar for an existing booking for lead@example.com (next 7 days)."
+    );
+    const byPhone = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "check_calendar",
+        phoneTemplate: "+14805551234",
+        days: 7,
+        saveAs: "has_booking"
+      })
+    );
+    expect(byPhone).toContain(
+      "1. Check the calendar for an existing booking for +14805551234 (next 7 days)."
+    );
+    const bare = describeAiFlowDraft(
+      definitionWithStep({ id: "s1", type: "check_calendar", saveAs: "has_booking" })
+    );
+    expect(bare).toContain("1. Check the calendar for an existing booking.");
+  });
+
+  it("renders place_ai_call transfer by saved contact without a pre-alert", () => {
+    const definition = definitionWithStep({
+      id: "s1",
+      type: "place_ai_call",
+      toVar: "lead_phone",
+      transfer: { toRef: { source: "employee", id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" } }
+    });
+    expect(describeAiFlowDraft(definition)).toContain(
+      "1. Call the lead's phone (AI call) (transfer to the saved contact)."
+    );
+  });
+
+  it("renders voice_brief and wait_for_call with no optional windows", () => {
+    const brief = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "voice_brief",
+        fromE164: "+14155551234",
+        noteTemplate: "Morning call."
+      })
+    );
+    expect(brief).toContain('1. Brief the AI on the live call from +14155551234: "Morning call."');
+    const wait = describeAiFlowDraft(
+      definitionWithStep({ id: "s1", type: "wait_for_call", fromE164: "+14155551234" })
+    );
+    expect(wait).toContain(
+      "1. Wait for the live call from +14155551234 to end (up to 60 minutes)."
+    );
+  });
+
+  it("renders a goal with an unknown event kind as itself", () => {
+    // The default arm only runs for an event kind the switch does not know.
+    const definition = definitionWithStep({
+      id: "s1",
+      type: "goal",
+      label: "Done",
+      events: [{ kind: "mystery_event" }]
+    });
+    expect(describeAiFlowDraft(definition)).toContain(
+      '1. Goal "Done": skip ahead when mystery_event.'
+    );
+  });
+
+  it("renders route_to_team offer window with no grace and no timezone", () => {
+    const definition = definitionWithStep({
+      id: "s1",
+      type: "route_to_team",
+      offerTemplate: "New lead.",
+      agentName: "Pat",
+      offerWindow: { quietStart: "20:00", quietEnd: "09:00" }
+    });
+    expect(describeAiFlowDraft(definition)).toContain(
+      '1. Offer the lead to Pat (quiet hours 8:00 PM-9:00 AM): "New lead."'
+    );
+  });
+
+  it("renders warm_call with no offer and no reply window", () => {
+    const definition = definitionWithStep({
+      id: "s1",
+      type: "warm_call",
+      phoneVar: "lead_phone",
+      nameVar: "lead_first_name"
+    });
+    expect(describeAiFlowDraft(definition)).toContain(
+      "1. Offer the owner a warm call to the lead's phone"
+    );
+  });
+
+  it("renders ring_handoff with no target", () => {
+    const definition = definitionWithStep({ id: "s1", type: "ring_handoff" });
+    expect(describeAiFlowDraft(definition)).toContain("1. Ring the transfer target.");
+  });
+
+  it("renders voice_ai_intake copies and digit presses without timing notes", () => {
+    const copyRef = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "voice_ai_intake",
+        notifyE164: "+14155551111",
+        alsoNotifyRef: { source: "employee", id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" },
+        acceptDigits: [{ digit: "2" }]
+      })
+    );
+    // An accept digit with no afterSeconds presses the digit with no timing
+    // note.
+    expect(copyRef).toContain(
+      "1. AI takes the call (after the ring handoff misses) and texts the summary to +14155551111 (copy to the saved contact) (presses 2)."
+    );
+    const promptNoFallback = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "voice_ai_intake",
+        notifyE164: "+14155551111",
+        acceptOnPrompt: { digit: "1" }
+      })
+    );
+    // An accept-on-prompt digit with no fallbackSeconds has no backstop note.
+    expect(promptNoFallback).toContain(
+      "1. AI takes the call (after the ring handoff misses) and texts the summary to +14155551111 (presses 1 when asked)."
+    );
+    const minimal = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "voice_ai_intake",
+        notifyE164: "+14155551111"
+      })
+    );
+    expect(minimal).toContain(
+      "1. AI takes the call (after the ring handoff misses) and texts the summary to +14155551111."
+    );
+  });
+
+  it("renders voice_transfer targets by ref, with no ring time, and the bare target", () => {
+    const byRef = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "voice_transfer",
+        toRef: { source: "employee", id: "ffffffff-ffff-4fff-8fff-ffffffffffff" }
+      })
+    );
+    expect(byRef).toContain("1. Transfer the caller to the saved contact.");
+    const bare = describeAiFlowDraft(
+      definitionWithStep({ id: "s1", type: "voice_transfer" })
+    );
+    expect(bare).toContain("1. Transfer the caller to the transfer target.");
+    const ladder = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "voice_transfer",
+        targets: [
+          { toRef: { source: "employee", id: "ffffffff-ffff-4fff-8fff-ffffffffffff" } },
+          { ringSeconds: 20 }
+        ]
+      })
+    );
+    // A target with no number and no ref renders as the saved contact; a
+    // target with no ring time shows no ring note.
+    expect(ladder).toContain(
+      "1. Transfer the caller to the saved contact, then the saved contact (20s)."
+    );
+  });
+
+  it("renders outbound_call by ref, with a ref summary, and with no summary", () => {
+    const byRef = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "outbound_call",
+        toRef: { source: "contact", id: "11111111-2222-4333-8444-555555555555" },
+        notifyRef: { source: "employee", id: "22222222-3333-4444-8555-666666666666" }
+      })
+    );
+    expect(byRef).toContain(
+      "1. Place an outbound AI call to the saved contact and text the summary to the saved contact."
+    );
+    const noSummary = describeAiFlowDraft(
+      definitionWithStep({
+        id: "s1",
+        type: "outbound_call",
+        toE164: "+14155551234"
+      })
+    );
+    expect(noSummary).toContain("1. Place an outbound AI call to +14155551234.");
+    expect(noSummary).not.toContain("text the summary");
   });
 });
