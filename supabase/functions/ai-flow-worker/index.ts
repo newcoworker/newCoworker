@@ -4692,9 +4692,10 @@ async function runStep(
   // cold outreach: only a run whose trigger is a new-lead intake (webhook /
   // contact_created) holds its first outbound text / first outbound AI call
   // to 9 AM when the lead's local time is before 9 AM or after 8 PM, unless
-  // the step carries a stricter window of its own (a step window fully inside
-  // 9-8 governs on its own; a looser one is narrowed for the first touch
-  // only). Inbound-triggered replies and booking/reminder-triggered flows
+  // the step carries a window of its own (a step window fully inside 9-8
+  // governs on its own, a step window with no 9-8 overlap governs on its
+  // own, and an overlapping one is narrowed to the intersection for the
+  // first touch only). Inbound-triggered replies and booking/reminder-triggered flows
   // (calendar) are exempt: those sends are transactional (a BA Fitness
   // appointment reminder, a KYP pre-call reminder, a VFM booking follow-up
   // confirmation, a reply to an inbound text/call), and the gate must never
@@ -4729,11 +4730,12 @@ async function runStep(
             : null;
       // The step's own window runs first when it would defer right now: the
       // tenant-authored window keeps its own reason and resume, and the
-      // first-touch default still narrows via the two-hop path (at the
-      // step's resume its gate allows and this gate holds to 9 AM). Without
-      // this the first-touch reason shadows the step's own reason whenever
-      // the run happens outside 9-8, which flips existing quiet-hours and
-      // call-window tests by time of day.
+      // first-touch decision agrees with it (a disjoint step window governs
+      // on its own, an overlapping one resumes at the later open), so the
+      // two gates never ping-pong the run between 9 AM and the step's open.
+      // Without this the first-touch reason shadows the step's own reason
+      // whenever the run happens outside 9-8, which flips existing
+      // quiet-hours and call-window tests by time of day.
       const stepDefersNow =
         step.type === "send_sms"
           ? step.quietHours
