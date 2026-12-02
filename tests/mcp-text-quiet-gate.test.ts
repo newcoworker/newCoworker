@@ -14,6 +14,9 @@ import {
   nextQuietOpenMs,
   zonedWallTimeUtc,
   looksLikeBookingConfirmation,
+  isValidIanaZone,
+  formatLocalLabel,
+  leadLocalParts,
   type McpTextQuietDeps
 } from "@/lib/mcp/text-quiet-gate";
 import type { UpcomingAttendeeBooking } from "@/lib/calendar-tools/attendee-bookings";
@@ -302,5 +305,149 @@ describe("queueHeldMcpText", () => {
         deps: { checkOptOut: vi.fn(async () => ({ ok: false, error: "db down" })) }
       })
     ).rejects.toThrow(/do-not-text list could not be checked/);
+  });
+});
+
+describe("zone and time helpers", () => {
+  it("isValidIanaZone accepts real zones and rejects junk", () => {
+    expect(isValidIanaZone("America/New_York")).toBe(true);
+    expect(isValidIanaZone("Bogus/Zone")).toBe(false);
+    expect(isValidIanaZone("")).toBe(false);
+  });
+
+  it("leadLocalParts reports hour 0 at midnight", () => {
+    const parts = leadLocalParts("America/New_York", Date.parse("2026-11-23T05:00:00.000Z"));
+    expect(parts.date).toBe("2026-11-23");
+    expect(parts.hour).toBe(0);
+    expect(parts.minute).toBe(0);
+  });
+
+  it("leadLocalParts reports minute 0 on the hour", () => {
+    const parts = leadLocalParts("America/New_York", Date.parse("2026-11-23T17:00:00.000Z"));
+    expect(parts.hour).toBe(12);
+    expect(parts.minute).toBe(0);
+  });
+
+  it("zonedWallTimeUtc returns an invalid Date for an invalid date", () => {
+    expect(zonedWallTimeUtc(new Date("not-a-date"), "America/New_York").getTime()).toBeNaN();
+  });
+
+  it("formatLocalLabel returns the input unchanged for an invalid ISO", () => {
+    expect(formatLocalLabel("not-a-date", "America/New_York")).toBe("not-a-date");
+  });
+});
+
+describe("decideMcpTextQuiet coverage", () => {
+  it("falls through to UTC when both the contact and business zones are invalid", async () => {
+    const db = makeDb({ timezone: "Bogus/Zone", email: null });
+    const result = await decideMcpTextQuiet({
+      businessId: BUSINESS_ID,
+      to: TO,
+      text: "Hi",
+      db: db as never,
+      deps: {
+        isQuietEnabled: () => true,
+        getBusinessTz: async () => "Also/Bogus",
+        reminderLeadMinutes: () => 60,
+        findBookings: () => [],
+        nowMs: Date.parse("2026-11-23T06:10:00.000Z")
+      }
+    });
+    expect(result).toEqual({
+      action: "schedule",
+      timeZone: "UTC",
+      sendAtIso: "2026-11-23T09:00:00.000Z",
+      sendAtLocal: "Monday, November 23, 2026 at 9:00 AM UTC"
+    });
+  });
+
+  it("falls back to the business zone when the contact row cannot be read", async () => {    const db = makeDb(null, undefined, new Error("db down"));
+    const result = await decideMcpTextQuiet({
+      businessId: BUSINESS_ID,
+      to: TO,
+      text: "Hi",
+      db: db as never,
+      deps: {
+        isQuietEnabled: () => true,
+        getBusinessTz: async () => "America/Los_Angeles",
+        reminderLeadMinutes: () => 60,
+        findBookings: () => [],
+        nowMs: SIX_TEN_EASTERN
+      }
+    });
+    expect(result).toEqual({
+      action: "schedule",
+      timeZone: "America/Los_Angeles",
+      sendAtIso: "2026-11-23T17:00:00.000Z",
+      sendAtLocal: "Monday, November 23, 2026 at 9:00 AM PST"
+    });
+  });
+});
+
+describe("queueHeldMcpText coverage", () => {
+  it("throws when the scheduled_sms insert fails", async () => {
+    const db = makeDb(null);
+    (db as unknown as { from: ReturnType<typeof vi.fn> }).from = vi.fn(() => ({
+      insert: () => ({
+        select: () => ({
+          single: async () => ({ data: null, error: { message: "insert blew up" } })
+        })
+      })
+    }));
+    await expect(
+      queueHeldMcpText({
+        businessId: BUSINESS_ID,
+        to: TO,
+        text: "Hi",
+        sendAtIso: "2026-11-23T14:00:00.000Z",
+        db: db as never,
+        deps: { checkOptOut: vi.fn(async () => ({ ok: true, optedOut: false })) }
+      })
+    ).rejects.toThrow(/could not be queued: insert blew up/);
+  });
+});
+
+describe("decideMcpTextQuiet lead-minutes failure", () => {
+  it("skips the duplicate check when the reminder lead cannot be read", async () => {
+    const db = makeDb({ timezone: "America/New_York", email: null });
+    const result = await decideMcpTextQuiet({
+      businessId: BUSINESS_ID,
+      to: TO,
+      text: "See you at 10:30 AM.",
+      db: db as never,
+      deps: {
+        isQuietEnabled: () => true,
+        getBusinessTz: async () => "America/New_York",
+        reminderLeadMinutes: async () => {
+          throw new Error("flows unreadable");
+        },
+        findBookings: () => [{ startUtc: "2026-11-23T15:30:00.000Z" }],
+        nowMs: Date.parse("2026-11-23T17:00:00.000Z")
+      }
+    });
+    expect(result).toEqual({ action: "send" });
+  });
+});
+
+describe("queueHeldMcpText insert without an error object", () => {
+  it("throws the generic queue error when the insert returns no row and no error", async () => {
+    const db = makeDb(null);
+    (db as unknown as { from: ReturnType<typeof vi.fn> }).from = vi.fn(() => ({
+      insert: () => ({
+        select: () => ({
+          single: async () => ({ data: null, error: null })
+        })
+      })
+    }));
+    await expect(
+      queueHeldMcpText({
+        businessId: BUSINESS_ID,
+        to: TO,
+        text: "Hi",
+        sendAtIso: "2026-11-23T14:00:00.000Z",
+        db: db as never,
+        deps: { checkOptOut: vi.fn(async () => ({ ok: true, optedOut: false })) }
+      })
+    ).rejects.toThrow(/could not be queued: insert failed/);
   });
 });

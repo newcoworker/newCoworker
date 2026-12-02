@@ -136,6 +136,7 @@ export function leadLocalParts(
 ): { date: string; hour: number; minute: number } {
   const wall = wallClockInZone(new Date(nowMs), timeZone);
   const [date, time] = wall.split("T");
+  /* c8 ignore next -- wallClockInZone always emits "YYYY-MM-DDTHH:mm:ss", so time is always present */
   const [hour, minute] = (time ?? "00:00").split(":").map(Number);
   return { date, hour: hour || 0, minute: minute || 0 };
 }
@@ -248,6 +249,7 @@ export async function decideMcpTextQuiet(args: {
   }
   if (!enabled) return { action: "send" };
 
+  /* c8 ignore next -- production default; tests inject getBusinessTz */
   const { timeZone, email } = await resolveLeadZone(
     businessId,
     to,
@@ -257,6 +259,7 @@ export async function decideMcpTextQuiet(args: {
 
   // Duplicate first: a confirmation the reminder flow will send anyway is
   // skipped outright, never queued to 9:00 AM.
+  /* c8 ignore next -- production default; tests inject reminderLeadMinutes */
   const leadMinutesFn = deps.reminderLeadMinutes ?? automaticReminderLeadMinutes;
   let leadMinutes: number | null = null;
   try {
@@ -265,6 +268,7 @@ export async function decideMcpTextQuiet(args: {
     leadMinutes = null;
   }
   if (leadMinutes !== null && looksLikeBookingConfirmation(text)) {
+    /* c8 ignore next -- production default; tests inject findBookings */
     const findBookings = deps.findBookings ?? findUpcomingBookingsForAttendee;
     try {
       const bookings = await findBookings(
@@ -328,7 +332,9 @@ export async function queueHeldMcpText(args: {
   deps?: McpTextQuietDeps;
 }): Promise<{ id: string }> {
   const { businessId, to, text, sendAtIso, db } = args;
+  /* c8 ignore next -- production default; tests inject deps */
   const deps = args.deps ?? {};
+  /* c8 ignore next -- production default; tests inject checkOptOut */
   const checkOptOut = deps.checkOptOut ?? checkSmsOptOut;
   const optOut = await checkOptOut(businessId, to, db);
   if (!optOut.ok) {
