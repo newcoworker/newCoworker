@@ -260,18 +260,19 @@ import {
   HOMELIGHT_CONTACT_RETRY_ATTEMPT_VAR,
   HOMELIGHT_CONTACT_RETRY_STARTED_VAR,
   HOMELIGHT_LATE_DETAILS_SENT_VAR,
+  applyHomeLightListRowStreet,
   contactBrowseFailureIsTerminal,
   contactBrowseRequest,
   contactDetailsComplete,
   contactRetrySendsOwnerAlert,
   decideHomeLightContactRetry,
+  decideHomeLightLateDetailsSend,
   findHomeLightMailboxConnectionId,
   absorbHomeLightContactFacts,
   contactExhaustedDespitePresentFacts,
   homeLightContactEmailLookbackMinutes,
   homeLightContactEmailSubject,
   homeLightContactExhaustedLog,
-  homeLightLateDetailsReady,
   homeLightListRowStreet,
   homeLightReminderClaimLine,
   isHomeLightContactDetailsStep,
@@ -2393,10 +2394,58 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     // HomeLight late delivery: a run that already told the team the contact
     // details were missing, and now has a complete contact from a later
     // step, sends the details to the owner and the team exactly once.
-    // Best-effort: a hook failure must never break the run.
+    // Best-effort: a hook failure must never break the run. When the flow
+    // window is closed, the hook parks instead of sending: the run defers
+    // until the next open slot and resumes at the NEXT step (this step
+    // already completed, so it is recorded done, not re-run), and the
+    // hook sends once the run resumes inside the window.
     if (outcome.kind === "ok" && !outcome.skipped) {
       try {
-        await maybeSendLateHomeLightDetails(supabase, run, scope);
+        const late = await maybeSendLateHomeLightDetails(supabase, run, scope);
+        if (late.parked && late.resumeAtMs !== undefined) {
+          const resumeIso = new Date(late.resumeAtMs).toISOString();
+          await recordStep(supabase, run, index, step, "done", outcome.result);
+          // Park the whole run until the resume time: the claim RPC skips
+          // queued runs whose earliest_claim_at is in the future. Give
+          // back the attempt the claim charged, waiting out the window is
+          // not a failure and must not drain any budget.
+          stampResumeMarker(index + 1);
+          const parked = await updateRun(supabase, run.id, {
+            status: "queued",
+            current_step: index + 1,
+            context: buildContext(scope, approval, routing),
+            earliest_claim_at: resumeIso,
+            claimed_at: null,
+            attempt_count: Math.max(0, run.attempt_count - 1)
+          });
+          if (!parked) {
+            // Owner stopped the run while this step executed; the re-queue
+            // lost to the cancel, so don't log/telemeter a deferral that
+            // never landed.
+            await stoppedMidExecutionLog(supabase, run, index);
+            return;
+          }
+          await telemetryRecord(supabase, "ai_flow_run_deferred_quiet_hours", {
+            run_id: run.id,
+            business_id: run.business_id,
+            step_index: index,
+            resume_at: resumeIso
+          });
+          await systemLog(supabase, {
+            businessId: run.business_id,
+            source: "aiflow",
+            level: "info",
+            event: "ai_flow_run_deferred_quiet_hours",
+            message: `Run deferred until ${resumeIso} (flow_time_window)`,
+            payload: {
+              run_id: run.id,
+              flow_id: run.flow_id,
+              step_index: index,
+              resume_at: resumeIso
+            }
+          });
+          return;
+        }
       } catch (e) {
         console.error("late HomeLight details delivery failed", e);
       }
@@ -7087,24 +7136,31 @@ async function resolveHomeLightLateDetailsTeamPhone(
  * in the same run, sends the details to the owner and the team exactly
  * once. The owner text follows the notify_owner path (sendOwnerSms) and
  * the team text follows the notify_lead_owner path (the lead's owning
- * teammate via sendTeammateSms). Both are gated on the flow time window
- * so a late-night arrival waits for the window instead of texting at
- * 3 AM. The sent stamp is what makes it fire once per run; the
- * idempotency keys are the backstop. Stamps only when both sends return
- * without throwing. Best-effort: the caller catches, so a hook failure
- * never breaks the run.
+ * teammate via sendTeammateSms). When the flow time window is closed, the
+ * hook does not send and does not drop the delivery: it reports the park
+ * so the caller defers the run until the next open slot, the same
+ * timeWindowDecision resumeAtMs path notify_owner and notify_lead_owner
+ * use. The sent stamp stays unset while parked, so the send happens once
+ * the run resumes inside the window. The sent stamp is what makes it fire
+ * once per run; the idempotency keys are the backstop. Stamps only when
+ * both sends return without throwing. Best-effort: the caller catches, so
+ * a hook failure never breaks the run.
  */
 async function maybeSendLateHomeLightDetails(
   supabase: Supabase,
   run: RunRow,
   scope: Scope
-): Promise<void> {
-  if (!homeLightLateDetailsReady(scope.vars)) return;
-  if (scope.timeWindow) {
-    const windowZone = resolveRecipientZone(scope, scope.timeWindow.timezone);
-    const decision = timeWindowDecision(Date.now(), { ...scope.timeWindow, timezone: windowZone });
-    if (!decision.allowed) return;
-  }
+): Promise<{ parked: boolean; resumeAtMs?: number }> {
+  const windowZone = scope.timeWindow
+    ? resolveRecipientZone(scope, scope.timeWindow.timezone)
+    : undefined;
+  const decision = decideHomeLightLateDetailsSend(
+    Date.now(),
+    scope.vars,
+    scope.timeWindow && windowZone ? { ...scope.timeWindow, timezone: windowZone } : null
+  );
+  if (decision.kind === "not_ready") return { parked: false };
+  if (decision.kind === "park") return { parked: true, resumeAtMs: decision.resumeAtMs };
   const text = lateHomeLightDetailsText(scope.vars);
   await sendOwnerSms(supabase, run, text, `aiflow-homelight-late-details-owner:${run.id}`);
   const teamPhone = await resolveHomeLightLateDetailsTeamPhone(supabase, run, scope);
@@ -7129,6 +7185,7 @@ async function maybeSendLateHomeLightDetails(
   }
   scope.vars[HOMELIGHT_LATE_DETAILS_SENT_VAR] = "late_details_sent";
   delete scope.vars[HOMELIGHT_CONTACT_MISSING_VAR];
+  return { parked: false };
 }
 
 /**
@@ -7980,14 +8037,14 @@ async function browseActionStepAttempt(
     // page (the detail panel never opened), a full street on the row is the
     // lead address even when the field extraction missed it. A real street
     // replaces a city and ZIP; a coarse row value does not wipe anything.
+    // The row only wins over a stored address when it improves it: a fuller
+    // stored address is never replaced by a shorter row street.
     if (opts?.homeLightFirstName) {
       const rowStreet = homeLightListRowStreet(pageText, opts.homeLightFirstName);
       if (rowStreet) {
-        scope.vars.lead_address = mergeExtractedValue(
-          "lead_address",
+        scope.vars.lead_address = applyHomeLightListRowStreet(
           scope.vars.lead_address,
-          rowStreet,
-          false
+          rowStreet
         );
       }
     }

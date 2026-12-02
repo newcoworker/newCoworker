@@ -26,6 +26,10 @@ import {
   TEAM_PHONE_SLOT
 } from "./referral_identity.ts";
 import { HOMELIGHT_CLAIM_CONFIRMED } from "./homelight_claim.ts";
+import {
+  timeWindowDecision,
+  type FlowTimeWindowConfig
+} from "./quiet_hours.ts";
 
 /** Thirty minutes, wall clock from the first miss. Named so the cutoff is one place. */
 export const HOMELIGHT_CONTACT_RETRY_WINDOW_MS = 30 * 60 * 1000;
@@ -169,6 +173,53 @@ export function homeLightListRowStreet(
   }
   return "";
 }
+/** Lowercase and single-spaced, so a stored street matches inside a fuller row. */
+function comparableAddress(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/**
+ * True when `fuller` is the stored address plus more: the same address, or
+ * the stored address followed by a separator (a comma or a space) and more
+ * of the address. A different street that merely starts with the same
+ * digits ("1123 Main St" vs "123 Main St") does not count.
+ */
+function isClearlyFullerAddress(fuller: string, shorter: string): boolean {
+  const f = comparableAddress(fuller);
+  const s = comparableAddress(shorter);
+  return f === s || f.startsWith(`${s},`) || f.startsWith(`${s} `);
+}
+
+/**
+ * What the list-row street writes to lead_address. The row is a fallback
+ * for a panel or email value the run already has, so it only wins when it
+ * improves the stored address: the stored value is empty or a coarse
+ * city/ZIP, or the row is clearly fuller (it contains the stored address
+ * plus more). A fuller stored address is never replaced by a shorter row
+ * street, so a panel value like "123 Main St, Mesa, AZ 85201" survives a
+ * row line like "123 Main St" and the owner and team texts keep city,
+ * state, and ZIP.
+ */
+export function applyHomeLightListRowStreet(
+  existing: unknown,
+  rowStreet: string
+): string {
+  const prev = typeof existing === "string" ? existing : "";
+  const next = rowStreet;
+  if (
+    !isEmptyExtracted(prev) &&
+    !isEmptyExtracted(next) &&
+    !isCoarsePostalAddress(prev) &&
+    !isCoarsePostalAddress(next)
+  ) {
+    // Both are real non-coarse addresses: the row only wins when it is
+    // clearly fuller. Otherwise keep the stored address.
+    if (isClearlyFullerAddress(next, prev)) return next;
+    return prev;
+  }
+  return mergeExtractedValue("lead_address", existing, rowStreet, false);
+}
+
 /**
  * Direct referral URL. The list row is the normal open. This is the fallback
  * when that click never becomes actionable. Lockstep with actions.mjs.
@@ -462,6 +513,33 @@ export function homeLightLateDetailsReady(vars: Record<string, unknown> | null |
   if (!isEmptyExtracted(bag[HOMELIGHT_LATE_DETAILS_SENT_VAR])) return false;
   if (!isEmptyExtracted(bag[leadNoticeVar(TEAM_PHONE_SLOT)])) return false;
   return true;
+}
+
+export type HomeLightLateDetailsSendDecision =
+  | { kind: "not_ready" }
+  | { kind: "send" }
+  | { kind: "park"; resumeAtMs: number };
+
+/**
+ * Whether the late-delivery hook sends now, parks until the window opens,
+ * or does nothing. Ready means the run already told the team the details
+ * were missing and now has a complete contact it has not sent yet. When
+ * the flow window is closed, the hook parks the run until the next open
+ * slot instead of dropping the send: the sent stamp stays unset, so the
+ * send happens once the run resumes inside the window. No window means
+ * no restriction, send now. A corrupt window fails open, so it never
+ * strands a run.
+ */
+export function decideHomeLightLateDetailsSend(
+  nowMs: number,
+  vars: Record<string, unknown> | null | undefined,
+  timeWindow: FlowTimeWindowConfig | null | undefined
+): HomeLightLateDetailsSendDecision {
+  if (!homeLightLateDetailsReady(vars)) return { kind: "not_ready" };
+  if (!timeWindow) return { kind: "send" };
+  const decision = timeWindowDecision(nowMs, timeWindow);
+  if (decision.allowed) return { kind: "send" };
+  return { kind: "park", resumeAtMs: decision.resumeAtMs };
 }
 
 const ABSORB_FIELDS = ["lead_phone", "lead_email", "lead_address"] as const;
