@@ -573,14 +573,20 @@ describe("contact timezone refresh wiring", () => {
 describe("firstTouchWindowDecision", () => {
   // Nov 25, 2026 is after DST ends (Nov 1), so Toronto and New York are
   // both EST (UTC-5). Local (h, m) on Nov 25 = UTC (h + 5, m); Date.UTC
-  // normalizes an hour past 24 onto the next day.
+  // normalizes an hour past 24 onto the next day. Phoenix never observes
+  // DST (UTC-7), so a Phoenix (h, m) on Nov 25 = UTC (h + 7, m): two
+  // hours behind Eastern.
   const TOR = "America/Toronto";
   const ET = "America/New_York";
+  const PHX = "America/Phoenix";
   function torNov25(hour: number, minute: number): number {
     return Date.UTC(2026, 10, 25, hour + 5, minute, 0);
   }
   function etNov25(hour: number, minute: number): number {
     return Date.UTC(2026, 10, 25, hour + 5, minute, 0);
+  }
+  function phxNov25(hour: number, minute: number): number {
+    return Date.UTC(2026, 10, 25, hour + 7, minute, 0);
   }
 
   it("Kyle replay: Toronto 1:22 AM defers to 9:00 AM Toronto", () => {
@@ -718,6 +724,74 @@ describe("firstTouchWindowDecision", () => {
   it("a zero-length step window falls back to the default", () => {
     const d = firstTouchWindowDecision(torNov25(1, 22), TOR, { start: "10:00", end: "10:00" });
     expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 14, 0) });
+  });
+
+  it("a step window in a different zone than the lead is read in its own zone: 8:30-10 PM Phoenix, lead Eastern, 10:30 PM Eastern sends", () => {
+    // 10:30 PM Eastern is 8:30 PM Phoenix, inside the tenant's window, so
+    // the step window governs on its own. Read in the lead zone the same
+    // HH:MM would be outside it (10:30 PM is past 10 PM) and park the run
+    // to tomorrow 8:30 PM Eastern, then the step's own gate would push it
+    // back to 8:30 PM Phoenix: the ping-pong this fix ends.
+    const d = firstTouchWindowDecision(
+      etNov25(22, 30),
+      ET,
+      { start: "20:30", end: "22:00" },
+      PHX
+    );
+    expect(d).toEqual({ allowed: true });
+  });
+
+  it("a step window in a different zone resumes at its own open, not the lead zone's reading", () => {
+    // 2 PM Eastern is noon Phoenix, outside 8:30-10 PM Phoenix. The run
+    // resumes at the step window's open (8:30 PM Phoenix = 10:30 PM
+    // Eastern), not at 8:30 PM Eastern as a lead-zone reading would say.
+    const d = firstTouchWindowDecision(
+      etNov25(14, 0),
+      ET,
+      { start: "20:30", end: "22:00" },
+      PHX
+    );
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 26, 3, 30) });
+  });
+
+  it("a looser step window in a different zone resumes at its own open after the default", () => {
+    // 9 PM Eastern is 7 PM Phoenix, inside the tenant's 8:30 AM-10 PM
+    // window but outside the lead's 9-8, so the default narrows it. The
+    // default's 9 AM Eastern resume falls outside the step window (7 AM
+    // Phoenix), so the run resumes at the step window's open (8:30 AM
+    // Phoenix = 10:30 AM Eastern), not 9 AM Eastern.
+    const d = firstTouchWindowDecision(
+      etNov25(21, 0),
+      ET,
+      { start: "08:30", end: "22:00" },
+      PHX
+    );
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 26, 15, 30) });
+  });
+
+  it("a step window fully inside 9-8 by instant still governs on its own", () => {
+    // 10 AM-4 PM Phoenix is noon-6 PM Eastern, fully inside the lead's
+    // 9-8, so the default returns allowed even at 1:22 AM Eastern; the
+    // step's own gate still defers per its window.
+    const d = firstTouchWindowDecision(
+      etNov25(1, 22),
+      ET,
+      { start: "10:00", end: "16:00" },
+      PHX
+    );
+    expect(d).toEqual({ allowed: true });
+  });
+
+  it("an unresolvable step window zone fails open", () => {
+    // A zone the step window cannot be read in lets the send proceed; the
+    // step's own gate still applies, and it fails open the same way.
+    const d = firstTouchWindowDecision(
+      etNov25(21, 0),
+      ET,
+      { start: "20:30", end: "22:00" },
+      "Not/AZone"
+    );
+    expect(d).toEqual({ allowed: true });
   });
 });
 
@@ -858,5 +932,136 @@ describe("disjoint step window: the two-hop sequence terminates in a send", () =
     });
     expect(hops).toEqual([{ gate: "first-touch", resumeAtMs: Date.UTC(2026, 10, 26, 14, 0) }]);
     expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 14, 0));
+  });
+});
+
+describe("step zone different from the lead zone: the two-hop sequence terminates in a send", () => {
+  // Nov 25, 2026: Eastern is EST (UTC-5), Phoenix never observes DST
+  // (UTC-7), so a Phoenix wall time is two hours behind Eastern. The step
+  // window is authored in the business zone (Phoenix) while the lead is in
+  // Eastern: the step's own gate reads the window in Phoenix, the 9-8
+  // default reads in Eastern, and the first-touch decision must compare by
+  // instant, not by wall-clock coincidence.
+  const ET = "America/New_York";
+  const PHX = "America/Phoenix";
+  function etNov25(hour: number, minute: number): number {
+    return Date.UTC(2026, 10, 25, hour + 5, minute, 0);
+  }
+
+  type Hop = { gate: "step" | "first-touch"; resumeAtMs: number };
+
+  /**
+   * Same two-gate sequence as the same-zone simulation above, but the
+   * step's own quiet-hours gate reads the window in the step zone
+   * (Phoenix) while the 9-8 default reads in the lead zone (Eastern).
+   * The first-touch decision takes the step window's resolved zone, so a
+   * resume lands when both windows are open.
+   */
+  function simulateSmsFirstTouchCrossZone(
+    startMs: number,
+    quietHours: { noSendAfter: string; resumeAt: string },
+    maxHops = 6
+  ): { hops: Hop[]; sentAtMs: number | null } {
+    const stepWindow = { start: quietHours.resumeAt, end: quietHours.noSendAfter };
+    let now = startMs;
+    const hops: Hop[] = [];
+    for (let i = 0; i < maxHops; i++) {
+      const step = smsQuietDecision(now, {
+        timezone: PHX,
+        noSendAfter: quietHours.noSendAfter,
+        resumeAt: quietHours.resumeAt
+      });
+      if (!step.allowed) {
+        hops.push({ gate: "step", resumeAtMs: step.resumeAtMs });
+        now = step.resumeAtMs;
+        continue;
+      }
+      const first = firstTouchWindowDecision(now, ET, stepWindow, PHX);
+      if (!first.allowed) {
+        hops.push({ gate: "first-touch", resumeAtMs: first.resumeAtMs });
+        now = first.resumeAtMs;
+        continue;
+      }
+      return { hops, sentAtMs: now };
+    }
+    return { hops, sentAtMs: null };
+  }
+
+  /**
+   * Same sequence for a place_ai_call step with a callWindow: the step's
+   * own window check and the first-touch step window both read in the
+   * step zone (resolveCallWindowZone), the 9-8 default in the lead zone.
+   */
+  function simulateCallFirstTouchCrossZone(
+    startMs: number,
+    callWindow: { start: string; end: string },
+    maxHops = 6
+  ): { hops: Hop[]; sentAtMs: number | null } {
+    let now = startMs;
+    const hops: Hop[] = [];
+    for (let i = 0; i < maxHops; i++) {
+      const step = timeWindowDecision(now, { timezone: PHX, ...callWindow });
+      if (!step.allowed) {
+        hops.push({ gate: "step", resumeAtMs: step.resumeAtMs });
+        now = step.resumeAtMs;
+        continue;
+      }
+      const first = firstTouchWindowDecision(now, ET, callWindow, PHX);
+      if (!first.allowed) {
+        hops.push({ gate: "first-touch", resumeAtMs: first.resumeAtMs });
+        now = first.resumeAtMs;
+        continue;
+      }
+      return { hops, sentAtMs: now };
+    }
+    return { hops, sentAtMs: null };
+  }
+
+  it("sms evening window 8:30-10 PM Phoenix, lead Eastern: 9 PM Eastern parks to 8:30 PM Phoenix, then sends", () => {
+    // 9 PM Eastern is 7 PM Phoenix, outside the tenant's window, so the
+    // step gate parks to 8:30 PM Phoenix (10:30 PM Eastern). There the
+    // step window governs on its own and the send lands: one hop.
+    const { hops, sentAtMs } = simulateSmsFirstTouchCrossZone(etNov25(21, 0), {
+      noSendAfter: "22:00",
+      resumeAt: "20:30"
+    });
+    expect(hops).toEqual([{ gate: "step", resumeAtMs: Date.UTC(2026, 10, 26, 3, 30) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 3, 30));
+    expect(hops.length).toBeLessThanOrEqual(2);
+  });
+
+  it("call evening window 8:30-10 PM Phoenix, lead Eastern: 9 PM Eastern parks to 8:30 PM Phoenix, then sends", () => {
+    const { hops, sentAtMs } = simulateCallFirstTouchCrossZone(etNov25(21, 0), {
+      start: "20:30",
+      end: "22:00"
+    });
+    expect(hops).toEqual([{ gate: "step", resumeAtMs: Date.UTC(2026, 10, 26, 3, 30) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 3, 30));
+    expect(hops.length).toBeLessThanOrEqual(2);
+  });
+
+  it("sms looser window 8:30 AM-10 PM Phoenix, lead Eastern: one first-touch hop to 8:30 AM Phoenix, then sends", () => {
+    // 9 PM Eastern is 7 PM Phoenix, inside the tenant's window but
+    // outside the lead's 9-8, so the first-touch gate defers. Its resume
+    // is the step window's own open (8:30 AM Phoenix = 10:30 AM Eastern),
+    // not the default's 9 AM Eastern, which the step's own gate would
+    // push straight back.
+    const { hops, sentAtMs } = simulateSmsFirstTouchCrossZone(etNov25(21, 0), {
+      noSendAfter: "22:00",
+      resumeAt: "08:30"
+    });
+    expect(hops).toEqual([{ gate: "first-touch", resumeAtMs: Date.UTC(2026, 10, 26, 15, 30) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 15, 30));
+    expect(hops.length).toBeLessThanOrEqual(2);
+  });
+
+  it("call looser window 8:30 AM-10 PM Phoenix, lead Eastern: one first-touch hop to 8:30 AM Phoenix, then sends", () => {
+    const { hops, sentAtMs } = simulateCallFirstTouchCrossZone(etNov25(21, 0), {
+      start: "08:30",
+      end: "22:00"
+    });
+    expect(hops).toEqual([{ gate: "first-touch", resumeAtMs: Date.UTC(2026, 10, 26, 15, 30) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 15, 30));
+    expect(hops.length).toBeLessThanOrEqual(2);
   });
 });

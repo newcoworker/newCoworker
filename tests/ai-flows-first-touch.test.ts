@@ -261,6 +261,20 @@ describe("runHasFirstTouch", () => {
     );
     expect(await runHasFirstTouch(db, RUN, "send_sms", new Set([0]))).toBe(true);
   });
+
+  it("a done internal send_sms step plus an ai_flow log row to a teammate number does not count: the lead's first text is still gated", async () => {
+    // sendSmsStep logs every send_sms step with source "ai_flow", internal
+    // ones included (internalAgentSend), so the sms_outbound_log fallback
+    // must not run once the step rows were consulted with the lead-facing
+    // indexes: a flow that texts a teammate first and then the lead would
+    // otherwise find the teammate's log row and skip the gate for the
+    // lead's cold text.
+    const db = fakeDb(
+      [{ run_id: RUN, step_type: "send_sms", status: "done", step_index: 2 }],
+      [{ run_id: RUN, source: "ai_flow", to_e164: "+15551234567" }]
+    );
+    expect(await runHasFirstTouch(db, RUN, "send_sms", new Set([0]))).toBe(false);
+  });
 });
 
 describe("isLeadFacingSmsStep", () => {
@@ -460,5 +474,31 @@ describe("runStep first-touch gate wiring", () => {
     expect(flat).toBeGreaterThan(-1);
     const set = worker.indexOf("leadFacingSmsStepIndexes", flat);
     expect(set).toBeGreaterThan(-1);
+  });
+
+  it("the place_ai_call stand-aside check and the first-touch step window use the call window's own resolution", () => {
+    // The call's own window enforcement resolves with
+    // resolveCallWindowZone (the Nov 23 rule: the contact's own zone wins
+    // over a zone typed into the step). The stand-aside check and the
+    // first-touch gate must use the same resolution, or a window like
+    // 20:30-22:00 America/Phoenix with a lead in Eastern ping-pongs: the
+    // stand-aside check reads it in Phoenix while the gate reads it in
+    // Eastern. The first-touch decision takes the step window's resolved
+    // zone (window in its own zone, 9-8 default in the lead's zone).
+    const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const runStep = worker.indexOf("async function runStep(");
+    expect(runStep).toBeGreaterThan(-1);
+    const gate = worker.indexOf("runHasFirstTouch(supabase, run.id", runStep);
+    expect(gate).toBeGreaterThan(-1);
+    const block = worker.slice(gate - 2600, gate + 500);
+    // The place_ai_call stand-aside check resolves the call window with
+    // the contact zone winning, not the typed zone.
+    expect(block).toContain("resolveCallWindowZone(scope, step.callWindow.timezone)");
+    // The first-touch decision receives the step window's resolved zone.
+    expect(block).toContain("stepWindowZone");
+    expect(block).toContain("firstTouchWindowDecision(Date.now(), zone, stepWindow, stepWindowZone)");
+    // The send_sms stand-aside check keeps its own resolution (typed zone
+    // wins, matching the planner's quiet-hours resolution).
+    expect(block).toContain("resolveRecipientZone(scope, step.quietHours.timezone)");
   });
 });
