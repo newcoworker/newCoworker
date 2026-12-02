@@ -227,7 +227,7 @@ export const OWNER_PROVENANCE: GraphProvenance = {
  * path (replaceActiveLiteralFact with an owner confirmation), never a fresh
  * owner_of statement about another business.
  */
-export const MULTI_VALUED_PREDICATES: ReadonlySet<string> = new Set(["owner_of"]);
+const MULTI_VALUED_PREDICATES: ReadonlySet<string> = new Set(["owner_of"]);
 
 /**
  * Land one extraction in the graph. Sequential by design, captures are
