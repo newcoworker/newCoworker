@@ -942,6 +942,16 @@ export interface ClaimCallSummary {
 }
 
 /**
+ * Whether the AI captured any lead field on the call: a non-empty
+ * `capture_lead` value. Blank values are not captured fields: the AI
+ * learned nothing from them.
+ */
+function hasCapturedLeadFields(fields?: CapturedLead | null): boolean {
+  if (!fields) return false;
+  return Object.values(fields).some((v) => typeof v === "string" && v.trim() !== "");
+}
+
+/**
  * Decide whether an inbound owner summary is a claim call, and if so what
  * it says. A claim callback is an AI-first session: either the ivr_gate
  * press-digit path was configured, or the flow briefed the AI for a claim
@@ -951,7 +961,12 @@ export interface ClaimCallSummary {
  * names a claim too. Outbound calls are never claim callbacks: the
  * platform dialed the lead itself. The gate outcome decides the
  * confirmation; when it is unavailable the confirmation is honestly
- * "unclear" rather than a guessed "no".
+ * "unclear" rather than a guessed "no". A captured lead field vetoes the
+ * claim classification either way: the armed gate is also the HomeLight
+ * live-transfer path (the AI presses 1 on the partner prompt, then the
+ * partner connects the seller), so a field the AI captured means a seller
+ * spoke and the owner keeps the live-transfer alert and the captured-lead
+ * block. Only a call with nothing captured is a claim callback.
  */
 export function resolveOwnerSummaryClaimCall(input: {
   callDirection?: "inbound" | "outbound";
@@ -960,8 +975,10 @@ export function resolveOwnerSummaryClaimCall(input: {
   briefSmsContains?: string;
   gate?: { armed: boolean; pressed: boolean; partnerContinued: boolean } | null;
   leadLabel: string;
+  capturedLeadFields?: CapturedLead | null;
 }): ClaimCallSummary | null {
   if (input.callDirection === "outbound") return null;
+  if (hasCapturedLeadFields(input.capturedLeadFields)) return null;
   const briefedForClaim = /\bclaim\b/i.test(input.contextNote ?? "");
   // A note naming a claim is only a partner claim line when the takeover
   // also carries the partner's routing label: a real lead calling to file

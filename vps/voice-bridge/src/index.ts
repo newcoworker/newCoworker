@@ -3325,7 +3325,11 @@ function main(): void {
               leadLabel:
                 (geminiGetLead().name ?? "").trim() ||
                 (known?.name ?? "").trim() ||
-                "the referral"
+                "the referral",
+              // The armed gate is also the live-transfer path: a captured
+              // field means the seller connected and spoke, so this is a
+              // live transfer, not a partner claim line.
+              capturedLeadFields: geminiGetLead()
             });
             // The details go to whoever works the lead, and (when configured) a
             // copy to the owner. Deduped so one number never gets it twice, and

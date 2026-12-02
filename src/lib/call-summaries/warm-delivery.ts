@@ -53,6 +53,21 @@ sentiment: the CALLER's overall mood. An automated claim line has no mood, so "n
 
 ${NO_EM_DASH_PROMPT_LINE}`;
 
+/**
+ * Whether the session captured any lead field: the bridge persists the
+ * accumulated `capture_lead` fields under `ai_takeover.captured` at call
+ * end, and only when at least one non-empty field was captured. A
+ * non-empty value means the AI talked to the seller, not just the
+ * partner's claim prompt, so the session is a live transfer, not a
+ * partner claim line. Blank or non-string values are not captured fields.
+ * This is the same rule the owner SMS path applies in
+ * `resolveOwnerSummaryClaimCall`, so the two cannot disagree.
+ */
+function hasCapturedLeadFields(captured: unknown): boolean {
+  if (captured === null || typeof captured !== "object") return false;
+  return Object.values(captured).some((v) => typeof v === "string" && v.trim() !== "");
+}
+
 export async function claimSummaryInstructionFor(
   db: Db,
   callControlId: string
@@ -70,6 +85,7 @@ export async function claimSummaryInstructionFor(
   const gate = (ai as { ivr_gate?: unknown }).ivr_gate;
   const note = (ai as { context_note?: unknown }).context_note;
   const label = (ai as { brief_sms_contains?: unknown }).brief_sms_contains;
+  const captured = (ai as { captured?: unknown }).captured;
   // A claim callback is an AI-first session: either the ivr_gate
   // press-digit path was configured, or the flow briefed the AI for a
   // claim on this partner line (the live context note names a claim AND
@@ -79,6 +95,7 @@ export async function claimSummaryInstructionFor(
   const gateArmed = gate !== undefined && gate !== null;
   const briefedForClaim = typeof note === "string" && /\bclaim\b/i.test(note);
   const hasRoutingLabel = typeof label === "string" && label.trim() !== "";
+  if (hasCapturedLeadFields(captured)) return null;
   if (!gateArmed && !(briefedForClaim && hasRoutingLabel)) return null;
   return CLAIM_CALL_SUMMARY_INSTRUCTION;
 }
