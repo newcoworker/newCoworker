@@ -137,6 +137,42 @@ describe("parseInviteStart: invite signals", () => {
   });
 });
 
+describe("parseInviteStart: the prose fallback needs an invite signal", () => {
+  it("returns null for a newsletter that merely mentions a date and time", () => {
+    const msg = {
+      subject: "Your weekly digest",
+      bodyText: "Join our webinar Thu 3 Dec 2026 11:00 AM (EST) register now"
+    };
+    expect(parseInviteStart(msg)).toBeNull();
+    expect(inviteStartLocalText(msg, PHOENIX)).toBeNull();
+  });
+
+  it("still renders the same prose with an invitation subject", () => {
+    expect(
+      inviteStartLocalText(
+        {
+          subject: "Invitation: Webinar",
+          bodyText: "Join our webinar Thu 3 Dec 2026 11:00 AM (EST) register now"
+        },
+        PHOENIX
+      )
+    ).toBe("Invite: Thu Dec 3, 9:00 AM MST");
+  });
+
+  it("still renders an ICS-only mail with an unrelated subject", () => {
+    const msg = {
+      subject: "Your weekly digest",
+      bodyText: "See the attached invite.",
+      icsText:
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n" +
+        "DTSTART:20261125T000000Z\r\nDTEND:20261125T003000Z\r\n" +
+        "SUMMARY:KYP strategy call\r\nEND:VEVENT\r\nEND:VCALENDAR"
+    };
+    expect(parseInviteStart(msg)?.status).toBe("parsed");
+    expect(inviteStartLocalText(msg, PHOENIX)).toBe("Invite: Tue Nov 24, 5:00 PM MST");
+  });
+});
+
 describe("parseInviteStart: unparseable keeps its zone label", () => {
   it("quotes the raw time with its zone label, never a bare day name", () => {
     const text = inviteStartLocalText(
