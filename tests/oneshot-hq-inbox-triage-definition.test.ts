@@ -28,8 +28,11 @@
  * form subject read as a sales signal and the classifier never saw the
  * thread. The live flow was reworked the same day into two stages (a
  * sales/vendor/everything-else first pass, then the seven-way routine split
- * on other_mail) with a notify-only vendor arm, and this file pins that
- * shape too, so a future --apply cannot wipe it back to one stage.
+ * on other_mail) with a vendor arm that texted, and this file pins that
+ * shape too, so a future --apply cannot wipe it back to one stage. Dec 1
+ * 2026 the vendor arm lost its text: partner mail is label only now, and
+ * this file pins that shape too, so a future --apply cannot page Brian
+ * for it again.
  */
 import { describe, expect, it } from "vitest";
 
@@ -82,7 +85,6 @@ const steps: StepJson[] = definition.steps.flatMap((s) =>
 const notifySteps = steps.filter((s) => s.type === "notify_owner");
 const NOTIFY_IDS = [
   "s_notify_sales",
-  "s_notify_partner",
   "s_notify_support",
   "s_notify_billing",
   "s_notify_automated"
@@ -155,8 +157,8 @@ describe("HQ inbox triage: the subject comes from the trigger, never a model", (
   });
 
   it("templates the verbatim trigger subject in every alert", () => {
-    // Sales, partner, support, billing, and the automated mail that actually matters.
-    expect(notifySteps).toHaveLength(5);
+    // Sales, support, billing, and the automated mail that actually matters.
+    expect(notifySteps).toHaveLength(4);
     for (const step of notifySteps) {
       expect(step.message, step.id).toContain("{{trigger.subject}}");
       expect(step.message, step.id).not.toContain("{{vars.email_subject}}");
@@ -242,7 +244,6 @@ describe("HQ inbox triage: the alert is actionable", () => {
     // only fires for mail with a real consequence if ignored.
     const openings: Record<string, string> = {
       s_notify_sales: "Sales email from ",
-      s_notify_partner: "Partner or vendor email from ",
       s_notify_support: "Support email from ",
       s_notify_billing: "Billing email from ",
       s_notify_automated: "Automated alert from "
@@ -653,7 +654,18 @@ describe("HQ inbox triage: two-stage classify keeps partner mail out of sales", 
     expect(step?.addLabels).toEqual(["HQ/Automated/Review"]);
   });
 
-  it("answers vendor mail with a text only, never a draft or a send", () => {
+  it("labels vendor mail only: no text, no draft, no send", () => {
+    // Dec 1 2026. Two texts went out on partner mail that should never have
+    // paged Brian: partners@partners.zapier.com asking for a docs update,
+    // and a one-word "Stop" reply to our own cold outreach. Brian's rule is
+    // SMS only for things he must decide right now; partner mail is label
+    // only. The b_vendor arm is gone, so vendor_partner takes the silent
+    // else path and is filed by s_org_partner under HQ/Partner.
+    //
+    // The Luis Casas reason for never drafting or answering vendor mail
+    // stands: his follow-ups were classified sales_lead and drafted replies
+    // as if he were a new prospect. No drafter, no gate, no send, and now
+    // no text either. Brian answers him himself, from the labeled inbox.
     const branch = definition.steps.find((s) => s.type === "branch") as {
       branches?: {
         id: string;
@@ -661,14 +673,34 @@ describe("HQ inbox triage: two-stage classify keeps partner mail out of sales", 
         steps: StepJson[];
       }[];
     };
-    const vendor = branch?.branches?.find((b) => b.id === "b_vendor");
-    expect(vendor?.condition).toEqual({ var: "email_kind", equals: "vendor_partner" });
-    expect(vendor?.steps.map((s) => s.id)).toEqual(["s_notify_partner"]);
-    expect(vendor?.steps[0]).toMatchObject({ type: "notify_owner", cooldown: THREAD_COOLDOWN });
-    // No drafter, no gate, no send anywhere on the arm.
-    expect(vendor?.steps.some((s) => s.type === "run_agent")).toBe(false);
-    expect(vendor?.steps.some((s) => s.type === "approval_gate")).toBe(false);
-    expect(vendor?.steps.some((s) => s.type === "send_email")).toBe(false);
+    // No arm conditions on vendor_partner, so no step inside any arm can
+    // inherit the kind.
+    expect(branch?.branches?.some((b) => b.id === "b_vendor")).toBe(false);
+    for (const arm of branch?.branches ?? []) {
+      expect(arm.condition?.equals).not.toBe("vendor_partner");
+    }
+    // No notify step anywhere can fire for vendor_partner: each notify
+    // either sits in an arm gated on another kind, or carries its own
+    // when on another kind. A trunk-level notify with no when at all
+    // would page for every kind, including this one.
+    const armOf = (id: string) =>
+      branch?.branches?.find((b) => b.steps.some((s) => s.id === id));
+    for (const step of notifySteps) {
+      const arm = armOf(step.id ?? "");
+      if (arm) {
+        expect(arm.condition?.equals, step.id).not.toBe("vendor_partner");
+      } else {
+        expect(step.when?.equals, step.id).not.toBe("vendor_partner");
+        expect(step.when, step.id).toBeDefined();
+      }
+    }
+    // No send_email step is reachable for vendor_partner either: both sends
+    // live in the sales arm, behind the gate.
+    const sends = steps.filter((s) => s.type === "send_email");
+    expect(sends.map((s) => s.id)).toEqual(["s_send_intro", "s_send_prospect"]);
+    for (const send of sends) {
+      expect(armOf(send.id ?? "")?.id, send.id).toBe("b_sales");
+    }
   });
 
   it("files vendor mail under HQ/Partner", () => {
