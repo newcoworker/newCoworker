@@ -3027,6 +3027,14 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         // Answered on its own task so the model's turn completes promptly: it
         // is waiting on this response to know whether to read a message, and
         // the mailbox is recording silence while it waits.
+        // SILENCE HANGUP: pause SYNCHRONOUSLY the moment voicemail_reached
+        // is accepted, before the record RPC below. The pause used to land
+        // only after execute() resolved, so an armed timer could fire during
+        // that call and cut the leg before any script played. The flag only
+        // feeds the pause sync on this path (the beep detector is null
+        // without deterministicVoicemail), so setting it here is safe.
+        voicemailReachedAccepted = true;
+        syncSilencePause();
         void (async () => {
           // Derived from the capability rather than re-declared, so a field
           // added there (alreadyBeingLeft, and whatever comes next) can never
@@ -3062,6 +3070,14 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             // speaking into this recording; pause the clock until that side
             // ends the call, or a hangup now would cut the message off.
             voicemailAlreadyBeingLeft = true;
+            syncSilencePause();
+          } else {
+            // SILENCE HANGUP: no script and no other side leaving one, so
+            // no voicemail is being left: lift the pause the acceptance set
+            // above, with a fresh clock, or the leg would sit paused with
+            // nothing to leave and the model's end_call would race a stale
+            // timer.
+            voicemailReachedAccepted = false;
             syncSilencePause();
           }
           sendToolResponse(call.id, name, {
