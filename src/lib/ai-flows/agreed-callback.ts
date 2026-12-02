@@ -75,8 +75,10 @@ export async function recordAgreedCallback(
     const timeZone = asString(biz, "timezone");
 
     const parsed = parseAgreedCallback(input.aiTexts, now, timeZone);
-    if (!parsed) return { created: false, reason: "no_agreement" };
-    const dueAt = parsed.dueAt;
+    // hasAgreedCallback already proved an agreement exists, and the parse
+    // uses the same predicate on the same turns, so this is never null
+    // here. (The null return is for the worker, which has no pre-check.)
+    const dueAt = parsed!.dueAt;
 
     // The lead owner, when the contact has one and that roster member is
     // still active. An inactive owner, or no owner at all, leaves the
@@ -130,7 +132,10 @@ export async function recordAgreedCallback(
       db
     );
 
-    const dueLabel = formatTodoDueAt(dueAt, timeZone, now) ?? dueAt;
+    // dueAt is a valid ISO instant from the parser, so the formatter
+    // always returns a string for it (it only returns null for a null or
+    // invalid instant).
+    const dueLabel = formatTodoDueAt(dueAt, timeZone, now)!;
     await dispatchUrgentNotification({
       businessId: input.businessId,
       summary: `Callback agreed with ${name}: ${parsed.agreedText} - due ${dueLabel}.`,

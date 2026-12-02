@@ -221,6 +221,36 @@ describe("handleInboundCallCompleted", () => {
     expect(script.calls[1]).toBe("voice_call_transcript_turns");
   });
 
+  it("loads the AI turns alongside the caller turns without extra queries", async () => {
+    const script = makeDb([
+      transcript(),
+      {
+        data: [
+          { content: "hello", role: "caller" },
+          { content: "Sure, I can help with that.", role: "assistant" }
+        ],
+        error: null
+      },
+      ...exclusions({ contact: contact({ display_name: "Ada", email: "ada@example.com" }) }),
+      contact({ display_name: "Ada", email: "ada@example.com", tags: [] }),
+      ok,
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result).toEqual({ action: "enrolled", reason: "enrolled", enqueued: 1 });
+    // The AI turn carries no callback agreement, so the agreed-callback
+    // hook costs no query: the combined turns read is still the only
+    // transcript-turns query and the script count is unchanged.
+    expect(script.calls[1]).toBe("voice_call_transcript_turns");
+    expect(script.taken()).toBe(17);
+  });
+
   it("reads the transcript from central when the caller number is already on file", async () => {
     const script = makeDb([
       transcript({ call_kind: null }),

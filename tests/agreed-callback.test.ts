@@ -171,6 +171,49 @@ describe("parseAgreedCallback", () => {
     const parsed = parseAgreedCallback(["Tomorrow morning works."], NOW, null);
     expect(parsed?.dueAt).toBe("2026-11-24T09:00:00.000Z");
   });
+
+  it("falls back to UTC when the timezone is invalid", () => {
+    const parsed = parseAgreedCallback(["Tomorrow morning works."], NOW, "Mars/Olympus");
+    expect(parsed?.dueAt).toBe("2026-11-24T09:00:00.000Z");
+  });
+
+  it("returns the sentence holding the agreement, not the whole reply", () => {
+    expect(
+      parseAgreedCallback(["Hi there. Tomorrow morning works, I will call you back."], NOW, TZ)
+        ?.agreedText
+    ).toBe("Tomorrow morning works, I will call you back");
+    expect(
+      parseAgreedCallback(["Tomorrow morning works, I will call you back. See you then."], NOW, TZ)
+        ?.agreedText
+    ).toBe("Tomorrow morning works, I will call you back");
+    expect(
+      parseAgreedCallback(["Tomorrow morning works, I will call you back"], NOW, TZ)?.agreedText
+    ).toBe("Tomorrow morning works, I will call you back");
+  });
+
+  it("returns null for an out-of-range hour or minute in 'tomorrow at H am/pm'", () => {
+    expect(parseAgreedCallback(["I will call you tomorrow at 25 am."], NOW, TZ)).toBeNull();
+    expect(parseAgreedCallback(["I will call you tomorrow at 0 am."], NOW, TZ)).toBeNull();
+    expect(parseAgreedCallback(["I will call you tomorrow at 2:99 pm."], NOW, TZ)).toBeNull();
+  });
+
+  it("maps 'tomorrow at 12 am' to midnight and 'tomorrow at 12 pm' to noon", () => {
+    expect(parseAgreedCallback(["I will call you tomorrow at 12 am."], NOW, TZ)?.dueAt).toBe(
+      "2026-11-24T07:00:00.000Z"
+    );
+    expect(parseAgreedCallback(["I will call you tomorrow at 12 pm."], NOW, TZ)?.dueAt).toBe(
+      "2026-11-24T19:00:00.000Z"
+    );
+  });
+
+  it("skips empty and non-string turns", () => {
+    const parsed = parseAgreedCallback(
+      ["", null as unknown as string, "Tomorrow morning works."],
+      NOW,
+      TZ
+    );
+    expect(parsed?.dueAt).toBe("2026-11-24T16:00:00.000Z");
+  });
 });
 
 describe("recordAgreedCallback", () => {
@@ -295,5 +338,119 @@ describe("recordAgreedCallback", () => {
     const result = await recordAgreedCallback(db, callInput);
     expect(result.created).toBe(false);
     expect(vi.mocked(dispatchUrgentNotification)).not.toHaveBeenCalled();
+  });
+
+  it("returns an error result when the owner alert fails", async () => {
+    vi.mocked(dispatchUrgentNotification).mockRejectedValueOnce(new Error("notify down"));
+    const { db } = makeDb([
+      businessTz(),
+      contactOwner(OWNER),
+      member(true),
+      noDupe(),
+      refExists(),
+      refExists(),
+      createdTodo()
+    ]);
+    const result = await recordAgreedCallback(db, callInput);
+    expect(result.created).toBe(false);
+    expect(result.reason).toBe("error");
+  });
+
+  it("returns an error result when the alert fails with a non-Error", async () => {
+    vi.mocked(dispatchUrgentNotification).mockRejectedValueOnce("notify down");
+    const { db } = makeDb([
+      businessTz(),
+      contactOwner(OWNER),
+      member(true),
+      noDupe(),
+      refExists(),
+      refExists(),
+      createdTodo()
+    ]);
+    const result = await recordAgreedCallback(db, callInput);
+    expect(result.created).toBe(false);
+    expect(result.reason).toBe("error");
+  });
+
+  it("treats a missing business row as UTC and a null dupe result as no duplicate", async () => {
+    const { db } = makeDb([
+      { data: null, error: null },
+      contactOwner(OWNER),
+      member(true),
+      { data: null, error: null },
+      refExists(),
+      refExists(),
+      createdTodo()
+    ]);
+    const result = await recordAgreedCallback(db, callInput);
+    expect(result.created).toBe(true);
+    expect(result.dueAt).toBe("2026-11-24T09:00:00.000Z");
+  });
+
+  it("uses the current time when now is not given", async () => {
+    const { db } = makeDb([
+      businessTz(),
+      contactOwner(OWNER),
+      member(true),
+      noDupe(),
+      refExists(),
+      refExists(),
+      createdTodo()
+    ]);
+    const result = await recordAgreedCallback(db, { ...callInput, now: undefined });
+    expect(result.created).toBe(true);
+    expect(typeof result.dueAt).toBe("string");
+  });
+
+  it("returns contact_lookup_failed when the contact read fails", async () => {
+    const { db } = makeDb([businessTz(), { data: null, error: { message: "db down" } }]);
+    const result = await recordAgreedCallback(db, callInput);
+    expect(result.created).toBe(false);
+    expect(result.reason).toBe("contact_lookup_failed");
+  });
+
+  it("returns dedupe_lookup_failed when the dupe read fails", async () => {
+    const { db } = makeDb([
+      businessTz(),
+      contactOwner(OWNER),
+      member(true),
+      { data: null, error: { message: "db down" } }
+    ]);
+    const result = await recordAgreedCallback(db, callInput);
+    expect(result.created).toBe(false);
+    expect(result.reason).toBe("dedupe_lookup_failed");
+  });
+
+  it("uses 'the lead' when the contact has no name", async () => {
+    const { db } = makeDb([
+      businessTz(),
+      contactOwner(OWNER),
+      member(true),
+      noDupe(),
+      refExists(),
+      refExists(),
+      createdTodo()
+    ]);
+    const result = await recordAgreedCallback(db, { ...callInput, contactName: null });
+    expect(result.created).toBe(true);
+    const alert = vi.mocked(dispatchUrgentNotification).mock.calls[0][0];
+    expect(alert.summary).toContain("the lead");
+  });
+
+  it("skips empty and non-string turns", async () => {
+    const { db } = makeDb([
+      businessTz(),
+      contactOwner(OWNER),
+      member(true),
+      noDupe(),
+      refExists(),
+      refExists(),
+      createdTodo()
+    ]);
+    const result = await recordAgreedCallback(db, {
+      ...callInput,
+      aiTexts: ["", null as unknown as string, "Tomorrow morning works. I will call you then."]
+    });
+    expect(result.created).toBe(true);
   });
 });

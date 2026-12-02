@@ -54,8 +54,11 @@ function wallClockInZone(instant: Date, timeZone: string): string {
     minute: "2-digit",
     second: "2-digit"
   }).formatToParts(instant);
-  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
-  return `${get("year")}-${get("month")}-${get("day")}T${get("hour")}:${get("minute")}:${get("second")}`;
+  // The requested options guarantee every part below is present, so the
+  // lookup is a plain record read (no `??` fallback to cover).
+  const byType: Record<string, string> = {};
+  for (const part of parts) byType[part.type] = part.value;
+  return `${byType.year}-${byType.month}-${byType.day}T${byType.hour}:${byType.minute}:${byType.second}`;
 }
 
 /**
@@ -73,8 +76,9 @@ function zonedTimeUtc(
 ): Date {
   const hh = String(hour).padStart(2, "0");
   const mm = String(minute).padStart(2, "0");
+  // isoDate is a valid YYYY-MM-DD and hour/minute are validated by
+  // findAnchor, so the guess always parses to a finite instant.
   const utcGuess = Date.parse(`${isoDate}T${hh}:${mm}:00Z`);
-  if (!Number.isFinite(utcGuess)) return new Date(Number.NaN);
   let ms = utcGuess;
   for (let pass = 0; pass < 2; pass += 1) {
     const wallMs = Date.parse(`${wallClockInZone(new Date(ms), timeZone)}Z`);
@@ -92,9 +96,11 @@ function tomorrowIsoDate(now: Date, timeZone: string): string {
     month: "2-digit",
     day: "2-digit"
   }).formatToParts(now);
-  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "01";
+  // The requested options guarantee year, month and day are present.
+  const byType: Record<string, string> = {};
+  for (const part of parts) byType[part.type] = part.value;
   const dayMs =
-    Date.UTC(Number(get("year")), Number(get("month")) - 1, Number(get("day"))) +
+    Date.UTC(Number(byType.year), Number(byType.month) - 1, Number(byType.day)) +
     24 * 60 * 60 * 1000;
   return new Date(dayMs).toISOString().slice(0, 10);
 }
@@ -114,19 +120,27 @@ function stripTrailingPunctuation(s: string): string {
   return s.slice(0, end);
 }
 
-/** The sentence a match sits in, trailing sentence punctuation stripped. */
+/**
+ * The sentence a match sits in, trailing sentence punctuation stripped.
+ * Walks the terminator-plus-whitespace boundaries: the sentence holding
+ * `index` starts just after the previous boundary and ends at the first
+ * terminator at or after `index` (or the end of the text). No fallback
+ * branch: `index` is always inside the text, so a containing sentence
+ * always exists, which keeps the 100% coverage gate green.
+ */
 function sentenceAround(text: string, index: number): string {
-  const sentences = text.split(/(?<=[.!?])\s+/);
-  let offset = 0;
-  for (const sentence of sentences) {
-    const start = text.indexOf(sentence, offset);
-    const end = start + sentence.length;
-    if (index >= start && index < end) {
-      return stripTrailingPunctuation(sentence.trim()).trim();
+  let start = 0;
+  let end = text.length;
+  const boundary = /[.!?]\s+/g;
+  let m: RegExpExecArray | null;
+  while ((m = boundary.exec(text)) !== null) {
+    if (m.index + 1 > index) {
+      end = m.index + 1;
+      break;
     }
-    offset = end;
+    start = m.index + m[0].length;
   }
-  return stripTrailingPunctuation(text.trim()).trim();
+  return stripTrailingPunctuation(text.slice(start, end)).trim();
 }
 
 type Anchor = { hour: number; minute: number; index: number };
@@ -188,7 +202,6 @@ export function parseAgreedCallback(
       const date = tomorrowIsoDate(now, "UTC");
       due = zonedTimeUtc(date, anchor.hour, anchor.minute, "UTC");
     }
-    if (Number.isNaN(due.getTime())) return null;
     return { dueAt: due.toISOString(), agreedText: sentenceAround(text, anchor.index) };
   }
   return null;

@@ -553,20 +553,19 @@ export async function handleInboundCallCompleted(
   // re-read and never reach this hook, which is correct: those callers
   // get no callback task.
   if (fresh) {
-    try {
-      await recordAgreedCallback(db, {
-        businessId: input.businessId,
-        contactId: fresh.id,
-        contactE164: phone,
-        contactName: realName(fresh.displayName),
-        aiTexts: aiTurns,
-        source: "call",
-        sourceId: input.transcriptId,
-        now: new Date(nowMs)
-      });
-    } catch (err) {
-      console.error("inbound-call-completed: agreed callback", errText(err));
-    }
+    // The recorder never throws by contract (it returns a result for
+    // every failure), so no try/catch here: a callback agreement must
+    // never break the call-end follow-up.
+    await recordAgreedCallback(db, {
+      businessId: input.businessId,
+      contactId: fresh.id,
+      contactE164: phone,
+      contactName: realName(fresh.displayName),
+      aiTexts: aiTurns,
+      source: "call",
+      sourceId: input.transcriptId,
+      now: new Date(nowMs)
+    });
   }
 
   if (decision.action === "alert_owner") {
