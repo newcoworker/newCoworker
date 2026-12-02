@@ -944,10 +944,13 @@ export interface ClaimCallSummary {
  * Decide whether an inbound owner summary is a claim call, and if so what
  * it says. A claim callback is an AI-first session: either the ivr_gate
  * press-digit path was configured, or the flow briefed the AI for a claim
- * on this partner line (the live context note names a claim). Outbound
- * calls are never claim callbacks: the platform dialed the lead itself.
- * The gate outcome decides the confirmation; when it is unavailable the
- * confirmation is honestly "unclear" rather than a guessed "no".
+ * on this partner line (the live context note names a claim AND the
+ * takeover carries the partner's routing label). A note naming a claim
+ * alone is not enough: a real lead calling to file an insurance claim
+ * names a claim too. Outbound calls are never claim callbacks: the
+ * platform dialed the lead itself. The gate outcome decides the
+ * confirmation; when it is unavailable the confirmation is honestly
+ * "unclear" rather than a guessed "no".
  */
 export function resolveOwnerSummaryClaimCall(input: {
   callDirection?: "inbound" | "outbound";
@@ -959,7 +962,11 @@ export function resolveOwnerSummaryClaimCall(input: {
 }): ClaimCallSummary | null {
   if (input.callDirection === "outbound") return null;
   const briefedForClaim = /\bclaim\b/i.test(input.contextNote ?? "");
-  if (!input.ivrGateArmed && !briefedForClaim) return null;
+  // A note naming a claim is only a partner claim line when the takeover
+  // also carries the partner's routing label: a real lead calling to file
+  // an insurance claim names a claim too, with no gate and no label.
+  const hasRoutingLabel = (input.briefSmsContains ?? "").trim() !== "";
+  if (!input.ivrGateArmed && !(briefedForClaim && hasRoutingLabel)) return null;
   const partnerName =
     partnerNameFromRoutingLabel(input.briefSmsContains) || "Transfer partner";
   const confirmed = input.gate

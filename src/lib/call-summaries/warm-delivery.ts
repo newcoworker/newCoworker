@@ -69,12 +69,17 @@ export async function claimSummaryInstructionFor(
   if (typeof ai !== "object" || ai === null) return null;
   const gate = (ai as { ivr_gate?: unknown }).ivr_gate;
   const note = (ai as { context_note?: unknown }).context_note;
+  const label = (ai as { brief_sms_contains?: unknown }).brief_sms_contains;
   // A claim callback is an AI-first session: either the ivr_gate
   // press-digit path was configured, or the flow briefed the AI for a
-  // claim on this partner line (the live context note names a claim).
+  // claim on this partner line (the live context note names a claim AND
+  // the takeover carries the partner's routing label). A note naming a
+  // claim alone is not enough: a real lead calling to file an insurance
+  // claim names a claim too.
   const gateArmed = gate !== undefined && gate !== null;
   const briefedForClaim = typeof note === "string" && /\bclaim\b/i.test(note);
-  if (!gateArmed && !briefedForClaim) return null;
+  const hasRoutingLabel = typeof label === "string" && label.trim() !== "";
+  if (!gateArmed && !(briefedForClaim && hasRoutingLabel)) return null;
   return CLAIM_CALL_SUMMARY_INSTRUCTION;
 }
 

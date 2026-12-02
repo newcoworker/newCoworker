@@ -710,6 +710,39 @@ describe("summarizeCallTranscript", () => {
     expect(instruction).toContain("traceable to something the caller actually said");
   });
 
+  it("uses the claim instruction for a briefed claim with a routing label and no gate", async () => {
+    // The note-only path still counts as a claim call when the takeover
+    // carries the partner's routing label: the label is what separates a
+    // partner claim line from a real lead naming a claim.
+    const generate = generateOk();
+    const { db } = makeDb({
+      row: {
+        data: { ...COMPLETED_ROW, call_control_id: "cc-note-label-1" },
+        error: null
+      },
+      session: {
+        data: {
+          context: {
+            ai_takeover: {
+              brief_sms_contains: "HomeLight Referral",
+              context_note: "HomeLight claim call for Joseph K."
+            }
+          }
+        },
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true);
+    const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
+    const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";
+    expect(instruction).toContain("the partner's claim system, not the lead");
+  });
+
   it("uses the default instruction for an insurance-claim note with no gate and no routing label", async () => {
     // NCPO probed it: a real lead calling to file a roof damage insurance
     // claim must not get the partner claim-call summary. The note alone,
