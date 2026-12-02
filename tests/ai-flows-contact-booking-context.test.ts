@@ -222,10 +222,13 @@ describe("bookingContextLine", () => {
 });
 
 describe("contactBookingContextForPhone", () => {
-  it("answers none for an absent connection, default deps path", async () => {
+  it("answers unknown for an absent connection, default deps path", async () => {
+    // Brief 5: a tenant with no calendar connection at all cannot be
+    // determined, so the guard must fail open instead of reading "none"
+    // as a known no-booking and refusing the reply.
     vi.mocked(resolveCalendarConnection).mockResolvedValue(null);
     expect(await contactBookingContextForPhone(BIZ, PHONE)).toEqual({
-      status: "none",
+      status: "unknown",
       line: null
     });
   });
@@ -250,23 +253,29 @@ describe("contactBookingContextForPhone", () => {
     }
   );
 
-  it("answers none when the texter yields no identifiers at all", async () => {
+  it("answers unknown when the texter yields no identifiers at all", async () => {
+    // Brief 5: with no phone digits and no email the lookup cannot run,
+    // so the state is undetermined, not a known no-booking.
     const d = deps();
     const out = await contactBookingContextForPhone(BIZ, "+", d, fakeDb([{ data: null }]));
-    expect(out.status).toBe("none");
+    expect(out.status).toBe("unknown");
     expect(d.request).not.toHaveBeenCalled();
   });
 
-  it("answers none when the user URI cannot be resolved", async () => {
+  it("answers unknown when the user URI cannot be resolved", async () => {
+    // Brief 5: the Calendly scan never runs for this account, so nothing
+    // is known about its bookings.
     const d = deps({ getCachedUserUri: vi.fn().mockResolvedValue(null) });
     const out = await contactBookingContextForPhone(BIZ, PHONE, d, fakeDb([CONTACT_ROW]));
-    expect(out.status).toBe("none");
+    expect(out.status).toBe("unknown");
   });
 
   it("does not fall back to the rejected primary when the active Calendly list is empty", async () => {
+    // Brief 5: an empty list means no Calendly scan ran this turn, so the
+    // state is unknown, not a known no-booking.
     const d = deps({ listConnections: vi.fn().mockResolvedValue([]) });
     const out = await contactBookingContextForPhone(BIZ, PHONE, d, fakeDb([CONTACT_ROW]));
-    expect(out.status).toBe("none");
+    expect(out.status).toBe("unknown");
     expect(d.request).not.toHaveBeenCalled();
   });
 
@@ -550,7 +559,10 @@ describe("contactBookingContextForPhone", () => {
     expect(out.status).toBe("none");
   });
 
-  it("a refused events listing answers none (fail open)", async () => {
+  it("a refused events listing answers unknown (fail open)", async () => {
+    // Brief 5: the active listing was refused, so the lookup never
+    // determined whether a booking exists; "none" would let the guard
+    // refuse a real in-person appointment as a phantom visit.
     const request = vi.fn().mockResolvedValue(null);
     const out = await contactBookingContextForPhone(
       BIZ,
@@ -558,7 +570,50 @@ describe("contactBookingContextForPhone", () => {
       deps({ request }),
       fakeDb([CONTACT_ROW])
     );
-    expect(out.status).toBe("none");
+    expect(out.status).toBe("unknown");
+  });
+
+  it("a refused active listing still runs the canceled scan", async () => {
+    // Brief 5: the refused active listing must not skip the canceled scan;
+    // a canceled match found there is a determined state and wins.
+    const request = vi.fn(async (_b: string, _c: unknown, config: Cfg) => {
+      if (config.endpoint === "/scheduled_events") {
+        if (config.params?.status === "active") return null; // refused
+        return { data: { collection: [event("EC1", PAST)] } };
+      }
+      const m = config.endpoint.match(/^\/scheduled_events\/(.+)\/invitees$/);
+      if (m) {
+        return {
+          data: { collection: [{ status: "canceled", email: "tim@trustyourtalent.ca" }] }
+        };
+      }
+      throw new Error(`unexpected endpoint ${config.endpoint}`);
+    });
+    const out = await contactBookingContextForPhone(
+      BIZ,
+      PHONE,
+      deps({ request }),
+      fakeDb([CONTACT_ROW])
+    );
+    expect(out.status).toBe("canceled");
+  });
+
+  it("answers unknown when one account's user URI cannot be resolved, even if another scans clean", async () => {
+    // Brief 5: the unscanned account's bookings are undetermined, so the
+    // whole answer is unknown even though the other account ran clean.
+    const CONN_2 = {
+      provider: "calendly" as const,
+      providerConfigKey: "calendly-direct",
+      connectionId: "cx-2"
+    };
+    const d = deps({
+      listConnections: vi.fn().mockResolvedValue([CONN, CONN_2]),
+      getCachedUserUri: vi.fn(async (connectionId: string) =>
+        connectionId === "cx-1" ? null : USER_URI
+      )
+    });
+    const out = await contactBookingContextForPhone(BIZ, PHONE, d, fakeDb([CONTACT_ROW]));
+    expect(out.status).toBe("unknown");
   });
 
   it("tolerates listings and invitee responses without a collection", async () => {
@@ -618,21 +673,21 @@ describe("contactBookingContextForPhone", () => {
     expect(createSupabaseServiceClient).toHaveBeenCalledTimes(1);
   });
 
-  it("answers none (and warns) when the lookup throws, Error and bare-string shapes", async () => {
+  it("answers unknown (and warns) when the lookup throws, Error and bare-string shapes", async () => {
     const d = deps({ resolveConnection: vi.fn().mockRejectedValue(new Error("nango down")) });
     const out = await contactBookingContextForPhone(BIZ, PHONE, d, fakeDb([]));
-    expect(out).toEqual({ status: "none", line: null });
+    expect(out).toEqual({ status: "unknown", line: null });
     expect(vi.mocked(logger.warn)).toHaveBeenCalledWith(
-      "contact booking context: lookup failed (answering none)",
+      "contact booking context: lookup failed (answering unknown)",
       expect.objectContaining({ businessId: BIZ, error: "nango down" })
     );
     const d2 = deps({ resolveConnection: vi.fn().mockRejectedValue("nango string") });
     expect(await contactBookingContextForPhone(BIZ, PHONE, d2, fakeDb([]))).toEqual({
-      status: "none",
+      status: "unknown",
       line: null
     });
     expect(vi.mocked(logger.warn)).toHaveBeenLastCalledWith(
-      "contact booking context: lookup failed (answering none)",
+      "contact booking context: lookup failed (answering unknown)",
       expect.objectContaining({ error: "nango string" })
     );
   });
@@ -783,36 +838,41 @@ describe("contactBookingContextForPhone Vagaro arm", () => {
     expect(listAppointments.mock.calls[1][1]).toMatchObject({ status: "cancelled" });
   });
 
-  it("answers none when neither scan matches and when the connection row is gone", async () => {
+  it("answers none when neither scan matches", async () => {
     const d = vagaroDeps();
     expect(await contactBookingContextForPhone(BIZ, PHONE, d, fakeDb([CONTACT_ROW]))).toEqual({
       status: "none",
       line: null
     });
+  });
+
+  it("answers unknown when the connection row is gone (the adapter reports not_connected)", async () => {
+    // Brief 5: the upcoming lookup cannot run without the row, so the
+    // state is undetermined, not a known no-booking.
     const gone = vagaroDeps({ getVagaroConnection: vi.fn().mockResolvedValue(null) });
     expect(
       await contactBookingContextForPhone(BIZ, PHONE, gone, fakeDb([CONTACT_ROW]))
-    ).toEqual({ status: "none", line: null });
+    ).toEqual({ status: "unknown", line: null });
   });
 
-  it("fails open to none when the Vagaro listing throws", async () => {
+  it("fails open to unknown when the Vagaro listing throws", async () => {
     const d = vagaroDeps({
       listAppointments: vi.fn().mockRejectedValue(new Error("vagaro down"))
     });
     expect(await contactBookingContextForPhone(BIZ, PHONE, d, fakeDb([CONTACT_ROW]))).toEqual({
-      status: "none",
+      status: "unknown",
       line: null
     });
     expect(vi.mocked(logger.warn)).toHaveBeenCalledWith(
-      "contact booking context: lookup failed (answering none)",
+      "contact booking context: lookup failed (answering unknown)",
       expect.objectContaining({ businessId: BIZ, error: "vagaro down" })
     );
   });
 
-  it("uses the module-level lookups when none are injected (mocked: no row → none)", async () => {
+  it("uses the module-level lookups when none are injected (mocked: no row → unknown)", async () => {
     const d = deps({ resolveConnection: vi.fn().mockResolvedValue(VAGARO_CONN) });
     expect(await contactBookingContextForPhone(BIZ, PHONE, d, fakeDb([CONTACT_ROW]))).toEqual({
-      status: "none",
+      status: "unknown",
       line: null
     });
   });
@@ -990,44 +1050,46 @@ describe("contactBookingContextForPhone Acuity arm", () => {
     expect(args.phone).toBe("17808039935");
   });
 
-  it("answers none when the connection row vanishes before the canceled scan", async () => {
+  it("answers unknown when the connection row vanishes before the canceled scan", async () => {
+    // Brief 5: the canceled scan cannot run without the row, so the state
+    // is undetermined, not a known no-booking.
     const d = acuityDeps({ getAcuityConnection: vi.fn().mockResolvedValue(null) });
     expect(await contactBookingContextForPhone(BIZ, PHONE, d, fakeDb([CONTACT_ROW]))).toEqual({
-      status: "none",
+      status: "unknown",
       line: null
     });
     expect(d.listAcuityCanceled).not.toHaveBeenCalled();
   });
 
-  it("answers none when the adapter reports not_connected", async () => {
+  it("answers unknown when the adapter reports not_connected", async () => {
     const d = acuityDeps({
       listAcuityUpcoming: vi.fn().mockResolvedValue({ ok: false, reason: "not_connected" })
     });
     expect(await contactBookingContextForPhone(BIZ, PHONE, d, fakeDb([CONTACT_ROW]))).toEqual({
-      status: "none",
+      status: "unknown",
       line: null
     });
     expect(d.getAcuityConnection).not.toHaveBeenCalled();
   });
 
-  it("fails open to none when the canceled listing throws", async () => {
+  it("fails open to unknown when the canceled listing throws", async () => {
     const d = acuityDeps({
       listAcuityCanceled: vi.fn().mockRejectedValue(new Error("acuity down"))
     });
     expect(await contactBookingContextForPhone(BIZ, PHONE, d, fakeDb([CONTACT_ROW]))).toEqual({
-      status: "none",
+      status: "unknown",
       line: null
     });
     expect(vi.mocked(logger.warn)).toHaveBeenCalledWith(
-      "contact booking context: lookup failed (answering none)",
+      "contact booking context: lookup failed (answering unknown)",
       expect.objectContaining({ businessId: BIZ, error: "acuity down" })
     );
   });
 
-  it("uses the module-level lookups when none are injected (mocked: no row → none)", async () => {
+  it("uses the module-level lookups when none are injected (mocked: no row → unknown)", async () => {
     const d = deps({ resolveConnection: vi.fn().mockResolvedValue(ACUITY_CONN) });
     expect(await contactBookingContextForPhone(BIZ, PHONE, d, fakeDb([CONTACT_ROW]))).toEqual({
-      status: "none",
+      status: "unknown",
       line: null
     });
   });
@@ -1036,7 +1098,7 @@ describe("contactBookingContextForPhone Acuity arm", () => {
 describe("Cal.com booking context", () => {
   const CAL_CONN = { provider: "cal" as const, providerConfigKey: "cal", connectionId: "cal-1" };
 
-  it("reports an upcoming Cal.com booking and says none when the lookup is empty or refused", async () => {
+  it("reports an upcoming Cal.com booking, says none when the lookup is empty, and unknown when it is refused", async () => {
     const booked = deps({
       resolveConnection: vi.fn().mockResolvedValue(CAL_CONN),
       listCalUpcoming: vi.fn().mockResolvedValue({
@@ -1089,9 +1151,12 @@ describe("Cal.com booking context", () => {
       resolveConnection: vi.fn().mockResolvedValue(CAL_CONN),
       listCalUpcoming: vi.fn().mockResolvedValue({ ok: false, reason: "refused" })
     });
+    // Brief 5: a refused Cal lookup cannot determine the booking state,
+    // so the guard must fail open instead of reading "none" as a known
+    // no-booking and refusing the reply.
     await expect(
       contactBookingContextForPhone(BIZ, PHONE, refused, fakeDb([CONTACT_ROW]))
-    ).resolves.toEqual({ status: "none", line: null });
+    ).resolves.toEqual({ status: "unknown", line: null });
   });
 });
 
