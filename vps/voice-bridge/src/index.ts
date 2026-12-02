@@ -2045,10 +2045,11 @@ async function bootGeminiCall(args: {
         });
         if (!result.ok) {
           console.error("voice-bridge: telnyx transfer failed", result.status, result.body);
-          // The caller is still on the line: stamp the failure so call-end
-          // logs it, and tell the model never to read the voicemail script
-          // to a live caller, but to apologize and offer a callback time.
-          await stampTransferFailed(supabase, callControlId);
+          // The caller is still on the line: the bridge stamps the
+          // failure via onTransferFailedLive when it arms the live-lead
+          // flag, so call-end logs it. Tell the model never to read the
+          // voicemail script to a live caller, but to apologize and offer
+          // a callback time.
           return { ok: false, detail: transferFailedDetail("telnyx_error") };
         }
         console.log("voice-bridge: transfer initiated", {
@@ -2135,10 +2136,11 @@ async function bootGeminiCall(args: {
             result.status,
             result.body
           );
-          // The caller is still on the line: stamp the failure so call-end
-          // logs it, and tell the model never to read the voicemail script
-          // to a live caller, but to apologize and offer a callback time.
-          await stampTransferFailed(supabase, callControlId);
+          // The caller is still on the line: the bridge stamps the
+          // failure via onTransferFailedLive when it arms the live-lead
+          // flag, so call-end logs it. Tell the model never to read the
+          // voicemail script to a live caller, but to apologize and offer
+          // a callback time.
           return { ok: false, detail: transferFailedDetail("telnyx_error") };
         }
         console.log("voice-bridge: flow live transfer initiated", {
@@ -2237,11 +2239,11 @@ async function bootGeminiCall(args: {
           if (result.detail === "caller_gone") {
             return { ok: false, detail: "caller_gone" };
           }
-          // A genuine failure with the lead still on the line: stamp it
-          // so call-end logs "transfer failed, lead was live", and tell
+          // A genuine failure with the lead still on the line: the bridge
+          // stamps it via onTransferFailedLive when it arms the live-lead
+          // flag, so call-end logs "transfer failed, lead was live". Tell
           // the model the caller is live, never to read the voicemail
           // script to them, and to offer a callback time instead.
-          await stampTransferFailed(supabase, callControlId);
           if (result.detail === "dials_refused") {
             // Every dial was refused before a phone rang (for example a
             // carrier channel-limit 403 on each rung): nobody was rung
@@ -2711,6 +2713,13 @@ async function bootGeminiCall(args: {
                 recordDiag("voice_bridge_beep_speak", { outcome });
               }
             : undefined,
+        // FAILED TRANSFER ON A LIVE LEAD: stamp from the one place the
+        // flag is armed (see onTransferFailedLive in the bridge options).
+        // The three execute paths no longer stamp on their ok:false
+        // returns: a throw inside execute skips them, and the RPC merge
+        // makes a second stamp harmless, so the callback is the only
+        // stamp site now.
+        onTransferFailedLive: () => stampTransferFailed(supabase, callControlId),
         // SILENCE HANGUP: stamp the session context so the call-end webhook
         // can record the outcome as no-answer, silent (the bridge itself
         // only knows it hung up; the cadence reason lives in the webhook).

@@ -710,6 +710,17 @@ export type GeminiBridgeOptions = {
   silenceHangupAfterSpeechMs?: number;
   onSilenceHangup?: (info: { atMs: number }) => Promise<void> | void;
   /**
+   * Fired the moment a transfer fails while the caller is live on the
+   * line (the `transferFailedLiveLead` flag is armed). The host stamps
+   * the failure so call-end logs `transfer_failed_live_lead` instead of
+   * a normal answered call. Fires from the one place the flag is armed,
+   * so a throw inside `transfer.execute` (converted to ok:false by the
+   * catch) stamps exactly like an ok:false return; `caller_gone` and
+   * machine-greeting calls never arm the flag, so they never fire this.
+   * Errors are caught and logged by the bridge.
+   */
+  onTransferFailedLive?: () => Promise<void> | void;
+  /**
    * Wall clock when the phone call started (dial or call.initiated). Used for
    * the setupComplete timing log. Defaults to now.
    */
@@ -2790,6 +2801,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             )
           ) {
             transferFailedLiveLead = true;
+            // Stamp from the one place the flag is armed: the execute
+            // paths used to stamp on their ok:false returns, but a throw
+            // skips them (the catch above converts it to ok:false here),
+            // so call-end read no transfer_failed and logged a normal
+            // answered call. The RPC merge makes a second stamp harmless,
+            // so this is the only stamp site now.
+            try {
+              await opts.onTransferFailedLive?.();
+            } catch (err) {
+              console.error("gemini-bridge: onTransferFailedLive threw", err);
+            }
           }
           sendToolResponse(call.id, name, {
             ok: result.ok,
