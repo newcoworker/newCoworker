@@ -34,6 +34,7 @@ import { workspaceProxyForBusiness } from "@/lib/workspace/proxy";
 import { connectionEmail } from "@/lib/email/mailbox-options";
 import { tenantEmailDomain } from "@/lib/email/tenant-mailbox";
 import { getWorkspaceOAuthConnection } from "@/lib/db/workspace-oauth-connections";
+import { getBusinessTimezone } from "@/lib/db/businesses";
 import { isEmailProviderConfigKey, providerFromKey } from "@/lib/voice-tools/connections";
 import { enqueueAiFlowRun } from "@/lib/ai-flows/db";
 import {
@@ -170,6 +171,24 @@ export function gmailBodyText(payload: GmailPart | undefined): string {
   return plainText;
 }
 
+/**
+ * The raw text/calendar (ICS) part of a Gmail message, when one is attached.
+ * A calendar invite's DTSTART is the machine-readable start time; the body
+ * prose is the fallback. Empty when the message carries no ICS part, so the
+ * invite helper falls back to the body text.
+ */
+export function gmailIcsText(payload: GmailPart | undefined): string {
+  if (!payload) return "";
+  const flat: GmailPart[] = [];
+  const walk = (p: GmailPart) => {
+    flat.push(p);
+    for (const child of p.parts ?? []) walk(child);
+  };
+  walk(payload);
+  const ics = flat.find((p) => p.mimeType === "text/calendar" && p.body?.data);
+  return ics ? b64UrlDecode(ics.body!.data!) : "";
+}
+
 type GmailHeader = { name?: string; value?: string };
 
 /** Case-insensitive Gmail header lookup. */
@@ -250,11 +269,15 @@ async function fetchGmailMessages(
     // internalDate is epoch-ms-as-string; a malformed value must degrade to
     // "no timestamp", not throw and abort the whole mailbox poll.
     const internalMs = Number(msg.internalDate);
+    const icsText = gmailIcsText(msg.payload);
     out.push({
       id,
       fromEmail: parseFromAddress(gmailHeader(headers, "From")),
       subject: gmailHeader(headers, "Subject"),
       bodyText: gmailBodyText(msg.payload),
+      // The ICS part, when the message carries one: its DTSTART is the
+      // machine-readable invite start. Omitted when absent, like threadId.
+      ...(icsText ? { icsText } : {}),
       // Gmail groups a conversation under one threadId, which every reply
       // shares. Carried through to {{trigger.thread_id}} so a notify step can
       // cool down per CONVERSATION instead of texting once per reply.
@@ -789,6 +812,19 @@ export async function pollEmailTriggers(
         connectionId: conn.connection_id,
         providerConfigKey: conn.provider_config_key
       };
+      // The business timezone, once per mailbox group: a calendar invite's
+      // start renders in it (Nov 20 2026: the triage text copied the
+      // invite's GMT+8 wall time). Best-effort: a failed lookup leaves the
+      // invite var out of the scope rather than failing the tick.
+      let businessTimezone: string | null = null;
+      try {
+        businessTimezone = await getBusinessTimezone(businessId, db);
+      } catch (e) {
+        console.error(
+          "business timezone lookup",
+          e instanceof Error ? e.message : String(e)
+        );
+      }
       // A message counts as handled once EVERY flow on this mailbox has an
       // evaluation marker for it (markers are written for matches and
       // non-matches alike, below). This is what lets a >cap burst drain
@@ -1040,7 +1076,11 @@ export async function pollEmailTriggers(
           },
           // accountEmail so the connected mailbox drops out of others_*: the
           // prospect is whoever is left after us and the sender.
-          { connectionId, ...(accountEmail ? { selfEmail: accountEmail } : {}) }
+          {
+            connectionId,
+            ...(accountEmail ? { selfEmail: accountEmail } : {}),
+            businessTimezone
+          }
         );
         for (const flow of group) {
           seenRows.push({ flow_id: flow.id, message_id: msg.id });
