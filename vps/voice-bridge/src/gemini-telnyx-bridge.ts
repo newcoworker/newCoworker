@@ -73,6 +73,12 @@ import {
 } from "./ivr-gate-press.js";
 import { decideTransferStart } from "./transfer-gate.js";
 import { createChunkHold, parseGoAwayTimeLeftMs } from "./early-session.js";
+import {
+  createSilenceHangupTracker,
+  SILENCE_HANGUP_AFTER_SPEECH_MS,
+  SILENCE_HANGUP_MS,
+  type SilenceHangupTracker
+} from "./silence-hangup.js";
 
 export { readLiveUsage, type GeminiLiveUsage };
 
@@ -687,6 +693,19 @@ export type GeminiBridgeOptions = {
    */
   onBeepDetected?: (info: { detectedAtMs: number; speak: boolean }) => Promise<void> | void;
   /**
+   * SILENCE HANGUP (outbound AI calls only). When no caller speech is
+   * detected for `silenceHangupMs` (default 30 s), end the call cleanly.
+   * Once the caller has spoken, the cap becomes `silenceHangupAfterSpeechMs`
+   * (default 120 s): a gatekeeper who offered to fetch the lead is a live
+   * person, so a hold waits the longer cap. `onSilenceHangup` fires first so
+   * the host can stamp the outcome (the call-end webhook reads the stamp and
+   * records no-answer, silent); the leg is then hung up with reason
+   * "silence". Only armed when `direction` is "outbound".
+   */
+  silenceHangupMs?: number;
+  silenceHangupAfterSpeechMs?: number;
+  onSilenceHangup?: (info: { atMs: number }) => Promise<void> | void;
+  /**
    * Wall clock when the phone call started (dial or call.initiated). Used for
    * the setupComplete timing log. Defaults to now.
    */
@@ -987,6 +1006,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   let translatorEntry: "transfer" | "staff_request" | null = null;
   /** Handle for the interpreted-stretch ceiling, so an exit can cancel it. */
   let translatorCeilingTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Silence-hangup tracker, created when the session clock arms (outbound only). */
+  let silenceTracker: SilenceHangupTracker | null = null;
+  /** Standalone silence timer (not in `timers`, like end_call's hangup timer). */
+  let silenceTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * True once the one-shot `sessionMaxMs` teardown has come and gone while
    * interpreting. That timer returns early rather than firing, so leaving
@@ -2189,6 +2212,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         bookingSlots.noteCompleted(callerSpeech.completedTurns());
         const bookingFrame = extractTranscriptionFrame(message);
         if (bookingFrame.assistantText) bookingSlots.noteAssistantChunk(bookingFrame.assistantText);
+        // SILENCE HANGUP: caller speech resets the silence clock. Model
+        // speech does not (the greeting is one turn, then the model waits).
+        if (bookingFrame.callerText) noteCallerSpeechForSilence(Date.now());
         if (bookingFrame.turnComplete) bookingSlots.flushAssistant();
         handleModelToolCalls(message);
         const transcriptFrame = extractTranscriptionFrame(message);
@@ -3200,10 +3226,68 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     }, delayMs);
   }
 
+  /**
+   * SILENCE HANGUP. Arms (or re-arms) the standalone silence timer from the
+   * tracker's remaining time. Standalone, not in `timers`, like end_call's
+   * hangup timer: the leg must be hung up even if the Live session drops
+   * mid-wait, and the `ended` guard makes a late fire a no-op.
+   */
+  function armSilenceTimer(): void {
+    if (!silenceTracker || ended) return;
+    if (silenceTimer) clearTimeout(silenceTimer);
+    const delayMs = Math.max(0, silenceTracker.msUntilHangup(Date.now()));
+    silenceTimer = setTimeout(() => {
+      void (async () => {
+        if (ended) return;
+        const atMs = Date.now();
+        console.log("gemini-bridge: silence hangup, no caller speech", {
+          callControlId: opts.callControlId,
+          atMs
+        });
+        emitDiag("voice_bridge_silence_hangup", { at_ms: atMs });
+        try {
+          await opts.onSilenceHangup?.({ atMs });
+        } catch (err) {
+          console.error("gemini-bridge: onSilenceHangup threw", err);
+        }
+        try {
+          if (opts.hangup) {
+            const result = await opts.hangup.execute({ reason: "silence" });
+            if (!result.ok) {
+              console.error("gemini-bridge: silence hangup failed", result.detail);
+            }
+          }
+        } catch (err) {
+          console.error("gemini-bridge: silence hangup execute threw", err);
+        } finally {
+          await teardown();
+        }
+      })();
+    }, delayMs);
+  }
+
+  /** Caller speech resets the silence clock (and re-arms the timer). */
+  function noteCallerSpeechForSilence(nowMs: number): void {
+    if (!silenceTracker || ended) return;
+    silenceTracker.noteCallerSpeech(nowMs);
+    armSilenceTimer();
+  }
+
   let sessionClockArmed = false;
   const armSessionClock = (): void => {
     if (sessionClockArmed || ended) return;
     sessionClockArmed = true;
+    // SILENCE HANGUP (outbound only): arm the tracker when the session clock
+    // arms, so ringing never burns the 30 s. A gatekeeper hold waits the
+    // longer post-speech cap; see silence-hangup.ts.
+    if (opts.direction === "outbound" && !silenceTracker) {
+      silenceTracker = createSilenceHangupTracker({
+        silenceMs: opts.silenceHangupMs ?? SILENCE_HANGUP_MS,
+        afterSpeechMs: opts.silenceHangupAfterSpeechMs ?? SILENCE_HANGUP_AFTER_SPEECH_MS,
+        startedAtMs: Date.now()
+      });
+      armSilenceTimer();
+    }
     // A ring must not consume the call cap or press IVR digits before answer.
     if (opts.deferSessionClockUntilMedia) sessionClockStartedAtMs = Date.now();
     // Diagnostic heartbeat so production logs show the audio pipeline is still

@@ -126,7 +126,8 @@ describe("bridge wires the silence hangup", () => {
   it("only arms the timer on outbound calls", () => {
     // Inbound callers get the full session cap; the 30 s silence hangup is
     // an outbound-ai-call rule (the bug is outbound legs that never engage).
-    expect(BRIDGE_SRC).toContain('opts.direction === "outbound"');
+    // The arming itself is gated on direction, not just any outbound check.
+    expect(BRIDGE_SRC).toContain('if (opts.direction === "outbound" && !silenceTracker) {');
   });
 });
 
