@@ -114,7 +114,8 @@ export function appendOwnerToLadder(
   targets: readonly ReachLadderTarget[],
   owner: { name: string; e164: string } | null
 ): ReachLadderTarget[] {
-  const ownerE164 = owner?.e164.trim();
+  if (!owner) return [...targets];
+  const ownerE164 = owner.e164.trim();
   if (!ownerE164) return [...targets];
   if (targets.some((t) => t.e164 === ownerE164)) return [...targets];
   return [
