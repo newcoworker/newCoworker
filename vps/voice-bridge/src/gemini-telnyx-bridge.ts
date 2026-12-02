@@ -68,6 +68,8 @@ import { liveTranscriptionConfig } from "./asr-language-hints.js";
 import { createBookingSlotLog } from "./booking-slot-log.js";
 import {
   decideIvrPress,
+  partnerContinuedAfterPress,
+  turnsAtPressAfterAccept,
   IVR_REFALLBACK_MS,
   type IvrPressSource
 } from "./ivr-gate-press.js";
@@ -926,6 +928,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    * index.ts to meter the spend into the shared AI budget.
    */
   getUsage: () => GeminiLiveUsage | null;
+  /**
+   * IVR gate outcome for the owner summary: whether a gate was armed,
+   * whether a digit press went through, and whether the partner kept
+   * talking after the press (the only observable sign it accepted).
+   */
+  getIvrGateOutcome: () => { armed: boolean; pressed: boolean; partnerContinued: boolean };
 }> {
   // Version is pinned in gemini-client.ts. Live.connect copies it into the
   // websocket service name, so a later SDK default (3.0.0 uses v1) cannot
@@ -1553,6 +1561,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // the authored digit would send the WRONG key into the menu.
   let lastOkAcceptDigits: string | null = null;
   let ivrRefallbackArmed = false;
+  // Monotonic completed caller turns at the FIRST successful accept press,
+  // plus one when a turn was still being transcribed at press time. The
+  // partner accepting the claim is observable only as caller speech AFTER
+  // the press: the announcement asks for the digit and then stops, so a
+  // turn that completes past this count means the partner proceeded. The
+  // pending turn counts as pre-press speech (the model usually presses
+  // while the claim prompt is still being transcribed), and the count is
+  // monotonic because the kept array caps at 20 turns and its length would
+  // stall there. Later presses (the blind refallback re-press) must not
+  // move it: see turnsAtPressAfterAccept.
+  let callerTurnsAtLastPress = 0;
 
   /** The opening line, shared so no cue can quote a different one. */
   const intakeOpenerText = (): string =>
@@ -1669,6 +1688,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         });
         return false;
       }
+      // Snapshot on the FIRST accepted press only (acceptPressCount is
+      // still the count before this press here): the blind 9 s refallback
+      // re-press must not move it, or confirmation speech between the
+      // first press and the re-press reads as pre-press and the summary
+      // says "Claim confirmed: unclear" instead of yes.
+      callerTurnsAtLastPress = turnsAtPressAfterAccept({
+        priorAcceptPressCount: acceptPressCount,
+        completedCount: callerSpeech.completedCount(),
+        pendingTurn: callerSpeech.pendingTurn(),
+        previousTurnsAtLastPress: callerTurnsAtLastPress
+      });
       acceptPressCount += 1;
       lastAcceptPressAtMs = Date.now();
       lastOkAcceptDigits = digits;
@@ -3745,6 +3775,20 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     teardown,
     attachTelnyxSocket,
     getLead: () => ({ ...leadData }),
-    getUsage: () => latestUsage
+    getUsage: () => latestUsage,
+    /**
+     * IVR gate outcome for the owner summary: whether a gate was armed,
+     * whether a digit press went through, and whether the partner kept
+     * talking after the press (the only observable sign it accepted).
+     */
+    getIvrGateOutcome: () => ({
+      armed: Boolean(ivrGate),
+      pressed: acceptPressCount > 0,
+      partnerContinued: partnerContinuedAfterPress({
+        acceptPressCount,
+        completedCount: callerSpeech.completedCount(),
+        turnsAtLastPress: callerTurnsAtLastPress
+      })
+    })
   };
 }

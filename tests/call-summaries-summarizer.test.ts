@@ -615,4 +615,302 @@ describe("summarizeCallTranscript", () => {
       expect.objectContaining({ systemInstruction: WARM_CALL_SUMMARY_INSTRUCTION })
     );
   });
+
+  it("summarizes a claim call as the partner's claim line, not the lead calling", async () => {
+    const generate = generateOk();
+    const { db } = makeDb({
+      row: {
+        data: { ...COMPLETED_ROW, call_control_id: "cc-claim-1" },
+        error: null
+      },
+      session: {
+        data: {
+          context: {
+            ai_takeover: {
+              ivr_gate: { digit: "1", fallbackMs: 30000 },
+              brief_sms_contains: "HomeLight Referral",
+              context_note: "Call me to claim referral. Press 1 to accept."
+            }
+          }
+        },
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true);
+    expect(generate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        systemInstruction: expect.stringContaining(
+          "transfer partner's automated claim line"
+        )
+      })
+    );
+    const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
+    const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";
+    expect(instruction).toContain("the partner's claim system, not the lead");
+    expect(instruction).toContain("Do not describe the lead as the caller");
+  });
+
+  it("falls back to the default instruction when the claim session has no context", async () => {
+    const generate = generateOk();
+    const { db } = makeDb({
+      row: {
+        data: { ...COMPLETED_ROW, call_control_id: "cc-null-context-1" },
+        error: null
+      },
+      session: {
+        data: { context: null },
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true);
+    const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
+    const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";
+    expect(instruction).not.toContain("transfer partner's automated claim line");
+    expect(instruction).toContain("traceable to something the caller actually said");
+  });
+
+  it("uses the default instruction for an ordinary call with no claim signals", async () => {
+    const generate = generateOk();
+    const { db } = makeDb({
+      row: {
+        data: { ...COMPLETED_ROW, call_control_id: "cc-plain-1" },
+        error: null
+      },
+      session: {
+        data: {
+          context: {
+            ai_takeover: {
+              brief_sms_contains: "HomeLight Referral",
+              context_note: "Live transfer from HomeLight."
+            }
+          }
+        },
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true);
+    const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
+    const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";
+    expect(instruction).not.toContain("the partner's claim system, not the lead");
+    expect(instruction).toContain("traceable to something the caller actually said");
+  });
+
+  it("uses the claim instruction for a briefed claim with a routing label and no gate", async () => {
+    // The note-only path still counts as a claim call when the takeover
+    // carries the partner's routing label: the label is what separates a
+    // partner claim line from a real lead naming a claim.
+    const generate = generateOk();
+    const { db } = makeDb({
+      row: {
+        data: { ...COMPLETED_ROW, call_control_id: "cc-note-label-1" },
+        error: null
+      },
+      session: {
+        data: {
+          context: {
+            ai_takeover: {
+              brief_sms_contains: "HomeLight Referral",
+              context_note: "HomeLight claim call for Joseph K."
+            }
+          }
+        },
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true);
+    const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
+    const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";
+    expect(instruction).toContain("the partner's claim system, not the lead");
+  });
+
+  it("uses the default instruction when the gate was armed but lead fields were captured", async () => {
+    // The HomeLight live-transfer path arms the same gate: the AI presses 1
+    // on the partner prompt, then the partner connects the seller and the AI
+    // talks to them. Captured fields mean a seller spoke, so the summary
+    // uses the normal instruction, not the partner-claim one.
+    const generate = generateOk();
+    const { db } = makeDb({
+      row: {
+        data: { ...COMPLETED_ROW, call_control_id: "cc-claim-captured-1" },
+        error: null
+      },
+      session: {
+        data: {
+          context: {
+            ai_takeover: {
+              ivr_gate: { digit: "1", fallbackMs: 30000 },
+              brief_sms_contains: "HomeLight Referral",
+              context_note: "Call me to claim referral. Press 1 to accept.",
+              captured: { name: "Joseph K", address: "123 Main St, Phoenix, AZ 85004" }
+            }
+          }
+        },
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true);
+    const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
+    const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";
+    expect(instruction).not.toContain("transfer partner's automated claim line");
+    expect(instruction).toContain("traceable to something the caller actually said");
+  });
+
+  it("uses the claim instruction when the gate was armed and nothing was captured", async () => {
+    // Dec 1: press accepted, seller never spoke, nothing from capture_lead,
+    // so the bridge persisted no captured fields on the session.
+    const generate = generateOk();
+    const { db } = makeDb({
+      row: {
+        data: { ...COMPLETED_ROW, call_control_id: "cc-claim-nothing-1" },
+        error: null
+      },
+      session: {
+        data: {
+          context: {
+            ai_takeover: {
+              ivr_gate: { digit: "1", fallbackMs: 30000 },
+              brief_sms_contains: "HomeLight Referral",
+              context_note: "Call me to claim referral. Press 1 to accept.",
+              captured: {}
+            }
+          }
+        },
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true);
+    const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
+    const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";
+    expect(instruction).toContain("the partner's claim system, not the lead");
+  });
+
+  it("uses the claim instruction when the session carries no captured value", async () => {
+    // A null captured value is no captured lead: the bridge only persists
+    // the key when capture_lead accumulated something.
+    const generate = generateOk();
+    const { db } = makeDb({
+      row: {
+        data: { ...COMPLETED_ROW, call_control_id: "cc-claim-null-captured-1" },
+        error: null
+      },
+      session: {
+        data: {
+          context: {
+            ai_takeover: {
+              ivr_gate: { digit: "1", fallbackMs: 30000 },
+              brief_sms_contains: "HomeLight Referral",
+              context_note: "Call me to claim referral. Press 1 to accept.",
+              captured: null
+            }
+          }
+        },
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true);
+    const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
+    const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";
+    expect(instruction).toContain("the partner's claim system, not the lead");
+  });
+
+  it("uses the claim instruction when the captured fields are all blank", async () => {
+    // Blank or non-string captured values are not captured lead fields.
+    const generate = generateOk();
+    const { db } = makeDb({
+      row: {
+        data: { ...COMPLETED_ROW, call_control_id: "cc-claim-blank-captured-1" },
+        error: null
+      },
+      session: {
+        data: {
+          context: {
+            ai_takeover: {
+              ivr_gate: { digit: "1", fallbackMs: 30000 },
+              brief_sms_contains: "HomeLight Referral",
+              context_note: "Call me to claim referral. Press 1 to accept.",
+              captured: { name: "   ", notes: 42 }
+            }
+          }
+        },
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true);
+    const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
+    const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";
+    expect(instruction).toContain("the partner's claim system, not the lead");
+  });
+
+  it("uses the default instruction for an insurance-claim note with no gate and no routing label", async () => {
+    // NCPO probed it: a real lead calling to file a roof damage insurance
+    // claim must not get the partner claim-call summary. The note alone,
+    // with no ivr gate and no partner routing label, is not a claim call.
+    const generate = generateOk();
+    const { db } = makeDb({
+      row: {
+        data: { ...COMPLETED_ROW, call_control_id: "cc-insurance-note-1" },
+        error: null
+      },
+      session: {
+        data: {
+          context: {
+            ai_takeover: {
+              context_note: "Caller wants to file a roof damage insurance claim."
+            }
+          }
+        },
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true);
+    const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
+    const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";
+    expect(instruction).not.toContain("the partner's claim system, not the lead");
+    expect(instruction).toContain("traceable to something the caller actually said");
+  });
 });
