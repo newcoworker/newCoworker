@@ -283,6 +283,15 @@ describe("availability confirmation guard", () => {
     expect(closes.instants.map((ms) => new Date(ms).toISOString())).toEqual([
       "2026-10-27T18:00:00.000Z"
     ]);
+    // The "open from" range form drops both clocks too.
+    const fromRange = assertedBookingInstants(
+      "We are open from 9 AM to 5 PM, see you tomorrow at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(fromRange.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
   });
 
   it("groups asserted instants by sentence (fix brief 4)", () => {
