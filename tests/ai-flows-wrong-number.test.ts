@@ -138,6 +138,50 @@ describe("wrongPersonOnCall", () => {
     await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
   });
 
+  // The redirect-cue fix (thread PRRT_kwDOOKLE_c6-3d_H): "not the right
+  // person" never counts when the turn has a redirect cue. The caller is
+  // fetching the person ("let me get my husband", "I'll get him") or
+  // naming the household member who can take the call, not saying the
+  // call reached the wrong person.
+  it.each([
+    "Not the right person, let me get my husband.",
+    "He's not the right person, I'll get him.",
+    "Sorry, he's not the right person. Hold on, let me get Ray.",
+    "I'm not the right person, let me get Ray",
+    "He's not the right person, hang on, let me get him",
+    "One moment, he's not the right person",
+    "Give me one sec, he's not the right person",
+    "She's not the right person, let me get her",
+    "He is not the right person, I'll get him",
+    "She is not the right person, hold on",
+    "He's not the right person, he is here",
+    "He's not the right person, he is home",
+    "I'm not the right person, let me get my wife",
+    "I'm not the right person, let me get my son"
+  ])("does not flag 'not the right person' with a redirect cue: %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
+  });
+
+  // ...but it still counts when the same turn also says the caller
+  // called, even without the words "wrong number".
+  it("still flags 'not the right person' when the turn also says you called", async () => {
+    const db = transcriptClient([{ content: "You called earlier, I'm not the right person" }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
+  });
+
+  // The reproduced thread: a redirect turn followed by the right person
+  // picking up ("Hi, this is Ray") must not flag the number. The
+  // redirect turn no longer flags, so there is nothing for the later
+  // turn to clear.
+  it("does not flag a redirect turn followed by the right person picking up", async () => {
+    const db = transcriptClient([
+      { content: "Not the right person, let me get my husband." },
+      { content: "Hi, this is Ray" }
+    ]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
+  });
+
   it("is null when the transcript row is missing", async () => {
     const db = transcriptClient([{ content: "wrong number" }], "completed", false);
     await expect(wrongPersonOnCall(db, CALL)).resolves.toBeNull();
