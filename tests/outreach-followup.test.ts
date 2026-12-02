@@ -128,6 +128,39 @@ describe("day-10 copy by vertical", () => {
   });
 });
 
+describe("day-10 copy by vertical word stems", () => {
+  const HOMEOWNER =
+    "whether a homeowner who calls while you're on a job gets a live answer";
+  const AGENCY =
+    "whether your clients' Meta leads get a live answer in the first few minutes";
+  const NEUTRAL = "whether a new customer who calls gets a live answer";
+
+  it("matches trade stems inside free-text search terms", () => {
+    for (const vertical of ["Roofing Contractors", "HVAC contractor", "  fence company "]) {
+      const body = followupParagraphs(2, "Acme", vertical).join("\n");
+      expect(body).toContain(HOMEOWNER);
+      expect(body).not.toContain("Meta leads");
+      expect(body).not.toContain("your clients'");
+    }
+  });
+
+  it("matches agency stems inside free-text search terms", () => {
+    for (const vertical of ["digital marketing agency", "marketing agencies"]) {
+      const body = followupParagraphs(2, "Acme", vertical).join("\n");
+      expect(body).toContain(AGENCY);
+    }
+  });
+
+  it("goes neutral when both stems or neither stem appear", () => {
+    for (const vertical of ["marketing for roofers", "law firm", "", null, undefined]) {
+      const body = followupParagraphs(2, "Acme", vertical).join("\n");
+      expect(body).toContain(NEUTRAL);
+      expect(body).not.toContain("Meta leads");
+      expect(body).not.toContain("your clients'");
+    }
+  });
+});
+
 describe("undoFollowupClaim", () => {
   it("clears day-3 and restores nudged_at to day-3 when day-10 fails", () => {
     expect(undoFollowupClaim("followup_1_at", { followup_1_at: null })).toEqual({
