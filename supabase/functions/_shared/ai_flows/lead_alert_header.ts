@@ -83,7 +83,13 @@ const EXTRA_FIELDS: Record<
 
 const EXTRA_ORDER: ExtraAlertField[] = ["price", "phone", "email", "source"];
 
-function isSentinel(value: string): boolean {
+/**
+ * A captured or extracted value that means "unknown": the model's filler
+ * ("the area") alongside the existing sentinels. Shared by the template
+ * renderer so a sentinel location drops its prepositional phrase instead
+ * of printing the placeholder ("your move", not "your move in the area").
+ */
+export function isSentinel(value: string): boolean {
   return SENTINELS.has(value.trim().toLowerCase());
 }
 
