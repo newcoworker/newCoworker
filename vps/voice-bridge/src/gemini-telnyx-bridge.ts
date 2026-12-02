@@ -932,6 +932,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // move this socket off v1beta.
   const ai = new GoogleGenAI(geminiDeveloperClientOptions(opts.apiKey));
   let ended = false;
+  // Set once teardown runs. The silence timer's late-fire guard keys off
+  // this, not `ended`: a Live drop sets `ended` while the Telnyx leg is
+  // still up, and the timer must still hang it up (see armSilenceTimer).
+  let tornDown = false;
   // Latest cumulative usage frame seen from Gemini Live (running session
   // totals). Kept by max totalTokens so a trailing zero/partial frame can't
   // clobber the real count; metered once at session end.
@@ -1757,6 +1761,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   };
 
   const teardown = async () => {
+    // Set on every teardown path, including the one where `ended` is
+    // already true (Live dropped first): the silence timer is not cleared
+    // on that path, so this flag is what makes a late fire a no-op.
+    tornDown = true;
     // Two-part teardown:
     //   (1) Always log the session totals. Previously this was gated on
     //       `!ended`, which silently swallowed the totals when Gemini hung
@@ -1796,7 +1804,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       ended = true;
       clearTimers();
       // SILENCE HANGUP: the standalone timer is not in `timers`, so clear it
-      // explicitly; a late fire after teardown is a no-op via the `ended`
+      // explicitly; a late fire after teardown is a no-op via the `tornDown`
       // guard, but no timer should be pending once the leg is torn down.
       if (silenceTimer) {
         clearTimeout(silenceTimer);
@@ -3292,12 +3300,13 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    * SILENCE HANGUP RECHECK (NCPO fix brief, PR #2388). After the silence
    * timer fires, the callback awaits onSilenceHangup (a Supabase RPC) before
    * hanging up; caller speech or a machine-window pause may land during
-   * that await. Abort the hangup when the call already ended, the tracker
+   * that await. Abort the hangup when teardown already ran, the tracker
    * is paused, the caller spoke since the timer fired, or the clock is no
-   * longer due (a resume restarted it fresh).
+   * longer due (a resume restarted it fresh). A dropped Live session is
+   * NOT an abort: the timer exists to hang up the leg in exactly that case.
    */
   function silenceHangupAborted(atMs: number): boolean {
-    if (!silenceTracker || ended) return true;
+    if (!silenceTracker || tornDown) return true;
     if (silenceTracker.isPaused()) return true;
     const lastSpeechAtMs = silenceTracker.lastCallerSpeechAtMs();
     if (lastSpeechAtMs !== null && lastSpeechAtMs > atMs) return true;
@@ -3308,9 +3317,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    * SILENCE HANGUP. Arms (or re-arms) the standalone silence timer from the
    * tracker's remaining time. Standalone, not in `timers`, like end_call's
    * hangup timer: the leg must be hung up even if the Live session drops
-   * mid-wait, and the `ended` guard makes a late fire a no-op. Never arms
-   * while the tracker is paused (voicemail mode, IVR gate): the machine
-   * window does not burn the silence budget.
+   * mid-wait, and the `tornDown` guard makes a late fire after teardown a
+   * no-op. Never arms while the tracker is paused (voicemail mode, IVR
+   * gate): the machine window does not burn the silence budget.
    */
   function armSilenceTimer(): void {
     if (!silenceTracker || ended || silenceTracker.isPaused()) return;
@@ -3318,7 +3327,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     const delayMs = Math.max(0, silenceTracker.msUntilHangup(Date.now()));
     silenceTimer = setTimeout(() => {
       void (async () => {
-        if (ended) return;
+        if (tornDown) return;
         const atMs = Date.now();
         console.log("gemini-bridge: silence hangup, no caller speech", {
           callControlId: opts.callControlId,

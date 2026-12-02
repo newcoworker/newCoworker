@@ -362,12 +362,10 @@ describe("silence hangup rechecks after the onSilenceHangup await", () => {
     // session still hangs up while a teardown during the await still aborts.
     const helperAt = BRIDGE_SRC.indexOf("function silenceHangupAborted(");
     expect(helperAt).toBeGreaterThan(-1);
-    const endAt = BRIDGE_SRC.indexOf(
-      "return silenceTracker.msUntilHangup(Date.now()) > 0;",
-      helperAt
-    );
+    const returnLine = "return silenceTracker.msUntilHangup(Date.now()) > 0;";
+    const endAt = BRIDGE_SRC.indexOf(returnLine, helperAt);
     expect(endAt).toBeGreaterThan(helperAt);
-    const helper = BRIDGE_SRC.slice(helperAt, endAt);
+    const helper = BRIDGE_SRC.slice(helperAt, endAt + returnLine.length);
     expect(helper).toContain("tornDown");
     expect(helper).not.toContain("ended");
     expect(helper).toContain("isPaused()");
