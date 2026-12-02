@@ -31,6 +31,8 @@ export type AgreedCallbackInput = {
   contactE164: string;
   contactName: string | null;
   aiTexts: string[];
+  /** What the lead said just before the AI reply; gates "tomorrow ... works". */
+  leadTexts?: string[];
   source: "call" | "sms";
   sourceId: string;
   now?: Date;
@@ -57,40 +59,52 @@ export async function recordAgreedCallback(
   input: AgreedCallbackInput
 ): Promise<AgreedCallbackResult> {
   const now = input.now ?? new Date();
+  const leadTexts = input.leadTexts ?? [];
   try {
     // No agreement, no queries: the common path (and every existing
     // call-end test) costs nothing here. The full parse below still runs
     // once an agreement is in shape, to resolve the due instant.
-    if (!hasAgreedCallback(input.aiTexts)) {
+    if (!hasAgreedCallback(input.aiTexts, leadTexts)) {
       return { created: false, reason: "no_agreement" };
     }
 
-    // The business zone decides what "tomorrow morning" means.
+    // The business zone decides what "tomorrow morning" means, unless the
+    // AI named a zone or the contact has one (the parser resolves that
+    // order, and reports which zone it used).
     const { data: biz, error: bizError } = await db
       .from("businesses")
       .select("timezone")
       .eq("id", input.businessId)
       .maybeSingle();
     if (bizError) return { created: false, reason: "business_lookup_failed" };
-    const timeZone = asString(biz, "timezone");
+    const businessZone = asString(biz, "timezone");
 
-    // hasAgreedCallback already proved an agreement exists, and the parse
-    // uses the same predicate on the same turns, so this is never null
-    // here. (The null return is for the worker, which has no pre-check.)
-    const parsed = parseAgreedCallback(input.aiTexts, now, timeZone)!;
-    const dueAt = parsed.dueAt;
-
-    // The lead owner, when the contact has one and that roster member is
-    // still active. An inactive owner, or no owner at all, leaves the
-    // to-do unassigned rather than pointing at someone who cannot act.
+    // The contact read runs before the parse because the parse needs the
+    // contact zone. The lead owner, when the contact has one and that
+    // roster member is still active. An inactive owner, or no owner at
+    // all, leaves the to-do unassigned rather than pointing at someone
+    // who cannot act.
     const { data: contact, error: contactError } = await db
       .from("contacts")
-      .select("owner_employee_id")
+      .select("owner_employee_id, timezone")
       .eq("business_id", input.businessId)
       .eq("id", input.contactId)
       .maybeSingle();
     if (contactError) return { created: false, reason: "contact_lookup_failed" };
     const ownerId = asString(contact, "owner_employee_id");
+    const contactZone = asString(contact, "timezone");
+
+    // hasAgreedCallback already proved an agreement exists, and the parse
+    // uses the same predicate on the same turns, so this is null only
+    // when the due instant is already past (a "today" anchor said late
+    // in the day): that is no agreement to record, not an error.
+    const parsed = parseAgreedCallback(input.aiTexts, now, businessZone, {
+      contactZone,
+      leadTexts
+    });
+    if (!parsed) return { created: false, reason: "no_agreement" };
+    const dueAt = parsed.dueAt;
+
     let assignee: string | null = null;
     if (ownerId) {
       const { data: memberRow, error: memberError } = await db
@@ -123,7 +137,7 @@ export async function recordAgreedCallback(
       input.businessId,
       {
         title: `Call ${name} back`,
-        details: `${AGREED_CALLBACK_MARKER} ${parsed.agreedText}. (via ${input.source})`,
+        details: `${AGREED_CALLBACK_MARKER} ${parsed.agreedText}. (via ${input.source}; ${parsed.zoneUsed})`,
         contactId: input.contactId,
         assigneeEmployeeId: assignee,
         dueAt
@@ -134,8 +148,9 @@ export async function recordAgreedCallback(
 
     // dueAt is a valid ISO instant from the parser, so the formatter
     // always returns a string for it (it only returns null for a null or
-    // invalid instant).
-    const dueLabel = formatTodoDueAt(dueAt, timeZone, now)!;
+    // invalid instant). The label renders in the zone the promise was
+    // made in, so the owner reads the same clock time the lead heard.
+    const dueLabel = formatTodoDueAt(dueAt, parsed.zoneUsed, now)!;
     await dispatchUrgentNotification({
       businessId: input.businessId,
       summary: `Callback agreed with ${name}: ${parsed.agreedText} - due ${dueLabel}.`,

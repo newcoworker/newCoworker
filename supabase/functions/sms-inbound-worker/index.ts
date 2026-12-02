@@ -1102,6 +1102,8 @@ async function reportAgreedCallback(args: {
   businessId: string;
   contactE164: string;
   reply: string;
+  /** The lead's message this reply answers; gates "tomorrow ... works". */
+  leadText: string;
   jobId: string;
   businessTimezone: string | null;
   isStaff: boolean;
@@ -1112,7 +1114,9 @@ async function reportAgreedCallback(args: {
   const token = Deno.env.get("ROWBOAT_GATEWAY_TOKEN") ?? "";
   if (!base || !token) return;
   try {
-    const parsed = parseAgreedCallback([args.reply], new Date(), args.businessTimezone);
+    const parsed = parseAgreedCallback([args.reply], new Date(), args.businessTimezone, {
+      leadTexts: [args.leadText]
+    });
     if (!parsed) return;
     await fetch(`${base}/api/internal/agreed-callback`, {
       method: "POST",
@@ -1121,6 +1125,7 @@ async function reportAgreedCallback(args: {
         businessId: args.businessId,
         contactE164: args.contactE164,
         aiText: args.reply,
+        leadText: args.leadText,
         jobId: args.jobId
       })
     });
@@ -4262,6 +4267,7 @@ serve(async (req: Request) => {
         businessId: job.business_id,
         contactE164: fromE164,
         reply,
+        leadText: userText,
         jobId: job.id,
         businessTimezone,
         isStaff
@@ -4303,6 +4309,7 @@ serve(async (req: Request) => {
             businessId: job.business_id,
             contactE164: fromE164,
             reply,
+            leadText: userText,
             jobId: job.id,
             businessTimezone,
             isStaff

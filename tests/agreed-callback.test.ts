@@ -298,6 +298,19 @@ describe("parseAgreedCallback brief 8 gaps", () => {
       parseAgreedCallback(["I will call you tomorrow at 2:30 PM Pacific."], NOW, TZ)
         ?.dueAt
     ).toBe("2026-11-24T22:30:00.000Z");
+    expect(
+      parseAgreedCallback(["I will call you tomorrow at 2:30 PM ET."], NOW, TZ)?.dueAt
+    ).toBe("2026-11-24T19:30:00.000Z");
+  });
+
+  it("a 'Mt.' in an address is not the Mountain zone", () => {
+    const parsed = parseAgreedCallback(
+      ["I will call you tomorrow at 2 PM. The office is on Mt. Vernon Ave."],
+      NOW,
+      TZ
+    );
+    expect(parsed?.dueAt).toBe("2026-11-24T21:00:00.000Z");
+    expect(parsed?.zoneUsed).toBe(TZ);
   });
 
   it("a named zone beats the contact zone", () => {
@@ -339,7 +352,8 @@ describe("parseAgreedCallback brief 8 gaps", () => {
 
   it("a conditional in another sentence does not veto the agreement", () => {
     // "Would you like" in the agreement's own sentence vetoes; "if you"
-    // in an unrelated sentence does not.
+    // in an unrelated sentence does not. The "for the call" keeps the
+    // "works" line an agreement, so the veto is what this test exercises.
     expect(
       parseAgreedCallback(
         ["Tomorrow morning works. Would you like me to call you then?"],
@@ -349,7 +363,7 @@ describe("parseAgreedCallback brief 8 gaps", () => {
     ).toBeNull();
     expect(
       parseAgreedCallback(
-        ["Tomorrow morning works. Let me know if you need anything."],
+        ["Tomorrow morning works for the call. Let me know if you need anything."],
         NOW,
         TZ
       )?.dueAt
@@ -375,6 +389,9 @@ describe("parseAgreedCallback brief 8 gaps", () => {
     expect(parseAgreedCallback(["I will call you today at 9 am."], NOW, TZ)).toBeNull();
     expect(
       parseAgreedCallback(["I will call you today at 25 am."], NOW, TZ)
+    ).toBeNull();
+    expect(
+      parseAgreedCallback(["I will call you today at 2:99 pm."], NOW, TZ)
     ).toBeNull();
   });
 
@@ -624,6 +641,19 @@ describe("recordAgreedCallback", () => {
       aiTexts: ["", null as unknown as string, "Tomorrow morning works. I will call you then."]
     });
     expect(result.created).toBe(true);
+  });
+
+  it("a 'today' time already past creates nothing", async () => {
+    // The shape check passes (anchor + agreement), the business and
+    // contact reads run, then the parse drops the past due instant.
+    const { db } = makeDb([businessTz(), contactOwner(OWNER)]);
+    const result = await recordAgreedCallback(db, {
+      ...callInput,
+      aiTexts: ["I will call you today at 9 am."]
+    });
+    expect(result.created).toBe(false);
+    expect(result.reason).toBe("no_agreement");
+    expect(vi.mocked(dispatchUrgentNotification)).not.toHaveBeenCalled();
   });
 
   it("a bare 'works' line creates nothing without a call in the lead's message", async () => {

@@ -19,6 +19,8 @@ const bodySchema = z.object({
   businessId: z.string().uuid(),
   contactE164: z.string().min(1),
   aiText: z.string().min(1),
+  /** What the lead said just before the AI reply; gates "tomorrow ... works". */
+  leadText: z.string().optional(),
   jobId: z.string().min(1)
 });
 
@@ -51,6 +53,7 @@ export async function POST(request: Request) {
           ? (contact as { display_name: string }).display_name
           : null,
       aiTexts: [parsed.aiText],
+      leadTexts: parsed.leadText === undefined ? [] : [parsed.leadText],
       source: "sms",
       sourceId: parsed.jobId
     });

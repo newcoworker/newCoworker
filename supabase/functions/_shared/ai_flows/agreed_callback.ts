@@ -8,8 +8,24 @@
  * Conservative on purpose: a callback needs BOTH a callback-agreement
  * phrase AND a time anchor in the same AI turn. A bare agreement ("I will
  * call you") has no due date to write, and a bare "tomorrow" is not a
- * time. Weekday agreements ("I'll call you Monday") are not handled in
- * v1, so they return null rather than a guessed date.
+ * time. The "tomorrow morning/afternoon/evening works" line is an
+ * agreement only when the call is the topic: the same turn, or the lead's
+ * previous message, mentions a call. "Tomorrow morning works for a
+ * showing" is a showing, not a callback. Conditional wording ("if you",
+ * "only if", "unless", "would you like") in the anchor's sentence, or in
+ * a sentence carrying an agreement phrase, is not a commitment.
+ *
+ * The due instant is computed in a zone named in the AI text (Eastern,
+ * Central, Mountain, Pacific, or ET/CT/MT/PT, EST/PST and the like), else
+ * the contact's zone, else the business zone, else UTC. The parse reports
+ * which zone it used so the to-do can state it.
+ *
+ * Anchors are tomorrow ("tomorrow morning/afternoon/evening", "tomorrow
+ * at H[:MM] am/pm") and today ("today at H[:MM] am/pm", "tonight" at
+ * 18:00). A today anchor that is already past returns null rather than a
+ * due date in the past. Weekday agreements ("I'll call you Monday"),
+ * "in N hours", and a vague "call me later" are not handled in v1, so
+ * they return null rather than a guessed date.
  *
  * Deno-compatible, no imports: Intl and Date only, so the Node side can
  * import it the same way it imports the other shared ai_flows modules.
@@ -20,6 +36,15 @@ export type AgreedCallbackParse = {
   dueAt: string;
   /** The sentence the agreement was found in, trailing punctuation off. */
   agreedText: string;
+  /** IANA zone the due instant was computed in ("UTC" when none applied). */
+  zoneUsed: string;
+};
+
+export type AgreedCallbackOptions = {
+  /** The contact's own zone when known; the business zone is the fallback. */
+  contactZone?: string | null;
+  /** What the lead said just before the AI reply; gates "tomorrow ... works". */
+  leadTexts?: string[];
 };
 
 /** "Tomorrow morning" is 09:00 business time, afternoon 14:00, evening 18:00. */
@@ -30,18 +55,65 @@ const DAY_PART_HOURS: Array<{ re: RegExp; hour: number }> = [
 ];
 
 const TOMORROW_AT_RE = /tomorrow\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i;
+const TODAY_AT_RE = /today\s+at\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)/i;
+/** "Tonight" is 18:00 today, the same evening hour as "tomorrow evening". */
+const TONIGHT_RE = /\btonight\b/i;
 
-/** Phrases that commit the AI to calling back. "Tomorrow morning works"
- * counts: the anchor itself is the agreement. */
-const AGREEMENT_RES: RegExp[] = [
+/** Phrases that commit the AI to calling back. */
+const CALL_AGREEMENT_RES: RegExp[] = [
   /\bwill call you\b/i,
   /\bi'?ll call you\b/i,
   /\bgive you a call\b/i,
   /\bcall you then\b/i,
   /\bcall you back\b/i,
-  /\bwe'?ll call\b/i,
-  /\btomorrow\s+(morning|afternoon|evening)\s+works\b/i
+  /\bwe'?ll call\b/i
 ];
+
+/** "Tomorrow morning works" counts only when the call is the topic (see
+ * hasAgreement): the anchor itself is the agreement, but a showing, an
+ * appointment, or a store visit is not a callback. */
+const WORKS_RE = /\btomorrow\s+(morning|afternoon|evening)\s+works\b/i;
+
+/** Wording that makes the agreement conditional, not a commitment. */
+const CONDITIONAL_RES: RegExp[] = [
+  /\bif you\b/i,
+  /\bonly if\b/i,
+  /\bunless\b/i,
+  /\bwould you like\b/i
+];
+
+/**
+ * IANA zone per zone name or abbreviation in the AI text. Full names and
+ * three-letter abbreviations match case-insensitively; the two-letter
+ * abbreviations match all-caps only, so "Mt." (Mount) and "et cetera"
+ * never read as a zone.
+ */
+const NAMED_ZONES: Array<{ re: RegExp; zone: string }> = [
+  { re: /\bEastern\b/i, zone: "America/New_York" },
+  { re: /\bEST\b/i, zone: "America/New_York" },
+  { re: /\bEDT\b/i, zone: "America/New_York" },
+  { re: /\bET\b/, zone: "America/New_York" },
+  { re: /\bCentral\b/i, zone: "America/Chicago" },
+  { re: /\bCST\b/i, zone: "America/Chicago" },
+  { re: /\bCDT\b/i, zone: "America/Chicago" },
+  { re: /\bCT\b/, zone: "America/Chicago" },
+  { re: /\bMountain\b/i, zone: "America/Denver" },
+  { re: /\bMST\b/i, zone: "America/Denver" },
+  { re: /\bMDT\b/i, zone: "America/Denver" },
+  { re: /\bMT\b/, zone: "America/Denver" },
+  { re: /\bPacific\b/i, zone: "America/Los_Angeles" },
+  { re: /\bPST\b/i, zone: "America/Los_Angeles" },
+  { re: /\bPDT\b/i, zone: "America/Los_Angeles" },
+  { re: /\bPT\b/, zone: "America/Los_Angeles" }
+];
+
+/** The first zone named in the text, or null when none is named. */
+function detectNamedZone(text: string): string | null {
+  for (const named of NAMED_ZONES) {
+    if (named.re.test(text)) return named.zone;
+  }
+  return null;
+}
 
 function wallClockInZone(instant: Date, timeZone: string): string {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -88,8 +160,8 @@ function zonedTimeUtc(
   return new Date(ms);
 }
 
-/** Tomorrow's date (YYYY-MM-DD) as seen from `timeZone` at `now`. */
-function tomorrowIsoDate(now: Date, timeZone: string): string {
+/** The date (YYYY-MM-DD) `daysAhead` days from now, as seen from `timeZone`. */
+function relativeIsoDate(now: Date, timeZone: string, daysAhead: number): string {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone,
     year: "numeric",
@@ -101,7 +173,7 @@ function tomorrowIsoDate(now: Date, timeZone: string): string {
   for (const part of parts) byType[part.type] = part.value;
   const dayMs =
     Date.UTC(Number(byType.year), Number(byType.month) - 1, Number(byType.day)) +
-    24 * 60 * 60 * 1000;
+    daysAhead * 24 * 60 * 60 * 1000;
   return new Date(dayMs).toISOString().slice(0, 10);
 }
 
@@ -143,7 +215,7 @@ function sentenceAround(text: string, index: number): string {
   return stripTrailingPunctuation(text.slice(start, end)).trim();
 }
 
-type Anchor = { hour: number; minute: number; index: number };
+type Anchor = { hour: number; minute: number; index: number; day: "today" | "tomorrow" };
 
 function findAnchor(text: string): Anchor | null {
   const at = TOMORROW_AT_RE.exec(text);
@@ -151,58 +223,127 @@ function findAnchor(text: string): Anchor | null {
     const hour = to24Hour(Number(at[1]), at[3]);
     const minute = at[2] === undefined ? 0 : Number(at[2]);
     if (hour !== null && minute >= 0 && minute <= 59) {
-      return { hour, minute, index: at.index };
+      return { hour, minute, index: at.index, day: "tomorrow" };
     }
   }
+  const todayAt = TODAY_AT_RE.exec(text);
+  if (todayAt) {
+    const hour = to24Hour(Number(todayAt[1]), todayAt[3]);
+    const minute = todayAt[2] === undefined ? 0 : Number(todayAt[2]);
+    if (hour !== null && minute >= 0 && minute <= 59) {
+      return { hour, minute, index: todayAt.index, day: "today" };
+    }
+  }
+  const tonight = TONIGHT_RE.exec(text);
+  if (tonight) return { hour: 18, minute: 0, index: tonight.index, day: "today" };
   for (const part of DAY_PART_HOURS) {
     const match = part.re.exec(text);
-    if (match) return { hour: part.hour, minute: 0, index: match.index };
+    if (match) return { hour: part.hour, minute: 0, index: match.index, day: "tomorrow" };
   }
   return null;
 }
 
-function hasAgreement(text: string): boolean {
-  return AGREEMENT_RES.some((re) => re.test(text));
+/** Does this text mention a call at all ("call", "calls", "called", "calling")? */
+function hasCallMention(text: string): boolean {
+  return /\bcall(?:s|ed|ing)?\b/i.test(text);
+}
+
+function hasAgreement(text: string, leadTexts: string[]): boolean {
+  if (CALL_AGREEMENT_RES.some((re) => re.test(text))) return true;
+  if (!WORKS_RE.test(text)) return false;
+  // "Tomorrow morning works" counts only when the call is the topic: the
+  // same turn, or the lead's previous message, mentions a call. A showing,
+  // an appointment, or a store visit is not a callback.
+  if (hasCallMention(text)) return true;
+  return leadTexts.some(
+    (lead) => typeof lead === "string" && hasCallMention(lead)
+  );
+}
+
+/** Every sentence in `text` that carries an agreement phrase. */
+function agreementSentences(text: string): string[] {
+  const sentences: string[] = [];
+  for (const re of [...CALL_AGREEMENT_RES, WORKS_RE]) {
+    const global = new RegExp(re.source, "gi");
+    let m: RegExpExecArray | null;
+    while ((m = global.exec(text)) !== null) {
+      sentences.push(sentenceAround(text, m.index));
+    }
+  }
+  return sentences;
+}
+
+function sentenceHasConditional(sentence: string): boolean {
+  return CONDITIONAL_RES.some((re) => re.test(sentence));
+}
+
+/**
+ * The anchor of a turn that both agrees to a callback and anchors it, or
+ * null. A conditional in the anchor's sentence, or in a sentence carrying
+ * an agreement phrase, vetoes the turn; a conditional in an unrelated
+ * sentence ("Let me know if you need anything") does not.
+ */
+function agreeingAnchor(text: string, leadTexts: string[]): Anchor | null {
+  const anchor = findAnchor(text);
+  if (!anchor || !hasAgreement(text, leadTexts)) return null;
+  if (sentenceHasConditional(sentenceAround(text, anchor.index))) return null;
+  if (agreementSentences(text).some(sentenceHasConditional)) return null;
+  return anchor;
 }
 
 /**
  * Zone-independent shape check: does any AI turn both agree to a callback
- * and anchor it to a time tomorrow? Lets the recorder bail before any
- * database read when there is nothing to record, so the common
- * no-agreement path costs no query at all.
+ * and anchor it to a time? Lets the recorder bail before any database
+ * read when there is nothing to record, so the common no-agreement path
+ * costs no query at all. A "today" anchor that is already past still
+ * counts here; the full parse drops it once the due instant is known.
  */
-export function hasAgreedCallback(aiTexts: string[]): boolean {
+export function hasAgreedCallback(aiTexts: string[], leadTexts: string[] = []): boolean {
   for (const text of aiTexts) {
     if (typeof text !== "string" || text.trim().length === 0) continue;
-    if (findAnchor(text) && hasAgreement(text)) return true;
+    if (agreeingAnchor(text, leadTexts)) return true;
   }
   return false;
 }
 
 /**
  * The first AI turn that both agrees to a callback and anchors it to a
- * time tomorrow, or null. `timeZone` null (or one the runtime cannot
- * format) falls back to UTC rather than dropping the agreement.
+ * time, or null. The due instant is computed in a zone named in the AI
+ * text, else the contact's zone, else the business zone (`timeZone`), else
+ * UTC; a zone the runtime cannot format falls back to UTC rather than
+ * dropping the agreement. A "today" anchor that is already past returns
+ * null, and the next turn is tried.
  */
 export function parseAgreedCallback(
   aiTexts: string[],
   now: Date,
-  timeZone: string | null
+  timeZone: string | null,
+  options: AgreedCallbackOptions = {}
 ): AgreedCallbackParse | null {
-  const zone = timeZone ?? "UTC";
+  const contactZone = options.contactZone ?? null;
+  const leadTexts = options.leadTexts ?? [];
   for (const text of aiTexts) {
     if (typeof text !== "string" || text.trim().length === 0) continue;
-    const anchor = findAnchor(text);
-    if (!anchor || !hasAgreement(text)) continue;
+    const anchor = agreeingAnchor(text, leadTexts);
+    if (!anchor) continue;
+    const zone = detectNamedZone(text) ?? contactZone ?? timeZone ?? "UTC";
+    const daysAhead = anchor.day === "today" ? 0 : 1;
     let due: Date;
+    let zoneUsed = zone;
     try {
-      const date = tomorrowIsoDate(now, zone);
+      const date = relativeIsoDate(now, zone, daysAhead);
       due = zonedTimeUtc(date, anchor.hour, anchor.minute, zone);
     } catch {
-      const date = tomorrowIsoDate(now, "UTC");
+      zoneUsed = "UTC";
+      const date = relativeIsoDate(now, "UTC", daysAhead);
       due = zonedTimeUtc(date, anchor.hour, anchor.minute, "UTC");
     }
-    return { dueAt: due.toISOString(), agreedText: sentenceAround(text, anchor.index) };
+    if (due.getTime() <= now.getTime()) continue;
+    return {
+      dueAt: due.toISOString(),
+      agreedText: sentenceAround(text, anchor.index),
+      zoneUsed
+    };
   }
   return null;
 }

@@ -562,6 +562,7 @@ export async function handleInboundCallCompleted(
       contactE164: phone,
       contactName: realName(fresh.displayName),
       aiTexts: aiTurns,
+      leadTexts: turns,
       source: "call",
       sourceId: input.transcriptId,
       now: new Date(nowMs)
