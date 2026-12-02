@@ -108,7 +108,8 @@ export function isReferralsRowTarget(target: string | null | undefined): boolean
 export function referralRowTarget(firstName: string | null | undefined): string {
   const name = String(firstName ?? "").trim();
   if (!name) return "";
-  return `[data-test="referralsList-row"]:has([data-test="referralsList-rowClientName"]:has-text("${name}"))`;
+  const escaped = name.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  return `[data-test="referralsList-row"]:has([data-test="referralsList-rowClientName"]:has-text("${escaped}"))`;
 }
 
 /**
@@ -147,6 +148,21 @@ export function looksLikeStreetLine(line: string | null | undefined): boolean {
 }
 
 /**
+ * A line that begins a different client row: two or more capitalized
+ * words, no digits, no comma. City and ZIP lines carry a comma or a
+ * state code, price lines carry digits, and status or action lines
+ * ("Selling", "Contact referral") are one word or start lowercase, so
+ * none of them read as a client name.
+ */
+function looksLikePersonNameLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || /\d/.test(trimmed) || trimmed.includes(",")) return false;
+  const words = trimmed.split(/\s+/);
+  if (words.length < 2) return false;
+  return words.every((word) => /^[A-Z][a-z]+(?:[-'][A-Za-z]+)*$/.test(word));
+}
+
+/**
  * The full street from the lead's row on the Referrals list page text. The
  * row shows the client name, then the street, then city and ZIP; the
  * Contact Details panel may not show the street at all, so the row is the
@@ -168,6 +184,10 @@ export function homeLightListRowStreet(
       if (!candidate) continue;
       if (looksLikeStreetLine(candidate)) return candidate;
       if (nameRe.test(candidate)) break;
+      // The scan stays inside the target row: a line that begins a
+      // different client row ends it, so a row without a street never
+      // takes the next client's street.
+      if (looksLikePersonNameLine(candidate)) break;
     }
     return "";
   }

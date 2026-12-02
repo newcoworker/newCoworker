@@ -3113,6 +3113,57 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     });
   }
 
+  // A park that lands at or past the last step still has to deliver: the
+  // resumed run never enters the loop above, so the hook runs once more
+  // here before the run completes. When the window is still closed it
+  // parks again at the same position; otherwise it sends once (the sent
+  // stamp makes that exactly once per run) or does nothing when no late
+  // delivery is pending. Best-effort, like the in-loop call: a hook
+  // failure must never break the run.
+  try {
+    const late = await maybeSendLateHomeLightDetails(supabase, run, scope);
+    if (late.parked && late.resumeAtMs !== undefined) {
+      const resumeIso = new Date(late.resumeAtMs).toISOString();
+      stampResumeMarker(index);
+      const parked = await updateRun(supabase, run.id, {
+        status: "queued",
+        current_step: index,
+        context: buildContext(scope, approval, routing),
+        earliest_claim_at: resumeIso,
+        claimed_at: null,
+        attempt_count: Math.max(0, run.attempt_count - 1)
+      });
+      if (!parked) {
+        // Owner stopped the run while the hook ran; the re-queue lost to
+        // the cancel, so don't log/telemeter a deferral that never landed.
+        await stoppedMidExecutionLog(supabase, run, index);
+        return;
+      }
+      await telemetryRecord(supabase, "ai_flow_run_deferred_quiet_hours", {
+        run_id: run.id,
+        business_id: run.business_id,
+        step_index: index,
+        resume_at: resumeIso
+      });
+      await systemLog(supabase, {
+        businessId: run.business_id,
+        source: "aiflow",
+        level: "info",
+        event: "ai_flow_run_deferred_quiet_hours",
+        message: `Run deferred until ${resumeIso} (flow_time_window)`,
+        payload: {
+          run_id: run.id,
+          flow_id: run.flow_id,
+          step_index: index,
+          resume_at: resumeIso
+        }
+      });
+      return;
+    }
+  } catch (e) {
+    console.error("late HomeLight details", e);
+  }
+
   stampResumeMarker(index);
   const finished = await updateRun(supabase, run.id, {
     status: "done",
