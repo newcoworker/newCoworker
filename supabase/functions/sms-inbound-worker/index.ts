@@ -115,7 +115,11 @@ import {
 } from "../_shared/customer_language_persist.ts";
 import { inboundSmsBody, telnyxSendSms } from "../_shared/telnyx_sms_compliance.ts";
 import { capSmsBody, gsmSafeSmsText, splitTrailingOptOut } from "../_shared/ai_flows/compliance.ts";
-import { guardLeadOutboundSms, smsBodyIncompleteReason } from "../_shared/sms_outbound_guard.ts";
+import {
+  guardLeadOutboundSms,
+  hasUpcomingBookingFromStatus,
+  smsBodyIncompleteReason
+} from "../_shared/sms_outbound_guard.ts";
 import {
   formatTapbackAnswerNote,
   parseTapback,
@@ -579,13 +583,47 @@ async function fetchStaffMemberTimezone(
   }
 }
 
+/** First names of the active roster (owner + team), best-effort, for the
+ * send-time presence guard: a named visit claim ("Brian is heading over")
+ * only counts when the name belongs to the business. A lookup miss
+ * returns no names, leaving the guard with its generic person subjects.
+ */
+async function fetchTeamFirstNames(
+  supabase: SupabaseClient,
+  businessId: string
+): Promise<string[]> {
+  try {
+    const { data, error } = await supabase
+      .from("ai_flow_team_members")
+      .select("name")
+      .eq("business_id", businessId)
+      .eq("active", true);
+    if (error || !data) return [];
+    const seen = new Set<string>();
+    for (const row of data as { name?: unknown }[]) {
+      const first =
+        typeof row?.name === "string" ? row.name.trim().split(/\s+/)[0]?.toLowerCase() : "";
+      if (first) seen.add(first);
+    }
+    return [...seen];
+  } catch (e) {
+    console.error("team first names lookup", e);
+    return [];
+  }
+}
+
 /** One texter's booking-status preamble line, plus a per-booking reschedule URL. */
 async function fetchContactBookingLine(
   businessId: string,
   phone: string,
   timezone: string | null
 ): Promise<{ line: string | null; rescheduleUrl: string | null; status: string | null }> {
-  const empty = { line: null, rescheduleUrl: null, status: null };
+  // "unknown" on every cannot-determine path (no base or secret, a
+  // non-ok response, a thrown fetch): the caller maps it to
+  // hasUpcomingBooking undefined, so the presence guard fails open
+  // instead of refusing a reply on a guess (brief 3, fix 4). A successful
+  // response with a null status still means no booking.
+  const empty = { line: null, rescheduleUrl: null, status: "unknown" };
   const base = (
     Deno.env.get("AIFLOW_PLATFORM_URL") ??
     Deno.env.get("NEXT_PUBLIC_APP_URL") ??
@@ -2661,7 +2699,9 @@ serve(async (req: Request) => {
         ? { line: null, rescheduleUrl: null, status: null }
         : await fetchContactBookingLine(job.business_id, fromE164, knownZone);
       if (!cachedResend) {
-        hasUpcomingBooking = booking.status === "booked" || booking.status === "rescheduled";
+        // "unknown" (the lookup failed) maps back to null, so the guard
+        // call below passes undefined and fails open (brief 3, fix 4).
+        hasUpcomingBooking = hasUpcomingBookingFromStatus(booking.status) ?? null;
       }
       const bookingStatus = booking.line ? `Booking status: ${booking.line}` : null;
       // Knowledge document and soul win over a memory escalation line on
@@ -3927,11 +3967,21 @@ serve(async (req: Request) => {
     }
     reply = gsmSafeSmsText(reply);
     if (!isStaff) {
+      // The guard only checks for a presence claim when no booking
+      // exists, so the owner and team first names are only fetched then:
+      // a named person ("Brian is heading over") is a claim only when
+      // the name belongs to the business (brief 3, fix 1). Best-effort;
+      // a lookup miss leaves the generic person subjects.
+      const personNames =
+        hasUpcomingBooking === false
+          ? await fetchTeamFirstNames(supabase, job.business_id)
+          : undefined;
       const guarded = await guardLeadOutboundSms(supabase, {
         businessId: job.business_id,
         toE164: fromE164,
         body: reply,
-        hasUpcomingBooking: hasUpcomingBooking ?? undefined
+        hasUpcomingBooking: hasUpcomingBooking ?? undefined,
+        personNames
       });
       if (!guarded.ok) {
         const isPresenceClaim = guarded.reason === "physical_presence_claim";
