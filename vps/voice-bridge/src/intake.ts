@@ -7,7 +7,8 @@ import { currentDateTimeLine } from "./datetime-line.js";
 import {
   applyStandardLeadHeader,
   isCoarsePostalAddress,
-  isPlaceholderAddress
+  isPlaceholderAddress,
+  readLeadAddress
 } from "./lead-alert-header.js";
 import { guardOwnerFacingAlertText } from "./owner-alert-text.js";
 import {
@@ -973,12 +974,18 @@ function insertAddressLine(body: string, street: string): string {
  * No Address line: insert one after the Lead type line. A coarse one
  * (city and ZIP only, from the run vars): replace it with the street. A
  * real street stays: the capture and the run vars outrank the briefing.
+ * That includes a heard-on-the-call street: it is a real captured street,
+ * so the briefing street never replaces it and no second Address line is
+ * added. The labeled form is matched in both the find and the strip, so
+ * the value is read from the line, not from the label.
  */
+const ADDRESS_LINE_RE = /^address(?:\s*\(heard on the call\))?\s*:/i;
+
 function replaceCoarseAddressLine(body: string, street: string): string {
   const lines = body.split("\n");
-  const addressIdx = lines.findIndex((line) => /^address\s*:/i.test(line.trim()));
+  const addressIdx = lines.findIndex((line) => ADDRESS_LINE_RE.test(line.trim()));
   if (addressIdx < 0) return insertAddressLine(body, street);
-  const current = lines[addressIdx].replace(/^address\s*:/i, "").trim();
+  const current = lines[addressIdx].replace(ADDRESS_LINE_RE, "").trim();
   if (!isCoarsePostalAddress(current)) return body;
   lines[addressIdx] = `Address: ${street}`;
   return lines.join("\n");
@@ -989,15 +996,49 @@ function replaceCoarseAddressLine(body: string, street: string): string {
  * first, then any custom capture fields. The digest never repeats them:
  * they stay here, once, in the body. An address that only says the street
  * is unknown ("the area") renders nothing.
+ *
+ * A captured address is speech, not the file. When the run has an address
+ * on file (runVars), the captured address is dropped entirely and the
+ * header stamps the file address instead. When nothing is on file, a
+ * captured street still appears, labeled as heard on the call, so the
+ * owner never mistakes a garbled transcript address for the address on
+ * file (Stanislaw Kopec: the call captured "4155 North Loma Mesa" while
+ * the file has 4155 North Lomond). A coarse captured value is not a
+ * street, so it keeps the plain label and the header's coarse
+ * replacement still applies.
  */
-function renderedCapturedFieldLines(lead: CapturedLead): string[] {
+function renderedCapturedFieldLines(
+  lead: CapturedLead,
+  runVars?: Record<string, unknown>
+): string[] {
   const isAddressKey = (key: string): boolean => key.toLowerCase().includes("address");
+  // The address on file, when the run actually has a street. A coarse run
+  // address (city and ZIP only) is not a street: a real captured street
+  // still outranks it, and the header keeps a real line over a coarse run
+  // address the same way.
+  const fileAddress = readLeadAddress(runVars ?? {});
+  const fileStreet =
+    fileAddress && !isCoarsePostalAddress(fileAddress) ? fileAddress : "";
+  const renderAddress = (value: string): string | null => {
+    if (fileStreet) return null;
+    // A real street has a street number, which is exactly what "not coarse"
+    // means here (a coarse value is city and ZIP only, with no digit left
+    // after the postal parts are stripped). A placeholder is never a street.
+    const street = !isCoarsePostalAddress(value) && !isPlaceholderAddress(value);
+    return `Address${street ? " (heard on the call)" : ""}: ${value}`;
+  };
   const rendered = new Set<string>();
   const out: string[] = [];
   for (const key of Object.keys(INTAKE_FIELD_LABELS)) {
     const v = lead[key];
     if (typeof v === "string" && v.trim()) {
       if (isAddressKey(key) && isPlaceholderAddress(v)) {
+        rendered.add(key);
+        continue;
+      }
+      if (isAddressKey(key)) {
+        const line = renderAddress(v.trim());
+        if (line) out.push(line);
         rendered.add(key);
         continue;
       }
@@ -1009,6 +1050,11 @@ function renderedCapturedFieldLines(lead: CapturedLead): string[] {
     if (rendered.has(key)) continue;
     if (typeof v !== "string" || !v.trim()) continue;
     if (isAddressKey(key) && isPlaceholderAddress(v)) continue;
+    if (isAddressKey(key)) {
+      const line = renderAddress(v.trim());
+      if (line) out.push(line);
+      continue;
+    }
     out.push(`${fieldLabel(key)}: ${v.trim()}`);
   }
   return out;
@@ -2314,7 +2360,7 @@ export function composeIntakeLeadSms(input: {
   // fields (capture_lead honors the chain's ai_takeover.capture_fields, so the
   // SMS must surface whatever the AI stored, not just the standard five).
   // The same lines ride the digest below, so the two can never disagree.
-  const capturedLines = renderedCapturedFieldLines(input.lead);
+  const capturedLines = renderedCapturedFieldLines(input.lead, input.runVars);
   lines.push(...capturedLines);
   // The flow's own briefing, verbatim, and OUTBOUND ONLY. On an outbound
   // `place_ai_call` the note is the flow's rendered `contextTemplate` (name,
