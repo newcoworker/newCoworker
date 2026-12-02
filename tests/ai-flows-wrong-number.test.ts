@@ -41,6 +41,36 @@ function transcriptClient(
   };
 }
 
+/**
+ * A transcript fake whose row status and caller turns advance together:
+ * each row read moves to the next step, and a turns read returns the
+ * turns for the step the last row read reached. Lets a test pin the
+ * settle: an in_progress row holding only "hello" that completes with
+ * a wrong-number line on re-read.
+ */
+function transcriptClientSequence(
+  steps: Array<{ status: string; turns: Array<{ content?: string | null }> }>
+) {
+  let step = 0;
+  const chain = (result: unknown) => ({
+    select: () => chain(result),
+    eq: () => chain(result),
+    limit: () => Promise.resolve(result),
+    maybeSingle: () => Promise.resolve(result)
+  });
+  return {
+    from: (table: string) => {
+      if (table === "voice_call_transcripts") {
+        const s = steps[Math.min(step, steps.length - 1)];
+        step++;
+        return chain({ data: { id: "t1", status: s.status }, error: null });
+      }
+      const s = steps[Math.min(Math.max(step - 1, 0), steps.length - 1)];
+      return chain({ data: s.turns, error: null });
+    }
+  };
+}
+
 describe("wrongPersonOnCall", () => {
   it.each([
     "I think you have the wrong number",
@@ -48,7 +78,6 @@ describe("wrongPersonOnCall", () => {
     "I'm not Ray, you have the wrong number",
     "There's no one here by that name",
     "You called the wrong number",
-    "I'm not the right person, you want my brother",
     "This isn't his number anymore",
     "Wrong number, please take us off your list"
   ])("hears a wrong-person call in %s", async (text) => {
@@ -75,6 +104,32 @@ describe("wrongPersonOnCall", () => {
     await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
   });
 
+  // The "not the right person" pattern is gated like "wrong person": a
+  // live lead redirecting ("to talk to", "to ask", "for that", "for
+  // this", or "I'm"/"I am" before it) must not flag the number.
+  it.each([
+    "I'm not the right person to talk to, my husband handles this.",
+    "I'm not the right person to ask, my wife handles this",
+    "I'm not the right person for that",
+    "I'm not the right person for this",
+    "I am not the right person to talk to",
+    "I'm not the right person, you want my brother"
+  ])("does not flag a live lead redirecting with 'not the right person': %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
+  });
+
+  // ...but the pattern still counts when the turn also says it is a wrong
+  // number, or when the whole short turn is the claim.
+  it.each([
+    "you have the wrong number, I'm not the right person",
+    "I'm not the right person, you have the wrong number",
+    "Not the right person."
+  ])("still flags 'not the right person' with a wrong-number claim or as the whole turn: %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
+  });
+
   it("is null when the transcript row is missing", async () => {
     const db = transcriptClient([{ content: "wrong number" }], "completed", false);
     await expect(wrongPersonOnCall(db, CALL)).resolves.toBeNull();
@@ -89,9 +144,36 @@ describe("wrongPersonOnCall", () => {
     await expect(wrongPersonOnCall(db, CALL, { sleep: async () => {} })).resolves.toBeNull();
   });
 
-  it("reads a saved wrong-person turn right away, even while the row is still in progress", async () => {
-    const db = transcriptClient([{ content: "wrong number" }], "in_progress");
+  // wrongPersonOnCall waits for the row to settle before deciding: a
+  // saved wrong-person turn still decides, but only once the row is
+  // completed (a wrong-number line racing the hangup is no longer
+  // missed because an earlier "hello" decided first).
+  it("waits for the row to settle, then reads the wrong-person turn", async () => {
+    const db = transcriptClientSequence([
+      { status: "in_progress", turns: [{ content: "wrong number" }] },
+      { status: "completed", turns: [{ content: "wrong number" }] }
+    ]);
     await expect(wrongPersonOnCall(db, CALL, { sleep: async () => {} })).resolves.toBe(true);
+  });
+
+  // A wrong-number line racing the hangup: the row holds only "hello"
+  // while in progress, then completes with the wrong-number line.
+  it("catches a wrong-number line that arrives while the row settles", async () => {
+    const db = transcriptClientSequence([
+      { status: "in_progress", turns: [{ content: "hello" }] },
+      {
+        status: "completed",
+        turns: [{ content: "hello" }, { content: "wrong number" }]
+      }
+    ]);
+    await expect(wrongPersonOnCall(db, CALL, { sleep: async () => {} })).resolves.toBe(true);
+  });
+
+  // An in_progress row holding only "hello" that never settles is
+  // unknown, never a wrong number: the caller's words may still arrive.
+  it("is null when an in_progress row holding only 'hello' never settles", async () => {
+    const db = transcriptClient([{ content: "hello" }], "in_progress");
+    await expect(wrongPersonOnCall(db, CALL, { sleep: async () => {} })).resolves.toBeNull();
   });
 
   // A negation in the same clause denies it is a wrong number, so the flag
@@ -146,6 +228,24 @@ describe("wrongPersonOnCall", () => {
     "I am the wrong person to talk to",
     "The wrong person picked up"
   ])("does not flag a wrong-person phrase outside the brief's two cases: %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
+  });
+
+  // A question must not cancel a later confirmation in the same turn:
+  // only the question clause itself is dropped, then the remaining
+  // clauses are evaluated.
+  it("still flags a wrong-number confirmation after a question in the same turn", async () => {
+    const db = transcriptClient([
+      { content: "Is this the wrong number? Yes, you have the wrong number" }
+    ]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
+  });
+
+  it.each([
+    "Is this the wrong number?",
+    "Is this the wrong number? No, this is Ray."
+  ])("does not flag a bare wrong-number question or its denial: %s", async (text) => {
     const db = transcriptClient([{ content: text }]);
     await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
   });

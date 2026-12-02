@@ -189,6 +189,15 @@ describe("intakeSystemInstruction", () => {
     expect(inbound).not.toContain(WRONG_PERSON_LINE);
   });
 
+  // A gatekeeper is not a wrong number: "I'm not Ray, let me get him"
+  // is someone who can fetch the person, so the line must ask for the
+  // person (or wait) instead of ending the call.
+  it("a household member who can fetch the person is asked for them, not hung up on", () => {
+    expect(WRONG_PERSON_LINE).not.toContain("not the person you asked for");
+    expect(WRONG_PERSON_LINE).toContain("ask for the person");
+    expect(WRONG_PERSON_LINE).toContain("household member");
+  });
+
   it("outbound collect lists drop 'phone' (defaults and explicit), degrading to notes", () => {
     // Default field set includes phone, outbound must not list it (Bugbot:
     // listing it contradicts the never-ask rule in the same paragraph).
