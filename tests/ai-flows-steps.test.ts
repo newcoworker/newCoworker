@@ -1851,7 +1851,7 @@ describe("planStep: notify_owner", () => {
     const step: FlowStep = { id: "n", type: "notify_owner", message: "New lead {{vars.seller_phone}}" };
     expect(planStep(step, { vars: { seller_phone: "+16026866672" } })).toEqual({
       ok: true,
-      action: { kind: "notify_owner", message: "Lead type: Unknown\nNew lead +16026866672" } // pragma: allowlist secret
+      action: { kind: "notify_owner", message: "New lead +16026866672" } // pragma: allowlist secret
     });
   });
   it("fails when every placeholder is empty and the message is not a lead alert", () => {
@@ -1940,11 +1940,11 @@ describe("planStep: notify_owner", () => {
     });
   });
 
-  it("keeps Lead type Unknown for a lead run whose buyer/seller is unknown", () => {
+  it("omits the Lead type line for a lead run whose buyer/seller is unknown", () => {
     const step: FlowStep = { id: "n", type: "notify_owner", message: "New lead {{vars.lead_name}}" };
     expect(planStep(step, { vars: { lead_name: "Ravi" } })).toEqual({
       ok: true,
-      action: { kind: "notify_owner", message: "Lead type: Unknown\nNew lead Ravi" }
+      action: { kind: "notify_owner", message: "New lead Ravi" }
     });
   });
 });
@@ -1971,7 +1971,7 @@ describe("planStep: notify_lead_owner", () => {
       action: {
         kind: "notify_lead_owner",
         message:
-          "Lead type: Unknown\nReply from Jennifer Phillips: I have a few questions before we would like to tour the property",
+          "Reply from Jennifer Phillips: I have a few questions before we would like to tour the property",
         phone: "480-274-0963",
         name: "Jennifer Phillips"
       }
@@ -2006,7 +2006,7 @@ describe("planStep: notify_lead_owner", () => {
       ok: true,
       action: {
         kind: "notify_lead_owner",
-        message: "Lead type: Unknown\nPhone: +14805550123",
+        message: "Phone: +14805550123",
         phone: "+14805550123",
         unownedFallback: "team",
         attachScreenshot: true

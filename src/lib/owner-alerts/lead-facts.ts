@@ -68,7 +68,7 @@ function factsFromRunContext(context: unknown): LeadFact | null {
   const leadType = readCanonicalLeadType(vars);
   const address = readLeadAddress(vars);
   const phone = readPhone(vars, trigger);
-  if (!name && !phone && leadType === "Unknown" && !address) return null;
+  if (!name && !phone && leadType === "" && !address) return null;
   return { name, leadType, address, phone };
 }
 
@@ -77,12 +77,7 @@ function formatRecentLeadFactsBlock(rows: readonly { context: unknown }[]): stri
   for (const row of rows) {
     const fact = factsFromRunContext(row.context);
     if (!fact) continue;
-    const bits = [
-      fact.name,
-      fact.leadType !== "Unknown" ? fact.leadType : "",
-      fact.address,
-      fact.phone
-    ].filter(Boolean);
+    const bits = [fact.name, fact.leadType, fact.address, fact.phone].filter(Boolean);
     lines.push(`- ${bits.join(", ")}`);
     if (lines.length >= RUN_LIMIT) break;
   }
