@@ -1,19 +1,12 @@
 import { describe, expect, it } from "vitest";
-import {
-  brandFromHeading,
-  extractBrandNames,
-  filterBrandSections,
-  hasBrandSections,
-  resolveBrand,
-  splitBrandSections
-} from "@/lib/brand-sections";
+import { filterBrandSections } from "@/lib/brand-sections";
 
 /**
- * Unit tests for the brand-sections parser (src/lib/brand-sections.ts).
- * These pin 100% coverage on the module: every exported helper is
- * exercised, including the ones buildAgentInstructions does not call
- * (extractBrandNames, hasBrandSections, resolveBrand), so the repo's
- * coverage gate stays green.
+ * Tests for the brand-sections filter (src/lib/brand-sections.ts).
+ * Everything is exercised through the exported `filterBrandSections`:
+ * the parser helpers are module-private by design, because the repo's
+ * knip-exports ratchet fails CI on any new export whose only caller is a
+ * test. The tests below still pin 100% coverage on the module.
  */
 
 const KYP_VFM_IDENTITY = [
@@ -27,131 +20,94 @@ const KYP_VFM_IDENTITY = [
   "<!-- vfm-brand:identity:end -->"
 ].join("\n");
 
-describe("brandFromHeading", () => {
-  it("returns the brand name after a business: marker", () => {
-    expect(brandFromHeading("Second business: Vantage Flow Media")).toBe(
-      "Vantage Flow Media"
-    );
-  });
-
-  it("returns null for a heading that marks no brand", () => {
-    expect(brandFromHeading("Serving two businesses")).toBeNull();
-    expect(brandFromHeading("Business Name: KYP Ads")).toBeNull();
-  });
-
-  it("returns null for a null heading and for a bare marker with no name", () => {
-    expect(brandFromHeading(null)).toBeNull();
-    expect(brandFromHeading("business:")).toBeNull();
-    expect(brandFromHeading("business:   ")).toBeNull();
-  });
-});
-
-describe("splitBrandSections", () => {
-  it("round-trips a document with no brand sections byte-for-byte", () => {
-    const md = "Business Name: KYP Ads\n\nWe run Meta ads.";
-    const sections = splitBrandSections(md);
-    expect(sections.map((s) => s.content).join("\n")).toBe(md);
-    expect(sections.every((s) => s.brand === null)).toBe(true);
-  });
-
-  it("tags the marker-delimited VFM block with its brand", () => {
-    const sections = splitBrandSections(KYP_VFM_IDENTITY);
-    expect(sections.length).toBe(2);
-    expect(sections[0].brand).toBeNull();
-    expect(sections[1].brand).toBe("Vantage Flow Media");
-    expect(sections[1].heading).toBe("Second business: Vantage Flow Media");
-    expect(sections.map((s) => s.content).join("\n")).toBe(KYP_VFM_IDENTITY);
-  });
-
-  it("returns no sections for an empty document", () => {
-    expect(splitBrandSections("")).toEqual([]);
-  });
-
-  it("a marker block with no business heading is unbranded and always kept", () => {
-    const md = [
-      "You are the assistant.",
-      "<!-- vfm-brand:soul:start -->",
-      "## Serving two businesses",
-      "",
-      "You help with BOTH businesses.",
-      "<!-- vfm-brand:soul:end -->"
-    ].join("\n");
-    const sections = splitBrandSections(md);
-    expect(sections.every((s) => s.brand === null)).toBe(true);
-    expect(filterBrandSections(md, null)).toBe(md);
-  });
-});
-
-describe("extractBrandNames", () => {
-  it("returns the marked brand names in first-seen order", () => {
-    expect(extractBrandNames(KYP_VFM_IDENTITY)).toEqual(["Vantage Flow Media"]);
-  });
-
-  it("dedupes the same brand case-insensitively", () => {
-    const md = [
-      "## Second business: Vantage Flow Media",
-      "VFM facts.",
-      "## Third business: vantage flow media",
-      "More VFM facts."
-    ].join("\n");
-    expect(extractBrandNames(md)).toEqual(["Vantage Flow Media"]);
-  });
-
-  it("returns an empty list when nothing is marked", () => {
-    expect(extractBrandNames("Business Name: KYP Ads\n\nWe run Meta ads.")).toEqual([]);
-  });
-});
-
-describe("hasBrandSections", () => {
-  it("is true when a brand section exists and false otherwise", () => {
-    expect(hasBrandSections(KYP_VFM_IDENTITY)).toBe(true);
-    expect(hasBrandSections("Business Name: KYP Ads")).toBe(false);
-    expect(hasBrandSections("")).toBe(false);
-  });
-});
+const KYP_VFM_SOUL = [
+  "You are the owner's assistant: warm, concise, helpful.",
+  "<!-- vfm-brand:soul:start -->",
+  "## Serving two businesses",
+  "",
+  "You help with BOTH of the owner's businesses: KYP Ads and Vantage Flow Media.",
+  "Do NOT ask which business a contact means. Never mention the other business to a lead.",
+  "<!-- vfm-brand:soul:end -->"
+].join("\n");
 
 describe("filterBrandSections", () => {
-  it("keeps the matching brand and drops the other", () => {
-    const out = filterBrandSections(KYP_VFM_IDENTITY, "Vantage Flow Media");
-    expect(out).toContain("no long-term contracts");
-    expect(out).toContain("Business Name: KYP Ads");
-  });
-
-  it("drops every brand section when the brand is unknown", () => {
-    const out = filterBrandSections(KYP_VFM_IDENTITY, null);
-    expect(out).not.toContain("no long-term contracts");
-    expect(out).toContain("Business Name: KYP Ads");
+  it("round-trips a document with no brand sections byte-for-byte", () => {
+    const md = "Business Name: KYP Ads\n\nWe run Meta ads.";
+    expect(filterBrandSections(md, "KYP Ads")).toBe(md);
+    expect(filterBrandSections(md, null)).toBe(md);
+    expect(filterBrandSections(md, undefined)).toBe(md);
   });
 
   it("returns an empty document unchanged", () => {
     expect(filterBrandSections("", null)).toBe("");
     expect(filterBrandSections("", "KYP Ads")).toBe("");
   });
-});
 
-describe("resolveBrand", () => {
-  const NAMES = ["KYP Ads", "Vantage Flow Media"];
-
-  it("returns the single brand whose name appears in an attribution signal", () => {
-    expect(resolveBrand(["KYP Ads lead form"], NAMES)).toBe("KYP Ads");
-    expect(resolveBrand(["flow: Vantage Flow Media onboarding"], NAMES)).toBe("Vantage Flow Media");
+  it("drops the VFM section for a KYP conversation, markers included", () => {
+    const out = filterBrandSections(KYP_VFM_IDENTITY, "KYP Ads");
+    expect(out).toContain("Business Name: KYP Ads");
+    expect(out).toContain("We run Meta ads for home service businesses.");
+    expect(out).not.toContain("no long-term contracts");
+    expect(out).not.toContain("month-to-month");
+    expect(out).not.toContain("Second business: Vantage Flow Media");
+    // The marker-delimited block is one section, so its opener goes with it.
+    expect(out).not.toContain("vfm-brand:identity");
   });
 
-  it("matches case-insensitively", () => {
-    expect(resolveBrand(["VANTAGE FLOW MEDIA"], NAMES)).toBe("Vantage Flow Media");
+  it("keeps the VFM section for a VFM conversation, case-insensitively", () => {
+    const out = filterBrandSections(KYP_VFM_IDENTITY, "Vantage Flow Media");
+    expect(out).toContain("no long-term contracts");
+    expect(filterBrandSections(KYP_VFM_IDENTITY, "vantage flow media")).toContain(
+      "no long-term contracts"
+    );
   });
 
-  it("returns null when no signal matches, or when signals are empty", () => {
-    expect(resolveBrand(["unrelated-source"], NAMES)).toBeNull();
-    expect(resolveBrand([], NAMES)).toBeNull();
-    expect(resolveBrand([null, undefined, "   "], NAMES)).toBeNull();
+  it("drops every brand section when the brand is unknown", () => {
+    for (const brand of [null, undefined, ""]) {
+      const out = filterBrandSections(KYP_VFM_IDENTITY, brand);
+      expect(out).not.toContain("no long-term contracts");
+      expect(out).not.toContain("Second business: Vantage Flow Media");
+      expect(out).toContain("Business Name: KYP Ads");
+    }
   });
 
-  it("returns null when no brand names are known", () => {
-    expect(resolveBrand(["kyp-ads"], [])).toBeNull();
+  it("a marker block with no business heading is unbranded and always kept", () => {
+    for (const brand of ["KYP Ads", "Vantage Flow Media", null]) {
+      const out = filterBrandSections(KYP_VFM_SOUL, brand);
+      expect(out).toContain("Do NOT ask which business a contact means");
+      expect(out).toContain("vfm-brand:soul:start");
+      expect(out).toContain("vfm-brand:soul:end");
+    }
+    expect(filterBrandSections(KYP_VFM_SOUL, null)).toBe(KYP_VFM_SOUL);
   });
 
-  it("returns null when more than one brand matches (ambiguous, fail closed)", () => {
-    expect(resolveBrand(["KYP Ads and Vantage Flow Media"], NAMES)).toBeNull();
+  it("a bare business marker with no name is unbranded and always kept", () => {
+    const md = ["## business:", "", "Some shared note."].join("\n");
+    expect(filterBrandSections(md, null)).toBe(md);
+    expect(filterBrandSections(md, "KYP Ads")).toBe(md);
+  });
+
+  it("a business marker with only whitespace after the colon is unbranded", () => {
+    const md = ["## business:   ", "", "Some shared note."].join("\n");
+    expect(filterBrandSections(md, null)).toBe(md);
+  });
+
+  it("a heading after leading blank lines joins the intro block", () => {
+    const md = "\n\n## Business Name: KYP Ads\n\nWe run Meta ads.";
+    expect(filterBrandSections(md, null)).toBe(md);
+    expect(filterBrandSections(md, "KYP Ads")).toBe(md);
+  });
+
+  it("keeps an unbranded section that follows a brand section", () => {
+    const md = [
+      "## Second business: Vantage Flow Media",
+      "VFM facts.",
+      "",
+      "## Shared notes",
+      "Applies to both brands."
+    ].join("\n");
+    const out = filterBrandSections(md, "KYP Ads");
+    expect(out).not.toContain("VFM facts.");
+    expect(out).toContain("Applies to both brands.");
   });
 });

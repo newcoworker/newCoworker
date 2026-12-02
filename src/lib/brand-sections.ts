@@ -21,20 +21,26 @@
  *   hands to the owner.
  *
  * This module is the parser + filter. `buildAgentInstructions` (the shared
- * prompt assembly in src/lib/vps/sync-vault.ts) applies it; the per-turn
- * engines pass the conversation's brand, the vault sync passes none
- * (unknown), so the synced Rowboat instructions never carry a brand's
- * policy facts to the wrong contact.
+ * prompt assembly in src/lib/vps/sync-vault.ts) applies it; the caller
+ * passes the conversation's brand when it knows it, or nothing when it
+ * cannot be determined. The vault sync passes none (there is no
+ * conversation), so the synced Rowboat instructions never carry a brand's
+ * policy facts to the wrong contact. The per-turn engines will pass the
+ * conversation's brand once attribution is wired (lead source, flow,
+ * inbound number); until then they run fail-closed like the sync.
  *
  * No new tenant data: brand names come from the "business:" headings
- * already in the config, and the conversation's brand is matched against
- * the attribution the caller already has (lead source, flow, inbound
- * number / page). A heading that does not mark a brand is unbranded and
- * always included.
+ * already in the config. A heading that does not mark a brand is unbranded
+ * and always included.
+ *
+ * Only `filterBrandSections` and `BRAND_POLICY_GUARD_LINE` are exported:
+ * the rest of this module is an implementation detail, and the repo's
+ * knip-exports ratchet fails CI on any new export whose only caller is a
+ * test (see scripts/knip-exports-ratchet.mjs).
  */
 
 /** A heading that marks a section as belonging to a named brand. */
-export const BRAND_SECTION_HEADING_RE = /\bbusiness\s*:\s*(.+)$/i;
+const BRAND_SECTION_HEADING_RE = /\bbusiness\s*:\s*(\S.*)$/i;
 
 /**
  * Line the prompt carries when the conversation's brand is unknown and
@@ -52,7 +58,7 @@ export const BRAND_SECTION_HEADING_RE = /\bbusiness\s*:\s*(.+)$/i;
 export const BRAND_POLICY_GUARD_LINE =
   "When a customer asks about contract terms, prices, or trial offers, do not state them from memory. Hand the conversation to the owner.";
 
-export type BrandSection = {
+type BrandSection = {
   /** Heading text without the # marks; null for a pre-heading intro block. */
   heading: string | null;
   /** Brand this section belongs to, or null when it is unbranded. */
@@ -74,13 +80,13 @@ const BRAND_MARKER_START_RE = /^<!--\s*[\w-]+-brand:[^>]*:start\s*-->$/;
 /** Any brand-block marker line (start or end), e.g. `<!-- vfm-brand:soul:end -->`. */
 const BRAND_MARKER_RE = /^<!--\s*[\w-]+-brand:[^>]*\s*-->$/;
 
-/** The brand a heading marks, or null when it marks none. Exported for tests. */
-export function brandFromHeading(heading: string | null): string | null {
-  if (!heading) return null;
+/** The brand a heading marks, or null when it marks none. */
+function brandFromHeading(heading: string): string | null {
   const match = BRAND_SECTION_HEADING_RE.exec(heading);
   if (!match) return null;
-  const name = match[1].trim();
-  return name.length > 0 ? name : null;
+  // The capture starts with a non-space char, so the trimmed name is
+  // never empty: a "business:" heading with no name fails the regex.
+  return match[1].trim();
 }
 
 /**
@@ -96,8 +102,7 @@ export function brandFromHeading(heading: string | null): string | null {
  * shared two-business behavior rules, not one brand's policy facts.
  * Mirrors `splitIdentitySections` (src/lib/knowledge-tools/identity-sections.ts).
  */
-export function splitBrandSections(md: string): BrandSection[] {
-  if (md.length === 0) return [];
+function splitBrandSections(md: string): BrandSection[] {
   const lines = md.split("\n");
   const groups: Array<{ heading: string | null; lines: string[] }> = [];
   for (const line of lines) {
@@ -142,27 +147,6 @@ export function splitBrandSections(md: string): BrandSection[] {
   });
 }
 
-/** Unique brand names marked in a markdown document, in first-seen order. */
-export function extractBrandNames(md: string): string[] {
-  const seen = new Set<string>();
-  const names: string[] = [];
-  for (const section of splitBrandSections(md)) {
-    if (section.brand) {
-      const key = section.brand.toLowerCase();
-      if (!seen.has(key)) {
-        seen.add(key);
-        names.push(section.brand);
-      }
-    }
-  }
-  return names;
-}
-
-/** True when the document holds at least one brand-scoped section. */
-export function hasBrandSections(md: string): boolean {
-  return splitBrandSections(md).some((s) => s.brand !== null);
-}
-
 function normalizeBrand(name: string): string {
   return name.trim().toLowerCase();
 }
@@ -189,27 +173,4 @@ export function filterBrandSections(md: string, brand: string | null | undefined
     return normalizeBrand(s.brand) === want;
   });
   return kept.map((s) => s.content).join("\n");
-}
-
-/**
- * Resolve a conversation's brand from the attribution the caller already
- * has (lead source, flow name/id, inbound number, page id, ...), matched
- * against the brand names parsed from the tenant's config.
- *
- * Returns the single brand whose name appears (case-insensitive) in any
- * attribution signal, or null when none matches or more than one does
- * (ambiguous: fail closed to unknown, the policy facts stay withheld).
- */
-export function resolveBrand(
-  attribution: Array<string | null | undefined>,
-  brandNames: string[]
-): string | null {
-  const signals = attribution
-    .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
-    .map((s) => s.toLowerCase());
-  if (signals.length === 0 || brandNames.length === 0) return null;
-  const matches = brandNames.filter((name) =>
-    signals.some((signal) => signal.includes(name.toLowerCase()))
-  );
-  return matches.length === 1 ? matches[0] : null;
 }
