@@ -213,7 +213,11 @@ export function hasLeadContext(vars: Record<string, unknown>): boolean {
 }
 
 const LEAD_TYPE_LINE = /^lead type\s*:/i;
-const ADDRESS_LINE = /^address\s*:/i;
+// An Address line, plain or labeled as heard on the call. The labeled
+// form is a street the call captured when nothing was on file, and the
+// header must still see it as the Address line (so a coarse run address
+// is not added as a second line next to it).
+const ADDRESS_LINE = /^address(?:\s*\(heard on the call\))?\s*:/i;
 const SOURCE_LINE = /^(source|lead source)\s*:/i;
 const STAR_LINE = /^\*{8,}\s*$/;
 
