@@ -121,11 +121,16 @@ export function smsBodyIncompleteReason(body: string): string | null {
  * person, so it checks the words just before the match for a negation.
  * "Will be there" and "arriving" are ambiguous with virtual presence
  * ("on the Zoom call"), so those also check the words around the match
- * for a call context. "Will be there" also needs a time or place cue
- * ("at 3", "tomorrow", "in 20 minutes"): "We'll be there for you
- * whenever you need us" is reassurance, not a visit. A thing as subject
- * ("your proposal is on the way", "the market is heading over $500k")
- * never matches: the subject must be a person.
+ * for a call context. "Will be there", "will be over", and "going to be
+ * there" also need a time or place cue ("at 3", "tomorrow", "in 20
+ * minutes", "today", "there", "to your", "shortly", "soon"): "We'll be
+ * there for you whenever you need us" is reassurance, not a visit.
+ * "Outside" needs an allowed follower (your, the door, the house, the
+ * building, the gate, the front, now, or end of sentence): "outside our
+ * hours" is a schedule, not a visit. "Over budget / the quote / $" is a
+ * cost statement, not a visit. A thing as subject ("your proposal is on
+ * the way", "the market is heading over $500k") never matches: the
+ * subject must be a person.
  *
  * The subject group is built per call: generic person subjects plus the
  * owner and team first names the caller supplies. A bare first name only
@@ -141,6 +146,8 @@ type PresencePattern = {
   virtualAmbiguous?: boolean;
   /** "Will be there" needs a time or place cue in the sentence. */
   needsTimePlaceCue?: boolean;
+  /** "Outside" needs an allowed follower after it (brief 4, fix 3). */
+  outsideFollower?: boolean;
 };
 
 /** Person subjects that need no name list: anyone, the team, a role. */
@@ -181,7 +188,7 @@ const PHYSICAL_PRESENCE_PATTERNS: PresencePattern[] = [
   // person waits outside, so it keeps the negation lookbehind instead.
   { src: "\\b{S}\\b\\s*(is|'s|are|'re|am|'m|will|'ll)\\s+heading over\\b" },
   { src: "\\b{S}\\b\\s*(will|'ll|can|could)\\s+head over\\b(?! heels)" },
-  { src: "\\bwaiting outside\\b", bare: true },
+  { src: "\\bwaiting outside\\b", bare: true, outsideFollower: true },
   {
     src: "\\b{S}\\b\\s*(is|'s|are|'re|am|'m|will be|'ll be|was|were)\\s+on\\s+(the|his|her|their|my|our)\\s+way\\b"
   },
@@ -199,11 +206,16 @@ const PHYSICAL_PRESENCE_PATTERNS: PresencePattern[] = [
   },
   {
     src: "\\b{S}\\b\\s*(am|'m|is|'s|are|'re)\\s+going to be there\\b",
-    virtualAmbiguous: true
+    virtualAmbiguous: true,
+    needsTimePlaceCue: true
   },
-  { src: "\\b{S}\\b\\s*(will|'ll)\\s+be\\s+over\\b" },
   {
-    src: "\\b{S}\\b\\s*(is|'s|are|'re|am|'m)\\s+(waiting\\s+)?outside\\b"
+    src: "\\b{S}\\b\\s*(will|'ll)\\s+be\\s+over\\b",
+    needsTimePlaceCue: true
+  },
+  {
+    src: "\\b{S}\\b\\s*(is|'s|are|'re|am|'m)\\s+(waiting\\s+)?outside\\b",
+    outsideFollower: true
   },
   {
     src: "\\b{S}\\b\\s*(is|'s|are|'re|am|'m|will|'ll|has|have)\\s+(arriving|arrived)\\b",
@@ -221,9 +233,29 @@ const PHYSICAL_PRESENCE_PATTERNS: PresencePattern[] = [
 
 const NEGATION_BEFORE = /\b(not|never|no)\b|n't\b/;
 const VIRTUAL_CONTEXT = /\b(zoom|video call|on the (phone|call)|virtually)\b/;
-/** A time or place cue after "will be there": at a time or place, in N minutes, tomorrow. */
+/**
+ * A time or place cue for "will be there" / "will be over" / "going to
+ * be there": at a time or place, in N minutes, tomorrow, today, there, to
+ * your, shortly, soon (brief 4, fix 4). Checked against the sentence with
+ * the matched span removed, so the "there" in "be there" cannot count as
+ * its own cue.
+ */
 const TIME_PLACE_CUE =
-  /\b(?:at\s+(?:\d|your\s+(?:office|house|place|home)|the\s+(?:office|house|place|home))|in\s+\d+\s+minutes?|tomorrow)/;
+  /\b(?:at\s+(?:\d|your\s+(?:office|house|place|home)|the\s+(?:office|house|place|home))|in\s+\d+\s+minutes?|tomorrow\b|today\b|there\b|to\s+your\b|shortly\b|soon\b)/;
+/**
+ * What may follow "outside" (brief 4, fix 3): your, the door, the house,
+ * the building, the gate, the front, now, or the end of the sentence (a
+ * comma is a clause boundary, so "waiting outside, come to the door"
+ * still counts). "Outside of", "outside our/the (hours, scope, area,
+ * budget)" never count.
+ */
+const OUTSIDE_FOLLOWER =
+  /^\s*(?:[,;]|$|your\b|the\s+(?:door|house|building|gate|front)\b|now\b)/;
+/**
+ * "Over budget / over the quote / over $" is a cost statement, not a
+ * visit (brief 4, fix 4). Checked right after a match ending in "over".
+ */
+const OVER_COST_FOLLOWER = /^\s*(?:budget\b|the\s+quote\b|\$)/;
 const LOOKAROUND_CHARS = 30;
 
 /** Reason a body claims a physical visit, or null when it makes none. */
@@ -239,9 +271,10 @@ export function smsBodyPhysicalPresenceClaim(
   }));
   const sentences = text.split(/[.!?\n]+/).filter((part) => part.trim().length > 0);
   for (const sentence of sentences) {
-    for (const { re, bare, virtualAmbiguous, needsTimePlaceCue } of compiled) {
+    for (const { re, bare, virtualAmbiguous, needsTimePlaceCue, outsideFollower } of compiled) {
       const match = re.exec(sentence);
       if (!match || match.index === undefined) continue;
+      const after = sentence.slice(match.index + match[0].length);
       if (bare) {
         const before = sentence.slice(Math.max(0, match.index - LOOKAROUND_CHARS), match.index);
         if (NEGATION_BEFORE.test(before)) continue;
@@ -253,7 +286,16 @@ export function smsBodyPhysicalPresenceClaim(
         );
         if (VIRTUAL_CONTEXT.test(around)) continue;
       }
-      if (needsTimePlaceCue && !TIME_PLACE_CUE.test(sentence)) continue;
+      // "Over budget / the quote / $" is a cost statement, not a visit.
+      if (/over$/.test(match[0]) && OVER_COST_FOLLOWER.test(after)) continue;
+      if (outsideFollower && !OUTSIDE_FOLLOWER.test(after)) continue;
+      if (needsTimePlaceCue) {
+        // The cue is read from the sentence with the matched span
+        // removed, so the "there" in "be there" cannot count as its own
+        // cue ("We'll be there" alone is reassurance, not a visit).
+        const withoutMatch = `${sentence.slice(0, match.index)} ${after}`;
+        if (!TIME_PLACE_CUE.test(withoutMatch)) continue;
+      }
       return "physical_presence_claim";
     }
   }
@@ -442,13 +484,16 @@ export type GuardedLeadSms = { ok: true; text: string } | { ok: false; reason: s
 /**
  * Map a booking-line status to the guard's booking flag: booked or
  * rescheduled means a visit exists; a missing or canceled booking means
- * none; "unknown" (the booking lookup failed, brief 3 fix 4) means the
- * caller does not know, so the guard fails open instead of refusing a
- * reply on a guess.
+ * none; "unknown" (the booking lookup failed, brief 3 fix 4) and
+ * "unsupported" (the tenant's calendar provider has no booking lookup,
+ * Google / Microsoft / CalDAV, brief 4 fix 1) mean the caller does not
+ * know, so the guard fails open instead of refusing a reply on a guess.
+ * "None" is different: a supported provider ran and found nothing, which
+ * is a known no-booking state, so the guard refuses.
  */
 export function hasUpcomingBookingFromStatus(status: string | null): boolean | undefined {
   if (status === "booked" || status === "rescheduled") return true;
-  if (status === "unknown") return undefined;
+  if (status === "unknown" || status === "unsupported") return undefined;
   return false;
 }
 

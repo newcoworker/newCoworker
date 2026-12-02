@@ -17,7 +17,14 @@
  *                  active future booking replaced it (`rescheduled` on the
  *                  canceled invitee distinguishes "moved it" from "dropped
  *                  it");
- *   - none:        nothing found / not a Calendly tenant / lookup refused.
+ *   - none:        a supported provider ran and found nothing;
+ *   - unsupported: the tenant's calendar provider (Google, Microsoft,
+ *                  CalDAV) has no lookup here, so no booking state is
+ *                  known at all. Callers that refuse on "no booking"
+ *                  must treat this as unknown, not as none (brief 4,
+ *                  fix 1): the lookup never ran, so "none" would be a
+ *                  guess. The line is null, like none, so the preamble
+ *                  is unaffected.
  *
  * The ACTIVE-booking lookup is the shared attendee-bookings adapter
  * (`lookupProviderBookingsForAttendee`, detail mode, one listing,
@@ -88,7 +95,12 @@ export const BOOKING_CONTEXT_BACK_DAYS = 7;
 /** How far ahead an upcoming booking may start and still be reported. */
 export const BOOKING_CONTEXT_HORIZON_DAYS = ATTENDEE_BOOKING_HORIZON_DAYS;
 
-export type ContactBookingStatus = "booked" | "rescheduled" | "canceled" | "none";
+export type ContactBookingStatus =
+  | "booked"
+  | "rescheduled"
+  | "canceled"
+  | "none"
+  | "unsupported";
 
 export type ContactBookingContext = {
   status: ContactBookingStatus;
@@ -225,9 +237,9 @@ function formatBookingStartLocal(startIso: string, timezone: string | null | und
   }
 }
 
-/** The preamble line for each non-none status (exported for the route tests). */
+/** The preamble line for each status that carries one (exported for the route tests). */
 export function bookingContextLine(
-  status: Exclude<ContactBookingStatus, "none">,
+  status: Exclude<ContactBookingStatus, "none" | "unsupported">,
   event: { name: string; startIso: string },
   opts: { rescheduledAway?: boolean; timezone?: string | null; rescheduleUrl?: string | null } = {}
 ): string {
@@ -521,10 +533,26 @@ export async function contactBookingContextForPhone(
         )
       };
     }
+    // Workspace providers (Google, Microsoft, CalDAV) have no lookup in
+    // this module: their bookings are platform-created and already
+    // reachable through the calendar tools, so this scan never runs for
+    // them. Answer "unsupported", not "none": the lookup never ran, so
+    // no booking state is known, and a caller that refuses on "no
+    // booking" must fail open instead of refusing on a guess (brief 4,
+    // fix 1). The line stays null, like none, so the preamble is
+    // unaffected.
+    if (
+      conn.provider === "google" ||
+      conn.provider === "microsoft" ||
+      conn.provider === "caldav"
+    ) {
+      return { status: "unsupported", line: null };
+    }
     // conn.provider is exactly "calendly" past this point: the predicate
     // gate narrowed to the adapter providers and the two listing-based ones
-    // returned above. A future adapter provider fails typecheck in the
-    // precheck's REFUSED_REASON map before it can silently land here.
+    // returned above, and the workspace providers returned above. A future
+    // adapter provider fails typecheck in the precheck's REFUSED_REASON map
+    // before it can silently land here.
     //
     // A business can link SEVERAL Calendly accounts; the texter's booking
     // may live on any of them. Each account is scanned with the shared

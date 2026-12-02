@@ -118,7 +118,8 @@ import { capSmsBody, gsmSafeSmsText, splitTrailingOptOut } from "../_shared/ai_f
 import {
   guardLeadOutboundSms,
   hasUpcomingBookingFromStatus,
-  smsBodyIncompleteReason
+  smsBodyIncompleteReason,
+  smsBodyPhysicalPresenceClaim
 } from "../_shared/sms_outbound_guard.ts";
 import {
   formatTapbackAnswerNote,
@@ -587,29 +588,46 @@ async function fetchStaffMemberTimezone(
  * send-time presence guard: a named visit claim ("Brian is heading over")
  * only counts when the name belongs to the business. A lookup miss
  * returns no names, leaving the guard with its generic person subjects.
+ * The solo owner is often not on the roster, so the business's own
+ * owner_name is read too (brief 4, fix 5): a named visit claim by the
+ * owner is refused when there is no booking, even when no roster row
+ * names them.
  */
 async function fetchTeamFirstNames(
   supabase: SupabaseClient,
   businessId: string
 ): Promise<string[]> {
+  const seen = new Set<string>();
+  const addFirst = (value: unknown): void => {
+    const first =
+      typeof value === "string" ? value.trim().split(/\s+/)[0]?.toLowerCase() : "";
+    if (first) seen.add(first);
+  };
   try {
     const { data, error } = await supabase
       .from("ai_flow_team_members")
       .select("name")
       .eq("business_id", businessId)
       .eq("active", true);
-    if (error || !data) return [];
-    const seen = new Set<string>();
-    for (const row of data as { name?: unknown }[]) {
-      const first =
-        typeof row?.name === "string" ? row.name.trim().split(/\s+/)[0]?.toLowerCase() : "";
-      if (first) seen.add(first);
+    if (!error && data) {
+      for (const row of data as { name?: unknown }[]) addFirst(row?.name);
     }
-    return [...seen];
   } catch (e) {
     console.error("team first names lookup", e);
-    return [];
   }
+  try {
+    const { data, error } = await supabase
+      .from("businesses")
+      .select("owner_name")
+      .eq("id", businessId)
+      .maybeSingle();
+    if (!error && data) {
+      addFirst((data as { owner_name?: unknown }).owner_name);
+    }
+  } catch (e) {
+    console.error("owner name lookup", e);
+  }
+  return [...seen];
 }
 
 /** One texter's booking-status preamble line, plus a per-booking reschedule URL. */
@@ -3976,11 +3994,29 @@ serve(async (req: Request) => {
         hasUpcomingBooking === false
           ? await fetchTeamFirstNames(supabase, job.business_id)
           : undefined;
+      // The model may have booked during this turn
+      // (calendar_book_appointment), so the pre-turn booking read is
+      // stale: when the reply claims a visit and the pre-turn read said
+      // no booking, re-read once before refusing, so the confirmation
+      // of a booking made moments ago is sent (brief 4, fix 2). Gated
+      // on the claim itself, so the common no-booking turn pays no
+      // second round-trip; a re-read that fails leaves the guard off
+      // (undefined). Skipped on cached re-sends, where the guard
+      // already fails open.
+      let effectiveBooking = hasUpcomingBooking;
+      if (
+        effectiveBooking === false &&
+        !cachedResend &&
+        smsBodyPhysicalPresenceClaim(reply, { personNames })
+      ) {
+        const fresh = await fetchContactBookingLine(job.business_id, fromE164, knownZone);
+        effectiveBooking = hasUpcomingBookingFromStatus(fresh.status) ?? null;
+      }
       const guarded = await guardLeadOutboundSms(supabase, {
         businessId: job.business_id,
         toE164: fromE164,
         body: reply,
-        hasUpcomingBooking: hasUpcomingBooking ?? undefined,
+        hasUpcomingBooking: effectiveBooking ?? undefined,
         personNames
       });
       if (!guarded.ok) {
