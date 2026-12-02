@@ -165,10 +165,12 @@ export function zonedWallTimeUtc(
 }
 
 /**
- * The next 9:00 AM in the lead's zone. Before 9:00 AM local that is today;
- * at or after 9:00 AM it is tomorrow. When the target sits inside the
- * one-minute queue lead, it moves a day out, so the sweep never sees a
- * send_at it would refuse.
+ * The next instant a held text may go out in the lead's zone. Before
+ * 9:00 AM local that is today at 9:00 AM, pushed out to now plus the
+ * one-minute queue lead when 9:00 AM is closer than the lead (so 8:59:59
+ * queues 9:00:59 today, not tomorrow 9:00 AM). It stands as long as it is
+ * still before today's 8:00 PM close; once the window is closed the next
+ * open is tomorrow 9:00 AM.
  */
 export function nextQuietOpenMs(timeZone: string, nowMs: number): number {
   const parts = leadLocalParts(timeZone, nowMs);
@@ -177,15 +179,14 @@ export function nextQuietOpenMs(timeZone: string, nowMs: number): number {
     d.setUTCDate(d.getUTCDate() + days);
     return d.toISOString().slice(0, 10);
   };
-  let targetDate = parts.date;
-  if (parts.hour >= MCP_TEXT_QUIET_START_HOUR) targetDate = addDays(parts.date, 1);
-  let target = zonedWallTimeUtc(targetDate, "09:00:00", timeZone).getTime();
-  // Strictly inside the one-minute queue lead moves a day out, matching
-  // schedule_text's too-soon check (a target exactly a minute out is fine).
-  if (!Number.isFinite(target) || target < nowMs + SCHEDULED_SMS_MIN_LEAD_MS) {
-    target = zonedWallTimeUtc(addDays(targetDate, 1), "09:00:00", timeZone).getTime();
-  }
-  return target;
+  const openToday = zonedWallTimeUtc(parts.date, "09:00:00", timeZone).getTime();
+  const closeToday = zonedWallTimeUtc(parts.date, "20:00:00", timeZone).getTime();
+  // The later of today's 9:00 AM and now plus the queue lead: a target
+  // exactly the lead out is fine for the sweep, so only a target inside
+  // the lead is pushed out, and only to now plus the lead.
+  const candidate = Math.max(openToday, nowMs + SCHEDULED_SMS_MIN_LEAD_MS);
+  if (candidate < closeToday) return candidate;
+  return zonedWallTimeUtc(addDays(parts.date, 1), "09:00:00", timeZone).getTime();
 }
 
 /** A clock-time mention, e.g. "10:30 AM" or "2 pm". */
@@ -193,10 +194,17 @@ const TIME_MENTION = /\b\d{1,2}(:\d{2})?\s*(am|pm)\b/i;
 /** Booking-confirmation language. Kept narrow on purpose: a vague text
  * must send, only a confirmation or reminder for a booking is a duplicate. */
 const CONFIRMATION_WORDS =
-  /\b(confirm|confirmation|confirmed|confirming|reminder|remind|appointment|booking|booked|scheduled|rescheduled)\b|see you|looking forward/i;
+  /\b(confirm|confirmation|confirmed|confirming|reminder|remind|appointment|booking|booked|scheduled)\b|see you|looking forward/i;
+/** Reschedule, change, or cancel wording: the text carries a new time the
+ * reminder flow does not know about, so it is never a reminder duplicate. */
+const RESCHEDULE_WORDS =
+  /\b(moved|rescheduled|changed|cancelled|canceled)\b|\bnew time\b/i;
 
 export function looksLikeBookingConfirmation(text: string): boolean {
   const body = text.toLowerCase();
+  // A reschedule, change, or cancel is new information, never a duplicate
+  // of the reminder the flow will send for the old time.
+  if (RESCHEDULE_WORDS.test(body)) return false;
   if (CONFIRMATION_WORDS.test(body)) return true;
   // A bare time plus a call or visit word is a confirmation in practice
   // ("your call is at 10:30 AM"), while a time alone is not.
@@ -280,7 +288,15 @@ export async function decideMcpTextQuiet(args: {
       const horizonMs = nowMs + MCP_TEXT_DUPLICATE_BOOKING_HORIZON_HOURS * 60 * 60 * 1000;
       const upcoming = bookings.filter((b) => {
         const startMs = Date.parse(b.startIso);
-        return Number.isFinite(startMs) && startMs > nowMs && startMs <= horizonMs;
+        // Only a reminder that has not gone out yet is a duplicate: the
+        // reminder goes out leadMinutes before the start, so the start must
+        // still be more than the lead away. A booking whose reminder already
+        // went out leaves the MCP text as the only reminder, so it sends.
+        return (
+          Number.isFinite(startMs) &&
+          startMs - leadMinutes * 60 * 1000 > nowMs &&
+          startMs <= horizonMs
+        );
       });
       if (upcoming.length > 0) {
         const soonest = upcoming[0];
