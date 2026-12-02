@@ -390,7 +390,9 @@ describe("composeIntakeLeadSms", () => {
     expect(text).not.toContain("Dave");
     expect(text).toContain("Name: Javier");
     expect(text).toContain("Callback: +15551112222");
-    expect(text).toContain("Address: 123 Main St");
+    // Nothing is on file, so the captured street is labeled as heard on
+    // the call (it is speech, not the file address).
+    expect(text).toContain("Address (heard on the call): 123 Main St");
     expect(text).toContain("Timeframe: 3 months");
     // The transfer partner's line is labeled as such, never as the callback.
     expect(text).toContain("Transferred via: +14155550109");
@@ -535,8 +537,58 @@ describe("composeIntakeLeadSms", () => {
       runVars: { lead_type: "seller", lead_address: "99 Other Road" }
     });
     const addresses = text.split("\n").filter((line) => /^address\s*:/i.test(line));
-    expect(addresses).toEqual(["Address: 72 Farnsworth Drive, Mesa AZ 85209"]);
+    // The file address wins over the captured street: one Address line, and
+    // it is the one on file, not the one parsed from speech.
+    expect(addresses).toEqual(["Address: 99 Other Road"]);
     expect(text).toContain("Lead type: Seller");
+  });
+
+  it("prefers the file address over a garbled captured address (Stanislaw Kopec)", () => {
+    // The referral has 4155 North Lomond, Mesa on file; the call captured
+    // the garbled "4155 North Loma Mesa" from speech. The alert must show
+    // the file address, never the transcript one.
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Stanislaw Kopec", address: "4155 North Loma Mesa" },
+      transcript: "",
+      maxChars: 3000,
+      runVars: { lead_type: "seller", lead_address: "4155 North Lomond, Mesa" }
+    });
+    expect(text).toContain("Address: 4155 North Lomond, Mesa");
+    expect(text).not.toContain("4155 North Loma Mesa");
+  });
+
+  it("prefers the briefing street over a garbled captured address on outbound", () => {
+    // Outbound: the referral briefing carries the file street and the call
+    // captured a garbled version of it. The briefing is the referral on
+    // file, so it wins over the speech address.
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Jim Deluca", address: "4821 E Calle Venturo" },
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      flowContextNote:
+        "Jim Deluca, 4821 E Calle Ventura, Phoenix, AZ 85018, seller via RealEstateAgents.com.",
+      // The briefing is the referral on file, so its street is in runVars
+      // (the structured source of truth); the flowContextNote is only the
+      // rendered string. Without the runVars address the captured garble
+      // has nothing on file to lose to.
+      runVars: { lead_type: "seller", lead_address: "4821 E Calle Ventura, Phoenix, AZ 85018" }
+    });
+    expect(text).toContain("Address: 4821 E Calle Ventura, Phoenix, AZ 85018");
+    expect(text).not.toContain("4821 E Calle Venturo");
+  });
+
+  it("labels a captured address as heard on the call when nothing is on file", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Sam", address: "123 Main St" },
+      transcript: "",
+      maxChars: 3000
+    });
+    const addresses = text.split("\n").filter((line) => /address/i.test(line));
+    expect(addresses).toEqual(["Address (heard on the call): 123 Main St"]);
   });
 
   it("upgrades a coarse captured address when the run has a street", () => {
@@ -1218,6 +1270,22 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     });
     expect(text).toContain("Address: 99 N Other St, Phoenix, AZ 85018");
     expect(text).not.toContain("Address: 4821 E Calle Ventura");
+  });
+
+  it("keeps a heard-on-the-call street over the briefing street", () => {
+    // Outbound, captured street, briefing street, no runVars address: the
+    // capture outranks the briefing, so the briefing street must not
+    // replace the heard-on-the-call line, and there is exactly one Address
+    // line. (NCPO fix brief, PR #2397: replaceCoarseAddressLine missed the
+    // labeled form, so it inserted a second Address line next to it.)
+    const text = composeIntakeLeadSms({
+      ...base,
+      lead: { name: "Sam", address: "123 Main St" },
+      flowContextNote: "Sam, 456 Oak Ave, Phoenix, AZ 85018, seller via RealEstateAgents.com."
+    });
+    const addresses = text.split("\n").filter((line) => /address/i.test(line));
+    expect(addresses).toEqual(["Address (heard on the call): 123 Main St"]);
+    expect(text).not.toContain("Address: 456 Oak Ave");
   });
 
   it("does not invent an address from a briefing with no street in it", () => {
