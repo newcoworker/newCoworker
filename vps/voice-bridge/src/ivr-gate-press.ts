@@ -41,6 +41,51 @@ export const IVR_REFALLBACK_MS = 9000;
  */
 export const IVR_MAX_ACCEPT_PRESSES = 5;
 
+/**
+ * Snapshot the caller-turn count at the moment an accept press lands, so
+ * the owner summary can later tell whether the partner kept talking after
+ * the press (the only observable sign it accepted the claim).
+ *
+ * Two rules, both load-bearing:
+ *
+ * 1) Count a non-empty pending turn as pre-press speech. The model usually
+ * presses while the partner's claim prompt ("press 1 to accept") is still
+ * being transcribed, and completedTurns() excludes the in-flight turn. A
+ * snapshot of the completed count alone would let that prompt turn closing
+ * pass the snapshot though the partner said nothing more, and the summary
+ * would claim "Claim confirmed: yes" when the outcome is unknown.
+ *
+ * 2) Read the MONOTONIC completed count, never the kept array's length.
+ * The log caps what it keeps at 20 turns, so with 20 or more stored at
+ * press time a length could never exceed the snapshot, and a partner who
+ * did continue would read as "unclear" forever.
+ */
+export function snapshotCallerTurnsAtPress(args: {
+  /** Monotonic completed-turn count, never the capped array length. */
+  completedCount: number;
+  /** The utterance still being transcribed, or "" when none is in flight. */
+  pendingTurn: string;
+}): number {
+  return args.completedCount + (args.pendingTurn.trim() ? 1 : 0);
+}
+
+/**
+ * Whether the partner kept talking after the accept press: true only when
+ * a turn that began after the press completes. A pending turn that was
+ * already in flight at press time closing does not count (the snapshot
+ * already includes it); neither does speech with no press behind it.
+ */
+export function partnerContinuedAfterPress(args: {
+  /** How many Telnyx-OK accept presses have landed this call. */
+  acceptPressCount: number;
+  /** Monotonic completed-turn count, never the capped array length. */
+  completedCount: number;
+  /** The snapshot taken at the most recent successful accept press. */
+  turnsAtLastPress: number;
+}): boolean {
+  return args.acceptPressCount > 0 && args.completedCount > args.turnsAtLastPress;
+}
+
 export function decideIvrPress(args: {
   ended: boolean;
   hasDtmf: boolean;

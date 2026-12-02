@@ -68,6 +68,8 @@ import { liveTranscriptionConfig } from "./asr-language-hints.js";
 import { createBookingSlotLog } from "./booking-slot-log.js";
 import {
   decideIvrPress,
+  partnerContinuedAfterPress,
+  snapshotCallerTurnsAtPress,
   IVR_REFALLBACK_MS,
   type IvrPressSource
 } from "./ivr-gate-press.js";
@@ -1523,10 +1525,15 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // the authored digit would send the WRONG key into the menu.
   let lastOkAcceptDigits: string | null = null;
   let ivrRefallbackArmed = false;
-  // Completed caller turns at the most recent successful accept press. The
-  // partner accepting the claim is observable only as caller speech AFTER
-  // the press: the announcement asks for the digit and then stops, so a
-  // turn that completes past this count means the partner proceeded.
+  // Monotonic completed caller turns at the most recent successful accept
+  // press, plus one when a turn was still being transcribed at press time.
+  // The partner accepting the claim is observable only as caller speech
+  // AFTER the press: the announcement asks for the digit and then stops, so
+  // a turn that completes past this count means the partner proceeded. The
+  // pending turn counts as pre-press speech (the model usually presses
+  // while the claim prompt is still being transcribed), and the count is
+  // monotonic because the kept array caps at 20 turns and its length would
+  // stall there. See snapshotCallerTurnsAtPress.
   let callerTurnsAtLastPress = 0;
 
   /** The opening line, shared so no cue can quote a different one. */
@@ -1641,7 +1648,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       acceptPressCount += 1;
       lastAcceptPressAtMs = Date.now();
       lastOkAcceptDigits = digits;
-      callerTurnsAtLastPress = callerSpeech.completedTurns().length;
+      callerTurnsAtLastPress = snapshotCallerTurnsAtPress({
+        completedCount: callerSpeech.completedCount(),
+        pendingTurn: callerSpeech.pendingTurn()
+      });
       console.log("gemini-bridge: accept digit pressed", {
         callControlId: opts.callControlId,
         digits,
@@ -3551,9 +3561,11 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     getIvrGateOutcome: () => ({
       armed: Boolean(ivrGate),
       pressed: acceptPressCount > 0,
-      partnerContinued:
-        acceptPressCount > 0 &&
-        callerSpeech.completedTurns().length > callerTurnsAtLastPress
+      partnerContinued: partnerContinuedAfterPress({
+        acceptPressCount,
+        completedCount: callerSpeech.completedCount(),
+        turnsAtLastPress: callerTurnsAtLastPress
+      })
     })
   };
 }
