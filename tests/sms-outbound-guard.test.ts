@@ -604,6 +604,11 @@ describe("smsBodyPhysicalPresenceClaim", () => {
     "I'm outside the building.",
     "I'm outside.",
     "He is waiting outside the door.",
+    // "Right now" after outside is a visit claim too (brief 6): "right"
+    // is just an intensifier before "now".
+    "I'm outside right now",
+    "We're outside right now",
+    "I'm outside right now, come to the door.",
     // "Will be over" / "going to be there" with a time or place cue
     // (brief 4, fix 4): at, in N minutes, tomorrow, today, there, to
     // your, shortly, soon.
@@ -656,6 +661,8 @@ describe("smsBodyPhysicalPresenceClaim", () => {
     // "Outside" with a rejected follower (brief 4, fix 3): outside of,
     // outside our/the (hours, scope, area, budget) is not a visit.
     "We're outside our hours today, email us instead.",
+    "We're outside our business hours today.",
+    "We're outside the service area.",
     "That's outside of scope for this visit.",
     "We're outside our budget for this quarter.",
     "I'm outside the area, call me when you're ready.",

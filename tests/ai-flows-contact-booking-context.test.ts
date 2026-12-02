@@ -573,9 +573,12 @@ describe("contactBookingContextForPhone", () => {
     expect(out.status).toBe("unknown");
   });
 
-  it("a refused active listing still runs the canceled scan", async () => {
-    // Brief 5: the refused active listing must not skip the canceled scan;
-    // a canceled match found there is a determined state and wins.
+  it("a refused active listing still runs the canceled scan, but the answer is unknown", async () => {
+    // Brief 6: the refused active listing must not skip the canceled scan,
+    // but a canceled match found there is NOT a determined state: the
+    // upcoming bookings were never listed, so a canceled match cannot
+    // prove there is no upcoming visit. The scan still runs (the canceled
+    // listing is still requested); the answer is unknown, not canceled.
     const request = vi.fn(async (_b: string, _c: unknown, config: Cfg) => {
       if (config.endpoint === "/scheduled_events") {
         if (config.params?.status === "active") return null; // refused
@@ -595,7 +598,32 @@ describe("contactBookingContextForPhone", () => {
       deps({ request }),
       fakeDb([CONTACT_ROW])
     );
+    expect(out.status).toBe("unknown");
+    expect(out.line).toBeNull();
+    const cancelCall = request.mock.calls.find(
+      (c) =>
+        (c[2] as Cfg).endpoint === "/scheduled_events" &&
+        (c[2] as Cfg).params?.status === "canceled"
+    );
+    expect(cancelCall).toBeDefined();
+  });
+
+  it("a canceled match with a clean active listing still gives canceled", async () => {
+    // Brief 6: only an undetermined active listing demotes a canceled
+    // match to unknown; when every active listing was determined, the
+    // canceled match still wins.
+    const request = calendlyFake(
+      { active: [], canceled: [event("EC1", PAST)] },
+      { EC1: [{ status: "canceled", email: "tim@trustyourtalent.ca" }] }
+    );
+    const out = await contactBookingContextForPhone(
+      BIZ,
+      PHONE,
+      deps({ request }),
+      fakeDb([CONTACT_ROW])
+    );
     expect(out.status).toBe("canceled");
+    expect(out.line).toContain("has not rebooked");
   });
 
   it("answers unknown when one account's user URI cannot be resolved, even if another scans clean", async () => {

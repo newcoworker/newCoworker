@@ -68,3 +68,34 @@ describe("presence guard: fetchTeamFirstNames also reads the owner name (brief 4
     expect(fn).toContain("owner_name");
   });
 });
+
+describe("presence guard: fetchContactBookingLine answers unknown on success-shaped misses (brief 6)", () => {
+  // fetchContactBookingLine is Deno-side, so these pins read the source
+  // like the brief 4 pins above. Both malformed cases flow through the
+  // same status fallback: a body that fails to parse leaves payload null
+  // (status undefined), and a parsed body with no data.status leaves
+  // status undefined too. Either way the answer must be "unknown", the
+  // same as thrown fetches and non-OK responses: hasUpcomingBookingFromStatus
+  // maps null to false (known no-booking), which would let the guard refuse
+  // a real in-person appointment as a phantom visit.
+  const fn = () =>
+    sliceBetween(
+      WORKER,
+      "async function fetchContactBookingLine(",
+      "\n/**\n * CONNECTED MAILBOXES line"
+    );
+
+  it("a 200 whose body fails to parse answers unknown", () => {
+    const body = fn();
+    expect(body).toContain("res.json().catch(() => null)");
+    expect(body).toContain(
+      'status: typeof status === "string" && status.trim() ? status.trim() : "unknown"'
+    );
+  });
+
+  it("a 200 with no data.status answers unknown", () => {
+    expect(fn()).toContain(
+      'status: typeof status === "string" && status.trim() ? status.trim() : "unknown"'
+    );
+  });
+});
