@@ -67,7 +67,16 @@ export const CALL_REASON = {
    * Telnyx 10010: the number has no valid LRN. Permanent. The step does
    * not retry, and later steps in the flow still run.
    */
-  NUMBER_NOT_REACHABLE: "number_not_reachable"
+  NUMBER_NOT_REACHABLE: "number_not_reachable",
+  /**
+   * The AI reached a live person who is not the contact (a wrong number).
+   * Permanent for this number: the contact is flagged unreachable with
+   * this reason, later dials skip it, and the owner is asked for a
+   * correct number. Rides an "answered" outcome on purpose: a person did
+   * pick up, and a ladder that stops on "answered" must not re-dial a
+   * stranger because the reason was missing.
+   */
+  WRONG_NUMBER: "wrong_number"
 } as const;
 
 export type CallOutcomeReason = (typeof CALL_REASON)[keyof typeof CALL_REASON];
@@ -105,6 +114,7 @@ export function callOutcomeLabel(
     return "could not call: all phone lines were busy";
   }
   if (reason === CALL_REASON.NUMBER_NOT_REACHABLE) return "number not reachable";
+  if (reason === CALL_REASON.WRONG_NUMBER) return "reached the wrong person";
   switch (outcome) {
     case "transferred":
       return "connected you live";

@@ -85,30 +85,108 @@ export async function callerSpokeOnCall(
   const sleep =
     opts.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
   try {
-    const transcript = await readTranscriptRow(supabase, callControlId);
-    if (!transcript) return null;
-    const turns = await readCallerTurns(supabase, transcript.id);
+    const turns = await readSettledCallerTurns(supabase, callControlId, sleep);
     if (turns === null) return null;
-    if (hasCallerSpeech(turns)) return true;
-    if (transcript.status === "completed") return false;
-    if (transcript.status === "errored") return null;
-    if (transcript.status !== "in_progress") return null;
-    for (let attempt = 0; attempt < TRANSCRIPT_SETTLE_READS; attempt++) {
-      await sleep(TRANSCRIPT_SETTLE_DELAY_MS);
-      const settled = await readTranscriptRow(supabase, callControlId);
-      if (!settled) return null;
-      if (settled.status === "completed") {
-        const settledTurns = await readCallerTurns(supabase, settled.id);
-        if (settledTurns === null) return null;
-        return hasCallerSpeech(settledTurns);
-      }
-      if (settled.status === "errored") return null;
-    }
-    return null;
+    return hasCallerSpeech(turns);
   } catch (e) {
     console.error("call_outcome: caller spoke check threw", e);
     return null;
   }
+}
+
+/**
+ * Phrases a live person uses to say the call reached the wrong household.
+ * Matched against CALLER turns only: the AI's own script never says them,
+ * and a machine greeting cannot. Deliberately narrow: "wrong time" and
+ * "wrong address" are not wrong numbers, and "stop calling me" is a
+ * do-not-contact request, not a wrong number. A bare "you have the wrong"
+ * is left out on purpose: "you have the wrong address" would match it.
+ */
+const WRONG_PERSON_PATTERNS: RegExp[] = [
+  /\bwrong number\b/,
+  /\bwrong person\b/,
+  /\bwrong name\b/,
+  /\byou called the wrong (number|person|name)\b/,
+  /\bnot the right person\b/,
+  /\bnot the person (you'?re|you are) (looking for|trying to reach)\b/,
+  /\bno one (here )?by that name\b/,
+  /\bnobody (here )?by that name\b/,
+  /\b(is not|isn'?t) (his|her|their|my|our) (number|phone)\b/,
+  /\bnot my number\b/
+];
+
+/** True when one line of caller speech says this is the wrong number. */
+function isWrongPersonText(text: string): boolean {
+  // iOS Smart Punctuation sends U+2019. The patterns are written with a
+  // straight apostrophe, so a curly one used to miss "isn't his number".
+  const normalized = text
+    .toLowerCase()
+    .replace(/[\u2018\u2019\u201B\u2032]/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized) return false;
+  return WRONG_PERSON_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+/** True when any caller turn says this is the wrong number. */
+function callerSaidWrongPerson(turns: Array<{ content?: string | null }>): boolean {
+  return turns.some((turn) => isWrongPersonText(turn.content ?? ""));
+}
+
+/**
+ * True when the caller said on this leg that the call reached the wrong
+ * person. Null when the transcript cannot be read (missing row, failed
+ * read, still in progress after the settle reads): unknown, never a
+ * wrong number, so a racing hangup can never flag a good number. Shares
+ * the settle read with callerSpokeOnCall: a wrong-person statement needs
+ * caller speech, and the same finalized turns decide both.
+ */
+export async function wrongPersonOnCall(
+  supabase: AnyClient,
+  callControlId: string,
+  opts: { sleep?: (ms: number) => Promise<void> } = {}
+): Promise<boolean | null> {
+  const sleep =
+    opts.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+  try {
+    const turns = await readSettledCallerTurns(supabase, callControlId, sleep);
+    if (turns === null) return null;
+    return callerSaidWrongPerson(turns);
+  } catch (e) {
+    console.error("call_outcome: wrong person check threw", e);
+    return null;
+  }
+}
+
+/**
+ * The caller turns for a call, settled the same way callerSpokeOnCall
+ * always has: a completed row's turns decide, an errored row is unknown,
+ * an in_progress row is re-read a few times and unknown if it never
+ * settles. Null when the row is missing or a read fails.
+ */
+async function readSettledCallerTurns(
+  supabase: AnyClient,
+  callControlId: string,
+  sleep: (ms: number) => Promise<void>
+): Promise<Array<{ content?: string | null }> | null> {
+  const transcript = await readTranscriptRow(supabase, callControlId);
+  if (!transcript) return null;
+  const turns = await readCallerTurns(supabase, transcript.id);
+  if (turns === null) return null;
+  if (hasCallerSpeech(turns)) return turns;
+  if (transcript.status === "completed") return turns;
+  if (transcript.status === "errored") return null;
+  if (transcript.status !== "in_progress") return null;
+  for (let attempt = 0; attempt < TRANSCRIPT_SETTLE_READS; attempt++) {
+    await sleep(TRANSCRIPT_SETTLE_DELAY_MS);
+    const settled = await readTranscriptRow(supabase, callControlId);
+    if (!settled) return null;
+    if (settled.status === "completed") {
+      return await readCallerTurns(supabase, settled.id);
+    }
+    if (settled.status === "errored") return null;
+  }
+  return null;
 }
 
 /** How many times to re-read an in_progress transcript row before giving up. */

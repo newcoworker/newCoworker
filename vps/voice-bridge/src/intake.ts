@@ -107,6 +107,16 @@ export const HOME_VALUE_LINE =
   "HOME VALUE OR COMPS QUESTION: If they ask what the home would sell for, what it is worth, or for comparable sales, do not invent a price and never quote a portal estimate as if it were a verified valuation. Say honestly that you do not have a verified valuation on this call, ask for the property address if you do not have it yet, and record the question in `capture_lead` notes as a valuation or comps request, with the address, so the team can follow up with real comps. Promise a callback from the team about it, never a number.";
 
 /**
+ * What you say when the person who picked up is not the person you asked
+ * for. Never promise that the team will reach out: a wrong number is not
+ * a lead to follow up with. Apologize briefly and end the call. (Ray
+ * Gonzales, Nov 20 2026: the AI promised "the team will reach out" to the
+ * wrong person, then dialed the same number again.)
+ */
+export const WRONG_PERSON_LINE =
+  "If the person says this is the wrong number, or that they are not the person you asked for, apologize briefly, do not promise that the team will reach out or any follow-up, and end the call politely.";
+
+/**
  * Recognize a bridged leg that reached a machine instead of the seller.
  *
  * Names the carrier signatures verbatim ("is not available", "please record
@@ -520,6 +530,13 @@ export function intakeSystemInstruction(
         ? `When you have what you need (or they're not interested), thank them for their time and wrap up politely.`
         : `When you have what you need, let them know someone from ${businessName} will call them back shortly about their home, thank them, and wrap up.`
     );
+  }
+  // A wrong number is not a lead to nurture, and only a call WE placed
+  // can reach one: an inbound caller is the lead themself. The platform
+  // flags the number from the transcript at call end; this line keeps the
+  // AI from promising the stranger a follow-up in the meantime.
+  if (outboundCall || transfer) {
+    lines.push(WRONG_PERSON_LINE);
   }
   // An unknown address must stay unknown: the model fills the gap with a
   // placeholder ("the area") when nothing tells it otherwise, and the owner
