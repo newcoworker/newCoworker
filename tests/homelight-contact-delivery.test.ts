@@ -1,0 +1,358 @@
+import { describe, expect, it } from "vitest";
+import { reminderText } from "../supabase/functions/_shared/ai_flows/offer_reminders";
+import {
+  HOMELIGHT_CONTACT_DETAILS_ALTERNATES,
+  HOMELIGHT_CONTACT_EMAIL_FIELDS,
+  HOMELIGHT_CONTACT_MISSING_VAR,
+  HOMELIGHT_CONTACT_RETRY_STARTED_VAR,
+  HOMELIGHT_LATE_DETAILS_SENT_VAR,
+  contactBrowseRequest,
+  findHomeLightMailboxConnectionId,
+  homeLightClaimConfirmed,
+  homeLightContactEmailLookbackMinutes,
+  homeLightContactEmailSubject,
+  homeLightLateDetailsReady,
+  homeLightListRowStreet,
+  homeLightReminderClaimLine,
+  isHomeLightContactBrowseActions,
+  isHomeLightContactEmailSubject,
+  lateHomeLightDetailsText,
+  orderHomeLightContactMessages,
+  reconcileHomeLightPendingContact,
+  referralDetailUrl,
+  referralRowTarget
+} from "../supabase/functions/_shared/ai_flows/homelight_contact_retry";
+import { leadNoticeVar, TEAM_PHONE_SLOT } from "../supabase/functions/_shared/ai_flows/referral_identity";
+
+/**
+ * Joseph King, run 6a736349, Dec 1 2026. Synthetic contact values only;
+ * never the real phone or email from the run. The run vars as at 4:37 PM:
+ * lead_first_name Joseph, lead_name "Joseph K.", referral_id 15619266,
+ * claim_mode call, claim_state "claim message sent", lead_address "Mesa, AZ",
+ * lead_phone and lead_email "none".
+ */
+const JOSEPH_VARS = {
+  lead_first_name: "Joseph",
+  lead_name: "Joseph K.",
+  referral_id: "15619266",
+  claim_mode: "call",
+  claim_state: "claim message sent",
+  lead_address: "Mesa, AZ",
+  lead_phone: "none",
+  lead_email: "none"
+};
+
+const JOSEPH_CONTACT = {
+  lead_phone: "+14805550199",
+  lead_email: "joseph.king@example.com",
+  lead_address: "1234 E Main St, Mesa, AZ 85205"
+};
+
+/** The referralId URL returns the Referrals list page: the Joseph King row
+ * with the street visible, and "Contact Details" nowhere in the page. */
+const LIST_PAGE_TEXT = [
+  "Referrals",
+  "Joseph King",
+  "1234 E Main St",
+  "Mesa, AZ 85205",
+  "$357,500",
+  "Selling",
+  "Contact referral",
+  "Patrick Dobbs",
+  "5678 W Oak Ave",
+  "Phoenix, AZ 85001",
+  "$425,000"
+].join("\n");
+
+const ROW = {
+  kind: "click_selector",
+  target: referralRowTarget("Joseph")
+};
+const NAV = {
+  kind: "click_selector",
+  target: 'nav[data-test="navbar"] a[href="/referrals"]'
+};
+const DETAILS = { kind: "click_text", target: "Contact Details" };
+
+/** 4:32 PM notification email: no contact in it. */
+const NOTIFICATION_EMAIL = {
+  id: "notif-432",
+  subject: "New referral from HomeLight",
+  from: "platform-support@homelight.com",
+  bodyText:
+    "Joseph K. Selling for $357,500 Mesa, AZ. A new referral is waiting. Contact referral.",
+  receivedAt: "2026-12-01T23:32:00.000Z"
+};
+
+/** 4:36 PM contact email: the phone, email, and street. */
+const CONTACT_EMAIL = {
+  id: "contact-436",
+  subject: "Contact information for Joseph King",
+  from: "HomeLight Support <platform-support@homelight.com>",
+  bodyText:
+    "Client Details\n" +
+    "Name: Joseph King\n" +
+    "Phone: +14805550199\n" +
+    "Email: joseph.king@example.com\n" +
+    "Address: 1234 E Main St, Mesa, AZ 85205\n" +
+    "Claimed By Amy Laidlaw",
+  receivedAt: "2026-12-01T23:36:00.000Z"
+};
+
+/** A second notification, newer than the contact email. The contact email
+ * must still win: the subject, not the clock, picks it. */
+const LATER_NOTIFICATION_EMAIL = {
+  id: "notif-440",
+  subject: "New referral from HomeLight",
+  from: "platform-support@homelight.com",
+  bodyText: "Joseph K. Selling for $357,500 Mesa, AZ. Contact referral.",
+  receivedAt: "2026-12-01T23:40:00.000Z"
+};
+
+describe("HomeLight contact delivery: portal retry keeps the row open", () => {
+  it("attempts 1 and later click the referrals row before Contact Details", () => {
+    const later = contactBrowseRequest({
+      url: "https://hmlt.co/example",
+      actions: [NAV, ROW, DETAILS],
+      attempt: 1,
+      referralId: "15619266",
+      firstName: "Joseph"
+    });
+    expect(later.url).toBe(referralDetailUrl("15619266"));
+    expect(later.actions.map((action) => action.target)).toEqual([ROW.target, DETAILS.target]);
+    expect(later.actions[1]?.alternateTargets).toEqual(HOMELIGHT_CONTACT_DETAILS_ALTERNATES);
+    expect(HOMELIGHT_CONTACT_DETAILS_ALTERNATES).toEqual(["Copy Contact Info", "Contact card"]);
+  });
+
+  it("adds the row click when the step has none, using the lead first name", () => {
+    const later = contactBrowseRequest({
+      url: "https://hmlt.co/example",
+      actions: [DETAILS],
+      attempt: 2,
+      referralId: "15619266",
+      firstName: "Joseph"
+    });
+    expect(later.actions.map((action) => action.target)).toEqual([
+      referralRowTarget("Joseph"),
+      DETAILS.target
+    ]);
+    expect(later.actions[1]?.alternateTargets).toEqual(HOMELIGHT_CONTACT_DETAILS_ALTERNATES);
+  });
+
+  it("adds the Contact Details click when the step has only the row", () => {
+    const later = contactBrowseRequest({
+      url: "https://hmlt.co/example",
+      actions: [NAV, ROW],
+      attempt: 1,
+      referralId: "15619266",
+      firstName: "Joseph"
+    });
+    expect(later.actions.map((action) => action.kind)).toEqual([
+      "click_selector",
+      "click_text"
+    ]);
+    expect(later.actions[1]?.target).toBe("Contact Details");
+    expect(later.actions[1]?.alternateTargets).toEqual(HOMELIGHT_CONTACT_DETAILS_ALTERNATES);
+  });
+
+  it("a list row street fills lead_address", () => {
+    expect(homeLightListRowStreet(LIST_PAGE_TEXT, "Joseph")).toBe("1234 E Main St");
+    expect(homeLightListRowStreet(LIST_PAGE_TEXT, "Patrick")).toBe("5678 W Oak Ave");
+    expect(homeLightListRowStreet(LIST_PAGE_TEXT, "Nobody")).toBe("");
+    expect(homeLightListRowStreet(LIST_PAGE_TEXT, "")).toBe("");
+    expect(homeLightListRowStreet("Referrals\nNo rows here\n", "Joseph")).toBe("");
+    expect(
+      homeLightListRowStreet("Joseph King\nMesa, AZ 85205\n$357,500\n", "Joseph")
+    ).toBe("");
+  });
+
+  it("recognizes the contact browse shape for the row-street scan", () => {
+    expect(isHomeLightContactBrowseActions([ROW, DETAILS])).toBe(true);
+    expect(isHomeLightContactBrowseActions([DETAILS])).toBe(false);
+    expect(isHomeLightContactBrowseActions([NAV, DETAILS])).toBe(false);
+    expect(isHomeLightContactBrowseActions([])).toBe(false);
+  });
+});
+
+describe("HomeLight contact delivery: the email retry reads the contact email", () => {
+  it("prefers the contact email even when a notification is newer", () => {
+    expect(homeLightContactEmailSubject("Joseph")).toBe("Contact information for Joseph");
+    expect(isHomeLightContactEmailSubject("Contact information for Joseph King", "Joseph")).toBe(
+      true
+    );
+    expect(isHomeLightContactEmailSubject("Contact information for Patrick Dobbs", "Joseph")).toBe(
+      false
+    );
+    expect(isHomeLightContactEmailSubject("New referral from HomeLight", "Joseph")).toBe(false);
+    const ordered = orderHomeLightContactMessages(
+      [NOTIFICATION_EMAIL, CONTACT_EMAIL, LATER_NOTIFICATION_EMAIL],
+      "Joseph"
+    );
+    expect(ordered.map((m) => m.id)).toEqual([
+      "contact-436",
+      "notif-440",
+      "notif-432"
+    ]);
+  });
+
+  it("the contact email completes the contact and the notification does not", () => {
+    // The notification email has no phone, email, or street: extracting
+    // from it leaves the contact incomplete, so the retry must move on.
+    expect(
+      orderHomeLightContactMessages([NOTIFICATION_EMAIL, CONTACT_EMAIL], "Joseph")[0]?.id
+    ).toBe("contact-436");
+  });
+
+  it("the engine field descriptions are written for the contact email", () => {
+    const names = HOMELIGHT_CONTACT_EMAIL_FIELDS.map((field) => field.name);
+    expect(names).toEqual(["lead_phone", "lead_email", "lead_address"]);
+    for (const field of HOMELIGHT_CONTACT_EMAIL_FIELDS) {
+      expect(field.description).toContain("Client Details");
+      expect(field.description).toContain("Contact information");
+      expect(field.description).not.toContain("usually has no phone");
+      expect(field.description).not.toContain("usually has no email");
+    }
+  });
+
+  it("the lookback covers the retry window from its start", () => {
+    // Attempt 0 at 4:37 PM, no window yet: the floor covers the 4:32 alert.
+    expect(homeLightContactEmailLookbackMinutes(Date.parse("2026-12-01T23:37:00.000Z"), null)).toBe(
+      10
+    );
+    // 5:09 PM, window opened 4:37 PM: 32 minutes back plus the buffer.
+    expect(
+      homeLightContactEmailLookbackMinutes(
+        Date.parse("2026-12-01T23:37:00.000Z") + 32 * 60_000,
+        Date.parse("2026-12-01T23:37:00.000Z")
+      )
+    ).toBe(42);
+  });
+
+  it("finds the tenant mailbox connection from the flow definition", () => {
+    expect(
+      findHomeLightMailboxConnectionId({
+        steps: [
+          { type: "browse_action", actions: [] },
+          {
+            id: "email_now",
+            type: "email_extract",
+            connectionId: "9ddd5344-14f2-46df-a89d-dddc2d50e944",
+            fields: [{ name: "lead_phone" }]
+          }
+        ]
+      })
+    ).toBe("9ddd5344-14f2-46df-a89d-dddc2d50e944");
+    expect(findHomeLightMailboxConnectionId({ steps: [] })).toBeNull();
+    expect(findHomeLightMailboxConnectionId(null)).toBeNull();
+  });
+});
+
+describe("HomeLight contact delivery: late details still get delivered", () => {
+  it("the 5:09 offer and reminders say pending, not none", () => {
+    const offer =
+      "HomeLight lead for Joseph K. is ready.\n" +
+      "Phone: none\n" +
+      "Email: none\n" +
+      "Address: Mesa, AZ";
+    const missing = { ...JOSEPH_VARS, [HOMELIGHT_CONTACT_MISSING_VAR]: "yes" };
+    expect(reconcileHomeLightPendingContact(offer, missing)).toBe(
+      "HomeLight lead for Joseph K. is ready.\n" +
+        "Phone: pending from HomeLight\n" +
+        "Email: pending from HomeLight\n" +
+        "Address: Mesa, AZ"
+    );
+    // A bare "none" with no label is a recipient, not a contact field.
+    expect(reconcileHomeLightPendingContact("To: none\nPhone: none", missing)).toBe(
+      "To: none\nPhone: pending from HomeLight"
+    );
+    // While the retry is still running, the same rewrite applies.
+    const retrying = {
+      ...JOSEPH_VARS,
+      [HOMELIGHT_CONTACT_RETRY_STARTED_VAR]: "2026-12-01T23:37:00.000Z"
+    };
+    expect(reconcileHomeLightPendingContact(offer, retrying)).toContain(
+      "Phone: pending from HomeLight"
+    );
+    // Outside a missing or retrying HomeLight run, nothing changes.
+    expect(reconcileHomeLightPendingContact(offer, JOSEPH_VARS)).toBe(offer);
+    expect(reconcileHomeLightPendingContact(offer, null)).toBe(offer);
+    // An Address that is itself none also says pending.
+    expect(
+      reconcileHomeLightPendingContact("Address: none", missing)
+    ).toBe("Address: pending from HomeLight");
+  });
+
+  it("reminders say the lead is still unclaimed and the HomeLight claim is confirmed", () => {
+    expect(homeLightClaimConfirmed(JOSEPH_VARS)).toBe(true);
+    expect(homeLightClaimConfirmed({ ...JOSEPH_VARS, claim_state: "" })).toBe(false);
+    expect(homeLightReminderClaimLine(JOSEPH_VARS)).toBe("HomeLight claim confirmed.");
+    expect(homeLightReminderClaimLine({ ...JOSEPH_VARS, claim_state: "" })).toBe("");
+    const details = [
+      "Phone: pending from HomeLight",
+      "Email: pending from HomeLight",
+      "Address: Mesa, AZ",
+      homeLightReminderClaimLine(JOSEPH_VARS)
+    ]
+      .filter(Boolean)
+      .join("\n");
+    const text = reminderText({
+      leadLabel: "Joseph K.",
+      leadPhone: "",
+      round: 1,
+      rounds: 3,
+      intervalMinutes: 20,
+      ownerLabel: "Amy",
+      details,
+      claimHint: "Reply 1 to claim it."
+    });
+    expect(text).toContain("is *still unclaimed*");
+    expect(text).toContain("HomeLight claim confirmed.");
+    expect(text).toContain("pending from HomeLight");
+    expect(text).not.toContain("Phone: none");
+    expect(text).not.toContain("Email: none");
+  });
+
+  it("the late details text names the contact once it arrives", () => {
+    const vars = {
+      ...JOSEPH_VARS,
+      ...JOSEPH_CONTACT,
+      leadUrl: "https://agent.homelight.com/referrals/page/1?referralId=15619266"
+    };
+    expect(lateHomeLightDetailsText(vars)).toBe(
+      "HomeLight contact details for Joseph are in: Phone +14805550199, " +
+        "Email joseph.king@example.com, Address 1234 E Main St, Mesa, AZ 85205, " +
+        "Portal https://agent.homelight.com/referrals/page/1?referralId=15619266"
+    );
+    const noPortal = { ...vars, leadUrl: "" };
+    expect(lateHomeLightDetailsText(noPortal)).not.toContain("Portal");
+  });
+
+  it("the late delivery fires once per run, and never after a claim notice", () => {
+    const missingComplete = {
+      ...JOSEPH_VARS,
+      ...JOSEPH_CONTACT,
+      [HOMELIGHT_CONTACT_MISSING_VAR]: "yes"
+    };
+    expect(homeLightLateDetailsReady(missingComplete)).toBe(true);
+    // Still incomplete at 5:09: nothing to deliver yet.
+    expect(homeLightLateDetailsReady({ ...JOSEPH_VARS, [HOMELIGHT_CONTACT_MISSING_VAR]: "yes" })).toBe(
+      false
+    );
+    // No missing flag: the normal details texts already ran.
+    expect(homeLightLateDetailsReady({ ...JOSEPH_VARS, ...JOSEPH_CONTACT })).toBe(false);
+    // Already sent once: never again.
+    expect(
+      homeLightLateDetailsReady({
+        ...missingComplete,
+        [HOMELIGHT_LATE_DETAILS_SENT_VAR]: "hl_late_details_team"
+      })
+    ).toBe(false);
+    // A teammate already got the phone through a claim notice: skip.
+    expect(
+      homeLightLateDetailsReady({
+        ...missingComplete,
+        [leadNoticeVar(TEAM_PHONE_SLOT)]: "route_to_team"
+      })
+    ).toBe(false);
+  });
+});
