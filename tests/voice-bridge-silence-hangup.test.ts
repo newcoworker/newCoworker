@@ -355,14 +355,121 @@ describe("silence hangup rechecks after the onSilenceHangup await", () => {
     expect(beforeExecute).toContain("silenceHangupAborted(atMs)");
   });
 
-  it("the recheck covers ended, paused, speech since the fire, and a live clock", () => {
+  it("the recheck covers teardown, paused, speech since the fire, and a live clock", () => {
+    // NCPO fix brief, PR #2388 (silence timer vs Live drop): the recheck
+    // used to treat `ended` as abort, which made a Live drop mid-wait
+    // swallow the hangup. It keys off teardown now, so a dropped Live
+    // session still hangs up while a teardown during the await still aborts.
     const helperAt = BRIDGE_SRC.indexOf("function silenceHangupAborted(");
     expect(helperAt).toBeGreaterThan(-1);
-    const helper = BRIDGE_SRC.slice(helperAt, helperAt + 800);
-    expect(helper).toContain("ended");
+    const endAt = BRIDGE_SRC.indexOf(
+      "return silenceTracker.msUntilHangup(Date.now()) > 0;",
+      helperAt
+    );
+    expect(endAt).toBeGreaterThan(helperAt);
+    const helper = BRIDGE_SRC.slice(helperAt, endAt);
+    expect(helper).toContain("tornDown");
+    expect(helper).not.toContain("ended");
     expect(helper).toContain("isPaused()");
     expect(helper).toContain("lastCallerSpeechAtMs()");
     expect(helper).toContain("msUntilHangup(Date.now())");
+  });
+});
+
+describe("silence hangup survives a Live session drop", () => {
+  it("a Live close mid-wait still reaches the hangup after 30 s of silence", () => {
+    // NCPO fix brief, PR #2388: the silence timer is standalone on purpose
+    // so it can still hang up the Telnyx leg if the Gemini Live session
+    // drops. Live onclose sets ended = true and clears only the shared
+    // timers, so the silence timer stays armed, but its callback started
+    // with if (ended) return;. That made it a no-op in exactly the
+    // Live-drop case it is documented to cover, leaving the caller on a
+    // silent line. Hand case: arm the timer, fire Live onclose, advance
+    // 30 s, hangup.execute runs once with reason silence.
+    const timerAt = BRIDGE_SRC.indexOf("silenceTimer = setTimeout(() => {");
+    expect(timerAt).toBeGreaterThan(-1);
+    const guardAt = BRIDGE_SRC.indexOf("const atMs = Date.now();", timerAt);
+    expect(guardAt).toBeGreaterThan(timerAt);
+    const entry = BRIDGE_SRC.slice(timerAt, guardAt);
+    expect(entry).not.toContain("if (ended) return;");
+    expect(entry).toContain("tornDown");
+    // After the guard the callback still reaches all three steps in order.
+    const onSilenceAt = BRIDGE_SRC.indexOf(
+      "await opts.onSilenceHangup?.({ atMs })",
+      guardAt
+    );
+    expect(onSilenceAt).toBeGreaterThan(guardAt);
+    const executeAt = BRIDGE_SRC.indexOf(
+      'opts.hangup.execute({ reason: "silence" })',
+      onSilenceAt
+    );
+    expect(executeAt).toBeGreaterThan(onSilenceAt);
+    const between = BRIDGE_SRC.slice(onSilenceAt, executeAt);
+    expect(between).toContain("silenceHangupAborted(atMs)");
+    // And onclose leaves the standalone timer armed: it sets ended and
+    // clears only the shared timers, never the silence timer.
+    const closeAt = BRIDGE_SRC.indexOf("onclose: (e?: CloseEvent) => {");
+    expect(closeAt).toBeGreaterThan(-1);
+    const finalizeAt = BRIDGE_SRC.indexOf(
+      "void transcriptRecorder.finalize();",
+      closeAt
+    );
+    expect(finalizeAt).toBeGreaterThan(closeAt);
+    const closeSlice = BRIDGE_SRC.slice(closeAt, finalizeAt);
+    expect(closeSlice).toContain("ended = true;");
+    expect(closeSlice).toContain("clearTimers();");
+    expect(closeSlice).not.toContain("silenceTimer");
+  });
+
+  it("the recheck does not treat a dropped Live session as abort", () => {
+    // The recheck helper returned true when ended, so even a callback that
+    // survived the entry guard would abort after the onSilenceHangup await
+    // whenever Live had dropped. It must key off teardown instead.
+    const helperAt = BRIDGE_SRC.indexOf("function silenceHangupAborted(");
+    expect(helperAt).toBeGreaterThan(-1);
+    const endAt = BRIDGE_SRC.indexOf(
+      "return silenceTracker.msUntilHangup(Date.now()) > 0;",
+      helperAt
+    );
+    expect(endAt).toBeGreaterThan(helperAt);
+    const helper = BRIDGE_SRC.slice(helperAt, endAt);
+    expect(helper).not.toContain("ended");
+    expect(helper).toContain("tornDown");
+    expect(helper).toContain("isPaused()");
+    expect(helper).toContain("lastCallerSpeechAtMs()");
+  });
+
+  it("a normal teardown still cancels the timer", () => {
+    // The teardown-only guard must not leave a timer pending once the leg
+    // is torn down: teardown sets the tornDown flag and clears the
+    // standalone timer, so a late fire after teardown is a no-op.
+    const teardownAt = BRIDGE_SRC.indexOf("const teardown = async () => {");
+    expect(teardownAt).toBeGreaterThan(-1);
+    const tornDownAt = BRIDGE_SRC.indexOf("tornDown = true;", teardownAt);
+    expect(tornDownAt).toBeGreaterThan(teardownAt);
+    const clearAt = BRIDGE_SRC.indexOf(
+      "clearTimeout(silenceTimer);",
+      teardownAt
+    );
+    expect(clearAt).toBeGreaterThan(teardownAt);
+    expect(BRIDGE_SRC.slice(teardownAt, clearAt)).toContain("tornDown = true;");
+    expect(BRIDGE_SRC.slice(teardownAt, clearAt + 60)).toContain(
+      "silenceTimer = null;"
+    );
+  });
+
+  it("the arm comment names the teardown guard, not the ended guard", () => {
+    // The armSilenceTimer comment used to say the ended guard makes a late
+    // fire a no-op, which is the bug: a Live drop is not a teardown.
+    const commentAt = BRIDGE_SRC.indexOf(
+      "SILENCE HANGUP. Arms (or re-arms) the standalone silence timer"
+    );
+    expect(commentAt).toBeGreaterThan(-1);
+    const fnAt = BRIDGE_SRC.indexOf("function armSilenceTimer(): void {", commentAt);
+    expect(fnAt).toBeGreaterThan(commentAt);
+    const comment = BRIDGE_SRC.slice(commentAt, fnAt);
+    expect(comment).not.toContain("the `ended` guard makes a late fire a no-op");
+    expect(comment).toContain("tornDown");
   });
 });
 
