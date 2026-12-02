@@ -41,19 +41,35 @@ function snippet(text: string, max = 80): string {
   return oneLine.length > max ? `${oneLine.slice(0, max)}...` : oneLine;
 }
 
+/**
+ * Daily / interval wording shared by the schedule channel and the
+ * outbound voice arm (an outbound voice trigger carries the same
+ * auto-dial schedule shape: daily time + timezone with optional
+ * daysOfWeek, or everyMinutes). Interval first, then the daily time
+ * with its zone and days.
+ */
+function describeSchedule(trigger: {
+  everyMinutes?: number;
+  time?: string;
+  timezone?: string;
+  daysOfWeek?: number[];
+}): string {
+  if (trigger.everyMinutes !== undefined) {
+    return `Every ${trigger.everyMinutes} minutes.`;
+  }
+  const time = trigger.time ? formatHhmm(trigger.time) : "";
+  const zone = trigger.timezone ?? "";
+  const days = trigger.daysOfWeek?.map((d) => DAY_NAMES[d]).join(", ");
+  return `Daily at ${time}${zone ? ` ${zone}` : ""}${days ? ` (${days})` : ""}.`;
+}
+
 function describeTrigger(definition: AiFlowDefinition): string {
   const trigger = definition.trigger;
   switch (trigger.channel) {
     case "manual":
       return "Manual only (Run now button).";
     case "schedule": {
-      if (trigger.everyMinutes !== undefined) {
-        return `Every ${trigger.everyMinutes} minutes.`;
-      }
-      const time = trigger.time ? formatHhmm(trigger.time) : "";
-      const zone = trigger.timezone ?? "";
-      const days = trigger.daysOfWeek?.map((d) => DAY_NAMES[d]).join(", ");
-      return `Daily at ${time}${zone ? ` ${zone}` : ""}${days ? ` (${days})` : ""}.`;
+      return describeSchedule(trigger);
     }
     case "sms":
       return "When a text message arrives.";
@@ -65,10 +81,18 @@ function describeTrigger(definition: AiFlowDefinition): string {
       return "When a webhook POST arrives.";
     case "calendar":
       return "When a calendar event matches.";
-    case "voice":
-      return trigger.direction === "outbound"
-        ? "When an outbound call is placed."
-        : "When a call comes in.";
+    case "voice": {
+      if (trigger.direction === "outbound") {
+        if (
+          trigger.everyMinutes !== undefined ||
+          (trigger.time !== undefined && trigger.timezone !== undefined)
+        ) {
+          return describeSchedule(trigger);
+        }
+        return "When an outbound call is placed.";
+      }
+      return "When a call comes in.";
+    }
     case "contact_created":
       return "When a new contact is added.";
     case "tag_changed":
