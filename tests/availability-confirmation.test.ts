@@ -294,6 +294,27 @@ describe("availability confirmation guard", () => {
     ]);
   });
 
+  it("drops compact hours-range clocks before matching (fix brief 5)", () => {
+    // The linear-time rewrite of the range arm required a space before
+    // the meridiem, so compact clocks ("9am to 5pm") were no longer
+    // blanked and a 9 AM booking could back a wrong 2 PM again. Every
+    // range form must leave only the asserted 2 PM clock.
+    const variants = [
+      "We're open 9am to 5pm, see you tomorrow at 2pm.",
+      "We're open 9AM to 5PM, see you tomorrow at 2pm.",
+      "We're open from 9am to 5pm, see you tomorrow at 2pm.",
+      "We're open 9:00am to 5:00pm, see you tomorrow at 2pm.",
+      "We're open 9 to 5, see you tomorrow at 2pm.",
+      "We're open 9 AM to 5 PM, see you tomorrow at 2pm."
+    ];
+    for (const reply of variants) {
+      const parsed = assertedBookingInstants(reply, "America/New_York", NOW);
+      expect(parsed.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+        "2026-10-27T18:00:00.000Z"
+      ]);
+    }
+  });
+
   it("groups asserted instants by sentence (fix brief 4)", () => {
     // Each asserted sentence keeps its own clocks, so the guard can
     // require every sentence to pass instead of letting one matching
