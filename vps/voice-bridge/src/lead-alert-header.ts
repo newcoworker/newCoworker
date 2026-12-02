@@ -23,7 +23,17 @@ const SENTINELS = new Set([
   // address, a city, a type, or a source, so it counts as missing
   // everywhere a sentinel does.
   "the area",
-  "in the area"
+  "in the area",
+  // NCPO fix brief 16 (Dec 2): more filler phrasings for the same gap,
+  // all generic location words the model uses when it has no city.
+  "nearby",
+  "around your neighborhood",
+  "your area",
+  "around here",
+  "your neighborhood",
+  "the neighborhood",
+  "this area",
+  "that area"
 ]);
 
 const LEAD_TYPE_KEYS = [
