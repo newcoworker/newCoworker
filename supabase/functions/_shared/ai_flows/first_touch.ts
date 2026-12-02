@@ -57,10 +57,45 @@ export function firstTouchGateApplies(
   return FIRST_TOUCH_COLD_OUTREACH_CHANNELS.includes(trigger.channel);
 }
 
+/**
+ * A send_sms step's recipient fields, enough to tell a lead text from an
+ * internal one. Structural (not the FlowStep type) so this module stays
+ * import-free. `replyToGroup` is carried because a group send is
+ * lead-facing (it goes to the lead's group), not internal.
+ */
+export type FirstTouchSmsStep = {
+  type?: unknown;
+  toAgentName?: unknown;
+  toAgentNameVar?: unknown;
+  toRef?: { source?: unknown } | null | undefined;
+  ownerFacing?: unknown;
+  replyToGroup?: unknown;
+};
+
+/**
+ * Whether a send_sms step is a lead-facing text: the step's own recipient
+ * is the lead, not a teammate, an employee ref, or an owner-facing alert.
+ * Mirrors the gate's own internal-send exemption in runStep (ai-flow-worker),
+ * so a done internal step never counts as the run's first touch on the
+ * lead. A replyToGroup send is lead-facing (it goes to the lead's group),
+ * and a toRef contact is a normal 1:1 lead recipient; only an employee
+ * ref is internal. The dynamic roster-phone case is not detectable from
+ * the step (the planner resolves it to a plain phone), so it reads as a
+ * lead text; that only ever counts a touch, never sends one early.
+ */
+export function isLeadFacingSmsStep(step: FirstTouchSmsStep): boolean {
+  if (step.type !== "send_sms") return false;
+  if (step.toAgentName || step.toAgentNameVar) return false;
+  if (step.toRef?.source === "employee") return false;
+  if (step.ownerFacing === true) return false;
+  return true;
+}
+
 export async function runHasFirstTouch(
   db: FirstTouchSupabase,
   runId: string,
-  kind: "send_sms" | "place_ai_call"
+  kind: "send_sms" | "place_ai_call",
+  leadFacingSmsStepIndexes?: ReadonlySet<number>
 ): Promise<boolean> {
   try {
     const { data: stepRows, error: stepErr } = await db

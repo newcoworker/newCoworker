@@ -21,6 +21,7 @@ import {
 } from "../supabase/functions/_shared/ai_flows/quiet_hours";
 import {
   firstTouchGateApplies,
+  isLeadFacingSmsStep,
   runHasFirstTouch,
   type FirstTouchSupabase
 } from "../supabase/functions/_shared/ai_flows/first_touch";
@@ -106,7 +107,7 @@ describe("runHasFirstTouch", () => {
   it("text and call are separate firsts: a sent text does not consume the first call", async () => {
     const db = fakeDb(
       [{ run_id: RUN, step_type: "send_sms", status: "done" }],
-      [{ run_id: RUN }]
+      [{ run_id: RUN, source: "ai_flow" }]
     );
     expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(true);
     expect(await runHasFirstTouch(db, RUN, "place_ai_call")).toBe(false);
@@ -128,7 +129,7 @@ describe("runHasFirstTouch", () => {
   });
 
   it("an sms_outbound_log row proves a text went out even with no done step row", async () => {
-    const db = fakeDb([], [{ run_id: RUN }]);
+    const db = fakeDb([], [{ run_id: RUN, source: "ai_flow" }]);
     expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(true);
     expect(await runHasFirstTouch(db, RUN, "place_ai_call")).toBe(false);
   });
@@ -136,7 +137,7 @@ describe("runHasFirstTouch", () => {
   it("only rows for this run count", async () => {
     const db = fakeDb(
       [{ run_id: "run-2", step_type: "send_sms", status: "done" }],
-      [{ run_id: "run-2" }]
+      [{ run_id: "run-2", source: "ai_flow" }]
     );
     expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(false);
   });
@@ -195,6 +196,105 @@ describe("runHasFirstTouch", () => {
     // errors; the `smsErr` return keeps the gate on.
     const db = errorDb("sms");
     expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(false);
+  });
+
+  it("an owner_notify log row alone does not count: the gate still holds the lead's cold text", async () => {
+    // The owner alert (notify_owner) logs a row for the run before the
+    // lead's send_sms step runs. That row must not count as the lead's
+    // first touch, or the 9-8 gate is skipped and the cold first text
+    // goes out at 1 AM, the Kyle/Joanne bug this PR fixes. With no touch
+    // found the gate holds the 11 PM cold text to 9 AM (pinned by the
+    // 11 PM window test below).
+    const db = fakeDb([], [{ run_id: RUN, source: "owner_notify" }]);
+    expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(false);
+  });
+
+  it("an agent_offer log row alone does not count", async () => {
+    const db = fakeDb([], [{ run_id: RUN, source: "agent_offer" }]);
+    expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(false);
+  });
+
+  it("an ai_flow log row does count", async () => {
+    const db = fakeDb([], [{ run_id: RUN, source: "ai_flow" }]);
+    expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(true);
+  });
+
+  it("a done teammate send_sms step row does not count as the lead's first touch", async () => {
+    // A done send_sms step to a teammate is staff traffic, not a touch
+    // on the lead. The step row carries only step_index, so the caller
+    // passes the lead-facing indexes from the flow definition; index 2
+    // is not in the lead-facing set {0}.
+    const db = fakeDb(
+      [{ run_id: RUN, step_type: "send_sms", status: "done", step_index: 2 }],
+      []
+    );
+    expect(await runHasFirstTouch(db, RUN, "send_sms", new Set([0]))).toBe(false);
+  });
+
+  it("a done lead send_sms step row does count", async () => {
+    const db = fakeDb(
+      [{ run_id: RUN, step_type: "send_sms", status: "done", step_index: 0 }],
+      []
+    );
+    expect(await runHasFirstTouch(db, RUN, "send_sms", new Set([0]))).toBe(true);
+  });
+
+  it("a done send_sms step row without a step_index does not count", async () => {
+    // A row that cannot be matched to a step definition cannot prove a
+    // lead touch; the gate stays on rather than skipping on a guess.
+    const db = fakeDb(
+      [{ run_id: RUN, step_type: "send_sms", status: "done" }],
+      []
+    );
+    expect(await runHasFirstTouch(db, RUN, "send_sms", new Set([0]))).toBe(false);
+  });
+
+  it("a teammate step before a lead step still finds the lead touch", async () => {
+    // The lookup reads every done row, not just the first: a teammate
+    // text at index 2 must not hide a lead text at index 0.
+    const db = fakeDb(
+      [
+        { run_id: RUN, step_type: "send_sms", status: "done", step_index: 2 },
+        { run_id: RUN, step_type: "send_sms", status: "done", step_index: 0 }
+      ],
+      []
+    );
+    expect(await runHasFirstTouch(db, RUN, "send_sms", new Set([0]))).toBe(true);
+  });
+});
+
+describe("isLeadFacingSmsStep", () => {
+  it("a plain send_sms to the lead is lead-facing", () => {
+    expect(isLeadFacingSmsStep({ type: "send_sms" })).toBe(true);
+  });
+
+  it("a send_sms to a named teammate is not lead-facing", () => {
+    expect(isLeadFacingSmsStep({ type: "send_sms", toAgentName: "Maya" })).toBe(false);
+  });
+
+  it("a send_sms to a dynamic teammate var is not lead-facing", () => {
+    expect(isLeadFacingSmsStep({ type: "send_sms", toAgentNameVar: "agent_name" })).toBe(false);
+  });
+
+  it("a send_sms to an employee ref is not lead-facing", () => {
+    expect(isLeadFacingSmsStep({ type: "send_sms", toRef: { source: "employee" } })).toBe(false);
+  });
+
+  it("a send_sms to a saved contact ref is lead-facing", () => {
+    expect(isLeadFacingSmsStep({ type: "send_sms", toRef: { source: "contact" } })).toBe(true);
+  });
+
+  it("an owner-facing send_sms is not lead-facing", () => {
+    expect(isLeadFacingSmsStep({ type: "send_sms", ownerFacing: true })).toBe(false);
+  });
+
+  it("a replyToGroup send_sms is lead-facing", () => {
+    expect(isLeadFacingSmsStep({ type: "send_sms", replyToGroup: true })).toBe(true);
+  });
+
+  it("a non-sms step is not a lead-facing text", () => {
+    expect(isLeadFacingSmsStep({ type: "place_ai_call" })).toBe(false);
+    expect(isLeadFacingSmsStep({ type: "wait" })).toBe(false);
   });
 });
 
@@ -340,5 +440,22 @@ describe("runStep first-touch gate wiring", () => {
     // skip the gate.
     expect(block).toContain("toAgentName");
     expect(block).toContain("ownerFacing");
+  });
+
+  it("the gate counts only lead-facing send_sms steps as a first touch", () => {
+    const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    // The worker passes the run's lead-facing send_sms step indexes (from
+    // the flow definition) into the lookup, so a done teammate text does
+    // not consume the lead's first text.
+    expect(worker).toContain(
+      "runHasFirstTouch(supabase, run.id, step.type, scope.leadFacingSmsStepIndexes)"
+    );
+    expect(worker).toContain("isLeadFacingSmsStep");
+    // executeRun computes the set once from the flattened steps, before
+    // the step loop runs.
+    const flat = worker.indexOf("flattenSteps(def.steps)");
+    expect(flat).toBeGreaterThan(-1);
+    const set = worker.indexOf("leadFacingSmsStepIndexes", flat);
+    expect(set).toBeGreaterThan(-1);
   });
 });
