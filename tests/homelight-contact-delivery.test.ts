@@ -17,6 +17,7 @@ import {
   isHomeLightContactBrowseActions,
   isHomeLightContactEmailSubject,
   lateHomeLightDetailsText,
+  looksLikeStreetLine,
   orderHomeLightContactMessages,
   reconcileHomeLightPendingContact,
   referralDetailUrl,
@@ -354,5 +355,173 @@ describe("HomeLight contact delivery: late details still get delivered", () => {
         [leadNoticeVar(TEAM_PHONE_SLOT)]: "route_to_team"
       })
     ).toBe(false);
+  });
+});
+
+describe("HomeLight contact delivery: coverage for the late-delivery helpers", () => {
+  it("referralRowTarget returns empty for a missing or blank first name", () => {
+    expect(referralRowTarget(null)).toBe("");
+    expect(referralRowTarget(undefined)).toBe("");
+    expect(referralRowTarget("")).toBe("");
+    expect(referralRowTarget("   ")).toBe("");
+    expect(referralRowTarget("Joseph")).toBe(
+      '[data-test="referralsList-row"]:has([data-test="referralsList-rowClientName"]:has-text("Joseph"))'
+    );
+  });
+
+  it("isHomeLightContactBrowseActions takes no actions as no browse", () => {
+    expect(isHomeLightContactBrowseActions(null)).toBe(false);
+    expect(isHomeLightContactBrowseActions(undefined)).toBe(false);
+  });
+
+  it("looksLikeStreetLine takes a street, not a price, a ZIP, or a city", () => {
+    expect(looksLikeStreetLine(null)).toBe(false);
+    expect(looksLikeStreetLine(undefined)).toBe(false);
+    expect(looksLikeStreetLine("")).toBe(false);
+    expect(looksLikeStreetLine("someone@example.com")).toBe(false);
+    expect(looksLikeStreetLine("$357,500")).toBe(false);
+    expect(looksLikeStreetLine("85205 AZ")).toBe(false);
+    expect(looksLikeStreetLine("12345-6789 AZ")).toBe(false);
+    expect(looksLikeStreetLine("Mesa, AZ 85205")).toBe(false);
+    expect(looksLikeStreetLine("1234 E Main St")).toBe(true);
+    expect(looksLikeStreetLine("1234 E Main St, Mesa, AZ 85205")).toBe(true);
+  });
+
+  it("homeLightListRowStreet takes no name or page as no street", () => {
+    expect(homeLightListRowStreet(null, "Joseph")).toBe("");
+    expect(homeLightListRowStreet(undefined, "Joseph")).toBe("");
+    expect(homeLightListRowStreet(LIST_PAGE_TEXT, null)).toBe("");
+    expect(homeLightListRowStreet(LIST_PAGE_TEXT, undefined)).toBe("");
+    expect(homeLightListRowStreet(LIST_PAGE_TEXT, "")).toBe("");
+    // A line that repeats the name stops the scan: the street after it is
+    // another lead's row, not this lead's.
+    expect(
+      homeLightListRowStreet("Referrals\nJoseph King\nJoseph King\n1234 E Main St\n", "Joseph")
+    ).toBe("");
+    // A ZIP-and-state line is not a street; the real street after it still wins.
+    expect(
+      homeLightListRowStreet("Referrals\nJoseph King\n85205 AZ\n1234 E Main St\n", "Joseph")
+    ).toBe("1234 E Main St");
+  });
+
+  it("findHomeLightMailboxConnectionId takes the first email step and skips the rest", () => {
+    expect(
+      findHomeLightMailboxConnectionId({
+        steps: [
+          { type: "email_extract", connectionId: "first" },
+          { type: "email_extract", connectionId: "second" }
+        ]
+      })
+    ).toBe("first");
+    expect(findHomeLightMailboxConnectionId({ steps: [{ type: "email_extract" }] })).toBeNull();
+    expect(
+      findHomeLightMailboxConnectionId({ steps: [{ type: "email_extract", connectionId: "  " }] })
+    ).toBeNull();
+    expect(
+      findHomeLightMailboxConnectionId({
+        steps: [{ type: "email_extract", connectionId: 42 as unknown as string }]
+      })
+    ).toBeNull();
+  });
+
+  it("homeLightContactEmailSubject takes no first name as the bare subject", () => {
+    expect(homeLightContactEmailSubject(null)).toBe("Contact information for");
+    expect(homeLightContactEmailSubject(undefined)).toBe("Contact information for");
+    expect(homeLightContactEmailSubject("")).toBe("Contact information for");
+    expect(homeLightContactEmailSubject("   ")).toBe("Contact information for");
+    expect(homeLightContactEmailSubject("Joseph")).toBe("Contact information for Joseph");
+  });
+
+  it("isHomeLightContactEmailSubject takes no subject or name as not the contact email", () => {
+    expect(isHomeLightContactEmailSubject(null, "Joseph")).toBe(false);
+    expect(isHomeLightContactEmailSubject(undefined, "Joseph")).toBe(false);
+    expect(isHomeLightContactEmailSubject("Contact information for Joseph", null)).toBe(false);
+    expect(isHomeLightContactEmailSubject("Contact information for Joseph", undefined)).toBe(false);
+    expect(isHomeLightContactEmailSubject("Contact information for Joseph", "")).toBe(false);
+    expect(isHomeLightContactEmailSubject(undefined, undefined)).toBe(false);
+  });
+
+  it("orderHomeLightContactMessages puts a dateless or undated message last", () => {
+    const noDate = {
+      id: "nodate",
+      subject: "Contact information for Joseph",
+      from: "platform-support@homelight.com",
+      bodyText: "Client Details"
+    };
+    const badDate = {
+      id: "baddate",
+      subject: "Contact information for Joseph",
+      from: "platform-support@homelight.com",
+      bodyText: "Client Details",
+      receivedAt: "not-a-date"
+    };
+    const ordered = orderHomeLightContactMessages([noDate, CONTACT_EMAIL, badDate], "Joseph");
+    // Both are contact emails by subject; the dated one sorts first, the
+    // dateless and undated ones sort last (their time is -Infinity).
+    expect(ordered.map((m) => m.id)).toEqual(["contact-436", "nodate", "baddate"]);
+  });
+
+  it("reconcileHomeLightPendingContact takes a missing or empty text as empty", () => {
+    const missing = { ...JOSEPH_VARS, [HOMELIGHT_CONTACT_MISSING_VAR]: "yes" };
+    expect(reconcileHomeLightPendingContact(null, missing)).toBe("");
+    expect(reconcileHomeLightPendingContact(undefined, missing)).toBe("");
+    expect(reconcileHomeLightPendingContact("", missing)).toBe("");
+    expect(reconcileHomeLightPendingContact(null, null)).toBe("");
+  });
+
+  it("lateHomeLightDetailsText takes no vars or portal as the bare text", () => {
+    expect(lateHomeLightDetailsText(null)).toBe(
+      "HomeLight contact details for  are in: Phone , Email , Address "
+    );
+    expect(lateHomeLightDetailsText(undefined)).toBe(
+      "HomeLight contact details for  are in: Phone , Email , Address "
+    );
+    expect(lateHomeLightDetailsText({})).toBe(
+      "HomeLight contact details for  are in: Phone , Email , Address "
+    );
+    const noPortal = { ...JOSEPH_VARS, ...JOSEPH_CONTACT };
+    expect(lateHomeLightDetailsText(noPortal)).not.toContain("Portal");
+    expect(lateHomeLightDetailsText(noPortal)).toContain(
+      "HomeLight contact details for Joseph are in:"
+    );
+  });
+
+  it("homeLightLateDetailsReady takes no vars as not ready", () => {
+    expect(homeLightLateDetailsReady(null)).toBe(false);
+    expect(homeLightLateDetailsReady(undefined)).toBe(false);
+  });
+
+  it("contactBrowseRequest takes no first name as no row, and reorders a late row", () => {
+    // No first name: the row target is empty, so no row is added.
+    const noName = contactBrowseRequest({
+      url: "https://hmlt.co/example",
+      actions: [DETAILS],
+      attempt: 1,
+      referralId: "15619266",
+      firstName: ""
+    });
+    expect(noName.actions.map((action) => action.target)).toEqual([DETAILS.target]);
+    // No details action to insert before: the row is pushed, then the
+    // details click is appended after it.
+    const noDetails = contactBrowseRequest({
+      url: "https://hmlt.co/example",
+      actions: [NAV],
+      attempt: 1,
+      referralId: "15619266",
+      firstName: "Joseph"
+    });
+    expect(noDetails.actions.map((action) => action.target)).toEqual([
+      referralRowTarget("Joseph"),
+      DETAILS.target
+    ]);
+    // Row after details: the row moves before Contact Details.
+    const lateRow = contactBrowseRequest({
+      url: "https://hmlt.co/example",
+      actions: [DETAILS, ROW],
+      attempt: 1,
+      referralId: "15619266",
+      firstName: "Joseph"
+    });
+    expect(lateRow.actions.map((action) => action.target)).toEqual([ROW.target, DETAILS.target]);
   });
 });

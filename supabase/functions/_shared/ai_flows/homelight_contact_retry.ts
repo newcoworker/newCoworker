@@ -133,7 +133,7 @@ export function isHomeLightContactBrowseActions(
  * ZIP and state, or a city alone is not. A 5-digit house number must stay,
  * so only a trailing ZIP is stripped.
  */
-function looksLikeStreetLine(line: string | null | undefined): boolean {
+export function looksLikeStreetLine(line: string | null | undefined): boolean {
   const trimmed = String(line ?? "").trim();
   if (!trimmed || trimmed.includes("@") || trimmed.startsWith("$")) return false;
   if (/^\d{5}(?:-\d{4})?\s+[A-Za-z]{2}$/.test(trimmed)) return false;
