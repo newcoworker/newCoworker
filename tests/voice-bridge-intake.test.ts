@@ -1230,6 +1230,37 @@ describe("composeIntakeLeadSms: AI-first claim callback", () => {
     expect(text).toContain("Transferred via: +14159851909");
     expect(text).toContain("Name: Joseph K");
   });
+
+  it("keeps the lead block and live-transfer header when the seller spoke after the press", () => {
+    // The gate was armed and the AI pressed 1, but the partner then
+    // connected the seller and the AI captured a name: a live transfer,
+    // not a claim callback. The classifier returns null, so the composer
+    // keeps the live-transfer header and the captured-lead block.
+    const claimCall = resolveOwnerSummaryClaimCall({
+      callDirection: "inbound",
+      ivrGateArmed: true,
+      contextNote: "Call me to claim referral. Press 1 to accept.",
+      briefSmsContains: "HomeLight Referral",
+      gate: { armed: true, pressed: true, partnerContinued: true },
+      leadLabel: "Joseph K",
+      capturedLeadFields: { name: "Joseph K" }
+    });
+    expect(claimCall).toBeNull();
+    const text = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: { name: "Joseph K", phone: "+15551112222" },
+      transferFromE164: "+14159851909",
+      transcript: "AI: Hi Joseph, this is Amy's office.\nClient: I want to sell my home.",
+      maxChars: 3000,
+      claimCall: claimCall ?? undefined
+    });
+    expect(text).toContain(
+      "New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call."
+    );
+    expect(text).toContain("Name: Joseph K");
+    expect(text).toContain("Transferred via: +14159851909");
+    expect(text).not.toContain("Claim confirmed:");
+  });
 });
 
 describe("resolveClaimConfirmation", () => {
@@ -1293,6 +1324,75 @@ describe("resolveOwnerSummaryClaimCall", () => {
         leadLabel: "Joseph K"
       })
     ).toEqual({ partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "unclear" });
+  });
+
+  it("returns null when the gate was armed but the AI captured lead fields", () => {
+    // The HomeLight live-transfer path arms the same gate: the AI presses 1
+    // on the partner prompt, then the partner connects the seller and the AI
+    // talks to them. A captured field means a seller spoke, so the owner
+    // keeps the live-transfer alert and the captured-lead block.
+    const base = {
+      callDirection: "inbound" as const,
+      ivrGateArmed: true,
+      contextNote: "Call me to claim referral. Press 1 to accept.",
+      briefSmsContains: "HomeLight Referral",
+      gate: { armed: true, pressed: true, partnerContinued: true },
+      leadLabel: "Joseph K"
+    };
+    expect(resolveOwnerSummaryClaimCall({ ...base, capturedLeadFields: { name: "Joseph K" } })).toBeNull();
+    expect(
+      resolveOwnerSummaryClaimCall({
+        ...base,
+        capturedLeadFields: { address: "123 Main St, Phoenix, AZ 85004" }
+      })
+    ).toBeNull();
+  });
+
+  it("still calls it a claim when the gate was armed and nothing was captured", () => {
+    // Dec 1: press accepted, seller never spoke, nothing from capture_lead.
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: true,
+        contextNote: "Call me to claim referral. Press 1 to accept.",
+        briefSmsContains: "HomeLight Referral",
+        gate: { armed: true, pressed: true, partnerContinued: false },
+        leadLabel: "the referral",
+        capturedLeadFields: {}
+      })
+    ).toEqual({ partnerName: "HomeLight", leadLabel: "the referral", confirmed: "unclear" });
+  });
+
+  it("ignores empty captured values", () => {
+    // A blank field is not a captured lead field: the AI learned nothing.
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: true,
+        contextNote: "Call me to claim referral. Press 1 to accept.",
+        briefSmsContains: "HomeLight Referral",
+        gate: { armed: true, pressed: true, partnerContinued: true },
+        leadLabel: "Joseph K",
+        capturedLeadFields: { name: "   " }
+      })
+    ).toEqual({ partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "yes" });
+  });
+
+  it("returns null for a briefed claim when lead fields were captured", () => {
+    // The captured-fields veto applies to the briefed-for-claim path too:
+    // if the AI captured details, somebody spoke to it, so the owner needs
+    // the ordinary alert, not a partner-claim note.
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: false,
+        contextNote: "HomeLight claim call for Joseph K.",
+        briefSmsContains: "HomeLight Referral",
+        gate: { armed: false, pressed: false, partnerContinued: false },
+        leadLabel: "Joseph K",
+        capturedLeadFields: { name: "Joseph K" }
+      })
+    ).toBeNull();
   });
 
   it("returns null for an outbound call and for an ordinary inbound call", () => {
