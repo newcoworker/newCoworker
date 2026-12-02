@@ -41,6 +41,12 @@ export async function runHasFirstTouch(
       .limit(1);
     if (stepErr) return false;
     if (Array.isArray(stepRows) && stepRows.length > 0) return true;
+    // Belt-and-braces for sends that left no done step row. Residency:
+    // sms_outbound_log is a PURGED table, but this is the run's own send
+    // from minutes ago, inside the 72h purge keep floor, so central is
+    // complete for it; see the PURGED_READ_ENGINE_CENTRAL entry in
+    // tests/residency-read-coverage.test.ts. A stale miss only delays a
+    // later touch, never sends early.
     if (kind === "send_sms") {
       const { data: smsRows, error: smsErr } = await db
         .from("sms_outbound_log")
