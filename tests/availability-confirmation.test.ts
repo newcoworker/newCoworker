@@ -240,16 +240,46 @@ describe("availability confirmation guard", () => {
     expect(around.instants.map((ms) => new Date(ms).toISOString())).toEqual([
       "2026-10-27T18:00:00.000Z"
     ]);
-    // An open-hours range is none of the four phrases, so its clocks
-    // stay: the guard's any-match handles them instead.
+    // An open-hours range was none of the four phrases, so its clocks
+    // stayed and the guard's any-match handled them instead. Fix brief
+    // 4 drops range clocks too: the hours clock must not back the
+    // asserted time on its own.
     const range = assertedBookingInstants(
       "We are open 9 AM to 5 PM, see you tomorrow at 2 PM.",
       "America/New_York",
       NOW
     );
     expect(range.instants.map((ms) => new Date(ms).toISOString())).toEqual([
-      "2026-10-27T13:00:00.000Z",
-      "2026-10-27T21:00:00.000Z",
+      "2026-10-27T18:00:00.000Z"
+    ]);
+  });
+
+  it("drops hours-phrase clocks before matching (fix brief 4)", () => {
+    // "open at", "opens", and "closes" name business hours, not the
+    // booking: their clocks must not be among the clocks the guard
+    // checks, or an hours booking would back a wrong asserted time.
+    const openAt = assertedBookingInstants(
+      "We open at 9 AM, see you tomorrow at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(openAt.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    const opens = assertedBookingInstants(
+      "The office opens at 9 AM, see you tomorrow at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(opens.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    const closes = assertedBookingInstants(
+      "See you tomorrow at 2 PM, the office closes at 5 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(closes.instants.map((ms) => new Date(ms).toISOString())).toEqual([
       "2026-10-27T18:00:00.000Z"
     ]);
   });
