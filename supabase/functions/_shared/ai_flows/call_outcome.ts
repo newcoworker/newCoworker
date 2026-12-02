@@ -102,11 +102,41 @@ export async function callerSpokeOnCall(
  * do-not-contact request, not a wrong number. A bare "you have the wrong"
  * is left out on purpose: "you have the wrong address" would match it.
  */
-const WRONG_PERSON_PATTERNS: RegExp[] = [
-  /\bwrong number\b/,
-  /\bwrong person\b/,
-  /\bwrong name\b/,
-  /\byou called the wrong (number|person|name)\b/,
+const WRONG_PHRASE = /\bwrong (number|person|name)\b/g;
+
+/**
+ * True when a negation (not, no, n't) sits in the same clause just before a
+ * wrong-phrase match, so the caller is denying it is a wrong number rather
+ * than saying it is one. A negation in an earlier clause does not count:
+ * "I'm not Ray, you have the wrong number" still flags, because the "not"
+ * belongs to "I'm not Ray", not to "you have the wrong number".
+ */
+function isNegatedWrongPhrase(normalized: string, matchIndex: number): boolean {
+  const before = normalized.slice(Math.max(0, matchIndex - 25), matchIndex);
+  const lastBoundary = Math.max(
+    before.lastIndexOf(","),
+    before.lastIndexOf("."),
+    before.lastIndexOf("!"),
+    before.lastIndexOf("?"),
+    before.lastIndexOf(";"),
+    before.lastIndexOf(":")
+  );
+  const clause = lastBoundary >= 0 ? before.slice(lastBoundary + 1) : before;
+  return /\bnot\b|\bno\b|n't/.test(clause);
+}
+
+/** True when the turn asks whether this is a wrong number, rather than saying it is one. */
+function isWrongNumberQuestion(normalized: string): boolean {
+  return /\bis (this|that) the wrong (number|person|name)\b/.test(normalized);
+}
+
+/**
+ * Patterns that say the call reached the wrong person without using the
+ * words "wrong number", "wrong person" or "wrong name". The negation guard
+ * does not apply to them: "not my number" and "not the right person" are
+ * themselves the claim.
+ */
+const WRONG_PERSON_OTHER_PATTERNS: RegExp[] = [
   /\bnot the right person\b/,
   /\bnot the person (you'?re|you are) (looking for|trying to reach)\b/,
   /\bno one (here )?by that name\b/,
@@ -125,7 +155,15 @@ function isWrongPersonText(text: string): boolean {
     .replace(/\s+/g, " ")
     .trim();
   if (!normalized) return false;
-  return WRONG_PERSON_PATTERNS.some((pattern) => pattern.test(normalized));
+  if (isWrongNumberQuestion(normalized)) return false;
+  // A wrong-phrase match only counts when it is not negated in its own
+  // clause. If every match is negated, the other patterns still get a say.
+  WRONG_PHRASE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = WRONG_PHRASE.exec(normalized)) !== null) {
+    if (!isNegatedWrongPhrase(normalized, match.index)) return true;
+  }
+  return WRONG_PERSON_OTHER_PATTERNS.some((pattern) => pattern.test(normalized));
 }
 
 /** True when any caller turn says this is the wrong number. */
@@ -146,8 +184,12 @@ export async function wrongPersonOnCall(
   callControlId: string,
   opts: { sleep?: (ms: number) => Promise<void> } = {}
 ): Promise<boolean | null> {
-  const sleep =
-    opts.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+  // An explicit branch (not ??) so the default sleep is a covered path on
+  // its own: the coverage gate counts both sides of this if.
+  let sleep = opts.sleep;
+  if (!sleep) {
+    sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  }
   try {
     const turns = await readSettledCallerTurns(supabase, callControlId, sleep);
     if (turns === null) return null;

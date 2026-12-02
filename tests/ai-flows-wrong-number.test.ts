@@ -93,6 +93,64 @@ describe("wrongPersonOnCall", () => {
     const db = transcriptClient([{ content: "wrong number" }], "in_progress");
     await expect(wrongPersonOnCall(db, CALL, { sleep: async () => {} })).resolves.toBe(true);
   });
+
+  // A negation in the same clause denies it is a wrong number, so the flag
+  // must stay clear: a false flag permanently stops calls and texts to a
+  // number that does reach the contact.
+  it.each([
+    "This is not the wrong number, this is Ray",
+    "No, I don't think it's the wrong number",
+    "Is this the wrong number? No, sorry, go ahead"
+  ])("does not flag a negated wrong-number phrase: %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
+  });
+
+  it.each(["Sorry, wrong number.", "You have the wrong number"])(
+    "still flags an unnegated wrong-number phrase: %s",
+    async (text) => {
+      const db = transcriptClient([{ content: text }]);
+      await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
+    }
+  );
+
+  // A negation in an earlier clause does not negate the claim in the later
+  // one: "I'm not Ray" says who the speaker is not, and the second clause
+  // still says the number is wrong.
+  it("still flags when the negation belongs to an earlier clause", async () => {
+    const db = transcriptClient([{ content: "I'm not Ray, you have the wrong number" }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
+  });
+
+  // An empty or missing turn has nothing to match, and a null content falls
+  // back to an empty string rather than throwing.
+  it("is false on an empty or missing turn", async () => {
+    await expect(
+      wrongPersonOnCall(transcriptClient([{ content: "" }]), CALL)
+    ).resolves.toBe(false);
+    await expect(
+      wrongPersonOnCall(transcriptClient([{ content: null }]), CALL)
+    ).resolves.toBe(false);
+  });
+
+  // A supabase read that throws is unknown, never a wrong number: the flag
+  // must stay clear so a racing hangup can never flag a good number.
+  it("is null when a supabase read throws inside the check", async () => {
+    const throwing = {
+      from: () => {
+        throw new Error("db down");
+      }
+    };
+    await expect(wrongPersonOnCall(throwing, CALL)).resolves.toBeNull();
+  });
+
+  // The default sleep is the real setTimeout: an in_progress transcript
+  // that never settles re-reads three times on it (about 3s) and stays
+  // unknown. This is the only path that invokes the default sleep.
+  it("uses the default sleep when none is passed and the transcript never settles", async () => {
+    const db = transcriptClient([], "in_progress");
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBeNull();
+  });
 });
 
 /**

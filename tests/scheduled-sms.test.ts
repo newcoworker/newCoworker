@@ -26,7 +26,7 @@ function makeSupabase(overrides: {
   updateResult?: DbResult;
   updateThrows?: unknown;
   insertResult?: DbResult;
-  contacts?: DbResult;
+  contacts?: DbResult | Array<DbResult | Error | string>;
   contactsThrows?: unknown;
 }) {
   const updateEq =
@@ -53,6 +53,11 @@ function makeSupabase(overrides: {
           limit: vi.fn(async () => {
             if (table === "contacts") {
               if (overrides.contactsThrows !== undefined) throw overrides.contactsThrows;
+              if (Array.isArray(overrides.contacts)) {
+                const next = overrides.contacts.shift();
+                if (next instanceof Error || typeof next === "string") throw next;
+                return next ?? { data: [], error: null };
+              }
               return overrides.contacts ?? { data: [], error: null };
             }
             return { data: [], error: null };
@@ -526,6 +531,42 @@ describe("scheduled SMS dispatch", () => {
     expect(flagged.update).toHaveBeenCalledWith({
       status: "canceled",
       error: "phone_unreachable"
+    });
+  });
+
+  it("fails closed when the unreachable lookup breaks", async () => {
+    // The contacts mock answers queries in order: the do-not-contact lookup
+    // first, then the unreachable lookup. The first entry lets the row past
+    // do-not-contact; the second breaks the unreachable lookup.
+    const lookupFail = makeSupabase({
+      contacts: [
+        { data: [], error: null },
+        { data: null, error: { message: "db down" } }
+      ]
+    });
+    expect((await processDueScheduledSms(lookupFail.supabase, baseOpts)).outcomes[0]).toEqual({
+      id: "sched-1",
+      status: "failed",
+      detail: "phone_unreachable_lookup:phone_unreachable lookup: db down"
+    });
+
+    const threw = makeSupabase({
+      contacts: [{ data: [], error: null }, new Error("nope")]
+    });
+    expect((await processDueScheduledSms(threw.supabase, baseOpts)).outcomes[0]).toEqual({
+      id: "sched-1",
+      status: "failed",
+      detail: "phone_unreachable_lookup:nope"
+    });
+
+    // A non-Error throw takes the String(err) side of the catch.
+    const threwString = makeSupabase({
+      contacts: [{ data: [], error: null }, "boom"]
+    });
+    expect((await processDueScheduledSms(threwString.supabase, baseOpts)).outcomes[0]).toEqual({
+      id: "sched-1",
+      status: "failed",
+      detail: "phone_unreachable_lookup:boom"
     });
   });
 
