@@ -14,7 +14,7 @@ import { getBusinessTimezone } from "@/lib/db/businesses";
 import { logger } from "@/lib/logger";
 import {
   applyAvailabilityEvidence,
-  assertedBookingInstants,
+  assertedBookingInstantsBySentence,
   currentCustomerTurn,
   customerTurnClaimsExistingBooking,
   parseCustomerTurn,
@@ -25,6 +25,7 @@ import {
   UNVERIFIED_TIME_REPLY,
   zonedWallToUtc,
   slotsFromUnknown,
+  type AssertedBookingGroups,
   type AvailabilityEvidence,
   type ParsedRequest,
   type SlotInstant
@@ -610,12 +611,12 @@ function existingBookingMatches(
 }
 
 /**
- * True when at least one asserted instant is the start of one of the
- * lead's own upcoming bookings. The asserted sentence can carry other
- * clocks that are not the booking ("we close at 5 PM", "open 9 AM to
- * 5 PM"): those must not block the real one, so one match passes and
- * only no match at all rewrites (fix brief 3). The other callers keep
- * the every-instant rule: confirming two times when only one is booked
+ * True when at least one instant in one asserted sentence is the start
+ * of one of the lead's own upcoming bookings. The sentence's hours
+ * clocks are already blanked out before parsing, so one match passes
+ * the sentence and only no match at all rewrites it (fix brief 3,
+ * per-sentence in fix brief 4). The other callers keep the
+ * every-instant rule: confirming two times when only one is booked
  * still needs the slot check for the other.
  */
 function existingBookingMatchesAny(
@@ -643,10 +644,12 @@ function existingBookingMatchesAny(
  * than handing the visitor the booking-page reply. Lead SMS with a
  * phone or email keeps the fail-closed behavior. A matching booking
  * passes the reply untouched with reason "existing_booking", and no
- * slot lookup runs in any of these cases. One of the asserted
- * sentence's clocks matching is enough to pass (fix brief 3): the
- * sentence can carry other clocks that are not the booking, and only
- * no match at all rewrites.
+ * slot lookup runs in any of these cases. The decision is per
+ * asserted sentence (fix brief 4): within one sentence, one clock
+ * matching is enough once the hours clocks are gone ("See you
+ * tomorrow at 2 PM (we close at 5 PM)" still passes on a 2 PM
+ * booking), but every asserted sentence must pass, so an unbacked
+ * second sentence cannot ride along on the first one's match.
  */
 async function checkAssertedBooking(
   args: {
@@ -656,7 +659,7 @@ async function checkAssertedBooking(
     customerEmail?: string | null;
     audience?: "lead" | "owner";
   },
-  replyParsed: ParsedRequest,
+  replyParsed: AssertedBookingGroups,
   deps?: AvailabilityGuardDeps
 ): Promise<{ result: AvailabilityGuardResult; bookingLookup: string }> {
   const rewrite = (reason: string): AvailabilityGuardResult => ({
@@ -695,7 +698,11 @@ async function checkAssertedBooking(
       bookingLookup: "skipped"
     };
   }
-  if (replyParsed.ambiguous || replyParsed.instants.length === 0) {
+  // A sentence whose only clocks were hours clocks asserts no time:
+  // it is skipped, and when no sentence has a clock left the reply
+  // asserts nothing checkable, so it rewrites like an unparsed time.
+  const sentenceGroups = replyParsed.groups.filter((group) => group.length > 0);
+  if (replyParsed.ambiguous || sentenceGroups.length === 0) {
     const result = rewrite("no_upcoming_booking");
     await alert(result.reason);
     return { result, bookingLookup: "none" };
@@ -713,10 +720,14 @@ async function checkAssertedBooking(
     await alert(result.reason);
     return { result, bookingLookup: "failed" };
   }
-  // One match passes: the asserted sentence can carry other clocks
-  // that are not the booking ("we close at 5 PM", "open 9 AM to 5 PM"),
-  // so only no match at all rewrites (fix brief 3).
-  if (existingBookingMatchesAny(bookings, replyParsed.instants, replyParsed.zone)) {
+  // Every asserted sentence must pass (fix brief 4): within one
+  // sentence, one clock matching is enough once the hours clocks are
+  // gone, but an unbacked sentence rewrites the reply even when
+  // another sentence matched.
+  const everySentenceBacked = sentenceGroups.every((group) =>
+    existingBookingMatchesAny(bookings, group, replyParsed.zone)
+  );
+  if (everySentenceBacked) {
     logger.info("availability confirmation passed on existing booking", {
       businessId: args.businessId
     });
@@ -914,9 +925,11 @@ export async function guardOutgoingTimeConfirmation(
   // The booking lookup decides, and a lookup error fails closed
   // (Connor, KYP Ads Nov 26). Only the asserted sentence's clocks are
   // checked: a second clock in another sentence ("We close at 5 PM.")
-  // must not block a real booking (fix brief 2).
+  // must not block a real booking (fix brief 2), and the decision is
+  // per asserted sentence, so an unbacked sentence cannot ride along
+  // on another sentence's match (fix brief 4).
   if (replyAssertsExistingBooking(args.reply)) {
-    const assertedParsed = assertedBookingInstants(args.reply, businessTimezone, now);
+    const assertedParsed = assertedBookingInstantsBySentence(args.reply, businessTimezone, now);
     const asserted = await checkAssertedBooking(args, assertedParsed, deps);
     logDecision(asserted.result, asserted.bookingLookup);
     return asserted.result;

@@ -570,18 +570,65 @@ export function replyAssertsExistingBooking(reply: string): boolean {
 }
 
 /**
- * Clocks that are not the booking, named by the phrase in front of them:
- * a closing time ("we close at 5 PM"), an open-until time, an
+ * Clocks that belong to a business-hours phrase, not the booking: a
+ * closing time ("we close at 5 PM", "the office closes at 5 PM"), an
+ * opening time ("we open at 9 AM", "the office opens at 9 AM"), an
+ * open-until time, an open-hours range ("open 9 AM to 5 PM"), an
  * arrive-by time, or an around time. These are blanked out of the
  * asserted sentence (same length, so day and zone positions do not
- * move) instead of counting as asserted times: without this, the
- * any-match in the guard could pass on the closing clock alone when
- * the asserted time itself has no booking. An open-hours range ("open
- * 9 AM to 5 PM") is none of these phrases, so its clocks stay and the
- * any-match handles them instead.
+ * move) instead of counting as asserted times: without this, a match
+ * on the hours clock alone could back a wrong asserted time ("We open
+ * at 9 AM, see you tomorrow at 2 PM." passing on a 9 AM booking, fix
+ * brief 4). The range alternative comes first: "open 9 AM to 5 PM"
+ * starts with "open" plus a clock, so the plain "open at" arm would
+ * otherwise blank only "open 9 AM" and leave the 5 PM clock behind.
  */
-const INCIDENTAL_CLOCK_RE =
-  /\b(?:close\s+at|open\s+until|arrive\s+by|around)\s+\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)?\b/gi;
+const HOURS_CLOCK_RE =
+  /\bopen\s+(?:from\s+)?\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)?\s+to\s+\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)?\b|\b(?:open\s+until|opens?\s+at|closes?\s+at|arrive\s+by|around)\s+\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)?\b/gi;
+
+/** One asserted sentence's clocks after the hours phrases are blanked out, in sentence order. */
+export interface AssertedBookingGroups {
+  ambiguous: boolean;
+  groups: number[][];
+  zone: string | null;
+}
+
+/**
+ * Instants of the asserted sentence(s), grouped by sentence: the day
+ * cue still comes from the whole reply, so "Tomorrow works. See you
+ * at 11:30 AM." still resolves the day; only the clocks are scoped to
+ * the asserted sentences. The zone is not carried: a zone named in
+ * another sentence must not override the business zone for the
+ * asserted clock, the way the whole-reply parse's proximity window
+ * already keeps it from doing. Clocks named by a hours phrase in the
+ * same sentence are blanked out before parsing, so they never count
+ * as asserted times. A group can be empty when a sentence's only
+ * clocks were hours clocks; the guard skips those, and the flat
+ * instants are empty in that case. The guard decides per sentence
+ * (fix brief 4): within one sentence, one clock matching a booking
+ * is enough once the hours clocks are gone, but every asserted
+ * sentence must pass, so an unbacked second sentence cannot ride
+ * along on the first one's match.
+ */
+export function assertedBookingInstantsBySentence(
+  reply: string,
+  businessTimezone: string | null,
+  now: Date
+): AssertedBookingGroups {
+  const asserted = sentences(reply).filter(isAssertedBookingSentence);
+  const cues: InstantCues = { day: latestDay(reply) };
+  let ambiguous = false;
+  const groups: number[][] = [];
+  let zone: string | null = null;
+  for (const sentence of asserted) {
+    const cleaned = sentence.replace(HOURS_CLOCK_RE, (match) => " ".repeat(match.length));
+    const parsed = parseRequestedInstants(cleaned, businessTimezone, now, cues);
+    if (parsed.ambiguous) ambiguous = true;
+    groups.push(parsed.instants);
+    zone = zone ?? parsed.zone;
+  }
+  return { ambiguous, groups, zone };
+}
 
 /**
  * Instants of the asserted sentence(s) only: a second clock in another
@@ -591,29 +638,21 @@ const INCIDENTAL_CLOCK_RE =
  * are scoped to the asserted sentences. The zone is not carried: a zone
  * named in another sentence must not override the business zone for the
  * asserted clock, the way the whole-reply parse's proximity window
- * already keeps it from doing. Clocks named by an incidental phrase in
- * the same sentence (fix brief 3) are blanked out before parsing, so
- * they never count as asserted times.
+ * already keeps it from doing. Clocks named by a hours phrase in the
+ * same sentence (fix brief 3, extended in fix brief 4) are blanked out
+ * before parsing, so they never count as asserted times.
  */
 export function assertedBookingInstants(
   reply: string,
   businessTimezone: string | null,
   now: Date
 ): ParsedRequest {
-  const asserted = sentences(reply).filter(isAssertedBookingSentence);
-  if (asserted.length === 0) return { ambiguous: false, instants: [], zone: null };
-  const cues: InstantCues = { day: latestDay(reply) };
-  let ambiguous = false;
-  const instants: number[] = [];
-  let zone: string | null = null;
-  for (const sentence of asserted) {
-    const cleaned = sentence.replace(INCIDENTAL_CLOCK_RE, (match) => " ".repeat(match.length));
-    const parsed = parseRequestedInstants(cleaned, businessTimezone, now, cues);
-    if (parsed.ambiguous) ambiguous = true;
-    instants.push(...parsed.instants);
-    zone = zone ?? parsed.zone;
-  }
-  return { ambiguous, instants: [...new Set(instants)], zone };
+  const { ambiguous, groups, zone } = assertedBookingInstantsBySentence(
+    reply,
+    businessTimezone,
+    now
+  );
+  return { ambiguous, instants: [...new Set(groups.flat())], zone };
 }
 
 /**

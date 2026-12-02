@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import {
   applyAvailabilityEvidence,
   assertedBookingInstants,
+  assertedBookingInstantsBySentence,
   availabilityCustomerText,
   AVAILABILITY_SUPPRESSED_CUE,
   confirmationViolates,
@@ -282,6 +283,36 @@ describe("availability confirmation guard", () => {
     expect(closes.instants.map((ms) => new Date(ms).toISOString())).toEqual([
       "2026-10-27T18:00:00.000Z"
     ]);
+  });
+
+  it("groups asserted instants by sentence (fix brief 4)", () => {
+    // Each asserted sentence keeps its own clocks, so the guard can
+    // require every sentence to pass instead of letting one matching
+    // sentence carry an unbacked one.
+    const grouped = assertedBookingInstantsBySentence(
+      "See you tomorrow at 11:30 AM. See you Friday at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(grouped.ambiguous).toBe(false);
+    expect(grouped.groups.map((group) => group.map((ms) => new Date(ms).toISOString()))).toEqual([
+      ["2026-10-27T15:30:00.000Z"],
+      ["2026-10-30T18:00:00.000Z"]
+    ]);
+    expect(grouped.zone).toBe("America/New_York");
+    // An hours clock in the same sentence does not join the group.
+    const hoursGrouped = assertedBookingInstantsBySentence(
+      "We open at 9 AM, see you tomorrow at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(hoursGrouped.groups.map((group) => group.map((ms) => new Date(ms).toISOString()))).toEqual([
+      ["2026-10-27T18:00:00.000Z"]
+    ]);
+    // No asserted sentence: no groups, not ambiguous.
+    expect(
+      assertedBookingInstantsBySentence("What time works for you?", "America/New_York", NOW)
+    ).toEqual({ ambiguous: false, groups: [], zone: null });
   });
 
   it("takes the asserted clock only, not every clock in the reply (fix brief 2)", () => {
