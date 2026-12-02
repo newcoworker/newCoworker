@@ -6,7 +6,9 @@ import {
   HOMELIGHT_CONTACT_MISSING_VAR,
   HOMELIGHT_CONTACT_RETRY_STARTED_VAR,
   HOMELIGHT_LATE_DETAILS_SENT_VAR,
+  applyHomeLightListRowStreet,
   contactBrowseRequest,
+  decideHomeLightLateDetailsSend,
   findHomeLightMailboxConnectionId,
   homeLightClaimConfirmed,
   homeLightContactEmailLookbackMinutes,
@@ -523,5 +525,111 @@ describe("HomeLight contact delivery: coverage for the late-delivery helpers", (
       firstName: "Joseph"
     });
     expect(lateRow.actions.map((action) => action.target)).toEqual([ROW.target, DETAILS.target]);
+  });
+});
+
+describe("HomeLight contact delivery: a list-row street never overwrites a fuller address", () => {
+  it("keeps a fuller panel address when the row is only the street", () => {
+    // The bug: a panel value of "123 Main St, Mesa, AZ 85201" was replaced
+    // by the list-row line "123 Main St", and the owner and team texts
+    // then dropped city, state, and ZIP.
+    expect(applyHomeLightListRowStreet("123 Main St, Mesa, AZ 85201", "123 Main St")).toBe(
+      "123 Main St, Mesa, AZ 85201"
+    );
+  });
+
+  it("takes the row when the row is clearly fuller than the stored address", () => {
+    expect(applyHomeLightListRowStreet("123 Main St", "123 Main St, Mesa, AZ 85201")).toBe(
+      "123 Main St, Mesa, AZ 85201"
+    );
+    // Same address, no commas on the row: still the stored address plus more.
+    expect(applyHomeLightListRowStreet("123 Main St", "123 Main St Mesa AZ 85201")).toBe(
+      "123 Main St Mesa AZ 85201"
+    );
+    // Equal addresses: the row is the same value, so it stands.
+    expect(applyHomeLightListRowStreet("123 Main St", "123 Main St")).toBe("123 Main St");
+  });
+
+  it("keeps the stored address when the row is a different street", () => {
+    // Neither contains the other, so the row does not improve anything.
+    expect(applyHomeLightListRowStreet("1 First St", "2 Second St")).toBe("1 First St");
+  });
+
+  it("fills an empty address and lets a street replace a coarse one", () => {
+    expect(applyHomeLightListRowStreet("", "123 Main St")).toBe("123 Main St");
+    expect(applyHomeLightListRowStreet("none", "123 Main St")).toBe("123 Main St");
+    expect(applyHomeLightListRowStreet(undefined, "123 Main St")).toBe("123 Main St");
+    expect(applyHomeLightListRowStreet("Mesa, AZ 85205", "123 Main St")).toBe("123 Main St");
+    // An empty row never wipes a stored address.
+    expect(applyHomeLightListRowStreet("123 Main St", "")).toBe("123 Main St");
+    // A coarse row never wipes a street.
+    expect(applyHomeLightListRowStreet("123 Main St, Mesa, AZ 85201", "Mesa, AZ 85205")).toBe(
+      "123 Main St, Mesa, AZ 85201"
+    );
+  });
+});
+
+describe("HomeLight contact delivery: late details park outside the window", () => {
+  /** Representative flow window, 9 AM to 8 PM Phoenix. */
+  const PHOENIX_WINDOW = { timezone: "America/Phoenix", start: "09:00", end: "20:00" };
+  /** The run already told the team the details were missing, and now has them. */
+  const READY_VARS = {
+    ...JOSEPH_VARS,
+    ...JOSEPH_CONTACT,
+    [HOMELIGHT_CONTACT_MISSING_VAR]: "yes"
+  };
+
+  it("parks at 3 AM and sends after the window opens, with the stamp still unset", () => {
+    // 3 AM Phoenix, Wednesday Dec 2 2026: outside the window, so no text
+    // goes out then. The run parks until the window opens at 9 AM.
+    const threeAm = Date.parse("2026-12-02T10:00:00.000Z");
+    const parked = decideHomeLightLateDetailsSend(threeAm, READY_VARS, PHOENIX_WINDOW);
+    expect(parked).toEqual({
+      kind: "park",
+      resumeAtMs: Date.parse("2026-12-02T16:00:00.000Z")
+    });
+    // The sent stamp stays unset while parked, so once the run resumes
+    // inside the window the send still happens.
+    const nineAm = Date.parse("2026-12-02T16:00:00.000Z");
+    expect(decideHomeLightLateDetailsSend(nineAm, READY_VARS, PHOENIX_WINDOW)).toEqual({
+      kind: "send"
+    });
+  });
+
+  it("sends when the window is open or absent", () => {
+    // 10 AM Phoenix, inside the window.
+    expect(
+      decideHomeLightLateDetailsSend(
+        Date.parse("2026-12-02T17:00:00.000Z"),
+        READY_VARS,
+        PHOENIX_WINDOW
+      )
+    ).toEqual({ kind: "send" });
+    expect(decideHomeLightLateDetailsSend(Date.parse("2026-12-02T10:00:00.000Z"), READY_VARS, null)).toEqual({
+      kind: "send"
+    });
+    expect(
+      decideHomeLightLateDetailsSend(Date.parse("2026-12-02T10:00:00.000Z"), READY_VARS, undefined)
+    ).toEqual({ kind: "send" });
+    // A corrupt window fails open, so it never strands a run.
+    expect(
+      decideHomeLightLateDetailsSend(Date.parse("2026-12-02T10:00:00.000Z"), READY_VARS, {
+        timezone: "Not/AZone",
+        start: "09:00",
+        end: "20:00"
+      })
+    ).toEqual({ kind: "send" });
+  });
+
+  it("does nothing when the details are not ready, whatever the window says", () => {
+    expect(
+      decideHomeLightLateDetailsSend(Date.parse("2026-12-02T10:00:00.000Z"), JOSEPH_VARS, PHOENIX_WINDOW)
+    ).toEqual({ kind: "not_ready" });
+    expect(decideHomeLightLateDetailsSend(Date.parse("2026-12-02T10:00:00.000Z"), null, PHOENIX_WINDOW)).toEqual({
+      kind: "not_ready"
+    });
+    expect(
+      decideHomeLightLateDetailsSend(Date.parse("2026-12-02T10:00:00.000Z"), undefined, PHOENIX_WINDOW)
+    ).toEqual({ kind: "not_ready" });
   });
 });
