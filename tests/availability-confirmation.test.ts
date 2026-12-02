@@ -17,6 +17,7 @@ import {
   parseCustomerTurn,
   parseRequestedInstants,
   recordVerifiedSlots,
+  replyAssertsExistingBooking,
   replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
   UNVERIFIED_TIME_REPLY,
@@ -161,6 +162,37 @@ describe("availability confirmation guard", () => {
     expect(replyNeedsAvailabilityCheck("5pm PST is available.", "yes")).toBe(true);
     expect(
       replyNeedsAvailabilityCheck("5pm PST works for James, and I'll confirm the address.", "yes")
+    ).toBe(true);
+  });
+
+  it("recognizes a reply that asserts an existing booking time (Connor, KYP Ads Nov 26)", () => {
+    // The AI told Connor "See you tomorrow at 11:30 AM Eastern" with no
+    // booking behind it. "See you tomorrow at" is not an availability
+    // affirmation, so the guard never ran. An asserted call or meeting
+    // time must be checked against a live booking, not a free slot.
+    expect(replyAssertsExistingBooking("See you tomorrow at 11:30 AM Eastern")).toBe(true);
+    expect(replyAssertsExistingBooking("Your call is at 11:30 AM Eastern")).toBe(true);
+    expect(replyAssertsExistingBooking("Talk to you at 11:30 AM Eastern")).toBe(true);
+    expect(replyAssertsExistingBooking("See you at 11:30 AM")).toBe(true);
+    expect(
+      replyAssertsExistingBooking("Your appointment is scheduled for tomorrow at 11:30 AM")
+    ).toBe(true);
+    expect(replyAssertsExistingBooking("See you then.")).toBe(false);
+    expect(replyAssertsExistingBooking("What time works for you?")).toBe(false);
+    expect(replyAssertsExistingBooking("Your call is not at 11:30 AM")).toBe(false);
+    expect(replyAssertsExistingBooking("Let's talk tomorrow at 11:30 AM")).toBe(false);
+    expect(replyAssertsExistingBooking("Pick a time that works for you")).toBe(false);
+  });
+
+  it("runs the availability check on an asserted booking time", () => {
+    expect(
+      replyNeedsAvailabilityCheck("See you tomorrow at 11:30 AM Eastern", "What are your fees?")
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck("Your call is at 11:30 AM Eastern", "What are your fees?")
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck("Talk to you at 11:30 AM Eastern", "What are your fees?")
     ).toBe(true);
   });
 

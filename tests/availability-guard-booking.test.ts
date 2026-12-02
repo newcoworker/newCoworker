@@ -269,6 +269,87 @@ describe("availability guard booking lookup failure", () => {
   });
 });
 
+describe("availability guard asserted booking time (Connor, KYP Ads Nov 26)", () => {
+  // The AI told Connor "See you tomorrow at 11:30 AM Eastern" with no
+  // booking behind it; the time came from his October booking in history.
+  // An asserted call time must be backed by an upcoming booking for this
+  // contact. An open slot does not prove a booking exists, so the guard
+  // must not fall through to the slot check for an asserted time.
+  const CONNOR_NOW = new Date("2026-11-26T14:00:00.000Z"); // 9 AM EST Nov 26
+  const CONNOR_REPLY = "See you tomorrow at 11:30 AM Eastern";
+  const CONNOR_ASK = "What are your fees?";
+  const CONNOR_BOOKING = "2026-11-27T16:30:00.000Z"; // tomorrow 11:30 AM EST
+
+  it("blocks the asserted time when no upcoming booking exists, even when the slot is open", async () => {
+    const findSlots = vi.fn(openSlots());
+    const findUpcomingBookings = vi.fn(async () => []);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: CONNOR_REPLY,
+        customerText: CONNOR_ASK,
+        now: CONNOR_NOW,
+        timezone: "America/New_York",
+        customerPhone: "+15551234567"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("no_upcoming_booking");
+    expect(result.reply).not.toContain("11:30");
+    expect(result.reply).toContain("booking page");
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("passes the asserted time when a real upcoming booking backs it", async () => {
+    const findSlots = vi.fn(openSlots());
+    const findUpcomingBookings = vi.fn(async () => [{ startIso: CONNOR_BOOKING }]);
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: CONNOR_REPLY,
+        customerText: CONNOR_ASK,
+        now: CONNOR_NOW,
+        timezone: "America/New_York",
+        customerPhone: "+15551234567"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never
+      }
+    );
+    expect(result).toEqual({ reply: CONNOR_REPLY, rewritten: false, reason: "existing_booking" });
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the booking lookup throws", async () => {
+    const findSlots = vi.fn(openSlots());
+    const findUpcomingBookings = vi.fn(async () => {
+      throw new Error("ledger down");
+    });
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: CONNOR_REPLY,
+        customerText: CONNOR_ASK,
+        now: CONNOR_NOW,
+        timezone: "America/New_York",
+        customerPhone: "+15551234567"
+      },
+      {
+        findSlots: findSlots as never,
+        findUpcomingBookings: findUpcomingBookings as never
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reply).not.toContain("11:30");
+    expect(findSlots).not.toHaveBeenCalled();
+  });
+});
+
 describe("availability guard rewrite alerts", () => {
   it("alerts once for a closed slot", async () => {
     const alerts: string[] = [];
