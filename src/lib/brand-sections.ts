@@ -67,7 +67,7 @@ type BrandSection = {
   content: string;
 };
 
-const HEADING_RE = /^#{1,6}\s+(\S.*)$/;
+const HEADING_RE = /^(#{1,6})\s+(\S.*)$/;
 
 /**
  * A marker-delimited brand block opener, e.g.
@@ -94,6 +94,12 @@ function brandFromHeading(heading: string): string | null {
  * the brand its heading marks (null when unbranded). Joining every
  * section's `content` with "\n" reproduces the input byte-for-byte.
  *
+ * A heading nested deeper than the brand heading (more # marks) stays
+ * inside the brand section until a heading of the same or shallower level
+ * appears: a "### Pricing" under "## Second business: Vantage Flow Media"
+ * is VFM content, not a new unbranded section. The level of the open
+ * brand section is tracked on the group for this.
+ *
  * A brand-block opener line (`<!-- vfm-brand:identity:start -->`) also
  * starts a section, so a marker-delimited block is one section; the
  * brand is taken from the first "business:" heading inside it. A section
@@ -104,10 +110,17 @@ function brandFromHeading(heading: string): string | null {
  */
 function splitBrandSections(md: string): BrandSection[] {
   const lines = md.split("\n");
-  const groups: Array<{ heading: string | null; lines: string[] }> = [];
+  const groups: Array<{
+    heading: string | null;
+    /** Level of the heading that marked this group as a brand section, or null when unbranded. */
+    brandLevel: number | null;
+    lines: string[];
+  }> = [];
   for (const line of lines) {
     const headingMatch = HEADING_RE.exec(line);
     if (headingMatch) {
+      const heading = headingMatch[2].trim();
+      const level = headingMatch[1].length;
       const prev = groups[groups.length - 1];
       // A heading joins the preceding group when that group is only blank
       // lines and/or brand-marker lines: the marker-delimited block and its
@@ -118,15 +131,29 @@ function splitBrandSections(md: string): BrandSection[] {
         prev.heading === null &&
         prev.lines.every((l) => l.trim() === "" || BRAND_MARKER_RE.test(l))
       ) {
-        prev.heading = headingMatch[1].trim();
+        prev.heading = heading;
+        if (prev.brandLevel === null && brandFromHeading(heading)) {
+          prev.brandLevel = level;
+        }
         prev.lines.push(line);
         continue;
       }
-      groups.push({ heading: headingMatch[1].trim(), lines: [line] });
+      // A heading nested deeper than the open brand section's heading
+      // stays inside that section; a heading of the same or shallower
+      // level ends it.
+      if (prev && prev.brandLevel !== null && level > prev.brandLevel) {
+        prev.lines.push(line);
+        continue;
+      }
+      groups.push({
+        heading,
+        brandLevel: brandFromHeading(heading) ? level : null,
+        lines: [line],
+      });
     } else if (BRAND_MARKER_START_RE.test(line)) {
-      groups.push({ heading: null, lines: [line] });
+      groups.push({ heading: null, brandLevel: null, lines: [line] });
     } else if (groups.length === 0) {
-      groups.push({ heading: null, lines: [line] });
+      groups.push({ heading: null, brandLevel: null, lines: [line] });
     } else {
       groups[groups.length - 1].lines.push(line);
     }
@@ -136,7 +163,7 @@ function splitBrandSections(md: string): BrandSection[] {
     for (const line of g.lines) {
       const headingMatch = HEADING_RE.exec(line);
       if (headingMatch) {
-        const found = brandFromHeading(headingMatch[1].trim());
+        const found = brandFromHeading(headingMatch[2].trim());
         if (found) {
           brand = found;
           break;
