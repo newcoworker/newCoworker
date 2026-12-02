@@ -6,6 +6,7 @@ import {
   calendarEventStartMs,
   calendarReminderHoldDecision,
   calendarReminderSendDecision,
+  firstTouchWindowDecision,
   formatInTimeZone,
   inDailyWindow,
   nextTimeOfDayMs,
@@ -564,5 +565,79 @@ describe("contact timezone refresh wiring", () => {
     const cancelCheck = worker.indexOf("executeRun cancel check");
     expect(cancelCheck).toBeGreaterThan(-1);
     expect(cancelCheck).toBeLessThan(refresh);
+  });
+});
+
+describe("firstTouchWindowDecision", () => {
+  // Nov 25, 2026 is after DST ends (Nov 1), so Toronto and New York are
+  // both EST (UTC-5). Local (h, m) on Nov 25 = UTC (h + 5, m); Date.UTC
+  // normalizes an hour past 24 onto the next day.
+  const TOR = "America/Toronto";
+  const ET = "America/New_York";
+  function torNov25(hour: number, minute: number): number {
+    return Date.UTC(2026, 10, 25, hour + 5, minute, 0);
+  }
+  function etNov25(hour: number, minute: number): number {
+    return Date.UTC(2026, 10, 25, hour + 5, minute, 0);
+  }
+
+  it("Kyle replay: Toronto 1:22 AM defers to 9:00 AM Toronto", () => {
+    const d = firstTouchWindowDecision(torNov25(1, 22), TOR);
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 14, 0) });
+  });
+
+  it("Joanne replay: Eastern 10:34 PM defers to 9:00 AM Eastern next day", () => {
+    const d = firstTouchWindowDecision(etNov25(22, 34), ET);
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 26, 14, 0) });
+  });
+
+  it("a 2 PM local lead sends now", () => {
+    expect(firstTouchWindowDecision(torNov25(14, 0), TOR)).toEqual({ allowed: true });
+    expect(firstTouchWindowDecision(etNov25(14, 0), ET)).toEqual({ allowed: true });
+  });
+
+  it("boundaries: 9:00 AM is inside, 8:00 PM is outside, 8:59 AM defers to 9:00", () => {
+    expect(firstTouchWindowDecision(torNov25(9, 0), TOR)).toEqual({ allowed: true });
+    expect(firstTouchWindowDecision(torNov25(20, 0), TOR)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 14, 0)
+    });
+    expect(firstTouchWindowDecision(torNov25(8, 59), TOR)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 25, 14, 0)
+    });
+  });
+
+  it("a stricter step window wins: the default does not apply inside 9-8", () => {
+    // A step window fully inside 9-8 (10:00-16:00) governs on its own, so
+    // the default returns allowed even at 1:22 AM; the step's own gate
+    // still defers per its window.
+    const d = firstTouchWindowDecision(torNov25(1, 22), TOR, { start: "10:00", end: "16:00" });
+    expect(d).toEqual({ allowed: true });
+  });
+
+  it("a looser step window is narrowed for the first touch only", () => {
+    // Joanne's flow quietHours (08:30-22:00) would allow 9 PM and 10:34 PM;
+    // the 9-8 default narrows it, deferring both to 9:00 AM.
+    const loose = { start: "08:30", end: "22:00" };
+    expect(firstTouchWindowDecision(etNov25(21, 0), ET, loose)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 14, 0)
+    });
+    expect(firstTouchWindowDecision(etNov25(22, 34), ET, loose)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 14, 0)
+    });
+    // Inside 9-8 the looser window does not bind either.
+    expect(firstTouchWindowDecision(etNov25(14, 0), ET, loose)).toEqual({ allowed: true });
+  });
+
+  it("fails open on an unresolvable zone, matching the on-main quiet-hours helpers", () => {
+    expect(firstTouchWindowDecision(torNov25(1, 22), "Not/AZone")).toEqual({ allowed: true });
+  });
+
+  it("a malformed step window falls back to the default, it does not disable it", () => {
+    const d = firstTouchWindowDecision(torNov25(1, 22), TOR, { start: "25:00", end: "20:00" });
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 14, 0) });
   });
 });

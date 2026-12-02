@@ -1,0 +1,185 @@
+/**
+ * Platform default first-touch window (9 AM to 8 PM lead local): the first
+ * outbound text / first outbound AI call of a run holds to 9 AM when the
+ * lead's local time is before 9 AM or after 8 PM, unless the step carries
+ * a stricter window of its own. Owner/staff alerts are exempt.
+ *
+ * The pure window decision lives in quiet_hours.ts (tested in
+ * tests/ai-flows-quiet-hours.test.ts with the Kyle/Joanne replays). This
+ * file tests the "is this the first touch" lookup and pins the runStep
+ * gate in the worker.
+ */
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import {
+  PRE_SEND_DEFER_REASONS,
+  isPreSendDeferReason
+} from "../supabase/functions/_shared/ai_flows/skip_if_booked";
+import {
+  FIRST_TOUCH_DEFER_REASON,
+  runHasFirstTouch,
+  type FirstTouchSupabase
+} from "../supabase/functions/_shared/ai_flows/first_touch";
+
+const RUN = "run-1";
+
+/** Minimal chainable fake for the two tables runHasFirstTouch reads. */
+type Row = Record<string, unknown>;
+class FakeQuery {
+  private rows: Row[];
+  private filters: Array<(r: Row) => boolean> = [];
+  private limitN: number | null = null;
+  constructor(rows: Row[]) {
+    this.rows = rows;
+  }
+  eq(column: string, value: unknown): FakeQuery {
+    this.filters.push((r) => r[column] === value);
+    return this;
+  }
+  limit(n: number): PromiseLike<{ data: Row[]; error: null }> {
+    this.limitN = n;
+    const out = this.rows.filter((r) => this.filters.every((f) => f(r)));
+    const data = this.limitN === null ? out : out.slice(0, this.limitN);
+    return Promise.resolve({ data, error: null });
+  }
+}
+function fakeDb(stepRows: Row[], smsRows: Row[]): FirstTouchSupabase {
+  return {
+    from(table: string) {
+      const rows = table === "ai_flow_run_steps" ? stepRows : table === "sms_outbound_log" ? smsRows : [];
+      return { select: (_columns: string) => new FakeQuery(rows) };
+    }
+  };
+}
+
+describe("runHasFirstTouch", () => {
+  it("is the first touch when the run has no prior sends", async () => {
+    const db = fakeDb([], []);
+    expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(false);
+    expect(await runHasFirstTouch(db, RUN, "place_ai_call")).toBe(false);
+  });
+
+  it("a done send_sms step means the first text already went out", async () => {
+    const db = fakeDb(
+      [{ run_id: RUN, step_type: "send_sms", status: "done" }],
+      []
+    );
+    expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(true);
+  });
+
+  it("a done place_ai_call step means the first call already went out", async () => {
+    const db = fakeDb(
+      [{ run_id: RUN, step_type: "place_ai_call", status: "done" }],
+      []
+    );
+    expect(await runHasFirstTouch(db, RUN, "place_ai_call")).toBe(true);
+  });
+
+  it("text and call are separate firsts: a sent text does not consume the first call", async () => {
+    const db = fakeDb(
+      [{ run_id: RUN, step_type: "send_sms", status: "done" }],
+      [{ run_id: RUN }]
+    );
+    expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(true);
+    expect(await runHasFirstTouch(db, RUN, "place_ai_call")).toBe(false);
+  });
+
+  it("a pending (deferred) step is not a completed touch", async () => {
+    const db = fakeDb(
+      [
+        {
+          run_id: RUN,
+          step_type: "send_sms",
+          status: "pending",
+          result: { deferred_until: "2026-11-25T14:00:00.000Z", reason: "first_touch_window" }
+        }
+      ],
+      []
+    );
+    expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(false);
+  });
+
+  it("an sms_outbound_log row proves a text went out even with no done step row", async () => {
+    const db = fakeDb([], [{ run_id: RUN }]);
+    expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(true);
+    expect(await runHasFirstTouch(db, RUN, "place_ai_call")).toBe(false);
+  });
+
+  it("only rows for this run count", async () => {
+    const db = fakeDb(
+      [{ run_id: "run-2", step_type: "send_sms", status: "done" }],
+      [{ run_id: "run-2" }]
+    );
+    expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(false);
+  });
+
+  it("fails safe (no touch) when a lookup errors", async () => {
+    const db: FirstTouchSupabase = {
+      from() {
+        return {
+          select() {
+            return {
+              eq() {
+                return {
+                  limit() {
+                    return Promise.resolve({
+                      data: null,
+                      error: { message: "boom" }
+                    });
+                  }
+                };
+              }
+            } as never;
+          }
+        };
+      }
+    };
+    expect(await runHasFirstTouch(db, RUN, "send_sms")).toBe(false);
+  });
+});
+
+describe("first_touch_window is a pre-send defer reason", () => {
+  it("the reason constant is first_touch_window", () => {
+    expect(FIRST_TOUCH_DEFER_REASON).toBe("first_touch_window");
+  });
+
+  it("PRE_SEND_DEFER_REASONS includes it, so a parked first touch does not read as sent", () => {
+    expect(PRE_SEND_DEFER_REASONS).toContain("first_touch_window");
+    expect(isPreSendDeferReason("first_touch_window")).toBe(true);
+  });
+});
+
+describe("runStep first-touch gate wiring", () => {
+  it("the worker gates the first send_sms / place_ai_call on the 9-8 default", () => {
+    const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    expect(worker).toContain("runHasFirstTouch");
+    expect(worker).toContain("firstTouchWindowDecision");
+    expect(worker).toContain("first_touch_window");
+    // The gate lives in runStep, after the flow time-window gate, so a step
+    // that would skip anyway never parks the run and the flow window still
+    // applies first.
+    const runStep = worker.indexOf("async function runStep(");
+    expect(runStep).toBeGreaterThan(-1);
+    const gate = worker.indexOf("runHasFirstTouch(supabase, run.id", runStep);
+    expect(gate).toBeGreaterThan(-1);
+    const flowWindow = worker.indexOf("scope.timeWindow &&", runStep);
+    expect(flowWindow).toBeGreaterThan(-1);
+    expect(flowWindow).toBeLessThan(gate);
+  });
+
+  it("owner/staff alerts and internal teammate texts are exempt from the gate", () => {
+    const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const runStep = worker.indexOf("async function runStep(");
+    const gate = worker.indexOf("runHasFirstTouch(supabase, run.id", runStep);
+    const block = worker.slice(gate - 2000, gate + 500);
+    // Only send_sms and place_ai_call reach the gate; notify_owner and
+    // notify_lead_owner never do.
+    expect(block).toContain('step.type === "send_sms"');
+    expect(block).toContain('step.type === "place_ai_call"');
+    expect(block).not.toContain("notify_owner");
+    // Internal sends (named/dynamic teammate, employee ref, owner-facing)
+    // skip the gate.
+    expect(block).toContain("toAgentName");
+    expect(block).toContain("ownerFacing");
+  });
+});
