@@ -66,7 +66,9 @@ function describeTrigger(definition: AiFlowDefinition): string {
     case "calendar":
       return "When a calendar event matches.";
     case "voice":
-      return "When a call comes in.";
+      return trigger.direction === "outbound"
+        ? "When an outbound call is placed."
+        : "When a call comes in.";
     case "contact_created":
       return "When a new contact is added.";
     case "tag_changed":
@@ -82,17 +84,33 @@ function describeTrigger(definition: AiFlowDefinition): string {
   }
 }
 
+/**
+ * Plain recipient label for a send_sms / send_whatsapp step. "the lead"
+ * stays only for the true default (no recipient source set). send_whatsapp
+ * has no group-MMS reply path, so groupThread is send_sms only.
+ */
+function describeRecipient(
+  step: Extract<FlowStep, { type: "send_sms" | "send_whatsapp" }>,
+  groupThread: boolean
+): string {
+  if (step.to !== undefined) return withoutPlaceholders(step.to);
+  if (step.toAgentName !== undefined) return withoutPlaceholders(step.toAgentName);
+  if (step.toAgentNameVar !== undefined) {
+    return withoutPlaceholders(`the teammate named in {{${step.toAgentNameVar}}}`);
+  }
+  if (step.toRef !== undefined) return "the saved contact";
+  if (groupThread) return "the group thread";
+  return "the lead";
+}
+
 function describeStep(step: FlowStep, depth = 0): string {
   const indent = "  ".repeat(depth);
   switch (step.type) {
     case "send_sms": {
-      const to =
-        step.to ?? step.toAgentName ?? (step.replyToGroup ? "the group thread" : "the lead");
-      return `${indent}Send a text to ${withoutPlaceholders(to)}: "${snippet(step.body)}"`;
+      return `${indent}Send a text to ${describeRecipient(step, step.replyToGroup === true)}: "${snippet(step.body)}"`;
     }
     case "send_whatsapp": {
-      const to = step.to ?? step.toAgentName ?? "the lead";
-      return `${indent}Send a WhatsApp message to ${withoutPlaceholders(to)}: "${snippet(step.body)}"`;
+      return `${indent}Send a WhatsApp message to ${describeRecipient(step, false)}: "${snippet(step.body)}"`;
     }
     case "send_email":
       return `${indent}Send an email to ${withoutPlaceholders(step.to)}: "${snippet(step.subject)}"`;
