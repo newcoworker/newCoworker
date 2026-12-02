@@ -1,0 +1,147 @@
+/**
+ * Deterministic draft summary (src/lib/dashboard-chat/draft-summary.ts):
+ * trigger, each step, and send times, generated from the definition.
+ * BA Fitness, Nov 21 2026: the fallback was a bare "Done, I've prepared
+ * a draft" line, so the owner had to ask what the draft does and when it
+ * sends, and that re-ask ran out of budget.
+ */
+import { describe, expect, it } from "vitest";
+
+import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
+import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
+import { describeAiFlowDraft } from "@/lib/dashboard-chat/draft-summary";
+
+describe("describeAiFlowDraft", () => {
+  it("lists a schedule trigger, each step, and the send times", () => {
+    const definition = parseAiFlowDefinition({
+      version: 1,
+      trigger: {
+        channel: "schedule",
+        time: "09:00",
+        timezone: "America/Phoenix",
+        daysOfWeek: [1, 2, 3, 4, 5]
+      },
+      steps: [
+        { id: "s1", type: "send_sms", to: "+14805551234", body: "Hi, this is BA Fitness." },
+        { id: "s2", type: "sleep", minutes: 120 },
+        {
+          id: "s3",
+          type: "send_email",
+          to: "lead@example.com",
+          subject: "Your intro",
+          body: "Come in for a tour."
+        },
+        { id: "s4", type: "notify_owner", message: "A new lead came in." },
+        { id: "s5", type: "approval_gate", prompt: "Approve the intro text?" },
+        { id: "s6", type: "check_calendar", days: 7, nameTemplate: "Pat Example", saveAs: "has_booking" }
+      ]
+    });
+    const summary = describeAiFlowDraft(definition);
+    expect(summary).toContain("Trigger: Daily at 9:00 AM America/Phoenix (Mon, Tue, Wed, Thu, Fri).");
+    expect(summary).toContain('1. Send a text to +14805551234: "Hi, this is BA Fitness."');
+    expect(summary).toContain("2. Wait 120 minutes.");
+    expect(summary).toContain('3. Send an email to lead@example.com: "Your intro"');
+    expect(summary).toContain('4. Notify the owner: "A new lead came in."');
+    expect(summary).toContain('5. Wait for approval: "Approve the intro text?"');
+    expect(summary).toContain("6. Check the calendar for an existing booking.");
+  });
+
+  it("renders a wait-for-reply step", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [{ id: "s1", type: "wait_for_reply", phoneVar: "lead_phone", timeoutMinutes: 60 }]
+    } as AiFlowDefinition;
+    expect(describeAiFlowDraft(definition)).toContain("1. Wait up to 60 minutes for a reply.");
+  });
+
+  it("renders a follow-up cadence step", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        { id: "s1", type: "follow_up_cadence", source: "stored", phoneVar: "lead_phone" },
+        { id: "s2", type: "follow_up_cadence", source: "inline", phoneVar: "lead_phone" }
+      ]
+    } as AiFlowDefinition;
+    const summary = describeAiFlowDraft(definition);
+    expect(summary).toContain("1. Run the follow-up cadence (business schedule).");
+    expect(summary).toContain("2. Run the follow-up cadence (inline schedule).");
+  });
+
+  it("renders an interval schedule trigger and a wait-until step", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "schedule", everyMinutes: 60 },
+      steps: [{ id: "s1", type: "sleep", untilTime: "17:30", timezone: "America/Phoenix" }]
+    } as AiFlowDefinition;
+    const summary = describeAiFlowDraft(definition);
+    expect(summary).toContain("Trigger: Every 60 minutes.");
+    expect(summary).toContain("1. Wait until 5:30 PM America/Phoenix.");
+  });
+
+  it("renders manual, sms, and other triggers", () => {
+    const manual = { version: 1, trigger: { channel: "manual" }, steps: [] } as AiFlowDefinition;
+    expect(describeAiFlowDraft(manual)).toContain("Trigger: Manual only (Run now button).");
+    const sms = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      steps: []
+    } as AiFlowDefinition;
+    expect(describeAiFlowDraft(sms)).toContain("Trigger: When a text message arrives.");
+  });
+
+  it("renders whatsapp, lead-owner notify, and AI call steps", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        { id: "s1", type: "send_whatsapp", to: "+14805551234", body: "Hello on WhatsApp." },
+        { id: "s2", type: "notify_lead_owner", message: "Your lead replied." },
+        { id: "s3", type: "place_ai_call", toVar: "lead_phone", personaTemplate: "Hi." }
+      ]
+    } as AiFlowDefinition;
+    const summary = describeAiFlowDraft(definition);
+    expect(summary).toContain('1. Send a WhatsApp message to +14805551234: "Hello on WhatsApp."');
+    expect(summary).toContain('2. Notify the lead owner: "Your lead replied."');
+    expect(summary).toContain("3. Call {{lead_phone}} (AI call).");
+  });
+
+  it("renders branch arms and the else steps indented", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        {
+          id: "s1",
+          type: "branch",
+          question: "Did they reply?",
+          branches: [
+            {
+              id: "b1",
+              label: "yes",
+              condition: { field: "vars.reply_text", op: "exists" },
+              steps: [{ id: "s2", type: "notify_owner", message: "They replied." }]
+            }
+          ],
+          else: [{ id: "s3", type: "sleep", minutes: 30 }]
+        }
+      ]
+    } as AiFlowDefinition;
+    const summary = describeAiFlowDraft(definition);
+    expect(summary).toContain('1. Branch on "Did they reply?":');
+    expect(summary).toContain("If yes:");
+    expect(summary).toContain('Notify the owner: "They replied."');
+    expect(summary).toContain("Otherwise:");
+    expect(summary).toContain("Wait 30 minutes.");
+  });
+
+  it("falls back to the step type for steps it does not describe", () => {
+    const definition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [{ id: "s1", type: "math", operation: "add", left: "1", right: "2", saveAs: "sum" }]
+    } as AiFlowDefinition;
+    expect(describeAiFlowDraft(definition)).toContain("1. Do math.");
+  });
+});

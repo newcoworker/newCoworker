@@ -1,0 +1,141 @@
+/**
+ * Deterministic, model-free summary of a flow draft: the trigger, each
+ * step in order, and the send times in the timezone the definition itself
+ * carries. Generated from the draft definition, never from the model.
+ *
+ * BA Fitness, Nov 21 2026: the model summary of a draft came back empty
+ * and the fallback was a bare "Done, I've prepared a draft for you" line
+ * that said nothing about what the draft does or when it sends, so the
+ * owner had to ask again, and that re-ask ran out of budget. The
+ * definition already holds the trigger, the steps, and the send times, so
+ * the reply states them directly instead of spending another model call.
+ */
+
+import type { AiFlowDefinition, FlowStep } from "@/lib/ai-flows/schema";
+
+/** A 24h "HH:MM" wall time as 12-hour ("9:00 AM"). */
+function formatHhmm(hhmm: string): string {
+  const [h, m] = hhmm.split(":").map(Number);
+  const hour = h % 12 === 0 ? 12 : h % 12;
+  const ampm = h < 12 ? "AM" : "PM";
+  return `${hour}:${String(m).padStart(2, "0")} ${ampm}`;
+}
+
+const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/** Shorten a step body to one line for the summary. */
+function snippet(text: string, max = 80): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  return oneLine.length > max ? `${oneLine.slice(0, max)}...` : oneLine;
+}
+
+function describeTrigger(definition: AiFlowDefinition): string {
+  const trigger = definition.trigger;
+  switch (trigger.channel) {
+    case "manual":
+      return "Manual only (Run now button).";
+    case "schedule": {
+      if (trigger.everyMinutes !== undefined) {
+        return `Every ${trigger.everyMinutes} minutes.`;
+      }
+      const time = trigger.time ? formatHhmm(trigger.time) : "";
+      const zone = trigger.timezone ?? "";
+      const days = trigger.daysOfWeek?.map((d) => DAY_NAMES[d]).join(", ");
+      return `Daily at ${time}${zone ? ` ${zone}` : ""}${days ? ` (${days})` : ""}.`;
+    }
+    case "sms":
+      return "When a text message arrives.";
+    case "email":
+      return "When an email arrives.";
+    case "tenant_email":
+      return "When an email arrives in the AI mailbox.";
+    case "webhook":
+      return "When a webhook POST arrives.";
+    case "calendar":
+      return "When a calendar event matches.";
+    case "voice":
+      return "When a call comes in.";
+    case "contact_created":
+      return "When a new contact is added.";
+    case "tag_changed":
+      return "When a contact tag changes.";
+    case "owner_assigned":
+      return "When an owner is assigned.";
+    case "birthday":
+      return "On a contact birthday.";
+    case "inbound_call_completed":
+      return "When an inbound call ends.";
+    default:
+      return `When a ${String((trigger as { channel: string }).channel)} event arrives.`;
+  }
+}
+
+function describeStep(step: FlowStep, depth = 0): string {
+  const indent = "  ".repeat(depth);
+  switch (step.type) {
+    case "send_sms": {
+      const to =
+        step.to ?? step.toAgentName ?? (step.replyToGroup ? "the group thread" : "the lead");
+      return `${indent}Send a text to ${to}: "${snippet(step.body)}"`;
+    }
+    case "send_whatsapp": {
+      const to = step.to ?? step.toAgentName ?? "the lead";
+      return `${indent}Send a WhatsApp message to ${to}: "${snippet(step.body)}"`;
+    }
+    case "send_email":
+      return `${indent}Send an email to ${step.to}: "${snippet(step.subject)}"`;
+    case "notify_owner":
+      return `${indent}Notify the owner: "${snippet(step.message)}"`;
+    case "notify_lead_owner":
+      return `${indent}Notify the lead owner: "${snippet(step.message)}"`;
+    case "sleep": {
+      if (step.untilTime !== undefined) {
+        return `${indent}Wait until ${formatHhmm(step.untilTime)}${step.timezone ? ` ${step.timezone}` : ""}.`;
+      }
+      if (step.minutes !== undefined) {
+        return `${indent}Wait ${step.minutes} minutes.`;
+      }
+      return `${indent}Wait.`;
+    }
+    case "wait_for_reply":
+      return `${indent}Wait up to ${step.timeoutMinutes ?? 1440} minutes for a reply.`;
+    case "follow_up_cadence":
+      return `${indent}Run the follow-up cadence${step.source === "inline" ? " (inline schedule)" : " (business schedule)"}.`;
+    case "place_ai_call":
+      return `${indent}Call {{${step.toVar}}} (AI call).`;
+    case "check_calendar":
+      return `${indent}Check the calendar for an existing booking.`;
+    case "approval_gate":
+      return `${indent}Wait for approval: "${snippet(step.prompt)}"`;
+    case "branch": {
+      const lines = [`${indent}Branch on "${snippet(step.question, 60)}":`];
+      for (const arm of step.branches) {
+        lines.push(`${indent}  If ${arm.label}:`);
+        for (const nested of arm.steps) {
+          lines.push(describeStep(nested, depth + 2));
+        }
+      }
+      if (step.else.length > 0) {
+        lines.push(`${indent}  Otherwise:`);
+        for (const nested of step.else) {
+          lines.push(describeStep(nested, depth + 2));
+        }
+      }
+      return lines.join("\n");
+    }
+    default:
+      return `${indent}Do ${step.type}.`;
+  }
+}
+
+/**
+ * Trigger, each step in order, and the send times, from the definition.
+ * One line per step; branch arms list their nested steps indented.
+ */
+export function describeAiFlowDraft(definition: AiFlowDefinition): string {
+  const lines = [`Trigger: ${describeTrigger(definition)}`, "Steps:"];
+  definition.steps.forEach((step, index) => {
+    lines.push(`${index + 1}. ${describeStep(step)}`);
+  });
+  return lines.join("\n");
+}
