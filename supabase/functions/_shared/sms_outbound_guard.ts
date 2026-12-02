@@ -107,6 +107,106 @@ export function smsBodyIncompleteReason(body: string): string | null {
 }
 
 /**
+ * Physical-presence claims (KYP Ads / Maryam, 2026-11-26): the assistant
+ * told a lead "You bet, Maryam. He is heading over now." for a remote
+ * agency with no booking and no visit. The prompt line
+ * (SMS_NO_PHYSICAL_PRESENCE_LINE) is the primary fix; this is the
+ * deterministic backstop at send time.
+ *
+ * A claim is a person subject (the owner, a teammate, the assistant
+ * itself) plus a motion or arrival predicate. Subject-anchored patterns
+ * keep the auxiliary tight, so a negation breaks the match by
+ * construction ("is not heading over", "will not be there" never
+ * match). The one bare motion phrase ("waiting outside") can only be a
+ * person, so it checks the words just before the match for a negation.
+ * "Will be there" and "arriving" are ambiguous with virtual presence
+ * ("on the Zoom call"), so those also check the words around the match
+ * for a call context. A thing as subject ("your proposal is on the
+ * way", "the market is heading over $500k") never matches: the subject
+ * must be a person.
+ */
+type PresencePattern = {
+  re: RegExp;
+  /** Motion phrase with no subject: needs the negation lookbehind. */
+  bare?: boolean;
+  /** "Will be there" / "arriving" also describe a phone or video call. */
+  virtualAmbiguous?: boolean;
+};
+
+const PHYSICAL_PRESENCE_PATTERNS: PresencePattern[] = [
+  // Every pattern but one is subject-anchored on purpose: a bare motion
+  // phrase also matches a thing ("the market is heading over $500k",
+  // "your proposal is on the way to your inbox"), so the subject must be
+  // a person. "Waiting outside" is the one bare phrase: nothing but a
+  // person waits outside, so it keeps the negation lookbehind instead.
+  {
+    re: /\b(he|she|they|james|the owner|i|we)\b\s*(is|'s|are|'re|am|'m|will|'ll)\s+heading over\b/
+  },
+  {
+    re: /\b(i|we|he|she|they|james)\b\s*(will|'ll|can|could)\s+head over\b(?! heels)/
+  },
+  { re: /\bwaiting outside\b/, bare: true },
+  {
+    re: /\b(he|she|they|james|the owner|i|we)\b\s*(is|'s|are|'re|am|'m|will be|'ll be|was|were)\s+on\s+(the|his|her|their|my|our)\s+way\b/
+  },
+  {
+    re: /\b(he|she|they|james|the owner|i|we)\b\s*(is|'s|are|'re|am|'m|will|'ll)\s+coming\s+(over|by)\b/
+  },
+  {
+    re: /\b(he|she|they|james|the owner|i|we)\b\s*(is|'s|are|'re|am|'m|will|'ll)\s+coming\s+to\s+(your|the)\s+(house|place|home|office)\b/
+  },
+  { re: /\b(i|we)\b\s*(will|'ll)\s+come\s+(by|over)\b/ },
+  {
+    re: /\b(he|she|they|james|the owner|i|we)\b\s*(will|'ll)\s+be\s+there\b/,
+    virtualAmbiguous: true
+  },
+  {
+    re: /\b(i|we|he|she|they|james|the owner)\b\s*(am|'m|is|'s|are|'re)\s+going to be there\b/,
+    virtualAmbiguous: true
+  },
+  { re: /\b(he|she|they|james|the owner|i|we)\b\s*(will|'ll)\s+be\s+over\b/ },
+  {
+    re: /\b(he|she|they|james|i|we)\b\s*(is|'s|are|'re|am|'m)\s+(waiting\s+)?outside\b/
+  },
+  {
+    re: /\b(he|she|they|james|i|we)\b\s*(is|'s|are|'re|am|'m|will|'ll|has|have)\s+(arriving|arrived)\b/,
+    virtualAmbiguous: true
+  },
+  {
+    re: /\b(i|we|he|she|they|james)\b\s*(will|'ll|can|could)\s+(drop|stop|swing|come)\s+by\b/
+  }
+];
+
+const NEGATION_BEFORE = /\b(not|never|no)\b|n't\b/;
+const VIRTUAL_CONTEXT = /\b(zoom|video call|on the (phone|call)|virtually)\b/;
+const LOOKAROUND_CHARS = 30;
+
+/** Reason a body claims a physical visit, or null when it makes none. */
+export function smsBodyPhysicalPresenceClaim(body: string): string | null {
+  const text = body.replace(/['’]/g, "'").toLowerCase();
+  const sentences = text.split(/[.!?\n]+/).filter((part) => part.trim().length > 0);
+  for (const sentence of sentences) {
+    for (const { re, bare, virtualAmbiguous } of PHYSICAL_PRESENCE_PATTERNS) {
+      const match = re.exec(sentence);
+      if (!match || match.index === undefined) continue;
+      if (bare) {
+        const before = sentence.slice(Math.max(0, match.index - LOOKAROUND_CHARS), match.index);
+        if (NEGATION_BEFORE.test(before)) continue;
+      }
+      if (virtualAmbiguous) {
+        const around = sentence.slice(
+          Math.max(0, match.index - LOOKAROUND_CHARS),
+          match.index + match[0].length + LOOKAROUND_CHARS
+        );
+        if (VIRTUAL_CONTEXT.test(around)) continue;
+      }
+      return "physical_presence_claim";
+    }
+  }
+  return null;
+}
+
+/**
  * Append the locale footer, or strip one that is already trailing.
  * `alreadyOnThread` means an earlier outbound in this thread already carried
  * the instruction. A control token is never rewritten.
@@ -293,10 +393,28 @@ export async function guardLeadOutboundSms(
     body: string;
     locale?: string | null;
     skipFooter?: boolean;
+    /**
+     * Whether this contact has an upcoming booking (booked or
+     * rescheduled) right now. A presence claim with no upcoming booking
+     * is definitionally false and is refused. Undefined means the caller
+     * does not know the booking state, so the check is skipped, fail
+     * open. A booking that exists leaves the claim to the prompt line,
+     * which knows whether the booking is in person.
+     */
+    hasUpcomingBooking?: boolean;
   }
 ): Promise<GuardedLeadSms> {
   const reason = smsBodyIncompleteReason(args.body);
   if (reason) return { ok: false, reason };
+  // A physical-presence claim with no upcoming booking is definitionally
+  // false (KYP Ads / Maryam, 2026-11-26). Refused like a cut-off body:
+  // the job retries with a fresh reply and the owner is escalated if it
+  // dead-letters. Runs before the skipFooter early return, the same way
+  // the cut-off refusal does.
+  if (args.hasUpcomingBooking === false) {
+    const presence = smsBodyPhysicalPresenceClaim(args.body);
+    if (presence) return { ok: false, reason: presence };
+  }
   if (args.skipFooter === true) return { ok: true, text: args.body.trim() };
   const recipients = (Array.isArray(args.toE164) ? args.toE164 : [args.toE164])
     .map((value) => value.trim())

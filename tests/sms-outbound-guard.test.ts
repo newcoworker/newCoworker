@@ -8,6 +8,7 @@ import {
   isSmsControlToken,
   leadThreadHasOptOutFooter,
   smsBodyIncompleteReason,
+  smsBodyPhysicalPresenceClaim,
   stripTrailingOptOutFooter
 } from "../supabase/functions/_shared/sms_outbound_guard";
 
@@ -568,5 +569,112 @@ describe("guardLeadOutboundSms with skipFooter", () => {
       skipFooter: false
     });
     expect(out).toEqual({ ok: true, text: `See you tomorrow. ${STOP_SUFFIX}` });
+  });
+});
+
+describe("smsBodyPhysicalPresenceClaim", () => {
+  it.each([
+    // The incident itself: Maryam accepted the Compass Rose proposal and
+    // was told "He is heading over now." for a remote agency, 2026-11-26.
+    "You bet, Maryam. He is heading over now.",
+    "James is on his way, he will be there in 20 minutes.",
+    "I'm outside now, come to the door.",
+    "James is coming over this afternoon.",
+    "I'll stop by tomorrow to drop off the paperwork.",
+    "He's arriving now.",
+    "We are heading over to your place.",
+    "James will drop by later today.",
+    "I'll be there at 3pm.",
+    "He is coming to your house.",
+    "I'm on my way!"
+  ])("claims a visit: %s", (body) => {
+    expect(smsBodyPhysicalPresenceClaim(body)).toBe("physical_presence_claim");
+  });
+
+  it.each([
+    // The compliant move: the owner emails the proposal, nobody travels.
+    "James will email the proposal over to you.",
+    // A negation breaks the subject-anchored match by construction.
+    "James is not heading over, he will email the proposal.",
+    "He's not coming over.",
+    // Virtual: a phone or video call is not in person.
+    "James will be there on the Zoom call at 3pm.",
+    "James will not be there in person, the call is on Zoom.",
+    // Thing subjects never match: a proposal or a market is not a person.
+    "Your proposal is on the way to your inbox.",
+    "The market is heading over $500k.",
+    // The idiom is not a visit.
+    "We fell head over heels for the new design.",
+    "Someone from the team will follow up shortly."
+  ])("makes no claim: %s", (body) => {
+    expect(smsBodyPhysicalPresenceClaim(body)).toBeNull();
+  });
+});
+
+describe("guardLeadOutboundSms with hasUpcomingBooking", () => {
+  const biz = "biz-presence";
+  const claim = "You bet, Maryam. He is heading over now.";
+
+  it("refuses a presence claim when no booking exists", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: claim,
+      hasUpcomingBooking: false
+    });
+    expect(out).toEqual({ ok: false, reason: "physical_presence_claim" });
+  });
+
+  it("refuses before the skipFooter early return, like a cut-off body", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: claim,
+      skipFooter: true,
+      hasUpcomingBooking: false
+    });
+    expect(out).toEqual({ ok: false, reason: "physical_presence_claim" });
+  });
+
+  it("lets a claim through when a booking exists (the prompt line judges it)", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: claim,
+      hasUpcomingBooking: true
+    });
+    expect(out).toEqual({ ok: true, text: `${claim} ${STOP_SUFFIX}` });
+  });
+
+  it("fails open when the caller does not know the booking state", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: claim
+    });
+    expect(out).toEqual({ ok: true, text: `${claim} ${STOP_SUFFIX}` });
+  });
+
+  it("lets a clean body through when no booking exists", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: "James will email the proposal over to you.",
+      hasUpcomingBooking: false
+    });
+    expect(out).toEqual({
+      ok: true,
+      text: `James will email the proposal over to you. ${STOP_SUFFIX}`
+    });
+  });
+
+  it("still refuses a cut-off body before it checks for a presence claim", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: "He is heading over, I am",
+      hasUpcomingBooking: false
+    });
+    expect(out).toEqual({ ok: false, reason: "dangling_word" });
   });
 });
