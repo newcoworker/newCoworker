@@ -48,7 +48,9 @@ import {
   composeIntakeLeadSms,
   extractIntakeAlertContext,
   inboundVoicemailScript,
+  resolveOwnerSummaryClaimCall,
   voicemailMessageBeingLeft,
+  type ClaimCallSummary,
   type IntakeAlertContext,
   type IntakeKnownLead
 } from "./intake.js";
@@ -936,6 +938,12 @@ async function sendIntakeLeadSms(params: {
   noAnswerSummaryNote?: string;
   /** Flow-run vars. The summary prints lead type and address from these. */
   runVars?: Record<string, unknown>;
+  /**
+   * AI-first claim callback: the caller was the partner's claim line, not
+   * the lead. Renders the claim-call summary instead of the live-transfer
+   * alert. Inbound only; ignored on outbound calls.
+   */
+  claimCall?: ClaimCallSummary;
 }): Promise<void> {
   const { supabase, businessId, settings, notifyE164, callControlId, transferFromE164, businessName, lead } =
     params;
@@ -1047,7 +1055,8 @@ async function sendIntakeLeadSms(params: {
       noAnswerSummaryNote: params.noAnswerSummaryNote,
       callerTurns,
       callDurationSec,
-      runVars: params.runVars
+      runVars: params.runVars,
+      claimCall: params.claimCall
     });
 
     const res = await deliverBridgeOperationalSms({
@@ -1310,6 +1319,14 @@ type BootedGemini = {
   teardown: (() => Promise<void>) | undefined;
   getLead: (() => CapturedLead) | undefined;
   getUsage: (() => GeminiLiveUsage | null) | undefined;
+  /**
+   * IVR gate outcome for the owner summary: whether a gate was armed,
+   * whether a digit press went through, and whether the partner kept
+   * talking after the press. Undefined when no Gemini Live session ran.
+   */
+  getIvrGateOutcome:
+    | (() => { armed: boolean; pressed: boolean; partnerContinued: boolean })
+    | undefined;
   attachTelnyxSocket: ((socket: WebSocket) => void) | undefined;
   model: string | undefined;
   intake: IntakeCapability | undefined;
@@ -1427,6 +1444,9 @@ async function bootGeminiCall(args: {
   let geminiGetLead: (() => CapturedLead) | undefined;
   // Captured at session end for AI-budget metering (Gemini Live path).
   let geminiGetUsage: (() => GeminiLiveUsage | null) | undefined;
+  let geminiGetIvrGateOutcome:
+    | (() => { armed: boolean; pressed: boolean; partnerContinued: boolean })
+    | undefined;
   let geminiLiveModel: string | undefined;
   let attachTelnyxSocket: ((socket: WebSocket) => void) | undefined;
 
@@ -2262,6 +2282,7 @@ async function bootGeminiCall(args: {
     teardown: geminiTeardown,
     getLead: geminiGetLead,
     getUsage: geminiGetUsage,
+    getIvrGateOutcome: geminiGetIvrGateOutcome,
     attachTelnyxSocket,
     model: geminiLiveModel,
     intake,
@@ -2676,6 +2697,7 @@ async function bootGeminiCall(args: {
       geminiTeardown = bridge.teardown;
       geminiGetLead = bridge.getLead;
       geminiGetUsage = bridge.getUsage;
+      geminiGetIvrGateOutcome = bridge.getIvrGateOutcome;
       attachTelnyxSocket = bridge.attachTelnyxSocket;
       geminiLiveModel = model;
     } catch (e) {
@@ -3106,6 +3128,7 @@ function main(): void {
       const geminiTeardown = booted.teardown;
       const geminiGetLead = booted.getLead;
       const geminiGetUsage = booted.getUsage;
+      const geminiGetIvrGateOutcome = booted.getIvrGateOutcome;
       const geminiLiveModel = booted.model;
       // Meter from media attach, not from the pre-open. A ring is not audio.
       const geminiStartedAtMs = booted.geminiReady ? Date.now() : undefined;
@@ -3290,6 +3313,20 @@ function main(): void {
               callDirection === "outbound" && trustedFromE164
                 ? await lookupIntakeKnownLead(supabase, businessId, trustedFromE164)
                 : undefined;
+            // An AI-first claim callback is not a live transfer: the caller
+            // was the partner's claim line, not the lead. The summary says
+            // so and names the claim outcome instead of a missed handoff.
+            const claimCall = resolveOwnerSummaryClaimCall({
+              callDirection,
+              ivrGateArmed: intake.ivrGate !== undefined,
+              contextNote: alertCtx.contextNote,
+              briefSmsContains: alertCtx.briefSmsContains,
+              gate: geminiGetIvrGateOutcome?.() ?? null,
+              leadLabel:
+                (geminiGetLead().name ?? "").trim() ||
+                (known?.name ?? "").trim() ||
+                "the referral"
+            });
             // The details go to whoever works the lead, and (when configured) a
             // copy to the owner. Deduped so one number never gets it twice, and
             // sent in sequence so the primary recipient is never starved by a
@@ -3338,7 +3375,8 @@ function main(): void {
                   // copy covers a re-read that failed before the note was seen.
                   noAnswerSummaryNote:
                     alertCtx.noAnswerSummaryNote || intakeNoAnswerSummaryNote || undefined,
-                  runVars: await loadIntakeRunVars(supabase, liveLink)
+                  runVars: await loadIntakeRunVars(supabase, liveLink),
+                  claimCall: claimCall ?? undefined
                 });
               } catch (err) {
                 console.error("voice-bridge: intake SMS error", err, { notifyE164 });

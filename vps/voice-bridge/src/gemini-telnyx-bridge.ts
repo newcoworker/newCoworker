@@ -907,6 +907,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    * index.ts to meter the spend into the shared AI budget.
    */
   getUsage: () => GeminiLiveUsage | null;
+  /**
+   * IVR gate outcome for the owner summary: whether a gate was armed,
+   * whether a digit press went through, and whether the partner kept
+   * talking after the press (the only observable sign it accepted).
+   */
+  getIvrGateOutcome: () => { armed: boolean; pressed: boolean; partnerContinued: boolean };
 }> {
   // Version is pinned in gemini-client.ts. Live.connect copies it into the
   // websocket service name, so a later SDK default (3.0.0 uses v1) cannot
@@ -1517,6 +1523,11 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // the authored digit would send the WRONG key into the menu.
   let lastOkAcceptDigits: string | null = null;
   let ivrRefallbackArmed = false;
+  // Completed caller turns at the most recent successful accept press. The
+  // partner accepting the claim is observable only as caller speech AFTER
+  // the press: the announcement asks for the digit and then stops, so a
+  // turn that completes past this count means the partner proceeded.
+  let callerTurnsAtLastPress = 0;
 
   /** The opening line, shared so no cue can quote a different one. */
   const intakeOpenerText = (): string =>
@@ -1630,6 +1641,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       acceptPressCount += 1;
       lastAcceptPressAtMs = Date.now();
       lastOkAcceptDigits = digits;
+      callerTurnsAtLastPress = callerSpeech.completedTurns().length;
       console.log("gemini-bridge: accept digit pressed", {
         callControlId: opts.callControlId,
         digits,
@@ -3530,6 +3542,18 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     teardown,
     attachTelnyxSocket,
     getLead: () => ({ ...leadData }),
-    getUsage: () => latestUsage
+    getUsage: () => latestUsage,
+    /**
+     * IVR gate outcome for the owner summary: whether a gate was armed,
+     * whether a digit press went through, and whether the partner kept
+     * talking after the press (the only observable sign it accepted).
+     */
+    getIvrGateOutcome: () => ({
+      armed: Boolean(ivrGate),
+      pressed: acceptPressCount > 0,
+      partnerContinued:
+        acceptPressCount > 0 &&
+        callerSpeech.completedTurns().length > callerTurnsAtLastPress
+    })
   };
 }

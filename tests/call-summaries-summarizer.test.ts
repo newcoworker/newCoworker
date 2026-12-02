@@ -40,6 +40,7 @@ import { meterGeminiSpendForBusiness } from "@/lib/billing/ai-spend-meter";
 import { logger } from "@/lib/logger";
 import { NO_EM_DASH_PROMPT_LINE } from "../supabase/functions/_shared/sms_prompt_lines";
 import { WARM_CALL_SUMMARY_INSTRUCTION } from "../supabase/functions/_shared/ai_flows/warm_call";
+import { CLAIM_CALL_SUMMARY_INSTRUCTION } from "@/lib/call-summaries/warm-delivery";
 
 type DbResult = { data: unknown; error: { message: string } | null };
 
@@ -614,5 +615,71 @@ describe("summarizeCallTranscript", () => {
     expect(generate).toHaveBeenCalledWith(
       expect.objectContaining({ systemInstruction: WARM_CALL_SUMMARY_INSTRUCTION })
     );
+  });
+
+  it("summarizes a claim call as the partner's claim line, not the lead calling", async () => {
+    const generate = generateOk();
+    const { db } = makeDb({
+      row: {
+        data: { ...COMPLETED_ROW, call_control_id: "cc-claim-1" },
+        error: null
+      },
+      session: {
+        data: {
+          context: {
+            ai_takeover: {
+              ivr_gate: { digit: "1", fallbackMs: 30000 },
+              brief_sms_contains: "HomeLight Referral",
+              context_note: "Call me to claim referral. Press 1 to accept."
+            }
+          }
+        },
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true);
+    expect(generate).toHaveBeenCalledWith(
+      expect.objectContaining({ systemInstruction: CLAIM_CALL_SUMMARY_INSTRUCTION })
+    );
+    const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
+    const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";
+    expect(instruction).toContain("the partner's claim system, not the lead");
+    expect(instruction).toContain("Do not describe the lead as the caller");
+  });
+
+  it("uses the default instruction for an ordinary call with no claim signals", async () => {
+    const generate = generateOk();
+    const { db } = makeDb({
+      row: {
+        data: { ...COMPLETED_ROW, call_control_id: "cc-plain-1" },
+        error: null
+      },
+      session: {
+        data: {
+          context: {
+            ai_takeover: {
+              brief_sms_contains: "HomeLight Referral",
+              context_note: "Live transfer from HomeLight."
+            }
+          }
+        },
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true);
+    const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
+    const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";
+    expect(instruction).not.toContain("the partner's claim system, not the lead");
+    expect(instruction).toContain("traceable to something the caller actually said");
   });
 });

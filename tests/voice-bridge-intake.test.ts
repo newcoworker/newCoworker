@@ -20,6 +20,8 @@ import {
   OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC,
   resolveVoicemailOutcome,
   resolveClaimConfirmation,
+  resolveOwnerSummaryClaimCall,
+  partnerNameFromRoutingLabel,
   roboticScreenerLine,
   STAR_ROW,
   streetAddressInText,
@@ -1198,6 +1200,83 @@ describe("resolveClaimConfirmation", () => {
     expect(
       resolveClaimConfirmation({ armed: true, pressed: true, partnerContinued: false })
     ).toBe("unclear");
+  });
+});
+
+describe("resolveOwnerSummaryClaimCall", () => {
+  it("names the partner from the routing label and the confirmed outcome", () => {
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: true,
+        contextNote: "Call me to claim referral. Press 1 to accept.",
+        briefSmsContains: "HomeLight Referral",
+        gate: { armed: true, pressed: true, partnerContinued: true },
+        leadLabel: "Joseph K"
+      })
+    ).toEqual({ partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "yes" });
+  });
+
+  it("detects the briefed-for-claim path with no gate armed", () => {
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: false,
+        contextNote: "HomeLight claim call for Joseph K.",
+        briefSmsContains: "HomeLight Referral",
+        gate: { armed: false, pressed: false, partnerContinued: false },
+        leadLabel: "Joseph K"
+      })
+    ).toEqual({ partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "no" });
+  });
+
+  it("is honestly unclear when the gate outcome is unavailable", () => {
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: true,
+        contextNote: "",
+        briefSmsContains: "HomeLight Referral",
+        gate: null,
+        leadLabel: "Joseph K"
+      })
+    ).toEqual({ partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "unclear" });
+  });
+
+  it("returns null for an outbound call and for an ordinary inbound call", () => {
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "outbound",
+        ivrGateArmed: true,
+        contextNote: "Call me to claim referral.",
+        briefSmsContains: "HomeLight Referral",
+        gate: { armed: true, pressed: true, partnerContinued: true },
+        leadLabel: "Joseph K"
+      })
+    ).toBeNull();
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: false,
+        contextNote: "Live transfer from HomeLight.",
+        briefSmsContains: "HomeLight Referral",
+        gate: { armed: false, pressed: false, partnerContinued: false },
+        leadLabel: "Joseph K"
+      })
+    ).toBeNull();
+  });
+});
+
+describe("partnerNameFromRoutingLabel", () => {
+  it("strips a trailing generic word and leaves a bare partner alone", () => {
+    expect(partnerNameFromRoutingLabel("HomeLight Referral")).toBe("HomeLight");
+    expect(partnerNameFromRoutingLabel("HomeLight")).toBe("HomeLight");
+    expect(partnerNameFromRoutingLabel("Acme Alert")).toBe("Acme");
+  });
+
+  it("returns empty when there is no label", () => {
+    expect(partnerNameFromRoutingLabel(undefined)).toBe("");
+    expect(partnerNameFromRoutingLabel("  ")).toBe("");
   });
 });
 
