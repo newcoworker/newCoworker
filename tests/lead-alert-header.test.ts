@@ -175,7 +175,7 @@ describe("applyStandardLeadHeader", () => {
         state: "AZ",
         zip: "85209"
       })
-    ).toBe("Lead type: Unknown\nAddress (heard on the call): 123 Main St\n\nHello");
+    ).toBe("Address (heard on the call): 123 Main St\n\nHello");
   });
 
   it("keeps a recognizable lead type already on the line when the run does not know, and rewrites it when the run does", () => {
