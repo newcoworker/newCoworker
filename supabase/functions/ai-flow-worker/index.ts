@@ -4758,23 +4758,10 @@ async function runStep(
   // defer the whole run before the step's `outside: "skip"` could drop just
   // the dial, which is the entire point of that setting. The step's own
   // window is then enforced inside placeAiCallStep.
-  //
-  // A route_to_team step finalizing a claim or unclaim the teammate already
-  // sent ("1" / "86") is exempt too: it reacts to an inbound event, it does
-  // not initiate outbound contact, so the flow window does not gate it. The
-  // claim is already durable in routing; deferring the finalization would
-  // leave the owner, the ownership, and the goal events stale until morning,
-  // and a late claim's endRun could never trip the post-epilogue park (the
-  // step would defer at index 0 instead of completing). The offer path (no
-  // pending claim or unclaim) stays gated: offers never go out after hours.
-  const isClaimFinalization =
-    step.type === "route_to_team" &&
-    (routing.last_event === "claim" || routing.last_event === "unclaim");
   if (
     scope.timeWindow &&
     !stepOverridesFlowTimeWindow(step) &&
-    COMM_STEP_TYPES.has(step.type) &&
-    !isClaimFinalization
+    COMM_STEP_TYPES.has(step.type)
   ) {
     // The window's own zone is a literal or the "recipient" sentinel: resolve
     // it against the run contact / step location / business, so a flow
