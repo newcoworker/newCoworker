@@ -106,6 +106,18 @@ describe("wrongPersonOnCall", () => {
     await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
   });
 
+  // The brief's three false positives: "wrong person" said about the
+  // speaker (not the number), a name correction, and a denied question.
+  it.each([
+    "I'm the wrong person to talk to, my husband handles this",
+    "You'd want my wife, I'm the wrong person for that",
+    "You have the wrong name, it's Rae not Ray",
+    "Wrong number? No, this is Ray"
+  ])("does not flag the brief's false positives: %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
+  });
+
   it.each(["Sorry, wrong number.", "You have the wrong number"])(
     "still flags an unnegated wrong-number phrase: %s",
     async (text) => {
@@ -113,6 +125,37 @@ describe("wrongPersonOnCall", () => {
       await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
     }
   );
+
+  // "Wrong person" only counts when it is addressed to the caller's side
+  // or the whole short turn is the claim; a redirect ("to talk to",
+  // "for that") or a longer turn never counts.
+  it.each([
+    "You have the wrong person",
+    "You called the wrong person",
+    "You must have the wrong person",
+    "Wrong person",
+    "Sorry, wrong person."
+  ])("still flags a caller-side or whole-turn wrong-person claim: %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
+  });
+
+  it.each([
+    "You have the wrong person for that",
+    "This is the wrong person to ask",
+    "I am the wrong person to talk to",
+    "The wrong person picked up"
+  ])("does not flag a wrong-person phrase outside the brief's two cases: %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
+  });
+
+  // A question mark with no denial after it is not a denial: the caller
+  // is still saying the number is wrong.
+  it("still flags a wrong-number question with no denial after it", async () => {
+    const db = transcriptClient([{ content: "Wrong number? Yes, you have the wrong number" }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
+  });
 
   // A negation in an earlier clause does not negate the claim in the later
   // one: "I'm not Ray" says who the speaker is not, and the second clause
