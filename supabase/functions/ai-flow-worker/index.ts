@@ -13310,10 +13310,12 @@ async function placeAiCallStep(
     // every other rung, so time off still skips them. When their number
     // is already on the ladder they ring once, in place.
     const ownerName = await businessOwnerName(supabase, run.business_id);
-    targets = appendOwnerToLadder(targets, {
-      name: ownerName || "Business owner",
-      e164: availability.ownerE164
-    });
+    targets = appendOwnerToLadder(
+      targets,
+      availability.ownerE164
+        ? { name: ownerName || "Business owner", e164: availability.ownerE164 }
+        : null
+    );
     // Rotate the full authored list first, then drop anyone not on the
     // active, available roster. Filtering first would pull the last resort
     // into the rotation window. Preferred windows do not reshuffle this
