@@ -4699,7 +4699,29 @@ async function runStep(
           : step.callWindow
             ? { start: step.callWindow.start, end: step.callWindow.end }
             : null;
-      if (!(await runHasFirstTouch(supabase, run.id, step.type))) {
+      // The step's own window runs first when it would defer right now: the
+      // tenant-authored window keeps its own reason and resume, and the
+      // first-touch default still narrows via the two-hop path (at the
+      // step's resume its gate allows and this gate holds to 9 AM). Without
+      // this the first-touch reason shadows the step's own reason whenever
+      // the run happens outside 9-8, which flips existing quiet-hours and
+      // call-window tests by time of day.
+      const stepDefersNow =
+        step.type === "send_sms"
+          ? step.quietHours
+            ? !smsQuietDecision(Date.now(), {
+                timezone: resolveRecipientZone(scope, step.quietHours.timezone),
+                noSendAfter: step.quietHours.noSendAfter,
+                resumeAt: step.quietHours.resumeAt
+              }).allowed
+            : false
+          : step.callWindow
+            ? !timeWindowDecision(Date.now(), {
+                ...step.callWindow,
+                timezone: resolveRecipientZone(scope, step.callWindow.timezone)
+              }).allowed
+            : false;
+      if (!stepDefersNow && !(await runHasFirstTouch(supabase, run.id, step.type))) {
         const zone = resolveRecipientZone(scope);
         const decision = firstTouchWindowDecision(Date.now(), zone, stepWindow);
         if (!decision.allowed) {
