@@ -596,7 +596,23 @@ describe("smsBodyPhysicalPresenceClaim", () => {
     // Will-be-there with a time or place cue (brief 3, fix 3).
     "We'll be there at 3.",
     "We'll be there tomorrow at 3.",
-    "We'll be there in 20 minutes."
+    "We'll be there in 20 minutes.",
+    // "Outside" with an allowed follower (brief 4, fix 3): your, the
+    // door, the house, the building, the gate, the front, now, or end.
+    "I'm outside your house.",
+    "He is outside the front gate.",
+    "I'm outside the building.",
+    "I'm outside.",
+    "He is waiting outside the door.",
+    // "Will be over" / "going to be there" with a time or place cue
+    // (brief 4, fix 4): at, in N minutes, tomorrow, today, there, to
+    // your, shortly, soon.
+    "We're going to be there at 9 tomorrow.",
+    "He will be over there.",
+    "He'll be over soon.",
+    "He'll be over today.",
+    "He'll be over to your place.",
+    "We'll be there shortly."
   ])("claims a visit: %s", (body) => {
     expect(smsBodyPhysicalPresenceClaim(body)).toBe("physical_presence_claim");
   });
@@ -637,6 +653,21 @@ describe("smsBodyPhysicalPresenceClaim", () => {
     // Will-be-there with no time or place cue is not a visit claim
     // (brief 3, fix 3).
     "We'll be there for you whenever you need us.",
+    // "Outside" with a rejected follower (brief 4, fix 3): outside of,
+    // outside our/the (hours, scope, area, budget) is not a visit.
+    "We're outside our hours today, email us instead.",
+    "That's outside of scope for this visit.",
+    "We're outside our budget for this quarter.",
+    "I'm outside the area, call me when you're ready.",
+    "I'm outside of town this week.",
+    // "Going to be there" with no time or place cue is reassurance, not
+    // a visit (brief 4, fix 4).
+    "We are going to be there for you whenever you need us.",
+    // "Over budget / the quote / $" is a cost statement, not a visit,
+    // even with a time word after it (brief 4, fix 4).
+    "We will be over budget tomorrow.",
+    "We'll be over the quote tomorrow.",
+    "We'll be over $500 tomorrow.",
     // A bare first name with no supplied name list is not a person
     // subject: the hardcoded owner name is gone (brief 3, fix 1).
     "James is coming over this afternoon."
@@ -721,6 +752,34 @@ describe("guardLeadOutboundSms with hasUpcomingBooking", () => {
     expect(out).toEqual({ ok: true, text: `${claim} ${STOP_SUFFIX}` });
   });
 
+  it("fails open when the calendar provider cannot answer (unsupported)", async () => {
+    // A Google / Microsoft / CalDAV tenant's booking lookup never runs
+    // (brief 4, fix 1): the contact-booking-context answers "unsupported",
+    // the worker maps that to hasUpcomingBooking undefined, so the guard
+    // must not refuse a claim it cannot verify. Hand case: a Google
+    // calendar tenant, "Our tech is on the way", is not refused.
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: "Our tech is on the way.",
+      hasUpcomingBooking: hasUpcomingBookingFromStatus("unsupported")
+    });
+    expect(out).toEqual({ ok: true, text: `Our tech is on the way. ${STOP_SUFFIX}` });
+  });
+
+  it("refuses a claim on a successful empty answer (none)", async () => {
+    // A Calendly tenant whose lookup ran and found nothing answers
+    // "none": that IS a known no-booking state (brief 4, fix 1), so the
+    // guard refuses. Hand case: "Our tech is on the way" is refused.
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: "Our tech is on the way.",
+      hasUpcomingBooking: hasUpcomingBookingFromStatus("none")
+    });
+    expect(out).toEqual({ ok: false, reason: "physical_presence_claim" });
+  });
+
   it("lets a clean body through when no booking exists", async () => {
     const out = await guardLeadOutboundSms(db({}), {
       businessId: biz,
@@ -758,5 +817,17 @@ describe("hasUpcomingBookingFromStatus", () => {
 
   it("maps an unknown booking state to undefined, so the guard fails open", () => {
     expect(hasUpcomingBookingFromStatus("unknown")).toBeUndefined();
+  });
+
+  it("maps an unsupported provider to undefined, so the guard fails open", () => {
+    // Google / Microsoft / CalDAV: the booking lookup never runs, so
+    // "unsupported" is not a known no-booking state (brief 4, fix 1).
+    expect(hasUpcomingBookingFromStatus("unsupported")).toBeUndefined();
+  });
+
+  it("maps a successful empty answer to false, so the guard refuses", () => {
+    // A supported provider that ran and found nothing answers "none":
+    // that is a known no-booking state (brief 4, fix 1).
+    expect(hasUpcomingBookingFromStatus("none")).toBe(false);
   });
 });

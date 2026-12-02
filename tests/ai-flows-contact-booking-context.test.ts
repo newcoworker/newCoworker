@@ -222,22 +222,33 @@ describe("bookingContextLine", () => {
 });
 
 describe("contactBookingContextForPhone", () => {
-  it("answers none for a non-Calendly (or absent) connection, default deps path", async () => {
+  it("answers none for an absent connection, default deps path", async () => {
     vi.mocked(resolveCalendarConnection).mockResolvedValue(null);
     expect(await contactBookingContextForPhone(BIZ, PHONE)).toEqual({
       status: "none",
       line: null
     });
-    vi.mocked(resolveCalendarConnection).mockResolvedValue({
-      provider: "google",
-      providerConfigKey: "google",
-      connectionId: "cx-g"
-    } as never);
-    expect(await contactBookingContextForPhone(BIZ, PHONE)).toEqual({
-      status: "none",
-      line: null
-    });
   });
+
+  it.each(["google", "microsoft", "caldav"] as const)(
+    "answers unsupported for a %s connection: the lookup never runs, so no booking state is known",
+    async (provider) => {
+      // Brief 4, fix 1: a workspace-provider tenant's booking state is
+      // unknowable to this lookup (its bookings are platform-created and
+      // reachable through the calendar tools, not this scan), so the
+      // status must not read as "no booking". The guard maps
+      // "unsupported" to undefined and fails open.
+      vi.mocked(resolveCalendarConnection).mockResolvedValue({
+        provider,
+        providerConfigKey: provider,
+        connectionId: `cx-${provider}`
+      } as never);
+      expect(await contactBookingContextForPhone(BIZ, PHONE)).toEqual({
+        status: "unsupported",
+        line: null
+      });
+    }
+  );
 
   it("answers none when the texter yields no identifiers at all", async () => {
     const d = deps();
