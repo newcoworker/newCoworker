@@ -1,0 +1,299 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@/lib/notifications/dispatch", () => ({
+  dispatchUrgentNotification: vi.fn(async () => ({ results: [] }))
+}));
+
+import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
+import { parseAgreedCallback } from "../supabase/functions/_shared/ai_flows/agreed_callback";
+import { recordAgreedCallback } from "@/lib/ai-flows/agreed-callback";
+
+const BIZ = "11111111-1111-4111-8111-111111111111";
+const CONTACT = "22222222-2222-4222-8222-222222222222";
+const OWNER = "33333333-3333-4333-8333-333333333333";
+const PHONE = "+15555550199";
+const NAME = "Pat Example";
+// Nov 23 2026, 12:00 Phoenix (UTC-7, no DST): "tomorrow" in Phoenix is Nov 24.
+const NOW = new Date("2026-11-23T19:00:00.000Z");
+const TZ = "America/Phoenix";
+
+type Result = { data?: unknown; error?: { message?: string; code?: string } | null };
+
+/**
+ * Scripted fake Supabase client. Every maybeSingle / single / awaited
+ * builder consumes the next scripted result in order, mirroring the
+ * makeDb in tests/inbound-call-completed.test.ts, plus `single` and
+ * `ilike` which the to-do write path needs.
+ */
+function makeDb(results: Result[]) {
+  const calls: string[] = [];
+  const selects: string[] = [];
+  let i = 0;
+  const next = () => {
+    const row = results[i++] ?? { data: null, error: null };
+    return { data: row.data ?? null, error: row.error ?? null };
+  };
+  const from = (table: string) => {
+    calls.push(table);
+    const builder: Record<string, unknown> = {};
+    for (const m of ["insert", "update", "eq", "neq", "not", "order", "limit", "in", "filter", "is", "ilike", "gte", "or"]) {
+      builder[m] = () => builder;
+    }
+    builder.select = (cols: string) => {
+      selects.push(`${table}:${cols}`);
+      return builder;
+    };
+    builder.maybeSingle = async () => next();
+    builder.single = async () => next();
+    builder.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
+      Promise.resolve(next()).then(resolve, reject);
+    return builder;
+  };
+  return { db: { from }, calls, selects, taken: () => i };
+}
+
+const ok = { data: null, error: null };
+
+function businessTz(timezone: string | null = TZ) {
+  return { data: { timezone }, error: null };
+}
+
+function contactOwner(ownerId: string | null) {
+  return { data: { owner_employee_id: ownerId }, error: null };
+}
+
+function member(active: boolean) {
+  return {
+    data: {
+      id: OWNER,
+      business_id: BIZ,
+      name: "Amy Owner",
+      phone_e164: "+15555550100",
+      email: null,
+      active,
+      last_offered_at: null,
+      weekly_schedule: null,
+      preferred_windows: null,
+      routing_enabled: true,
+      named_routing_enabled: true,
+      named_broadcast_enabled: true,
+      team_broadcast_enabled: true,
+      created_at: "2026-01-01T00:00:00.000Z"
+    },
+    error: null
+  };
+}
+
+function noDupe() {
+  return { data: [], error: null };
+}
+
+function dupeRow() {
+  return { data: [{ id: "existing-todo" }], error: null };
+}
+
+function createdTodo(over: Record<string, unknown> = {}) {
+  return {
+    data: {
+      id: "todo-1",
+      business_id: BIZ,
+      contact_id: CONTACT,
+      deal_id: null,
+      title: `Call ${NAME} back`,
+      details: "[agreed-callback] Tomorrow morning works. (via call)",
+      assignee_employee_id: OWNER,
+      due_at: "2026-11-24T16:00:00.000Z",
+      completed_at: null,
+      completed_by: null,
+      created_at: "2026-11-23T19:00:00.000Z",
+      updated_at: "2026-11-23T19:00:00.000Z",
+      ...over
+    },
+    error: null
+  };
+}
+
+function refExists() {
+  return { data: { id: "x" }, error: null };
+}
+
+describe("parseAgreedCallback", () => {
+  it("maps 'tomorrow morning works' to next day 09:00 business time", () => {
+    const parsed = parseAgreedCallback(["Tomorrow morning works. I will call you then."], NOW, TZ);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.dueAt).toBe("2026-11-24T16:00:00.000Z");
+    expect(parsed?.agreedText).toContain("Tomorrow morning works");
+  });
+
+  it("maps 'tomorrow afternoon' to 14:00 and 'tomorrow evening' to 18:00", () => {
+    expect(
+      parseAgreedCallback(["I will call you tomorrow afternoon."], NOW, TZ)?.dueAt
+    ).toBe("2026-11-24T21:00:00.000Z");
+    expect(
+      parseAgreedCallback(["I will call you tomorrow evening."], NOW, TZ)?.dueAt
+    ).toBe("2026-11-25T01:00:00.000Z");
+  });
+
+  it("maps 'tomorrow at H[:MM] am/pm' to that clock time", () => {
+    expect(
+      parseAgreedCallback(["I will call you tomorrow at 2:30 pm."], NOW, TZ)?.dueAt
+    ).toBe("2026-11-24T21:30:00.000Z");
+    expect(
+      parseAgreedCallback(["I will call you tomorrow at 9 am."], NOW, TZ)?.dueAt
+    ).toBe("2026-11-24T16:00:00.000Z");
+  });
+
+  it("finds the agreement across several AI turns", () => {
+    const parsed = parseAgreedCallback(
+      ["Let me check that for you.", "Tomorrow morning works, I will give you a call then."],
+      NOW,
+      TZ
+    );
+    expect(parsed?.dueAt).toBe("2026-11-24T16:00:00.000Z");
+  });
+
+  it("returns null when the AI never agreed to a callback", () => {
+    expect(
+      parseAgreedCallback(["Our hours are 9 to 5. Let me know if you have questions."], NOW, TZ)
+    ).toBeNull();
+  });
+
+  it("returns null for a bare agreement with no time anchor", () => {
+    expect(parseAgreedCallback(["I will call you."], NOW, TZ)).toBeNull();
+    expect(parseAgreedCallback(["I will call you tomorrow."], NOW, TZ)).toBeNull();
+  });
+
+  it("returns null for a weekday agreement (v1 needs a tomorrow anchor)", () => {
+    expect(parseAgreedCallback(["I will call you Monday."], NOW, TZ)).toBeNull();
+  });
+
+  it("falls back to UTC when the timezone is unknown", () => {
+    const parsed = parseAgreedCallback(["Tomorrow morning works."], NOW, null);
+    expect(parsed?.dueAt).toBe("2026-11-24T09:00:00.000Z");
+  });
+});
+
+describe("recordAgreedCallback", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  const callInput = {
+    businessId: BIZ,
+    contactId: CONTACT,
+    contactE164: PHONE,
+    contactName: NAME,
+    aiTexts: ["Tomorrow morning works. I will call you then."],
+    source: "call" as const,
+    sourceId: "44444444-4444-4444-8444-444444444444",
+    now: NOW
+  };
+
+  it("call variant: creates exactly one dated todo and one owner alert", async () => {
+    const { db } = makeDb([
+      businessTz(),
+      contactOwner(OWNER),
+      member(true),
+      noDupe(),
+      refExists(),
+      refExists(),
+      createdTodo()
+    ]);
+    const result = await recordAgreedCallback(db, callInput);
+    expect(result.created).toBe(true);
+    expect(result.todoId).toBe("todo-1");
+    expect(result.dueAt).toBe("2026-11-24T16:00:00.000Z");
+    expect(vi.mocked(dispatchUrgentNotification)).toHaveBeenCalledTimes(1);
+    const alert = vi.mocked(dispatchUrgentNotification).mock.calls[0][0];
+    expect(alert.kind).toBe("agreed_callback");
+    expect(alert.contactE164).toBe(PHONE);
+    expect(alert.ctaPath).toBe("/dashboard/todos");
+    expect(alert.summary).toContain(NAME);
+    expect(alert.payload?.todoId).toBe("todo-1");
+  });
+
+  it("SMS variant: creates exactly one dated todo and one owner alert", async () => {
+    const { db } = makeDb([
+      businessTz(),
+      contactOwner(OWNER),
+      member(true),
+      noDupe(),
+      refExists(),
+      refExists(),
+      createdTodo({ details: "[agreed-callback] Tomorrow morning works. (via sms)" })
+    ]);
+    const result = await recordAgreedCallback(db, {
+      ...callInput,
+      source: "sms",
+      sourceId: "job-1",
+      aiTexts: ["Tomorrow morning works, I will give you a call then."]
+    });
+    expect(result.created).toBe(true);
+    expect(vi.mocked(dispatchUrgentNotification)).toHaveBeenCalledTimes(1);
+  });
+
+  it("creates no todo and no alert when the AI did not agree to a callback", async () => {
+    const { db } = makeDb([businessTz()]);
+    const result = await recordAgreedCallback(db, {
+      ...callInput,
+      aiTexts: ["Our hours are 9 to 5. Let me know if you have questions."]
+    });
+    expect(result.created).toBe(false);
+    expect(vi.mocked(dispatchUrgentNotification)).not.toHaveBeenCalled();
+  });
+
+  it("a second identical agreement creates no second todo and no second alert", async () => {
+    const { db } = makeDb([businessTz(), contactOwner(OWNER), member(true), dupeRow()]);
+    const result = await recordAgreedCallback(db, callInput);
+    expect(result.created).toBe(false);
+    expect(result.reason).toBe("duplicate");
+    expect(vi.mocked(dispatchUrgentNotification)).not.toHaveBeenCalled();
+  });
+
+  it("assigns the owner when the contact has an active owner, null when unowned", async () => {
+    const owned = makeDb([
+      businessTz(),
+      contactOwner(OWNER),
+      member(true),
+      noDupe(),
+      refExists(),
+      refExists(),
+      createdTodo()
+    ]);
+    const ownedResult = await recordAgreedCallback(owned.db, callInput);
+    expect(ownedResult.created).toBe(true);
+
+    const unowned = makeDb([
+      businessTz(),
+      contactOwner(null),
+      noDupe(),
+      refExists(),
+      createdTodo({ assignee_employee_id: null })
+    ]);
+    const unownedResult = await recordAgreedCallback(unowned.db, callInput);
+    expect(unownedResult.created).toBe(true);
+    expect(vi.mocked(dispatchUrgentNotification)).toHaveBeenCalledTimes(2);
+  });
+
+  it("assigns null when the owner member is inactive", async () => {
+    const { db } = makeDb([
+      businessTz(),
+      contactOwner(OWNER),
+      member(false),
+      noDupe(),
+      refExists(),
+      createdTodo({ assignee_employee_id: null })
+    ]);
+    const result = await recordAgreedCallback(db, callInput);
+    expect(result.created).toBe(true);
+    expect(vi.mocked(dispatchUrgentNotification)).toHaveBeenCalledTimes(1);
+  });
+
+  it("never throws when the database fails", async () => {
+    const { db } = makeDb([{ data: null, error: { message: "db down" } }]);
+    const result = await recordAgreedCallback(db, callInput);
+    expect(result.created).toBe(false);
+    expect(vi.mocked(dispatchUrgentNotification)).not.toHaveBeenCalled();
+  });
+});
