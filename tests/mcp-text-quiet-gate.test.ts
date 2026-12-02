@@ -205,6 +205,89 @@ describe("decideMcpTextQuiet", () => {
     });
     expect(out).toEqual({ action: "send" });
   });
+
+  it("toggle ON at 8:59:59 AM Eastern lead holds to 9:00:59 AM Eastern today, not tomorrow", async () => {
+    const out = await decide({
+      text: "Hi, quick note before our call",
+      deps: baseDeps({ nowMs: Date.parse("2026-11-23T08:59:59-05:00") })
+    });
+    expect(out.action).toBe("schedule");
+    if (out.action !== "schedule") return;
+    expect(out.sendAtIso).toBe("2026-11-23T14:00:59.000Z");
+    expect(out.sendAtLocal).toContain("9:00 AM");
+    expect(out.timeZone).toBe("America/New_York");
+  });
+
+  it("a rescheduled confirmation is held, never skipped as a duplicate", async () => {
+    const findBookings = vi.fn(async () => [booking("2026-11-23T15:30:00.000Z")]);
+    const out = await decide({
+      text: "Your appointment has been rescheduled to 2 PM",
+      deps: baseDeps({
+        nowMs: SIX_TEN_EASTERN,
+        reminderLeadMinutes: vi.fn(async () => 60),
+        findBookings
+      })
+    });
+    expect(out.action).toBe("schedule");
+    if (out.action !== "schedule") return;
+    expect(out.sendAtIso).toBe("2026-11-23T14:00:00.000Z");
+    // The gate short-circuits: a reschedule is not a confirmation, so it
+    // never spends a booking lookup.
+    expect(findBookings).not.toHaveBeenCalled();
+  });
+
+  it("a confirmation whose reminder already went out is not skipped", async () => {
+    // Booking at 7:00 AM Eastern, 60-minute lead: the reminder went out at
+    // 6:00 AM Eastern, before now (6:10 AM), so the MCP text is the only
+    // reminder left and it must go out, held to 9:00 AM like any other text.
+    const out = await decide({
+      text: "Confirming your appointment today at 7:00 AM",
+      deps: baseDeps({
+        nowMs: SIX_TEN_EASTERN,
+        reminderLeadMinutes: vi.fn(async () => 60),
+        findBookings: vi.fn(async () => [booking("2026-11-23T12:00:00.000Z")])
+      })
+    });
+    expect(out.action).toBe("schedule");
+    if (out.action !== "schedule") return;
+    expect(out.sendAtIso).toBe("2026-11-23T14:00:00.000Z");
+  });
+
+  it("a confirmation whose reminder goes out right now is not skipped", async () => {
+    // Booking at 7:10 AM Eastern, 60-minute lead: the reminder goes out at
+    // 6:10 AM Eastern, exactly now, so it is not still coming.
+    const out = await decide({
+      text: "Confirming your appointment today at 7:10 AM",
+      deps: baseDeps({
+        nowMs: SIX_TEN_EASTERN,
+        reminderLeadMinutes: vi.fn(async () => 60),
+        findBookings: vi.fn(async () => [booking("2026-11-23T12:10:00.000Z")])
+      })
+    });
+    expect(out.action).toBe("schedule");
+    if (out.action !== "schedule") return;
+    expect(out.sendAtIso).toBe("2026-11-23T14:00:00.000Z");
+  });
+
+  it("a later booking whose reminder is still coming is still skipped", async () => {
+    // The soonest booking's reminder already went out, but a later booking's
+    // reminder is still coming, so the confirmation is still a duplicate.
+    const out = await decide({
+      text: "Confirming your appointment today at 10:30 AM",
+      deps: baseDeps({
+        nowMs: SIX_TEN_EASTERN,
+        reminderLeadMinutes: vi.fn(async () => 60),
+        findBookings: vi.fn(async () => [
+          booking("2026-11-23T12:00:00.000Z"),
+          booking("2026-11-23T15:30:00.000Z")
+        ])
+      })
+    });
+    expect(out.action).toBe("skip");
+    if (out.action !== "skip") return;
+    expect(out.bookingStartIso).toBe("2026-11-23T15:30:00.000Z");
+    expect(out.leadMinutes).toBe(60);
+  });
 });
 
 describe("looksLikeBookingConfirmation", () => {
@@ -223,6 +306,23 @@ describe("looksLikeBookingConfirmation", () => {
     expect(looksLikeBookingConfirmation("Hi, quick note before our call")).toBe(false);
     expect(looksLikeBookingConfirmation("See you at 10:30 AM")).toBe(true);
   });
+
+  it("reschedule, change, or cancel wording is never a reminder duplicate", () => {
+    expect(looksLikeBookingConfirmation("Your appointment has been rescheduled to 2 PM")).toBe(
+      false
+    );
+    expect(looksLikeBookingConfirmation("We moved your appointment to Thursday")).toBe(false);
+    expect(looksLikeBookingConfirmation("Your appointment time has changed")).toBe(false);
+    expect(looksLikeBookingConfirmation("Your appointment was cancelled")).toBe(false);
+    expect(looksLikeBookingConfirmation("Your appointment was canceled")).toBe(false);
+    expect(looksLikeBookingConfirmation("Your new time is 2 PM tomorrow")).toBe(false);
+    // Even with confirmation language, a reschedule carries a new time the
+    // reminder flow does not know about, so it must send.
+    expect(looksLikeBookingConfirmation("Confirming your appointment was rescheduled to 2 PM")).toBe(
+      false
+    );
+    expect(looksLikeBookingConfirmation("Reminder: we moved your call to 10:30 AM")).toBe(false);
+  });
 });
 
 describe("nextQuietOpenMs", () => {
@@ -238,12 +338,22 @@ describe("nextQuietOpenMs", () => {
     );
   });
 
-  it("a target exactly a minute out stays today, inside the lead it moves a day", () => {
+  it("near the 9:00 AM open the hold lands today at 9:00 AM or now plus the one-minute queue lead", () => {
+    // 8:58 AM: 9:00 AM is more than the lead away, so today at 9:00 AM.
+    expect(nextQuietOpenMs("America/New_York", Date.parse("2026-11-23T08:58:00-05:00"))).toBe(
+      Date.parse("2026-11-23T14:00:00Z")
+    );
+    // 8:59:00 AM: 9:00 AM is exactly the lead away, so today at 9:00 AM.
     expect(nextQuietOpenMs("America/New_York", Date.parse("2026-11-23T08:59:00-05:00"))).toBe(
       Date.parse("2026-11-23T14:00:00Z")
     );
+    // 8:59:30 AM: 9:00 AM is inside the lead, so today at now plus the lead.
     expect(nextQuietOpenMs("America/New_York", Date.parse("2026-11-23T08:59:30-05:00"))).toBe(
-      Date.parse("2026-11-24T14:00:00Z")
+      Date.parse("2026-11-23T14:00:30Z")
+    );
+    // 8:59:59 AM: today at now plus the lead, not tomorrow 9:00 AM.
+    expect(nextQuietOpenMs("America/New_York", Date.parse("2026-11-23T08:59:59-05:00"))).toBe(
+      Date.parse("2026-11-23T14:00:59Z")
     );
   });
 });
