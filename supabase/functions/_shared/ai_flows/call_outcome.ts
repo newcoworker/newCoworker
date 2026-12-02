@@ -101,17 +101,27 @@ export async function callerSpokeOnCall(
  * "wrong address" are not wrong numbers, and "stop calling me" is a
  * do-not-contact request, not a wrong number. A bare "you have the wrong"
  * is left out on purpose: "you have the wrong address" would match it.
+ * "Wrong name" is not a phrase: "You have the wrong name, it's Rae not
+ * Ray" is a name correction, not a wrong number. "Wrong person" is gated
+ * separately (see isWrongPersonClaim): "I'm the wrong person to talk to"
+ * is a live lead redirecting, not a wrong number.
  */
-const WRONG_PHRASE = /\bwrong (number|person|name)\b/g;
+const WRONG_PHRASE = /\bwrong (number|person)\b/g;
 
 /**
  * True when a negation (not, no, n't) sits in the same clause just before a
  * wrong-phrase match, so the caller is denying it is a wrong number rather
  * than saying it is one. A negation in an earlier clause does not count:
  * "I'm not Ray, you have the wrong number" still flags, because the "not"
- * belongs to "I'm not Ray", not to "you have the wrong number".
+ * belongs to "I'm not Ray", not to "you have the wrong number". A denial
+ * after a question mark denies the question too: "Wrong number? No, this
+ * is Ray" is the caller saying it is NOT a wrong number.
  */
-function isNegatedWrongPhrase(normalized: string, matchIndex: number): boolean {
+function isNegatedWrongPhrase(
+  normalized: string,
+  matchIndex: number,
+  matchEnd: number
+): boolean {
   const before = normalized.slice(Math.max(0, matchIndex - 25), matchIndex);
   const lastBoundary = Math.max(
     before.lastIndexOf(","),
@@ -122,7 +132,31 @@ function isNegatedWrongPhrase(normalized: string, matchIndex: number): boolean {
     before.lastIndexOf(":")
   );
   const clause = lastBoundary >= 0 ? before.slice(lastBoundary + 1) : before;
-  return /\bnot\b|\bno\b|n't/.test(clause);
+  if (/\bnot\b|\bno\b|n't/.test(clause)) return true;
+  const after = normalized.slice(matchEnd);
+  if (!after.startsWith("?")) return false;
+  return /\bnot\b|\bno\b|n't/.test(after.slice(1));
+}
+
+/**
+ * True when a "wrong person" match is the caller saying the call reached
+ * the wrong person, rather than saying they are the wrong person to talk
+ * to. Only two shapes count: addressed to the caller's side ("you have
+ * the wrong person", "you've got the wrong person", "you called the wrong
+ * person", "you must have the wrong person") or the whole short turn
+ * ("wrong person", "sorry, wrong person"). It never counts when it
+ * follows "I'm"/"I am"/"am the" or is followed by "to talk to", "to ask",
+ * "for that" or "for this": "I'm the wrong person to talk to, my husband
+ * handles this" is a live lead redirecting, not a wrong number.
+ */
+function isWrongPersonClaim(normalized: string, match: RegExpExecArray): boolean {
+  const before = normalized.slice(0, match.index);
+  const after = normalized.slice(match.index + match[0].length);
+  if (/\b(i'?m|i am|am) the\s*$/.test(before)) return false;
+  if (/^\s*(to talk to|to ask|for that|for this)\b/.test(after)) return false;
+  if (/\b(you have|you'?ve got|you called|you must have) the\s*$/.test(before)) return true;
+  const whole = normalized.replace(/^[.,!?\s]+|[.,!?\s]+$/g, "");
+  return whole === "wrong person" || whole === "sorry, wrong person";
 }
 
 /** True when the turn asks whether this is a wrong number, rather than saying it is one. */
@@ -132,7 +166,7 @@ function isWrongNumberQuestion(normalized: string): boolean {
 
 /**
  * Patterns that say the call reached the wrong person without using the
- * words "wrong number", "wrong person" or "wrong name". The negation guard
+ * words "wrong number" or "wrong person". The negation guard
  * does not apply to them: "not my number" and "not the right person" are
  * themselves the claim.
  */
@@ -158,10 +192,14 @@ function isWrongPersonText(text: string): boolean {
   if (isWrongNumberQuestion(normalized)) return false;
   // A wrong-phrase match only counts when it is not negated in its own
   // clause. If every match is negated, the other patterns still get a say.
+  // A "wrong person" match counts only when it is a claim the call
+  // reached the wrong person (see isWrongPersonClaim).
   WRONG_PHRASE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = WRONG_PHRASE.exec(normalized)) !== null) {
-    if (!isNegatedWrongPhrase(normalized, match.index)) return true;
+    if (isNegatedWrongPhrase(normalized, match.index, match.index + match[0].length)) continue;
+    if (match[1] === "person" && !isWrongPersonClaim(normalized, match)) continue;
+    return true;
   }
   return WRONG_PERSON_OTHER_PATTERNS.some((pattern) => pattern.test(normalized));
 }
