@@ -2717,10 +2717,21 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           // `voicemail_reached` refuses instead of handing the model the
           // script to read to a live lead. `caller_gone` is not armed:
           // the caller has hung up, so there is no live lead to protect.
+          // A machine greeting is speech on the leg but not a live lead:
+          // once machine detection has fired (a machine phrase was heard
+          // or a voicemail verdict was accepted), the turns do not count
+          // and the refusal stays disarmed, so the model can still read
+          // the voicemail script to the recording. The transfer gate
+          // itself does not stop a transfer on a machine (it only tracks
+          // in-flight, cooldown and attempts), so this check is what
+          // keeps a machine greeting from looking live.
           if (
             !result.ok &&
             result.detail !== "caller_gone" &&
-            callerIsLive(callerSpeech.turns())
+            callerIsLive(
+              callerSpeech.turns(),
+              heardMachinePhrase || voicemailReachedAccepted
+            )
           ) {
             transferFailedLiveLead = true;
           }

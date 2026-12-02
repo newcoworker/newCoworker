@@ -16,8 +16,17 @@
  * import it directly (same pattern as transfer-gate.ts).
  */
 
-/** A caller turn counts when it carries any non-whitespace content. */
-export function callerIsLive(turns: readonly string[]): boolean {
+/**
+ * A caller turn counts when it carries any non-whitespace content.
+ *
+ * Once machine detection has fired (the bridge heard a machine phrase or
+ * accepted a voicemail verdict), the leg is a recording, not a live lead:
+ * every turn on it is the recording talking, so none of them count, even
+ * one that sounds human. The flag is the authority; a machine greeting
+ * alone does not prove a machine, so without it the turn still counts.
+ */
+export function callerIsLive(turns: readonly string[], machineDetected = false): boolean {
+  if (machineDetected) return false;
   return turns.some((turn) => turn.trim().length > 0);
 }
 
