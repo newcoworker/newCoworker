@@ -163,10 +163,40 @@ describe("wrongPersonOnCall", () => {
     await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
   });
 
-  // ...but it still counts when the same turn also says the caller
-  // called, even without the words "wrong number".
-  it("still flags 'not the right person' when the turn also says you called", async () => {
+  // The bare "you called" cue is dropped (thread PRRT_kwDOOKLE_c6-4XyF):
+  // "you called" without "wrong" no longer makes "not the right person"
+  // a claim, and the restored "I'm" prefix veto applies too.
+  it("does not flag 'not the right person' when the turn only says you called", async () => {
     const db = transcriptClient([{ content: "You called earlier, I'm not the right person" }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
+  });
+
+  // The bare "you have"/"you called" claim cue is too broad (thread
+  // PRRT_kwDOOKLE_c6-4XyF): "you have to talk to Ray" and "you called
+  // at a bad time" are redirects, not wrong-number claims. The restored
+  // "I'm"/"I am" prefix veto and "to talk to"/"to ask"/"for that"/
+  // "for this" suffix veto apply in front of the tight claim cues.
+  it.each([
+    "I'm not the right person, you have to talk to Ray.",
+    "I'm not the right person, you have to call Ray.",
+    "I'm not the right person, you called at a bad time.",
+    "Not the right person, you have my husband's number?",
+    "I'm not the right person to talk to, you can call back tonight.",
+    "Not the right person, you called earlier."
+  ])("does not flag 'not the right person' with a bare 'you have'/'you called': %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
+  });
+
+  // ...but the tight claim cues still count: "wrong house", "you've got
+  // the wrong", "you called the wrong", and "nobody by that name".
+  it.each([
+    "Not the right person, you called the wrong house.",
+    "Not the right person, you've got the wrong address.",
+    "Not the right person, you called the wrong one.",
+    "Not the right person, nobody by that name."
+  ])("still flags 'not the right person' with a tight claim cue: %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
     await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
   });
 
