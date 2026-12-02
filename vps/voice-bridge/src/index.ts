@@ -44,6 +44,7 @@ import {
   runReachLadder,
   type ReachLadderConfig
 } from "./reach-teammate.js";
+import { transferFailedDetail } from "./transfer-live-lead.js";
 import {
   composeIntakeLeadSms,
   extractIntakeAlertContext,
@@ -1193,6 +1194,40 @@ async function stampTransferInitiated(
 }
 
 /**
+ * Stamp `transfer_failed: true` on the handoff session context when a
+ * transfer to a teammate fails while the lead is still on the line, so
+ * telnyx-voice-call-end logs the outcome as "transfer failed, lead was
+ * live" instead of the voicemail reason the old flow recorded. Only
+ * stamped for a genuine failure (nobody answered, dials refused, Telnyx
+ * error): never for `caller_gone`, where the lead has already hung up.
+ * Read-modify-write is fine here: the bridge is the only writer of this
+ * flag, once per call, on its own session.
+ */
+async function stampTransferFailed(
+  supabase: SupabaseClient,
+  callControlId: string
+): Promise<void> {
+  try {
+    const { data } = await supabase
+      .from("voice_handoff_sessions")
+      .select("context")
+      .eq("call_control_id", callControlId)
+      .maybeSingle();
+    const ctx =
+      (data as { context?: Record<string, unknown> } | null)?.context &&
+      typeof (data as { context?: unknown }).context === "object"
+        ? ((data as { context: Record<string, unknown> }).context)
+        : {};
+    await supabase
+      .from("voice_handoff_sessions")
+      .update({ context: { ...ctx, transfer_failed: true } })
+      .eq("call_control_id", callControlId);
+  } catch (err) {
+    console.error("voice-bridge: transfer_failed stamp failed", err);
+  }
+}
+
+/**
  * Resume the batch-flow run a place_ai_call step parked (status
  * `awaiting_call`) with the call outcome. Node mirror of
  * supabase/functions/_shared/ai_flows/call_outcome.ts (the bridge is a
@@ -2016,7 +2051,11 @@ async function bootGeminiCall(args: {
         });
         if (!result.ok) {
           console.error("voice-bridge: telnyx transfer failed", result.status, result.body);
-          return { ok: false, detail: `telnyx ${result.status}` };
+          // The caller is still on the line: stamp the failure so call-end
+          // logs it, and tell the model never to read the voicemail script
+          // to a live caller, but to apologize and offer a callback time.
+          await stampTransferFailed(supabase, callControlId);
+          return { ok: false, detail: transferFailedDetail("telnyx_error") };
         }
         console.log("voice-bridge: transfer initiated", {
           callControlId,
@@ -2102,7 +2141,11 @@ async function bootGeminiCall(args: {
             result.status,
             result.body
           );
-          return { ok: false, detail: `telnyx ${result.status}` };
+          // The caller is still on the line: stamp the failure so call-end
+          // logs it, and tell the model never to read the voicemail script
+          // to a live caller, but to apologize and offer a callback time.
+          await stampTransferFailed(supabase, callControlId);
+          return { ok: false, detail: transferFailedDetail("telnyx_error") };
         }
         console.log("voice-bridge: flow live transfer initiated", {
           callControlId,
@@ -2200,6 +2243,11 @@ async function bootGeminiCall(args: {
           if (result.detail === "caller_gone") {
             return { ok: false, detail: "caller_gone" };
           }
+          // A genuine failure with the lead still on the line: stamp it
+          // so call-end logs "transfer failed, lead was live", and tell
+          // the model the caller is live, never to read the voicemail
+          // script to them, and to offer a callback time instead.
+          await stampTransferFailed(supabase, callControlId);
           if (result.detail === "dials_refused") {
             // Every dial was refused before a phone rang (for example a
             // carrier channel-limit 403 on each rung): nobody was rung
@@ -2207,8 +2255,7 @@ async function bootGeminiCall(args: {
             // the team for missing a call that never reached them.
             return {
               ok: false,
-              detail:
-                "could not reach the team's phone lines just now; nobody was actually rung, so offer to take a message or try again shortly"
+              detail: transferFailedDetail("dials_refused")
             };
           }
           // The honest failure the persona's script depends on: the
@@ -2219,8 +2266,7 @@ async function bootGeminiCall(args: {
           // tool eight times on one seller call.
           return {
             ok: false,
-            detail:
-              "nobody answered; the team was texted the heads-up. Do not call this tool again on this call; close out honestly, someone will call back"
+            detail: transferFailedDetail("nobody_answered")
           };
         }
         console.log("voice-bridge: reach ladder bridged", {

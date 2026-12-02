@@ -67,7 +67,14 @@ export const CALL_REASON = {
    * Telnyx 10010: the number has no valid LRN. Permanent. The step does
    * not retry, and later steps in the flow still run.
    */
-  NUMBER_NOT_REACHABLE: "number_not_reachable"
+  NUMBER_NOT_REACHABLE: "number_not_reachable",
+  /**
+   * A transfer to a teammate failed while the lead was confirmed live on
+   * the line. The AI must never read the voicemail script to a live lead;
+   * it apologizes and offers a callback time instead, and the call logs
+   * with this reason so the summary and owner SMS say so.
+   */
+  TRANSFER_FAILED_LIVE_LEAD: "transfer_failed_live_lead"
 } as const;
 
 export type CallOutcomeReason = (typeof CALL_REASON)[keyof typeof CALL_REASON];
@@ -105,6 +112,9 @@ export function callOutcomeLabel(
     return "could not call: all phone lines were busy";
   }
   if (reason === CALL_REASON.NUMBER_NOT_REACHABLE) return "number not reachable";
+  if (reason === CALL_REASON.TRANSFER_FAILED_LIVE_LEAD) {
+    return "transfer failed, lead was live";
+  }
   switch (outcome) {
     case "transferred":
       return "connected you live";

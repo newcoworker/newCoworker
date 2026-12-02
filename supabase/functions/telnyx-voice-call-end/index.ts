@@ -2159,6 +2159,7 @@ async function handleHandoffLifecycle(
     } | null;
     const obCtx = (obSess?.context ?? {}) as {
       transfer_initiated?: unknown;
+      transfer_failed?: unknown;
       flow_run?: FlowRunLink;
       machine_detected?: unknown;
       voicemail_spoken?: unknown;
@@ -2302,18 +2303,24 @@ async function handleHandoffLifecycle(
         answered,
         callerSpoke
       });
-      await resumeFlowRunWithCallOutcome(
-        supabase,
-        obCtx.flow_run,
-        outcome,
-        machine
+      // A transfer that failed while the lead was confirmed live (they
+      // spoke) is not a voicemail: the bridge stamped transfer_failed
+      // and the lead answered, so the summary and owner SMS must say
+      // the transfer failed, not that voicemail was reached (Amy
+      // 621a5b0d, Clever, Nov 26 2026). The reason wins over the
+      // machine/voicemail reason, because a live lead contradicts it.
+      const transferFailedLiveLead =
+        obCtx.transfer_failed === true && outcome === "answered" && callerSpoke === true;
+      const reason = transferFailedLiveLead
+        ? CALL_REASON.TRANSFER_FAILED_LIVE_LEAD
+        : machine
           ? // Both ride no_answer; the reason is what tells the team (and the
             // flow's own copy) whether the lead has actually heard from us.
             spoken
             ? CALL_REASON.VOICEMAIL_LEFT
             : CALL_REASON.VOICEMAIL_NO_MESSAGE
-          : undefined
-      );
+          : undefined;
+      await resumeFlowRunWithCallOutcome(supabase, obCtx.flow_run, outcome, reason);
     }
     if (!answered) {
       // A machine that picks up has answer_issued_at set, so it is not this
