@@ -9,7 +9,23 @@ import { planStep } from "../supabase/functions/_shared/ai_flows/steps";
 // filler: when a template variable resolves to a known placeholder sentinel,
 // the sentence renders without that phrase.
 
-const SENTINELS = ["the area", "in the area", "unknown", "none", "not given", "The Area"];
+const SENTINELS = [
+  "the area",
+  "in the area",
+  "unknown",
+  "none",
+  "not given",
+  "The Area",
+  // NCPO fix brief 16 (Dec 2): more filler phrasings are sentinels too.
+  "nearby",
+  "around your neighborhood",
+  "your area",
+  "around here",
+  "your neighborhood",
+  "the neighborhood",
+  "this area",
+  "that area"
+];
 
 describe("no in-the-area filler", () => {
   it.each(SENTINELS)(
@@ -25,6 +41,26 @@ describe("no in-the-area filler", () => {
     expect(
       renderTemplate("your move in {{vars.lead_city}}", { vars: { lead_city: "Phoenix" } }, { collapseEmpty: true })
     ).toBe("your move in Phoenix");
+    expect(
+      renderTemplate("your move in {{vars.lead_city}}", { vars: { lead_city: "Scottsdale" } }, { collapseEmpty: true })
+    ).toBe("your move in Scottsdale");
+    expect(
+      renderTemplate("your move in {{vars.lead_city}}", { vars: { lead_city: "Mesa" } }, { collapseEmpty: true })
+    ).toBe("your move in Mesa");
+  });
+
+  it("matches new sentinels with trim and lowercase", () => {
+    // isSentinel trims and lowercases before the set lookup, so a filler
+    // with surrounding whitespace or shouting case still drops the phrase.
+    expect(
+      renderTemplate("your move in {{vars.lead_city}}", { vars: { lead_city: "  Nearby  " } }, { collapseEmpty: true })
+    ).toBe("your move");
+    expect(
+      renderTemplate("your move in {{vars.lead_city}}", { vars: { lead_city: "YOUR AREA" } }, { collapseEmpty: true })
+    ).toBe("your move");
+    expect(
+      renderTemplate("your move in {{vars.lead_city}}", { vars: { lead_city: "  This Area " } }, { collapseEmpty: true })
+    ).toBe("your move");
   });
 
   it("drops the phrase for a missing city too", () => {
