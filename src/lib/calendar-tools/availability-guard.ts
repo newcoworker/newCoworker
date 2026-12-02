@@ -18,8 +18,10 @@ import {
   customerTurnClaimsExistingBooking,
   parseCustomerTurn,
   parseRequestedInstants,
+  replyAssertsExistingBooking,
   replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
+  UNVERIFIED_TIME_REPLY,
   zonedWallToUtc,
   slotsFromUnknown,
   type AvailabilityEvidence,
@@ -599,6 +601,79 @@ function existingBookingMatches(
   );
 }
 
+/**
+ * An asserted booking time ("see you tomorrow at 11:30") claims the lead
+ * already holds a booking at that time. An open slot does not prove a
+ * booking exists, so this never falls through to the slot check: the
+ * booking lookup decides. No matching booking rewrites the reply to the
+ * booking-page handover with reason "no_upcoming_booking", and a lookup
+ * error fails closed the same way with reason "booking_lookup_failed"
+ * (Connor, KYP Ads Nov 26). No identity to look up, or an asserted time
+ * that does not parse, also fails closed: nothing can prove the booking.
+ * A matching booking passes the reply untouched with reason
+ * "existing_booking", and no slot lookup runs in any of these cases.
+ */
+async function checkAssertedBooking(
+  args: {
+    businessId: string;
+    reply: string;
+    customerPhone?: string | null;
+    customerEmail?: string | null;
+    audience?: "lead" | "owner";
+  },
+  replyParsed: ParsedRequest,
+  deps?: AvailabilityGuardDeps
+): Promise<{ result: AvailabilityGuardResult; bookingLookup: string }> {
+  const rewrite = (reason: string): AvailabilityGuardResult => ({
+    reply: UNVERIFIED_TIME_REPLY,
+    rewritten: true,
+    reason
+  });
+  const alert = async (reason: string): Promise<void> => {
+    if (args.audience === "owner") return;
+    const notify = deps?.notifyTeam ?? notifyAvailabilityHandoff;
+    try {
+      await notify(args.businessId, reason);
+    } catch (err) {
+      logger.warn("availability handoff notify failed", {
+        businessId: args.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  };
+  const identifiers = attendeeIdentifiers(args);
+  if (!identifiers || replyParsed.ambiguous || replyParsed.instants.length === 0) {
+    const result = rewrite("no_upcoming_booking");
+    await alert(result.reason);
+    return { result, bookingLookup: identifiers ? "none" : "skipped" };
+  }
+  const lookup = deps?.findUpcomingBookings ?? findUpcomingBookingsForAttendee;
+  let bookings: UpcomingAttendeeBooking[] = [];
+  try {
+    bookings = await lookup(args.businessId, identifiers);
+  } catch (err) {
+    logger.warn("availability guard attendee booking lookup failed", {
+      businessId: args.businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    const result = rewrite("booking_lookup_failed");
+    await alert(result.reason);
+    return { result, bookingLookup: "failed" };
+  }
+  if (existingBookingMatches(bookings, replyParsed.instants, replyParsed.zone)) {
+    logger.info("availability confirmation passed on existing booking", {
+      businessId: args.businessId
+    });
+    return {
+      result: { reply: args.reply, rewritten: false, reason: "existing_booking" },
+      bookingLookup: "matched"
+    };
+  }
+  const result = rewrite("no_upcoming_booking");
+  await alert(result.reason);
+  return { result, bookingLookup: "none" };
+}
+
 export async function guardOutgoingTimeConfirmation(
   args: {
     businessId: string;
@@ -770,6 +845,16 @@ export async function guardOutgoingTimeConfirmation(
   const replyParsed = parseRequestedInstants(args.reply, businessTimezone, now);
   const customerParsed = parseCustomerTurn(args.customerText, businessTimezone, now);
   const effective = replyParsed.instants.length > 0 || replyParsed.ambiguous ? replyParsed : customerParsed;
+  // An asserted booking time is not a slot confirmation: the reply claims
+  // the lead already holds a booking at that time. An open slot does not
+  // prove a booking exists, so this never falls through to the slot check.
+  // The booking lookup decides, and a lookup error fails closed
+  // (Connor, KYP Ads Nov 26).
+  if (replyAssertsExistingBooking(args.reply)) {
+    const asserted = await checkAssertedBooking(args, replyParsed, deps);
+    logDecision(asserted.result, asserted.bookingLookup);
+    return asserted.result;
+  }
   // The lead's own booking passes before the slot lookup runs, so a time
   // the business already confirmed is never denied by a slot read that
   // cannot see it (a Zoom add-on booking, a calendar that needs a

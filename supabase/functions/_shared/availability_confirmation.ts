@@ -527,6 +527,34 @@ export function customerTurnAlreadyHasLink(text: string): boolean {
 const BOOKING_FOLLOW_UP_RE = /\blink\b|\bbook\b/i;
 
 /**
+ * True when the reply asserts a call or meeting time as already existing
+ * ("see you tomorrow at 11:30", "your call is at 11:30", "your appointment
+ * is scheduled for tomorrow at 11:30"). These are not availability
+ * affirmations ("that time works"), so replyNeedsAvailabilityCheck never
+ * fired on them, and the time came from history instead of a live booking
+ * (Connor, KYP Ads Nov 26). A question, a denial ("your call is not at
+ * 11:30"), an invitation to pick a time, or a proposal ("let's talk
+ * tomorrow at 11:30") is not an assertion. A clock is required: "see you
+ * then" names no time.
+ */
+const ASSERTED_BOOKING_RES = [
+  /\bsee you\b[^.?!]{0,30}\bat\b/i,
+  /\btalk to you\b[^.?!]{0,20}\bat\b/i,
+  /\byour (?:call|appointment|meeting|session|visit)\b[^.?!]{0,40}\b(?:is|was)\b[^.?!]{0,30}\b(?:at|scheduled for)\b/i
+];
+
+export function replyAssertsExistingBooking(reply: string): boolean {
+  return sentences(reply).some((sentence) => {
+    const trimmed = sentence.trim();
+    if (trimmed.endsWith("?")) return false;
+    if (DENIAL_RE.test(trimmed)) return false;
+    if (INVITATION_RE.test(trimmed)) return false;
+    if (!hasClock(trimmed)) return false;
+    return ASSERTED_BOOKING_RES.some((re) => re.test(trimmed));
+  });
+}
+
+/**
  * True when this reply agrees that a specific time is fine.
  *
  * Scoped to the CURRENT customer turn: a clock from an earlier line counts
@@ -538,8 +566,14 @@ const BOOKING_FOLLOW_UP_RE = /\blink\b|\bbook\b/i;
  * reply) still triggers: the exemption is about history clocks, not about
  * letting a real confirmation through unchecked. A booking link is not
  * evidence, and it is not an affirmation on its own either.
+ *
+ * An asserted booking time ("see you tomorrow at 11:30") also triggers:
+ * the reply claims the lead already holds a booking at that time, so it
+ * must be checked against live bookings, not just availability
+ * affirmations (Connor, KYP Ads Nov 26).
  */
 export function replyNeedsAvailabilityCheck(reply: string, customerText: string): boolean {
+  if (replyAssertsExistingBooking(reply)) return true;
   const current = currentCustomerTurn(customerText);
   const scopedNamed = hasClock(current) || hasClock(reply);
   // A "link"/"book" turn is a follow-up only when it is still pursuing
