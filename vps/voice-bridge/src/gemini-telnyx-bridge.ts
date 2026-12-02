@@ -949,6 +949,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   let voicemailScriptGiven = false;
   let voicemailScriptGivenAtMs = 0;
   let voicemailScriptChars = 0;
+  // LOST-CLAIM VOICEMAIL: set when voicemail_reached reports the OTHER path
+  // (the edge's own drop) already holds the speak claim and is playing the
+  // message into this recording. The leg is in voicemail mode until that
+  // side ends the call, so the silence clock pauses like any machine window
+  // (see syncSilencePause).
+  let voicemailAlreadyBeingLeft = false;
   // DETERMINISTIC VOICEMAIL: set the moment `voicemail_reached` is accepted in
   // deterministic mode. From then on the model's audio never reaches the wire
   // (modelAudioMuted) and its `end_call` is refused for
@@ -2960,6 +2966,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           if (firstDeterministicReport) {
             voicemailDeterministicPendingAtMs = Date.now();
           }
+          // SILENCE HANGUP: pause SYNCHRONOUSLY the moment the verdict is
+          // accepted, before the voicemail record RPC below. The pause used
+          // to land only after execute() resolved, so an armed timer could
+          // fire during that call and cut the leg before any script played.
+          voicemailReachedAccepted = true;
+          syncSilencePause();
           modelAudioMuted = true;
           try {
             const vmClear = openMediaSocket();
@@ -2979,7 +2991,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               // The stamp never landed, so no resolver is coming for this
               // leg: lift the end_call hold and tell the model to end it.
               // The mute stays, model audio into a mailbox is never useful.
+              // SILENCE HANGUP: the record failed, so no voicemail is being
+              // left: lift the pause the acceptance set above, with a fresh
+              // clock, or the leg would sit paused with nothing to leave.
               voicemailDeterministicPendingAtMs = 0;
+              voicemailReachedAccepted = false;
+              syncSilencePause();
               sendToolResponse(call.id, name, {
                 ok: false,
                 detail: "voicemail record failed: say nothing and call end_call now"
@@ -2991,12 +3008,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               // lands would see the key absent and misread a fresh no-AMD
               // leg as a withdrawn verdict (Bugbot, PR #1742). The
               // capability's own read is belt to this ordering's braces.
+              // The silence pause already landed synchronously at acceptance
+              // above; the leg stays in voicemail mode until the verdict is
+              // withdrawn (see startVoicemailResolutionPoll).
               if (firstDeterministicReport) startVoicemailResolutionPoll();
-              voicemailReachedAccepted = true;
-              // SILENCE HANGUP: the leg is now in voicemail mode; pause the
-              // silence timer so the beep wait + script playout never trip
-              // the 30 s hangup.
-              syncSilencePause();
               sendToolResponse(call.id, name, {
                 ok: true,
                 detail: VOICEMAIL_DETERMINISTIC_TOOL_REPLY
@@ -3037,6 +3052,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             voicemailScriptGiven = true;
             voicemailScriptGivenAtMs = Date.now();
             voicemailScriptChars = script.length;
+            // SILENCE HANGUP: the model is about to read the script aloud
+            // into the mailbox; pause the clock now so the read never trips
+            // the 30 s hangup. The leg stays in voicemail mode until the
+            // call ends, so the pause is never lifted mid-read.
+            syncSilencePause();
+          } else if (result.alreadyBeingLeft) {
+            // SILENCE HANGUP: the other path holds the claim and is already
+            // speaking into this recording; pause the clock until that side
+            // ends the call, or a hangup now would cut the message off.
+            voicemailAlreadyBeingLeft = true;
+            syncSilencePause();
           }
           sendToolResponse(call.id, name, {
             ok: result.ok,
@@ -3247,6 +3273,22 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   }
 
   /**
+   * SILENCE HANGUP RECHECK (NCPO fix brief, PR #2388). After the silence
+   * timer fires, the callback awaits onSilenceHangup (a Supabase RPC) before
+   * hanging up; caller speech or a machine-window pause may land during
+   * that await. Abort the hangup when the call already ended, the tracker
+   * is paused, the caller spoke since the timer fired, or the clock is no
+   * longer due (a resume restarted it fresh).
+   */
+  function silenceHangupAborted(atMs: number): boolean {
+    if (!silenceTracker || ended) return true;
+    if (silenceTracker.isPaused()) return true;
+    const lastSpeechAtMs = silenceTracker.lastCallerSpeechAtMs();
+    if (lastSpeechAtMs !== null && lastSpeechAtMs > atMs) return true;
+    return silenceTracker.msUntilHangup(Date.now()) > 0;
+  }
+
+  /**
    * SILENCE HANGUP. Arms (or re-arms) the standalone silence timer from the
    * tracker's remaining time. Standalone, not in `timers`, like end_call's
    * hangup timer: the leg must be hung up even if the Live session drops
@@ -3272,12 +3314,22 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         } catch (err) {
           console.error("gemini-bridge: onSilenceHangup threw", err);
         }
+        // SILENCE HANGUP RECHECK: speech or a machine-window pause may have
+        // landed while onSilenceHangup was awaited; hanging up now would cut
+        // off a live caller or a voicemail leave. Abort without teardown:
+        // the speech path already re-armed the timer, the pause path cleared
+        // it, so the call continues with the clock in the right state.
+        if (silenceHangupAborted(atMs)) return;
+        if (!opts.hangup) {
+          await teardown();
+          return;
+        }
+        // Recheck immediately before the hangup lands.
+        if (silenceHangupAborted(atMs)) return;
         try {
-          if (opts.hangup) {
-            const result = await opts.hangup.execute({ reason: "silence" });
-            if (!result.ok) {
-              console.error("gemini-bridge: silence hangup failed", result.detail);
-            }
+          const result = await opts.hangup.execute({ reason: "silence" });
+          if (!result.ok) {
+            console.error("gemini-bridge: silence hangup failed", result.detail);
           }
         } catch (err) {
           console.error("gemini-bridge: silence hangup execute threw", err);
@@ -3308,7 +3360,11 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    */
   function syncSilencePause(): void {
     if (!silenceTracker || ended) return;
-    const machineWindow = voicemailReachedAccepted || (ivrGate != null && !acceptPressed);
+    const machineWindow =
+      voicemailReachedAccepted ||
+      voicemailScriptGiven ||
+      voicemailAlreadyBeingLeft ||
+      (ivrGate != null && !acceptPressed);
     if (machineWindow && !silenceTracker.isPaused()) {
       silenceTracker.pause();
       if (silenceTimer) {

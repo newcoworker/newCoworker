@@ -241,7 +241,7 @@ describe("non-deterministic voicemail pauses the silence clock", () => {
     // handed over, not when the call ends.
     const setAt = BRIDGE_SRC.indexOf("voicemailScriptGiven = true;");
     expect(setAt).toBeGreaterThan(-1);
-    const afterSet = BRIDGE_SRC.slice(setAt, setAt + 400);
+    const afterSet = BRIDGE_SRC.slice(setAt, setAt + 600);
     expect(afterSet).toContain("syncSilencePause()");
   });
 
@@ -329,7 +329,10 @@ describe("silence hangup rechecks after the onSilenceHangup await", () => {
 describe("bridge pauses the silence timer in machine windows", () => {
   it("reconciles the tracker with voicemail mode and IVR gates", () => {
     expect(BRIDGE_SRC).toContain("syncSilencePause");
-    expect(BRIDGE_SRC).toContain("voicemailReachedAccepted || (ivrGate");
+    expect(BRIDGE_SRC).toContain("voicemailReachedAccepted ||");
+    expect(BRIDGE_SRC).toContain("voicemailScriptGiven ||");
+    expect(BRIDGE_SRC).toContain("voicemailAlreadyBeingLeft ||");
+    expect(BRIDGE_SRC).toContain("(ivrGate != null && !acceptPressed)");
   });
 
   it("never treats machine or IVR audio as caller speech", () => {

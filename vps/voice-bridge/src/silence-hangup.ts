@@ -54,6 +54,13 @@ export type SilenceHangupTracker = {
   isDue: (nowMs: number) => boolean;
   /** Whether the caller has spoken at least once on this call. */
   hasCallerSpoken: () => boolean;
+  /**
+   * Ms timestamp of the last caller speech, or null when the caller never
+   * spoke. Only actual caller speech moves it: a machine-window resume does
+   * not, so a hangup recheck can tell speech that arrived after the timer
+   * fired from speech that predates it.
+   */
+  lastCallerSpeechAtMs: () => number | null;
   /** Pause the clock (voicemail mode, IVR gate): never due while paused. */
   pause: () => void;
   /** Resume with a fresh clock from `nowMs` (the machine window does not count). */
@@ -69,6 +76,10 @@ export function createSilenceHangupTracker(
   const afterSpeechMs = opts.afterSpeechMs ?? SILENCE_HANGUP_AFTER_SPEECH_MS;
   let startedAtMs = opts.startedAtMs;
   let lastCallerSpeechAtMs: number | null = null;
+  // The clock anchor above is re-anchored by resume(); this one records only
+  // actual caller speech, so lastCallerSpeechAtMs() stays honest across a
+  // machine-window pause and resume.
+  let lastSpeechAtMs: number | null = null;
   let paused = false;
 
   const msUntilHangup = (nowMs: number): number => {
@@ -82,6 +93,10 @@ export function createSilenceHangupTracker(
       // Machine/IVR audio transcribed during a pause is not caller speech.
       if (paused) return;
       lastCallerSpeechAtMs = nowMs;
+      lastSpeechAtMs = nowMs;
+    },
+    lastCallerSpeechAtMs() {
+      return lastSpeechAtMs;
     },
     msUntilHangup,
     isDue(nowMs: number) {
