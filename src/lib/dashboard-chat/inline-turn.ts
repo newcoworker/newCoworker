@@ -1412,24 +1412,6 @@ export async function runInlineChatTurn(
       fallback = parts.join("\n\n");
     }
   }
-  // A turn that created flow drafts must state the trigger, steps and
-  // send times in the reply itself, even when the model wrote a
-  // non-empty wrap-up: the deterministic summary used to run only in
-  // the empty-reply fallback above, so a model reply never carried it
-  // (BA Fitness, Nov 21 2026: Brett asked what a draft sends and
-  // when). Append each draft's summary once, only when the reply does
-  // not already carry it. The fallback above already includes it when
-  // it built the reply, so the check keeps a single copy there too.
-  // Fallback is never empty here when a flow draft exists: the empty
-  // case with drafts always took the fallback branch, which states the
-  // draft, so the join below never leads with a blank line.
-  const flowDrafts = drafts.filter((d) => d.kind === "aiflow");
-  for (const draft of flowDrafts) {
-    const summary = describeAiFlowDraft(draft.definition);
-    if (!fallback.includes(summary)) {
-      fallback = `${fallback}\n\n${summary}`;
-    }
-  }
   let knownContactPhones: string[] = [];
   if (args.coworkerDid && replyMightNameATestNumber(fallback)) {
     try {
@@ -1476,6 +1458,11 @@ export async function runInlineChatTurn(
   // never trigger the check (BA Fitness, Nov 21 2026: Brett asked what
   // a draft sends and when, and got "I can't confirm that time from
   // the calendar right now").
+  // The guard runs on the model text only, before any draft summary
+  // is appended: it reads clocks and "booked" wording in the reply as
+  // a slot claim, so a summary appended first can be replaced along
+  // with the model text. The guard's input above is the model text
+  // (or the empty-reply fallback, which already states the draft).
   fallback =
     isOwnerAnalyticsAsk(args.userMessage) || !ownerMessageAsksToBookOrConfirmSlot(args.userMessage)
       ? fallback
@@ -1488,5 +1475,28 @@ export async function runInlineChatTurn(
             audience: "owner"
           })
         ).reply;
+  // A turn that created flow drafts must state the trigger, steps and
+  // send times in the reply itself, even when the model wrote a
+  // non-empty wrap-up: the deterministic summary used to run only in
+  // the empty-reply fallback above, so a model reply never carried it
+  // (BA Fitness, Nov 21 2026: Brett asked what a draft sends and
+  // when). The summaries are appended AFTER the guard, never before
+  // it: the summary is deterministic, so it must never be guarded or
+  // replaced. Append each draft's summary once, only when the reply
+  // does not already carry it. The empty-reply fallback above already
+  // includes it when it built the reply, so the check keeps a single
+  // copy there too, unless the guard rewrote that reply: then the
+  // summary is gone from it and the loop puts it back. Fallback is
+  // never empty here when a flow draft exists: the empty case with
+  // drafts always took the fallback branch, which states the draft,
+  // and a guard rewrite is a full sentence, so the join below never
+  // leads with a blank line.
+  const flowDrafts = drafts.filter((d) => d.kind === "aiflow");
+  for (const draft of flowDrafts) {
+    const summary = describeAiFlowDraft(draft.definition);
+    if (!fallback.includes(summary)) {
+      fallback = `${fallback}\n\n${summary}`;
+    }
+  }
   return { ok: true, content: fallback, drafts };
 }

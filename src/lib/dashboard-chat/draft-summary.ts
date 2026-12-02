@@ -397,6 +397,14 @@ function describeStep(step: FlowStep, depth = 0): string {
         if (reach.rotateFirst !== undefined) reachParts.push(`rotating the first ${reach.rotateFirst}`);
         if (reach.reachAssignedAgentFirst) reachParts.push("assigned agent first");
         parts.push(`(${reachParts.join(", ")})`);
+        // The pre-alert is the SMS each teammate gets as their phone
+        // starts ringing: without it the summary reads as if the reach
+        // ladder texts nobody.
+        if (reach.preSmsTemplate) {
+          parts.push(
+            `(each teammate is texted as their phone rings: "${snippet(reach.preSmsTemplate)}")`
+          );
+        }
       }
       if (step.waitMinutes !== undefined) {
         parts.push(`(waits up to ${step.waitMinutes} minutes for the outcome)`);
