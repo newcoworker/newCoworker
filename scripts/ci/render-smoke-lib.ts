@@ -55,10 +55,15 @@ export const RENDER_SMOKE_ROUTES: RenderSmokeRoute[] = [
 
 /**
  * Strings whose presence in a fetched body means the Next.js error boundary
- * rendered instead of the page. The bare word "digest" is deliberately NOT
- * here: it appears in normal content (calls "AI digest", aiflows portal
- * digest, notification digest labels), so the digest is detected by its
- * full label ("Error reference:" / "Referencia del error:") instead.
+ * rendered instead of the page. These are matched as RENDERED markup, not
+ * bare substrings: the `errorPage` messages ship to the client on every page
+ * (GLOBAL_CLIENT_MESSAGE_PATHS in src/i18n/client-messages.ts), so the bare
+ * heading and digest label appear in the client messages bundle of a healthy
+ * page too. The heading is therefore matched only as h1 content, and the
+ * digest label only when followed by a real digest value (the bundle carries
+ * the "{digest}" placeholder, never a value). The bare word "digest" is
+ * deliberately NOT a marker: it appears in normal content (calls "AI
+ * digest", aiflows portal digest, notification digest labels).
  */
 export const RENDER_ERROR_MARKERS: string[] = [
   "Something went wrong on our side",
@@ -68,9 +73,22 @@ export const RENDER_ERROR_MARKERS: string[] = [
   "Referencia del error:"
 ];
 
-/** Markers from RENDER_ERROR_MARKERS present in `body`, in marker order. */
+/** Rendered-markup patterns for the markers above, in the same order. */
+const RENDER_ERROR_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
+  { label: "Something went wrong on our side", pattern: /<h1[^>]*>Something went wrong on our side<\/h1>/ },
+  { label: "Algo salió mal de nuestro lado", pattern: /<h1[^>]*>Algo salió mal de nuestro lado<\/h1>/ },
+  // Next.js default error text; not in the client messages, so a plain match is safe.
+  { label: "Application error", pattern: /Application error/ },
+  // A real digest value (alphanumeric), never the "{digest}" placeholder the bundle carries.
+  { label: "Error reference:", pattern: /Error reference: [A-Za-z0-9_-]{4,}/ },
+  { label: "Referencia del error:", pattern: /Referencia del error: [A-Za-z0-9_-]{4,}/ }
+];
+
+/** Markers from RENDER_ERROR_MARKERS present in `body` as rendered markup, in marker order. */
 export function findRenderErrorMarkers(body: string): string[] {
-  return RENDER_ERROR_MARKERS.filter((marker) => body.includes(marker));
+  return RENDER_ERROR_PATTERNS.filter(({ pattern }) => pattern.test(body)).map(
+    ({ label }) => label
+  );
 }
 
 /** Loopback hostnames a local URL may use. */
