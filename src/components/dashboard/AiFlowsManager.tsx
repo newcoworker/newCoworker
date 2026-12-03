@@ -8237,10 +8237,26 @@ function ForceWhenTextEditor({
  * A marker may also be an array of phrases (up to 5). The boxes are single
  * lines, so an array is shown joined with ", " and a note says how many
  * phrases are set. The stored value is untouched unless the owner edits the
- * box: typing replaces the array with the one typed phrase, and a save
- * without an edit keeps the array exactly as it is (never flattened into one
- * combined needle).
+ * box, and an edit never flattens the array into one combined needle: typing
+ * splits on commas when the previous value is an array or the typed text
+ * contains a comma (trim, drop blanks, cap at 5), so the two phrases stay
+ * two phrases. A single remaining phrase becomes a plain string. A save
+ * without an edit keeps the array exactly as it is.
  */
+function parseMarkerEdit(
+  previous: string | string[] | undefined,
+  typed: string
+): string | string[] | undefined {
+  const shouldSplit = Array.isArray(previous) || typed.includes(",");
+  const phrases = (shouldSplit ? typed.split(",") : [typed])
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+    .slice(0, 5);
+  if (phrases.length === 0) return undefined;
+  if (phrases.length === 1) return phrases[0];
+  return phrases;
+}
+
 function AlreadyDoneMarkers({
   stopValue,
   continueValue,
@@ -8254,8 +8270,8 @@ function AlreadyDoneMarkers({
 }: {
   stopValue: string | string[];
   continueValue: string | string[];
-  onChangeStop: (v: string | undefined) => void;
-  onChangeContinue: (v: string | undefined) => void;
+  onChangeStop: (v: string | string[] | undefined) => void;
+  onChangeContinue: (v: string | string[] | undefined) => void;
   /** What has to happen before these are even consulted. */
   trigger: string;
   stopExample: string;
@@ -8280,12 +8296,12 @@ function AlreadyDoneMarkers({
           className={inputClass}
           value={stopText}
           placeholder={stopExample}
-          onChange={(e) => onChangeStop(e.target.value.trim() ? e.target.value : undefined)}
+          onChange={(e) => onChangeStop(parseMarkerEdit(stopValue, e.target.value))}
         />
         {stopPhrases > 1 && (
           <p className="mt-1 text-[11px] leading-snug text-parchment/40">
-            {stopPhrases} phrases set. Editing this box replaces them with the one phrase you
-            type.
+            {stopPhrases} phrases set. Editing keeps them as separate phrases; separate
+            phrases with commas.
           </p>
         )}
         <p className="mt-1 text-[11px] leading-snug text-parchment/60">
@@ -8299,12 +8315,12 @@ function AlreadyDoneMarkers({
           className={inputClass}
           value={continueText}
           placeholder={continueExample}
-          onChange={(e) => onChangeContinue(e.target.value.trim() ? e.target.value : undefined)}
+          onChange={(e) => onChangeContinue(parseMarkerEdit(continueValue, e.target.value))}
         />
         {continuePhrases > 1 && (
           <p className="mt-1 text-[11px] leading-snug text-parchment/40">
-            {continuePhrases} phrases set. Editing this box replaces them with the one phrase
-            you type.
+            {continuePhrases} phrases set. Editing keeps them as separate phrases; separate
+            phrases with commas.
           </p>
         )}
         <p className="mt-1 text-[11px] leading-snug text-parchment/60">
