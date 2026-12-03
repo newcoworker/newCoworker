@@ -156,6 +156,44 @@ describe("resolveCallbackNumber", () => {
     ).toEqual({ e164: "+15550133344", source: "caller_id" });
   });
 
+  it("rejects a repeated single digit in the national part of an 11-digit number starting with 1", () => {
+    expect(
+      resolveCallbackNumber({
+        captured: { callback_phone: "1-555-555-5555" },
+        callerIdE164: "",
+        businessNumbers: []
+      })
+    ).toBeNull();
+    expect(
+      resolveCallbackNumber({
+        captured: { callback_phone: "1-000-000-0000" },
+        callerIdE164: "",
+        businessNumbers: []
+      })
+    ).toBeNull();
+    expect(
+      resolveCallbackNumber({
+        captured: { callback_phone: "555-555-5555" },
+        callerIdE164: "",
+        businessNumbers: []
+      })
+    ).toBeNull();
+    expect(
+      resolveCallbackNumber({
+        captured: { callback_phone: "1-555-011-1222" },
+        callerIdE164: "",
+        businessNumbers: []
+      })
+    ).toEqual({ e164: "+15550111222", source: "confirmed" });
+    expect(
+      resolveCallbackNumber({
+        captured: { callback_phone: "1-555-555-5555" },
+        callerIdE164: "+15550133344",
+        businessNumbers: []
+      })
+    ).toEqual({ e164: "+15550133344", source: "caller_id" });
+  });
+
   it("treats 'this number' as no captured number and falls back to caller ID", () => {
     expect(
       resolveCallbackNumber({
@@ -258,6 +296,45 @@ describe("composeIntakeLeadSms: failed transfer, no pickup", () => {
     expect(text).not.toContain("Callback: +15550133344 (confirmed on the call)");
   });
 
+  it("case 2: a refusal with a name already captured still prints the declined copy", () => {
+    // The name is often already in capture_lead on the outbound path, so
+    // a number refusal must not read as a callback request.
+    const text = composeIntakeLeadSms({
+      ...base,
+      lead: { name: "Pat Example", notes: "declined to leave details" },
+      callDirection: "outbound",
+      leadE164: "+15550133344",
+      transferFailed: true,
+      transferCallerIdE164: "+15550133344",
+      callerTurns: 3,
+      callDurationSec: 120
+    });
+    expect(text).toContain("Caller declined to leave details.");
+    expect(text).toContain("Caller ID: +15550133344");
+    expect(text).toContain("Name: Pat Example");
+    expect(text).not.toContain("caller wants a callback");
+    expect(text).not.toContain("Callback: +15550133344 (caller ID)");
+  });
+
+  it("case 2: a confirmed callback number wins over a declined note", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      lead: {
+        name: "Pat Example",
+        notes: "declined to leave details",
+        callback_phone: "+15550111222"
+      },
+      callDirection: "outbound",
+      leadE164: "+15550133344",
+      transferFailed: true,
+      transferCallerIdE164: "+15550133344",
+      callerTurns: 3,
+      callDurationSec: 120
+    });
+    expect(text).toContain("Callback: +15550111222 (confirmed on the call)");
+    expect(text).not.toContain("Caller declined to leave details.");
+  });
+
   it("case 2: an anonymous caller ID with a refusal prints only 'No callback number available.'", () => {
     const text = composeIntakeLeadSms({
       ...base,
@@ -297,6 +374,20 @@ describe("composeIntakeLeadSms: failed transfer, no pickup", () => {
     });
     expect(text).toContain("Callback: +15550133344 (caller ID)");
     expect(text).not.toContain("555 12");
+  });
+
+  it("case 3: a repeated-digit captured number with a leading 1 falls back to caller ID, never confirmed", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      lead: { name: "Pat Example", callback_phone: "1-555-555-5555" },
+      transferFailed: true,
+      transferCallerIdE164: "+15550133344",
+      callerTurns: 3,
+      callDurationSec: 120
+    });
+    expect(text).toContain("Callback: +15550133344 (caller ID)");
+    expect(text).not.toContain("confirmed on the call");
+    expect(text).not.toContain("+15555555555");
   });
 
   it("case 3: a business number as caller ID is rejected", () => {
