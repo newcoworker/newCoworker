@@ -115,7 +115,7 @@ describe("applyMismatchNumber", () => {
       dncAbsent(), // do-not-contact read
       { data: null, error: null }, // no other contact owns the number
       { data: [{ id: "bare-1" }], error: null }, // bare temp row insert
-      { data: { id: "contact-1", customer_e164: IMPORTED }, error: null } // merge rpc
+      { data: { id: "contact-1", customer_e164: IMPORTED, imported_phone_mismatches: [OTHER] }, error: null } // merge rpc
     ]);
     const result = await applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED);
     expect(result.newE164).toBe(IMPORTED);
@@ -146,7 +146,7 @@ describe("applyMismatchNumber", () => {
       dncAbsent(), // do-not-contact read on the imported number
       { data: null, error: null }, // no other contact owns the number
       { data: [{ id: "bare-1" }], error: null }, // bare temp row insert
-      { data: { id: "contact-1", customer_e164: IMPORTED }, error: null } // merge rpc
+      { data: { id: "contact-1", customer_e164: IMPORTED, imported_phone_mismatches: [OTHER] }, error: null } // merge rpc
     ]);
     const result = await applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED);
     expect(result.newE164).toBe(IMPORTED);
@@ -194,7 +194,7 @@ describe("applyMismatchNumber", () => {
       dncAbsent(), // do-not-contact read on the imported number
       { data: null, error: null }, // no other contact owns the number
       { data: [{ id: "bare-1" }], error: null }, // bare temp row insert
-      { data: { id: "contact-1", customer_e164: IMPORTED }, error: null } // merge rpc
+      { data: { id: "contact-1", customer_e164: IMPORTED, imported_phone_mismatches: [OTHER] }, error: null } // merge rpc
     ]);
     const result = await applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED);
     expect(result.newE164).toBe(IMPORTED);
@@ -334,6 +334,71 @@ describe("applyMismatchNumber", () => {
     expect(log.flatMap((t) => t.calls).some((c) => c.name === "delete")).toBe(true);
   });
 
+  it("includes a failed bare-row cleanup delete in the thrown error, with the merge error primary (SSYI)", async () => {
+    const { db, log } = makeDb([
+      loadResult(),
+      optOutAbsent(),
+      dncAbsent(),
+      { data: null, error: null }, // no other contact owns the number
+      { data: [{ id: "bare-1" }], error: null }, // bare temp row insert
+      { data: null, error: { message: "merge failed" } }, // merge rpc
+      // supabase-js returns { error } instead of throwing, so a failed
+      // delete (RLS denied 42501) must be read, not swallowed: the empty
+      // contact would otherwise keep owning +16025550002.
+      { data: null, error: { code: "42501", message: "permission denied for table contacts" } }
+    ]);
+    let caught: unknown;
+    try {
+      await applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    expect(message).toMatch(/merge failed/);
+    expect(message).toMatch(
+      /bare-row cleanup also failed: permission denied for table contacts/
+    );
+    // The merge error stays primary: it comes first.
+    expect(message.indexOf("merge failed")).toBeLessThan(
+      message.indexOf("bare-row cleanup also failed")
+    );
+    expect(log.flatMap((t) => t.calls).some((c) => c.name === "delete")).toBe(true);
+  });
+
+  it("returns the live remaining list from the merge survivor, keeping a concurrently appended number (SSYT)", async () => {
+    const NEW = "+16025550004";
+    const { db, rpcCalls } = makeDb([
+      loadResult(), // snapshot list [IMPORTED, OTHER]
+      optOutAbsent(),
+      dncAbsent(),
+      { data: null, error: null }, // no other contact owns the number
+      { data: [{ id: "bare-1" }], error: null }, // bare temp row insert
+      // The merge RPC derives the remaining list from the live from-list
+      // under its row lock, so the survivor carries the number appended
+      // concurrently (+16025550004), not just the snapshot remainder.
+      {
+        data: {
+          id: "contact-1",
+          customer_e164: IMPORTED,
+          imported_phone_mismatches: [OTHER, NEW]
+        },
+        error: null
+      }
+    ]);
+    const result = await applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED);
+    expect(result.newE164).toBe(IMPORTED);
+    expect(result.remaining).toEqual([OTHER, NEW]);
+    // The carried payload still signals the remaining mismatches; the RPC
+    // derives the live list under its row lock.
+    expect(rpcCalls).toContainEqual({
+      fn: "merge_customer_memories",
+      args: expect.objectContaining({
+        p_carried: { imported_phone_mismatches: [OTHER] }
+      })
+    });
+  });
+
   it("refuses a non-E.164 number before any read", async () => {
     const { db, log } = makeDb([]);
     await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, "not-a-phone")).rejects.toThrow(
@@ -447,7 +512,7 @@ describe("applyMismatchNumber", () => {
       dncAbsent(),
       { data: null, error: null },
       { data: [{ id: "bare-1" }], error: null },
-      { data: { id: "contact-1", customer_e164: IMPORTED }, error: null }
+      { data: { id: "contact-1", customer_e164: IMPORTED, imported_phone_mismatches: [OTHER] }, error: null }
     ]);
     const result = await applyMismatchNumber(db, BIZ, "email:jane@example.com", IMPORTED);
     expect(result.newE164).toBe(IMPORTED);
@@ -476,16 +541,37 @@ describe("addMismatchAsAlias", () => {
     const { db, log, rpcCalls } = makeDb([
       loadResult(),
       { data: null, error: null }, // no other contact owns the number
-      { error: null } // alias + mismatches update
+      { error: null }, // alias update (alias_e164s only; the mismatch list is removed atomically below)
+      { data: [OTHER], error: null } // atomic remove returns the live list
     ]);
     const result = await addMismatchAsAlias(db, BIZ, ESTABLISHED, IMPORTED);
     expect(result.aliases).toEqual([IMPORTED]);
     expect(result.remaining).toEqual([OTHER]);
-    expect(rpcCalls).toEqual([]);
+    expect(rpcCalls).toContainEqual({
+      fn: "remove_imported_phone_mismatch",
+      args: { p_business_id: BIZ, p_contact_id: "contact-1", p_phone: IMPORTED }
+    });
     const update = log.flatMap((t) => t.calls).find((c) => c.name === "update");
-    expect(update?.args[0]).toEqual({
-      alias_e164s: [IMPORTED],
-      imported_phone_mismatches: [OTHER]
+    expect(update?.args[0]).toEqual({ alias_e164s: [IMPORTED] });
+  });
+
+  it("keeps a concurrently appended number when adding as alias (SSYT)", async () => {
+    const NEW = "+16025550004";
+    const { db, rpcCalls } = makeDb([
+      loadResult(), // snapshot list [IMPORTED, OTHER]
+      { data: null, error: null }, // no other contact owns the number
+      { error: null }, // alias update
+      // The atomic remove reads the live list under a row lock, so the
+      // number appended concurrently (+16025550004) survives; writing the
+      // snapshot remainder would lose it.
+      { data: [OTHER, NEW], error: null }
+    ]);
+    const result = await addMismatchAsAlias(db, BIZ, ESTABLISHED, IMPORTED);
+    expect(result.aliases).toEqual([IMPORTED]);
+    expect(result.remaining).toEqual([OTHER, NEW]);
+    expect(rpcCalls).toContainEqual({
+      fn: "remove_imported_phone_mismatch",
+      args: { p_business_id: BIZ, p_contact_id: "contact-1", p_phone: IMPORTED }
     });
   });
 
@@ -515,10 +601,12 @@ describe("addMismatchAsAlias", () => {
     const { db, log } = makeDb([
       loadResult({ ...CONTACT_ROW, alias_e164s: [IMPORTED] }),
       { data: { id: "contact-1" }, error: null }, // this contact itself owns it
-      { error: null }
+      { error: null }, // alias update
+      { data: [OTHER], error: null } // atomic remove returns the live list
     ]);
     const result = await addMismatchAsAlias(db, BIZ, ESTABLISHED, IMPORTED);
     expect(result.aliases).toEqual([IMPORTED]);
+    expect(result.remaining).toEqual([OTHER]);
     const update = log.flatMap((t) => t.calls).find((c) => c.name === "update");
     expect((update?.args[0] as { alias_e164s: string[] }).alias_e164s).toEqual([IMPORTED]);
   });
@@ -547,14 +635,33 @@ describe("addMismatchAsAlias", () => {
 
 describe("dismissMismatchPhone", () => {
   it("clears only that number, keeping the other pending mismatch", async () => {
-    const { db, log } = makeDb([
+    const { db, rpcCalls } = makeDb([
       loadResult(),
-      { error: null }
+      { data: [OTHER], error: null } // atomic remove returns the live list
     ]);
     const result = await dismissMismatchPhone(db, BIZ, ESTABLISHED, IMPORTED);
     expect(result).toEqual([OTHER]);
-    const update = log.flatMap((t) => t.calls).find((c) => c.name === "update");
-    expect(update?.args[0]).toEqual({ imported_phone_mismatches: [OTHER] });
+    expect(rpcCalls).toContainEqual({
+      fn: "remove_imported_phone_mismatch",
+      args: { p_business_id: BIZ, p_contact_id: "contact-1", p_phone: IMPORTED }
+    });
+  });
+
+  it("keeps a concurrently appended number when dismissing (SSYT)", async () => {
+    const NEW = "+16025550004";
+    const { db, rpcCalls } = makeDb([
+      loadResult(), // snapshot list [IMPORTED, OTHER]
+      // The atomic remove reads the live list under a row lock, so the
+      // number appended concurrently (+16025550004) survives; writing the
+      // snapshot remainder would lose it.
+      { data: [OTHER, NEW], error: null }
+    ]);
+    const result = await dismissMismatchPhone(db, BIZ, ESTABLISHED, IMPORTED);
+    expect(result).toEqual([OTHER, NEW]);
+    expect(rpcCalls).toContainEqual({
+      fn: "remove_imported_phone_mismatch",
+      args: { p_business_id: BIZ, p_contact_id: "contact-1", p_phone: IMPORTED }
+    });
   });
 
   it("throws not_pending when the number is not on the review list", async () => {
@@ -565,7 +672,7 @@ describe("dismissMismatchPhone", () => {
     expect(log.flatMap((t) => t.calls).some((c) => c.name === "update")).toBe(false);
   });
 
-  it("throws when the dismiss update errors", async () => {
+  it("throws when the atomic remove errors", async () => {
     const { db } = makeDb([
       loadResult(),
       { data: null, error: { message: "dismiss down" } }
