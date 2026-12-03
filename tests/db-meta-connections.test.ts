@@ -385,8 +385,17 @@ describe("getActiveMetaConnectionByInstagramId", () => {
 describe("getMetaPageClaim", () => {
   it("returns whoever holds the page (active or paused), null when unclaimed", async () => {
     const c = chain();
-    c.maybeSingle.mockResolvedValue({ data: { business_id: BIZ }, error: null });
-    expect(await getMetaPageClaim("page-9", makeDb(c))).toEqual({ business_id: BIZ });
+    c.maybeSingle.mockResolvedValue({
+      data: { id: "mc-1", business_id: BIZ },
+      error: null
+    });
+    // The connection id rides along so the route can tell "this row already
+    // holds the Page" apart from "another row holds it".
+    expect(await getMetaPageClaim("page-9", makeDb(c))).toEqual({
+      id: "mc-1",
+      business_id: BIZ
+    });
+    expect(c.select).toHaveBeenCalledWith("id,business_id");
     // No status/is_active filters: paused rows keep their claim.
     expect(c.eq).toHaveBeenCalledTimes(1);
     expect(c.eq).toHaveBeenCalledWith("page_id", "page-9");
@@ -817,13 +826,33 @@ describe("setMetaConnectionDatasetById", () => {
 });
 
 describe("deleteMetaConnection", () => {
-  it("deletes by business id and throws on error", async () => {
-    const c = chain({ error: null });
+  it("deletes ONLY the business's first row (oldest created_at, then id), leaves a newer row", async () => {
+    // The route's DELETE without connectionId only unsubscribes the first
+    // row's Page, so the delete must remove only that row: a bare
+    // business_id delete would erase every row the business holds and leave
+    // the other Pages subscribed with no row to route them (Bugbot Y52o).
+    const older = { ...ACTIVE, id: "mc-1" };
+    const newer = { ...ACTIVE, id: "mc-2" };
+    const c = chain({ data: [older, newer], error: null });
     await deleteMetaConnection(BIZ, makeDb(c));
     expect(c.delete).toHaveBeenCalled();
-    expect(c.eq).toHaveBeenCalledWith("business_id", BIZ);
+    // The first-row read filters by business, the delete targets only the
+    // first row by id. The newer row is never named.
+    expect(c.eq.mock.calls).toEqual([
+      ["business_id", BIZ],
+      ["id", "mc-1"]
+    ]);
+    expect(c.eq).not.toHaveBeenCalledWith("id", "mc-2");
+  });
 
-    const c2 = chain({ error: { message: "del fail" } });
+  it("returns without error when there is no row to delete", async () => {
+    const c = chain({ data: [], error: null });
+    await deleteMetaConnection(BIZ, makeDb(c));
+    expect(c.delete).not.toHaveBeenCalled();
+  });
+
+  it("throws on error", async () => {
+    const c2 = chain({ data: null, error: { message: "del fail" } });
     await expect(deleteMetaConnection(BIZ, makeDb(c2))).rejects.toThrow(/del fail/);
   });
 });

@@ -305,6 +305,7 @@ describe("POST /api/integrations/meta (page pick)", () => {
     vi.mocked(getAuthUser).mockResolvedValue(OWNER as never);
     vi.mocked(requireBusinessRole).mockResolvedValue(OWNER as never);
     vi.mocked(getMetaConnection).mockResolvedValue({
+      id: "mc-1",
       business_id: BIZ,
       status: "pending",
       page_id: null,
@@ -327,7 +328,10 @@ describe("POST /api/integrations/meta (page pick)", () => {
     // they use the product. We never reveal one business to another, so the
     // message stays nameless even when the caller owns both (Bugbot
     // ddcefed0 + Brian, Aug 2026).
-    vi.mocked(getMetaPageClaim).mockResolvedValue({ business_id: OTHER_BIZ } as never);
+    vi.mocked(getMetaPageClaim).mockResolvedValue({
+      id: "other-conn",
+      business_id: OTHER_BIZ
+    } as never);
 
     const res = await post({ businessId: BIZ, pageId: PAGE.id });
     expect(res.status).toBe(400);
@@ -346,7 +350,10 @@ describe("POST /api/integrations/meta (page pick)", () => {
   it("does not look the holder up at all, so there is nothing to leak", async () => {
     // Cheapest guarantee against regression: the route has no reference to
     // the holding business beyond its id, which it never renders.
-    vi.mocked(getMetaPageClaim).mockResolvedValue({ business_id: OTHER_BIZ } as never);
+    vi.mocked(getMetaPageClaim).mockResolvedValue({
+      id: "other-conn",
+      business_id: OTHER_BIZ
+    } as never);
     const res = await post({ businessId: BIZ, pageId: PAGE.id });
     expect(res.status).toBe(400);
     const body = await res.text();
@@ -355,8 +362,11 @@ describe("POST /api/integrations/meta (page pick)", () => {
 
   it("lets a business re-pick the Page it already holds (reconnect)", async () => {
     // Reconnecting to grant new scopes re-picks the same Page; the claim is
-    // this business's own, so it must proceed.
-    vi.mocked(getMetaPageClaim).mockResolvedValue({ business_id: BIZ } as never);
+    // this business's own row, so it must proceed.
+    vi.mocked(getMetaPageClaim).mockResolvedValue({
+      id: "mc-1",
+      business_id: BIZ
+    } as never);
 
     const res = await post({ businessId: BIZ, pageId: PAGE.id });
     expect(res.status).toBe(200);
@@ -506,6 +516,7 @@ describe("POST /api/integrations/meta with connectionId", () => {
     vi.mocked(getAuthUser).mockResolvedValue(OWNER as never);
     vi.mocked(requireBusinessRole).mockResolvedValue(OWNER as never);
     vi.mocked(getMetaConnectionById).mockResolvedValue({
+      id: CONN,
       business_id: BIZ,
       status: "pending",
       page_id: null,
@@ -541,5 +552,82 @@ describe("POST /api/integrations/meta with connectionId", () => {
     expect(res.status).toBe(404);
     expect(subscribePageToLeadgen).not.toHaveBeenCalled();
     expect(activateMetaConnection).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the Page is already held by another connection of the same business", async () => {
+    // A second connection in this business can otherwise select a Page
+    // another of its rows already holds; activation then hits
+    // uq_meta_connections_page and fails (Bugbot Y520). Re-picking the
+    // SAME Page on the SAME connection must still succeed (see below).
+    const OTHER_CONN = "bbbbbbbb-2222-4222-8222-222222222222";
+    vi.mocked(getMetaPageClaim).mockResolvedValue({
+      id: OTHER_CONN,
+      business_id: BIZ
+    } as never);
+    const res = await post({ businessId: BIZ, pageId: PAGE.id, connectionId: CONN });
+    expect(res.status).toBe(400);
+    const json = (await res.json()) as { error: { message: string } };
+    expect(json.error.message).toContain("another of this business's connections");
+    expect(json.error.message).toContain("disconnect it there first");
+    // Refused BEFORE the Meta-side subscribe, so a rejected pick leaves no
+    // dangling subscription to clean up.
+    expect(subscribePageToLeadgen).not.toHaveBeenCalled();
+    expect(activateMetaConnection).not.toHaveBeenCalled();
+  });
+
+  it("lets the named row re-pick the Page it already holds (reconnect)", async () => {
+    vi.mocked(getMetaPageClaim).mockResolvedValue({
+      id: CONN,
+      business_id: BIZ
+    } as never);
+    const res = await post({ businessId: BIZ, pageId: PAGE.id, connectionId: CONN });
+    expect(res.status).toBe(200);
+    expect(subscribePageToLeadgen).toHaveBeenCalledWith(PAGE.id, PAGE.accessToken);
+    expect(activateMetaConnection).toHaveBeenCalled();
+  });
+
+  it("does not unsubscribe on activation failure when another of this business's rows still claims the Page", async () => {
+    // The failure path used to unsubscribe whenever the claim's business
+    // matched, which cut off the row that still owns the Page (Bugbot
+    // Y520). The subscription belongs to that other row, so it stays.
+    const OTHER_CONN = "bbbbbbbb-2222-4222-8222-222222222222";
+    vi.mocked(activateMetaConnection).mockRejectedValue(new Error("activation boom"));
+    vi.mocked(getMetaPageClaim)
+      .mockResolvedValueOnce(null as never)
+      .mockResolvedValueOnce({ id: OTHER_CONN, business_id: BIZ } as never);
+    const res = await post({ businessId: BIZ, pageId: PAGE.id, connectionId: CONN });
+    expect(res.status).toBe(500);
+    expect(subscribePageToLeadgen).toHaveBeenCalledWith(PAGE.id, PAGE.accessToken);
+    expect(unsubscribePage).not.toHaveBeenCalled();
+  });
+
+  it("does not unsubscribe on activation failure when another business's row still claims the Page", async () => {
+    const OTHER_CONN = "bbbbbbbb-2222-4222-8222-222222222222";
+    vi.mocked(activateMetaConnection).mockRejectedValue(new Error("activation boom"));
+    vi.mocked(getMetaPageClaim)
+      .mockResolvedValueOnce(null as never)
+      .mockResolvedValueOnce({ id: OTHER_CONN, business_id: OTHER_BIZ } as never);
+    const res = await post({ businessId: BIZ, pageId: PAGE.id, connectionId: CONN });
+    expect(res.status).toBe(500);
+    expect(unsubscribePage).not.toHaveBeenCalled();
+  });
+
+  it("unsubscribes on activation failure when no row claims the Page", async () => {
+    // A failed new pick must not leave a dangling subscription delivering
+    // events no row routes.
+    vi.mocked(activateMetaConnection).mockRejectedValue(new Error("activation boom"));
+    const res = await post({ businessId: BIZ, pageId: PAGE.id, connectionId: CONN });
+    expect(res.status).toBe(500);
+    expect(unsubscribePage).toHaveBeenCalledWith(PAGE.id, PAGE.accessToken);
+  });
+
+  it("unsubscribes on activation failure when the only remaining claim is the row being activated", async () => {
+    vi.mocked(activateMetaConnection).mockRejectedValue(new Error("activation boom"));
+    vi.mocked(getMetaPageClaim)
+      .mockResolvedValueOnce(null as never)
+      .mockResolvedValueOnce({ id: CONN, business_id: BIZ } as never);
+    const res = await post({ businessId: BIZ, pageId: PAGE.id, connectionId: CONN });
+    expect(res.status).toBe(500);
+    expect(unsubscribePage).toHaveBeenCalledWith(PAGE.id, PAGE.accessToken);
   });
 });
