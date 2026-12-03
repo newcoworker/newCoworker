@@ -351,6 +351,113 @@ describe("POST /api/mcp body-read bounds and observability (BRIEF C fix)", () =>
     });
   }, 15000);
 
+  it("a never-finishing POST body is answered 408 and its body streams are released", async () => {
+    const { POST } = createMcpRouteHandlers({ client: "claude" });
+    let resolveSourceCancelled: () => void = () => undefined;
+    const sourceCancelled = new Promise<void>((resolve) => {
+      resolveSourceCancelled = resolve;
+    });
+    const stalled = new Request("https://www.newcoworker.com/api/mcp", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "content-length": "100",
+        authorization: `Bearer ${issuedToken()}`
+      },
+      // A body stream that never yields a chunk and never closes.
+      body: new ReadableStream({
+        start() {},
+        cancel() {
+          resolveSourceCancelled();
+        }
+      }),
+      duplex: "half"
+    } as RequestInit);
+    // The fix answers 408 at MCP_BODY_READ_TIMEOUT_MS; the race must outlive it.
+    const res = await withTimeout(POST(stalled), MCP_BODY_READ_TIMEOUT_MS + 2000);
+    expect(res).not.toBe("TIMEOUT");
+    expect((res as Response).status).toBe(408);
+    const body = await readFully(res as Response);
+    expect(body).not.toBe("TIMEOUT");
+    expect(JSON.parse(body as string)).toMatchObject({
+      jsonrpc: "2.0",
+      error: { code: -32000 }
+    });
+    // The release: the original branch is cancelled, so reading it ends
+    // instead of hanging on the tee, and the tee released the source, so
+    // the source's cancel ran. On the unfixed code the read times out and
+    // the source is never cancelled.
+    expect(stalled.body).not.toBeNull();
+    const original = stalled.body as ReadableStream<Uint8Array>;
+    const read = await withTimeout(original.getReader().read(), 2000);
+    expect(read).not.toBe("TIMEOUT");
+    expect((read as ReadableStreamReadResult<Uint8Array>).done).toBe(true);
+    const cancelled = await withTimeout(sourceCancelled, 2000);
+    expect(cancelled).not.toBe("TIMEOUT");
+  }, MCP_BODY_READ_TIMEOUT_MS + 10000);
+
+  it("an oversized body is answered 413 and its body streams are released", async () => {
+    const { POST } = createMcpRouteHandlers({ client: "claude" });
+    let resolveSourceCancelled: () => void = () => undefined;
+    const sourceCancelled = new Promise<void>((resolve) => {
+      resolveSourceCancelled = resolve;
+    });
+    const oversized = new Request("https://www.newcoworker.com/api/mcp", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${issuedToken()}`
+      },
+      // One chunk past the size cap, then a stall: the handler answers
+      // 413 on the first chunk, and the release must still land even
+      // though the source never closes.
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode("x".repeat(MCP_MAX_REQUEST_BODY_BYTES + 1))
+          );
+        },
+        cancel() {
+          resolveSourceCancelled();
+        }
+      }),
+      duplex: "half"
+    } as RequestInit);
+    const res = await withTimeout(POST(oversized), SHAPE_TIMEOUT_MS);
+    expect(res).not.toBe("TIMEOUT");
+    expect((res as Response).status).toBe(413);
+    const body = await readFully(res as Response);
+    expect(body).not.toBe("TIMEOUT");
+    expect(JSON.parse(body as string)).toMatchObject({
+      jsonrpc: "2.0",
+      error: { code: -32000 }
+    });
+    // The release: drain the chunk the tee buffered for the original
+    // branch, then the next read ends instead of hanging, and the source
+    // was cancelled. On the unfixed code the drain's final read hangs.
+    expect(oversized.body).not.toBeNull();
+    const original = oversized.body as ReadableStream<Uint8Array>;
+    const drained = await withTimeout(
+      (async () => {
+        const reader = original.getReader();
+        try {
+          for (;;) {
+            const { done } = await reader.read();
+            if (done) return "done";
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      })(),
+      SHAPE_TIMEOUT_MS
+    );
+    expect(drained).toBe("done");
+    const cancelled = await withTimeout(sourceCancelled, 2000);
+    expect(cancelled).not.toBe("TIMEOUT");
+  }, 15000);
+
   it("a body whose stream errors is answered 400", async () => {
     const { POST } = createMcpRouteHandlers({ client: "claude" });
     const erroring = new Request("https://www.newcoworker.com/api/mcp", {
