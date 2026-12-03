@@ -211,6 +211,54 @@ describe("parseAiFlowDefinition", () => {
     expect(() => parseAiFlowDefinition(bad)).toThrow(AiFlowValidationError);
   });
 
+  it("accepts a browse_extract skipWhenText array of up to 5 phrases", () => {
+    const withSkip = JSON.parse(JSON.stringify(validInput));
+    withSkip.steps[1].skipWhenText = ["already been claimed", "no longer available"];
+    const def = parseAiFlowDefinition(withSkip);
+    const browse = def.steps[1];
+    expect(browse.type === "browse_extract" && browse.skipWhenText).toEqual([
+      "already been claimed",
+      "no longer available"
+    ]);
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
+  it("accepts a browse_extract continueWhenText array", () => {
+    const withContinue = JSON.parse(JSON.stringify(validInput));
+    withContinue.steps[1].continueWhenText = ["you just accepted your", "details pending"];
+    const def = parseAiFlowDefinition(withContinue);
+    const browse = def.steps[1];
+    expect(browse.type === "browse_extract" && browse.continueWhenText).toEqual([
+      "you just accepted your",
+      "details pending"
+    ]);
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
+  it("rejects a browse_extract skipWhenText array over 5 phrases", () => {
+    const bad = JSON.parse(JSON.stringify(validInput));
+    bad.steps[1].skipWhenText = ["a", "b", "c", "d", "e", "f"];
+    expect(() => parseAiFlowDefinition(bad)).toThrow(AiFlowValidationError);
+  });
+
+  it("rejects a browse_extract skipWhenText empty array", () => {
+    const bad = JSON.parse(JSON.stringify(validInput));
+    bad.steps[1].skipWhenText = [];
+    expect(() => parseAiFlowDefinition(bad)).toThrow(AiFlowValidationError);
+  });
+
+  it("rejects a browse_extract skipWhenText array with a blank phrase", () => {
+    const bad = JSON.parse(JSON.stringify(validInput));
+    bad.steps[1].skipWhenText = ["already been claimed", "   "];
+    expect(() => parseAiFlowDefinition(bad)).toThrow(AiFlowValidationError);
+  });
+
+  it("rejects a browse_extract skipWhenText array phrase over the length cap", () => {
+    const bad = JSON.parse(JSON.stringify(validInput));
+    bad.steps[1].skipWhenText = ["already been claimed", "x".repeat(201)];
+    expect(() => parseAiFlowDefinition(bad)).toThrow(AiFlowValidationError);
+  });
+
   it("accepts an extract_text step whose fields feed a later step (no URL needed)", () => {
     const def = parseAiFlowDefinition({
       version: 1,
@@ -1913,6 +1961,36 @@ describe("browse_action step", () => {
     const step = def.steps[1];
     expect(step.type === "browse_action" && step.skipWhenText).toBe("already been claimed");
     expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
+  it("accepts a browse_action skipWhenText array of up to 5 phrases", () => {
+    const withSkip = JSON.parse(JSON.stringify(actionInput));
+    withSkip.steps[1].skipWhenText = ["already been claimed", "no longer available"];
+    const def = parseAiFlowDefinition(withSkip);
+    const step = def.steps[1];
+    expect(step.type === "browse_action" && step.skipWhenText).toEqual([
+      "already been claimed",
+      "no longer available"
+    ]);
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
+  it("rejects a browse_action skipWhenText array over 5 phrases", () => {
+    const bad = JSON.parse(JSON.stringify(actionInput));
+    bad.steps[1].skipWhenText = ["a", "b", "c", "d", "e", "f"];
+    expect(() => aiFlowDefinitionSchema.parse(bad)).toThrow();
+  });
+
+  it("rejects a browse_action skipWhenText empty array", () => {
+    const bad = JSON.parse(JSON.stringify(actionInput));
+    bad.steps[1].skipWhenText = [];
+    expect(() => aiFlowDefinitionSchema.parse(bad)).toThrow();
+  });
+
+  it("rejects a browse_action skipWhenText array with a blank phrase", () => {
+    const bad = JSON.parse(JSON.stringify(actionInput));
+    bad.steps[1].skipWhenText = ["already been claimed", "  "];
+    expect(() => aiFlowDefinitionSchema.parse(bad)).toThrow();
   });
 
   it("rejects an empty skipWhenText", () => {
