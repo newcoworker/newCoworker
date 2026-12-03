@@ -68,7 +68,8 @@ function digitsOf(value: string): string {
  * a real number. A valid number is 10 digits, or 11 starting with 1.
  * Spoken digit words ("five five five, oh one one, one two two two")
  * normalize the same way as typed digits. Rejected: too short, too long,
- * a single digit repeated for the whole number, and any of the business's
+ * a single digit repeated for the whole number (for an 11-digit number
+ * starting with 1, the national 10-digit part), and any of the business's
  * own numbers.
  */
 function normalizeToE164(value: string | undefined, businessNumbers: readonly string[]): string | null {
@@ -81,7 +82,12 @@ function normalizeToE164(value: string | undefined, businessNumbers: readonly st
         ? `+${digits}`
         : null;
   if (!e164) return null;
-  if (/^(\d)\1+$/.test(digits)) return null;
+  // The repeated-digit check runs on the national part: an 11-digit
+  // number starting with 1 whose national 10 digits are all the same
+  // digit (1-555-555-5555, 1-000-000-0000) is rejected the same as the
+  // 10-digit form.
+  const national = digits.length === 11 ? digits.slice(1) : digits;
+  if (/^(\d)\1+$/.test(national)) return null;
   for (const business of businessNumbers) {
     const businessDigits = digitsOf(business);
     const businessE164 =

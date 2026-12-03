@@ -2373,12 +2373,14 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
 /**
  * The transfer block for a failed live transfer: the caller was live, the
  * team never picked up, and the AI asked for a callback on the call.
- * Declined means the notes say the caller declined AND nothing was
- * captured (no name, no callback number): the team hears the refusal and
- * the caller ID when it is a real number, never an invented callback.
- * Otherwise the resolved number says whether it was confirmed on the call
- * or is only the caller ID; with no valid number the team hears that
- * there is none.
+ * Declined means the notes say the caller declined and no callback
+ * number was captured: the team hears the refusal and the caller ID
+ * when it is a real number, never an invented callback. A name already
+ * captured does not change that; a present name is not proof the caller
+ * wanted a callback. When a confirmed callback number is present, the
+ * captured number wins and the confirmed copy is shown. Otherwise the
+ * resolved number says whether it was confirmed on the call or is only
+ * the caller ID; with no valid number the team hears that there is none.
  */
 function transferCallbackLines(input: {
   lead: CapturedLead;
@@ -2388,7 +2390,6 @@ function transferCallbackLines(input: {
   const notes = input.lead.notes ?? "";
   const declined =
     /declined to leave details/i.test(notes) &&
-    !(input.lead.name ?? "").trim() &&
     !(input.lead.callback_phone ?? "").trim();
   const resolved = resolveCallbackNumber({
     captured: { callback_phone: input.lead.callback_phone },
