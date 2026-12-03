@@ -313,6 +313,15 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
          * tier and texted him, because stage 2's wording was written when
          * the tier was the only one that could page.
          *
+         * Follow-up, Brian's call Dec 2 11:13 PM: OAuth verification
+         * acknowledgements, "verify your domain" style requests, and
+         * app-review rejections asking for an updated build are label only
+         * too, even though stage 2 still files them as automated_important.
+         * Only the four decide-now cases keep texting, plus a reply that
+         * continues a conversation we are in (the part 1 hard constraint
+         * that the conversation-we-are-in rows keep their tier still
+         * stands; the follow-up changed only the three platform-ask rows).
+         *
          * Stage 1 and stage 2 text stays byte for byte identical: the Nov
          * 2026 history says reworded tier wording is how the nightly
          * regressed (#2298 tried "decide now" wording in stage 2 and the
@@ -322,7 +331,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
          * and costs one cheap extra model call only on mail that was already
          * going to text.
          *
-         * Uncertainty lands in automated_notice ONLY for the five demoted
+         * Uncertainty lands in automated_notice ONLY for the demoted
          * classes. A real outage or unrecognized-login mail must never fall
          * to notice, so the important side is worded to win ties on those
          * four cases: it leads with them, and the notice side names only
@@ -336,12 +345,12 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           {
             value: "automated_important",
             description:
-              "Must act NOW: live outage or incident, suspension, failed payment, unrecognized login or possible unauthorized access. Or an ask to verify, respond or fix, or a reply in a conversation we are in."
+              "Must act NOW: live outage or incident, suspension, failed payment, unrecognized login or possible unauthorized access. Or a reply in a conversation we are in."
           },
           {
             value: "automated_notice",
             description:
-              "Everything else: password reminders, one-time codes, Meta billing hygiene, add-payment deadlines with no failed charge, routine expected sign-in mail, general vendor account notices."
+              "Everything else: password reminders, one-time codes, Meta billing hygiene, add-payment deadlines with no failed charge, expected sign-in mail, OAuth or domain verification, app-review rejections."
           }
         ],
         saveAs: "email_kind"
