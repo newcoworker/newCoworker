@@ -3653,11 +3653,15 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
     // not the closing promise (Pat Example, Nov 24 2026: the tail trim cut
     // closing promises and addresses). Scoped to the transcript section so
     // the digest above it cannot stand in for the tail. A voicemail carries
-    // no digest at all, so the trim drops less than it used to: the turn
-    // about the diets now survives, and only the booking turn gives way.
+    // no digest at all. Dec 3 2026: voicemail.detected relabels every
+    // Client turn as "Voicemail greeting:", and the longer label makes the
+    // body longer, so the trim now drops the diets turn too alongside the
+    // booking turn; the head and the tail still survive.
     const transcript = text.slice(text.indexOf("Transcript:"));
     expect(transcript).toContain("have a great day.");
-    expect(transcript).toContain("nothing really stuck for more than a couple of weeks");
+    expect(transcript).toContain("Voicemail greeting: Hi, yes, this is Karen.");
+    expect(transcript).not.toContain("Client: Hi, yes, this is Karen.");
+    expect(transcript).not.toContain("nothing really stuck for more than a couple of weeks");
     expect(transcript).not.toContain("Noted. I will have Brett reach out to book your intro call");
     expect(transcript.split("\n").some((line) => line === "...")).toBe(true);
   });

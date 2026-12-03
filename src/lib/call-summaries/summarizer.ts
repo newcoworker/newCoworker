@@ -45,6 +45,10 @@ import {
   deliverWarmCallSummary,
   warmSummaryInstructionFor
 } from "@/lib/call-summaries/warm-delivery";
+import {
+  looksMachineGenerated,
+  looksMachineOrScreenerGenerated
+} from "../../../supabase/functions/_shared/call_integrity";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -96,6 +100,33 @@ sentiment: the CALLER's overall mood: "positive" (satisfied/friendly), "negative
 
 ${NO_EM_DASH_PROMPT_LINE}`;
 
+/**
+ * Outbound variant of the default instruction: the business placed this
+ * call, so the summary must not read as if the lead called in. Same body
+ * as SYSTEM_INSTRUCTION, only the framing changes.
+ */
+const OUTBOUND_CALL_SUMMARY_INSTRUCTION = `You summarize one phone call the business's AI phone assistant placed to a lead.
+
+Return STRICT JSON: {"summary": string, "sentiment": "positive"|"neutral"|"negative"|"mixed"}.
+
+summary: 1-3 plain sentences (max ~${CALL_SUMMARY_MAX_CHARS} characters) a busy owner can skim: which lead the business called, what the lead wanted, what was resolved or promised, and any follow-up still owed. No preamble, no speculation beyond the transcript.
+
+Every descriptive word must be traceable to something the caller actually said. Do not add attributes nobody stated: how a property is used (rental, investment, vacant, primary residence), condition, price, urgency, relationships, or job titles. When the caller was vague, stay vague. When they contradicted an earlier statement, follow the later one. If you cannot point to the line that supports a detail, leave the detail out.
+
+sentiment: the CALLER's overall mood: "positive" (satisfied/friendly), "negative" (frustrated/upset), "mixed" (shifted during the call), otherwise "neutral".
+
+${NO_EM_DASH_PROMPT_LINE}`;
+
+/**
+ * Appended to the default or outbound instruction when the call reached a
+ * mailbox: the far-end turns labeled "Voicemail greeting" are a recorded
+ * greeting (machine audio), not the lead speaking, so the summary must
+ * never describe the lead as calling back. Applied on the default path
+ * only: the claim and warm instructions already frame their calls, and a
+ * partner claim line is not a mailbox.
+ */
+const MAILBOX_CALL_SUMMARY_ADDENDUM = `The far-end turns labeled "Voicemail greeting" are a recorded greeting (machine audio), not the lead speaking. Never describe the lead as calling back.`;
+
 export type CallSummaryFailureReason =
   | "not_found"
   | "not_completed"
@@ -124,6 +155,48 @@ export function clampTranscriptText(text: string, maxChars = CALL_SUMMARY_MAX_TR
   const head = Math.floor(maxChars / 3);
   const tail = maxChars - head;
   return `${text.slice(0, head)}\n[... middle of call omitted ...]\n${text.slice(text.length - tail)}`;
+}
+
+/** One transcript turn, narrowed to what the summary formatter needs. */
+export type CallSummaryTurn = { role: string; content: string };
+
+/**
+ * Label a far-end turn for the summary transcript. The bridge stores every
+ * far-end turn as role caller, so the role alone cannot tell a mailbox
+ * greeting or a call screener from the lead:
+ *
+ *   "Voicemail greeting"  the call reached a mailbox (the `mailbox` flag:
+ *                         AMD said machine, or a message was left), or
+ *                         this turn reads as a recording (MACHINE_PHRASES)
+ *   "Call screener"       a screener prompt only (SCREENER_PHRASES): a
+ *                         robotic voice screening for a real person who is
+ *                         listening, not a mailbox
+ *   "Caller"              a real person
+ *   "Assistant"           the business's AI assistant
+ *
+ * A live person's line is never relabeled: "message" alone is not a
+ * machine phrase, and "I'll call you right back" and "Beep" are
+ * deliberately not in MACHINE_PHRASES, so a greeting that only reads as a
+ * recording through those words is caught by the call-level mailbox flag,
+ * never by the phrase list.
+ */
+export function formatCallSummaryTranscript(
+  turns: readonly CallSummaryTurn[],
+  opts?: { mailbox?: boolean }
+): string {
+  const mailbox = opts?.mailbox === true;
+  return turns
+    .map((t) => `${callSummaryTurnLabel(t, mailbox)}: ${t.content}`)
+    .join("\n")
+    .trim();
+}
+
+function callSummaryTurnLabel(turn: CallSummaryTurn, mailbox: boolean): string {
+  if (turn.role === "assistant") return "Assistant";
+  if (mailbox) return "Voicemail greeting";
+  if (looksMachineGenerated(turn.content)) return "Voicemail greeting";
+  if (looksMachineOrScreenerGenerated(turn.content)) return "Call screener";
+  return "Caller";
 }
 
 /**
@@ -163,7 +236,9 @@ export async function summarizeCallTranscript(
 
   const { data: rowData, error: rowErr } = await db
     .from("voice_call_transcripts")
-    .select("id, business_id, status, summarized_at, summary_attempts, call_control_id")
+    .select(
+      "id, business_id, status, summarized_at, summary_attempts, call_control_id, direction, answering_machine_result, voicemail_left"
+    )
     .eq("business_id", businessId)
     .eq("id", transcriptId)
     .maybeSingle();
@@ -174,6 +249,9 @@ export async function summarizeCallTranscript(
     summarized_at: string | null;
     summary_attempts: number;
     call_control_id?: unknown;
+    direction?: string | null;
+    answering_machine_result?: string | null;
+    voicemail_left?: boolean | null;
   } | null;
   if (!row) return { ok: false, reason: "not_found" };
   if (row.status !== "completed") return { ok: false, reason: "not_completed" };
@@ -214,10 +292,17 @@ export async function summarizeCallTranscript(
     .order("turn_index", { ascending: true });
   if (turnsErr) return { ok: false, reason: "db_failed", detail: turnsErr.message };
   const turns = (turnsData as Array<{ role: string; content: string }> | null) ?? [];
-  const transcriptText = turns
-    .map((t) => `${t.role === "caller" ? "Caller" : "Assistant"}: ${t.content}`)
-    .join("\n")
-    .trim();
+  // A mailbox greeting and a screener prompt are not the lead's words: the
+  // far-end turns are labeled by what they are, so the model never reads a
+  // recording as the lead calling back. AMD "machine" and a left message
+  // are call-level evidence; a machine phrase in one turn is turn-level.
+  const reachedMailbox =
+    row.answering_machine_result === "machine" || row.voicemail_left === true;
+  const hasMachineTurn = turns.some(
+    (t) => t.role !== "assistant" && looksMachineGenerated(t.content)
+  );
+  const isMailbox = reachedMailbox || hasMachineTurn;
+  const transcriptText = formatCallSummaryTranscript(turns, { mailbox: reachedMailbox });
 
   if (transcriptText.length === 0) {
     // Terminal skip: an empty call will never grow content. Mark it so the
@@ -260,7 +345,18 @@ export async function summarizeCallTranscript(
   // warm one, which would frame the summary as two people on a call.
   const claimInstruction = await claimSummaryInstructionFor(db, callControlId);
   const warmInstruction = await warmSummaryInstructionFor(db, callControlId);
-  const systemInstruction = claimInstruction ?? warmInstruction ?? SYSTEM_INSTRUCTION;
+  const direction = row.direction === "outbound" ? "outbound" : "inbound";
+  // The default path is direction-aware (an outbound call is one the
+  // business placed) and mailbox-aware (a greeting is machine audio, never
+  // the lead calling back). The claim and warm instructions already frame
+  // their calls, so they take no direction or mailbox framing.
+  let systemInstruction =
+    claimInstruction ??
+    warmInstruction ??
+    (direction === "outbound" ? OUTBOUND_CALL_SUMMARY_INSTRUCTION : SYSTEM_INSTRUCTION);
+  if (isMailbox && !claimInstruction && !warmInstruction) {
+    systemInstruction = `${systemInstruction}\n\n${MAILBOX_CALL_SUMMARY_ADDENDUM}`;
+  }
   const userText = `Call transcript:\n${clampTranscriptText(transcriptText)}`;
   const inputChars = systemInstruction.length + userText.length;
 

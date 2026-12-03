@@ -1068,7 +1068,7 @@ describe("greeting and screener labeling in summarizeCallTranscript", () => {
     expect(userText).not.toContain("Caller: She left me a message");
     expect(systemInstruction).toContain("machine audio");
     expect(systemInstruction).toContain("Never describe the lead as calling back");
-    expect(systemInstruction).toContain("placed the call");
+    expect(systemInstruction).toContain("placed to a lead");
   });
 
   it("outbound live person: 'Caller' label and the business-placed-the-call prompt", async () => {
@@ -1088,7 +1088,7 @@ describe("greeting and screener labeling in summarizeCallTranscript", () => {
     expect(result.ok).toBe(true);
     expect(userText).toContain("Caller: Hi, this is Pat, I want to sell my house.");
     expect(userText).not.toContain("Voicemail greeting:");
-    expect(systemInstruction).toContain("placed the call");
+    expect(systemInstruction).toContain("placed to a lead");
     expect(systemInstruction).not.toContain("machine audio");
   });
 
@@ -1109,7 +1109,7 @@ describe("greeting and screener labeling in summarizeCallTranscript", () => {
     expect(result.ok).toBe(true);
     expect(userText).toContain("Caller: Hi, I want to sell my house.");
     expect(systemInstruction).toContain("traceable to something the caller actually said");
-    expect(systemInstruction).not.toContain("placed the call");
+    expect(systemInstruction).not.toContain("placed to a lead");
     expect(systemInstruction).not.toContain("machine audio");
   });
 
