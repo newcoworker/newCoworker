@@ -222,12 +222,15 @@ export function cityForSentinelCityVar(vars: Record<string, unknown>, path: stri
   // rest is never empty here: parts has at least 2 entries and the country
   // strip removes at most one, so the tail below always exists.
   const tail = rest[rest.length - 1];
-  if (STATE_ZIP.test(tail) || STATE_ONLY.test(tail)) rest = rest.slice(0, -1);
+  const peeledWholeState = STATE_ZIP.test(tail) || STATE_ONLY.test(tail);
+  if (peeledWholeState) rest = rest.slice(0, -1);
   if (rest.length === 0) return "";
   let city = rest[rest.length - 1];
   // A last segment that keeps city and state together ("Mesa AZ 85209",
-  // "Mesa AZ"): peel the trailing state or ZIP and keep the city.
-  city = city.replace(TRAILING_STATE_ZIP, "");
+  // "Mesa AZ"): peel the trailing state or ZIP and keep the city. Only
+  // when the last segment was not already a whole-segment state or
+  // state+ZIP: an already-isolated city keeps its last word ("St Jo").
+  if (!peeledWholeState) city = city.replace(TRAILING_STATE_ZIP, "");
   if (!city || isSentinel(city)) return "";
   // A street fragment ("Suite 200") is not a city.
   if (/\d/.test(city)) return "";
