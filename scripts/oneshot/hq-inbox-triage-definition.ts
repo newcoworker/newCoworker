@@ -298,6 +298,54 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
         ],
         saveAs: "email_kind"
       },
+      {
+        id: "s_classify_decide_now",
+        /**
+         * Stage 3 of the Dec 2 2026 narrowing: runs only when stage 2 said
+         * automated_important, and overwrites email_kind with the fine tier,
+         * so every branch arm and organize step below reads the same var as
+         * before. Same shape as stage 2 overwriting stage 1.
+         *
+         * Brian's decision: the automated_important owner-notify text fires
+         * ONLY when he must decide right now. Password reminders, OTP codes,
+         * Meta billing hygiene, add-payment deadlines with no failed charge,
+         * and routine expected sign-in mail all reached stage 2's important
+         * tier and texted him, because stage 2's wording was written when
+         * the tier was the only one that could page.
+         *
+         * Stage 1 and stage 2 text stays byte for byte identical: the Nov
+         * 2026 history says reworded tier wording is how the nightly
+         * regressed (#2298 tried "decide now" wording in stage 2 and the
+         * Nov 23 nightly moved six pinned rows at once; #2321 restored the
+         * August wording). Demoting rows here keeps the #2321 rows safe by
+         * construction, gives the demotion its own full character budget,
+         * and costs one cheap extra model call only on mail that was already
+         * going to text.
+         *
+         * Uncertainty lands in automated_notice ONLY for the five demoted
+         * classes. A real outage or unrecognized-login mail must never fall
+         * to notice, so the important side is worded to win ties on those
+         * four cases: it leads with them, and the notice side names only
+         * the demoted classes, never the decide-now ones.
+         */
+        type: "classify",
+        when: { var: "email_kind", equals: "automated_important" },
+        question:
+          "This mail already counts as important. Does Brian have to decide or act on it right now?",
+        categories: [
+          {
+            value: "automated_important",
+            description:
+              "Must act NOW: live outage or incident, suspension, failed payment, unrecognized login or possible unauthorized access. Or an ask to verify, respond or fix, or a reply in a conversation we are in."
+          },
+          {
+            value: "automated_notice",
+            description:
+              "Everything else: password reminders, one-time codes, Meta billing hygiene, add-payment deadlines with no failed charge, routine expected sign-in mail, general vendor account notices."
+          }
+        ],
+        saveAs: "email_kind"
+      },
       /**
        * Sales leads get answered, not just announced.
        *
