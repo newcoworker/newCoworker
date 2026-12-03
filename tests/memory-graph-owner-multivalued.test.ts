@@ -448,6 +448,7 @@ describe("mixed owner / owner_of spellings", () => {
     expect(activeFacts(store.facts, "owner_of")).toHaveLength(0);
   });
 
+
   it("still supersedes a single-valued predicate (works_at boundary)", async () => {
     const store = makeOwnerStore();
     const worksAt = (business: ExtractedEntity): GraphExtraction => ({
@@ -468,5 +469,120 @@ describe("mixed owner / owner_of spellings", () => {
     );
     expect(moved.factsSuperseded).toBe(1);
     expect(activeFacts(store.facts, "works_at")).toHaveLength(1);
+  });
+});
+
+describe("legacy owner rows consolidate onto owner_of (PR #2409 follow-up)", () => {
+  // Seed the store with the Dec 2 spelling: an active "owner Northwind"
+  // fact for Alex, as if it landed before the rewrite existed. Entities
+  // resolve by exact canonical-name match, so the seeded ids are what the
+  // extraction lands on.
+  function seedLegacyOwnerStore(withOwnerOf = false) {
+    const store = makeOwnerStore();
+    const alexRow: MemoryEntityRow = {
+      id: "seed-alex",
+      business_id: BIZ,
+      kind: "person",
+      canonical_name: "Alex Rivera",
+      aliases: [],
+      phones: [],
+      emails: [],
+      customer_e164: null,
+      source: "owner_chat",
+      trust: 3,
+      attributed_to: null,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z"
+    };
+    const northwindRow: MemoryEntityRow = {
+      ...alexRow,
+      id: "seed-northwind",
+      kind: "organization",
+      canonical_name: "Northwind Outreach"
+    };
+    store.entities.push(alexRow, northwindRow);
+    store.facts.push({
+      id: "seed-fact-owner",
+      business_id: BIZ,
+      subject_entity_id: "seed-alex",
+      predicate: "owner",
+      object_entity_id: "seed-northwind",
+      object_value: null,
+      source_text: "Alex Rivera owns Northwind Outreach",
+      stated_at: "2026-12-01T00:00:00Z",
+      active: true,
+      superseded_by: null,
+      source: "owner_chat",
+      trust: 3,
+      attributed_to: null,
+      created_at: "2026-12-01T00:00:00Z"
+    });
+    if (withOwnerOf) {
+      store.facts.push({
+        id: "seed-fact-owner-of",
+        business_id: BIZ,
+        subject_entity_id: "seed-alex",
+        predicate: "owner_of",
+        object_entity_id: "seed-northwind",
+        object_value: null,
+        source_text: "Alex Rivera owns Northwind Outreach",
+        stated_at: "2026-12-01T00:00:00Z",
+        active: true,
+        superseded_by: null,
+        source: "owner_chat",
+        trust: 3,
+        attributed_to: null,
+        created_at: "2026-12-01T00:00:00Z"
+      });
+    }
+    return store;
+  }
+
+  it("a restated owner sync supersedes the legacy owner row, one active fact on owner_of", async () => {
+    const store = seedLegacyOwnerStore();
+    const restated = await applyGraphExtraction(
+      BIZ,
+      ownershipExtraction(northwind, "owner"),
+      ["Alex Rivera owns Northwind Outreach"],
+      store.deps
+    );
+    expect(restated.factsInserted).toBe(1);
+    expect(restated.factsSuperseded).toBe(1);
+    expect(restated.factsSkipped).toBe(0);
+    const activeOwnerOf = activeFacts(store.facts, "owner_of");
+    expect(activeOwnerOf).toHaveLength(1);
+    expect(activeOwnerOf[0].object_entity_id).toBe("seed-northwind");
+    expect(activeFacts(store.facts, "owner")).toHaveLength(0);
+    expect(store.facts.filter((f) => f.predicate === "owner" && !f.active)).toHaveLength(1);
+  });
+
+  it("a restated sync does not leave both active when owner and owner_of already coexist", async () => {
+    const store = seedLegacyOwnerStore(true);
+    const restated = await applyGraphExtraction(
+      BIZ,
+      ownershipExtraction(northwind, "owner"),
+      ["Alex Rivera owns Northwind Outreach"],
+      store.deps
+    );
+    expect(restated.factsInserted).toBe(0);
+    expect(restated.factsSkipped).toBe(1);
+    expect(restated.factsSuperseded).toBe(1);
+    expect(activeFacts(store.facts, "owner_of")).toHaveLength(1);
+    expect(activeFacts(store.facts, "owner")).toHaveLength(0);
+    expect(store.facts).toHaveLength(2);
+  });
+
+  it("a direct owner_of sync also supersedes the legacy owner row", async () => {
+    const store = seedLegacyOwnerStore();
+    const restated = await applyGraphExtraction(
+      BIZ,
+      ownershipExtraction(northwind, "owner_of"),
+      ["Alex Rivera owns Northwind Outreach"],
+      store.deps
+    );
+    expect(restated.factsInserted).toBe(1);
+    expect(restated.factsSuperseded).toBe(1);
+    expect(activeFacts(store.facts, "owner_of")).toHaveLength(1);
+    expect(activeFacts(store.facts, "owner")).toHaveLength(0);
   });
 });
