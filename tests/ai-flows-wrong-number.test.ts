@@ -189,15 +189,41 @@ describe("wrongPersonOnCall", () => {
   });
 
   // ...but the tight claim cues still count: "wrong house", "you've got
-  // the wrong", "you called the wrong", and "nobody by that name".
+  // the wrong", "you called the wrong", and "nobody by that name". The
+  // noun after "wrong" is a closed list (number|person|house|home|place|
+  // phone, thread PRRT_kwDOOKLE_c6-6emP): "wrong address" and "wrong one"
+  // no longer count, see the block below.
   it.each([
     "Not the right person, you called the wrong house.",
-    "Not the right person, you've got the wrong address.",
-    "Not the right person, you called the wrong one.",
+    "Not the right person, you have the wrong house.",
+    "Not the right person, you called the wrong place.",
     "Not the right person, nobody by that name."
   ])("still flags 'not the right person' with a tight claim cue: %s", async (text) => {
     const db = transcriptClient([{ content: text }]);
     await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
+  });
+
+  // The co-claim cues require a noun after "wrong" (thread
+  // PRRT_kwDOOKLE_c6-6emP): the cues accept any word after wrong, so
+  // scheduling phrases ("you called the wrong time", "you've got the
+  // wrong day") and other non-number nouns ("wrong idea", "wrong guy")
+  // flag a live lead. The noun is a closed list (number|person|house|
+  // home|place|phone); the bare "you called wrong" is dropped too.
+  // "wrong address" and "wrong one" no longer count either: neither noun
+  // is in the list, and "wrong address" is deliberately not a wrong
+  // number (see the WRONG_PHRASE comment in call_outcome.ts).
+  it.each([
+    "Not the right person, you called the wrong time.",
+    "Not the right person, you have the wrong time.",
+    "Not the right person, you've got the wrong day.",
+    "Not the right person, you've got the wrong idea.",
+    "Not the right person, you called the wrong guy.",
+    "Not the right person, you called wrong.",
+    "Not the right person, you've got the wrong address.",
+    "Not the right person, you called the wrong one."
+  ])("does not flag 'not the right person' when the word after 'wrong' is not a wrong-number noun: %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
   });
 
   // The co-claim negation gate (thread PRRT_kwDOOKLE_c6-4eEB): "not the
