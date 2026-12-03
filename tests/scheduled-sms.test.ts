@@ -324,6 +324,40 @@ describe("scheduled SMS dispatch", () => {
     expect(updateEq).toHaveBeenCalledWith("id", "sched-1");
   });
 
+  it("a held MCP text logs source mcp, not owner_scheduled", async () => {
+    // TQYI: a Starter tenant's held MCP text dispatches at 9:00 AM, but the
+    // outbound log said "owner_scheduled" ("You · scheduled") while an
+    // immediate MCP send logs "mcp_chatgpt" ("ChatGPT"). The dispatch must
+    // log the same source family as the immediate path.
+    const mcpRow = {
+      ...ROW,
+      to_e164: "+15550001111",
+      body: "Good morning!",
+      created_by: "mcp"
+    };
+    const { supabase, insert } = makeSupabase({
+      claim: { data: [mcpRow], error: null },
+      business: { data: { tier: "starter" }, error: null }
+    });
+    const fetchFn = okFetch("msg_mcp");
+
+    const result = await processDueScheduledSms(supabase, { ...baseOpts, fetchFn });
+
+    expect(result).toEqual({ claimed: 1, outcomes: [{ id: "sched-1", status: "sent" }] });
+    expect(insert).toHaveBeenCalledWith({
+      business_id: "biz-1",
+      to_e164: "+15550001111",
+      from_e164: "+15550001111",
+      body: "Good morning!",
+      source: "mcp",
+      run_id: null,
+      flow_id: null,
+      telnyx_message_id: "msg_mcp",
+      channel: "sms",
+      scheduled_sms_id: "sched-1"
+    });
+  });
+
   it("short-circuits a reclaimed row whose send already reached Telnyx", async () => {
     const { supabase, rpc, update } = makeSupabase({
       priorLog: { data: { telnyx_message_id: "msg_prior" }, error: null }
