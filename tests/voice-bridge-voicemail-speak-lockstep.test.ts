@@ -71,6 +71,16 @@ describe("machine-phrase lockstep (bridge vs sweep)", () => {
     expect([...BRIDGE_PHRASES]).toEqual([...EDGE_PHRASES]);
   });
 
+  it("MACHINE_PHRASES is the voicemail and IVR list, not a screener list", () => {
+    // PR #2407 follow-up: the two screener phrases left MACHINE_PHRASES, so
+    // a live screen is never treated as a machine. Quote filtering still
+    // drops them, through the edge's separate screener list.
+    for (const phrases of [EDGE_PHRASES, BRIDGE_PHRASES]) {
+      expect(phrases).not.toContain("screening service");
+      expect(phrases).not.toContain("state your name and why you're calling");
+    }
+  });
+
   it("looksMachineGenerated agrees on the menus and on ordinary speech", () => {
     const corpus = [
       "Press one to be connected to the client",
