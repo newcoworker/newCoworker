@@ -524,7 +524,12 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     expect(run.context.vars?.lead_phone).toBe(LEAD);
     // The new phone has no stored zone, so quiet hours fall through to the
     // business clock (New York, outside the window) instead of deferring on
-    // the first phone's Los Angeles clock.
+    // the first phone's Los Angeles clock. The platform default first-touch
+    // window does not gate this first send: an sms-triggered run is not
+    // cold outreach, so the step's own quiet-hours gate decides on the
+    // business clock and the send goes out. That still proves the business
+    // clock decided: on the Los Angeles clock the step's own gate would have
+    // deferred with sms_quiet_hours.
     expect(run.status).toBe("done");
     const steps = await getSteps(db, runId);
     expect(steps.map((s) => [s.step_type, s.status])).toEqual([
@@ -578,7 +583,12 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
     expect(run.context.vars?.lead_phone).toBe(LEAD);
     // The phone key names the recipient, so the toRef contact's Los Angeles
     // clock must not decide quiet hours; the business clock does, and the
-    // send goes out to the toRef contact.
+    // send goes out to the toRef contact. The platform default first-touch
+    // window does not gate this first send: an sms-triggered run is not
+    // cold outreach, so the step's own quiet-hours gate decides on the
+    // business clock. That still proves the business clock decided: on the
+    // Los Angeles clock the step's own gate would have deferred with
+    // sms_quiet_hours.
     expect(run.status).toBe("done");
     const steps = await getSteps(db, runId);
     expect(steps.map((s) => [s.step_type, s.status])).toEqual([
