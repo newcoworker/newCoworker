@@ -216,7 +216,8 @@ export function cityForSentinelCityVar(vars: Record<string, unknown>, path: stri
   if (parts.length < 2) return "";
   let rest = parts;
   if (TRAILING_COUNTRY.test(rest[rest.length - 1])) rest = rest.slice(0, -1);
-  if (rest.length === 0) return "";
+  // rest is never empty here: parts has at least 2 entries and the country
+  // strip removes at most one, so the tail below always exists.
   const tail = rest[rest.length - 1];
   if (STATE_ZIP.test(tail) || STATE_ONLY.test(tail)) rest = rest.slice(0, -1);
   if (rest.length === 0) return "";
