@@ -1449,6 +1449,183 @@ describe("greeting and screener labeling in summarizeCallTranscript", () => {
     expect(userText).toContain("Voicemail greeting: Beep.");
   });
 
+  // Follow-up #3 pins (Dec 3 4:02 PM): CodeQL js/redos #135, Lupe bKCH,
+  // Lupe bKCT. All fail-first with synthetic Pat Example.
+  // (1) isBeepTurn: "Beep. Beep!" is a beep turn, and a long "beep"
+  // repetition ending in "x" is not a beep turn and finishes quickly.
+  it("multi-piece beep: 'Beep. Beep!' after the machine phrase is still a mailbox", async () => {
+    const { result, persisted, systemInstruction, userText } = await runSummaryWithUpdates({
+      modelText: JSON.stringify({
+        summary: "Pat called back after receiving a voicemail message.",
+        sentiment: "neutral"
+      }),
+      row: OUTBOUND_MAILBOX_ROW,
+      turns: {
+        data: [
+          { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+          { role: "caller", content: "Please leave a message after the tone." },
+          { role: "caller", content: "Beep. Beep!" }
+        ],
+        error: null
+      }
+    });
+    expect(result.ok).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].summary).toContain("reached voicemail");
+    expect(persisted[0].summary).not.toContain("called back");
+    expect(systemInstruction).toContain("machine audio");
+    expect(systemInstruction).toContain("Never describe the lead as calling back");
+    expect(userText).toContain("Voicemail greeting: Beep. Beep!");
+  });
+
+  it("long 'beep' repetition ending in 'x' is not a beep turn and finishes quickly", async () => {
+    // CodeQL js/redos #135: the old nested-quantifier regex backtracks
+    // exponentially on this shape (about 14s at 28 repetitions), so the
+    // old code fails the timing bound. The linear check answers in
+    // milliseconds, and the turn reads as the lead speaking.
+    const longTurn = " beep".repeat(28) + " x";
+    const start = Date.now();
+    const { result, persisted, systemInstruction, userText } = await runSummaryWithUpdates({
+      modelText: JSON.stringify({
+        summary: "Pat called back to confirm the appointment time.",
+        sentiment: "positive"
+      }),
+      row: {
+        data: {
+          ...COMPLETED_ROW,
+          direction: "outbound",
+          answering_machine_result: "machine",
+          voicemail_left: true
+        },
+        error: null
+      },
+      turns: {
+        data: [
+          { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+          { role: "caller", content: "Please leave a message after the tone." },
+          { role: "caller", content: longTurn }
+        ],
+        error: null
+      }
+    });
+    expect(Date.now() - start).toBeLessThan(3000);
+    expect(result.ok).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].summary).toBe("Pat called back to confirm the appointment time.");
+    expect(result.summary).toBe(persisted[0].summary);
+    expect(systemInstruction).not.toContain("machine audio");
+    expect(userText).toContain("Caller:");
+  });
+
+  // (2) Lupe bKCH: the fallback summary must not claim a message was
+  // left when the row says voicemail_left is false.
+  it("outbound mailbox with voicemail_left false: the fallback never claims a message was left", async () => {
+    const { result, persisted } = await runSummaryWithUpdates({
+      modelText: JSON.stringify({
+        summary: "Pat called back after receiving a voicemail message.",
+        sentiment: "neutral"
+      }),
+      row: {
+        data: {
+          ...COMPLETED_ROW,
+          direction: "outbound",
+          answering_machine_result: "machine",
+          voicemail_left: false
+        },
+        error: null
+      },
+      turns: OUTBOUND_MAILBOX_TURNS
+    });
+    expect(result.ok).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].summary).toBe(
+      "The business placed an outbound call that reached voicemail."
+    );
+    expect(persisted[0].summary).not.toContain("left a message");
+    expect(result.summary).toBe(persisted[0].summary);
+  });
+
+  it("outbound mailbox with voicemail_left true: the fallback still says a message was left", async () => {
+    const { result, persisted } = await runSummaryWithUpdates({
+      modelText: JSON.stringify({
+        summary: "Pat called back after receiving a voicemail message.",
+        sentiment: "neutral"
+      }),
+      row: OUTBOUND_MAILBOX_ROW,
+      turns: OUTBOUND_MAILBOX_TURNS
+    });
+    expect(result.ok).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].summary).toBe(
+      "The business placed an outbound call that reached voicemail and left a message."
+    );
+    expect(result.summary).toBe(persisted[0].summary);
+  });
+
+  // (3) Lupe bKCT: a greeting split across turns is the recording, not
+  // the lead speaking. Pin A: the Deannda greeting split into three
+  // turns stays a mailbox.
+  it("split greeting: 'She left me a message.' then 'I'll call you right back.' then 'Beep.' stays a mailbox", async () => {
+    const { result, persisted, systemInstruction, userText } = await runSummaryWithUpdates({
+      modelText: JSON.stringify({
+        summary: "Pat called back after receiving a voicemail message.",
+        sentiment: "neutral"
+      }),
+      row: OUTBOUND_MAILBOX_ROW,
+      turns: {
+        data: [
+          { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+          { role: "caller", content: "She left me a message." },
+          { role: "caller", content: "I'll call you right back." },
+          { role: "caller", content: "Beep." },
+          {
+            role: "assistant",
+            content: "[Voicemail] Hi Pat, Example Realty calling back. Call us at 602-555-0100."
+          }
+        ],
+        error: null
+      }
+    });
+    expect(result.ok).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].summary).toContain("reached voicemail");
+    expect(persisted[0].summary).not.toContain("called back");
+    expect(systemInstruction).toContain("machine audio");
+    expect(systemInstruction).toContain("Never describe the lead as calling back");
+    expect(userText).toContain("Voicemail greeting: She left me a message.");
+    expect(userText).toContain("Voicemail greeting: I'll call you right back.");
+    expect(userText).toContain("Voicemail greeting: Beep.");
+    expect(userText).not.toContain("Caller:");
+  });
+
+  // Pin C: "Thank you for calling." after the machine phrase is a
+  // greeting continuation, not the lead speaking.
+  it("greeting continuation: 'Thank you for calling.' after the machine phrase stays a mailbox", async () => {
+    const { result, persisted, systemInstruction, userText } = await runSummaryWithUpdates({
+      modelText: JSON.stringify({
+        summary: "Pat called back after receiving a voicemail message.",
+        sentiment: "neutral"
+      }),
+      row: OUTBOUND_MAILBOX_ROW,
+      turns: {
+        data: [
+          { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+          { role: "caller", content: "Please leave a message after the tone." },
+          { role: "caller", content: "Thank you for calling." }
+        ],
+        error: null
+      }
+    });
+    expect(result.ok).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].summary).toContain("reached voicemail");
+    expect(persisted[0].summary).not.toContain("called back");
+    expect(systemInstruction).toContain("machine audio");
+    expect(systemInstruction).toContain("Never describe the lead as calling back");
+    expect(userText).toContain("Voicemail greeting: Thank you for calling.");
+    expect(userText).not.toContain("Caller:");
+  });
+
   it("outbound live person: 'Caller' label and the business-placed-the-call prompt", async () => {
     const { result, systemInstruction, userText } = await runSummary({
       row: {
