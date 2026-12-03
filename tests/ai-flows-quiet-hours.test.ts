@@ -82,8 +82,76 @@ describe("nextTimeOfDayMs", () => {
   it("returns now (second-aligned) when already exactly at the target", () => {
     expect(nextTimeOfDayMs(phx(8, 30), PHX, 510)).toBe(phx(8, 30));
   });
+  it("returns the second-aligned start when already seconds into the target minute", () => {
+    expect(nextTimeOfDayMs(phx(8, 30, 30), PHX, 510)).toBe(phx(8, 30));
+  });
   it("returns null for an invalid zone", () => {
     expect(nextTimeOfDayMs(Date.now(), "Not/AZone", 510)).toBeNull();
+  });
+});
+
+describe("nextTimeOfDayMs across DST transitions", () => {
+  // US DST 2026: spring forward Mar 8 (2 AM EST becomes 3 AM EDT),
+  // fall back Nov 1 (2 AM EDT becomes 1 AM EST). The resolution is exact:
+  // the returned instant's wall clock in the zone IS the target, never an
+  // hour early or late the way minute-delta arithmetic landed.
+  const NY = "America/New_York";
+  const CHI = "America/Chicago";
+
+  it("lands on the true 9 AM EST across the November fall-back", () => {
+    // 1:30 AM EDT Nov 1, first pass through the repeated hour: 05:30 UTC.
+    // 9 AM EST is 14:00 UTC, not 13:00 UTC (8 AM EST, the old answer).
+    expect(nextTimeOfDayMs(Date.UTC(2026, 10, 1, 5, 30), NY, 540)).toBe(
+      Date.UTC(2026, 10, 1, 14, 0)
+    );
+    // 2:30 AM EST Nov 1, after the fallback: 07:30 UTC.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 10, 1, 7, 30), NY, 540)).toBe(
+      Date.UTC(2026, 10, 1, 14, 0)
+    );
+    // 1:30 AM EST Nov 1, the second pass through the repeated hour:
+    // 06:30 UTC. The resume is still the true 9 AM EST.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 10, 1, 6, 30), NY, 540)).toBe(
+      Date.UTC(2026, 10, 1, 14, 0)
+    );
+  });
+
+  it("lands on the true 9 AM CDT across the March spring-forward", () => {
+    // 1:30 AM CST Mar 8, before the jump: 07:30 UTC. 9 AM CDT is
+    // 14:00 UTC, not 15:00 UTC (10 AM CDT, the old answer).
+    expect(nextTimeOfDayMs(Date.UTC(2026, 2, 8, 7, 30), CHI, 540)).toBe(
+      Date.UTC(2026, 2, 8, 14, 0)
+    );
+    // 3:30 AM CDT Mar 8, after the jump: 08:30 UTC.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 2, 8, 8, 30), CHI, 540)).toBe(
+      Date.UTC(2026, 2, 8, 14, 0)
+    );
+  });
+
+  it("a target inside the skipped hour resolves to the next day's occurrence", () => {
+    // 2:30 AM never occurs on Mar 8 in New York: the clock jumps from
+    // 1:59:59 EST to 3:00:00 EDT. The next instant whose wall clock reads
+    // 2:30 is Mar 9, 2:30 AM EDT (06:30 UTC), not 3:30 AM EDT the same day.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 2, 8, 5, 30), NY, 150)).toBe(
+      Date.UTC(2026, 2, 9, 6, 30)
+    );
+    // Same from after the jump: 3:30 AM EDT Mar 8 is 07:30 UTC.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 2, 8, 7, 30), NY, 150)).toBe(
+      Date.UTC(2026, 2, 9, 6, 30)
+    );
+  });
+
+  it("a target inside the repeated hour takes the second pass when the first has passed", () => {
+    // 1:45 AM EDT Nov 1 (05:45 UTC): the first 1:30 AM has passed, but the
+    // second pass, 1:30 AM EST (06:30 UTC), is still ahead and is the next
+    // instant whose wall clock reads 1:30.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 10, 1, 5, 45), NY, 90)).toBe(
+      Date.UTC(2026, 10, 1, 6, 30)
+    );
+    // 2:30 AM EST Nov 1 (07:30 UTC): both passes have passed, so the next
+    // 1:30 AM is Nov 2, 1:30 AM EST (06:30 UTC Nov 2).
+    expect(nextTimeOfDayMs(Date.UTC(2026, 10, 1, 7, 30), NY, 90)).toBe(
+      Date.UTC(2026, 10, 2, 6, 30)
+    );
   });
 });
 
@@ -109,6 +177,53 @@ describe("offerRespondByMs", () => {
     expect(offerRespondByMs(phx(23, 0), 10, { ...window, quietEnd: "junk" })).toBe(phx(23, 10));
     expect(offerRespondByMs(phx(23, 0), 10, { ...window, timezone: "Not/AZone" })).toBe(
       phx(23, 10)
+    );
+  });
+});
+
+describe("offerRespondByMs across DST transitions", () => {
+  // The staff offer deadline is one of the two paths that consumed
+  // nextTimeOfDayMs's early instant without a re-check: the deadline is
+  // quietEnd + grace, so it must land on the exact resume, not an hour
+  // early (November) or late (March).
+  const NY = "America/New_York";
+  const CHI = "America/Chicago";
+  const window = { timezone: NY, quietStart: "21:00", quietEnd: "09:00" };
+
+  it("extends to the true 9 AM EST + grace across the November fall-back", () => {
+    // Offer at 1:30 AM EDT Nov 1 (05:30 UTC), inside the window: the
+    // deadline is 9:00 AM EST (14:00 UTC) + 10 minutes of grace.
+    expect(offerRespondByMs(Date.UTC(2026, 10, 1, 5, 30), 10, window)).toBe(
+      Date.UTC(2026, 10, 1, 14, 10)
+    );
+  });
+
+  it("extends to the true 9 AM CDT + grace across the March spring-forward", () => {
+    // Offer at 1:30 AM CST Mar 8 (07:30 UTC), inside the window: the
+    // deadline is 9:00 AM CDT (14:00 UTC) + 10 minutes of grace.
+    const chicago = { timezone: CHI, quietStart: "21:00", quietEnd: "09:00" };
+    expect(offerRespondByMs(Date.UTC(2026, 2, 8, 7, 30), 10, chicago)).toBe(
+      Date.UTC(2026, 2, 8, 14, 10)
+    );
+  });
+
+  it("a quietEnd inside the skipped hour resolves to the next day's occurrence", () => {
+    // quietEnd 02:30 never occurs on Mar 8 in New York, so an offer at
+    // 1:30 AM EST Mar 8 (06:30 UTC) waits until Mar 9, 2:30 AM EDT
+    // (06:30 UTC Mar 9) + 10 minutes of grace.
+    const skipped = { timezone: NY, quietStart: "21:00", quietEnd: "02:30" };
+    expect(offerRespondByMs(Date.UTC(2026, 2, 8, 6, 30), 10, skipped)).toBe(
+      Date.UTC(2026, 2, 9, 6, 40)
+    );
+  });
+
+  it("a quietEnd inside the repeated hour takes the first pass", () => {
+    // quietEnd 01:30 occurs twice on Nov 1. An offer at 0:30 AM EDT
+    // (04:30 UTC) resumes at the first pass, 1:30 AM EDT (05:30 UTC)
+    // + 10 minutes of grace.
+    const repeated = { timezone: NY, quietStart: "21:00", quietEnd: "01:30" };
+    expect(offerRespondByMs(Date.UTC(2026, 10, 1, 4, 30), 10, repeated)).toBe(
+      Date.UTC(2026, 10, 1, 5, 40)
     );
   });
 });
@@ -271,21 +386,17 @@ describe("smsQuietDecisionMultiZone", () => {
 
 describe("smsQuietDecision across DST transitions", () => {
   // US DST 2026: spring forward Mar 8 (2 AM CST becomes 3 AM CDT), fall
-  // back Nov 1 (2 AM EDT becomes 1 AM EST). nextTimeOfDayMs works in
-  // wall-clock minutes, so a resume computed across the jump lands within
-  // an hour of the boundary (documented on nextTimeOfDayMs): an hour late
-  // in March, which is safe, and an hour early for the first pass through
-  // the repeated hour in November, where a re-check at the resume instant
-  // defers again to the true 9 AM instead of sending during quiet hours.
+  // back Nov 1 (2 AM EDT becomes 1 AM EST). nextTimeOfDayMs resolves the
+  // wall-clock time exactly in the target zone, so a resume computed across
+  // the jump lands on the true 9 AM, never an hour early or late.
   const cfg = { noSendAfter: "21:00", resumeAt: "09:00" };
 
-  it("defers across the March spring-forward jump, resuming after 9 AM CDT", () => {
+  it("defers across the March spring-forward jump, resuming at the true 9 AM CDT", () => {
     // 1:30 AM CST Mar 8, before the jump: 07:30 UTC. The 2 AM hour is
-    // skipped, so the resume lands at 10 AM CDT (15:00 UTC), an hour past
-    // the 9 AM boundary, never before it.
+    // skipped, but the resume is the true 9 AM CDT (14:00 UTC).
     expect(
       smsQuietDecision(Date.UTC(2026, 2, 8, 7, 30), { timezone: "America/Chicago", ...cfg })
-    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 2, 8, 15, 0) });
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 2, 8, 14, 0) });
     // 3:30 AM CDT Mar 8, after the jump: 08:30 UTC. The resume is the
     // true 9 AM CDT (14:00 UTC).
     expect(
@@ -300,12 +411,13 @@ describe("smsQuietDecision across DST transitions", () => {
       smsQuietDecision(Date.UTC(2026, 10, 1, 7, 30), { timezone: "America/New_York", ...cfg })
     ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
     // 1:30 AM EDT Nov 1, the first pass through the repeated hour:
-    // 05:30 UTC. The resume lands at 8 AM EST (13:00 UTC), an hour
-    // before the boundary, so a re-check at that instant defers again
-    // to 9 AM EST instead of sending during quiet hours.
+    // 05:30 UTC. The resume is the true 9 AM EST (14:00 UTC), not the
+    // 8 AM EST the minute-delta guess used to land on.
     expect(
       smsQuietDecision(Date.UTC(2026, 10, 1, 5, 30), { timezone: "America/New_York", ...cfg })
-    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 13, 0) });
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
+    // 8 AM EST Nov 1: 13:00 UTC. Still inside quiet hours, so the resume
+    // is the true 9 AM EST (14:00 UTC).
     expect(
       smsQuietDecision(Date.UTC(2026, 10, 1, 13, 0), { timezone: "America/New_York", ...cfg })
     ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
@@ -315,6 +427,47 @@ describe("smsQuietDecision across DST transitions", () => {
     expect(
       smsQuietDecision(Date.UTC(2026, 10, 1, 6, 30), { timezone: "America/New_York", ...cfg })
     ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
+  });
+});
+
+describe("after-hours email note prints the exact scheduled text time", () => {
+  // The second path that consumed nextTimeOfDayMs's early instant without
+  // a re-check: the worker's after-hours email note renders the deferred
+  // text's scheduled time from the quiet-hours decision's resumeAtMs via
+  // formatInTimeZone. With the exact resolution the printed time is the
+  // true resume, not an hour early (November) or late (March).
+  const cfg = { noSendAfter: "21:00", resumeAt: "09:00" };
+
+  it("prints the true 9 AM EST resume across the November fall-back", () => {
+    const decision = smsQuietDecision(Date.UTC(2026, 10, 1, 5, 30), {
+      timezone: "America/New_York",
+      ...cfg
+    });
+    expect(decision).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
+    if (!decision.allowed) {
+      expect(formatInTimeZone(decision.resumeAtMs, "America/New_York")).toBe("9:00 AM on Nov 1");
+    }
+  });
+
+  it("prints the true 9 AM CDT resume across the March spring-forward", () => {
+    const decision = smsQuietDecision(Date.UTC(2026, 2, 8, 7, 30), {
+      timezone: "America/Chicago",
+      ...cfg
+    });
+    expect(decision).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 2, 8, 14, 0) });
+    if (!decision.allowed) {
+      expect(formatInTimeZone(decision.resumeAtMs, "America/Chicago")).toBe("9:00 AM on Mar 8");
+    }
+  });
+
+  it("the worker's after-hours note renders the decision's resume instant", () => {
+    const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const noteAt = worker.indexOf("text scheduled for");
+    expect(noteAt).toBeGreaterThan(-1);
+    const note = worker.slice(noteAt, noteAt + 400);
+    expect(note).toContain("decision.resumeAtMs");
+    expect(note).toContain("formatInTimeZone");
+    expect(note).toContain("decision.resumeTimeZone");
   });
 });
 
