@@ -128,7 +128,7 @@ export default async function DashboardWhatsAppPage() {
         businessId={business.id}
         rows={conversations.rows.map(messengerIndexRow)}
         initialCursor={conversations.nextCursor}
-        hrefFor={(id) => `/dashboard/messenger/${id}`}
+        hrefBase="/dashboard/messenger"
         endpoint="messenger"
         platform="whatsapp"
         emptyTitle="No conversations yet."

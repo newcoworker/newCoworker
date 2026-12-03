@@ -105,7 +105,7 @@ export default async function DashboardWebchatPage() {
         businessId={business.id}
         rows={sessions.rows.map(webchatIndexRow)}
         initialCursor={sessions.nextCursor}
-        hrefFor={(id) => `/dashboard/webchat/${id}`}
+        hrefBase="/dashboard/webchat"
         endpoint="webchat"
         emptyTitle="No web chats yet."
         emptyDetail="Enable the widget under Settings → Channels and paste the snippet into your website, visitor conversations will appear here."
