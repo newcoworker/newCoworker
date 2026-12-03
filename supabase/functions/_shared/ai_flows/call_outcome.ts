@@ -230,22 +230,31 @@ const NOT_THE_RIGHT_PERSON_REDIRECT_CUES: RegExp[] = [
 /**
  * What else in the same turn makes "not the right person" a wrong-person
  * claim: the turn also says it is a wrong house, says "you've/you have
- * (got) (the|a) wrong" or "you called (the) wrong", or says nobody by
- * that name is there. Wrong (number|person) is deliberately NOT here:
- * the main WRONG_PHRASE loop already returns true for any un-negated
- * wrong number or person before this arm runs, so a co-claim match on
- * one would only ever fire for a NEGATED one ("it's not the wrong
- * number"), which must not flag. The bare "you have" and "you called"
- * are NOT cues: "you have to talk to Ray" and "you called at a bad
- * time" are redirects, not wrong-number claims. Each cue is checked
- * per match with the same negation gate as the main loop (see
+ * (got) (the|a) wrong" or "you called (the) wrong" with a wrong-number
+ * noun after "wrong", or says nobody by that name is there. Wrong
+ * (number|person) is deliberately NOT here: the main WRONG_PHRASE loop
+ * already returns true for any un-negated wrong number or person before
+ * this arm runs, so a co-claim match on one would only ever fire for a
+ * NEGATED one ("it's not the wrong number"), which must not flag. The
+ * noun after "wrong" is a closed list (number|person|house|home|place|
+ * phone): the cues used to accept any word after wrong, so scheduling
+ * phrases ("you called the wrong time", "you've got the wrong day")
+ * and other non-number nouns ("wrong idea", "wrong guy") flagged a live
+ * lead, and the bare "you called wrong" matched too. The bare "you have"
+ * and "you called" are NOT cues: "you have to talk to Ray" and "you
+ * called at a bad time" are redirects, not wrong-number claims. Each cue
+ * is checked per match with the same negation gate as the main loop (see
  * isNegatedWrongPhrase): a negated cue ("you don't have the wrong
- * house", "it's not the wrong house") does not count.
+ * house", "it's not the wrong house") does not count. The noun
+ * alternatives share no prefix that lets one match the start of another
+ * ("house" vs "home" differ at the third letter), and the group is not
+ * repeated, so there is no backtracking blowup (see the whole-turn
+ * comment below).
  */
 const NOT_THE_RIGHT_PERSON_WRONG_NUMBER_CLAIMS: RegExp[] = [
   /\bwrong house\b/g,
-  /\byou('ve| have) (got )?(the |a )?wrong\b/g,
-  /\byou called (the )?wrong\b/g,
+  /\byou('ve| have) (got )?(the |a )?wrong (number|person|house|home|place|phone)\b/g,
+  /\byou called (the )?wrong (number|person|house|home|place|phone)\b/g,
   /\b(no one|nobody) (here )?by that name\b/g
 ];
 
