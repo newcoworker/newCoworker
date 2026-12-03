@@ -296,6 +296,10 @@ import {
 } from "../_shared/ai_flows/homelight_contact_retry.ts";
 import { saveLeadOnFirstSight } from "../_shared/ai_flows/lead_contact_sight.ts";
 import {
+  shouldSilenceRetiredBoxMail,
+  type RetiredBoxLookups
+} from "../_shared/ai_flows/retired_box_gate.ts";
+import {
   flowHasFollowUpCall,
   inheritLeadAddressFromPriorRuns,
   resolveLeadIdentityForInherit,
@@ -9443,6 +9447,60 @@ async function extractFieldsOrRecover(
 }
 
 /**
+ * Live lookups for the retired-box gate, wired to the worker's service-role
+ * client. The src/lib/db helpers (getVpsInventoryByVmId,
+ * listBusinessesByHostingerVpsId) are Next.js modules and cannot be imported
+ * from Deno, so the queries are spelled out here against the same tables.
+ */
+function retiredBoxLiveLookups(supabase: Supabase): RetiredBoxLookups {
+  return {
+    getVpsInventoryByVmId: async (vmId) => {
+      const { data, error } = await supabase
+        .from("vps_inventory")
+        .select("state, never_renew")
+        .eq("vm_id", vmId)
+        .maybeSingle();
+      if (error) throw new Error(`retired_box_gate: vps_inventory lookup failed: ${error.message}`);
+      return (data as { state: string; never_renew: boolean } | null) ?? null;
+    },
+    listBusinessesByHostingerVpsId: async (vpsId) => {
+      const { data, error } = await supabase
+        .from("businesses")
+        .select("id")
+        .eq("hostinger_vps_id", vpsId);
+      if (error) throw new Error(`retired_box_gate: businesses lookup failed: ${error.message}`);
+      return (data ?? []) as unknown[];
+    }
+  };
+}
+
+/**
+ * Retired-box gate for a classify step that just decided email_kind or
+ * decide_now_kind: when every Hostinger server ID named in the triggering
+ * email's subject/body is a dead box, force the value to automated_notice
+ * so notify_owner never fires for silenced mail and the HQ/Automated
+ * organize path still runs. Returns the (possibly overwritten) choice. A
+ * choice already at automated_notice, or a saveAs other than email_kind /
+ * decide_now_kind, passes through untouched.
+ */
+async function classifyChoiceAfterRetiredBoxGate(
+  supabase: Supabase,
+  scope: Scope,
+  action: Extract<StepAction, { kind: "classify" }>,
+  choice: string
+): Promise<string> {
+  if (action.saveAs !== "email_kind" && action.saveAs !== "decide_now_kind") return choice;
+  if (choice === "automated_notice") return choice;
+  const subject = typeof scope.trigger.subject === "string" ? scope.trigger.subject : "";
+  const silenced = await shouldSilenceRetiredBoxMail(
+    subject,
+    action.text,
+    retiredBoxLiveLookups(supabase)
+  );
+  return silenced ? "automated_notice" : choice;
+}
+
+/**
  * classify step: decide which of the author's categories the message means,
  * writing the winner into vars[saveAs] so a branch can fork on it. Sentinel
  * inputs were pre-resolved by the planner (no model call); a missing API key
@@ -9456,11 +9514,32 @@ async function classifyStep(
   action: Extract<StepAction, { kind: "classify" }>
 ): Promise<StepOutcome> {
   if (action.resolved !== undefined) {
-    scope.vars[action.saveAs] = action.resolved;
+    const gated = await classifyChoiceAfterRetiredBoxGate(supabase, scope, action, action.resolved);
+    scope.vars[action.saveAs] = gated;
     return {
       kind: "ok",
-      result: { [action.saveAs]: action.resolved, pre_resolved: true }
+      result: {
+        [action.saveAs]: gated,
+        pre_resolved: true,
+        ...(gated !== action.resolved ? { retired_box_gate: true } : {})
+      }
     };
+  }
+  // Cheap model skip: a retired-box expiry is already decided by the
+  // deterministic gate, so never burn a classify call on it. The gate reads
+  // the same subject/body the model would, so the skip cannot change the
+  // outcome versus the post-write overwrite above.
+  if (action.saveAs === "email_kind" || action.saveAs === "decide_now_kind") {
+    const subject = typeof scope.trigger.subject === "string" ? scope.trigger.subject : "";
+    if (
+      await shouldSilenceRetiredBoxMail(subject, action.text, retiredBoxLiveLookups(supabase))
+    ) {
+      scope.vars[action.saveAs] = "automated_notice";
+      return {
+        kind: "ok",
+        result: { [action.saveAs]: "automated_notice", retired_box_gate: true }
+      };
+    }
   }
   let text: string | null;
   try {
