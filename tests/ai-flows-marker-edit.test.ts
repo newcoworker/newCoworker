@@ -283,4 +283,17 @@ describe("AiFlowsManager marker edit keeps an array an array", () => {
     await settle();
     expect(savedStep().skipWhenText).toEqual(["lead", "no"]);
   });
+
+  it("focusing then blurring a stored string containing a comma without editing keeps the string", async () => {
+    await mountManager({ skipWhenText: "Sorry, this lead was claimed" });
+    expect(stopInput().value).toBe("Sorry, this lead was claimed");
+    await focusInput(stopInput());
+    await blurInput(stopInput());
+    await click(buttonWithText("Save AiFlow"));
+    await settle();
+    // A blur that changed nothing must leave the stored value alone: parsing
+    // the joined text would split the single comma-containing phrase into an
+    // array, and "Sorry" alone would then match almost any page.
+    expect(savedStep().skipWhenText).toBe("Sorry, this lead was claimed");
+  });
 });

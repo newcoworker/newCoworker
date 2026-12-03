@@ -8318,14 +8318,21 @@ function AlreadyDoneMarkers({
   const [continueDraft, setContinueDraft] = useState<string | null>(null);
   const commitStop = () => {
     if (stopDraft === null) return;
-    const parsed = parseMarkerEdit(stopValue, stopDraft);
-    if (!sameMarker(parsed, stopValue)) onChangeStop(parsed);
+    // A blur that changed nothing leaves the stored value alone: parsing
+    // the joined text would split a single comma-containing string into an
+    // array, changing what it matches.
+    if (stopDraft !== stopText) {
+      const parsed = parseMarkerEdit(stopValue, stopDraft);
+      if (!sameMarker(parsed, stopValue)) onChangeStop(parsed);
+    }
     setStopDraft(null);
   };
   const commitContinue = () => {
     if (continueDraft === null) return;
-    const parsed = parseMarkerEdit(continueValue, continueDraft);
-    if (!sameMarker(parsed, continueValue)) onChangeContinue(parsed);
+    if (continueDraft !== continueText) {
+      const parsed = parseMarkerEdit(continueValue, continueDraft);
+      if (!sameMarker(parsed, continueValue)) onChangeContinue(parsed);
+    }
     setContinueDraft(null);
   };
   return (
