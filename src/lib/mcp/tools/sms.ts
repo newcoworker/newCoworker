@@ -86,11 +86,22 @@ export const sendSmsTool = defineMcpTool({
   outputSchema: z.object({
     sent: z.boolean(),
     to: z.string(),
-    message_id: z.string(),
-    channel: z.string()
+    message_id: z.string().nullable(),
+    channel: z.string(),
+    /** A held text: queued for 9:00 AM lead local instead of going out. */
+    scheduled: z.boolean().optional(),
+    /** UTC instant a held text is queued for. */
+    send_at: z.string().optional(),
+    /** The same instant, lead local, for the model to quote back. */
+    send_at_local: z.string().optional(),
+    /** A text skipped as a duplicate of a reminder the business already sends. */
+    skipped: z.boolean().optional(),
+    reason: z.string().optional(),
+    /** Human-readable hold or skip note for the model to relay. */
+    detail: z.string().optional()
   }),
   description:
-    "Send a text message to a customer from the business's phone number. Counts against the business's monthly SMS quota exactly like a dashboard send; the message appears in the owner's Text history." +
+    "Send a text message to a customer from the business's phone number. Counts against the business's monthly SMS quota exactly like a dashboard send; the message appears in the owner's Text history. When the business has the quiet-hours hold turned on, a text outside 9:00 AM to 8:00 PM lead local time is queued for 9:00 AM lead local instead of going out, and a text duplicating a confirmation or reminder the business's reminder flow already sends is skipped; the result says which happened and when." +
     MCP_TIMEZONE_RULE,
   schema: {
     business_id: z
@@ -113,6 +124,59 @@ export const sendSmsTool = defineMcpTool({
     }
 
     const db = await createSupabaseServiceClient();
+    // Quiet-hours hold (opt-in per business, default OFF): outside 9:00 AM
+    // to 8:00 PM lead local the text is queued for 9:00 AM lead local, and
+    // a confirmation the business's reminder flow already sends is skipped.
+    // Runs before any Telnyx call, so a held or skipped text never touches
+    // the metered send path. The gate is dynamically imported so the MCP
+    // route's static graph does not gain the scheduling module's tree.
+    const { decideMcpTextQuiet, queueHeldMcpText } = await import(
+      "@/lib/mcp/text-quiet-gate"
+    );
+    const gate = await decideMcpTextQuiet({ businessId, to, text: args.text, db });
+    if (gate.action === "skip") {
+      return {
+        sent: false,
+        to,
+        message_id: null,
+        channel: "sms",
+        skipped: true,
+        reason: gate.reason,
+        detail: gate.detail
+      };
+    }
+    if (gate.action === "schedule") {
+      try {
+        await queueHeldMcpText({
+          businessId,
+          to,
+          text: args.text,
+          sendAtIso: gate.sendAtIso,
+          db
+        });
+      } catch (err) {
+        throw new McpToolError(
+          err instanceof Error ? err.message : "The text could not be queued."
+        );
+      }
+      // The sweep does not upsert, so the schedule path must: otherwise the
+      // number can still have no contact row after the held text goes out.
+      // Best-effort, same as the immediate send: a failed upsert never
+      // fails a successful queue.
+      await upsertRecipientContact(businessId, to, "sms", args.contact_name, db);
+      return {
+        sent: false,
+        to,
+        message_id: null,
+        channel: "sms",
+        scheduled: true,
+        send_at: gate.sendAtIso,
+        send_at_local: gate.sendAtLocal,
+        detail:
+          `Held for quiet hours: outside 9:00 AM to 8:00 PM lead local, so ` +
+          `this text is queued for ${gate.sendAtLocal} instead of going out now.`
+      };
+    }
     // Look up the name before the send so a slow or failed read cannot
     // change whether the text goes out. No client id (legacy token, or the
     // dashboard bridge) means no name: the bubble says "AI connector".
