@@ -153,6 +153,19 @@ describe("nextTimeOfDayMs across DST transitions", () => {
       Date.UTC(2026, 10, 2, 6, 30)
     );
   });
+
+  it("already sitting in the target minute on the second pass returns that minute's start", () => {
+    // 1:30:45 AM EST Nov 1, the second pass through the repeated hour
+    // (06:30:45 UTC): "that minute" is the current occurrence, not the
+    // first pass an hour earlier.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 10, 1, 6, 30, 45), NY, 90)).toBe(
+      Date.UTC(2026, 10, 1, 6, 30)
+    );
+    // Same at the exact second-pass start: 06:30:00 UTC.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 10, 1, 6, 30), NY, 90)).toBe(
+      Date.UTC(2026, 10, 1, 6, 30)
+    );
+  });
 });
 
 describe("offerRespondByMs", () => {
