@@ -14,9 +14,10 @@
  *   Supersedence, a new fact for the same (subject, predicate) with a
  *   different object marks the old active facts inactive (superseded_by →
  *   the new fact) instead of accumulating contradictions. An identical
- *   object is a no-op. Except multi-valued predicates (owner_of): a second
- *   value adds to the set instead of retiring the first; only an explicit
- *   ownership-end statement retires one, through the explicit removal path.
+ *   object is a no-op. Except multi-valued predicates (owner_of, owner):
+ *   a second value adds to the set instead of retiring the first; only an
+ *   explicit ownership-end statement retires one, through the explicit
+ *   removal path.
  *
  * All IO goes through injectable deps (graph-db.ts defaults) so the logic is
  * fully unit-testable.
@@ -222,12 +223,15 @@ export const OWNER_PROVENANCE: GraphProvenance = {
  * to the set instead of replacing it. owner_of is multi-valued because one
  * owner can own more than one business; treating it as single-valued made
  * the KYP Ads / Vantage Flow Media facts flip back and forth on every
- * identity sync (Nov 26 incident). Only an explicit statement that
- * ownership ended retires an owner_of fact, through the explicit removal
- * path (replaceActiveLiteralFact with an owner confirmation), never a fresh
- * owner_of statement about another business.
+ * identity sync (Nov 26 incident). owner is multi-valued for the same
+ * reason: the extractor emits both spellings, and a later "Alex owner
+ * Business B" must not retire "Alex owner Business A" (Dec 2 live
+ * re-sync, both facts came out as owner). Only an explicit statement that
+ * ownership ended retires an owner_of or owner fact, through the explicit
+ * removal path (replaceActiveLiteralFact with an owner confirmation),
+ * never a fresh ownership statement about another business.
  */
-const MULTI_VALUED_PREDICATES: ReadonlySet<string> = new Set(["owner_of"]);
+const MULTI_VALUED_PREDICATES: ReadonlySet<string> = new Set(["owner_of", "owner"]);
 
 /**
  * Land one extraction in the graph. Sequential by design, captures are
@@ -301,6 +305,10 @@ export async function applyGraphExtraction(
     result.entitiesCreated += 1;
   }
 
+  // Kinds are known once entities resolve; the ownership-spelling
+  // rewrite below reads them, not the fact rows.
+  const kindByRef = new Map(extraction.entities.map((e) => [e.ref, e.kind]));
+
   for (const fact of extraction.facts) {
     const subjectId = refToId.get(fact.subjectRef);
     /* c8 ignore next -- parse guarantees refs resolve; defensive backstop */
@@ -313,7 +321,19 @@ export async function applyGraphExtraction(
     if (!objectId && !objectValue) continue;
     const sourceText = bullets[fact.sourceIndex] ?? "";
 
-    const existing = await listFacts(businessId, subjectId, fact.predicate);
+    // The extractor emits both spellings of the ownership predicate. A
+    // person owning an organization is owner_of no matter which spelling
+    // arrived, so a restated fact lands on the same predicate row and
+    // touches instead of landing as a second predicate for the same pair.
+    // Business-to-person owner stays owner (a business being owned).
+    const predicate =
+      fact.predicate === "owner" &&
+      kindByRef.get(fact.subjectRef) === "person" &&
+      (fact.objectRef ? kindByRef.get(fact.objectRef) : undefined) === "organization"
+        ? "owner_of"
+        : fact.predicate;
+
+    const existing = await listFacts(businessId, subjectId, predicate);
     const sameObject = existing.find((row) =>
       objectId
         ? row.object_entity_id === objectId
@@ -331,7 +351,7 @@ export async function applyGraphExtraction(
     const inserted = await insertFact({
       business_id: businessId,
       subject_entity_id: subjectId,
-      predicate: fact.predicate,
+      predicate,
       object_entity_id: objectId,
       object_value: objectId ? null : objectValue,
       source_text: sourceText,
@@ -346,7 +366,7 @@ export async function applyGraphExtraction(
     // an attributed claim retrieval renders as such. Multi-valued
     // predicates never supersede: a second owner_of fact adds to the set
     // instead of retiring the first (one owner, many businesses).
-    if (!MULTI_VALUED_PREDICATES.has(fact.predicate)) {
+    if (!MULTI_VALUED_PREDICATES.has(predicate)) {
       const stale = existing.filter((row) => row.trust <= provenance.trust).map((row) => row.id);
       if (stale.length > 0) {
         await supersedeFacts(stale, inserted.id);
