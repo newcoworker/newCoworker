@@ -140,6 +140,15 @@ describe("nextTimeOfDayMs across DST transitions", () => {
     );
   });
 
+  it("a target skipped tomorrow resolves to the day after", () => {
+    // Mar 7, 3:00 AM EST (08:00 UTC): today's 2:30 AM has passed, and
+    // Mar 8 has no 2:30 AM at all, so the next 2:30 AM is Mar 9, 2:30 AM
+    // EDT (06:30 UTC Mar 9).
+    expect(nextTimeOfDayMs(Date.UTC(2026, 2, 7, 8, 0), NY, 150)).toBe(
+      Date.UTC(2026, 2, 9, 6, 30)
+    );
+  });
+
   it("a target inside the repeated hour takes the second pass when the first has passed", () => {
     // 1:45 AM EDT Nov 1 (05:45 UTC): the first 1:30 AM has passed, but the
     // second pass, 1:30 AM EST (06:30 UTC), is still ahead and is the next
