@@ -8242,6 +8242,15 @@ function ForceWhenTextEditor({
  * contains a comma (trim, drop blanks, cap at 5), so the two phrases stay
  * two phrases. A single remaining phrase becomes a plain string. A save
  * without an edit keeps the array exactly as it is.
+ *
+ * While a box is focused it shows the raw typed text, held in local state:
+ * parsing on every keystroke would trim each segment and drop blanks, so a
+ * trailing space or comma would be erased on the next render and a
+ * multi-word phrase or a second phrase could not be typed key by key. The
+ * typed text is parsed into the stored value on blur (clicking Save blurs
+ * the box first, so the blur commit is what the save reads). A blur that
+ * changed nothing leaves the stored value alone, so focusing and leaving a
+ * box does not mark the flow dirty.
  */
 function parseMarkerEdit(
   previous: string | string[] | undefined,
@@ -8255,6 +8264,23 @@ function parseMarkerEdit(
   if (phrases.length === 0) return undefined;
   if (phrases.length === 1) return phrases[0];
   return phrases;
+}
+
+function sameMarker(
+  a: string | string[] | undefined,
+  b: string | string[] | undefined
+): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((v, i) => v === b[i])
+    );
+  }
+  return false;
 }
 
 function AlreadyDoneMarkers({
@@ -8284,6 +8310,24 @@ function AlreadyDoneMarkers({
   const stopPhrases = Array.isArray(stopValue) ? stopValue.length : 0;
   const continuePhrases = Array.isArray(continueValue) ? continueValue.length : 0;
   const bothSet = stopText.trim().length > 0 && continueText.trim().length > 0;
+  // Raw typed text while a box is focused; null when not editing, so the box
+  // shows the stored value. parseMarkerEdit runs on blur, never per
+  // keystroke, or a trailing space or comma would be erased on the next
+  // render and the phrase could not be typed.
+  const [stopDraft, setStopDraft] = useState<string | null>(null);
+  const [continueDraft, setContinueDraft] = useState<string | null>(null);
+  const commitStop = () => {
+    if (stopDraft === null) return;
+    const parsed = parseMarkerEdit(stopValue, stopDraft);
+    if (!sameMarker(parsed, stopValue)) onChangeStop(parsed);
+    setStopDraft(null);
+  };
+  const commitContinue = () => {
+    if (continueDraft === null) return;
+    const parsed = parseMarkerEdit(continueValue, continueDraft);
+    if (!sameMarker(parsed, continueValue)) onChangeContinue(parsed);
+    setContinueDraft(null);
+  };
   return (
     <div className="space-y-2 rounded-lg border border-parchment/10 bg-deep-ink/30 p-3">
       <p className="text-xs font-semibold text-parchment/80">
@@ -8294,9 +8338,11 @@ function AlreadyDoneMarkers({
       <div>
         <input
           className={inputClass}
-          value={stopText}
+          value={stopDraft ?? stopText}
           placeholder={stopExample}
-          onChange={(e) => onChangeStop(parseMarkerEdit(stopValue, e.target.value))}
+          onFocus={() => setStopDraft(stopText)}
+          onChange={(e) => setStopDraft(e.target.value)}
+          onBlur={commitStop}
         />
         {stopPhrases > 1 && (
           <p className="mt-1 text-[11px] leading-snug text-parchment/40">
@@ -8313,9 +8359,11 @@ function AlreadyDoneMarkers({
       <div>
         <input
           className={inputClass}
-          value={continueText}
+          value={continueDraft ?? continueText}
           placeholder={continueExample}
-          onChange={(e) => onChangeContinue(parseMarkerEdit(continueValue, e.target.value))}
+          onFocus={() => setContinueDraft(continueText)}
+          onChange={(e) => setContinueDraft(e.target.value)}
+          onBlur={commitContinue}
         />
         {continuePhrases > 1 && (
           <p className="mt-1 text-[11px] leading-snug text-parchment/40">

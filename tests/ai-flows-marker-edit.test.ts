@@ -189,6 +189,7 @@ describe("AiFlowsManager marker edit keeps an array an array", () => {
   it("editing the joined two-phrase box without changing the phrases still saves an array of two", async () => {
     await mountManager({ skipWhenText: CLAIMED });
     expect(stopInput().value).toBe("already been claimed, no longer available");
+    await focusInput(stopInput());
     // A real edit: type a character, then delete it again. The phrases never
     // change, but onChange fires twice, so a flattening onChange would store
     // the joined text as one needle.
@@ -204,6 +205,7 @@ describe("AiFlowsManager marker edit keeps an array an array", () => {
 
   it("a typo in the second phrase still saves an array of two", async () => {
     await mountManager({ skipWhenText: CLAIMED });
+    await focusInput(stopInput());
     await setInputValue(stopInput(), "already been claimed, no longer availabel");
     await blurInput(stopInput());
     await click(buttonWithText("Save AiFlow"));
@@ -214,6 +216,7 @@ describe("AiFlowsManager marker edit keeps an array an array", () => {
   it("a single new phrase with no comma becomes a string", async () => {
     await mountManager({ skipWhenText: "already claimed" });
     expect(stopInput().value).toBe("already claimed");
+    await focusInput(stopInput());
     await setInputValue(stopInput(), "lead taken");
     await blurInput(stopInput());
     await click(buttonWithText("Save AiFlow"));
@@ -223,6 +226,7 @@ describe("AiFlowsManager marker edit keeps an array an array", () => {
 
   it("six phrases are capped at five per markerTextSchema", async () => {
     await mountManager({ skipWhenText: CLAIMED });
+    await focusInput(stopInput());
     await setInputValue(stopInput(), "one, two, three, four, five, six");
     await blurInput(stopInput());
     await click(buttonWithText("Save AiFlow"));
@@ -240,6 +244,7 @@ describe("AiFlowsManager marker edit keeps an array an array", () => {
   it("continueWhenText shares the path: editing its joined box still saves an array of two", async () => {
     await mountManager({ continueWhenText: ["you accepted this lead", "details pending"] });
     expect(continueInput().value).toBe("you accepted this lead, details pending");
+    await focusInput(continueInput());
     await setInputValue(continueInput(), "you accepted this lead, details pendin");
     await blurInput(continueInput());
     await click(buttonWithText("Save AiFlow"));
