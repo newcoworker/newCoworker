@@ -8233,6 +8233,13 @@ function ForceWhenTextEditor({
  * Both stay editable rather than becoming one either/or control: the schema
  * allows both, several live flows set both, and a radio would silently drop
  * whichever the owner did not pick.
+ *
+ * A marker may also be an array of phrases (up to 5). The boxes are single
+ * lines, so an array is shown joined with ", " and a note says how many
+ * phrases are set. The stored value is untouched unless the owner edits the
+ * box: typing replaces the array with the one typed phrase, and a save
+ * without an edit keeps the array exactly as it is (never flattened into one
+ * combined needle).
  */
 function AlreadyDoneMarkers({
   stopValue,
@@ -8245,8 +8252,8 @@ function AlreadyDoneMarkers({
   continueExample,
   continueMeaning
 }: {
-  stopValue: string;
-  continueValue: string;
+  stopValue: string | string[];
+  continueValue: string | string[];
   onChangeStop: (v: string | undefined) => void;
   onChangeContinue: (v: string | undefined) => void;
   /** What has to happen before these are even consulted. */
@@ -8256,7 +8263,11 @@ function AlreadyDoneMarkers({
   continueExample: string;
   continueMeaning: string;
 }) {
-  const bothSet = stopValue.trim().length > 0 && continueValue.trim().length > 0;
+  const stopText = Array.isArray(stopValue) ? stopValue.join(", ") : stopValue;
+  const continueText = Array.isArray(continueValue) ? continueValue.join(", ") : continueValue;
+  const stopPhrases = Array.isArray(stopValue) ? stopValue.length : 0;
+  const continuePhrases = Array.isArray(continueValue) ? continueValue.length : 0;
+  const bothSet = stopText.trim().length > 0 && continueText.trim().length > 0;
   return (
     <div className="space-y-2 rounded-lg border border-parchment/10 bg-deep-ink/30 p-3">
       <p className="text-xs font-semibold text-parchment/80">
@@ -8267,10 +8278,16 @@ function AlreadyDoneMarkers({
       <div>
         <input
           className={inputClass}
-          value={stopValue}
+          value={stopText}
           placeholder={stopExample}
           onChange={(e) => onChangeStop(e.target.value.trim() ? e.target.value : undefined)}
         />
+        {stopPhrases > 1 && (
+          <p className="mt-1 text-[11px] leading-snug text-parchment/40">
+            {stopPhrases} phrases set. Editing this box replaces them with the one phrase you
+            type.
+          </p>
+        )}
         <p className="mt-1 text-[11px] leading-snug text-parchment/60">
           <span className="font-semibold text-parchment/80">then stop the whole flow.</span>{" "}
           {stopMeaning} The run finishes as done, not failed.
@@ -8280,10 +8297,16 @@ function AlreadyDoneMarkers({
       <div>
         <input
           className={inputClass}
-          value={continueValue}
+          value={continueText}
           placeholder={continueExample}
           onChange={(e) => onChangeContinue(e.target.value.trim() ? e.target.value : undefined)}
         />
+        {continuePhrases > 1 && (
+          <p className="mt-1 text-[11px] leading-snug text-parchment/40">
+            {continuePhrases} phrases set. Editing this box replaces them with the one phrase
+            you type.
+          </p>
+        )}
         <p className="mt-1 text-[11px] leading-snug text-parchment/60">
           <span className="font-semibold text-parchment/80">
             then skip just this step and keep going.

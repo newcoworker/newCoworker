@@ -73,6 +73,44 @@ function anySourceContains(sources: (string | null | undefined)[], marker: strin
 }
 
 /**
+ * One already-done marker value: a single phrase, or an array of 1 to 5
+ * phrases. Any one phrase matching counts; order does not change the verdict.
+ */
+export type PageMarkerValue = string | string[];
+
+/** The trimmed, non-blank phrases a marker value carries. */
+export function markerPhrases(value: PageMarkerValue | undefined): string[] {
+  if (value === undefined) return [];
+  const list = Array.isArray(value) ? value : [value];
+  return list.map((s) => s.trim()).filter((s) => s.length > 0);
+}
+
+/**
+ * Trim a marker value, dropping blank phrases; undefined when nothing is
+ * left. Preserves the author's shape: a string stays a string, an array stays
+ * an array.
+ */
+export function normalizeMarkerValue(
+  value: PageMarkerValue | undefined
+): PageMarkerValue | undefined {
+  if (value === undefined) return undefined;
+  if (Array.isArray(value)) {
+    const phrases = markerPhrases(value);
+    return phrases.length > 0 ? phrases : undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** The first phrase of a marker value that matches a page source, if any. */
+export function firstMatchingMarker(
+  sources: (string | null | undefined)[],
+  value: PageMarkerValue | undefined
+): string | undefined {
+  return markerPhrases(value).find((phrase) => anySourceContains(sources, phrase));
+}
+
+/**
  * Decide whether a browse step's page markers fire, and which one.
  *
  * A blank or whitespace-only marker never matches: it would otherwise match
@@ -82,12 +120,16 @@ function anySourceContains(sources: (string | null | undefined)[], marker: strin
  */
 export function classifyPageMarkers(
   sources: (string | null | undefined)[],
-  markers: { skipWhenText?: string; continueWhenText?: string }
+  markers: { skipWhenText?: PageMarkerValue; continueWhenText?: PageMarkerValue }
 ): PageMarkerVerdict {
-  const skip = markers.skipWhenText?.trim();
-  if (skip && anySourceContains(sources, skip)) return "end_run";
-  const cont = markers.continueWhenText?.trim();
-  if (cont && anySourceContains(sources, cont)) return "continue_run";
+  if (markerPhrases(markers.skipWhenText).some((phrase) => anySourceContains(sources, phrase))) {
+    return "end_run";
+  }
+  if (
+    markerPhrases(markers.continueWhenText).some((phrase) => anySourceContains(sources, phrase))
+  ) {
+    return "continue_run";
+  }
   return "none";
 }
 
@@ -136,8 +178,8 @@ export function classifyBrowseActionFailure(
   sources: (string | null | undefined)[],
   error: string,
   markers: {
-    skipWhenText?: string;
-    continueWhenText?: string;
+    skipWhenText?: PageMarkerValue;
+    continueWhenText?: PageMarkerValue;
     continueWhenMissingControl?: boolean;
   }
 ): BrowseActionFailureVerdict {

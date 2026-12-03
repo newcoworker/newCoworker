@@ -3,6 +3,7 @@ import {
   applyForceWhenText,
   classifyBrowseActionFailure,
   classifyPageMarkers,
+  firstMatchingMarker,
   isMissingControlError,
   MISSING_CONTROL_ERROR_NEEDLE
 } from "../supabase/functions/_shared/ai_flows/page_markers.ts";
@@ -160,6 +161,38 @@ describe("classifyPageMarkers", () => {
     expect(
       classifyPageMarkers([ACCEPTED], { continueWhenText: ["  "] })
     ).toBe("none");
+  });
+});
+
+describe("firstMatchingMarker", () => {
+  it("returns the phrase that actually matched, not the whole value", () => {
+    expect(
+      firstMatchingMarker(["<p>This referral is no longer available.</p>"], [
+        "already been claimed",
+        "no longer available"
+      ])
+    ).toBe("no longer available");
+  });
+
+  it("returns the string marker when it matches", () => {
+    expect(
+      firstMatchingMarker(["<p>This referral has already been claimed.</p>"], "already been claimed")
+    ).toBe("already been claimed");
+  });
+
+  it("returns undefined when nothing matches", () => {
+    expect(
+      firstMatchingMarker(["<h1>You just accepted your 204th Clever Referral</h1>"], [
+        "already been claimed",
+        "no longer available"
+      ])
+    ).toBeUndefined();
+  });
+
+  it("returns undefined for an undefined marker", () => {
+    expect(
+      firstMatchingMarker(["<p>This referral has already been claimed.</p>"], undefined)
+    ).toBeUndefined();
   });
 });
 
