@@ -170,6 +170,98 @@ describe("route_to_team offer uses the real address city", () => {
   });
 });
 
+// NCPO follow-up (Dec 3, message 86417bab): Test Suite failed in CI on
+// coverage only (statements 99.99%, branches 99.99% vs the 100% threshold).
+// These made-up cases run the uncovered paths in cityForSentinelCityVar
+// (lead_alert_header.ts) and the vars ?? {} branch in renderTemplate
+// (engine.ts). Every case pins behavior: an address with no city drops the
+// phrase, a real city still reads "in <city>".
+describe("cityForSentinelCityVar coverage paths", () => {
+  it("an address that is only a country drops the phrase", () => {
+    for (const address of ["USA", "U.S.A.", "United States"]) {
+      expect(
+        renderTemplate(
+          OFFER_TEMPLATE,
+          offerVars({ lead_city: "the area", lead_address: address }),
+          { collapseEmpty: true }
+        )
+      ).toBe(
+        "came back on the AI follow-up sequence about selling your home (source: ReferralExchange)"
+      );
+    }
+  });
+
+  it("an address that is only a state or ZIP drops the phrase", () => {
+    for (const address of ["AZ 85201", "AZ"]) {
+      expect(
+        renderTemplate(
+          OFFER_TEMPLATE,
+          offerVars({ lead_city: "the area", lead_address: address }),
+          { collapseEmpty: true }
+        )
+      ).toBe(
+        "came back on the AI follow-up sequence about selling your home (source: ReferralExchange)"
+      );
+    }
+  });
+
+  it("a state or ZIP with a trailing country and no city drops the phrase", () => {
+    // After stripping the trailing country, the state/ZIP strip leaves
+    // nothing, so there is no city to print.
+    for (const address of ["AZ 85201, USA", "AZ, USA"]) {
+      expect(
+        renderTemplate(
+          OFFER_TEMPLATE,
+          offerVars({ lead_city: "the area", lead_address: address }),
+          { collapseEmpty: true }
+        )
+      ).toBe(
+        "came back on the AI follow-up sequence about selling your home (source: ReferralExchange)"
+      );
+    }
+  });
+
+  it("a city part that is itself a sentinel drops the phrase", () => {
+    expect(
+      renderTemplate(
+        OFFER_TEMPLATE,
+        offerVars({ lead_city: "the area", lead_address: "123 Example St, the area, AZ 85201" }),
+        { collapseEmpty: true }
+      )
+    ).toBe(
+      "came back on the AI follow-up sequence about selling your home (source: ReferralExchange)"
+    );
+  });
+
+  it("an address with a state and no ZIP still reads the city", () => {
+    expect(
+      renderTemplate(
+        OFFER_TEMPLATE,
+        offerVars({ lead_city: "the area", lead_address: "123 Example St, Mesa, AZ" }),
+        { collapseEmpty: true }
+      )
+    ).toContain("in Mesa");
+  });
+
+  it("an address with a state, ZIP, and trailing country still reads the city", () => {
+    expect(
+      renderTemplate(
+        OFFER_TEMPLATE,
+        offerVars({ lead_city: "the area", lead_address: "123 Example St, Mesa, AZ 85201, USA" }),
+        { collapseEmpty: true }
+      )
+    ).toContain("in Mesa");
+  });
+
+  it("a bare lead_city sentinel with no vars drops the phrase", () => {
+    // No vars object on the scope at all, so renderTemplate passes {} to
+    // cityForSentinelCityVar; with no address the phrase still drops.
+    expect(
+      renderTemplate("selling in {{lead_city}}", { lead_city: "the area" }, { collapseEmpty: true })
+    ).toBe("selling");
+  });
+});
+
 describe("route_to_team render paths share the same rendering", () => {
   it("multi-agent offer scope (agent + deadline) reads the address city", () => {
     const scope = {
