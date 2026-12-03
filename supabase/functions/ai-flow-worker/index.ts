@@ -13973,7 +13973,7 @@ async function routeToTeamStep(
     // Notify the owner the lead bounced back. Reuse the tenant's owner-fallback
     // copy (their "back to you" wording) with a leading line naming who let it
     // go, so the owner knows it was claimed-then-released (not never claimed).
-    const fallbackBody = renderTemplate(action.ownerFallbackTemplate, scope);
+    const fallbackBody = renderTemplate(action.ownerFallbackTemplate, scope, { collapseEmpty: true });
     const body = `${who} released this lead, it's back with you.\n${fallbackBody}`;
     await sendOwnerSms(supabase, run, body, `aiflow-unclaimed:${run.id}`);
     // Email twin of the release notice: the inbox that heard "claimed by X"
@@ -14076,7 +14076,8 @@ async function routeToTeamStep(
     } else if (action.claimedNotifyTemplate) {
       let body = renderTemplate(
         action.claimedNotifyTemplate,
-        agentScope(scope, { name: claimedName, phone: claimedBy })
+        agentScope(scope, { name: claimedName, phone: claimedBy }),
+        { collapseEmpty: true }
       );
       // Appended (not templated) so EVERY flow's live claim notice carries
       // the ETA without editing each template, and an empty ETA adds nothing.
@@ -14092,7 +14093,8 @@ async function routeToTeamStep(
         : action.claimedNotifyTemplate
           ? renderTemplate(
               action.claimedNotifyTemplate,
-              agentScope(scope, { name: claimedName, phone: claimedBy })
+              agentScope(scope, { name: claimedName, phone: claimedBy }),
+              { collapseEmpty: true }
             )
           : `${claimerLabel} claimed the lead ${leadLabel}.`;
       if (claimTimeframe) emailBody += `\nETA to contact lead: ${claimTimeframe}`;
@@ -14409,7 +14411,7 @@ async function routeToTeamStep(
       const fyiBody =
         "New lead assigned to you (auto-assign is on, it's yours, no reply " +
         'needed; reply "86" to hand it back):\n' +
-        renderTemplate(action.offerTemplate, agentScope(scope, agent));
+        renderTemplate(action.offerTemplate, agentScope(scope, agent), { collapseEmpty: true });
       // FYI delivery is best-effort: the assignment is the durable fact; a
       // Telnyx hiccup must not bounce the lead back into rotation. The
       // owner notice below still lands (its own channel), and the lead
@@ -14435,7 +14437,7 @@ async function routeToTeamStep(
         });
       }
       if (action.claimedNotifyTemplate) {
-        const ownerBody = renderTemplate(action.claimedNotifyTemplate, agentScope(scope, agent));
+        const ownerBody = renderTemplate(action.claimedNotifyTemplate, agentScope(scope, agent), { collapseEmpty: true });
         await sendOwnerSms(supabase, run, ownerBody, `aiflow-claimed:${run.id}`);
       }
       // Email twin of the assignment notice (same recipient/shape as a claim:
@@ -14447,7 +14449,7 @@ async function routeToTeamStep(
           to: action.claimedNotifyEmail,
           subject: `Lead assigned: ${leadLabel} to ${assigneeLabel}`,
           body: action.claimedNotifyTemplate
-            ? renderTemplate(action.claimedNotifyTemplate, agentScope(scope, agent))
+            ? renderTemplate(action.claimedNotifyTemplate, agentScope(scope, agent), { collapseEmpty: true })
             : `${assigneeLabel} was auto-assigned the lead ${leadLabel}.`,
           idempotencyKey: `aiflow-claimed-email:${run.id}`
         });
@@ -14513,7 +14515,8 @@ async function routeToTeamStep(
     const mmsUrl = action.attachScreenshot ? await screenshotMmsUrl(supabase, run, scope) : null;
     let offerText = renderTemplate(
       action.offerTemplate,
-      agentScope(scope, agent, formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC"))
+      agentScope(scope, agent, formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC")),
+      { collapseEmpty: true }
     );
     // If this teammate ALREADY holds a live offer from another run, lead with
     // a heads-up: a single "1" only answers the newest offer, so without it
@@ -14588,7 +14591,7 @@ async function maybeOwnerDirect(
   scope.vars.claimed_agent = "none";
   scope.vars.claimed_agent_phone = "none";
   scope.vars.claimed_agent_eta_minutes = "0";
-  const body = renderTemplate(action.ownerDirectTemplate, scope);
+  const body = renderTemplate(action.ownerDirectTemplate, scope, { collapseEmpty: true });
   appendActionTaken(
     scope,
     `kept for the owner (${action.ownerDirectWhen.var} matched the keep-for-owner rule), not offered to the team`
@@ -14677,7 +14680,7 @@ async function maybeSoloOwnerKeep(
   // nothing was claimed, so there is nothing to hand back.
   let body =
     "It's yours, you're the only teammate on the roster (no reply needed):\n" +
-    renderTemplate(action.offerTemplate, agentScope(scope, { name: solo.name, phone: solo.phone }));
+    renderTemplate(action.offerTemplate, agentScope(scope, { name: solo.name, phone: solo.phone }), { collapseEmpty: true });
   {
     const said = await contactSaidBlock(supabase, run, scope, action, "offer");
     if (said) body = `${body}\n\n${said}`;
@@ -14910,7 +14913,7 @@ async function remindOrOwnerFallback(
   const leadLabel = leadLabelFromVars(scope.vars);
   const leadPhone = leadPhoneFromVars(scope.vars);
   const details = config.detailsTemplate
-    ? renderTemplate(config.detailsTemplate, scope)
+    ? renderTemplate(config.detailsTemplate, scope, { collapseEmpty: true })
     : undefined;
   const ownerLabel = await ownerDisplayName(supabase, run.business_id);
 
@@ -15001,7 +15004,7 @@ async function ownerFallbackOutcome(
   scope.vars.claimed_agent = "none";
   scope.vars.claimed_agent_phone = "none";
   scope.vars.claimed_agent_eta_minutes = "0";
-  let body = renderTemplate(action.ownerFallbackTemplate, scope);
+  let body = renderTemplate(action.ownerFallbackTemplate, scope, { collapseEmpty: true });
   // Appended (not templated) so EVERY flow's fallback notice carries the pass
   // reasons teammates stated ("2, <reason>") without editing each template.
   const passReasons = Array.isArray(routing.pass_reasons)
@@ -15229,7 +15232,7 @@ async function routeBroadcastStep(
   const broadcastSaid = await contactSaidBlock(supabase, run, scope, action, "offer");
   const recipients: { e164: string; offerText: string; idempotencyKey: string; mediaUrls?: string[] }[] = [];
   for (const agent of sendable) {
-    let offerText = renderTemplate(action.offerTemplate, agentScope(scope, agent, deadlineText));
+    let offerText = renderTemplate(action.offerTemplate, agentScope(scope, agent, deadlineText), { collapseEmpty: true });
     // Same multi-offer heads-up as the single path, per recipient.
     const alreadyPending = await countOtherLiveOffers(supabase, run, agent.phone);
     if (alreadyPending > 0) {
@@ -15792,7 +15795,7 @@ async function finalizeOwnerAssigned(
   const fyiBody =
     "New lead for a contact you already own, so it's yours (no reply " +
     'needed; reply "86" to hand it back):\n' +
-    renderTemplate(action.offerTemplate, agentScope(scope, owner));
+    renderTemplate(action.offerTemplate, agentScope(scope, owner), { collapseEmpty: true });
   try {
     await sendOfferSms(
       supabase,
@@ -15806,7 +15809,7 @@ async function finalizeOwnerAssigned(
     console.error("route_to_team owner-assign FYI send failed", e);
   }
   if (action.claimedNotifyTemplate) {
-    const ownerBody = renderTemplate(action.claimedNotifyTemplate, agentScope(scope, owner));
+    const ownerBody = renderTemplate(action.claimedNotifyTemplate, agentScope(scope, owner), { collapseEmpty: true });
     await sendOwnerSms(supabase, run, ownerBody, `aiflow-claimed:${run.id}`);
   }
   if (action.claimedNotifyEmail) {
@@ -16565,7 +16568,7 @@ async function ownerDirectResume(
 
   // Timeout: send the next reminder, or finish after the final one.
   const alertBody = action.ownerDirectTemplate
-    ? renderTemplate(action.ownerDirectTemplate, scope)
+    ? renderTemplate(action.ownerDirectTemplate, scope, { collapseEmpty: true })
     : "";
   const nudges = typeof routing.owner_nudges === "number" ? routing.owner_nudges : 0;
   if (nudges === 0 && forward) {

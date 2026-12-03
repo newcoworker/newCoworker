@@ -190,6 +190,43 @@ export function readLeadAddress(vars: Record<string, unknown>): string {
   return [city, stateZip].filter(Boolean).join(", ");
 }
 
+const STATE_ZIP = /^[A-Za-z]{2}\s+\d{5}(?:-\d{4})?$/;
+const STATE_ONLY = /^[A-Za-z]{2}$/;
+const TRAILING_COUNTRY = /^(?:USA|U\.S\.A\.|United States)$/i;
+
+/**
+ * The city to print when a city placeholder ({{vars.lead_city}} and kin)
+ * holds a sentinel: the city parsed from the run's real lead/property
+ * address, or "" when the run has no usable address. The template
+ * renderer prints the preposition phrase with this city ("in Mesa");
+ * "" means drop the phrase like #2391. The address keys and sentinel
+ * rules are the same ones readLeadAddress uses, so the SMS, email and
+ * team paths agree. Only city vars qualify: any other placeholder keeps
+ * today's drop.
+ */
+export function cityForSentinelCityVar(vars: Record<string, unknown>, path: string): string {
+  const key = path.slice(path.lastIndexOf(".") + 1);
+  if (!CITY_KEYS.includes(key)) return "";
+  const address = readLeadAddress(vars);
+  if (!address) return "";
+  const parts = address
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length < 2) return "";
+  let rest = parts;
+  if (TRAILING_COUNTRY.test(rest[rest.length - 1])) rest = rest.slice(0, -1);
+  if (rest.length === 0) return "";
+  const tail = rest[rest.length - 1];
+  if (STATE_ZIP.test(tail) || STATE_ONLY.test(tail)) rest = rest.slice(0, -1);
+  if (rest.length === 0) return "";
+  const city = rest[rest.length - 1];
+  if (!city || isSentinel(city)) return "";
+  // A street fragment ("Suite 200") is not a city.
+  if (/\d/.test(city)) return "";
+  return city;
+}
+
 function labelValue(line: string, label: RegExp): string {
   return line.trim().replace(label, "").trim();
 }
