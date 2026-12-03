@@ -41,6 +41,8 @@ import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
 import { logger } from "@/lib/logger";
 import { factValuesAgree, type ConflictValue, type DetectedConflict } from "./detect";
 import {
+  collapsedExcerptSpans,
+  dayQualifiedExcerptSpans,
   dayQualifierForConflict,
   daySegmentOccurrenceKinds,
   daySentenceSpans,
@@ -348,11 +350,18 @@ function replaceExcerptInDaySentence(
     return text;
   }
   const offsets = daySegmentExcerptOffsets(sentence, excerpt, dayQualifier, sentenceContext);
+  // Round 37: splice to the raw span end, not the excerpt length.
+  // The stored excerpt is collapsed, so a raw spelling can be longer
+  // than it ("9  AM to 5 PM"); advancing by the excerpt length would
+  // leave the extra whitespace behind. The counts offsets are the raw
+  // starts, so collapsedExcerptSpans supplies the matching raw ends.
+  const counts = new Set(offsets);
   let replaced = "";
   let cursor = 0;
-  for (const offset of offsets) {
-    replaced += sentence.slice(cursor, offset) + confirmedValue;
-    cursor = offset + excerpt.length;
+  for (const raw of collapsedExcerptSpans(sentence, excerpt)) {
+    if (!counts.has(raw.start)) continue;
+    replaced += sentence.slice(cursor, raw.start) + confirmedValue;
+    cursor = raw.end;
   }
   replaced += sentence.slice(cursor);
   return text.slice(0, span.start) + replaced + text.slice(span.end);
@@ -459,25 +468,51 @@ function literalStaleSpellings(
     // the occurrences are classified against the full document, so
     // an amenity occurrence in another section is not stale for
     // that day and the section is not a target.
-    return daySentenceSpans(text, location.excerpt, dayQualifier, context).some((span) => {
+    // Round 37: the stale spellings are the RAW spellings of the
+    // qualifying occurrences, not the collapsed excerpt. The stored
+    // excerpt is collapsed, so a raw spelling can hold extra
+    // whitespace ("9  AM to 5 PM") and the collapsed form is not
+    // present to replace. dayQualifiedExcerptSpans supplies the raw
+    // spans; the segment-aware check decides which of them are stale
+    // for this day, so the equal-set rule is unchanged: a Mon-Sat
+    // occurrence is still not a rewrite target for one day alone.
+    const spellings = new Set<string>();
+    const qualified = dayQualifiedExcerptSpans(text, location.excerpt, dayQualifier);
+    for (const span of daySentenceSpans(text, location.excerpt, dayQualifier, context)) {
       const sentence = text.slice(span.start, span.end);
       const sentenceContext =
         context === undefined
           ? undefined
           : { fullText: context.fullText, offset: context.offset + span.start };
-      return (
-        daySegmentExcerptOffsets(sentence, location.excerpt, dayQualifier, sentenceContext)
-          .length > 0 ||
-        daySegmentBothDaysOffsets(sentence, location.excerpt, dayQualifier, sentenceContext)
-          .length > 0 ||
-        daySegmentAmbiguousOffsets(sentence, location.excerpt, dayQualifier, sentenceContext)
-          .length > 0
-      );
-    })
-      ? [location.excerpt]
-      : [];
+      const starts = new Set([
+        ...daySegmentExcerptOffsets(sentence, location.excerpt, dayQualifier, sentenceContext),
+        ...daySegmentBothDaysOffsets(sentence, location.excerpt, dayQualifier, sentenceContext),
+        ...daySegmentAmbiguousOffsets(sentence, location.excerpt, dayQualifier, sentenceContext)
+      ]);
+      for (const raw of qualified) {
+        if (
+          raw.start >= span.start &&
+          raw.start < span.end &&
+          starts.has(raw.start - span.start)
+        ) {
+          spellings.add(text.slice(raw.start, raw.end));
+        }
+      }
+    }
+    return [...spellings];
   }
-  return text.includes(location.excerpt) ? [location.excerpt] : [];
+  // Round 37: the stale spellings are the raw spellings the stored
+  // excerpt matches in this text, not the collapsed excerpt itself.
+  // A phone written "480\n555-0199" or "480  555-0199" is a stale
+  // copy the exact includes never sees, so the caller replaces the
+  // raw spelling and the leftover check sees it too. With single
+  // spaces the raw spelling is the excerpt, so exact-match behavior
+  // is unchanged.
+  const spellings = new Set<string>();
+  for (const raw of collapsedExcerptSpans(text, location.excerpt)) {
+    spellings.add(text.slice(raw.start, raw.end));
+  }
+  return [...spellings];
 }
 
 /**

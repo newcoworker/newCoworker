@@ -1176,11 +1176,14 @@ export function daySentenceSpans(
   context?: { fullText: string; offset: number }
 ): Array<{ start: number; end: number }> {
   const spans: Array<{ start: number; end: number }> = [];
-  let from = 0;
-  while (true) {
-    const index = text.indexOf(excerpt, from);
-    if (index === -1) break;
-    const span = sentenceSpan(text, index, index + excerpt.length);
+  // Round 37: find occurrences through the raw spans, not an exact
+  // indexOf: the stored excerpt is collapsed, so a raw spelling can
+  // hold extra whitespace ("9  AM to 5 PM") and an exact lookup
+  // misses it. The raw end binds the range, so a longer spelling
+  // still classifies on its full hours range.
+  for (const raw of collapsedExcerptSpans(text, excerpt)) {
+    const index = raw.start;
+    const span = sentenceSpan(text, index, raw.end);
     const sentence = text.slice(span.start, span.end);
     const offset = index - span.start;
     // Round 27 (item 1, Bugbot 6897gN): `context` carries the full
@@ -1197,14 +1200,14 @@ export function daySentenceSpans(
       dayQualifier,
       context === undefined
         ? undefined
-        : { fullText: context.fullText, offset: context.offset + span.start }
+        : { fullText: context.fullText, offset: context.offset + span.start },
+      raw.end - span.start
     );
     if ((bucket === "counts" && days.size > 0) || bucket === "bothDays" || bucket === "ambiguous") {
       if (!spans.some((seen) => seen.start === span.start && seen.end === span.end)) {
         spans.push(span);
       }
     }
-    from = index + excerpt.length;
   }
   return spans;
 }
@@ -1506,7 +1509,12 @@ function classifyDayOccurrence(
   index: number,
   excerpt: string,
   dayQualifier: string,
-  context?: { fullText: string; offset: number }
+  context: { fullText: string; offset: number } | undefined,
+  // Round 37: the end of the raw occurrence in `sentence`, required:
+  // the stored excerpt is collapsed, so a raw spelling can be longer
+  // than it ("9  AM to 5 PM"); binding to the excerpt length would
+  // cut the range short. Both callers supply the raw end.
+  occurrenceEnd: number
 ): { bucket: "counts" | "bothDays" | "ambiguous" | "none"; days: Set<string> } {
   const target = daySetForQualifier(dayQualifier);
   // Round 27 (item 1, Bugbot 6897gN): when `context` is given, the
@@ -1516,11 +1524,11 @@ function classifyDayOccurrence(
   // source, exactly as before.
   const { days, ambiguous, skipped } =
     context === undefined
-      ? bindRangeDays(sentence, index, index + excerpt.length)
+      ? bindRangeDays(sentence, index, occurrenceEnd)
       : bindRangeDays(
           context.fullText,
           context.offset + index,
-          context.offset + index + excerpt.length
+          context.offset + occurrenceEnd
         );
   if (skipped) {
     // Detection skips a range in a segment naming something other
@@ -1584,15 +1592,23 @@ export function daySegmentOccurrenceKinds(
   const counts: number[] = [];
   const bothDays: number[] = [];
   const ambiguous: number[] = [];
-  let from = 0;
-  while (true) {
-    const index = sentence.indexOf(excerpt, from);
-    if (index === -1) break;
-    const { bucket } = classifyDayOccurrence(sentence, index, excerpt, dayQualifier, context);
-    if (bucket === "counts") counts.push(index);
-    else if (bucket === "bothDays") bothDays.push(index);
-    else if (bucket === "ambiguous") ambiguous.push(index);
-    from = index + excerpt.length;
+  // Round 37: find occurrences through the raw spans, not an exact
+  // indexOf, so a whitespace-split spelling still classifies. The
+  // returned offsets are the raw starts, unchanged for exact
+  // matches; callers splice to the raw span end, not the excerpt
+  // length.
+  for (const raw of collapsedExcerptSpans(sentence, excerpt)) {
+    const { bucket } = classifyDayOccurrence(
+      sentence,
+      raw.start,
+      excerpt,
+      dayQualifier,
+      context,
+      raw.end
+    );
+    if (bucket === "counts") counts.push(raw.start);
+    else if (bucket === "bothDays") bothDays.push(raw.start);
+    else if (bucket === "ambiguous") ambiguous.push(raw.start);
   }
   return { counts, bothDays, ambiguous };
 }

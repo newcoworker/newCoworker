@@ -6031,4 +6031,373 @@ describe("knowledge-contradiction resolve", () => {
       }
     }
   });
+
+  it("rewrites a phone split by a line break when another section already holds the confirmed value", async () => {
+    // Round 37 (Bugbot PRRT_kwDOOKLE_c691lX7): the stored phone excerpt
+    // is collapsed ("480 555-0199") but the raw source breaks the
+    // number across a line, so the exact includes in resolve never
+    // finds it as a rewrite target. The Footer section already holds
+    // the confirmed value, so the old head takes the
+    // alreadyConfirmedEdit branch, resolves, and leaves the stale
+    // spelling live and quotable. The rewrite must replace the raw
+    // spelling and only then resolve.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "phone",
+      fact_label: "phone number",
+      kind: "phone",
+      values: [
+        {
+          displayValue: "480 555-0199",
+          displayValues: ["480 555-0199"],
+          normalized: "4805550199",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "480 555-0199", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "602-555-0100",
+          displayValues: ["602-555-0100"],
+          normalized: "6025550100",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "602-555-0100", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Contact\nCall us at 480\n555-0199.\n\n## Footer\nPhone 602-555-0100.";
+    harness.state.memoryDoc = "Phone is 602-555-0100.";
+    const result = await resolveConflict(BIZ, "conflict-1", "602-555-0100", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe(
+      "## Contact\nCall us at 602-555-0100.\n\n## Footer\nPhone 602-555-0100."
+    );
+    expect(harness.state.identityDoc).not.toContain("480\n555-0199");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites a phone split by a line break when it is the only section", async () => {
+    // Round 37 (Bugbot PRRT_kwDOOKLE_c691lX7): the alone case. On the
+    // old head the confirm fails safe and the conflict stays open,
+    // which is also wrong for the owner: it should rewrite.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "phone",
+      fact_label: "phone number",
+      kind: "phone",
+      values: [
+        {
+          displayValue: "480 555-0199",
+          displayValues: ["480 555-0199"],
+          normalized: "4805550199",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "480 555-0199", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "602-555-0100",
+          displayValues: ["602-555-0100"],
+          normalized: "6025550100",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "602-555-0100", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Contact\nCall us at 480\n555-0199.";
+    harness.state.memoryDoc = "Phone is 602-555-0100.";
+    const result = await resolveConflict(BIZ, "conflict-1", "602-555-0100", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("## Contact\nCall us at 602-555-0100.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites a phone with a double space when another section already holds the confirmed value", async () => {
+    // Round 37 (Bugbot PRRT_kwDOOKLE_c691lX7): same miss as the line
+    // break, with two spaces instead of a newline inside the number.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "phone",
+      fact_label: "phone number",
+      kind: "phone",
+      values: [
+        {
+          displayValue: "480 555-0199",
+          displayValues: ["480 555-0199"],
+          normalized: "4805550199",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "480 555-0199", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "602-555-0100",
+          displayValues: ["602-555-0100"],
+          normalized: "6025550100",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "602-555-0100", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Contact\nCall us at 480  555-0199.\n\n## Footer\nPhone 602-555-0100.";
+    harness.state.memoryDoc = "Phone is 602-555-0100.";
+    const result = await resolveConflict(BIZ, "conflict-1", "602-555-0100", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe(
+      "## Contact\nCall us at 602-555-0100.\n\n## Footer\nPhone 602-555-0100."
+    );
+    expect(harness.state.identityDoc).not.toContain("480  555-0199");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites a phone with a double space when it is the only section", async () => {
+    // Round 37 (Bugbot PRRT_kwDOOKLE_c691lX7): the alone case for the
+    // double-space spelling.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "phone",
+      fact_label: "phone number",
+      kind: "phone",
+      values: [
+        {
+          displayValue: "480 555-0199",
+          displayValues: ["480 555-0199"],
+          normalized: "4805550199",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "480 555-0199", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "602-555-0100",
+          displayValues: ["602-555-0100"],
+          normalized: "6025550100",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "602-555-0100", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Contact\nCall us at 480  555-0199.";
+    harness.state.memoryDoc = "Phone is 602-555-0100.";
+    const result = await resolveConflict(BIZ, "conflict-1", "602-555-0100", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("## Contact\nCall us at 602-555-0100.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites weekday hours with a double space when another section already holds the confirmed value", async () => {
+    // Round 37 (Bugbot PRRT_kwDOOKLE_c691lX7): the day-qualified path.
+    // The stored hours excerpt is collapsed ("9 AM to 5 PM") but the
+    // raw weekday sentence has two spaces, so the exact day-sentence
+    // lookup misses it and the old head takes the alreadyConfirmedEdit
+    // branch (the Contact section already states the confirmed hours)
+    // and resolves with the stale hours live. The rewrite must use
+    // the day-qualified raw spans and replace only the weekday
+    // sentence.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:weekday",
+      fact_label: "weekday hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9 AM to 5 PM",
+          displayValues: ["9 AM to 5 PM"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9 AM to 5 PM", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "8 AM to 6 PM",
+          displayValues: ["8 AM to 6 PM"],
+          normalized: "480-1080",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "8 AM to 6 PM", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Hours\nWeekdays 9  AM to 5 PM.\n\n## Contact\nWe answer 8 AM to 6 PM.";
+    harness.state.memoryDoc = "Open 8 AM to 6 PM.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8 AM to 6 PM", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe(
+      "## Hours\nWeekdays 8 AM to 6 PM.\n\n## Contact\nWe answer 8 AM to 6 PM."
+    );
+    expect(harness.state.identityDoc).not.toContain("9  AM to 5 PM");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites weekday hours with a double space when it is the only section", async () => {
+    // Round 37 (Bugbot PRRT_kwDOOKLE_c691lX7): the alone case for the
+    // day-qualified path. On the old head the confirm fails safe and
+    // the conflict stays open.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours:weekday",
+      fact_label: "weekday hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9 AM to 5 PM",
+          displayValues: ["9 AM to 5 PM"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9 AM to 5 PM", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "8 AM to 6 PM",
+          displayValues: ["8 AM to 6 PM"],
+          normalized: "480-1080",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "8 AM to 6 PM", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Hours\nWeekdays 9  AM to 5 PM.";
+    harness.state.memoryDoc = "Open 8 AM to 6 PM.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8 AM to 6 PM", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("## Hours\nWeekdays 8 AM to 6 PM.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites an address split by a line break when another section already holds the confirmed value", async () => {
+    // Round 37 (Bugbot PRRT_kwDOOKLE_c691lX7): same collapsed-excerpt
+    // miss for an address, with the confirmed address already in the
+    // Footer section.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "address",
+      fact_label: "street address",
+      kind: "address",
+      values: [
+        {
+          displayValue: "123 Main St",
+          displayValues: ["123 Main St"],
+          normalized: "123 main st",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "123 Main St", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "456 Oak Ave",
+          displayValues: ["456 Oak Ave"],
+          normalized: "456 oak ave",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "456 Oak Ave", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Contact\nOur office is at 123\nMain St, Tempe.\n\n## Footer\nVisit us at 456 Oak Ave.";
+    harness.state.memoryDoc = "The office moved to 456 Oak Ave.";
+    const result = await resolveConflict(BIZ, "conflict-1", "456 Oak Ave", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe(
+      "## Contact\nOur office is at 456 Oak Ave, Tempe.\n\n## Footer\nVisit us at 456 Oak Ave."
+    );
+    expect(harness.state.identityDoc).not.toContain("123\nMain St");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites an address split by a line break when it is the only section", async () => {
+    // Round 37 (Bugbot PRRT_kwDOOKLE_c691lX7): the alone case for the
+    // line-broken address.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "address",
+      fact_label: "street address",
+      kind: "address",
+      values: [
+        {
+          displayValue: "123 Main St",
+          displayValues: ["123 Main St"],
+          normalized: "123 main st",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "123 Main St", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "456 Oak Ave",
+          displayValues: ["456 Oak Ave"],
+          normalized: "456 oak ave",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "456 Oak Ave", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Contact\nOur office is at 123\nMain St, Tempe.";
+    harness.state.memoryDoc = "The office moved to 456 Oak Ave.";
+    const result = await resolveConflict(BIZ, "conflict-1", "456 Oak Ave", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("## Contact\nOur office is at 456 Oak Ave, Tempe.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("undoes a whitespace-split phone rewrite and restores the raw spelling", async () => {
+    // Round 37 (Bugbot PRRT_kwDOOKLE_c691lX7): the undo of the
+    // line-broken phone rewrite. The resolution stores the raw
+    // before text, so the undo puts the line-broken spelling back
+    // and re-opens the conflict.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "phone",
+      fact_label: "phone number",
+      kind: "phone",
+      values: [
+        {
+          displayValue: "480 555-0199",
+          displayValues: ["480 555-0199"],
+          normalized: "4805550199",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "480 555-0199", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "602-555-0100",
+          displayValues: ["602-555-0100"],
+          normalized: "6025550100",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "602-555-0100", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    const original = "## Contact\nCall us at 480\n555-0199.\n\n## Footer\nPhone 602-555-0100.";
+    harness.state.identityDoc = original;
+    harness.state.memoryDoc = "Phone is 602-555-0100.";
+    const result = await resolveConflict(BIZ, "conflict-1", "602-555-0100", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe(
+      "## Contact\nCall us at 602-555-0100.\n\n## Footer\nPhone 602-555-0100."
+    );
+    const resolution = harness.deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    expect(resolution.edits.filter((edit) => edit.status === "rewritten")).toHaveLength(1);
+    const resolvedRow: KnowledgeConflictRow = {
+      ...conflict,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...harness.deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe(original);
+    expect(harness.deps.reopen).toHaveBeenCalledWith("conflict-1");
+  });
 });
