@@ -789,6 +789,41 @@ describe("HQ inbox triage: the text a phone actually receives", () => {
     expect(out).not.toMatch(/\s{2}/);
   });
 
+  it("appends the invite start in the owner's timezone when the mail is an invite", () => {
+    // Nov 20 2026: the triage text said "Wednesday 25 Nov 2026" because it
+    // copied the invite's GMT+8 wall time. The scope now carries the
+    // converted time, and the alert ends with it.
+    expect(
+      renderAlert(
+        "s_notify_sales",
+        {
+          email_sender: "James (KYP Ads)",
+          email_gist: "Wants a strategy call."
+        },
+        { ...TRIGGER, invite_start_local: "Invite: Tue Nov 24, 9:00 AM MST" }
+      )
+    ).toBe(
+      "[AiFlow] Sales email from james@kypads.com James (KYP Ads). Subject: Introductions. " +
+        "Wants a strategy call. Invite: Tue Nov 24, 9:00 AM MST"
+    );
+  });
+
+  it("leaves no dangling Invite label when the mail is not an invite", () => {
+    // The var is absent from the scope for ordinary mail, so the template
+    // must collapse the whole fragment, label included, not leave "Invite:"
+    // stranded at the end of the text.
+    const out = renderAlert(
+      "s_notify_sales",
+      { email_sender: "James (KYP Ads)", email_gist: "Wants pricing." },
+      TRIGGER
+    );
+    expect(out).not.toContain("Invite");
+    expect(out).toBe(
+      "[AiFlow] Sales email from james@kypads.com James (KYP Ads). Subject: Introductions. " +
+        "Wants pricing."
+    );
+  });
+
   it("fits in one or two segments with a realistic payload", () => {
     // Operational SMS is metered per segment; an alert that routinely ran to
     // four parts would be a cost regression, not just an ugly one.
@@ -801,6 +836,28 @@ describe("HQ inbox triage: the text a phone actually receives", () => {
       { ...TRIGGER, subject: "Re: Introductions and next steps for the clinic rollout" }
     );
     expect(out.length).toBeLessThanOrEqual(306); // 2 GSM segments
+  });
+});
+
+describe("HQ inbox triage: invite times render in the owner's timezone", () => {
+  it("templates the invite start into every owner alert", () => {
+    // Nov 20 2026: the triage text copied the invite's GMT+8 wall time.
+    // Every arm must carry the converted time, not just sales.
+    expect(notifySteps.map((s) => s.id).sort()).toEqual([...NOTIFY_IDS].sort());
+    for (const step of notifySteps) {
+      expect(step.message, step.id).toContain("{{trigger.invite_start_local}}");
+    }
+  });
+
+  it("tells the gist extractor not to copy an invite's wall-clock time", () => {
+    // The converted time is the source of truth, so the gist must not
+    // restate the wrong one alongside it.
+    const gistStep = steps.find((s) =>
+      s.fields?.some((f) => f.name === "email_gist")
+    );
+    const gist = gistStep?.fields?.find((f) => f.name === "email_gist");
+    expect(gist?.description).toContain("do not copy its wall-clock date or time");
+    expect(gist?.description).toContain("rendered separately in the owner's time zone");
   });
 });
 

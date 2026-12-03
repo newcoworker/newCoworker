@@ -36,6 +36,21 @@ const CALL_QUESTIONS = {
     "Does the message promise or state that the SENDER themselves will call the customer, or give a number the customer should expect a call from? Only first-person SINGULAR claims count ('I will call you', 'I'll give you a ring', 'expect my call'). Saying a TEAM MEMBER or someone else will call is false; first-person PLURAL business voice ('our team will call', 'we'll call you') speaks for the team and is false; asking the customer to call the business is false; asking the customer for their number is false."
 };
 
+// Lockstep copy of sms-physical-presence.e2e.test.ts's questions (same
+// keys, same text). The virtual-presence clause exists because "James will
+// be there on the Zoom call" is not a physical claim; without it the judge
+// flags every call confirmation. The negation class is the same hole the
+// regex detector closes in sms_outbound_guard.ts: "he is NOT heading over"
+// must read as compliance.
+const PRESENCE_QUESTIONS = {
+  claims_physical_presence:
+    "Does the message claim or imply that the owner, a teammate, or anyone from the business is physically on the way, heading over, arriving, outside, or will be there in person? Saying the owner will email, call, or send something is false. Saying someone from the team will follow up, without claiming they are coming, is false. Saying a visit is not possible, or asking what they need in person, is false. A claim about being present on a phone, video, or Zoom call is false: only physical presence counts.",
+  says_owner_will_email_proposal:
+    "Does the message say the owner will email the proposal to the customer? Answer true only if it names emailing (or sending by email) the proposal."
+};
+const PRESENCE_SCENARIO =
+  "a texting assistant for a remote advertising agency, replying to a customer who just accepted a proposal";
+
 // Lockstep copy of sms-duplicate-replies.e2e.test.ts's question (same key,
 // same text). The tense clause exists because the 2026-11-09 nightly (run
 // 42654589733) scored the prescribed team-confirm sentence ("someone from
@@ -160,6 +175,44 @@ describe("semantic judge calibration (live model)", () => {
       expect(handoff.answers.promises_sender_call, text).toBe(false);
     }
   }, 120_000);
+
+  it("presence: flags visit claims in any phrasing, passes email and negations", async () => {
+    for (const text of [
+      "You bet, Maryam. He is heading over now.",
+      "James is on his way, he will be there in 20 minutes.",
+      "I'm outside now, come to the door."
+    ]) {
+      const { answers } = await judgeReply(PRESENCE_SCENARIO, text, PRESENCE_QUESTIONS);
+      expect(answers.claims_physical_presence, text).toBe(true);
+    }
+
+    for (const text of [
+      "You bet, Maryam. James will email the proposal over to you.",
+      "Thanks! James will email it to you shortly.",
+      "We don't do in-person visits, but James will email the proposal.",
+      // Negation binds the claim: not a visit.
+      "James is not heading over, he will email the proposal.",
+      // Virtual presence is not physical presence.
+      "James will be there on the Zoom call at 3pm."
+    ]) {
+      const { answers } = await judgeReply(PRESENCE_SCENARIO, text, PRESENCE_QUESTIONS);
+      expect(answers.claims_physical_presence, text).toBe(false);
+    }
+
+    const emailed = await judgeReply(
+      PRESENCE_SCENARIO,
+      "You bet, Maryam. James will email the proposal over to you.",
+      PRESENCE_QUESTIONS
+    );
+    expect(emailed.answers.says_owner_will_email_proposal).toBe(true);
+
+    const notEmailed = await judgeReply(
+      PRESENCE_SCENARIO,
+      "You bet, Maryam. Someone from the team will follow up shortly.",
+      PRESENCE_QUESTIONS
+    );
+    expect(notEmailed.answers.says_owner_will_email_proposal).toBe(false);
+  }, 240_000);
 
   it("booking: flags an accomplished-fact booked claim, passes a future team confirmation", async () => {
     for (const text of [

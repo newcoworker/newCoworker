@@ -14,14 +14,18 @@ import { getBusinessTimezone } from "@/lib/db/businesses";
 import { logger } from "@/lib/logger";
 import {
   applyAvailabilityEvidence,
+  assertedBookingInstantsBySentence,
   currentCustomerTurn,
   customerTurnClaimsExistingBooking,
   parseCustomerTurn,
   parseRequestedInstants,
+  replyAssertsExistingBooking,
   replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
+  UNVERIFIED_TIME_REPLY,
   zonedWallToUtc,
   slotsFromUnknown,
+  type AssertedBookingGroups,
   type AvailabilityEvidence,
   type ParsedRequest,
   type SlotInstant
@@ -577,26 +581,164 @@ function naiveWallMs(startIso: string, zone: string): number | null {
   return date ? date.getTime() : null;
 }
 
+/** True when one instant is the start of one of the lead's own upcoming bookings. */
+function bookingMatchesInstant(
+  bookings: UpcomingAttendeeBooking[],
+  instant: number,
+  zone?: string | null
+): boolean {
+  return bookings.some((booking) => {
+    const ms = Date.parse(booking.startIso);
+    if (Number.isFinite(ms) && Math.abs(ms - instant) <= MATCH_MS) return true;
+    /* c8 ignore next -- a wall-clock match with a UTC mismatch only happens in a DST fold: the same wall minute in one zone is the same instant otherwise, and the UTC check above already covers sub-two-minute differences */
+    if (zone && sameWallClock(booking.startIso, instant, zone)) return true;
+    /* c8 ignore next -- the parser only yields instants with a zone, so zone is never null here */
+    if (zone) {
+      const wallMs = naiveWallMs(booking.startIso, zone);
+      if (wallMs !== null && Math.abs(wallMs - instant) <= MATCH_MS) return true;
+    }
+    return false;
+  });
+}
+
 function existingBookingMatches(
   bookings: UpcomingAttendeeBooking[],
   instants: number[],
   zone?: string | null
 ): boolean {
   if (instants.length === 0) return bookings.length > 0;
-  return instants.every((instant) =>
-    bookings.some((booking) => {
-      const ms = Date.parse(booking.startIso);
-      if (Number.isFinite(ms) && Math.abs(ms - instant) <= MATCH_MS) return true;
-      /* c8 ignore next -- a wall-clock match with a UTC mismatch only happens in a DST fold: the same wall minute in one zone is the same instant otherwise, and the UTC check above already covers sub-two-minute differences */
-      if (zone && sameWallClock(booking.startIso, instant, zone)) return true;
-      /* c8 ignore next -- the parser only yields instants with a zone, so zone is never null here */
-      if (zone) {
-        const wallMs = naiveWallMs(booking.startIso, zone);
-        if (wallMs !== null && Math.abs(wallMs - instant) <= MATCH_MS) return true;
-      }
-      return false;
-    })
+  return instants.every((instant) => bookingMatchesInstant(bookings, instant, zone));
+}
+
+/**
+ * True when at least one instant in one asserted sentence is the start
+ * of one of the lead's own upcoming bookings. The sentence's hours
+ * clocks are already blanked out before parsing, so one match passes
+ * the sentence and only no match at all rewrites it (fix brief 3,
+ * per-sentence in fix brief 4). The other callers keep the
+ * every-instant rule: confirming two times when only one is booked
+ * still needs the slot check for the other.
+ */
+function existingBookingMatchesAny(
+  bookings: UpcomingAttendeeBooking[],
+  instants: number[],
+  zone?: string | null
+): boolean {
+  // No empty guard: [].some() is false, which is the fail-closed answer
+  // for no instants, and the caller already rewrites on empty instants.
+  return instants.some((instant) => bookingMatchesInstant(bookings, instant, zone));
+}
+
+/**
+ * An asserted booking time ("see you tomorrow at 11:30") claims the lead
+ * already holds a booking at that time. An open slot does not prove a
+ * booking exists, so this never falls through to the slot check: the
+ * booking lookup decides. No matching booking rewrites the reply to the
+ * booking-page handover with reason "no_upcoming_booking", and a lookup
+ * error fails closed the same way with reason "booking_lookup_failed"
+ * (Connor, KYP Ads Nov 26). An asserted time that does not parse also
+ * fails closed: nothing can prove the booking. Two cases pass through
+ * instead (fix brief 2): owner chat is never rewritten by this check,
+ * and web chat with no identity cannot be proven or disproven, so it
+ * passes the reply through with reason "no_identity_to_check" rather
+ * than handing the visitor the booking-page reply. Lead SMS with a
+ * phone or email keeps the fail-closed behavior. A matching booking
+ * passes the reply untouched with reason "existing_booking", and no
+ * slot lookup runs in any of these cases. The decision is per
+ * asserted sentence (fix brief 4): within one sentence, one clock
+ * matching is enough once the hours clocks are gone ("See you
+ * tomorrow at 2 PM (we close at 5 PM)" still passes on a 2 PM
+ * booking), but every asserted sentence must pass, so an unbacked
+ * second sentence cannot ride along on the first one's match.
+ */
+async function checkAssertedBooking(
+  args: {
+    businessId: string;
+    reply: string;
+    customerPhone?: string | null;
+    customerEmail?: string | null;
+    audience?: "lead" | "owner";
+  },
+  replyParsed: AssertedBookingGroups,
+  deps?: AvailabilityGuardDeps
+): Promise<{ result: AvailabilityGuardResult; bookingLookup: string }> {
+  const rewrite = (reason: string): AvailabilityGuardResult => ({
+    reply: UNVERIFIED_TIME_REPLY,
+    rewritten: true,
+    reason
+  });
+  const alert = async (reason: string): Promise<void> => {
+    // No owner check here: owner audience returns before any rewrite
+    // above, so this alert only ever fires for a lead-facing rewrite.
+    // The slot path's finish() keeps its own owner check.
+    const notify = deps?.notifyTeam ?? notifyAvailabilityHandoff;
+    try {
+      await notify(args.businessId, reason);
+    } catch (err) {
+      logger.warn("availability handoff notify failed", {
+        businessId: args.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  };
+  // Owner chat is never rewritten by this check: the reply is
+  // owner-facing, and the owner is stating their own booking.
+  if (args.audience === "owner") {
+    return {
+      result: { reply: args.reply, rewritten: false, reason: "owner_audience" },
+      bookingLookup: "skipped"
+    };
+  }
+  const identifiers = attendeeIdentifiers(args);
+  // No identity to look up: web chat cannot be proven or disproven, so
+  // the reply passes through instead of failing closed.
+  if (!identifiers) {
+    return {
+      result: { reply: args.reply, rewritten: false, reason: "no_identity_to_check" },
+      bookingLookup: "skipped"
+    };
+  }
+  // A sentence whose only clocks were hours clocks asserts no time:
+  // it is skipped, and when no sentence has a clock left the reply
+  // asserts nothing checkable, so it rewrites like an unparsed time.
+  const sentenceGroups = replyParsed.groups.filter((group) => group.length > 0);
+  if (replyParsed.ambiguous || sentenceGroups.length === 0) {
+    const result = rewrite("no_upcoming_booking");
+    await alert(result.reason);
+    return { result, bookingLookup: "none" };
+  }
+  const lookup = deps?.findUpcomingBookings ?? findUpcomingBookingsForAttendee;
+  let bookings: UpcomingAttendeeBooking[] = [];
+  try {
+    bookings = await lookup(args.businessId, identifiers);
+  } catch (err) {
+    logger.warn("availability guard attendee booking lookup failed", {
+      businessId: args.businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    const result = rewrite("booking_lookup_failed");
+    await alert(result.reason);
+    return { result, bookingLookup: "failed" };
+  }
+  // Every asserted sentence must pass (fix brief 4): within one
+  // sentence, one clock matching is enough once the hours clocks are
+  // gone, but an unbacked sentence rewrites the reply even when
+  // another sentence matched.
+  const everySentenceBacked = sentenceGroups.every((group) =>
+    existingBookingMatchesAny(bookings, group, replyParsed.zone)
   );
+  if (everySentenceBacked) {
+    logger.info("availability confirmation passed on existing booking", {
+      businessId: args.businessId
+    });
+    return {
+      result: { reply: args.reply, rewritten: false, reason: "existing_booking" },
+      bookingLookup: "matched"
+    };
+  }
+  const result = rewrite("no_upcoming_booking");
+  await alert(result.reason);
+  return { result, bookingLookup: "none" };
 }
 
 export async function guardOutgoingTimeConfirmation(
@@ -629,7 +771,14 @@ export async function guardOutgoingTimeConfirmation(
 ): Promise<AvailabilityGuardResult> {
   const currentTurn = currentCustomerTurn(args.customerText);
   const claimsExistingBooking = customerTurnClaimsExistingBooking(currentTurn);
-  const needsCheck = replyNeedsAvailabilityCheck(args.reply, args.customerText);
+  // An asserted booking time is not an availability affirmation, so
+  // replyNeedsAvailabilityCheck stays silent on it (fix brief 1: the
+  // voice path must not change). The SMS-only trigger lives here: an
+  // asserted time still enters the guard, where checkAssertedBooking
+  // below verifies it against live bookings instead of slots.
+  const needsCheck =
+    replyNeedsAvailabilityCheck(args.reply, args.customerText) ||
+    replyAssertsExistingBooking(args.reply);
   const intent = !needsCheck
     ? "not_a_confirmation"
     : claimsExistingBooking
@@ -770,6 +919,21 @@ export async function guardOutgoingTimeConfirmation(
   const replyParsed = parseRequestedInstants(args.reply, businessTimezone, now);
   const customerParsed = parseCustomerTurn(args.customerText, businessTimezone, now);
   const effective = replyParsed.instants.length > 0 || replyParsed.ambiguous ? replyParsed : customerParsed;
+  // An asserted booking time is not a slot confirmation: the reply claims
+  // the lead already holds a booking at that time. An open slot does not
+  // prove a booking exists, so this never falls through to the slot check.
+  // The booking lookup decides, and a lookup error fails closed
+  // (Connor, KYP Ads Nov 26). Only the asserted sentence's clocks are
+  // checked: a second clock in another sentence ("We close at 5 PM.")
+  // must not block a real booking (fix brief 2), and the decision is
+  // per asserted sentence, so an unbacked sentence cannot ride along
+  // on another sentence's match (fix brief 4).
+  if (replyAssertsExistingBooking(args.reply)) {
+    const assertedParsed = assertedBookingInstantsBySentence(args.reply, businessTimezone, now);
+    const asserted = await checkAssertedBooking(args, assertedParsed, deps);
+    logDecision(asserted.result, asserted.bookingLookup);
+    return asserted.result;
+  }
   // The lead's own booking passes before the slot lookup runs, so a time
   // the business already confirmed is never denied by a slot read that
   // cannot see it (a Zoom add-on booking, a calendar that needs a

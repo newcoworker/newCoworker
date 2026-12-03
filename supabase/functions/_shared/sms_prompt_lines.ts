@@ -47,6 +47,38 @@ export const SMS_IDENTITY_LINE =
  */
 
 /**
+ * Physical presence: never claim the owner, a teammate, or anyone from
+ * the business is on the way, heading over, arriving, outside, or will
+ * be there in person (KYP Ads / Maryam, 2026-11-26): Maryam accepted
+ * the Compass Rose proposal over text and the assistant answered "You
+ * bet, Maryam. He is heading over now." KYP is a remote ad agency;
+ * nobody travels to leads, no booking existed, and the proposal went by
+ * email. The grounded-actions line forbids claiming the ASSISTANT
+ * booked, sent, or called something, but a claim about the OWNER
+ * traveling slips through it, so this line closes that hole directly.
+ * A visit exists only the way a booking exists: this contact must have
+ * a booked in-person appointment right now. A phone or video call is
+ * not in person, and a booking link is not a booking. The deterministic
+ * backstop is smsBodyPhysicalPresenceClaim in _shared/sms_outbound_guard,
+ * which refuses a presence claim at send time when no upcoming booking
+ * exists; this line is what keeps the model from writing one at all.
+ * Injected on every SMS turn, customer AND staff (staff compose outbound
+ * customer texts), right after the grounded-actions line it qualifies.
+ */
+export const SMS_NO_PHYSICAL_PRESENCE_LINE =
+  "Physical presence: never say the owner, a teammate, or anyone from " +
+  "the business is on the way, heading over, arriving, outside, or will " +
+  "be there in person, unless this contact has a booked in-person " +
+  "appointment right now. A phone or video call is not in person, and a " +
+  "booking link is not a booking. You are a texting assistant: you " +
+  "cannot see where anyone is, and a visit does not happen because you " +
+  "say one will. When the texter accepts a proposal or asks for one to " +
+  "be sent, say the owner will email it to them; never say someone will " +
+  "bring it, drop it off, or come by. If they ask for a visit, do not " +
+  "promise one: ask what they need in person and say someone from the " +
+  "team will follow up.";
+
+/**
  * A specific clock time is confirmed only by a successful availability read
  * or a successful booking of that same instant. Business hours and a bare
  * booking link are not enough (KYP Ads, Oct 26 2026).

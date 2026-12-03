@@ -289,6 +289,12 @@ export const TRIGGER_SCOPE_KEYS = [
   // Compact prior-thread context (relationship line plus recent messages on
   // the same thread), emitted by emailTriggerScope when the poller found any.
   "thread_context",
+  // A calendar invite's start, rendered in the business timezone
+  // ("Invite: Tue Nov 24, 9:00 AM MST"), emitted by emailTriggerScope when
+  // the mail is an invite and the business zone is known. Omitted otherwise,
+  // so a flow templating it renders nothing for ordinary mail. Nov 20 2026:
+  // the triage text copied the invite's GMT+8 wall time.
+  "invite_start_local",
   // The prospect an introducer put on To/Cc, split so a send step can use
   // them: `to` takes one address, `cc` takes the rest.
   "others_to",
