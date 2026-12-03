@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   findDuplicateEmailGroups,
+  loadDuplicateReportRows,
   parseReportSince,
   type DuplicateReportRow
 } from "@/lib/contacts/import-duplicates";
@@ -183,5 +184,81 @@ describe("findDuplicateEmailGroups", () => {
       SINCE
     );
     expect(groups).toHaveLength(0);
+  });
+});
+
+/**
+ * The report's row loading (Bugbot round 3, item 3): the --since fetch
+ * alone never returns an old placeholder, so the placeholder-plus-phone
+ * pair is dropped before grouping. The loader also fetches email-keyed
+ * placeholders regardless of date. Same scripted-builder approach as
+ * tests/phone-mismatches.test.ts: every Supabase call consumes the next
+ * scripted result in call order.
+ */
+type Scripted = { data?: unknown; error?: unknown };
+
+function makeReportDb(results: Scripted[]) {
+  let idx = 0;
+  const next = () => results[idx++] ?? { data: null, error: null };
+  const from = () => {
+    const builder: Record<string, unknown> = {};
+    for (const m of ["select", "or", "order", "range", "eq", "like"]) {
+      builder[m] = (..._args: unknown[]) => builder;
+    }
+    builder["then"] = (resolve: (v: unknown) => unknown) => Promise.resolve(next()).then(resolve);
+    return builder;
+  };
+  return { db: { from } as never };
+}
+
+describe("loadDuplicateReportRows", () => {
+  it("includes an old placeholder next to a phone contact changed today (Bugbot round 3, item 3)", async () => {
+    const today = "2026-11-23T00:00:00.000Z";
+    const phone = row({
+      customer_e164: "+16025551234",
+      created_at: "2026-10-01T10:00:00.000Z",
+      updated_at: "2026-11-23T09:00:00.000Z"
+    });
+    const placeholder = row({
+      id: "id-placeholder",
+      customer_e164: "email:jane@example.com",
+      created_at: "2026-10-15T10:00:00.000Z",
+      updated_at: "2026-10-15T10:00:00.000Z"
+    });
+    const { db } = makeReportDb([
+      { data: [phone], error: null }, // changed-since page
+      { data: [placeholder], error: null } // placeholders page
+    ]);
+    const { rows, changedCount } = await loadDuplicateReportRows(db, BIZ, today);
+    expect(changedCount).toBe(1);
+    expect(rows).toHaveLength(2);
+    const groups = findDuplicateEmailGroups(rows, today);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.hasPlaceholder).toBe(true);
+    expect(groups[0]?.rows.map((r) => r.customer_e164).sort()).toEqual([
+      "+16025551234",
+      "email:jane@example.com"
+    ]);
+  });
+
+  it("dedupes a placeholder that also changed since --since", async () => {
+    const today = "2026-11-23T00:00:00.000Z";
+    const placeholder = row({
+      id: "id-placeholder",
+      customer_e164: "email:jane@example.com",
+      created_at: "2026-11-23T08:00:00.000Z",
+      updated_at: "2026-11-23T08:00:00.000Z"
+    });
+    const phone = row({
+      customer_e164: "+16025551234",
+      created_at: "2026-11-23T09:00:00.000Z"
+    });
+    const { db } = makeReportDb([
+      { data: [placeholder, phone], error: null }, // changed-since page
+      { data: [placeholder], error: null } // placeholders page (same row again)
+    ]);
+    const { rows, changedCount } = await loadDuplicateReportRows(db, BIZ, today);
+    expect(changedCount).toBe(2);
+    expect(rows).toHaveLength(2);
   });
 });

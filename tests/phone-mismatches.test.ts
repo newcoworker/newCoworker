@@ -49,6 +49,7 @@ function makeDb(results: Scripted[]) {
       "eq",
       "or",
       "ilike",
+      "in",
       "limit",
       "neq",
       "order"
@@ -88,6 +89,48 @@ function optOutAbsent() {
   return { data: false, error: null };
 }
 
+/** One empty linked-rows capture per re-point table (no rows to carry). */
+function emptyCaptures() {
+  return Array.from({ length: 8 }, () => ({ data: [], error: null }));
+}
+
+/** One error-free re-point update per re-point table. */
+function repointOks() {
+  return Array.from({ length: 8 }, () => ({ error: null }));
+}
+
+/** Linked rows to re-point, one per table, in re-point order. */
+function captureWithRows() {
+  return [
+    { data: [{ id: "deal-1" }], error: null }, // deals
+    { data: [{ id: "note-1" }, { id: "note-2" }], error: null }, // contact_notes
+    { data: [{ id: "todo-1" }], error: null }, // todos
+    { data: [{ id: "zoom-1" }], error: null }, // zoom_transcript_imports
+    { data: [{ id: "row-1" }], error: null }, // custom_table_rows
+    { data: [{ id: "prospect-1" }], error: null }, // outreach_prospects
+    { data: [{ id: "recip-1" }], error: null }, // email_campaign_recipients
+    { data: [{ id: "link-1" }], error: null } // email_campaign_links
+  ];
+}
+
+const CARRY_ROW = {
+  ...CONTACT_ROW,
+  tags: ["vip", "sms-only"],
+  owner_employee_id: "employee-1",
+  birthday: "1990-05-04",
+  sms_reply_mode: "suppress",
+  preferred_language: "es",
+  language_source: "owner_set",
+  lead_source: "referral",
+  never_auto_follow_up: true,
+  do_not_contact: true,
+  do_not_contact_at: "2026-11-20T00:00:00Z",
+  do_not_contact_reason: "asked not to be contacted",
+  do_not_contact_quote: "stop calling me",
+  do_not_contact_source: "voice_call",
+  do_not_contact_source_id: "call-1"
+};
+
 describe("applyMismatchNumber", () => {
   it("rekeys onto the imported number keeping history (bare row + merge, old number becomes alias)", async () => {
     const { db, log, rpcCalls } = makeDb([
@@ -96,6 +139,7 @@ describe("applyMismatchNumber", () => {
       dncAbsent(), // do-not-contact read
       { data: null, error: null }, // no other contact owns the number
       { data: [{ id: "bare-1" }], error: null }, // bare temp row insert
+      ...emptyCaptures(), // no linked rows to re-point
       { data: { id: "contact-1", customer_e164: IMPORTED }, error: null }, // merge rpc
       { error: null } // carry remaining mismatches to the survivor
     ]);
@@ -112,6 +156,73 @@ describe("applyMismatchNumber", () => {
     expect(updates[updates.length - 1]?.args[0]).toEqual({
       imported_phone_mismatches: [OTHER]
     });
+  });
+
+  it("carries tags, owner, birthday, reply mode, language, lead source, never_auto_follow_up, and DNC flags to the survivor, and re-points linked rows (Bugbot round 3, item 1)", async () => {
+    const { db, log } = makeDb([
+      loadResult(CARRY_ROW), // load contact, with carry-over fields set
+      optOutAbsent(), // sms_is_opted_out
+      dncAbsent(), // do-not-contact read on the imported number
+      { data: null, error: null }, // no other contact owns the number
+      { data: [{ id: "bare-1" }], error: null }, // bare temp row insert
+      ...captureWithRows(), // linked rows to re-point
+      { data: { id: "contact-1", customer_e164: IMPORTED }, error: null }, // merge rpc
+      { error: null }, // carry fields + remaining mismatches to the survivor
+      ...repointOks() // re-point the linked rows to the survivor
+    ]);
+    const result = await applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED);
+    expect(result.newE164).toBe(IMPORTED);
+    expect(result.remaining).toEqual([OTHER]);
+    // The survivor keeps the old profile's fields (the merge RPC does not
+    // copy these; the bare row has only defaults).
+    const updates = log.flatMap((t) => t.calls).filter((c) => c.name === "update");
+    const carry = updates.find(
+      (c) =>
+        (c.args[0] as Record<string, unknown>).imported_phone_mismatches !== undefined
+    );
+    expect(carry?.args[0]).toEqual({
+      tags: ["vip", "sms-only"],
+      owner_employee_id: "employee-1",
+      birthday: "1990-05-04",
+      sms_reply_mode: "suppress",
+      preferred_language: "es",
+      language_source: "owner_set",
+      lead_source: "referral",
+      never_auto_follow_up: true,
+      do_not_contact: true,
+      do_not_contact_at: "2026-11-20T00:00:00Z",
+      do_not_contact_reason: "asked not to be contacted",
+      do_not_contact_quote: "stop calling me",
+      do_not_contact_source: "voice_call",
+      do_not_contact_source_id: "call-1",
+      imported_phone_mismatches: [OTHER]
+    });
+    // Every linked row lands on the survivor (the merge deletes the old
+    // row, and the FKs would SET NULL without the re-point).
+    const repointed = new Map<string, unknown[]>();
+    for (const entry of log) {
+      for (const call of entry.calls) {
+        if (call.name === "in") repointed.set(entry.table, call.args);
+      }
+    }
+    expect([...repointed.keys()].sort()).toEqual(
+      [
+        "contact_notes",
+        "custom_table_rows",
+        "deals",
+        "email_campaign_links",
+        "email_campaign_recipients",
+        "outreach_prospects",
+        "todos",
+        "zoom_transcript_imports"
+      ].sort()
+    );
+    expect(repointed.get("contact_notes")).toEqual(["id", ["note-1", "note-2"]]);
+    expect(repointed.get("deals")).toEqual(["id", ["deal-1"]]);
+    const repointUpdates = updates.filter(
+      (c) => (c.args[0] as Record<string, unknown>).contact_id === "contact-1"
+    );
+    expect(repointUpdates).toHaveLength(8);
   });
 
   it("refuses when the number is opted out, and performs no rekey", async () => {
@@ -222,6 +333,7 @@ describe("applyMismatchNumber", () => {
       dncAbsent(),
       { data: null, error: null },
       { data: [{ id: "bare-1" }], error: null },
+      ...emptyCaptures(), // no linked rows to re-point
       { data: null, error: { message: "merge failed" } }, // merge rpc
       { error: null } // bare row cleanup delete
     ]);
@@ -295,6 +407,7 @@ describe("applyMismatchNumber", () => {
       dncAbsent(),
       { data: null, error: null },
       { data: [{ id: "bare-1" }], error: null },
+      ...emptyCaptures(), // no linked rows to re-point
       { data: { id: "contact-1", customer_e164: IMPORTED }, error: null },
       { data: null, error: { message: "carry down" } }
     ]);
@@ -334,6 +447,7 @@ describe("applyMismatchNumber", () => {
       dncAbsent(),
       { data: null, error: null },
       { data: [{ id: "bare-1" }], error: null },
+      ...emptyCaptures(), // no linked rows to re-point
       { data: { id: "contact-1", customer_e164: IMPORTED }, error: null },
       { error: null }
     ]);
@@ -357,6 +471,7 @@ describe("addMismatchAsAlias", () => {
   it("adds the number as an alias without rekeying, and clears it from review", async () => {
     const { db, log, rpcCalls } = makeDb([
       loadResult(),
+      { data: null, error: null }, // no other contact owns the number
       { error: null } // alias + mismatches update
     ]);
     const result = await addMismatchAsAlias(db, BIZ, ESTABLISHED, IMPORTED);
@@ -370,9 +485,32 @@ describe("addMismatchAsAlias", () => {
     });
   });
 
+  it("refuses already_exists when another contact owns the number as a primary, and leaves it on the review list (Bugbot round 3, item 2)", async () => {
+    const { db, log } = makeDb([
+      loadResult(),
+      { data: { id: "contact-2" }, error: null } // owned by someone else
+    ]);
+    await expect(addMismatchAsAlias(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toMatchObject({
+      reason: "already_exists"
+    });
+    expect(log.flatMap((t) => t.calls).some((c) => c.name === "update")).toBe(false);
+  });
+
+  it("refuses already_exists when another contact owns the number as an alias, and leaves it on the review list (Bugbot round 3, item 2)", async () => {
+    const { db, log } = makeDb([
+      loadResult(),
+      { data: { id: "contact-2" }, error: null } // another contact's alias
+    ]);
+    await expect(addMismatchAsAlias(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toMatchObject({
+      reason: "already_exists"
+    });
+    expect(log.flatMap((t) => t.calls).some((c) => c.name === "update")).toBe(false);
+  });
+
   it("does not duplicate an alias that is already on the profile", async () => {
     const { db, log } = makeDb([
       loadResult({ ...CONTACT_ROW, alias_e164s: [IMPORTED] }),
+      { data: { id: "contact-1" }, error: null }, // this contact itself owns it
       { error: null }
     ]);
     const result = await addMismatchAsAlias(db, BIZ, ESTABLISHED, IMPORTED);
@@ -384,6 +522,7 @@ describe("addMismatchAsAlias", () => {
   it("throws when the alias update errors", async () => {
     const { db } = makeDb([
       loadResult(),
+      { data: null, error: null }, // no other contact owns the number
       { data: null, error: { message: "alias update down" } }
     ]);
     await expect(addMismatchAsAlias(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
