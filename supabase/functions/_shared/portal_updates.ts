@@ -1431,7 +1431,7 @@ export async function applyPortalTagChange(
 /** One processed row, for the sweep summary and the owner alert. */
 export type PortalProcessResult =
   | { outcome: "posted"; rowId: string; businessId: string; partner: PortalPartner; tagError?: string }
-  | { outcome: "skipped"; rowId: string; businessId: string; reason: string }
+  | { outcome: "skipped"; rowId: string; businessId: string; reason: string; tagError?: string }
   | {
       outcome: "failed";
       rowId: string;
@@ -1512,7 +1512,26 @@ export async function processPortalUpdate(
   deps: PortalSweepDeps
 ): Promise<PortalProcessResult> {
   const nowIso = isoNow(deps.nowMs);
-  const skip = async (reason: string): Promise<PortalProcessResult> => {
+  const skip = async (
+    reason: string,
+    contact?: PortalContact | null
+  ): Promise<PortalProcessResult> => {
+    // Tags first, when a contact was resolved: the sweep is the only path
+    // that adds Nurture and drops Needs Follow Up, so a skipped post must
+    // still carry the transition. A missing contact cannot be tagged, and
+    // a tag failure never blocks the skip.
+    let tagError: string | undefined;
+    if (contact) {
+      const tagResult = await applyPortalTagChange(supabase, {
+        businessId: row.business_id,
+        contact,
+        flowId: row.flow_id,
+        runId: row.run_id,
+        state: row.state,
+        nowMs: deps.nowMs
+      });
+      tagError = tagResult.applied ? undefined : tagResult.reason;
+    }
     await updatePortalRow(supabase, row.id, {
       status: "skipped",
       last_error: reason,
@@ -1531,18 +1550,24 @@ export async function processPortalUpdate(
         reason
       }
     });
-    return { outcome: "skipped", rowId: row.id, businessId: row.business_id, reason };
+    return {
+      outcome: "skipped",
+      rowId: row.id,
+      businessId: row.business_id,
+      reason,
+      ...(tagError ? { tagError } : {})
+    };
   };
 
   const resolved = await resolvePortalLink(supabase, row);
-  if ("skipReason" in resolved) return skip(resolved.skipReason);
+  if ("skipReason" in resolved) return skip(resolved.skipReason, resolved.contact);
   const { contact, link } = resolved;
 
   // A ReferralExchange row must point at a ReferralExchange page. A
   // Clever URL saved under the RE label (mislabeled intake step) would
   // otherwise get RE actions posted to the wrong portal.
   if (link.partner === "referral_exchange" && !isReferralExchangeLeadUrl(link.leadUrl)) {
-    return skip("host_mismatch");
+    return skip("host_mismatch", contact);
   }
 
   const plan = planPortalUpdate({
@@ -1555,7 +1580,7 @@ export async function processPortalUpdate(
     conversionKind: row.conversion_kind ?? undefined,
     stopTag: row.stop_tag ?? undefined
   });
-  if (!plan.supported) return skip(plan.reason);
+  if (!plan.supported) return skip(plan.reason, contact);
 
   if (row.dry_run) {
     await updatePortalRow(supabase, row.id, {
@@ -1883,6 +1908,13 @@ export async function runPortalUpdateSweep(
             businessId: row.business_id,
             reason: outcome.reason
           });
+          if (outcome.tagError) {
+            result.tagErrors.push({
+              rowId: row.id,
+              businessId: row.business_id,
+              reason: outcome.tagError
+            });
+          }
         } else {
           result.failed.push({
             rowId: row.id,

@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import {
-  loadPortalUpdatesDigest,
-  PORTAL_UPDATES_DIGEST_PAGE_SIZE
-} from "@/lib/portal-updates/digest";
+import { loadPortalUpdatesDigest } from "@/lib/portal-updates/digest";
 
 type Row = Record<string, unknown>;
 
@@ -158,7 +155,7 @@ describe("loadPortalUpdatesDigest", () => {
     ];
     const { db } = makeDigestDb([...posted, ...actionable]);
     const out = await loadPortalUpdatesDigest(db as never, BIZ);
-    expect(out.rows).toHaveLength(PORTAL_UPDATES_DIGEST_PAGE_SIZE);
+    expect(out.rows).toHaveLength(100);
     expect(out.rows.slice(0, 3).map((r) => r.id)).toEqual(["failed-1", "failed-2", "pending-1"]);
     expect(out.rows.slice(3).every((r) => r.status === "posted")).toBe(true);
     expect(out.counts).toEqual({
@@ -178,7 +175,7 @@ describe("loadPortalUpdatesDigest", () => {
     const { db, calls } = makeDigestDb(pending);
     const out = await loadPortalUpdatesDigest(db as never, BIZ);
     expect(out.counts.pending).toBe(120);
-    expect(out.rows).toHaveLength(PORTAL_UPDATES_DIGEST_PAGE_SIZE);
+    expect(out.rows).toHaveLength(100);
     // A full actionable page means no fill query ran.
     const limits = calls.filter((c) => c.name === "limit").map((c) => c.args[0]);
     expect(limits).toEqual([100]);
@@ -252,14 +249,16 @@ describe("loadPortalUpdatesDigest", () => {
     ]);
   });
 
-  it("treats a non-array row payload as no rows", async () => {
+  it("treats a non-array row payload as no rows for that fetch", async () => {
     const rows = [row("posted-1", "posted", "2026-11-20T00:00:00.000Z")];
     const { db } = makeDigestDb(rows, {
       nonArrayDataFor: ["pending", "processing", "failed", "skipped"]
     });
     const out = await loadPortalUpdatesDigest(db as never, BIZ);
     expect(out.counts.posted).toBe(1);
-    expect(out.rows).toEqual([]);
+    // The actionable fetch contributed nothing (its payload was not an
+    // array), so the table fills with the settled rows instead.
+    expect(out.rows.map((r) => r.id)).toEqual(["posted-1"]);
   });
 
   it("asks for head counts, not row payloads, for the per-status counts", async () => {

@@ -1132,6 +1132,8 @@ describe("processPortalUpdate", () => {
       { data: contactRow() },
       { data: contactRow() },
       { data: [] },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
       { data: null, error: null }
     ]);
     expect(await processPortalUpdate(noLink.db, updateRow(), deps)).toEqual({
@@ -1147,6 +1149,8 @@ describe("processPortalUpdate", () => {
       { data: contactRow() },
       { data: contactRow() },
       { data: [linkRow(), linkRow({ partner: "homelight" })] },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
       { data: null, error: null }
     ]);
     expect(await processPortalUpdate(ambiguous.db, updateRow(), deps)).toEqual({
@@ -1158,6 +1162,8 @@ describe("processPortalUpdate", () => {
     const unsupported = makeDb([
       { data: contactRow() },
       { data: linkRow({ partner: "homelight" }) },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
       { data: null, error: null }
     ]);
     expect(
@@ -1176,6 +1182,8 @@ describe("processPortalUpdate", () => {
       { data: contactRow() },
       { data: contactRow() },
       { data: [linkRow()] },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
       { data: null, error: null }
     ]);
     expect(
@@ -1196,6 +1204,8 @@ describe("processPortalUpdate", () => {
     const byId = makeDb([
       { data: contactRow() },
       { data: linkRow({ lead_url: "   " }) },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
       { data: null, error: null }
     ]);
     // Partner set on the row: contact by id, then the link read.
@@ -1212,6 +1222,8 @@ describe("processPortalUpdate", () => {
     const { db } = makeDb([
       { data: contactRow() },
       { data: linkRow({ lead_url: "https://www.clever.com/leads/9", external_id: "9" }) },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
       { data: null, error: null }
     ]);
     const row = updateRow({ partner: "referral_exchange" });
@@ -1332,6 +1344,30 @@ describe("processPortalUpdate", () => {
     });
     expect(applyGoalEvent).not.toHaveBeenCalled();
     expect(enqueueContactEventRuns).not.toHaveBeenCalled();
+  });
+
+  it("still skips when the tag change fails, and reports the tag error", async () => {
+    staffNumberCheck.mockResolvedValueOnce({ staff: true, readFailed: false });
+    const { db, calls } = makeDb([
+      { data: contactRow() },
+      { data: contactRow() },
+      { data: [] },
+      { data: null, error: null }
+    ]);
+    const out = await processPortalUpdate(db, updateRow(), deps);
+    expect(out).toEqual({
+      outcome: "skipped",
+      rowId: updateRow().id,
+      businessId: BIZ,
+      reason: "missing_link",
+      tagError: "staff_contact_protected"
+    });
+    // The tag failure never blocks the skip: the row still lands skipped,
+    // and no tag write was attempted for the protected contact.
+    const portalUpdate = calls.filter((c) => c.table === "portal_updates" && c.name === "update");
+    expect(portalUpdate).toHaveLength(1);
+    expect(portalUpdate[0].args[0]).toMatchObject({ status: "skipped" });
+    expect(applyGoalEvent).not.toHaveBeenCalled();
   });
 
   it("names the custom stop tag in the posted note", async () => {
@@ -2169,6 +2205,8 @@ describe("portal updates coverage", () => {
     const { db } = makeDb([
       { data: contactRow() },
       { data: null, error: { message: "boom" } },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
       { data: null, error: null }
     ]);
     const row = updateRow({ contact_id: CONTACT_ID, partner: "referral_exchange" });
@@ -2237,6 +2275,8 @@ describe("portal updates coverage", () => {
       { data: contactRow() },
       { data: contactRow() },
       { data: [linkRow({ lead_url: "   " })] },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
       { data: null, error: null }
     ]);
     expect(await processPortalUpdate(db, updateRow(), processDeps)).toEqual({
@@ -2353,6 +2393,28 @@ describe("portal updates coverage", () => {
     ]);
     const out = await runPortalUpdateSweep(db, processDeps);
     expect(out.posted).toBe(1);
+    expect(out.tagErrors).toEqual([
+      { rowId: row.id, businessId: BIZ, reason: "staff_contact_protected" }
+    ]);
+  });
+
+  it("counts a skipped row with a tag error in the sweep summary", async () => {
+    staffNumberCheck.mockResolvedValueOnce({ staff: true, readFailed: false });
+    const row = updateRow();
+    const { db } = makeDb([
+      { data: [{ business_id: BIZ }] },
+      { data: [] },
+      { data: [row] },
+      { data: [row] },
+      { data: contactRow() },
+      { data: contactRow() },
+      { data: [] },
+      { data: null, error: null }
+    ]);
+    const out = await runPortalUpdateSweep(db, processDeps);
+    expect(out.skipped).toEqual([
+      { rowId: row.id, businessId: BIZ, reason: "missing_link" }
+    ]);
     expect(out.tagErrors).toEqual([
       { rowId: row.id, businessId: BIZ, reason: "staff_contact_protected" }
     ]);
