@@ -251,14 +251,18 @@ const NOT_THE_RIGHT_PERSON_WRONG_NUMBER_CLAIMS: RegExp[] = [
 
 /**
  * The whole short turn is the claim, allowing leading filler ("sorry",
- * "oh sorry", "oh", "no", "um", "hi") with the usual punctuation, as
- * the wrong-person arm already does for "sorry, wrong person".
- * "Sorry, not the right person." flags; "Sorry, not the right person,
- * you have to call Ray." does not, because the turn does not end at
- * the claim.
+ * "oh", "no", "um", "hi") with the usual punctuation, as the wrong-person
+ * arm already does for "sorry, wrong person". "Oh sorry" is covered as
+ * two fillers ("oh" then "sorry"); it is NOT a separate alternative,
+ * because a repeated group whose alternatives overlap ("oh sorry" vs
+ * "oh") backtracks exponentially on repeated filler (CodeQL js/redos).
+ * The remaining alternatives share no prefix, so each filler position
+ * has exactly one way to match. "Sorry, not the right person." flags;
+ * "Sorry, not the right person, you have to call Ray." does not,
+ * because the turn does not end at the claim.
  */
 const NOT_THE_RIGHT_PERSON_WHOLE_TURN =
-  /^(?:(?:sorry|oh sorry|oh|no|um|hi)[.,!?\s]+)*not the right person$/;
+  /^(?:(?:sorry|oh|no|um|hi)[.,!?\s]+)*not the right person$/;
 
 /**
  * True when a "not the right person" match is the caller saying the call
