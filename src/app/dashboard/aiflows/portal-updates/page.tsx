@@ -3,6 +3,7 @@ import { getTranslations } from "next-intl/server";
 import { resolveActiveBusinessIdForAction } from "@/lib/dashboard/active-business";
 import Link from "next/link";
 import { getAuthUser } from "@/lib/auth";
+import { loadPortalUpdatesDigest } from "@/lib/portal-updates/digest";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { Card } from "@/components/ui/Card";
 
@@ -31,28 +32,21 @@ export default async function PortalUpdatesPage() {
     .limit(1);
   const businessId = businesses?.[0]?.id ?? null;
 
-  const [flagRow, rowsResult] = businessId
+  const [flagRow, digest] = businessId
     ? await Promise.all([
         db
           .from("business_configs")
           .select("portal_status_writeback_enabled")
           .eq("business_id", businessId)
           .maybeSingle(),
-        db
-          .from("portal_updates")
-          .select(
-            "id, state, partner, reason, conversion_kind, reached, first_name, next_touch_at, status, attempts, last_error, screenshot_path, dry_run, created_at"
-          )
-          .eq("business_id", businessId)
-          .order("created_at", { ascending: false })
-          .limit(100)
+        loadPortalUpdatesDigest(db, businessId)
       ])
-    : [null, { data: null as unknown }];
+    : [null, { counts: { posted: 0, pending: 0, skipped: 0, failed: 0, dryRun: 0, superseded: 0 }, rows: [] }];
 
   const enabled =
     (flagRow?.data as { portal_status_writeback_enabled?: unknown } | null)
       ?.portal_status_writeback_enabled === true;
-  const rows = ((rowsResult?.data ?? []) as Array<Record<string, unknown>>).map((r) => ({
+  const rows = (digest.rows as Array<Record<string, unknown>>).map((r) => ({
     id: String(r.id ?? ""),
     state: String(r.state ?? ""),
     partner: r.partner === null || r.partner === undefined ? "-" : String(r.partner),
@@ -78,14 +72,7 @@ export default async function PortalUpdatesPage() {
     dryRun: r.dry_run === true,
     createdAt: String(r.created_at ?? "")
   }));
-  const counts = {
-    posted: rows.filter((r) => r.status === "posted").length,
-    pending: rows.filter((r) => r.status === "pending" || r.status === "processing").length,
-    skipped: rows.filter((r) => r.status === "skipped").length,
-    failed: rows.filter((r) => r.status === "failed").length,
-    dryRun: rows.filter((r) => r.status === "dry_run").length,
-    superseded: rows.filter((r) => r.status === "superseded").length
-  };
+  const counts = digest.counts;
 
   return (
     <div className="max-w-4xl space-y-8">

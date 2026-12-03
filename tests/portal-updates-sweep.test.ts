@@ -1224,6 +1224,116 @@ describe("processPortalUpdate", () => {
     });
   });
 
+  it("applies the tag plan before skipping a missing link", async () => {
+    const { db, calls } = makeDb([
+      { data: contactRow() },
+      { data: contactRow() },
+      { data: [] },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    const out = await processPortalUpdate(db, updateRow(), deps);
+    expect(out).toEqual({
+      outcome: "skipped",
+      rowId: updateRow().id,
+      businessId: BIZ,
+      reason: "missing_link"
+    });
+    // Tags first: Nurture added and Needs Follow Up dropped, before the
+    // skip is written. The sweep is the only path that carries the
+    // transition, so a skipped post must still tag the contact.
+    expect(applyGoalEvent).toHaveBeenCalledTimes(1);
+    expect(enqueueContactEventRuns).toHaveBeenCalledTimes(2);
+    const contactUpdate = calls.filter((c) => c.table === "contacts" && c.name === "update");
+    expect(contactUpdate).toHaveLength(1);
+    expect(contactUpdate[0].args[0]).toMatchObject({ tags: ["Nurture"] });
+    const contactIdx = calls.indexOf(contactUpdate[0]);
+    const rowUpdate = calls.filter((c) => c.table === "portal_updates" && c.name === "update");
+    expect(rowUpdate).toHaveLength(1);
+    expect(rowUpdate[0].args[0]).toMatchObject({ status: "skipped" });
+    expect(calls.indexOf(rowUpdate[0])).toBeGreaterThan(contactIdx);
+  });
+
+  it("applies the tag plan before skipping an unsupported partner", async () => {
+    const { db, calls } = makeDb([
+      { data: contactRow() },
+      { data: contactRow() },
+      { data: [linkRow({ partner: "clever", lead_url: "https://www.clever.com/leads/9", external_id: "9" })] },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    const out = await processPortalUpdate(db, updateRow(), deps);
+    expect(out).toEqual({
+      outcome: "skipped",
+      rowId: updateRow().id,
+      businessId: BIZ,
+      reason: "partner_not_supported"
+    });
+    expect(applyGoalEvent).toHaveBeenCalledTimes(1);
+    expect(enqueueContactEventRuns).toHaveBeenCalledTimes(2);
+    const contactUpdate = calls.filter((c) => c.table === "contacts" && c.name === "update");
+    expect(contactUpdate).toHaveLength(1);
+    expect(contactUpdate[0].args[0]).toMatchObject({ tags: ["Nurture"] });
+  });
+
+  it("applies the tag plan before skipping a host mismatch", async () => {
+    const { db, calls } = makeDb([
+      { data: contactRow() },
+      { data: linkRow({ lead_url: "https://www.clever.com/leads/9", external_id: "9" }) },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    const row = updateRow({ partner: "referral_exchange" });
+    const out = await processPortalUpdate(db, row, deps);
+    expect(out).toEqual({
+      outcome: "skipped",
+      rowId: row.id,
+      businessId: BIZ,
+      reason: "host_mismatch"
+    });
+    expect(applyGoalEvent).toHaveBeenCalledTimes(1);
+    expect(enqueueContactEventRuns).toHaveBeenCalledTimes(2);
+    const contactUpdate = calls.filter((c) => c.table === "contacts" && c.name === "update");
+    expect(contactUpdate).toHaveLength(1);
+    expect(contactUpdate[0].args[0]).toMatchObject({ tags: ["Nurture"] });
+  });
+
+  it("still tags first when a supported plan fails the render", async () => {
+    const failingFetch = okFetch({ error: "render_failed", detail: "timeout" });
+    const { db, calls } = makeDb([
+      { data: contactRow() },
+      { data: contactRow() },
+      { data: [linkRow()] },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    const out = await processPortalUpdate(db, updateRow(), { ...deps, fetchImpl: failingFetch });
+    expect(out.outcome).toBe("failed");
+    // The render failed, but the tag plan still ran first: the contact
+    // carries the transition even though the portal post did not go out.
+    expect(applyGoalEvent).toHaveBeenCalledTimes(1);
+    const contactUpdate = calls.filter((c) => c.table === "contacts" && c.name === "update");
+    expect(contactUpdate).toHaveLength(1);
+    expect(contactUpdate[0].args[0]).toMatchObject({ tags: ["Nurture"] });
+  });
+
+  it("cannot tag a missing contact, and still logs the skip", async () => {
+    const { db } = makeDb([{ data: null }, { data: null, error: null }]);
+    const out = await processPortalUpdate(db, updateRow(), deps);
+    expect(out).toEqual({
+      outcome: "skipped",
+      rowId: updateRow().id,
+      businessId: BIZ,
+      reason: "missing_contact"
+    });
+    expect(applyGoalEvent).not.toHaveBeenCalled();
+    expect(enqueueContactEventRuns).not.toHaveBeenCalled();
+  });
+
   it("names the custom stop tag in the posted note", async () => {
     const { db, calls } = makeDb([
       { data: contactRow() },
