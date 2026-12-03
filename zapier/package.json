@@ -29,7 +29,7 @@
     "ip-address": "^10.7.5",
     "undici": "^6.29.1",
     "simple-git": ">=4.0.1",
-    "glob": ">=14.0.2"
+    "glob": "^14.0.6"
   },
   "devDependencies": {
     "micromatch": "file:../overrides/micromatch-picomatch",
