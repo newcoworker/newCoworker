@@ -134,6 +134,15 @@ export type BusinessRow = {
    */
   sms_shortening_enabled?: boolean;
   /**
+   * Owner switch: hold MCP-sent texts in quiet hours. Default false. Off
+   * leaves MCP send_sms exactly as today. On, an MCP text outside 9:00 AM
+   * to 8:00 PM lead local time is queued to 9:00 AM lead local, and an MCP
+   * text duplicating a confirmation or reminder an active reminder flow
+   * will send for the same booking is skipped. Migration
+   * 20261202093654; needs Brian's OK before merge.
+   */
+  mcp_sms_quiet_hours_enabled?: boolean;
+  /**
    * Owner list: domains whose URLs are never shortened, even when
    * sms_shortening_enabled is on. An entry matches the domain, its www
    * variant, and any subdomain. Stored normalized (lowercase, no www,
@@ -451,6 +460,49 @@ export async function updateInstagramPublishEnabled(
     .update({ instagram_publish_enabled: enabled })
     .eq("id", id);
   if (error) throw new Error(`updateInstagramPublishEnabled: ${error.message}`);
+}
+
+/**
+ * Whether this business holds MCP-sent texts in quiet hours.
+ *
+ * Fails CLOSED to OFF: an unreadable row, a thrown read, or a missing
+ * column (a preview running before migration 20261202093654) answers
+ * false, so a DB hiccup never holds or skips a text the owner expects to
+ * go out. The column itself defaults to false. A missing row is not a
+ * business, so that also answers false. Callers that already hold the
+ * business row should read `mcp_sms_quiet_hours_enabled` on it instead
+ * of calling this.
+ */
+export async function isMcpTextQuietEnabled(
+  id: string,
+  client?: SupabaseClient
+): Promise<boolean> {
+  try {
+    const db = client ?? (await createSupabaseServiceClient());
+    const { data, error } = await db
+      .from("businesses")
+      .select("mcp_sms_quiet_hours_enabled")
+      .eq("id", id)
+      .maybeSingle();
+    if (error || !data) return false;
+    return (data as { mcp_sms_quiet_hours_enabled?: unknown })
+      .mcp_sms_quiet_hours_enabled === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function updateMcpTextQuietEnabled(
+  id: string,
+  enabled: boolean,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("businesses")
+    .update({ mcp_sms_quiet_hours_enabled: enabled })
+    .eq("id", id);
+  if (error) throw new Error(`updateMcpTextQuietEnabled: ${error.message}`);
 }
 
 export type SmsShorteningSettingsRow = {
