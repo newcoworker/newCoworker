@@ -1149,7 +1149,15 @@ describe("greeting and screener labeling in summarizeCallTranscript", () => {
     const persisted = updates.filter(
       (u) => typeof u.summary === "string"
     ) as Array<{ summary: string; sentiment: unknown }>;
-    return { result, persisted };
+    const spy = generate as unknown as {
+      mock: { calls: Array<[{ systemInstruction?: string; userText?: string }]> };
+    };
+    return {
+      result,
+      persisted,
+      systemInstruction: spy.mock.calls[0]?.[0]?.systemInstruction ?? "",
+      userText: spy.mock.calls[0]?.[0]?.userText ?? ""
+    };
   }
 
   const OUTBOUND_MAILBOX_ROW = {
@@ -1237,6 +1245,129 @@ describe("greeting and screener labeling in summarizeCallTranscript", () => {
     expect(persisted[0].summary).toBe("Pat called back to confirm the appointment time.");
     expect(result.summary).toBe(persisted[0].summary);
   });
+
+  // Follow-up #2 pins (Dec 3 3:00 PM): the mailbox flag is too wide when
+  // a machine phrase and a real person share one transcript, and the
+  // callback-claim regex rewrites truthful business follow-ups.
+  // Pin 1: a machine phrase turn plus a later real person is a live talk,
+  // not a mailbox: no mailbox addendum in the prompt, and a model summary
+  // saying Pat called back is written exactly as-is.
+  it("mixed live talk: machine phrase then a real person is not a mailbox", async () => {
+    const { result, persisted, systemInstruction, userText } = await runSummaryWithUpdates({
+      modelText: JSON.stringify({
+        summary: "Pat called back to confirm the appointment time.",
+        sentiment: "positive"
+      }),
+      row: {
+        data: { ...COMPLETED_ROW, direction: "outbound" },
+        error: null
+      },
+      turns: {
+        data: [
+          { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+          { role: "caller", content: "Please leave a message after the tone." },
+          { role: "caller", content: "Hi, this is Pat, I want to sell my house." }
+        ],
+        error: null
+      }
+    });
+    expect(result.ok).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].summary).toBe("Pat called back to confirm the appointment time.");
+    expect(result.summary).toBe(persisted[0].summary);
+    expect(systemInstruction).not.toContain("machine audio");
+    expect(systemInstruction).not.toContain("Never describe the lead as calling back");
+    // The per-turn formatter is unchanged: the machine phrase still reads
+    // "Voicemail greeting" even though a person speaks later.
+    expect(userText).toContain("Voicemail greeting: Please leave a message after the tone.");
+    expect(userText).toContain("Caller: Hi, this is Pat, I want to sell my house.");
+  });
+
+  // Pin 1, carrier case: a machine phrase with no later person still
+  // counts as a mailbox, even when AMD is missing.
+  it("carrier greeting with no later person still counts as a mailbox", async () => {
+    const { result, persisted, systemInstruction } = await runSummaryWithUpdates({
+      modelText: JSON.stringify({
+        summary: "Pat called back after receiving a voicemail message.",
+        sentiment: "neutral"
+      }),
+      row: {
+        data: { ...COMPLETED_ROW, direction: "outbound" },
+        error: null
+      },
+      turns: {
+        data: [
+          { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+          { role: "caller", content: "Please leave a message after the tone." }
+        ],
+        error: null
+      }
+    });
+    expect(result.ok).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].summary).toContain("reached voicemail");
+    expect(persisted[0].summary).not.toContain("called back");
+    expect(systemInstruction).toContain("machine audio");
+    expect(systemInstruction).toContain("Never describe the lead as calling back");
+  });
+
+  // Pin 2: bare "calling back" no longer trips the guard, so a truthful
+  // business follow-up is persisted unchanged on a real mailbox call.
+  it("persists a truthful business follow-up unchanged: 'would be calling back'", async () => {
+    const { result, persisted } = await runSummaryWithUpdates({
+      modelText: JSON.stringify({
+        summary: "The office called Pat, left a voicemail, and said they would be calling back.",
+        sentiment: "neutral"
+      }),
+      row: OUTBOUND_MAILBOX_ROW,
+      turns: OUTBOUND_MAILBOX_TURNS
+    });
+    expect(result.ok).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].summary).toBe(
+      "The office called Pat, left a voicemail, and said they would be calling back."
+    );
+    expect(result.summary).toBe(persisted[0].summary);
+  });
+
+  it("persists a call-back request unchanged: 'asked Pat to call back'", async () => {
+    const { result, persisted } = await runSummaryWithUpdates({
+      modelText: JSON.stringify({
+        summary: "The assistant asked Pat to call back.",
+        sentiment: "neutral"
+      }),
+      row: OUTBOUND_MAILBOX_ROW,
+      turns: OUTBOUND_MAILBOX_TURNS
+    });
+    expect(result.ok).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].summary).toBe("The assistant asked Pat to call back.");
+    expect(result.summary).toBe(persisted[0].summary);
+  });
+
+  // Pin 2, still catching: the bad lead-as-caller claims keep tripping the
+  // guard on a real mailbox call.
+  for (const badSummary of [
+    "She called back to confirm the appointment time.",
+    "He called us back after the voicemail.",
+    "They returned the call after the voicemail.",
+    "Pat calls back every morning to check in."
+  ]) {
+    it(`still rewrites a lead-as-caller claim: ${badSummary}`, async () => {
+      const { result, persisted } = await runSummaryWithUpdates({
+        modelText: JSON.stringify({ summary: badSummary, sentiment: "neutral" }),
+        row: OUTBOUND_MAILBOX_ROW,
+        turns: OUTBOUND_MAILBOX_TURNS
+      });
+      expect(result.ok).toBe(true);
+      expect(persisted).toHaveLength(1);
+      expect(persisted[0].summary).toContain("reached voicemail");
+      expect(persisted[0].summary).not.toContain("called back");
+      expect(persisted[0].summary).not.toContain("calls back");
+      expect(persisted[0].summary).not.toContain("returned the call");
+      expect(result.summary).toBe(persisted[0].summary);
+    });
+  }
 
   it("outbound live person: 'Caller' label and the business-placed-the-call prompt", async () => {
     const { result, systemInstruction, userText } = await runSummary({
