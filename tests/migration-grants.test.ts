@@ -142,7 +142,7 @@ describe("migration Data API grants (post default-revoke convention)", () => {
 
   it("append_imported_phone_mismatch explicitly revokes execute from public, anon and authenticated", () => {
     const sql = readFileSync(
-      join(MIGRATIONS_DIR, "20261124010804_append_imported_phone_mismatch.sql"),
+      join(MIGRATIONS_DIR, "20261203061955_append_imported_phone_mismatch.sql"),
       "utf8"
     );
     const fn = "append_imported_phone_mismatch(uuid, uuid, text, integer)";
