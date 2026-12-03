@@ -1074,21 +1074,105 @@ function holdsCollapsedExcerpt(text: string, excerpt: string): boolean {
 }
 
 /**
- * Replace the first raw spelling of `excerpt` in `text` with
- * `replacement`, splicing to the raw span end, not the excerpt length.
- * The stored excerpt is collapsed, so the raw spelling can be longer
- * than it; an exact replace would miss it or leave the extra
- * whitespace behind. Returns null when the text holds no spelling of
- * the excerpt.
+ * Replace every raw spelling of `excerpt` in `text` with
+ * `replacement`, splicing each to its raw span end, not the excerpt
+ * length. The stored excerpt is collapsed, so the raw spellings can
+ * be longer than it; an exact replace would miss them or leave the
+ * extra whitespace behind. A fact can state the stale value twice
+ * ("Call 480 555-0199 or 480 555-0199"), so every spelling is
+ * replaced: replacing only the first would leave the second stale
+ * copy live while the conflict is marked resolved. Returns null
+ * when the text holds no spelling of the excerpt.
  */
-function replaceFirstCollapsedExcerpt(
+function replaceAllCollapsedExcerpts(
   text: string,
   excerpt: string,
   replacement: string
 ): string | null {
-  const span = collapsedExcerptSpans(text, excerpt)[0];
-  if (!span) return null;
-  return text.slice(0, span.start) + replacement + text.slice(span.end);
+  const spans = collapsedExcerptSpans(text, excerpt);
+  if (spans.length === 0) return null;
+  let next = text;
+  // Splice from the end so earlier span offsets stay valid.
+  for (let i = spans.length - 1; i >= 0; i -= 1) {
+    const span = spans[i] as { start: number; end: number };
+    next = next.slice(0, span.start) + replacement + next.slice(span.end);
+  }
+  return next;
+}
+
+/**
+ * Replace the occurrences of `excerpt` in `text` that state it for
+ * `dayQualifier` with `replacement`, through
+ * replaceExcerptInDaySentence. Returns null when the text holds no
+ * occurrence for that day (or the day cannot be pinned down), so
+ * the caller can leave the field alone instead of rewriting the
+ * wrong day's range.
+ */
+function replaceDayQualifiedCollapsedExcerpt(
+  text: string,
+  excerpt: string,
+  dayQualifier: string,
+  replacement: string
+): string | null {
+  const next = replaceExcerptInDaySentence(text, excerpt, dayQualifier, replacement);
+  return next === text ? null : next;
+}
+
+/**
+ * Rewrite one fact field (object_value or source_text) for the
+ * confirmed value. With a day qualifier only the occurrences that
+ * state the excerpt for that day are rewritten; without one every
+ * raw spelling of the excerpt is rewritten. Returns null when the
+ * field holds no occurrence the rewrite can target.
+ */
+function rewriteFactField(
+  text: string,
+  location: ConflictLocation,
+  confirmedValue: string,
+  dayQualifier?: string | null
+): string | null {
+  if (dayQualifier) {
+    return replaceDayQualifiedCollapsedExcerpt(text, location.excerpt, dayQualifier, confirmedValue);
+  }
+  return replaceAllCollapsedExcerpts(text, location.excerpt, confirmedValue);
+}
+
+/**
+ * Whether `text` holds a stale spelling of the excerpt for the
+ * target day. With a day qualifier this is the day-aware stale
+ * check, so a Saturday spelling is not a weekday stale spelling;
+ * without one it is the collapsed-spelling check.
+ */
+function holdsStaleExcerpt(
+  text: string,
+  location: ConflictLocation,
+  confirmedValue: string,
+  dayQualifier?: string | null
+): boolean {
+  if (dayQualifier) {
+    return staleSpellingsIn(text, location, confirmedValue, undefined, dayQualifier).length > 0;
+  }
+  return holdsCollapsedExcerpt(text, location.excerpt);
+}
+
+/**
+ * Whether `text` still holds a stale spelling of the excerpt after
+ * a rewrite. With a day qualifier this is the day-aware stale
+ * check; without one it is the literal collapsed-spelling check,
+ * because the shared stale-spelling check only covers price,
+ * hours, and policy excerpts and returns nothing for a phone or
+ * address excerpt.
+ */
+function holdsStaleExcerptAfterRewrite(
+  text: string,
+  location: ConflictLocation,
+  confirmedValue: string,
+  dayQualifier?: string | null
+): boolean {
+  if (dayQualifier) {
+    return hasStaleSpelling(text, location, confirmedValue, undefined, dayQualifier);
+  }
+  return collapsedExcerptSpans(text, location.excerpt).length > 0;
 }
 
 /**
@@ -1104,7 +1188,8 @@ async function rewriteMemoryFactLocation(
   businessId: string,
   location: ConflictLocation,
   confirmedValue: string,
-  deps: ResolvedDeps
+  deps: ResolvedDeps,
+  dayQualifier?: string | null
 ): Promise<ConflictEditRecord[]> {
   const ref = location.ref;
   /* c8 ignore next 3 -- unreachable by construction: rewriteLocation only
@@ -1113,11 +1198,15 @@ async function rewriteMemoryFactLocation(
     return [failedEdit(location, "This location is not a memory fact.")];
   }
   const current = await deps.listFacts(businessId, ref.subjectEntityId, ref.predicate);
+  // Bugbot K-eu: with a day qualifier the match is day-aware. A row
+  // holding the excerpt only for another day is not the row to
+  // rewrite; a row holding the confirmed value plus only another
+  // day's spelling is already correct for the target day.
   const matching = current.find(
     (row) =>
       !row.object_entity_id &&
-      (holdsCollapsedExcerpt(row.object_value ?? "", location.excerpt) ||
-        holdsCollapsedExcerpt(row.source_text ?? "", location.excerpt))
+      (holdsStaleExcerpt(row.object_value ?? "", location, confirmedValue, dayQualifier) ||
+        holdsStaleExcerpt(row.source_text ?? "", location, confirmedValue, dayQualifier))
   );
   const already = current.find(
     (row) =>
@@ -1137,8 +1226,11 @@ async function rewriteMemoryFactLocation(
           // Round 39: a row still holding a collapsed spelling of the
           // excerpt is never "already": the raw spelling is the stale
           // value, even though the exact excerpt string is absent.
-          !holdsCollapsedExcerpt(row.object_value ?? "", location.excerpt) &&
-          !holdsCollapsedExcerpt(row.source_text ?? "", location.excerpt)))
+          // With a day qualifier the check is day-aware, so a row
+          // holding the confirmed weekday value plus only a Saturday
+          // spelling is already correct for the weekday.
+          !holdsStaleExcerpt(row.object_value ?? "", location, confirmedValue, dayQualifier) &&
+          !holdsStaleExcerpt(row.source_text ?? "", location, confirmedValue, dayQualifier)))
   );
   // Round 8 (lmSN): a fact that already holds the confirmed value only
   // short-circuits to unchanged when no active fact still holds the
@@ -1180,14 +1272,34 @@ async function rewriteMemoryFactLocation(
   // way the identity and flow paths do, and splice to the raw span
   // end, not the excerpt length. The stored excerpt is collapsed, so
   // the raw spelling can hold extra spaces or a line break.
+  // Bugbot K-eu: with a day qualifier only the occurrences that state
+  // the excerpt for that day are rewritten, through
+  // replaceExcerptInDaySentence. A field that holds the excerpt only
+  // for another day is left alone, not canned or rewritten.
+  // Bugbot K-e0: every raw spelling is rewritten, and a leftover
+  // stale copy fails the location instead of marking the conflict
+  // resolved with the stale value still live.
   const objectValue = matching.object_value ?? "";
   const sourceText = matching.source_text ?? "";
   const newObjectValue =
-    replaceFirstCollapsedExcerpt(objectValue, location.excerpt, confirmedValue) ??
+    rewriteFactField(objectValue, location, confirmedValue, dayQualifier) ??
     (objectValue === "" ? confirmedValue : objectValue);
   const newSourceText =
-    replaceFirstCollapsedExcerpt(sourceText, location.excerpt, confirmedValue) ??
-    `Owner-confirmed value: ${confirmedValue}`;
+    rewriteFactField(sourceText, location, confirmedValue, dayQualifier) ??
+    (holdsCollapsedExcerpt(sourceText, location.excerpt)
+      ? sourceText
+      : `Owner-confirmed value: ${confirmedValue}`);
+  if (
+    holdsStaleExcerptAfterRewrite(newObjectValue, location, confirmedValue, dayQualifier) ||
+    holdsStaleExcerptAfterRewrite(newSourceText, location, confirmedValue, dayQualifier)
+  ) {
+    return [
+      failedEdit(
+        location,
+        "A stale copy of the old value remains, so this spot was left unchanged."
+      )
+    ];
+  }
   const result = await deps.replaceFact(
     businessId,
     {
@@ -1283,7 +1395,9 @@ async function rewriteLocation(
       // from the graph, so a stale stored cluster must not mask a fact
       // that still needs rewriting. It records unchanged itself when
       // the fact already holds the confirmed value.
-      return rewriteMemoryFactLocation(businessId, location, confirmedValue, deps);
+      // Bugbot K-eu: the day qualifier is passed through, so a
+      // day-qualified hours fact rewrites only that day's range.
+      return rewriteMemoryFactLocation(businessId, location, confirmedValue, deps, dayQualifier);
     case "outbound":
       return [
         skippedEdit(

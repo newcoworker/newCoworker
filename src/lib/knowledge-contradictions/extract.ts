@@ -1669,7 +1669,12 @@ function escapeRegExp(value: string): string {
  * same value with extra spaces or a line break inside it ("9  AM",
  * "480\n555-0199") and an exact indexOf still misses it. A span
  * runs from the first token's start to the last token's end, so the
- * caller replaces the raw spelling, not the stored one.
+ * caller replaces the raw spelling, not the stored one. A span must
+ * sit on a token boundary: a shorter excerpt must not match as a
+ * prefix of a longer token ("100 Main St" is not "100 Main
+ * Street") or as a suffix of one ("100 Main St" is not "2100 Main
+ * St"), or a rewrite would splice the confirmed value into the
+ * longer token and garble it.
  */
 export function collapsedExcerptSpans(
   text: string,
@@ -1682,7 +1687,15 @@ export function collapsedExcerptSpans(
   for (const match of text.matchAll(pattern)) {
     /* c8 ignore next -- matchAll always sets index; the fallback is a seatbelt. */
     const start = match.index ?? 0;
-    spans.push({ start, end: start + match[0].length });
+    const end = start + match[0].length;
+    // Token boundary: when the match edge is a word character, the
+    // neighbour must not be one. A punctuation edge ("." or ",") is
+    // a boundary either way, so an exact spelling still matches.
+    const first = match[0][0] as string;
+    const last = match[0][match[0].length - 1] as string;
+    if (/\w/.test(first) && start > 0 && /\w/.test(text[start - 1] as string)) continue;
+    if (/\w/.test(last) && end < text.length && /\w/.test(text[end] as string)) continue;
+    spans.push({ start, end });
   }
   return spans;
 }
