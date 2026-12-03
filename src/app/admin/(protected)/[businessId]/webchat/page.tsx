@@ -53,7 +53,7 @@ export default async function AdminWebchatPage({
         businessId={businessId}
         rows={sessions.rows.map(webchatIndexRow)}
         initialCursor={sessions.nextCursor}
-        hrefFor={(id) => `/admin/${businessId}/webchat/${id}`}
+        hrefBase={`/admin/${businessId}/webchat`}
         endpoint="webchat"
         emptyTitle="No web chat sessions yet."
         emptyDetail="Visitor conversations from this business's website widget show up here."
