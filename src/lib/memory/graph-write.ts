@@ -35,7 +35,8 @@ import {
   supersedeMemoryFacts,
   touchMemoryFactStatedAt,
   updateMemoryEntity,
-  type MemoryEntityRow
+  type MemoryEntityRow,
+  type MemoryFactRow
 } from "./graph-db";
 
 /** Digits-only, last 10 (US-normalized), matches how numbers are compared. */
@@ -334,17 +335,36 @@ export async function applyGraphExtraction(
         : fact.predicate;
 
     const existing = await listFacts(businessId, subjectId, predicate);
-    const sameObject = existing.find((row) =>
+    const matchesObject = (row: MemoryFactRow) =>
       objectId
         ? row.object_entity_id === objectId
-        : (row.object_value ?? "").trim().toLowerCase() === objectValue.trim().toLowerCase()
-    );
+        : (row.object_value ?? "").trim().toLowerCase() === objectValue.trim().toLowerCase();
+    const sameObject = existing.find(matchesObject);
+    // Legacy spelling: a person-to-organization fact stored as `owner`
+    // before the rewrite is the same fact as an `owner_of` write, but
+    // listFacts above only sees the rewritten predicate. When the write
+    // lands on owner_of (including a rewritten owner), look up the owner
+    // spelling too, so a restated sync consolidates onto owner_of instead
+    // of leaving both active (Bugbot thread on PR #2409). This is a
+    // spelling consolidation, not trust-based supersedence: the legacy row
+    // states the same pair, so it retires no matter which trust tier the
+    // restatement arrives with.
+    const legacyOwner =
+      predicate === "owner_of" ? await listFacts(businessId, subjectId, "owner") : [];
+    const sameObjectLegacy = legacyOwner.filter(matchesObject);
     if (sameObject) {
       // Re-stated, not new: bump stated_at so recency reflects the latest
       // re-confirmation (repeat bookings, owners repeating rules), the
       // projection notes and any recency-aware packing read it.
       await touchFact(sameObject.id);
       result.factsSkipped += 1;
+      if (sameObjectLegacy.length > 0) {
+        await supersedeFacts(
+          sameObjectLegacy.map((row) => row.id),
+          sameObject.id
+        );
+        result.factsSuperseded += sameObjectLegacy.length;
+      }
       continue;
     }
 
@@ -360,6 +380,14 @@ export async function applyGraphExtraction(
       attributed_to: provenance.attributedTo ?? null
     });
     result.factsInserted += 1;
+
+    if (sameObjectLegacy.length > 0) {
+      await supersedeFacts(
+        sameObjectLegacy.map((row) => row.id),
+        inserted.id
+      );
+      result.factsSuperseded += sameObjectLegacy.length;
+    }
 
     // Supersedence respects trust: only same-or-lower-trust facts retire.
     // Higher-trust facts stay active; the new lower-trust fact coexists as
