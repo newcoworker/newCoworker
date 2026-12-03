@@ -4402,6 +4402,13 @@ function StepFields({
           onChange={(v) => patchStep(index, { fromContains: v || undefined })}
         />
         <Field
+          label="Subject must name this first name (whole word, optional)"
+          value={step.subjectFirstName ?? ""}
+          onChange={(v) =>
+            patchStep(index, { subjectFirstName: v.trim() ? v.trim() : undefined })
+          }
+        />
+        <Field
           label="Match terms (one per line; the email must contain ALL of them)"
           value={(step.matchTemplates ?? []).join("\n")}
           onChange={(v) => {
