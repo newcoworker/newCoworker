@@ -87,9 +87,10 @@ type PendingRow = { id: string; send_at: string; body?: string | null };
  * off the stored definition rather than through the flow schema, so a
  * definition this app version cannot fully parse still counts (the question
  * is only "does something already text a reminder", and answering "no" to
- * that is what produces the duplicate).
+ * that is what produces the duplicate). Exported for the MCP text quiet
+ * gate, which asks the same question before holding or skipping a send.
  */
-async function automaticReminderLeadMinutes(
+export async function automaticReminderLeadMinutes(
   businessId: string,
   db: Awaited<ReturnType<typeof createSupabaseServiceClient>>
 ): Promise<number | null> {
