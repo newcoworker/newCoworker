@@ -487,7 +487,7 @@ describe("Loupe workflow pins", () => {
     // from the LUPE_SHA env and require every other SHA reference to name
     // the same commit, so a bump cannot update the pin without the
     // comment and the config. The tag is only a comment label:
-    // v0.2.2-nc.9 is a lightweight tag that can be moved, so it must
+    // v0.2.2-nc.10 is a lightweight tag that can be moved, so it must
     // never be the pin.
     const pin = workflow.match(/LUPE_SHA: ([0-9a-f]{40})/);
     expect(pin).not.toBeNull();
@@ -500,9 +500,9 @@ describe("Loupe workflow pins", () => {
       `if [ "$(git -C "$dest" rev-parse HEAD)" != "$LUPE_SHA" ]; then`
     );
     expect(workflow).not.toContain("--branch v");
-    expect(workflow).toContain("# v0.2.2-nc.9 also fails a single chunk");
+    expect(workflow).toContain("# v0.2.2-nc.10 also fails a single chunk");
     for (const found of workflow.match(/v\d+\.\d+\.\d+-nc\.\d+/g) ?? []) {
-      expect(found).toBe("v0.2.2-nc.9");
+      expect(found).toBe("v0.2.2-nc.10");
     }
     expect(workflow).toContain("https://github.com/newcoworker/lupe.git");
     expect(workflow).toContain("apps/action/dist/index.js");
@@ -581,9 +581,9 @@ describe("Loupe workflow pins", () => {
     expect(gate).not.toContain("fallback-only");
     expect(gate).toContain("Bugbot SUCCESS does not skip");
     expect(config).toContain(pinnedSha);
-    expect(config).toContain("v0.2.2-nc.9");
+    expect(config).toContain("v0.2.2-nc.10");
     for (const found of config.match(/v\d+\.\d+\.\d+-nc\.\d+/g) ?? []) {
-      expect(found).toBe("v0.2.2-nc.9");
+      expect(found).toBe("v0.2.2-nc.10");
     }
     expect(config).toContain("provider: anthropic");
     expect(config).not.toContain("when Cursor Bugbot does not conclude SUCCESS");
