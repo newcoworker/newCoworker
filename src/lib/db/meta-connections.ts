@@ -58,6 +58,12 @@ type StoredMetaConnectionRow = {
   /** IG professional account linked to the Page (null when none). */
   instagram_account_id: string | null;
   instagram_username: string | null;
+  /**
+   * Owner-facing label for this connected Page, shown next to the Page
+   * name in the UI (PR 4). Null until the owner sets one. Added in the
+   * multi-Meta-Page schema PR (PR 2 of 6).
+   */
+  label: string | null;
   /** Conversions API dataset (pixel) id, null until discoverable. */
   dataset_id: string | null;
   /** Per-tenant kill switch for the Conversion Leads feedback loop. */
@@ -101,7 +107,7 @@ const ALL_COLUMNS =
   "id,business_id,status,user_token_encrypted,page_id,page_name," +
   "page_token_encrypted,account_name,meta_user_id,token_invalid_at," +
   "needs_reauth,last_healthy_at,reauth_email_count,reauth_email_last_sent_at," +
-  "instagram_account_id,instagram_username," +
+  "instagram_account_id,instagram_username,label," +
   "dataset_id,capi_enabled,dm_auto_reply_enabled,is_active,created_at,updated_at";
 
 function toDecryptedRow(row: StoredMetaConnectionRow): MetaConnectionRow {
