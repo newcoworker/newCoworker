@@ -262,6 +262,79 @@ describe("cityForSentinelCityVar coverage paths", () => {
   });
 });
 
+// NCPO follow-up (Dec 3, message 4be2071d): cityForSentinelCityVar only
+// peeled a trailing comma segment when that whole segment was exactly
+// "ST 12345" or "ST", so an address that keeps city and state in one
+// segment ("72 Farnsworth Drive, Mesa AZ 85209") dropped the phrase even
+// though the city was in the address. These made-up cases pin the fix: a
+// last segment like "Mesa AZ 85209" or "Mesa AZ" peels the trailing state
+// or ZIP and returns the city.
+describe("cityForSentinelCityVar single-segment city and state", () => {
+  it("a last segment holding city, state, and ZIP reads the city", () => {
+    for (const [address, city] of [
+      ["100 Example Ave, Mesa AZ 85209", "Mesa"],
+      ["72 Farnsworth Drive, Mesa AZ 85209", "Mesa"],
+      ["3075 East Agritopia Loop North, Gilbert AZ 85296", "Gilbert"]
+    ] as const) {
+      expect(
+        renderTemplate(
+          OFFER_TEMPLATE,
+          offerVars({ lead_city: "the area", lead_address: address }),
+          { collapseEmpty: true }
+        )
+      ).toBe(
+        `came back on the AI follow-up sequence about selling your home in ${city} (source: ReferralExchange)`
+      );
+    }
+  });
+
+  it("a last segment holding city, state, and ZIP with a trailing country reads the city", () => {
+    expect(
+      renderTemplate(
+        OFFER_TEMPLATE,
+        offerVars({ lead_city: "the area", lead_address: "50 Oak Rd, Gilbert AZ 85296, USA" }),
+        { collapseEmpty: true }
+      )
+    ).toContain("in Gilbert");
+  });
+
+  it("a last segment holding city and state with no ZIP reads the city, not the state", () => {
+    expect(
+      renderTemplate(
+        OFFER_TEMPLATE,
+        offerVars({ lead_city: "the area", lead_address: "9 Pine St, Tempe AZ" }),
+        { collapseEmpty: true }
+      )
+    ).toBe(
+      "came back on the AI follow-up sequence about selling your home in Tempe (source: ReferralExchange)"
+    );
+  });
+
+  it("comma-separated city, state, and ZIP still read the city", () => {
+    for (const address of ["123 Example St, Mesa, AZ 85201", "123 Example St, Mesa, AZ"]) {
+      expect(
+        renderTemplate(
+          OFFER_TEMPLATE,
+          offerVars({ lead_city: "the area", lead_address: address }),
+          { collapseEmpty: true }
+        )
+      ).toContain("in Mesa");
+    }
+  });
+
+  it("a street-only last segment still drops the phrase", () => {
+    expect(
+      renderTemplate(
+        OFFER_TEMPLATE,
+        offerVars({ lead_city: "the area", lead_address: "123 Example St, Suite 200" }),
+        { collapseEmpty: true }
+      )
+    ).toBe(
+      "came back on the AI follow-up sequence about selling your home (source: ReferralExchange)"
+    );
+  });
+});
+
 describe("route_to_team render paths share the same rendering", () => {
   it("multi-agent offer scope (agent + deadline) reads the address city", () => {
     const scope = {
