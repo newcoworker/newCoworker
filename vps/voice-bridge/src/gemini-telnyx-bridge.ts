@@ -1901,6 +1901,18 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       ? outboundCaptureFields
       : ["notes"]
     : configuredCaptureFields;
+  // A failed live transfer leaves the AI on the line with a live caller
+  // who was never connected: the model asks for the best callback number
+  // and records it here, so the owner SMS can carry it. The field exists
+  // ONLY when the session has a transfer capability (opts.transfer plus
+  // intake.allowTransfer): on any other session the model has no field to
+  // record a number with, so it cannot ask for one outside a failed
+  // transfer. The outbound "phone" filter above still applies, and the
+  // push is safe: with allowTransfer set, this list is always the fresh
+  // filtered copy above, never the shared configured fields.
+  if (opts.transfer && intake?.allowTransfer) {
+    intakeCaptureFields.push("callback_phone");
+  }
   // Lead fields accumulated from `capture_lead` calls; surfaced via getLead()
   // so index.ts can text the owner a structured summary after the call.
   const leadData: CapturedLead = {};
@@ -1917,6 +1929,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       // Outbound sessions never carry a "phone" field (filtered above), so
       // this callback wording can only surface on inbound intake.
       phone: "Best callback phone number.",
+      // Only on a session with a transfer capability (added to
+      // intakeCaptureFields above): ask for it only after a failed live
+      // transfer, read it back digit by digit, and record exactly what
+      // the caller confirms. "This number" means the line they are on.
+      callback_phone:
+        "Best callback number, only after a failed live transfer. Ask for it, read it back digit by digit to confirm, and record exactly what the caller confirms. If the caller says to use this number or the number they are calling from, record the number already on the line.",
       address: "Property address they're selling.",
       timeframe: "Roughly when they want to sell (e.g. 'ASAP', '3 months', '6-12 months').",
       notes: "Anything else useful, price expectations, motivation, condition, constraints. A home-value or comps request goes here too, with the address, so the team can follow up with real comps."

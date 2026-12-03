@@ -18,6 +18,7 @@ import {
   kindPhrase,
   isAcceptPrompt,
   looksMachineGenerated,
+  looksMachineOrScreenerGenerated,
   partitionBlockedFindings,
   spokenAmounts,
   spokenNumberForm
@@ -74,6 +75,57 @@ describe("looksMachineGenerated", () => {
     expect(looksMachineGenerated("Hi, I want to sell my house in Mesa.")).toBe(false);
     expect(looksMachineGenerated("")).toBe(false);
   });
+
+  it("does not treat a live screen as a machine", () => {
+    // PR #2407 follow-up: a call screener is screening for a real person
+    // who is listening, not a mailbox. These prompts must not arm beep-speak
+    // or flag talked_to_recording, so they are not machine evidence. Quote
+    // filtering still drops them, through looksMachineOrScreenerGenerated.
+    expect(
+      looksMachineGenerated("The person you're calling is using a screening service.")
+    ).toBe(false);
+    expect(looksMachineGenerated("Please state your name and why you're calling.")).toBe(false);
+  });
+
+  it("still treats voicemail prompts as machine evidence", () => {
+    // Amy 621a5b0d, Nov 2026: the voicemail half of that bug is still a
+    // machine, and its prompts stay in MACHINE_PHRASES.
+    expect(looksMachineGenerated("Record your name after the tone.")).toBe(true);
+    expect(
+      looksMachineGenerated(
+        "The person you're calling is not available. Please leave a message after the tone."
+      )
+    ).toBe(true);
+  });
+
+  it("keeps a real person's line that happens to mention a message", () => {
+    expect(looksMachineGenerated("Please send me a message tomorrow with the offer.")).toBe(
+      false
+    );
+  });
+});
+
+describe("looksMachineOrScreenerGenerated", () => {
+  it("matches a machine phrase", () => {
+    expect(looksMachineOrScreenerGenerated("Please leave a message after the tone")).toBe(true);
+    expect(looksMachineOrScreenerGenerated("Press one to be connected")).toBe(true);
+  });
+
+  it("matches a screener phrase a machine list must not", () => {
+    // PR #2407 follow-up: quote filtering still drops these, through the
+    // union helper, while looksMachineGenerated stays silent on them.
+    expect(
+      looksMachineOrScreenerGenerated("The person you're calling is using a screening service.")
+    ).toBe(true);
+    expect(looksMachineOrScreenerGenerated("Please state your name and why you're calling.")).toBe(
+      true
+    );
+  });
+
+  it("leaves ordinary seller speech alone", () => {
+    expect(looksMachineOrScreenerGenerated("Hi, I want to sell my house in Mesa.")).toBe(false);
+    expect(looksMachineOrScreenerGenerated("")).toBe(false);
+  });
 });
 
 describe("detectCallIntegrity", () => {
@@ -102,6 +154,36 @@ describe("detectCallIntegrity", () => {
       t("assistant", "Hi, thanks for calling Amy Laidlaw Real Estate"),
       t("caller", "Press one to be connected."),
       t("assistant", "Hi, how can I help?")
+    ]);
+    expect(findings.map((f) => f.kind)).toContain("talked_to_recording");
+  });
+
+  it("does not flag a call that only ever heard a screener", () => {
+    // PR #2407 follow-up: a Google or iOS screen prompt is a live screen,
+    // not a recording. A call whose only caller turns are screen prompts,
+    // plus assistant speech, must not flag talked_to_recording.
+    const findings = detectCallIntegrity([
+      t("caller", "The person you're calling is using a screening service."),
+      t("assistant", "Hi, this is Amy Laidlaw's office."),
+      t("caller", "Please state your name and why you're calling."),
+      t("assistant", "This is Amy, calling about your home."),
+      t("caller", "Please state your name and why you're calling."),
+      t("assistant", "Amy Laidlaw, calling about the house on Elm Street.")
+    ]);
+    expect(findings.map((f) => f.kind)).not.toContain("talked_to_recording");
+  });
+
+  it("still flags a call that only ever heard a voicemail", () => {
+    // The voicemail half of the same shape: every caller turn is a mailbox
+    // greeting or menu, so the sustained back-and-forth is still the
+    // failure this rule exists for.
+    const findings = detectCallIntegrity([
+      t("caller", "Hi, you've reached Pat Example. Please leave a message after the tone."),
+      t("assistant", "Hi, this is Amy Laidlaw's office."),
+      t("caller", "To re-record your message, press one."),
+      t("assistant", "This is Amy, calling about your home."),
+      t("caller", "Please leave a message after the tone."),
+      t("assistant", "Amy Laidlaw, calling about the house on Elm Street.")
     ]);
     expect(findings.map((f) => f.kind)).toContain("talked_to_recording");
   });
