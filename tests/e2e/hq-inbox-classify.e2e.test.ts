@@ -43,6 +43,9 @@ const STAGE1_QUESTION = stage1Step?.question;
 const stage2Step = definition.steps.find((s) => s.id === "s_classify_detail");
 const STAGE2_CATEGORIES = stage2Step?.categories ?? [];
 const STAGE2_QUESTION = stage2Step?.question;
+const stage3Step = definition.steps.find((s) => s.id === "s_classify_decide_now");
+const STAGE3_CATEGORIES = stage3Step?.categories ?? [];
+const STAGE3_QUESTION = stage3Step?.question;
 
 async function classify(text: string): Promise<string> {
   const raw1 = await geminiJson(
@@ -54,6 +57,25 @@ async function classify(text: string): Promise<string> {
     buildClassifyPrompt(STAGE2_CATEGORIES, text, STAGE2_QUESTION)
   );
   return parseClassifyChoice(raw2, STAGE2_CATEGORIES);
+}
+
+/**
+ * Stage 1, 2, then 3, like the live flow since Dec 2 2026: stage 3 runs
+ * only when stage 2 said automated_important, and re-sorts it into
+ * decide-now (still texts) and everything else (label only). Rows that
+ * stage 2 puts anywhere else never reach stage 3, so they come back
+ * unchanged. Since Dec 3 2026 stage 3 saves into decide_now_kind and a
+ * branch routes on it, so an unclear stage 3 keeps the mail
+ * automated_important (it still texts and labels) instead of dropping it.
+ */
+async function classifyWithDecideNow(text: string): Promise<string> {
+  const kind = await classify(text);
+  if (kind !== "automated_important") return kind;
+  const raw3 = await geminiJson(
+    buildClassifyPrompt(STAGE3_CATEGORIES, text, STAGE3_QUESTION)
+  );
+  const third = parseClassifyChoice(raw3, STAGE3_CATEGORIES);
+  return third === "unclear" ? "automated_important" : third;
 }
 
 /** The flow renders the mail into windowText as subject + body. */
@@ -78,6 +100,14 @@ describe("HQ inbox classify: the categories are wired to the live flow", () => {
       "billing_receipt",
       "support"
     ]);
+  });
+
+  it("reads its stage-3 categories from the real definition, not a local copy", () => {
+    expect(STAGE3_CATEGORIES.map((c) => c.value).sort()).toEqual([
+      "automated_important",
+      "automated_notice"
+    ]);
+    expect(STAGE3_QUESTION).toMatch(/already counts as important/i);
   });
 });
 
@@ -679,6 +709,265 @@ describe("HQ inbox classify: a known vendor's mail is still judged on content", 
         )
       );
       expect(kind).toBe("automated_notice");
+    }
+  );
+});
+
+describe("HQ inbox classify: the decide-now stage keeps real emergencies important", () => {
+  /**
+   * Dec 2 2026, Brian's decision: the automated_important text fires ONLY
+   * when he must decide right now. These four are the decide-now cases,
+   * and stage 3 must keep them important. Each goes through the full
+   * stage 1, 2, then 3 helper, so a row that stage 2 puts elsewhere never
+   * reaches stage 3 at all.
+   */
+  it(
+    "a live outage stays important",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "Incident: partial outage on messaging API",
+          "We are investigating a partial outage affecting the messaging API. Some messages may be delayed. Updates to follow."
+        )
+      );
+      expect(kind).toBe("automated_important");
+    }
+  );
+
+  it(
+    "an account suspension stays important",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "Your ad account has been suspended",
+          "Your ad account has been suspended for a policy violation. Appeal this decision or update your account to restore access."
+        )
+      );
+      expect(kind).toBe("automated_important");
+    }
+  );
+
+  it(
+    "a failed payment still texts",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      // The tier is deliberately the texting tier, not a single value: a
+      // failed payment that reads as a declined card on a service we keep
+      // routes to billing (the pinned row above, "a declined payment is
+      // still billing"), and billing texts too. What the decide-now rule
+      // requires is that the mail still reaches Brian, whichever paging
+      // tier claims it; stage 3 keeps it important when stage 2 says
+      // important, and never demotes it to notice.
+      const kind = await classifyWithDecideNow(
+        email(
+          "Payment failed: we couldn't charge your card ending 4242",
+          "We couldn't charge the card ending 4242 for your account. Please update your payment method to avoid interruption."
+        )
+      );
+      expect(["automated_important", "billing"]).toContain(kind);
+    }
+  );
+
+  it(
+    "an unrecognized sign-in stays important",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "New sign-in from an unrecognized device in Frankfurt",
+          "Someone signed in to your account from a new device in Frankfurt, Germany. If this wasn't you, secure your account now."
+        )
+      );
+      expect(kind).toBe("automated_important");
+    }
+  );
+});
+
+describe("HQ inbox classify: the decide-now stage demotes routine mail to notice", () => {
+  /**
+   * The five demoted classes, Dec 2 2026. Each of these reached stage 2's
+   * important tier and texted Brian; through stage 3 they come out
+   * automated_notice, label only. The final tier is what is asserted: a
+   * row stage 2 already files as notice never reaches stage 3, and that is
+   * the same outcome.
+   */
+  it(
+    "a password expiry reminder becomes notice",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "Your password will expire in 7 days",
+          "Your password will expire in 7 days. Please update it before then to keep access to your account."
+        )
+      );
+      expect(kind).toBe("automated_notice");
+    }
+  );
+
+  it(
+    "a Meta add-payment nudge with no failed charge becomes notice",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "Add a payment method to keep running ads",
+          "Add a payment method to your Meta ad account to keep your ads running. No payment has failed; this is a reminder."
+        )
+      );
+      expect(kind).toBe("automated_notice");
+    }
+  );
+
+  it(
+    "a one-time verification code becomes notice",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "Your verification code is 482913",
+          "Your verification code is 482913. It expires in 10 minutes. Do not share it with anyone."
+        )
+      );
+      expect(kind).toBe("automated_notice");
+    }
+  );
+
+  it(
+    "an add-payment deadline with no failed charge becomes notice",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "Add a payment method by Dec 15",
+          "Please add a payment method to your account by Dec 15 to keep your service running. No charge has failed."
+        )
+      );
+      expect(kind).toBe("automated_notice");
+    }
+  );
+
+  it(
+    "a routine expected sign-in becomes notice",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "New sign-in to your Vercel account on Mac, Chrome",
+          "There was a new sign-in to your Vercel account on Mac using Chrome. This looks like one of your usual devices."
+        )
+      );
+      expect(kind).toBe("automated_notice");
+    }
+  );
+
+  it(
+    "a routine vendor security note about a usual location becomes notice",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "We noticed a login from your usual location",
+          "We noticed a login to your account from your usual location. No action is needed if this was you."
+        )
+      );
+      expect(kind).toBe("automated_notice");
+    }
+  );
+});
+
+describe("HQ inbox classify: the decide-now stage demotes the three rows Brian pulled from texting", () => {
+  /**
+   * Brian's call Dec 2 11:13 PM, changing the original brief: OAuth
+   * verification acknowledgements, "verify your domain" style requests,
+   * and app-review rejections asking for an updated build are label only
+   * now. Stage 2 still files all three as automated_important (its wording
+   * is byte for byte identical to main, and the #2321 stage-2 pins stay as
+   * they are); stage 3 demotes them to automated_notice, so they no longer
+   * text. This outcome change is intentional, not a nightly regression.
+   *
+   * The other two #2321 rows in this block, the live outage and the
+   * unrecognized device, are decide-now cases and stay important.
+   */
+  it(
+    "the OAuth verification acknowledgement becomes notice",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "[Action Needed] OAuth Verification Request Acknowledgement",
+          [
+            "Hello,",
+            "",
+            "We have received your OAuth verification request for New Coworker.",
+            "",
+            "To continue, please confirm your domain ownership and reply with the",
+            "requested scope justifications. Your request cannot proceed until we",
+            "hear back from you.",
+            "",
+            "The API OAuth Developer Verification team"
+          ].join("\n")
+        )
+      );
+      expect(kind).toBe("automated_notice");
+    }
+  );
+
+  it(
+    "a plain domain verification request becomes notice",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "Action required: verify your domain",
+          "Please verify ownership of newcoworker.com within 7 days to keep sending."
+        )
+      );
+      expect(kind).toBe("automated_notice");
+    }
+  );
+
+  it(
+    "an app-review rejection asking for an updated build becomes notice",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "Your app submission needs changes",
+          "Reviewers found issues with your integration. Respond with an updated build to continue."
+        )
+      );
+      expect(kind).toBe("automated_notice");
+    }
+  );
+
+  it(
+    "a live outage stays important",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "Incident: elevated API error rates",
+          "We are investigating elevated 5xx error rates affecting message delivery. Updates to follow."
+        )
+      );
+      expect(kind).toBe("automated_important");
+    }
+  );
+
+  it(
+    "an unrecognized device sign-in stays important",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "New sign-in from an unrecognized device",
+          "Someone signed in to your account from a new device in Frankfurt, Germany."
+        )
+      );
+      expect(kind).toBe("automated_important");
     }
   );
 });
