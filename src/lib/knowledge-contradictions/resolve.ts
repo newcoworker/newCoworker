@@ -1064,11 +1064,41 @@ async function rewriteFlowLocation(
 }
 
 /**
+ * Whether `text` holds a spelling of the stored `excerpt`: the excerpt
+ * is collapsed, so the raw spelling can hold extra spaces or a line
+ * break ("480  555-0199", "480\n555-0199") and an exact includes
+ * misses it. collapsedExcerptSpans supplies the raw spans.
+ */
+function holdsCollapsedExcerpt(text: string, excerpt: string): boolean {
+  return collapsedExcerptSpans(text, excerpt).length > 0;
+}
+
+/**
+ * Replace the first raw spelling of `excerpt` in `text` with
+ * `replacement`, splicing to the raw span end, not the excerpt length.
+ * The stored excerpt is collapsed, so the raw spelling can be longer
+ * than it; an exact replace would miss it or leave the extra
+ * whitespace behind. Returns null when the text holds no spelling of
+ * the excerpt.
+ */
+function replaceFirstCollapsedExcerpt(
+  text: string,
+  excerpt: string,
+  replacement: string
+): string | null {
+  const span = collapsedExcerptSpans(text, excerpt)[0];
+  if (!span) return null;
+  return text.slice(0, span.start) + replacement + text.slice(span.end);
+}
+
+/**
  * Rewrite a memory fact. The scan pulls facts out of object_value plus
  * source_text, so the rewrite matches the same way: the excerpt only
  * has to appear in either field, not equal object_value exactly. A
  * fact whose price lives in "weekly fee of $100/week", or only in
- * source_text, rewrites instead of failing forever.
+ * source_text, rewrites instead of failing forever. The match is
+ * through collapsedExcerptSpans: the stored excerpt is collapsed, so
+ * the raw spelling can hold extra spaces or a line break.
  */
 async function rewriteMemoryFactLocation(
   businessId: string,
@@ -1086,8 +1116,8 @@ async function rewriteMemoryFactLocation(
   const matching = current.find(
     (row) =>
       !row.object_entity_id &&
-      ((row.object_value ?? "").includes(location.excerpt) ||
-        (row.source_text ?? "").includes(location.excerpt))
+      (holdsCollapsedExcerpt(row.object_value ?? "", location.excerpt) ||
+        holdsCollapsedExcerpt(row.source_text ?? "", location.excerpt))
   );
   const already = current.find(
     (row) =>
@@ -1104,8 +1134,11 @@ async function rewriteMemoryFactLocation(
         // already landed.
         (((row.object_value ?? "").includes(confirmedValue) ||
           (row.source_text ?? "").includes(confirmedValue)) &&
-          !(row.object_value ?? "").includes(location.excerpt) &&
-          !(row.source_text ?? "").includes(location.excerpt)))
+          // Round 39: a row still holding a collapsed spelling of the
+          // excerpt is never "already": the raw spelling is the stale
+          // value, even though the exact excerpt string is absent.
+          !holdsCollapsedExcerpt(row.object_value ?? "", location.excerpt) &&
+          !holdsCollapsedExcerpt(row.source_text ?? "", location.excerpt)))
   );
   // Round 8 (lmSN): a fact that already holds the confirmed value only
   // short-circuits to unchanged when no active fact still holds the
@@ -1143,16 +1176,18 @@ async function rewriteMemoryFactLocation(
   // ("Premium") and only rewrites source_text. A field that does not
   // hold the excerpt keeps its text, except an empty object value,
   // which takes the confirmed value as before.
+  // Round 39: find and replace through collapsedExcerptSpans, the same
+  // way the identity and flow paths do, and splice to the raw span
+  // end, not the excerpt length. The stored excerpt is collapsed, so
+  // the raw spelling can hold extra spaces or a line break.
   const objectValue = matching.object_value ?? "";
   const sourceText = matching.source_text ?? "";
-  const newObjectValue = objectValue.includes(location.excerpt)
-    ? objectValue.replace(location.excerpt, confirmedValue)
-    : objectValue === ""
-      ? confirmedValue
-      : objectValue;
-  const newSourceText = sourceText.includes(location.excerpt)
-    ? sourceText.replace(location.excerpt, confirmedValue)
-    : `Owner-confirmed value: ${confirmedValue}`;
+  const newObjectValue =
+    replaceFirstCollapsedExcerpt(objectValue, location.excerpt, confirmedValue) ??
+    (objectValue === "" ? confirmedValue : objectValue);
+  const newSourceText =
+    replaceFirstCollapsedExcerpt(sourceText, location.excerpt, confirmedValue) ??
+    `Owner-confirmed value: ${confirmedValue}`;
   const result = await deps.replaceFact(
     businessId,
     {
