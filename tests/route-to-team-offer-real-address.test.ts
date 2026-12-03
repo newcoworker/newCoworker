@@ -335,6 +335,56 @@ describe("cityForSentinelCityVar single-segment city and state", () => {
   });
 });
 
+// NCPO follow-up round 3 (Dec 3, message f028cb9f): TRAILING_STATE_ZIP
+// ran on the last remaining segment even after STATE_ZIP or STATE_ONLY
+// already peeled a separate state segment, so an already-isolated city
+// whose last word is two letters was truncated ("St Jo" became "St").
+// The trailing peel now applies only when the last comma segment was not
+// already recognized as a whole-segment state or state+ZIP.
+describe("cityForSentinelCityVar leaves an already-isolated city alone", () => {
+  it("a comma-separated state segment leaves a two-letter city word alone", () => {
+    for (const address of ["100 Main St, St Jo, TX 76246", "100 Main St, St Jo, TX"]) {
+      expect(
+        renderTemplate(
+          OFFER_TEMPLATE,
+          offerVars({ lead_city: "the area", lead_address: address }),
+          { collapseEmpty: true }
+        )
+      ).toBe(
+        "came back on the AI follow-up sequence about selling your home in St Jo (source: ReferralExchange)"
+      );
+    }
+  });
+
+  it("existing same-segment and comma-separated cases still read the city", () => {
+    for (const [address, city] of [
+      ["100 Example Ave, Mesa AZ 85209", "Mesa"],
+      ["9 Pine St, Tempe AZ", "Tempe"],
+      ["123 Example St, Mesa, AZ 85201", "Mesa"]
+    ] as const) {
+      expect(
+        renderTemplate(
+          OFFER_TEMPLATE,
+          offerVars({ lead_city: "the area", lead_address: address }),
+          { collapseEmpty: true }
+        )
+      ).toContain(`in ${city}`);
+    }
+  });
+
+  it("a street-only last segment still drops the phrase", () => {
+    expect(
+      renderTemplate(
+        OFFER_TEMPLATE,
+        offerVars({ lead_city: "the area", lead_address: "123 Example St, Suite 200" }),
+        { collapseEmpty: true }
+      )
+    ).toBe(
+      "came back on the AI follow-up sequence about selling your home (source: ReferralExchange)"
+    );
+  });
+});
+
 describe("route_to_team render paths share the same rendering", () => {
   it("multi-agent offer scope (agent + deadline) reads the address city", () => {
     const scope = {
