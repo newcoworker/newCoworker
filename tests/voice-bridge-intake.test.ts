@@ -2061,6 +2061,160 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
   });
 });
 
+/**
+ * Outbound follow-up summaries open with a plain caps title, not a
+ * "BusinessName: ..." header line. Special Unicode "bold" letters are
+ * rejected: they flip the body to the 70-char UCS-2 alphabet and roughly
+ * double segments on long owner summaries. GSM-7 ASCII only, no emoji.
+ * The title is line 1, the Outcome line is line 2 with its wording
+ * unchanged, and the business name rides a later line, so the title is
+ * the first thing the owner sees. Inbound headers are untouched.
+ */
+describe("composeIntakeLeadSms: outbound follow-up caps header", () => {
+  const amyBase = {
+    businessName: "Amy Laidlaw Real Estate",
+    lead: {} as Record<string, string>,
+    transcript: "AI: Hi Pat, this is Amy Laidlaw's office.",
+    maxChars: 3000,
+    callDirection: "outbound" as const
+  };
+
+  it("opens with the exact caps title, then the Outcome line, then the business name", () => {
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      voicemail: { detected: true, messageLeft: true }
+    });
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: reached voicemail, left the scripted message.");
+    expect(lines[2]).toBe("Amy Laidlaw Real Estate");
+    expect(text).not.toContain("Amy Laidlaw Real Estate: AI follow-up call summary (AI intake).");
+  });
+
+  it("keeps the Outcome wording on a live answer, with the business name after it", () => {
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      callerTurns: 1,
+      callDurationSec: 180
+    });
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: spoke with the lead.");
+    expect(lines[2]).toBe("Amy Laidlaw Real Estate");
+  });
+
+  it("carries the no-answer note on the Outcome line, not on the title", () => {
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: reached voicemail, left the scripted message, and sent text.");
+    expect(lines[2]).toBe("Amy Laidlaw Real Estate");
+  });
+
+  it("puts the business name right after the title when there is no Outcome line", () => {
+    const text = composeIntakeLeadSms(amyBase);
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Amy Laidlaw Real Estate");
+    expect(text).not.toContain("AI follow-up call summary (AI intake).");
+  });
+
+  it("leaves the inbound live-transfer header untouched", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: { name: "Javier", phone: "+15551112222" },
+      transferFromE164: "+14155550109",
+      transcript: "AI: Hi\nClient: I want to sell",
+      maxChars: 3000
+    });
+    expect(text.split("\n")[0]).toBe(
+      "Amy Laidlaw Real Estate: New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call."
+    );
+    expect(text).not.toContain("AI FOLLOW-UP CALL SUMMARY");
+  });
+
+  it("leaves the inbound voicemail live-transfer header untouched", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: {},
+      transferFromE164: "+14155550109",
+      transcript: "",
+      maxChars: 3000,
+      voicemail: { detected: true, messageLeft: false }
+    });
+    expect(text.split("\n")[0]).toBe(
+      "Amy Laidlaw Real Estate: Live-transfer referral (AI intake), the client's line went to voicemail, so there was nobody to capture."
+    );
+    expect(text).not.toContain("AI FOLLOW-UP CALL SUMMARY");
+  });
+
+  it("keeps the caps title while trimming an over-cap outbound body", () => {
+    // Same shape as the Karen-shaped 10-segment test: a long briefing
+    // and transcript force the trim, and the header must survive it.
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      leadE164: "+16025550100",
+      known: { name: "Pat Example" },
+      transcript: [
+        "AI: Hi Pat, this is Amy Laidlaw's office, thanks for calling about selling your home.",
+        "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family, and we would love to get the process started while the market is still strong for sellers in Mesa.",
+        "AI: I will email you the comparables for 123 Example St, Mesa tonight and call you Monday morning to talk through them."
+      ].join("\n"),
+      flowContextNote: `Seller lead via RealEstateAgents.com. ${"Briefing detail about the seller and the listing. ".repeat(40)}`,
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: reached voicemail, left the scripted message, and sent text.");
+    expect(lines).toContain("Amy Laidlaw Real Estate");
+  });
+
+  it("never grows segments on a long Amy-length body", () => {
+    // Amy-length: lead lines, briefing, a long transcript, voicemail
+    // outcome. The new header is shorter than the old one-line header,
+    // so the new body must cost no more segments than the old wording.
+    const longTranscript = [
+      "AI: Hi Pat, this is Amy Laidlaw's office calling about your home in Mesa.",
+      ...Array.from(
+        { length: 12 },
+        (_, i) =>
+          `AI: Follow-up detail ${i + 1} about the listing, the pricing, and the timing for the sale.`
+      ),
+      "Client: Thanks, that all sounds good, let us talk again on Monday morning.",
+      "AI: Perfect, I will call you Monday morning to talk through the comparables. Have a great day."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      leadE164: "+16025550100",
+      known: { name: "Pat Example", email: "patexample@example.com", leadSource: "Clever" },
+      transcript: longTranscript,
+      flowContextNote: `Pat Example inquired about selling in Mesa. ${"Briefing detail about the seller and the listing. ".repeat(20)}`,
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    // The old wording carried the same name and wording on one line.
+    const lines = text.split("\n");
+    const titleIdx = lines.indexOf("AI FOLLOW-UP CALL SUMMARY");
+    expect(titleIdx).toBeGreaterThanOrEqual(0);
+    const nameIdx = lines.indexOf("Amy Laidlaw Real Estate", titleIdx + 1);
+    expect(nameIdx).toBeGreaterThan(titleIdx);
+    const oldLines = [...lines];
+    oldLines.splice(nameIdx, 1);
+    oldLines[titleIdx] = "Amy Laidlaw Real Estate: AI follow-up call summary (AI intake).";
+    const oldBody = oldLines.join("\n");
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(smsSegmentCount(oldBody));
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // GSM-7 only: no Unicode bold, no emoji, nothing outside ASCII.
+    expect(text).not.toMatch(/[^\x00-\x7F]/);
+  });
+});
+
 describe("extractIntakeAlertContext", () => {
   it("pulls the live note and the voicemail stamps out of a session context", () => {
     const ctx = extractIntakeAlertContext({
