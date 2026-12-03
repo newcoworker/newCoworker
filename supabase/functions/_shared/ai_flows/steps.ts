@@ -81,16 +81,22 @@ export function stepOverridesFlowTimeWindow(step: FlowStep): boolean {
 /**
  * Resolve a step zone against the run scope (contact/location/business for a
  * recipient clock, team member/location/business for a staff clock). Returns
- * "" when nothing resolves: on main the quiet/time-window helpers fail OPEN
- * on an unreadable zone, so "" preserves that behavior exactly; #2261 flips
- * those helpers to defer-1h, and this empty string becomes the defer trigger.
- * A literal IANA zone on the step always wins; blank or "recipient" resolves.
+ * "" when nothing resolves: the quiet/time-window helpers fail closed on
+ * that empty zone and defer one hour. A step literal is the location-level
+ * default, below a known contact zone; blank or "recipient" resolves. An
+ * opt-in author lock (explicitLocked) restores the old literal-wins
+ * behavior for that step; default off, and no existing flow sets one.
  */
-export function resolveRecipientZone(scope: StepScope, explicit?: string | null): string {
+export function resolveRecipientZone(
+  scope: StepScope,
+  explicit?: string | null,
+  explicitLocked?: boolean
+): string {
   return (
     resolveTimezone({
       audience: "recipient",
       explicit: explicit ?? null,
+      explicitLocked: explicitLocked === true,
       contactTimezone: scope.contactTimezone,
       locationTimezone: scope.locationTimezone,
       businessTimezone: scope.businessTimezone
@@ -165,6 +171,14 @@ export type StepScope = {
    */
   contactTimezone?: string;
   /**
+   * Ambiguous candidate zones for the run contact (a multi-zone area code
+   * or a split-state address), set by the worker when inference finds no
+   * unique zone. A send_sms quiet-hours check uses these together and never
+   * falls through to the step literal, the location, or the business while
+   * they are set. Derived only; buildContext omits it.
+   */
+  contactTimezoneCandidates?: string[];
+  /**
    * IANA zone from the current step's business_locations row (step.locationId),
    * when the step names one. The worker loads it per step; absent means the
    * step has no location and resolution falls through to the business.
@@ -185,8 +199,22 @@ export type StepScope = {
  */
 export type SendSmsQuietPlan = {
   timezone: string;
+  /**
+   * The author locked the step to its typed zone (Brian's rule: a locked
+   * step keeps its typed zone for everything). The worker's stale-reminder
+   * check reads this, not the quiet-hours decision, so a locked step
+   * dates the "today" check in the typed zone even when the contact is
+   * on another clock or has several candidate zones.
+   */
+  lockTimezone?: true;
   noSendAfter: string;
   resumeAt: string;
+  /**
+   * Ambiguous candidate zones for the contact, when the worker inferred
+   * more than one. The worker decides quiet hours across all of them and
+   * ignores timezone (which is "" then); absent means a single zone.
+   */
+  candidateTimezones?: string[];
   /** Resolved lead email for the email-instead branch; "" → defer instead. */
   emailTo: string;
   emailSubject: string;
@@ -422,6 +450,23 @@ export type StepAction =
        * unset var that no equals/contains gate can match.
        */
       noMatchVars?: Record<string, string>;
+      /**
+       * Optional whole-word subject guard: the first name the fetched
+       * message's subject must name as a whole word anywhere in it
+       * (subjectNamesFirstName). When set and the subject fails the test,
+       * the step returns { found: false, skipped_subject } before any
+       * extraction, merge, or follow-up. Omit it to keep today's behavior.
+       */
+      subjectFirstName?: string;
+      /**
+       * Set only by the HomeLight contact retry (never by the planner from
+       * a flow step, so it is not an authorable step field): when true, the
+       * worker additionally requires the "Contact information for" prefix
+       * (isHomeLightContactEmailSubject) before extraction, so a
+       * non-prefixed message that happens to contain the name cannot
+       * overwrite the lead's contact.
+       */
+      requireHomeLightSubject?: boolean;
     }
   | {
       // Document field extraction. The planner resolves the source ref
@@ -1056,7 +1101,7 @@ const MAX_CC_BCC_RECIPIENTS = 10;
  * Kept in one place because every recipient-taking step has to treat them the
  * same way, and a step that missed one used to fail whole runs.
  */
-const EMPTYISH_RECIPIENTS = ["none", "n/a", "na", "null", "unknown"];
+export const EMPTYISH_RECIPIENTS = ["none", "n/a", "na", "null", "unknown"];
 
 /**
  * True when a rendered recipient carries no usable value: blank, or one of the
@@ -1287,6 +1332,11 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       const bodyContains = (step.matchTemplates ?? [])
         .map((t) => renderTemplate(t, scope).trim())
         .filter((t) => t.length > 0);
+      // The whole-word subject guard, rendered the same way; a blank render
+      // means "no guard", so the worker keeps today's behavior.
+      const subjectFirstName = step.subjectFirstName
+        ? renderTemplate(step.subjectFirstName, scope).trim()
+        : "";
       return {
         ok: true,
         action: {
@@ -1300,7 +1350,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           ...(step.continueOnFailure === true ? { continueOnFailure: true } : {}),
           ...(step.noMatchVars && Object.keys(step.noMatchVars).length > 0
             ? { noMatchVars: step.noMatchVars }
-            : {})
+            : {}),
+          ...(subjectFirstName ? { subjectFirstName } : {})
         }
       };
     }
@@ -1327,11 +1378,31 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         // (or other prose) when the lead has no email, only an @-bearing value
         // may select the email-instead branch; anything else means defer.
         const emailTo = typeof emailRaw === "string" ? emailRaw.trim() : "";
+        const candidates = (scope.contactTimezoneCandidates ?? []).filter(
+          (zone) => typeof zone === "string" && zone.trim()
+        );
+        // A known unique contact zone beats ambiguous candidates; the worker
+        // sets one or the other, never both, so this is only a guard. An
+        // author lock beats them too: the locked literal decides alone and
+        // the ambiguous branch never runs.
+        const ambiguous =
+          candidates.length >= 2 && !scope.contactTimezone && q.lockTimezone !== true;
         quiet = {
-          // A literal zone stays literal; blank or "recipient" resolves
-          // against the run contact / step location / business, so a flow
-          // authored before contact zones existed texts on the lead's clock.
-          timezone: resolveRecipientZone(scope, q.timezone),
+          // With ambiguous candidate zones the quiet check decides across
+          // all of them and never falls through to the step literal, the
+          // location, or the business: a known-but-ambiguous contact must
+          // not text on the clinic clock. Otherwise a literal zone is the
+          // location-level default, below a known contact zone, unless the
+          // author locked it; blank or "recipient" resolves against the
+          // run contact / step location / business.
+          timezone: ambiguous
+            ? ""
+            : resolveRecipientZone(scope, q.timezone, q.lockTimezone === true),
+          ...(ambiguous ? { candidateTimezones: candidates } : {}),
+          // Carry the author lock so the worker's stale-reminder check
+          // can honor it: without this the lock never reaches the send
+          // step and the check re-resolves without it.
+          ...(q.lockTimezone === true ? { lockTimezone: true as const } : {}),
           noSendAfter: q.noSendAfter,
           resumeAt: q.resumeAt,
           emailTo: emailTo.includes("@") ? emailTo : "",
@@ -2013,7 +2084,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       const rawName = step.nameVar ? scope.vars?.[step.nameVar] : "";
       const leadFirst = warmCallFirstName(typeof rawName === "string" ? rawName : "");
       const authored = step.offerTemplate?.trim()
-        ? renderTemplate(step.offerTemplate, scope).trim()
+        ? renderTemplate(step.offerTemplate, scope, { collapseEmpty: true }).trim()
         : "";
       return {
         ok: true,
@@ -2257,8 +2328,15 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             : {}),
           ...(step.untilTime ? { untilTime: step.untilTime } : {}),
           // A literal zone stays literal; blank or "recipient" resolves
-          // against the run contact / step location / business.
-          ...(step.timezone ? { timezone: resolveRecipientZone(scope, step.timezone) } : {}),
+          // against the run contact / step location / business. The typed
+          // zone is locked (Nov 23 rule: sleep keeps the zone typed into
+          // the step): the contact clock must not override a sleep the
+          // author anchored to a zone, even though a literal is otherwise
+          // the location-level default and loses to a known contact zone.
+          // "recipient" is not a literal, so the lock is a no-op there.
+          ...(step.timezone
+            ? { timezone: resolveRecipientZone(scope, step.timezone, true) }
+            : {}),
           ...(untilIso !== undefined ? { untilIso } : {}),
           marker
         }

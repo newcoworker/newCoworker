@@ -750,6 +750,7 @@ const stepId = z.string().min(1).max(60);
  */
 const sendSmsQuietHoursSchema = z.object({
   timezone,
+  lockTimezone: z.boolean().optional(),
   noSendAfter: hhmm,
   resumeAt: hhmm,
   emailFallbackVar: varName.optional(),
@@ -1030,6 +1031,16 @@ const nonBranchStepMembers = [
         message: `noMatchVars must carry 1..${MAX_EXTRACT_FIELDS} entries`
       })
       .optional(),
+    // Optional whole-word subject guard: when set, the worker only extracts
+    // from a message whose subject names this first name as a whole word
+    // anywhere in it (subjectNamesFirstName); a message that fails the test
+    // is reported as a miss with skipped_subject, before any extraction,
+    // merge, or follow-up. The HomeLight contact retry sets this and
+    // additionally requires the "Contact information for" prefix on its
+    // own path, so a newer "Contact information for Josephine King" email
+    // never overwrites Joseph's contact. Other callers omit it and keep
+    // today's behavior.
+    subjectFirstName: z.string().min(1).max(200).optional(),
     when: whenSchema.optional()
   }),
   // Read typed fields out of a DOCUMENT, the triggering email's PDF/text

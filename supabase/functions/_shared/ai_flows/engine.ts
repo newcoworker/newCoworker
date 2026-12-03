@@ -22,7 +22,7 @@ import {
   reminderScopeForTemplate
 } from "./reminder_clock.ts";
 import { reconcileNoPhoneClaim } from "./referral_identity.ts";
-import { isSentinel } from "./lead_alert_header.ts";
+import { cityForSentinelCityVar, isSentinel } from "./lead_alert_header.ts";
 import type {
   AiFlowDefinition,
   CorrelationMessage,
@@ -268,7 +268,14 @@ export function renderTemplate(
         // prepositional phrase ("your move in {{vars.lead_city}}" reads
         // "your move"), but a bare sentinel with no preposition ("Details:
         // none") still renders literally.
-        if (prep !== "" && isSentinel(value)) return "";
+        if (prep !== "" && isSentinel(value)) {
+          // A sentinel CITY with a real address on the run renders the
+          // city from that address ("in Mesa") instead of dropping the
+          // phrase; with no usable address the phrase still drops.
+          const city = cityForSentinelCityVar(vars ?? {}, path);
+          if (city) return ws + prep + city;
+          return "";
+        }
         return ws + prep + value;
       });
   return clock ? applyCoupleOfHours(rendered, clock.phrase) : rendered;

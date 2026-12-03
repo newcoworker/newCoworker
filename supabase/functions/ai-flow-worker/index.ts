@@ -73,6 +73,16 @@ import {
 } from "../_shared/ai_flows/clinic_welcome_email.ts";
 import { telemetryRecord } from "../_shared/telemetry.ts";
 import {
+  enqueuePortalUpdateForTransition,
+  partnerFromIntegrationLabel,
+  portalReachedEvidence,
+  portalReplyVarNames,
+  readPortalReachedFlag,
+  recordPartnerLink,
+  stampPortalReachedFlag,
+  type PortalConversionKind
+} from "../_shared/portal_updates.ts";
+import {
   contactAliasOrFilter,
   contactKeyEmail,
   emailIlikePattern,
@@ -256,21 +266,33 @@ import {
   skipClaimClickAfterInboundCall
 } from "../_shared/ai_flows/homelight_claim.ts";
 import {
+  HOMELIGHT_CONTACT_EMAIL_FIELDS,
   HOMELIGHT_CONTACT_MISSING_VAR,
   HOMELIGHT_CONTACT_RETRY_ATTEMPT_VAR,
   HOMELIGHT_CONTACT_RETRY_STARTED_VAR,
+  HOMELIGHT_LATE_DETAILS_SENT_VAR,
+  applyHomeLightListRowStreet,
   contactBrowseFailureIsTerminal,
   contactBrowseRequest,
   contactDetailsComplete,
   contactRetrySendsOwnerAlert,
   decideHomeLightContactRetry,
-  findHomeLightContactEmailStep,
+  decideHomeLightLateDetailsSend,
+  findHomeLightMailboxConnectionId,
   absorbHomeLightContactFacts,
   contactExhaustedDespitePresentFacts,
+  homeLightContactEmailLookbackMinutes,
+  homeLightContactEmailSubject,
   homeLightContactExhaustedLog,
+  homeLightListRowStreet,
+  homeLightReminderClaimLine,
   isHomeLightContactDetailsStep,
+  isHomeLightContactEmailSubject,
   isHomeLightDetailsNotify,
-  readContactRetryState
+  lateHomeLightDetailsText,
+  readContactRetryState,
+  reconcileHomeLightPendingContact,
+  subjectNamesFirstName
 } from "../_shared/ai_flows/homelight_contact_retry.ts";
 import { saveLeadOnFirstSight } from "../_shared/ai_flows/lead_contact_sight.ts";
 import {
@@ -297,6 +319,12 @@ import {
   resolveContactRef,
   resolveFromMatchesRefValues
 } from "../_shared/ai_flows/contact_ref.ts";
+import {
+  inferContactTimezone,
+  leadAddressFromVars,
+  persistInferredContactTimezone,
+  type ContactTimezonePersistContext
+} from "../_shared/ai_flows/contact_timezone.ts";
 import { matchRosterName } from "../_shared/ai_flows/roster_match.ts";
 import {
   persistDetectedContactLanguage,
@@ -337,6 +365,7 @@ import {
   followUpHumanReplied,
   followUpLatestReplyNotInterested,
   isNurtureCadence,
+  matchedNurtureStopTag,
   nurtureEnteredOnSend,
   nurturePauseDays,
   orderNurtureContactRows,
@@ -391,6 +420,7 @@ import {
   parseHHMM,
   smsQuietDecision,
   timeWindowDecision,
+  timeWindowDecisionMultiZone,
   FIRST_TOUCH_DEFER_REASON,
   firstTouchWindowDecision
 } from "../_shared/ai_flows/quiet_hours.ts";
@@ -802,6 +832,14 @@ type Scope = {
    */
   contactTimezone?: string;
   /**
+   * Ambiguous candidate zones for the run contact (a multi-zone area code
+   * or a split-state address), when inference finds no unique zone. The
+   * send_sms quiet-hours check decides across all of them and never falls
+   * through to the step literal, the location, or the business while they
+   * are set. Derived only; buildContext omits it.
+   */
+  contactTimezoneCandidates?: string[];
+  /**
    * IANA zone from the CURRENT step's business_locations row (step.locationId),
    * loaded per step in runStep and cached below. Cleared for steps without a
    * location so one step's clock never leaks into the next. Derived only;
@@ -1094,6 +1132,71 @@ async function logRecoveryClaimKept(
       step_id: stepId
     }
   });
+}
+
+/**
+ * Resolve the run contact's clock onto the scope: a stored zone, a unique
+ * inference from the lead address or the phone's area code, or ambiguous
+ * candidate zones when inference finds no unique zone. A unique inference
+ * is persisted onto the contacts row (never over an owner/contact_said
+ * zone). Best-effort like the language read: a failure leaves the zone
+ * unset and the business zone decides, it never fails the claim.
+ * addressOverride selects the address the inference may use: undefined
+ * (the default) reads the lead address from vars, null uses no address
+ * at all. A caller naming a fixed saved contact passes null, the run's
+ * lead address is not that contact's address and must never feed their
+ * inference or be persisted onto their row.
+ */
+async function applyContactTimezoneInference(
+  supabase: Supabase,
+  businessId: string,
+  scope: Scope,
+  storedZone: string | null,
+  storedSource: string | null,
+  phone: string,
+  persistContext: ContactTimezonePersistContext,
+  addressOverride?: string | null
+): Promise<void> {
+  const inference = inferContactTimezone({
+    storedZone,
+    storedSource,
+    address:
+      addressOverride === undefined
+        ? leadAddressFromVars(scope.vars)
+        : addressOverride,
+    phone
+  });
+  // The helper owns both scope fields: whichever it does not set, it
+  // clears, so a caller that reuses a scope (the mid-claim refresh) never
+  // sees the previous phone's zone or candidates leak into the new key's
+  // decision.
+  if (inference.kind === "stored" || inference.kind === "unique") {
+    scope.contactTimezone = inference.zone;
+    scope.contactTimezoneCandidates = undefined;
+  } else if (inference.kind === "ambiguous") {
+    scope.contactTimezone = undefined;
+    scope.contactTimezoneCandidates = inference.zones;
+  } else {
+    scope.contactTimezone = undefined;
+    scope.contactTimezoneCandidates = undefined;
+  }
+  // A test run must not create a real contact or overwrite a live zone:
+  // the scope fields above still apply (the inference itself is sound
+  // for this run's own decisions), only the persist is skipped,
+  // mirroring the read-error rule and the lead-filing testMode guard.
+  if (inference.persist && persistContext.readError !== true && !scope.testMode) {
+    // A failed contact read leaves exists as a guess: the row may really
+    // hold an owner or contact_said zone, so no write goes out on it. The
+    // scope fields above still apply (the inference itself is sound), only
+    // the persist is skipped.
+    await persistInferredContactTimezone(
+      supabase,
+      businessId,
+      phone,
+      inference.persist,
+      persistContext
+    );
+  }
 }
 
 /** Run as many steps as possible; persist terminal/paused state. */
@@ -1416,13 +1519,17 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // Recipient clock for the whole run: the contact's stored zone, read at
   // claim start from the same contacts row the language comes from, then
   // refreshed at every step boundary when a phone key first appears (an
-  // intake or webhook run often extracts the lead phone only mid-claim).
-  // Keys in order: the lead phone already in vars (a resumed run), the
-  // group-lead phone, then the trigger sender. A flow whose recipient is
-  // only named by a contact ref (no phone anywhere yet) falls back to that
-  // ref's row once the flattened steps are computed below. A read failure
-  // leaves the zone unset and the business zone decides; it never fails the
-  // claim.
+  // intake or webhook run often extracts the lead phone only mid-claim),
+  // with the same inference from the lead address and the phone's area
+  // code on every path: a weak stored zone is overridden by a unique
+  // inference, an owner or contact_said zone always wins, and an ambiguous
+  // inference sets candidate zones. Keys in order: the lead phone already
+  // in vars (a resumed run), the group-lead phone, then the trigger sender.
+  // A flow whose recipient is only named by a contact ref (no phone
+  // anywhere yet) falls back to that ref's row once the flattened steps
+  // are computed below, with the same inference run on the ref's stored
+  // zone and phone. A read failure leaves the zone unset and the business
+  // zone decides; it never fails the claim.
   // An extract that finds no number publishes a no-value spelling (see
   // sanitizeExtractedPhone and the shared EMPTY_PHONE_VALUES set) into
   // lead_phone; it names no contact, so it must not count as a phone key.
@@ -1449,9 +1556,21 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     if (contactKey) {
       contactZonePhoneKey = contactKey;
       const state = await readContactLanguageState(supabase, run.business_id, contactKey);
-      if (state.timezone) scope.contactTimezone = state.timezone;
+      await applyContactTimezoneInference(
+        supabase,
+        run.business_id,
+        scope,
+        state.timezone,
+        state.timezoneSource,
+        contactKey,
+        { exists: state.exists, primaryE164: state.primaryE164, readError: state.readError }
+      );
     }
   }
+  // The lead address the recipient clock was inferred for, alongside the
+  // phone key above: an extract mid-claim can set or change the address,
+  // and the step loop must re-run the inference when either one changes.
+  let contactZoneAddressKey = leadAddressFromVars(scope.vars) ?? "";
   // Resolve (and self-heal) the business's dedicated AI mailbox up front so every
   // outbound email sends AS the coworker, never the platform identity, and so
   // flows can reference {{coworker.email}} in templates.
@@ -1728,14 +1847,41 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // step pointing at a saved contact at or after the resume index, on the
   // active branch path: never an earlier step, and never a step in an
   // untaken branch arm, which cannot name the recipient of the sends still
-  // to come. Best-effort, like the phone-key read: no such step leaves the
-  // zone unset, and the location, then the business clock decides.
+  // to come. Run the same inference the claim start runs on the ref's
+  // stored zone and phone, and nothing else: the recipient is a fixed
+  // saved contact, so the run's lead address must not feed the inference
+  // or be persisted onto their row. A weak stored zone is overridden by a
+  // unique area-code inference, and an ambiguous inference sets candidate
+  // zones instead of leaving the send to fall through to the step
+  // literal, the location, or the business clock. The fallback never
+  // runs while a phone key exists: a phone key names the recipient even
+  // when its row has no stored zone, so the toRef contact's clock is never
+  // borrowed while one exists (#2262). Best-effort, like the phone-key
+  // read: no such step leaves the zone unset, and the location, then the
+  // business clock decides.
   if (!contactPhoneKey()) {
     const ref = findActiveContactRefStep(flat, resolvedIndex, scope.vars);
     if (ref) {
       try {
         const hit = await resolveContactRef(supabase, run.business_id, ref);
-        if (hit?.timezone) scope.contactTimezone = hit.timezone;
+        if (hit) {
+          // The ref row exists (it was just resolved), so the persist is
+          // an update, never an insert; when the ref is an employee with
+          // no contacts row, the update is a silent no-op. The address
+          // override is null: the saved contact is inferred only from
+          // their own stored zone and phone, never from the run's lead
+          // address.
+          await applyContactTimezoneInference(
+            supabase,
+            run.business_id,
+            scope,
+            hit.timezone ?? null,
+            hit.timezoneSource ?? null,
+            hit.phone,
+            { exists: true, primaryE164: hit.phone },
+            null
+          );
+        }
       } catch (e) {
         console.error("executeRun contact-ref timezone", e);
       }
@@ -1777,22 +1923,44 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     } catch (e) {
       console.error("executeRun cancel check", e);
     }
-    // Refresh the recipient clock when the phone key changes mid-claim:
-    // an intake or webhook run extracts the lead phone in an earlier step,
-    // and the send after it must use the new lead clock, not the clock the
-    // claim started with. A missing row and a swallowed read error answer
-    // the same way, and the main mid-claim case is a new lead with no row
-    // yet, so a missing zone clears the old one instead of leaving the
-    // previous key's zone in place: the send then falls through to the
-    // location, then the business clock. The key is remembered so a settled
-    // phone costs no re-read.
+    // Refresh the recipient clock when the phone key or the lead address
+    // changes mid-claim: an intake or webhook run extracts the lead phone
+    // in an earlier step, and a later extract can set or change the lead
+    // address, and the send after it must use the new lead clock, not the
+    // clock the claim started with. A missing row and a swallowed read
+    // error answer the same way, and the main mid-claim case is a new lead
+    // with no row yet, so a missing zone clears the old one instead of
+    // leaving the previous key's zone in place. The refresh always runs
+    // the same inference the claim start runs on the new key's stored
+    // zone: a weak stored zone (area_code, address, location, import, or
+    // none) is overridden by a unique address or area-code inference, an
+    // owner or contact_said zone always wins, and an ambiguous inference
+    // sets candidate zones, so a split area code defers on the multi-zone
+    // intersection; only when inference finds nothing does the send fall
+    // through to the location, then the business clock. Copying the stored
+    // zone straight through would clock the send on a zone the claim start
+    // would have replaced. The keys are remembered so a settled phone and
+    // address cost no re-read.
     {
       const key = contactPhoneKey();
-      if (key && key !== contactZonePhoneKey) {
+      const address = leadAddressFromVars(scope.vars) ?? "";
+      if (key && (key !== contactZonePhoneKey || address !== contactZoneAddressKey)) {
         contactZonePhoneKey = key;
+        contactZoneAddressKey = address;
         try {
           const state = await readContactLanguageState(supabase, run.business_id, key);
-          scope.contactTimezone = state.timezone || undefined;
+          // The helper owns both scope fields: whichever it does not set,
+          // it clears, so the previous key's zone or candidates cannot leak
+          // into the new key's decision.
+          await applyContactTimezoneInference(
+            supabase,
+            run.business_id,
+            scope,
+            state.timezone,
+            state.timezoneSource,
+            key,
+            { exists: state.exists, primaryE164: state.primaryE164, readError: state.readError }
+          );
         } catch (e) {
           console.error("executeRun contact timezone refresh", e);
         }
@@ -2465,14 +2633,24 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
               // Later steps may carry their own locationId, which this gate
               // cannot know without a query per step, so only the run contact
               // and the business resolve here; the step's own send still
-              // resolves its full clock when it runs.
+              // resolves its full clock when it runs. Ambiguous candidate
+              // zones decide together, so the bypass is offered when any
+              // candidate zone is inside quiet hours.
               !smsQuietDecision(nowMs, {
                 timezone: resolveRecipientZone(
                   { ...scope, locationTimezone: undefined },
-                  s.quietHours.timezone
+                  s.quietHours.timezone,
+                  s.quietHours.lockTimezone === true
                 ),
                 noSendAfter: s.quietHours.noSendAfter,
-                resumeAt: s.quietHours.resumeAt
+                resumeAt: s.quietHours.resumeAt,
+                // A locked literal decides alone: the ambiguous-candidates
+                // branch would offer the bypass whenever ANY candidate zone
+                // is inside quiet hours, even when the locked clock is not.
+                candidateTimezones:
+                  s.quietHours.lockTimezone === true
+                    ? undefined
+                    : scope.contactTimezoneCandidates
               }).allowed
           )
       });
@@ -3068,6 +3246,118 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       current_step: index,
       context: buildContext(scope, approval, routing)
     });
+    // HomeLight late delivery, after the epilogue: a run that already told
+    // the team the contact details were missing, and now has a complete
+    // contact from a later step, sends the details to the owner and the
+    // team exactly once. Best-effort: a hook failure must never break the
+    // run. When the flow window is closed, the hook parks instead of
+    // sending: the run defers until the next open slot and resumes at the
+    // computed next index (after the endRun jump and the skipNextStep
+    // skipping above, so a parked run never replays steps it should not
+    // or runs steps an approval skipped), and the hook sends once the run
+    // resumes inside the window. The step already completed, so it is
+    // recorded done above, not re-recorded here.
+    if (outcome.kind === "ok" && !outcome.skipped) {
+      try {
+        const late = await maybeSendLateHomeLightDetails(supabase, run, scope);
+        if (late.parked && late.resumeAtMs !== undefined) {
+          const resumeIso = new Date(late.resumeAtMs).toISOString();
+          // Park the whole run until the resume time: the claim RPC skips
+          // queued runs whose earliest_claim_at is in the future. Give
+          // back the attempt the claim charged, waiting out the window is
+          // not a failure and must not drain any budget.
+          stampResumeMarker(index);
+          const parked = await updateRun(supabase, run.id, {
+            status: "queued",
+            current_step: index,
+            context: buildContext(scope, approval, routing),
+            earliest_claim_at: resumeIso,
+            claimed_at: null,
+            attempt_count: Math.max(0, run.attempt_count - 1)
+          });
+          if (!parked) {
+            // Owner stopped the run while this step executed; the re-queue
+            // lost to the cancel, so don't log/telemeter a deferral that
+            // never landed.
+            await stoppedMidExecutionLog(supabase, run, index);
+            return;
+          }
+          await telemetryRecord(supabase, "ai_flow_run_deferred_quiet_hours", {
+            run_id: run.id,
+            business_id: run.business_id,
+            step_index: index,
+            resume_at: resumeIso
+          });
+          await systemLog(supabase, {
+            businessId: run.business_id,
+            source: "aiflow",
+            level: "info",
+            event: "ai_flow_run_deferred_quiet_hours",
+            message: `Run deferred until ${resumeIso} (flow_time_window)`,
+            payload: {
+              run_id: run.id,
+              flow_id: run.flow_id,
+              step_index: index,
+              resume_at: resumeIso
+            }
+          });
+          return;
+        }
+      } catch (e) {
+        console.error("late HomeLight details delivery failed", e);
+      }
+    }
+  }
+
+  // A park that lands at or past the last step still has to deliver: the
+  // resumed run never enters the loop above, so the hook runs once more
+  // here before the run completes. When the window is still closed it
+  // parks again at the same position; otherwise it sends once (the sent
+  // stamp makes that exactly once per run) or does nothing when no late
+  // delivery is pending. Best-effort, like the post-epilogue call: a hook
+  // failure must never break the run.
+  try {
+    const late = await maybeSendLateHomeLightDetails(supabase, run, scope);
+    if (late.parked && late.resumeAtMs !== undefined) {
+      const resumeIso = new Date(late.resumeAtMs).toISOString();
+      stampResumeMarker(index);
+      const parked = await updateRun(supabase, run.id, {
+        status: "queued",
+        current_step: index,
+        context: buildContext(scope, approval, routing),
+        earliest_claim_at: resumeIso,
+        claimed_at: null,
+        attempt_count: Math.max(0, run.attempt_count - 1)
+      });
+      if (!parked) {
+        // Owner stopped the run while the hook ran; the re-queue lost to
+        // the cancel, so don't log/telemeter a deferral that never landed.
+        await stoppedMidExecutionLog(supabase, run, index);
+        return;
+      }
+      await telemetryRecord(supabase, "ai_flow_run_deferred_quiet_hours", {
+        run_id: run.id,
+        business_id: run.business_id,
+        step_index: index,
+        resume_at: resumeIso
+      });
+      await systemLog(supabase, {
+        businessId: run.business_id,
+        source: "aiflow",
+        level: "info",
+        event: "ai_flow_run_deferred_quiet_hours",
+        message: `Run deferred until ${resumeIso} (flow_time_window)`,
+        payload: {
+          run_id: run.id,
+          flow_id: run.flow_id,
+          step_index: index,
+          resume_at: resumeIso
+        }
+      });
+      return;
+    }
+  } catch (e) {
+    console.error("late HomeLight details", e);
   }
 
   stampResumeMarker(index);
@@ -4348,6 +4638,79 @@ async function followUpCadenceStep(
       typeof scope.vars.lead_name === "string" ? scope.vars.lead_name : ""
     )
   };
+  // Portal write-back facts, shared by every transition below. A lead
+  // counts as reached when they replied, booked, or answered a call, and
+  // the flag is sticky on the run: once any wake sees reach evidence it
+  // is stamped into scope.vars (which persist with the run), so a later
+  // wake cannot lose it when the anchor moves, a reply pauses, or a later
+  // call overwrites call_outcome.
+  const portalReached =
+    readPortalReachedFlag(scope.vars) ||
+    portalReachedEvidence({
+      humanReplied,
+      booked,
+      callOutcome:
+        typeof scope.vars.call_outcome === "string" ? scope.vars.call_outcome : null,
+      vars: scope.vars,
+      replyVarNames: portalReplyVarNames(
+        flattenSteps(Array.isArray(scope.definition?.steps) ? scope.definition.steps : [])
+      )
+    });
+  if (portalReached) stampPortalReachedFlag(scope.vars);
+  const portalConversionKind: PortalConversionKind | undefined = booked
+    ? "booked"
+    : contactTagsContain(contactTags, "Listed")
+      ? "listed"
+      : contactTagsContain(contactTags, "Booked")
+        ? "booked"
+        : undefined;
+  // A custom stop tag converts the run without a booking or a listing:
+  // the portal note names the tag instead of claiming a team claim.
+  const portalStopTag: string | undefined =
+    portalConversionKind === undefined
+      ? (matchedNurtureStopTag(cadence, contactTags) ?? undefined)
+      : undefined;
+  /**
+   * One nurture transition for the portal write-back: the same payload
+   * goes into the transition telemetry and the portal_updates enqueue, so
+   * the event is self-contained. Best-effort: the enqueue never throws.
+   * `nextTouchAt` is the next scheduled touch for paused and entered,
+   * null once the series is done.
+   */
+  const portalFor = (
+    transition: NurtureTransition,
+    reason: string,
+    nextTouchAt: string | null
+  ) => {
+    const conversionKind: PortalConversionKind | undefined =
+      transition === "converted" ? (portalConversionKind ?? "claimed") : undefined;
+    return {
+      transition,
+      reason,
+      reached: portalReached,
+      firstName: facts.leadName,
+      nextTouchAt,
+      leadPhone: dial ?? "",
+      leadEmail: email,
+      conversionKind,
+      stopTag:
+        transition === "converted" && conversionKind === "claimed"
+          ? portalStopTag
+          : undefined
+    };
+  };
+  const enqueuePortal = async (
+    transition: NurtureTransition,
+    reason: string,
+    nextTouchAt: string | null
+  ): Promise<void> => {
+    await enqueuePortalUpdateForTransition(supabase, {
+      businessId: run.business_id,
+      runId: run.id,
+      flowId: run.flow_id,
+      ...portalFor(transition, reason, nextTouchAt)
+    });
+  };
   const decision = decideFollowUp({ cadence, state: prior, facts });
   const persist = (state: CadenceRuntimeState) => {
     writeCadenceState(scope.vars as Record<string, string>, action.stepId, state);
@@ -4363,9 +4726,14 @@ async function followUpCadenceStep(
           : "ended"
         : null;
       if (transition) {
-        await emitNurtureTransition(supabase, run, index, transition, {
-          reason: decision.reason
-        });
+        await emitNurtureTransition(
+          supabase,
+          run,
+          index,
+          transition,
+          portalFor(transition, decision.reason, null)
+        );
+        await enqueuePortal(transition, decision.reason, null);
       }
       return {
         kind: "ok",
@@ -4376,7 +4744,18 @@ async function followUpCadenceStep(
       };
     }
     if (nurture && decision.reason === "paused") {
-      await emitNurtureTransition(supabase, run, index, "paused", {});
+      await emitNurtureTransition(
+        supabase,
+        run,
+        index,
+        "paused",
+        portalFor("paused", "paused", new Date(decision.resumeAtMs).toISOString())
+      );
+      await enqueuePortal(
+        "paused",
+        "paused",
+        new Date(decision.resumeAtMs).toISOString()
+      );
     }
     return {
       kind: "defer",
@@ -4447,9 +4826,14 @@ async function followUpCadenceStep(
         : "ended"
       : null;
     if (transition) {
-      await emitNurtureTransition(supabase, run, index, transition, {
-        reason: settled.reason
-      });
+      await emitNurtureTransition(
+        supabase,
+        run,
+        index,
+        transition,
+        portalFor(transition, settled.reason, null)
+      );
+      await enqueuePortal(transition, settled.reason, null);
     }
     return {
       kind: "ok",
@@ -4465,7 +4849,18 @@ async function followUpCadenceStep(
   // rotation, and later pool messages are already inside nurture.
   const entered = nurture && nurtureEnteredOnSend(prior, settled.state);
   if (entered) {
-    await emitNurtureTransition(supabase, run, index, "entered", {});
+    await emitNurtureTransition(
+      supabase,
+      run,
+      index,
+      "entered",
+      portalFor("entered", "entered", new Date(settled.resumeAtMs).toISOString())
+    );
+    await enqueuePortal(
+      "entered",
+      "entered",
+      new Date(settled.resumeAtMs).toISOString()
+    );
   }
   return {
     kind: "defer",
@@ -4511,6 +4906,14 @@ async function loadFollowUpCadence(
   return parsed;
 }
 
+
+/** Case-insensitive tag membership, the same match tagsContain uses. */
+function contactTagsContain(tags: readonly string[] | null, tag: string): boolean {
+  const want = tag.trim().toLowerCase();
+  return (tags ?? []).some(
+    (t) => typeof t === "string" && t.trim().toLowerCase() === want
+  );
+}
 
 /** Nurture state transitions, emitted for the portal write-back. */
 type NurtureTransition = "entered" | "paused" | "ended" | "converted";
@@ -4671,15 +5074,45 @@ async function runStep(
     // The window's own zone is a literal or the "recipient" sentinel: resolve
     // it against the run contact / step location / business, so a flow
     // authored in the business zone still defers on the lead's clock.
-    const windowZone = resolveRecipientZone(scope, scope.timeWindow.timezone);
-    const decision = timeWindowDecision(Date.now(), { ...scope.timeWindow, timezone: windowZone });
+    // With ambiguous candidate zones the window decides across all of them
+    // and never falls through to the step literal, the location, or the
+    // business: a known-but-ambiguous contact must not call on the clinic
+    // clock. Allow only when every candidate zone is inside the window,
+    // and resume at the latest candidate's resume time.
+    //
+    // No weak-stored-zone fallback is kept for this check: when inference
+    // is ambiguous the helper clears scope.contactTimezone by design, and
+    // keeping the weak stored zone would let this single-zone resolution
+    // clock the run on a zone inference already found ambiguous. The
+    // gates that can send (quiet hours, calendar reminders, this flow
+    // window, the approval-gate bypass) are all candidate-aware; the only
+    // single-zone paths left are the callWindow step literal (held for a
+    // Product Owner decision, do not change) and the calendar-reminder
+    // zone (whose caller already checks candidates first).
+    const candidates = (scope.contactTimezoneCandidates ?? []).filter(
+      (zone) => typeof zone === "string" && zone.trim()
+    );
+    // A known unique contact zone beats ambiguous candidates; the worker
+    // sets one or the other, never both, so this is only a guard.
+    const ambiguous = candidates.length >= 2 && !scope.contactTimezone;
+    const windowZone = ambiguous
+      ? ""
+      : resolveRecipientZone(scope, scope.timeWindow.timezone);
+    const decision = ambiguous
+      ? timeWindowDecisionMultiZone(Date.now(), {
+          timezones: candidates,
+          start: scope.timeWindow.start,
+          end: scope.timeWindow.end,
+          daysOfWeek: scope.timeWindow.daysOfWeek
+        })
+      : timeWindowDecision(Date.now(), { ...scope.timeWindow, timezone: windowZone });
     if (!decision.allowed) {
       const nowMs = Date.now();
       const held = calendarReminderHoldDecision({
         nowMs,
         heldSendMs: decision.resumeAtMs,
         eventStartMs: calendarEventStartMs(scope.trigger),
-        timeZone: windowZone
+        timeZone: decision.resumeTimeZone ?? windowZone
       });
       // A held 9 AM that is already at or after the event goes out now,
       // while the event is still ahead, instead of after it has started.
@@ -4764,9 +5197,25 @@ async function runStep(
         step.type === "send_sms"
           ? step.quietHours
             ? !smsQuietDecision(Date.now(), {
-                timezone: resolveRecipientZone(scope, step.quietHours.timezone),
+                // The multi-zone intersection decides together, the same
+                // way the approval-gate offer does: a split area code
+                // (701 is Chicago and Denver) defers when ANY candidate
+                // zone is inside the window. Without the candidates the
+                // resolution falls through to the business clock, so a
+                // Chicago-centered window already reads as closed in New
+                // York and the first-touch gate parks the run instead.
+                // A locked literal decides alone, as in the approval gate.
+                timezone: resolveRecipientZone(
+                  scope,
+                  step.quietHours.timezone,
+                  step.quietHours.lockTimezone === true
+                ),
                 noSendAfter: step.quietHours.noSendAfter,
-                resumeAt: step.quietHours.resumeAt
+                resumeAt: step.quietHours.resumeAt,
+                candidateTimezones:
+                  step.quietHours.lockTimezone === true
+                    ? undefined
+                    : scope.contactTimezoneCandidates
               }).allowed
             : false
           : step.callWindow
@@ -5041,16 +5490,65 @@ async function stepLocationTimezone(
 /**
  * Skip a customer-facing send that would call an event "today" on the wrong
  * day, or would still pitch it as upcoming after it has started.
+ *
+ * `locked` is the send step's author lock (a locked quiet-hours plan): a
+ * locked step keeps its typed zone for everything, so the candidate zones
+ * never decide the day and the contact zone never wins the re-resolution.
+ * The day is decided in the locked zone alone.
  */
 function skipStaleCalendarReminder(
   scope: Scope,
   body: string,
   zone: string | undefined,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  locked = false
 ): StepOutcome | null {
+  const eventStartMs = calendarEventStartMs(scope.trigger);
+  if (locked) {
+    const decision = calendarReminderSendDecision({
+      nowMs,
+      eventStartMs,
+      timeZone: resolveRecipientZone(scope, zone, true) || undefined,
+      body
+    });
+    if (decision.send) return null;
+    appendActionTaken(
+      scope,
+      decision.reason === "today_on_another_day"
+        ? "skipped a reminder that says today on a different day than the event"
+        : "skipped a reminder that would arrive at or after the event start"
+    );
+    return { kind: "ok", skipped: true, result: { skipped: decision.reason } };
+  }
+  // With ambiguous candidate zones the "today" day check runs per zone:
+  // skip when any candidate zone would land the line on the wrong day or
+  // after the event. A single zone keeps the old one-zone check.
+  const candidates = (scope.contactTimezoneCandidates ?? []).filter(
+    (candidate) => typeof candidate === "string" && candidate.trim()
+  );
+  if (candidates.length > 0) {
+    for (const candidate of candidates) {
+      const decision = calendarReminderSendDecision({
+        nowMs,
+        eventStartMs,
+        timeZone: candidate,
+        body
+      });
+      if (!decision.send) {
+        appendActionTaken(
+          scope,
+          decision.reason === "today_on_another_day"
+            ? "skipped a reminder that says today on a different day than the event"
+            : "skipped a reminder that would arrive at or after the event start"
+        );
+        return { kind: "ok", skipped: true, result: { skipped: decision.reason } };
+      }
+    }
+    return null;
+  }
   const decision = calendarReminderSendDecision({
     nowMs,
-    eventStartMs: calendarEventStartMs(scope.trigger),
+    eventStartMs,
     timeZone: calendarReminderZone(scope, zone),
     body
   });
@@ -6849,7 +7347,11 @@ async function emailExtractStep(
     return blocked(`email_extract: mailbox read ${res.status}: ${t.slice(0, 200)}`, true);
   }
   const payload = (await res.json().catch(() => null)) as
-    | { ok?: boolean; detail?: string; data?: { found?: boolean; bodyText?: string } }
+    | {
+        ok?: boolean;
+        detail?: string;
+        data?: { found?: boolean; bodyText?: string; subject?: string; receivedAt?: string };
+      }
     | null;
   // ok:false on a 2xx is a permanent setup error (connection missing / wrong type
   // / bad args) → fail without retrying.
@@ -6873,6 +7375,26 @@ async function emailExtractStep(
       return { kind: "ok", result: { found: false, vars: noMatch } };
     }
     return { kind: "ok", result: { found: false } };
+  }
+
+  // The fetch matcher is substring: a bare-first-name query can return
+  // another lead's contact email (Josephine for Joseph). When the caller
+  // pins a first name, never extract from, merge, or follow up on a message
+  // that does not name this lead as a whole word anywhere in its subject;
+  // report it as a miss instead, before any Gemini spend. The general
+  // guard is subjectNamesFirstName; the HomeLight contact retry
+  // additionally requires the "Contact information for" prefix
+  // (requireHomeLightSubject), so a non-prefixed message that happens to
+  // contain the name cannot overwrite the lead's contact.
+  if (action.subjectFirstName) {
+    const subject = typeof data.subject === "string" ? data.subject : "";
+    const guardOk =
+      action.requireHomeLightSubject === true
+        ? isHomeLightContactEmailSubject(subject, action.subjectFirstName)
+        : subjectNamesFirstName(subject, action.subjectFirstName);
+    if (!guardOk) {
+      return { kind: "ok", result: { found: false, skipped_subject: subject } };
+    }
   }
 
   let extracted: Record<string, string>;
@@ -6902,7 +7424,19 @@ async function emailExtractStep(
   canonicalizeExtractedWebSource(out, scope);
   Object.assign(scope.vars, out);
   await maybeSendStreetAddressFollowUp(supabase, run, scope);
-  return { kind: "ok", result: { found: true, vars: out } };
+  // Surface the message identity so a caller that reads by query (the
+  // HomeLight contact retry) can log which message it actually read.
+  return {
+    kind: "ok",
+    result: {
+      found: true,
+      vars: out,
+      ...(typeof data.subject === "string" && data.subject ? { subject: data.subject } : {}),
+      ...(typeof data.receivedAt === "string" && data.receivedAt
+        ? { receivedAt: data.receivedAt }
+        : {})
+    }
+  };
 }
 
 /**
@@ -7014,40 +7548,249 @@ function skipHomeLightDetailsNotify(scope: Scope, step: FlowStep): boolean {
 }
 
 /**
- * The referral email the flow already knows how to read. A miss or a throw
- * that is not a spend cap leaves the vars as they are so the window can
- * keep waiting. A spend cap stops the loop: another pass would spend again.
+ * The HomeLight contact retry reads the referral email itself, through the
+ * tenant mailbox connection, instead of reusing the flow's notification
+ * email step. The notification email (4:32 PM in run 6a736349) carries no
+ * contact in it and is usually the newest match, so reusing it meant the
+ * retry never saw the contact email that arrived at 4:36 PM. Two reads,
+ * newest first: the "Contact information for <first name>" subject first,
+ * then any homelight.com message mentioning the first name. The first read
+ * that completes the contact wins; a repeated message re-merges the same
+ * values and changes nothing. Every read is logged (message count, chosen
+ * subject, receivedAt, which fields are now filled, never the values), so
+ * the email side of a retry is visible for the first time. A miss or a
+ * throw that is not a spend cap leaves the vars as they are so the window
+ * can keep waiting. A spend cap stops the loop: another pass would spend
+ * again.
  */
 async function tryHomeLightContactEmail(
   supabase: Supabase,
   run: RunRow,
   scope: Scope
 ): Promise<void> {
-  const emailStep = findHomeLightContactEmailStep(scope.definition);
-  if (!emailStep) return;
-  let planned: ReturnType<typeof planStep>;
-  try {
-    planned = planStep(emailStep as FlowStep, scope);
-  } catch {
-    return;
-  }
-  if (!planned || !planned.ok || planned.action.kind !== "email_extract") return;
-  try {
-    const outcome = await emailExtractStep(supabase, run, scope, planned.action);
-    if (outcome.kind === "ok") {
-      const found =
-        outcome.result && typeof outcome.result === "object"
-          ? (outcome.result as { vars?: Record<string, unknown> }).vars
-          : undefined;
-      absorbHomeLightContactFacts(scope.vars, found);
+  const connectionId = findHomeLightMailboxConnectionId(scope.definition);
+  if (!connectionId) return;
+  const firstName = String(scope.vars.lead_first_name ?? "").trim();
+  if (!firstName) return;
+  const retryState = readContactRetryState(scope.vars, Date.now());
+  const lookbackMinutes = homeLightContactEmailLookbackMinutes(Date.now(), retryState.startedAtMs);
+  const queries = [homeLightContactEmailSubject(firstName), firstName];
+  for (const query of queries) {
+    const action: Extract<StepAction, { kind: "email_extract" }> = {
+      kind: "email_extract",
+      connectionId,
+      fromContains: "homelight.com",
+      bodyContains: [query],
+      lookbackMinutes,
+      fields: [...HOMELIGHT_CONTACT_EMAIL_FIELDS],
+      fillOnlyEmpty: false,
+      // The fetch matcher is substring, so a bare-first-name query can
+      // return another lead's contact email (Josephine for Joseph). The
+      // guard rejects such a message before any extraction, merge, or
+      // follow-up, so the wrong lead's contact never reaches scope.vars.
+      // requireHomeLightSubject keeps the "Contact information for" prefix
+      // on this path: a non-prefixed message that happens to contain the
+      // name must not overwrite the lead's contact.
+      subjectFirstName: firstName,
+      requireHomeLightSubject: true
+    };
+    let messageCount = 0;
+    let chosenSubject = "";
+    let chosenReceivedAt = "";
+    let skippedSubject = "";
+    try {
+      const outcome = await emailExtractStep(supabase, run, scope, action);
+      if (outcome.kind === "ok") {
+        const result =
+          outcome.result && typeof outcome.result === "object"
+            ? (outcome.result as {
+                vars?: Record<string, unknown>;
+                found?: boolean;
+                subject?: string;
+                receivedAt?: string;
+                skipped_subject?: string;
+              })
+            : undefined;
+        if (result?.found === true) {
+          const subject = typeof result.subject === "string" ? result.subject : "";
+          // The fetch matcher is substring: a bare-first-name query can
+          // return another lead's contact email (Josephine for Joseph).
+          // Never absorb from a message that does not name this lead as a
+          // whole word; skip it and log it as a miss instead. Belt and
+          // braces now that the step's subject guard rejects such a message
+          // before any extraction, but kept so a later guard change cannot
+          // silently re-open the absorb.
+          if (isHomeLightContactEmailSubject(subject, firstName)) {
+            messageCount = 1;
+            chosenSubject = subject;
+            chosenReceivedAt = typeof result.receivedAt === "string" ? result.receivedAt : "";
+            absorbHomeLightContactFacts(scope.vars, result?.vars);
+          } else {
+            skippedSubject = subject;
+          }
+        } else if (typeof result?.skipped_subject === "string" && result.skipped_subject) {
+          // The step's subject guard rejected the message before any
+          // extraction or merge; log it as the skipped subject.
+          skippedSubject = result.skipped_subject;
+        }
+      }
+      if (outcome.kind === "fail" && contactBrowseFailureIsTerminal(outcome.error)) {
+        throw new Error(outcome.error);
+      }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      if (contactBrowseFailureIsTerminal(message)) throw e;
     }
-    if (outcome.kind === "fail" && contactBrowseFailureIsTerminal(outcome.error)) {
-      throw new Error(outcome.error);
+    const facts = contactDetailsComplete(scope.vars);
+    await systemLog(supabase, {
+      businessId: run.business_id,
+      source: "aiflow",
+      level: "info",
+      event: "ai_flow_homelight_contact_email_read",
+      message: "HomeLight contact email read for the contact retry.",
+      payload: {
+        run_id: run.id,
+        flow_id: run.flow_id,
+        query,
+        message_count: messageCount,
+        chosen_subject: chosenSubject,
+        ...(skippedSubject ? { skipped_subject: skippedSubject } : {}),
+        received_at: chosenReceivedAt,
+        fields_filled: {
+          phone: facts.phone.length > 0,
+          email: facts.email.length > 0,
+          address: facts.address.length > 0
+        }
+      }
+    });
+    if (facts.complete) return;
+  }
+}
+
+/**
+ * The teammate the late HomeLight details text goes to: the owning
+ * employee of the lead's contact (matched by phone, else by a unique
+ * display name), falling back to the solo owner on a one-person roster.
+ * The same ladder notify_lead_owner uses, without its claimer copy and
+ * cap fallbacks: the late text is a single direct text, not a broadcast.
+ */
+async function resolveHomeLightLateDetailsTeamPhone(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope
+): Promise<string> {
+  let contactId: string | null = null;
+  let ownerEmployeeId: string | null = null;
+  const phoneE164 = realSellerPhone(scope.vars);
+  const leadName = String(scope.vars.lead_name ?? "").trim();
+  try {
+    if (phoneE164) {
+      const { data } = await supabase
+        .from("contacts")
+        .select("id, owner_employee_id")
+        .eq("business_id", run.business_id)
+        .or(`customer_e164.eq.${phoneE164},alias_e164s.cs.{${phoneE164}}`)
+        .limit(1)
+        .maybeSingle();
+      const row = data as { id?: string; owner_employee_id?: string | null } | null;
+      if (row?.id) {
+        contactId = row.id;
+        ownerEmployeeId = row.owner_employee_id ?? null;
+      }
+    }
+    if (!contactId && leadName) {
+      const { data } = await supabase
+        .from("contacts")
+        .select("id, owner_employee_id")
+        .eq("business_id", run.business_id)
+        .ilike("display_name", leadName.replace(/[%_\\]/g, "\\$&"))
+        .limit(2);
+      const rows = (data ?? []) as Array<{ id: string; owner_employee_id?: string | null }>;
+      if (rows.length === 1) {
+        contactId = rows[0].id;
+        ownerEmployeeId = rows[0].owner_employee_id ?? null;
+      }
     }
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    if (contactBrowseFailureIsTerminal(message)) throw e;
+    console.error("late HomeLight details contact lookup", e);
   }
+  if (ownerEmployeeId) {
+    try {
+      const { data } = await supabase
+        .from("ai_flow_team_members")
+        .select("id, phone_e164, active")
+        .eq("business_id", run.business_id)
+        .eq("id", ownerEmployeeId)
+        .maybeSingle();
+      const m = data as { id?: string; phone_e164?: string | null; active?: boolean } | null;
+      if (m?.id && m.active && m.phone_e164?.trim()) return m.phone_e164.trim();
+    } catch (e) {
+      console.error("late HomeLight details member lookup", e);
+    }
+  }
+  if (contactId) {
+    const solo = await resolveSoloOwner(supabase, run.business_id);
+    if (solo) return solo.phone;
+  }
+  return "";
+}
+
+/**
+ * Late HomeLight delivery: a run that already told the team the contact
+ * details were missing, and now has a complete contact from a later step
+ * in the same run, sends the details to the owner and the team exactly
+ * once. The owner text follows the notify_owner path (sendOwnerSms) and
+ * the team text follows the notify_lead_owner path (the lead's owning
+ * teammate via sendTeammateSms). When the flow time window is closed, the
+ * hook does not send and does not drop the delivery: it reports the park
+ * so the caller defers the run until the next open slot, the same
+ * timeWindowDecision resumeAtMs path notify_owner and notify_lead_owner
+ * use. The sent stamp stays unset while parked, so the send happens once
+ * the run resumes inside the window. The sent stamp is what makes it fire
+ * once per run; the idempotency keys are the backstop. Stamps only when
+ * both sends return without throwing. Best-effort: the caller catches, so
+ * a hook failure never breaks the run.
+ */
+async function maybeSendLateHomeLightDetails(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope
+): Promise<{ parked: boolean; resumeAtMs?: number }> {
+  const windowZone = scope.timeWindow
+    ? resolveRecipientZone(scope, scope.timeWindow.timezone)
+    : undefined;
+  const decision = decideHomeLightLateDetailsSend(
+    Date.now(),
+    scope.vars,
+    scope.timeWindow && windowZone ? { ...scope.timeWindow, timezone: windowZone } : null
+  );
+  if (decision.kind === "not_ready") return { parked: false };
+  if (decision.kind === "park") return { parked: true, resumeAtMs: decision.resumeAtMs };
+  const text = lateHomeLightDetailsText(scope.vars);
+  await sendOwnerSms(supabase, run, text, `aiflow-homelight-late-details-owner:${run.id}`);
+  const teamPhone = await resolveHomeLightLateDetailsTeamPhone(supabase, run, scope);
+  if (teamPhone) {
+    await sendTeammateSms(
+      supabase,
+      run,
+      teamPhone,
+      text,
+      `aiflow-homelight-late-details-team:${run.id}`
+    );
+  } else {
+    console.error("late HomeLight details: no team phone resolved, team text skipped");
+    await systemLog(supabase, {
+      businessId: run.business_id,
+      source: "aiflow",
+      level: "warn",
+      event: "ai_flow_homelight_late_details_no_team",
+      message: "HomeLight late details sent to the owner only: no team phone resolved.",
+      payload: { run_id: run.id, flow_id: run.flow_id }
+    });
+  }
+  scope.vars[HOMELIGHT_LATE_DETAILS_SENT_VAR] = "late_details_sent";
+  delete scope.vars[HOMELIGHT_CONTACT_MISSING_VAR];
+  return { parked: false };
 }
 
 /**
@@ -7067,11 +7810,13 @@ async function runHomeLightContactDetails(
 ): Promise<StepOutcome> {
   const retryState = readContactRetryState(scope.vars, Date.now());
   const referralId = referralIdFromVars(scope.vars);
+  const firstName = String(scope.vars.lead_first_name ?? "");
   const request = contactBrowseRequest({
     url: action.url,
     actions: action.actions,
     attempt: retryState.attempt,
-    referralId
+    referralId,
+    firstName
   });
   let website: StepOutcome;
   try {
@@ -7081,7 +7826,14 @@ async function runHomeLightContactDetails(
       index,
       scope,
       { ...action, url: request.url, actions: request.actions },
-      stepId
+      stepId,
+      {
+        // Attempts after the first keep their own capture so a miss stays
+        // visible instead of overwriting attempt 0. Attempt 0 keeps the
+        // default capture name the timeline and attach steps consume.
+        captureVariant: retryState.attempt > 0 ? `attempt-${retryState.attempt}` : undefined,
+        homeLightFirstName: firstName
+      }
     );
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
@@ -7216,9 +7968,10 @@ async function browseActionStep(
   index: number,
   scope: Scope,
   action: Extract<StepAction, { kind: "browse_action" }>,
-  stepId: string
+  stepId: string,
+  opts?: { captureVariant?: string; homeLightFirstName?: string }
 ): Promise<StepOutcome> {
-  const outcome = await browseActionStepAttempt(supabase, run, index, scope, action, stepId);
+  const outcome = await browseActionStepAttempt(supabase, run, index, scope, action, stepId, opts);
   if (outcome.kind !== "fail" || !action.forEachLink) return outcome;
   const progressVar = forEachProgressVar(stepId);
   const prior = parseForEachProgress(scope.vars[progressVar]);
@@ -7262,7 +8015,8 @@ async function browseActionStepAttempt(
   index: number,
   scope: Scope,
   action: Extract<StepAction, { kind: "browse_action" }>,
-  stepId: string
+  stepId: string,
+  opts?: { captureVariant?: string; homeLightFirstName?: string }
 ): Promise<StepOutcome> {
   const safe = normalizeBrowseUrl(action.url);
   if (!safe) return { kind: "fail", error: `browse_action: unsafe or invalid URL ${action.url}` };
@@ -7803,17 +8557,20 @@ async function browseActionStepAttempt(
 
   // Audit screenshot of the page AFTER the actions, captured on every browse so
   // the dashboard run timeline can show it. Best-effort: a storage failure must
-  // not fail an update that already posted.
+  // not fail an update that already posted. A capture variant (the HomeLight
+  // contact retry attempt) keeps each attempt's capture under its own name so
+  // a later attempt never overwrites an earlier miss.
   const screenshotPath = await storeScreenshotBestEffort(
     supabase,
     run,
     index,
-    parsed.screenshotBase64
+    parsed.screenshotBase64,
+    opts?.captureVariant
   );
   // Page source paired with the after-action screenshot (diagnostic only) so the
   // run timeline can link "View page source" for the shot.
   const sourcePath = screenshotPath
-    ? await storeSourceBestEffort(supabase, run, index, parsed.html)
+    ? await storeSourceBestEffort(supabase, run, index, parsed.html, opts?.captureVariant)
     : "";
   // Only PUBLISH the screenshot as the downstream attach var when the flow asked
   // to attach one (email/MMS). Writing it unconditionally would change which
@@ -7881,6 +8638,21 @@ async function browseActionStepAttempt(
     const seenId = rememberReferralId(scope.vars, [parsed.finalUrl, pageText, parsed.html]);
     if (seenId) out.referral_id = seenId;
     extractedVars = out;
+    // HomeLight contact retry: when the referrals list row is still on the
+    // page (the detail panel never opened), a full street on the row is the
+    // lead address even when the field extraction missed it. A real street
+    // replaces a city and ZIP; a coarse row value does not wipe anything.
+    // The row only wins over a stored address when it improves it: a fuller
+    // stored address is never replaced by a shorter row street.
+    if (opts?.homeLightFirstName) {
+      const rowStreet = homeLightListRowStreet(pageText, opts.homeLightFirstName);
+      if (rowStreet) {
+        scope.vars.lead_address = applyHomeLightListRowStreet(
+          scope.vars.lead_address,
+          rowStreet
+        );
+      }
+    }
   }
 
   // Persist the final URL keyed by a phone so a LATER run for the same person
@@ -7917,6 +8689,24 @@ async function browseActionStepAttempt(
         payload: { run_id: run.id, flow_id: run.flow_id, step_index: index }
       });
     }
+  }
+
+  // Record the partner lead page this browse just opened, so the portal
+  // write-back can find it when the cadence later ends. Best-effort: a
+  // failed write is logged inside recordPartnerLink, never thrown, so
+  // intake can never fail on bookkeeping. The phone is the remember key
+  // when this step stored one, else the lead_phone var.
+  if (parsed.finalUrl) {
+    await recordPartnerLink(supabase, {
+      businessId: run.business_id,
+      partner: partnerFromIntegrationLabel(action.auth?.integrationLabel ?? null),
+      leadUrl: parsed.finalUrl,
+      externalId: referralIdFromVars(scope.vars) ?? "",
+      phone:
+        rememberKey ??
+        (typeof scope.vars.lead_phone === "string" ? scope.vars.lead_phone : null),
+      email: typeof scope.vars.lead_email === "string" ? scope.vars.lead_email : null
+    });
   }
 
   return {
@@ -9890,16 +10680,37 @@ async function sendSmsStep(
     const decision = smsQuietDecision(nowMs, {
       timezone: action.quiet.timezone,
       noSendAfter: action.quiet.noSendAfter,
-      resumeAt: action.quiet.resumeAt
+      resumeAt: action.quiet.resumeAt,
+      candidateTimezones: action.quiet.candidateTimezones
     });
     if (!decision.allowed) {
-      const held = calendarReminderHoldDecision({
-        nowMs,
-        heldSendMs: decision.resumeAtMs,
-        eventStartMs: calendarEventStartMs(scope.trigger),
-        timeZone: action.quiet.timezone,
-        body: bodyText
-      });
+      // With ambiguous candidate zones the reminder-day checks run per
+      // zone: skip when any zone would land the line on the wrong day, and
+      // send now only when every zone agrees the held clock already passed
+      // the event. A single zone keeps the old one-zone check.
+      const quietZones =
+        action.quiet.candidateTimezones && action.quiet.candidateTimezones.length > 0
+          ? action.quiet.candidateTimezones
+          : [action.quiet.timezone];
+      const eventStartMs = calendarEventStartMs(scope.trigger);
+      let held: { action: "hold" } | { action: "send_now" } | { action: "skip"; reason: string } =
+        { action: "hold" };
+      let allSendNow = quietZones.length > 0;
+      for (const zone of quietZones) {
+        const perZone = calendarReminderHoldDecision({
+          nowMs,
+          heldSendMs: decision.resumeAtMs,
+          eventStartMs,
+          timeZone: zone,
+          body: bodyText
+        });
+        if (perZone.action === "skip") {
+          held = perZone;
+          break;
+        }
+        if (perZone.action !== "send_now") allSendNow = false;
+      }
+      if (held.action !== "skip" && allSendNow) held = { action: "send_now" };
       // Waiting until the morning resume would land at or after the event,
       // or would name "today" on a different day. Drop that line. Do not
       // email it either: the fallback would deliver the same wording now.
@@ -9918,14 +10729,22 @@ async function sendSmsStep(
         // defer path persists into ai_flow_runs.context.
         // A "today" (or still-upcoming) line is not emailed on the wrong day
         // or after the event. The text itself still waits for the window.
+        // The email goes out only when every candidate zone agrees it may.
         const emailedMarker = afterHoursEmailedMarker(index);
-        const immediate = calendarReminderSendDecision({
-          nowMs,
-          eventStartMs: calendarEventStartMs(scope.trigger),
-          timeZone: action.quiet.timezone,
-          body: bodyText
-        });
-        if (action.quiet.emailTo && !scope.vars[emailedMarker] && immediate.send) {
+        let immediateSend = true;
+        for (const zone of quietZones) {
+          const immediate = calendarReminderSendDecision({
+            nowMs,
+            eventStartMs,
+            timeZone: zone,
+            body: bodyText
+          });
+          if (!immediate.send) {
+            immediateSend = false;
+            break;
+          }
+        }
+        if (action.quiet.emailTo && !scope.vars[emailedMarker] && immediateSend) {
           const sent = await deliverFlowEmail(supabase, run, index, scope, {
             to: action.quiet.emailTo,
             subject: action.quiet.emailSubject || "Following up on your inquiry",
@@ -9938,7 +10757,10 @@ async function sendSmsStep(
           appendActionTaken(
             scope,
             `emailed the lead at ${action.quiet.emailTo} (after-hours; text scheduled for ` +
-              `${formatInTimeZone(decision.resumeAtMs, action.quiet.timezone)})`
+              `${formatInTimeZone(
+                decision.resumeAtMs,
+                decision.resumeTimeZone ?? action.quiet.timezone
+              )})`
           );
         }
         return {
@@ -9951,7 +10773,13 @@ async function sendSmsStep(
   }
   // Lead-facing only. A teammate text is not a calendar reminder for the lead.
   if (!internalAgentSend) {
-    const stale = skipStaleCalendarReminder(scope, bodyText, action.quiet?.timezone);
+    const stale = skipStaleCalendarReminder(
+      scope,
+      bodyText,
+      action.quiet?.timezone,
+      Date.now(),
+      action.quiet?.lockTimezone === true
+    );
     if (stale) return stale;
   }
   // Group reply: one group MMS to every other participant in the inbound thread
@@ -13241,9 +14069,33 @@ async function placeAiCallStep(
   // the intro text, the owner email, and the team offer must still go out on
   // time for a lead that arrives at 22:40, even though the call cannot.
   if (action.callWindow) {
-    const decision = timeWindowDecision(Date.now(), action.callWindow);
+    // The step's own window resolves like the flow window: a blank or
+    // "recipient" zone reads the run contact / step location / business,
+    // and ambiguous candidate zones decide across all of them. A raw
+    // "recipient" never resolves, so outside: "skip" used to drop the call
+    // and the default defer path retried every hour indefinitely.
+    const candidates = (scope.contactTimezoneCandidates ?? []).filter(
+      (zone) => typeof zone === "string" && zone.trim()
+    );
+    // A known unique contact zone beats ambiguous candidates; the worker
+    // sets one or the other, never both, so this is only a guard.
+    const ambiguous = candidates.length >= 2 && !scope.contactTimezone;
+    const windowZone = ambiguous
+      ? ""
+      : resolveRecipientZone(scope, action.callWindow.timezone);
+    const decision = ambiguous
+      ? timeWindowDecisionMultiZone(Date.now(), {
+          timezones: candidates,
+          start: action.callWindow.start,
+          end: action.callWindow.end,
+          daysOfWeek: action.callWindow.daysOfWeek
+        })
+      : timeWindowDecision(Date.now(), { ...action.callWindow, timezone: windowZone });
     if (!decision.allowed) {
-      if (action.callWindow.outside === "skip") {
+      // An unresolvable zone fails closed as a one-hour deferral, not a
+      // permanent skip: skip is only for a clock that is actually outside
+      // the window. A zone that resolves later must get its call.
+      if (action.callWindow.outside === "skip" && !decision.unresolvedZone) {
         return skipNotPlaced(CALL_REASON.OUTSIDE_CALL_WINDOW);
       }
       return {
@@ -13973,7 +14825,7 @@ async function routeToTeamStep(
     // Notify the owner the lead bounced back. Reuse the tenant's owner-fallback
     // copy (their "back to you" wording) with a leading line naming who let it
     // go, so the owner knows it was claimed-then-released (not never claimed).
-    const fallbackBody = renderTemplate(action.ownerFallbackTemplate, scope);
+    const fallbackBody = renderTemplate(action.ownerFallbackTemplate, scope, { collapseEmpty: true });
     const body = `${who} released this lead, it's back with you.\n${fallbackBody}`;
     await sendOwnerSms(supabase, run, body, `aiflow-unclaimed:${run.id}`);
     // Email twin of the release notice: the inbox that heard "claimed by X"
@@ -14076,7 +14928,8 @@ async function routeToTeamStep(
     } else if (action.claimedNotifyTemplate) {
       let body = renderTemplate(
         action.claimedNotifyTemplate,
-        agentScope(scope, { name: claimedName, phone: claimedBy })
+        agentScope(scope, { name: claimedName, phone: claimedBy }),
+        { collapseEmpty: true }
       );
       // Appended (not templated) so EVERY flow's live claim notice carries
       // the ETA without editing each template, and an empty ETA adds nothing.
@@ -14092,7 +14945,8 @@ async function routeToTeamStep(
         : action.claimedNotifyTemplate
           ? renderTemplate(
               action.claimedNotifyTemplate,
-              agentScope(scope, { name: claimedName, phone: claimedBy })
+              agentScope(scope, { name: claimedName, phone: claimedBy }),
+              { collapseEmpty: true }
             )
           : `${claimerLabel} claimed the lead ${leadLabel}.`;
       if (claimTimeframe) emailBody += `\nETA to contact lead: ${claimTimeframe}`;
@@ -14409,7 +15263,10 @@ async function routeToTeamStep(
       const fyiBody =
         "New lead assigned to you (auto-assign is on, it's yours, no reply " +
         'needed; reply "86" to hand it back):\n' +
-        renderTemplate(action.offerTemplate, agentScope(scope, agent));
+        reconcileHomeLightPendingContact(
+          renderTemplate(action.offerTemplate, agentScope(scope, agent), { collapseEmpty: true }),
+          scope.vars
+        );
       // FYI delivery is best-effort: the assignment is the durable fact; a
       // Telnyx hiccup must not bounce the lead back into rotation. The
       // owner notice below still lands (its own channel), and the lead
@@ -14435,7 +15292,7 @@ async function routeToTeamStep(
         });
       }
       if (action.claimedNotifyTemplate) {
-        const ownerBody = renderTemplate(action.claimedNotifyTemplate, agentScope(scope, agent));
+        const ownerBody = renderTemplate(action.claimedNotifyTemplate, agentScope(scope, agent), { collapseEmpty: true });
         await sendOwnerSms(supabase, run, ownerBody, `aiflow-claimed:${run.id}`);
       }
       // Email twin of the assignment notice (same recipient/shape as a claim:
@@ -14447,7 +15304,7 @@ async function routeToTeamStep(
           to: action.claimedNotifyEmail,
           subject: `Lead assigned: ${leadLabel} to ${assigneeLabel}`,
           body: action.claimedNotifyTemplate
-            ? renderTemplate(action.claimedNotifyTemplate, agentScope(scope, agent))
+            ? renderTemplate(action.claimedNotifyTemplate, agentScope(scope, agent), { collapseEmpty: true })
             : `${assigneeLabel} was auto-assigned the lead ${leadLabel}.`,
           idempotencyKey: `aiflow-claimed-email:${run.id}`
         });
@@ -14513,7 +15370,8 @@ async function routeToTeamStep(
     const mmsUrl = action.attachScreenshot ? await screenshotMmsUrl(supabase, run, scope) : null;
     let offerText = renderTemplate(
       action.offerTemplate,
-      agentScope(scope, agent, formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC"))
+      agentScope(scope, agent, formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC")),
+      { collapseEmpty: true }
     );
     // If this teammate ALREADY holds a live offer from another run, lead with
     // a heads-up: a single "1" only answers the newest offer, so without it
@@ -14588,7 +15446,7 @@ async function maybeOwnerDirect(
   scope.vars.claimed_agent = "none";
   scope.vars.claimed_agent_phone = "none";
   scope.vars.claimed_agent_eta_minutes = "0";
-  const body = renderTemplate(action.ownerDirectTemplate, scope);
+  const body = renderTemplate(action.ownerDirectTemplate, scope, { collapseEmpty: true });
   appendActionTaken(
     scope,
     `kept for the owner (${action.ownerDirectWhen.var} matched the keep-for-owner rule), not offered to the team`
@@ -14677,7 +15535,10 @@ async function maybeSoloOwnerKeep(
   // nothing was claimed, so there is nothing to hand back.
   let body =
     "It's yours, you're the only teammate on the roster (no reply needed):\n" +
-    renderTemplate(action.offerTemplate, agentScope(scope, { name: solo.name, phone: solo.phone }));
+    reconcileHomeLightPendingContact(
+      renderTemplate(action.offerTemplate, agentScope(scope, { name: solo.name, phone: solo.phone }), { collapseEmpty: true }),
+      scope.vars
+    );
   {
     const said = await contactSaidBlock(supabase, run, scope, action, "offer");
     if (said) body = `${body}\n\n${said}`;
@@ -14910,7 +15771,7 @@ async function remindOrOwnerFallback(
   const leadLabel = leadLabelFromVars(scope.vars);
   const leadPhone = leadPhoneFromVars(scope.vars);
   const details = config.detailsTemplate
-    ? renderTemplate(config.detailsTemplate, scope)
+    ? renderTemplate(config.detailsTemplate, scope, { collapseEmpty: true })
     : undefined;
   const ownerLabel = await ownerDisplayName(supabase, run.business_id);
 
@@ -14919,23 +15780,25 @@ async function remindOrOwnerFallback(
     // The claim hint names the lead only when this teammate is juggling more
     // than one, which is exactly when a bare digit stops being unambiguous.
     const pendingForAgent = (await countOtherLiveOffers(supabase, run, phone)) + 1;
+    // A HomeLight reminder while the contact details are still missing says
+    // they are pending from HomeLight, never "none", and names the confirmed
+    // claim so the team knows the lead is already theirs to work.
+    let reminder = reminderText({
+      leadLabel,
+      leadPhone,
+      round,
+      rounds: config.rounds,
+      intervalMinutes: config.intervalMinutes,
+      ownerLabel,
+      details,
+      claimHint: reminderClaimHint(pendingForAgent, leadShortLabel(leadLabel))
+    });
+    reminder = reconcileHomeLightPendingContact(reminder, scope.vars);
+    const claimLine = homeLightReminderClaimLine(scope.vars);
+    if (claimLine) reminder = `${reminder}\n${claimLine}`;
     built.push({
       e164: phone,
-      offerText: await decorateOwnerAlertText(
-        supabase,
-        run,
-        reminderText({
-          leadLabel,
-          leadPhone,
-          round,
-          rounds: config.rounds,
-          intervalMinutes: config.intervalMinutes,
-          ownerLabel,
-          details,
-          claimHint: reminderClaimHint(pendingForAgent, leadShortLabel(leadLabel))
-        }),
-        { stamp: false }
-      ),
+      offerText: await decorateOwnerAlertText(supabase, run, reminder, { stamp: false }),
       // The round is in the key: reusing the offer's key would let Telnyx
       // dedupe every reminder away as a repeat of the original send.
       idempotencyKey: `aiflow-offer-reminder-${round}:${run.id}:${phone}`
@@ -15001,7 +15864,7 @@ async function ownerFallbackOutcome(
   scope.vars.claimed_agent = "none";
   scope.vars.claimed_agent_phone = "none";
   scope.vars.claimed_agent_eta_minutes = "0";
-  let body = renderTemplate(action.ownerFallbackTemplate, scope);
+  let body = renderTemplate(action.ownerFallbackTemplate, scope, { collapseEmpty: true });
   // Appended (not templated) so EVERY flow's fallback notice carries the pass
   // reasons teammates stated ("2, <reason>") without editing each template.
   const passReasons = Array.isArray(routing.pass_reasons)
@@ -15229,7 +16092,12 @@ async function routeBroadcastStep(
   const broadcastSaid = await contactSaidBlock(supabase, run, scope, action, "offer");
   const recipients: { e164: string; offerText: string; idempotencyKey: string; mediaUrls?: string[] }[] = [];
   for (const agent of sendable) {
-    let offerText = renderTemplate(action.offerTemplate, agentScope(scope, agent, deadlineText));
+    // While the HomeLight contact details are still missing, the offer says
+    // they are pending from HomeLight, never "none".
+    let offerText = reconcileHomeLightPendingContact(
+      renderTemplate(action.offerTemplate, agentScope(scope, agent, deadlineText), { collapseEmpty: true }),
+      scope.vars
+    );
     // Same multi-offer heads-up as the single path, per recipient.
     const alreadyPending = await countOtherLiveOffers(supabase, run, agent.phone);
     if (alreadyPending > 0) {
@@ -15792,7 +16660,10 @@ async function finalizeOwnerAssigned(
   const fyiBody =
     "New lead for a contact you already own, so it's yours (no reply " +
     'needed; reply "86" to hand it back):\n' +
-    renderTemplate(action.offerTemplate, agentScope(scope, owner));
+    reconcileHomeLightPendingContact(
+      renderTemplate(action.offerTemplate, agentScope(scope, owner), { collapseEmpty: true }),
+      scope.vars
+    );
   try {
     await sendOfferSms(
       supabase,
@@ -15806,7 +16677,7 @@ async function finalizeOwnerAssigned(
     console.error("route_to_team owner-assign FYI send failed", e);
   }
   if (action.claimedNotifyTemplate) {
-    const ownerBody = renderTemplate(action.claimedNotifyTemplate, agentScope(scope, owner));
+    const ownerBody = renderTemplate(action.claimedNotifyTemplate, agentScope(scope, owner), { collapseEmpty: true });
     await sendOwnerSms(supabase, run, ownerBody, `aiflow-claimed:${run.id}`);
   }
   if (action.claimedNotifyEmail) {
@@ -16565,7 +17436,7 @@ async function ownerDirectResume(
 
   // Timeout: send the next reminder, or finish after the final one.
   const alertBody = action.ownerDirectTemplate
-    ? renderTemplate(action.ownerDirectTemplate, scope)
+    ? renderTemplate(action.ownerDirectTemplate, scope, { collapseEmpty: true })
     : "";
   const nudges = typeof routing.owner_nudges === "number" ? routing.owner_nudges : 0;
   if (nudges === 0 && forward) {
