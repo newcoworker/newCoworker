@@ -36,6 +36,12 @@ type Summary = {
   updated: number;
   skipped: number;
   failures: string[];
+  /** Rows merged into an existing contact by email (not mismatches). */
+  merged?: number;
+  /** Rows whose email matched a contact with a different real phone. */
+  mismatched?: number;
+  /** One entry per mismatched row, for the owner to review. */
+  mismatches?: { row: number; email: string; establishedPhone: string; importedPhone: string }[];
 };
 
 type PublicJob = {
@@ -237,6 +243,28 @@ export function FubImport({ businessId }: Props) {
               skipped: summary.skipped
             })}
           </p>
+          {typeof summary.merged === "number" && summary.merged > 0 && (
+            <p className="text-xs text-signal-teal">
+              {summary.merged} merged into an existing contact
+              {summary.merged === 1 ? "" : "s"} by email
+            </p>
+          )}
+          {typeof summary.mismatched === "number" && summary.mismatched > 0 && (
+            <p className="text-xs text-amber-300">
+              {summary.mismatched} phone mismatch{summary.mismatched === 1 ? "" : "es"}
+            </p>
+          )}
+          {summary.mismatches && summary.mismatches.length > 0 && (
+            <ul className="mt-1 space-y-0.5 max-h-32 overflow-y-auto">
+              {summary.mismatches.map((m, i) => (
+                <li key={i} className="text-[11px] text-amber-200">
+                  Row {m.row}: {m.email} already belongs to {m.establishedPhone}; the
+                  imported number {m.importedPhone} was kept for review and not added
+                  to the contact.
+                </li>
+              ))}
+            </ul>
+          )}
           {summary.failures.length > 0 && (
             <div className="pt-1">
               <p className="text-[11px] text-red-300">

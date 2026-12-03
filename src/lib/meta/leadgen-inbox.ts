@@ -304,7 +304,7 @@ async function workRow(row: MetaLeadgenInboxRow): Promise<RowWork> {
 
   try {
     const lead = await fetchLead(claimed.leadgen_id, connection.pageToken as string);
-    await clearMetaTokenInvalid(businessId);
+    await clearMetaTokenInvalid(businessId, connection.id);
     const result = await processWebhookFlowEvent(businessId, {
       source: "facebook_lead_ads",
       eventId: claimed.leadgen_id,
@@ -338,7 +338,10 @@ async function workRow(row: MetaLeadgenInboxRow): Promise<RowWork> {
     });
     return { outcome: "processed", claimed: true, held: false, reason: null };
   } catch (err) {
-    await reportMetaCallFailure(businessId, err, { surface: "lead_fetch" });
+    await reportMetaCallFailure(businessId, err, {
+      surface: "lead_fetch",
+      connectionId: connection.id
+    });
     const kind = classifyMetaLeadgenError(err);
     const reason = errorText(err);
     if (kind === "reauth") {

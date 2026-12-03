@@ -71,6 +71,7 @@ function memory(overrides: Partial<CustomerMemoryRow> = {}): CustomerMemoryRow {
     last_summarized_at: null,
     last_channel: null,
     alias_e164s: [],
+    imported_phone_mismatches: [],
     tags: [],
     owner_employee_id: null,
     birthday: null,

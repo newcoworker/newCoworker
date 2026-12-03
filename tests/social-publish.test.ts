@@ -958,7 +958,7 @@ describe("processSocialPostSweep: a dead Meta token during publish", () => {
     expect(vi.mocked(reportMetaCallFailure)).toHaveBeenCalledWith(
       BIZ,
       expect.any(MetaApiError),
-      { surface: "instagram_publish" }
+      { surface: "instagram_publish", connectionId: "mc-1" }
     );
   });
 });
@@ -1458,7 +1458,7 @@ describe("processSocialPostSweep: Facebook Page photos", () => {
     expect(reportMetaCallFailure).toHaveBeenCalledWith(
       BIZ,
       expect.any(MetaApiError),
-      { surface: "facebook_publish" }
+      { surface: "facebook_publish", connectionId: "mc-1" }
     );
     expect(createContainer).not.toHaveBeenCalled();
   });
