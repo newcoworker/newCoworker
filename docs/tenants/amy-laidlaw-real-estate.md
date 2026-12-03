@@ -63,6 +63,8 @@ Read the live state rather than this table when it matters:
 
 These are mistakes already made on this account. Do not remake them.
 
+- **Clever Offers invitations now say "Claim this referral", not "Accept".** Dec 2 2026: the "Clever Lead - Accept" flow (ffb54048) failed on an Arizona City invitation (run 37d49684) because the accept step's click_text "Accept" found no control, the page shows a primary button "Claim this referral" (plus "Not a fit for me"). The live flow was edited through MCP update_flow with Brian's OK, pre-edit backup is version 242, and alternateTargets ["Claim this referral"] was added to the accept step, and the seed carries the same change. The failed run was not replayed. continueWhenText stays "you just accepted your" until a real post-claim page is captured from a live claim.
+
 - **An interpreter needs someone to interpret FOR.** Call 5634b7f0 (Aug 18
   2026): an outbound Clever seller call reached an English-speaking lead,
   transferred him live to Dave, and the AI then stayed on the bridged line and

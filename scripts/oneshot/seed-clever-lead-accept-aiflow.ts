@@ -60,6 +60,7 @@
  *   AIFLOW_CLEVER_QT_EMAIL_TO         (default "amy@amylaidlaw.com")
  *   AIFLOW_CLEVER_AGENT_NAME          (default "Dave Lane")
  */
+import { pathToFileURL } from "node:url";
 import { createClient } from "@supabase/supabase-js";
 import {
   parseAiFlowDefinition,
@@ -88,11 +89,13 @@ function parseArgs(argv: readonly string[]): Args {
 const DEFAULT_BUSINESS_ID = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 
 // The accept wizard: click "Accept", then keep clicking "Next" until the button
-// is gone (the count varies per lead). If the final confirm button is a fixed
-// label, append a click_text for it via AIFLOW_CLEVER_ACCEPT_ACTIONS_JSON
-// during the live test.
-const DEFAULT_ACCEPT_ACTIONS = [
-  { kind: "click_text", target: "Accept" },
+// is gone (the count varies per lead). Clever Offers invitations now show a
+// primary button "Claim this referral" instead of "Accept", so the first action
+// tries "Accept" and then "Claim this referral" as an alternate target. If the
+// final confirm button is a fixed label, append a click_text for it via
+// AIFLOW_CLEVER_ACCEPT_ACTIONS_JSON during the live test.
+export const DEFAULT_ACCEPT_ACTIONS = [
+  { kind: "click_text", target: "Accept", alternateTargets: ["Claim this referral"] },
   { kind: "click_text_while_present", target: "Next" }
 ];
 
@@ -107,7 +110,7 @@ function parseActionsEnv(name: string, fallback: unknown): unknown {
   }
 }
 
-function buildDefinition(opts: {
+export function buildDefinition(opts: {
   integrationLabel: string;
   matchText: string;
   acceptActions: unknown;
@@ -351,7 +354,11 @@ async function main(): Promise<void> {
   console.log(`\nSeeded AiFlow id=${data.id} (enabled=${args.enable}).`);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+// Run only when executed directly (not when imported by unit tests, which
+// exercise the exported definition builder above).
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
