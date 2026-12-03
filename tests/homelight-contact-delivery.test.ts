@@ -932,15 +932,24 @@ describe("HomeLight contact delivery: the subject guard runs before extraction (
 
   it("checks the subject guard before any extraction", () => {
     expect(fnStart).toBeGreaterThan(-1);
-    // The guard runs on the fetched subject, before the Gemini call.
-    const guardAt = fn.indexOf(
-      "if (!isHomeLightContactEmailSubject(subject, action.subjectFirstName)) {"
+    // The guard runs on the fetched subject, before the Gemini call. The
+    // general guard is a whole-word first-name match anywhere in the
+    // subject; the HomeLight contact retry additionally requires the
+    // "Contact information for" prefix (requireHomeLightSubject), so the
+    // step selects isHomeLightContactEmailSubject for the retry and the
+    // general helper for every other caller.
+    const generalAt = fn.indexOf("subjectNamesFirstName(subject, action.subjectFirstName)");
+    expect(generalAt).toBeGreaterThan(-1);
+    const homeLightAt = fn.indexOf(
+      "isHomeLightContactEmailSubject(subject, action.subjectFirstName)"
     );
-    expect(guardAt).toBeGreaterThan(-1);
+    expect(homeLightAt).toBeGreaterThan(-1);
+    expect(fn).toContain("action.requireHomeLightSubject === true");
     const extractAt = fn.indexOf(
       "extractFieldsOrRecover(supabase, run, scope, action.fields, data.bodyText)"
     );
-    expect(extractAt).toBeGreaterThan(guardAt);
+    expect(extractAt).toBeGreaterThan(generalAt);
+    expect(extractAt).toBeGreaterThan(homeLightAt);
   });
 
   it("returns found:false with the skipped subject and merges nothing when the guard fails", () => {
@@ -966,7 +975,28 @@ describe("HomeLight contact delivery: the subject guard runs before extraction (
     const retry = worker.slice(retryStart, retryEnd);
     expect(retryStart).toBeGreaterThan(-1);
     expect(retry).toContain("subjectFirstName: firstName");
+    // The retry additionally requires the "Contact information for" prefix
+    // before extraction, so a non-prefixed message that happens to contain
+    // the name cannot overwrite the lead's contact.
+    expect(retry).toContain("requireHomeLightSubject: true");
     // A guard-fail result is logged as the skipped subject.
     expect(retry).toContain("skippedSubject = result.skipped_subject;");
+  });
+});
+
+describe("HomeLight contact delivery: the authoring surfaces describe the general whole-word check", () => {
+  /**
+   * The builder label and the compile vocabulary present subjectFirstName
+   * as a general whole-word first-name check. The worker must match that
+   * promise (no HomeLight prefix on the general guard), so the wording
+   * must say the match is anywhere in the subject.
+   */
+  it("the builder label and the compile sentence say anywhere in the subject", () => {
+    const builder = readFileSync("src/components/dashboard/AiFlowsManager.tsx", "utf8");
+    const vocab = readFileSync("src/lib/ai-flows/compile.ts", "utf8");
+    expect(builder).toContain(
+      "Subject must name this first name anywhere (whole word, optional)"
+    );
+    expect(vocab).toContain("as a whole word anywhere in the subject");
   });
 });
