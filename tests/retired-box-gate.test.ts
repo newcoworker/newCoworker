@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   parseHostingerServerIds,
+  resolveRetiredBoxGateText,
   shouldSilenceRetiredBoxMail,
   type RetiredBoxLookups
 } from "../supabase/functions/_shared/ai_flows/retired_box_gate";
@@ -231,5 +232,62 @@ describe("shouldSilenceRetiredBoxMail", () => {
         lookups
       )
     ).toBe(false);
+  });
+});
+
+describe("resolveRetiredBoxGateText", () => {
+  it("prefers newestText when it is a non-empty string", () => {
+    expect(resolveRetiredBoxGateText("newest subject\nnewest body", "window text")).toBe(
+      "newest subject\nnewest body"
+    );
+  });
+
+  it("falls back to action.text when newestText is absent", () => {
+    expect(resolveRetiredBoxGateText(undefined, "window text")).toBe("window text");
+    expect(resolveRetiredBoxGateText(null, "window text")).toBe("window text");
+  });
+
+  it("falls back to action.text when newestText is an empty string", () => {
+    expect(resolveRetiredBoxGateText("", "window text")).toBe("window text");
+  });
+
+  it("falls back to action.text when newestText is not a string", () => {
+    expect(resolveRetiredBoxGateText(42, "window text")).toBe("window text");
+  });
+});
+
+describe("retired-box gate reads newestText, not windowText", () => {
+  it("does not silence a new message with no server ID when only history names a dead box", async () => {
+    const lookups = stubLookups({ inventory: { 2104436: RETIRED_2104436 } });
+    // windowText (action.text) prepends prior-thread context: the dead
+    // srv2104436 ID is only in history, the new message names no server.
+    const windowText =
+      "Prior thread:\nYour srv2104436.hstgr.cloud VPS is offline.\n\nNew message:\nPlease send the invoice.";
+    const newestText = "Please send the invoice\nPlease send the invoice.";
+    const body = resolveRetiredBoxGateText(newestText, windowText);
+    expect(
+      await shouldSilenceRetiredBoxMail("Please send the invoice", body, lookups)
+    ).toBe(false);
+  });
+
+  it("still silences a real retired-box expiry when only history names a live box", async () => {
+    const lookups = stubLookups({
+      inventory: {
+        2104436: RETIRED_2104436,
+        2206540: { state: "assigned", never_renew: false }
+      },
+      businesses: { "2206540": [{ id: "biz-1" }] }
+    });
+    // windowText (action.text) carries a live srv2206540 ID in history plus
+    // the real retired srv2104436 expiry in the new message. The live
+    // history ID must not veto silencing the real expiry.
+    const windowText =
+      "Prior thread:\nYour srv2206540.hstgr.cloud VPS renews Dec 27.\n\nNew message:\nYour srv2104436.hstgr.cloud VPS is offline.";
+    const newestText =
+      "Your VPS has expired today\nYour srv2104436.hstgr.cloud VPS is offline.";
+    const body = resolveRetiredBoxGateText(newestText, windowText);
+    expect(
+      await shouldSilenceRetiredBoxMail("Your VPS has expired today", body, lookups)
+    ).toBe(true);
   });
 });
