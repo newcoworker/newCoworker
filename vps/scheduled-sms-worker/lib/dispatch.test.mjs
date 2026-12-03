@@ -16,12 +16,23 @@ import {
   scheduledSmsUnits,
 } from './dispatch.mjs';
 
-test('tier gate: only standard and enterprise may send scheduled SMS', () => {
+test('tier gate: only standard and enterprise may send scheduled SMS, except a held MCP text on Starter', () => {
   assert.equal(scheduledSmsTierAllowed('standard'), true);
   assert.equal(scheduledSmsTierAllowed('enterprise'), true);
   assert.equal(scheduledSmsTierAllowed('starter'), false);
   assert.equal(scheduledSmsTierAllowed(null), false);
   assert.equal(scheduledSmsTierAllowed(undefined), false);
+  // A held MCP text is a deferral of a send the owner already asked for,
+  // not the Standard queue-for-later perk, so it still dispatches on Starter.
+  assert.equal(scheduledSmsTierAllowed('starter', 'mcp'), true);
+  assert.equal(scheduledSmsTierAllowed('standard', 'mcp'), true);
+  assert.equal(scheduledSmsTierAllowed('enterprise', 'mcp'), true);
+  assert.equal(scheduledSmsTierAllowed(null, 'mcp'), false);
+  assert.equal(scheduledSmsTierAllowed(undefined, 'mcp'), false);
+  // Every other creator still fails on Starter.
+  assert.equal(scheduledSmsTierAllowed('starter', 'owner'), false);
+  assert.equal(scheduledSmsTierAllowed('starter', 'sms_coworker'), false);
+  assert.equal(scheduledSmsTierAllowed('starter', 'warm_call_followup'), false);
 });
 
 test('gsmSafeSmsText: smart punctuation normalizes to ASCII', () => {
@@ -51,6 +62,8 @@ test('dispatchBody: coworker and warm-call bodies get GSM-normalized, owner bodi
   const curly = 'It\u2019s time';
   assert.equal(dispatchBody({ body: curly, created_by: 'sms_coworker' }), "It's time");
   assert.equal(dispatchBody({ body: curly, created_by: 'warm_call_followup' }), "It's time");
+  // A held MCP text is model-written too, so it gets the same pass.
+  assert.equal(dispatchBody({ body: curly, created_by: 'mcp' }), "It's time");
   assert.equal(dispatchBody({ body: curly, created_by: 'owner' }), curly);
   assert.equal(dispatchBody({ body: curly, created_by: null }), curly);
 });

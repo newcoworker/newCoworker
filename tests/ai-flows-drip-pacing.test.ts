@@ -706,6 +706,24 @@ describe("estimateDripQueue", () => {
     expect(walked?.lastSendMs).toBe(SAT_11 + 2 * INTERVAL);
   });
 
+  it("re-checks a resume the day-scan hopped an hour early across the fall-back", () => {
+    // A Mon-Fri window: Friday 19:30 EDT is past close, so the snap scans
+    // for the next open. The next 11:00 is Saturday (closed), then Sunday
+    // (closed); the 24h hops land on Monday 10:00 EST, an hour before the
+    // window opens, because the hops straddle the fall-back. The snap's
+    // re-check pulls it forward to the true Monday 11:00 EST open.
+    const fridayClose = Date.parse("2026-10-30T23:30:00.000Z");
+    const estimate = estimateDripQueue({
+      nowMs: fridayClose,
+      intervalMs: INTERVAL,
+      queuedCount: 1,
+      earliestSlotMs: fridayClose,
+      window: { timezone: TORONTO, start: "11:00", end: "19:00", daysOfWeek: [1, 2, 3, 4, 5] }
+    });
+    expect(estimate?.firstSendMs).toBe(Date.parse("2026-11-02T16:00:00.000Z"));
+    expect(estimate?.lastSendMs).toBe(Date.parse("2026-11-02T16:00:00.000Z"));
+  });
+
   it("waits for the next open when the earliest slot is already outside the window", () => {
     const sunday = Date.parse("2026-11-01T14:00:00.000Z");
     const estimate = estimateDripQueue({

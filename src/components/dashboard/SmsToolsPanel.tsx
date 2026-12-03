@@ -20,6 +20,13 @@ export type ScheduledSmsItem = {
    * from.
    */
   createdBy?: string;
+  /**
+   * Server-computed: true only when this row would actually fail the tier
+   * gate at dispatch. A held MCP text still dispatches on Starter, so it
+   * is never marked won't-send; only the leftover perk rows carry the
+   * warning (WNjV). The panel renders the flag, it never re-derives it.
+   */
+  willNotSend?: boolean;
 };
 
 type Props = {
@@ -32,6 +39,15 @@ type Props = {
    * new-tool affordances are hidden.
    */
   toolsEnabled?: boolean;
+  /**
+   * Server-computed: true only when every upcoming row would actually fail
+   * the tier gate. A held MCP text still dispatches on Starter, so an
+   * mcp-only queue never shows the "won't send" banner (TQX4), and a mixed
+   * queue never shows the list-wide banner either (WNjV) — the failing
+   * rows carry their own per-row warning instead. The panel must not
+   * re-derive this from the raw upcoming count.
+   */
+  showDeadPerkBanner?: boolean;
 };
 
 /**
@@ -39,7 +55,7 @@ type Props = {
  * rendered under the Text history list. Server component passes the initial
  * data; mutations go through the dashboard API routes and refresh the page.
  */
-export function SmsToolsPanel({ businessId, templates, scheduled, toolsEnabled = true }: Props) {
+export function SmsToolsPanel({ businessId, templates, scheduled, toolsEnabled = true, showDeadPerkBanner = false }: Props) {
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -132,7 +148,7 @@ export function SmsToolsPanel({ businessId, templates, scheduled, toolsEnabled =
     <div className="grid gap-4 md:grid-cols-2">
       <div className="rounded-xl border border-parchment/15 bg-deep-ink/40 p-4 space-y-3">
         <h2 className="text-sm font-semibold text-parchment">Scheduled texts</h2>
-        {!toolsEnabled && upcoming.length > 0 && (
+        {showDeadPerkBanner && (
           <p className="text-xs text-amber-300/80">
             Scheduling is a Standard plan perk. These were queued on your previous
             plan and won&apos;t send; cancel them or upgrade to keep scheduling.
@@ -156,6 +172,11 @@ export function SmsToolsPanel({ businessId, templates, scheduled, toolsEnabled =
                     {new Date(s.sendAt).toLocaleString()}
                     {s.createdBy === "sms_coworker" ? " · queued by your coworker" : ""}
                   </p>
+                  {s.willNotSend && (
+                    <p className="text-xs text-amber-300/80">
+                      {"Won't send on your current plan."}
+                    </p>
+                  )}
                 </div>
                 <button
                   type="button"

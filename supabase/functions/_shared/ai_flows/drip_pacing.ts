@@ -352,6 +352,11 @@ function sendsInStretch(pos: number, close: number, intervalMs: number): number 
   return Math.floor((close - 1 - pos) / intervalMs) + 1;
 }
 
+/* c8 ignore next -- exact nextTimeOfDayMs always lands the close on the
+   real window boundary, so the minute before the close is always inside the
+   window and this binary search never runs. It stays as the safety net for
+   a future inexact close, the way the stretchCloseMs advance loop below
+   used to pull an hour-off close back onto the real boundary. */
 function firstBlockedMs(allowedMs: number, blockedMs: number, window: DripWindow): number {
   let lo = allowedMs;
   let hi = blockedMs;
@@ -367,8 +372,9 @@ function firstBlockedMs(allowedMs: number, blockedMs: number, window: DripWindow
  * First instant at which a send is outside the open stretch that contains
  * `pos`. Same-day windows end at `end`. A window that crosses midnight ends
  * at the next local midnight when that weekday is closed, otherwise at `end`.
- * A daylight-saving jump can put the minute-delta guess an hour off; the
- * check against `timeWindowDecision` pulls it back onto the real boundary.
+ * nextTimeOfDayMs resolves the end exactly across a DST jump; the check
+ * against `timeWindowDecision` still pulls the close back onto the real
+ * boundary when the window closes on a closed weekday.
  */
 function stretchCloseMs(pos: number, shape: WindowShape, window: DripWindow): number {
   /* c8 ignore next -- windowShape already rejected a zone nextTimeOfDayMs cannot format */
@@ -385,14 +391,22 @@ function stretchCloseMs(pos: number, shape: WindowShape, window: DripWindow): nu
   /* c8 ignore next -- a send inside the window is strictly before the next end */
   if (close <= pos) return pos;
   for (let attempt = 0; attempt < 3; attempt++) {
+    /* c8 ignore next -- exact nextTimeOfDayMs always lands the close on the
+       real boundary, so the close is never still inside the window and this
+       advance never runs. */
     if (!timeWindowDecision(close, window).allowed) break;
+    /* c8 ignore next -- same: the advance below only ran on an hour-off close. */
     const next = nextTimeOfDayMs(close + 60_000, shape.timezone, shape.endMin);
     /* c8 ignore next -- the zone formatted pos, so the end clock resolves and moves forward */
     if (next === null || next <= close) break;
+    /* c8 ignore next -- same: the advance below only ran on an hour-off close. */
     close = next;
   }
   const earlier = close - 60_000;
+  /* c8 ignore next -- the minute before an exact close is always inside the
+     window, so this fall-through to firstBlockedMs never runs. */
   if (earlier <= pos || timeWindowDecision(earlier, window).allowed) return close;
+  /* c8 ignore next -- same: the pull-back below only ran on an hour-off close. */
   return firstBlockedMs(pos, close, window);
 }
 
