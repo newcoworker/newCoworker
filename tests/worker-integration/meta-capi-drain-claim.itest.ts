@@ -185,6 +185,43 @@ describe("meta capi drain claim (fairness, readiness, expiry)", () => {
     expect(alone.map((r) => r.dedupe_key).sort()).toEqual(keys[tenants[0]].slice(2).sort());
   });
 
+  it("counts a business with two ready connections once in the fair claim", async () => {
+    // Multi-Meta-Page (PR 2 of 6): the ready query must select distinct
+    // business_id. Without it, the business's duplicate ready rows probe
+    // its events twice, the duplicates consume the batch limit, and the
+    // claim comes back under-filled while the other tenant waits.
+    const multi = await business("CAPI multi-connection");
+    const single = await business("CAPI single-connection");
+    // Two ready connections for one business, each on its own Page. The
+    // partial unique index allows at most one unfinished add, so both
+    // rows carry a distinct page_id.
+    await connect(multi, { page_id: "page-multi-1" });
+    await connect(multi, { page_id: "page-multi-2" });
+    await connect(single, { page_id: "page-single-1" });
+    const multiKeys = [0, 1, 2].map((n) => `multi-${n}-${randomUUID()}`);
+    const singleKeys = [0, 1, 2].map((n) => `single-${n}-${randomUUID()}`);
+    await enqueue(
+      multi,
+      multiKeys.map((key, n) => ({ key, createdAt: at(-10 * 60_000 + n * 1000) }))
+    );
+    await enqueue(
+      single,
+      singleKeys.map((key, n) => ({ key, createdAt: at(-9 * 60_000 + n * 1000) }))
+    );
+
+    const rows = await claim(3);
+    const counts = new Map<string, number>();
+    for (const row of rows) counts.set(row.business_id, (counts.get(row.business_id) ?? 0) + 1);
+    // rn first: each tenant's oldest, then the oldest tenant's second.
+    // RETURNING order is not the pick order, so compare the set.
+    expect(rows.length).toBe(3);
+    expect(counts.get(multi)).toBe(2);
+    expect(counts.get(single)).toBe(1);
+    expect(rows.map((r) => r.dedupe_key).sort()).toEqual(
+      [multiKeys[0], singleKeys[0], multiKeys[1]].sort()
+    );
+  });
+
   it("clamps the batch size and does not claim the same row twice", async () => {
     const id = await business("CAPI clamp");
     await connect(id);
