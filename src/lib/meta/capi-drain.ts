@@ -329,7 +329,9 @@ export async function drainMetaCapiEvents(
 
   // One connection lookup per business in the batch. The claim already
   // required a CAPI-ready row; this re-check catches a token that does not
-  // decrypt and a connection that changed after the claim.
+  // decrypt and a connection that changed after the claim. This is the
+  // business's FIRST row (the primary connection): the per-Page dataset
+  // lookup follows in PR 6, once a business can hold one row per Page.
   const connections = new Map<string, MetaConnectionRow | null>();
   for (const businessId of new Set(rows.map((r) => r.business_id))) {
     const connection = await getMetaConnection(businessId, db).catch((err) => {
@@ -432,7 +434,10 @@ export async function drainMetaCapiEvents(
       // attempts and then expired at Meta's 7-day window. Now the first one
       // tells the owner; the row still follows the normal attempt ladder,
       // because a reconnect inside the window should still deliver it.
-      await reportMetaCallFailure(row.business_id, err, { surface: "capi_upload" });
+      await reportMetaCallFailure(row.business_id, err, {
+        surface: "capi_upload",
+        connectionId: connection.id
+      });
       if (attempts >= CAPI_MAX_ATTEMPTS) {
         await markRow(db, row.id, {
           status: "failed",
