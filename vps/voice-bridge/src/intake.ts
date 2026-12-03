@@ -1,7 +1,8 @@
 /**
  * Pure helpers for the HomeLight AI-takeover intake call. Kept dependency-free
- * (only ./datetime-line) so the root Vitest suite can import and test them
- * without pulling the @google/genai-coupled bridge module.
+ * (only ./datetime-line, ./transfer-live-lead, and the small local helpers
+ * below) so the root Vitest suite can import and test them without pulling
+ * the @google/genai-coupled bridge module.
  */
 import { currentDateTimeLine } from "./datetime-line.js";
 import {
@@ -23,6 +24,7 @@ import {
   type VoiceCustomerLanguage
 } from "./customer-language-line.js";
 import { smsSegmentCount } from "./sms-text-units.js";
+import { resolveCallbackNumber } from "./transfer-live-lead.js";
 import { extractSpokenNumbers } from "./spoken-number-guard.js";
 import {
   applyLeadFacingSourceNames,
@@ -734,6 +736,7 @@ const STAR_FRAME_CHARS = (STAR_ROW.length + 1) * 2;
 const INTAKE_FIELD_LABELS: Record<string, string> = {
   name: "Name",
   phone: "Callback",
+  callback_phone: "Callback",
   address: "Address",
   timeframe: "Timeframe",
   notes: "Notes"
@@ -853,6 +856,13 @@ export interface IntakeAlertContext {
    * verdict, not a race: see voicemailMessageBeingLeft.
    */
   voicemailCutShort: boolean;
+  /**
+   * The live transfer on this call failed while the caller was live
+   * (`transfer_failed` stamp, set by onTransferFailedLive). The owner
+   * summary adds the callback block for it, but only when the caller
+   * actually spoke (see composeIntakeLeadSms).
+   */
+  transferFailed: boolean;
 }
 
 /**
@@ -921,7 +931,8 @@ export function extractIntakeAlertContext(ctx: unknown): IntakeAlertContext {
     machineDetected: c.machine_detected === true,
     voicemailSpoken: spoken,
     voicemailBeingLeft: !spoken && c.voicemail_claimed === true,
-    voicemailCutShort: c.voicemail_cut_short === true
+    voicemailCutShort: c.voicemail_cut_short === true,
+    transferFailed: c.transfer_failed === true
   };
 }
 
@@ -1126,7 +1137,8 @@ function replaceCoarseAddressLine(body: string, street: string): string {
  */
 function renderedCapturedFieldLines(
   lead: CapturedLead,
-  runVars?: Record<string, unknown>
+  runVars?: Record<string, unknown>,
+  exclude?: ReadonlySet<string>
 ): string[] {
   const isAddressKey = (key: string): boolean => key.toLowerCase().includes("address");
   // The address on file, when the run actually has a street. A coarse run
@@ -1147,6 +1159,7 @@ function renderedCapturedFieldLines(
   const rendered = new Set<string>();
   const out: string[] = [];
   for (const key of Object.keys(INTAKE_FIELD_LABELS)) {
+    if (exclude?.has(key)) continue;
     const v = lead[key];
     if (typeof v === "string" && v.trim()) {
       if (isAddressKey(key) && isPlaceholderAddress(v)) {
@@ -1164,6 +1177,7 @@ function renderedCapturedFieldLines(
     }
   }
   for (const [key, v] of Object.entries(lead)) {
+    if (exclude?.has(key)) continue;
     if (rendered.has(key)) continue;
     if (typeof v !== "string" || !v.trim()) continue;
     if (isAddressKey(key) && isPlaceholderAddress(v)) continue;
@@ -2356,6 +2370,52 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
  * out in the owner's message list. The body itself is untouched, and the
  * truncation budget shrinks by the frame so the closing row always survives.
  */
+/**
+ * The transfer block for a failed live transfer: the caller was live, the
+ * team never picked up, and the AI asked for a callback on the call.
+ * Declined means the notes say the caller declined and no callback
+ * number was captured: the team hears the refusal and the caller ID
+ * when it is a real number, never an invented callback. A name already
+ * captured does not change that; a present name is not proof the caller
+ * wanted a callback. When a confirmed callback number is present, the
+ * captured number wins and the confirmed copy is shown. Otherwise the
+ * resolved number says whether it was confirmed on the call or is only
+ * the caller ID; with no valid number the team hears that there is none.
+ */
+function transferCallbackLines(input: {
+  lead: CapturedLead;
+  transferCallerIdE164?: string;
+  transferBusinessNumbers?: readonly string[];
+}): string[] {
+  const notes = input.lead.notes ?? "";
+  const declined =
+    /declined to leave details/i.test(notes) &&
+    !(input.lead.callback_phone ?? "").trim();
+  const resolved = resolveCallbackNumber({
+    captured: { callback_phone: input.lead.callback_phone },
+    callerIdE164: input.transferCallerIdE164,
+    businessNumbers: input.transferBusinessNumbers
+  });
+  if (declined) {
+    return [
+      "Transfer not answered.",
+      "Caller declined to leave details.",
+      resolved ? `Caller ID: ${resolved.e164}` : "No callback number available."
+    ];
+  }
+  const lines = ["Transfer not answered, caller wants a callback."];
+  if (resolved) {
+    lines.push(
+      resolved.source === "confirmed"
+        ? `Callback: ${resolved.e164} (confirmed on the call)`
+        : `Callback: ${resolved.e164} (caller ID)`
+    );
+  } else {
+    lines.push("No callback number available.");
+  }
+  return lines;
+}
+
 export function composeIntakeLeadSms(input: {
   businessName: string;
   lead: CapturedLead;
@@ -2393,6 +2453,18 @@ export function composeIntakeLeadSms(input: {
    */
   callerTurns?: number;
   callDurationSec?: number;
+  /**
+   * A live transfer on this call failed while the caller was live
+   * (`transfer_failed` stamp). Only with callerTurns > 0 does the summary
+   * add the transfer block: the caller was asked on the call for a name
+   * and a callback number, and the team gets the resolved number here.
+   * `transferCallerIdE164` is the number the caller called from; the
+   * business's own numbers (the numbers a callback must never be) ride
+   * in `transferBusinessNumbers`.
+   */
+  transferFailed?: boolean;
+  transferCallerIdE164?: string;
+  transferBusinessNumbers?: readonly string[];
   /**
    * Flow-run vars for this call. When present, the summary leads with the
    * standard lead type and address. Omitted leaves older callers unchanged.
@@ -2495,8 +2567,33 @@ export function composeIntakeLeadSms(input: {
   // partner's claim system, so the captured block stays out entirely.
   // Otherwise the captured fields render with the run vars, so a
   // heard-on-the-call street outranks the briefing street (#2397).
-  const capturedLines = claim ? [] : renderedCapturedFieldLines(input.lead, input.runVars);
+  // A failed live transfer with a caller who spoke: the AI asked for the
+  // caller's name and best callback number on the call, and the team gets
+  // it here through the existing alert. The block shows only when the
+  // transfer failed AND the caller spoke (the same condition call-end
+  // uses for transfer_failed_live_lead); a silent line gets nothing, and
+  // a teammate pickup (no transfer_failed) leaves the summary untouched.
+  // The captured callback_phone renders through this block, never also
+  // as a raw generic line, so the number appears exactly once.
+  const showTransferBlock =
+    !claim && input.transferFailed === true && (input.callerTurns ?? 0) > 0;
+  const capturedLines = claim
+    ? []
+    : renderedCapturedFieldLines(
+        input.lead,
+        input.runVars,
+        showTransferBlock ? new Set(["callback_phone"]) : undefined
+      );
   lines.push(...capturedLines);
+  if (showTransferBlock) {
+    lines.push(
+      ...transferCallbackLines({
+        lead: input.lead,
+        transferCallerIdE164: input.transferCallerIdE164,
+        transferBusinessNumbers: input.transferBusinessNumbers
+      })
+    );
+  }
   // The flow's own briefing, verbatim, and OUTBOUND ONLY. On an outbound
   // `place_ai_call` the note is the flow's rendered `contextTemplate` (name,
   // source site, buy/sell intent, price when known), which is exactly the
