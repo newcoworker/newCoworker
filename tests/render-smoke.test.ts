@@ -60,12 +60,36 @@ describe("findRenderErrorMarkers", () => {
   });
 
   it("reports every marker present, in marker order", () => {
-    const body = "Something went wrong on our side. Error reference: abc123. Application error.";
+    const body =
+      '<h1 class="mt-6 text-2xl font-semibold text-parchment">Something went wrong on our side</h1>' +
+      "<p>Error reference: abc123</p><div>Application error.</div>";
     expect(findRenderErrorMarkers(body)).toEqual([
       "Something went wrong on our side",
       "Application error",
       "Error reference:"
     ]);
+  });
+
+  it("does not flag the error strings inside the client messages bundle", () => {
+    // errorPage ships to the client on every page (GLOBAL_CLIENT_MESSAGE_PATHS),
+    // so a healthy page's HTML carries these strings in its messages JSON.
+    // Only the RENDERED error boundary (h1 heading, digest with a real value)
+    // counts as a render error.
+    const bundle =
+      '<script>self.__next_f.push([1,"errorPage:{\\"heading\\":\\"Something went wrong on our side\\",' +
+      '\\"body\\":\\"The page hit an error while loading.\\",' +
+      '\\"digest\\":\\"Error reference: {digest}\\"}"])</script>' +
+      "<h1>Dashboard</h1><p>Welcome back.</p>";
+    expect(findRenderErrorMarkers(bundle)).toEqual([]);
+  });
+
+  it("does not flag a bare heading outside an h1", () => {
+    expect(findRenderErrorMarkers("<p>Something went wrong on our side</p>")).toEqual([]);
+  });
+
+  it("does not flag the digest placeholder", () => {
+    expect(findRenderErrorMarkers("<p>Error reference: {digest}</p>")).toEqual([]);
+    expect(findRenderErrorMarkers("<p>Referencia del error: {digest}</p>")).toEqual([]);
   });
 
   it("is clean for a normal dashboard body", () => {

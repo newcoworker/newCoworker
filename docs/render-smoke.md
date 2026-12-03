@@ -40,7 +40,12 @@ Unit tests for the helpers live in `tests/render-smoke.test.ts`:
 - Error markers: the branded error-page headings from `messages`
   ("Something went wrong on our side" / "Algo salió mal de nuestro lado"),
   "Application error", and the error digest labels ("Error reference:" /
-  "Referencia del error:"). The bare word "digest" is not a marker: it
+  "Referencia del error:"). Markers are matched as RENDERED markup, not bare
+  substrings: the `errorPage` messages ship to the client on every page
+  (`GLOBAL_CLIENT_MESSAGE_PATHS`), so the bare strings appear in a healthy
+  page's messages bundle. The heading only counts inside an `<h1>`, and the
+  digest label only when followed by a real digest value (never the
+  "{digest}" placeholder). The bare word "digest" is not a marker: it
   appears in normal content (calls "AI digest", aiflows portal digest,
   notification digest labels).
 - The app server log is scanned for "Error:" lines written while the
