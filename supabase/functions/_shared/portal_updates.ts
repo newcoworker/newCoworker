@@ -1519,9 +1519,11 @@ export async function processPortalUpdate(
     // Tags first, when a contact was resolved: the sweep is the only path
     // that adds Nurture and drops Needs Follow Up, so a skipped post must
     // still carry the transition. A missing contact cannot be tagged, and
-    // a tag failure never blocks the skip.
+    // a tag failure never blocks the skip. A dry run never writes tags,
+    // even when skip() runs first: the dry-run plan path records no tag
+    // write, so a dry-run skip must not either.
     let tagError: string | undefined;
-    if (contact) {
+    if (contact && !row.dry_run) {
       const tagResult = await applyPortalTagChange(supabase, {
         businessId: row.business_id,
         contact,
