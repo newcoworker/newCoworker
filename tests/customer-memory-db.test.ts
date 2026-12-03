@@ -726,6 +726,29 @@ describe("mergeCustomerMemories", () => {
     });
   });
 
+  it("passes the carried payload and re-point flag through to the RPC when options are given (lupe data-loss round)", async () => {
+    const merged = memory({ alias_e164s: [FROM] });
+    const { client, rpcCalls } = makeClient({ rpcResult: { data: merged, error: null } });
+    const carried = {
+      tags: ["vip"],
+      do_not_contact: true,
+      imported_phone_mismatches: ["+15555550999"]
+    };
+    const result = await mergeCustomerMemories(BIZ, FROM, CUSTOMER, client, {
+      carried,
+      repointLinked: true
+    });
+    expect(result).toEqual(merged);
+    expect(rpcCalls[0]?.name).toBe("merge_customer_memories");
+    expect(rpcCalls[0]?.args).toEqual({
+      p_business_id: BIZ,
+      p_from_e164: FROM,
+      p_into_e164: CUSTOMER,
+      p_carried: carried,
+      p_repoint_linked: true
+    });
+  });
+
   it("unwraps an array return shape (SETOF-style RPC results)", async () => {
     const merged = memory({ alias_e164s: [FROM] });
     const { client } = makeClient({ rpcResult: { data: [merged], error: null } });
