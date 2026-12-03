@@ -366,6 +366,24 @@ const varName = z
   .regex(VAR_NAME_PATTERN, "must start with a letter and use letters/digits/underscore");
 
 /**
+ * One page phrase for a browse step's already-done markers (skipWhenText /
+ * continueWhenText). A single string keeps today's meaning (one phrase, 1 to
+ * 200 chars). An array holds 1 to 5 phrases, each 1 to 200 chars; an empty
+ * array and any empty or whitespace-only phrase are rejected, so a blank
+ * phrase can never match every page. The classifier trims phrases before
+ * matching, so a padded phrase still fires.
+ */
+const markerPhraseSchema = z
+  .string()
+  .min(1)
+  .max(200)
+  .refine((s) => s.trim().length > 0, { message: "marker phrase must not be blank" });
+const markerTextSchema = z.union([
+  z.string().min(1).max(200),
+  z.array(markerPhraseSchema).min(1).max(5)
+]);
+
+/**
  * A dynamic contact reference: a saved person whose phone is resolved LIVE at
  * run time (see ContactRef in _shared/ai_flows/types). `id` is a uuid row key in
  * ai_flow_team_members (employee) or contacts (contact). `label` is an
@@ -942,7 +960,7 @@ const nonBranchStepMembers = [
       // banner instead of the contact card), so the run ENDS gracefully; the
       // step is recorded "skipped" and the run finishes as done; instead of
       // extracting empty fields and failing downstream.
-      skipWhenText: z.string().min(1).max(200).optional(),
+      skipWhenText: markerTextSchema.optional(),
       // Already-satisfied guard (mirrors browse_action.continueWhenText): the
       // page carries this marker, so there is nothing worth reading HERE, but
       // the rest of the run still matters. Step recorded "skipped", run CARRIES
@@ -953,7 +971,7 @@ const nonBranchStepMembers = [
       // through to the next rung, not end the run. Ending it is what
       // skipWhenText is for. skipWhenText is evaluated FIRST and wins when both
       // markers match.
-      continueWhenText: z.string().min(1).max(200).optional(),
+      continueWhenText: markerTextSchema.optional(),
       // Page text overwrites the model's answer. A swallowed portal click can
       // leave the original button on the page while the model reports the
       // success phrase from its own prompt (HomeLight, Ron G., 2026-09-23:
@@ -2030,7 +2048,7 @@ const nonBranchStepMembers = [
     // marker text (case-insensitive), the goal is already met (e.g. a lead
     // another agent already claimed) so the run ENDS gracefully; the step is
     // recorded "skipped" and the run finishes as done; instead of failing.
-    skipWhenText: z.string().min(1).max(200).optional(),
+    skipWhenText: markerTextSchema.optional(),
     // Already-satisfied guard. Same trigger as skipWhenText (an action failed
     // and the failure page carries this marker) but the OPPOSITE conclusion
     // about the rest of the run:
@@ -2044,7 +2062,7 @@ const nonBranchStepMembers = [
     // of the post-accept confirmation also makes such a step idempotent, so the
     // flow can be safely re-run for the same lead.
     // skipWhenText is evaluated FIRST and wins when both markers match.
-    continueWhenText: z.string().min(1).max(200).optional(),
+    continueWhenText: markerTextSchema.optional(),
     // Soft-fail: when an action fails with "no matching control on the page"
     // AFTER the render service's appear wait, skip this step and keep the rest
     // of the run going. Distinct from continueWhenText, which needs a success

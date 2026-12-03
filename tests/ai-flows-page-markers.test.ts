@@ -3,6 +3,7 @@ import {
   applyForceWhenText,
   classifyBrowseActionFailure,
   classifyPageMarkers,
+  firstMatchingMarker,
   isMissingControlError,
   MISSING_CONTROL_ERROR_NEEDLE
 } from "../supabase/functions/_shared/ai_flows/page_markers.ts";
@@ -107,6 +108,92 @@ describe("classifyPageMarkers", () => {
   it("returns none for an empty source list", () => {
     expect(classifyPageMarkers([], { skipWhenText: "already been claimed" })).toBe("none");
   });
+
+  it("ends the run when any phrase in a skipWhenText array matches", () => {
+    // Dec 3 2026: a withdrawn Clever referral page says "This referral is no
+    // longer available", not "already been claimed". One array covers both.
+    const WITHDRAWN = "<p>This referral is no longer available.</p>";
+    expect(
+      classifyPageMarkers([WITHDRAWN], {
+        skipWhenText: ["already been claimed", "no longer available"]
+      })
+    ).toBe("end_run");
+  });
+
+  it("ends the run on the first phrase of a skipWhenText array", () => {
+    expect(
+      classifyPageMarkers([CLAIMED], {
+        skipWhenText: ["already been claimed", "no longer available"]
+      })
+    ).toBe("end_run");
+  });
+
+  it("returns none when no phrase in a skipWhenText array matches", () => {
+    expect(
+      classifyPageMarkers([ACCEPTED], {
+        skipWhenText: ["already been claimed", "no longer available"]
+      })
+    ).toBe("none");
+  });
+
+  it("continues the run when a phrase in a continueWhenText array matches", () => {
+    expect(
+      classifyPageMarkers([ACCEPTED], {
+        continueWhenText: ["you just accepted your", "details pending"]
+      })
+    ).toBe("continue_run");
+  });
+
+  it("still lets skipWhenText win when both markers are arrays", () => {
+    expect(
+      classifyPageMarkers([`${CLAIMED}${ACCEPTED}`], {
+        skipWhenText: ["already been claimed", "no longer available"],
+        continueWhenText: ["you just accepted your"]
+      })
+    ).toBe("end_run");
+  });
+
+  it("ignores blank phrases inside a marker array", () => {
+    // A blank phrase would match every page; only real phrases count.
+    expect(
+      classifyPageMarkers([ACCEPTED], { skipWhenText: ["", "   "] })
+    ).toBe("none");
+    expect(
+      classifyPageMarkers([ACCEPTED], { continueWhenText: ["  "] })
+    ).toBe("none");
+  });
+});
+
+describe("firstMatchingMarker", () => {
+  it("returns the phrase that actually matched, not the whole value", () => {
+    expect(
+      firstMatchingMarker(["<p>This referral is no longer available.</p>"], [
+        "already been claimed",
+        "no longer available"
+      ])
+    ).toBe("no longer available");
+  });
+
+  it("returns the string marker when it matches", () => {
+    expect(
+      firstMatchingMarker(["<p>This referral has already been claimed.</p>"], "already been claimed")
+    ).toBe("already been claimed");
+  });
+
+  it("returns undefined when nothing matches", () => {
+    expect(
+      firstMatchingMarker(["<h1>You just accepted your 204th Clever Referral</h1>"], [
+        "already been claimed",
+        "no longer available"
+      ])
+    ).toBeUndefined();
+  });
+
+  it("returns undefined for an undefined marker", () => {
+    expect(
+      firstMatchingMarker(["<p>This referral has already been claimed.</p>"], undefined)
+    ).toBeUndefined();
+  });
 });
 
 describe("isMissingControlError", () => {
@@ -170,6 +257,16 @@ describe("classifyBrowseActionFailure", () => {
     expect(
       classifyBrowseActionFailure([OVERLAY], MISS, {
         skipWhenText: "already been claimed",
+        continueWhenMissingControl: true
+      })
+    ).toBe("end_run");
+  });
+
+  it("ends the run when a phrase in a skipWhenText array matches", () => {
+    const WITHDRAWN = "<p>This referral is no longer available.</p>";
+    expect(
+      classifyBrowseActionFailure([WITHDRAWN], MISS, {
+        skipWhenText: ["already been claimed", "no longer available"],
         continueWhenMissingControl: true
       })
     ).toBe("end_run");
