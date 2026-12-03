@@ -191,8 +191,9 @@ describe("wrongPersonOnCall", () => {
 
   // ...but the tight claim cues still count: "wrong house", "you've got
   // the wrong", "you called the wrong", and "nobody by that name". The
-  // noun after "wrong" is a closed list (number|person|house|home|place|
-  // phone|address, thread PRRT_kwDOOKLE_c6-6emP): "wrong address" counts
+  // noun after "wrong" is a closed list (number|house|home|place|phone|
+  // address, threads PRRT_kwDOOKLE_c6-6emP and PRRT_kwDOOKLE_c6-70yo):
+  // "wrong address" counts
   // only here, in the co-claim arm (on a home-seller line it is the
   // caller saying we reached the wrong household), while "wrong one"
   // still does not count, see the block below. A bare "you have the
@@ -215,9 +216,11 @@ describe("wrongPersonOnCall", () => {
   // PRRT_kwDOOKLE_c6-6emP): the cues accept any word after wrong, so
   // scheduling phrases ("you called the wrong time", "you've got the
   // wrong day") and other non-number nouns ("wrong idea", "wrong guy")
-  // flag a live lead. The noun is a closed list (number|person|house|
-  // home|place|phone|address); the bare "you called wrong" is dropped
-  // too. "Wrong one" still does not count: the noun is not in the list.
+  // flag a live lead. The noun is a closed list (number|house|home|
+  // place|phone|address); "person" is not in it (thread
+  // PRRT_kwDOOKLE_c6-70yo: the main loop already handles "wrong person").
+  // The bare "you called wrong" is dropped too. "Wrong one" still does
+  // not count: the noun is not in the list.
   // "Wrong address" counts, but only in the co-claim arm (see the block
   // above): the main WRONG_PHRASE comment still leaves "wrong address"
   // out of the wrong-number phrases, so a bare "you have the wrong
@@ -235,14 +238,41 @@ describe("wrongPersonOnCall", () => {
     await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
   });
 
+  // The co-claim noun list drops "person" (thread PRRT_kwDOOKLE_c6-70yo):
+  // un-negated "wrong person" already returns from the main WRONG_PHRASE
+  // loop when isWrongPersonClaim accepts it, so the co-claim arm only
+  // reaches "person" after that gate has rejected a redirect suffix ("to
+  // talk to", "to ask", "for that", "for this"). Combined with "not the
+  // right person", those rejected redirects still flagged. The kept nouns
+  // are number, house, home, place, phone, and address.
+  it.each([
+    "Not the right person, you have the wrong person to talk to.",
+    "Not the right person, you called the wrong person to ask.",
+    "Not the right person, you've got the wrong person for that.",
+    "Not the right person, you have the wrong person for this.",
+    "Not the right person, you called the wrong person to talk to.",
+    "You have the wrong person to talk to.",
+    "I'm not the right person, you have the wrong person to talk to."
+  ])("does not flag 'not the right person' with a 'wrong person' redirect suffix: %s", async (text) => {
+    const db = transcriptClient([{ content: text }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
+  });
+
+  // ...but a "wrong person" with no redirect suffix still flags through
+  // the main WRONG_PHRASE loop, not the co-claim arm.
+  it("still flags 'not the right person, you have the wrong person.' through the main loop", async () => {
+    const db = transcriptClient([{ content: "Not the right person, you have the wrong person." }]);
+    await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(true);
+  });
+
   // The co-claim negation gate (thread PRRT_kwDOOKLE_c6-4eEB): "not the
   // right person" plus a NEGATED wrong-number claim must not flag. The
-  // co-claim list drops wrong (number|person) entirely (the main
-  // WRONG_PHRASE loop already returns true for any un-negated wrong
-  // number or person before this arm runs), and the kept cues (wrong
-  // house, "you have/you've got the wrong", "you called the wrong",
-  // nobody by that name) are vetoed when a negation sits in the same
-  // clause before the cue.
+  // co-claim noun list has no "person" (thread PRRT_kwDOOKLE_c6-70yo: the
+  // main WRONG_PHRASE loop already returns true for any un-negated wrong
+  // person before this arm runs), and the kept cues (wrong house, "you
+  // have/you've got the wrong", "you called the wrong", nobody by that
+  // name) are vetoed when a negation sits in the same clause before the
+  // cue.
   it.each([
     "Not the right person, but it's not the wrong number.",
     "Not the right person, this is not a wrong number.",
