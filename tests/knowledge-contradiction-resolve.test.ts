@@ -2213,6 +2213,50 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
+  it("leaves a source sentence alone when it does not hold the stale excerpt", async () => {
+    // Bugbot XOJQ ("Confirm wipes unrelated fact source"): the
+    // source_text is an unrelated sentence that does not hold the
+    // stale excerpt, so confirm replaces it with the canned
+    // "Owner-confirmed value: 8am-6pm." line and discards the
+    // original sentence, then marks the conflict resolved. The
+    // object value rewrites as before; only the unrelated source
+    // sentence must survive.
+    const factConflict = memoryFactPlainHoursConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Hours", content: "Open 8am-6pm." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Open 9am-5pm.",
+        object_entity_id: null,
+        source_text: "Captured from the listing page on Nov 12."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Open 8am-6pm.",
+      sourceText: "Captured from the listing page on Nov 12."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("Open 9am-5pm.");
+    expect(factEdit?.after).toBe("Open 8am-6pm.");
+    expect(factEdit?.sourceTextBefore).toBe("Captured from the listing page on Nov 12.");
+    expect(factEdit?.sourceTextAfter).toBe("Captured from the listing page on Nov 12.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
   it("rewrites plain hours standing alone in a memory fact", async () => {
     // Bugbot R8VQ control: a plain hours excerpt standing alone still
     // rewrites to the confirmed value. This already holds; it stays
