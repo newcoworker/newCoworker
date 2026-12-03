@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { createTranslator } from "next-intl";
 import en from "../messages/en.json";
 import es from "../messages/es.json";
 import { CONTACT_EMAIL } from "@/lib/marketing/contact-email";
@@ -113,6 +114,43 @@ describe.each(CATALOGS)("pricing FAQPage entries match visible FAQs (%s)", (_loc
       expect(entity.acceptedAnswer["@type"]).toBe("Answer");
       expect(entity.acceptedAnswer.text).toBe(stripFaqRichMarkup(interpolate(copy[a], values)));
       expect(entity.acceptedAnswer.text).not.toMatch(/<\/?[a-zA-Z]/);
+    }
+  });
+});
+
+describe("pricing FAQ plain answers render through real next-intl", () => {
+  it.each([
+    ["en", en.marketing.pricing],
+    ["es", es.marketing.pricing]
+  ] as const)("every plain answer is rendered text, never a key (%s)", (locale, catalog) => {
+    const errors: unknown[] = [];
+    const translator = createTranslator({
+      locale,
+      messages: catalog,
+      onError(error) {
+        errors.push(error);
+      }
+    });
+    const entries = pricingFaqEntries(
+      (key, interpolations) => translator(key, interpolations),
+      pricingVars(),
+      (key, interpolations, handlers) =>
+        translator.markup(key, { ...interpolations, ...handlers })
+    );
+
+    expect(errors).toEqual([]);
+    expect(entries).toHaveLength(PRICING_FAQ_KEYS.length);
+    for (const [index, entry] of entries.entries()) {
+      const answerKey = PRICING_FAQ_KEYS[index].a;
+      expect(entry.plainAnswer.length, answerKey).toBeGreaterThan(0);
+      expect(entry.plainAnswer, answerKey).not.toContain("<");
+      expect(entry.plainAnswer, answerKey).not.toContain("marketing.pricing.");
+      if (answerKey === "faqExtraNumbersA") {
+        expect(entry.plainAnswer).toContain(CONTACT_EMAIL);
+      }
+      if (answerKey === "faqWhiteGloveA") {
+        expect(entry.plainAnswer).toContain("White-glove setup");
+      }
     }
   });
 });
