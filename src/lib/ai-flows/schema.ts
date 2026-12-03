@@ -903,7 +903,7 @@ const callWindowEntrySchema = z
   });
 
 /** Max entries in a CallWindow `windows` list (two per day of the week). */
-export const MAX_CALL_WINDOW_ENTRIES = 14;
+const MAX_CALL_WINDOW_ENTRIES = 14;
 
 /**
  * Per-step calling window on a `place_ai_call` step. Same fields as the
