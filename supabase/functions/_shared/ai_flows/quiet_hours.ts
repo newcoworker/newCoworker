@@ -135,11 +135,146 @@ export function dailyWindowsOverlap(
 }
 
 /**
+ * The UTC offset of `timeZone` at `ms` (the local wall-clock instant read
+ * as UTC, minus the instant itself), or null when the zone is invalid.
+ * Built on zonedClock + zonedCalendarDate, so no second Intl call and no
+ * date library is needed.
+ */
+function zonedOffsetMs(ms: number, timeZone: string): number | null {
+  const clock = zonedClock(ms, timeZone);
+  const date = zonedCalendarDate(ms, timeZone);
+  /* c8 ignore next -- callers already validated the zone via zonedClock */
+  if (!clock || !date) return null;
+  const [year, month, day] = date.split("-").map(Number);
+  const asUtc = Date.UTC(
+    year,
+    month - 1,
+    day,
+    Math.floor(clock.minutesOfDay / 60),
+    clock.minutesOfDay % 60,
+    clock.seconds
+  );
+  return asUtc - Math.floor(ms / 1000) * 1000;
+}
+
+/**
+ * Every instant on the local calendar date (`year`-`month`-`day`) whose
+ * wall-clock time in `timeZone` is `targetMinutes` since midnight, in
+ * ascending order. Usually one instant; two across a fall-back fold (the
+ * repeated hour); none when that wall-clock time does not occur on that
+ * date (a spring-forward skipped hour). Each candidate is built from a
+ * zone offset in effect around the target and re-checked against the
+ * wall clock, so a DST jump between now and the target cannot shift it.
+ * The offsets are collected by probing either side of the target. The
+ * offset at the target-as-UTC alone only yields the later pass when
+ * the zone's offset is zero or positive, because that instant is already
+ * past the fold. The probes bracket any fold: a transition relevant to
+ * the target lies within 14h before it (the largest positive offset)
+ * and 12h after it (the largest negative offset), so probing 15h before
+ * and 13h after catches both offsets. When the two probes agree there is
+ * no transition nearby, and the single candidate costs no more than the
+ * old single-offset resolution.
+ */
+function resolveTargetsOnLocalDate(
+  year: number,
+  month: number,
+  day: number,
+  targetMinutes: number,
+  timeZone: string
+): number[] {
+  const targetAsUtc = Date.UTC(
+    year,
+    month - 1,
+    day,
+    Math.floor(targetMinutes / 60),
+    targetMinutes % 60
+  );
+  const offsetBefore = zonedOffsetMs(targetAsUtc - 15 * 3_600_000, timeZone);
+  /* c8 ignore next -- callers already validated the zone via zonedClock */
+  if (offsetBefore === null) return [];
+  const offsetAfter = zonedOffsetMs(targetAsUtc + 13 * 3_600_000, timeZone);
+  /* c8 ignore next -- callers already validated the zone via zonedClock */
+  if (offsetAfter === null) return [];
+  if (offsetBefore === offsetAfter) {
+    // No transition near the target: one candidate, as before. The wall
+    // clock always matches here, because no transition means the target
+    // occurs exactly once; the empty case below is only a guard.
+    const candidate = targetAsUtc - offsetBefore;
+    const clock = zonedClock(candidate, timeZone);
+    /* c8 ignore next -- the zone was valid above, so the candidate always reads */
+    if (!clock) return [];
+    /* c8 ignore next -- no transition nearby means the target always occurs */
+    return clock.minutesOfDay === targetMinutes ? [candidate] : [];
+  }
+  // A transition sits near the target: enumerate from each offset.
+  const found = new Set<number>();
+  for (const offset of [offsetBefore, offsetAfter]) {
+    const candidate = targetAsUtc - offset;
+    const offsetAtCandidate = zonedOffsetMs(candidate, timeZone);
+    /* c8 ignore next -- callers already validated the zone via zonedClock */
+    if (offsetAtCandidate === null) return [];
+    const resolved = offsetAtCandidate === offset ? candidate : targetAsUtc - offsetAtCandidate;
+    const clock = zonedClock(resolved, timeZone);
+    /* c8 ignore next -- the zone was valid above, so the candidate always reads */
+    if (!clock) continue;
+    if (clock.minutesOfDay === targetMinutes) found.add(resolved);
+  }
+  return [...found].sort((a, b) => a - b);
+}
+
+/**
+ * The earliest instant on the local calendar date (`year`-`month`-`day`)
+ * whose wall-clock time in `timeZone` is `targetMinutes` since midnight,
+ * or null when that wall-clock time does not occur on that date (a
+ * spring-forward skipped hour).
+ */
+function resolveTargetOnLocalDate(
+  year: number,
+  month: number,
+  day: number,
+  targetMinutes: number,
+  timeZone: string
+): number | null {
+  const occurrences = resolveTargetsOnLocalDate(year, month, day, targetMinutes, timeZone);
+  return occurrences.length > 0 ? occurrences[0] : null;
+}
+
+/**
+ * Resolve the target on the local date `dayOffset` days after
+ * (`year`, `month`, `day`).
+ */
+function resolveTargetOnDayOffset(
+  year: number,
+  month: number,
+  day: number,
+  dayOffset: number,
+  targetMinutes: number,
+  timeZone: string
+): number | null {
+  const at = new Date(Date.UTC(year, month - 1, day) + dayOffset * 86_400_000);
+  return resolveTargetOnLocalDate(
+    at.getUTCFullYear(),
+    at.getUTCMonth() + 1,
+    at.getUTCDate(),
+    targetMinutes,
+    timeZone
+  );
+}
+
+/**
  * The next instant (>= now) whose local wall-clock time in `timeZone` is
- * `targetMinutes` since midnight, with seconds zeroed. Returns null on invalid
- * zone. Minute-delta arithmetic is exact for fixed-offset zones (Phoenix has
- * no DST) and within an hour around a DST jump elsewhere, fine for a
- * quiet-hours boundary, which is a courtesy line, not a contract.
+ * `targetMinutes` since midnight, with seconds zeroed. Returns null on
+ * invalid zone. The wall-clock time is resolved in the target IANA zone
+ * (the Intl offset at the candidate instant, then a re-check that the
+ * candidate's wall clock really is the target), so the result is exact
+ * across a DST jump: a 9 AM resume computed before the spring-forward
+ * lands at 9 AM, not 10 AM, and one computed in the first pass through
+ * the fall-back's repeated hour lands at 9 AM, not 8 AM. A target inside
+ * a skipped hour never occurs that day, so it resolves to the next day's
+ * occurrence; a target inside the repeated hour takes the earliest pass
+ * still ahead (the second pass when the first has already passed, the
+ * first pass when it has not). Already sitting inside the target
+ * minute returns that minute's second-aligned start, as before.
  */
 export function nextTimeOfDayMs(
   nowMs: number,
@@ -148,8 +283,35 @@ export function nextTimeOfDayMs(
 ): number | null {
   const clock = zonedClock(nowMs, timeZone);
   if (!clock) return null;
-  const deltaMin = (targetMinutes - clock.minutesOfDay + 1440) % 1440;
-  return nowMs - clock.seconds * 1000 - (nowMs % 1000) + deltaMin * 60_000;
+  const date = zonedCalendarDate(nowMs, timeZone);
+  /* c8 ignore next -- zonedClock succeeded above, so the same zone can't fail here */
+  if (date === null) return null;
+  const [year, month, day] = date.split("-").map(Number);
+  // Already sitting inside the target minute: "that minute" is the
+  // current occurrence, so return this minute's second-aligned start,
+  // the same rule as the previous minute-delta version. This comes first:
+  // when now is inside the first pass of a repeated hour, the second pass
+  // is still ahead but is NOT the answer.
+  if (clock.minutesOfDay === targetMinutes) {
+    return nowMs - clock.seconds * 1000 - (nowMs % 1000);
+  }
+  // Every occurrence of the target on this local date, earliest first.
+  // The first one at or after now is the next occurrence. Across a
+  // fall-back fold that is the second pass when the first has passed, and
+  // the first pass when it has not. The later pass is not always one hour
+  // after the first (some folds are not 60 minutes), so the occurrences
+  // are enumerated, not computed by adding an hour.
+  const occurrences = resolveTargetsOnLocalDate(year, month, day, targetMinutes, timeZone);
+  for (const occurrence of occurrences) {
+    if (occurrence >= nowMs) return occurrence;
+  }
+  // Tomorrow's occurrence: the target already passed today, or never
+  // occurs today (a spring-forward skipped hour).
+  const tomorrow = resolveTargetOnDayOffset(year, month, day, 1, targetMinutes, timeZone);
+  // Tomorrow's target can itself be skipped (e.g. asking on Mar 7 for
+  // 02:30 when Mar 8 skips it), so resolve on the day after.
+  if (tomorrow === null) return resolveTargetOnDayOffset(year, month, day, 2, targetMinutes, timeZone);
+  return tomorrow;
 }
 
 /**
