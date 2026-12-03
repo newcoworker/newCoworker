@@ -362,6 +362,10 @@ import {
   isContactDoNotContact
 } from "../_shared/do_not_contact.ts";
 import {
+  isContactPhoneUnreachable,
+  PHONE_UNREACHABLE_SKIP_REASON
+} from "../_shared/phone_unreachable.ts";
+import {
   APPROVAL_OPTION_LABELS,
   approvalSmsInstruction,
   buildApprovalGateOptions
@@ -4421,7 +4425,9 @@ async function followUpCadenceStep(
       ? "skipped"
       : !sent.skipped
         ? "sent"
-        : skipped === "recipient_opted_out" || skipped === DO_NOT_CONTACT_SKIP_REASON
+        : skipped === "recipient_opted_out" ||
+            skipped === DO_NOT_CONTACT_SKIP_REASON ||
+            skipped === PHONE_UNREACHABLE_SKIP_REASON
           ? "opted_out"
           : "skipped";
   const settled = continueAfterCadenceSend({
@@ -9990,6 +9996,17 @@ async function sendSmsStep(
       result: { skipped: DO_NOT_CONTACT_SKIP_REASON, to: toE164 }
     };
   }
+  // A number flagged unreachable after a wrong-person call (or a dead
+  // carrier number) is never texted again: the flag is the permanent
+  // record that the number does not reach the contact. Lead-facing only,
+  // like the do-not-contact check above it.
+  if (!internalAgentSend && (await isContactPhoneUnreachable(supabase, run.business_id, toE164))) {
+    return {
+      kind: "ok",
+      skipped: true,
+      result: { skipped: PHONE_UNREACHABLE_SKIP_REASON, to: toE164 }
+    };
+  }
   if (await isRecipientOptedOut(supabase, run.business_id, toE164)) {
     return { kind: "ok", skipped: true, result: { skipped: "recipient_opted_out", to: toE164 } };
   }
@@ -10420,6 +10437,7 @@ async function sendGroupSmsStep(
   const seen = new Set<string>();
   const recipients: string[] = [];
   let droppedDoNotContact = false;
+  let droppedPhoneUnreachable = false;
   for (const r of action.recipients ?? []) {
     const n = r.trim();
     if (!n || n === own || seen.has(n)) continue;
@@ -10429,6 +10447,10 @@ async function sendGroupSmsStep(
       droppedDoNotContact = true;
       continue;
     }
+    if (await isContactPhoneUnreachable(supabase, run.business_id, n)) {
+      droppedPhoneUnreachable = true;
+      continue;
+    }
     recipients.push(n);
   }
   if (recipients.length === 0) {
@@ -10436,7 +10458,11 @@ async function sendGroupSmsStep(
       kind: "ok",
       skipped: true,
       result: {
-        skipped: droppedDoNotContact ? DO_NOT_CONTACT_SKIP_REASON : "group_no_recipients"
+        skipped: droppedDoNotContact
+          ? DO_NOT_CONTACT_SKIP_REASON
+          : droppedPhoneUnreachable
+          ? PHONE_UNREACHABLE_SKIP_REASON
+          : "group_no_recipients"
       }
     };
   }

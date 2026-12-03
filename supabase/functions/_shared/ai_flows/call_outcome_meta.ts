@@ -69,6 +69,15 @@ export const CALL_REASON = {
    */
   NUMBER_NOT_REACHABLE: "number_not_reachable",
   /**
+   * The AI reached a live person who is not the contact (a wrong number).
+   * Permanent for this number: the contact is flagged unreachable with
+   * this reason, later dials skip it, and the owner is asked for a
+   * correct number. Rides an "answered" outcome on purpose: a person did
+   * pick up, and a ladder that stops on "answered" must not re-dial a
+   * stranger because the reason was missing.
+   */
+  WRONG_NUMBER: "wrong_number",
+  /**
    * A transfer to a teammate failed while the lead was confirmed live on
    * the line. The AI must never read the voicemail script to a live lead;
    * it apologizes and offers a callback time instead, and the call logs
@@ -120,6 +129,7 @@ export function callOutcomeLabel(
     return "could not call: all phone lines were busy";
   }
   if (reason === CALL_REASON.NUMBER_NOT_REACHABLE) return "number not reachable";
+  if (reason === CALL_REASON.WRONG_NUMBER) return "reached the wrong person";
   if (reason === CALL_REASON.TRANSFER_FAILED_LIVE_LEAD) {
     return "transfer failed, lead was live";
   }
