@@ -928,7 +928,11 @@ describe("composeIntakeLeadSms", () => {
       runVars: { lead_type: "seller", lead_address: "72 Farnsworth Drive" }
     });
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
-    expect(text.startsWith("Lead type: Seller\nAddress: 72 Farnsworth Drive\n")).toBe(true);
+    expect(
+      text.startsWith(
+        "AI FOLLOW-UP CALL SUMMARY\nLead type: Seller\nAddress: 72 Farnsworth Drive\n"
+      )
+    ).toBe(true);
   });
 
   it("joins a turn that spans lines, and ignores a lone ellipsis line", () => {
@@ -2091,6 +2095,22 @@ describe("composeIntakeLeadSms: outbound follow-up caps header", () => {
     expect(lines[1]).toBe("Outcome: reached voicemail, left the scripted message.");
     expect(lines[2]).toBe("Amy Laidlaw Real Estate");
     expect(text).not.toContain("Amy Laidlaw Real Estate: AI follow-up call summary (AI intake).");
+  });
+
+  it("keeps the caps title first when runVars carry a lead type and address", () => {
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      voicemail: { detected: true, messageLeft: true },
+      runVars: { lead_type: "seller", lead_address: "4821 E Calle Ventura, Phoenix, AZ 85018" }
+    });
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Lead type: Seller");
+    expect(lines[2]).toBe("Address: 4821 E Calle Ventura, Phoenix, AZ 85018");
+    expect(lines[3]).toBe("Outcome: reached voicemail, left the scripted message.");
+    expect(lines[4]).toBe("Amy Laidlaw Real Estate");
+    expect(text).not.toContain("Amy Laidlaw Real Estate: AI follow-up call summary (AI intake).");
+    expect(text).not.toContain("New live-transfer lead");
   });
 
   it("keeps the Outcome wording on a live answer, with the business name after it", () => {
