@@ -364,11 +364,7 @@ const DYNAMIC_TABLE_SITES: Record<string, string> = {
   "supabase/functions/_shared/owner_alert_preferences.ts::saveStandingAlertPreference":
     "TABLE is owner_standing_preferences, the owner's own standing alert instruction. It is not a residency-moved table. The insert and the update both stay central, same as the read.",
   "supabase/functions/_shared/ai_flows/customer_called.ts::isRoutedPartnerNumber":
-    "loops over exactly two literal table names, voice_caller_transfer_rules and voice_handoff_chains, to check whether the caller is a routed-partner line rather than a lead. Neither table is in RESIDENCY_MOVED_TABLES, so central is the only copy and there is nothing to route box-ward. The read is an existence check (maybeSingle on business_id + from_e164) that fails open toward pausing on error, so a missed row can only pause a run, never silently skip one",
-  "src/lib/contacts/phone-mismatches.ts::captureLinkedRowIds":
-    "iterates the fixed REPOINT_TABLES list (deals, contact_notes, todos, zoom_transcript_imports, custom_table_rows, outreach_prospects, email_campaign_recipients, email_campaign_links) to capture linked-row ids before the merge deletes the old contact row. None of those tables are in RESIDENCY_MOVED_TABLES, so central is the only copy and there is nothing to route box-ward",
-  "src/lib/contacts/phone-mismatches.ts::repointLinkedRows":
-    "the update half of the capture above: re-points the captured ids to the surviving contact after the merge. Same fixed table list, none residency-moved, so central is the only copy"
+    "loops over exactly two literal table names, voice_caller_transfer_rules and voice_handoff_chains, to check whether the caller is a routed-partner line rather than a lead. Neither table is in RESIDENCY_MOVED_TABLES, so central is the only copy and there is nothing to route box-ward. The read is an existence check (maybeSingle on business_id + from_e164) that fails open toward pausing on error, so a missed row can only pause a run, never silently skip one"
 };
 
 /**

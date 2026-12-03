@@ -245,18 +245,30 @@ export async function ensureEmailContact(
  * Owner-driven profile merge: folds `fromE164` into `intoE164` (concatenated
  * summary/pinned, summed counters, alias recorded) and deletes the from-row.
  * All field semantics live in the merge_customer_memories RPC.
+ *
+ * Options (rekey path only, PR #2320 lupe data-loss round): `carried` is the
+ * old profile's fields the RPC does not copy, as a flat object keyed by
+ * column name (plus imported_phone_mismatches for the remaining pending
+ * numbers); `repointLinked` re-points the linked rows (deals, notes, todos
+ * and the rest) to the survivor. Both run inside the RPC's transaction, so
+ * a failure rolls the merge back with them instead of leaving a bare
+ * survivor or orphaned rows. Callers that pass no options get exactly the
+ * old 3-arg behavior.
  */
 export async function mergeCustomerMemories(
   businessId: string,
   fromE164: string,
   intoE164: string,
-  client?: SupabaseClient
+  client?: SupabaseClient,
+  options?: { carried?: Record<string, unknown>; repointLinked?: boolean }
 ): Promise<CustomerMemoryRow> {
   const db = client ?? (await createSupabaseServiceClient());
   const { data, error } = await db.rpc("merge_customer_memories", {
     p_business_id: businessId,
     p_from_e164: fromE164,
-    p_into_e164: intoE164
+    p_into_e164: intoE164,
+    ...(options?.carried !== undefined ? { p_carried: options.carried } : {}),
+    ...(options?.repointLinked ? { p_repoint_linked: true } : {})
   });
   if (error) throw new Error(`mergeCustomerMemories: ${error.message}`);
   const row = (data as CustomerMemoryRow[] | CustomerMemoryRow | null) ?? null;

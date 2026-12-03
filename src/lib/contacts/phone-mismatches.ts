@@ -11,10 +11,14 @@
  *              (bare temp row + the merge_customer_memories RPC, the same
  *              fold pattern the email-fold path uses, so summary, pinned
  *              notes, counters and documents carry over and the old number
- *              becomes an alias). Refuses when the number is opted out
- *              (sms_opt_outs via checkSmsOptOut) or on do-not-contact, and
- *              when another contact already owns the number. Fail-closed:
- *              an opt-out read error refuses too.
+ *              becomes an alias). The profile fields the RPC does not copy
+ *              (tags, owner, DNC flags and the rest) and the linked-row
+ *              re-point ride inside the RPC as p_carried / p_repoint_linked,
+ *              so a successful merge cannot leave a bare survivor or
+ *              orphaned rows (lupe data-loss round). Refuses when the number
+ *              is opted out (sms_opt_outs via checkSmsOptOut) or on
+ *              do-not-contact, and when another contact already owns the
+ *              number. Fail-closed: an opt-out read error refuses too.
  *   * "alias"  add the number to alias_e164s, so texts/calls from it land
  *              on this profile. No rekey, no merge.
  *   * "dismiss" drop only that number from the review list.
@@ -198,9 +202,12 @@ export async function listContactsWithPhoneMismatches(
 
 /**
  * The old profile's fields the merge RPC does not copy, carried onto the
- * survivor after the merge. Only meaningful values are included, so a
- * contact with none of them set carries just the remaining mismatches.
- * (Bugbot round 3, item 1.)
+ * survivor inside the merge (as p_carried). Only meaningful values are
+ * included, so a contact with none of them set carries just the remaining
+ * mismatches. The RPC applies them in the same transaction as the merge,
+ * so a failure rolls the merge back with them instead of leaving a bare
+ * survivor. (Bugbot round 3, item 1; made atomic in the lupe data-loss
+ * round.)
  */
 function carriedFields(contact: MismatchContact): Record<string, unknown> {
   const carried: Record<string, unknown> = {};
@@ -230,64 +237,13 @@ function carriedFields(contact: MismatchContact): Record<string, unknown> {
 }
 
 /**
- * Contact-id rows the merge RPC does not re-point (it only moves
- * business_documents). Captured before the merge and re-pointed to the
- * survivor after it; without the re-point the merge's delete of the old
- * row orphans them (the FKs are ON DELETE SET NULL). Business-scoped
- * where the table carries business_id, matching the email-fold migration.
- * (Bugbot round 3, item 1.)
- */
-const REPOINT_TABLES: Array<{ table: string; businessScoped: boolean }> = [
-  { table: "deals", businessScoped: true },
-  { table: "contact_notes", businessScoped: true },
-  { table: "todos", businessScoped: false },
-  { table: "zoom_transcript_imports", businessScoped: false },
-  { table: "custom_table_rows", businessScoped: false },
-  { table: "outreach_prospects", businessScoped: true },
-  { table: "email_campaign_recipients", businessScoped: false },
-  { table: "email_campaign_links", businessScoped: true }
-];
-
-async function captureLinkedRowIds(
-  db: SupabaseClient,
-  businessId: string,
-  contactId: string
-): Promise<Array<{ table: string; ids: string[] }>> {
-  const captured: Array<{ table: string; ids: string[] }> = [];
-  for (const { table, businessScoped } of REPOINT_TABLES) {
-    const query = db.from(table).select("id").eq("contact_id", contactId);
-    if (businessScoped) query.eq("business_id", businessId);
-    const { data, error } = await query;
-    if (error) throw new Error(`applyMismatchNumber: ${error.message}`);
-    const ids = ((data ?? []) as Array<Record<string, unknown>>)
-      .map((row) => row.id)
-      .filter((id): id is string => typeof id === "string");
-    captured.push({ table, ids });
-  }
-  return captured;
-}
-
-async function repointLinkedRows(
-  db: SupabaseClient,
-  survivorId: string,
-  captured: Array<{ table: string; ids: string[] }>
-): Promise<void> {
-  for (const { table, ids } of captured) {
-    if (ids.length === 0) continue;
-    const { error } = await db
-      .from(table)
-      .update({ contact_id: survivorId })
-      .in("id", ids);
-    if (error) throw new Error(`applyMismatchNumber: ${error.message}`);
-  }
-}
-
-/**
  * "Use this number": rekey the contact onto the imported number, keeping
  * history. The old number becomes an alias via the merge RPC, so texts and
  * calls from it keep landing on the profile. Any other pending mismatches
- * are carried onto the surviving row (the merge deletes the old row, and
- * the bare temp row carries none of them).
+ * are carried onto the surviving row inside the merge (the merge deletes
+ * the old row, and the bare temp row carries none of them), along with the
+ * profile fields the merge RPC does not copy and the linked-row re-point,
+ * all in the RPC's transaction.
  */
 export async function applyMismatchNumber(
   db: SupabaseClient,
@@ -354,13 +310,16 @@ export async function applyMismatchNumber(
     throw new Error(`applyMismatchNumber: ${insErr.message}`);
   }
   let survivor;
-  let linked: Array<{ table: string; ids: string[] }> = [];
   try {
-    // Capture the old profile's linked rows before the merge: the merge
-    // deletes the old row, and its FKs are ON DELETE SET NULL, so
-    // anything not re-pointed afterwards is orphaned.
-    linked = await captureLinkedRowIds(db, businessId, contact.id);
-    survivor = await mergeCustomerMemories(businessId, contact.customer_e164, phone, db);
+    // The carry (profile fields + remaining mismatches) and the linked-row
+    // re-point ride inside the merge RPC, in its transaction: if the RPC
+    // fails, the merge rolls back with them, so no bare survivor and no
+    // orphaned rows are left behind, and a retry can still run the carry
+    // (the number is still pending on the intact old contact).
+    survivor = await mergeCustomerMemories(businessId, contact.customer_e164, phone, db, {
+      carried: { ...carriedFields(contact), imported_phone_mismatches: remaining },
+      repointLinked: true
+    });
   } catch (err) {
     // The merge failed after the bare row landed: remove it again, so a
     // retry does not trip over a half-created contact. Best-effort: the
@@ -376,19 +335,6 @@ export async function applyMismatchNumber(
     }
     throw err;
   }
-  // The bare row carried no mismatches, so the survivor lost the OTHER
-  // pending numbers with the deleted old row; put them back, along with
-  // the profile fields the merge RPC does not copy (tags, owner,
-  // birthday, reply mode, language, lead source, never_auto_follow_up,
-  // and the do-not-contact flags), which would otherwise sit at the bare
-  // row's defaults.
-  const { error: carryErr } = await db
-    .from("contacts")
-    .update({ ...carriedFields(contact), imported_phone_mismatches: remaining })
-    .eq("id", survivor.id);
-  if (carryErr) throw new Error(`applyMismatchNumber: ${carryErr.message}`);
-  // Re-point the linked rows captured above onto the survivor.
-  await repointLinkedRows(db, survivor.id, linked);
   return { newE164: phone, remaining };
 }
 

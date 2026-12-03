@@ -377,7 +377,8 @@ describe("applyMismatchNumber", () => {
     // The carried payload went INTO the RPC call, so the failure happened
     // before anything was half-applied: the old contact is intact and a
     // retry can still run the carry.
-    expect(rpcCalls[0]?.args).toMatchObject({
+    const mergeCall = rpcCalls.find((c) => c.fn === "merge_customer_memories");
+    expect(mergeCall?.args).toMatchObject({
       p_carried: expect.objectContaining({ tags: ["vip", "sms-only"] }),
       p_repoint_linked: true
     });
