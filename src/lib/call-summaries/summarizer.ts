@@ -125,7 +125,26 @@ ${NO_EM_DASH_PROMPT_LINE}`;
  * only: the claim and warm instructions already frame their calls, and a
  * partner claim line is not a mailbox.
  */
-const MAILBOX_CALL_SUMMARY_ADDENDUM = `The far-end turns labeled "Voicemail greeting" are a recorded greeting (machine audio), not the lead speaking. Never describe the lead as calling back.`;
+const MAILBOX_CALL_SUMMARY_ADDENDUM = `This call reached a mailbox: the far-end turns labeled "Voicemail greeting" are a recorded greeting (machine audio), not the lead speaking. Never describe the lead as calling back.`;
+
+/**
+ * A model summary claiming the lead called back, on an outbound call that
+ * reached a mailbox. Past and present tense only: a request that the lead
+ * call back ("asked Pat to call back") is a legitimate summary and does
+ * not trip the guard. The guard only runs on outbound mailbox calls,
+ * where the lead never spoke, so any called-back claim is false by
+ * construction.
+ */
+const OUTBOUND_MAILBOX_CALLBACK_CLAIM =
+  /\b(?:called back|calls back|calling back|called us back|returned (?:the|a|our|my) call)\b/i;
+
+/**
+ * Short safe summary persisted when the guard trips: the business placed
+ * the call, it reached voicemail, a message was left. No lead name is
+ * invented; the row does not carry one.
+ */
+const OUTBOUND_VOICEMAIL_SUMMARY =
+  "The business placed an outbound call that reached voicemail and left a message.";
 
 export type CallSummaryFailureReason =
   | "not_found"
@@ -417,10 +436,23 @@ export async function summarizeCallTranscript(
     return { ok: false, reason: "bad_json" };
   }
 
+  // The model can still land the bad sentence even with the mailbox
+  // prompt: Deannda's outbound voicemail was summarized as her calling
+  // back. On an outbound call that reached a mailbox, a summary claiming
+  // the lead called back is impossible, so it never reaches the row;
+  // persist a short outbound-voicemail sentence instead. Live outbound
+  // talks are untouched: the guard only runs on outbound mailbox calls.
+  const summary =
+    direction === "outbound" &&
+    isMailbox &&
+    OUTBOUND_MAILBOX_CALLBACK_CLAIM.test(parsed.summary)
+      ? OUTBOUND_VOICEMAIL_SUMMARY
+      : parsed.summary;
+
   const { error: writeErr } = await db
     .from("voice_call_transcripts")
     .update({
-      summary: parsed.summary,
+      summary,
       sentiment: parsed.sentiment,
       summarized_at: new Date().toISOString(),
       summary_error: null
@@ -438,8 +470,8 @@ export async function summarizeCallTranscript(
     businessId,
     transcriptId,
     callControlId,
-    summary: parsed.summary
+    summary
   });
 
-  return { ok: true, summary: parsed.summary, sentiment: parsed.sentiment, turnCount: turns.length };
+  return { ok: true, summary, sentiment: parsed.sentiment, turnCount: turns.length };
 }
