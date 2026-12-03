@@ -47,6 +47,7 @@ describe("callOutcomeLabel", () => {
     [CALL_REASON.NO_CALLEE_PHONE, "did not call: no usable phone number"],
     [CALL_REASON.CARRIER_CAPACITY, "could not call: all phone lines were busy"],
     [CALL_REASON.NUMBER_NOT_REACHABLE, "number not reachable"],
+    [CALL_REASON.WRONG_NUMBER, "reached the wrong person"],
     [CALL_REASON.SILENT, "no answer: nobody spoke"]
   ])("explains %s", (reason, expected) => {
     expect(callOutcomeLabel("not_placed", reason)).toBe(expected);
@@ -60,6 +61,14 @@ describe("callOutcomeLabel", () => {
     );
     expect(callOutcomeLabel("no_answer", CALL_REASON.VOICEMAIL_NO_MESSAGE)).toBe(
       "reached their voicemail"
+    );
+  });
+
+  // A wrong number rides an "answered" outcome (a person did pick up), and
+  // the reason is what tells the team it was the wrong person.
+  it("says wrong person under an answered outcome", () => {
+    expect(callOutcomeLabel("answered", CALL_REASON.WRONG_NUMBER)).toBe(
+      "reached the wrong person"
     );
   });
 
