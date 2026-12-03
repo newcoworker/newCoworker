@@ -11,6 +11,7 @@
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -348,7 +349,7 @@ function emailFromMaybeField(raw: string | null): string | null {
   const angled = raw.match(/<([^<>\s]+@[^<>\s]+)>/);
   if (angled) return angled[1].toLowerCase();
   const trimmed = raw.trim();
-  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) return trimmed.toLowerCase();
+  if (isPlausibleEmail(trimmed)) return trimmed.toLowerCase();
   const found = trimmed.match(EMAIL_IN_TEXT);
   return found ? found[0].toLowerCase() : null;
 }

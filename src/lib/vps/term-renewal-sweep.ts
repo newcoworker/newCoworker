@@ -35,13 +35,37 @@ import type { OpsHardwareMigrationInput } from "@/lib/email/templates/ops-hardwa
 import {
   enqueueProvisioningJob,
   getLastTermRenewalEnqueuedAt,
+  heartbeatProvisioningJob,
   markProvisioningJobOutcome,
   runProvisioningJob,
   type EnqueueProvisioningJobInput,
   type ProvisioningJobPurpose,
   type RunProvisioningJobDeps
 } from "@/lib/provisioning/jobs";
-import { getLatestProvisioningStatus } from "@/lib/provisioning/progress";
+import {
+  getLatestMigrationStatus,
+  getLatestProvisioningStatus,
+  recordProvisioningProgress,
+  type LatestMigrationStatus
+} from "@/lib/provisioning/progress";
+import { remainingDeployDeadlineMs } from "@/lib/provisioning/orchestrate";
+import {
+  isHostingerPurchaseLockYieldError,
+  MIN_POST_PURCHASE_POLL_MS,
+  PURCHASE_LOCK_WAIT_MS
+} from "@/lib/hostinger/purchase-lock";
+import { renewVpsMigrationLock } from "@/lib/db/vps-migration-locks";
+import { resumeMigrationDeploy } from "@/lib/provisioning/resume-migration-deploy";
+import {
+  firstIncompletePhase,
+  isResumableMigrationStatus,
+  migrationIdFor,
+  migrationStateFromStatus,
+  recordMigrationPhase,
+  type MigrationPhase,
+  type MigrationState
+} from "@/lib/vps/migration-phases";
+import { sendOwnerEmail } from "@/lib/email/client";
 import { getLastAcquiredAtForBusiness, paidThroughFromBillingSub } from "@/lib/db/vps-inventory";
 import { tryRecoverDeployCompleteNewBox } from "@/lib/vps/migration-cutover-recovery";
 import { sshExec } from "@/lib/hostinger/ssh";
@@ -119,7 +143,14 @@ export type TermRenewalSweepFinding = {
     | "skipped_in_flight"
     | "skipped_cooldown"
     | "migrated"
-    | "migration_failed";
+    | "migration_failed"
+    /**
+     * The migration advanced or paused but is resumable (chunked phase
+     * done, restore unconfirmed, box still building). The job stays
+     * running and the lock stays held for the watchdog's next tick; it
+     * is not a failure, so it is not counted in `failures`.
+     */
+    | "migration_pending";
   businessId: string;
   businessName: string;
   vmId: number;
@@ -170,6 +201,13 @@ export type TermRenewalSweepOptions = {
    * Tests pass zeros so a 503 path does not sleep.
    */
   vmLookupRetryDelaysMs?: number[];
+  /**
+   * Run one migration phase per invocation and return, so each invocation
+   * stays well under the Vercel cap. The watchdog's next tick runs the
+   * following phase. The route passes true; direct callers default to the
+   * whole migration in one invocation.
+   */
+  chunked?: boolean;
 };
 
 export type TermRenewalSweepDeps = {
@@ -237,6 +275,20 @@ export type TermRenewalSweepDeps = {
     suppressOwnerNotify?: boolean;
     /** Date.now() when the caller's route budget began. */
     deployBudgetStartedAtMs?: number;
+    /**
+     * Total budget for the purchase/ready wait. Defaults to the
+     * provisioner's 25 minutes; the migration passes the remaining route
+     * budget so a slow Hostinger build yields instead of burning the
+     * sweep function to its cap.
+     */
+    readyTimeoutMs?: number;
+    /**
+     * Bounded wait for the account-wide purchase lock. Defaults to the
+     * provisioner's 5 minutes; the migration passes the same remaining
+     * budget as the ready timeout, so the lock wait cannot eat the whole
+     * window before the poll starts.
+     */
+    purchaseLockWaitMs?: number;
   }) => Promise<{
     vpsId: string;
     hostingerBillingSubscriptionId: string | null;
@@ -257,11 +309,61 @@ export type TermRenewalSweepDeps = {
   /** Marks the ledger succeeded only after cutover finishes. */
   markProvisioningJobOutcome?: typeof markProvisioningJobOutcome;
   /**
+   * Bumps the migration job's heartbeat so the stuck-job checker cannot
+   * claim it while cutover runs. Tests inject a stub; production uses the
+   * shared helper, which never throws.
+   */
+  heartbeatProvisioningJob?: typeof heartbeatProvisioningJob;
+  /**
    * When provision throws, probe whether the new box is already deploy-complete
    * so cutover can continue. Tests inject a stub; production uses the shared
    * recovery helper.
    */
   tryRecoverDeployCompleteNewBox?: typeof tryRecoverDeployCompleteNewBox;
+  /**
+   * Records a provisioning progress row. Migration phases write through it
+   * so the state machine persists in coworker_logs. Production default is
+   * recordProvisioningProgress; tests inject a capturing stub.
+   */
+  recordProgress?: typeof recordProvisioningProgress;
+  /**
+   * Reads the newest `migration_*` progress row (the migration's persisted
+   * state). Production default is getLatestMigrationStatus.
+   */
+  getLatestMigrationStatus?: typeof getLatestMigrationStatus;
+  /**
+   * Reads the newest provisioning progress row, for the deploy phase's
+   * mid-deploy detection. Production default is getLatestProvisioningStatus.
+   */
+  getLatestProvisioningStatus?: typeof getLatestProvisioningStatus;
+  /**
+   * Renews the migration lease before each phase (60-minute TTL). A lapsed
+   * lease is re-claimed under the same identity. Production default is
+   * renewVpsMigrationLock.
+   */
+  renewVpsMigrationLock?: typeof renewVpsMigrationLock;
+  /**
+   * Resumes a detached in-flight deploy on the current box (no acquireVps).
+   * Production default is resumeMigrationDeploy; tests inject a stub.
+   */
+  resumeMigrationDeploy?: (input: { businessId: string }) => Promise<{
+    hostingerBillingSubscriptionId: string | null;
+    vpsId: string;
+  }>;
+  /**
+   * Sends the owner the actionable decision email when a restore cannot be
+   * confirmed. Production default sends via sendOwnerEmail; tests inject a
+   * stub. Best-effort: a failure never fails the migration.
+   */
+  sendOwnerDecisionEmail?: (input: {
+    businessId: string;
+    businessName: string;
+    ownerEmail: string;
+    subject: string;
+    text: string;
+  }) => Promise<void>;
+  /** Clock for budget math. Production default is Date.now. */
+  nowMs?: () => number;
   releaseVpsToPool: (input: {
     vmId: number;
     plan: VpsSize;
@@ -273,6 +375,42 @@ export type TermRenewalSweepDeps = {
   markVpsNeverRenew: (vmId: number) => Promise<void>;
   sendOpsEmail: (input: Omit<OpsHardwareMigrationInput, "siteUrl">) => Promise<void>;
 };
+
+/**
+ * The migrate-only subset of {@link TermRenewalSweepDeps}: everything
+ * `migrateTenantToFreshBox` / `resumeMigration` touch. The sweep-only
+ * fields (candidate scan, economics, cooldown) are excluded so the
+ * provisioning watchdog can wire a resume without rebuilding the sweep.
+ */
+export type MigrateTenantDeps = Pick<
+  TermRenewalSweepDeps,
+  | "tryClaimVpsMigration"
+  | "releaseVpsMigrationLock"
+  | "getBusiness"
+  | "getSubscription"
+  | "updateSubscription"
+  | "getActiveVpsSshKey"
+  | "retireVpsSshKeysForVps"
+  | "hostinger"
+  | "backupBusinessData"
+  | "restoreBusinessData"
+  | "orchestrateProvisioning"
+  | "enqueueProvisioningJob"
+  | "runProvisioningJob"
+  | "markProvisioningJobOutcome"
+  | "heartbeatProvisioningJob"
+  | "tryRecoverDeployCompleteNewBox"
+  | "recordProgress"
+  | "getLatestMigrationStatus"
+  | "getLatestProvisioningStatus"
+  | "renewVpsMigrationLock"
+  | "resumeMigrationDeploy"
+  | "sendOwnerDecisionEmail"
+  | "nowMs"
+  | "releaseVpsToPool"
+  | "markVpsNeverRenew"
+  | "sendOpsEmail"
+>;
 
 type SweepCandidate = {
   business: BusinessRow;
@@ -746,6 +884,10 @@ export async function runTermRenewalSweep(
       continue;
     }
 
+    // Decided by the outcome: a terminal outcome releases the lease, a
+    // resumable one keeps it held for the watchdog. Defaults to release
+    // so a throw also frees the lease.
+    let releaseLock = true;
     try {
       const outcome = await migrateTenantToFreshBox(
         {
@@ -768,8 +910,10 @@ export async function runTermRenewalSweep(
           budgetStartedAtMs: sweepStartedAtMs,
           vmLookupRetryDelaysMs
         },
-        deps
+        deps,
+        { chunked: options.chunked ?? false }
       );
+      releaseLock = outcome.terminal;
       if (outcome.ok) {
         migrated = 1;
         findings.push({
@@ -781,7 +925,7 @@ export async function runTermRenewalSweep(
           savingsRatio,
           detail: outcome.detail
         });
-      } else {
+      } else if (outcome.terminal) {
         findings.push({
           kind: "migration_failed",
           businessId: business.id,
@@ -791,15 +935,32 @@ export async function runTermRenewalSweep(
           savingsRatio,
           detail: outcome.detail
         });
+      } else {
+        // Resumable pause (chunked phase done, restore unconfirmed, box
+        // still building): not a failure, and the lock stays held below.
+        findings.push({
+          kind: "migration_pending",
+          businessId: business.id,
+          businessName: business.name,
+          vmId,
+          nextBillingAt,
+          savingsRatio,
+          detail: outcome.detail
+        });
       }
     } finally {
-      try {
-        await deps.releaseVpsMigrationLock(business.id);
-      } catch (releaseErr) {
-        logger.warn("term-renewal sweep: migration lock release failed", {
-          businessId: business.id,
-          error: errMsg(releaseErr)
-        });
+      // Terminal only: a resumable migration keeps its lease so the next
+      // sweep cannot start a competing migration while the watchdog is
+      // resuming this one's persisted phases.
+      if (releaseLock) {
+        try {
+          await deps.releaseVpsMigrationLock(business.id);
+        } catch (releaseErr) {
+          logger.warn("term-renewal sweep: migration lock release failed", {
+            businessId: business.id,
+            error: errMsg(releaseErr)
+          });
+        }
       }
     }
     break;
@@ -830,74 +991,278 @@ export function guardCandidate(business: BusinessRow): string | null {
   return null;
 }
 
-type MigrateOutcome = { ok: true; detail: string } | { ok: false; detail: string };
+/**
+ * The migration outcome. `terminal` decides the lease and the ledger:
+ * a terminal outcome releases the migration lock (and, on failure, the job
+ * is marked failed); a non-terminal outcome means the migration advanced
+ * or paused but is resumable, so the job stays running and the lock stays
+ * held for the watchdog's next tick.
+ */
+export type MigrateOutcome =
+  | { ok: true; detail: string; terminal: true }
+  | { ok: false; detail: string; terminal: boolean; phaseCompleted?: MigrationPhase };
+
+type MigrateTenantToFreshBoxInput = {
+  businessId: string;
+  vpsSize: VpsSize;
+  /**
+   * Size of the box being replaced. The caller computes this with
+   * `servingHardwareSize`: a null pin is the legacy size of the oldest
+   * plan, not the current tier's fallback.
+   */
+  fromSize: VpsSize;
+  /**
+   * Human-readable "why we are doing this" line for the ops emails. The
+   * two sweeps that share this migration justify it differently (renewal
+   * price vs contract coverage), so the reasoning is the caller's to
+   * write and this function only relays it.
+   */
+  economicsDetail: string;
+  /**
+   * Ledger purpose for the provisioning job. Distinct per sweep so each
+   * one's purchase cooldown sees only its OWN purchases.
+   */
+  purpose: ProvisioningJobPurpose;
+  /** Who claimed the migration lease; shown in the ops email. */
+  requestedBy: string;
+  /**
+   * Explicit Hostinger term to buy. The contract-upgrade sweep computes
+   * this from the tenant's REMAINING contract, which is not always the
+   * term their billing period implies. Null keeps the legacy behavior of
+   * deriving it from the subscription's billing period.
+   */
+  hostingerTerm: HostingerBillingTerm | null;
+  /**
+   * Hostinger paid-through for the OLD box, recorded on the pooled row.
+   * Deliberately not nextBillingAt: that helper prefers next_billing_at,
+   * while vps_inventory.expires_at means paid-through and
+   * paidThroughFromBillingSub prefers expires_at. Using the wrong one can
+   * record a later date than the box actually has and weaken the runway
+   * floor this stamping exists to feed.
+   */
+  paidThroughAt: string | null;
+  /** Date.now() when the sweep route began, for the deploy budget. */
+  budgetStartedAtMs: number;
+  /**
+   * Internal: true when called from resumeMigration (the watchdog path).
+   * Only a resume may treat a complete row as a no-op; a fresh start
+   * ignores it and starts a new migration instead.
+   */
+  resume?: boolean;
+  /**
+   * When set, the provision adopts this VM instead of purchasing. Closed
+   * over by the orchestrate callback below (that object is rebuilt field
+   * by field). Not written to the job row.
+   */
+  adoptVmId?: number | null;
+  /** See {@link TermRenewalSweepOptions.vmLookupRetryDelaysMs}. */
+  vmLookupRetryDelaysMs?: number[];
+};
+
+/**
+ * Input for resuming a migration from the watchdog. The persisted
+ * migration state carries the original inputs; these fields are only the
+ * fallback for a migration killed before its first phase row, where they
+ * are re-derived from the live rows and the job row instead.
+ */
+export type ResumeMigrationInput = {
+  businessId: string;
+  purpose: ProvisioningJobPurpose;
+  /** Null when the job row never recorded one (the migrate derives it). */
+  vpsSize?: VpsSize | null;
+  hostingerTerm?: HostingerBillingTerm | null;
+  billingPeriod?: SubscriptionRow["billing_period"];
+};
 
 export async function migrateTenantToFreshBox(
-  input: {
-    businessId: string;
-    vpsSize: VpsSize;
-    /**
-     * Size of the box being replaced. The caller computes this with
-     * `servingHardwareSize`: a null pin is the legacy size of the oldest
-     * plan, not the current tier's fallback.
-     */
-    fromSize: VpsSize;
-    /**
-     * Human-readable "why we are doing this" line for the ops emails. The
-     * two sweeps that share this migration justify it differently (renewal
-     * price vs contract coverage), so the reasoning is the caller's to
-     * write and this function only relays it.
-     */
-    economicsDetail: string;
-    /**
-     * Ledger purpose for the provisioning job. Distinct per sweep so each
-     * one's purchase cooldown sees only its OWN purchases.
-     */
-    purpose: ProvisioningJobPurpose;
-    /** Who claimed the migration lease; shown in the ops email. */
-    requestedBy: string;
-    /**
-     * Explicit Hostinger term to buy. The contract-upgrade sweep computes
-     * this from the tenant's REMAINING contract, which is not always the
-     * term their billing period implies. Null keeps the legacy behavior of
-     * deriving it from the subscription's billing period.
-     */
-    hostingerTerm: HostingerBillingTerm | null;
-    /**
-     * Hostinger paid-through for the OLD box, recorded on the pooled row.
-     * Deliberately not nextBillingAt: that helper prefers next_billing_at,
-     * while vps_inventory.expires_at means paid-through and
-     * paidThroughFromBillingSub prefers expires_at. Using the wrong one can
-     * record a later date than the box actually has and weaken the runway
-     * floor this stamping exists to feed.
-     */
-    paidThroughAt: string | null;
-    /** Date.now() when the sweep route began, for the deploy budget. */
-    budgetStartedAtMs: number;
-    /**
-     * When set, the provision adopts this VM instead of purchasing. Closed
-     * over by the orchestrate callback below (that object is rebuilt field
-     * by field). Not written to the job row.
-     */
-    adoptVmId?: number | null;
-    /** See {@link TermRenewalSweepOptions.vmLookupRetryDelaysMs}. */
-    vmLookupRetryDelaysMs?: number[];
-  },
-  deps: TermRenewalSweepDeps
+  input: MigrateTenantToFreshBoxInput,
+  deps: MigrateTenantDeps,
+  opts: { chunked?: boolean } = {}
+): Promise<MigrateOutcome> {
+  // Whole-migration heartbeat: the cutover phases (restore especially)
+  // write no progress rows, so a background beat every 60s keeps the job
+  // fresh for the stuck-job checker from job start to job end. A failed
+  // beat never fails the migration: the ledger write is bookkeeping, the
+  // cutover is the work.
+  /* c8 ignore next -- production default; tests inject */
+  const beat = deps.heartbeatProvisioningJob ?? heartbeatProvisioningJob;
+  const heartbeat = async (): Promise<void> => {
+    await beat(input.businessId).catch((err: unknown) => {
+      logger.warn("term-renewal sweep: heartbeat failed (continuing)", {
+        businessId: input.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    });
+  };
+  const timer = setInterval(() => {
+    void heartbeat();
+  }, 60_000);
+  try {
+    return await migrateTenantToFreshBoxBody(input, deps, opts);
+  } finally {
+    clearInterval(timer);
+  }
+}
+
+/**
+ * Resume a migration at its first incomplete phase. Used by the
+ * provisioning watchdog (and any later caller) when a sweep invocation
+ * died mid-migration: the persisted `migration_*` progress rows carry
+ * the state, so the resume re-enters at deploy / restore / verify /
+ * cutover instead of re-buying or failing the job closed. Releases the
+ * migration lock on a terminal outcome; a non-terminal outcome keeps
+ * the lock held for the next tick.
+ */
+export async function resumeMigration(
+  input: ResumeMigrationInput,
+  deps: MigrateTenantDeps,
+  opts: { chunked?: boolean } = {}
+): Promise<MigrateOutcome> {
+  const { businessId } = input;
+  const nowMs = deps.nowMs ?? Date.now;
+  const status =
+    await (deps.getLatestMigrationStatus ?? getLatestMigrationStatus)(businessId);
+  const releaseLock = async (): Promise<void> => {
+    await deps.releaseVpsMigrationLock(businessId).catch((err: unknown) => {
+      logger.warn("term-renewal sweep: migration lock release failed", {
+        businessId,
+        error: errMsg(err)
+      });
+    });
+  };
+
+  const biz = await deps.getBusiness(businessId);
+  if (!biz) {
+    return { ok: false, terminal: true, detail: "business not found" };
+  }
+  // Only a recent incomplete row is this migration's state. A stale row
+  // belongs to an attempt the watchdog stopped retrying, so the resume
+  // re-derives from the live rows instead of adopting its old box ids
+  // and dead budget; the body stops terminally when the stale row
+  // already paid for a box, and no-ops when the row is complete.
+  const persisted = isResumableMigrationStatus(status, nowMs())
+    ? migrationStateFromStatus(status)
+    : null;
+
+  const sub = await deps.getSubscription(businessId);
+  const activeSub = sub && sub.status === "active" ? sub : null;
+
+  const vpsSize =
+    (persisted?.vpsSize as VpsSize | undefined) ??
+    input.vpsSize ??
+    (biz.vps_size as VpsSize | null) ??
+    "kvm2";
+  // The size being replaced: the old box's own plan when it can be read,
+  // else the target size (the value only feeds the ops emails).
+  let fromSize: VpsSize = vpsSize;
+  const oldVmIdRaw = persisted?.oldVmId ?? biz.hostinger_vps_id;
+  if (oldVmIdRaw != null) {
+    try {
+      const oldVm = await readVirtualMachine(
+        deps.hostinger,
+        Number(oldVmIdRaw),
+        VM_LOOKUP_RETRY_DELAYS_MS
+      );
+      fromSize = vpsSizeFromHostingerPlan(oldVm.plan) ?? vpsSize;
+    } catch {
+      /* keep the target size */
+    }
+  }
+
+  const outcome = await migrateTenantToFreshBox(
+    {
+      businessId,
+      vpsSize,
+      fromSize,
+      economicsDetail:
+        persisted?.newVmId != null
+          ? `Resumed ${persisted.purpose} migration (new srv${persisted.newVmId}).`
+          : `Resumed ${input.purpose} migration for ${biz.name}.`,
+      purpose: input.purpose,
+      requestedBy: persisted?.requestedBy ?? SWEEP_REQUESTED_BY,
+      hostingerTerm:
+        (persisted?.hostingerTerm as HostingerBillingTerm | null) ??
+        input.hostingerTerm ??
+        (activeSub?.billing_period
+          ? hostingerTermForBillingPeriod(activeSub.billing_period)
+          : null),
+      paidThroughAt: persisted?.paidThroughAt ?? null,
+      budgetStartedAtMs: persisted?.budgetStartedAtMs ?? nowMs(),
+      resume: true,
+      vmLookupRetryDelaysMs: VM_LOOKUP_RETRY_DELAYS_MS
+    },
+    deps,
+    opts
+  );
+
+  if (outcome.terminal) {
+    // The migration is done one way or the other: free the lease so a
+    // later sweep can start a fresh migration (or re-enter this one's
+    // persisted phases) instead of waiting out the 60-minute TTL.
+    await releaseLock();
+  }
+  return outcome;
+}
+
+/** One phase's result. `state` is the state to persist forward. */
+type PhaseResult = {
+  ok: boolean;
+  terminal: boolean;
+  detail: string;
+  state: MigrationState;
+};
+
+function phaseOk(state: MigrationState, detail: string): PhaseResult {
+  return { ok: true, terminal: false, detail, state };
+}
+
+function phaseFailed(
+  state: MigrationState,
+  detail: string,
+  terminal: boolean
+): PhaseResult {
+  return { ok: false, terminal, detail, state };
+}
+
+/**
+ * A ready-timeout or still-building adopt error names the paid box that
+ * is still building. Returns its VM id so the deploy phase can wait on
+ * that exact box instead of failing the job (or buying a second one).
+ * Any other error rethrows: it is a real failure, not a wait.
+ */
+function waitingVmIdFromError(err: unknown, adoptVmId: number | null): number | null {
+  if (!(err instanceof Error)) return null;
+  const ready = /VPS (\d+) not running after \d+ms/.exec(err.message);
+  if (ready) return Number.parseInt(ready[1]!, 10);
+  if (/while it was still building/.test(err.message)) {
+    const adopt = /on VM (\d+)/.exec(err.message);
+    if (adopt) return Number.parseInt(adopt[1]!, 10);
+    return adoptVmId;
+  }
+  return null;
+}
+
+async function migrateTenantToFreshBoxBody(
+  input: MigrateTenantToFreshBoxInput,
+  deps: MigrateTenantDeps,
+  opts: { chunked?: boolean } = {}
 ): Promise<MigrateOutcome> {
   const { businessId, vpsSize, requestedBy } = input;
   // Captured before the orchestrate callback, whose parameter is also named
   // `input` and does not carry this field.
   const adoptVmId = input.adoptVmId ?? null;
   const vmLookupRetryDelaysMs = input.vmLookupRetryDelaysMs ?? VM_LOOKUP_RETRY_DELAYS_MS;
-  // The route budget started when the SWEEP did, not when this tenant's
-  // migration did: the fleet scan and per-candidate VM lookups above already
-  // spent some of it under the same maxDuration.
-  const budgetStartedAtMs = input.budgetStartedAtMs;
+  const nowMs = deps.nowMs ?? Date.now;
+  /* c8 ignore next -- production defaults; tests inject */
+  const record = deps.recordProgress ?? recordProvisioningProgress;
+  const getMigrationStatus =
+    deps.getLatestMigrationStatus ?? getLatestMigrationStatus;
+  const getProvisioningStatus =
+    deps.getLatestProvisioningStatus ?? getLatestProvisioningStatus;
 
   const biz = await deps.getBusiness(businessId);
   if (!biz) {
-    return { ok: false, detail: "business not found" };
+    return { ok: false, terminal: true, detail: "business not found" };
   }
   const fromSize = input.fromSize;
   const toSize = vpsSize;
@@ -913,18 +1278,82 @@ export async function migrateTenantToFreshBox(
       toSize,
       detail: guard
     });
-    return { ok: false, detail: guard };
+    return { ok: false, terminal: true, detail: guard };
   }
 
   const tier = biz.tier;
   const sub = await deps.getSubscription(businessId);
-  const activeSub = sub && sub.status === "active" ? sub: null;
+  const activeSub = sub && sub.status === "active" ? sub : null;
 
-  const oldVmIdRaw = biz.hostinger_vps_id;
-  const oldVmId =
-    oldVmIdRaw && /^\d+$/.test(oldVmIdRaw) ? Number.parseInt(oldVmIdRaw, 10): null;
+  // The persisted state is authoritative for the old box: after deploy,
+  // the business row already points at the NEW box, so the live row can
+  // no longer name the old one. A fresh migration reads the live row.
+  // Only a recent incomplete row may be adopted: a complete row belongs
+  // to a finished migration and a stale row to an attempt the watchdog
+  // stopped retrying, so a fresh start ignores both and builds its state
+  // from the input and the live rows. A stale complete row therefore
+  // never turns into a "migration already complete" no-op.
+  const status = await getMigrationStatus(businessId);
+  const rawPersisted = migrationStateFromStatus(status);
+  const resumable = isResumableMigrationStatus(status, nowMs());
+  const persisted = resumable ? rawPersisted : null;
+  // A complete row is kept only for a watchdog resume, which no-ops on
+  // it below; a fresh start ignores it and starts a new migration.
+  let effectiveStatus: LatestMigrationStatus = resumable ? status : null;
+  if (!resumable && input.resume && status?.phase === "migration_complete") {
+    effectiveStatus = status;
+  }
+  const liveOldVmId =
+    biz.hostinger_vps_id && /^\d+$/.test(biz.hostinger_vps_id)
+      ? Number.parseInt(biz.hostinger_vps_id, 10)
+      : null;
+  const oldVmId = persisted?.oldVmId ?? liveOldVmId;
+
+  // A stale incomplete row that already paid for a box must never be
+  // silently started over: the paid box would be orphaned and a second
+  // box bought. Tell ops which two boxes are involved and stop. A box
+  // counts as paid when the row names it as the new box, as the box the
+  // deploy is still waiting on (a still-building box lives only in
+  // waitingVmId; newVmId is set only after deploy completes), or when
+  // the business row was repointed away from the migration's old box:
+  // acquireVps repoints it as soon as the box is bought, before any row
+  // names the new box, so a pre-purchase row plus a repointed business
+  // row proves a purchase happened.
+  const paidVmId =
+    rawPersisted?.newVmId ??
+    rawPersisted?.waitingVmId ??
+    (rawPersisted?.oldVmId != null &&
+    liveOldVmId != null &&
+    liveOldVmId !== rawPersisted.oldVmId
+      ? liveOldVmId
+      : null);
+  if (
+    status &&
+    rawPersisted != null &&
+    !resumable &&
+    status.phase !== "migration_complete" &&
+    paidVmId != null
+  ) {
+    const staleOldVmId = rawPersisted.oldVmId ?? liveOldVmId;
+    const detail =
+      `stale migration ${rawPersisted.migrationId} already paid for a box: ` +
+      `old srv${staleOldVmId ?? "unknown"}, new srv${paidVmId} ` +
+      `(last row ${status.updatedAt}); not starting over, ` +
+      "old box left running + renewing";
+    await deps.sendOpsEmail({
+      phase: "failed",
+      businessId,
+      businessName: biz.name,
+      requestedBy,
+      fromSize,
+      toSize,
+      detail
+    });
+    return { ok: false, terminal: true, detail };
+  }
+  let oldBillingId: string | null =
+    persisted?.oldBillingId ?? activeSub?.hostinger_billing_subscription_id ?? null;
   let oldVmIp: string | null = null;
-  let oldBillingId: string | null = activeSub?.hostinger_billing_subscription_id ?? null;
 
   if (oldVmId !== null) {
     try {
@@ -964,102 +1393,496 @@ export async function migrateTenantToFreshBox(
     });
   };
 
-  const flowLine =
-    adoptVmId != null
-      ? `Flow: snapshot → backup → adopt already-paid vm ${adoptVmId} → restore → old-box stop + auto-renew off + pool.`
-      : "Flow: snapshot → backup → fresh term purchase → restore → old-box stop + auto-renew off + pool.";
-  await notify(
-    "started",
-    `${economicsDetail} Old box: ${oldVmId !== null ? `srv${oldVmId}`: "none"} (${oldVmIp ?? "no IP"}). ` +
-      flowLine
-  );
+  // The migration's persisted state. A resume rebuilds it from the
+  // newest migration row; a fresh migration builds it from the input
+  // and the live rows, and the first phase row persists it.
+  let state: MigrationState = persisted ?? {
+    purpose: input.purpose,
+    requestedBy,
+    tier,
+    vpsSize,
+    billingPeriod: activeSub?.billing_period ?? null,
+    hostingerTerm: input.hostingerTerm,
+    oldVmId,
+    oldBillingId,
+    newVmId: null,
+    newBillingId: null,
+    orderId: null,
+    backupPath: null,
+    migrationId: migrationIdFor(input.purpose, input.budgetStartedAtMs),
+    paidThroughAt: input.paidThroughAt,
+    budgetStartedAtMs: input.budgetStartedAtMs,
+    waitingVmId: null,
+    restoreError: null,
+    restoreFailedAt: null,
+    decisionEmailSent: false
+  };
 
-  if (oldVmId === null || !oldVmIp) {
-    const detail = "old VM has no resolvable IP: cannot backup; aborting (old box untouched, renew stays ON)";
-    await notify("failed", detail);
-    return { ok: false, detail };
+  const startPhase = firstIncompletePhase(effectiveStatus);
+  if (startPhase === null) {
+    return { ok: true, terminal: true, detail: "migration already complete" };
   }
 
-  const oldBoxKey = await deps.getActiveVpsSshKey(String(oldVmId));
-  if (!oldBoxKey || !oldBoxKey.private_key_pem) {
-    const detail = `no active SSH key for old VM ${oldVmId}: aborting (old box untouched, renew stays ON)`;
-    await notify("failed", detail);
-    return { ok: false, detail };
-  }
-
-  try {
-    await deps.hostinger.createSnapshot(oldVmId);
-  } catch (err) {
-    logger.warn("term-renewal sweep: snapshot failed (continuing)", {
-      businessId,
-      oldVmId,
-      error: errMsg(err)
-    });
-  }
-
-  let backupPath: string;
-  try {
-    const backup = await deps.backupBusinessData(
-      { businessId, vpsHost: oldVmIp },
-      { sshKeyLookup: async () => oldBoxKey }
-    );
-    backupPath = backup.storagePath;
-  } catch (err) {
-    const detail = `backup failed: ${errMsg(err)}: aborting (old box untouched, renew stays ON)`;
-    await notify("failed", detail);
-    return { ok: false, detail };
-  }
-
-  let newProv: { vpsId: string; hostingerBillingSubscriptionId: string | null };
-  try {
-    /* c8 ignore start -- production ledger defaults; tests inject */
-    const enqueue = deps.enqueueProvisioningJob ?? enqueueProvisioningJob;
-    const runJob = deps.runProvisioningJob ?? runProvisioningJob;
-    /* c8 ignore stop */
-    await enqueue({
-      businessId,
-      tier,
-      vpsSize,
-      billingPeriod: activeSub?.billing_period ?? null,
-      hostingerTerm: input.hostingerTerm,
-      suppressOwnerNotify: true,
-      skipPoolAdopt: true,
-      purpose: input.purpose
-    });
-    const jobOut = await runJob(
-      {
-        business_id: businessId,
-        tier,
-        vps_size: vpsSize,
-        billing_period: activeSub?.billing_period ?? null,
-        hostinger_term: input.hostingerTerm,
-        suppress_owner_notify: true,
-        skip_pool_adopt: true,
-        purpose: input.purpose
-      },
-      {
-        orchestrate: async (input) => {
-          const out = await deps.orchestrateProvisioning({
-            businessId: input.businessId,
-            tier: input.tier,
-            vpsSize,
-            billingPeriod: input.billingPeriod,
-            hostingerTerm: input.hostingerTerm,
-            skipPoolAdopt: true,
-            adoptVmId,
-            suppressOwnerNotify: true,
-            deployBudgetStartedAtMs: budgetStartedAtMs
-          });
-          return {
-            hostingerBillingSubscriptionId: out.hostingerBillingSubscriptionId,
-            vpsId: out.vpsId,
-            deploySucceeded: out.deploySucceeded
-          };
+  // The recovery probe shared by the deploy and verify phases: it reads
+  // the new box id off the business row (acquireVps repoints it when the
+  // box is bought) and confirms deploy-completeness via progress, the
+  // on-box exit file, or docker ps.
+  /* c8 ignore next -- production default recover factory */
+  const recover =
+    deps.tryRecoverDeployCompleteNewBox ??
+    /* c8 ignore next 12 -- production default recover + SSH probe */
+    ((probeInput, probeDeps) =>
+      tryRecoverDeployCompleteNewBox(probeInput, {
+        ...probeDeps,
+        remoteExec: async (args) => {
+          const r = await sshExec(args);
+          return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };
         }
-      } satisfies RunProvisioningJobDeps
+      }));
+  const recoverProbe = async (): Promise<{
+    vpsId: string;
+    hostingerBillingSubscriptionId: string | null;
+  } | null> => {
+    if (oldVmId === null) return null;
+    return recover(
+      { businessId, oldVmId },
+      {
+        getBusiness: deps.getBusiness,
+        getLatestProvisioningStatus,
+        getVirtualMachine: (id) => readVirtualMachine(deps.hostinger, id, vmLookupRetryDelaysMs),
+        getActiveVpsSshKey: deps.getActiveVpsSshKey
+      }
     );
+  };
+
+  const renewLock = async (): Promise<boolean> => {
+    /* c8 ignore next -- production default; tests inject */
+    const renew = deps.renewVpsMigrationLock ?? renewVpsMigrationLock;
+    try {
+      const renewed = await renew(businessId, state.requestedBy);
+      if (renewed) return true;
+      // The lease lapsed (60-minute TTL) while the migration was between
+      // ticks. Re-claim it under the same identity instead of running
+      // unprotected: a second sweep could otherwise claim the tenant and
+      // start a competing migration.
+      const claimed = await deps.tryClaimVpsMigration(
+        businessId,
+        state.requestedBy,
+        state.vpsSize
+      );
+      if (!claimed) {
+        logger.warn("term-renewal sweep: migration lock held by another run; pausing", {
+          businessId,
+          requestedBy: state.requestedBy
+        });
+      }
+      return claimed;
+    } catch (err) {
+      logger.warn("term-renewal sweep: migration lock renew failed (continuing)", {
+        businessId,
+        error: errMsg(err)
+      });
+      return true;
+    }
+  };
+
+  const resolveVmIp = async (vmId: number): Promise<string | null> => {
+    try {
+      const vm = await readVirtualMachine(deps.hostinger, vmId, vmLookupRetryDelaysMs);
+      return vm.ipv4?.[0]?.address ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  const sendOwnerDecisionEmail = async (): Promise<boolean> => {
+    const ownerEmail = biz.owner_email ?? null;
+    if (!ownerEmail) {
+      logger.warn("term-renewal sweep: no owner email for restore decision", { businessId });
+      return false;
+    }
+    /* c8 ignore next -- production default; tests inject */
+    const send = deps.sendOwnerDecisionEmail ?? defaultSendOwnerDecisionEmail;
+    const subject = `Action needed: your move to a new server is paused (${biz.name})`;
+    const text =
+      `Hi,\n\nWe started moving ${biz.name} to a new server, but we could not confirm the data copy ` +
+      `onto the new server, so we stopped before anything moved.\n\n` +
+      `What is safe right now: your old server is still running, still has all your data, and is ` +
+      `still set to renew. Nothing has moved and nothing has been switched off.\n\n` +
+      `What we need from you: reply to this email with one of these choices.\n` +
+      `1. Retry the move: we will try the data copy again and finish the move when it confirms.\n` +
+      `2. Stay on the old server: we will leave everything exactly as it is and stop the move.\n\n` +
+      `If you do nothing, the move stays paused and your old server keeps serving. ` +
+      `Your backup is safe at ${state.backupPath ?? "the recorded backup"}.\n\n` +
+      `New server: srv${state.newVmId!}. ` +
+      `Old server: ${oldVmId != null ? `srv${oldVmId}` : "unknown"}.\n`;
+    try {
+      await send({ businessId, businessName: biz.name, ownerEmail, subject, text });
+      return true;
+    } catch (err) {
+      logger.warn("term-renewal sweep: owner decision email failed", {
+        businessId,
+        error: errMsg(err)
+      });
+      return false;
+    }
+  };
+
+  async function phaseDeploy(): Promise<PhaseResult> {
+    // The started email goes out for a fresh migration even when the
+    // guards below abort it: ops needs to see the attempt. A resume
+    // never re-sends it. A stale row ignored above counts as fresh.
+    if (effectiveStatus === null) {
+      const flowLine =
+        adoptVmId != null
+          ? `Flow: snapshot → backup → adopt already-paid vm ${adoptVmId} → restore → old-box stop + auto-renew off + pool.`
+          : "Flow: snapshot → backup → fresh term purchase → restore → old-box stop + auto-renew off + pool.";
+      await notify(
+        "started",
+        `${economicsDetail} Old box: ${oldVmId !== null ? `srv${oldVmId}` : "none"} (${oldVmIp ?? "no IP"}). ` +
+          flowLine
+      );
+    }
+
+    // The old box must be reachable to back up. These guards run before
+    // the job is enqueued, so there is no ledger row to mark: terminal.
+    if (oldVmId === null || !oldVmIp) {
+      const detail = "old VM has no resolvable IP: cannot backup; aborting (old box untouched, renew stays ON)";
+      await notify("failed", detail);
+      return phaseFailed(state, detail, true);
+    }
+    const oldBoxKey = await deps.getActiveVpsSshKey(String(oldVmId));
+    if (!oldBoxKey || !oldBoxKey.private_key_pem) {
+      const detail = `no active SSH key for old VM ${oldVmId}: aborting (old box untouched, renew stays ON)`;
+      await notify("failed", detail);
+      return phaseFailed(state, detail, true);
+    }
+
+    // Killed after provision returned but before the deploy row was
+    // written: the box is already paid for and deploy-complete. Record
+    // the row and move on; never provision again.
+    if (state.newVmId != null) {
+      await recordMigrationPhase(record, {
+        businessId,
+        row: "migration_deploy",
+        state,
+        message: `deploy complete (resumed; new srv${state.newVmId})`,
+        status: "success"
+      });
+      return phaseOk(state, `deploy complete (resumed; new srv${state.newVmId})`);
+    }
+
+    // A box bought on an earlier tick is still building. Adopt that exact
+    // box; the purchase must never run twice for one migration. The same
+    // applies to the box the business row already points at: acquireVps
+    // repoints it as soon as the box is bought, so a kill between the
+    // purchase and the first deploy row leaves the business row naming a
+    // box this migration bought. Adopt it instead of buying again; the
+    // business row only differs from the persisted old box on a resume,
+    // never on a fresh start (there the old box IS the business row).
+    const businessRowVmId =
+      state.newVmId == null &&
+      oldVmId !== null &&
+      liveOldVmId !== null &&
+      liveOldVmId !== oldVmId
+        ? liveOldVmId
+        : null;
+    const adoptTarget = state.waitingVmId ?? adoptVmId ?? businessRowVmId;
+
+    // Where the dead attempt got to, from the orchestrator's own rows.
+    // Deploy-complete means the box is already serving the stack; mid-deploy
+    // (40-100%) means the detached deploy can be resumed in place.
+    let latest: Awaited<ReturnType<typeof getProvisioningStatus>> = null;
+    try {
+      latest = await getProvisioningStatus(businessId);
+    } catch (err) {
+      logger.warn("term-renewal sweep: migration progress lookup failed", {
+        businessId,
+        error: errMsg(err)
+      });
+    }
+    const deployComplete =
+      latest?.phase === "complete" ||
+      latest?.phase === "deploy_client_complete" ||
+      (latest?.percent === 100 && latest.logStatus !== "error");
+    const midDeploy =
+      latest != null && latest.logStatus !== "error" && latest.percent >= 40 && latest.percent < 100;
+
+    const finishDeploy = async (box: {
+      vpsId: string;
+      hostingerBillingSubscriptionId: string | null;
+    }): Promise<PhaseResult> => {
+      const newVmId = Number.parseInt(box.vpsId, 10);
+      // Hard refusal: the new box must never be the old box. The
+      // pending-order poll guards against mistaking the tenant's live box
+      // for a fresh VM, but this is the last line of defense: cutting
+      // over onto the same id would stop the only live box and then
+      // never-renew it.
+      if (oldVmId !== null && newVmId === oldVmId) {
+        const detail =
+          `refusing cutover: the new box ${box.vpsId} is the tenant's current box ${oldVmId}; ` +
+          "old box left running + renewing";
+        await notify("failed", detail);
+        await markMigrationJobFailed(deps, businessId, detail);
+        return phaseFailed(state, detail, true);
+      }
+      const newVmIp = await resolveVmIp(newVmId);
+      if (!newVmIp) {
+        const detail =
+          `cannot resolve new VM ${newVmId} IP: restore manually (tarball: ${state.backupPath ?? "unknown"}); ` +
+          "old box left running + renewing";
+        await notify("failed", detail);
+        await markMigrationJobFailed(deps, businessId, detail);
+        return phaseFailed(state, detail, true);
+      }
+      let newBillingId: string | null = box.hostingerBillingSubscriptionId;
+      if (!newBillingId) {
+        try {
+          const vm = await readVirtualMachine(deps.hostinger, newVmId, vmLookupRetryDelaysMs);
+          if (typeof vm.subscription_id === "string" && vm.subscription_id.length > 0) {
+            newBillingId = vm.subscription_id;
+          }
+        } catch {
+          /* fall through to the billing-list lookup */
+        }
+      }
+      if (!newBillingId) {
+        try {
+          const subs = await deps.hostinger.listBillingSubscriptions();
+          newBillingId = subs.find((s) => s.resource_id === String(newVmId))?.id ?? null;
+        } catch {
+          /* handled below: cutover repoints only when it has an id */
+        }
+      }
+      state = { ...state, newVmId, newBillingId, waitingVmId: null };
+      await recordMigrationPhase(record, {
+        businessId,
+        row: "migration_deploy",
+        state,
+        message: `deploy complete on new srv${newVmId}`,
+        status: "success"
+      });
+      return phaseOk(state, `deploy complete on new srv${newVmId}`);
+    };
+
+    if (deployComplete && adoptTarget == null) {
+      const recovered = await recoverProbe();
+      if (recovered) return finishDeploy(recovered);
+      const detail =
+        "deploy progress shows complete but no deploy-complete box could be verified; " +
+        "old box left running + renewing";
+      await notify("failed", detail);
+      await markMigrationJobFailed(deps, businessId, detail);
+      return phaseFailed(state, detail, true);
+    }
+
+    if (midDeploy && adoptTarget == null) {
+      /* c8 ignore next -- production default; tests inject */
+      const resumeFn = deps.resumeMigrationDeploy ?? resumeMigrationDeploy;
+      try {
+        const resumed = await resumeFn({ businessId });
+        return finishDeploy(resumed);
+      } catch (err) {
+        const detail = `deploy resume failed: ${errMsg(err)}: old box untouched and still renewing`;
+        await notify("failed", detail);
+        await markMigrationJobFailed(deps, businessId, detail);
+        return phaseFailed(state, detail, true);
+      }
+    }
+
+    // Fresh provision (or an adopt of the still-building box). The
+    // "started" email already went out at the top of this phase.
+
+    let backupPath: string | null = state.backupPath;
+    if (adoptTarget == null) {
+      try {
+        await deps.hostinger.createSnapshot(oldVmId);
+      } catch (err) {
+        logger.warn("term-renewal sweep: snapshot failed (continuing)", {
+          businessId,
+          oldVmId,
+          error: errMsg(err)
+        });
+      }
+      try {
+        const backup = await deps.backupBusinessData(
+          { businessId, vpsHost: oldVmIp },
+          { sshKeyLookup: async () => oldBoxKey }
+        );
+        backupPath = backup.storagePath;
+      } catch (err) {
+        const detail = `backup failed: ${errMsg(err)}: aborting (old box untouched, renew stays ON)`;
+        await notify("failed", detail);
+        return phaseFailed(state, detail, true);
+      }
+      state = { ...state, backupPath };
+    }
+
+    // Record the old-box identity BEFORE the purchase: acquireVps
+    // repoints the business at the new box as soon as it is bought, so a
+    // kill between the purchase and the first deploy row would otherwise
+    // leave no migration row naming the old box, and a resume would
+    // mistake the new box for the old one. The waiting row carries the
+    // old ids, the budget start, the migration id and the paid-through
+    // stamp; the deploy guards adopt the already-bought box from the
+    // business row on resume.
+    await recordMigrationPhase(record, {
+      businessId,
+      row: "migration_deploy_waiting",
+      state,
+      message: `deploy starting; old srv${oldVmId} recorded before purchase`
+    });
+
+    let jobOut: {
+      hostingerBillingSubscriptionId: string | null;
+      vpsId?: string;
+      deploySucceeded?: boolean;
+      readyWaitingVmId?: number;
+    };
+    try {
+      /* c8 ignore start -- production ledger defaults; tests inject */
+      const enqueue = deps.enqueueProvisioningJob ?? enqueueProvisioningJob;
+      const runJob = deps.runProvisioningJob ?? runProvisioningJob;
+      /* c8 ignore stop */
+      await enqueue({
+        businessId,
+        tier,
+        vpsSize,
+        billingPeriod: activeSub?.billing_period ?? null,
+        hostingerTerm: input.hostingerTerm,
+        suppressOwnerNotify: true,
+        skipPoolAdopt: true,
+        purpose: input.purpose
+      });
+      jobOut = await runJob(
+        {
+          business_id: businessId,
+          tier,
+          vps_size: vpsSize,
+          billing_period: activeSub?.billing_period ?? null,
+          hostinger_term: input.hostingerTerm,
+          suppress_owner_notify: true,
+          skip_pool_adopt: true,
+          purpose: input.purpose
+        },
+        {
+          orchestrate: async (orchestrateInput) => {
+            // The ready wait is bounded by the route budget, not the
+            // provisioner's 25-minute default: the purchase/ready wait is
+            // its own persisted phase that yields and resumes on the next
+            // tick, so a slow Hostinger build (Scar Fairy: hours) must
+            // never burn the sweep function to its cap. The lock wait runs
+            // before the poll and is bounded by the same remaining budget,
+            // so it cannot eat the whole window before the poll starts.
+            // Reserve the minimum poll window: a wait that spends the
+            // budget leaves the purchase a poll it cannot finish, so the
+            // provisioner's floor would yield anyway. Capping here means
+            // the wait gives up while a useful poll is still possible.
+            const remainingBudgetMs = remainingDeployDeadlineMs(
+              nowMs() - state.budgetStartedAtMs
+            );
+            const readyTimeoutMs = remainingBudgetMs;
+            const purchaseLockWaitMs = Math.min(
+              PURCHASE_LOCK_WAIT_MS,
+              Math.max(0, remainingBudgetMs - MIN_POST_PURCHASE_POLL_MS)
+            );
+            try {
+              const out = await deps.orchestrateProvisioning({
+                businessId: orchestrateInput.businessId,
+                tier: orchestrateInput.tier,
+                vpsSize,
+                billingPeriod: orchestrateInput.billingPeriod,
+                hostingerTerm: orchestrateInput.hostingerTerm,
+                skipPoolAdopt: true,
+                adoptVmId: adoptTarget,
+                suppressOwnerNotify: true,
+                deployBudgetStartedAtMs: state.budgetStartedAtMs,
+                readyTimeoutMs,
+                purchaseLockWaitMs
+              });
+              return {
+                hostingerBillingSubscriptionId: out.hostingerBillingSubscriptionId,
+                vpsId: out.vpsId,
+                deploySucceeded: out.deploySucceeded
+              };
+            } catch (err) {
+              // A box bought but still building is unfinished, not broken:
+              // hand its id back as a waiting sentinel instead of letting
+              // runProvisioningJob mark the job failed. The deploy phase
+              // records the wait and the next tick adopts the same box.
+              const waitingVmId = waitingVmIdFromError(err, adoptTarget);
+              if (waitingVmId != null) {
+                return {
+                  hostingerBillingSubscriptionId: null,
+                  vpsId: "",
+                  deploySucceeded: false,
+                  readyWaitingVmId: waitingVmId
+                };
+              }
+              throw err;
+            }
+          }
+        } satisfies RunProvisioningJobDeps
+      );
+    } catch (err) {
+      // A purchase-lock yield is not a failure: no purchase ran, so there
+      // is nothing to adopt yet. Handle it like the readyWaiting sentinel
+      // but with no VM id: record the wait, leave the job running (no
+      // failed mark), and let the next tick retry the deploy phase.
+      // Duck-typed, not instanceof: route bundles can load duplicate
+      // module instances, so a yield thrown across the boundary carries
+      // the name but not the class identity.
+      if (isHostingerPurchaseLockYieldError(err)) {
+        await recordMigrationPhase(record, {
+          businessId,
+          row: "migration_deploy_waiting",
+          state,
+          message: "waiting for another Hostinger purchase to finish; will retry automatically"
+        });
+        return phaseFailed(
+          state,
+          "waiting for another Hostinger purchase to finish; will retry automatically",
+          false
+        );
+      }
+      const recovered = await recoverProbe();
+      if (recovered) {
+        logger.warn(
+          "term-renewal sweep: provision threw but new box looks deploy-complete; continuing cutover",
+          { businessId, oldVmId, newVpsId: recovered.vpsId, error: errMsg(err) }
+        );
+        return finishDeploy(recovered);
+      }
+      const detail = `provisioning failed: ${errMsg(err)}: old box untouched and still renewing`;
+      await notify("failed", detail);
+      await markMigrationJobFailed(deps, businessId, detail);
+      return phaseFailed(state, detail, true);
+    }
+
+    // The box was bought but is still building: persist the wait and yield.
+    // The job stays running (no failed mark), the old box is untouched,
+    // and the next tick adopts this exact VM id.
+    if (jobOut.readyWaitingVmId != null) {
+      state = { ...state, waitingVmId: jobOut.readyWaitingVmId };
+      await recordMigrationPhase(record, {
+        businessId,
+        row: "migration_deploy_waiting",
+        state,
+        message: `new srv${jobOut.readyWaitingVmId} still building; waiting for the next tick`
+      });
+      return phaseFailed(
+        state,
+        `new srv${jobOut.readyWaitingVmId} still building; will resume on the next tick`,
+        false
+      );
+    }
     if (!jobOut.vpsId) {
-      throw new Error("term-renewal provision returned no vpsId");
+      const detail = "term-renewal provision returned no vpsId";
+      const recovered = await recoverProbe();
+      if (recovered) return finishDeploy(recovered);
+      await notify("failed", detail);
+      await markMigrationJobFailed(deps, businessId, detail);
+      return phaseFailed(state, detail, true);
     }
     // orchestrate returns a normal result on a failed deploy (it records
     // deploy_failed, flips the tenant back online, and hands the box back).
@@ -1072,265 +1895,468 @@ export async function migrateTenantToFreshBox(
         "new box left for the stuck-alert path";
       await notify("failed", detail);
       await markMigrationJobFailed(deps, businessId, detail);
-      return { ok: false, detail };
+      return phaseFailed(state, detail, true);
     }
-    newProv = {
+    return finishDeploy({
       vpsId: jobOut.vpsId,
       hostingerBillingSubscriptionId: jobOut.hostingerBillingSubscriptionId
-    };
-  } catch (err) {
-    /* c8 ignore next -- production default recover factory */
-    const recover =
-      deps.tryRecoverDeployCompleteNewBox ??
-      /* c8 ignore next 12 -- production default recover + SSH probe */
-      ((input, probeDeps) =>
-        tryRecoverDeployCompleteNewBox(input, {
-          ...probeDeps,
-          remoteExec: async (args) => {
-            const r = await sshExec(args);
-            return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };
-          }
-        }));
-    const recovered = await recover(
-      { businessId, oldVmId },
-      {
-        getBusiness: deps.getBusiness,
-        getLatestProvisioningStatus,
-        getVirtualMachine: (id) => readVirtualMachine(deps.hostinger, id, vmLookupRetryDelaysMs),
-        getActiveVpsSshKey: deps.getActiveVpsSshKey
-      }
-    );
-    if (recovered) {
-      logger.warn(
-        "term-renewal sweep: provision threw but new box looks deploy-complete; continuing cutover",
-        { businessId, oldVmId, newVpsId: recovered.vpsId, error: errMsg(err) }
-      );
-      newProv = recovered;
-    } else {
-      const detail = `provisioning failed: ${errMsg(err)}: old box untouched and still renewing`;
+    });
+  }
+
+  async function phaseRestore(): Promise<PhaseResult> {
+    const newVmId = state.newVmId;
+    if (newVmId == null) {
+      const detail = "restore called with no new VM recorded; aborting";
       await notify("failed", detail);
-      await markMigrationJobFailed(deps, businessId, detail);
-      return { ok: false, detail };
+      return phaseFailed(state, detail, true);
     }
-  }
-
-  const newVmId = Number.parseInt(newProv.vpsId, 10);
-  let newVmIp: string | null = null;
-  try {
-    const vm = await readVirtualMachine(deps.hostinger, newVmId, vmLookupRetryDelaysMs);
-    newVmIp = vm.ipv4?.[0]?.address ?? null;
-  } catch {
-    /* handled below */
-  }
-  if (!newVmIp) {
-    const detail =
-      `cannot resolve new VM ${newVmId} IP: restore manually (tarball: ${backupPath}); ` +
-      "old box left running + renewing";
-    await notify("failed", detail);
-    await markMigrationJobFailed(deps, businessId, detail);
-    return { ok: false, detail };
-  }
-
-  try {
-    await deps.restoreBusinessData({ businessId, vpsHost: newVmIp });
-  } catch (err) {
-    const detail =
-      `restore failed: ${errMsg(err)}: tarball safe at ${backupPath}; ` +
-      "the account already points at the new box, which does not have this data; " +
-      "old box left running + renewing (it still has the live data)";
-    await notify("failed", detail);
-    await markMigrationJobFailed(deps, businessId, detail);
-    return { ok: false, detail };
-  }
-
-  let newBillingId: string | null = newProv.hostingerBillingSubscriptionId;
-  if (!newBillingId) {
-    try {
-      const vm = await readVirtualMachine(deps.hostinger, newVmId, vmLookupRetryDelaysMs);
-      if (typeof vm.subscription_id === "string" && vm.subscription_id.length > 0) {
-        newBillingId = vm.subscription_id;
-      }
-    } catch {
-      /* fall through */
-    }
-  }
-  if (!newBillingId) {
-    try {
-      const subs = await deps.hostinger.listBillingSubscriptions();
-      newBillingId = subs.find((s) => s.resource_id === String(newVmId))?.id ?? null;
-    } catch {
-      /* handled below */
-    }
-  }
-
-  let billingRepointed = !activeSub;
-  if (activeSub && newBillingId) {
-    try {
-      await deps.updateSubscription(activeSub.id, {
-        hostinger_billing_subscription_id: newBillingId
-      });
-      billingRepointed = true;
-    } catch (err) {
-      logger.error("term-renewal sweep: billing repoint failed", { businessId, error: errMsg(err) });
-    }
-  }
-  if (!billingRepointed) {
-    const detail =
-      `cutover done (new srv${newVmId} serving) but billing repoint failed: ` +
-      "old box left RUNNING + RENEWING. Fix subscriptions.hostinger_billing_subscription_id manually.";
-    await notify("failed", detail);
-    await markMigrationJobFailed(deps, businessId, detail);
-    return { ok: false, detail };
-  }
-
-  let oldVmStopped = false;
-  try {
-    await deps.hostinger.stopVirtualMachine(oldVmId);
-    oldVmStopped = true;
-  } catch (err) {
-    logger.warn("term-renewal sweep: old VM stop failed", { businessId, oldVmId, error: errMsg(err) });
-  }
-
-  let oldBillingHandling = "billing-id-unknown-still-renewing";
-  if (oldBillingId) {
-    try {
-      await deps.hostinger.disableBillingAutoRenewal(oldBillingId);
-      oldBillingHandling = "auto-renew-disabled";
-    } catch (err) {
-      oldBillingHandling = "auto-renew-disable-FAILED";
-      logger.error("term-renewal sweep: old billing auto-renew disable failed", {
+    const newVmIp = await resolveVmIp(newVmId);
+    if (!newVmIp) {
+      state = {
+        ...state,
+        restoreError: `cannot resolve new VM ${newVmId} IP`,
+        restoreFailedAt: new Date(nowMs()).toISOString()
+      };
+      await recordMigrationPhase(record, {
         businessId,
-        oldBillingId,
+        row: "migration_restore",
+        state,
+        message: `cannot resolve new VM ${newVmId} IP; restore will retry next tick`,
+        status: "error"
+      });
+      return phaseFailed(
+        state,
+        `cannot resolve new VM ${newVmId} IP; restore will retry next tick`,
+        false
+      );
+    }
+    try {
+      await deps.restoreBusinessData({ businessId, vpsHost: newVmIp });
+    } catch (err) {
+      // Restore cannot be confirmed: leave the old VM running and do NOT
+      // touch its auto-renew. The migration stays in the restore phase
+      // (job running, not failed) so the watchdog retries, and the owner
+      // gets one actionable decision email.
+      let emailSent = state.decisionEmailSent;
+      if (!emailSent) emailSent = await sendOwnerDecisionEmail();
+      state = {
+        ...state,
+        restoreError: errMsg(err),
+        restoreFailedAt: new Date(nowMs()).toISOString(),
+        decisionEmailSent: emailSent
+      };
+      const detail =
+        `restore failed: ${errMsg(err)}: tarball safe at ${state.backupPath ?? "the recorded backup"}; ` +
+        "the account already points at the new box, which does not have this data; " +
+        "old box left running + renewing (it still has the live data)";
+      await recordMigrationPhase(record, {
+        businessId,
+        row: "migration_restore",
+        state,
+        message: detail,
+        status: "error"
+      });
+      await notify("failed", `${detail} Owner emailed for a decision; will retry next tick.`);
+      return phaseFailed(state, detail, false);
+    }
+    state = { ...state, restoreError: null, restoreFailedAt: null };
+    await recordMigrationPhase(record, {
+      businessId,
+      row: "migration_restore",
+      state,
+      message: `data restored onto new srv${newVmId}`,
+      status: "success"
+    });
+    return phaseOk(state, `data restored onto new srv${newVmId}`);
+  }
+
+  async function phaseVerify(): Promise<PhaseResult> {
+    const newVmId = state.newVmId;
+    if (newVmId == null) {
+      const detail = "verify called with no new VM recorded; aborting";
+      await notify("failed", detail);
+      return phaseFailed(state, detail, true);
+    }
+    const newVmIp = await resolveVmIp(newVmId);
+    if (!newVmIp) {
+      await recordMigrationPhase(record, {
+        businessId,
+        row: "migration_verify",
+        state,
+        message: `cannot resolve new VM ${newVmId} IP; verify will retry next tick`,
+        status: "error"
+      });
+      return phaseFailed(
+        state,
+        `cannot resolve new VM ${newVmId} IP; verify will retry next tick`,
+        false
+      );
+    }
+    // The new box must be serving before anything about the old box
+    // changes: the recovery probe confirms deploy-completeness via the
+    // progress row, the on-box exit file, or docker ps.
+    const probed = await recoverProbe();
+    if (!probed || Number.parseInt(probed.vpsId, 10) !== newVmId) {
+      const detail =
+        `verify failed: new srv${newVmId} did not confirm serving; ` +
+        "old box left running + renewing; will retry next tick";
+      await recordMigrationPhase(record, {
+        businessId,
+        row: "migration_verify",
+        state,
+        message: detail,
+        status: "error"
+      });
+      await notify("failed", detail);
+      return phaseFailed(state, detail, false);
+    }
+    await recordMigrationPhase(record, {
+      businessId,
+      row: "migration_verify",
+      state,
+      message: `new srv${newVmId} confirmed serving`,
+      status: "success"
+    });
+    return phaseOk(state, `new srv${newVmId} confirmed serving`);
+  }
+
+  async function phaseCutover(): Promise<PhaseResult> {
+    const newVmId = state.newVmId;
+    if (newVmId == null || oldVmId === null) {
+      const detail = "cutover called with no new or old VM recorded; aborting";
+      await notify("failed", detail);
+      return phaseFailed(state, detail, true);
+    }
+    const newVmIp = await resolveVmIp(newVmId);
+    if (!newVmIp) {
+      await recordMigrationPhase(record, {
+        businessId,
+        row: "migration_cutover",
+        state,
+        message: `cannot resolve new VM ${newVmId} IP; cutover will retry next tick`,
+        status: "error"
+      });
+      return phaseFailed(
+        state,
+        `cannot resolve new VM ${newVmId} IP; cutover will retry next tick`,
+        false
+      );
+    }
+
+    let newBillingId: string | null = state.newBillingId;
+    if (!newBillingId) {
+      try {
+        const vm = await readVirtualMachine(deps.hostinger, newVmId, vmLookupRetryDelaysMs);
+        if (typeof vm.subscription_id === "string" && vm.subscription_id.length > 0) {
+          newBillingId = vm.subscription_id;
+        }
+      } catch {
+        /* fall through to the billing-list lookup */
+      }
+    }
+    if (!newBillingId) {
+      try {
+        const subs = await deps.hostinger.listBillingSubscriptions();
+        newBillingId = subs.find((s) => s.resource_id === String(newVmId))?.id ?? null;
+      } catch {
+        /* handled below: cutover repoints only when it has an id */
+      }
+    }
+    state = { ...state, newBillingId };
+
+    // Billing repoint. A failure here blocks completion: the new box is
+    // serving, the old box is still running and renewing, and the next
+    // tick retries the same idempotent write.
+    let billingRepointed = !activeSub;
+    if (activeSub && newBillingId) {
+      try {
+        await deps.updateSubscription(activeSub.id, {
+          hostinger_billing_subscription_id: newBillingId
+        });
+        billingRepointed = true;
+      } catch (err) {
+        logger.error("term-renewal sweep: billing repoint failed", { businessId, error: errMsg(err) });
+      }
+    }
+    if (!billingRepointed) {
+      const detail =
+        `cutover done (new srv${newVmId} serving) but billing repoint failed: ` +
+        "old box left RUNNING + RENEWING. Will retry next tick.";
+      await recordMigrationPhase(record, {
+        businessId,
+        row: "migration_cutover",
+        state,
+        message: detail,
+        status: "error"
+      });
+      await notify("failed", detail);
+      return phaseFailed(state, detail, false);
+    }
+
+    let oldVmStopped = false;
+    try {
+      await deps.hostinger.stopVirtualMachine(oldVmId);
+      oldVmStopped = true;
+    } catch (err) {
+      logger.warn("term-renewal sweep: old VM stop failed", { businessId, oldVmId, error: errMsg(err) });
+    }
+
+    // The old subscription's auto-renew comes off only now that the new
+    // box is serving (verify passed). A failure blocks completion: leaving
+    // two auto-renewing subscriptions for one tenant is the exact state
+    // the billing-posture cron flags, so the migration retries instead of
+    // completing past it.
+    let oldBillingHandling = "billing-id-unknown-still-renewing";
+    if (oldBillingId) {
+      try {
+        await deps.hostinger.disableBillingAutoRenewal(oldBillingId);
+        oldBillingHandling = "auto-renew-disabled";
+      } catch (err) {
+        const detail =
+          `cutover blocked: disabling auto-renew on old subscription ${oldBillingId} failed: ${errMsg(err)}; ` +
+          "old box left RUNNING + RENEWING. Will retry next tick.";
+        logger.error("term-renewal sweep: old billing auto-renew disable failed", {
+          businessId,
+          oldBillingId,
+          error: errMsg(err)
+        });
+        await recordMigrationPhase(record, {
+          businessId,
+          row: "migration_cutover",
+          state,
+          message: detail,
+          status: "error"
+        });
+        await notify("failed", detail);
+        return phaseFailed(state, detail, false);
+      }
+    }
+
+    // The tenant is off this box now, so its key row must stop counting as
+    // active: fleet sweeps iterate every unrotated row and would keep SSHing
+    // into it. Deliberately after the backup + restore above, which read the OLD
+    // box's key, and before the pool release below, so a pooled box never
+    // carries an active key belonging to its previous tenant (adoptVpsForBusiness
+    // mints a fresh keypair when it finds none, which is the same path a
+    // never-adopted pooled box takes). Non-fatal: a stale row is bookkeeping
+    // noise, not a reason to fail a good cutover.
+    /* c8 ignore next -- production default; tests inject */
+    const retireKeys = deps.retireVpsSshKeysForVps ?? retireVpsSshKeysForVps;
+    try {
+      const retired = await retireKeys(String(oldVmId));
+      logger.info("hardware migration: retired old box key rows", {
+        businessId,
+        requestedBy,
+        oldVmId,
+        retired
+      });
+    } catch (err) {
+      logger.warn("hardware migration: old key-row retire failed (stale row left active)", {
+        businessId,
+        requestedBy,
+        oldVmId,
         error: errMsg(err)
       });
     }
-  }
 
-  // The tenant is off this box now, so its key row must stop counting as
-  // active: fleet sweeps iterate every unrotated row and would keep SSHing
-  // into it. Deliberately after the backup + restore above, which read the OLD
-  // box's key, and before the pool release below, so a pooled box never
-  // carries an active key belonging to its previous tenant (adoptVpsForBusiness
-  // mints a fresh keypair when it finds none, which is the same path a
-  // never-adopted pooled box takes). Non-fatal: a stale row is bookkeeping
-  // noise, not a reason to fail a good cutover.
-  /* c8 ignore next -- production default; tests inject */
-  const retireKeys = deps.retireVpsSshKeysForVps ?? retireVpsSshKeysForVps;
-  try {
-    const retired = await retireKeys(String(oldVmId));
-    logger.info("hardware migration: retired old box key rows", {
-      businessId,
-      requestedBy,
-      oldVmId,
-      retired
-    });
-  } catch (err) {
-    logger.warn("hardware migration: old key-row retire failed (stale row left active)", {
-      businessId,
-      requestedBy,
-      oldVmId,
-      error: errMsg(err)
-    });
-  }
-
-  let releasedPlan: VpsSize = vpsSize;
-  try {
-    const oldVm = await readVirtualMachine(deps.hostinger, oldVmId, vmLookupRetryDelaysMs);
-    releasedPlan = vpsSizeFromHostingerPlan(oldVm.plan) ?? vpsSize;
-  } catch (err) {
-    logger.warn("term-renewal sweep: released-box plan lookup failed", {
-      businessId,
-      oldVmId,
-      error: errMsg(err)
-    });
-  }
-
-  let pooled = false;
-  let neverRenewMarked = false;
-  try {
-    await deps.releaseVpsToPool({
-      vmId: oldVmId,
-      plan: releasedPlan,
-      hostingerBillingSubscriptionId: oldBillingId,
-      // Stamp the paid-through now rather than waiting for the daily
-      // billing-posture cron to backfill it. claimAvailableVps treats a null
-      // expiry as "unknown runway" and will hand the box to a new signup, so
-      // a box pooled and claimed the same day would skip the 72h runway floor.
-      expiresAt: input.paidThroughAt,
-      notes: `${requestedBy} of business ${businessId}; auto-renew off, never_renew`
-    });
-    pooled = true;
-  } catch (err) {
-    logger.error("term-renewal sweep: pool return failed", {
-      businessId,
-      oldVmId,
-      error: errMsg(err)
-    });
-  }
-  if (pooled) {
+    let releasedPlan: VpsSize = vpsSize;
     try {
-      await deps.markVpsNeverRenew(oldVmId);
-      neverRenewMarked = true;
+      const oldVm = await readVirtualMachine(deps.hostinger, oldVmId, vmLookupRetryDelaysMs);
+      releasedPlan = vpsSizeFromHostingerPlan(oldVm.plan) ?? vpsSize;
     } catch (err) {
-      logger.error("term-renewal sweep: never_renew mark failed", {
+      logger.warn("term-renewal sweep: released-box plan lookup failed", {
         businessId,
         oldVmId,
         error: errMsg(err)
       });
     }
-  }
 
-  if (!pooled || !neverRenewMarked) {
+    // Pool + never_renew also block completion: a cutover that cannot
+    // retire the old box must retry instead of leaving it adoptable and
+    // renewing.
+    let pooled = false;
+    let neverRenewMarked = false;
+    try {
+      // Stamp the paid-through now rather than waiting for the daily
+      // billing-posture cron to backfill it. claimAvailableVps treats a null
+      // expiry as "unknown runway" and will hand the box to a new signup, so
+      // a box pooled and claimed the same day would skip the 72h runway floor.
+      // The persisted stamp wins: a watchdog cutover resumes long after
+      // the sweep computed the stamp, so it must come from the persisted
+      // state rather than the caller's input. The live billing-list lookup
+      // below stays as the fallback.
+      let expiresAt: string | null = state.paidThroughAt ?? input.paidThroughAt;
+      if (!expiresAt && oldBillingId) {
+        try {
+          const subs = await deps.hostinger.listBillingSubscriptions();
+          const oldSub = subs.find((s) => s.id === oldBillingId);
+          expiresAt = oldSub ? paidThroughFromBillingSub(oldSub) : null;
+        } catch {
+          /* best-effort stamp; the posture cron backfills it */
+        }
+      }
+      await deps.releaseVpsToPool({
+        vmId: oldVmId,
+        plan: releasedPlan,
+        hostingerBillingSubscriptionId: oldBillingId,
+        expiresAt,
+        notes: `${requestedBy} of business ${businessId}; auto-renew off, never_renew`
+      });
+      pooled = true;
+    } catch (err) {
+      logger.error("term-renewal sweep: pool return failed", {
+        businessId,
+        oldVmId,
+        error: errMsg(err)
+      });
+    }
+    if (pooled) {
+      try {
+        await deps.markVpsNeverRenew(oldVmId);
+        neverRenewMarked = true;
+      } catch (err) {
+        logger.error("term-renewal sweep: never_renew mark failed", {
+          businessId,
+          oldVmId,
+          error: errMsg(err)
+        });
+      }
+    }
+    if (!pooled || !neverRenewMarked) {
+      const detail =
+        `cutover done (new srv${newVmId} serving) but old-box bookkeeping failed: ` +
+        `pooled=${pooled}, never_renew=${neverRenewMarked}. ` +
+        "Will retry next tick.";
+      await recordMigrationPhase(record, {
+        businessId,
+        row: "migration_cutover",
+        state,
+        message: detail,
+        status: "error"
+      });
+      await notify("failed", detail);
+      return phaseFailed(state, detail, false);
+    }
+
+    const followUpParts: string[] = [];
+    if (!oldVmStopped) {
+      followUpParts.push(`old srv${oldVmId} stop failed (may still be running)`);
+    }
+    if (oldBillingHandling === "billing-id-unknown-still-renewing") {
+      followUpParts.push(
+        `old subscription (${oldBillingId ?? "id unknown"}) may still be renewing`
+      );
+    }
+    const followUp = followUpParts.length > 0 ? ` FOLLOW-UP: ${followUpParts.join("; ")}.` : "";
+
     const detail =
-      `cutover done (new srv${newVmId} serving) but old-box bookkeeping failed: ` +
-      `pooled=${pooled}, never_renew=${neverRenewMarked}. ` +
-      `Mark vps_inventory.never_renew=true for srv${oldVmId} manually before the next adopt.`;
-    await notify("failed", detail);
-    await markMigrationJobFailed(deps, businessId, detail);
-    return { ok: false, detail };
-  }
-
-  const followUpParts: string[] = [];
-  if (!oldVmStopped) {
-    followUpParts.push(`old srv${oldVmId} stop failed (may still be running)`);
-  }
-  if (
-    oldBillingHandling === "auto-renew-disable-FAILED" ||
-    oldBillingHandling === "billing-id-unknown-still-renewing"
-  ) {
-    followUpParts.push(
-      `old subscription (${oldBillingId ?? "id unknown"}) may still be renewing`
-    );
-  }
-  const followUp = followUpParts.length > 0 ? ` FOLLOW-UP: ${followUpParts.join("; ")}.` : "";
-
-  const detail =
-    `New box: srv${newVmId} (${newVmIp}). Old srv${oldVmId}: ` +
-    `stopped=${oldVmStopped}, billing=${oldBillingHandling}, pooled with never_renew.${followUp} ` +
-    `Backup: ${backupPath}.`;
-  await notify("completed", detail);
-
-  /* c8 ignore next -- production ledger default; tests inject */
-  const markOutcome = deps.markProvisioningJobOutcome ?? markProvisioningJobOutcome;
-  await markOutcome(businessId, "succeeded").catch((err: unknown) => {
-    logger.warn("term-renewal sweep: markProvisioningJobOutcome(succeeded) failed", {
+      `New box: srv${newVmId} (${newVmIp}). Old srv${oldVmId}: ` +
+      `stopped=${oldVmStopped}, billing=${oldBillingHandling}, pooled with never_renew.${followUp} ` +
+      `Backup: ${state.backupPath ?? "unknown (resumed migration)"}.`;
+    await recordMigrationPhase(record, {
       businessId,
-      error: err instanceof Error ? err.message : String(err)
+      row: "migration_complete",
+      state,
+      message: detail,
+      status: "success"
     });
-  });
+    await notify("completed", detail);
 
-  logger.info("hardware migration complete", {
-    businessId,
-    purpose: input.purpose,
-    requestedBy,
-    vpsSize,
-    oldVmId,
-    newVmId,
-    hostingerTerm: input.hostingerTerm,
-    oldBillingHandling,
-    oldVmStopped,
-    neverRenewMarked
-  });
+    /* c8 ignore next -- production ledger default; tests inject */
+    const markOutcome = deps.markProvisioningJobOutcome ?? markProvisioningJobOutcome;
+    await markOutcome(businessId, "succeeded").catch((err: unknown) => {
+      logger.warn("term-renewal sweep: markProvisioningJobOutcome(succeeded) failed", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    });
 
-  return { ok: true, detail };
+    logger.info("hardware migration complete", {
+      businessId,
+      purpose: input.purpose,
+      requestedBy,
+      vpsSize,
+      oldVmId,
+      newVmId,
+      hostingerTerm: input.hostingerTerm,
+      oldBillingHandling,
+      oldVmStopped,
+      neverRenewMarked
+    });
+
+    return { ok: true, terminal: true, detail, state };
+  }
+
+  // The phase driver: run each phase in order from the first incomplete
+  // one, renewing the lease before each. Chunked mode stops after one
+  // completed phase so each invocation stays well under the Vercel cap;
+  // the watchdog's next tick runs the following phase. The loop only exits
+  // via the cutover break below (a completed migration) or an early return
+  // (a failed phase, a held lock, or a chunked yield).
+  const ORDER: Exclude<MigrationPhase, "complete">[] = ["deploy", "restore", "verify", "cutover"];
+  const runPhase = async (phase: Exclude<MigrationPhase, "complete">): Promise<PhaseResult> => {
+    switch (phase) {
+      case "deploy":
+        return phaseDeploy();
+      case "restore":
+        return phaseRestore();
+      case "verify":
+        return phaseVerify();
+      case "cutover":
+        return phaseCutover();
+    }
+  };
+
+  let phase: Exclude<MigrationPhase, "complete"> = startPhase;
+  let lastDetail = "migration already complete";
+  while (true) {
+    const lockHeld = await renewLock();
+    if (!lockHeld) {
+      return {
+        ok: false,
+        terminal: false,
+        detail: "migration lock held by another run; will retry next tick"
+      };
+    }
+    const res = await runPhase(phase);
+    state = res.state;
+    if (!res.ok) {
+      return { ok: false, terminal: res.terminal, detail: res.detail };
+    }
+    lastDetail = res.detail;
+    if (phase === "cutover") break;
+    if (opts.chunked) {
+      const next = ORDER[ORDER.indexOf(phase) + 1]!;
+      return {
+        ok: false,
+        terminal: false,
+        detail: `migration_${phase} complete; ${next} resumes on the next tick`,
+        phaseCompleted: phase
+      };
+    }
+    phase = ORDER[ORDER.indexOf(phase) + 1]!;
+  }
+  return { ok: true, terminal: true, detail: lastDetail };
+}
+
+/**
+ * Production default for the owner decision email: the actionable message
+ * the owner gets when a restore cannot be confirmed. Best-effort by
+ * design: an email failure never fails the migration itself.
+ */
+async function defaultSendOwnerDecisionEmail(input: {
+  businessId: string;
+  businessName: string;
+  ownerEmail: string;
+  subject: string;
+  text: string;
+}): Promise<void> {
+  const apiKey = process.env.RESEND_API_KEY ?? "";
+  if (!apiKey) {
+    logger.warn("term-renewal sweep: owner decision email skipped (no RESEND_API_KEY)", {
+      businessId: input.businessId
+    });
+    return;
+  }
+  await sendOwnerEmail(apiKey, input.ownerEmail, input.subject, { text: input.text });
 }

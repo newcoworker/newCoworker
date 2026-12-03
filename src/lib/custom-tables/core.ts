@@ -19,6 +19,7 @@
  * a column or a status by writing one.
  */
 import { z } from "zod";
+import { trimEdgeChars } from "../../../supabase/functions/_shared/text_trim";
 import {
   CUSTOM_TABLE_FIELD_TYPES,
   CUSTOM_TABLE_ICONS,
@@ -58,11 +59,10 @@ import {
  */
 export function slugifyFieldId(label: string, taken: readonly string[] = []): string {
   const base =
-    label
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "_")
-      .replace(/^_+|_+$/g, "")
-      .slice(0, 36) || `field_${taken.length + 1}`;
+    trimEdgeChars(
+      label.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
+      "_"
+    ).slice(0, 36) || `field_${taken.length + 1}`;
   if (!taken.includes(base)) return base;
   for (let n = 2; ; n += 1) {
     const candidate = `${base.slice(0, 36 - String(n).length - 1)}_${n}`;

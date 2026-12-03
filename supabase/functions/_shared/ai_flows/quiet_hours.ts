@@ -114,6 +114,27 @@ export function inDailyWindow(minutesOfDay: number, startMin: number, endMin: nu
 }
 
 /**
+ * Do two daily windows [start, end) overlap? Supports windows that cross
+ * midnight (start > end, e.g. 22:00 to 06:00). A zero-length window
+ * (start === end) overlaps nothing. Windows that only touch at a boundary
+ * (e.g. 20:00-09:00 against 09:00-20:00) do not overlap: the shared
+ * instant belongs to neither window.
+ */
+export function dailyWindowsOverlap(
+  aStartMin: number,
+  aEndMin: number,
+  bStartMin: number,
+  bEndMin: number
+): boolean {
+  if (aStartMin === aEndMin || bStartMin === bEndMin) return false;
+  const a =
+    aStartMin < aEndMin ? [[aStartMin, aEndMin]] : [[aStartMin, 1440], [0, aEndMin]];
+  const b =
+    bStartMin < bEndMin ? [[bStartMin, bEndMin]] : [[bStartMin, 1440], [0, bEndMin]];
+  return a.some(([s1, e1]) => b.some(([s2, e2]) => s1 < e2 && s2 < e1));
+}
+
+/**
  * The next instant (>= now) whose local wall-clock time in `timeZone` is
  * `targetMinutes` since midnight, with seconds zeroed. Returns null on invalid
  * zone. Minute-delta arithmetic is exact for fixed-offset zones (Phoenix has
@@ -416,6 +437,189 @@ export function timeWindowDecisionMultiZone(
  * `rand` is injected for tests; defaults to Math.random. Non-positive
  * maxJitterMs returns the instant unchanged.
  */
+/**
+ * Platform default first-touch window: 9 AM to 8 PM lead local time.
+ *
+ * The first outbound text / first outbound AI call of a run holds to 9 AM
+ * when the lead's local time is before 9 AM or after 8 PM, unless the step
+ * carries a window of its own: a step window fully inside 9-8 governs on
+ * its own, and a step window with no overlap with 9-8 governs on its own
+ * too (the tenant's evening or overnight window is the only time the lead
+ * may be reached). A step window that overlaps 9-8 is narrowed to the
+ * intersection for the first touch only, resuming at the later open, so
+ * the two windows never disagree about when the run may proceed. Owner
+ * and staff alerts are exempt by construction (they are not
+ * send_sms/place_ai_call steps). The 9-8 default is read in the lead's
+ * resolved clock (contact, then location, then business); the step window
+ * is read in its own zone (the zone its own gate uses, e.g. the zone
+ * typed into the step's quietHours, or the contact zone for a callWindow
+ * under the Nov 23 rule), and the two are compared by instant, so a
+ * window authored in the business zone with a lead in another zone cannot
+ * ping-pong the run between the gates. Area-code inference is not
+ * built on main yet (see #2307), so a lead known only by area code falls
+ * back to the business zone.
+ *
+ * Fails open like the rest of this module: an unresolvable zone, or a
+ * malformed step window, lets the send proceed (the step's own gate still
+ * applies).
+ */
+export const FIRST_TOUCH_WINDOW_START = "09:00";
+export const FIRST_TOUCH_WINDOW_END = "20:00";
+export const FIRST_TOUCH_WINDOW_START_MIN = 9 * 60;
+export const FIRST_TOUCH_WINDOW_END_MIN = 20 * 60;
+export const FIRST_TOUCH_DEFER_REASON = "first_touch_window";
+
+/**
+ * A step's own allowed window as HH:MM bounds: send_sms quietHours as
+ * [resumeAt, noSendAfter], place_ai_call callWindow as [start, end].
+ */
+export type FirstTouchStepWindow = { start: string; end: string };
+
+/**
+ * The step window's bounds as lead-zone wall-clock minutes, for the
+ * relationship check against the 9-8 default. Same zone: the bounds
+ * themselves. Different zones: the wall-clock minutes the step window's
+ * next span opens/closes at in the lead zone, so a window authored in
+ * the business zone classifies against the lead's 9-8 by instant, not by
+ * wall-clock coincidence (a 20:30-22:00 Phoenix window is 22:30-00:00
+ * Eastern, disjoint from 9-8 Eastern either way, but its resume must be
+ * computed in Phoenix, not Eastern). Returns null when a zone is
+ * unresolvable. The conversion characterizes the daily pattern, not one
+ * span: the offset between two zones is constant within a day except
+ * across a DST jump, where the module already tolerates within-an-hour
+ * imprecision.
+ */
+function stepWindowInLeadMinutes(
+  nowMs: number,
+  stepZone: string,
+  leadZone: string,
+  stepStart: number,
+  stepEnd: number
+): [number, number] | null {
+  if (stepZone === leadZone) return [stepStart, stepEnd];
+  const openMs = nextTimeOfDayMs(nowMs, stepZone, stepStart);
+  if (openMs === null) return null;
+  const closeMs = nextTimeOfDayMs(openMs, stepZone, stepEnd);
+  /* c8 ignore next -- openMs succeeded, so the same zone cannot fail for the close */
+  if (closeMs === null) return null;
+  const openClock = zonedClock(openMs, leadZone);
+  if (!openClock) return null;
+  const closeClock = zonedClock(closeMs, leadZone);
+  /* c8 ignore next -- openClock succeeded, so the same zone cannot fail for the close */
+  if (!closeClock) return null;
+  return [openClock.minutesOfDay, closeClock.minutesOfDay];
+}
+
+/**
+ * The first-touch window for a run's first outbound text / call, given the
+ * step's own allowed window (send_sms quietHours as [resumeAt,
+ * noSendAfter], place_ai_call callWindow as [start, end]).
+ *
+ * - No step window, or a malformed / zero-length one: the 9-8 default
+ *   governs (fails open like the rest of this module).
+ * - A step window fully inside 9-8 governs on its own: the decision is
+ *   allowed and the step's own gate defers per its window.
+ * - A step window with no overlap with 9-8 governs on its own: allowed
+ *   inside it, and outside it the run resumes at the step window's open,
+ *   not 9 AM. Without this a disjoint window (e.g. 8:30-10 PM, or an
+ *   overnight 10 PM-6 AM window) loops forever: at the step's open the
+ *   default parks to 9 AM, at 9 AM the step parks to its own open, and at
+ *   that open the default parks to 9 AM again.
+ * - A step window that overlaps 9-8 is narrowed to the intersection: the
+ *   default decides, and the resume is the later open.
+ *
+ * The step window is read in its own zone (`stepWindowZone`: the zone its
+ * own gate uses, e.g. the zone typed into the step's quietHours, or the
+ * contact zone for a callWindow under the Nov 23 rule), while the 9-8
+ * default is read in the lead zone (`timeZone`). The relationship to 9-8
+ * is compared by instant, and every resume is computed in the zone that
+ * owns the window it resumes to. Without this a window like 20:30-22:00
+ * America/Phoenix with a lead in Eastern ping-pongs: the first-touch
+ * gate reads the window in Eastern and parks the run to 8:30 PM
+ * Eastern, where the step's own gate (Phoenix) parks it back to 8:30 PM
+ * Phoenix, forever. When `stepWindowZone` is absent it defaults to the
+ * lead zone (the old single-zone callers).
+ *
+ * Bounded check: the decision must never return a resume time that the
+ * step's own window would immediately push back. When the default resume
+ * (9 AM) falls outside the step window, the decision falls through to the
+ * step window and resumes at its next open after 9 AM. That makes two
+ * consecutive first-touch defers on the same run impossible by
+ * construction: every resume lands when both windows are open, so the
+ * next attempt sends instead of deferring again.
+ */
+export function firstTouchWindowDecision(
+  nowMs: number,
+  timeZone: string,
+  stepWindow?: FirstTouchStepWindow | null,
+  stepWindowZone?: string | null
+): TimeWindowDecision {
+  let stepStart: number | null = null;
+  let stepEnd: number | null = null;
+  // The zone the step window is read in: the zone its own gate uses.
+  const zone = stepWindowZone ?? timeZone;
+  if (stepWindow) {
+    stepStart = parseHHMM(stepWindow.start);
+    stepEnd = parseHHMM(stepWindow.end);
+    if (stepStart !== null && stepEnd !== null && stepStart !== stepEnd) {
+      // Relationship to 9-8, compared by instant: the step window's
+      // bounds as lead-zone wall-clock minutes.
+      const rel = stepWindowInLeadMinutes(nowMs, zone, timeZone, stepStart, stepEnd);
+      if (rel === null) return { allowed: true };
+      const [relStart, relEnd] = rel;
+      // A stricter window (fully inside 9-8) governs on its own; the default
+      // does not apply.
+      if (
+        relStart < relEnd &&
+        relStart >= FIRST_TOUCH_WINDOW_START_MIN &&
+        relEnd <= FIRST_TOUCH_WINDOW_END_MIN
+      ) {
+        return { allowed: true };
+      }
+      // A window with no overlap with 9-8 governs on its own: inside it the
+      // send proceeds, outside it the run resumes at the step window's open.
+      if (
+        !dailyWindowsOverlap(
+          relStart,
+          relEnd,
+          FIRST_TOUCH_WINDOW_START_MIN,
+          FIRST_TOUCH_WINDOW_END_MIN
+        )
+      ) {
+        return timeWindowDecision(nowMs, {
+          timezone: zone,
+          start: stepWindow.start,
+          end: stepWindow.end
+        });
+      }
+    }
+  }
+  const decision = timeWindowDecision(nowMs, {
+    timezone: timeZone,
+    start: FIRST_TOUCH_WINDOW_START,
+    end: FIRST_TOUCH_WINDOW_END
+  });
+  // Bounded check: never return a resume the step's own window would
+  // immediately push back. When the default resume falls outside the step
+  // window, fall through to the step window and resume at its next open
+  // after the default resume. The step window is read in its own zone.
+  if (
+    !decision.allowed &&
+    stepWindow &&
+    stepStart !== null &&
+    stepEnd !== null &&
+    stepStart !== stepEnd
+  ) {
+    const stepAtResume = timeWindowDecision(decision.resumeAtMs, {
+      timezone: zone,
+      start: stepWindow.start,
+      end: stepWindow.end
+    });
+    if (!stepAtResume.allowed) return stepAtResume;
+  }
+  return decision;
+}
+
 export function applyResumeJitter(
   resumeAtMs: number,
   maxJitterMs: number,

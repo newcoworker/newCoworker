@@ -44,8 +44,10 @@ import {
   type BroadcastMemberRow
 } from "./team_broadcast.ts";
 import {
+  attachMemberClocks,
   filterRosterByAvailability,
   localClock,
+  memberOffIds,
   type LocalClock
 } from "./ai_flows/engine.ts";
 import {
@@ -266,6 +268,72 @@ export async function resolveContactOwnerTarget(
   return verdict;
 }
 
+export type AssignedAgentMember = {
+  /** ai_flow_team_members.id of the contact's owning employee. */
+  memberId: string;
+  name: string;
+  phone: string;
+};
+
+/**
+ * The dialed contact's assigned agent for `reachTeammate.
+ * reachAssignedAgentFirst`: the owned rung of the contact-owner ladder
+ * (contact by alias-aware phone, then `owner_employee_id`, then an ACTIVE
+ * roster row with a phone), WITHOUT the alert fallbacks. Null when there is
+ * no contact row, no owner, the owner left the roster, or the owner has no
+ * phone: a reach ladder with no owner simply rings the authored refs.
+ *
+ * Never throws: a lookup failure is a no-op, never a dropped call. The
+ * caller (the place_ai_call worker step) treats null as "ladder unchanged".
+ */
+export async function resolveAssignedAgentMember(
+  supabase: AnyClient,
+  businessId: string,
+  contactE164: string | null | undefined
+): Promise<AssignedAgentMember | null> {
+  const phone = normalizeE164((contactE164 ?? "").trim() || undefined);
+  if (!phone) return null;
+  try {
+    const { data: contactData, error: contactErr } = await supabase
+      .from("contacts")
+      .select("id, owner_employee_id")
+      .eq("business_id", businessId)
+      .or(`customer_e164.eq.${phone},alias_e164s.cs.{${phone}}`)
+      .maybeSingle();
+    if (contactErr) {
+      console.error("contact_owner_target: assigned agent contact lookup", contactErr);
+      return null;
+    }
+    const ownerId = (
+      contactData as { owner_employee_id?: string | null } | null
+    )?.owner_employee_id;
+    if (!ownerId) return null;
+    const { data: memberData, error: memberErr } = await supabase
+      .from("ai_flow_team_members")
+      .select("id, name, phone_e164, active")
+      .eq("business_id", businessId)
+      .eq("id", ownerId)
+      .maybeSingle();
+    if (memberErr) {
+      console.error("contact_owner_target: assigned agent member lookup", memberErr);
+      return null;
+    }
+    const member = memberData as {
+      id?: string;
+      name?: string | null;
+      phone_e164?: string | null;
+      active?: boolean;
+    } | null;
+    if (!member?.id || member.active !== true) return null;
+    const memberPhone = (member.phone_e164 ?? "").trim();
+    if (!memberPhone) return null;
+    return { memberId: member.id, name: (member.name ?? "").trim(), phone: memberPhone };
+  } catch (e) {
+    console.error("contact_owner_target: assigned agent lookup", e);
+    return null;
+  }
+}
+
 /**
  * The ACTIVE roster behind the unowned branch: the solo-owner rung counts
  * it, and `selectBroadcastTeam` narrows it by lead type at the call site.
@@ -278,6 +346,10 @@ export type ActiveRosterRow = BroadcastMemberRow & {
   email?: string | null;
   weekly_schedule?: unknown;
   preferred_windows?: unknown;
+  /** The member's own IANA zone (ai_flow_team_members.timezone). */
+  timezone?: string | null;
+  /** This member's own local clock, attached by `readUnownedAvailability`. */
+  clock?: LocalClock;
 };
 
 async function readActiveRoster(
@@ -288,7 +360,7 @@ async function readActiveRoster(
     const { data, error } = await supabase
       .from("ai_flow_team_members")
       .select(
-        "id, name, phone_e164, email, team_broadcast_enabled, tags, weekly_schedule, preferred_windows"
+        "id, name, phone_e164, email, team_broadcast_enabled, tags, weekly_schedule, preferred_windows, timezone"
       )
       .eq("business_id", businessId)
       .eq("active", true);
@@ -400,8 +472,12 @@ async function resolveVerdict(
       const resolvedTag = provided
         ? provided
         : await inferLeadType(supabase, businessId, identity, contactRow?.pinned_md);
-      const { clock, offIds } = await readUnownedAvailability(supabase, businessId);
-      const team = filterUnownedBroadcastTeam(roster, resolvedTag, offIds, clock);
+      const { clock, offIds, roster: clockedRoster } = await readUnownedAvailability(
+        supabase,
+        businessId,
+        roster
+      );
+      const team = filterUnownedBroadcastTeam(clockedRoster, resolvedTag, offIds, clock);
       return team.length > 0 ? TO_TEAM(team) : verdict;
     }
 
@@ -556,10 +632,17 @@ export async function resolveRotationLeadTag(
  * unit fake client is a queue, and Promise.all would race its cursor.
  * Either lookup failing degrades to UTC / nobody-out, never to silence.
  */
+/**
+ * Business clock plus per-member time off for the unowned broadcast. Each
+ * member's absence is checked against their own local today (team member
+ * zone, then business), and the returned roster carries each member's own
+ * clock so `filterUnownedBroadcastTeam` evaluates schedules in-zone too.
+ */
 async function readUnownedAvailability(
   supabase: AnyClient,
-  businessId: string
-): Promise<{ clock: LocalClock; offIds: Set<string> }> {
+  businessId: string,
+  roster: ActiveRosterRow[]
+): Promise<{ clock: LocalClock; offIds: Set<string>; roster: ActiveRosterRow[] }> {
   const utc = localClock(new Date(), "UTC");
   try {
     const tzRes = await supabase
@@ -571,29 +654,32 @@ async function readUnownedAvailability(
       tzRes.error || tzRes.data == null
         ? null
         : ((tzRes.data as { timezone?: string | null }).timezone ?? null);
-    const clock = localClock(new Date(), tz);
+    const now = new Date();
+    const clock = localClock(now, tz);
+    const clockedRoster = attachMemberClocks(roster, now, tz);
     const offRes = await supabase
       .from("employee_time_off")
       .select("member_id, starts_on, ends_on")
       .eq("business_id", businessId);
-    const offIds = new Set<string>();
-    if (!offRes.error && Array.isArray(offRes.data)) {
-      for (const row of offRes.data as {
-        member_id: string;
-        starts_on: string;
-        ends_on: string;
-      }[]) {
-        if (row.starts_on <= clock.isoDate && row.ends_on >= clock.isoDate) {
-          offIds.add(row.member_id);
-        }
-      }
-    } else if (offRes.error) {
+    if (offRes.error) {
       console.error("contact_owner_target: time-off lookup", offRes.error);
+      return { clock, offIds: new Set(), roster: clockedRoster };
     }
-    return { clock, offIds };
+    const offIds = Array.isArray(offRes.data)
+      ? memberOffIds(
+          offRes.data as {
+            member_id: string;
+            starts_on: string;
+            ends_on: string;
+          }[],
+          clockedRoster,
+          clock
+        )
+      : new Set<string>();
+    return { clock, offIds, roster: clockedRoster };
   } catch (e) {
     console.error("contact_owner_target: availability lookup threw", e);
-    return { clock: utc, offIds: new Set() };
+    return { clock: utc, offIds: new Set(), roster };
   }
 }
 

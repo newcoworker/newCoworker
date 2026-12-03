@@ -15,6 +15,11 @@
  *   tsx debug/rekey-email-contacts-to-phone.ts --tenant "BA Fitness"
  *   tsx debug/rekey-email-contacts-to-phone.ts --tenant <business-uuid> --apply
  *   tsx debug/rekey-email-contacts-to-phone.ts --dry-run
+ *
+ * --apply refuses when the dry-run prediction shows any merges, unless
+ * --allow-merge is passed. --expect <n> aborts before writing when the
+ * candidate count differs from n, so a condition like "same N contacts and
+ * 0 merges" is enforced at write time, not just by whoever runs it.
  */
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
@@ -26,6 +31,11 @@ import { loadEnv } from "./_shared.ts";
 // imported by the unit suite, and a module-scope call would re-read the
 // repo .env and put the live credentials back after tests/setup-env.ts
 // stripped them (see debug/audit-account.ts for the same pattern).
+// The loader is an injectable parameter so the unit suite can pass a
+// no-op: main() must never re-read the repo .env under test, or it would
+// write back every credential the setup stripped (Bugbot mQDo). The CLI
+// entry below calls main() with the default, so production behavior is
+// unchanged.
 
 type Candidate = {
   id: string;
@@ -45,6 +55,35 @@ function arg(name: string): string | null {
   return i >= 0 && process.argv[i + 1] && !process.argv[i + 1]!.startsWith("--")
     ? process.argv[i + 1]!
     : null;
+}
+
+/**
+ * Strict --expect parsing: only "--expect N" and "--expect=N" with digits
+ * only. Any other --expect form is a usage error, exit 2, before any
+ * Supabase connection: the loose arg() helper returned null for a valueless
+ * --expect, for --expect followed by another flag, and for "--expect=5"
+ * (never seen at all), so expect stayed null and the guard was silently
+ * skipped while --apply wrote.
+ */
+function parseExpect(): number | null {
+  for (let i = 0; i < process.argv.length; i++) {
+    const token = process.argv[i]!;
+    if (token === "--expect") {
+      const value = process.argv[i + 1];
+      if (value === undefined || !/^\d+$/.test(value)) {
+        fail("--expect takes a non-negative integer: pass --expect <n> or --expect=<n>.", 2);
+      }
+      return Number(value);
+    }
+    if (token.startsWith("--expect=")) {
+      const value = token.slice("--expect=".length);
+      if (!/^\d+$/.test(value)) {
+        fail("--expect takes a non-negative integer: pass --expect <n> or --expect=<n>.", 2);
+      }
+      return Number(value);
+    }
+  }
+  return null;
 }
 
 function fail(message: string, code = 1): never {
@@ -165,6 +204,31 @@ export function byTenantReport(
   return [...byId.values()].sort((a, b) => b.count - a.count);
 }
 
+export type ApplyGuardOptions = { allowMerge: boolean; expect: number | null };
+
+/**
+ * The pre-write guard for --apply: refuse when the dry-run prediction shows
+ * any merges (unless --allow-merge was passed), and refuse when --expect <n>
+ * does not match the candidate count, so a condition like "same N contacts
+ * and 0 merges" is enforced at write time, not just by whoever runs it.
+ * Returns the refusal message, or null when the write may proceed. Pure, so
+ * the refusal math is unit-testable without a database.
+ */
+export function checkApplyGuard(
+  before: number,
+  byTenant: Array<{ predictedMerge: number }>,
+  opts: ApplyGuardOptions
+): string | null {
+  if (opts.expect !== null && before !== opts.expect) {
+    return `Refusing --apply: --expect ${opts.expect} does not match ${before} candidate(s).`;
+  }
+  const predictedMerges = byTenant.reduce((n, entry) => n + entry.predictedMerge, 0);
+  if (predictedMerges > 0 && !opts.allowMerge) {
+    return `Refusing --apply: ${predictedMerges} merge(s) predicted. Pass --allow-merge to proceed.`;
+  }
+  return null;
+}
+
 /**
  * The phone keys that already exist as contacts for the candidates' phones,
  * as "business_id:phone". A candidate whose phone is in this set would merge
@@ -213,8 +277,8 @@ export async function loadExistingPhoneKeys(
   return keys;
 }
 
-async function main(): Promise<void> {
-  loadEnv();
+export async function main(loadEnvFn: () => void = loadEnv): Promise<void> {
+  loadEnvFn();
   const apply = process.argv.includes("--apply");
   const dryFlag = process.argv.includes("--dry-run");
   if (apply && dryFlag) fail("Pass only one of --dry-run or --apply.", 2);
@@ -222,6 +286,8 @@ async function main(): Promise<void> {
   if (apply && !tenantArg) {
     fail("--apply requires --tenant <uuid or business name>. Refusing a fleet-wide write.", 2);
   }
+  const allowMerge = process.argv.includes("--allow-merge");
+  const expect = parseExpect();
 
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL ?? process.env.SUPABASE_URL ?? "";
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY ?? "";
@@ -231,11 +297,12 @@ async function main(): Promise<void> {
   const tenant = tenantArg ? await resolveTenant(db, tenantArg) : null;
   const before = await loadCandidates(db, tenant?.id ?? null);
   const existingPhoneKeys = await loadExistingPhoneKeys(db, tenant?.id ?? null, before);
+  const tenantReport = byTenantReport(before, existingPhoneKeys);
   const report: Record<string, unknown> = {
     mode: apply ? "apply" : "dry-run",
     tenant: tenant ? { id: tenant.id, name: tenant.name } : "all",
     before: before.length,
-    byTenant: byTenantReport(before, existingPhoneKeys),
+    byTenant: tenantReport,
     sample: sampleOf(before)
   };
 
@@ -243,6 +310,16 @@ async function main(): Promise<void> {
     console.log(JSON.stringify(report, null, 2));
     if (before.length > 0) console.log("\nRe-run with --apply --tenant <name or uuid> to write.");
     return;
+  }
+
+  // Pre-write guard, before any rpc call: refuse on predicted merges unless
+  // --allow-merge, and refuse when --expect does not match the candidate
+  // count. The report is printed first so the operator sees the prediction
+  // behind the refusal.
+  const guard = checkApplyGuard(before.length, tenantReport, { allowMerge, expect });
+  if (guard) {
+    console.log(JSON.stringify(report, null, 2));
+    fail(guard);
   }
 
   let promoted = 0;

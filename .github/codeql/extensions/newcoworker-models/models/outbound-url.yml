@@ -1,0 +1,20 @@
+# Data-flow models for the shared outbound URL guard
+# (src/lib/net/outbound-fetch.ts, added in this PR).
+#
+# Only guardedFetch certifies a URL for the request-forgery (SSRF)
+# query: it parses the URL, resolves it once, vets every answer, and
+# pins the connection itself before fetching. parsePublicUrl alone
+# does not resolve DNS, so a caller that pairs it with a plain fetch
+# could still be tricked by a rebinding hostname; marking its return
+# value safe would hide real alerts. Likewise isBlockedAddress and
+# isBlockedHostname only vet one value at a time and must not suppress
+# alerts on their own. JavaScript model packs are still preview, so
+# the PR's CodeQL run may or may not honor this pack; see the PR body.
+extensions:
+  - addsTo:
+      pack: codeql/javascript-all
+      extensible: barrierModel
+    data:
+      # guardedFetch validates its URL argument itself (parse, resolve
+      # once, vet every answer, pin the connection) before fetching it.
+      - ["file:src/lib/net/outbound-fetch.ts", "Member[guardedFetch].Argument[0]", "request-forgery"]

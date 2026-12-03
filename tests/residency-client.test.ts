@@ -36,6 +36,23 @@ describe("residencyDataBaseUrl", () => {
     expect(residencyDataBaseUrl(BIZ, {})).toBe(`https://data-${BIZ}.newcoworker.com`);
   });
 
+  it("returns the exact tenant URL for a UUID business id", () => {
+    expect(residencyDataBaseUrl("11111111-2222-4333-8444-555555555555", {})).toBe(
+      "https://data-11111111-2222-4333-8444-555555555555.newcoworker.com"
+    );
+  });
+
+  it("returns null for a non-UUID business id instead of templating it into the host", () => {
+    for (const bad of [
+      "evil.example/x#",
+      "a.b",
+      "",
+      "11111111-2222-4333-8444-555555555555\n"
+    ]) {
+      expect(residencyDataBaseUrl(bad, {})).toBeNull();
+    }
+  });
+
   it("coerces blank env values like the tunnel provisioner does", () => {
     expect(
       residencyDataBaseUrl(BIZ, {
@@ -120,6 +137,14 @@ describe("DataApiClient", () => {
     expect(calls[0].url).toContain(`https://data-${BIZ}.`);
     expect(calls[0].url).toContain("/v1/select");
     expect(calls[1].url).toContain("/v1/health");
+  });
+
+  it("throws instead of fetching when the business id is not a UUID (post + health)", async () => {
+    const { fetchImpl, calls } = okFetch({ ok: true, rows: [] });
+    const client = new DataApiClient("evil.example/x#", { token: "t", fetchImpl });
+    await expect(client.select({ table: "contacts" })).rejects.toThrow(/not a UUID/);
+    await expect(client.health()).rejects.toThrow(/not a UUID/);
+    expect(calls).toHaveLength(0);
   });
 
   it("stringifies non-Error fetch rejections (post + health)", async () => {

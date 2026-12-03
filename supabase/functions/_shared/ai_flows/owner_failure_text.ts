@@ -6,6 +6,7 @@
  * Amy's text on Oct 26 2026 (run 9106ac0e) was cut off mid selector:
  * browse_action: click_selector "[data-test="referralsList-row"]:has(...
  */
+import { trimTrailingChars } from "../text_trim.ts";
 
 const STEP_PREFIX =
   /^(?:browse_action|browse_extract|email_extract|doc_extract|send_sms|send_whatsapp|send_email|notify_owner|notify_lead_owner|click_selector|click_text|click_role|fill_selector|run_agent|http_call|route_to_team):\s*/i;
@@ -29,7 +30,7 @@ export function ownerFacingFailureDetail(error: string | null | undefined): stri
  */
 export function aiflowFailureSummary(leadLabel: string, reason: string): string {
   const who = leadLabel.trim() || "a lead";
-  const detail = ownerFacingFailureDetail(reason).replace(/\.+$/, "");
+  const detail = trimTrailingChars(ownerFacingFailureDetail(reason), ".");
   const clause = detail ? `, ${detail}` : "";
   return `An AiFlow stopped while handling ${who}${clause}. Follow up with them yourself and check the flow's run history on your dashboard.`;
 }

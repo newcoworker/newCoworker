@@ -22,6 +22,7 @@ import {
   listMemoryEntities
 } from "./graph-db";
 import { kgSourceTrust, type KgSource } from "./kg-sources";
+import { trimEdgeChars } from "../../../supabase/functions/_shared/text_trim";
 
 export type DeterministicIngestDeps = {
   /** Injectable mode read (tests). */
@@ -493,11 +494,10 @@ export function docRecordExtraction(doc: {
   if (!name) return { entities: [], facts: [] };
   const facts: GraphExtraction["facts"] = [];
   for (const [key, value] of Object.entries(doc.fields)) {
-    const predicate = key
-      .toLowerCase()
-      .replace(/[^a-z0-9_]+/g, "_")
-      .replace(/^_+|_+$/g, "")
-      .slice(0, 60);
+    const predicate = trimEdgeChars(
+      key.toLowerCase().replace(/[^a-z0-9_]+/g, "_"),
+      "_"
+    ).slice(0, 60);
     const cleanedValue = clean(value);
     if (!predicate || !cleanedValue) continue;
     facts.push({ subjectRef: "e1", predicate, objectValue: cleanedValue, sourceIndex: 0 });

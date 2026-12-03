@@ -29,7 +29,7 @@ import { promises as dns } from "node:dns";
 import { GeminiEmptyError, geminiGenerateTextDetailed } from "@/lib/gemini-generate-content";
 import { meterGeminiSpendForBusiness } from "@/lib/billing/ai-spend-meter";
 import { logger } from "@/lib/logger";
-import { isPrivateIpv4, isPrivateIpv6 } from "@/lib/net/ip-classification";
+import { isBlockedAddress, isBlockedHostname } from "../../supabase/functions/_shared/net/outbound_url";
 import { BUSINESS_CONFIG_WEBSITE_MD_MAX_CHARS } from "@/lib/vault/business-config-markdown-limits";
 
 export const WEBSITE_INGEST_MAX_PAGES = 6;
@@ -321,7 +321,9 @@ export async function assertSafeHostname(
   lookup: DnsLookup = dns.lookup
 ): Promise<void> {
   const host = hostname.toLowerCase();
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) {
+  // Hostname check delegates to the shared classifier in
+  // `supabase/functions/_shared/net/outbound_url.ts`.
+  if (isBlockedHostname(host)) {
     throw new Error("private_address");
   }
   // Reject bare IP literals outright, legitimate public sites use hostnames.
@@ -337,16 +339,11 @@ export async function assertSafeHostname(
   }
   if (!addresses.length) throw new Error("dns_failure");
 
-  for (const { address, family } of addresses) {
-    // `isPrivateIpv6` expects a lowercased literal because callers
-    // typically already have one in scope; node's `dns.lookup` does
-    // already return lowercase IPv6, but a custom `lookup` injected
-    // for tests might not, so lowercase defensively.
-    const blocked =
-      family === 4
-        ? isPrivateIpv4(address)
-        : isPrivateIpv6(address.toLowerCase());
-    if (blocked) {
+  for (const { address } of addresses) {
+    // DNS-answer check delegates to the shared classifier (it
+    // lowercases internally, so a custom test lookup returning
+    // uppercase IPv6 is handled).
+    if (isBlockedAddress(address)) {
       throw new Error("private_address");
     }
   }

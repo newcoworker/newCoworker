@@ -53,6 +53,7 @@ import {
   recordWorkerPrecheckTimeout
 } from "../_shared/ai_flows/calendar_circuit.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
+import { rowboatProjectLabel, tenantHostLabel } from "../_shared/tenant_host.ts";
 import {
   resolveFlowEmailScreenshot,
   sendFlowEmailAfterScreenshot,
@@ -108,13 +109,16 @@ import {
   type BroadcastMember,
   type BroadcastMemberRow
 } from "../_shared/team_broadcast.ts";
-import { resolveRotationLeadTag } from "../_shared/contact_owner_target.ts";
+import { resolveAssignedAgentMember, resolveRotationLeadTag } from "../_shared/contact_owner_target.ts";
 import {
   sendOwnerNotifyFallback,
   type OwnerNotifyFallbackReason,
   type OwnerNotifyFallbackResult
 } from "../_shared/owner_notify_fallback.ts";
-import { telnyxSendSms, telnyxSendGroupMms } from "../_shared/telnyx_sms_compliance.ts";
+import {
+  telnyxSendSms,
+  telnyxSendGroupMms
+} from "../_shared/telnyx_sms_compliance.ts";
 import { smsTextUnits, MMS_TEXT_UNITS } from "../_shared/sms_text_units.ts";
 import {
   smsDestinationCountry,
@@ -154,6 +158,8 @@ import {
   extractLeadIdentity,
   extractLinkByText,
   filterRosterByAvailability,
+  attachMemberClocks,
+  memberOffIds,
   flowTriggers,
   groupLeadPhone,
   htmlToText,
@@ -184,6 +190,8 @@ import {
   SHARE_URL_TOKEN,
   emailExtractTransportOutcome,
   planStep,
+  resolveCallWindowZone,
+  resolveOfferWindow,
   resolveRecipientZone,
   stepOverridesFlowTimeWindow,
   type StepAction
@@ -203,12 +211,18 @@ import {
 } from "../_shared/voice_outbound.ts";
 import { rotateReachOrder } from "../_shared/ai_flows/reach_rotation.ts";
 import {
+  prependAssignedAgentToLadder,
+  selectReachStampMemberId,
+  type ReachLadderTarget
+} from "../_shared/ai_flows/reach_assigned_agent.ts";
+import {
   availableHandoffTargets,
   availableSummaryRecipients,
   flowAlertRecipients,
   handoffTargetAvailable,
   loadRosterAvailability
 } from "../_shared/ai_flows/roster_availability.ts";
+import { resolveAssignedAgentCopy } from "../_shared/ai_flows/assigned_agent_copy.ts";
 import {
   isPartnerLeadClaimStep,
   sendClaimByHandAlert
@@ -259,6 +273,12 @@ import {
   readContactRetryState
 } from "../_shared/ai_flows/homelight_contact_retry.ts";
 import { saveLeadOnFirstSight } from "../_shared/ai_flows/lead_contact_sight.ts";
+import {
+  flowHasFollowUpCall,
+  inheritLeadAddressFromPriorRuns,
+  resolveLeadIdentityForInherit,
+  runNeedsLeadAddress
+} from "../_shared/ai_flows/lead_address_inherit.ts";
 import { flowDealsInLeadPhone, ownershipLeadPhone } from "../_shared/ai_flows/claim_owner_gate.ts";
 import {
   applyStandardLeadHeader,
@@ -272,7 +292,11 @@ import {
 import { readStandingAlertFields } from "../_shared/owner_alert_preferences.ts";
 import { prepareOwnerAlertMessage } from "../_shared/owner_alert_call_summary.ts";
 import { guardOwnerFacingAlertText } from "../_shared/owner_alert_text.ts";
-import { resolveContactRef, resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts";
+import {
+  findActiveContactRefStep,
+  resolveContactRef,
+  resolveFromMatchesRefValues
+} from "../_shared/ai_flows/contact_ref.ts";
 import {
   inferContactTimezone,
   leadAddressFromVars,
@@ -317,12 +341,18 @@ import {
   decideFollowUp,
   defaultFirstWeekCadence,
   followUpHumanReplied,
+  followUpLatestReplyNotInterested,
+  isNurtureCadence,
+  nurtureEnteredOnSend,
+  nurturePauseDays,
+  orderNurtureContactRows,
   parseLeadFollowUpCadence,
   pauseOnResponseDays,
   readCadenceState,
   readResponsePauseMs,
   readResponsePauseTrigger,
   responsePauseStartedAtMs,
+  responsePauseStampFromMs,
   responsePauseUntilMs,
   usableEmail,
   usablePhone,
@@ -337,6 +367,10 @@ import {
   DO_NOT_CONTACT_SKIP_REASON,
   isContactDoNotContact
 } from "../_shared/do_not_contact.ts";
+import {
+  isContactPhoneUnreachable,
+  PHONE_UNREACHABLE_SKIP_REASON
+} from "../_shared/phone_unreachable.ts";
 import {
   APPROVAL_OPTION_LABELS,
   approvalSmsInstruction,
@@ -363,8 +397,11 @@ import {
   parseHHMM,
   smsQuietDecision,
   timeWindowDecision,
-  timeWindowDecisionMultiZone
+  timeWindowDecisionMultiZone,
+  FIRST_TOUCH_DEFER_REASON,
+  firstTouchWindowDecision
 } from "../_shared/ai_flows/quiet_hours.ts";
+import { firstTouchGateApplies, isLeadFacingSmsStep, runHasFirstTouch } from "../_shared/ai_flows/first_touch.ts";
 import {
   capacityRetryCountVar,
   capacityRetryPlan
@@ -432,7 +469,13 @@ import {
 } from "../_shared/ai_flows/follow_up_reply.ts";
 import { applyLifecycleStage } from "../_shared/pipelines/lifecycle.ts";
 import { leadSourceLabel } from "../_shared/leads/source_label.ts";
-import { textForLead } from "../_shared/leads/public_lead_source.ts";
+import {
+  canonicalizeExtractedSourceField,
+  LEAD_SOURCE_DISPLAY_NAMES_VAR,
+  overridesFromVars,
+  readLeadSourceDisplayNames,
+  textForLead
+} from "../_shared/leads/public_lead_source.ts";
 import {
   duplicateLeadRunExists,
   flowDedupesLeadRuns,
@@ -499,6 +542,7 @@ import {
 import { parseEtaMinutes } from "../_shared/ai_flows/claim_timeframe.ts";
 import { capturedCallVars, capturedSpoken } from "../_shared/ai_flows/call_capture.ts";
 import { isRunsOnlyRequest } from "../_shared/ai_flows/worker_kick.ts";
+import { isPlausibleEmail } from "../_shared/email_shape.ts";
 import {
   WARM_CALL_PARK_MS,
   alertWarmCallFailed,
@@ -784,6 +828,13 @@ type Scope = {
    * id. Never persisted (buildContext keeps vars/trigger only).
    */
   locationTimezoneCache?: Map<string, string | null>;
+  /**
+   * Flat step indexes whose send_sms step is lead-facing (not an internal
+   * teammate/employee/owner send), computed once per claim from the current
+   * flow definition. The first-touch lookup uses it to count only lead
+   * texts as a first touch. Derived only; buildContext omits it.
+   */
+  leadFacingSmsStepIndexes?: ReadonlySet<number>;
   // Does this flow deal in lead phone numbers anywhere in its DEFINITION?
   // Read once per claim (flowDealsInLeadPhone), because the alternative,
   // asking the variable bag, only becomes true once the extracting step has
@@ -1318,6 +1369,19 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   if (scope.vars.claimed_agent_eta_minutes === undefined) {
     scope.vars.claimed_agent_eta_minutes = "0";
   }
+  // Same rule for the business's lead-source display names: a tenant that
+  // sets one (tenant A: ReferralExchange shows as "Realestateagents.com")
+  // has it seeded into the run vars once, so every render path in the run
+  // reads the same map without its own database read. Only seed when
+  // missing, so a resume keeps the value already persisted into
+  // run.context.vars. A failed read leaves the var unset and the run keeps
+  // the built-in spelling.
+  if (scope.vars[LEAD_SOURCE_DISPLAY_NAMES_VAR] === undefined) {
+    const displayNames = await readLeadSourceDisplayNames(supabase, run.business_id);
+    if (displayNames) {
+      scope.vars[LEAD_SOURCE_DISPLAY_NAMES_VAR] = JSON.stringify(displayNames);
+    }
+  }
   // Same rule for a calendar guest: "none" / "" until a per-guest enqueue
   // wrote this run's attendee, so a phone-vs-email branch stays closed on
   // every other run and a resume keeps the guest already stored.
@@ -1378,6 +1442,48 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // appears mid-run gets it refreshed by its upsert_customer step instead.
   // Persisted via buildContext like every other var, so a park/resume keeps
   // whatever the run has learned.
+  // Follow-up cadence street: a fresh cadence run for a portal lead carries
+  // lead_address "not given" while the intake run for the same lead already
+  // holds the street, so the owner call summary prints no Address line.
+  // Inherit the street from the newest prior run for the same lead, but
+  // only for flows that place calls or run a follow-up cadence, and only
+  // when this run holds no real street yet. A resume never clobbers a
+  // street the run already stored, and a read failure fails open to no
+  // inheritance. Persisted via buildContext like every other var, so the
+  // call briefing, the cadence texts, and the voice-bridge owner summary
+  // (which reads the live run vars at hangup) all see it. The identity is
+  // resolved from vars, the filed contact id, or a contact-event trigger,
+  // and the inherit re-runs mid-claim (see the per-step boundary below)
+  // when extract_text or set_vars first names the lead, so a same-claim
+  // extract_text then r1_call is covered. Never overwrites a real street
+  // already set.
+  // The vars identity the inherit was last attempted with. The mid-claim
+  // re-run below only fires when new identity appears.
+  let lastInheritVarsKey = "";
+  const inheritVarsKey = (): string => {
+    const phone = typeof scope.vars.lead_phone === "string" ? scope.vars.lead_phone : "";
+    const email = typeof scope.vars.lead_email === "string" ? scope.vars.lead_email : "";
+    const contactId =
+      typeof scope.vars.__lead_contact_id === "string" ? scope.vars.__lead_contact_id : "";
+    return `${phone}\n${email}\n${contactId}`;
+  };
+  if (!testMode && flowHasFollowUpCall(def) && runNeedsLeadAddress(scope.vars)) {
+    lastInheritVarsKey = inheritVarsKey();
+    const identity = await resolveLeadIdentityForInherit(
+      supabase,
+      run.business_id,
+      scope.vars,
+      scope.trigger
+    );
+    const inherited = await inheritLeadAddressFromPriorRuns(
+      supabase,
+      run.business_id,
+      run.id,
+      scope.vars,
+      identity
+    );
+    if (inherited) scope.vars.lead_address = inherited;
+  }
   if (scope.vars.contact_language === undefined) {
     const triggerFrom = typeof scope.trigger.from === "string" ? scope.trigger.from : "";
     const groupLead =
@@ -1483,6 +1589,17 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // exactly def.steps, index for index.
   const flat = flattenSteps(def.steps);
 
+  // Flat step indexes whose send_sms step is lead-facing: the first-touch
+  // lookup counts only those as a first touch on the lead, so a done
+  // internal teammate text does not consume the lead's first text.
+  // Computed from the current definition each claim, so a flow edited
+  // while the run waited uses the new layout (same as the resume marker).
+  const leadFacingSmsStepIndexes = new Set<number>();
+  flat.forEach((s, i) => {
+    if (isLeadFacingSmsStep(s.step)) leadFacingSmsStepIndexes.add(i);
+  });
+  scope.leadFacingSmsStepIndexes = leadFacingSmsStepIndexes;
+
   // The booking precheck gate (options.skipIfBooked, default true). A flow
   // that opts out never runs the check and never jumps or suppresses on a
   // booking. A recovery run (skip_if_booked.ts) is exempt too: it replays
@@ -1492,7 +1609,6 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // Flat step indexes this run may send. Null on a normal run (every step
   // may send); on a recovery run, only the listed already_booked steps.
   const recoverySteps = parseRecoveryStepIndexes(scope.vars);
-
   // The flat cursor is only meaningful against the definition it was written
   // for. Every park stamps the step ID it points at (RESUME_STEP_ID_VAR); if
   // the flow was edited while this run waited, relocate to that step in the
@@ -1721,14 +1837,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // read: no such step leaves the zone unset, and the location, then the
   // business clock decides.
   if (!contactPhoneKey()) {
-    const refEntry = flat.find(
-      (e, i) =>
-        i >= resolvedIndex &&
-        e.step.type === "send_sms" &&
-        e.step.toRef?.source === "contact" &&
-        isOnActivePath(e.branchPath, scope.vars)
-    );
-    const ref = refEntry?.step.type === "send_sms" ? refEntry.step.toRef : undefined;
+    const ref = findActiveContactRefStep(flat, resolvedIndex, scope.vars);
     if (ref) {
       try {
         const hit = await resolveContactRef(supabase, run.business_id, ref);
@@ -1833,6 +1942,35 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
           console.error("executeRun contact timezone refresh", e);
         }
       }
+    }
+    // Follow-up cadence street, mid-claim re-run: a run that started with
+    // empty vars (a contact-event trigger carries no vars) only learns the
+    // lead phone or email when extract_text or set_vars runs. When new
+    // identity appears and the run still holds no real street, inherit
+    // again from the newest prior run for that lead. The claim-start call
+    // above is the first attempt; this one covers a same-claim
+    // extract_text then r1_call. Never overwrites a real street.
+    if (
+      !testMode &&
+      flowHasFollowUpCall(def) &&
+      runNeedsLeadAddress(scope.vars) &&
+      inheritVarsKey() !== lastInheritVarsKey
+    ) {
+      lastInheritVarsKey = inheritVarsKey();
+      const identity = await resolveLeadIdentityForInherit(
+        supabase,
+        run.business_id,
+        scope.vars,
+        scope.trigger
+      );
+      const inherited = await inheritLeadAddressFromPriorRuns(
+        supabase,
+        run.business_id,
+        run.id,
+        scope.vars,
+        identity
+      );
+      if (inherited) scope.vars.lead_address = inherited;
     }
     // File the lead as soon as the run knows a name and a phone or email.
     // The flow's own upsert step is often hours later, and a follow-up
@@ -4241,6 +4379,7 @@ async function followUpCadenceStep(
   const email = usableEmail(action.email) ? action.email.trim() : "";
   const cadence = await loadFollowUpCadence(supabase, run, scope, action);
   const prior = readCadenceState(scope.vars, action.stepId);
+  const nurture = isNurtureCadence(cadence);
   const nowMs = Date.now();
   let optedOut = false;
   if (dial) {
@@ -4262,7 +4401,14 @@ async function followUpCadenceStep(
   // still counts (pauses recorded before triggers were kept).
   const recordedPauseUntilMs = readResponsePauseMs(scope.vars);
   const pauseTrigger = readResponsePauseTrigger(scope.vars);
-  const pauseDays = pauseOnResponseDays(scope.definition?.options);
+  // Nurture pauses on every reply by default (5 days); a flow
+  // pauseOnResponse wins when one is set, then the cadence's own
+  // pauseDays. The effective pause length is what
+  // responsePauseStartedAtMs subtracts, or the reply that opened the
+  // pause counts again when the run wakes.
+  const pauseDays = nurture
+    ? nurturePauseDays(cadence, pauseOnResponseDays(scope.definition?.options))
+    : pauseOnResponseDays(scope.definition?.options);
   const pauseStartedAtMs = responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays);
   let replyTrigger: FoundHumanReply | null = null;
   if (!optedOut && prior.anchorMs > 0) {
@@ -4280,14 +4426,57 @@ async function followUpCadenceStep(
   // arrived, so the parked-run lookup could not see it) still pauses
   // instead of ending the series: stamp the pause here and the decision
   // below defers on it. The inbound write is the timely path (it also
-  // pushes the claim out); this is the backstop, measured from this wake.
-  // The reply that stamps the pause becomes the new trigger, so the next
-  // wake does not count it again.
+  // pushes the claim out); this is the backstop. Nurture measures the
+  // pause from the reply itself, not from this wake, so a late wake does
+  // not stretch the pause; a finite pauseOnResponse flow stamps from
+  // this wake, so a late wake still defers for the full pause instead
+  // of ending the series at once. A row with no usable created_at falls
+  // back to this wake either way. The reply that stamps the pause
+  // becomes the new trigger, so the next wake does not count it again.
   let pausedUntilMs = recordedPauseUntilMs;
   if (replyTrigger && pauseDays !== null) {
-    pausedUntilMs = Math.max(recordedPauseUntilMs, responsePauseUntilMs(nowMs, pauseDays));
+    pausedUntilMs = Math.max(
+      recordedPauseUntilMs,
+      responsePauseUntilMs(
+        responsePauseStampFromMs(nurture, replyTrigger.createdAtMs, nowMs),
+        pauseDays
+      )
+    );
     writeResponsePauseMs(scope.vars, pausedUntilMs);
     writeResponsePauseTrigger(scope.vars, replyTrigger.channel, replyTrigger.id);
+  }
+  // Nurture stop facts. The booking precheck already ran before this step
+  // (follow_up_cadence is a COMM step), the contact row carries the tags,
+  // the owner, and never_auto_follow_up, and the latest reply since the
+  // anchor is classified for an explicit not-interested. A read failure
+  // throws so the run retries instead of texting past a stop it could not
+  // see; a missing contact row reads as unknown, never as a stop.
+  let booked = false;
+  let contactTags: string[] | null = null;
+  let contactOwner: string | null = null;
+  let contactOwners: string[] | null = null;
+  let neverAutoFollowUp = false;
+  let notInterested = false;
+  let marketingUnsubscribed = false;
+  if (nurture) {
+    booked = scope.vars[BOOKING_PRECHECK_BOOKED_VAR] === "1";
+    const contact = await readNurtureContact(supabase, run.business_id, dial, email);
+    if (contact) {
+      contactTags = contact.tags;
+      contactOwner = contact.owner;
+      contactOwners = contact.owners;
+      neverAutoFollowUp = contact.neverAutoFollowUp;
+      marketingUnsubscribed = contact.marketingUnsubscribed;
+    }
+    if (prior.anchorMs > 0) {
+      notInterested = await followUpLatestReplyNotInterested(
+        supabase,
+        run.business_id,
+        dial,
+        email,
+        prior.anchorMs
+      );
+    }
   }
   const facts = {
     nowMs,
@@ -4295,8 +4484,20 @@ async function followUpCadenceStep(
     hasEmail: Boolean(email),
     connected: false,
     humanReplied,
+    // The reply behind humanReplied, so the decision measures the pause
+    // from the reply itself: a late wake (nurture interval longer than
+    // the pause) goes ahead and sends instead of deferring again.
+    humanReplyAtMs: replyTrigger ? replyTrigger.createdAtMs : 0,
     optedOut,
     pausedUntilMs,
+    booked,
+    contactTags,
+    contactOwner,
+    contactOwners,
+    neverAutoFollowUp,
+    notInterested,
+    marketingUnsubscribed,
+    pauseDays,
     leadName: cadenceGreetingName(
       action.name,
       typeof scope.vars.lead_name === "string" ? scope.vars.lead_name : ""
@@ -4309,13 +4510,37 @@ async function followUpCadenceStep(
   if (decision.action === "done" || decision.action === "defer") {
     persist(decision.state);
     if (decision.action === "done") {
-      return { kind: "ok", result: { cadence: decision.reason } };
+      // Nurture transitions, for the portal write-back: a conversion ends
+      // the series as converted, every other done reason as ended.
+      const transition: NurtureTransition | null = nurture
+        ? decision.reason === "converted"
+          ? "converted"
+          : "ended"
+        : null;
+      if (transition) {
+        await emitNurtureTransition(supabase, run, index, transition, {
+          reason: decision.reason
+        });
+      }
+      return {
+        kind: "ok",
+        result: {
+          cadence: decision.reason,
+          ...(transition ? { nurture_transition: transition } : {})
+        }
+      };
+    }
+    if (nurture && decision.reason === "paused") {
+      await emitNurtureTransition(supabase, run, index, "paused", {});
     }
     return {
       kind: "defer",
       resumeAtMs: applyResumeJitter(decision.resumeAtMs, WINDOW_RESUME_JITTER_MS),
       reason: decision.reason,
-      event: "ai_flow_run_deferred_follow_up"
+      event: "ai_flow_run_deferred_follow_up",
+      ...(nurture && decision.reason === "paused"
+        ? { result: { nurture_transition: "paused" } }
+        : {})
     };
   }
   persist({ ...prior, anchorMs: decision.state.anchorMs });
@@ -4355,7 +4580,9 @@ async function followUpCadenceStep(
       ? "skipped"
       : !sent.skipped
         ? "sent"
-        : skipped === "recipient_opted_out" || skipped === DO_NOT_CONTACT_SKIP_REASON
+        : skipped === "recipient_opted_out" ||
+            skipped === DO_NOT_CONTACT_SKIP_REASON ||
+            skipped === PHONE_UNREACHABLE_SKIP_REASON
           ? "opted_out"
           : "skipped";
   const settled = continueAfterCadenceSend({
@@ -4369,13 +4596,38 @@ async function followUpCadenceStep(
   }
   persist(settled.state);
   if (settled.kind === "finish") {
-    return { kind: "ok", result: { cadence: settled.reason, skipped: status === "opted_out" } };
+    const transition: NurtureTransition | null = nurture
+      ? settled.reason === "converted"
+        ? "converted"
+        : "ended"
+      : null;
+    if (transition) {
+      await emitNurtureTransition(supabase, run, index, transition, {
+        reason: settled.reason
+      });
+    }
+    return {
+      kind: "ok",
+      result: {
+        cadence: settled.reason,
+        skipped: status === "opted_out",
+        ...(transition ? { nurture_transition: transition } : {})
+      }
+    };
+  }
+  // The first pool message landing enters nurture. Only the first one:
+  // the opening email leaves it alone because it does not advance
+  // rotation, and later pool messages are already inside nurture.
+  const entered = nurture && nurtureEnteredOnSend(prior, settled.state);
+  if (entered) {
+    await emitNurtureTransition(supabase, run, index, "entered", {});
   }
   return {
     kind: "defer",
     resumeAtMs: applyResumeJitter(settled.resumeAtMs, WINDOW_RESUME_JITTER_MS),
     reason: settled.reason,
-    event: "ai_flow_run_deferred_follow_up"
+    event: "ai_flow_run_deferred_follow_up",
+    ...(entered ? { result: { nurture_transition: "entered" } } : {})
   };
 }
 
@@ -4412,6 +4664,120 @@ async function loadFollowUpCadence(
   const parsed = parseLeadFollowUpCadence(raw);
   if (!parsed) throw new Error("follow_up_cadence: saved schedule is not usable");
   return parsed;
+}
+
+
+/** Nurture state transitions, emitted for the portal write-back. */
+type NurtureTransition = "entered" | "paused" | "ended" | "converted";
+
+/**
+ * One nurture transition as a telemetry event and a system log, both under
+ * `ai_flow_run_nurture_<transition>`, with the run and step on the payload
+ * so the portal write-back can consume them without reading run vars.
+ * Best-effort: telemetryRecord and systemLog already swallow their own
+ * failures, so a transition can never fail the step.
+ */
+async function emitNurtureTransition(
+  supabase: Supabase,
+  run: RunRow,
+  index: number,
+  transition: NurtureTransition,
+  detail: Record<string, unknown>
+): Promise<void> {
+  const event = `ai_flow_run_nurture_${transition}`;
+  const payload = {
+    run_id: run.id,
+    business_id: run.business_id,
+    flow_id: run.flow_id,
+    step_index: index,
+    ...detail
+  };
+  await telemetryRecord(supabase, event, payload);
+  await systemLog(supabase, {
+    businessId: run.business_id,
+    source: "aiflow",
+    level: "info",
+    event,
+    message: `Nurture ${transition} for run ${run.id}`,
+    payload
+  });
+}
+
+type NurtureContact = {
+  /** Tags across every contact row this lead matches (merged duplicates). */
+  tags: string[];
+  /** First non-empty owner_employee_id, "" when the lead has no owner. */
+  owner: string;
+  /** Every non-empty owner_employee_id, in row-preference order. */
+  owners: string[];
+  /** True when any matched row sets never_auto_follow_up. */
+  neverAutoFollowUp: boolean;
+  /** True when any matched row sets marketing_unsubscribed_at. */
+  marketingUnsubscribed: boolean;
+};
+
+/**
+ * The contact row(s) for a nurture lead, merged across duplicate rows the
+ * way isContactDoNotContact does: a phone can be the primary number on one
+ * row and an alias on another, and a stop tag on either row counts. Null
+ * when no row matches (the checks are skipped that wake). Throws when the
+ * read fails so the run retries instead of texting past a stop it could
+ * not see. A non-dialable phone and a missing email match nothing. The
+ * rows come back with the exact-e164 row first, then by id, so the
+ * owner the checks read is the primary row's owner.
+ */
+async function readNurtureContact(
+  supabase: Supabase,
+  businessId: string,
+  dial: string | null,
+  email: string
+): Promise<NurtureContact | null> {
+  const query = supabase
+    .from("contacts")
+    .select("id, customer_e164, tags, owner_employee_id, never_auto_follow_up, marketing_unsubscribed_at")
+    .eq("business_id", businessId)
+    .order("id", { ascending: true })
+    .limit(8);
+  if (dial) {
+    query.or(`customer_e164.eq.${dial},alias_e164s.cs.{${dial}}`);
+  } else if (email) {
+    query.ilike("email", emailIlikePattern(email));
+  } else {
+    return null;
+  }
+  const { data, error } = await query;
+  if (error) throw new Error(`nurture contact lookup: ${error.message}`);
+  const rows = (data ?? []) as Array<{
+    id: string | number;
+    customer_e164?: string | null;
+    tags?: unknown;
+    owner_employee_id?: unknown;
+    never_auto_follow_up?: unknown;
+    marketing_unsubscribed_at?: unknown;
+  }>;
+  if (rows.length === 0) return null;
+  const ordered = orderNurtureContactRows(rows, dial);
+  const tags: string[] = [];
+  const owners: string[] = [];
+  let neverAutoFollowUp = false;
+  let marketingUnsubscribed = false;
+  for (const row of ordered) {
+    for (const tag of Array.isArray(row.tags) ? row.tags : []) {
+      if (typeof tag === "string" && tag.trim() && !tags.includes(tag)) tags.push(tag);
+    }
+    if (
+      typeof row.owner_employee_id === "string" &&
+      row.owner_employee_id &&
+      !owners.includes(row.owner_employee_id)
+    ) {
+      owners.push(row.owner_employee_id);
+    }
+    if (row.never_auto_follow_up === true) neverAutoFollowUp = true;
+    if (row.marketing_unsubscribed_at !== null && row.marketing_unsubscribed_at !== undefined) {
+      marketingUnsubscribed = true;
+    }
+  }
+  return { tags, owner: owners[0] ?? "", owners, neverAutoFollowUp, marketingUnsubscribed };
 }
 
 /** Execute one step's side effect. Throws on transient IO errors (→ retry). */
@@ -4511,6 +4877,106 @@ async function runStep(
           resumeAtMs: applyResumeJitter(decision.resumeAtMs, WINDOW_RESUME_JITTER_MS),
           reason: "flow_time_window"
         };
+      }
+    }
+  }
+  // Platform default first-touch window (9 AM to 8 PM lead local), scoped to
+  // cold outreach: only a run whose trigger is a new-lead intake (webhook /
+  // contact_created) holds its first outbound text / first outbound AI call
+  // to 9 AM when the lead's local time is before 9 AM or after 8 PM, unless
+  // the step carries a window of its own (a step window fully inside 9-8
+  // governs on its own, a step window with no 9-8 overlap governs on its
+  // own, and an overlapping one is narrowed to the intersection for the
+  // first touch only). Inbound-triggered replies and booking/reminder-triggered flows
+  // (calendar) are exempt: those sends are transactional (a BA Fitness
+  // appointment reminder, a KYP pre-call reminder, a VFM booking follow-up
+  // confirmation, a reply to an inbound text/call), and the gate must never
+  // delay them. A run whose trigger type cannot classify (no channel, e.g.
+  // the sms-inbound hook stores none) fails open the same way. Owner and
+  // staff alerts are exempt by construction (they are not send_sms or
+  // place_ai_call steps), and internal teammate texts are exempt (they are
+  // staff notifications, not a first touch on the lead). The zone is the
+  // lead's resolved clock (contact, then location, then business). The
+  // dynamic roster-phone internal case is not detectable from the step
+  // (the planner resolves it to a plain phone), so it gates like a lead
+  // text; that only delays it, it never sends early, and the flow window
+  // has the same limitation.
+  if (
+    firstTouchGateApplies(scope.trigger) &&
+    (step.type === "send_sms" || step.type === "place_ai_call")
+  ) {
+    const internalSend =
+      step.type === "send_sms" &&
+      (Boolean(step.toAgentName) ||
+        Boolean(step.toAgentNameVar) ||
+        step.toRef?.source === "employee" ||
+        step.ownerFacing === true);
+    if (!internalSend) {
+      const stepWindow =
+        step.type === "send_sms"
+          ? step.quietHours
+            ? { start: step.quietHours.resumeAt, end: step.quietHours.noSendAfter }
+            : null
+          : step.callWindow
+            ? { start: step.callWindow.start, end: step.callWindow.end }
+            : null;
+      // The step window's own zone: the zone its own gate reads it in.
+      // send_sms quietHours resolve like the planner (a typed zone wins);
+      // place_ai_call callWindows resolve with the contact's own zone
+      // winning (resolveCallWindowZone, the Nov 23 rule), the same
+      // resolution the call's own enforcement uses. The first-touch
+      // decision reads the step window in this zone and the 9-8 default
+      // in the lead zone; without it a window like 20:30-22:00
+      // America/Phoenix with a lead in Eastern ping-pongs between the
+      // two gates.
+      const stepWindowZone =
+        step.type === "send_sms"
+          ? step.quietHours
+            ? resolveRecipientZone(scope, step.quietHours.timezone)
+            : undefined
+          : step.callWindow
+            ? resolveCallWindowZone(scope, step.callWindow.timezone)
+            : undefined;
+      // The step's own window runs first when it would defer right now: the
+      // tenant-authored window keeps its own reason and resume, and the
+      // first-touch decision agrees with it (a disjoint step window governs
+      // on its own, an overlapping one resumes at the later open), so the
+      // two gates never ping-pong the run between 9 AM and the step's open.
+      // Without this the first-touch reason shadows the step's own reason
+      // whenever the run happens outside 9-8, which flips existing
+      // quiet-hours and call-window tests by time of day.
+      const stepDefersNow =
+        step.type === "send_sms"
+          ? step.quietHours
+            ? !smsQuietDecision(Date.now(), {
+                timezone: resolveRecipientZone(scope, step.quietHours.timezone),
+                noSendAfter: step.quietHours.noSendAfter,
+                resumeAt: step.quietHours.resumeAt
+              }).allowed
+            : false
+          : step.callWindow
+            ? !timeWindowDecision(Date.now(), {
+                ...step.callWindow,
+                // The call's own window enforcement resolves the same way
+                // (resolveCallWindowZone, Nov 23 rule: the contact's own
+                // zone wins over a zone typed into the step). The
+                // stand-aside check must agree with it, or a typed zone
+                // and a contact zone would defer at different times for
+                // the same window.
+                timezone: resolveCallWindowZone(scope, step.callWindow.timezone)
+              }).allowed
+            : false;
+      if (!stepDefersNow && !(await runHasFirstTouch(supabase, run.id, step.type, scope.leadFacingSmsStepIndexes))) {
+        const zone = resolveRecipientZone(scope);
+        const decision = firstTouchWindowDecision(Date.now(), zone, stepWindow, stepWindowZone);
+        if (!decision.allowed) {
+          return {
+            kind: "defer",
+            resumeAtMs: applyResumeJitter(decision.resumeAtMs, WINDOW_RESUME_JITTER_MS),
+            reason: FIRST_TOUCH_DEFER_REASON,
+            event: "ai_flow_run_deferred_first_touch"
+          };
+        }
       }
     }
   }
@@ -5012,9 +5478,6 @@ async function logFlowEmail(
   if (error) console.error("email_log insert", error);
 }
 
-/** Conservative email shape check for lead-supplied addresses (no whitespace, one @). */
-const LEAD_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
 /**
  * Which flow run filed a lead. Supplied by the two filing call sites so the
  * contact can record where it came from (`lead_source`) and advance onto the
@@ -5122,7 +5585,7 @@ async function enrichCustomerProfile(
   const profile = Array.isArray(interaction) ? interaction[0] : interaction;
   const targetE164 =
     profile && typeof profile.customer_e164 === "string" ? profile.customer_e164 : null;
-  if (email && LEAD_EMAIL_RE.test(email) && targetE164) {
+  if (email && isPlausibleEmail(email) && targetE164) {
     const { error: emailErr } = await supabase
       .from("contacts")
       .update({ email, updated_at: new Date().toISOString() })
@@ -6117,6 +6580,23 @@ function appendActionTaken(scope: Scope, description: string): void {
  */
 
 /**
+ * Repair a logo-read garble filed as web_source at extract time. The browse
+ * extractor reads the referral portal's "Web Source" row, which is often a
+ * site logo, and files "RealRealEstateAgents.com". Filed raw, that garble
+ * reaches every surface that reads vars.web_source directly (emails,
+ * summaries, speech). Other fields pass through untouched. With no display
+ * name override the garble still collapses to the built-in spelling.
+ */
+function canonicalizeExtractedWebSource(out: Record<string, string>, scope: Scope): void {
+  if (typeof out.web_source !== "string" || !out.web_source.trim()) return;
+  out.web_source = canonicalizeExtractedSourceField(
+    "web_source",
+    out.web_source,
+    overridesFromVars(scope.vars)
+  );
+}
+
+/**
  * Run extraction output through the self-number scrub and record what was
  * discarded. A cleared field goes back to "" so email_extract's
  * fillOnlyEmpty backfill gets its chance, and the owner's outcome line says
@@ -6421,6 +6901,7 @@ async function browseStep(
   // Scrub BEFORE the link/screenshot passthroughs join the map, so the
   // actions_taken note only ever names real extraction fields.
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "browse_extract");
+  canonicalizeExtractedWebSource(out, scope);
   // The page wins over the model. A phrase still on the page overwrites the
   // extracted value (a swallowed click that left the original button up).
   const forced = applyForceWhenText([pageText, page.html], action.forceWhenText, out);
@@ -6526,6 +7007,7 @@ async function extractTextStep(
     });
   }
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "extract_text");
+  canonicalizeExtractedWebSource(out, scope);
 
   Object.assign(scope.vars, out);
   rememberReferralId(scope.vars, [action.text]);
@@ -6651,6 +7133,7 @@ async function emailExtractStep(
     );
   }
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "email_extract");
+  canonicalizeExtractedWebSource(out, scope);
   Object.assign(scope.vars, out);
   await maybeSendStreetAddressFollowUp(supabase, run, scope);
   return { kind: "ok", result: { found: true, vars: out } };
@@ -6739,6 +7222,7 @@ async function docExtractStep(
   const raw: Record<string, string> = {};
   for (const f of action.fields) raw[f.name] = payload.data?.vars?.[f.name] ?? "";
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "doc_extract");
+  canonicalizeExtractedWebSource(out, scope);
   Object.assign(scope.vars, out);
   return {
     kind: "ok",
@@ -7604,6 +8088,7 @@ async function browseActionStepAttempt(
       raw[f.name] = mergeExtractedValue(f.name, scope.vars[f.name], incoming, false);
     }
     const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "browse_action");
+    canonicalizeExtractedWebSource(out, scope);
     const readsClaim = action.fields.some((field) => field.name === "claim_state");
     if (readsClaim) {
       const decided = confirmClaimState({
@@ -9125,7 +9610,9 @@ async function sendWhatsAppStep(
     (await activeRosterMemberByPhone(supabase, run.business_id, toE164)) != null;
   // Contact-ref bodies are rendered in this function, after the planner.
   // Teammate WhatsApp keeps the internal vendor name.
-  if (!internalAgentSend) bodyText = textForLead(bodyText, true);
+  if (!internalAgentSend) {
+    bodyText = textForLead(bodyText, true, overridesFromVars(scope.vars));
+  }
   let redirectedToOwner = false;
   if (internalAgentSend) {
     const filtered = await filterFlowAlertPhones(supabase, run.business_id, [toE164]);
@@ -9613,9 +10100,13 @@ async function sendSmsStep(
   // The planner left the vendor name in place. Rewrite only once the
   // recipient is known to be a lead (or a group the lead is in).
   if (!internalAgentSend || groupSend) {
-    bodyText = textForLead(bodyText, true);
+    bodyText = textForLead(bodyText, true, overridesFromVars(scope.vars));
     if (action.quiet) {
-      action.quiet.emailSubject = textForLead(action.quiet.emailSubject, true);
+      action.quiet.emailSubject = textForLead(
+        action.quiet.emailSubject,
+        true,
+        overridesFromVars(scope.vars)
+      );
     }
   }
   // Lead-contact quiet hours: inside the configured overnight window the lead
@@ -9775,6 +10266,17 @@ async function sendSmsStep(
       kind: "ok",
       skipped: true,
       result: { skipped: DO_NOT_CONTACT_SKIP_REASON, to: toE164 }
+    };
+  }
+  // A number flagged unreachable after a wrong-person call (or a dead
+  // carrier number) is never texted again: the flag is the permanent
+  // record that the number does not reach the contact. Lead-facing only,
+  // like the do-not-contact check above it.
+  if (!internalAgentSend && (await isContactPhoneUnreachable(supabase, run.business_id, toE164))) {
+    return {
+      kind: "ok",
+      skipped: true,
+      result: { skipped: PHONE_UNREACHABLE_SKIP_REASON, to: toE164 }
     };
   }
   if (await isRecipientOptedOut(supabase, run.business_id, toE164)) {
@@ -10207,6 +10709,7 @@ async function sendGroupSmsStep(
   const seen = new Set<string>();
   const recipients: string[] = [];
   let droppedDoNotContact = false;
+  let droppedPhoneUnreachable = false;
   for (const r of action.recipients ?? []) {
     const n = r.trim();
     if (!n || n === own || seen.has(n)) continue;
@@ -10216,6 +10719,10 @@ async function sendGroupSmsStep(
       droppedDoNotContact = true;
       continue;
     }
+    if (await isContactPhoneUnreachable(supabase, run.business_id, n)) {
+      droppedPhoneUnreachable = true;
+      continue;
+    }
     recipients.push(n);
   }
   if (recipients.length === 0) {
@@ -10223,7 +10730,11 @@ async function sendGroupSmsStep(
       kind: "ok",
       skipped: true,
       result: {
-        skipped: droppedDoNotContact ? DO_NOT_CONTACT_SKIP_REASON : "group_no_recipients"
+        skipped: droppedDoNotContact
+          ? DO_NOT_CONTACT_SKIP_REASON
+          : droppedPhoneUnreachable
+          ? PHONE_UNREACHABLE_SKIP_REASON
+          : "group_no_recipients"
       }
     };
   }
@@ -10577,10 +11088,10 @@ async function sendEmailStep(
   // has no address. A non-deliverable `to` 4xxs at Resend and would fail the
   // whole run after a successful claim, so skip the send instead: the owner
   // still learns the outcome via actions_taken / notify_owner. cc/bcc are
-  // already EMAIL_RE-validated in the planner, so this is the address-shape
+  // already isPlausibleEmail-validated in the planner, so this is the address-shape
   // check the send_sms email fallback also applies (it requires an "@"), and
   // the backstop for a LITERAL bad address the planner lets through.
-  if (!LEAD_EMAIL_RE.test(action.to)) {
+  if (!isPlausibleEmail(action.to)) {
     appendActionTaken(scope, `skipped email to "${action.to}" (no valid address)`);
     return { kind: "ok", skipped: true, result: { skipped: "invalid_recipient", to: action.to } };
   }
@@ -13156,12 +13667,7 @@ async function placeAiCallStep(
   // once the dial is genuinely going to happen (after the ledger insert).
   let reachStampRefId: string | undefined;
   if (action.reachRefs && action.reachRefs.length > 0) {
-    let targets: {
-      name: string;
-      e164: string;
-      refId: string;
-      source: "employee" | "contact";
-    }[] = [];
+    let targets: ReachLadderTarget[] = [];
     for (const ref of action.reachRefs) {
       const resolved = await resolveContactRef(supabase, run.business_id, ref);
       if (!resolved) {
@@ -13215,11 +13721,36 @@ async function placeAiCallStep(
         );
       }
     }
+    // reachAssignedAgentFirst: the dialed contact's owning employee rings
+    // FIRST, ahead of the authored ladder, so the teammate who already owns
+    // the lead gets the first chance at the live transfer. Moved AFTER
+    // rotation on purpose: rotateFirst still orders the authored refs
+    // exactly as before, and the moved target then passes through the same
+    // availability filter as every other rung (time off still skips them).
+    // When the owner is already an employee ref they move to the front
+    // (dropping the later copy) instead of keeping their position, so they
+    // ring exactly once and first. A contact with no assigned agent leaves
+    // the authored order untouched. The move never takes the rotation cursor
+    // stamp: selectReachStampMemberId below still stamps the authored
+    // rotation winner, from the authored order captured before the move.
+    const authoredOrder = targets.map((t) => ({
+      memberId: t.source === "employee" ? t.refId : undefined,
+      e164: t.e164
+    }));
+    if (action.reachAssignedAgentFirst === true) {
+      const agent = await resolveAssignedAgentMember(supabase, run.business_id, action.to);
+      if (agent) {
+        targets = prependAssignedAgentToLadder(targets, agent);
+      }
+    }
     // Rotate the full authored list first, then drop anyone not on the
     // active, available roster. Filtering first would pull the last resort
     // into the rotation window. Preferred windows do not reshuffle this
-    // order. The stamp goes to whoever actually rings first, and only when
-    // rotation itself succeeded. An empty ladder still places the call.
+    // order. The stamp goes to the first available AUTHORED rung (the
+    // rotation winner, or the next authored rung when the winner was
+    // filtered out), never to a rung only because it moved to the front,
+    // and only when rotation itself succeeded. An empty ladder still places
+    // the call.
     // memberId only for employees. A saved contact's id is a contacts row,
     // which is never on the roster, so passing it would drop the contact
     // every time. Contacts are matched by phone: no roster match means keep
@@ -13235,7 +13766,9 @@ async function placeAiCallStep(
       availability.offIds,
       availability.clock
     );
-    if (reachStampRefId) reachStampRefId = rung[0]?.memberId;
+    if (reachStampRefId) {
+      reachStampRefId = selectReachStampMemberId(rung, authoredOrder);
+    }
     const kept = new Set<typeof tagged[number]>(rung);
     for (const target of tagged) {
       if (!kept.has(target)) skippedE164.push(target.e164);
@@ -13316,6 +13849,20 @@ async function placeAiCallStep(
     return { kind: "fail", error: "place_ai_call: no notify number configured" };
   }
 
+  // Copy the summary to the contact's assigned agent when the step asks
+  // for it. Resolved from the callee's owner_employee_id against the
+  // availability already loaded above; a missing, unavailable, or
+  // already-primary agent means no copy, and the call still places.
+  let copyNotifyE164 = "";
+  if (action.copySummaryToAssignedAgent === true) {
+    copyNotifyE164 =
+      (await resolveAssignedAgentCopy(supabase, run.business_id, {
+        calleeE164: action.to,
+        notifyE164,
+        availability
+      })) ?? "";
+  }
+
   // The park ceiling is the LOST-WEBHOOK backstop only: a call that ends
   // normally resumes on hangup and a transferred one resumes the moment the
   // bridge connects. A step lowers it when something time-sensitive waits
@@ -13374,6 +13921,7 @@ async function placeAiCallStep(
       noAnswerSummaryNote: action.noAnswerSummaryNote,
       captureFields: action.captureFields,
       notifyE164,
+      copyNotifyE164,
       transfer,
       reach,
       flowRun: { runId: run.id, saveAs: action.saveAs, marker: action.marker, stepIndex: index }
@@ -14243,10 +14791,13 @@ async function routeToTeamStep(
     else delete routing.first_to_claim;
     // After-hours offer window: the offer SMS still goes out now, but inside
     // the quiet window the claim deadline extends to quietEnd + grace so the
-    // countdown effectively starts in the morning. The resolved deadline is
-    // exposed to the template as {{offer.deadline}} in the owner's zone.
+    // countdown effectively starts in the morning. The window resolves on the
+    // offered teammate's own clock (their zone, then the step location, then
+    // the business); the resolved deadline is exposed to the template as
+    // {{offer.deadline}} in that zone.
     const nowMs = Date.now();
-    const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, action.offerWindow);
+    const offerWindow = resolveOfferWindow(scope, action.offerWindow, agent.timezone);
+    const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, offerWindow);
     // Absolute deadline, so a later ladder touch cannot refresh late-claim
     // eligibility by bumping updated_at. respond_by_at is the park column
     // the sweep reads; this stamp is the clock the matcher reads.
@@ -14258,7 +14809,7 @@ async function routeToTeamStep(
     const mmsUrl = action.attachScreenshot ? await screenshotMmsUrl(supabase, run, scope) : null;
     let offerText = renderTemplate(
       action.offerTemplate,
-      agentScope(scope, agent, formatInTimeZone(deadlineMs, action.offerWindow?.timezone ?? "UTC"))
+      agentScope(scope, agent, formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC"))
     );
     // If this teammate ALREADY holds a live offer from another run, lead with
     // a heads-up: a single "1" only answers the newest offer, so without it
@@ -14508,7 +15059,10 @@ async function contactSaidBlock(
   return formatContactSaid(events, {
     leadLabel: leadLabelFromVars(scope.vars),
     maxItems: audience === "claim" ? SAID_CLAIM_MAX_ITEMS : SAID_OFFER_MAX_ITEMS,
-    maxLineChars: audience === "claim" ? SAID_CLAIM_MAX_LINE_CHARS : SAID_OFFER_MAX_LINE_CHARS
+    maxLineChars: audience === "claim" ? SAID_CLAIM_MAX_LINE_CHARS : SAID_OFFER_MAX_LINE_CHARS,
+    // The date reads in the business timezone, read from the businesses row
+    // with the now-scope at run start; unknown stays UTC inside the formatter.
+    timezone: scope.businessTimezone
   });
 }
 
@@ -14644,8 +15198,11 @@ async function remindOrOwnerFallback(
   const nowMs = Date.now();
   // Reuse the offer-window helper so a round that would land inside quiet
   // hours is pushed to the morning instead of firing overnight. Each re-park
-  // lands OUTSIDE the window, so the ladder always advances.
-  const deadlineMs = offerRespondByMs(nowMs, config.intervalMinutes, action.offerWindow);
+  // lands OUTSIDE the window, so the ladder always advances. A ladder round
+  // has no single offeree, so the window resolves on the location, then the
+  // business, never one teammate's clock.
+  const offerWindow = resolveOfferWindow(scope, action.offerWindow);
+  const deadlineMs = offerRespondByMs(nowMs, config.intervalMinutes, offerWindow);
   const leadLabel = leadLabelFromVars(scope.vars);
   const leadPhone = leadPhoneFromVars(scope.vars);
   const details = config.detailsTemplate
@@ -14937,8 +15494,11 @@ async function routeBroadcastStep(
   }
 
   const nowMs = Date.now();
-  const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, action.offerWindow);
-  const deadlineText = formatInTimeZone(deadlineMs, action.offerWindow?.timezone ?? "UTC");
+  // One shared deadline for every recipient, so the window resolves on the
+  // location, then the business, never one teammate's clock.
+  const offerWindow = resolveOfferWindow(scope, action.offerWindow);
+  const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, offerWindow);
+  const deadlineText = formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC");
   // One signed MMS URL shared by every recipient (same run, same screenshot).
   const mmsUrl = action.attachScreenshot ? await screenshotMmsUrl(supabase, run, scope) : null;
 
@@ -15008,7 +15568,7 @@ const BROADCAST_ALL_MAX_RECIPIENTS = 10;
  * feature switched off.
  */
 const ROSTER_SELECTION_COLUMNS =
-  "id, name, phone_e164, weekly_schedule, preferred_windows, " +
+  "id, name, phone_e164, weekly_schedule, preferred_windows, timezone, " +
   "routing_enabled, named_routing_enabled, named_broadcast_enabled, team_broadcast_enabled, tags";
 
 /**
@@ -15024,6 +15584,7 @@ type RosterSelectionRow = {
   id: string;
   name: string;
   phone_e164: string;
+  timezone?: string | null;
   weekly_schedule?: unknown;
   preferred_windows?: unknown;
   routing_enabled?: boolean | null;
@@ -15068,7 +15629,6 @@ async function resolveBroadcastAgents(
   if (rosterErr) {
     throw new Error(`route_to_team: roster query failed: ${rosterErr.message}`);
   }
-  const roster = asRosterRows(rosterRows);
   const [tzRes, offRes] = await Promise.all([
     supabase.from("businesses").select("timezone").eq("id", run.business_id).maybeSingle(),
     supabase
@@ -15080,11 +15640,15 @@ async function resolveBroadcastAgents(
     throw new Error(`route_to_team: time-off query failed: ${offRes.error.message}`);
   }
   const tz = (tzRes.data as { timezone?: string | null } | null)?.timezone ?? null;
-  const clock = localClock(new Date(), tz);
-  const offIds = new Set(
-    ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[])
-      .filter((t) => t.starts_on <= clock.isoDate && t.ends_on >= clock.isoDate)
-      .map((t) => t.member_id)
+  const now = new Date();
+  const clock = localClock(now, tz);
+  // Each member's schedule and time off are evaluated in their own zone
+  // (team member, then business); the roster rows carry their clock.
+  const roster = attachMemberClocks(asRosterRows(rosterRows), now, tz);
+  const offIds = memberOffIds(
+    ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[]),
+    roster,
+    clock
   );
   // Which opt-out applies: a flow that NAMES people reads
   // named_broadcast_enabled, a whole-roster fan-out reads
@@ -15597,7 +16161,7 @@ async function contactOwnerAgent(
       .maybeSingle();
     const m = member as unknown as (RosterSelectionRow & { active?: boolean }) | null;
     if (!m?.id || !m.active || !m.phone_e164?.trim()) return null;
-    // Availability (business-local): the owner on time off today, outside
+    // Availability (in the owner's own zone): the owner on time off today, outside
     // their weekly schedule, or opted out of rotation is skipped, same as in
     // pickNextAgent.
     const [tzRes, offRes] = await Promise.all([
@@ -15609,13 +16173,11 @@ async function contactOwnerAgent(
         .eq("member_id", m.id)
     ]);
     const tz = (tzRes.data as { timezone?: string | null } | null)?.timezone ?? null;
-    const clock = localClock(new Date(), tz);
-    const offIds = new Set(
-      ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[])
-        .filter((t) => t.starts_on <= clock.isoDate && t.ends_on >= clock.isoDate)
-        .map((t) => t.member_id)
-    );
-    const available = filterRosterByAvailability(
+    const now = new Date();
+    const clock = localClock(now, tz);
+    // The owner's schedule and time off are evaluated in their own zone
+    // (team member, then business), not the business clock.
+    const [candidate] = attachMemberClocks(
       [
         {
           id: m.id,
@@ -15623,18 +16185,33 @@ async function contactOwnerAgent(
           phone_e164: m.phone_e164.trim(),
           weekly_schedule: m.weekly_schedule,
           preferred_windows: m.preferred_windows,
+          timezone: m.timezone ?? null,
           routing_enabled: m.routing_enabled,
           named_routing_enabled: m.named_routing_enabled,
           named_broadcast_enabled: m.named_broadcast_enabled,
           team_broadcast_enabled: m.team_broadcast_enabled
         }
       ],
+      now,
+      tz
+    );
+    const offIds = memberOffIds(
+      ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[]),
+      candidate ? [candidate] : [],
+      clock
+    );
+    const available = filterRosterByAvailability(
+      candidate ? [candidate] : [],
       offIds,
       clock,
       "rotation"
     );
     if (available.length === 0) return null;
-    return { name: m.name ?? "", phone: m.phone_e164.trim() };
+    // The owner's own zone rides along for the offer window: routeToTeamStep
+    // resolves the claim deadline on the offered teammate's clock, same as a
+    // roster pick from pickRosterAgent.
+    const zone = typeof m.timezone === "string" ? m.timezone.trim() : "";
+    return { name: m.name ?? "", phone: m.phone_e164.trim(), ...(zone ? { timezone: zone } : {}) };
   } catch (e) {
     console.error("contactOwnerAgent", e);
     return null;
@@ -15768,7 +16345,7 @@ async function pickNextAgent(
     }
   }
   if (roster.length > 0) {
-    // Working-info rules (evaluated business-local): time off covering today
+    // Working-info rules (each member evaluated in their own zone): time off covering today
     // and out-of-schedule members are hard skips, applied AFTER the pin
     // filter so time off supersedes pinned routing too. Preferred windows
     // only reorder. When every roster member is unavailable the offer falls
@@ -15785,17 +16362,21 @@ async function pickNextAgent(
       throw new Error(`route_to_team: time-off query failed: ${offRes.error.message}`);
     }
     const tz = (tzRes.data as { timezone?: string | null } | null)?.timezone ?? null;
-    const clock = localClock(new Date(), tz);
-    const offIds = new Set(
-      ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[])
-        .filter((t) => t.starts_on <= clock.isoDate && t.ends_on >= clock.isoDate)
-        .map((t) => t.member_id)
+    const now = new Date();
+    const clock = localClock(now, tz);
+    // Each member's schedule and time off are evaluated in their own zone
+    // (team member, then business); the roster rows carry their clock.
+    const clockedRoster = attachMemberClocks(roster, now, tz);
+    const offIds = memberOffIds(
+      ((offRes.data ?? []) as { member_id: string; starts_on: string; ends_on: string }[]),
+      clockedRoster,
+      clock
     );
     // A pin is the flow NAMING someone, which is a different permission from
     // taking leads off the rotation: an owner who wants no rotation leads can
     // still be the person a flow asks for by name.
     const mode: AvailabilityMode = pinnedAgentName ? "named_routing" : "rotation";
-    const availableRoster = filterRosterByAvailability(roster, offIds, clock, mode);
+    const availableRoster = filterRosterByAvailability(clockedRoster, offIds, clock, mode);
     if (availableRoster.length === 0) {
       // Two different causes end up here and the owner fixes them in
       // different places, so name the one that applies: a standing opt-out is
@@ -15849,7 +16430,7 @@ async function pickNextAgent(
         teamTag,
         { vars: scope.vars, trigger: scope.trigger }
       );
-      rotationRoster = filterRosterByLeadTag(availableRoster, tag, roster);
+      rotationRoster = filterRosterByLeadTag(availableRoster, tag, clockedRoster);
       if (rotationRoster.length === 0) {
         await systemLog(supabase, {
           businessId: run.business_id,
@@ -15871,7 +16452,13 @@ async function pickNextAgent(
       }
     }
     const pick = pickRosterAgent(
-      rotationRoster.map((r) => ({ name: r.name, phone: r.phone_e164 })),
+      rotationRoster.map((r) => ({
+        name: r.name,
+        phone: r.phone_e164,
+        ...(typeof r.timezone === "string" && r.timezone.trim()
+          ? { timezone: r.timezone.trim() }
+          : {})
+      })),
       tried,
       leadPhoneE164(scope)
     );
@@ -15907,7 +16494,16 @@ async function pickNextAgent(
     cfg?.rowboat_project_id && String(cfg.rowboat_project_id).length > 0
       ? String(cfg.rowboat_project_id)
       : defaultProjectId;
-  if (!projectId || !bearer) {
+  let rowboatLabel: string | null = null;
+  let rowboatProject: string | null = null;
+  try {
+    rowboatLabel = tenantHostLabel(run.business_id);
+    rowboatProject = rowboatProjectLabel(projectId);
+  } catch {
+    // An id that cannot go in a URL is the same as Rowboat not configured:
+    // the legacy path falls back to the owner below.
+  }
+  if (!projectId || !bearer || !rowboatLabel || !rowboatProject) {
     console.error("route_to_team: Rowboat not configured; falling back to owner");
     await systemLog(supabase, {
       businessId: run.business_id,
@@ -15920,8 +16516,8 @@ async function pickNextAgent(
     return null;
   }
   const chatUrl = template
-    .replace(/\{businessId\}/g, run.business_id)
-    .replace(/\{projectId\}/g, projectId);
+    .replace(/\{businessId\}/g, rowboatLabel)
+    .replace(/\{projectId\}/g, rowboatProject);
 
   const lead = {
     name: typeof scope.vars.lead_name === "string" ? scope.vars.lead_name : "",

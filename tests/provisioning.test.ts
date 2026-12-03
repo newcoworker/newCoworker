@@ -28,12 +28,19 @@ vi.mock("@/lib/provisioning/progress", () => ({
     phase: "deploy_client_complete",
     updatedAt: "2026-01-01T00:00:00.000Z",
     logStatus: "thinking"
-  })
+  }),
+  // No purchase-lifecycle row by default, so the no-second-purchase
+  // refusal stays out of the way unless a test injects one.
+  getLatestPurchaseStatus: vi.fn().mockResolvedValue(null),
+  // No other business has an unresolved purchase by default, so the
+  // pending-order poll's guard stays clear unless a test injects one.
+  listUnresolvedPurchasesAtSize: vi.fn().mockResolvedValue([])
 }));
 
 import {
   formatFailButChargeRecoveryMessage,
   formatHostingerErrorBody,
+  defaultVpsProvisioner,
   orchestrateProvisioning,
   remainingDeployDeadlineMs
 } from "@/lib/provisioning/orchestrate";
@@ -51,6 +58,7 @@ import {
   VPS_REPO_PATH
 } from "@/lib/hostinger/provision";
 import { fetchPrivateRepoTarball } from "@/lib/hostinger/repo-archive";
+import { HostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
 import type { SshExecResult } from "@/lib/hostinger/ssh";
 
 vi.mock("@/lib/db/businesses", () => ({
@@ -99,10 +107,21 @@ vi.mock("@/lib/telnyx/messaging", () => ({
 
 // The live-SMS durable log (sms_outbound_log) writes through the service
 // client; capture inserts so tests can assert the owner notice is logged.
+// The rpc stub answers the Hostinger purchase lock claim/renew/release:
+// defaultVpsProvisioner wires the real store, and the claim must grant
+// for the two tests that drive the real provisioner. The claim returns
+// the per-claim holder id (a uuid string); renew and release answer true.
 const outboundLogInsert = vi.fn().mockResolvedValue({ error: null });
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn().mockResolvedValue({
-    from: vi.fn(() => ({ insert: outboundLogInsert }))
+    from: vi.fn(() => ({ insert: outboundLogInsert })),
+    rpc: vi.fn(async (fn: string) => ({
+      data:
+        fn === "try_claim_hostinger_purchase_lock"
+          ? "11111111-1111-4111-8111-111111111111"
+          : true,
+      error: null
+    }))
   })
 }));
 
@@ -147,6 +166,24 @@ vi.mock("@/lib/db/vps-inventory", () => ({
   // tests, every reconciliation test injects its own reconciler).
   listVpsInventory: vi.fn().mockResolvedValue([]),
   listVpsInventoryForBusiness: vi.fn().mockResolvedValue([])
+}));
+
+// The default provisioner persists the minted SSH key through the real
+// insertVpsSshKey; stub it so filter tests never touch Supabase. Adopt
+// tests inject their own db stub, so this default is never reached there.
+vi.mock("@/lib/db/vps-ssh-keys", () => ({
+  insertVpsSshKey: vi.fn().mockResolvedValue({
+    id: "row-uuid",
+    business_id: "biz-1",
+    hostinger_vps_id: "42",
+    hostinger_public_key_id: 9,
+    public_key: "ssh-ed25519 AAA test\n",
+    private_key_pem: "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----\n",
+    fingerprint_sha256: "SHA256:abcdef",
+    ssh_username: "root",
+    created_at: "2026-01-01T00:00:00Z",
+    rotated_at: null
+  })
 }));
 
 // Adopt-time stale-tenant cascade (admin release-to-pool flow). Mocked
@@ -462,6 +499,29 @@ describe("provisioning/orchestrate", () => {
         phase: "deploy_failed",
         message: `deploy-client.sh did not finish within ${expectedDeadlineMs}ms`
       })
+    );
+  });
+
+  // KYP, Nov 27 2026: the migration's ready wait is bounded by the remaining
+  // route budget, so the sweep can yield and resume on the next watchdog tick
+  // instead of blocking inside the 1800s route. The bound must reach the
+  // provisioner: a dropped value silently restores the flat ready timeout.
+  it("threads readyTimeoutMs through acquireVps to the provisioner", async () => {
+    const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+    const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+    await orchestrateProvisioning(
+      {
+        businessId: "biz-uuid-1",
+        tier: "standard",
+        ownerEmail: "owner@test.com",
+        readyTimeoutMs: 600_000
+      },
+      { vpsProvisioner, remoteExec, sleep: async () => undefined }
+    );
+
+    expect(vpsProvisioner).toHaveBeenCalledWith(
+      expect.objectContaining({ readyTimeoutMs: 600_000 })
     );
   });
 
@@ -3922,7 +3982,11 @@ describe("provisioning/orchestrate", () => {
         businessId: "biz-adopt-paid",
         tier: "standard",
         vpsSize: "kvm2",
-        virtualMachineId: 2071799
+        virtualMachineId: 2071799,
+        // Already-paid term box: a reconciled orphan this purchase just
+        // created, so the adopt may skip the destructive recreate when the
+        // key already authenticates.
+        freshPurchase: true
       });
       expect(vpsProvisioner).not.toHaveBeenCalled();
       expect(countAssignedFor).not.toHaveBeenCalled();
@@ -3945,6 +4009,9 @@ describe("provisioning/orchestrate", () => {
       });
       const vpsAdopter = vi.fn().mockRejectedValueOnce("adopt string boom");
       const vpsProvisioner = vi.fn();
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" })
+      };
 
       await expect(
         orchestrateProvisioning(
@@ -3959,7 +4026,8 @@ describe("provisioning/orchestrate", () => {
             vpsAdopter,
             vpsPool: pool,
             remoteExec: vi.fn(),
-            countAssignedFor: vi.fn().mockResolvedValue(2)
+            countAssignedFor: vi.fn().mockResolvedValue(2),
+            hostinger: hostinger as never
           }
         )
       ).rejects.toThrow(/left in inventory/);
@@ -4293,10 +4361,14 @@ describe("provisioning/orchestrate", () => {
       const vpsAdopter = vi.fn().mockRejectedValue(new Error("recreate 422"));
       const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
       const remoteExec = vi.fn().mockResolvedValue(okExec());
+      // Proven bad box: the VM reached running, so retire + purchase.
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" })
+      };
 
       const result = await orchestrateProvisioning(
         { businessId: "biz-pool-4", tier: "starter" },
-        { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec }
+        { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec, hostinger: hostinger as never }
       );
 
       expect(result.vpsId).toBe("123");
@@ -4315,10 +4387,14 @@ describe("provisioning/orchestrate", () => {
       const vpsAdopter = vi.fn().mockRejectedValue("adopt string boom");
       const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
       const remoteExec = vi.fn().mockResolvedValue(okExec());
+      // Proven bad box: the VM reached running, so retire + purchase.
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" })
+      };
 
       await orchestrateProvisioning(
         { businessId: "biz-pool-4b", tier: "starter" },
-        { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec }
+        { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec, hostinger: hostinger as never }
       );
       expect(pool.retire).toHaveBeenCalledWith(
         1800985,
@@ -4334,10 +4410,14 @@ describe("provisioning/orchestrate", () => {
       const vpsAdopter = vi.fn().mockRejectedValue(new Error("adopt boom"));
       const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
       const remoteExec = vi.fn().mockResolvedValue(okExec());
+      // Proven bad box: the VM reached running, so retire + purchase.
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" })
+      };
 
       const result = await orchestrateProvisioning(
         { businessId: "biz-pool-5", tier: "starter" },
-        { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec }
+        { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec, hostinger: hostinger as never }
       );
       expect(result.vpsId).toBe("123");
     });
@@ -4350,12 +4430,1599 @@ describe("provisioning/orchestrate", () => {
       const vpsAdopter = vi.fn().mockRejectedValue(new Error("adopt boom"));
       const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
       const remoteExec = vi.fn().mockResolvedValue(okExec());
+      // Proven bad box: the VM reached running, so retire + purchase.
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" })
+      };
 
       const result = await orchestrateProvisioning(
         { businessId: "biz-pool-5b", tier: "starter" },
-        { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec }
+        { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec, hostinger: hostinger as never }
       );
       expect(result.vpsId).toBe("123");
+    });
+
+    it("keeps a still-building box in inventory and fails instead of retiring and buying again", async () => {
+      // The pooled box was mid-build when the adopt's ready wait timed
+      // out. It is not broken, it is unfinished: retiring it would throw
+      // away a paid box that is still coming up, and buying a replacement
+      // would leave two boxes. Fail the job with a clear message instead.
+      const pool = makePool({ claim: vi.fn().mockResolvedValue(claimedRow) });
+      const vpsAdopter = vi
+        .fn()
+        .mockRejectedValue(
+          new Error("adoptVps: VM 1800985 not running after 1500000ms in setup")
+        );
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      // The timeout message alone proves the box was still building, so no
+      // state lookup runs; stub the client anyway so the test never touches
+      // the live Hostinger API.
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockRejectedValue(new Error("lookup down"))
+      };
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-6", tier: "starter" },
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec, hostinger: hostinger as never }
+        )
+      ).rejects.toThrow(/still building/);
+      expect(pool.retire).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("keeps the box when the adopt fails while the VM state is still installing", async () => {
+      // Same rule via the state check: the adopt failed on a setup error,
+      // not a timeout, but the box is still installing, so it is unfinished
+      // rather than broken.
+      const pool = makePool({ claim: vi.fn().mockResolvedValue(claimedRow) });
+      const vpsAdopter = vi.fn().mockRejectedValue(new Error("setup 422"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "installing" })
+      };
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-7", tier: "starter" },
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec, hostinger: hostinger as never }
+        )
+      ).rejects.toThrow(/still building/);
+      expect(pool.retire).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("still retires the box when the adopt fails after the VM reached running", async () => {
+      // The state check must not over-fire: a box that reached running and
+      // then failed adopt is genuinely broken, so retire + purchase as
+      // before.
+      const pool = makePool({ claim: vi.fn().mockResolvedValue(claimedRow) });
+      const vpsAdopter = vi.fn().mockRejectedValue(new Error("setup 422"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" })
+      };
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-8", tier: "starter" },
+        { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec, hostinger: hostinger as never }
+      );
+      expect(result.vpsId).toBe("123");
+      expect(pool.retire).toHaveBeenCalledWith(
+        1800985,
+        expect.stringContaining("setup 422")
+      );
+    });
+
+    it("retires the box when the adopt fails and the VM state lookup 404s (the box is gone)", async () => {
+      // Coverage for the 404 branch in readVmStateForAdoptFailure: a
+      // HostingerApiError with status 404 from the state lookup means the
+      // box is gone, so the adopt failure is retirable and the job buys
+      // fresh instead of keeping a dead box.
+      class FakeHostingerApiError extends Error {
+        readonly endpoint = "/api/vps/v1/virtual-machines/1800985";
+        readonly status = 404;
+        readonly body = { message: "not found" };
+        constructor() {
+          super("Hostinger API HTTP 404: not found");
+          this.name = "HostingerApiError";
+        }
+      }
+      const pool = makePool({ claim: vi.fn().mockResolvedValue(claimedRow) });
+      const vpsAdopter = vi.fn().mockRejectedValue(new Error("setup 422"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockRejectedValue(new FakeHostingerApiError())
+      };
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-8b", tier: "starter" },
+        { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec, hostinger: hostinger as never }
+      );
+      expect(result.vpsId).toBe("123");
+      expect(pool.retire).toHaveBeenCalledWith(
+        1800985,
+        expect.stringContaining("setup 422")
+      );
+    });
+
+    it("keeps the box when the adopt error is a non-404 HostingerApiError and the state lookup fails", async () => {
+      // Coverage for the status !== 404 arm of isHostingerNotFound: a 500
+      // adopt error does not prove the box is gone, and with the state
+      // lookup down the box is unproven, so keep it and fail, never retire
+      // or buy.
+      class FakeHostingerApiError extends Error {
+        readonly endpoint = "/api/vps/v1/virtual-machines/1800985";
+        readonly status = 500;
+        readonly body = { message: "internal error" };
+        constructor() {
+          super("Hostinger API HTTP 500");
+          this.name = "HostingerApiError";
+        }
+      }
+      const pool = makePool({ claim: vi.fn().mockResolvedValue(claimedRow) });
+      const vpsAdopter = vi.fn().mockRejectedValue(new FakeHostingerApiError());
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockRejectedValue(new Error("lookup down"))
+      };
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-8c", tier: "starter" },
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec, hostinger: hostinger as never }
+        )
+      ).rejects.toThrow(/still building/);
+      expect(pool.retire).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("keeps the box when the adopt fails with a non-Error rejection", async () => {
+      // Coverage for the non-Error arm of isHostingerNotFound: a string
+      // rejection is not a HostingerApiError, so the box is unproven and
+      // must be kept, never retired or bought past.
+      const pool = makePool({ claim: vi.fn().mockResolvedValue(claimedRow) });
+      const vpsAdopter = vi.fn().mockRejectedValue("adopt string boom");
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockRejectedValue("lookup string down")
+      };
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-8d", tier: "starter" },
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec, hostinger: hostinger as never }
+        )
+      ).rejects.toThrow(/still building/);
+      expect(pool.retire).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("keeps the box when the adopt fails and the VM state lookup rejects", async () => {
+      // An unknown state (the lookup errored) must not retire the box:
+      // retiring on an unknown state could throw away a paid box that is
+      // still building, and buying a replacement leaves two boxes.
+      const pool = makePool({ claim: vi.fn().mockResolvedValue(claimedRow) });
+      const vpsAdopter = vi.fn().mockRejectedValue(new Error("setup 422"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockRejectedValue(new Error("lookup down"))
+      };
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-9a", tier: "starter" },
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec, hostinger: hostinger as never }
+        )
+      ).rejects.toThrow(/still building/);
+      expect(pool.retire).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("keeps the box when the adopt fails while the VM state is recreating", async () => {
+      // A recreating box is mid-build, not broken: same keep-and-fail rule
+      // as initial/installing.
+      const pool = makePool({ claim: vi.fn().mockResolvedValue(claimedRow) });
+      const vpsAdopter = vi.fn().mockRejectedValue(new Error("setup 422"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "recreating" })
+      };
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-9b", tier: "starter" },
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, remoteExec, hostinger: hostinger as never }
+        )
+      ).rejects.toThrow(/still building/);
+      expect(pool.retire).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("refuses to buy when a reconciled orphan note names the business, even without skipPoolAdopt", async () => {
+      // The reconciler-note refusal used to run only on the skipPoolAdopt
+      // (term-renewal) path. A retry after a pending timeout is the same
+      // shape on the non-renewal path: the paid box is pooled unassigned
+      // with the reconciler's note, and buying again would leave two boxes.
+      // Refuse on every path.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const listInventoryFor = vi.fn().mockResolvedValue([
+        {
+          vm_id: 1800999,
+          state: "available",
+          assigned_business_id: null,
+          notes: "orphaned purchase reconciled for biz-pool-9"
+        }
+      ]);
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-9", tier: "starter" },
+          { vpsProvisioner, vpsAdopter: vi.fn(), vpsPool: pool, remoteExec, listInventoryFor }
+        )
+      ).rejects.toThrow(/refusing another VPS purchase.*paid orphan/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("refuses to buy while a Hostinger order for the business is still settling", async () => {
+      // The purchase_pending progress row records the unsettled order (its
+      // id and hostname) against the business. A retry that runs before it
+      // settles must refuse instead of buying a second box.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date().toISOString()
+      });
+      // The fresh window now runs the orphan reconcile, so inject an empty
+      // one: the test must never reach the production reconciler (a live
+      // Hostinger call).
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-10", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler
+          }
+        )
+      ).rejects.toThrow(/still payment_initiated/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("never claims from the pool while a Hostinger order is still settling", async () => {
+      // Bugbot (High) on merged #2340: the pool adopt ran before the
+      // pending-order check, so a signup retry with a fresh
+      // purchase_pending row claimed a pooled box instead of refusing.
+      // The refusal now runs above tryAdoptFromPool.
+      const pool = makePool({
+        claim: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1800999 })
+      });
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1800999"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date().toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-20", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter,
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler
+          }
+        )
+      ).rejects.toThrow(/still payment_initiated/);
+      expect(pool.claim).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("buys again when the pending-order row is stale", async () => {
+      // A purchase_pending row older than a day is a dead order, not a
+      // settling one: the refusal must not brick the tenant forever.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      });
+      // No orphan behind the stale row: the reconciler finds nothing, so
+      // the purchase proceeds. Inject it explicitly so the test never
+      // reaches the production reconciler (a live Hostinger call).
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-11", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter: vi.fn(),
+          vpsPool: pool,
+          remoteExec,
+          latestPurchaseStatus,
+          orphanReconciler
+        }
+      );
+      expect(result.vpsId).toBe("123");
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+    });
+
+    it("buys again when the latest purchase completed", async () => {
+      // A purchase_completed row means the order settled: the 24h refusal
+      // must lift so the next purchase is unblocked. This only works when
+      // the provisioner's onProgress records purchase_completed at all.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_completed",
+        updatedAt: new Date().toISOString()
+      });
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-14", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter: vi.fn(),
+          vpsPool: pool,
+          remoteExec,
+          latestPurchaseStatus
+        }
+      );
+      expect(result.vpsId).toBe("123");
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+    });
+
+    it("defaultVpsProvisioner records purchase_completed progress", async () => {
+      // Item 4: the provisioner's onProgress filter dropped
+      // purchase_completed, so getLatestPurchaseStatus never saw a completed
+      // row and the 24h refusal never lifted. Drive the real provisioner
+      // with a stubbed client and assert the completed row is recorded.
+      const client = {
+        createPublicKey: vi.fn().mockResolvedValue({ id: 9, name: "k", key: "ssh-ed25519 AAA k" }),
+        createPostInstallScript: vi.fn().mockResolvedValue({ id: 555, name: "pis", content: "#!/bin/bash" }),
+        purchaseVirtualMachine: vi.fn().mockResolvedValue({
+          orderId: "o1",
+          virtualMachines: [{ id: 42, state: "initial" }]
+        }),
+        deletePublicKey: vi.fn().mockResolvedValue(undefined),
+        getVirtualMachine: vi.fn().mockResolvedValue({
+          id: 42,
+          state: "running",
+          ipv4: [{ id: 1, address: "1.2.3.4" }]
+        }),
+        installMonarx: vi.fn().mockResolvedValue({ id: 1, name: "a", state: "initiated" }),
+        listCatalog: vi.fn().mockResolvedValue([
+          {
+            id: "hostingercom-vps",
+            name: "VPS",
+            category: "VPS",
+            prices: ["kvm1", "kvm2", "kvm4", "kvm8"].flatMap((size) =>
+              ["1m", "1y", "2y"].map((term) => ({
+                id: `hostingercom-vps-${size}-usd-${term}`,
+                name: `${size} ${term}`,
+                price: 2449,
+                first_period_price: 1399,
+                period: 1,
+                period_unit: "month",
+                currency: "USD"
+              }))
+            )
+          }
+        ]),
+        listPaymentMethods: vi.fn().mockResolvedValue([
+          {
+            id: 1,
+            name: "Visa",
+            identifier: "4242",
+            payment_method: "card",
+            is_default: true,
+            is_expired: false,
+            is_suspended: false
+          }
+        ])
+      };
+      vi.mocked(recordProvisioningProgress).mockClear();
+
+      const provisioner = defaultVpsProvisioner(client as never);
+      const result = await provisioner({ businessId: "biz-pool-15", tier: "starter", vpsSize: "kvm1" });
+      expect(result.virtualMachineId).toBe(42);
+      expect(recordProvisioningProgress).toHaveBeenCalledWith(
+        expect.objectContaining({
+          businessId: "biz-pool-15",
+          phase: "purchase_completed",
+          percent: 13,
+          message: expect.stringContaining("o1")
+        })
+      );
+    });
+
+    it("defaultVpsProvisioner records a vps_waiting_ready heartbeat during a slow ready wait", async () => {
+      // Coverage for the waiting arm of the provisioner's onProgress
+      // handler: a box that takes over a minute to reach running must beat
+      // vps_waiting_ready at 14% through the real provisioner, or the
+      // stuck-job checker would claim the job mid-wait.
+      //
+      // Fake timers must be on before the provisioner starts, because
+      // provisionVpsForBusiness binds `now` to Date.now at entry. The real
+      // keypair mint runs on libuv, and advancing fake timers never lets
+      // it finish, so the mint is stubbed for this test with a
+      // real-shaped key.
+      const keypairMod = await import("@/lib/hostinger/keypair");
+      const keySpy = vi.spyOn(keypairMod, "generateSshKeypair").mockResolvedValue({
+        publicKey:
+          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEmQqJqwCDG5IdNqoV5XTREIsOU4MwHTm3PgV4Xh1B42 newcoworker-biz-1\n",
+        privateKeyPem: "-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----\n",
+        fingerprintSha256: "SHA256:test"
+      });
+      let polls = 0;
+      const client = {
+        createPublicKey: vi.fn().mockResolvedValue({ id: 9, name: "k", key: "ssh-ed25519 AAA k" }),
+        createPostInstallScript: vi.fn().mockResolvedValue({ id: 555, name: "pis", content: "#!/bin/bash" }),
+        purchaseVirtualMachine: vi.fn().mockResolvedValue({
+          orderId: "o1",
+          virtualMachines: [{ id: 42, state: "initial" }]
+        }),
+        deletePublicKey: vi.fn().mockResolvedValue(undefined),
+        getVirtualMachine: vi.fn().mockImplementation(async () => {
+          polls += 1;
+          if (polls < 8) return { id: 42, state: "installing", ipv4: [] };
+          return { id: 42, state: "running", ipv4: [{ id: 1, address: "1.2.3.4" }] };
+        }),
+        installMonarx: vi.fn().mockResolvedValue({ id: 1, name: "a", state: "initiated" }),
+        listCatalog: vi.fn().mockResolvedValue([
+          {
+            id: "hostingercom-vps",
+            name: "VPS",
+            category: "VPS",
+            prices: ["kvm1", "kvm2", "kvm4", "kvm8"].flatMap((size) =>
+              ["1m", "1y", "2y"].map((term) => ({
+                id: `hostingercom-vps-${size}-usd-${term}`,
+                name: `${size} ${term}`,
+                price: 2449,
+                first_period_price: 1399,
+                period: 1,
+                period_unit: "month",
+                currency: "USD"
+              }))
+            )
+          }
+        ]),
+        listPaymentMethods: vi.fn().mockResolvedValue([
+          {
+            id: 1,
+            name: "Visa",
+            identifier: "4242",
+            payment_method: "card",
+            is_default: true,
+            is_expired: false,
+            is_suspended: false
+          }
+        ])
+      };
+      vi.mocked(recordProvisioningProgress).mockClear();
+      vi.useFakeTimers();
+      try {
+        const provisioner = defaultVpsProvisioner(client as never);
+        const pending = provisioner({ businessId: "biz-pool-15w", tier: "starter", vpsSize: "kvm1" });
+        await vi.advanceTimersByTimeAsync(80_000);
+        const result = await pending;
+        expect(result.virtualMachineId).toBe(42);
+        expect(recordProvisioningProgress).toHaveBeenCalledWith(
+          expect.objectContaining({
+            businessId: "biz-pool-15w",
+            phase: "vps_waiting_ready",
+            percent: 14,
+            message: expect.stringContaining("Waiting for Hostinger VM 42")
+          })
+        );
+      } finally {
+        vi.useRealTimers();
+        keySpy.mockRestore();
+      }
+    });
+
+    it("adopts the stale pending order's box instead of buying again", async () => {
+      // The purchase_pending row is 48h old, so the refusal expired. But
+      // the order's box may still exist: one reconciler pass finds it
+      // (created after the pending row, our hostname, right size) and the
+      // provision adopts THAT box by id instead of purchasing. The
+      // pending-order check now runs before the pool adopt, so the stale
+      // branch claims the specific VM and returns before any pool claim.
+      const pool = makePool({
+        claim: vi.fn().mockResolvedValue(null),
+        claimSpecific: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1863856 })
+      });
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const pendingAt = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: pendingAt
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([
+        {
+          vmId: 1863856,
+          plan: "kvm1",
+          createdAtMs: Date.parse(pendingAt) + 60 * 1000,
+          hostingerBillingSubscriptionId: "hsub-9"
+        }
+      ]);
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-16", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter,
+          vpsPool: pool,
+          remoteExec,
+          latestPurchaseStatus,
+          orphanReconciler
+        }
+      );
+      expect(result.vpsId).toBe("1863856");
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-16");
+      // Stale pending-order orphan: a reconciled box this purchase just
+      // created, so the adopt may skip the destructive recreate when the
+      // key already authenticates.
+      expect(vpsAdopter).toHaveBeenCalledWith({
+        businessId: "biz-pool-16",
+        tier: "starter",
+        vpsSize: "kvm1",
+        virtualMachineId: 1863856,
+        freshPurchase: true
+      });
+      // The stale branch adopts by id and returns before the pool adopt
+      // runs, so no pool claim happens.
+      expect(pool.claim).not.toHaveBeenCalled();
+      expect(orphanReconciler).toHaveBeenCalledWith(
+        expect.objectContaining({
+          hostnameOnly: true,
+          // KYP: the stale scan attributes an unbuilt default-hostname box
+          // by plan + order-start floor.
+          expectedPlan: "kvm1",
+          minCreatedAtMs: Date.parse(pendingAt) - 5_000,
+          // Ceiling: a box created more than 10 min after the order
+          // started belongs to a later purchase, not this one.
+          maxCreatedAtMs: Date.parse(pendingAt) + 10 * 60 * 1000
+        })
+      );
+    });
+
+    it("buys again when the stale pending order's box is gone", async () => {
+      // Same expired row, but the reconciler finds nothing: fall through
+      // to the purchase as today.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-17", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter: vi.fn(),
+          vpsPool: pool,
+          remoteExec,
+          latestPurchaseStatus,
+          orphanReconciler
+        }
+      );
+      expect(result.vpsId).toBe("123");
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+    });
+
+    it("buys again when the pending row's time is unparsable (the refusal cannot be evaluated)", async () => {
+      // Coverage for the else path of the stale-scan gate: a pending row
+      // whose updatedAt is not a date can neither prove the order is
+      // still settling nor bound the scan, so the scan is skipped and the
+      // purchase proceeds as if the refusal had expired.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: "not-a-date"
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-17b", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter: vi.fn(),
+          vpsPool: pool,
+          remoteExec,
+          latestPurchaseStatus,
+          orphanReconciler
+        }
+      );
+      expect(result.vpsId).toBe("123");
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+      expect(orphanReconciler).not.toHaveBeenCalled();
+    });
+
+    it("refuses to buy when the stale pending order's box cannot be claimed", async () => {
+      // NCPO r3 add-on item 1: a stale match whose claim returns null must
+      // fail the job, never fall through to a purchase (0 purchases). The
+      // box was found, so buying another is forbidden.
+      const pool = makePool({ claimSpecific: vi.fn().mockResolvedValue(null) });
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([
+        {
+          vmId: 1863856,
+          plan: "kvm1",
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000,
+          hostingerBillingSubscriptionId: "hsub-9"
+        }
+      ]);
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-18", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler
+          }
+        )
+      ).rejects.toThrow(/refusing another VPS purchase/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("refuses to buy when the stale pending order's box fails adopt on a running box", async () => {
+      // NCPO r3 add-on item 1: the stale box is found and claimed, but the
+      // adopt fails on a box that already reached running (proven bad, left
+      // in inventory with retireOnFailure false). Fail, do not buy another.
+      const pool = makePool({
+        claimSpecific: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1863856 })
+      });
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const vpsAdopter = vi.fn().mockRejectedValue(new Error("recreate 422"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" })
+      };
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([
+        {
+          vmId: 1863856,
+          plan: "kvm1",
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000,
+          hostingerBillingSubscriptionId: "hsub-9"
+        }
+      ]);
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-18b", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter,
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler,
+            hostinger: hostinger as never
+          }
+        )
+      ).rejects.toThrow(/refusing another VPS purchase/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-18b");
+    });
+
+    it("refuses to buy when the stale pending-order orphan scan errors", async () => {
+      // NCPO r3 add-on item 1: a scan failure must throw instead of buying
+      // blind past a box the scan may have found.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockRejectedValue(new Error("reconciler down"));
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-18c", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler
+          }
+        )
+      ).rejects.toThrow(/refusing another VPS purchase/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("stringifies a non-Error stale pending-order orphan scan failure", async () => {
+      // Coverage for the String(err) arm of the orphan-scan refusal: a
+      // string rejection still fails the job with the rejection text in
+      // the message instead of buying blind.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockRejectedValue("scan string down");
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-18g", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler
+          }
+        )
+      ).rejects.toThrow(/stale pending-order orphan scan failed \(scan string down\)/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("fails instead of buying when the stale box adopt times out while still building", async () => {
+      // Coverage for the still-building throw in tryAdoptSpecificVm: the
+      // stale box was found and claimed, but the adopt's ready wait timed
+      // out, so the box is unfinished, not broken. Fail the job, keep the
+      // box, buy nothing.
+      const pool = makePool({
+        claimSpecific: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1863856 })
+      });
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const vpsAdopter = vi
+        .fn()
+        .mockRejectedValue(
+          new Error("adoptVps: VM 1863856 not running after 1500000ms in setup")
+        );
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([
+        {
+          vmId: 1863856,
+          plan: "kvm1",
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000,
+          hostingerBillingSubscriptionId: "hsub-9"
+        }
+      ]);
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-18d", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter,
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler
+          }
+        )
+      ).rejects.toThrow(/still building/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(pool.retire).not.toHaveBeenCalled();
+    });
+
+    it("fails instead of buying when the stale box adopt fails while the VM is still installing", async () => {
+      // Same still-building throw via the state check: the adopt error
+      // itself does not say the box was building, but the VM state lookup
+      // reports installing, so the box is unfinished.
+      const pool = makePool({
+        claimSpecific: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1863856 })
+      });
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const vpsAdopter = vi.fn().mockRejectedValue(new Error("setup 422"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "installing" })
+      };
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([
+        {
+          vmId: 1863856,
+          plan: "kvm1",
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000,
+          hostingerBillingSubscriptionId: "hsub-9"
+        }
+      ]);
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-18e", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter,
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler,
+            hostinger: hostinger as never
+          }
+        )
+      ).rejects.toThrow(/still building/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(pool.retire).not.toHaveBeenCalled();
+    });
+
+    it("adopts the oldest stale pending-order box when two match", async () => {
+      // Coverage for the stale-match sort: with two boxes from the same
+      // order window, the earliest created one is this order's box.
+      const pool = makePool({
+        claim: vi.fn().mockResolvedValue(null),
+        claimSpecific: vi.fn().mockImplementation((vmId: number) =>
+          Promise.resolve({ ...claimedRow, vm_id: vmId })
+        )
+      });
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([
+        {
+          vmId: 1863857,
+          plan: "kvm1",
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 2 * 60 * 1000,
+          hostingerBillingSubscriptionId: "hsub-10"
+        },
+        {
+          vmId: 1863856,
+          plan: "kvm1",
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000,
+          hostingerBillingSubscriptionId: "hsub-9"
+        }
+      ]);
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-18f", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter,
+          vpsPool: pool,
+          remoteExec,
+          latestPurchaseStatus,
+          orphanReconciler
+        }
+      );
+      expect(result.vpsId).toBe("1863856");
+      expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-18f");
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("adopts a stale pending-order box with no billing subscription id", async () => {
+      // Coverage for the billing-id fallback in the stale branch: a match
+      // carrying no subscription id still adopts, passing null through.
+      const pool = makePool({
+        claim: vi.fn().mockResolvedValue(null),
+        claimSpecific: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1863856 })
+      });
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([
+        {
+          vmId: 1863856,
+          plan: "kvm1",
+          createdAtMs: Date.now() - 48 * 60 * 60 * 1000 + 60 * 1000
+        }
+      ]);
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-18h", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter,
+          vpsPool: pool,
+          remoteExec,
+          latestPurchaseStatus,
+          orphanReconciler
+        }
+      );
+      expect(result.vpsId).toBe("1863856");
+      expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-18h");
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("adopts the fresh pending order's box instead of refusing", async () => {
+      // Bugbot (Medium) on merged #2340: a retry inside 24h refused
+      // instead of adopting. Inside the window the same hostname-scoped
+      // reconcile runs, and the order's box is adopted by id.
+      const pool = makePool({
+        claim: vi.fn().mockResolvedValue(null),
+        claimSpecific: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1863856 })
+      });
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const pendingAt = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: pendingAt
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([
+        {
+          vmId: 1863856,
+          plan: "kvm1",
+          createdAtMs: Date.now() - 55 * 60 * 1000
+        }
+      ]);
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-21", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter,
+          vpsPool: pool,
+          remoteExec,
+          latestPurchaseStatus,
+          orphanReconciler
+        }
+      );
+      expect(result.vpsId).toBe("1863856");
+      expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-21");
+      // Fresh pending-order orphan: a reconciled box this purchase just
+      // created, so the adopt may skip the destructive recreate when the
+      // key already authenticates.
+      expect(vpsAdopter).toHaveBeenCalledWith({
+        businessId: "biz-pool-21",
+        tier: "starter",
+        vpsSize: "kvm1",
+        virtualMachineId: 1863856,
+        freshPurchase: true
+      });
+      expect(orphanReconciler).toHaveBeenCalledWith(
+        expect.objectContaining({
+          hostnameOnly: true,
+          // KYP: the fresh scan attributes an unbuilt default-hostname box
+          // by plan + order-start floor.
+          expectedPlan: "kvm1",
+          minCreatedAtMs: Date.parse(pendingAt) - 5_000,
+          // Ceiling: a box created more than 10 min after the order
+          // started belongs to a later purchase, not this one.
+          maxCreatedAtMs: Date.parse(pendingAt) + 10 * 60 * 1000
+        })
+      );
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("refuses when the fresh pending-order box has not appeared", async () => {
+      // No reconciled box inside the window: the retry still refuses
+      // instead of buying again.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-22", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler
+          }
+        )
+      ).rejects.toThrow(/still payment_initiated/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(orphanReconciler).toHaveBeenCalled();
+    });
+
+    it("refuses when the fresh pending-order orphan scan errors", async () => {
+      // A scan failure inside the window falls through to the
+      // still-settling refusal: refusing buys nothing either way.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockRejectedValue(new Error("scan boom"));
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-23", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler
+          }
+        )
+      ).rejects.toThrow(/still payment_initiated/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(orphanReconciler).toHaveBeenCalled();
+    });
+
+    it("refuses when the fresh pending-order orphan scan rejects a non-Error", async () => {
+      // The fresh-branch scan-failure warning stringifies a non-Error
+      // rejection: the warn names the rejection text, and the job still
+      // falls through to the still-settling refusal.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockRejectedValue("scan boom");
+      const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await expect(
+          orchestrateProvisioning(
+            { businessId: "biz-pool-28", tier: "starter" },
+            {
+              vpsProvisioner,
+              vpsAdopter: vi.fn(),
+              vpsPool: pool,
+              remoteExec,
+              latestPurchaseStatus,
+              orphanReconciler
+            }
+          )
+        ).rejects.toThrow(/still payment_initiated/);
+        const warned = consoleWarn.mock.calls
+          .map((c) => String(c[0]))
+          .filter((line) => line.includes("fresh pending-order orphan scan failed"));
+        expect(warned).toHaveLength(1);
+        expect(warned[0]).toContain("scan boom");
+        expect(warned[0]).toContain("refusing as still settling");
+      } finally {
+        consoleWarn.mockRestore();
+      }
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(orphanReconciler).toHaveBeenCalled();
+    });
+
+    it("refuses when the fresh pending-order box cannot be adopted", async () => {
+      // The box is reconciled but the claim is lost: the retry fails the
+      // job instead of falling through to a purchase.
+      const pool = makePool({
+        claim: vi.fn().mockResolvedValue(null),
+        claimSpecific: vi.fn().mockResolvedValue(null)
+      });
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([
+        {
+          vmId: 1863856,
+          plan: "kvm1",
+          createdAtMs: Date.now() - 55 * 60 * 1000
+        }
+      ]);
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-24", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter,
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler
+          }
+        )
+      ).rejects.toThrow(/could not be adopted/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-24");
+    });
+
+    it("adopts the oldest fresh pending-order box", async () => {
+      // Two boxes match the order: the oldest (first created) is the
+      // order's box, not the newer one.
+      const pool = makePool({
+        claim: vi.fn().mockResolvedValue(null),
+        claimSpecific: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1863856 })
+      });
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([
+        {
+          vmId: 1863857,
+          plan: "kvm1",
+          createdAtMs: Date.now() - 54 * 60 * 1000
+        },
+        {
+          vmId: 1863856,
+          plan: "kvm1",
+          createdAtMs: Date.now() - 55 * 60 * 1000
+        }
+      ]);
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-25", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter,
+          vpsPool: pool,
+          remoteExec,
+          latestPurchaseStatus,
+          orphanReconciler
+        }
+      );
+      expect(result.vpsId).toBe("1863856");
+      expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-25");
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("refuses inside the window when no orphan reconciler is wired", async () => {
+      // Coverage for the fresh-branch reconcile gate: with no reconciler
+      // there is no box to adopt, so the retry still refuses.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date().toISOString()
+      });
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-26", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler: null
+          }
+        )
+      ).rejects.toThrow(/still payment_initiated/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("refuses inside the window when there is no pool to adopt from", async () => {
+      // Coverage for the fresh-branch reconcile gate: with no pool the
+      // reconcile cannot run, so the retry still refuses.
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockResolvedValue({
+        phase: "purchase_pending",
+        updatedAt: new Date().toISOString()
+      });
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-27", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: null,
+            remoteExec,
+            latestPurchaseStatus,
+            orphanReconciler
+          }
+        )
+      ).rejects.toThrow(/still payment_initiated/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(orphanReconciler).not.toHaveBeenCalled();
+    });
+
+    it("adopts the business's kept box by id before claiming or buying", async () => {
+      // NCPO r3 add-on item 3: the item-2 keep rule leaves a pooled box
+      // assigned to the business; a later signup retry must adopt THAT
+      // box by id instead of claiming or buying another.
+      const keptRow = {
+        ...claimedRow,
+        vm_id: 1863856,
+        assigned_business_id: "biz-pool-19",
+        plan: "kvm1"
+      };
+      const pool = makePool({
+        claimSpecific: vi.fn().mockResolvedValue(keptRow),
+        claim: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1800999 })
+      });
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-19", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter,
+          vpsPool: pool,
+          remoteExec,
+          listInventoryFor: vi.fn().mockResolvedValue([keptRow])
+        }
+      );
+
+      expect(result.vpsId).toBe("1863856");
+      expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-19");
+      expect(vpsAdopter).toHaveBeenCalledWith({
+        businessId: "biz-pool-19",
+        tier: "starter",
+        vpsSize: "kvm1",
+        virtualMachineId: 1863856
+      });
+      expect(pool.claim).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("adopts the oldest kept box when the business has two", async () => {
+      // Coverage for the kept-box sort: with two kept boxes, the one
+      // assigned first is adopted, even when it is listed second.
+      const olderRow = {
+        ...claimedRow,
+        vm_id: 1863856,
+        assigned_business_id: "biz-pool-19s",
+        plan: "kvm1",
+        assigned_at: "2026-07-01T00:00:00Z"
+      };
+      const newerRow = {
+        ...claimedRow,
+        vm_id: 1863857,
+        assigned_business_id: "biz-pool-19s",
+        plan: "kvm1",
+        assigned_at: "2026-07-04T00:00:00Z"
+      };
+      const pool = makePool({
+        claimSpecific: vi.fn().mockImplementation((vmId: number) =>
+          Promise.resolve(vmId === 1863856 ? olderRow : newerRow)
+        ),
+        claim: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1800999 })
+      });
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-19s", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter,
+          vpsPool: pool,
+          remoteExec,
+          listInventoryFor: vi.fn().mockResolvedValue([newerRow, olderRow])
+        }
+      );
+
+      expect(result.vpsId).toBe("1863856");
+      expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-19s");
+      expect(vpsAdopter).toHaveBeenCalledWith({
+        businessId: "biz-pool-19s",
+        tier: "starter",
+        vpsSize: "kvm1",
+        virtualMachineId: 1863856
+      });
+      expect(pool.claim).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("treats a kept box with no assigned_at as the oldest", async () => {
+      // Coverage for the assigned_at fallback in the kept-box sort: a row
+      // with no assigned_at sorts as empty, so it is adopted before a
+      // dated row.
+      const undatedRow = {
+        ...claimedRow,
+        vm_id: 1863856,
+        assigned_business_id: "biz-pool-19z",
+        plan: "kvm1",
+        assigned_at: null
+      };
+      const datedRow = {
+        ...claimedRow,
+        vm_id: 1863857,
+        assigned_business_id: "biz-pool-19z",
+        plan: "kvm1",
+        assigned_at: "2026-07-04T00:00:00Z"
+      };
+      const pool = makePool({
+        claimSpecific: vi.fn().mockImplementation((vmId: number) =>
+          Promise.resolve(vmId === 1863856 ? undatedRow : datedRow)
+        ),
+        claim: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1800999 })
+      });
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-19z", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter,
+          vpsPool: pool,
+          remoteExec,
+          listInventoryFor: vi.fn().mockResolvedValue([datedRow, undatedRow])
+        }
+      );
+
+      expect(result.vpsId).toBe("1863856");
+      expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-19z");
+      expect(pool.claim).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("adopts the first-listed kept box when two have no assigned_at", async () => {
+      // Coverage for both sides of the kept-box sort fallback: with two
+      // undated rows the comparator takes the empty fallback for both
+      // operands, the keys tie, and the stable sort keeps the first-listed
+      // row.
+      const firstRow = {
+        ...claimedRow,
+        vm_id: 1863856,
+        assigned_business_id: "biz-pool-19y",
+        plan: "kvm1",
+        assigned_at: null
+      };
+      const secondRow = {
+        ...claimedRow,
+        vm_id: 1863857,
+        assigned_business_id: "biz-pool-19y",
+        plan: "kvm1",
+        assigned_at: null
+      };
+      const pool = makePool({
+        claimSpecific: vi.fn().mockImplementation((vmId: number) =>
+          Promise.resolve(vmId === 1863856 ? firstRow : secondRow)
+        ),
+        claim: vi.fn().mockResolvedValue({ ...claimedRow, vm_id: 1800999 })
+      });
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1863856"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-19y", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter,
+          vpsPool: pool,
+          remoteExec,
+          listInventoryFor: vi.fn().mockResolvedValue([firstRow, secondRow])
+        }
+      );
+
+      expect(result.vpsId).toBe("1863856");
+      expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-pool-19y");
+      expect(pool.claim).not.toHaveBeenCalled();
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("refuses to buy when the kept box adopt returns null", async () => {
+      // Coverage for the kept-box adopt-null throw: the kept box was found
+      // and claimed, but the adopt failed on a box that already reached
+      // running (proven bad, left in inventory with retireOnFailure
+      // false). Fail the job, do not buy another.
+      const keptRow = {
+        ...claimedRow,
+        vm_id: 1863856,
+        assigned_business_id: "biz-pool-19n",
+        plan: "kvm1"
+      };
+      const pool = makePool({
+        claimSpecific: vi.fn().mockResolvedValue(keptRow)
+      });
+      const vpsAdopter = vi.fn().mockRejectedValue(new Error("recreate 422"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" })
+      };
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-19n", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter,
+            vpsPool: pool,
+            remoteExec,
+            listInventoryFor: vi.fn().mockResolvedValue([keptRow]),
+            hostinger: hostinger as never
+          }
+        )
+      ).rejects.toThrow(/refusing another VPS purchase/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+      expect(pool.claim).not.toHaveBeenCalled();
+    });
+
+    it("does not adopt the business's live box as a kept box", async () => {
+      // The kept-box rule must never adopt the tenant's current box:
+      // adopt recreates hardware, so the live id is excluded and the
+      // normal pool path runs instead.
+      vi.mocked(getBusiness).mockResolvedValue({
+        business_type: "real_estate",
+        status: "online",
+        hostinger_vps_id: "1800985"
+      } as never);
+      const liveRow = { ...claimedRow, vm_id: 1800985, assigned_business_id: "biz-pool-19b" };
+      const pool = makePool({ claim: vi.fn().mockResolvedValue(liveRow) });
+      const vpsAdopter = vi.fn().mockResolvedValue(makeVpsStub("1800985"));
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      const result = await orchestrateProvisioning(
+        { businessId: "biz-pool-19b", tier: "starter" },
+        {
+          vpsProvisioner,
+          vpsAdopter,
+          vpsPool: pool,
+          remoteExec,
+          listInventoryFor: vi.fn().mockResolvedValue([liveRow])
+        }
+      );
+
+      expect(result.vpsId).toBe("1800985");
+      expect(pool.claimSpecific).not.toHaveBeenCalled();
+      expect(pool.claim).toHaveBeenCalledWith("kvm1", "biz-pool-19b");
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("fails closed when the pre-purchase inventory read errors", async () => {
+      // The inventory read is the reconciler-note refusal: if it cannot be
+      // read, buying could leave two boxes. Fail the job instead of
+      // degrading to a purchase.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-12", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            listInventoryFor: vi.fn().mockRejectedValue(new Error("inventory db down"))
+          }
+        )
+      ).rejects.toThrow(/refusing another VPS purchase/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("stringifies a non-Error pre-purchase inventory read failure", async () => {
+      // Coverage for the String(err) arm of the inventory-lookup refusal:
+      // a string rejection still fails closed with the rejection text in
+      // the message.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-12b", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            listInventoryFor: vi.fn().mockRejectedValue("inventory string down")
+          }
+        )
+      ).rejects.toThrow(/inventory lookup failed \(inventory string down\)/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("fails closed when the pre-purchase latest-purchase read errors", async () => {
+      // The latest-purchase read is the still-settling refusal: if it
+      // cannot be read, buying could leave two boxes. Fail the job
+      // instead of degrading to a purchase.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockRejectedValue(new Error("progress db down"));
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-13", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus
+          }
+        )
+      ).rejects.toThrow(/refusing another VPS purchase/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
+    });
+
+    it("stringifies a non-Error pre-purchase latest-purchase read failure", async () => {
+      // Coverage for the String(err) arm of the latest-purchase refusal:
+      // a string rejection still fails closed with the rejection text in
+      // the message.
+      const pool = makePool();
+      const vpsProvisioner = vi.fn().mockResolvedValue(makeVpsStub("123"));
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+      const latestPurchaseStatus = vi.fn().mockRejectedValue("progress string down");
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-pool-13b", tier: "starter" },
+          {
+            vpsProvisioner,
+            vpsAdopter: vi.fn(),
+            vpsPool: pool,
+            remoteExec,
+            latestPurchaseStatus
+          }
+        )
+      ).rejects.toThrow(/latest-purchase lookup failed \(progress string down\)/);
+      expect(vpsProvisioner).not.toHaveBeenCalled();
     });
 
     it("continues when post-adopt inventory bookkeeping fails", async () => {
@@ -4560,6 +6227,83 @@ describe("provisioning/orchestrate", () => {
       expect(vpsProvisioner).toHaveBeenCalledTimes(1);
     });
 
+    it("rethrows a purchase-lock yield before the fail-but-charge branch", async () => {
+      // A yield means no purchase POST ran, so no charge was made and
+      // there is nothing to reconcile: the error must surface unchanged
+      // so the resumable flow retries, not route through the orphan
+      // reconciler as if a box had been paid for.
+      const pool = makePool();
+      const vpsProvisioner = vi
+        .fn()
+        .mockRejectedValueOnce(new HostingerPurchaseLockYieldError("biz-yield", 300_000));
+      const vpsAdopter = vi.fn();
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-yield", tier: "starter" },
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, orphanReconciler, remoteExec }
+        )
+      ).rejects.toThrow(/purchase lock/);
+      expect(orphanReconciler).not.toHaveBeenCalled();
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+    });
+
+    it("rethrows a duck-typed purchase-lock yield before the fail-but-charge branch", async () => {
+      // Bugbot thread on orchestrate.ts:2382 (round 5). Same as above,
+      // but the yield comes from a duplicate module instance: same name,
+      // different class identity. An instanceof check misses it and the
+      // error falls into the fail-but-charge branch, reconciling a box
+      // that was never bought.
+      const pool = makePool();
+      const duckYield = new Error(
+        "Hostinger purchase lock: biz-yield waited 1ms for the account-wide purchase lock and is yielding"
+      );
+      duckYield.name = "HostingerPurchaseLockYieldError";
+      const vpsProvisioner = vi.fn().mockRejectedValueOnce(duckYield);
+      const vpsAdopter = vi.fn();
+      const orphanReconciler = vi.fn().mockResolvedValue([]);
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      const caught = await orchestrateProvisioning(
+        { businessId: "biz-yield", tier: "starter" },
+        { vpsProvisioner, vpsAdopter, vpsPool: pool, orphanReconciler, remoteExec }
+      ).catch((e: unknown) => e);
+      expect((caught as Error).name).toBe("HostingerPurchaseLockYieldError");
+      expect(orphanReconciler).not.toHaveBeenCalled();
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+    });
+
+    it("rethrows the still-building error when the recovery adopt times out", async () => {
+      // Coverage for the still-building rethrow in the fail-but-charge
+      // recovery: the purchase charged, the reconciler found the box, but
+      // the adopt's ready wait timed out, so the box is unfinished. That
+      // clear message must surface, not the original purchase error.
+      const pool = makePool({
+        claim: vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(orphanRow)
+      });
+      const vpsProvisioner = vi.fn().mockRejectedValueOnce(new FakePurchaseError());
+      const vpsAdopter = vi
+        .fn()
+        .mockRejectedValue(
+          new Error("adoptVps: VM 1815606 not running after 1500000ms in setup")
+        );
+      const orphanReconciler = vi
+        .fn()
+        .mockResolvedValue([{ vmId: 1815606, plan: "kvm1", createdAtMs: Date.now() }]);
+      const remoteExec = vi.fn().mockResolvedValue(okExec());
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-orphan-adopt", tier: "starter" },
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, orphanReconciler, remoteExec }
+        )
+      ).rejects.toThrow(/still building/);
+      expect(vpsProvisioner).toHaveBeenCalledTimes(1);
+      expect(pool.retire).not.toHaveBeenCalled();
+    });
+
     it("rethrows the original purchase error when the reconciler finds nothing", async () => {
       // Retries until the orphan-scan budget elapses, then surfaces the 402.
       let t = 0;
@@ -4673,7 +6417,7 @@ describe("provisioning/orchestrate", () => {
       const pool = makePool();
       const vpsProvisioner = vi
         .fn()
-        .mockRejectedValueOnce(new FakePostChargeError(1936826, "VPS 1936826 not running 15 min into setup"));
+        .mockRejectedValueOnce(new FakePostChargeError(1936826, "VPS 1936826 not running 25 min into setup"));
       const orphanReconciler = vi.fn().mockResolvedValue([
         {
           vmId: 1936826,
@@ -4745,7 +6489,7 @@ describe("provisioning/orchestrate", () => {
     });
 
     // Bugbot, High: the created-at ceiling is stamped when the failure
-    // SURFACED, so after a 15-minute ready-poll it is 15 minutes wide, and a
+    // SURFACED, so after a 25-minute ready-poll it is 25 minutes wide, and a
     // concurrent business's same-size fail-but-charge sits inside it. Before
     // the named-only selection, that decoy was adopted: a box someone else had
     // just paid for, handed to this tenant.
@@ -4753,7 +6497,7 @@ describe("provisioning/orchestrate", () => {
       const pool = makePool();
       const vpsProvisioner = vi
         .fn()
-        .mockRejectedValueOnce(new FakePostChargeError(1936826, "not running 15 min into setup"));
+        .mockRejectedValueOnce(new FakePostChargeError(1936826, "not running 25 min into setup"));
       // Only the decoy ever appears; our named box never does.
       const orphanReconciler = vi.fn().mockResolvedValue([
         {
@@ -4781,7 +6525,7 @@ describe("provisioning/orchestrate", () => {
             now: () => t
           }
         )
-      ).rejects.toThrow(/not running 15 min into setup/);
+      ).rejects.toThrow(/not running 25 min into setup/);
       expect(pool.claimSpecific).not.toHaveBeenCalled();
       expect(pool.claim).not.toHaveBeenCalled();
       // And it kept WAITING for our box rather than stopping on the decoy.
@@ -4794,7 +6538,7 @@ describe("provisioning/orchestrate", () => {
       const pool = makePool();
       const vpsProvisioner = vi
         .fn()
-        .mockRejectedValueOnce(new FakePostChargeError(1936826, "not running 15 min into setup"));
+        .mockRejectedValueOnce(new FakePostChargeError(1936826, "not running 25 min into setup"));
       const decoy = {
         vmId: 1800985,
         plan: "kvm1",
@@ -4934,7 +6678,7 @@ describe("provisioning/orchestrate", () => {
       expect(orphanReconciler).toHaveBeenCalledTimes(1);
       expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-orphan-skip");
       expect(vpsAdopter).toHaveBeenCalledWith(
-        expect.objectContaining({ virtualMachineId: 1863856 })
+        expect.objectContaining({ virtualMachineId: 1863856, freshPurchase: true })
       );
       // Must NOT use the oldest-available pool claim (could hand back a monthly box).
       expect(pool.claim).not.toHaveBeenCalled();
@@ -5058,11 +6802,15 @@ describe("provisioning/orchestrate", () => {
         .mockResolvedValue([{ vmId: 1863856, plan: "kvm1", createdAtMs: Date.now() }]);
       const vpsAdopter = vi.fn().mockRejectedValueOnce(new Error("setup 422"));
       const sleep = vi.fn().mockResolvedValue(undefined);
+      // Proven bad box: the VM reached running, so retire + HTTP 402.
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" })
+      };
 
       await expect(
         orchestrateProvisioning(
           { businessId: "biz-orphan-skip-fail", tier: "starter", skipPoolAdopt: true },
-          { vpsProvisioner, vpsAdopter, vpsPool: pool, orphanReconciler, remoteExec: vi.fn(), sleep }
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, orphanReconciler, remoteExec: vi.fn(), sleep, hostinger: hostinger as never }
         )
       ).rejects.toThrow(/HTTP 402/);
       expect(pool.claimSpecific).toHaveBeenCalledWith(1863856, "biz-orphan-skip-fail");
@@ -5117,11 +6865,15 @@ describe("provisioning/orchestrate", () => {
         .mockResolvedValue([{ vmId: 1863856, plan: "kvm1", createdAtMs: Date.now() }]);
       const vpsAdopter = vi.fn().mockRejectedValueOnce(new Error("setup 422"));
       const sleep = vi.fn().mockResolvedValue(undefined);
+      // Proven bad box: the VM reached running, so retire + HTTP 402.
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" })
+      };
 
       await expect(
         orchestrateProvisioning(
           { businessId: "biz-orphan-retire-fail", tier: "starter", skipPoolAdopt: true },
-          { vpsProvisioner, vpsAdopter, vpsPool: pool, orphanReconciler, remoteExec: vi.fn(), sleep }
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, orphanReconciler, remoteExec: vi.fn(), sleep, hostinger: hostinger as never }
         )
       ).rejects.toThrow(/HTTP 402/);
       expect(pool.retire).toHaveBeenCalled();
@@ -5238,6 +6990,10 @@ describe("provisioning/orchestrate", () => {
       expect(r2.vpsId).toBe("3");
 
       // adopt fails with string; retire also throws string
+      // Proven bad box: the VM reached running, so retire + HTTP 402.
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" })
+      };
       await expect(
         orchestrateProvisioning(
           { businessId: "biz-orphan-retire-str", tier: "starter", skipPoolAdopt: true },
@@ -5251,7 +7007,8 @@ describe("provisioning/orchestrate", () => {
               .fn()
               .mockResolvedValue([{ vmId: 4, plan: "kvm1", createdAtMs: Date.now() }]),
             remoteExec: vi.fn(),
-            sleep
+            sleep,
+            hostinger: hostinger as never
           }
         )
       ).rejects.toThrow(/HTTP 402/);
@@ -5376,11 +7133,15 @@ describe("provisioning/orchestrate", () => {
       const orphanReconciler = vi
         .fn()
         .mockResolvedValue([{ vmId: 1815606, plan: "kvm1", createdAtMs: Date.now() }]);
+      // Proven bad box: the VM reached running, so retire + HTTP 402.
+      const hostinger = {
+        getVirtualMachine: vi.fn().mockResolvedValue({ state: "running" })
+      };
 
       await expect(
         orchestrateProvisioning(
           { businessId: "biz-orphan-adopt-fail", tier: "starter" },
-          { vpsProvisioner, vpsAdopter, vpsPool: pool, orphanReconciler, remoteExec: vi.fn() }
+          { vpsProvisioner, vpsAdopter, vpsPool: pool, orphanReconciler, remoteExec: vi.fn(), hostinger: hostinger as never }
         )
       ).rejects.toThrow(/HTTP 402/);
       // The bad orphan was retired, and crucially NO second purchase happened.
@@ -5439,6 +7200,118 @@ describe("provisioning/orchestrate", () => {
       // catch block doesn't suppress the upfront recording, only adds
       // a terminal `failed` row after.
       expect(recordMock.mock.calls[0][0].phase).toBe("started");
+    });
+
+    it("records a non-terminal thinking row when vpsProvisioner yields the purchase lock", async () => {
+      // A yield is not a failure: another purchase holds the lock, so
+      // the dashboard must keep showing the provision in progress, not
+      // a terminal failure. The top-level catch writes a thinking row
+      // ("Waiting for another Hostinger purchase to finish; will retry
+      // automatically") and rethrows, so the job stays running and the
+      // watchdog re-claims it on a later tick.
+      const recordMock = vi.mocked(recordProvisioningProgress);
+      recordMock.mockClear();
+
+      const vpsProvisioner = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new HostingerPurchaseLockYieldError("biz-yield-1", 300_000)
+        );
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-yield-1", tier: "starter" },
+          { vpsProvisioner, remoteExec: vi.fn() }
+        )
+      ).rejects.toBeInstanceOf(HostingerPurchaseLockYieldError);
+
+      const rows = recordMock.mock.calls.map((c) => c[0]);
+      expect(rows.find((p) => p.phase === "failed")).toBeUndefined();
+      const waiting = rows.find((p) =>
+        p.message?.includes("Waiting for another Hostinger purchase to finish")
+      );
+      expect(waiting).toBeDefined();
+      expect(waiting?.status).toBe("thinking");
+      expect(waiting?.businessId).toBe("biz-yield-1");
+    });
+
+    it("records a non-terminal thinking row for a duck-typed purchase-lock yield", async () => {
+      // Bugbot thread on orchestrate.ts:1329 (round 5). Same as above,
+      // but the yield comes from a duplicate module instance: same name,
+      // different class identity. An instanceof check misses it and the
+      // top-level catch records a terminal failed row instead of the
+      // thinking row, taking the job out of the watchdog's retry set.
+      const recordMock = vi.mocked(recordProvisioningProgress);
+      recordMock.mockClear();
+
+      const duckYield = new Error(
+        "Hostinger purchase lock: biz-yield-1 waited 1ms for the account-wide purchase lock and is yielding"
+      );
+      duckYield.name = "HostingerPurchaseLockYieldError";
+      const vpsProvisioner = vi.fn().mockRejectedValueOnce(duckYield);
+
+      const caught = await orchestrateProvisioning(
+        { businessId: "biz-yield-1", tier: "starter" },
+        { vpsProvisioner, remoteExec: vi.fn() }
+      ).catch((e: unknown) => e);
+      expect((caught as Error).name).toBe("HostingerPurchaseLockYieldError");
+
+      const rows = recordMock.mock.calls.map((c) => c[0]);
+      expect(rows.find((p) => p.phase === "failed")).toBeUndefined();
+      const waiting = rows.find((p) =>
+        p.message?.includes("Waiting for another Hostinger purchase to finish")
+      );
+      expect(waiting).toBeDefined();
+      expect(waiting?.status).toBe("thinking");
+      expect(waiting?.businessId).toBe("biz-yield-1");
+    });
+
+    it("does not mask the yield when the thinking-row write itself fails", async () => {
+      // Companion to the failed-row tests above, for the yield branch:
+      // the first call (the upfront `started` row) succeeds, the second
+      // (the catch-block thinking row) blows up. The orchestrator must
+      // still surface the original yield to the caller.
+      const recordMock = vi.mocked(recordProvisioningProgress);
+      recordMock.mockClear();
+
+      recordMock.mockResolvedValueOnce({} as never);
+      recordMock.mockRejectedValueOnce(new Error("supabase down"));
+
+      const vpsProvisioner = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new HostingerPurchaseLockYieldError("biz-yield-2", 300_000)
+        );
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-yield-2", tier: "starter" },
+          { vpsProvisioner, remoteExec: vi.fn() }
+        )
+      ).rejects.toBeInstanceOf(HostingerPurchaseLockYieldError);
+    });
+
+    it("stringifies non-Error rejections from the thinking-row write", async () => {
+      // Covers the `String(logErr)` half of the guard inside the
+      // yield catch-block's logger.warn.
+      const recordMock = vi.mocked(recordProvisioningProgress);
+      recordMock.mockClear();
+
+      recordMock.mockResolvedValueOnce({} as never);
+      recordMock.mockRejectedValueOnce("supabase string-thrown");
+
+      const vpsProvisioner = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new HostingerPurchaseLockYieldError("biz-yield-3", 300_000)
+        );
+
+      await expect(
+        orchestrateProvisioning(
+          { businessId: "biz-yield-3", tier: "starter" },
+          { vpsProvisioner, remoteExec: vi.fn() }
+        )
+      ).rejects.toBeInstanceOf(HostingerPurchaseLockYieldError);
     });
 
     it("includes endpoint, status, and body in the failure message when the error is a HostingerApiError", async () => {

@@ -6779,6 +6779,21 @@ function StepFields({
             Text the summary to whichever teammate rang first on this call
           </label>
         )}
+        <label className="flex items-center gap-2 text-xs text-parchment/70">
+          <input
+            type="checkbox"
+            checked={Boolean(step.copySummaryToAssignedAgent)}
+            onChange={(ev) =>
+              patchStep(
+                index,
+                ev.target.checked
+                  ? { copySummaryToAssignedAgent: true }
+                  : { copySummaryToAssignedAgent: undefined }
+              )
+            }
+          />
+          Also text the call summary to the contact&apos;s assigned agent
+        </label>
         {!step.notifyOwner && !step.notifyFirstReachTarget && (
           <ContactRefPicker
             label="Text the summary to (E.164, e.g. +16025551234)"
@@ -6915,6 +6930,22 @@ function StepFields({
                 Teammates in the rotating window take turns ringing first; anyone after it keeps their spot (the last resort stays last).
               </p>
             </div>
+            <label className="flex items-center gap-2 text-xs text-parchment/70">
+              <input
+                type="checkbox"
+                checked={Boolean(step.reachTeammate?.reachAssignedAgentFirst)}
+                onChange={(ev) =>
+                  patchStep(index, {
+                    reachTeammate: {
+                      refs: [],
+                      ...step.reachTeammate,
+                      reachAssignedAgentFirst: ev.target.checked ? true : undefined
+                    }
+                  })
+                }
+              />
+              Ring the contact&apos;s assigned agent first
+            </label>
             <Field
               label="Each phone rings for (seconds, optional)"
               value={
@@ -7421,6 +7452,21 @@ function StepFields({
           onChange={(v) => patchStep(index, { whisper: v.trim() ? v : undefined })}
           help="A short message played to the caller before they're connected, e.g. 'Connecting you now.'"
         />
+        <label className="flex items-center gap-2 text-xs text-parchment/70">
+          <input
+            type="checkbox"
+            checked={step.missedCallback !== false}
+            onChange={(ev) =>
+              patchStep(index, { missedCallback: ev.target.checked ? undefined : false })
+            }
+          />
+          Call the caller back when nobody answers
+        </label>
+        <p className="text-[11px] text-parchment/40">
+          When no one on the ladder picks up, the caller hears that you will call them right
+          back, and every number on the ladder gets a missed-transfer text. Uncheck to just
+          hang up instead.
+        </p>
       </div>
     );
   }

@@ -192,6 +192,14 @@ function makeDeps(
       hostingerBillingSubscriptionId: "hbs-new"
     })),
     enqueueProvisioningJob: vi.fn(async () => undefined),
+    // Hermetic defaults for the resumable migration's persisted state:
+    // without these the migrate body calls the production progress readers
+    // and hits the real Supabase client (KYP state machine, Nov 27 2026).
+    recordProgress: vi.fn(async () => ({}) as never),
+    getLatestMigrationStatus: vi.fn(async () => null),
+    getLatestProvisioningStatus: vi.fn(async () => null),
+    renewVpsMigrationLock: vi.fn(async () => true),
+    sendOwnerDecisionEmail: vi.fn(async () => undefined),
     // Mirrors the real runner, INCLUDING forwarding hostinger_term: the whole
     // point of persisting the term on the job row is that the run uses the
     // term the sweep computed rather than re-deriving one.
@@ -222,7 +230,13 @@ function makeDeps(
       };
     }),
     markProvisioningJobOutcome: vi.fn(async () => undefined),
-    tryRecoverDeployCompleteNewBox: vi.fn(async () => null),
+    // The verify phase's recovery probe must confirm the new box, the same
+    // deploy-complete stub the term-renewal harness uses. Tests that need a
+    // failed probe override this to null.
+    tryRecoverDeployCompleteNewBox: vi.fn(async () => ({
+      vpsId: "1900001",
+      hostingerBillingSubscriptionId: "hbs-new"
+    })),
     releaseVpsToPool: vi.fn(async () => "pooled" as const),
     markVpsNeverRenew: vi.fn(async () => undefined),
     retireVpsSshKeysForVps: vi.fn(async () => 1),
@@ -938,6 +952,26 @@ describe("runContractUpgradeSweep, failure handling", () => {
     expect(result.findings[0].kind).toBe("migration_failed");
     expect(result.findings[0].detail).toMatch(/backup failed/);
     expect(deps.releaseVpsMigrationLock).toHaveBeenCalledWith(BIZ);
+  });
+
+  // KYP, Nov 27 2026: a migration that pauses mid-flight (new box still
+  // building) is resumable, not failed: the finding must say so, the run
+  // recorder must not count it as a failure, and the lease must stay held
+  // so the watchdog can resume the persisted phases.
+  it("reports a resumable pause as migration_pending and keeps the lease held", async () => {
+    const deps = makeDeps({
+      runProvisioningJob: vi.fn(async () => ({
+        vpsId: "1900001",
+        hostingerBillingSubscriptionId: "hbs-new",
+        readyWaitingVmId: 1900001
+      }))
+    });
+    const result = await run(deps);
+
+    expect(result.migrated).toBe(0);
+    expect(result.findings[0].kind).toBe("migration_pending");
+    expect(result.failures).toEqual([]);
+    expect(deps.releaseVpsMigrationLock).not.toHaveBeenCalled();
   });
 
   it("swallows a lease-release failure so the sweep still returns its result", async () => {

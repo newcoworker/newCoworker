@@ -33,19 +33,32 @@
 
 import { logger } from "@/lib/logger";
 import {
+  HostingerApiError,
   type Action,
   type CatalogItem,
   type HostingerClient,
   type PaymentMethod,
   type PostInstallScript,
   type VirtualMachine,
+  type VirtualMachineOrder,
   type VpsPurchaseRequest,
   type VpsSetupRequest
 } from "./client";
 import { generateSshKeypair, type SshKeypair } from "./keypair";
+import {
+  acquirePurchaseLockWithWait,
+  HostingerPurchaseLockYieldError,
+  MIN_POST_PURCHASE_POLL_MS,
+  PURCHASE_LOCK_TTL_MS,
+  PURCHASE_LOCK_WAIT_MS,
+  type HostingerPurchaseLock,
+  type HostingerPurchaseLockHandle
+} from "./purchase-lock";
 import { insertVpsSshKey, type VpsSshKeyRow } from "@/lib/db/vps-ssh-keys";
+import type { VpsInventoryRow } from "@/lib/db/vps-inventory";
 import { resolveVpsSize, type VpsSize } from "@/lib/vps/size";
 import type { BillingPeriod } from "@/lib/plans/tier";
+import { trimTrailingChars } from "../../../supabase/functions/_shared/text_trim";
 
 /**
  * Hostinger billing-cycle suffix baked into every VPS price-item id
@@ -73,6 +86,54 @@ export type HostingerBillingTerm = "1m" | "1y" | "2y";
  * an explicit `hostingerTerm` and bypass this default.
  */
 export const DEFAULT_PURCHASE_TERM: HostingerBillingTerm = "1m";
+
+/**
+ * Upper bound on attributing an unbuilt VM to this purchase: a candidate
+ * counts only when created at/before `purchaseStartedAt + 10 min`.
+ *
+ * Hostinger history: the VM appeared 17 to 46s after the POST on all 11
+ * buys we have timed. A same-plan unbuilt box created later belongs to a
+ * later purchase (possibly another business's concurrent one), not this
+ * one, so the poll and the reconciler must not match it. The hostname
+ * match is exempt: the hostname is derived from our business id, so it
+ * is ours by construction whenever it appears. A VM carrying this
+ * order's subscription id is likewise exempt: the identifier is proof,
+ * the clock is not needed.
+ */
+export const PURCHASE_ATTRIBUTION_CEILING_MS = 10 * 60 * 1000;
+
+/**
+ * Longest the release waits for a fresh box to age past the next buyer's
+ * 5s clock-skew window. The wait is created_at + 5s + 1ms, normally zero,
+ * but a created_at ahead of our clock would sleep inside the lock with
+ * no heartbeat; cap it and release anyway, the guard and the
+ * attribution ceiling still protect attribution.
+ */
+const MAX_SKEW_WAIT_MS = 15_000;
+
+/**
+ * Another business's purchase that has started but not yet resolved to a
+ * VM: its box could appear as an unbuilt candidate during our poll or
+ * reconcile, so unbuilt attribution is skipped while one is open.
+ */
+export type UnresolvedPurchase = {
+  businessId: string;
+  /** Wall-clock ms the other purchase started (its first purchase_pending). */
+  purchaseStartedAtMs: number;
+};
+
+/**
+ * Read of other businesses' unresolved purchases at a hardware size.
+ * The window bounds the read to purchases whose box could collide with
+ * this attribution; the caller excludes its own business. A failed read
+ * must throw: callers fail closed on it, never guess attribution is safe.
+ */
+export type ListUnresolvedPurchases = (opts: {
+  vpsSize: VpsSize;
+  windowStartMs: number;
+  windowEndMs: number;
+  excludeBusinessId: string;
+}) => Promise<UnresolvedPurchase[]>;
 
 /**
  * Customer contract → the Hostinger term that MATCHES it.
@@ -281,7 +342,7 @@ export type ProvisionVpsForBusinessInput = {
   coupons?: string[];
   /** Poll interval while waiting for VPS to become ready. Default 10s. */
   pollIntervalMs?: number;
-  /** Total time budget to wait for VPS readiness. Default 15 min. */
+  /** Total time budget to wait for VPS readiness. Default 25 min. */
   readyTimeoutMs?: number;
   /**
    * Builds the Hostinger post-install script, given the public half of the
@@ -361,9 +422,41 @@ export type ProvisionVpsDeps = {
    */
   db?: {
     insertVpsSshKey?: typeof insertVpsSshKey;
+    /**
+     * Inventory list for the pending-order poll: any VM id already recorded
+     * there belongs to a previous order, never this one. Wired by
+     * defaultVpsProvisioner; tests inject a stub. When absent the poll has
+     * no exclusion set and relies on the created_at window alone.
+     */
+    listVpsInventory?: () => Promise<
+      Array<Pick<VpsInventoryRow, "vm_id" | "assigned_business_id" | "state">>
+    >;
   };
+  /** Override the clock (testing). Defaults to Date.now. */
+  now?: () => number;
+  /**
+   * Account-wide purchase lock. REQUIRED: acquired before the purchase POST
+   * and held until this purchase's VM is identified, so two concurrent
+   * purchases can never attribute the same fresh box. A call without one
+   * fails closed at entry instead of buying unserialized: there used to be
+   * a warning-only fallback (proceed under the guard + ceiling alone) while
+   * the production store needed a migration; the store now exists
+   * (src/lib/db/hostinger-purchase-locks.ts) and both production call sites
+   * wire it. Tests inject a fake.
+   */
+  purchaseLock: HostingerPurchaseLock;
+  /** Bounded wait for the purchase lock; defaults to PURCHASE_LOCK_WAIT_MS. */
+  purchaseLockWaitMs?: number;
+  /**
+   * Read of other businesses' unresolved purchases at the same size.
+   * While one is open, unbuilt attribution is skipped (polling
+   * continues; reconcile throws before any side effect). A failed read
+   * fails closed. When absent no guard check runs. Tests inject a stub;
+   * production wires listUnresolvedPurchasesAtSize.
+   */
+  listUnresolvedPurchases?: ListUnresolvedPurchases;
   /** Progress hook called after each significant step. */
-  onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void;
+  onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void | Promise<unknown>;
 };
 
 export type ProvisioningPhase =
@@ -371,7 +464,9 @@ export type ProvisioningPhase =
   | "public_key_uploaded"
   | "post_install_script_registered"
   | "purchase_initiated"
+  | "purchase_pending"
   | "purchase_completed"
+  | "vps_waiting_ready"
   | "vps_running"
   | "monarx_installed"
   | "ssh_key_persisted";
@@ -380,12 +475,24 @@ export async function provisionVpsForBusiness(
   input: ProvisionVpsForBusinessInput,
   deps: ProvisionVpsDeps
 ): Promise<ProvisionVpsForBusinessResult> {
+  // Fail closed before any side effect: without the account-wide purchase
+  // lock there is nothing serializing purchases, so a call that forgot to
+  // wire it must never reach the charge. The type makes the dep required;
+  // this guards the JS callers and the tests that pass undefined.
+  if (!deps.purchaseLock) {
+    throw new Error(
+      "provisionVpsForBusiness: purchaseLock is required; refusing to buy " +
+        "without the account-wide Hostinger purchase lock"
+    );
+  }
   const {
     client,
     /* c8 ignore next -- production default; tests inject a fake keypair */
     generateKeypair = generateSshKeypair,
     /* c8 ignore next -- production default; tests inject a fake sleep */
     sleep = defaultSleep,
+    /* c8 ignore next -- production default; tests inject a fake clock */
+    now = Date.now,
     onProgress
   } = deps;
   /* c8 ignore next -- production default; tests inject db.insertVpsSshKey */
@@ -405,7 +512,12 @@ export async function provisionVpsForBusiness(
   // shape the adopt path uses.
   const hostname = input.hostname ?? defaultPurchaseHostname(input.businessId);
   const pollInterval = input.pollIntervalMs ?? 10_000;
-  const readyTimeout = input.readyTimeoutMs ?? 15 * 60 * 1000;
+  let readyTimeout = input.readyTimeoutMs ?? 25 * 60 * 1000;
+  // The budget the caller asked for, before the lock wait subtracts from
+  // it below. The poll floor compares the two: it bites only when an
+  // adequate budget was eaten by the wait, not when the caller threaded
+  // a short poll on purpose.
+  const requestedReadyTimeoutMs = readyTimeout;
 
   // 1. Keypair, comment includes the businessId for later audit + rotation.
   const keypair = await generateKeypair(`newcoworker-${input.businessId}`);
@@ -420,263 +532,587 @@ export async function provisionVpsForBusiness(
     keyName
   });
 
-  // 3. Try to register a Hostinger post-install script (PIS) so cloud-init
-  //    runs the bootstrap at first boot, saves the orchestrator from
-  //    waiting on sshd to come up before kicking off install. The endpoint
-  //    is famously gated for fresh accounts: `POST /post-install-scripts`
-  //    returns `403 [VPS:2000] Unauthorized` until the account already
-  //    owns at least one VPS (chicken-and-egg). That 403 is expected and
-  //    NOT an error, we degrade to "no script attached" and the
-  //    orchestrator's SSH-bootstrap path runs the same content over SSH
-  //    after the VPS reaches `running`. Both paths converge to the same
-  //    final state because the script is idempotent.
-  //
-  //    Timeouts / network failures (`status: 0` on HostingerApiError) get
-  //    ONE retry and then the same degrade: the Jul 8 2026 Truly Insurance
-  //    signup died at 5% because Hostinger's API spent minutes answering
-  //    normally sub-second calls and this attach, an optimization with a
-  //    guaranteed SSH fallback, timed out and was treated as fatal. A
-  //    retry covers blips; the degrade covers sustained slowness. The
-  //    attach POST only creates a script resource (no money moves), so a
-  //    retry after an ambiguous timeout is safe, worst case is a
-  //    duplicate timestamped resource in the panel. Every OTHER status
-  //    (402/422/5xx…) still throws: those fire before the purchase and
-  //    usually indicate an account/token problem the operator must see.
-  //
-  //    The script we register EMBEDS the public key minted in step 1 as an
-  //    authorized_keys write, which is the only deterministic way to get a
-  //    key onto the box (see step 4). So a degrade here is no longer a pure
-  //    optimisation loss: it drops us back onto `public_key_ids`, which
-  //    Hostinger honours only sometimes. It is still not fatal (the account
-  //    that 403s owns no VPS, so there is nothing to migrate and nothing to
-  //    lose), but it is now logged as the key-attach risk it actually is.
-  let postInstallScriptId: number | null = null;
-  if (input.buildPostInstallScript) {
-    const postInstallScript = input.buildPostInstallScript(keypair.publicKey);
-    const scriptName =
-      input.postInstallScriptName ??
-      `newcoworker-${input.businessId}-${Date.now().toString(36)}`;
-    let attempt = 0;
-    for (;;) {
-      attempt += 1;
-      try {
-        const created: PostInstallScript = await client.createPostInstallScript(
-          scriptName,
-          postInstallScript
-        );
-        postInstallScriptId = created.id;
-        onProgress?.("post_install_script_registered", {
-          postInstallScriptId,
-          scriptName
-        });
-        break;
-      } catch (err) {
-        const status = errStatus(err);
-        if (status === 403) {
-          // Expected on brand-new accounts. Log + continue; SSH-bootstrap
-          // will pick up the slack downstream. The account that gets this
-          // 403 owns no VPS, so it is by definition a first-ever provision:
-          // there is no tenant to strand and nothing to migrate off.
-          logger.warn(
-            "Hostinger post-install-scripts attach skipped (account not yet eligible, falling back to SSH-bootstrap); " +
-              "SSH access now depends on setup.public_key_ids, which Hostinger honours only sometimes",
-            {
-              businessId: input.businessId,
-              scriptName,
-              status,
-              keyAttachPath: "public_key_ids_only"
-            }
+  // From here on the uploaded public key has no DB row yet: the row is
+  // only written on success in step 7. Any failure below must revoke the
+  // key Hostinger is holding, or the failed attempt leaves a live
+  // credential behind with nothing pointing at it.
+  try {
+    // 3. Try to register a Hostinger post-install script (PIS) so cloud-init
+    //    runs the bootstrap at first boot, saves the orchestrator from
+    //    waiting on sshd to come up before kicking off install. The endpoint
+    //    is famously gated for fresh accounts: `POST /post-install-scripts`
+    //    returns `403 [VPS:2000] Unauthorized` until the account already
+    //    owns at least one VPS (chicken-and-egg). That 403 is expected and
+    //    NOT an error, we degrade to "no script attached" and the
+    //    orchestrator's SSH-bootstrap path runs the same content over SSH
+    //    after the VPS reaches `running`. Both paths converge to the same
+    //    final state because the script is idempotent.
+    //
+    //    Timeouts / network failures (`status: 0` on HostingerApiError) get
+    //    ONE retry and then the same degrade: the Jul 8 2026 Truly Insurance
+    //    signup died at 5% because Hostinger's API spent minutes answering
+    //    normally sub-second calls and this attach, an optimization with a
+    //    guaranteed SSH fallback, timed out and was treated as fatal. A
+    //    retry covers blips; the degrade covers sustained slowness. The
+    //    attach POST only creates a script resource (no money moves), so a
+    //    retry after an ambiguous timeout is safe, worst case is a
+    //    duplicate timestamped resource in the panel. Every OTHER status
+    //    (402/422/5xx…) still throws: those fire before the purchase and
+    //    usually indicate an account/token problem the operator must see.
+    //
+    //    The script we register EMBEDS the public key minted in step 1 as an
+    //    authorized_keys write, which is the only deterministic way to get a
+    //    key onto the box (see step 4). So a degrade here is no longer a pure
+    //    optimisation loss: it drops us back onto `public_key_ids`, which
+    //    Hostinger honours only sometimes. It is still not fatal (the account
+    //    that 403s owns no VPS, so there is nothing to migrate and nothing to
+    //    lose), but it is now logged as the key-attach risk it actually is.
+    let postInstallScriptId: number | null = null;
+    if (input.buildPostInstallScript) {
+      const postInstallScript = input.buildPostInstallScript(keypair.publicKey);
+      const scriptName =
+        input.postInstallScriptName ??
+        `newcoworker-${input.businessId}-${Date.now().toString(36)}`;
+      let attempt = 0;
+      for (;;) {
+        attempt += 1;
+        try {
+          const created: PostInstallScript = await client.createPostInstallScript(
+            scriptName,
+            postInstallScript
           );
+          postInstallScriptId = created.id;
+          onProgress?.("post_install_script_registered", {
+            postInstallScriptId,
+            scriptName
+          });
           break;
-        }
-        if (status === 0) {
-          // Timeout or network failure. Retry once, then degrade to
-          // "no script attached", the SSH-bootstrap phase produces the
-          // same end state, so a slow Hostinger API must never kill the
-          // provision here.
-          if (attempt < 2) {
-            logger.warn("Hostinger post-install-scripts attach timed out, retrying once", {
-              businessId: input.businessId,
-              scriptName,
-              attempt
-            });
-            continue;
+        } catch (err) {
+          const status = errStatus(err);
+          if (status === 403) {
+            // Expected on brand-new accounts. Log + continue; SSH-bootstrap
+            // will pick up the slack downstream. The account that gets this
+            // 403 owns no VPS, so it is by definition a first-ever provision:
+            // there is no tenant to strand and nothing to migrate off.
+            logger.warn(
+              "Hostinger post-install-scripts attach skipped (account not yet eligible, falling back to SSH-bootstrap); " +
+                "SSH access now depends on setup.public_key_ids, which Hostinger honours only sometimes",
+              {
+                businessId: input.businessId,
+                scriptName,
+                status,
+                keyAttachPath: "public_key_ids_only"
+              }
+            );
+            break;
           }
-          logger.warn(
-            "Hostinger post-install-scripts attach timed out twice, skipping (falling back to SSH-bootstrap); " +
-              "SSH access now depends on setup.public_key_ids, which Hostinger honours only sometimes",
-            {
-              businessId: input.businessId,
-              scriptName,
-              error: errToMessage(err),
-              keyAttachPath: "public_key_ids_only"
+          if (status === 0) {
+            // Timeout or network failure. Retry once, then degrade to
+            // "no script attached", the SSH-bootstrap phase produces the
+            // same end state, so a slow Hostinger API must never kill the
+            // provision here.
+            if (attempt < 2) {
+              logger.warn("Hostinger post-install-scripts attach timed out, retrying once", {
+                businessId: input.businessId,
+                scriptName,
+                attempt
+              });
+              continue;
             }
-          );
-          break;
+            logger.warn(
+              "Hostinger post-install-scripts attach timed out twice, skipping (falling back to SSH-bootstrap); " +
+                "SSH access now depends on setup.public_key_ids, which Hostinger honours only sometimes",
+              {
+                businessId: input.businessId,
+                scriptName,
+                error: errToMessage(err),
+                keyAttachPath: "public_key_ids_only"
+              }
+            );
+            break;
+          }
+          throw err;
         }
-        throw err;
       }
     }
-  }
 
-  // 4. Purchase the VPS. `post_install_script_id` is included only when step
-  //    3 succeeded; on fallback we let the orchestrator do the bootstrap
-  //    over SSH.
-  //
-  //    `public_key_ids` is sent but MUST NOT be trusted as the key-attach
-  //    path. Hostinger drops it silently, and it does so on the
-  //    purchase-embedded setup too, not just the standalone
-  //    setup/recreate/attach endpoints #359 already worked around. Proof:
-  //    Scar Fairy's term-renewal migration on 2026-08-29 bought VM 1939337
-  //    with `public_key_ids: [568047]`, Hostinger returned success, the box
-  //    came up running on the right template, and the key was never in
-  //    root's authorized_keys, verified by hand hours later, long past any
-  //    cloud-init race. The provision died at 17% on
-  //    "All configured authentication methods failed" holding a paid box it
-  //    could not log into.
-  //
-  //    That went unnoticed for months because the purchase reply parser was
-  //    broken (#1696): every purchase threw, every box the fleet owned came
-  //    in through the adopt/reconcile path instead, and THAT path has
-  //    embedded the key in the post-install script since #359. VM 1939337
-  //    was the first box in the fleet's history to complete a clean
-  //    purchase, and therefore the first to actually rely on
-  //    `public_key_ids`. It failed on first contact.
-  //
-  //    So the deterministic attach is the authorized_keys write inside the
-  //    post-install script (step 3). `public_key_ids` stays in the payload
-  //    as the free second chance when Hostinger does honour it.
-  const setup: VpsSetupRequest = {
-    data_center_id: dataCenterId,
-    template_id: templateId,
-    hostname,
-    public_key_ids: [publicKeyResource.id],
-    ...(postInstallScriptId !== null
-      ? { post_install_script_id: postInstallScriptId }
-      : {}),
-    // Malware scanner is set up via its own endpoint below rather than the
-    // setup payload's `install_monarx` flag, the dedicated endpoint returns
-    // an Action we can track, whereas setup-embedded install is fire-and-forget.
-    install_monarx: false
-  };
-  const purchaseReq: VpsPurchaseRequest = {
-    item_id: itemId,
-    setup,
-    ...(input.paymentMethodId !== undefined ? { payment_method_id: input.paymentMethodId } : {}),
-    /* c8 ignore next -- empty-coupons branch is trivial guard */
-    ...(input.coupons && input.coupons.length > 0 ? { coupons: input.coupons } : {})
-  };
-  // Everything below throws BEFORE the charge. Hostinger's purchase endpoint
-  // both charges and provisions in one call, offers no idempotency key, and
-  // has repeatedly errored while still creating the VM, so the only cheap
-  // failures are the ones we detect on this side of it. Same contract the
-  // post-install-script step already holds: no money moves on a throw here.
-  await assertPurchasePreconditions(client, {
-    itemId,
-    hostname,
-    // Same value the purchase payload carries: undefined in production, which
-    // means Hostinger bills the account default and that is what gets checked.
-    paymentMethodId: input.paymentMethodId
-  });
-
-  onProgress?.("purchase_initiated", {
-    itemId,
-    hostname,
-    dataCenterId,
-    templateId,
-    postInstallScriptId
-  });
-
-  // The client validates the response shape and throws a HostingerApiError
-  // carrying the raw body when it cannot find a VM, so there is exactly one
-  // place that knows what a purchase reply looks like.
-  const order = await client.purchaseVirtualMachine(purchaseReq);
-  const vm = order.virtualMachines[0];
-  onProgress?.("purchase_completed", {
-    virtualMachineId: vm.id,
-    orderId: order.orderId
-  });
-
-  // From here the account is already paying for VM `vm.id`, so no failure may
-  // leave quietly: everything below runs inside `postPurchase`, which retags
-  // any throw as a PostPurchaseProvisionError carrying the id. That is what
-  // lets the orchestrator's fail-but-charge reconciler adopt the box instead
-  // of abandoning it, a window it could not see when it keyed only on a
-  // failure of the purchase CALL.
-  return await postPurchase(vm.id, async () => {
-  // 5. Poll for `running` + public IPv4. Hostinger's API returns the VPS
-  //    immediately in `initial`/`installing`; we don't get an SSH-ready IP
-  //    until it flips to `running`.
-  const ready = await waitForVpsReady(client, vm.id, {
-    pollInterval,
-    readyTimeout,
-    sleep
-  });
-  const publicIp = firstIpv4(ready);
-  /* c8 ignore next 3 -- waitForVpsReady already enforces firstIpv4; guard is defensive */
-  if (!publicIp) {
-    throw new Error(`VPS ${vm.id} is running but has no public IPv4`);
-  }
-  onProgress?.("vps_running", { virtualMachineId: vm.id, publicIp });
-
-  // 6. Install Monarx. We don't await the action to SUCCESS because Monarx
-  //    install can take up to 60 minutes per Hostinger's docs; the API call
-  //    itself is synchronous (returns an Action id), which is all we need.
-  try {
-    await client.installMonarx(vm.id);
-    onProgress?.("monarx_installed", { virtualMachineId: vm.id });
-  } catch (err) {
-    // Non-fatal: Monarx is defense-in-depth, not a gate. Log and continue,
-    // ops can retry via POST /api/vps/v1/virtual-machines/{id}/monarx.
-    logger.warn("Monarx install failed; continuing without malware scanner", {
+    // 4. Purchase the VPS. `post_install_script_id` is included only when step
+    //    3 succeeded; on fallback we let the orchestrator do the bootstrap
+    //    over SSH.
+    //
+    //    `public_key_ids` is sent but MUST NOT be trusted as the key-attach
+    //    path. Hostinger drops it silently, and it does so on the
+    //    purchase-embedded setup too, not just the standalone
+    //    setup/recreate/attach endpoints #359 already worked around. Proof:
+    //    Scar Fairy's term-renewal migration on 2026-08-29 bought VM 1939337
+    //    with `public_key_ids: [568047]`, Hostinger returned success, the box
+    //    came up running on the right template, and the key was never in
+    //    root's authorized_keys, verified by hand hours later, long past any
+    //    cloud-init race. The provision died at 17% on
+    //    "All configured authentication methods failed" holding a paid box it
+    //    could not log into.
+    //
+    //    That went unnoticed for months because the purchase reply parser was
+    //    broken (#1696): every purchase threw, every box the fleet owned came
+    //    in through the adopt/reconcile path instead, and THAT path has
+    //    embedded the key in the post-install script since #359. VM 1939337
+    //    was the first box in the fleet's history to complete a clean
+    //    purchase, and therefore the first to actually rely on
+    //    `public_key_ids`. It failed on first contact.
+    //
+    //    So the deterministic attach is the authorized_keys write inside the
+    //    post-install script (step 3). `public_key_ids` stays in the payload
+    //    as the free second chance when Hostinger does honour it.
+    const setup: VpsSetupRequest = {
+      data_center_id: dataCenterId,
+      template_id: templateId,
+      hostname,
+      public_key_ids: [publicKeyResource.id],
+      ...(postInstallScriptId !== null
+        ? { post_install_script_id: postInstallScriptId }
+        : {}),
+      // Malware scanner is set up via its own endpoint below rather than the
+      // setup payload's `install_monarx` flag, the dedicated endpoint returns
+      // an Action we can track, whereas setup-embedded install is fire-and-forget.
+      install_monarx: false
+    };
+    const purchaseReq: VpsPurchaseRequest = {
+      item_id: itemId,
+      setup,
+      ...(input.paymentMethodId !== undefined ? { payment_method_id: input.paymentMethodId } : {}),
+      /* c8 ignore next -- empty-coupons branch is trivial guard */
+      ...(input.coupons && input.coupons.length > 0 ? { coupons: input.coupons } : {})
+    };
+    // Serialize purchases at the account level before anything that can
+    // charge. Two concurrent purchases can each attribute the same fresh
+    // box to themselves: the pending-order poll matches an unbuilt box by
+    // plan + creation window, and nothing in that window says whose
+    // purchase created it. The lock is held until this purchase's VM is
+    // identified (the response VM, or the polled one), then released in
+    // the finally below; the guard + ceiling are the second line of
+    // defence, not a replacement. A second purchaser waits a bounded time
+    // and then yields (no charge, no reconcile) so the resumable flow
+    // retries.
+    //
+    // The lock wait runs before the purchase and the ready poll, so it is
+    // part of the caller's ready budget: a 5-minute wait plus a full poll
+    // would otherwise blow the remaining budget the caller threaded in.
+    // Subtract the time actually spent waiting so lock wait plus poll
+    // never exceeds readyTimeoutMs.
+    const lockWaitStartedAtMs = now();
+    const purchaseLockHandle = await acquirePurchaseLockWithWait(deps.purchaseLock, {
       businessId: input.businessId,
-      virtualMachineId: vm.id,
-      error: errToMessage(err)
+      waitMs: deps.purchaseLockWaitMs ?? PURCHASE_LOCK_WAIT_MS,
+      retryMs: pollInterval,
+      ttlMs: PURCHASE_LOCK_TTL_MS,
+      sleep,
+      now
     });
-  }
-
-  // 7. Persist the keypair so the orchestrator (and later redeploys) can
-  //    SSH in. This is the last step, if anything above fails we never
-  //    write a key to a VPS that doesn't exist.
-  const sshKey = await dbInsert({
-    business_id: input.businessId,
-    hostinger_vps_id: String(vm.id),
-    hostinger_public_key_id: publicKeyResource.id,
-    public_key: keypair.publicKey,
-    private_key_pem: keypair.privateKeyPem,
-    fingerprint_sha256: keypair.fingerprintSha256,
-    ssh_username: "root"
-  });
-  onProgress?.("ssh_key_persisted", { sshKeyId: sshKey.id });
-
-  // `vm.subscription_id` is populated by Hostinger's purchase response. If
-  // absent we fall back to a subscriptions-list lookup below so the lifecycle
-  // engine always has a billing id to cancel.
-  let hostingerBillingSubscriptionId = typeof vm.subscription_id === "string" ? vm.subscription_id : null;
-  if (!hostingerBillingSubscriptionId) {
+    if (!purchaseLockHandle) {
+      throw new HostingerPurchaseLockYieldError(
+        input.businessId,
+        deps.purchaseLockWaitMs ?? PURCHASE_LOCK_WAIT_MS
+      );
+    }
+    // Stamp the claim time the moment the lock is held: the lease starts
+    // at the claim, and the pending-order poll's heartbeat bound anchors
+    // here, not at the poll start. The gap between the claim and the poll
+    // covers the preconditions plus the purchase POST (up to a 180s
+    // timeout), and anchoring at the poll start would let the poll run
+    // past the lease on a 30 min TTL.
+    const purchaseLockClaimedAtMs = now();
+    readyTimeout = Math.max(0, readyTimeout - (now() - lockWaitStartedAtMs));
+    // Everything below throws BEFORE the charge. Hostinger's purchase endpoint
+    // both charges and provisions in one call, offers no idempotency key, and
+    // has repeatedly errored while still creating the VM, so the only cheap
+    // failures are the ones we detect on this side of it. Same contract the
+    // post-install-script step already holds: no money moves on a throw here.
+    let order: VirtualMachineOrder;
+    let vm: VirtualMachine;
+    // The box this purchase identified (response VM on the completed
+    // path, polled VM on the payment_initiated path). The release below
+    // waits until it is older than the next buyer's skew window, so a
+    // buyer that claims right after this release can never match it as
+    // its own unbuilt box.
+    let identifiedVm: VirtualMachine | null = null;
+    // True once the purchase POST has started. A throw after this point
+    // may still have created the box, so the finally below holds the
+    // lock when the POST itself threw ambiguously.
+    let purchaseStarted = false;
+    // The error the purchase POST itself threw, if any. Failures from
+    // later steps (a poll timeout, a lost lease) leave this null, so they
+    // release as before: the POST returned, the box is known, and the
+    // reconciler can find it.
+    let purchasePostError: unknown = null;
+    // True when the purchase_pending write threw after a payment_initiated
+    // order: the charge landed and a fresh, still-unbuilt box exists, but
+    // no pending row was recorded, so the guard cannot trip. The finally
+    // below holds the lock, same as the ambiguous POST hold.
+    let pendingWriteFailed = false;
+    // The error the purchase_pending write threw, for the hold warning.
+    let pendingWriteError: unknown = null;
+    // True only when the VM below came from the pending-order poll: a
+    // completed purchase's response VM had its embedded setup applied by
+    // Hostinger, so it must never get a second /setup even when the
+    // response omits the hostname. Only a polled payment_initiated VM
+    // can be unbuilt (KYP: created with the default hostname, no setup).
+    let polledForPendingVm = false;
     try {
-      const subs = await client.listBillingSubscriptions();
-      const match = subs.find((s) => s.resource_id === String(vm.id));
-      if (match?.id) hostingerBillingSubscriptionId = match.id;
+      // Floor: never start a purchase the poll cannot finish. When the
+      // caller budgeted at least the minimum poll window but the lock
+      // wait ate it, the POST would charge and the poll would time out,
+      // leaving a paid box to the reconciler. Yield instead: the finally
+      // below releases the lock (no POST ran, so nothing holds it), no
+      // charge is made, and the next tick retries with a fresh chunk
+      // budget. The floor applies only when the caller budgeted at least
+      // the minimum: a caller that explicitly threads a shorter poll
+      // opted into it, and no production caller ever threads less than
+      // the 5-minute deploy floor.
+      if (
+        requestedReadyTimeoutMs >= MIN_POST_PURCHASE_POLL_MS &&
+        readyTimeout < MIN_POST_PURCHASE_POLL_MS
+      ) {
+        throw new HostingerPurchaseLockYieldError(
+          input.businessId,
+          now() - lockWaitStartedAtMs
+        );
+      }
+      await assertPurchasePreconditions(client, {
+        itemId,
+        hostname,
+        // Same value the purchase payload carries: undefined in production, which
+        // means Hostinger bills the account default and that is what gets checked.
+        paymentMethodId: input.paymentMethodId
+      });
+
+      onProgress?.("purchase_initiated", {
+        itemId,
+        hostname,
+        dataCenterId,
+        templateId,
+        postInstallScriptId
+      });
+
+      // Stamp the purchase start BEFORE the charge: the pending poll only
+      // accepts a VM created at/after this moment (5s clock-skew slack), so
+      // the tenant's live box and any box from an earlier failed attempt,
+      // both of which wear the same fixed hostname, can never be mistaken
+      // for this order's VM.
+      const purchaseStartedAtMs = now();
+      // The client validates the response shape and throws a HostingerApiError
+      // carrying the raw body when it cannot find a VM, so there is exactly one
+      // place that knows what a purchase reply looks like.
+      purchaseStarted = true;
+      try {
+        order = await client.purchaseVirtualMachine(purchaseReq);
+      } catch (err) {
+        // Stash the POST failure for the finally below, then rethrow: a
+        // throw here may still have created the box, and the finally
+        // decides from it whether the lock may release.
+        purchasePostError = err;
+        throw err;
+      }
+      vm = order.virtualMachines[0];
+      identifiedVm = vm;
+      if (order.status === "payment_initiated") {
+      // The charge landed but payment has not settled yet, so Hostinger
+      // returned an order with no VM. Emit purchase_pending the moment
+      // this reply lands, BEFORE the inventory read below: a failing
+      // read or a multiple-match must still leave a pending row behind,
+      // or the next retry would buy again instead of refusing.
+      const pendingEmittedAtMs = now();
+      // Await the write before polling: the 24 hour no-second-purchase
+      // block lives on this row, and a poll that runs without it leaves a
+      // later failure with no row behind, so the next retry buys again.
+      // Fail closed when the write errors.
+      try {
+        await onProgress?.("purchase_pending", {
+          orderId: order.orderId,
+          hostname,
+          elapsedMs: 0,
+          // The order's start, stamped on every pending emit so the
+          // no-second-purchase refusal and the stale-match cutoff can read
+          // the FIRST pending time back (the poll re-emits every minute).
+          purchaseStartedAt: new Date(purchaseStartedAtMs).toISOString()
+        });
+      } catch (err) {
+        // Flag the failure before throwing: the charge landed and a fresh,
+        // still-unbuilt box exists, but no pending row was recorded, so
+        // the finally below holds the lock instead of releasing it.
+        pendingWriteFailed = true;
+        pendingWriteError = err;
+        throw new Error(
+          `cannot record the pending Hostinger order for ${input.businessId}: ` +
+            `purchase_pending write failed (${errToMessage(err)}); refusing to poll without the 24 hour block`
+        );
+      }
+      // Poll until the VM appears under the hostname we bought it with;
+      // the billing subscription id is resolved in step 7 from the VM or
+      // a billing-list lookup, as on the completed path. The poll throws
+      // a HostingerApiError at the purchase endpoint on timeout, so the
+      // orchestrator's fail-but-charge reconciler goes and finds the box
+      // by hostname instead of abandoning a paid order.
+      //
+      // Any VM id already in vps_inventory belongs to a previous order.
+      // Read the exclusion set now (fail closed: a poll that cannot tell
+      // this order's VM apart from the tenant's live box must not guess).
+      const listInventory = deps.db?.listVpsInventory;
+      let inventoryVmIds = new Set<number>();
+      if (listInventory) {
+        try {
+          inventoryVmIds = new Set((await listInventory()).map((row) => row.vm_id));
+        } catch (err) {
+          throw new Error(
+            `cannot verify the pending Hostinger order for ${input.businessId}: ` +
+              `vps_inventory read failed (${errToMessage(err)}); refusing to guess which VM this order created`
+          );
+        }
+      }
+      vm = await waitForPendingOrderVm({
+        client,
+        businessId: input.businessId,
+        hostname,
+        orderId: order.orderId,
+        orderSubscriptionId:
+          typeof order.subscriptionId === "string" ? order.subscriptionId : null,
+        pollInterval,
+        timeoutMs: readyTimeout,
+        sleep,
+        onProgress,
+        purchaseStartedAtMs,
+        inventoryVmIds,
+        expectedPlan: vpsSize,
+        now,
+        lastProgressAtMs: pendingEmittedAtMs,
+        purchaseLockHandle,
+        lockClaimedAtMs: purchaseLockClaimedAtMs,
+        listUnresolvedPurchases: deps.listUnresolvedPurchases
+      });
+      polledForPendingVm = true;
+      identifiedVm = vm;
+    }
+    } finally {
+      // Serialize the release past the 5s clock-skew window. The next
+      // buyer's unbuilt window starts at its own purchaseStartedAt minus
+      // 5s of slack, so if this box was created less than 5s ago, the
+      // next buyer could claim and stamp its start within 5s of this
+      // box's created_at, see this still-unbuilt box as its only
+      // candidate, and run /setup with its own hostname and key on this
+      // box before this purchase's /setup takes effect. Wait until
+      // created_at + 5s + 1ms before releasing: normally zero, since the
+      // box is already older. A wait failure never masks the outcome.
+      if (identifiedVm) {
+        const createdAtMs = Date.parse(identifiedVm.created_at ?? "");
+        if (Number.isFinite(createdAtMs)) {
+          const skewWaitMs = createdAtMs + 5_000 + 1 - now();
+          if (skewWaitMs > 0) {
+            // Cap the wait: a created_at ahead of our clock would
+            // otherwise sleep inside the lock with no heartbeat. Log when
+            // the cap applies, then release anyway.
+            const cappedSkewWaitMs = Math.min(skewWaitMs, MAX_SKEW_WAIT_MS);
+            if (cappedSkewWaitMs < skewWaitMs) {
+              logger.warn(
+                "provisionVps: skew wait before purchase lock release capped at 15s; releasing anyway",
+                {
+                  businessId: input.businessId,
+                  /* c8 ignore next -- created_at always parsed when the cap applies, so the ?? null fallback here is unreachable; it exists only to satisfy the optional type */
+                  createdAt: identifiedVm.created_at ?? null,
+                  skewWaitMs
+                }
+              );
+            }
+            try {
+              await sleep(cappedSkewWaitMs);
+            } catch (waitErr) {
+              logger.warn(
+                "provisionVps: skew wait before purchase lock release failed; releasing anyway",
+                {
+                  businessId: input.businessId,
+                  error: errToMessage(waitErr)
+                }
+              );
+            }
+          }
+        }
+      }
+      // A purchase POST that threw ambiguously may still have created the
+      // box, and with no identified VM there is nothing else stopping
+      // the next buyer from matching the still-unbuilt box and running
+      // /setup on it. Hold the lock on purpose and let the lease expire
+      // (30 min TTL at most); the orchestrator's fail-but-charge
+      // reconciler still runs unchanged. A plain 4xx rejection created
+      // no box, so it releases at once. Only the POST's own throw holds:
+      // once the POST returned, the box is known (a purchase_pending row
+      // exists when a progress hook is present, and the reconciler can
+      // find it either way), so a later failure such as a poll timeout
+      // or a lost lease releases as before.
+      const holdLockOnAmbiguousPost =
+        purchaseStarted &&
+        purchasePostError !== null &&
+        !isDefiniteNonCreationFailure(purchasePostError);
+      // A failed pending write leaves a paid, fresh, still-unbuilt box
+      // with no purchase_pending row behind, so the guard cannot trip
+      // and the next buyer could match it and run /setup on it. Hold
+      // the lock on purpose, same as the ambiguous POST hold. Poll
+      // timeouts and lost leases still release: by then the box is older
+      // than 5s, so another buyer's freshness check already excludes it.
+      const holdLockOnPendingWriteFailure = pendingWriteFailed;
+      if (holdLockOnAmbiguousPost || holdLockOnPendingWriteFailure) {
+        logger.warn(
+          holdLockOnPendingWriteFailure
+            ? "provisionVps: purchase_pending write failed after a payment_initiated order; holding the purchase lock until the lease expires so no other buyer can adopt the still-unbuilt box"
+            : "provisionVps: purchase POST failed ambiguously; holding the purchase lock until the lease expires so no other buyer can adopt a box the POST may have created",
+          {
+            businessId: input.businessId,
+            error: errToMessage(
+              holdLockOnPendingWriteFailure ? pendingWriteError : purchasePostError
+            )
+          }
+        );
+      } else {
+        // The VM is identified (or the attempt failed closed): release the
+        // lock so the next purchaser can buy. A failed release must never
+        // mask the outcome; the TTL reclaims a leaked lease. The handle is
+        // always held here: the lock is required, and a failed claim throws
+        // before the try.
+        try {
+          await purchaseLockHandle.release();
+        } catch (releaseErr) {
+          logger.warn("provisionVps: purchase lock release failed; the TTL will reclaim it", {
+            businessId: input.businessId,
+            error: errToMessage(releaseErr)
+          });
+        }
+      }
+    }
+    onProgress?.("purchase_completed", {
+      virtualMachineId: vm.id,
+      orderId: order.orderId
+    });
+
+    // From here the account is already paying for VM `vm.id`, so no failure may
+    // leave quietly: everything below runs inside `postPurchase`, which retags
+    // any throw as a PostPurchaseProvisionError carrying the id. That is what
+    // lets the orchestrator's fail-but-charge reconciler adopt the box instead
+    // of abandoning it, a window it could not see when it keyed only on a
+    // failure of the purchase CALL.
+    return await postPurchase(vm.id, async () => {
+    // KYP: a payment_initiated order's VM is created with Hostinger's
+    // default hostname and NO setup, so waiting for `running` would spin
+    // until the ready timeout on a box that will never boot itself. Run
+    // the same setup payload the purchase carried the moment the poll
+    // matches such a box, then wait for it as usual. A box already
+    // wearing our hostname had its setup applied by Hostinger and is
+    // left alone, as is any VM from a completed purchase response.
+    // Inside postPurchase so a setup failure is retagged
+    // with the VM id and the reconciler can adopt the paid box.
+    if (polledForPendingVm && isUnbuiltHostingerVm(vm)) {
+      logger.warn("pending-order VM never had setup run; running /setup now", {
+        businessId: input.businessId,
+        virtualMachineId: vm.id,
+        hostname: vm.hostname ?? null
+      });
+      await client.setupVirtualMachine(vm.id, setup);
+    }
+    // 5. Poll for `running` + public IPv4. Hostinger's API returns the VPS
+    //    immediately in `initial`/`installing`; we don't get an SSH-ready IP
+    //    until it flips to `running`.
+    const ready = await waitForVpsReady(client, vm.id, {
+      pollInterval,
+      readyTimeout,
+      sleep,
+      onProgress,
+      now
+    });
+    const publicIp = firstIpv4(ready);
+    /* c8 ignore next 3 -- waitForVpsReady already enforces firstIpv4; guard is defensive */
+    if (!publicIp) {
+      throw new Error(`VPS ${vm.id} is running but has no public IPv4`);
+    }
+    onProgress?.("vps_running", { virtualMachineId: vm.id, publicIp });
+
+    // 6. Install Monarx. We don't await the action to SUCCESS because Monarx
+    //    install can take up to 60 minutes per Hostinger's docs; the API call
+    //    itself is synchronous (returns an Action id), which is all we need.
+    try {
+      await client.installMonarx(vm.id);
+      onProgress?.("monarx_installed", { virtualMachineId: vm.id });
     } catch (err) {
-      logger.warn("Hostinger listBillingSubscriptions lookup failed", {
+      // Non-fatal: Monarx is defense-in-depth, not a gate. Log and continue,
+      // ops can retry via POST /api/vps/v1/virtual-machines/{id}/monarx.
+      logger.warn("Monarx install failed; continuing without malware scanner", {
         businessId: input.businessId,
         virtualMachineId: vm.id,
         error: errToMessage(err)
       });
     }
-  }
 
-  return {
-    virtualMachineId: vm.id,
-    publicIp,
-    sshUsername: "root",
-    sshKey,
-    publicKeyId: publicKeyResource.id,
-    postInstallScriptId,
-    hostingerBillingSubscriptionId
-  };
-  });
+    // 7. Persist the keypair so the orchestrator (and later redeploys) can
+    //    SSH in. This is the last step, if anything above fails we never
+    //    write a key to a VPS that doesn't exist.
+    const sshKey = await dbInsert({
+      business_id: input.businessId,
+      hostinger_vps_id: String(vm.id),
+      hostinger_public_key_id: publicKeyResource.id,
+      public_key: keypair.publicKey,
+      private_key_pem: keypair.privateKeyPem,
+      fingerprint_sha256: keypair.fingerprintSha256,
+      ssh_username: "root"
+    });
+    onProgress?.("ssh_key_persisted", { sshKeyId: sshKey.id });
+
+    // Billing subscription id, first source that has one: the ready
+    // poll's VM detail (the list VM from the purchase response can lack
+    // it while the detail carries it), then the purchase response's VM,
+    // then the order itself. If all three are empty we fall back to a
+    // subscriptions-list lookup below so the lifecycle engine always has
+    // a billing id to cancel.
+    const readySubscriptionId =
+      typeof ready.subscription_id === "string" ? ready.subscription_id : null;
+    const vmSubscriptionId =
+      typeof vm.subscription_id === "string" ? vm.subscription_id : null;
+    const orderSubscriptionId =
+      typeof order.subscriptionId === "string" ? order.subscriptionId : null;
+    let hostingerBillingSubscriptionId =
+      readySubscriptionId ?? vmSubscriptionId ?? orderSubscriptionId;
+    if (!hostingerBillingSubscriptionId) {
+      try {
+        const subs = await client.listBillingSubscriptions();
+        const match = subs.find((s) => s.resource_id === String(vm.id));
+        if (match?.id) hostingerBillingSubscriptionId = match.id;
+      } catch (err) {
+        logger.warn("Hostinger listBillingSubscriptions lookup failed", {
+          businessId: input.businessId,
+          virtualMachineId: vm.id,
+          error: errToMessage(err)
+        });
+      }
+    }
+
+    return {
+      virtualMachineId: vm.id,
+      publicIp,
+      sshUsername: "root",
+      sshKey,
+      publicKeyId: publicKeyResource.id,
+      postInstallScriptId,
+      hostingerBillingSubscriptionId
+    };
+    });
+  } catch (err) {
+    try {
+      await client.deletePublicKey(publicKeyResource.id);
+    } catch (deleteErr) {
+      // Best-effort: a failed revoke must never mask the failure that
+      // is the reason the caller is here.
+      logger.warn("provisionVps: failed to revoke the uploaded public key after failure", {
+        businessId: input.businessId,
+        publicKeyId: publicKeyResource.id,
+        error: errToMessage(deleteErr)
+      });
+    }
+    throw err;
+  }
 }
 
 /**
@@ -985,12 +1421,309 @@ function assertSafeTier(tier: string): asserts tier is "starter" | "standard" {
   }
 }
 
+/**
+ * Poll `listVirtualMachines` for the VM a pending (`payment_initiated`)
+ * order creates, matching on the hostname the purchase request carried.
+ * Hostinger materializes the VM after payment settles; until then the
+ * purchase response carries no VM id, so there is nothing else to key on.
+ * The hostname match is the same signature the fail-but-charge reconciler
+ * uses, so a VM found here is the box this order paid for.
+ *
+ * A `payment_initiated` order ALSO matches an unbuilt VM: Hostinger
+ * creates the box immediately with its default hostname
+ * (`srvNNNNNNN.hstgr.cloud`) and does NOT run the purchase-embedded
+ * setup (KYP, Nov 27 2026: VM 2206540 sat unbuilt for 25 minutes while
+ * the poll waited for a purchase hostname that could never appear). An
+ * unbuilt match needs every discriminator at once: fresh (created
+ * at/after the purchase started), absent from `vps_inventory`, the
+ * expected plan, still `initial` with no template and a default (or
+ * unset) hostname, and the poll fails closed when the hostname and
+ * unbuilt matches together number anything but exactly one. The caller
+ * runs `/setup` on an unbuilt match before waiting for `running`.
+ *
+ * Emits `purchase_pending` progress at most once a minute so the job
+ * heartbeat stays fresh through a long settle instead of going stale and
+ * letting the stuck-job checker start a second run. On timeout throws a
+ * `HostingerApiError` at the purchase endpoint: the charge has landed and
+ * the orchestrator's reconciler keys on exactly that shape to go find the
+ * box by hostname.
+ */
+/**
+ * True when a list-VMs failure is transient: Hostinger 5xx, or a network
+ * failure (the client surfaces those as HostingerApiError status 0). A 4xx
+ * is a caller/token problem and fails immediately instead of burning the
+ * whole poll window on a call that will never succeed.
+ */
+function isTransientListError(err: unknown): boolean {
+  const status = errStatus(err);
+  return status !== undefined && (status === 0 || status >= 500);
+}
+
+async function waitForPendingOrderVm(args: {
+  client: HostingerClient;
+  /** Business this purchase is for (guard read + lock logging). */
+  businessId: string;
+  hostname: string;
+  orderId: string | null;
+  /**
+   * Billing subscription id from the purchase response, when Hostinger
+   * returned one. Identifier first: when present, only a VM carrying
+   * that same id can be this order's box. Null while payment is still
+   * settling (the KYP shape), which is when the ceiling + guard carry
+   * the safety instead.
+   */
+  orderSubscriptionId?: string | null;
+  /**
+   * Held purchase lock, required: the provisioner always claims it before
+   * the purchase POST. Heartbeated every poll iteration; a false return
+   * fails closed.
+   */
+  purchaseLockHandle: HostingerPurchaseLockHandle;
+  /**
+   * Wall-clock ms the purchase lock was claimed (stamped by the caller
+   * the moment acquire returned). The heartbeat failure bound anchors
+   * here: the lease starts at the claim, and the preconditions plus the
+   * purchase POST run between the claim and this poll, so anchoring at
+   * the poll start would let the poll run past the lease.
+   */
+  lockClaimedAtMs: number;
+  /** Unresolved-purchase guard read; when absent no guard check runs. */
+  listUnresolvedPurchases?: ListUnresolvedPurchases;
+  pollInterval: number;
+  timeoutMs: number;
+  sleep: (ms: number) => Promise<void>;
+  onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void | Promise<unknown>;
+  /**
+   * Wall-clock ms of the purchase call. A VM counts only if its created_at
+   * is no earlier than this minus 5s of clock-skew slack.
+   */
+  purchaseStartedAtMs: number;
+  /** VM ids already recorded in vps_inventory; none of them is this order's VM. */
+  inventoryVmIds?: Set<number>;
+  /**
+   * Hardware size this purchase bought. An unbuilt (default-hostname) VM
+   * counts only when its plan normalizes to this size: without it a
+   * concurrent same-second purchase for another business is
+   * indistinguishable from this order's box. Required: the poll cannot
+   * attribute an unbuilt box without the plan, and the only caller always
+   * knows it.
+   */
+  expectedPlan: VpsSize;
+  now?: () => number;
+  /**
+   * Wall-clock ms of an already-emitted purchase_pending beat (the
+   * up-front emit in provisionVpsForBusiness). The poll's own beat must
+   * not double-emit within the first minute.
+   */
+  lastProgressAtMs?: number;
+}): Promise<VirtualMachine> {
+  /* c8 ignore next -- unreachable default; provisionVpsForBusiness always passes now */
+  const now = args.now ?? Date.now;
+  const deadline = now() + args.timeoutMs;
+  const earliestCreatedAtMs = args.purchaseStartedAtMs - 5_000;
+  // Bound on tolerated heartbeat failures. A throwing renew is transient
+  // only while the lease is provably still held: track the last
+  // successful claim or renew, and once it is at least the TTL minus 2
+  // min old, fail closed with the same "purchase lock lost" error as a
+  // false heartbeat. Initialized at the claim time the caller stamped
+  // (not the poll start: the preconditions plus the purchase POST run
+  // between the two). The bound is inclusive, so a poll landing exactly
+  // on it fails closed instead of running one tick past the lease. Without
+  // the bound, preconditions plus the 180s purchase timeout plus the
+  // 25 min poll can reach 30 min while the poll keeps trusting a dead
+  // lease.
+  let lastHeartbeatSuccessMs = args.lockClaimedAtMs;
+  const purchaseLockLostError = () =>
+    new HostingerApiError(
+      "/api/vps/v1/virtual-machines",
+      200,
+      { order_id: args.orderId, hostname: args.hostname, status: "payment_initiated" },
+      `Hostinger order for hostname ${args.hostname}: purchase lock lost while waiting for its VM: ` +
+        "another purchaser may have claimed the lease. Reconcile before retrying."
+    );
+  /* c8 ignore next -- unreachable default; provisionVpsForBusiness always passes lastProgressAtMs */
+  let lastProgressAt = args.lastProgressAtMs ?? 0;
+  for (;;) {
+    let vms: VirtualMachine[];
+    try {
+      vms = await args.client.listVirtualMachines();
+    } catch (err) {
+      // A transient list failure must not kill a settling order: ride it
+      // out until the deadline, the same way the poll rides out a missing
+      // VM. Anything else (4xx, auth) fails immediately.
+      if (!isTransientListError(err)) throw err;
+      logger.warn("pending-order poll: transient list-VMs error, riding it out until the deadline", {
+        hostname: args.hostname,
+        orderId: args.orderId,
+        error: errToMessage(err)
+      });
+      vms = [];
+    }
+    // Heartbeat: the lock is what serializes identification. A false
+    // return means the lease is gone (expired, or another purchaser
+    // claimed it), so fail closed instead of attributing a box we can no
+    // longer claim. A throwing heartbeat is transient only while the
+    // last successful claim or renew is within the TTL bound: past it,
+    // the lease may already have expired under us, so fail closed the
+    // same way instead of polling on a dead lease.
+    let held = true;
+    try {
+      held = await args.purchaseLockHandle.heartbeat();
+      if (held) lastHeartbeatSuccessMs = now();
+    } catch (heartbeatErr) {
+      if (now() - lastHeartbeatSuccessMs >= PURCHASE_LOCK_TTL_MS - 2 * 60_000) {
+        throw purchaseLockLostError();
+      }
+      logger.warn("pending-order poll: purchase lock heartbeat failed (transient); continuing under the TTL", {
+        hostname: args.hostname,
+        orderId: args.orderId,
+        error: errToMessage(heartbeatErr)
+      });
+    }
+    if (!held) {
+      throw purchaseLockLostError();
+    }
+    // Guard: while another business has an unresolved purchase at the
+    // same size, an unbuilt box cannot be proven ours, so unbuilt
+    // attribution is skipped this tick (hostname candidates still count:
+    // the hostname is ours by construction). The read fails closed: a
+    // guard that cannot be read must not be assumed clear.
+    let guardTripped = false;
+    if (args.listUnresolvedPurchases) {
+      let unresolved: UnresolvedPurchase[];
+      try {
+        unresolved = await args.listUnresolvedPurchases({
+          vpsSize: args.expectedPlan,
+          windowStartMs: args.purchaseStartedAtMs - PURCHASE_ATTRIBUTION_CEILING_MS,
+          windowEndMs: args.purchaseStartedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS,
+          excludeBusinessId: args.businessId
+        });
+      } catch (guardErr) {
+        throw new HostingerApiError(
+          "/api/vps/v1/virtual-machines",
+          200,
+          { order_id: args.orderId, hostname: args.hostname, status: "payment_initiated" },
+          `unresolved-purchase guard read failed for ${args.businessId}: ${errToMessage(guardErr)}; refusing to guess which VM this order created`
+        );
+      }
+      guardTripped = unresolved.length > 0;
+      if (guardTripped) {
+        logger.warn("pending-order poll: another business has an unresolved purchase at the same size; skipping unbuilt attribution", {
+          businessId: args.businessId,
+          orderId: args.orderId,
+          unresolvedBusinessIds: unresolved.map((u) => u.businessId)
+        });
+      }
+    }
+    // The hostname is fixed per business, so a hostname match alone proves
+    // nothing: the tenant's live box and any box from an earlier failed
+    // attempt wear it too. A VM is this order's only when it is fresh
+    // (created at/after the purchase started, 5s skew slack), is absent
+    // from vps_inventory, and is the ONLY such match. A VM with no usable
+    // created_at cannot be proven fresh, so it never matches.
+    const fresh = (vm: VirtualMachine): boolean => {
+      if (args.inventoryVmIds?.has(vm.id)) return false;
+      const createdAtMs = Date.parse(vm.created_at ?? "");
+      if (!Number.isFinite(createdAtMs) || createdAtMs < earliestCreatedAtMs) return false;
+      return true;
+    };
+    // Identifier first: when the order carries a subscription id, only a
+    // VM carrying that same id can be this order's box. A VM that omits
+    // the id (or carries another order's) is never attributed: the poll
+    // times out and the reconciler finds the box by hostname instead.
+    const hasOrderSubscriptionId =
+      typeof args.orderSubscriptionId === "string" && args.orderSubscriptionId.length > 0;
+    const matchesOrderSubscription = (vm: VirtualMachine): boolean =>
+      hasOrderSubscriptionId && vm.subscription_id === args.orderSubscriptionId;
+    const hostnameCandidates = vms.filter((vm) => {
+      if (vm.hostname !== args.hostname) return false;
+      if (!fresh(vm)) return false;
+      if (hasOrderSubscriptionId && !matchesOrderSubscription(vm)) return false;
+      return true;
+    });
+    // KYP: a payment_initiated order's VM wears Hostinger's default
+    // hostname until /setup runs, so it never matches by hostname. Match
+    // it as unbuilt instead: fresh, right plan, still initial with no
+    // template and a default (or unset) hostname, so the caller can run
+    // /setup on it immediately instead of burning the poll window.
+    const unbuiltCandidates = guardTripped
+      ? []
+      : vms.filter((vm) => {
+          if (!fresh(vm)) return false;
+          if (!isUnbuiltHostingerVm(vm)) return false;
+          if (normalizeHostingerPlanSlug(vm.plan) !== args.expectedPlan) return false;
+          // Identifier first: when the order carries a subscription id,
+          // only a VM carrying that same id can be this order's box, so
+          // the ceiling never applies. Without the identifier, the
+          // ceiling bounds attribution to the window a Hostinger VM
+          // actually appears in (17-46s after the POST on all 11 buys;
+          // 10 min ceiling).
+          if (hasOrderSubscriptionId) return matchesOrderSubscription(vm);
+          /* c8 ignore next -- fresh() above already proved created_at parses
+             (it returns false on an unparseable date), so the ?? "" fallback
+             here is unreachable; it exists only to satisfy the optional type. */
+          const createdAtMs = Date.parse(vm.created_at ?? "");
+          return (
+            Number.isFinite(createdAtMs) &&
+            createdAtMs <= args.purchaseStartedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS
+          );
+        });
+    const candidates = [...hostnameCandidates, ...unbuiltCandidates];
+    if (candidates.length > 1) {
+      // Tag it as a HostingerApiError at the purchase endpoint, like the
+      // poll timeout: the charge landed, so the orchestrator's
+      // fail-but-charge reconciler must go find the box by hostname
+      // instead of abandoning a paid order.
+      throw new HostingerApiError(
+        "/api/vps/v1/virtual-machines",
+        200,
+        { order_id: args.orderId, hostname: args.hostname, status: "payment_initiated" },
+        `refusing to guess which VM the pending Hostinger order ${args.orderId ?? "unknown"} created for hostname ${args.hostname}: ` +
+          `${candidates.length} fresh VMs match (ids ${candidates.map((vm) => vm.id).join(", ")}). Reconcile before retrying.`
+      );
+    }
+    if (candidates.length === 1) return candidates[0] as VirtualMachine;
+    const nowMs = now();
+    if (nowMs - lastProgressAt >= 60_000) {
+      lastProgressAt = nowMs;
+      args.onProgress?.("purchase_pending", {
+        orderId: args.orderId,
+        hostname: args.hostname,
+        elapsedMs: args.timeoutMs - (deadline - nowMs),
+        // Same order start as the up-front emit: every re-emit carries
+        // it so the latest row still names the order's first pending time.
+        purchaseStartedAt: new Date(args.purchaseStartedAtMs).toISOString()
+      });
+    }
+    if (nowMs >= deadline) {
+      throw new HostingerApiError(
+        "/api/vps/v1/virtual-machines",
+        200,
+        { order_id: args.orderId, hostname: args.hostname, status: "payment_initiated" },
+        `Hostinger order for hostname ${args.hostname} is still payment_initiated after ` +
+          `${args.timeoutMs}ms: no VM appeared. ` +
+          "The charge may still have gone through; reconcile before retrying."
+      );
+    }
+    await args.sleep(args.pollInterval);
+  }
+}
+
 async function waitForVpsReady(
   client: HostingerClient,
   virtualMachineId: number,
-  opts: { pollInterval: number; readyTimeout: number; sleep: (ms: number) => Promise<void> }
+  opts: {
+    pollInterval: number;
+    readyTimeout: number;
+    sleep: (ms: number) => Promise<void>;
+    onProgress?: (phase: ProvisioningPhase, detail: Record<string, unknown>) => void | Promise<unknown>;
+    now?: () => number;
+  }
 ): Promise<VirtualMachine> {
-  const deadline = Date.now() + opts.readyTimeout;
+  /* c8 ignore next -- unreachable default; provisionVpsForBusiness always passes now */
+  const now = opts.now ?? Date.now;
+  const startedAt = now();
+  const deadline = startedAt + opts.readyTimeout;
   // The happy path is initial → installing → running. Anything that lands
   // in `error`, `stopped`, or `suspended` during first-boot is a terminal
   // failure from the orchestrator's perspective:
@@ -1000,14 +1733,28 @@ async function waitForVpsReady(
   //                hPanel). It won't transition to `running` without an
   //                out-of-band action.
   //   - suspended: Hostinger put the account into review. Same deal.
-  // Fail fast instead of burning the full `readyTimeout` window (default 15
+  // Fail fast instead of burning the full `readyTimeout` window (default 25
   // min) polling a VPS that will never become SSH-ready.
   const terminalStates = new Set(["error", "stopped", "suspended"]);
-  while (Date.now() < deadline) {
+  // The heartbeat starts only after a minute of waiting, so a fast build
+  // never emits, and then beats at most once a minute: a 20 minute build
+  // produces a heartbeat at least every 10 minutes, so the stuck-job
+  // checker (10 min) can never claim a live wait and start a second run.
+  let lastProgressAt = startedAt;
+  while (now() < deadline) {
     const vm = await client.getVirtualMachine(virtualMachineId);
     if (vm.state === "running" && firstIpv4(vm)) return vm;
     if (terminalStates.has(vm.state)) {
       throw new Error(`VPS ${virtualMachineId} is in state=${vm.state}`);
+    }
+    const nowMs = now();
+    if (nowMs - lastProgressAt >= 60_000) {
+      lastProgressAt = nowMs;
+      opts.onProgress?.("vps_waiting_ready", {
+        virtualMachineId,
+        state: vm.state,
+        elapsedMs: nowMs - startedAt
+      });
     }
     await opts.sleep(opts.pollInterval);
   }
@@ -1097,10 +1844,10 @@ export function truncateBusinessId(id: string): string {
   // canonical UUID is safe by luck (slice(0, 12) lands on hex), but any id
   // whose 12-char prefix ends in `-` would build `nc-xxxx-.newcoworker.com`
   // and buy us an orphan. Cheaper to not generate it than to detect it.
-  const truncated = id
-    .replace(/[^A-Za-z0-9-]/g, "")
-    .slice(0, 12)
-    .replace(/-+$/, "");
+  const truncated = trimTrailingChars(
+    id.replace(/[^A-Za-z0-9-]/g, "").slice(0, 12),
+    "-"
+  );
   return truncated || "unknown";
 }
 
@@ -1115,6 +1862,51 @@ export function truncateBusinessId(id: string): string {
  */
 export function defaultPurchaseHostname(businessId: string): string {
   return `nc-${truncateBusinessId(businessId)}.newcoworker.com`;
+}
+
+/**
+ * True when `hostname` is the one Hostinger assigns to a VM it creates
+ * before any setup runs: `srvNNNNNNN.hstgr.cloud` (or an unset hostname).
+ *
+ * KYP, Nov 27 2026: a `payment_initiated` purchase creates the VM
+ * immediately with this default hostname and does NOT run the
+ * purchase-embedded setup, so the box never wears our purchase hostname
+ * until something calls `/setup` on it. A hostname-only lookup can never
+ * see it, which burned the full 25-minute poll window. The default
+ * hostname is the tell that setup never ran.
+ */
+function isDefaultHostingerHostname(hostname: string | undefined | null): boolean {
+  if (typeof hostname !== "string" || hostname.trim().length === 0) return true;
+  return /^srv\d+\.hstgr\.cloud$/i.test(hostname.trim());
+}
+
+/**
+ * True when a VM was created by a purchase but its setup never ran:
+ * still in `initial`, no template applied, and wearing Hostinger's
+ * default hostname (or none). This is the same "never set up" signal
+ * `adoptVps` uses to decide to call `/setup` first.
+ *
+ * Exported for the fail-but-charge reconciler, which needs the same
+ * definition so its `hostnameOnly` lookups can find the KYP box.
+ */
+export function isUnbuiltHostingerVm(
+  vm: Pick<VirtualMachine, "state" | "template" | "hostname">
+): boolean {
+  return vm.state === "initial" && !vm.template && isDefaultHostingerHostname(vm.hostname);
+}
+
+/**
+ * Normalize Hostinger's human plan label ("KVM 2") to our VpsSize slug
+ * ("kvm2"). Mirrors `normalizeHostingerPlan` in
+ * `src/lib/provisioning/reconcile-orphans.ts`; kept separate because that
+ * module imports this one, so importing it back would be a cycle.
+ */
+function normalizeHostingerPlanSlug(plan: string | undefined | null): VpsSize | null {
+  if (!plan) return null;
+  const slug = plan.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return slug === "kvm1" || slug === "kvm2" || slug === "kvm4" || slug === "kvm8"
+    ? slug
+    : null;
 }
 
 /* c8 ignore next 3 -- trivial default; tests inject a mock sleep */
@@ -1141,6 +1933,20 @@ function errStatus(err: unknown): number | undefined {
     return typeof e.status === "number" ? e.status : undefined;
   }
   return undefined;
+}
+
+/**
+ * True when the error proves Hostinger rejected the purchase outright:
+ * an HTTP 4xx other than 408. A plain rejection created no box, so the
+ * purchase lock can release at once. Anything else after a started POST
+ * is ambiguous (network error, timeout, 5xx, unparseable reply): the box
+ * may exist, so the lock is held instead. Duck-typed on `name` plus the
+ * numeric status, via {@link errStatus}, for the same duplicate-module
+ * reason the yield guard exists.
+ */
+function isDefiniteNonCreationFailure(err: unknown): boolean {
+  const status = errStatus(err);
+  return status !== undefined && status >= 400 && status <= 499 && status !== 408;
 }
 
 /**

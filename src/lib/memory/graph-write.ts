@@ -14,7 +14,9 @@
  *   Supersedence, a new fact for the same (subject, predicate) with a
  *   different object marks the old active facts inactive (superseded_by →
  *   the new fact) instead of accumulating contradictions. An identical
- *   object is a no-op.
+ *   object is a no-op. Except multi-valued predicates (owner_of): a second
+ *   value adds to the set instead of retiring the first; only an explicit
+ *   ownership-end statement retires one, through the explicit removal path.
  *
  * All IO goes through injectable deps (graph-db.ts defaults) so the logic is
  * fully unit-testable.
@@ -23,6 +25,7 @@
 import { removalConfirmationMessage } from "@/lib/knowledge-tools/removal-confirm";
 import type { ExtractedEntity, GraphExtraction } from "./graph-extract";
 import type { KgSource, KgTrust } from "./kg-sources";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 import {
   insertMemoryEntity,
   insertMemoryFact,
@@ -43,7 +46,7 @@ export function normalizePhone(raw: string): string | null {
 
 export function normalizeEmail(raw: string): string | null {
   const cleaned = raw.trim().toLowerCase();
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleaned) ? cleaned : null;
+  return isPlausibleEmail(cleaned) ? cleaned : null;
 }
 
 function normalizedName(raw: string): string {
@@ -215,6 +218,18 @@ export const OWNER_PROVENANCE: GraphProvenance = {
 };
 
 /**
+ * Predicates that hold MULTIPLE live values per subject: a new fact adds
+ * to the set instead of replacing it. owner_of is multi-valued because one
+ * owner can own more than one business; treating it as single-valued made
+ * the KYP Ads / Vantage Flow Media facts flip back and forth on every
+ * identity sync (Nov 26 incident). Only an explicit statement that
+ * ownership ended retires an owner_of fact, through the explicit removal
+ * path (replaceActiveLiteralFact with an owner confirmation), never a fresh
+ * owner_of statement about another business.
+ */
+const MULTI_VALUED_PREDICATES: ReadonlySet<string> = new Set(["owner_of"]);
+
+/**
  * Land one extraction in the graph. Sequential by design, captures are
  * rare (owner chat) and ordering keeps supersedence deterministic.
  *
@@ -328,11 +343,15 @@ export async function applyGraphExtraction(
 
     // Supersedence respects trust: only same-or-lower-trust facts retire.
     // Higher-trust facts stay active; the new lower-trust fact coexists as
-    // an attributed claim retrieval renders as such.
-    const stale = existing.filter((row) => row.trust <= provenance.trust).map((row) => row.id);
-    if (stale.length > 0) {
-      await supersedeFacts(stale, inserted.id);
-      result.factsSuperseded += stale.length;
+    // an attributed claim retrieval renders as such. Multi-valued
+    // predicates never supersede: a second owner_of fact adds to the set
+    // instead of retiring the first (one owner, many businesses).
+    if (!MULTI_VALUED_PREDICATES.has(fact.predicate)) {
+      const stale = existing.filter((row) => row.trust <= provenance.trust).map((row) => row.id);
+      if (stale.length > 0) {
+        await supersedeFacts(stale, inserted.id);
+        result.factsSuperseded += stale.length;
+      }
     }
   }
 

@@ -34,8 +34,22 @@ import {
   PROVISIONING_STALE_AFTER_MS,
   type ProvisioningJobRow
 } from "@/lib/provisioning/jobs";
+import { HostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
+
+/**
+ * A yield error from a duplicate module instance: same name, different
+ * class identity, so `instanceof HostingerPurchaseLockYieldError` is
+ * false. Every yield check in src must treat it as a yield anyway.
+ */
+function duckYield(businessId: string = BIZ): Error {
+  const err = new Error(
+    `Hostinger purchase lock: ${businessId} waited 1ms for the account-wide purchase lock and is yielding`
+  );
+  err.name = "HostingerPurchaseLockYieldError";
+  return err;
+}
 
 const JOB_ROW: ProvisioningJobRow = {
   business_id: BIZ,
@@ -411,6 +425,45 @@ describe("runProvisioningJob", () => {
     expect(markOutcome).toHaveBeenCalledWith(BIZ, "failed", "Hostinger 402");
   });
 
+  it("does not mark the job failed when the orchestrator yields the purchase lock", async () => {
+    // A yield is not a failure: another purchase holds the lock, so the
+    // job must stay running and the watchdog must be able to re-claim it
+    // on a later tick. Marking it failed would take it out of the
+    // claimable set (claim_stalled_provisioning_job only claims queued
+    // or running jobs) and the provision would never retry.
+    const markOutcome = vi.fn(async () => undefined);
+    const orchestrate = vi.fn(async () => {
+      throw new HostingerPurchaseLockYieldError(BIZ, 1);
+    });
+    await expect(
+      runProvisioningJob(JOB_ROW, {
+        orchestrate,
+        markRunning: vi.fn(async () => undefined),
+        markOutcome
+      })
+    ).rejects.toBeInstanceOf(HostingerPurchaseLockYieldError);
+    expect(markOutcome).not.toHaveBeenCalled();
+  });
+
+  it("does not mark the job failed when the yield comes from a duplicate module instance", async () => {
+    // Bugbot thread on jobs.ts:440 (round 5). Route bundles can load
+    // duplicate module instances, so a yield thrown across the boundary
+    // carries the name but not the class identity. Treating it as a
+    // failure would mark the job failed and trigger a fail-but-charge
+    // reconcile plus an ops alert for a purchase that never posted.
+    const markOutcome = vi.fn(async () => undefined);
+    const orchestrate = vi.fn(async () => {
+      throw duckYield();
+    });
+    const caught = await runProvisioningJob(JOB_ROW, {
+      orchestrate,
+      markRunning: vi.fn(async () => undefined),
+      markOutcome
+    }).catch((e: unknown) => e);
+    expect((caught as Error).name).toBe("HostingerPurchaseLockYieldError");
+    expect(markOutcome).not.toHaveBeenCalled();
+  });
+
   it("treats every ledger write as best-effort (marker failures never break the provision)", async () => {
     const failingError = vi.fn(async () => {
       throw new Error("ledger down");
@@ -542,10 +595,18 @@ describe("retryStalledProvisioningJob", () => {
     }
   );
 
-  it("does not settle migration jobs on orchestrator phase complete (cutover still pending)", async () => {
+  // KYP, Nov 27 2026: the watchdog used to fail a migration closed when
+  // deploy reported complete ("cutover still pending"), stranding the
+  // restore and teardown steps. It now resumes the persisted migration
+  // phases instead, and only marks the job on a terminal resume outcome.
+  it("resumes a deploy-complete migration through restore and cutover instead of failing closed", async () => {
     const markOutcome = vi.fn(async () => undefined);
     const orchestrate = vi.fn(async () => okResult);
-    const resumeMigrationDeploy = vi.fn(async () => okResult);
+    const resumeMigration = vi.fn(async () => ({
+      ok: true,
+      terminal: true,
+      detail: "migration complete"
+    }));
     const migrationJob: ProvisioningJobRow = {
       ...JOB_ROW,
       purpose: "term_renewal",
@@ -556,49 +617,274 @@ describe("retryStalledProvisioningJob", () => {
       claim: vi.fn(async () => migrationJob),
       settleExhausted: noExhausted(),
       getBusinessStatus: vi.fn(async () => "online"),
-      getLatestProgress: vi.fn(async () => ({
-        percent: 100,
-        phase: "complete",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        logStatus: "success" as const
-      })),
-      resumeMigrationDeploy,
+      resumeMigration,
       orchestrate,
       markOutcome
     });
-    expect(result.kind).toBe("retry_failed");
-    if (result.kind === "retry_failed") {
-      expect(result.error).toMatch(/cutover still pending/);
-    }
+    expect(result).toEqual({ kind: "retried", businessId: BIZ, attempts: 2 });
+    expect(resumeMigration).toHaveBeenCalledTimes(1);
     expect(orchestrate).not.toHaveBeenCalled();
-    expect(resumeMigrationDeploy).not.toHaveBeenCalled();
-    expect(markOutcome).toHaveBeenCalledWith(BIZ, "failed", expect.stringContaining("cutover"));
+    expect(markOutcome).not.toHaveBeenCalled();
   });
 
-  it("treats high_load + phase complete as cutover-pending too", async () => {
-    const markOutcome = vi.fn(async () => undefined);
+  it("passes the job row's size, term and billing period to the resume", async () => {
+    const resumeMigration = vi.fn(async () => ({
+      ok: true,
+      terminal: true,
+      detail: "migration complete"
+    }));
     const migrationJob: ProvisioningJobRow = {
       ...JOB_ROW,
       purpose: "migrate_size",
+      vps_size: "kvm4",
+      billing_period: "biennial",
+      hostinger_term: "2y",
       suppress_owner_notify: true
+    };
+    await retryStalledProvisioningJob({
+      claim: vi.fn(async () => migrationJob),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "high_load"),
+      resumeMigration,
+      orchestrate: vi.fn(async () => okResult),
+      markOutcome: vi.fn(async () => undefined)
+    });
+    expect(resumeMigration).toHaveBeenCalledWith({
+      businessId: BIZ,
+      purpose: "migrate_size",
+      vpsSize: "kvm4",
+      hostingerTerm: "2y",
+      billingPeriod: "biennial"
+    });
+  });
+
+  // narrowVpsSize short-circuits on the first matching size, so kvm1 is the
+  // only size whose true branch the other resume tests never exercise.
+  it("passes a kvm1 job row's size to the resume", async () => {
+    const resumeMigration = vi.fn(async () => ({
+      ok: true,
+      terminal: true,
+      detail: "migration complete"
+    }));
+    const migrationJob: ProvisioningJobRow = {
+      ...JOB_ROW,
+      purpose: "migrate_size",
+      vps_size: "kvm1",
+      billing_period: "biennial",
+      hostinger_term: "2y",
+      suppress_owner_notify: true
+    };
+    await retryStalledProvisioningJob({
+      claim: vi.fn(async () => migrationJob),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "high_load"),
+      resumeMigration,
+      orchestrate: vi.fn(async () => okResult),
+      markOutcome: vi.fn(async () => undefined)
+    });
+    expect(resumeMigration).toHaveBeenCalledWith({
+      businessId: BIZ,
+      purpose: "migrate_size",
+      vpsSize: "kvm1",
+      hostingerTerm: "2y",
+      billingPeriod: "biennial"
+    });
+  });
+
+  it("passes a kvm8 job row's size to the resume", async () => {
+    const resumeMigration = vi.fn(async () => ({
+      ok: true,
+      terminal: true,
+      detail: "migration complete"
+    }));
+    const migrationJob: ProvisioningJobRow = {
+      ...JOB_ROW,
+      purpose: "migrate_size",
+      vps_size: "kvm8",
+      billing_period: "biennial",
+      hostinger_term: "2y",
+      suppress_owner_notify: true
+    };
+    await retryStalledProvisioningJob({
+      claim: vi.fn(async () => migrationJob),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "high_load"),
+      resumeMigration,
+      orchestrate: vi.fn(async () => okResult),
+      markOutcome: vi.fn(async () => undefined)
+    });
+    expect(resumeMigration).toHaveBeenCalledWith({
+      businessId: BIZ,
+      purpose: "migrate_size",
+      vpsSize: "kvm8",
+      hostingerTerm: "2y",
+      billingPeriod: "biennial"
+    });
+  });
+
+  it("passes null for an unrecognised job row size instead of failing the job", async () => {
+    const resumeMigration = vi.fn(async () => ({
+      ok: true,
+      terminal: true,
+      detail: "migration complete"
+    }));
+    const migrationJob: ProvisioningJobRow = {
+      ...JOB_ROW,
+      purpose: "migrate_size",
+      vps_size: "kvm9",
+      billing_period: "biennial",
+      hostinger_term: "2y",
+      suppress_owner_notify: true
+    };
+    await retryStalledProvisioningJob({
+      claim: vi.fn(async () => migrationJob),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "high_load"),
+      resumeMigration,
+      orchestrate: vi.fn(async () => okResult),
+      markOutcome: vi.fn(async () => undefined)
+    });
+    expect(resumeMigration).toHaveBeenCalledWith({
+      businessId: BIZ,
+      purpose: "migrate_size",
+      vpsSize: null,
+      hostingerTerm: "2y",
+      billingPeriod: "biennial"
+    });
+  });
+
+  it("leaves the job running when the resume advances a phase but is not terminal", async () => {
+    const markOutcome = vi.fn(async () => undefined);
+    const orchestrate = vi.fn(async () => okResult);
+    const resumeMigration = vi.fn(async () => ({
+      ok: false,
+      terminal: false,
+      detail: "migration_deploy complete; restore resumes on the next tick"
+    }));
+    const migrationJob: ProvisioningJobRow = {
+      ...JOB_ROW,
+      purpose: "term_renewal",
+      suppress_owner_notify: true,
+      skip_pool_adopt: true
     };
     const result = await retryStalledProvisioningJob({
       claim: vi.fn(async () => migrationJob),
       settleExhausted: noExhausted(),
-      getBusinessStatus: vi.fn(async () => "high_load"),
-      getLatestProgress: vi.fn(async () => ({
-        percent: 100,
-        phase: "complete",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        logStatus: "success" as const
+      getBusinessStatus: vi.fn(async () => "offline"),
+      resumeMigration,
+      orchestrate,
+      markOutcome
+    });
+    expect(result).toEqual({ kind: "retried", businessId: BIZ, attempts: 2 });
+    expect(resumeMigration).toHaveBeenCalledTimes(1);
+    expect(orchestrate).not.toHaveBeenCalled();
+    expect(markOutcome).not.toHaveBeenCalled();
+  });
+
+  it("marks the job failed when the resume reports a terminal failure", async () => {
+    const markOutcome = vi.fn(async () => undefined);
+    const migrationJob: ProvisioningJobRow = {
+      ...JOB_ROW,
+      purpose: "term_renewal",
+      suppress_owner_notify: true,
+      skip_pool_adopt: true
+    };
+    const result = await retryStalledProvisioningJob({
+      claim: vi.fn(async () => migrationJob),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "online"),
+      resumeMigration: vi.fn(async () => ({
+        ok: false,
+        terminal: true,
+        detail: "no active SSH key for old VM 1800985: aborting"
       })),
       orchestrate: vi.fn(async () => okResult),
       markOutcome
     });
-    expect(result.kind).toBe("retry_failed");
+    expect(result).toEqual({
+      kind: "retry_failed",
+      businessId: BIZ,
+      attempts: 2,
+      error: "no active SSH key for old VM 1800985: aborting"
+    });
+    expect(markOutcome).toHaveBeenCalledWith(
+      BIZ,
+      "failed",
+      "no active SSH key for old VM 1800985: aborting"
+    );
   });
 
-  it("falls through to orchestrate when online migration has no progress helper", async () => {
+  it("tolerates markOutcome throw on a terminal resume failure (Error and string)", async () => {
+    const migrationJob: ProvisioningJobRow = {
+      ...JOB_ROW,
+      purpose: "term_renewal",
+      suppress_owner_notify: true,
+      skip_pool_adopt: true
+    };
+    for (const boom of [new Error("settle fail"), "settle string fail"]) {
+      const result = await retryStalledProvisioningJob({
+        claim: vi.fn(async () => migrationJob),
+        settleExhausted: noExhausted(),
+        getBusinessStatus: vi.fn(async () => "online"),
+        resumeMigration: vi.fn(async () => ({
+          ok: false,
+          terminal: true,
+          detail: "terminal resume failure"
+        })),
+        orchestrate: vi.fn(async () => okResult),
+        markOutcome: vi.fn(async () => {
+          throw boom;
+        })
+      });
+      expect(result.kind).toBe("retry_failed");
+    }
+  });
+
+  it("reports retry_failed when the resume throws, without marking the job (next tick retries)", async () => {
+    const markOutcome = vi.fn(async () => {
+      throw new Error("outcome write fail");
+    });
+    const migrationJob: ProvisioningJobRow = {
+      ...JOB_ROW,
+      purpose: "term_renewal",
+      suppress_owner_notify: true,
+      skip_pool_adopt: true
+    };
+    const result = await retryStalledProvisioningJob({
+      claim: vi.fn(async () => migrationJob),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "online"),
+      resumeMigration: vi.fn(async () => {
+        throw new Error("resume boom");
+      }),
+      orchestrate: vi.fn(async () => okResult),
+      markOutcome
+    });
+    expect(result).toEqual({
+      kind: "retry_failed",
+      businessId: BIZ,
+      attempts: 2,
+      error: "resume boom"
+    });
+    expect(markOutcome).not.toHaveBeenCalled();
+
+    const result2 = await retryStalledProvisioningJob({
+      claim: vi.fn(async () => migrationJob),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "online"),
+      resumeMigration: vi.fn(async () => {
+        throw "resume string boom";
+      }),
+      orchestrate: vi.fn(async () => okResult),
+      markOutcome
+    });
+    expect(result2).toMatchObject({
+      kind: "retry_failed",
+      error: "resume string boom"
+    });
+  });
+
+  it("falls through to orchestrate when online migration has no resume dep", async () => {
     const orchestrate = vi.fn(async () => okResult);
     const migrationJob: ProvisioningJobRow = {
       ...JOB_ROW,
@@ -615,154 +901,6 @@ describe("retryStalledProvisioningJob", () => {
     });
     expect(result.kind).toBe("retried");
     expect(orchestrate).toHaveBeenCalled();
-  });
-
-  it("does not settle on deploy_client_complete alone (cutover still pending)", async () => {
-    const markOutcome = vi.fn(async () => {
-      throw new Error("dedupe write fail");
-    });
-    const migrationJob: ProvisioningJobRow = {
-      ...JOB_ROW,
-      purpose: "term_renewal",
-      suppress_owner_notify: true,
-      skip_pool_adopt: true
-    };
-    const result = await retryStalledProvisioningJob({
-      claim: vi.fn(async () => migrationJob),
-      settleExhausted: noExhausted(),
-      getBusinessStatus: vi.fn(async () => "online"),
-      getLatestProgress: vi.fn(async () => ({
-        percent: 100,
-        phase: "deploy_client_complete",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        logStatus: "thinking" as const
-      })),
-      orchestrate: vi.fn(async () => okResult),
-      markOutcome
-    });
-    expect(result.kind).toBe("retry_failed");
-    if (result.kind === "retry_failed") {
-      expect(result.error).toMatch(/cutover still pending/);
-    }
-    expect(markOutcome).toHaveBeenCalledWith(BIZ, "failed", expect.stringContaining("cutover"));
-  });
-
-  it("resumes mid-deploy then leaves cutover pending (does not fake success)", async () => {
-    const markOutcome = vi.fn(async () => undefined);
-    const orchestrate = vi.fn(async () => okResult);
-    const resumeMigrationDeploy = vi.fn(async () => okResult);
-    const migrationJob: ProvisioningJobRow = {
-      ...JOB_ROW,
-      purpose: "term_renewal",
-      suppress_owner_notify: true,
-      skip_pool_adopt: true
-    };
-    const result = await retryStalledProvisioningJob({
-      claim: vi.fn(async () => migrationJob),
-      settleExhausted: noExhausted(),
-      getBusinessStatus: vi.fn(async () => "online"),
-      getLatestProgress: vi.fn(async () => ({
-        percent: 40,
-        phase: "remote_deploy_starting",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        logStatus: "thinking" as const
-      })),
-      resumeMigrationDeploy,
-      orchestrate,
-      markOutcome
-    });
-    expect(result.kind).toBe("retry_failed");
-    if (result.kind === "retry_failed") {
-      expect(result.error).toMatch(/cutover still pending/);
-    }
-    expect(resumeMigrationDeploy).toHaveBeenCalled();
-    expect(orchestrate).not.toHaveBeenCalled();
-  });
-
-  // orchestrateProvisioning sets the business "offline" at 22%, before the
-  // deploy phase, and only restores "online" after it. So mid-deploy (exactly
-  // the window this recovery exists for) the status is "offline", and gating
-  // the migration-safe branches on "online" sent term_renewal straight to full
-  // orchestrate with skip_pool_adopt: true, which purchases another VPS.
-  it("resumes mid-deploy while the business is offline, never re-purchasing", async () => {
-    const markOutcome = vi.fn(async () => undefined);
-    const orchestrate = vi.fn(async () => okResult);
-    const resumeMigrationDeploy = vi.fn(async () => okResult);
-    const migrationJob: ProvisioningJobRow = {
-      ...JOB_ROW,
-      purpose: "term_renewal",
-      suppress_owner_notify: true,
-      skip_pool_adopt: true
-    };
-    const result = await retryStalledProvisioningJob({
-      claim: vi.fn(async () => migrationJob),
-      settleExhausted: noExhausted(),
-      getBusinessStatus: vi.fn(async () => "offline"),
-      getLatestProgress: vi.fn(async () => ({
-        percent: 60,
-        phase: "remote_deploy_running",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        logStatus: "thinking" as const
-      })),
-      resumeMigrationDeploy,
-      orchestrate,
-      markOutcome
-    });
-    expect(result.kind).toBe("retry_failed");
-    expect(resumeMigrationDeploy).toHaveBeenCalled();
-    expect(orchestrate).not.toHaveBeenCalled();
-  });
-
-  // Same window, but the deploy had already finished before the function died:
-  // settle rather than re-run orchestrate.
-  it("settles a deploy-complete migration while the business is offline", async () => {
-    const markOutcome = vi.fn(async () => undefined);
-    const orchestrate = vi.fn(async () => okResult);
-    const migrationJob: ProvisioningJobRow = {
-      ...JOB_ROW,
-      purpose: "term_renewal",
-      suppress_owner_notify: true,
-      skip_pool_adopt: true
-    };
-    const result = await retryStalledProvisioningJob({
-      claim: vi.fn(async () => migrationJob),
-      settleExhausted: noExhausted(),
-      getBusinessStatus: vi.fn(async () => "offline"),
-      getLatestProgress: vi.fn(async () => ({
-        percent: 100,
-        phase: "deploy_client_complete",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        logStatus: "thinking" as const
-      })),
-      orchestrate,
-      markOutcome
-    });
-    expect(result.kind).toBe("retry_failed");
-    expect(orchestrate).not.toHaveBeenCalled();
-    expect(markOutcome).toHaveBeenCalledWith(BIZ, "failed", expect.stringContaining("cutover"));
-  });
-
-  it("does not settle on percent 100 without phase complete (cutover pending)", async () => {
-    const markOutcome = vi.fn(async () => undefined);
-    const migrationJob: ProvisioningJobRow = {
-      ...JOB_ROW,
-      purpose: "migrate_size",
-      suppress_owner_notify: true
-    };
-    const result = await retryStalledProvisioningJob({
-      claim: vi.fn(async () => migrationJob),
-      settleExhausted: noExhausted(),
-      getBusinessStatus: vi.fn(async () => "online"),
-      getLatestProgress: vi.fn(async () => ({
-        percent: 100,
-        phase: "deploy_client_complete",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        logStatus: "thinking" as const
-      })),
-      orchestrate: vi.fn(async () => okResult),
-      markOutcome
-    });
-    expect(result.kind).toBe("retry_failed");
   });
 
   it("re-runs full orchestrate for early migration failures (pre-deploy)", async () => {
@@ -778,12 +916,6 @@ describe("retryStalledProvisioningJob", () => {
       claim: vi.fn(async () => migrationJob),
       settleExhausted: noExhausted(),
       getBusinessStatus: vi.fn(async () => "online"),
-      getLatestProgress: vi.fn(async () => ({
-        percent: 5,
-        phase: "started",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        logStatus: "thinking" as const
-      })),
       orchestrate,
       markOutcome
     });
@@ -794,190 +926,6 @@ describe("retryStalledProvisioningJob", () => {
         suppressOwnerNotify: true
       })
     );
-  });
-
-  it("tolerates markOutcome throw on cutover-pending (phase complete)", async () => {
-    const migrationJob: ProvisioningJobRow = {
-      ...JOB_ROW,
-      purpose: "term_renewal",
-      suppress_owner_notify: true,
-      skip_pool_adopt: true
-    };
-    const result = await retryStalledProvisioningJob({
-      claim: vi.fn(async () => migrationJob),
-      settleExhausted: noExhausted(),
-      getBusinessStatus: vi.fn(async () => "online"),
-      getLatestProgress: vi.fn(async () => ({
-        percent: 100,
-        phase: "complete",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        logStatus: "success" as const
-      })),
-      orchestrate: vi.fn(async () => okResult),
-      markOutcome: vi.fn(async () => {
-        throw new Error("settle fail");
-      })
-    });
-    expect(result.kind).toBe("retry_failed");
-
-    const result2 = await retryStalledProvisioningJob({
-      claim: vi.fn(async () => migrationJob),
-      settleExhausted: noExhausted(),
-      getBusinessStatus: vi.fn(async () => "online"),
-      getLatestProgress: vi.fn(async () => ({
-        percent: 100,
-        phase: "complete",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        logStatus: "success" as const
-      })),
-      orchestrate: vi.fn(async () => okResult),
-      markOutcome: vi.fn(async () => {
-        throw "settle string fail";
-      })
-    });
-    expect(result2.kind).toBe("retry_failed");
-  });
-
-  it("treats percent 100 without phase complete as cutover-pending", async () => {
-    const migrationJob: ProvisioningJobRow = {
-      ...JOB_ROW,
-      purpose: "migrate_size",
-      suppress_owner_notify: true
-    };
-    const result = await retryStalledProvisioningJob({
-      claim: vi.fn(async () => migrationJob),
-      settleExhausted: noExhausted(),
-      getBusinessStatus: vi.fn(async () => "online"),
-      getLatestProgress: vi.fn(async () => ({
-        percent: 100,
-        phase: "remote_deploy_starting",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        logStatus: "thinking" as const
-      })),
-      orchestrate: vi.fn(async () => okResult),
-      markOutcome: vi.fn(async () => undefined)
-    });
-    expect(result).toMatchObject({
-      kind: "retry_failed",
-      error: expect.stringMatching(/cutover still pending/)
-    });
-  });
-
-  it("resumes mid-deploy even when post-resume markOutcome throws", async () => {
-    const migrationJob: ProvisioningJobRow = {
-      ...JOB_ROW,
-      purpose: "term_renewal",
-      suppress_owner_notify: true,
-      skip_pool_adopt: true
-    };
-    const result = await retryStalledProvisioningJob({
-      claim: vi.fn(async () => migrationJob),
-      settleExhausted: noExhausted(),
-      getBusinessStatus: vi.fn(async () => "online"),
-      getLatestProgress: vi.fn(async () => ({
-        percent: 40,
-        phase: "remote_deploy_starting",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        logStatus: "thinking" as const
-      })),
-      resumeMigrationDeploy: vi.fn(async () => okResult),
-      orchestrate: vi.fn(async () => okResult),
-      markOutcome: vi.fn(async () => {
-        throw "settle string fail";
-      })
-    });
-    expect(result.kind).toBe("retry_failed");
-  });
-
-  it("reports retry_failed when mid-deploy resume throws (Error and string)", async () => {
-    const markOutcome = vi.fn(async () => {
-      throw new Error("outcome write fail");
-    });
-    const migrationJob: ProvisioningJobRow = {
-      ...JOB_ROW,
-      purpose: "term_renewal",
-      suppress_owner_notify: true,
-      skip_pool_adopt: true
-    };
-    const result = await retryStalledProvisioningJob({
-      claim: vi.fn(async () => migrationJob),
-      settleExhausted: noExhausted(),
-      getBusinessStatus: vi.fn(async () => "online"),
-      getLatestProgress: vi.fn(async () => ({
-        percent: 40,
-        phase: "remote_deploy_starting",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        logStatus: "thinking" as const
-      })),
-      resumeMigrationDeploy: vi.fn(async () => {
-        throw new Error("resume boom");
-      }),
-      orchestrate: vi.fn(async () => okResult),
-      markOutcome
-    });
-    expect(result).toEqual({
-      kind: "retry_failed",
-      businessId: BIZ,
-      attempts: 2,
-      error: "resume boom"
-    });
-
-    const result2 = await retryStalledProvisioningJob({
-      claim: vi.fn(async () => migrationJob),
-      settleExhausted: noExhausted(),
-      getBusinessStatus: vi.fn(async () => "online"),
-      getLatestProgress: vi.fn(async () => ({
-        percent: 40,
-        phase: "remote_deploy_starting",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        logStatus: "thinking" as const
-      })),
-      resumeMigrationDeploy: vi.fn(async () => {
-        throw "resume string boom";
-      }),
-      orchestrate: vi.fn(async () => okResult),
-      markOutcome
-    });
-    expect(result2).toMatchObject({
-      kind: "retry_failed",
-      error: "resume string boom"
-    });
-  });
-
-  it("falls through to orchestrate when migration progress lookup throws (Error and string)", async () => {
-    const markOutcome = vi.fn(async () => undefined);
-    const orchestrate = vi.fn(async () => okResult);
-    const migrationJob: ProvisioningJobRow = {
-      ...JOB_ROW,
-      purpose: "migrate_size",
-      suppress_owner_notify: true
-    };
-    const result = await retryStalledProvisioningJob({
-      claim: vi.fn(async () => migrationJob),
-      settleExhausted: noExhausted(),
-      getBusinessStatus: vi.fn(async () => "online"),
-      getLatestProgress: vi.fn(async () => {
-        throw new Error("progress down");
-      }),
-      orchestrate,
-      markOutcome
-    });
-    expect(result.kind).toBe("retried");
-    expect(orchestrate).toHaveBeenCalled();
-
-    const orchestrate2 = vi.fn(async () => okResult);
-    const result2 = await retryStalledProvisioningJob({
-      claim: vi.fn(async () => migrationJob),
-      settleExhausted: noExhausted(),
-      getBusinessStatus: vi.fn(async () => "online"),
-      getLatestProgress: vi.fn(async () => {
-        throw "progress string down";
-      }),
-      orchestrate: orchestrate2,
-      markOutcome
-    });
-    expect(result2.kind).toBe("retried");
-    expect(orchestrate2).toHaveBeenCalled();
   });
 
   it("round-trips suppressOwnerNotify and skipPoolAdopt into orchestrate", async () => {
@@ -1071,4 +1019,131 @@ describe("retryStalledProvisioningJob", () => {
     });
     expect(result).toMatchObject({ kind: "retry_failed", error: "plain failure" });
   });
+
+  it("returns retry_yielded without marking failed when the retry yields the purchase lock", async () => {
+    // The watchdog's runProvisioningJob call rethrows the yield (the job
+    // stays running, no failed mark), so the retry surfaces its own kind:
+    // alertFromWatchdogResult only alerts on retry_failed, so a yield
+    // must not come back as retry_failed or ops gets a failure email for
+    // a purchase that is simply waiting its turn.
+    const markOutcome = vi.fn(async () => undefined);
+    const result = await retryStalledProvisioningJob({
+      claim: vi.fn(async () => JOB_ROW),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "offline"),
+      orchestrate: vi.fn(async () => {
+        throw new HostingerPurchaseLockYieldError(BIZ, 1);
+      }),
+      markOutcome
+    });
+    expect(result).toEqual({ kind: "retry_yielded", businessId: BIZ, attempts: 2 });
+    expect(markOutcome).not.toHaveBeenCalled();
+  });
+
+
+  it("returns retry_yielded when the yield comes from a duplicate module instance", async () => {
+    // Same as above, but the yield carries the name without the class
+    // identity (duplicate module instance across a route bundle). An
+    // instanceof check misses it and the retry comes back retry_failed
+    // with an ops alert for a purchase that never posted.
+    const markOutcome = vi.fn(async () => undefined);
+    const result = await retryStalledProvisioningJob({
+      claim: vi.fn(async () => JOB_ROW),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "offline"),
+      orchestrate: vi.fn(async () => {
+        throw duckYield();
+      }),
+      markOutcome
+    });
+    expect(result).toEqual({ kind: "retry_yielded", businessId: BIZ, attempts: 2 });
+    expect(markOutcome).not.toHaveBeenCalled();
+  });
+
+
+  it("returns retry_yielded without marking failed when the resume yields the purchase lock", async () => {
+    // Item 3 (restack): the resumeMigration path handles a yield the same
+    // way as the full-orchestrate path. The deploy phase inside the resume
+    // yielded the lock, so no purchase ran and nothing failed: no failed
+    // mark, and no ops alert (alertFromWatchdogResult only alerts on
+    // retry_failed).
+
+    const markOutcome = vi.fn(async () => undefined);
+    const migrationJob: ProvisioningJobRow = {
+      ...JOB_ROW,
+      purpose: "term_renewal",
+      suppress_owner_notify: true,
+      skip_pool_adopt: true
+    };
+    const result = await retryStalledProvisioningJob({
+      claim: vi.fn(async () => migrationJob),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "offline"),
+
+      resumeMigration: vi.fn(async () => {
+        throw new HostingerPurchaseLockYieldError(BIZ, 1);
+
+      }),
+      orchestrate: vi.fn(async () => okResult),
+      markOutcome
+    });
+    expect(result).toEqual({ kind: "retry_yielded", businessId: BIZ, attempts: 2 });
+    expect(markOutcome).not.toHaveBeenCalled();
+  });
+
+  it("returns retry_yielded when the resume yield comes from a duplicate module instance", async () => {
+    // Same as above, but the resume yield carries the name without the
+    // class identity (duplicate module instance across a route bundle).
+    // The resume catch must use the duck-typed helper, not instanceof,
+    // or the retry comes back retry_failed with an ops alert for a
+    // purchase that never posted.
+    const markOutcome = vi.fn(async () => undefined);
+    const migrationJob: ProvisioningJobRow = {
+      ...JOB_ROW,
+      purpose: "term_renewal",
+      suppress_owner_notify: true,
+      skip_pool_adopt: true
+    };
+    const result = await retryStalledProvisioningJob({
+      claim: vi.fn(async () => migrationJob),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "offline"),
+      resumeMigration: vi.fn(async () => {
+        throw duckYield();
+      }),
+      orchestrate: vi.fn(async () => okResult),
+      markOutcome
+    });
+    expect(result).toEqual({ kind: "retry_yielded", businessId: BIZ, attempts: 2 });
+    expect(markOutcome).not.toHaveBeenCalled();
+  });
+
+  it("re-claims the still-running job on a later tick after a yield", async () => {
+    // Tick 1: the claimed job yields, stays running, no failed mark.
+    // Tick 2: the watchdog claims the same still-running row again
+    // (claim_stalled_provisioning_job claims queued or running rows
+    // with a stale heartbeat) and the retry succeeds. The job is never
+    // marked failed at any point.
+    const markOutcome = vi.fn(async () => undefined);
+    const orchestrate = vi
+      .fn()
+      .mockRejectedValueOnce(new HostingerPurchaseLockYieldError(BIZ, 1))
+      .mockResolvedValueOnce(okResult);
+    const deps = {
+      claim: vi.fn(async () => JOB_ROW),
+      settleExhausted: noExhausted(),
+      getBusinessStatus: vi.fn(async () => "offline"),
+      orchestrate,
+      markOutcome
+    };
+    const first = await retryStalledProvisioningJob(deps);
+    expect(first).toEqual({ kind: "retry_yielded", businessId: BIZ, attempts: 2 });
+    expect(markOutcome).not.toHaveBeenCalled();
+    const second = await retryStalledProvisioningJob(deps);
+    expect(second).toEqual({ kind: "retried", businessId: BIZ, attempts: 2 });
+    expect(orchestrate).toHaveBeenCalledTimes(2);
+    expect(markOutcome).not.toHaveBeenCalledWith(BIZ, "failed", expect.anything());
+    expect(markOutcome).toHaveBeenCalledWith(BIZ, "succeeded");
+  });
 });
+

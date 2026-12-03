@@ -29,7 +29,8 @@ vi.mock("@/lib/provisioning/orchestrate", () => ({
 
 vi.mock("@/lib/provisioning/progress", () => ({
   getLatestProvisioningStatus: vi.fn(),
-  recordProvisioningProgress: vi.fn().mockResolvedValue({})
+  recordProvisioningProgress: vi.fn().mockResolvedValue({}),
+  getLatestPurchaseStatus: vi.fn().mockResolvedValue(null)
 }));
 
 vi.mock("@/lib/logger", () => ({

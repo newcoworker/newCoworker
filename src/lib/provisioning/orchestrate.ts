@@ -3,8 +3,11 @@ import {
   provisionVpsForBusiness,
   buildDefaultPostInstallScript,
   chargedVirtualMachineId,
+  PURCHASE_ATTRIBUTION_CEILING_MS,
   type ProvisionVpsForBusinessResult
 } from "@/lib/hostinger/provision";
+import { isHostingerPurchaseLockYieldError } from "@/lib/hostinger/purchase-lock";
+import { createHostingerPurchaseLockStore } from "@/lib/db/hostinger-purchase-locks";
 import { fetchPrivateRepoTarball } from "@/lib/hostinger/repo-archive";
 import { buildBootstrapSshCommand } from "@/lib/hostinger/fresh-box-bootstrap";
 import { adoptVpsForBusiness } from "@/lib/hostinger/adopt";
@@ -92,7 +95,10 @@ import {
   recordProvisioningProgress,
   hasPriorOpsNewSignupAlert,
   getLatestProvisioningStatus,
-  type LatestProvisioningStatus
+  getLatestPurchaseStatus,
+  listUnresolvedPurchasesAtSize,
+  type LatestProvisioningStatus,
+  type LatestPurchaseStatus
 } from "@/lib/provisioning/progress";
 import {
   cloudflareTunnelProvisionerFromEnv,
@@ -173,6 +179,21 @@ type ProvisioningInput = {
    * Omitted for signup, which gets {@link DEPLOY_CLIENT_DEADLINE_DEFAULT_MS}.
    */
   deployBudgetStartedAtMs?: number;
+  /**
+   * Total budget for the purchase/ready wait. Defaults to the
+   * provisioner's 25 minutes; migrations pass the remaining route budget
+   * (see {@link remainingDeployDeadlineMs}) so a slow Hostinger build
+   * yields to the next watchdog tick instead of burning the sweep
+   * function to its cap. Omitted for signup.
+   */
+  readyTimeoutMs?: number;
+  /**
+   * Bounded wait for the account-wide purchase lock. Defaults to the
+   * provisioner's 5 minutes; migrations pass the same remaining route
+   * budget as the ready timeout, so the lock wait cannot eat the whole
+   * window before the poll starts. Omitted for signup.
+   */
+  purchaseLockWaitMs?: number;
   /** When true, send the ops "[ops] New signup live" alert after first successful deploy. */
   notifyOpsNewSignup?: boolean;
 };
@@ -602,6 +623,10 @@ export type VpsProvisioner = (input: {
    * and the contract-upgrade sweep can buy exactly the shortfall term.
    */
   hostingerTerm?: HostingerBillingTerm | null;
+  /** Total budget for the purchase/ready wait (default 25 min). */
+  readyTimeoutMs?: number;
+  /** Bounded wait for the account-wide purchase lock (default 5 min). */
+  purchaseLockWaitMs?: number;
 }) => Promise<ProvisionVpsForBusinessResult>;
 
 /**
@@ -613,6 +638,13 @@ export type VpsAdopter = (input: {
   tier: "starter" | "standard";
   vpsSize: VpsSize;
   virtualMachineId: number;
+  /**
+   * True when the caller verified this VM is a fresh purchase our order
+   * just created (reconciler-matched orphan), so the adopt may skip the
+   * destructive recreate when the key already authenticates. Never set
+   * for pooled boxes: their disks may hold a previous tenant.
+   */
+  freshPurchase?: boolean;
 }) => Promise<ProvisionVpsForBusinessResult>;
 
 /**
@@ -657,8 +689,34 @@ export type TenantVoiceInfraProvisioner = (input: {
 
 /* c8 ignore start -- production-only default factory; tests inject vpsAdopter */
 function defaultVpsAdopter(client: HostingerClient): VpsAdopter {
-  return ({ businessId, tier, vpsSize, virtualMachineId }) =>
-    adoptVpsForBusiness({ businessId, tier, vpsSize, virtualMachineId }, { client });
+  return ({ businessId, tier, vpsSize, virtualMachineId, freshPurchase }) =>
+    adoptVpsForBusiness(
+      { businessId, tier, vpsSize, virtualMachineId, freshPurchase },
+      {
+        client,
+        // Same heartbeat as the purchase path: a slow adopt (20+ min
+        // build) must beat the job at least once a minute, or the
+        // stuck-job checker claims it at 10 minutes and starts a second
+        // run. Recorded at 14%, between purchase_pending (12%) and the
+        // post-purchase phases.
+        onProgress: (phase, meta) => {
+          logger.info("Hostinger VPS waiting ready", { businessId, ...meta });
+          void recordProvisioningProgress({
+            businessId,
+            phase,
+            percent: 14,
+            message: `Waiting for Hostinger VM ${String(meta?.virtualMachineId)} to become ready`,
+            source: "orchestrator",
+            status: "thinking"
+          }).catch((err: unknown) => {
+            logger.warn("failed to record vps_waiting_ready", {
+              businessId,
+              error: err instanceof Error ? err.message : String(err)
+            });
+          });
+        }
+      }
+    );
 }
 /* c8 ignore stop */
 
@@ -674,7 +732,7 @@ function defaultVpsAdopter(client: HostingerClient): VpsAdopter {
  * minted key in the post-install script".
  */
 export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
-  return ({ businessId, tier, vpsSize, billingPeriod, hostingerTerm }) =>
+  return ({ businessId, tier, vpsSize, billingPeriod, hostingerTerm, readyTimeoutMs, purchaseLockWaitMs }) =>
     provisionVpsForBusiness(
       {
         businessId,
@@ -682,6 +740,7 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
         vpsSize,
         billingPeriod: billingPeriod ?? null,
         hostingerTerm: hostingerTerm ?? null,
+        readyTimeoutMs,
         // Attempt to attach the bootstrap as Hostinger's first-boot
         // post-install script. provisionVpsForBusiness gracefully degrades
         // on the 403 chicken-and-egg ("account doesn't yet own a VPS") so
@@ -700,27 +759,86 @@ export function defaultVpsProvisioner(client: HostingerClient): VpsProvisioner {
       },
       {
         client,
+        // The pending-order poll needs the inventory exclusion set so it
+        // never mistakes the tenant's live box (or a prior attempt's box)
+        // for this order's VM; see provisionVpsForBusiness.
+        db: { listVpsInventory },
+        // The unresolved-purchase guard: while another business has an
+        // open purchase at the same size, the poll skips unbuilt
+        // attribution instead of guessing. The account-wide purchase lock
+        // is the first line of defence: it serializes purchases so two
+        // concurrent buys can never attribute the same fresh box, and the
+        // provisioner fails closed when it is absent. The guard + the
+        // attribution ceiling are the second line, not a replacement.
+        purchaseLock: createHostingerPurchaseLockStore(),
+        purchaseLockWaitMs,
+        listUnresolvedPurchases: listUnresolvedPurchasesAtSize,
         // Wired so the moment before the charge is on the record. The hook has
         // existed in provisionVpsForBusiness since it was written but was
         // never passed here, so a fail-but-charge left no durable trace of the
         // exact item_id and hostname we sent, which is what you need to tell a
         // renamed SKU apart from a rejected hostname after the fact.
+        // `purchase_pending` is recorded the same way: a pending order can
+        // settle for minutes with no other progress, and each of these rows
+        // is also the job heartbeat, so without them the stuck-job checker
+        // would claim the job at 10 minutes and start a second run.
+        // `vps_waiting_ready` is the same heartbeat for the ready wait.
         onProgress: (phase, meta) => {
-          if (phase !== "purchase_initiated") return;
-          logger.info("Hostinger purchase initiated", { businessId, ...meta });
-          void recordProvisioningProgress({
+          if (
+            phase !== "purchase_initiated" &&
+            phase !== "purchase_pending" &&
+            phase !== "purchase_completed" &&
+            phase !== "vps_waiting_ready"
+          )
+            return;
+          const pending = phase === "purchase_pending";
+          const completed = phase === "purchase_completed";
+          const waiting = phase === "vps_waiting_ready";
+          logger.info(
+            waiting
+              ? "Hostinger VPS waiting ready"
+              : completed
+                ? "Hostinger purchase completed"
+                : pending
+                  ? "Hostinger purchase pending"
+                  : "Hostinger purchase initiated",
+            {
+              businessId,
+              ...meta
+            }
+          );
+          // Return the write promise so the caller can await it: the
+          // up-front purchase_pending emit is awaited before polling, and
+          // a failed write must fail closed instead of polling without
+          // the 24 hour block. The warn-catch marks the rejection handled
+          // for the fire-and-forget phases while the awaiter still
+          // observes the failure on the returned promise.
+          const write = recordProvisioningProgress({
             businessId,
-            phase: "purchase_initiated",
-            percent: 10,
-            message: `Buying Hostinger box: item ${String(meta?.itemId)}, hostname ${String(meta?.hostname)}`,
+            phase,
+            percent: waiting ? 14 : completed ? 13 : pending ? 12 : 10,
+            message: waiting
+              ? `Waiting for Hostinger VM ${String(meta?.virtualMachineId)} to become ready`
+              : completed
+                ? `Hostinger order ${String(meta?.orderId)} completed: VM ${String(meta?.virtualMachineId)} purchased`
+                : pending
+                  ? `Hostinger order ${String(meta?.orderId)} still pending: waiting for the VM for ${String(meta?.hostname)}`
+                  : `Buying Hostinger box: item ${String(meta?.itemId)}, hostname ${String(meta?.hostname)}`,
             source: "orchestrator",
-            status: "thinking"
-          }).catch((err: unknown) => {
-            logger.warn("failed to record purchase_initiated", {
+            status: "thinking",
+            // The progress detail (order id, purchase start, hostname)
+            // lands on the row so the no-second-purchase refusal and the
+            // stale-match cutoff can read the order's first pending time
+            // back instead of the latest re-emit.
+            detail: meta
+          });
+          write.catch((err: unknown) => {
+            logger.warn(`failed to record ${phase}`, {
               businessId,
               error: err instanceof Error ? err.message : String(err)
             });
           });
+          return write;
         }
       }
     );
@@ -1129,6 +1247,13 @@ export async function orchestrateProvisioning(
       businessId: string
     ) => Promise<LatestProvisioningStatus>;
     /**
+     * Latest purchase-lifecycle row for the no-second-purchase refusal.
+     * Defaults to {@link getLatestPurchaseStatus}; tests inject a stub.
+     */
+    latestPurchaseStatus?: (
+      businessId: string
+    ) => Promise<LatestPurchaseStatus>;
+    /**
      * Injectable clock for the orphan-scan retry deadline and the
      * post-install quiescence wait. Production uses `Date.now`; tests inject
      * a controllable clock so those budgets can expire without waiting. A
@@ -1143,9 +1268,13 @@ export async function orchestrateProvisioning(
      * recent box `vps_inventory` doesn't know about so the provision can
      * adopt it instead of failing (see `reconcileOrphanedPurchases`).
      * Defaults to the real implementation on the Hostinger client; pass
-     * `null` to disable (tests, break-glass).
+     * `null` to disable (tests, break-glass). Callers may scope a scan
+     * with `maxAgeMs` and `hostnameOnly`; the fail-but-charge retry loop
+     * calls it with no args.
      */
-    orphanReconciler?: (() => Promise<ReconciledOrphan[]>) | null;
+    orphanReconciler?:
+      | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean; expectedPlan?: VpsSize; minCreatedAtMs?: number }) => Promise<ReconciledOrphan[]>)
+      | null;
     /**
      * Hostinger paid-through lookup used to stamp `vps_inventory.expires_at`
      * on a freshly purchased box. Defaults to the real Hostinger list call;
@@ -1214,11 +1343,44 @@ export async function orchestrateProvisioning(
         // Route-budget start. Same rebuild: leaving this off makes
         // deployDeadlineForBudget see undefined, and the poll keeps the
         // flat 28-minute signup deadline instead of the time still left.
-        deployBudgetStartedAtMs: input.deployBudgetStartedAtMs
+        deployBudgetStartedAtMs: input.deployBudgetStartedAtMs,
+        // Ready-wait bound. Same rebuild: leaving this off makes the
+        // provisioner keep its flat 25-minute ready timeout, so a slow
+        // Hostinger build burns the sweep function to its cap instead of
+        // yielding to the next watchdog tick (KYP, Nov 27 2026).
+        readyTimeoutMs: input.readyTimeoutMs,
+        // Lock-wait bound. Same rebuild: leaving this off makes the
+        // provisioner wait its flat 5-minute default for the lock, which
+        // runs before the poll and would otherwise eat the ready budget.
+        purchaseLockWaitMs: input.purchaseLockWaitMs
       },
       deps
     );
   } catch (err) {
+    // A purchase-lock yield is not a failure: another purchase holds the
+    // lock, so no purchase was attempted and nothing failed. Record a
+    // non-terminal thinking row instead of a failed one, so the dashboard
+    // keeps showing the provision in progress (and the watchdog's
+    // non-signup path falls through to a full orchestrate on the next
+    // tick), then rethrow so the job stays running for the retry.
+    if (isHostingerPurchaseLockYieldError(err)) {
+      try {
+        await recordProvisioningProgress({
+          businessId,
+          phase: "started",
+          percent: 5,
+          message: "Waiting for another Hostinger purchase to finish; will retry automatically",
+          source: "orchestrator",
+          status: "thinking"
+        });
+      } catch (logErr) {
+        logger.warn("Failed to record provisioning yield row", {
+          businessId,
+          error: logErr instanceof Error ? logErr.message : String(logErr)
+        });
+      }
+      throw err;
+    }
     // Top-level safety net. Several inner steps already record their own
     // `status: "error"` rows AND swallow the error (cloudflare, DID, deploy),
     // but the calls before the cloudflare phase, `vpsProvisioner`,
@@ -1449,12 +1611,95 @@ async function recordFailButChargeRecovery(input: {
  * nothing claimable or the adopt fails (after retiring the bad box), the
  * caller decides whether to fall through to purchase or surface an error.
  */
+/**
+ * True when an adopt failure happened while the box was still building
+ * (initial/installing) or the adopt's ready wait timed out. Such a box is
+ * not broken, it is unfinished: retiring it would throw away a paid box
+ * that is still coming up, and falling through to a purchase would buy a
+ * second box. The caller must keep it in inventory, buy nothing new, and
+ * fail the job with a clear message.
+ */
+function adoptFailedWhileBuilding(err: unknown, vmState: string | null): boolean {
+  if (vmState === "initial" || vmState === "installing") return true;
+  const message = err instanceof Error ? err.message : String(err);
+  return /not running after \d+ms/.test(message);
+}
+
+/**
+ * True when an adopt failure proves the box is bad enough to retire: the
+ * VM state is explicitly terminal (error, destroyed, or gone/404), the box
+ * reached running and the adopt still failed, or the adopt error itself is
+ * a 404. Everything else defaults to KEEP: an unknown state (the lookup
+ * errored or was never wired) or a build state (initial, installing,
+ * recreating, starting) never retires, because retiring on an unknown
+ * state could throw away a paid box that is still coming up.
+ */
+function isRetirableAdoptFailure(err: unknown, vmState: string | null): boolean {
+  if (vmState === "error" || vmState === "destroyed" || vmState === "gone") return true;
+  if (vmState === "running") return true;
+  return isHostingerNotFound(err);
+}
+
+function isHostingerNotFound(err: unknown): boolean {
+  if (!(err instanceof Error) || err.name !== "HostingerApiError") return false;
+  return (err as Error & { status?: unknown }).status === 404;
+}
+
+/** Best-effort VM state lookup for an adopt failure; null when unknown. */
+async function readVmStateForAdoptFailure(
+  getVmState: ((vmId: number) => Promise<string | null>) | undefined,
+  businessId: string,
+  vmId: number
+): Promise<string | null> {
+  /* c8 ignore next -- unreachable guard; orchestrateProvisioning always wires getVmState */
+  if (!getVmState) return null;
+  try {
+    return await getVmState(vmId);
+  } catch (err) {
+    if (isHostingerNotFound(err)) {
+      logger.warn("adopt-failure VM state lookup 404: the box is gone", {
+        businessId,
+        virtualMachineId: vmId
+      });
+      return "gone";
+    }
+    logger.warn("adopt-failure VM state lookup failed, keeping the box (unknown state never retires)", {
+      businessId,
+      virtualMachineId: vmId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return null;
+  }
+}
+
+/**
+ * The clear message a still-building adopt failure throws with. The
+ * fail-but-charge reconcile catch rethrows errors carrying it instead of
+ * masking them behind the original purchase error.
+ */
+function stillBuildingAdoptMessage(
+  businessId: string,
+  vmId: number,
+  vmState: string | null
+): string {
+  return (
+    `adopt failed for ${businessId} on VM ${vmId} while it was still building ` +
+    `(state=${vmState ?? "unknown"}): kept in inventory; not buying a new box`
+  );
+}
+
+function isStillBuildingAdoptError(err: unknown): boolean {
+  return err instanceof Error && err.message.includes("while it was still building");
+}
+
 async function tryAdoptFromPool(args: {
   businessId: string;
   tier: "starter" | "standard";
   vpsSize: VpsSize;
   vpsPool: VpsPool;
   vpsAdopter: VpsAdopter;
+  /** VM state lookup for the still-building check (item 3). */
+  getVmState?: (vmId: number) => Promise<string | null>;
 }): Promise<ProvisionVpsForBusinessResult | null> {
   const { businessId, tier, vpsSize, vpsPool, vpsAdopter } = args;
   let claimed: Awaited<ReturnType<VpsPool["claim"]>> = null;
@@ -1517,6 +1762,25 @@ async function tryAdoptFromPool(args: {
     }
     return adopted;
   } catch (err) {
+    // A box that is still building is unfinished, not broken: retiring it
+    // would throw away a paid box that is still coming up, and returning
+    // null would buy a replacement. Fail the job instead; the box stays in
+    // inventory for the next attempt. The timeout message alone proves it,
+    // so check that first without an API call; only ask Hostinger for the
+    // VM state when the error itself does not say.
+    let vmState: string | null = null;
+    if (!adoptFailedWhileBuilding(err, null)) {
+      vmState = await readVmStateForAdoptFailure(args.getVmState, businessId, claimed.vm_id);
+    }
+    if (adoptFailedWhileBuilding(err, vmState) || !isRetirableAdoptFailure(err, vmState)) {
+      logger.warn("vps adopt failed on a box that is not proven bad, keeping it in inventory and failing", {
+        businessId,
+        virtualMachineId: claimed.vm_id,
+        vmState,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      throw new Error(stillBuildingAdoptMessage(businessId, claimed.vm_id, vmState));
+    }
     // A box that failed the proven adopt sequence (setup 4xx, key never
     // attaching, terminal VM state, 404 = already lapsed/deleted) is not
     // safe to hand to the next signup either, retire it for the audit
@@ -1559,11 +1823,20 @@ async function tryAdoptSpecificVm(args: {
   vpsAdopter: VpsAdopter;
   notes: string;
   /**
+   * True when the VM is a reconciled orphan this attempt's purchase just
+   * created (never pooled, never had a tenant). Passed through to the
+   * adopter so it may skip the destructive recreate when the key already
+   * authenticates. Never set for kept pooled boxes.
+   */
+  freshPurchase?: boolean;
+  /**
    * Fail-but-charge recovery retires a box whose adopt setup failed, then
    * surfaces the purchase error. An explicit already-paid adopt must leave
    * that box in inventory: retiring it and falling through would buy again.
    */
   retireOnFailure?: boolean;
+  /** VM state lookup for the still-building check (item 3). */
+  getVmState?: (vmId: number) => Promise<string | null>;
 }): Promise<ProvisionVpsForBusinessResult | null> {
   const {
     businessId,
@@ -1573,7 +1846,8 @@ async function tryAdoptSpecificVm(args: {
     hostingerBillingSubscriptionId,
     vpsPool,
     vpsAdopter,
-    notes
+    notes,
+    freshPurchase
   } = args;
 
   let claimed: Awaited<ReturnType<typeof claimSpecificAvailableVps>>;
@@ -1605,7 +1879,8 @@ async function tryAdoptSpecificVm(args: {
       businessId,
       tier,
       vpsSize,
-      virtualMachineId
+      virtualMachineId,
+      freshPurchase
     });
     try {
       await vpsPool.record({
@@ -1637,6 +1912,25 @@ async function tryAdoptSpecificVm(args: {
     return adopted;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    // Same rule as the pooled path: a box that is still building is
+    // unfinished, not broken. Fail the job with a clear message instead of
+    // retiring it or falling through to a purchase, even when
+    // retireOnFailure is false (which otherwise returns null). The timeout
+    // message alone proves it, so check that first without an API call;
+    // only ask Hostinger for the VM state when the error itself does not say.
+    let vmState: string | null = null;
+    if (!adoptFailedWhileBuilding(err, null)) {
+      vmState = await readVmStateForAdoptFailure(args.getVmState, businessId, virtualMachineId);
+    }
+    if (adoptFailedWhileBuilding(err, vmState) || !isRetirableAdoptFailure(err, vmState)) {
+      logger.warn("specific adopt failed on a box that is not proven bad, keeping it in inventory and failing", {
+        businessId,
+        virtualMachineId,
+        vmState,
+        error: message
+      });
+      throw new Error(stillBuildingAdoptMessage(businessId, virtualMachineId, vmState));
+    }
     if (args.retireOnFailure === false) {
       logger.warn("specific orphan adopt failed, leaving the paid box in inventory", {
         businessId,
@@ -1677,6 +1971,13 @@ function isHostingerPurchaseFailure(err: unknown): boolean {
   const endpoint = (err as Error & { endpoint?: unknown }).endpoint;
   return endpoint === "/api/vps/v1/virtual-machines";
 }
+
+/**
+ * A purchase_pending progress row older than this is a dead order, not a
+ * settling one: the no-second-purchase refusal expires so a dead order
+ * cannot brick the tenant forever.
+ */
+const PENDING_ORDER_REFUSAL_STALE_AFTER_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Acquire a VPS for the business. Prefer adopting a pooled box (fleet
@@ -1723,15 +2024,34 @@ async function acquireVps(args: {
   hostingerTerm: HostingerBillingTerm | null;
   skipPoolAdopt: boolean;
   /**
+   * Total budget for the purchase/ready wait, threaded to the provisioner.
+   * Omitted keeps the provisioner's 25-minute default.
+   */
+  readyTimeoutMs?: number;
+  /**
+   * Bounded wait for the account-wide purchase lock, threaded to the
+   * provisioner. Omitted keeps the provisioner's 5-minute default.
+   */
+  purchaseLockWaitMs?: number;
+  /**
    * When set, adopt this VM and return. Do not purchase, and do not retire
    * the box if adopt fails.
    */
   adoptVmId: number | null;
+  /**
+   * The business's CURRENT live VM id, from businesses.hostinger_vps_id.
+   * The kept-box check below excludes it: the live box is itself an
+   * assigned inventory row, and adopting it would recreate running
+   * hardware. Null when the business has no live box yet (signup path).
+   */
+  currentVirtualMachineId?: number | null;
   vpsPool: VpsPool | null;
   vpsAdopter: VpsAdopter;
   vpsProvisioner: VpsProvisioner;
   /** Orphan reconciler for fail-but-charge purchases. Null disables. */
-  reconcileOrphans: (() => Promise<ReconciledOrphan[]>) | null;
+  reconcileOrphans:
+    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean; expectedPlan?: VpsSize; minCreatedAtMs?: number; maxCreatedAtMs?: number }) => Promise<ReconciledOrphan[]>)
+    | null;
   /**
    * Hostinger paid-through lookup for the box we just bought, stamped onto
    * the inventory row so adopt-first ranking knows its runway immediately
@@ -1747,6 +2067,18 @@ async function acquireVps(args: {
   countAssignedFor?: typeof countAssignedVpsForBusiness;
   /** Notes-only orphan lookup for the skipPoolAdopt purchase refusal. */
   listInventoryFor?: typeof listVpsInventoryForBusiness;
+  /**
+   * Latest purchase-lifecycle row for the pending-order purchase refusal.
+   * Tests inject; the orchestrator passes its latestPurchaseStatus dep
+   * (production default getLatestPurchaseStatus).
+   */
+  latestPurchaseStatusFor?: (businessId: string) => Promise<LatestPurchaseStatus>;
+  /**
+   * VM state lookup for the still-building adopt check. Wired by the
+   * orchestrator from the Hostinger client; tests inject a stub. When
+   * absent only the adopt-timeout message heuristic applies.
+   */
+  getVmState?: (vmId: number) => Promise<string | null>;
   /** Injectable sleep for the orphan-scan retry loop (tests inject a no-op). */
   sleep?: (ms: number) => Promise<void>;
   /** Injectable clock for the orphan-scan deadline (tests). */
@@ -1770,7 +2102,9 @@ async function acquireVps(args: {
       vpsPool,
       vpsAdopter,
       notes: `adopted already-paid term box ${args.adoptVmId} for ${businessId}`,
-      retireOnFailure: false
+      freshPurchase: true,
+      retireOnFailure: false,
+      getVmState: args.getVmState
     });
     if (!adopted) {
       throw new Error(
@@ -1784,10 +2118,282 @@ async function acquireVps(args: {
   /* c8 ignore next -- production default; tests inject now */
   const now = args.now ?? Date.now;
 
+  // The business's inventory rows, read once here and reused by the
+  // refusal checks below. The read runs before any claim or purchase so
+  // the kept-box check can see it, and a failed read fails closed: buying
+  // past a kept box the read could not see would leave two boxes.
+  /* c8 ignore next -- production default; tests inject listInventoryFor */
+  const listInventoryFor = args.listInventoryFor ?? listVpsInventoryForBusiness;
+  let tied: Awaited<ReturnType<typeof listInventoryFor>> = [];
+  if (hostingerManaged) {
+    try {
+      tied = await listInventoryFor(businessId);
+    } catch (err) {
+      throw new Error(
+        `refusing another VPS purchase for ${businessId}: inventory lookup failed ` +
+          `(${err instanceof Error ? err.message : String(err)}), so a paid orphan naming this ` +
+          "business cannot be ruled out. Buying nothing."
+      );
+    }
+  }
+
+  if (vpsPool && hostingerManaged) {
+    // Kept-box recovery (item-2 keep rule): a pooled box whose adopt
+    // failed on a not-proven-bad box stays assigned to this business, but
+    // a later retry would otherwise claim or buy another. Adopt the kept
+    // box by id before claiming or buying. The tenant's live box is
+    // itself an assigned row, so it is excluded by id: adopting it would
+    // recreate running hardware. A null return (claim lost, or the adopt
+    // failed on a proven-bad box left in inventory) fails the job instead
+    // of falling through to a purchase; a still-building adopt throws
+    // inside tryAdoptSpecificVm.
+    const kept = tied
+      .filter(
+        (row) =>
+          row.state === "assigned" &&
+          row.assigned_business_id === businessId &&
+          row.plan === vpsSize &&
+          (args.currentVirtualMachineId == null || row.vm_id !== args.currentVirtualMachineId)
+      )
+      .sort((a, b) => String(a.assigned_at ?? "").localeCompare(String(b.assigned_at ?? "")))[0];
+    if (kept) {
+      const adopted = await tryAdoptSpecificVm({
+        businessId,
+        tier,
+        vpsSize,
+        virtualMachineId: kept.vm_id,
+        hostingerBillingSubscriptionId: kept.hostinger_billing_subscription_id ?? null,
+        vpsPool,
+        vpsAdopter,
+        notes: `adopted kept pooled box ${kept.vm_id} for ${businessId}`,
+        retireOnFailure: false,
+        getVmState: args.getVmState
+      });
+      if (!adopted) {
+        throw new Error(
+          `refusing another VPS purchase for ${businessId}: adopt of kept box vm ${kept.vm_id} did not complete. The paid box was left in inventory.`
+        );
+      }
+      return adopted;
+    }
+  }
+
+  // No second purchase on retry. Both refusals below run before ANY
+  // Hostinger purchase or pool claim (the reconciler-note refusal used
+  // to be skipPoolAdopt-only, so a non-renewal retry after a pending
+  // timeout bought again, and the pool adopt used to run before the
+  // pending-order check). Both reads fail CLOSED: an inventory or
+  // progress outage throws and buys nothing, exactly like a pool
+  // outage does on the term-renewal path. Buying blind could leave two
+  // boxes.
+  if (hostingerManaged) {
+    // (a) A fail-but-charge orphan is pooled unassigned, so the assigned
+    // count stays at one (the live box) and buying again would leave two
+    // boxes. A watchdog replay has no adoptVmId. Refuse only the
+    // reconciler's note. A box this business already returned to the pool
+    // (upgrade, migrate, cancel) also names the business and stays
+    // available until it lapses. That row must not block the next term
+    // purchase. Do not adopt here: adopt recreates hardware, and this path
+    // must not guess which box.
+    // `tied` was read before the kept-box check above and is reused
+    // here, so the refusal sees the same rows the kept-box check saw.
+    const orphanPrefix = reconciledOrphanNotePrefix(businessId);
+    const notedOrphans = tied.filter(
+      (row) =>
+        row.state === "available" &&
+        row.assigned_business_id !== businessId &&
+        typeof row.notes === "string" &&
+        row.notes.includes(orphanPrefix)
+    );
+    if (notedOrphans.length > 0) {
+      const ids = notedOrphans.map((row) => row.vm_id).join(", ");
+      throw new Error(
+        `refusing another VPS purchase for ${businessId}: unassigned inventory ` +
+          `vm ${ids} notes this business (paid orphan). Reclaim that box instead of buying another.`
+      );
+    }
+    // (b) A Hostinger order for this business is still settling. The
+    // purchase_pending progress row records its order id and hostname
+    // against the business, and no purchase_completed row follows it yet
+    // (the plain latest row is usually the terminal `failed` row the
+    // failed attempt wrote, so the refusal reads the purchase lifecycle
+    // specifically). Refuse until it settles. A row older than a day is a
+    // dead order, not a settling one, so the refusal expires and cannot
+    // brick the tenant forever.
+    /* c8 ignore next -- production default; tests inject latestPurchaseStatusFor */
+    const latestPurchaseFor = args.latestPurchaseStatusFor ?? getLatestPurchaseStatus;
+    let latestPurchase: Awaited<ReturnType<typeof latestPurchaseFor>> = null;
+    try {
+      latestPurchase = await latestPurchaseFor(businessId);
+    } catch (err) {
+      throw new Error(
+        `refusing another VPS purchase for ${businessId}: latest-purchase lookup failed ` +
+          `(${err instanceof Error ? err.message : String(err)}), so a still-settling Hostinger ` +
+          "order cannot be ruled out. Buying nothing."
+      );
+    }
+    if (latestPurchase?.phase === "purchase_pending") {
+      const updatedAtMs = Date.parse(latestPurchase.updatedAt);
+      if (
+        Number.isFinite(updatedAtMs) &&
+        now() - updatedAtMs < PENDING_ORDER_REFUSAL_STALE_AFTER_MS
+      ) {
+        // Still settling, but the box may already exist: run the same
+        // hostname-scoped reconcile the stale branch uses (from the
+        // order's first pending time, which is what updatedAtMs holds)
+        // and adopt the order's box when it is there. A scan failure
+        // inside the window falls through to the still-settling refusal
+        // below: refusing buys nothing and the order is settling either
+        // way, so a flaky scan does not change the outcome.
+        if (args.reconcileOrphans && vpsPool) {
+          let freshOrphans: ReconciledOrphan[] = [];
+          try {
+            freshOrphans = await args.reconcileOrphans({
+              maxAgeMs: now() - updatedAtMs + 60_000,
+              hostnameOnly: true,
+              // KYP: attribute an unbuilt default-hostname box to this
+              // order by plan + order-start floor, or it stays invisible.
+              expectedPlan: vpsSize,
+              minCreatedAtMs: updatedAtMs - 5_000,
+              // Ceiling: a box created more than 10 min after the order
+              // started belongs to a later purchase, not this one.
+              maxCreatedAtMs: updatedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS
+            });
+          } catch (err) {
+            console.warn(
+              `[provisioning] fresh pending-order orphan scan failed for ${businessId}: ` +
+                `${err instanceof Error ? err.message : String(err)}; refusing as still settling`
+            );
+          }
+          const freshMatch = freshOrphans
+            .filter((orphan) =>
+              orphanMatchesPurchaseAttempt(
+                orphan,
+                vpsSize,
+                updatedAtMs - 5_000,
+                updatedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS
+              )
+            )
+            .sort((a, b) => Number(a.createdAtMs) - Number(b.createdAtMs))[0];
+          if (freshMatch) {
+            const adopted = await tryAdoptSpecificVm({
+              businessId,
+              tier,
+              vpsSize,
+              virtualMachineId: freshMatch.vmId,
+              hostingerBillingSubscriptionId: freshMatch.hostingerBillingSubscriptionId ?? null,
+              vpsPool,
+              vpsAdopter,
+              notes: `adopted fresh pending-order orphan for ${businessId}`,
+              freshPurchase: true,
+              retireOnFailure: false,
+              getVmState: args.getVmState
+            });
+            if (!adopted) {
+              throw new Error(
+                `refusing another VPS purchase for ${businessId}: the pending order's box ` +
+                  `(VM ${freshMatch.vmId}) could not be adopted, so a still-settling Hostinger ` +
+                  "order cannot be ruled out. Buying nothing."
+              );
+            }
+            return adopted;
+          }
+        }
+        throw new Error(
+          `refusing another VPS purchase for ${businessId}: a Hostinger order for this business ` +
+            `is still payment_initiated (latest purchase progress phase purchase_pending at ${latestPurchase.updatedAt}). ` +
+            "Wait for the order to settle or reclaim the box instead of buying another."
+        );
+      }
+      // Expired refusal: the order is dead, but the box it paid for may
+      // still be out there. One reconciler pass, scoped to boxes created
+      // after the pending row, wearing our purchase hostname, and absent
+      // from inventory; adopt one before allowing a fresh purchase. A
+      // scan failure fails the job: buying blind past a box the scan may
+      // have found would leave two boxes.
+      if (Number.isFinite(updatedAtMs) && args.reconcileOrphans && vpsPool) {
+        let staleOrphans: ReconciledOrphan[] = [];
+        try {
+          staleOrphans = await args.reconcileOrphans({
+            maxAgeMs: now() - updatedAtMs + 60_000,
+            hostnameOnly: true,
+            // KYP: attribute an unbuilt default-hostname box to this
+            // order by plan + order-start floor, or it stays invisible.
+            expectedPlan: vpsSize,
+            minCreatedAtMs: updatedAtMs - 5_000,
+            // Ceiling: a box created more than 10 min after the order
+            // started belongs to a later purchase, not this one.
+            maxCreatedAtMs: updatedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS
+          });
+        } catch (err) {
+          throw new Error(
+            `refusing another VPS purchase for ${businessId}: stale pending-order orphan scan failed ` +
+              `(${err instanceof Error ? err.message : String(err)}), so a paid box for this order cannot be ruled out. Buying nothing.`
+          );
+        }
+        const staleMatch = staleOrphans
+          .filter((orphan) =>
+            orphanMatchesPurchaseAttempt(
+              orphan,
+              vpsSize,
+              updatedAtMs - 5_000,
+              updatedAtMs + PURCHASE_ATTRIBUTION_CEILING_MS
+            )
+          )
+          .sort((a, b) => Number(a.createdAtMs) - Number(b.createdAtMs))[0];
+        if (staleMatch) {
+          // Never buy after finding the old box: adopt THAT VM by id on
+          // both paths (the signup path used to claim any pool box). A
+          // null return (claim lost, or the adopt failed on a proven-bad
+          // box left in inventory) fails the job instead of falling
+          // through to a purchase; a still-building adopt throws inside
+          // tryAdoptSpecificVm.
+          const adopted = await tryAdoptSpecificVm({
+            businessId,
+            tier,
+            vpsSize,
+            virtualMachineId: staleMatch.vmId,
+            hostingerBillingSubscriptionId: staleMatch.hostingerBillingSubscriptionId ?? null,
+            vpsPool,
+            vpsAdopter,
+            notes: `adopted stale pending-order orphan for ${businessId}`,
+            freshPurchase: true,
+            retireOnFailure: false,
+            getVmState: args.getVmState
+          });
+          if (!adopted) {
+            throw new Error(
+              `refusing another VPS purchase for ${businessId}: the stale pending-order box vm ${staleMatch.vmId} could not be adopted. Buying nothing.`
+            );
+          }
+          logger.warn(
+            "stale pending order resolved by adopting the reconciled orphan instead of purchasing",
+            {
+              businessId,
+              adoptedVirtualMachineId: adopted.virtualMachineId,
+              reconciledVmId: staleMatch.vmId
+            }
+          );
+          return adopted;
+        }
+      }
+    }
+  }
+
+  // The pending-order refusal above runs first: a retry with a still-
+  // settling order must refuse instead of claiming a pooled box.
   if (vpsPool && !skipPoolAdopt && hostingerManaged) {
-    const adopted = await tryAdoptFromPool({ businessId, tier, vpsSize, vpsPool, vpsAdopter });
+    const adopted = await tryAdoptFromPool({
+      businessId,
+      tier,
+      vpsSize,
+      vpsPool,
+      vpsAdopter,
+      getVmState: args.getVmState
+    });
     if (adopted) return adopted;
   }
+
   if (skipPoolAdopt && hostingerManaged) {
     // V1 residual: a migration killed between percent 15 (purchase done)
     // and 40 (the watchdog's safe-resume floor) falls through to a full
@@ -1817,31 +2423,6 @@ async function acquireVps(args: {
           "billing-posture stale_assigned_row finding names it."
       );
     }
-    // A fail-but-charge orphan is pooled unassigned, so the assigned count
-    // stays at one (the live box) and the check above would buy again. A
-    // watchdog replay has no adoptVmId. Refuse only the reconciler's note.
-    // A box this business already returned to the pool (upgrade, migrate,
-    // cancel) also names the business and stays available until it lapses.
-    // That row must not block the next term purchase. Do not adopt here:
-    // adopt recreates hardware, and this path must not guess which box.
-    /* c8 ignore next -- production default; tests inject listInventoryFor */
-    const listInventoryFor = args.listInventoryFor ?? listVpsInventoryForBusiness;
-    const tied = await listInventoryFor(businessId);
-    const orphanPrefix = reconciledOrphanNotePrefix(businessId);
-    const notedOrphans = tied.filter(
-      (row) =>
-        row.state === "available" &&
-        row.assigned_business_id !== businessId &&
-        typeof row.notes === "string" &&
-        row.notes.includes(orphanPrefix)
-    );
-    if (notedOrphans.length > 0) {
-      const ids = notedOrphans.map((row) => row.vm_id).join(", ");
-      throw new Error(
-        `refusing another VPS purchase for ${businessId}: unassigned inventory ` +
-          `vm ${ids} notes this business (paid orphan). Reclaim that box instead of buying another.`
-      );
-    }
   }
 
   // Stamp before the purchase call so the orphan wait only accepts VMs
@@ -1852,8 +2433,20 @@ async function acquireVps(args: {
 
   let purchased: ProvisionVpsForBusinessResult;
   try {
-    purchased = await vpsProvisioner({ businessId, tier, vpsSize, billingPeriod, hostingerTerm });
+    purchased = await vpsProvisioner({
+      businessId,
+      tier,
+      vpsSize,
+      billingPeriod,
+      hostingerTerm,
+      readyTimeoutMs: args.readyTimeoutMs,
+      purchaseLockWaitMs: args.purchaseLockWaitMs
+    });
   } catch (err) {
+    // A lock yield is not a purchase failure: no purchase POST ran, so
+    // no charge was made and there is nothing to reconcile. Rethrow
+    // before the fail-but-charge branch so the resumable flow retries.
+    if (isHostingerPurchaseLockYieldError(err)) throw err;
     // Purchase failed. If this was the Hostinger purchase endpoint, the VM
     // may exist anyway (fail-but-charge), reconcile orphans into the pool
     // (with retries for Hostinger's async materialization), then adopt so
@@ -1903,7 +2496,7 @@ async function acquireVps(args: {
         // Hostinger told us which VM the charge bought, so the age heuristics
         // have nothing to infer, and falling back to them would be dangerous
         // rather than merely redundant: the created-at ceiling is stamped when
-        // the failure surfaced, which after a 15-minute ready-poll is 15
+        // the failure surfaced, which after a 25-minute ready-poll is 25
         // minutes wide, so a concurrent business's same-size fail-but-charge
         // sits comfortably inside it. Adopting that would take a box someone
         // else just paid for. Size is still checked, so a box that somehow
@@ -1933,7 +2526,9 @@ async function acquireVps(args: {
               hostingerBillingSubscriptionId: sizeMatch.hostingerBillingSubscriptionId ?? null,
               vpsPool,
               vpsAdopter,
-              notes: `adopted fail-but-charge term orphan for ${businessId}`
+              notes: `adopted fail-but-charge term orphan for ${businessId}`,
+              freshPurchase: true,
+              getVmState: args.getVmState
             });
             if (adopted) {
               logger.warn(
@@ -1953,7 +2548,14 @@ async function acquireVps(args: {
               return adopted;
             }
           } else {
-            const adopted = await tryAdoptFromPool({ businessId, tier, vpsSize, vpsPool, vpsAdopter });
+            const adopted = await tryAdoptFromPool({
+              businessId,
+              tier,
+              vpsSize,
+              vpsPool,
+              vpsAdopter,
+              getVmState: args.getVmState
+            });
             if (adopted) {
               // Note: the claim takes the FURTHEST-EXPIRY available box of
               // this size (≥72h runway), which is not necessarily one of the
@@ -1981,6 +2583,10 @@ async function acquireVps(args: {
           }
         }
       } catch (reconcileErr) {
+        // A still-building adopt failure is the clear message, not a
+        // reconciliation failure: rethrow it instead of masking it behind
+        // the original purchase error.
+        if (isStillBuildingAdoptError(reconcileErr)) throw reconcileErr;
         logger.warn("orphaned-purchase reconciliation failed (surfacing original purchase error)", {
           businessId,
           error: describeAttachError(reconcileErr)
@@ -2099,19 +2705,27 @@ async function runOrchestrator(
   // Fail-but-charge orphan reconciler (see acquireVps). Built lazily on the
   // same Hostinger client; only ever invoked when the purchase endpoint
   // throws, so the default costs nothing on the happy path.
-  let orphanReconciler: (() => Promise<ReconciledOrphan[]>) | null = null;
+  let orphanReconciler:
+    | ((opts?: { maxAgeMs?: number; hostnameOnly?: boolean; expectedPlan?: VpsSize; minCreatedAtMs?: number; maxCreatedAtMs?: number }) => Promise<ReconciledOrphan[]>)
+    | null = null;
   if (deps?.orphanReconciler !== undefined) {
     orphanReconciler = deps.orphanReconciler;
   } else {
     /* c8 ignore start -- production default; tests inject orphanReconciler */
-    orphanReconciler = () =>
+    orphanReconciler = (opts) =>
       reconcileOrphanedPurchases({
         businessId,
         listVirtualMachines: () => hostinger.listVirtualMachines(),
         listInventory: () => listVpsInventory(),
         listBillingSubscriptions: () => hostinger.listBillingSubscriptions(),
         disableAutoRenew: (id) => hostinger.disableBillingAutoRenewal(id),
-        release: releaseVpsToPool
+        release: releaseVpsToPool,
+        maxAgeMs: opts?.maxAgeMs,
+        hostnameOnly: opts?.hostnameOnly,
+        expectedPlan: opts?.expectedPlan,
+        minCreatedAtMs: opts?.minCreatedAtMs,
+        maxCreatedAtMs: opts?.maxCreatedAtMs,
+        listUnresolvedPurchases: listUnresolvedPurchasesAtSize
       });
     /* c8 ignore stop */
   }
@@ -2136,6 +2750,14 @@ async function runOrchestrator(
     hostingerTerm: input.hostingerTerm ?? null,
     skipPoolAdopt: input.skipPoolAdopt ?? false,
     adoptVmId: input.adoptVmId ?? null,
+    readyTimeoutMs: input.readyTimeoutMs,
+    purchaseLockWaitMs: input.purchaseLockWaitMs,
+    // The tenant's live box, so the kept-box check never adopts it by
+    // mistake. Null on the signup path (no live box yet).
+    currentVirtualMachineId:
+      businessRow?.hostinger_vps_id && /^\d+$/.test(businessRow.hostinger_vps_id)
+        ? Number.parseInt(businessRow.hostinger_vps_id, 10)
+        : null,
     vpsPool,
     vpsAdopter,
     vpsProvisioner,
@@ -2147,6 +2769,10 @@ async function runOrchestrator(
         resolvePaidThroughForBillingSub(hostinger, billingSubscriptionId, { businessId })),
     countAssignedFor: deps?.countAssignedFor,
     listInventoryFor: deps?.listInventoryFor,
+    latestPurchaseStatusFor: deps?.latestPurchaseStatus ?? getLatestPurchaseStatus,
+    // VM state lookup for the still-building adopt check, off the same
+    // client the provisioner/adopter use.
+    getVmState: async (vmId) => (await hostinger.getVirtualMachine(vmId)).state,
     sleep: deps?.sleep,
     now: deps?.now
   });

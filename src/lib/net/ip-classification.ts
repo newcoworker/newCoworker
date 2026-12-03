@@ -1,6 +1,16 @@
 /**
  * Single source of truth for IPv4 / IPv6 private-range classification.
  *
+ * These helpers now delegate to the shared classifier in
+ * `supabase/functions/_shared/net/outbound_url.ts`, which every other
+ * private-address check in the repo also delegates to, so the ranges
+ * can never drift apart again. The semantics are unchanged for the
+ * callers below, except the shared classifier also blocks the ranges
+ * the old helpers missed (CGNAT 100.64/10, 192.0.0/24, 192.0.2/24,
+ * 198.18/15, 198.51.100/24, 203.0.113/24, multicast IPv6 ff00::/8,
+ * documentation 2001:db8::/32, and the NAT64 / 6to4 forms whose
+ * embedded IPv4 is blocked).
+ *
  * Two callers consume these helpers:
  *
  *   1. `lib/website-ingest`, runs the helper on DNS-resolved addresses
@@ -17,13 +27,9 @@
  *      hostname IS in IPv4 / IPv6 shape before consulting this module
  *      (see `isPrivateOrLoopbackHost`). That keeps "api.acme.com"
  *      from being misclassified as private.
- *
- * Keeping both callers on this single helper closes the gap Cursor
- * Bugbot flagged: a previous duplicate in `custom-integrations.ts`
- * omitted the `a >= 224` check (multicast/reserved) and treated
- * unparseable IPs as `false` instead of `true`, so the two layers of
- * defense had subtly different semantics.
  */
+
+import { isBlockedAddress } from "../../../supabase/functions/_shared/net/outbound_url";
 
 /**
  * True iff `ip` is an IPv4 dotted-quad in a private, loopback,
@@ -32,39 +38,15 @@
  * private, see module docstring for why.
  */
 export function isPrivateIpv4(ip: string): boolean {
-  const parts = ip.split(".").map((x) => Number(x));
-  if (
-    parts.length !== 4 ||
-    parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)
-  ) {
-    return true;
-  }
-  const [a, b] = parts;
-  if (a === 0) return true; // 0.0.0.0/8 (current network)
-  if (a === 10) return true; // 10.0.0.0/8 RFC1918
-  if (a === 127) return true; // 127.0.0.0/8 loopback
-  if (a === 169 && b === 254) return true; // link-local
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
-  if (a >= 224) return true; // multicast (224–239) + reserved (240–255)
-  return false;
+  return isBlockedAddress(ip);
 }
 
 /**
  * True iff `ip` is an IPv6 literal in a loopback / unspecified /
  * link-local / unique-local range, or an IPv4-mapped form (`::ffff:`)
- * pointing at a private IPv4. `host` is expected to already be
- * lowercased; the function does NOT lowercase it for the caller
- * because callers usually need the lowercase form for other checks
- * too.
+ * pointing at a private IPv4. The shared classifier lowercases
+ * internally, so callers no longer need to lowercase first.
  */
 export function isPrivateIpv6(host: string): boolean {
-  if (host === "::1" || host === "::") return true;
-  if (host.startsWith("fc") || host.startsWith("fd")) return true; // fc00::/7 ULA
-  if (host.startsWith("fe80:")) return true; // link-local fe80::/10
-  if (host.startsWith("::ffff:")) {
-    const mapped = host.slice("::ffff:".length);
-    return isPrivateIpv4(mapped);
-  }
-  return false;
+  return isBlockedAddress(host);
 }

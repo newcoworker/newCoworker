@@ -44,21 +44,27 @@ import {
   runReachLadder,
   type ReachLadderConfig
 } from "./reach-teammate.js";
+import { transferFailedDetail } from "./transfer-live-lead.js";
+import { stampTransferInitiated } from "./transfer-stamps.js";
 import {
   composeIntakeLeadSms,
   extractIntakeAlertContext,
   inboundVoicemailScript,
+  resolveOwnerSummaryClaimCall,
   voicemailMessageBeingLeft,
+  type ClaimCallSummary,
   type IntakeAlertContext,
   type IntakeKnownLead
 } from "./intake.js";
 import { loadVoiceFlowContext } from "./flow-run-context.js";
+import { readLeadSourceDisplayNames } from "./public-lead-source.js";
 import { callerSavedNameLine } from "./greeting-name.js";
 import { loadVoiceContactTimeline } from "./contact-context.js";
 import {
   loadContactPreferredLanguage,
   resolveVoiceLanguagePrefs
 } from "./language-prefs.js";
+import { resolveVoiceTurnTimezone } from "./voice-turn-timezone.js";
 import { isBridgeToolEnabled } from "./tool-settings.js";
 import { loadVoiceBookingLine } from "./booking-context.js";
 import { loadVoiceMailSenders } from "./mail-senders.js";
@@ -317,14 +323,15 @@ async function resolveCallerIdentity(
   try {
     const { data: member } = await supabase
       .from("ai_flow_team_members")
-      .select("name")
+      .select("name, timezone")
       .eq("business_id", businessId)
       .eq("phone_e164", callerNorm)
       .eq("active", true)
       .maybeSingle();
     if (member) {
       const name = (member as { name?: string | null }).name?.trim();
-      return { kind: "team", name: name || undefined };
+      const timezone = (member as { timezone?: string | null }).timezone;
+      return { kind: "team", name: name || undefined, timezone: timezone ?? null };
     }
   } catch (err) {
     console.warn("voice-bridge: team member lookup failed (non-fatal)", err);
@@ -933,6 +940,12 @@ async function sendIntakeLeadSms(params: {
   noAnswerSummaryNote?: string;
   /** Flow-run vars. The summary prints lead type and address from these. */
   runVars?: Record<string, unknown>;
+  /**
+   * AI-first claim callback: the caller was the partner's claim line, not
+   * the lead. Renders the claim-call summary instead of the live-transfer
+   * alert. Inbound only; ignored on outbound calls.
+   */
+  claimCall?: ClaimCallSummary;
 }): Promise<void> {
   const { supabase, businessId, settings, notifyE164, callControlId, transferFromE164, businessName, lead } =
     params;
@@ -971,26 +984,59 @@ async function sendIntakeLeadSms(params: {
     }
 
     let transcript = "";
+    let callerTurns: number | undefined;
+    let callDurationSec: number | undefined;
     try {
       const { data: t } = await supabase
         .from("voice_call_transcripts")
-        .select("id")
+        .select("id, started_at, ended_at")
         .eq("call_control_id", callControlId)
         .maybeSingle();
-      const transcriptId = (t as { id?: string } | null)?.id;
+      const transcriptRow = t as {
+        id?: string;
+        started_at?: string | null;
+        ended_at?: string | null;
+      } | null;
+      const transcriptId = transcriptRow?.id;
+      // The call duration is the transcript row's own span. finalizeTranscript
+      // stamps ended_at during geminiTeardown, which the close handler awaits
+      // before this read, so a missing end means the finalize never landed
+      // and the duration is honestly unknown: leave it unset and the live
+      // Outcome line stays off rather than guessing a number.
+      if (transcriptRow?.started_at && transcriptRow?.ended_at) {
+        const durationMs =
+          new Date(transcriptRow.ended_at).getTime() -
+          new Date(transcriptRow.started_at).getTime();
+        if (Number.isFinite(durationMs) && durationMs >= 0) {
+          callDurationSec = Math.round(durationMs / 1000);
+        }
+      }
       if (transcriptId) {
-        const { data: turns } = await supabase
+        const { data: turns, error: turnsError } = await supabase
           .from("voice_call_transcript_turns")
           .select("role, content, turn_index")
           .eq("transcript_id", transcriptId)
           .order("turn_index", { ascending: true });
-        transcript = (turns ?? [])
-          .map((r) => {
-            const row = r as { role?: string; content?: string };
-            const who = row.role === "assistant" ? "AI" : "Client";
-            return `${who}: ${row.content ?? ""}`;
-          })
-          .join("\n");
+        if (turnsError) {
+          // A failed turns read must not guess at zero caller turns: that
+          // would render a silent "answered, nobody spoke" Outcome line on
+          // a call where the turns simply could not be read. Leave
+          // callerTurns undefined so the live Outcome line stays off.
+          console.warn("voice-bridge: intake transcript turns read failed (non-fatal)", turnsError);
+        } else {
+          // Caller turns are the same rows the transcript renders as "Client":
+          // every turn that is not the assistant.
+          callerTurns = (turns ?? []).filter(
+            (r) => (r as { role?: string }).role !== "assistant"
+          ).length;
+          transcript = (turns ?? [])
+            .map((r) => {
+              const row = r as { role?: string; content?: string };
+              const who = row.role === "assistant" ? "AI" : "Client";
+              return `${who}: ${row.content ?? ""}`;
+            })
+            .join("\n");
+        }
       }
     } catch (err) {
       console.warn("voice-bridge: intake transcript read failed (non-fatal)", err);
@@ -1009,7 +1055,10 @@ async function sendIntakeLeadSms(params: {
       flowContextNote: params.flowContextNote,
       voicemail: params.voicemail,
       noAnswerSummaryNote: params.noAnswerSummaryNote,
-      runVars: params.runVars
+      callerTurns,
+      callDurationSec,
+      runVars: params.runVars,
+      claimCall: params.claimCall
     });
 
     const res = await deliverBridgeOperationalSms({
@@ -1125,32 +1174,30 @@ type FlowRunLink = {
 };
 
 /**
- * Stamp `transfer_initiated: true` on the handoff session context so
- * telnyx-voice-call-end derives the "transferred" outcome at hangup even if
- * the direct run resume below never landed. Read-modify-write is fine here:
- * the bridge is the only writer of this flag, once, on its own session.
+ * Stamp `transfer_failed: true` on the handoff session context when a
+ * transfer to a teammate fails while the lead is still on the line, so
+ * telnyx-voice-call-end logs the outcome as "transfer failed, lead was
+ * live" instead of the voicemail reason the old flow recorded. Only
+ * stamped for a genuine failure (nobody answered, dials refused, Telnyx
+ * error): never for `caller_gone`, where the lead has already hung up.
+ * Uses the atomic `voice_session_context_merge` RPC, like the other
+ * stamps on this shared row (machine_detected, voicemail_spoken,
+ * silence_hangup): a read-modify-write here could overwrite a stamp
+ * that landed between the select and the update, and call-end reads
+ * those stamps to pick the outcome and reason.
  */
-async function stampTransferInitiated(
+async function stampTransferFailed(
   supabase: SupabaseClient,
   callControlId: string
 ): Promise<void> {
   try {
-    const { data } = await supabase
-      .from("voice_handoff_sessions")
-      .select("context")
-      .eq("call_control_id", callControlId)
-      .maybeSingle();
-    const ctx =
-      (data as { context?: Record<string, unknown> } | null)?.context &&
-      typeof (data as { context?: unknown }).context === "object"
-        ? ((data as { context: Record<string, unknown> }).context)
-        : {};
-    await supabase
-      .from("voice_handoff_sessions")
-      .update({ context: { ...ctx, transfer_initiated: true } })
-      .eq("call_control_id", callControlId);
+    const { error } = await supabase.rpc("voice_session_context_merge", {
+      p_call_control_id: callControlId,
+      p_patch: { transfer_failed: true }
+    });
+    if (error) console.error("voice-bridge: transfer_failed stamp failed", error);
   } catch (err) {
-    console.error("voice-bridge: transfer_initiated stamp failed", err);
+    console.error("voice-bridge: transfer_failed stamp failed", err);
   }
 }
 
@@ -1272,6 +1319,14 @@ type BootedGemini = {
   teardown: (() => Promise<void>) | undefined;
   getLead: (() => CapturedLead) | undefined;
   getUsage: (() => GeminiLiveUsage | null) | undefined;
+  /**
+   * IVR gate outcome for the owner summary: whether a gate was armed,
+   * whether a digit press went through, and whether the partner kept
+   * talking after the press. Undefined when no Gemini Live session ran.
+   */
+  getIvrGateOutcome:
+    | (() => { armed: boolean; pressed: boolean; partnerContinued: boolean })
+    | undefined;
   attachTelnyxSocket: ((socket: WebSocket) => void) | undefined;
   model: string | undefined;
   intake: IntakeCapability | undefined;
@@ -1389,6 +1444,9 @@ async function bootGeminiCall(args: {
   let geminiGetLead: (() => CapturedLead) | undefined;
   // Captured at session end for AI-budget metering (Gemini Live path).
   let geminiGetUsage: (() => GeminiLiveUsage | null) | undefined;
+  let geminiGetIvrGateOutcome:
+    | (() => { armed: boolean; pressed: boolean; partnerContinued: boolean })
+    | undefined;
   let geminiLiveModel: string | undefined;
   let attachTelnyxSocket: ((socket: WebSocket) => void) | undefined;
 
@@ -1875,7 +1933,7 @@ async function bootGeminiCall(args: {
            * The end_call plausibility gate refused to confirm the read: the
            * script handover happened too close to hangup for the message to
            * have played. Stamp the refusal so the close handler does not
-           * render the still-held claim as "being left" (Brittnee Smith,
+           * render the still-held claim as "being left" (Sam Rivera,
            * Nov 17 2026). Best-effort like confirmSpoken, and errs toward
            * understating: a missing stamp only re-opens the old "being
            * left" hedge, it never claims a message that was not left.
@@ -1969,11 +2027,21 @@ async function bootGeminiCall(args: {
         const result = await telnyxTransferCall(telnyxApiKey, callControlId, {
           toE164: forwardE164,
           fromE164: fromDid,
-          clientState: `wt:${businessId}:${notifyCaller}:${forwardE164}`
+          // No ring cap: the Telnyx default applies, so the caller can still
+          // leave the owner a voicemail. Premium AMD lets the edge record a
+          // machine verdict; the :bridge marker tells it to leave the leg up
+          // instead of hanging it up.
+          answeringMachineDetection: "premium",
+          clientState: `wt:${businessId}:${notifyCaller}:${forwardE164}:bridge`
         });
         if (!result.ok) {
           console.error("voice-bridge: telnyx transfer failed", result.status, result.body);
-          return { ok: false, detail: `telnyx ${result.status}` };
+          // The caller is still on the line: the bridge stamps the
+          // failure via onTransferFailedLive when it arms the live-lead
+          // flag, so call-end logs it. Tell the model never to read the
+          // voicemail script to a live caller, but to apologize and offer
+          // a callback time.
+          return { ok: false, detail: transferFailedDetail("telnyx_error") };
         }
         console.log("voice-bridge: transfer initiated", {
           callControlId,
@@ -2046,7 +2114,12 @@ async function bootGeminiCall(args: {
         const result = await telnyxTransferCall(telnyxApiKey, callControlId, {
           toE164: flowTransfer.toE164,
           fromE164: fromDid,
-          clientState: `wt:${businessId}:${notifyCaller}:${flowTransfer.toE164}`
+          // No ring cap: the Telnyx default applies, so the caller can still
+          // leave the owner a voicemail. Premium AMD lets the edge record a
+          // machine verdict; the :bridge marker tells it to leave the leg up
+          // instead of hanging it up.
+          answeringMachineDetection: "premium",
+          clientState: `wt:${businessId}:${notifyCaller}:${flowTransfer.toE164}:bridge`
         });
         if (!result.ok) {
           console.error(
@@ -2054,7 +2127,12 @@ async function bootGeminiCall(args: {
             result.status,
             result.body
           );
-          return { ok: false, detail: `telnyx ${result.status}` };
+          // The caller is still on the line: the bridge stamps the
+          // failure via onTransferFailedLive when it arms the live-lead
+          // flag, so call-end logs it. Tell the model never to read the
+          // voicemail script to a live caller, but to apologize and offer
+          // a callback time.
+          return { ok: false, detail: transferFailedDetail("telnyx_error") };
         }
         console.log("voice-bridge: flow live transfer initiated", {
           callControlId,
@@ -2152,6 +2230,11 @@ async function bootGeminiCall(args: {
           if (result.detail === "caller_gone") {
             return { ok: false, detail: "caller_gone" };
           }
+          // A genuine failure with the lead still on the line: the bridge
+          // stamps it via onTransferFailedLive when it arms the live-lead
+          // flag, so call-end logs "transfer failed, lead was live". Tell
+          // the model the caller is live, never to read the voicemail
+          // script to them, and to offer a callback time instead.
           if (result.detail === "dials_refused") {
             // Every dial was refused before a phone rang (for example a
             // carrier channel-limit 403 on each rung): nobody was rung
@@ -2159,8 +2242,7 @@ async function bootGeminiCall(args: {
             // the team for missing a call that never reached them.
             return {
               ok: false,
-              detail:
-                "could not reach the team's phone lines just now; nobody was actually rung, so offer to take a message or try again shortly"
+              detail: transferFailedDetail("dials_refused")
             };
           }
           // The honest failure the persona's script depends on: the
@@ -2171,8 +2253,7 @@ async function bootGeminiCall(args: {
           // tool eight times on one seller call.
           return {
             ok: false,
-            detail:
-              "nobody answered; the team was texted the heads-up. Do not call this tool again on this call; close out honestly, someone will call back"
+            detail: transferFailedDetail("nobody_answered")
           };
         }
         console.log("voice-bridge: reach ladder bridged", {
@@ -2214,6 +2295,7 @@ async function bootGeminiCall(args: {
     teardown: geminiTeardown,
     getLead: geminiGetLead,
     getUsage: geminiGetUsage,
+    getIvrGateOutcome: geminiGetIvrGateOutcome,
     attachTelnyxSocket,
     model: geminiLiveModel,
     intake,
@@ -2329,6 +2411,10 @@ async function bootGeminiCall(args: {
       // again, a degraded prompt is acceptable, a refused call is
       // not.
       let customerMemorySummary: string | undefined;
+      // The caller's own contact zone, when one is on file. Read off the
+      // same memory row (no extra query), exactly like the SMS worker.
+      // Drives the datetime line for recipient calls below.
+      let contactTimezone: string | null = null;
       // Staff (owner/team) are not customers, don't pull a customer
       // continuity note for them (mirrors the SMS gate not treating them
       // as a customer profile).
@@ -2342,11 +2428,15 @@ async function bootGeminiCall(args: {
           // table would, swallowed below, degraded prompt.
           const { data: memRow } = await supabase
             .from("contacts")
-            .select("summary_md, pinned_md, display_name, total_interaction_count")
+            .select("summary_md, pinned_md, display_name, timezone, total_interaction_count")
             .eq("business_id", businessId)
             .or(`customer_e164.eq.${trustedFromE164},alias_e164s.cs.{${trustedFromE164}}`)
             .maybeSingle();
           if (memRow) {
+            const storedTimezone = (memRow as { timezone?: string | null }).timezone;
+            if (typeof storedTimezone === "string" && storedTimezone) {
+              contactTimezone = storedTimezone;
+            }
             const segments: string[] = [];
             const name = (memRow as { display_name?: string | null }).display_name?.trim();
             if (name) segments.push(callerSavedNameLine(name));
@@ -2428,6 +2518,12 @@ async function bootGeminiCall(args: {
         if (salesPrompt) salesModeNote = salesPrompt;
       }
 
+      // Per-business lead-source display names (tenant A: ReferralExchange
+      // shows as "Realestateagents.com"). Read once per call so every
+      // spoken and written surface in the session uses the tenant's
+      // spelling. Fail-open: a failed read leaves the built-in spelling.
+      const leadSourceDisplayNames = await readLeadSourceDisplayNames(supabase, businessId);
+
       // Language: the caller's stored preference, else the tenant default.
       // Every other channel already reads these two columns; voice used to
       // hardcode English, so a Spanish-speaking caller was greeted in the
@@ -2458,6 +2554,20 @@ async function bootGeminiCall(args: {
           : null,
         businessDefaultLanguage: (biz as { default_customer_language?: string | null } | null)
           ?.default_customer_language
+      });
+
+      // Datetime line clock: the caller's own zone when one is on file
+      // (contact for a recipient call, team member for a staff call),
+      // falling back through location to the business zone. No location
+      // is known on a voice call yet, so that step passes null. Nothing
+      // resolved keeps the UTC date line. The availability guard keeps
+      // reading businessTimezone until its own follow-up wires it here.
+      const callTimezone = resolveVoiceTurnTimezone({
+        isStaff: callerIsStaff,
+        contactTimezone,
+        teamMemberTimezone: callerIdentity.timezone ?? null,
+        locationTimezone: null,
+        businessTimezone
       });
 
       // SPOKEN-NUMBER FIREWALL seeds: every number the model could
@@ -2528,6 +2638,7 @@ async function bootGeminiCall(args: {
         finalNudgeBeforeMs,
         businessName,
         businessTimezone,
+        callTimezone,
         listenOnly,
         transfer: listenOnly ? undefined : transfer,
         hangup: listenOnly ? undefined : hangup,
@@ -2536,6 +2647,7 @@ async function bootGeminiCall(args: {
         detachMedia,
         direction: callDirection,
         salesModeNote,
+        leadSourceDisplayNames,
         vault,
         // Trusted number only: this flows into the transcript's caller_e164
         // and record_customer_interaction. A spoofed v1 caller resolves to
@@ -2592,12 +2704,35 @@ async function bootGeminiCall(args: {
                 );
                 recordDiag("voice_bridge_beep_speak", { outcome });
               }
-            : undefined
+            : undefined,
+        // FAILED TRANSFER ON A LIVE LEAD: stamp from the one place the
+        // flag is armed (see onTransferFailedLive in the bridge options).
+        // The three execute paths no longer stamp on their ok:false
+        // returns: a throw inside execute skips them, and the RPC merge
+        // makes a second stamp harmless, so the callback is the only
+        // stamp site now.
+        onTransferFailedLive: () => stampTransferFailed(supabase, callControlId),
+        // SILENCE HANGUP: stamp the session context so the call-end webhook
+        // can record the outcome as no-answer, silent (the bridge itself
+        // only knows it hung up; the cadence reason lives in the webhook).
+        // Best-effort like confirmSpoken: a missing stamp only re-opens the
+        // plain no-answer label, it never claims silence that did not happen.
+        onSilenceHangup: async ({ atMs }) => {
+          const { error } = await supabase.rpc("voice_session_context_merge", {
+            p_call_control_id: callControlId,
+            p_patch: {
+              silence_hangup: true,
+              silence_hangup_at: new Date(atMs).toISOString()
+            }
+          });
+          if (error) console.error("voice-bridge: silence_hangup stamp failed", error);
+        }
       });
       onTelnyxGemini = bridge.onTelnyxMessage;
       geminiTeardown = bridge.teardown;
       geminiGetLead = bridge.getLead;
       geminiGetUsage = bridge.getUsage;
+      geminiGetIvrGateOutcome = bridge.getIvrGateOutcome;
       attachTelnyxSocket = bridge.attachTelnyxSocket;
       geminiLiveModel = model;
     } catch (e) {
@@ -3028,6 +3163,7 @@ function main(): void {
       const geminiTeardown = booted.teardown;
       const geminiGetLead = booted.getLead;
       const geminiGetUsage = booted.getUsage;
+      const geminiGetIvrGateOutcome = booted.getIvrGateOutcome;
       const geminiLiveModel = booted.model;
       // Meter from media attach, not from the pre-open. A ring is not audio.
       const geminiStartedAtMs = booted.geminiReady ? Date.now() : undefined;
@@ -3212,6 +3348,24 @@ function main(): void {
               callDirection === "outbound" && trustedFromE164
                 ? await lookupIntakeKnownLead(supabase, businessId, trustedFromE164)
                 : undefined;
+            // An AI-first claim callback is not a live transfer: the caller
+            // was the partner's claim line, not the lead. The summary says
+            // so and names the claim outcome instead of a missed handoff.
+            const claimCall = resolveOwnerSummaryClaimCall({
+              callDirection,
+              ivrGateArmed: intake.ivrGate !== undefined,
+              contextNote: alertCtx.contextNote,
+              briefSmsContains: alertCtx.briefSmsContains,
+              gate: geminiGetIvrGateOutcome?.() ?? null,
+              leadLabel:
+                (geminiGetLead().name ?? "").trim() ||
+                (known?.name ?? "").trim() ||
+                "the referral",
+              // The armed gate is also the live-transfer path: a captured
+              // field means the seller connected and spoke, so this is a
+              // live transfer, not a partner claim line.
+              capturedLeadFields: geminiGetLead()
+            });
             // The details go to whoever works the lead, and (when configured) a
             // copy to the owner. Deduped so one number never gets it twice, and
             // sent in sequence so the primary recipient is never starved by a
@@ -3260,7 +3414,8 @@ function main(): void {
                   // copy covers a re-read that failed before the note was seen.
                   noAnswerSummaryNote:
                     alertCtx.noAnswerSummaryNote || intakeNoAnswerSummaryNote || undefined,
-                  runVars: await loadIntakeRunVars(supabase, liveLink)
+                  runVars: await loadIntakeRunVars(supabase, liveLink),
+                  claimCall: claimCall ?? undefined
                 });
               } catch (err) {
                 console.error("voice-bridge: intake SMS error", err, { notifyE164 });

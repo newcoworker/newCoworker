@@ -9,7 +9,9 @@
  */
 import { tenantEmailDomain } from "@/lib/email/tenant-mailbox";
 import type { TriggerCondition } from "@/lib/ai-flows/schema";
+import { inviteStartLocalText } from "@/lib/ai-flows/invite-time";
 import { OUTREACH_REPLY_MARKER } from "../../../supabase/functions/_shared/ai_flows/engine";
+import { trimTrailingChars } from "../../../supabase/functions/_shared/text_trim";
 
 const URL_RE = /https?:\/\/[^\s<>"')]+/i;
 
@@ -17,7 +19,7 @@ const URL_RE = /https?:\/\/[^\s<>"')]+/i;
 export function firstUrlInText(text: string): string | null {
   const m = URL_RE.exec(text);
   if (!m) return null;
-  return m[0].replace(/[.,;:!?]+$/, "");
+  return trimTrailingChars(m[0], ".,;:!?");
 }
 
 /** Safe regex test, an invalid pattern never throws, it just fails to match. */
@@ -168,6 +170,11 @@ export type InboundEmailMessage = {
   fromEmail: string;
   subject: string;
   bodyText: string;
+  /**
+   * Raw text/calendar part, when the poller extracted one. The invite-time
+   * helper parses its DTSTART; the body prose is the fallback.
+   */
+  icsText?: string;
   /**
    * Provider conversation id (Gmail threadId), shared by every reply on the
    * thread. Optional: only the connected-mailbox poller can supply one, and a
@@ -336,6 +343,12 @@ export function emailTriggerScope(
     connectionId?: string;
     /** The connected account's own address, so it drops out of others_*. */
     selfEmail?: string;
+    /**
+     * The business timezone (IANA), so a calendar invite's start renders in
+     * the owner's clock. Omitted when unknown: the invite var stays out of
+     * the scope rather than converting against a guessed zone.
+     */
+    businessTimezone?: string | null;
   }
 ): TriggerScope {
   const contextBlock = (msg.threadContext ?? "").trim().slice(0, EMAIL_THREAD_CONTEXT_MAX);
@@ -374,6 +387,13 @@ export function emailTriggerScope(
     msg.ccRecipients,
     msg.fromEmail,
     opts?.selfEmail
+  );
+  // A calendar invite's start, rendered in the business timezone (Nov 20
+  // 2026: the triage text copied the invite's GMT+8 wall time). Null when
+  // the mail is not an invite, or the business zone is unknown.
+  const inviteStartLocal = inviteStartLocalText(
+    { subject: msg.subject, bodyText: msg.bodyText, icsText: msg.icsText },
+    opts?.businessTimezone
   );
   return {
     channel: "email",
@@ -418,7 +438,10 @@ export function emailTriggerScope(
     ...(msg.receivedAt ? { received_at: msg.receivedAt } : {}),
     // The context block on its own key, so a step can template it without
     // re-reading windowText. Omitted when empty, like thread_id.
-    ...(contextBlock ? { thread_context: contextBlock } : {})
+    ...(contextBlock ? { thread_context: contextBlock } : {}),
+    // Omitted when null, like thread_id: a step templating it renders
+    // nothing for ordinary mail.
+    ...(inviteStartLocal ? { invite_start_local: inviteStartLocal } : {})
   };
 }
 

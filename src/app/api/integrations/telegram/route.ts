@@ -39,7 +39,8 @@ import {
   telegramDeleteWebhook,
   telegramGetMe,
   telegramSendMessage,
-  TelegramApiError
+  TelegramApiError,
+  TELEGRAM_BOT_TOKEN_PATTERN
 } from "@/lib/telegram/client";
 import { telegramOnboardingMessage } from "@/lib/telegram/chat";
 import { randomBytes } from "crypto";
@@ -50,7 +51,7 @@ export const runtime = "nodejs";
 const connectSchema = z.object({
   businessId: z.string().uuid(),
   /** `<bot id>:<secret>`, as BotFather issues it. */
-  botToken: z.string().trim().min(20).max(200)
+  botToken: z.string().trim().regex(TELEGRAM_BOT_TOKEN_PATTERN)
 });
 
 const patchSchema = z.object({

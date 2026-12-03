@@ -11,7 +11,7 @@ import {
   squareHost,
   type SquareEnvironment
 } from "@/lib/square/config";
-import { SquareOAuthError, squareErrorDetail } from "@/lib/square/errors";
+import { SquareOAuthError, parseSquareErrorEntries, squareErrorDetail } from "@/lib/square/errors";
 import { squareHttp, type SquareHttpResult } from "@/lib/square/http";
 import { refreshSquareToken } from "@/lib/square/oauth";
 import {
@@ -39,10 +39,21 @@ type FetchImpl = typeof fetch;
 
 function mustOk(result: SquareHttpResult, fallback: string): unknown {
   if (result.status >= 200 && result.status < 300) return result.body;
+  const squareErrors = parseSquareErrorEntries(result.body);
   if (result.status === 401) {
-    throw new SquareOAuthError("invalid_grant", squareErrorDetail(result.body, fallback), result.status);
+    throw new SquareOAuthError(
+      "invalid_grant",
+      squareErrorDetail(result.body, fallback),
+      result.status,
+      squareErrors
+    );
   }
-  throw new SquareOAuthError("request_failed", squareErrorDetail(result.body, fallback), result.status);
+  throw new SquareOAuthError(
+    "request_failed",
+    squareErrorDetail(result.body, fallback),
+    result.status,
+    squareErrors
+  );
 }
 
 function tokenDue(conn: SquareConnectionRow, now: number): boolean {

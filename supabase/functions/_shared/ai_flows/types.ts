@@ -1643,6 +1643,13 @@ export type FlowStep =
       notifyOwner?: true;
       /** Summary goes to the resolved FIRST reach-ladder target of this call. */
       notifyFirstReachTarget?: true;
+      /**
+       * Copy the post-call summary to the contact's assigned agent
+       * (contacts.owner_employee_id). A copy, not a fifth notify source:
+       * the exactly-one rule ignores it, and the owner still always gets
+       * the summary. The worker resolves the number at plan time.
+       */
+      copySummaryToAssignedAgent?: true;
       /** Optional live-transfer config (pre-alert SMS + warm transfer). */
       transfer?: PlaceCallTransfer;
       /**
@@ -1659,6 +1666,16 @@ export type FlowStep =
         preSmsTemplate?: string;
         /** Round-robin the first N refs by last_reach_first_at (see schema). */
         rotateFirst?: number;
+        /**
+         * Ring the dialed contact's assigned agent first: at dial time the
+         * worker rings the assigned agent first; if they are already in
+         * refs they move to the front (dropping the later copy), otherwise
+         * the worker prepends the contact's owning employee
+         * (contacts.owner_employee_id, ACTIVE roster row with a phone) to
+         * the ladder. Absence IS the off state; a contact with no assigned agent
+         * leaves the ladder unchanged.
+         */
+        reachAssignedAgentFirst?: true;
       };
       /** Optional lead fields the AI captures during the call. */
       captureFields?: string[];
@@ -1828,16 +1845,28 @@ export type FlowStep =
   | {
       id: string;
       /**
-       * Single blind warm transfer: connect the caller straight to `toE164`,
-       * optionally speaking `whisper` first. A voice_transfer flow has exactly
-       * one step (no ring_handoff/voice_ai_intake).
+       * Live transfer: ring the targets in order through the warm-handoff
+       * ladder (per-target ring window, premium AMD, next-target advance),
+       * optionally speaking `whisper` first. A voice_transfer flow has
+       * exactly one step (no ring_handoff/voice_ai_intake). The single-target
+       * form (toE164 / toRef, optional ringSeconds) stays backward
+       * compatible; `targets` carries the ordered ladder.
        */
       type: "voice_transfer";
-      /** Exactly one of toE164 / toRef (validated at author time). */
+      /** Exactly one of toE164 / toRef, unless `targets` is set (validated at author time). */
       toE164?: string;
       /** Dynamic transfer target resolved live just before compile. */
       toRef?: ContactRef;
+      /** Ordered ladder targets; exactly one of toE164 / toRef per target. */
+      targets?: Array<{ toE164?: string; toRef?: ContactRef; ringSeconds?: number }>;
+      /** Ring window (seconds) for the single-target form; default 20. */
+      ringSeconds?: number;
       whisper?: string;
+      /**
+       * Missed-callback at the end of the ladder (spoken callback message +
+       * missed text to every target). Default-on; false opts the step out.
+       */
+      missedCallback?: boolean;
       when?: StepCondition;
     }
   | {
@@ -1866,7 +1895,8 @@ export type FlowStep =
        * Park and wake again for each touch on the business follow-up
        * schedule. Stops when the lead replies, opts out, or the schedule
        * ends. "stored" (the default) reads business_configs. "inline" carries
-       * the schedule on the step.
+       * the schedule on the step. A schedule with mode "nurture" repeats
+       * its message pool until a stop condition instead of ending.
        */
       type: "follow_up_cadence";
       source?: "stored" | "inline";

@@ -156,7 +156,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           {
             name: "email_gist",
             description:
-              "Max 18 words: what this sender wants DONE. Start with the ask ('Wants a demo of...', 'Needs pricing for...'), never with 'The sender' or 'They are'. Keep names, amounts, dates. Return an empty string if the message has no new ask (thanks, a thread correction, small talk)."
+              "Max 18 words: what this sender wants DONE. Start with the ask ('Wants a demo...', 'Needs pricing...'), never with 'The sender' or 'They are'. Keep names, amounts, dates. Empty string if no new ask. For invites, do not copy its wall-clock date or time; rendered separately in the owner's time zone."
           }
         ]
       },
@@ -433,7 +433,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
                 type: "notify_owner",
                 when: { var: "email_draft_intro", equals: NO_REPLY_SENTINEL },
                 cooldown: THREAD_COOLDOWN,
-                message: `Sales email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}}`
+                message: `Sales email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
               }
             ]
           },
@@ -452,7 +452,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
                 id: "s_notify_partner",
                 type: "notify_owner",
                 cooldown: THREAD_COOLDOWN,
-                message: `Partner or vendor email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}}`
+                message: `Partner or vendor email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
               }
             ]
           },
@@ -465,7 +465,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
                 id: "s_notify_support",
                 type: "notify_owner",
                 cooldown: THREAD_COOLDOWN,
-                message: `Support email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}}`
+                message: `Support email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
               }
             ]
           },
@@ -478,7 +478,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
                 id: "s_notify_billing",
                 type: "notify_owner",
                 cooldown: THREAD_COOLDOWN,
-                message: `Billing email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}}`
+                message: `Billing email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
               }
             ]
           }
@@ -625,7 +625,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
         type: "notify_owner",
         when: { var: "email_kind", equals: "automated_important" },
         cooldown: THREAD_COOLDOWN,
-        message: `Automated alert from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}}`
+        message: `Automated alert from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
       },
       {
         id: "s_org_automated_important",

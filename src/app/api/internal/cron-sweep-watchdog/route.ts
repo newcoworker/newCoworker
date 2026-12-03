@@ -12,7 +12,7 @@
 
 import { assertCronAuth } from "@/lib/cron-auth";
 import { errorResponse, successResponse } from "@/lib/api-response";
-import { DIRECT_SOURCE, withSweepRun } from "@/lib/cron/sweep-run";
+import { DIRECT_SOURCE, SWEEP_RUN_STARTED_MESSAGE, withSweepRun } from "@/lib/cron/sweep-run";
 import { logger } from "@/lib/logger";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { sendOpsCronSweepHealthEmail } from "@/lib/email/ops-notify";
@@ -100,16 +100,17 @@ async function runSweep(request: Request): Promise<Response> {
       supabase.rpc("cron_http_failures", { since_minutes: HTTP_LOOKBACK_MINUTES }),
       // Yesterday's own summary row, the memory behind the new-sweep
       // first-night grace: its `missing` array is what this run graced or
-      // paged last time. This run's row is written AFTER the handler
-      // returns (withSweepRun), so the latest existing row IS yesterday.
-      // Explicit .limit(1): bounded by construction.
+      // paged last time. withSweepRun inserts THIS run's start row at entry,
+      // so the latest existing row is the placeholder (empty summary), not
+      // yesterday: read two rows and let the grace memory below skip past
+      // any placeholder. Explicit .limit(2): bounded by construction.
       supabase
         .from("cron_sweep_runs")
-        .select("summary")
+        .select("summary, errors")
         .eq("sweep", WATCHDOG_SWEEP)
         .neq("source", DIRECT_SOURCE)
         .order("finished_at", { ascending: false })
-        .limit(1),
+        .limit(2),
       // Owner turns that fell off the platform engine onto the box worker.
       // Explicitly capped: an un-limited PostgREST select truncates at 1000
       // silently, which would report a catastrophe as a smaller number than
@@ -172,9 +173,20 @@ async function runSweep(request: Request): Promise<Response> {
       ledgerOldestAt: oldestResult.data?.[0]?.finished_at ?? null,
       // FAILS OPEN: an unreadable or pre-upgrade yesterday row (no `missing`
       // key) yields null, which the evaluator treats as "no grace", so a
-      // memory problem can only ever page too much, never mute.
+      // memory problem can only ever page too much, never mute. The read
+      // above returns up to two rows because this run's own start row is
+      // the latest; skip past any placeholder row to yesterday's finish.
       previouslyMissing: (() => {
-        const summary = prevResult.error ? null : (prevResult.data?.[0]?.summary ?? null);
+        if (prevResult.error) return null;
+        const rows = (prevResult.data ?? []) as Array<{
+          summary?: unknown;
+          errors?: unknown;
+        }>;
+        const row = rows.find(
+          (r) =>
+            !(Array.isArray(r.errors) && r.errors.includes(SWEEP_RUN_STARTED_MESSAGE))
+        );
+        const summary = row?.summary ?? null;
         const missing = (summary as { missing?: unknown } | null)?.missing;
         return Array.isArray(missing) && missing.every((m) => typeof m === "string")
           ? (missing as string[])

@@ -144,6 +144,12 @@ const PURGED_READ_ENGINE_CENTRAL: Record<SiteKey, string> = {
     "prompt context for the current call; a hard failure here would end a live conversation",
   "supabase/functions/_shared/ai_flows/contact_said.ts::loadContactSaid::voice_call_transcript_turns":
     "turns behind the transcript above; same live-call posture",
+  "supabase/functions/_shared/ai_flows/call_outcome.ts::readTranscriptRow::voice_call_transcripts":
+    "reads back the transcript row for the call that just ended, written centrally by the bridge moments before this hangup handler runs; inside the 72h purge keep floor, so central is complete by construction. A box read races the journal replayer and usually finds nothing, and a missing row reads as unknown and keeps the pre-existing answered outcome, never a wrong no-answer",
+  "supabase/functions/_shared/ai_flows/call_outcome.ts::readCallerTurns::voice_call_transcript_turns":
+    "the caller turns of that same just-ended call; same read-after-write posture as the transcript row above",
+  "supabase/functions/_shared/ai_flows/first_touch.ts::runHasFirstTouch::sms_outbound_log":
+    "the run's own sends, made minutes ago on this run's first tick; bounded-recency read inside the 72h purge keep floor, so central is complete for it. The primary signal (ai_flow_run_steps done rows) is not a moved table at all, and a stale miss only delays a later touch to 9 AM, never sends early. Routing it box-ward is structurally impossible here: this module is a Deno edge-function shared module that must stay import-free, while @/lib/residency/read is a Node src/lib module; no _shared module routes through it",
   "supabase/functions/_shared/aiflow_failure_alert.ts::sendAiflowFailureAlert::notifications":
     "alert dedupe on a live failure; a box round trip here can only suppress or duplicate an alert",
   "supabase/functions/_shared/call_summary_sweep.ts::processCallSummarySweep::voice_call_transcripts":

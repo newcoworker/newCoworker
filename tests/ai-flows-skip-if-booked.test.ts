@@ -13,8 +13,32 @@
  * list fails open, and no step id is recorded anywhere.
  */
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
+
+/** The script's live email-fetch import is mocked per test: only
+ * findMatchingInboundEmail is replaced; the rest of the module is real. */
+const mockFindMatchingInboundEmail = vi.hoisted(() => vi.fn());
+vi.mock("../src/lib/ai-flows/email-fetch", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/lib/ai-flows/email-fetch")>();
+  return {
+    ...actual,
+    findMatchingInboundEmail: (...args: unknown[]) => mockFindMatchingInboundEmail(...args)
+  };
+});
+
+/** The script's Supabase client is mocked per test for the main() VPS
+ * refusal: the holder carries the bespoke stub chain for that test. */
+const mockSupabaseClientHolder = vi.hoisted(() => ({ client: null as unknown }));
+vi.mock("@supabase/supabase-js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@supabase/supabase-js")>();
+  return {
+    ...actual,
+    createClient: (...args: Parameters<typeof actual.createClient>) =>
+      (mockSupabaseClientHolder.client as ReturnType<typeof actual.createClient> | null) ??
+      actual.createClient(...args)
+  };
+});
 import {
   ALREADY_BOOKED_SKIP,
   bookingPrecheckAppliesForRun,
@@ -45,14 +69,35 @@ import {
   providerFromKey as nodeProviderFromKey
 } from "@/lib/voice-tools/connections";
 import {
+  applyInboundReplyGuard,
+  applyOutOfBandDuplicateGuard,
+  blindSourcesForPlans,
+  buildExcludeRunIdsByOriginal,
   buildStepsAtSkipTime,
+  dripPacingRefusal,
   fetchAlreadyBookedStepRows,
+  fetchConnectionReply,
   fetchDefinitionLiveAt,
+  fetchInboundEmailAt,
+  fetchInboundReplyAt,
+  fetchOutboundEmailAt,
+  fetchOutboundTextAt,
+  fetchSentStepRows,
+  fetchSiblingContactPhones,
+  main,
+  parseAllowDuplicateFor,
+  parsePacingArgs,
   RECOVERY_STEP_ROWS_CAP,
   RECOVERY_STEP_ROWS_PAGE_SIZE,
   RECOVERY_STEP_RUN_BATCH_SIZE,
+  recoveryClaimTimes,
+  refuseVpsBusiness,
   screenRecoveryPlan,
-  splitValidRunIds
+  siblingPhonesForPlan,
+  splitValidRunIds,
+  type SiblingContactRow,
+  type ConnectionReplyCheck,
+  type FetchConnectionReply
 } from "../scripts/oneshot/rerun-skipifbooked-skipped";
 import {
   aiFlowDefinitionSchema,
@@ -435,6 +480,7 @@ describe("planSkipIfBookedRecovery", () => {
       runs,
       stepRowsByRunId: stepRows,
       runIds: [RUN_A],
+      allowMultiStep: true,
       alreadyRecoveredKeys: new Set(),
       currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
@@ -454,6 +500,7 @@ describe("planSkipIfBookedRecovery", () => {
       runs,
       stepRowsByRunId: stepRows,
       contacts: ["jane@example.com"],
+      allowMultiStep: true,
       alreadyRecoveredKeys: new Set(),
       currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
@@ -486,6 +533,7 @@ describe("planSkipIfBookedRecovery", () => {
       runs: [sourceRun(RUN_A, "done"), recoveryRun],
       stepRowsByRunId: stepRows,
       contacts: ["jane@example.com"],
+      allowMultiStep: true,
       alreadyRecoveredKeys: new Set(),
       currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
@@ -538,6 +586,7 @@ describe("planSkipIfBookedRecovery", () => {
       runs: [noVarsRun],
       stepRowsByRunId: stepRows,
       contacts: ["+15551234567"],
+      allowMultiStep: true,
       alreadyRecoveredKeys: new Set(),
       currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
@@ -553,6 +602,7 @@ describe("planSkipIfBookedRecovery", () => {
       runs: [sourceRun(RUN_A, "done"), otherFlow],
       stepRowsByRunId: stepRows,
       contacts: ["Jane"],
+      allowMultiStep: true,
       alreadyRecoveredKeys: new Set(),
       currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
@@ -669,6 +719,7 @@ describe("planSkipIfBookedRecovery", () => {
       runs: [sourceRun(RUN_A, "failed")],
       stepRowsByRunId: stepRows,
       runIds: [RUN_A],
+      allowMultiStep: true,
       alreadyRecoveredKeys: new Set(),
       currentSteps: CURRENT_STEPS,
       stepPreview: PREVIEW
@@ -704,6 +755,7 @@ describe("planSkipIfBookedRecovery: parked and queued originals", () => {
         runs: [sourceRun(RUN_A, status, "+15551234567", "jane@example.com", 5)],
         stepRowsByRunId: parkedRows,
         runIds: [RUN_A],
+        allowMultiStep: true,
         alreadyRecoveredKeys: new Set(),
         currentSteps: CURRENT_STEPS,
         stepPreview: PREVIEW
@@ -842,6 +894,127 @@ describe("planSkipIfBookedRecovery: step selection and per-step idempotency", ()
   });
 });
 
+describe("planSkipIfBookedRecovery: one step per run per apply", () => {
+  const runs = [sourceRun(RUN_A, "done")];
+  const stepRows = new Map<string, RecoveryStepRow[]>([
+    [RUN_A, [stepRow(RUN_A, 2, "already_booked"), stepRow(RUN_A, 4, "already_booked")]]
+  ]);
+
+  it("refuses the second step of a run by default, and reports it", () => {
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => p.step.index)).toEqual([2]);
+    expect(skipped).toEqual([{ runId: RUN_A, reason: "multi_step_refused", stepIndex: 4 }]);
+  });
+
+  it("plans both steps when the caller opts into multi-step", () => {
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      allowMultiStep: true,
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => p.step.index)).toEqual([2, 4]);
+    expect(skipped).toEqual([]);
+  });
+
+  it("refuses the second explicitly selected step too, unless multi-step is allowed", () => {
+    const refused = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      stepIndexes: [2, 4],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(refused.plans.map((p) => p.step.index)).toEqual([2]);
+    expect(refused.skipped).toEqual([{ runId: RUN_A, reason: "multi_step_refused", stepIndex: 4 }]);
+    const allowed = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: stepRows,
+      runIds: [RUN_A],
+      stepIndexes: [2, 4],
+      allowMultiStep: true,
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(allowed.plans.map((p) => p.step.index)).toEqual([2, 4]);
+    expect(allowed.skipped).toEqual([]);
+  });
+
+  it("a step refused for another reason never consumes the one slot", () => {
+    // Step 2 already has a recovery run, so step 3 is the first plannable
+    // step and step 4 is the refused second one.
+    const rows = new Map<string, RecoveryStepRow[]>([
+      [
+        RUN_A,
+        [
+          stepRow(RUN_A, 2, "already_booked"),
+          stepRow(RUN_A, 3, "already_booked"),
+          stepRow(RUN_A, 4, "already_booked")
+        ]
+      ]
+    ]);
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs,
+      stepRowsByRunId: rows,
+      runIds: [RUN_A],
+      alreadyRecoveredKeys: new Set([recoveryDedupeKey(RUN_A, 2)]),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => p.step.index)).toEqual([3]);
+    expect(skipped).toEqual([
+      { runId: RUN_A, reason: "already_recovered", stepIndex: 2 },
+      { runId: RUN_A, reason: "multi_step_refused", stepIndex: 4 }
+    ]);
+  });
+
+  it("the guard is per run, not per apply: two runs each plan their first step", () => {
+    const twoRuns = [
+      sourceRun(RUN_A, "done"),
+      sourceRun(RUN_B, "done", "+15559876543", "bob@example.com")
+    ];
+    const twoRows = new Map<string, RecoveryStepRow[]>([
+      [RUN_A, [stepRow(RUN_A, 2, "already_booked"), stepRow(RUN_A, 4, "already_booked")]],
+      [RUN_B, [stepRow(RUN_B, 1, "already_booked"), stepRow(RUN_B, 3, "already_booked")]]
+    ]);
+    const { plans, skipped } = planSkipIfBookedRecovery({
+      flowId: FLOW_ID,
+      runs: twoRuns,
+      stepRowsByRunId: twoRows,
+      contacts: ["jane@example.com", "bob@example.com"],
+      alreadyRecoveredKeys: new Set(),
+      currentSteps: CURRENT_STEPS,
+      stepPreview: PREVIEW
+    });
+    expect(plans.map((p) => [p.originalRunId, p.step.index])).toEqual([
+      [RUN_A, 2],
+      [RUN_B, 1]
+    ]);
+    expect(skipped).toEqual([
+      { runId: RUN_A, reason: "multi_step_refused", stepIndex: 4 },
+      { runId: RUN_B, reason: "multi_step_refused", stepIndex: 3 }
+    ]);
+  });
+});
+
 describe("planSkipIfBookedRecovery: step definition check", () => {
   const runs = [sourceRun(RUN_A, "done")];
   const stepRows = new Map<string, RecoveryStepRow[]>([
@@ -923,6 +1096,7 @@ describe("planSkipIfBookedRecovery: step definition check", () => {
       runs,
       stepRowsByRunId: stepRows,
       runIds: [RUN_A],
+      allowMultiStep: true,
       alreadyRecoveredKeys: new Set(),
       currentSteps: CURRENT_STEPS,
       stepsAtSkipTime: atSkip,
@@ -1011,6 +1185,23 @@ describe("buildRecoveryRunInsert", () => {
     expect(vars.__resume_step_id).toBeUndefined();
     expect(vars.lead_phone).toBe("+15551234567");
     expect((insert.context.trigger as Record<string, unknown>).channel).toBe("sms");
+  });
+
+  it("stamps earliest_claim_at when a claim time is given, and omits it otherwise", () => {
+    const original = sourceRun(RUN_A, "done");
+    const plan = {
+      originalRunId: RUN_A,
+      businessId: BIZ_ID,
+      flowId: FLOW_ID,
+      contact: { name: "Jane", phone: "+15551234567", email: "jane@example.com" },
+      step: { index: 2, type: "send_sms", preview: "send_sms #2" },
+      stepId: "s_first"
+    };
+    expect(buildRecoveryRunInsert(plan, original).earliest_claim_at).toBeUndefined();
+    expect(
+      buildRecoveryRunInsert(plan, original, { earliestClaimAt: "2026-11-27T16:00:00.000Z" })
+        .earliest_claim_at
+    ).toBe("2026-11-27T16:00:00.000Z");
   });
 
   it("builds a traceable dedupe key per original run and step index", () => {
@@ -1339,8 +1530,16 @@ class FakeQuery {
     this.calls.push(["eq", col, val]);
     return this;
   }
+  ilike(col: string, val: unknown): this {
+    this.calls.push(["ilike", col, val]);
+    return this;
+  }
   gt(col: string, val: unknown): this {
     this.calls.push(["gt", col, val]);
+    return this;
+  }
+  is(col: string, val: unknown): this {
+    this.calls.push(["is", col, val]);
     return this;
   }
   or(cond: string): this {
@@ -1358,6 +1557,11 @@ class FakeQuery {
   order(col: string): this {
     this.calls.push(["order", col]);
     return this;
+  }
+  async maybeSingle(): Promise<FakeQueryResult> {
+    const res = this.respond(this);
+    const data = Array.isArray(res.data) ? (res.data[0] ?? null) : res.data;
+    return { data, error: res.error };
   }
   then(onF: (v: FakeQueryResult) => unknown, onR?: (e: unknown) => unknown): Promise<unknown> {
     return Promise.resolve(this.respond(this)).then(onF, onR);
@@ -1741,6 +1945,2023 @@ describe("screenRecoveryPlan", () => {
   });
 });
 
+describe("parsePacingArgs", () => {
+  it("returns empty when neither flag is given", () => {
+    expect(parsePacingArgs([])).toEqual({});
+    expect(parsePacingArgs(["--flow-id", "x", "--apply"])).toEqual({});
+  });
+
+  it("parses --not-before as an ISO date and --spread-minutes as a number", () => {
+    expect(parsePacingArgs(["--not-before", "2026-11-27T16:00:00.000Z"])).toEqual({
+      notBeforeMs: Date.parse("2026-11-27T16:00:00.000Z")
+    });
+    expect(parsePacingArgs(["--spread-minutes", "30"])).toEqual({ spreadMinutes: 30 });
+    expect(
+      parsePacingArgs(["--not-before", "2026-11-27T16:00:00.000Z", "--spread-minutes", "30"])
+    ).toEqual({
+      notBeforeMs: Date.parse("2026-11-27T16:00:00.000Z"),
+      spreadMinutes: 30
+    });
+  });
+
+  it("refuses a bad --not-before and a bad --spread-minutes with exit 2", () => {
+    expect(() => parsePacingArgs(["--not-before", "next friday"])).toThrow(
+      '--not-before must be an ISO date, got "next friday".'
+    );
+    expect(() => parsePacingArgs(["--spread-minutes", "-5"])).toThrow(
+      '--spread-minutes must be a non-negative number, got "-5".'
+    );
+    expect(() => parsePacingArgs(["--spread-minutes", "soon"])).toThrow(
+      '--spread-minutes must be a non-negative number, got "soon".'
+    );
+    try {
+      parsePacingArgs(["--not-before", "junk"]);
+      expect.unreachable();
+    } catch (e) {
+      expect((e as { code?: number }).code).toBe(2);
+    }
+  });
+});
+
+describe("parseAllowDuplicateFor", () => {
+  it("returns an empty set when no flag is given", () => {
+    expect(parseAllowDuplicateFor([])).toEqual(new Set());
+    expect(parseAllowDuplicateFor(["--flow-id", "x", "--apply"])).toEqual(new Set());
+  });
+
+  it("parses repeatable --allow-duplicate-for <runId>:<stepIndex> values", () => {
+    expect(
+      parseAllowDuplicateFor([
+        "--allow-duplicate-for",
+        `${RUN_A}:4`,
+        "--allow-duplicate-for",
+        `${RUN_A}:7`
+      ])
+    ).toEqual(new Set([`${RUN_A}:4`, `${RUN_A}:7`]));
+  });
+
+  it("refuses a malformed value with exit 2", () => {
+    expect(() => parseAllowDuplicateFor(["--allow-duplicate-for", "no-colon"])).toThrow(
+      '--allow-duplicate-for must be <runId>:<stepIndex>, got "no-colon".'
+    );
+    expect(() => parseAllowDuplicateFor(["--allow-duplicate-for", ":4"])).toThrow(
+      '--allow-duplicate-for must be <runId>:<stepIndex>, got ":4".'
+    );
+    expect(() => parseAllowDuplicateFor(["--allow-duplicate-for", `${RUN_A}:soon`])).toThrow(
+      `--allow-duplicate-for must be <runId>:<stepIndex>, got "${RUN_A}:soon".`
+    );
+    try {
+      parseAllowDuplicateFor(["--allow-duplicate-for", "junk"]);
+      expect.unreachable();
+    } catch (e) {
+      expect((e as { code?: number }).code).toBe(2);
+    }
+  });
+});
+
+describe("recoveryClaimTimes", () => {
+  const NOW = Date.parse("2026-11-23T17:00:00.000Z");
+  const NOT_BEFORE = Date.parse("2026-11-27T16:00:00.000Z");
+
+  it("returns nulls when nothing is paced, and empty for zero plans", () => {
+    expect(recoveryClaimTimes(3, { nowMs: NOW })).toEqual([null, null, null]);
+    expect(recoveryClaimTimes(0, { nowMs: NOW, notBeforeMs: NOT_BEFORE })).toEqual([]);
+  });
+
+  it("stamps every run at --not-before when it is in the future", () => {
+    expect(recoveryClaimTimes(2, { nowMs: NOW, notBeforeMs: NOT_BEFORE })).toEqual([
+      "2026-11-27T16:00:00.000Z",
+      "2026-11-27T16:00:00.000Z"
+    ]);
+  });
+
+  it("treats a past --not-before as now", () => {
+    expect(
+      recoveryClaimTimes(1, { nowMs: NOW, notBeforeMs: Date.parse("2026-11-23T16:00:00.000Z") })
+    ).toEqual(["2026-11-23T17:00:00.000Z"]);
+  });
+
+  it("spreads evenly from now across --spread-minutes", () => {
+    expect(recoveryClaimTimes(3, { nowMs: NOW, spreadMinutes: 30 })).toEqual([
+      "2026-11-23T17:00:00.000Z",
+      "2026-11-23T17:15:00.000Z",
+      "2026-11-23T17:30:00.000Z"
+    ]);
+  });
+
+  it("spreads from --not-before when both flags are given, and a single plan takes the base", () => {
+    expect(
+      recoveryClaimTimes(3, { nowMs: NOW, notBeforeMs: NOT_BEFORE, spreadMinutes: 30 })
+    ).toEqual([
+      "2026-11-27T16:00:00.000Z",
+      "2026-11-27T16:15:00.000Z",
+      "2026-11-27T16:30:00.000Z"
+    ]);
+    expect(recoveryClaimTimes(1, { nowMs: NOW, spreadMinutes: 30 })).toEqual([
+      "2026-11-23T17:00:00.000Z"
+    ]);
+  });
+});
+
+describe("fetchInboundReplyAt", () => {
+  const PHONE = "+15551234567";
+  const SINCE = "2026-11-23T10:00:00.000Z";
+
+  function replyDb(opts: {
+    contacts?: unknown[] | { message: string };
+    inbound?: unknown[] | { message: string };
+    onQuery?: (table: string) => void;
+  }): { client: SupabaseClient; queries: FakeQuery[] } {
+    return stubDb({
+      query: (table, _q) => {
+        opts.onQuery?.(table);
+        if (table === "contacts") {
+          if (opts.contacts && !Array.isArray(opts.contacts)) {
+            return { data: null, error: { message: opts.contacts.message } };
+          }
+          return { data: (opts.contacts as unknown[] | undefined) ?? [], error: null };
+        }
+        if (table === "sms_inbound_jobs") {
+          if (opts.inbound && !Array.isArray(opts.inbound)) {
+            return { data: null, error: { message: opts.inbound.message } };
+          }
+          return { data: (opts.inbound as unknown[] | undefined) ?? [], error: null };
+        }
+        return { data: [], error: null };
+      }
+    });
+  }
+
+  it("returns the latest reply after the run started, checking the alias numbers too", async () => {
+    let inboundNumbers: unknown = null;
+    const stub = stubDb({
+      query: (table, q) => {
+        if (table === "contacts") {
+          return {
+            data: [{ customer_e164: PHONE, alias_e164s: ["+15550001111"] }],
+            error: null
+          };
+        }
+        if (table === "sms_inbound_jobs") {
+          const inCall = q.calls.find((c) => c[0] === "in");
+          inboundNumbers = inCall?.[2];
+          return { data: [{ created_at: "2026-11-23T12:00:00.000Z" }], error: null };
+        }
+        return { data: [], error: null };
+      }
+    });
+    expect(await fetchInboundReplyAt(stub.client, BIZ_ID, PHONE, SINCE)).toBe(
+      "2026-11-23T12:00:00.000Z"
+    );
+    expect(inboundNumbers).toEqual([PHONE, "+15550001111"]);
+  });
+
+  it("returns null when the contact never replied, and checks just the phone with no contact row", async () => {
+    const { client, queries } = replyDb({ contacts: [], inbound: [] });
+    expect(await fetchInboundReplyAt(client, BIZ_ID, PHONE, SINCE)).toBeNull();
+    const inboundQuery = queries.find((q) =>
+      q.calls.some((c) => c[0] === "in" && c[1] === "customer_e164")
+    );
+    expect(inboundQuery).toBeDefined();
+    expect(
+      (inboundQuery?.calls.find((c) => c[0] === "in")?.[2] as unknown[]) ?? []
+    ).toEqual([PHONE]);
+  });
+
+  it("throws when either read fails, so the caller holds fail-closed", async () => {
+    const contactsBoom = replyDb({ contacts: { message: "contacts boom" }, inbound: [] });
+    await expect(fetchInboundReplyAt(contactsBoom.client, BIZ_ID, PHONE, SINCE)).rejects.toThrow(
+      "Contact number read failed: contacts boom"
+    );
+    const inboundBoom = replyDb({ contacts: [], inbound: { message: "inbound boom" } });
+    await expect(fetchInboundReplyAt(inboundBoom.client, BIZ_ID, PHONE, SINCE)).rejects.toThrow(
+      "Inbound reply read failed: inbound boom"
+    );
+  });
+});
+
+describe("fetchInboundEmailAt", () => {
+  const EMAIL = "jane@example.com";
+  const SINCE = "2026-11-23T10:00:00.000Z";
+
+  function emailDb(opts: {
+    rows?: unknown[] | { message: string };
+    onQuery?: (table: string, q: FakeQuery) => void;
+  }): { client: SupabaseClient; queries: FakeQuery[] } {
+    return stubDb({
+      query: (table, q) => {
+        opts.onQuery?.(table, q);
+        if (table === "email_log") {
+          if (opts.rows && !Array.isArray(opts.rows)) {
+            return { data: null, error: { message: opts.rows.message } };
+          }
+          return { data: (opts.rows as unknown[] | undefined) ?? [], error: null };
+        }
+        return { data: [], error: null };
+      }
+    });
+  }
+
+  it("returns the latest inbound email after the run started, case-insensitively", async () => {
+    const { client } = emailDb({
+      rows: [{ created_at: "2026-11-23T12:00:00.000Z", from_email: "Jane@Example.com" }]
+    });
+    expect(await fetchInboundEmailAt(client, BIZ_ID, EMAIL, SINCE)).toBe(
+      "2026-11-23T12:00:00.000Z"
+    );
+  });
+
+  it("matches a stored display-name sender, extracting the bracketed address", async () => {
+    const { client } = emailDb({
+      rows: [{ created_at: "2026-11-23T12:00:00.000Z", from_email: "Jane Doe <jane@example.com>" }]
+    });
+    expect(await fetchInboundEmailAt(client, BIZ_ID, EMAIL, SINCE)).toBe(
+      "2026-11-23T12:00:00.000Z"
+    );
+  });
+
+  it("does not match a display-name row whose bracketed address is someone else's", async () => {
+    const { client } = emailDb({
+      rows: [{ created_at: "2026-11-23T12:00:00.000Z", from_email: "Jane Doe <other@example.com>" }]
+    });
+    expect(await fetchInboundEmailAt(client, BIZ_ID, EMAIL, SINCE)).toBeNull();
+  });
+
+  it("returns null when the contact never emailed after the run started", async () => {
+    const { client } = emailDb({ rows: [] });
+    expect(await fetchInboundEmailAt(client, BIZ_ID, EMAIL, SINCE)).toBeNull();
+  });
+
+  it("returns null when the latest row is from someone else, never another contact's mail", async () => {
+    const { client } = emailDb({
+      rows: [{ created_at: "2026-11-23T12:00:00.000Z", from_email: "other@example.com" }]
+    });
+    expect(await fetchInboundEmailAt(client, BIZ_ID, EMAIL, SINCE)).toBeNull();
+  });
+
+  it("escapes LIKE metacharacters in the address, so an underscore stays literal in both patterns", async () => {
+    let condition: unknown = null;
+    const { client } = emailDb({
+      rows: [],
+      onQuery: (_table, q) => {
+        const orCall = q.calls.find((c) => c[0] === "or");
+        if (orCall) condition = orCall[1];
+      }
+    });
+    await fetchInboundEmailAt(client, BIZ_ID, "jane_doe@example.com", SINCE);
+    expect(condition).toBe(
+      'from_email.ilike."jane\\\\_doe@example.com",from_email.ilike."%<jane\\\\_doe@example.com>"'
+    );
+  });
+
+  it("throws when the read fails, so the caller holds fail-closed", async () => {
+    const { client } = emailDb({ rows: { message: "email boom" } });
+    await expect(fetchInboundEmailAt(client, BIZ_ID, EMAIL, SINCE)).rejects.toThrow(
+      "Inbound email read failed: email boom"
+    );
+  });
+});
+
+describe("dripPacingRefusal", () => {
+  it("refuses --not-before on a drip flow", () => {
+    expect(
+      dripPacingRefusal(
+        { intervalMinutes: 5 },
+        { notBeforeMs: Date.parse("2026-11-27T09:00:00-07:00") }
+      )
+    ).toMatch(/drip/i);
+  });
+
+  it("refuses --spread-minutes on a drip flow", () => {
+    expect(dripPacingRefusal({ intervalMinutes: 5 }, { spreadMinutes: 30 })).toMatch(/drip/i);
+  });
+
+  it("allows pacing flags when the flow has no drip", () => {
+    expect(
+      dripPacingRefusal(null, { notBeforeMs: Date.parse("2026-11-27T09:00:00-07:00") })
+    ).toBeNull();
+    expect(dripPacingRefusal(undefined, { spreadMinutes: 30 })).toBeNull();
+  });
+
+  it("allows a drip flow with no pacing flags", () => {
+    expect(dripPacingRefusal({ intervalMinutes: 5 }, {})).toBeNull();
+    expect(dripPacingRefusal({ intervalMinutes: 5 }, { spreadMinutes: 0 })).toBeNull();
+  });
+
+  it("ignores a drip value that is not a positive interval", () => {
+    expect(dripPacingRefusal({ intervalMinutes: 0 }, { notBeforeMs: 1 })).toBeNull();
+    expect(dripPacingRefusal({ intervalMinutes: "5" }, { notBeforeMs: 1 })).toBeNull();
+  });
+});
+
+describe("applyInboundReplyGuard", () => {
+  function recoveryPlan(runId: string, index: number, phone = "+15551234567"): RecoveryPlan {
+    return {
+      originalRunId: runId,
+      businessId: BIZ_ID,
+      flowId: FLOW_ID,
+      contact: { name: "Jane", phone, email: "jane@example.com" },
+      step: { index, type: "send_sms", preview: `send_sms #${index}` },
+      stepId: `s${index}`
+    };
+  }
+  const RUN_START = "2026-11-23T10:00:00.000Z";
+  const createdAt = new Map<string, string>([[RUN_A, RUN_START]]);
+  /** Owner-mailbox connection id used as a blind source in the mailbox-check tests. */
+  const MAILBOX_CONN = "5d9f38d5-1111-4111-8111-111111111111";
+
+  function guardDb(opts: {
+    replyAt?: string | null;
+    inboundError?: string;
+    onInboundQuery?: () => void;
+    /** Latest inbound email after the run started, for the email_log check. */
+    emailAt?: string | null;
+    emailFrom?: string;
+    emailError?: string;
+    /** Contacts sharing the target's email, served to the sibling lookup (the .ilike("email") read). */
+    siblingRows?: Array<{ customer_e164?: string | null; alias_e164s?: string[] | null; email?: string | null }>;
+    /** Inbound replies, served to fetchInboundReplyAt and filtered by the queried number. */
+    inboundRows?: Array<{ created_at: string; customer_e164: string }>;
+  }): { client: SupabaseClient } {
+    return stubDb({
+      query: (table, q) => {
+        if (table === "contacts") {
+          if (q.calls.some((c) => c[0] === "ilike")) {
+            return { data: opts.siblingRows ?? [], error: null };
+          }
+          return { data: [], error: null };
+        }
+        if (table === "sms_inbound_jobs") {
+          opts.onInboundQuery?.();
+          if (opts.inboundError) return { data: null, error: { message: opts.inboundError } };
+          if (opts.inboundRows) {
+            let rows = opts.inboundRows;
+            const inCall = q.calls.find((c) => c[0] === "in" && c[1] === "customer_e164");
+            if (inCall) {
+              const numbers = new Set(inCall[2] as string[]);
+              rows = rows.filter((r) => numbers.has(r.customer_e164));
+            }
+            return { data: rows, error: null };
+          }
+          return {
+            data: opts.replyAt ? [{ created_at: opts.replyAt }] : [],
+            error: null
+          };
+        }
+        if (table === "email_log") {
+          if (opts.emailError) return { data: null, error: { message: opts.emailError } };
+          return {
+            data: opts.emailAt
+              ? [{ created_at: opts.emailAt, from_email: opts.emailFrom ?? "jane@example.com" }]
+              : [],
+            error: null
+          };
+        }
+        return { data: [], error: null };
+      }
+    });
+  }
+
+  /** Guard options pinning the cross-apply state: prior recoveries, the lowest booked index, blind steps and their mailbox check. */
+  function guardOpts(overrides?: {
+    recovered?: string[];
+    lowest?: [string, number][];
+    blindSources?: [string, string[]][];
+    allowEmailBlind?: boolean;
+    fetchReply?: FetchConnectionReply;
+  }): {
+    alreadyRecoveredKeys: Set<string>;
+    lowestBookedIndexByRun: Map<string, number>;
+    blindSourcesByPlanKey: Map<string, string[]>;
+    allowEmailBlind: boolean;
+    fetchConnectionReply?: FetchConnectionReply;
+  } {
+    return {
+      alreadyRecoveredKeys: new Set(overrides?.recovered ?? []),
+      lowestBookedIndexByRun: new Map(overrides?.lowest ?? []),
+      blindSourcesByPlanKey: new Map(overrides?.blindSources ?? []),
+      allowEmailBlind: overrides?.allowEmailBlind ?? false,
+      ...(overrides?.fetchReply ? { fetchConnectionReply: overrides.fetchReply } : {})
+    };
+  }
+
+  /** A mock mailbox check: returns one canned result for every connection, or throws. */
+  function mockMailbox(result: ConnectionReplyCheck | Error): FetchConnectionReply {
+    return async () => {
+      if (result instanceof Error) throw result;
+      return result;
+    };
+  }
+
+  it("keeps the first step and holds later ones when the contact replied after the run started", async () => {
+    let inboundCalls = 0;
+    const { client } = guardDb({
+      replyAt: "2026-11-23T12:00:00.000Z",
+      onInboundQuery: () => {
+        inboundCalls += 1;
+      }
+    });
+    const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 2]] })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([2]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(4);
+    expect(held[0].replyAt).toBe("2026-11-23T12:00:00.000Z");
+    expect(held[0].checkFailed).toBe(false);
+    // One lookup for the run, not one per later step.
+    expect(inboundCalls).toBe(1);
+  });
+
+  it("keeps every step when the contact never replied", async () => {
+    const { client } = guardDb({ replyAt: null });
+    const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 2]] })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([2, 4]);
+    expect(held).toEqual([]);
+  });
+
+  it("holds later steps fail-closed when the reply lookup fails", async () => {
+    const { client } = guardDb({ inboundError: "inbound boom" });
+    const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 2]] })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([2]);
+    expect(held).toHaveLength(1);
+    expect(held[0].checkFailed).toBe(true);
+    expect(held[0].replyAt).toBeNull();
+    expect(held[0].error).toContain("inbound boom");
+  });
+
+  it("holds later steps when the original run has no recorded start time", async () => {
+    const { client } = guardDb({ replyAt: null });
+    const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      new Map(),
+      guardOpts({ lowest: [[RUN_A, 2]] })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([2]);
+    expect(held[0].checkFailed).toBe(true);
+    expect(held[0].error).toContain("no recorded start time");
+  });
+
+  it("checks email replies for a contact with no phone: later steps replay only when no email reply arrived", async () => {
+    const { client } = guardDb({ replyAt: "2026-11-23T12:00:00.000Z" });
+    const emailPlan = (index: number): RecoveryPlan => ({
+      ...recoveryPlan(RUN_A, index),
+      contact: { name: "Jane", phone: "", email: "jane@example.com" },
+      step: { index, type: "send_email", preview: `send_email #${index}` }
+    });
+    const plans = [emailPlan(2), emailPlan(4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 2]] })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([2, 4]);
+    expect(held).toEqual([]);
+  });
+
+  it("F1: a later step alone is held when an earlier step was already recovered and the contact texted since", async () => {
+    const { client } = guardDb({ replyAt: "2026-11-23T12:00:00.000Z" });
+    // Step 1 was recovered in an earlier apply; this apply asks for step 4 alone.
+    const plans = [recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ recovered: [recoveryDedupeKey(RUN_A, 1)], lowest: [[RUN_A, 1]] })
+    );
+    expect(kept).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(4);
+    expect(held[0].replyAt).toBe("2026-11-23T12:00:00.000Z");
+    expect(held[0].checkFailed).toBe(false);
+  });
+
+  it("F2: the same later step alone is held fail-closed when the reply lookup errors", async () => {
+    const { client } = guardDb({ inboundError: "inbound boom" });
+    const plans = [recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ recovered: [recoveryDedupeKey(RUN_A, 1)], lowest: [[RUN_A, 1]] })
+    );
+    expect(kept).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(4);
+    expect(held[0].checkFailed).toBe(true);
+    expect(held[0].replyAt).toBeNull();
+    expect(held[0].error).toContain("inbound boom");
+  });
+
+  it("F3: an email-only contact's later step is held when an inbound email arrived after the run started", async () => {
+    const { client } = guardDb({ emailAt: "2026-11-23T12:00:00.000Z" });
+    const emailPlan = (index: number): RecoveryPlan => ({
+      ...recoveryPlan(RUN_A, index),
+      contact: { name: "Jane", phone: "", email: "jane@example.com" },
+      step: { index, type: "send_email", preview: `send_email #${index}` }
+    });
+    const plans = [emailPlan(0), emailPlan(1)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 0]] })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([0]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(1);
+    expect(held[0].replyAt).toBe("2026-11-23T12:00:00.000Z");
+    expect(held[0].checkFailed).toBe(false);
+  });
+
+  it("guards a step above the lowest already-booked send even when it is first in this apply", async () => {
+    const { client } = guardDb({ replyAt: "2026-11-23T12:00:00.000Z" });
+    const plans = [recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 1]] })
+    );
+    expect(kept).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(4);
+  });
+
+  it("keeps the run's first already-booked send unguarded even when the contact replied", async () => {
+    const { client } = guardDb({ replyAt: "2026-11-23T12:00:00.000Z" });
+    const plans = [recoveryPlan(RUN_A, 1)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 1]] })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([1]);
+    expect(held).toEqual([]);
+  });
+
+  it("holds a later blind step when the owner's mailbox cannot be read (missing connection)", async () => {
+    const { client } = guardDb({});
+    const emailPlan = (index: number): RecoveryPlan => ({
+      ...recoveryPlan(RUN_A, index),
+      contact: { name: "Jane", phone: "", email: "jane@example.com" },
+      step: { index, type: "send_email", preview: `send_email #${index}` }
+    });
+    const plans = [emailPlan(0), emailPlan(1)];
+    const {
+      plans: kept,
+      held,
+      emailBlind
+    } = await applyInboundReplyGuard(client, BIZ_ID, plans, createdAt, guardOpts({
+      lowest: [[RUN_A, 0]],
+      blindSources: [[`${RUN_A}:1`, [MAILBOX_CONN]]],
+      fetchReply: mockMailbox({ missing: true })
+    }));
+    expect(kept.map((p) => p.step.index)).toEqual([0]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(1);
+    expect(held[0].emailBlind).toBe(true);
+    expect(held[0].checkFailed).toBe(false);
+    expect(emailBlind).toBe(true);
+  });
+
+  it("holds a blind step fail-closed when the mailbox check errors", async () => {
+    const { client } = guardDb({});
+    const emailPlan = (index: number): RecoveryPlan => ({
+      ...recoveryPlan(RUN_A, index),
+      contact: { name: "Jane", phone: "", email: "jane@example.com" },
+      step: { index, type: "send_email", preview: `send_email #${index}` }
+    });
+    const plans = [emailPlan(0), emailPlan(1)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({
+        lowest: [[RUN_A, 0]],
+        blindSources: [[`${RUN_A}:1`, [MAILBOX_CONN]]],
+        fetchReply: mockMailbox(new Error("mailbox boom"))
+      })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([0]);
+    expect(held).toHaveLength(1);
+    expect(held[0].checkFailed).toBe(true);
+    expect(held[0].error).toContain("mailbox boom");
+  });
+
+  it("applies a blind step when the override flag is passed, and still warns", async () => {
+    const { client } = guardDb({});
+    const emailPlan = (index: number): RecoveryPlan => ({
+      ...recoveryPlan(RUN_A, index),
+      contact: { name: "Jane", phone: "", email: "jane@example.com" },
+      step: { index, type: "send_email", preview: `send_email #${index}` }
+    });
+    const plans = [emailPlan(0), emailPlan(1)];
+    const {
+      plans: kept,
+      held,
+      emailBlind
+    } = await applyInboundReplyGuard(client, BIZ_ID, plans, createdAt, guardOpts({
+      lowest: [[RUN_A, 0]],
+      blindSources: [[`${RUN_A}:1`, [MAILBOX_CONN]]],
+      allowEmailBlind: true,
+      fetchReply: mockMailbox({ missing: true })
+    }));
+    expect(kept.map((p) => p.step.index)).toEqual([0, 1]);
+    expect(held).toEqual([]);
+    expect(emailBlind).toBe(true);
+  });
+
+  it("runs the email log check for a blind step when the mailbox has no reply", async () => {
+    const { client } = guardDb({
+      emailAt: "2026-11-23T12:00:00.000Z"
+    });
+    const emailPlan = (index: number): RecoveryPlan => ({
+      ...recoveryPlan(RUN_A, index),
+      contact: { name: "Jane", phone: "", email: "jane@example.com" },
+      step: { index, type: "send_email", preview: `send_email #${index}` }
+    });
+    const plans = [emailPlan(0), emailPlan(1)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({
+        lowest: [[RUN_A, 0]],
+        blindSources: [[`${RUN_A}:1`, [MAILBOX_CONN]]],
+        fetchReply: mockMailbox({ found: false })
+      })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([0]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(1);
+    expect(held[0].replyAt).toBe("2026-11-23T12:00:00.000Z");
+    expect(held[0].emailBlind).toBeFalsy();
+  });
+
+  it("row 2: a later send_sms step is held blind by run when the owner's mailbox cannot be read", async () => {
+    // Index 1 is an owner-mailbox send_email and index 4 is send_sms,
+    // both skipped; step 1 was already recovered, so a separate apply
+    // of step 4 is blind even though its own step type is text.
+    const { client } = guardDb({});
+    const plans = [recoveryPlan(RUN_A, 4)];
+    const {
+      plans: kept,
+      held,
+      emailBlind
+    } = await applyInboundReplyGuard(client, BIZ_ID, plans, createdAt, guardOpts({
+      recovered: [recoveryDedupeKey(RUN_A, 1)],
+      lowest: [[RUN_A, 1]],
+      blindSources: [[`${RUN_A}:4`, [MAILBOX_CONN]]],
+      fetchReply: mockMailbox({ missing: true })
+    }));
+    expect(kept).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(4);
+    expect(held[0].emailBlind).toBe(true);
+    expect(held[0].checkFailed).toBe(false);
+    expect(emailBlind).toBe(true);
+  });
+
+  it("row 3: a later step is held when the owner's mailbox returns a reply from the contact", async () => {
+    const { client } = guardDb({});
+    const plans = [recoveryPlan(RUN_A, 0), recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({
+        lowest: [[RUN_A, 0]],
+        blindSources: [[`${RUN_A}:4`, [MAILBOX_CONN]]],
+        fetchReply: mockMailbox({ found: true, receivedAt: "2026-11-23T12:00:00.000Z" })
+      })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([0]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(4);
+    expect(held[0].replyAt).toBe("2026-11-23T12:00:00.000Z");
+    expect(held[0].checkFailed).toBe(false);
+    expect(held[0].emailBlind).toBeFalsy();
+  });
+
+  it("a blind step is still held when the contact texted back even though the mailbox has no reply", async () => {
+    const { client } = guardDb({ replyAt: "2026-11-23T12:00:00.000Z" });
+    const plans = [recoveryPlan(RUN_A, 0), recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({
+        lowest: [[RUN_A, 0]],
+        blindSources: [[`${RUN_A}:4`, [MAILBOX_CONN]]],
+        fetchReply: mockMailbox({ found: false })
+      })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([0]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(4);
+    expect(held[0].replyAt).toBe("2026-11-23T12:00:00.000Z");
+    expect(held[0].emailBlind).toBeFalsy();
+  });
+
+  it("a blind step with no email cannot be checked and is held", async () => {
+    const { client } = guardDb({});
+    const noEmailPlan: RecoveryPlan = {
+      ...recoveryPlan(RUN_A, 4),
+      contact: { name: "Jane", phone: "+15551234567", email: "" }
+    };
+    const plans = [noEmailPlan];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({
+        recovered: [recoveryDedupeKey(RUN_A, 1)],
+        lowest: [[RUN_A, 1]],
+        blindSources: [[`${RUN_A}:4`, [MAILBOX_CONN]]],
+        // Throwing proves the mailbox is never read without an address.
+        fetchReply: mockMailbox(new Error("mailbox must not be read"))
+      })
+    );
+    expect(kept).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].emailBlind).toBe(true);
+    expect(held[0].checkFailed).toBe(false);
+  });
+
+  it("the mailbox is never read for a first-send blind plan", async () => {
+    const { client } = guardDb({});
+    const emailPlan = (index: number): RecoveryPlan => ({
+      ...recoveryPlan(RUN_A, index),
+      contact: { name: "Jane", phone: "", email: "jane@example.com" },
+      step: { index, type: "send_email", preview: `send_email #${index}` }
+    });
+    const plans = [emailPlan(0)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({
+        lowest: [[RUN_A, 0]],
+        blindSources: [[`${RUN_A}:0`, [MAILBOX_CONN]]],
+        // Throwing proves the mailbox is never read for a first send.
+        fetchReply: mockMailbox(new Error("mailbox must not be read"))
+      })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([0]);
+    expect(held).toEqual([]);
+  });
+
+  it("the guard is per run: the first step of each run always replays", async () => {
+    const { client } = guardDb({ replyAt: "2026-11-23T12:00:00.000Z" });
+    const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_B, 1), recoveryPlan(RUN_A, 4)];
+    const bothCreated = new Map<string, string>([
+      [RUN_A, RUN_START],
+      [RUN_B, RUN_START]
+    ]);
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      bothCreated,
+      guardOpts({
+        lowest: [
+          [RUN_A, 2],
+          [RUN_B, 1]
+        ]
+      })
+    );
+    expect(kept.map((p) => [p.originalRunId, p.step.index])).toEqual([
+      [RUN_A, 2],
+      [RUN_B, 1]
+    ]);
+    expect(held.map((h) => [h.plan.originalRunId, h.plan.step.index])).toEqual([[RUN_A, 4]]);
+  });
+
+  it("holds a later step when the reply came from a sibling number with the same email", async () => {
+    const SIBLING = "+15551234568";
+    const REPLY_AT = "2026-11-23T12:00:00.000Z";
+    const { client } = guardDb({
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "jane@example.com" }],
+      inboundRows: [{ created_at: REPLY_AT, customer_e164: SIBLING }]
+    });
+    const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 2]] })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([2]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(4);
+    expect(held[0].replyAt).toBe(REPLY_AT);
+    expect(held[0].checkFailed).toBe(false);
+  });
+
+  it("keeps a later step when the sibling contact has a different email", async () => {
+    const SIBLING = "+15551234568";
+    const { client } = guardDb({
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "other@example.com" }],
+      inboundRows: [{ created_at: "2026-11-23T12:00:00.000Z", customer_e164: SIBLING }]
+    });
+    const plans = [recoveryPlan(RUN_A, 2), recoveryPlan(RUN_A, 4)];
+    const { plans: kept, held } = await applyInboundReplyGuard(
+      client,
+      BIZ_ID,
+      plans,
+      createdAt,
+      guardOpts({ lowest: [[RUN_A, 2]] })
+    );
+    expect(kept.map((p) => p.step.index)).toEqual([2, 4]);
+    expect(held).toEqual([]);
+  });
+});
+
+describe("fetchConnectionReply", () => {
+  const CONN_ID = "5d9f38d5-1111-4111-8111-111111111111";
+  const { client } = stubDb({});
+
+  beforeEach(() => {
+    mockFindMatchingInboundEmail.mockReset();
+  });
+
+  function checkArgs(overrides?: Partial<Parameters<typeof fetchConnectionReply>[0]>) {
+    return {
+      db: client,
+      businessId: BIZ_ID,
+      connectionId: CONN_ID,
+      fromEmail: "jane@example.com",
+      sinceIso: "2026-11-23T10:00:00.000Z",
+      ...overrides
+    };
+  }
+
+  it("maps a missing connection to missing, never to a throw", async () => {
+    mockFindMatchingInboundEmail.mockRejectedValue(new Error("connection_not_found"));
+    await expect(fetchConnectionReply(checkArgs())).resolves.toEqual({ missing: true });
+  });
+
+  it("maps a non-email connection to missing, never to a throw", async () => {
+    mockFindMatchingInboundEmail.mockRejectedValue(new Error("not_email_connection"));
+    await expect(fetchConnectionReply(checkArgs())).resolves.toEqual({ missing: true });
+  });
+
+  it("throws on a token or proxy failure (email_not_connected), even though the step is blind", async () => {
+    mockFindMatchingInboundEmail.mockRejectedValue(new Error("email_not_connected"));
+    await expect(fetchConnectionReply(checkArgs())).rejects.toThrow("email_not_connected");
+  });
+
+  it("rethrows any other provider error", async () => {
+    mockFindMatchingInboundEmail.mockRejectedValue(new Error("mailbox boom"));
+    await expect(fetchConnectionReply(checkArgs())).rejects.toThrow("mailbox boom");
+  });
+
+  it("returns found with receivedAt, filtered to the contact's address", async () => {
+    mockFindMatchingInboundEmail.mockResolvedValue({
+      found: true,
+      subject: "Re: Black Friday",
+      from: "jane@example.com",
+      bodyText: "Yes, book me",
+      receivedAt: "2026-11-23T12:00:00.000Z"
+    });
+    await expect(fetchConnectionReply(checkArgs())).resolves.toEqual({
+      found: true,
+      receivedAt: "2026-11-23T12:00:00.000Z"
+    });
+    expect(mockFindMatchingInboundEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ fromContains: "jane@example.com" }),
+      client,
+      { allFolders: true, providerSenderFilter: true, failOnMessageError: true }
+    );
+  });
+
+  it("returns not found when the mailbox holds no reply", async () => {
+    mockFindMatchingInboundEmail.mockResolvedValue({ found: false });
+    await expect(fetchConnectionReply(checkArgs())).resolves.toEqual({ found: false });
+  });
+
+  it("throws when the scan hit its cap with no match: the reply status is unknown, never a clean miss", async () => {
+    mockFindMatchingInboundEmail.mockResolvedValue({ found: false, unknown: true });
+    await expect(fetchConnectionReply(checkArgs())).rejects.toThrow(/inconclusive/);
+  });
+});
+
+describe("fetchOutboundTextAt", () => {
+  const PHONE = "+15551234567";
+  const ALIAS = "+15557654321";
+  const SINCE = "2026-11-20T18:31:00.000Z";
+
+  /** Stub that serves sms_outbound_log rows, applying the run_id exclusion the query carries. */
+  function outboundTextDb(opts: {
+    rows?: Array<{ created_at: string; source: string; body: string; run_id: string | null }>;
+    error?: string;
+    contacts?: Array<{ customer_e164: string; alias_e164s: string[] }>;
+  }): { client: SupabaseClient; queries: FakeQuery[] } {
+    return stubDb({
+      query: (table, q) => {
+        if (table === "contacts") {
+          return {
+            data:
+              opts.contacts ?? [{ customer_e164: PHONE, alias_e164s: [ALIAS] }],
+            error: null
+          };
+        }
+        if (table === "sms_outbound_log") {
+          if (opts.error) return { data: null, error: { message: opts.error } };
+          let rows = opts.rows ?? [];
+          // The query excludes the original run and its recoveries
+          // server-side via run_id.is.null,run_id.not.in.(...): a null
+          // run_id (a manual text) is always kept.
+          const orCall = q.calls.find((c) => c[0] === "or");
+          const excluded = orCall
+            ? [...String(orCall[1]).matchAll(/not\.in\.\(([^)]*)\)/g)]
+                .flatMap((m) => m[1].split(",").filter(Boolean))
+            : [];
+          if (excluded.length > 0) {
+            rows = rows.filter((r) => r.run_id === null || !excluded.includes(r.run_id));
+          }
+          return { data: rows, error: null };
+        }
+        return { data: [], error: null };
+      }
+    });
+  }
+
+  it("returns the latest outbound text after the skip, checking the alias numbers too", async () => {
+    const { client } = outboundTextDb({
+      rows: [
+        {
+          created_at: "2026-11-23T15:30:58.000Z",
+          source: "mcp",
+          body: "Hi Jane, the Black Friday deal is live now",
+          run_id: null
+        }
+      ]
+    });
+    const sent = await fetchOutboundTextAt(client, BIZ_ID, PHONE, SINCE, [RUN_A]);
+    expect(sent).toEqual({
+      createdAt: "2026-11-23T15:30:58.000Z",
+      source: "mcp",
+      body: "Hi Jane, the Black Friday deal is live now"
+    });
+  });
+
+  it("returns null when the only outbound text is the original run's own send", async () => {
+    const { client, queries } = outboundTextDb({
+      rows: [
+        {
+          created_at: "2026-11-20T19:00:00.000Z",
+          source: "ai_flow",
+          body: "Original send",
+          run_id: RUN_A
+        }
+      ]
+    });
+    const sent = await fetchOutboundTextAt(client, BIZ_ID, PHONE, SINCE, [RUN_A]);
+    expect(sent).toBeNull();
+    // The exclusion is server-side: the sms query (second, after the
+    // contacts alias read) carries the or-filter.
+    const smsQuery = queries[1];
+    const orCall = smsQuery.calls.find((c) => c[0] === "or");
+    expect(orCall?.[1]).toContain(`run_id.not.in.(${RUN_A})`);
+  });
+
+  it("keeps a manual text even when the exclusion set is non-empty", async () => {
+    const { client } = outboundTextDb({
+      rows: [
+        {
+          created_at: "2026-11-20T19:00:00.000Z",
+          source: "ai_flow",
+          body: "Original send",
+          run_id: RUN_A
+        },
+        {
+          created_at: "2026-11-23T15:30:58.000Z",
+          source: "mcp",
+          body: "Manual text",
+          run_id: null
+        }
+      ]
+    });
+    const sent = await fetchOutboundTextAt(client, BIZ_ID, PHONE, SINCE, [RUN_A]);
+    expect(sent?.source).toBe("mcp");
+  });
+
+  it("returns null when the contact never texted after the skip", async () => {
+    const { client } = outboundTextDb({ rows: [] });
+    expect(await fetchOutboundTextAt(client, BIZ_ID, PHONE, SINCE, [RUN_A])).toBeNull();
+  });
+
+  it("throws when the read fails, so the caller holds fail-closed", async () => {
+    const { client } = outboundTextDb({ error: "outbound boom" });
+    await expect(fetchOutboundTextAt(client, BIZ_ID, PHONE, SINCE, [RUN_A])).rejects.toThrow(
+      "outbound boom"
+    );
+  });
+});
+
+describe("fetchOutboundEmailAt", () => {
+  const EMAIL = "jane@example.com";
+  const SINCE = "2026-11-20T18:31:00.000Z";
+
+  function outboundEmailDb(opts: {
+    rows?: Array<{
+      created_at: string;
+      source: string;
+      body_preview: string | null;
+      subject: string | null;
+      to_email: string;
+      run_id: string | null;
+    }>;
+    error?: string;
+  }): { client: SupabaseClient; queries: FakeQuery[] } {
+    return stubDb({
+      query: (table, q) => {
+        if (table === "email_log") {
+          if (opts.error) return { data: null, error: { message: opts.error } };
+          let rows = opts.rows ?? [];
+          const orCall = q.calls.find((c) => c[0] === "or");
+          const excluded = orCall
+            ? [...String(orCall[1]).matchAll(/not\.in\.\(([^)]*)\)/g)]
+                .flatMap((m) => m[1].split(",").filter(Boolean))
+            : [];
+          if (excluded.length > 0) {
+            rows = rows.filter((r) => r.run_id === null || !excluded.includes(r.run_id));
+          }
+          return { data: rows, error: null };
+        }
+        return { data: [], error: null };
+      }
+    });
+  }
+
+  it("returns the latest outbound email after the skip with the first 40 characters", async () => {
+    const { client } = outboundEmailDb({
+      rows: [
+        {
+          created_at: "2026-11-23T15:30:58.000Z",
+          source: "owner",
+          body_preview: "Hi Jane, the Black Friday deal is live now and ends Friday at midnight",
+          subject: "Black Friday",
+          to_email: "jane@example.com",
+          run_id: null
+        }
+      ]
+    });
+    const sent = await fetchOutboundEmailAt(client, BIZ_ID, EMAIL, SINCE, [RUN_A]);
+    expect(sent).toEqual({
+      createdAt: "2026-11-23T15:30:58.000Z",
+      source: "owner",
+      preview: "Hi Jane, the Black Friday deal is live n"
+    });
+  });
+
+  it("falls back to the subject when there is no body preview", async () => {
+    const { client } = outboundEmailDb({
+      rows: [
+        {
+          created_at: "2026-11-23T15:30:58.000Z",
+          source: "owner",
+          body_preview: null,
+          subject: "Black Friday deal inside",
+          to_email: "jane@example.com",
+          run_id: null
+        }
+      ]
+    });
+    const sent = await fetchOutboundEmailAt(client, BIZ_ID, EMAIL, SINCE, [RUN_A]);
+    expect(sent?.preview).toBe("Black Friday deal inside");
+  });
+
+  it("returns null when the only outbound email is the original run's own send", async () => {
+    const { client } = outboundEmailDb({
+      rows: [
+        {
+          created_at: "2026-11-20T19:00:00.000Z",
+          source: "ai_flow",
+          body_preview: "Original send",
+          subject: "Original",
+          to_email: "jane@example.com",
+          run_id: RUN_A
+        }
+      ]
+    });
+    expect(await fetchOutboundEmailAt(client, BIZ_ID, EMAIL, SINCE, [RUN_A])).toBeNull();
+  });
+
+  it("returns null when the latest row is to someone else, never another contact's mail", async () => {
+    const { client } = outboundEmailDb({
+      rows: [
+        {
+          created_at: "2026-11-23T15:30:58.000Z",
+          source: "owner",
+          body_preview: "Hi there",
+          subject: "Hi",
+          to_email: "someone-else@example.com",
+          run_id: null
+        }
+      ]
+    });
+    expect(await fetchOutboundEmailAt(client, BIZ_ID, EMAIL, SINCE, [RUN_A])).toBeNull();
+  });
+
+  it("throws when the read fails, so the caller holds fail-closed", async () => {
+    const { client } = outboundEmailDb({ error: "outbound boom" });
+    await expect(fetchOutboundEmailAt(client, BIZ_ID, EMAIL, SINCE, [RUN_A])).rejects.toThrow(
+      "outbound boom"
+    );
+  });
+});
+
+describe("fetchSentStepRows", () => {
+  it("returns the step rows for the runs and indexes", async () => {
+    const { client, queries } = stubDb({
+      query: (table) => {
+        if (table === "ai_flow_run_steps") {
+          return {
+            data: [{ run_id: RUN_A, step_index: 1, status: "done" }],
+            error: null
+          };
+        }
+        return { data: [], error: null };
+      }
+    });
+    const rows = await fetchSentStepRows(client, [RUN_A], [1]);
+    expect(rows).toEqual([{ run_id: RUN_A, step_index: 1, status: "done" }]);
+    const inCalls = queries.flatMap((q) => q.calls).filter((c) => c[0] === "in");
+    expect(inCalls).toContainEqual(["in", "run_id", [RUN_A]]);
+    expect(inCalls).toContainEqual(["in", "step_index", [1]]);
+  });
+
+  it("throws when the read fails", async () => {
+    const { client } = stubDb({
+      query: () => ({ data: null, error: { message: "step boom" } })
+    });
+    await expect(fetchSentStepRows(client, [RUN_A], [1])).rejects.toThrow("step boom");
+  });
+});
+
+describe("buildExcludeRunIdsByOriginal", () => {
+  const ORIGINAL = "11111111-1111-4111-8111-111111111111";
+  const IN_WINDOW = "22222222-2222-4222-8222-222222222222";
+  const OUT_OF_WINDOW = "33333333-3333-4333-8333-333333333333";
+
+  function sourceRun(id: string, vars?: Record<string, unknown>): RecoverySourceRun {
+    return {
+      id,
+      flow_id: FLOW_ID,
+      business_id: BIZ_ID,
+      status: "done",
+      current_step: 0,
+      context: vars ? { vars } : {}
+    };
+  }
+
+  it("includes a step-1 recovery run outside the scan window, so its own send does not hold step 4 (round 6 item 2)", () => {
+    const runs = [
+      sourceRun(ORIGINAL),
+      sourceRun(IN_WINDOW, { [SKIP_IF_BOOKED_RECOVERY_FOR_VAR]: ORIGINAL })
+    ];
+    const fromKeyRead = new Map([[ORIGINAL, new Set([OUT_OF_WINDOW])]]);
+    const map = buildExcludeRunIdsByOriginal(runs, fromKeyRead);
+    expect([...(map.get(ORIGINAL) ?? [])].sort()).toEqual([IN_WINDOW, OUT_OF_WINDOW].sort());
+  });
+
+  it("is just the in-window recovery runs when the key read finds none outside the window", () => {
+    const runs = [
+      sourceRun(ORIGINAL),
+      sourceRun(IN_WINDOW, { [SKIP_IF_BOOKED_RECOVERY_FOR_VAR]: ORIGINAL })
+    ];
+    const map = buildExcludeRunIdsByOriginal(runs, new Map());
+    expect([...(map.get(ORIGINAL) ?? [])]).toEqual([IN_WINDOW]);
+  });
+
+  it("skips runs with no recovery marker, so a normal run never lands in the map", () => {
+    const map = buildExcludeRunIdsByOriginal([sourceRun(ORIGINAL)], new Map());
+    expect(map.size).toBe(0);
+  });
+});
+
+describe("applyOutOfBandDuplicateGuard", () => {
+  const PHONE = "+15551234567";
+  const SKIP_AT = "2026-11-20T18:31:00.000Z";
+  const MANUAL_AT = "2026-11-23T15:30:58.000Z";
+  const RECOVERY_RUN = "33333333-3333-4333-8333-333333333333";
+
+  function dupPlan(runId: string, index: number, type = "send_sms"): RecoveryPlan {
+    return {
+      originalRunId: runId,
+      businessId: BIZ_ID,
+      flowId: FLOW_ID,
+      contact: { name: "Jane", phone: PHONE, email: "jane@example.com" },
+      step: { index, type, preview: `${type} #${index}` },
+      stepId: `s${index}`
+    };
+  }
+
+  function dupDb(opts: {
+    smsRows?: Array<{ created_at: string; source: string; body: string; run_id: string | null; to_e164?: string }>;
+    smsError?: string;
+    emailRows?: Array<{ created_at: string; source: string; body_preview: string | null; subject: string | null; to_email: string; run_id: string | null }>;
+    emailError?: string;
+    /** Contacts sharing the target's email, served to the sibling lookup (the .ilike("email") read). */
+    siblingRows?: Array<{ customer_e164?: string | null; alias_e164s?: string[] | null; email?: string | null }>;
+    /** Inbound replies, served to fetchInboundReplyAt and filtered by the queried number. */
+    inboundRows?: Array<{ created_at: string; customer_e164: string }>;
+  }): { client: SupabaseClient; queries: FakeQuery[] } {
+    return stubDb({
+      query: (table, q) => {
+        if (table === "contacts") {
+          // The sibling lookup reads by .ilike("email"); the phone lookup
+          // reads by .or(customer_e164/alias) and serves no rows here.
+          if (q.calls.some((c) => c[0] === "ilike")) {
+            return { data: opts.siblingRows ?? [], error: null };
+          }
+          return { data: [], error: null };
+        }
+        if (table === "sms_outbound_log") {
+          if (opts.smsError) return { data: null, error: { message: opts.smsError } };
+          let rows = opts.smsRows ?? [];
+          // Time-faithful: the guard reads with .gt("created_at", since),
+          // so rows at or before the bound are not served.
+          const gtCall = q.calls.find((c) => c[0] === "gt" && c[1] === "created_at");
+          if (gtCall) rows = rows.filter((r) => r.created_at > String(gtCall[2]));
+          const orCall = q.calls.find((c) => c[0] === "or");
+          const excluded = orCall
+            ? [...String(orCall[1]).matchAll(/not\.in\.\(([^)]*)\)/g)]
+                .flatMap((m) => m[1].split(",").filter(Boolean))
+            : [];
+          if (excluded.length > 0) {
+            rows = rows.filter((r) => r.run_id === null || !excluded.includes(r.run_id));
+          }
+          const inCall = q.calls.find((c) => c[0] === "in" && c[1] === "to_e164");
+          if (inCall) {
+            const numbers = new Set(inCall[2] as string[]);
+            // Rows without a to_e164 are legacy fixtures: they pass
+            // through, the way the unfiltered stub used to serve them.
+            rows = rows.filter((r) => !r.to_e164 || numbers.has(r.to_e164));
+          }
+          return { data: rows, error: null };
+        }
+        if (table === "sms_inbound_jobs") {
+          let rows = opts.inboundRows ?? [];
+          // Time-faithful: the guard reads with .gt("created_at", since),
+          // so rows at or before the bound are not served.
+          const gtCall = q.calls.find((c) => c[0] === "gt" && c[1] === "created_at");
+          if (gtCall) rows = rows.filter((r) => r.created_at > String(gtCall[2]));
+          const inCall = q.calls.find((c) => c[0] === "in" && c[1] === "customer_e164");
+          if (inCall) {
+            const numbers = new Set(inCall[2] as string[]);
+            rows = rows.filter((r) => numbers.has(r.customer_e164));
+          }
+          return { data: rows, error: null };
+        }
+        if (table === "email_log") {
+          if (opts.emailError) return { data: null, error: { message: opts.emailError } };
+          let rows = opts.emailRows ?? [];
+          const orCall = q.calls.find((c) => c[0] === "or");
+          const excluded = orCall
+            ? [...String(orCall[1]).matchAll(/not\.in\.\(([^)]*)\)/g)]
+                .flatMap((m) => m[1].split(",").filter(Boolean))
+            : [];
+          if (excluded.length > 0) {
+            rows = rows.filter((r) => r.run_id === null || !excluded.includes(r.run_id));
+          }
+          return { data: rows, error: null };
+        }
+        return { data: [], error: null };
+      }
+    });
+  }
+
+  function dupOpts(overrides?: {
+    skipTimes?: [string, string][];
+    runAt?: string;
+    runTimes?: [string, string][];
+    recoveries?: [string, string[]][];
+    allowDuplicate?: boolean;
+    allowDuplicateFor?: Set<string>;
+  }): {
+    skipCreatedAt: Map<string, string>;
+    runCreatedAt: Map<string, string>;
+    excludeRunIdsByOriginal: Map<string, Set<string>>;
+    allowDuplicate: boolean;
+    allowDuplicateFor: Set<string>;
+  } {
+    return {
+      skipCreatedAt: new Map(overrides?.skipTimes ?? [[`${RUN_A}:1`, SKIP_AT]]),
+      runCreatedAt: new Map(
+        overrides?.runTimes ?? [[RUN_A, overrides?.runAt ?? "2026-11-20T18:00:00.000Z"]]
+      ),
+      excludeRunIdsByOriginal: new Map(
+        (overrides?.recoveries ?? []).map(([runId, ids]) => [runId, new Set(ids)])
+      ),
+      allowDuplicate: overrides?.allowDuplicate ?? false,
+      allowDuplicateFor: overrides?.allowDuplicateFor ?? new Set()
+    };
+  }
+
+  it("row 1a: a VIP step 1 is held when a manual MCP text went out after the skip", async () => {
+    const { client } = dupDb({
+      smsRows: [
+        {
+          created_at: MANUAL_AT,
+          source: "mcp",
+          body: "Hi Jane, the Black Friday deal is live now",
+          run_id: null
+        }
+      ]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    expect(plans).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(1);
+    expect(held[0].sentAt).toBe(MANUAL_AT);
+    expect(held[0].source).toBe("mcp");
+    expect(held[0].preview).toBe("Hi Jane, the Black Friday deal is live n");
+    expect(held[0].checkFailed).toBe(false);
+  });
+
+  it("row 1b: the same step plans when --allow-duplicate is passed", async () => {
+    const { client } = dupDb({
+      smsRows: [
+        {
+          created_at: MANUAL_AT,
+          source: "mcp",
+          body: "Hi Jane, the Black Friday deal is live now",
+          run_id: null
+        }
+      ]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts({ allowDuplicate: true })
+    );
+    expect(plans.map((p) => p.step.index)).toEqual([1]);
+    expect(held).toEqual([]);
+  });
+
+  it("row 1c: a step is held fail-closed when the outbound read errors", async () => {
+    const { client } = dupDb({ smsError: "outbound boom" });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    expect(plans).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].checkFailed).toBe(true);
+    expect(held[0].error).toContain("outbound boom");
+  });
+
+  it("the original run's own send and an earlier recovery's send never hold a step", async () => {
+    const { client } = dupDb({
+      smsRows: [
+        {
+          created_at: "2026-11-20T19:00:00.000Z",
+          source: "ai_flow",
+          body: "Original send",
+          run_id: RUN_A
+        },
+        {
+          created_at: "2026-11-21T10:00:00.000Z",
+          source: "ai_flow",
+          body: "Step 1 recovery send",
+          run_id: RECOVERY_RUN
+        }
+      ]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts({ recoveries: [[RUN_A, [RECOVERY_RUN]]] })
+    );
+    expect(plans.map((p) => p.step.index)).toEqual([1]);
+    expect(held).toEqual([]);
+  });
+
+  it("an outbound email to the address holds an email step, and the original run's own email does not", async () => {
+    const { client } = dupDb({
+      emailRows: [
+        {
+          created_at: MANUAL_AT,
+          source: "owner",
+          body_preview: "Hi Jane, the Black Friday deal is live n",
+          subject: "Black Friday",
+          to_email: "jane@example.com",
+          run_id: null
+        }
+      ]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1, "send_email")],
+      dupOpts()
+    );
+    expect(plans).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].source).toBe("owner");
+    expect(held[0].preview).toBe("Hi Jane, the Black Friday deal is live n");
+  });
+
+  it("a call step is never held: calls have no outbound message log", async () => {
+    const { client } = dupDb({
+      smsRows: [
+        {
+          created_at: MANUAL_AT,
+          source: "mcp",
+          body: "Manual text",
+          run_id: null
+        }
+      ]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1, "place_ai_call")],
+      dupOpts()
+    );
+    expect(plans.map((p) => p.step.index)).toEqual([1]);
+    expect(held).toEqual([]);
+  });
+
+  it("two steps for one contact cost one outbound lookup per channel plus one shared sibling read", async () => {
+    const { client, queries } = dupDb({ smsRows: [] });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1), dupPlan(RUN_A, 2)],
+      dupOpts({
+        skipTimes: [
+          [`${RUN_A}:1`, SKIP_AT],
+          [`${RUN_A}:2`, SKIP_AT]
+        ]
+      })
+    );
+    expect(plans).toHaveLength(2);
+    expect(held).toEqual([]);
+    // One contacts read plus one sms_outbound_log read, shared by both
+    // plans, plus one sibling-contacts read shared by both plans: the
+    // guard memoizes per run, phone and skip time, and per email.
+    expect(queries).toHaveLength(3);
+  });
+
+  it("row 1a (sibling): a step is held when the MCP text went to a sibling contact with the same email", async () => {
+    const SIBLING = "+15551234568";
+    const { client } = dupDb({
+      smsRows: [
+        {
+          created_at: MANUAL_AT,
+          source: "mcp",
+          body: "Hi Jane, the Black Friday deal is live now",
+          run_id: null,
+          to_e164: SIBLING
+        }
+      ],
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "jane@example.com" }]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    expect(plans).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.step.index).toBe(1);
+    expect(held[0].sentAt).toBe(MANUAL_AT);
+    expect(held[0].source).toBe("mcp");
+    expect(held[0].siblingPhone).toBe(SIBLING);
+    expect(held[0].reason).toBeUndefined();
+    expect(held[0].checkFailed).toBe(false);
+  });
+
+  it("row 1b (sibling): a step plans when the sibling contact has a different email", async () => {
+    const SIBLING = "+15551234568";
+    const { client } = dupDb({
+      smsRows: [
+        {
+          created_at: MANUAL_AT,
+          source: "mcp",
+          body: "Hi Jane, the Black Friday deal is live now",
+          run_id: null,
+          to_e164: SIBLING
+        }
+      ],
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "other@example.com" }]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    expect(plans.map((p) => p.step.index)).toEqual([1]);
+    expect(held).toEqual([]);
+  });
+
+  it("row 1c: a step is held as possible_wrong_number when the plan's number has no history but the sibling replied", async () => {
+    const SIBLING = "+15551234568";
+    const REPLY_AT = "2026-11-23T12:00:00.000Z";
+    const { client } = dupDb({
+      smsRows: [],
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "jane@example.com" }],
+      inboundRows: [{ created_at: REPLY_AT, customer_e164: SIBLING }]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    expect(plans).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].reason).toBe("possible_wrong_number");
+    expect(held[0].siblingPhone).toBe(SIBLING);
+    expect(held[0].sentAt).toBe(REPLY_AT);
+    expect(held[0].checkFailed).toBe(false);
+  });
+
+  it("round 7 (lUXL): two duplicate-lead plans share one sibling read, and the typo plan is held in both orders", async () => {
+    const REAL = "+15551234567";
+    const TYPO = "+15551234568";
+    const ALIAS = "+15551234569";
+    const REPLY_AT = "2026-11-23T12:00:00.000Z";
+    const siblingRows = [
+      { customer_e164: REAL, alias_e164s: [ALIAS], email: "jane@example.com" },
+      { customer_e164: TYPO, alias_e164s: [], email: "jane@example.com" }
+    ];
+    const inboundRows = [{ created_at: REPLY_AT, customer_e164: REAL }];
+    const realPlan: RecoveryPlan = {
+      ...dupPlan(RUN_A, 1),
+      contact: { name: "Jane", phone: REAL, email: "jane@example.com" }
+    };
+    const typoPlan: RecoveryPlan = {
+      ...dupPlan(RUN_B, 1),
+      contact: { name: "Jane", phone: TYPO, email: "jane@example.com" }
+    };
+    const opts = dupOpts({
+      skipTimes: [
+        [`${RUN_A}:1`, SKIP_AT],
+        [`${RUN_B}:1`, SKIP_AT]
+      ],
+      runTimes: [
+        [RUN_A, "2026-11-20T18:00:00.000Z"],
+        [RUN_B, "2026-11-20T18:00:00.000Z"]
+      ]
+    });
+    for (const plans of [
+      [realPlan, typoPlan],
+      [typoPlan, realPlan]
+    ]) {
+      const { client } = dupDb({ smsRows: [], siblingRows, inboundRows });
+      const { plans: kept, held } = await applyOutOfBandDuplicateGuard(
+        client,
+        BIZ_ID,
+        plans,
+        opts
+      );
+      // The corrected plan keeps: its own number replied, so it is not a
+      // wrong number, and no sibling text went out.
+      expect(kept.map((p) => p.originalRunId)).toEqual([RUN_A]);
+      // The typo plan is held: its number has no history, but the real
+      // sibling replied, and the hold names the real number, never its own.
+      expect(held).toHaveLength(1);
+      expect(held[0].plan.originalRunId).toBe(RUN_B);
+      expect(held[0].reason).toBe("possible_wrong_number");
+      expect(held[0].siblingPhone).toBe(REAL);
+    }
+  });
+
+  it("row 3a: the sibling replied only before the skip and the plan's number was never used, so it is held as possible_wrong_number", async () => {
+    const SIBLING = "+15551234568";
+    const REPLY_AT = "2026-11-19T12:00:00.000Z";
+    const { client } = dupDb({
+      smsRows: [],
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "jane@example.com" }],
+      inboundRows: [{ created_at: REPLY_AT, customer_e164: SIBLING }]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    expect(plans).toEqual([]);
+    expect(held).toHaveLength(1);
+    expect(held[0].reason).toBe("possible_wrong_number");
+    expect(held[0].siblingPhone).toBe(SIBLING);
+    expect(held[0].sentAt).toBe(REPLY_AT);
+    expect(held[0].checkFailed).toBe(false);
+  });
+
+  it("row 3b: the plan's number has its own old history, so it is not held as a wrong number", async () => {
+    const SIBLING = "+15551234568";
+    const { client } = dupDb({
+      smsRows: [],
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "jane@example.com" }],
+      inboundRows: [
+        { created_at: "2026-11-19T10:00:00.000Z", customer_e164: PHONE },
+        { created_at: "2026-11-23T12:00:00.000Z", customer_e164: SIBLING }
+      ]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    expect(plans.map((p) => p.step.index)).toEqual([1]);
+    expect(held).toEqual([]);
+  });
+
+  it("row 3c: the plan's number sent a text before the skip, so it is not held as a wrong number", async () => {
+    const SIBLING = "+15551234568";
+    const { client } = dupDb({
+      smsRows: [
+        {
+          created_at: "2026-11-19T09:00:00.000Z",
+          source: "mcp",
+          body: "Hi Jane, the Black Friday deal is live now",
+          run_id: null,
+          to_e164: PHONE
+        }
+      ],
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "jane@example.com" }],
+      inboundRows: [{ created_at: "2026-11-23T12:00:00.000Z", customer_e164: SIBLING }]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    expect(plans.map((p) => p.step.index)).toEqual([1]);
+    expect(held).toEqual([]);
+  });
+
+  it("keeps the plan when the plan's own number replied, even though a sibling also replied", async () => {
+    const SIBLING = "+15551234568";
+    const { client } = dupDb({
+      smsRows: [],
+      siblingRows: [{ customer_e164: SIBLING, alias_e164s: [], email: "jane@example.com" }],
+      inboundRows: [
+        { created_at: "2026-11-23T12:00:00.000Z", customer_e164: PHONE },
+        { created_at: "2026-11-23T12:05:00.000Z", customer_e164: SIBLING }
+      ]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 1)],
+      dupOpts()
+    );
+    // The duplicate guard keeps it: the inbound-reply guard holds it
+    // later, as a reply, not as a possible wrong number.
+    expect(plans.map((p) => p.step.index)).toEqual([1]);
+    expect(held).toEqual([]);
+  });
+
+  it("the targeted override releases only the named plans and others stay held", async () => {
+    const { client } = dupDb({
+      smsRows: [
+        {
+          created_at: MANUAL_AT,
+          source: "mcp",
+          body: "Hi Jane, the Black Friday deal is live now",
+          run_id: null
+        }
+      ]
+    });
+    // A payment-flow contact's steps 4 and 7 are released; a VIP target
+    // on another run stays held.
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 4), dupPlan(RUN_A, 7), dupPlan(RUN_B, 1)],
+      dupOpts({
+        skipTimes: [
+          [`${RUN_A}:4`, SKIP_AT],
+          [`${RUN_A}:7`, SKIP_AT],
+          [`${RUN_B}:1`, SKIP_AT]
+        ],
+        runTimes: [
+          [RUN_A, "2026-11-20T18:00:00.000Z"],
+          [RUN_B, "2026-11-20T18:00:00.000Z"]
+        ],
+        allowDuplicateFor: new Set([`${RUN_A}:4`, `${RUN_A}:7`])
+      })
+    );
+    expect(plans.map((p) => `${p.originalRunId}:${p.step.index}`).sort()).toEqual([
+      `${RUN_A}:4`,
+      `${RUN_A}:7`
+    ]);
+    expect(held).toHaveLength(1);
+    expect(held[0].plan.originalRunId).toBe(RUN_B);
+    expect(held[0].plan.step.index).toBe(1);
+  });
+
+  it("the global flag still releases everything even when a targeted set is also given", async () => {
+    const { client } = dupDb({
+      smsRows: [
+        {
+          created_at: MANUAL_AT,
+          source: "mcp",
+          body: "Hi Jane, the Black Friday deal is live now",
+          run_id: null
+        }
+      ]
+    });
+    const { plans, held } = await applyOutOfBandDuplicateGuard(
+      client,
+      BIZ_ID,
+      [dupPlan(RUN_A, 4), dupPlan(RUN_B, 1)],
+      dupOpts({
+        skipTimes: [
+          [`${RUN_A}:4`, SKIP_AT],
+          [`${RUN_B}:1`, SKIP_AT]
+        ],
+        runTimes: [
+          [RUN_A, "2026-11-20T18:00:00.000Z"],
+          [RUN_B, "2026-11-20T18:00:00.000Z"]
+        ],
+        allowDuplicate: true,
+        allowDuplicateFor: new Set([`${RUN_A}:4`])
+      })
+    );
+    expect(plans.map((p) => p.step.index).sort()).toEqual([1, 4]);
+    expect(held).toEqual([]);
+  });
+});
+
+describe("fetchSiblingContactPhones", () => {
+  function siblingDb(
+    rows: Array<{ customer_e164?: string | null; alias_e164s?: string[] | null; email?: string | null }>,
+    error?: string
+  ): { client: SupabaseClient } {
+    return stubDb({
+      query: (table) => {
+        if (table === "contacts") {
+          if (error) return { data: null, error: { message: error } };
+          return { data: rows, error: null };
+        }
+        return { data: [], error: null };
+      }
+    });
+  }
+
+  it("returns the numbers of every contact sharing the email, excluding the plan's own phone", async () => {
+    const { client } = siblingDb([
+      { customer_e164: "+15551234568", alias_e164s: ["+15551234569"], email: "jane@example.com" },
+      { customer_e164: "+15551234570", alias_e164s: [], email: "JANE@example.com" },
+      { customer_e164: "+15551234567", alias_e164s: [], email: "jane@example.com" }
+    ]);
+    const phones = await fetchSiblingContactPhones(client, BIZ_ID, "jane@example.com", "+15551234567");
+    expect(phones.sort()).toEqual(["+15551234568", "+15551234569", "+15551234570"]);
+  });
+
+  it("matches the email case-insensitively and ignores a contact with another email", async () => {
+    const { client } = siblingDb([
+      { customer_e164: "+15551234568", alias_e164s: [], email: "Jane@Example.com" },
+      { customer_e164: "+15551234570", alias_e164s: [], email: "other@example.com" }
+    ]);
+    expect(await fetchSiblingContactPhones(client, BIZ_ID, "jane@example.com")).toEqual([
+      "+15551234568"
+    ]);
+  });
+
+  it("ignores email:<addr> placeholder contacts and other non-E.164 values", async () => {
+    const { client } = siblingDb([
+      { customer_e164: "email:jane@example.com", alias_e164s: [], email: "jane@example.com" },
+      { customer_e164: "+15551234568", alias_e164s: ["not-a-number"], email: "jane@example.com" }
+    ]);
+    expect(await fetchSiblingContactPhones(client, BIZ_ID, "jane@example.com")).toEqual([
+      "+15551234568"
+    ]);
+  });
+
+  it("returns an empty list for a blank email and throws when the read fails", async () => {
+    const { client } = siblingDb([]);
+    expect(await fetchSiblingContactPhones(client, BIZ_ID, "   ")).toEqual([]);
+    const { client: failing } = siblingDb([], "contacts boom");
+    await expect(fetchSiblingContactPhones(failing, BIZ_ID, "jane@example.com")).rejects.toThrow(
+      "contacts boom"
+    );
+  });
+});
+
+describe("siblingPhonesForPlan", () => {
+  const REAL = "+15551234567";
+  const TYPO = "+15551234568";
+  const ALIAS = "+15551234569";
+  const EMAIL = "jane@example.com";
+  const ROWS = [
+    { customer_e164: REAL, alias_e164s: [ALIAS], email: EMAIL },
+    { customer_e164: TYPO, alias_e164s: [], email: EMAIL }
+  ];
+
+  function siblingPlan(runId: string, phone: string): RecoveryPlan {
+    return {
+      originalRunId: runId,
+      businessId: BIZ_ID,
+      flowId: FLOW_ID,
+      contact: { name: "Jane", phone, email: EMAIL },
+      step: { index: 1, type: "send_sms", preview: "send_sms #1" },
+      stepId: "s1"
+    };
+  }
+
+  function countingSiblingDb(
+    rows: Array<{ customer_e164?: string | null; alias_e164s?: string[] | null; email?: string | null }>
+  ): { client: SupabaseClient; reads: () => number } {
+    let reads = 0;
+    const { client } = stubDb({
+      query: (table) => {
+        if (table === "contacts") {
+          reads += 1;
+          return { data: rows, error: null };
+        }
+        return { data: [], error: null };
+      }
+    });
+    return { client, reads: () => reads };
+  }
+
+  it("two plans sharing an email see each other's number and never their own, in both orders", async () => {
+    for (const [first, second] of [
+      [REAL, TYPO],
+      [TYPO, REAL]
+    ] as const) {
+      const { client, reads } = countingSiblingDb(ROWS);
+      const cache = new Map<string, SiblingContactRow[]>();
+      const firstPhones = await siblingPhonesForPlan(
+        client,
+        BIZ_ID,
+        siblingPlan(RUN_A, first),
+        cache
+      );
+      const secondPhones = await siblingPhonesForPlan(
+        client,
+        BIZ_ID,
+        siblingPlan(RUN_B, second),
+        cache
+      );
+      // The corrected plan sees only the typo number, never its own phone
+      // or its own alias; the typo plan sees the real number and its alias.
+      expect(firstPhones.sort()).toEqual(first === REAL ? [TYPO] : [REAL, ALIAS]);
+      expect(secondPhones.sort()).toEqual(second === REAL ? [TYPO] : [REAL, ALIAS]);
+      // One shared sibling read for both plans, not one per plan.
+      expect(reads()).toBe(1);
+    }
+  });
+
+  it("excludes the plan's own number when it sits as an alias on another row", async () => {
+    const { client } = countingSiblingDb([
+      { customer_e164: "+15551234570", alias_e164s: [REAL], email: EMAIL },
+      { customer_e164: TYPO, alias_e164s: [], email: EMAIL }
+    ]);
+    const cache = new Map<string, SiblingContactRow[]>();
+    const phones = await siblingPhonesForPlan(client, BIZ_ID, siblingPlan(RUN_A, REAL), cache);
+    expect(phones.sort()).toEqual([TYPO]);
+  });
+
+  it("returns an empty list when the plan has no email, without reading", async () => {
+    const { client, reads } = countingSiblingDb(ROWS);
+    const cache = new Map<string, SiblingContactRow[]>();
+    const plan = siblingPlan(RUN_A, REAL);
+    plan.contact.email = "   ";
+    expect(await siblingPhonesForPlan(client, BIZ_ID, plan, cache)).toEqual([]);
+    expect(reads()).toBe(0);
+  });
+});
+
+describe("blindSourcesForPlans", () => {
+  const CONN_1 = "5d9f38d5-1111-4111-8111-111111111111";
+  const CONN_2 = "6e9f38d5-2222-4222-8222-222222222222";
+
+  function blindPlan(runId: string, index: number, type = "send_sms"): RecoveryPlan {
+    return {
+      originalRunId: runId,
+      businessId: BIZ_ID,
+      flowId: FLOW_ID,
+      contact: { name: "Jane", phone: "+15551234567", email: "jane@example.com" },
+      step: { index, type, preview: `${type} #${index}` },
+      stepId: `s${index}`
+    };
+  }
+
+  it("row 2: a text step after an already-recovered owner-mailbox email is blind", () => {
+    const blind = blindSourcesForPlans(
+      [blindPlan(RUN_A, 4)],
+      [{ index: 1, connectionId: CONN_1 }],
+      new Set(),
+      new Set([recoveryDedupeKey(RUN_A, 1)])
+    );
+    expect(blind.get(`${RUN_A}:4`)).toEqual([CONN_1]);
+  });
+
+  it("a text step after an owner-mailbox email the original run sent is blind", () => {
+    const blind = blindSourcesForPlans(
+      [blindPlan(RUN_A, 4)],
+      [{ index: 1, connectionId: CONN_1 }],
+      new Set([`${RUN_A}:1`]),
+      new Set()
+    );
+    expect(blind.get(`${RUN_A}:4`)).toEqual([CONN_1]);
+  });
+
+  it("a step is not blind when the earlier owner-mailbox email never sent", () => {
+    const blind = blindSourcesForPlans(
+      [blindPlan(RUN_A, 4)],
+      [{ index: 1, connectionId: CONN_1 }],
+      new Set(),
+      new Set()
+    );
+    expect(blind.has(`${RUN_A}:4`)).toBe(false);
+  });
+
+  it("a step is not blind when the earlier step is a text, not an owner-mailbox email", () => {
+    const blind = blindSourcesForPlans(
+      [blindPlan(RUN_A, 4)],
+      [],
+      new Set([`${RUN_A}:1`]),
+      new Set([recoveryDedupeKey(RUN_A, 1)])
+    );
+    expect(blind.has(`${RUN_A}:4`)).toBe(false);
+  });
+
+  it("the plan's own step type does not make it blind: only earlier owner emails count", () => {
+    const blind = blindSourcesForPlans(
+      [blindPlan(RUN_A, 1, "send_email")],
+      [{ index: 1, connectionId: CONN_1 }],
+      new Set(),
+      new Set()
+    );
+    expect(blind.has(`${RUN_A}:1`)).toBe(false);
+  });
+
+  it("collects both connections when two earlier owner emails sent", () => {
+    const blind = blindSourcesForPlans(
+      [blindPlan(RUN_A, 4)],
+      [
+        { index: 1, connectionId: CONN_1 },
+        { index: 2, connectionId: CONN_2 }
+      ],
+      new Set([`${RUN_A}:1`, `${RUN_A}:2`]),
+      new Set()
+    );
+    expect(blind.get(`${RUN_A}:4`)).toEqual([CONN_1, CONN_2]);
+  });
+});
+
 describe("resolveOwnerMailboxConnection", () => {
   const CONN_ID = "4c8f27c4-1111-4111-8111-111111111111";
   const rows = [
@@ -1875,5 +4096,150 @@ describe("email provider key parity (sender_identity vs connections)", () => {
       expect(nodeProviderFromKey(key)).toBe(denoProviderFromKey(key));
       expect(nodeIsEmailProviderConfigKey(key)).toBe(denoIsEmailProviderConfigKey(key));
     }
+  });
+});
+
+describe("refuseVpsBusiness", () => {
+  function vpsDb(mode: string | null | undefined, error?: string): { client: SupabaseClient } {
+    return stubDb({
+      query: (table) => {
+        if (table === "businesses") {
+          if (error) return { data: null, error: { message: error } };
+          if (mode === undefined) return { data: [], error: null };
+          return { data: [{ data_residency_mode: mode }], error: null };
+        }
+        return { data: [], error: null };
+      }
+    });
+  }
+
+  it("refuses a VPS business with a message naming the mode", async () => {
+    const { client } = vpsDb("vps");
+    const refusal = await refuseVpsBusiness(client, BIZ_ID);
+    expect(refusal).toContain("data_residency_mode = 'vps'");
+    expect(refusal).toContain(BIZ_ID);
+  });
+
+  it("returns null for a supabase business, an unset mode, and a missing row", async () => {
+    const { client: supabase } = vpsDb("supabase");
+    await expect(refuseVpsBusiness(supabase, BIZ_ID)).resolves.toBeNull();
+    const { client: unset } = vpsDb(null);
+    await expect(refuseVpsBusiness(unset, BIZ_ID)).resolves.toBeNull();
+    const { client: missing } = vpsDb(undefined);
+    await expect(refuseVpsBusiness(missing, BIZ_ID)).resolves.toBeNull();
+  });
+
+  it("throws when the business read fails, so the caller aborts instead of planning blind", async () => {
+    const { client } = vpsDb("vps", "business boom");
+    await expect(refuseVpsBusiness(client, BIZ_ID)).rejects.toThrow("business boom");
+  });
+});
+
+describe("main: VPS refusal before any read", () => {
+  const savedEnv = {
+    NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,
+    SUPABASE_URL: process.env.SUPABASE_URL,
+    SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY
+  };
+
+  beforeEach(() => {
+    // Fake keys only: setup-env.ts deletes the live ones, and the suite
+    // contract allows tests to fake keys in their own beforeEach.
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "https://fake.supabase.co";
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "fake-service-role-key";
+  });
+
+  afterEach(() => {
+    mockSupabaseClientHolder.client = null;
+    if (savedEnv.NEXT_PUBLIC_SUPABASE_URL === undefined) {
+      delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    } else {
+      process.env.NEXT_PUBLIC_SUPABASE_URL = savedEnv.NEXT_PUBLIC_SUPABASE_URL;
+    }
+    if (savedEnv.SUPABASE_URL === undefined) {
+      delete process.env.SUPABASE_URL;
+    } else {
+      process.env.SUPABASE_URL = savedEnv.SUPABASE_URL;
+    }
+    if (savedEnv.SUPABASE_SERVICE_ROLE_KEY === undefined) {
+      delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    } else {
+      process.env.SUPABASE_SERVICE_ROLE_KEY = savedEnv.SUPABASE_SERVICE_ROLE_KEY;
+    }
+  });
+
+  /**
+   * A bespoke stub chain: the shared FakeQuery has no .maybeSingle(), and
+   * main() reads ai_flows then businesses before anything else. The
+   * supabase-mode control throws on the Telnyx read to prove it happens.
+   */
+  function vpsClient(mode: string | null): { client: SupabaseClient; tables: string[] } {
+    const tables: string[] = [];
+    const chain = {
+      select: (_cols: string) => chain,
+      eq: (_col: string, _val: unknown) => chain,
+      maybeSingle: async () => {
+        const table = tables[tables.length - 1];
+        if (table === "ai_flows") {
+          return {
+            data: {
+              id: FLOW_ID,
+              business_id: BIZ_ID,
+              name: "Test flow",
+              enabled: true,
+              definition: { version: 1, trigger: { channel: "manual" }, steps: [] }
+            },
+            error: null
+          };
+        }
+        if (table === "businesses") {
+          return { data: { data_residency_mode: mode }, error: null };
+        }
+        if (table === "business_telnyx_settings") {
+          throw new Error("telnyx read reached");
+        }
+        return { data: null, error: null };
+      }
+    };
+    const client = {
+      from: (table: string) => {
+        tables.push(table);
+        return chain;
+      },
+      rpc: async () => ({ data: null, error: null })
+    };
+    return { client: client as unknown as SupabaseClient, tables };
+  }
+
+  it("refuses a VPS business with exit 2 after reading only ai_flows then businesses", async () => {
+    const { client, tables } = vpsClient("vps");
+    mockSupabaseClientHolder.client = client;
+    const code = await main([
+      "node",
+      "rerun-skipifbooked-skipped.ts",
+      "--flow-id",
+      FLOW_ID,
+      "--contact",
+      "+15551234567"
+    ]);
+    expect(code).toBe(2);
+    expect(tables).toEqual(["ai_flows", "businesses"]);
+  });
+
+  it("reads the Telnyx settings for a supabase business: the refusal is VPS-only", async () => {
+    const { client, tables } = vpsClient("supabase");
+    mockSupabaseClientHolder.client = client;
+    const code = await main([
+      "node",
+      "rerun-skipifbooked-skipped.ts",
+      "--flow-id",
+      FLOW_ID,
+      "--contact",
+      "+15551234567"
+    ]);
+    // The Telnyx read throws, so main() returns 1; the point is the read
+    // happened at all, which the VPS path never reaches.
+    expect(code).toBe(1);
+    expect(tables).toEqual(["ai_flows", "businesses", "business_telnyx_settings"]);
   });
 });

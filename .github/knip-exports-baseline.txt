@@ -243,10 +243,14 @@ src/lib/ai-flows/email-poll.ts :: EMAIL_POLL_PAGE_SIZE
 src/lib/ai-flows/email-poll.ts :: EMAIL_SEEN_RETENTION_MINUTES
 src/lib/ai-flows/email-poll.ts :: EmailThreadHistory
 src/lib/ai-flows/email-poll.ts :: fetchEmailThreadHistory
+src/lib/ai-flows/email-poll.ts :: gmailIcsText
 src/lib/ai-flows/email-poll.ts :: isOwnOutboundSender
 src/lib/ai-flows/email-poll.ts :: markGmailMessageHandled
 src/lib/ai-flows/email-poll.ts :: priorLogRowsAsThreadContext
 src/lib/ai-flows/email-poll.ts :: threadsWeHaveRepliedOn
+src/lib/ai-flows/invite-time.ts :: InviteStart
+src/lib/ai-flows/invite-time.ts :: formatInviteStartLocal
+src/lib/ai-flows/invite-time.ts :: parseInviteStart
 src/lib/ai-flows/lead-backlog.ts :: DEFAULT_BACKLOG_SOURCE
 src/lib/ai-flows/lead-backlog.ts :: DEFAULT_DRIP_INTERVAL_SECONDS
 src/lib/ai-flows/lead-backlog.ts :: LeadBacklogRowOutcome
@@ -867,6 +871,9 @@ src/lib/db/fleet-activity.ts :: FleetSmsInboundRow
 src/lib/db/fleet-activity.ts :: FleetSmsOutboundRow
 src/lib/db/fleet-activity.ts :: FleetSmsReplyRow
 src/lib/db/fleet-activity.ts :: buildFleetActivityFeed
+src/lib/db/hostinger-purchase-locks.ts :: releaseHostingerPurchaseLock
+src/lib/db/hostinger-purchase-locks.ts :: renewHostingerPurchaseLock
+src/lib/db/hostinger-purchase-locks.ts :: tryClaimHostingerPurchaseLock
 src/lib/db/integrations.ts :: IntegrationAuthType
 src/lib/db/integrations.ts :: IntegrationRow
 src/lib/db/integrations.ts :: IntegrationStatus
@@ -1312,6 +1319,7 @@ src/lib/meta/client.ts :: WhatsAppStockTemplateName
 src/lib/meta/client.ts :: flattenLeadFields
 src/lib/meta/client.ts :: getTokenUserId
 src/lib/meta/client.ts :: getUserName
+src/lib/meta/client.ts :: graphPathId
 src/lib/meta/token-health.ts :: META_TOKEN_ALERT_EVENT
 src/lib/meta/webhook.ts :: CommentPlatform
 src/lib/meta/webhook.ts :: FACEBOOK_COMMENT_FLOW_SOURCE
@@ -1334,6 +1342,9 @@ src/lib/microsoft/oauth.ts :: MicrosoftOAuthConfig
 src/lib/microsoft/oauth.ts :: buildMicrosoftAdminConsentUrl
 src/lib/microsoft/oauth.ts :: getMicrosoftOAuthConfig
 src/lib/microsoft/oauth.ts :: microsoftOAuthConfigured
+src/lib/net/outbound-fetch.ts :: LookupAddress
+src/lib/net/outbound-fetch.ts :: buildPinnedAgent
+src/lib/net/outbound-fetch.ts :: createPinnedLookup
 src/lib/notes/core.ts :: NOTE_AUTHOR_LABEL_MAX
 src/lib/notes/db.ts :: CONTACT_NOTES_LIST_LIMIT
 src/lib/notifications/dispatch.ts :: DispatchChannelResult
@@ -1771,6 +1782,7 @@ src/lib/website-ingest.ts :: WEBSITE_INGEST_SITEMAP_MAX_BYTES
 src/lib/website-ingest.ts :: WEBSITE_INGEST_SITEMAP_MAX_CHILDREN
 src/lib/website-ingest.ts :: WebsiteIngestFailure
 src/lib/website-ingest.ts :: WebsiteIngestSuccess
+src/lib/website-ingest.ts :: assertSafeHostname
 src/lib/website-ingest.ts :: extractReadableText
 src/lib/website-ingest.ts :: extractSameOriginLinks
 src/lib/website-ingest.ts :: humanizeFetchError
