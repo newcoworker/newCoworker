@@ -7,6 +7,7 @@
 import { currentDateTimeLine } from "./datetime-line.js";
 import {
   applyStandardLeadHeader,
+  INTAKE_OUTBOUND_SUMMARY_TITLE,
   isCoarsePostalAddress,
   isPlaceholderAddress,
   readLeadAddress
@@ -1513,20 +1514,12 @@ const INTAKE_STRUCTURAL_LINE_LABELS = [
 ] as const;
 
 /**
- * The outbound follow-up summary title, on its own line: the first thing
- * the owner sees. GSM-7 ASCII only, no emoji, no Unicode "bold" letters
- * (those flip the body to the 70-char UCS-2 alphabet and roughly double
- * segments on long owner summaries). The business name rides a later
- * line, never this one.
- */
-const INTAKE_OUTBOUND_SUMMARY_TITLE = "AI FOLLOW-UP CALL SUMMARY";
-
-/**
  * The known business-header wordings, after "BusinessName: ". The composer
  * writes exactly one of these two on an inbound alert, so the header line
  * is recognizable by what it says, wherever the runVars lines stamped it.
- * The outbound follow-up title is a line of its own (see
- * INTAKE_OUTBOUND_SUMMARY_TITLE) and is recognized by exact match below.
+ * The outbound follow-up title (INTAKE_OUTBOUND_SUMMARY_TITLE, imported
+ * from ./lead-alert-header.js) is a line of its own and is recognized by
+ * exact match below.
  */
 const INTAKE_BUSINESS_HEADER_WORDINGS = [
   "New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call.",

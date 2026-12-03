@@ -1193,9 +1193,11 @@ describe("composeIntakeLeadSms", () => {
       runVars: { lead_type: "seller" }
     });
     expect(text).toContain("Address: 72 Farnsworth Drive, Mesa AZ 85209");
-    // The standard header stamps "Lead type: Seller" at the top, so the
-    // inserted address lands right after it.
-    expect(text.split("\n")[1]).toBe("Address: 72 Farnsworth Drive, Mesa AZ 85209");
+    // The standard header stamps "Lead type: Seller" right after the
+    // caps title, so the inserted address lands right after it.
+    expect(text.split("\n")[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(text.split("\n")[1]).toBe("Lead type: Seller");
+    expect(text.split("\n")[2]).toBe("Address: 72 Farnsworth Drive, Mesa AZ 85209");
   });
 });
 
