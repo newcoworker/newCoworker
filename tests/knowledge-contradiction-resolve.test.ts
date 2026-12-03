@@ -1909,6 +1909,336 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
+  /**
+   * A policy:cancellation conflict whose only live rewrite is a
+   * memory fact. The stale sentence merely contains a day-tied time
+   * range; the confirmed sentence is a policy claim. Bugbot R8VE.
+   * The caller sets the stale sentence (with or without its trailing
+   * period) and the confirmed sentence; the stored excerpt is the
+   * sentence without its trailing period, as extraction stores it.
+   */
+  function memoryFactPolicyCancellationConflict(
+    staleSentence: string,
+    confirmedSentence: string
+  ): KnowledgeConflictRow {
+    const excerpt = staleSentence.replace(/\.$/, "");
+    return {
+      ...kypConflict(),
+      fact_key: "policy:cancellation",
+      fact_label: "cancellation policy",
+      kind: "policy",
+      values: [
+        {
+          displayValue: staleSentence,
+          displayValues: [staleSentence],
+          normalized: staleSentence,
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact cancellation_policy",
+              excerpt,
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "cancellation_policy",
+                subjectEntityId: "entity-1"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: confirmedSentence,
+          displayValues: [confirmedSentence],
+          normalized: confirmedSentence,
+          locations: [
+            {
+              source: "identity",
+              location: "identity.md",
+              excerpt: confirmedSentence,
+              ref: { kind: "identity" }
+            }
+          ]
+        }
+      ]
+    };
+  }
+
+  it("rewrites a policy memory fact whose excerpt merely contains a day-tied time range", async () => {
+    // Bugbot R8VE ("hours rewrite misfires on mixed excerpts"): the
+    // memory-fact path gates hours rewrite and stale checks on a fact
+    // re-extracted from the stored excerpt, so a policy sentence that
+    // merely contains a Saturday range is treated as hours. The
+    // day-tied check then says it is not stale, and confirm fails
+    // closed with "The fact changed since detection". On the parent
+    // head the conflict stays open and nothing is rewritten.
+    const factConflict = memoryFactPolicyCancellationConflict(
+      "Cancellations are accepted Saturday 9am-5pm.",
+      "Cancellations are accepted anytime."
+    );
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Policies", content: "Cancellations are accepted anytime." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "cancellation_policy",
+        object_value: "Cancellations are accepted Saturday 9am-5pm.",
+        object_entity_id: null,
+        source_text: "Cancellations are accepted Saturday 9am-5pm."
+      }
+    ];
+    const result = await resolveConflict(
+      BIZ,
+      "conflict-1",
+      "Cancellations are accepted anytime.",
+      ACTOR,
+      harness.deps
+    );
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Cancellations are accepted anytime.",
+      sourceText: "Cancellations are accepted anytime."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("Cancellations are accepted Saturday 9am-5pm.");
+    expect(factEdit?.after).toBe("Cancellations are accepted anytime.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites a policy memory fact whose sentence holds no time range", async () => {
+    // Bugbot R8VE control: the same policy confirm on a sentence with
+    // no day-tied range already rewrites cleanly. This stays as a
+    // regression guard.
+    const factConflict = memoryFactPolicyCancellationConflict(
+      "Cancellations are accepted within 24 hours.",
+      "Cancellations are accepted anytime."
+    );
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Policies", content: "Cancellations are accepted anytime." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "cancellation_policy",
+        object_value: "Cancellations are accepted within 24 hours.",
+        object_entity_id: null,
+        source_text: "Cancellations are accepted within 24 hours."
+      }
+    ];
+    const result = await resolveConflict(
+      BIZ,
+      "conflict-1",
+      "Cancellations are accepted anytime.",
+      ACTOR,
+      harness.deps
+    );
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Cancellations are accepted anytime.",
+      sourceText: "Cancellations are accepted anytime."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("Cancellations are accepted within 24 hours.");
+    expect(factEdit?.after).toBe("Cancellations are accepted anytime.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the stored period when the confirmed sentence has none", async () => {
+    // Bugbot R8VE terminator branch: the stored excerpt drops the
+    // sentence's trailing period, so a confirmed sentence without one
+    // must keep the stored period instead of doubling or dropping it.
+    // The excerpt still re-extracts as hours on the parent head, so
+    // this also fails closed there.
+    const factConflict = memoryFactPolicyCancellationConflict(
+      "Cancellations are accepted Saturday 9am-5pm.",
+      "Cancellations are accepted anytime"
+    );
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Policies", content: "Cancellations are accepted anytime" }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "cancellation_policy",
+        object_value: "Cancellations are accepted Saturday 9am-5pm.",
+        object_entity_id: null,
+        source_text: "Cancellations are accepted Saturday 9am-5pm."
+      }
+    ];
+    const result = await resolveConflict(
+      BIZ,
+      "conflict-1",
+      "Cancellations are accepted anytime",
+      ACTOR,
+      harness.deps
+    );
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Cancellations are accepted anytime.",
+      sourceText: "Cancellations are accepted anytime."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.after).toBe("Cancellations are accepted anytime.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites a policy memory fact whose stored sentence has no trailing period", async () => {
+    // Bugbot R8VE terminator branch: the stored sentence ends at the
+    // excerpt, so there is no source terminator to collapse and the
+    // confirmed sentence supplies the only period. The excerpt still
+    // re-extracts as hours on the parent head, so this also fails
+    // closed there.
+    const factConflict = memoryFactPolicyCancellationConflict(
+      "Cancellations are accepted Saturday 9am-5pm",
+      "Cancellations are accepted anytime."
+    );
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Policies", content: "Cancellations are accepted anytime." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "cancellation_policy",
+        object_value: "Cancellations are accepted Saturday 9am-5pm",
+        object_entity_id: null,
+        source_text: "Cancellations are accepted Saturday 9am-5pm"
+      }
+    ];
+    const result = await resolveConflict(
+      BIZ,
+      "conflict-1",
+      "Cancellations are accepted anytime.",
+      ACTOR,
+      harness.deps
+    );
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Cancellations are accepted anytime.",
+      sourceText: "Cancellations are accepted anytime."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.after).toBe("Cancellations are accepted anytime.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves an amenity range alone while rewriting the main hours in the other field", async () => {
+    // Bugbot R8VQ ("memory-fact hours miss amenity context"):
+    // detection scans object_value plus source_text as one document,
+    // so the pool range is skipped when the main hours live in the
+    // other field, but the memory-fact rewrite classifies each field
+    // alone and treats the amenity copy as plain hours. On the
+    // parent head confirm marks the conflict resolved and writes
+    // object_value "Pool 8am-6pm."
+    const factConflict = memoryFactPlainHoursConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Hours", content: "Open 8am-6pm." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Pool 9am-5pm.",
+        object_entity_id: null,
+        source_text: "Open 9am-5pm."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Pool 9am-5pm.",
+      sourceText: "Open 8am-6pm."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("Pool 9am-5pm.");
+    expect(factEdit?.after).toBe("Pool 9am-5pm.");
+    expect(factEdit?.sourceTextBefore).toBe("Open 9am-5pm.");
+    expect(factEdit?.sourceTextAfter).toBe("Open 8am-6pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites plain hours standing alone in a memory fact", async () => {
+    // Bugbot R8VQ control: a plain hours excerpt standing alone still
+    // rewrites to the confirmed value. This already holds; it stays
+    // as a regression guard.
+    const factConflict = memoryFactPlainHoursConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Hours", content: "Open 8am-6pm." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Open 9am-5pm.",
+        object_entity_id: null,
+        source_text: "Open 9am-5pm."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Open 8am-6pm.",
+      sourceText: "Open 8am-6pm."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("Open 9am-5pm.");
+    expect(factEdit?.after).toBe("Open 8am-6pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
   it("rewrites both copies of a stale phone in a memory fact", async () => {
     // Bugbot K-e0 ("Memory fact rewrite leaves stale copies"):
     // replaceFirstCollapsedExcerpt rewrites only the first raw
