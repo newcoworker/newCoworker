@@ -1869,6 +1869,46 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
+  it("leaves a range-only source text alone while rewriting the exact object value", async () => {
+    // Lupe R2ZK: the object value states the exact price, so it is
+    // rewritten, but the source text states only a range containing
+    // the stale digits. The exact-money rewrite cannot target it, so
+    // it is left alone rather than canned or rewritten, and the range
+    // is not a stale exact spelling, so the confirm still succeeds.
+    const factConflict = memoryFactPriceConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Pricing", content: "Our weekly rate is $150/week." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: "The weekly fee is $100/week.",
+        object_entity_id: null,
+        source_text: "Weekly fee of $50-$100/week."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "$150/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "The weekly fee is $150/week.",
+      sourceText: "Weekly fee of $50-$100/week."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.sourceTextBefore).toBe("Weekly fee of $50-$100/week.");
+    expect(factEdit?.sourceTextAfter).toBe("Weekly fee of $50-$100/week.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
   it("rewrites both copies of a stale phone in a memory fact", async () => {
     // Bugbot K-e0 ("Memory fact rewrite leaves stale copies"):
     // replaceFirstCollapsedExcerpt rewrites only the first raw

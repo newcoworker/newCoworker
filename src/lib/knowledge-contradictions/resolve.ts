@@ -1134,6 +1134,27 @@ function replacePlainHoursFactExcerpt(
 }
 
 /**
+ * Replace the stale price with `confirmedValue` only where it states
+ * an exact money spelling in a memory fact, through
+ * replaceExactMoneySpellings. A range, decimal, or thousands-separated
+ * amount that merely contains the stale digits is a different value,
+ * not a spelling of the stale price, so it is left alone. Returns
+ * null when no exact spelling is present, so the caller can leave
+ * the field alone instead of rewriting the wrong amount. Lupe R2ZK.
+ * The caller only passes a numeric price fact (fact.kind "price"
+ * with a numeric normalized), so there is no guard here to cover.
+ */
+function replaceExactMoneyFactExcerpt(
+  text: string,
+  factKey: string,
+  target: MoneyValue,
+  confirmedValue: string
+): string | null {
+  if (moneySpellings(text, factKey, target).length === 0) return null;
+  return replaceExactMoneySpellings(text, factKey, target, confirmedValue);
+}
+
+/**
  * Replace the occurrences of `excerpt` in `text` that state it for
  * `dayQualifier` with `replacement`, through
  * replaceExcerptInDaySentence. Returns null when the text holds no
@@ -1157,7 +1178,8 @@ function replaceDayQualifiedCollapsedExcerpt(
  * state the excerpt for that day are rewritten; without one every
  * raw spelling of the excerpt is rewritten, except a plain hours
  * fact, which rewrites only the occurrences stating plain hours
- * (Bugbot PBBg). Returns null when the field holds no occurrence
+ * (Bugbot PBBg), and a price fact, which rewrites only exact money
+ * spellings (Lupe R2ZK). Returns null when the field holds no occurrence
  * the rewrite can target.
  */
 function rewriteFactField(
@@ -1169,10 +1191,26 @@ function rewriteFactField(
   if (dayQualifier) {
     return replaceDayQualifiedCollapsedExcerpt(text, location.excerpt, dayQualifier, confirmedValue);
   }
+  const fact = excerptFact(location);
+  // Lupe R2ZK: a price fact rewrites only exact money spellings; a
+  // range, decimal, or thousands-separated amount that merely
+  // contains the stale digits is never rewritten as the stale price.
+  if (fact?.kind === "price" && typeof fact.normalized === "number") {
+    return replaceExactMoneyFactExcerpt(
+      text,
+      fact.factKey,
+      {
+        normalized: fact.normalized,
+        rangeHigh: fact.rangeHigh,
+        unit: fact.unit
+      } satisfies MoneyValue,
+      confirmedValue
+    );
+  }
   // Bugbot PBBg: a plain hours fact rewrites only the occurrences
   // stating plain hours; a day-tied copy is never rewritten as plain
   // hours, and a skipped range is never rewritten either.
-  if (excerptFact(location)?.kind === "hours") {
+  if (fact?.kind === "hours") {
     return replacePlainHoursFactExcerpt(text, location.excerpt, confirmedValue);
   }
   return replaceAllCollapsedExcerpts(text, location.excerpt, confirmedValue);
@@ -1186,7 +1224,11 @@ function rewriteFactField(
  * hours fact, whose stale spellings are only the occurrences
  * stating plain hours (Bugbot PBBg): a day-tied copy is not a stale
  * spelling for the plain hours, so a row holding the excerpt only
- * for a day is not the row to rewrite.
+ * for a day is not the row to rewrite; and a price fact, whose stale
+ * spellings are only the exact money spellings of the stale value
+ * (Lupe R2ZK): a range, decimal, or thousands-separated amount that
+ * merely contains the stale digits is not a stale spelling, so a row
+ * holding the excerpt only inside one is not the row to rewrite.
  */
 function holdsStaleExcerpt(
   text: string,
@@ -1197,7 +1239,11 @@ function holdsStaleExcerpt(
   if (dayQualifier) {
     return staleSpellingsIn(text, location, confirmedValue, undefined, dayQualifier).length > 0;
   }
-  if (excerptFact(location)?.kind === "hours") {
+  const fact = excerptFact(location);
+  if (fact?.kind === "hours") {
+    return staleSpellingsIn(text, location, confirmedValue, undefined, null).length > 0;
+  }
+  if (fact?.kind === "price" && typeof fact.normalized === "number") {
     return staleSpellingsIn(text, location, confirmedValue, undefined, null).length > 0;
   }
   return holdsCollapsedExcerpt(text, location.excerpt);
@@ -1212,7 +1258,11 @@ function holdsStaleExcerpt(
  * address excerpt. A plain hours fact is the exception (Bugbot
  * PBBg): after the rewrite only an undayed copy still counts as
  * stale, because a day-tied copy is a different fact's hours, not
- * a leftover of the plain hours.
+ * a leftover of the plain hours. A price fact is the same (Lupe
+ * R2ZK): after the rewrite only an exact money spelling of the
+ * stale value still counts as stale, because a range, decimal, or
+ * thousands-separated amount that merely contains the stale digits
+ * is a different value, not a leftover of the stale price.
  */
 function holdsStaleExcerptAfterRewrite(
   text: string,
@@ -1223,7 +1273,11 @@ function holdsStaleExcerptAfterRewrite(
   if (dayQualifier) {
     return hasStaleSpelling(text, location, confirmedValue, undefined, dayQualifier);
   }
-  if (excerptFact(location)?.kind === "hours") {
+  const fact = excerptFact(location);
+  if (fact?.kind === "hours") {
+    return hasStaleSpelling(text, location, confirmedValue, undefined, null);
+  }
+  if (fact?.kind === "price" && typeof fact.normalized === "number") {
     return hasStaleSpelling(text, location, confirmedValue, undefined, null);
   }
   return collapsedExcerptSpans(text, location.excerpt).length > 0;
