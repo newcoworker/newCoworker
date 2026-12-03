@@ -2,14 +2,24 @@
  * Owner-facing management for the business's DIRECT Meta (Facebook) Lead
  * Ads connection (mirrors /api/integrations/calendly).
  *
- *   GET    ?businessId=…      → connection state (masked) + the Page picker
- *                               options while the connection is pending
- *   POST   {businessId, pageId} → finish setup: store the page token,
- *                               subscribe the Page to leadgen, activate
- *   PATCH  {businessId, isActive} → soft-disable / re-enable
- *   PATCH  {businessId, datasetId} → set/clear the Conversions API dataset
- *   PATCH  {businessId, dmAutoReply} → AI replies to Messenger and Instagram DMs
- *   DELETE {businessId}       → best-effort unsubscribe, then remove
+ *   GET    ?businessId=…[&connectionId=…] → connection state (masked) +
+ *                               the Page picker options while the
+ *                               connection is pending, plus a `connections`
+ *                               array (all public rows) for the UI
+ *   POST   {businessId, pageId[, connectionId]} → finish setup: store the
+ *                               page token, subscribe the Page to leadgen,
+ *                               activate
+ *   PATCH  {businessId, isActive[, connectionId]} → soft-disable / re-enable
+ *   PATCH  {businessId, datasetId[, connectionId]} → set/clear the
+ *                               Conversions API dataset
+ *   PATCH  {businessId, dmAutoReply[, connectionId]} → AI replies to
+ *                               Messenger and Instagram DMs
+ *   DELETE {businessId[, connectionId]} → best-effort unsubscribe, then
+ *                               remove
+ *
+ * A connectionId names one row; missing means the business's first row
+ * (the primary connection). A connectionId from another business answers
+ * NOT_FOUND and reveals nothing about that row.
  *
  * Auth mirrors the other integration routes: owner/manager session with
  * `manage_settings` on the business (admins bypass).
@@ -20,12 +30,19 @@ import { errorResponse, handleRouteError, successResponse } from "@/lib/api-resp
 import {
   activateMetaConnection,
   deleteMetaConnection,
+  deleteMetaConnectionById,
   getMetaConnection,
+  getMetaConnectionById,
   getMetaPageClaim,
   getPublicMetaConnection,
+  getPublicMetaConnectionById,
+  listPublicMetaConnections,
   setMetaConnectionActive,
+  setMetaConnectionActiveById,
   setMetaConnectionDataset,
-  setMetaConnectionDmAutoReply
+  setMetaConnectionDatasetById,
+  setMetaConnectionDmAutoReply,
+  setMetaConnectionDmAutoReplyById
 } from "@/lib/db/meta-connections";
 import {
   getLinkedInstagramAccount,
@@ -37,9 +54,12 @@ import { logger } from "@/lib/logger";
 
 const businessIdSchema = z.string().uuid();
 
+const connectionIdSchema = z.string().uuid().optional();
+
 const selectPageSchema = z.object({
   businessId: z.string().uuid(),
-  pageId: z.string().min(1).max(64)
+  pageId: z.string().min(1).max(64),
+  connectionId: connectionIdSchema
 });
 
 /**
@@ -55,7 +75,8 @@ const patchSchema = z
     // Meta dataset (pixel) ids are numeric strings; reject anything else
     // rather than storing a value every upload would 400 on.
     datasetId: z.union([z.string().regex(/^\d{1,32}$/), z.literal("")]).optional(),
-    dmAutoReply: z.boolean().optional()
+    dmAutoReply: z.boolean().optional(),
+    connectionId: connectionIdSchema
   })
   .refine((b) => {
     const intents = [b.isActive, b.datasetId, b.dmAutoReply].filter((v) => v !== undefined);
@@ -71,6 +92,30 @@ async function authorize(businessId: string) {
   return user;
 }
 
+/**
+ * The connection the caller is acting on, dashboard-masked. A connectionId
+ * names one row; it must belong to this business, otherwise the answer is
+ * null and the caller 404s without revealing anything about the row.
+ * Without a connectionId the business's first row (the primary connection)
+ * is the target.
+ */
+async function resolvePublicConnection(businessId: string, connectionId?: string) {
+  if (connectionId) {
+    const row = await getPublicMetaConnectionById(connectionId);
+    return row && row.business_id === businessId ? row : null;
+  }
+  return getPublicMetaConnection(businessId);
+}
+
+/** Same as resolvePublicConnection, with the tokens decrypted. */
+async function resolveDecryptedConnection(businessId: string, connectionId?: string) {
+  if (connectionId) {
+    const row = await getMetaConnectionById(connectionId);
+    return row && row.business_id === businessId ? row : null;
+  }
+  return getMetaConnection(businessId);
+}
+
 export async function GET(request: Request) {
   try {
     const url = new URL(request.url);
@@ -78,16 +123,31 @@ export async function GET(request: Request) {
     if (!parsed.success) {
       return errorResponse("VALIDATION_ERROR", "businessId is required");
     }
+    const connectionIdParam = url.searchParams.get("connectionId");
+    let connectionId: string | undefined;
+    if (connectionIdParam !== null) {
+      const idParsed = z.string().uuid().safeParse(connectionIdParam);
+      if (!idParsed.success) {
+        return errorResponse("VALIDATION_ERROR", "connectionId must be a uuid");
+      }
+      connectionId = idParsed.data;
+    }
     const user = await authorize(parsed.data);
     if (!user) return errorResponse("UNAUTHORIZED", "Authentication required");
 
-    const connection = await getPublicMetaConnection(parsed.data);
+    const connection = await resolvePublicConnection(parsed.data, connectionId);
+    if (connectionId && !connection) {
+      return errorResponse("NOT_FOUND", "No Meta connection");
+    }
+
+    // Every public row, so the UI can list the business's Pages.
+    const connections = await listPublicMetaConnections(parsed.data);
 
     // While pending, surface the Page options (ids + names only, the page
     // tokens stay server-side until one is chosen).
     let pages: Array<{ id: string; name: string }> = [];
     if (connection?.status === "pending") {
-      const decrypted = await getMetaConnection(parsed.data);
+      const decrypted = await resolveDecryptedConnection(parsed.data, connectionId);
       if (decrypted?.userToken) {
         try {
           pages = (await listManagedPages(decrypted.userToken)).map((p) => ({
@@ -103,7 +163,7 @@ export async function GET(request: Request) {
       }
     }
 
-    return successResponse({ connection, pages });
+    return successResponse({ connection, connections, pages });
   } catch (err) {
     return handleRouteError(err);
   }
@@ -115,7 +175,13 @@ export async function POST(request: Request) {
     const user = await authorize(body.businessId);
     if (!user) return errorResponse("UNAUTHORIZED", "Authentication required");
 
-    const connection = await getMetaConnection(body.businessId);
+    const connection = await resolveDecryptedConnection(
+      body.businessId,
+      body.connectionId
+    );
+    if (body.connectionId && !connection) {
+      return errorResponse("NOT_FOUND", "No Meta connection");
+    }
     if (!connection?.userToken) {
       return errorResponse(
         "NOT_FOUND",
@@ -177,7 +243,8 @@ export async function POST(request: Request) {
         pageToken: page.accessToken,
         instagramAccountId: instagram?.id ?? null,
         instagramUsername: instagram?.username ?? null,
-        datasetId
+        datasetId,
+        connectionId: body.connectionId
       });
     } catch (err) {
       // Roll the Meta side back (best-effort) so a failed activation never
@@ -203,14 +270,19 @@ export async function PATCH(request: Request) {
     const body = patchSchema.parse(await request.json());
     const user = await authorize(body.businessId);
     if (!user) return errorResponse("UNAUTHORIZED", "Authentication required");
-    const existing = await getPublicMetaConnection(body.businessId);
+    const existing = await resolvePublicConnection(body.businessId, body.connectionId);
     if (!existing) return errorResponse("NOT_FOUND", "No Meta connection");
 
     if (body.datasetId !== undefined) {
-      const row = await setMetaConnectionDataset(
-        body.businessId,
-        body.datasetId === "" ? null : body.datasetId
-      );
+      const row = body.connectionId
+        ? await setMetaConnectionDatasetById(
+            body.connectionId,
+            body.datasetId === "" ? null : body.datasetId
+          )
+        : await setMetaConnectionDataset(
+            body.businessId,
+            body.datasetId === "" ? null : body.datasetId
+          );
       if (!row) {
         return errorResponse(
           "VALIDATION_ERROR",
@@ -221,11 +293,15 @@ export async function PATCH(request: Request) {
     }
 
     if (body.dmAutoReply !== undefined) {
-      const row = await setMetaConnectionDmAutoReply(body.businessId, body.dmAutoReply);
+      const row = body.connectionId
+        ? await setMetaConnectionDmAutoReplyById(body.connectionId, body.dmAutoReply)
+        : await setMetaConnectionDmAutoReply(body.businessId, body.dmAutoReply);
       return successResponse(row);
     }
 
-    const row = await setMetaConnectionActive(body.businessId, body.isActive!);
+    const row = body.connectionId
+      ? await setMetaConnectionActiveById(body.connectionId, body.isActive!)
+      : await setMetaConnectionActive(body.businessId, body.isActive!);
     return successResponse(row);
   } catch (err) {
     return handleRouteError(err);
@@ -235,19 +311,29 @@ export async function PATCH(request: Request) {
 export async function DELETE(request: Request) {
   try {
     const body = z
-      .object({ businessId: z.string().uuid() })
+      .object({ businessId: z.string().uuid(), connectionId: connectionIdSchema })
       .parse(await request.json());
     const user = await authorize(body.businessId);
     if (!user) return errorResponse("UNAUTHORIZED", "Authentication required");
 
     // Best-effort: stop Meta deliveries for the page before dropping the
     // row (unsubscribePage never throws).
-    const connection = await getMetaConnection(body.businessId);
+    const connection = await resolveDecryptedConnection(
+      body.businessId,
+      body.connectionId
+    );
+    if (body.connectionId && !connection) {
+      return errorResponse("NOT_FOUND", "No Meta connection");
+    }
     if (connection?.page_id && connection.pageToken) {
       await unsubscribePage(connection.page_id, connection.pageToken);
     }
 
-    await deleteMetaConnection(body.businessId);
+    if (body.connectionId) {
+      await deleteMetaConnectionById(body.connectionId);
+    } else {
+      await deleteMetaConnection(body.businessId);
+    }
     return successResponse({ deleted: true });
   } catch (err) {
     return handleRouteError(err);

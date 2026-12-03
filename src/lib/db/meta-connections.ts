@@ -134,7 +134,37 @@ export function toPublicMetaConnection(
   };
 }
 
-/** The business's connection with tokens decrypted, or null. */
+/**
+ * The business's FIRST connection row (oldest created_at, then id): the
+ * primary connection for legacy callers while a business has exactly one
+ * row, and the row the business-keyed writers target once a business holds
+ * several. Null when the business has no row. `label` names the caller in
+ * the thrown error.
+ */
+async function readFirstConnectionRow(
+  businessId: string,
+  db: SupabaseClient,
+  label: string
+): Promise<{ id: string; status: MetaConnectionStatus } | null> {
+  const { data, error } = await db
+    .from("meta_connections")
+    .select("id,status")
+    .eq("business_id", businessId)
+    .order("created_at", { ascending: true })
+    .order("id", { ascending: true })
+    .limit(1);
+  if (error) throw new Error(`${label}: ${error.message}`);
+  const row = (data ?? [])[0] as { id: string; status: MetaConnectionStatus } | undefined;
+  return row ?? null;
+}
+
+/**
+ * The business's connection with tokens decrypted, or null.
+ *
+ * Returns the FIRST row (oldest created_at, then id), never maybeSingle:
+ * with two rows for a business maybeSingle would throw. "First" is the
+ * primary connection for legacy callers.
+ */
 export async function getMetaConnection(
   businessId: string,
   client?: SupabaseClient
@@ -144,13 +174,21 @@ export async function getMetaConnection(
     .from("meta_connections")
     .select(ALL_COLUMNS)
     .eq("business_id", businessId)
-    .maybeSingle();
+    .order("created_at", { ascending: true })
+    .order("id", { ascending: true })
+    .limit(1);
   if (error) throw new Error(`getMetaConnection: ${error.message}`);
-  if (!data) return null;
-  return toDecryptedRow(data as unknown as StoredMetaConnectionRow);
+  const row = (data ?? [])[0] as unknown as StoredMetaConnectionRow | undefined;
+  if (!row) return null;
+  return toDecryptedRow(row);
 }
 
-/** Dashboard listing shape (no decrypt, masked). Null when not connected. */
+/**
+ * Dashboard listing shape (no decrypt, masked). Null when not connected.
+ *
+ * Returns the FIRST row (oldest created_at, then id), never maybeSingle:
+ * the primary connection for legacy callers.
+ */
 export async function getPublicMetaConnection(
   businessId: string,
   client?: SupabaseClient
@@ -160,8 +198,75 @@ export async function getPublicMetaConnection(
     .from("meta_connections")
     .select(ALL_COLUMNS)
     .eq("business_id", businessId)
-    .maybeSingle();
+    .order("created_at", { ascending: true })
+    .order("id", { ascending: true })
+    .limit(1);
   if (error) throw new Error(`getPublicMetaConnection: ${error.message}`);
+  const row = (data ?? [])[0] as unknown as StoredMetaConnectionRow | undefined;
+  if (!row) return null;
+  return toPublicMetaConnection(row);
+}
+
+/** Every connection row for a business, oldest first, tokens decrypted. */
+export async function listMetaConnections(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<MetaConnectionRow[]> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("meta_connections")
+    .select(ALL_COLUMNS)
+    .eq("business_id", businessId)
+    .order("created_at", { ascending: true })
+    .order("id", { ascending: true });
+  if (error) throw new Error(`listMetaConnections: ${error.message}`);
+  return ((data ?? []) as unknown as StoredMetaConnectionRow[]).map(toDecryptedRow);
+}
+
+/** Every connection row for a business, oldest first, dashboard-masked. */
+export async function listPublicMetaConnections(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<PublicMetaConnectionRow[]> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("meta_connections")
+    .select(ALL_COLUMNS)
+    .eq("business_id", businessId)
+    .order("created_at", { ascending: true })
+    .order("id", { ascending: true });
+  if (error) throw new Error(`listPublicMetaConnections: ${error.message}`);
+  return ((data ?? []) as unknown as StoredMetaConnectionRow[]).map(toPublicMetaConnection);
+}
+
+/** One connection row by id, tokens decrypted, or null. */
+export async function getMetaConnectionById(
+  connectionId: string,
+  client?: SupabaseClient
+): Promise<MetaConnectionRow | null> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("meta_connections")
+    .select(ALL_COLUMNS)
+    .eq("id", connectionId)
+    .maybeSingle();
+  if (error) throw new Error(`getMetaConnectionById: ${error.message}`);
+  if (!data) return null;
+  return toDecryptedRow(data as unknown as StoredMetaConnectionRow);
+}
+
+/** One connection row by id, dashboard-masked, or null. */
+export async function getPublicMetaConnectionById(
+  connectionId: string,
+  client?: SupabaseClient
+): Promise<PublicMetaConnectionRow | null> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("meta_connections")
+    .select(ALL_COLUMNS)
+    .eq("id", connectionId)
+    .maybeSingle();
+  if (error) throw new Error(`getPublicMetaConnectionById: ${error.message}`);
   if (!data) return null;
   return toPublicMetaConnection(data as unknown as StoredMetaConnectionRow);
 }
@@ -277,6 +382,8 @@ export async function savePendingMetaConnection(
     accountName: string | null;
     /** ASID from /me; see meta_user_id on the row type. */
     metaUserId?: string | null;
+    /** Target this row instead of the business's first one. */
+    connectionId?: string;
   },
   client?: SupabaseClient
 ): Promise<PublicMetaConnectionRow> {
@@ -286,12 +393,6 @@ export async function savePendingMetaConnection(
   }
 
   const db = client ?? (await createSupabaseServiceClient());
-  const { data: existing, error: readError } = await db
-    .from("meta_connections")
-    .select("id")
-    .eq("business_id", input.businessId)
-    .maybeSingle();
-  if (readError) throw new Error(`savePendingMetaConnection: ${readError.message}`);
 
   const fields = {
     status: "pending" as const,
@@ -312,6 +413,27 @@ export async function savePendingMetaConnection(
     ...clearedReauthFields(new Date().toISOString())
   };
 
+  if (input.connectionId) {
+    // The caller named the row: reset it, scoped to this business so a
+    // connectionId from another tenant matches nothing and fails instead
+    // of resetting a row that is not theirs.
+    const { data, error } = await db
+      .from("meta_connections")
+      .update({ ...fields, updated_at: new Date().toISOString() })
+      .eq("id", input.connectionId)
+      .eq("business_id", input.businessId)
+      .select(ALL_COLUMNS)
+      .single();
+    if (error) throw new Error(`savePendingMetaConnection: ${error.message}`);
+    return toPublicMetaConnection(data as unknown as StoredMetaConnectionRow);
+  }
+
+  const existing = await readFirstConnectionRow(
+    input.businessId,
+    db,
+    "savePendingMetaConnection"
+  );
+
   if (!existing) {
     const { data, error } = await db
       .from("meta_connections")
@@ -322,10 +444,13 @@ export async function savePendingMetaConnection(
     return toPublicMetaConnection(data as unknown as StoredMetaConnectionRow);
   }
 
+  // The reset targets the business's FIRST row by id, never every row the
+  // business holds: a second row must keep its own tokens. The business_id
+  // filter belongs to the first-row read, not the update.
   const { data, error } = await db
     .from("meta_connections")
     .update({ ...fields, updated_at: new Date().toISOString() })
-    .eq("business_id", input.businessId)
+    .eq("id", existing.id)
     .select(ALL_COLUMNS)
     .single();
   if (error) throw new Error(`savePendingMetaConnection: ${error.message}`);
@@ -351,6 +476,8 @@ export async function activateMetaConnection(
     instagramUsername?: string | null;
     /** Conversions API dataset id, when discoverable (post-App-Review). */
     datasetId?: string | null;
+    /** Target this row instead of the business's first one. */
+    connectionId?: string;
   },
   client?: SupabaseClient
 ): Promise<PublicMetaConnectionRow> {
@@ -360,23 +487,50 @@ export async function activateMetaConnection(
   }
 
   const db = client ?? (await createSupabaseServiceClient());
+  const patch = {
+    status: "active" as const,
+    user_token_encrypted: null,
+    page_id: input.pageId,
+    page_name: input.pageName,
+    page_token_encrypted: encryptIntegrationSecret(token),
+    instagram_account_id: input.instagramAccountId ?? null,
+    instagram_username: input.instagramUsername ?? null,
+    dataset_id: input.datasetId ?? null,
+    token_invalid_at: null,
+    ...clearedReauthFields(new Date().toISOString()),
+    is_active: true,
+    updated_at: new Date().toISOString()
+  };
+
+  if (input.connectionId) {
+    // The caller named the row: still guarded on pending, and scoped to
+    // this business so a connectionId from another tenant matches nothing.
+    const { data, error } = await db
+      .from("meta_connections")
+      .update(patch)
+      .eq("business_id", input.businessId)
+      .eq("id", input.connectionId)
+      .eq("status", "pending")
+      .select(ALL_COLUMNS)
+      .single();
+    if (error) throw new Error(`activateMetaConnection: ${error.message}`);
+    return toPublicMetaConnection(data as unknown as StoredMetaConnectionRow);
+  }
+
+  // The activation targets the business's FIRST row by id. The business_id
+  // filter belongs to the first-row read, not the update.
+  const first = await readFirstConnectionRow(
+    input.businessId,
+    db,
+    "activateMetaConnection"
+  );
+  if (!first) {
+    throw new Error("activateMetaConnection: no Meta connection row for this business");
+  }
   const { data, error } = await db
     .from("meta_connections")
-    .update({
-      status: "active",
-      user_token_encrypted: null,
-      page_id: input.pageId,
-      page_name: input.pageName,
-      page_token_encrypted: encryptIntegrationSecret(token),
-      instagram_account_id: input.instagramAccountId ?? null,
-      instagram_username: input.instagramUsername ?? null,
-      dataset_id: input.datasetId ?? null,
-      token_invalid_at: null,
-      ...clearedReauthFields(new Date().toISOString()),
-      is_active: true,
-      updated_at: new Date().toISOString()
-    })
-    .eq("business_id", input.businessId)
+    .update(patch)
+    .eq("id", first.id)
     .eq("status", "pending")
     .select(ALL_COLUMNS)
     .single();
@@ -402,14 +556,27 @@ export async function setMetaConnectionDataset(
   client?: SupabaseClient
 ): Promise<PublicMetaConnectionRow | null> {
   const db = client ?? (await createSupabaseServiceClient());
+  // Delegates to the first row by id, still guarded on active.
+  const first = await readFirstConnectionRow(businessId, db, "setMetaConnectionDataset");
+  if (!first || first.status !== "active") return null;
+  return setMetaConnectionDatasetById(first.id, datasetId, db);
+}
+
+/** Set (or clear) the Conversions API dataset id on one named row. */
+export async function setMetaConnectionDatasetById(
+  connectionId: string,
+  datasetId: string | null,
+  client?: SupabaseClient
+): Promise<PublicMetaConnectionRow | null> {
+  const db = client ?? (await createSupabaseServiceClient());
   const { data, error } = await db
     .from("meta_connections")
     .update({ dataset_id: datasetId, updated_at: new Date().toISOString() })
-    .eq("business_id", businessId)
+    .eq("id", connectionId)
     .eq("status", "active")
     .select(ALL_COLUMNS)
     .maybeSingle();
-  if (error) throw new Error(`setMetaConnectionDataset: ${error.message}`);
+  if (error) throw new Error(`setMetaConnectionDatasetById: ${error.message}`);
   return data ? toPublicMetaConnection(data as unknown as StoredMetaConnectionRow) : null;
 }
 
@@ -509,18 +676,35 @@ export async function setMetaTokenInvalid(
   client?: SupabaseClient
 ): Promise<boolean> {
   const db = client ?? (await createSupabaseServiceClient());
+  // Delegates to the first row by id.
+  const first = await readFirstConnectionRow(businessId, db, "setMetaTokenInvalid");
+  if (!first) return false;
+  return setMetaTokenInvalidById(first.id, invalid, db);
+}
+
+/**
+ * Flag or clear one named connection's dead-token state. Same idempotent
+ * rules as setMetaTokenInvalid: stamping only lands on a connection that
+ * is not already flagged, clearing is unconditional.
+ */
+export async function setMetaTokenInvalidById(
+  connectionId: string,
+  invalid: boolean,
+  client?: SupabaseClient
+): Promise<boolean> {
+  const db = client ?? (await createSupabaseServiceClient());
   const query = db
     .from("meta_connections")
     .update({
       token_invalid_at: invalid ? new Date().toISOString() : null,
       updated_at: new Date().toISOString()
     })
-    .eq("business_id", businessId);
+    .eq("id", connectionId);
   // Only stamp a connection that is not already flagged, so a fleet of
-  // failing calls cannot keep moving the timestamp forward and re-arming the
-  // alert. Clearing is unconditional.
+  // failing calls cannot keep moving the timestamp forward and re-arming
+  // the alert. Clearing is unconditional.
   const { data, error } = await (invalid ? query.is("token_invalid_at", null) : query).select("id");
-  if (error) throw new Error(`setMetaTokenInvalid: ${error.message}`);
+  if (error) throw new Error(`setMetaTokenInvalidById: ${error.message}`);
   return Array.isArray(data) && data.length > 0;
 }
 
@@ -536,13 +720,32 @@ export async function setMetaConnectionDmAutoReply(
   client?: SupabaseClient
 ): Promise<PublicMetaConnectionRow> {
   const db = client ?? (await createSupabaseServiceClient());
+  // Delegates to the first row by id.
+  const first = await readFirstConnectionRow(
+    businessId,
+    db,
+    "setMetaConnectionDmAutoReply"
+  );
+  if (!first) {
+    throw new Error("setMetaConnectionDmAutoReply: no Meta connection row for this business");
+  }
+  return setMetaConnectionDmAutoReplyById(first.id, enabled, db);
+}
+
+/** Turn AI replies to Messenger and Instagram DMs on or off on one named row. */
+export async function setMetaConnectionDmAutoReplyById(
+  connectionId: string,
+  enabled: boolean,
+  client?: SupabaseClient
+): Promise<PublicMetaConnectionRow> {
+  const db = client ?? (await createSupabaseServiceClient());
   const { data, error } = await db
     .from("meta_connections")
     .update({ dm_auto_reply_enabled: enabled, updated_at: new Date().toISOString() })
-    .eq("business_id", businessId)
+    .eq("id", connectionId)
     .select(ALL_COLUMNS)
     .single();
-  if (error) throw new Error(`setMetaConnectionDmAutoReply: ${error.message}`);
+  if (error) throw new Error(`setMetaConnectionDmAutoReplyById: ${error.message}`);
   return toPublicMetaConnection(data as unknown as StoredMetaConnectionRow);
 }
 
@@ -553,13 +756,28 @@ export async function setMetaConnectionActive(
   client?: SupabaseClient
 ): Promise<PublicMetaConnectionRow> {
   const db = client ?? (await createSupabaseServiceClient());
+  // Delegates to the first row by id.
+  const first = await readFirstConnectionRow(businessId, db, "setMetaConnectionActive");
+  if (!first) {
+    throw new Error("setMetaConnectionActive: no Meta connection row for this business");
+  }
+  return setMetaConnectionActiveById(first.id, isActive, db);
+}
+
+/** Soft-disable / re-enable one named row. */
+export async function setMetaConnectionActiveById(
+  connectionId: string,
+  isActive: boolean,
+  client?: SupabaseClient
+): Promise<PublicMetaConnectionRow> {
+  const db = client ?? (await createSupabaseServiceClient());
   const { data, error } = await db
     .from("meta_connections")
     .update({ is_active: isActive, updated_at: new Date().toISOString() })
-    .eq("business_id", businessId)
+    .eq("id", connectionId)
     .select(ALL_COLUMNS)
     .single();
-  if (error) throw new Error(`setMetaConnectionActive: ${error.message}`);
+  if (error) throw new Error(`setMetaConnectionActiveById: ${error.message}`);
   return toPublicMetaConnection(data as unknown as StoredMetaConnectionRow);
 }
 

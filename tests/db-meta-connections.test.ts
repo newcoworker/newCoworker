@@ -218,6 +218,10 @@ describe("listPublicMetaConnections", () => {
     expect(
       await listPublicMetaConnections(BIZ, makeDb(chain({ data: [], error: null })))
     ).toEqual([]);
+    // A read that returns no data at all is an empty list, not a crash.
+    expect(
+      await listPublicMetaConnections(BIZ, makeDb(chain({ data: null, error: null })))
+    ).toEqual([]);
     await expect(
       listPublicMetaConnections(
         BIZ,
@@ -277,6 +281,11 @@ describe("getPublicMetaConnection", () => {
 
     const c2 = chain({ data: [], error: null });
     expect(await getPublicMetaConnection(BIZ, makeDb(c2))).toBeNull();
+
+    // A read that returns no data at all (not even an empty array) is also
+    // null, not a crash on the first-row lookup.
+    const c2b = chain({ data: null, error: null });
+    expect(await getPublicMetaConnection(BIZ, makeDb(c2b))).toBeNull();
 
     const c3 = chain({ data: null, error: { message: "err" } });
     await expect(getPublicMetaConnection(BIZ, makeDb(c3))).rejects.toThrow(/err/);
@@ -439,6 +448,17 @@ describe("savePendingMetaConnection", () => {
     expect(inserted.page_token_encrypted).toBeNull();
     expect(inserted.account_name).toBe("Brian Lane");
     expect(inserted.is_active).toBe(true);
+
+    // A first-row read that returns no data at all still inserts, it does
+    // not crash the nullish lookup.
+    const cNull = chain({ data: null, error: null });
+    cNull.single.mockResolvedValue({ data: PENDING, error: null });
+    const pubNull = await savePendingMetaConnection(
+      { businessId: BIZ, userToken: "tok", accountName: null },
+      makeDb(cNull)
+    );
+    expect(pubNull.status).toBe("pending");
+    expect(cNull.insert).toHaveBeenCalled();
   });
 
   it("surfaces an insert error", async () => {
@@ -624,6 +644,23 @@ describe("activateMetaConnection", () => {
     const patch = c.update.mock.calls[0][0] as Record<string, unknown>;
     expect(patch.status).toBe("active");
     expect(patch.page_id).toBe("page-9");
+
+    // The named-row update surfacing its own error, same as the first-row
+    // path above.
+    const c2 = chain({ data: [], error: null });
+    c2.single.mockResolvedValue({ data: null, error: { message: "act fail" } });
+    await expect(
+      activateMetaConnection(
+        {
+          businessId: BIZ,
+          pageId: "page-9",
+          pageName: null,
+          pageToken: "t",
+          connectionId: "mc-2"
+        },
+        makeDb(c2)
+      )
+    ).rejects.toThrow(/act fail/);
   });
 });
 
