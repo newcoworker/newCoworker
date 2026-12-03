@@ -16,7 +16,9 @@ import en from "../messages/en.json";
 import { AiFlowsManager } from "@/components/dashboard/AiFlowsManager";
 import type { AiFlowRow } from "@/lib/ai-flows/db";
 import {
+  blurInput,
   click,
+  focusInput,
   mount,
   setInputValue,
   settle,
@@ -133,6 +135,22 @@ function savedStep(): Record<string, unknown> {
   return body.definition.steps[0];
 }
 
+/**
+ * Type one character at the end of what the box currently shows, the way a
+ * real user types. Appending to input.value (not to a fixed string) matters:
+ * on the broken handler a trailing space or comma is erased on the next
+ * render, so the next letter lands on the trimmed text instead.
+ */
+async function typeChar(input: HTMLInputElement, ch: string): Promise<void> {
+  await setInputValue(input, input.value + ch);
+}
+
+async function typeText(input: HTMLInputElement, text: string): Promise<void> {
+  for (const ch of text) {
+    await typeChar(input, ch);
+  }
+}
+
 async function mountManager(markers: {
   skipWhenText?: string | string[];
   continueWhenText?: string | string[];
@@ -176,6 +194,9 @@ describe("AiFlowsManager marker edit keeps an array an array", () => {
     // the joined text as one needle.
     await setInputValue(stopInput(), "already been claimed, no longer available!");
     await setInputValue(stopInput(), "already been claimed, no longer available");
+    // Clicking Save in a real browser blurs the box first; the blur is what
+    // commits the typed text to the stored value.
+    await blurInput(stopInput());
     await click(buttonWithText("Save AiFlow"));
     await settle();
     expect(savedStep().skipWhenText).toEqual(["already been claimed", "no longer available"]);
@@ -184,6 +205,7 @@ describe("AiFlowsManager marker edit keeps an array an array", () => {
   it("a typo in the second phrase still saves an array of two", async () => {
     await mountManager({ skipWhenText: CLAIMED });
     await setInputValue(stopInput(), "already been claimed, no longer availabel");
+    await blurInput(stopInput());
     await click(buttonWithText("Save AiFlow"));
     await settle();
     expect(savedStep().skipWhenText).toEqual(["already been claimed", "no longer availabel"]);
@@ -193,6 +215,7 @@ describe("AiFlowsManager marker edit keeps an array an array", () => {
     await mountManager({ skipWhenText: "already claimed" });
     expect(stopInput().value).toBe("already claimed");
     await setInputValue(stopInput(), "lead taken");
+    await blurInput(stopInput());
     await click(buttonWithText("Save AiFlow"));
     await settle();
     expect(savedStep().skipWhenText).toBe("lead taken");
@@ -201,6 +224,7 @@ describe("AiFlowsManager marker edit keeps an array an array", () => {
   it("six phrases are capped at five per markerTextSchema", async () => {
     await mountManager({ skipWhenText: CLAIMED });
     await setInputValue(stopInput(), "one, two, three, four, five, six");
+    await blurInput(stopInput());
     await click(buttonWithText("Save AiFlow"));
     await settle();
     expect(savedStep().skipWhenText).toEqual(["one", "two", "three", "four", "five"]);
@@ -217,8 +241,41 @@ describe("AiFlowsManager marker edit keeps an array an array", () => {
     await mountManager({ continueWhenText: ["you accepted this lead", "details pending"] });
     expect(continueInput().value).toBe("you accepted this lead, details pending");
     await setInputValue(continueInput(), "you accepted this lead, details pendin");
+    await blurInput(continueInput());
     await click(buttonWithText("Save AiFlow"));
     await settle();
     expect(savedStep().continueWhenText).toEqual(["you accepted this lead", "details pendin"]);
+  });
+
+  it("typing a trailing space after 'lead' then 't' keeps the space in the box", async () => {
+    await mountManager({ skipWhenText: "lead" });
+    expect(stopInput().value).toBe("lead");
+    await focusInput(stopInput());
+    // The space must survive the next render: on the broken handler the box
+    // redisplays as "lead", so the next letter becomes "leadt".
+    await typeChar(stopInput(), " ");
+    expect(stopInput().value).toBe("lead ");
+    await typeChar(stopInput(), "t");
+    expect(stopInput().value).toBe("lead t");
+    await blurInput(stopInput());
+    await click(buttonWithText("Save AiFlow"));
+    await settle();
+    expect(savedStep().skipWhenText).toBe("lead t");
+  });
+
+  it("typing a trailing comma after a first phrase lets a second phrase start", async () => {
+    await mountManager({ skipWhenText: "lead" });
+    expect(stopInput().value).toBe("lead");
+    await focusInput(stopInput());
+    // The comma must survive the next render: on the broken handler the box
+    // redisplays as "lead", so a second phrase can never be started.
+    await typeChar(stopInput(), ",");
+    expect(stopInput().value).toBe("lead,");
+    await typeText(stopInput(), " no");
+    expect(stopInput().value).toBe("lead, no");
+    await blurInput(stopInput());
+    await click(buttonWithText("Save AiFlow"));
+    await settle();
+    expect(savedStep().skipWhenText).toEqual(["lead", "no"]);
   });
 });
