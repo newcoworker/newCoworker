@@ -5,7 +5,12 @@
  * that has a businessId in scope. It ignores everything that is not a 190.
  */
 import { isMetaTokenDead } from "@/lib/meta/client";
-import { getMetaConnection, setMetaTokenInvalid } from "@/lib/db/meta-connections";
+import {
+  getMetaConnection,
+  getMetaConnectionById,
+  setMetaTokenInvalid,
+  setMetaTokenInvalidById
+} from "@/lib/db/meta-connections";
 import { markConnectionNeedsReauth } from "@/lib/connections/reauth";
 import { logger } from "@/lib/logger";
 
@@ -16,16 +21,27 @@ import { logger } from "@/lib/logger";
  * NEVER throws and never rethrows: it runs inside catch blocks whose job is
  * to handle the original failure, and a problem reporting the problem must
  * not replace it.
+ *
+ * Pass the connectionId when the caller knows which row the call ran on:
+ * only that row is flagged. Without it the business's first row is flagged,
+ * as before.
  */
 export async function reportMetaCallFailure(
   businessId: string,
   err: unknown,
-  context: { surface: string }
+  context: { surface: string; connectionId?: string }
 ): Promise<boolean> {
   if (!isMetaTokenDead(err)) return false;
   try {
-    await setMetaTokenInvalid(businessId, true);
-    const conn = await getMetaConnection(businessId);
+    const connectionId = context.connectionId;
+    let conn: Awaited<ReturnType<typeof getMetaConnection>> | null;
+    if (connectionId) {
+      await setMetaTokenInvalidById(connectionId, true);
+      conn = await getMetaConnectionById(connectionId);
+    } else {
+      await setMetaTokenInvalid(businessId, true);
+      conn = await getMetaConnection(businessId);
+    }
     if (!conn) return false;
     const marked = await markConnectionNeedsReauth("meta_connections", conn.id);
     logger.warn("meta token rejected", {
@@ -43,10 +59,22 @@ export async function reportMetaCallFailure(
   }
 }
 
-/** Clear the since-when stamp after a call succeeds. Reconnect clears needs_reauth. */
-export async function clearMetaTokenInvalid(businessId: string): Promise<void> {
+/**
+ * Clear the since-when stamp after a call succeeds. Reconnect clears needs_reauth.
+ *
+ * Pass the connectionId when the caller knows which row succeeded: only
+ * that row is cleared. Without it the business's first row is cleared.
+ */
+export async function clearMetaTokenInvalid(
+  businessId: string,
+  connectionId?: string
+): Promise<void> {
   try {
-    await setMetaTokenInvalid(businessId, false);
+    if (connectionId) {
+      await setMetaTokenInvalidById(connectionId, false);
+    } else {
+      await setMetaTokenInvalid(businessId, false);
+    }
   } catch (err) {
     logger.warn("meta token health clear failed", {
       businessId,

@@ -257,6 +257,9 @@ async function publishFacebookOne(
   let failure = "";
   let fbPostId = "";
   let unsettled = false;
+  // The row this publish ran on, for the dead-token report: the catch below
+  // cannot see the connection declared inside the try.
+  let connectionId: string | undefined;
   try {
     const connection: MetaConnectionRow | null = await deps.loadConnection(post.business_id, db);
     if (!connection || connection.status !== "active" || !connection.is_active) {
@@ -269,6 +272,7 @@ async function publishFacebookOne(
       failure =
         "The Facebook connection is missing its page credential, reconnect on the Integrations page, then re-schedule.";
     } else {
+      connectionId = connection.id;
       const imageUrl = await mediaUrlForMeta(db, post);
       if (!imageUrl) {
         throw new Error(
@@ -312,7 +316,10 @@ async function publishFacebookOne(
     }
   } catch (err) {
     failure = err instanceof Error ? err.message : String(err);
-    await reportMetaCallFailure(post.business_id, err, { surface: "facebook_publish" });
+    await reportMetaCallFailure(post.business_id, err, {
+      surface: "facebook_publish",
+      connectionId
+    });
   }
   if (unsettled) return { kind: "unsettled" };
   if (failure) {
@@ -349,6 +356,9 @@ async function publishOne(
   let igMediaId = "";
   let igPermalink: string | null = null;
   let unsettled = false;
+  // The row this publish ran on, for the dead-token report: the catch below
+  // cannot see the connection declared inside the try.
+  let connectionId: string | undefined;
   try {
     const connection: MetaConnectionRow | null = await deps.loadConnection(
       post.business_id,
@@ -364,6 +374,7 @@ async function publishOne(
       failure =
         "The Facebook connection is missing its page credential, reconnect on the Integrations page, then re-schedule.";
     } else {
+      connectionId = connection.id;
       const imageUrl = await mediaUrlForMeta(db, post);
       if (!imageUrl) {
         // Falls through to the shared failure stamping below.
@@ -431,7 +442,10 @@ async function publishOne(
     // Without this a 190 here only ever became error_detail text on the post
     // row: the owner read a raw Graph message and nothing flagged the
     // connection or told them their credential had died.
-    await reportMetaCallFailure(post.business_id, err, { surface: "instagram_publish" });
+    await reportMetaCallFailure(post.business_id, err, {
+      surface: "instagram_publish",
+      connectionId
+    });
   }
   if (unsettled) return { kind: "unsettled" };
 
