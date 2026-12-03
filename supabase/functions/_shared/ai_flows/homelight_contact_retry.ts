@@ -401,6 +401,27 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/**
+ * True when the subject names this first name as a whole word anywhere in
+ * it. Joseph must not match Josephine, and Jo must not match Joseph, or
+ * another lead's phone, email, and address would fill this lead's
+ * contact_details. A hyphen counts as a word character for the boundary,
+ * so a hyphenated first name does not match its own prefix, and an
+ * apostrophe inside the name is matched literally. This is the general
+ * subjectFirstName guard for email_extract; it carries no HomeLight
+ * prefix requirement.
+ */
+export function subjectNamesFirstName(
+  subject: string | null | undefined,
+  firstName: string | null | undefined
+): boolean {
+  const text = String(subject ?? "").trim();
+  const name = String(firstName ?? "").trim();
+  if (!text || !name) return false;
+  const pattern = new RegExp(`(?<![\\w-])${escapeRegExp(name)}(?![\\w-])`, "i");
+  return pattern.test(text);
+}
+
 /** True when the subject is the contact email for this lead. */
 export function isHomeLightContactEmailSubject(
   subject: string | null | undefined,
@@ -408,15 +429,7 @@ export function isHomeLightContactEmailSubject(
 ): boolean {
   const text = String(subject ?? "").trim();
   if (!/^contact information for\s+/i.test(text)) return false;
-  const name = String(firstName ?? "").trim();
-  if (!name) return false;
-  // Whole word on both sides: Joseph must not match Josephine, and Jo
-  // must not match Joseph, or another lead's phone, email, and address
-  // would fill this lead's contact_details. A hyphen counts as a word
-  // character for the boundary, so a hyphenated first name does not match
-  // its own prefix, and an apostrophe inside the name is matched literally.
-  const pattern = new RegExp(`(?<![\\w-])${escapeRegExp(name)}(?![\\w-])`, "i");
-  return pattern.test(text);
+  return subjectNamesFirstName(text, firstName);
 }
 
 export type HomeLightContactMessage = {

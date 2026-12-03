@@ -281,7 +281,8 @@ import {
   isHomeLightDetailsNotify,
   lateHomeLightDetailsText,
   readContactRetryState,
-  reconcileHomeLightPendingContact
+  reconcileHomeLightPendingContact,
+  subjectNamesFirstName
 } from "../_shared/ai_flows/homelight_contact_retry.ts";
 import { saveLeadOnFirstSight } from "../_shared/ai_flows/lead_contact_sight.ts";
 import {
@@ -7005,11 +7006,19 @@ async function emailExtractStep(
   // The fetch matcher is substring: a bare-first-name query can return
   // another lead's contact email (Josephine for Joseph). When the caller
   // pins a first name, never extract from, merge, or follow up on a message
-  // that does not name this lead as a whole word in its subject; report it
-  // as a miss instead, before any Gemini spend.
+  // that does not name this lead as a whole word anywhere in its subject;
+  // report it as a miss instead, before any Gemini spend. The general
+  // guard is subjectNamesFirstName; the HomeLight contact retry
+  // additionally requires the "Contact information for" prefix
+  // (requireHomeLightSubject), so a non-prefixed message that happens to
+  // contain the name cannot overwrite the lead's contact.
   if (action.subjectFirstName) {
     const subject = typeof data.subject === "string" ? data.subject : "";
-    if (!isHomeLightContactEmailSubject(subject, action.subjectFirstName)) {
+    const guardOk =
+      action.requireHomeLightSubject === true
+        ? isHomeLightContactEmailSubject(subject, action.subjectFirstName)
+        : subjectNamesFirstName(subject, action.subjectFirstName);
+    if (!guardOk) {
       return { kind: "ok", result: { found: false, skipped_subject: subject } };
     }
   }
@@ -7205,7 +7214,11 @@ async function tryHomeLightContactEmail(
       // return another lead's contact email (Josephine for Joseph). The
       // guard rejects such a message before any extraction, merge, or
       // follow-up, so the wrong lead's contact never reaches scope.vars.
-      subjectFirstName: firstName
+      // requireHomeLightSubject keeps the "Contact information for" prefix
+      // on this path: a non-prefixed message that happens to contain the
+      // name must not overwrite the lead's contact.
+      subjectFirstName: firstName,
+      requireHomeLightSubject: true
     };
     let messageCount = 0;
     let chosenSubject = "";

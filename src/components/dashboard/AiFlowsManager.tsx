@@ -4402,7 +4402,7 @@ function StepFields({
           onChange={(v) => patchStep(index, { fromContains: v || undefined })}
         />
         <Field
-          label="Subject must name this first name (whole word, optional)"
+          label="Subject must name this first name anywhere (whole word, optional)"
           value={step.subjectFirstName ?? ""}
           onChange={(v) =>
             patchStep(index, { subjectFirstName: v.trim() ? v.trim() : undefined })

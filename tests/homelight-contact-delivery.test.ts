@@ -27,7 +27,8 @@ import {
   orderHomeLightContactMessages,
   reconcileHomeLightPendingContact,
   referralDetailUrl,
-  referralRowTarget
+  referralRowTarget,
+  subjectNamesFirstName
 } from "../supabase/functions/_shared/ai_flows/homelight_contact_retry";
 import { leadNoticeVar, TEAM_PHONE_SLOT } from "../supabase/functions/_shared/ai_flows/referral_identity";
 
@@ -322,6 +323,29 @@ describe("HomeLight contact delivery: the email retry reads the contact email", 
     expect(isHomeLightContactEmailSubject("Contact information for Mary-Kate Olsen", "Mary")).toBe(
       false
     );
+  });
+
+  it("subjectNamesFirstName is a general whole-word check with no prefix requirement", () => {
+    // The general email_extract guard: a non-HomeLight message that names
+    // the lead must pass, so extraction, merge, and follow-up run.
+    expect(subjectNamesFirstName("Lead details for Joseph King", "Joseph")).toBe(true);
+    expect(subjectNamesFirstName("Joseph King contact info", "Joseph")).toBe(true);
+    expect(subjectNamesFirstName("New lead: Joseph King phone and email", "Joseph")).toBe(true);
+    expect(subjectNamesFirstName("Contact information for Joseph King", "Joseph")).toBe(true);
+    // Whole word on both sides, same as the HomeLight predicate.
+    expect(subjectNamesFirstName("Contact information for Josephine King", "Joseph")).toBe(
+      false
+    );
+    expect(subjectNamesFirstName("Contact information for Joseph King", "Jo")).toBe(false);
+    expect(subjectNamesFirstName("Contact information for O'Brien", "O'Brien")).toBe(true);
+    expect(subjectNamesFirstName("Contact information for Mary-Kate Olsen", "Mary")).toBe(
+      false
+    );
+    // No subject or no name is not a match.
+    expect(subjectNamesFirstName("", "Joseph")).toBe(false);
+    expect(subjectNamesFirstName(null, "Joseph")).toBe(false);
+    expect(subjectNamesFirstName("Lead details for Joseph King", "")).toBe(false);
+    expect(subjectNamesFirstName("Lead details for Joseph King", null)).toBe(false);
   });
 
   it("the picker never takes Josephine's email for Joseph, even when it is newer", () => {

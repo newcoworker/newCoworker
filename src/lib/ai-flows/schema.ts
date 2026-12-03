@@ -1032,11 +1032,13 @@ const nonBranchStepMembers = [
       .optional(),
     // Optional whole-word subject guard: when set, the worker only extracts
     // from a message whose subject names this first name as a whole word
-    // (isHomeLightContactEmailSubject); a message that fails the test is
-    // reported as a miss with skipped_subject, before any extraction, merge,
-    // or follow-up. The HomeLight contact retry sets this so a newer
-    // "Contact information for Josephine King" email never overwrites
-    // Joseph's contact. Other callers omit it and keep today's behavior.
+    // anywhere in it (subjectNamesFirstName); a message that fails the test
+    // is reported as a miss with skipped_subject, before any extraction,
+    // merge, or follow-up. The HomeLight contact retry sets this and
+    // additionally requires the "Contact information for" prefix on its
+    // own path, so a newer "Contact information for Josephine King" email
+    // never overwrites Joseph's contact. Other callers omit it and keep
+    // today's behavior.
     subjectFirstName: z.string().min(1).max(200).optional(),
     when: whenSchema.optional()
   }),

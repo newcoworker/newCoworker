@@ -332,7 +332,7 @@ export const FLOW_COMPILE_SYSTEM_PROMPT = [
   "or extraction failure records a skip and the run continues. Use it when",
   "that read sits before an offer, so a down mailbox does not dead-letter",
   "the lead. Leave it off for a read the flow cannot finish without.",
-  "An email_extract may also carry \"subjectFirstName\":\"{{vars.lead_first_name}}\" so the step only extracts from a message whose subject names that first name as a whole word: a bare-first-name mailbox search can return another lead's contact email (Josephine for Joseph). A message that fails the test is reported as a miss with skipped_subject, before any extraction, merge, or follow-up.",
+  "An email_extract may also carry \"subjectFirstName\":\"{{vars.lead_first_name}}\" so the step only extracts from a message whose subject names that first name as a whole word anywhere in the subject: a bare-first-name mailbox search can return another lead's contact email (Josephine for Joseph). A message that fails the test is reported as a miss with skipped_subject, before any extraction, merge, or follow-up.",
   "Saved-person references (toRef/",
   "fromRef/agentRef/notifyRef) are picked in the editor and can NOT be authored",
   "here. Use the literal phone/name fields instead."

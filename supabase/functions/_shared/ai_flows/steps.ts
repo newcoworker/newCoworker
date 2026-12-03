@@ -424,13 +424,21 @@ export type StepAction =
       noMatchVars?: Record<string, string>;
       /**
        * Optional whole-word subject guard: the first name the fetched
-       * message's subject must name as a whole word
-       * (isHomeLightContactEmailSubject). When set and the subject fails
-       * the test, the step returns { found: false, skipped_subject } before
-       * any extraction, merge, or follow-up. Omit it to keep today's
-       * behavior.
+       * message's subject must name as a whole word anywhere in it
+       * (subjectNamesFirstName). When set and the subject fails the test,
+       * the step returns { found: false, skipped_subject } before any
+       * extraction, merge, or follow-up. Omit it to keep today's behavior.
        */
       subjectFirstName?: string;
+      /**
+       * Set only by the HomeLight contact retry (never by the planner from
+       * a flow step, so it is not an authorable step field): when true, the
+       * worker additionally requires the "Contact information for" prefix
+       * (isHomeLightContactEmailSubject) before extraction, so a
+       * non-prefixed message that happens to contain the name cannot
+       * overwrite the lead's contact.
+       */
+      requireHomeLightSubject?: boolean;
     }
   | {
       // Document field extraction. The planner resolves the source ref
