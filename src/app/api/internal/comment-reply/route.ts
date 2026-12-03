@@ -165,7 +165,10 @@ export async function POST(request: Request): Promise<Response> {
       // A dead token is not a per-comment refusal: every Meta call for this
       // tenant is failing, so it escalates to the owner instead of being
       // reported as "Instagram refused this comment".
-      await reportMetaCallFailure(body.businessId, err, { surface: "comment_reply" });
+      await reportMetaCallFailure(body.businessId, err, {
+        surface: "comment_reply",
+        connectionId: connection.id
+      });
       const retryable =
         meta.code !== "request_failed" ||
         (meta.status ?? 0) >= 500 ||
