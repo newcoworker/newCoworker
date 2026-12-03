@@ -1142,6 +1142,10 @@ describe("greeting and screener labeling in summarizeCallTranscript", () => {
       generate,
       meter: meterMock
     });
+    // Narrow the CallSummaryResult union so the tests can read
+    // result.summary: a failed run throws here instead of persisting.
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("expected summarizeCallTranscript to succeed");
     const persisted = updates.filter(
       (u) => typeof u.summary === "string"
     ) as Array<{ summary: string; sentiment: unknown }>;
