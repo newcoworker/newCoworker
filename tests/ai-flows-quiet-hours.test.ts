@@ -845,8 +845,17 @@ describe("firstTouchWindowDecision", () => {
     expect(firstTouchWindowDecision(etNov25(14, 0), ET, loose)).toEqual({ allowed: true });
   });
 
-  it("fails open on an unresolvable zone, matching the on-main quiet-hours helpers", () => {
-    expect(firstTouchWindowDecision(torNov25(1, 22), "Not/AZone")).toEqual({ allowed: true });
+  it("fails closed on an unresolvable zone, matching the contact gates", () => {
+    // Main's #2393 test pinned fail-open here, but this PR fails closed on
+    // an unresolvable zone (the #2261 rule the contact clock carries): a
+    // first text must not go out at an unknown local time. The default 9-8
+    // decision delegates to timeWindowDecision, which defers one hour with
+    // unresolvedZone set, the same way smsQuietDecision does.
+    expect(firstTouchWindowDecision(torNov25(1, 22), "Not/AZone")).toEqual({
+      allowed: false,
+      resumeAtMs: torNov25(1, 22) + UNRESOLVED_ZONE_DEFER_MS,
+      unresolvedZone: true
+    });
   });
 
   it("a malformed step window falls back to the default, it does not disable it", () => {
