@@ -16,7 +16,7 @@ import {
   summarizeDripAnchor,
   type DripWindow
 } from "../supabase/functions/_shared/ai_flows/drip_pacing";
-import { timeWindowDecision } from "../supabase/functions/_shared/ai_flows/quiet_hours";
+import { timeWindowDecision, zonedClock } from "../supabase/functions/_shared/ai_flows/quiet_hours";
 
 // Phoenix never observes DST, so these instants stay exact.
 const PHX = "America/Phoenix";
@@ -52,6 +52,22 @@ describe("dripFloorMs", () => {
     expect(dripFloorMs(NOON, WINDOW)).toBe(NOON);
     // Tuesday 18:00 Phoenix is after 17:00, so the floor is Wednesday 09:00.
     expect(dripFloorMs(phx(9, 18), WINDOW)).toBe(phx(10, 9));
+  });
+  it("defers an hour when the window zone cannot be read", () => {
+    expect(dripFloorMs(NOON, { timezone: "Not/AZone", start: "09:00", end: "17:00" })).toBe(
+      NOON + 60 * 60 * 1000
+    );
+  });
+  it("is now when the window zone is the recipient sentinel: it resolves at run time", () => {
+    // JeRg: dripFloorMs passed the raw flow window into timeWindowDecision,
+    // which fails closed on the unreadable "recipient" zone and pushed the
+    // first-send floor an hour out even when the contact clock is open. The
+    // worker resolves that sentinel before the same check, so the floor is
+    // now and the run-time check enforces the window.
+    expect(dripFloorMs(NOON, { timezone: "recipient", start: "09:00", end: "17:00" })).toBe(
+      NOON
+    );
+    expect(dripFloorMs(NOON, { timezone: "", start: "09:00", end: "17:00" })).toBe(NOON);
   });
 });
 
@@ -906,6 +922,7 @@ function walkDripQueue(args: {
 
 function walkSnap(ms: number, window?: DripWindow | null): number {
   if (!window) return ms;
+  if (zonedClock(0, window.timezone) === null) return ms;
   const decision = timeWindowDecision(ms, window);
   if (decision.allowed) return ms;
   const again = timeWindowDecision(decision.resumeAtMs, window);

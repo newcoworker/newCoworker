@@ -61,6 +61,7 @@ import {
   minutesAgo,
   seedBusiness,
   seedContact,
+  seedContactInFirstTouchWindow,
   serviceDb,
   tickWorker
 } from "./harness";
@@ -343,7 +344,7 @@ describe("pre-send booking gate (greeting must not send)", () => {
   it("holds the greeting when the precheck returns 500, then sends once the calendar reads", async () => {
     const businessId = await seedBusiness(db, "Booking Gap Precheck 500");
     const lead = { phone: "+17805550104", email: "failopen@example.com" };
-    await seedContact(db, businessId, lead.phone, { email: lead.email });
+    await seedContactInFirstTouchWindow(db, businessId, lead.phone, { email: lead.email });
     const flowId = await createFlow(db, businessId, followUpDefinition());
     const runId = await enqueueRun(
       db,
@@ -431,7 +432,7 @@ describe("pre-send booking gate (greeting must not send)", () => {
   it("sends after 30 minutes of unreadable calendar checks", async () => {
     const businessId = await seedBusiness(db, "Booking Gap Precheck Budget");
     const lead = { phone: "+17805550108", email: "budget@example.com" };
-    await seedContact(db, businessId, lead.phone, { email: lead.email });
+    await seedContactInFirstTouchWindow(db, businessId, lead.phone, { email: lead.email });
     const flowId = await createFlow(db, businessId, followUpDefinition());
     const runId = await enqueueRun(
       db,
@@ -502,6 +503,11 @@ describe("pre-send booking gate (greeting must not send)", () => {
   it("still checks a flow with no booking goal, and sends when nobody is booked", async () => {
     const businessId = await seedBusiness(db, "Booking Gap No Goal");
     const lead = { phone: "+17805550105", email: "nogoal@example.com" };
+    // No contacts row exists for this lead, so the claim-start inference
+    // would read the +1780 area code (Edmonton, 01:21 at the Dec 3 job
+    // clock) and first-touch would hold the send to 9 AM. Seed a zone in
+    // 9-8 so the send is attempted during the test.
+    await seedContactInFirstTouchWindow(db, businessId, lead.phone, { email: lead.email });
     const flowId = await createFlow(db, businessId, {
       version: 1,
       trigger: { channel: "webhook", conditions: [] },

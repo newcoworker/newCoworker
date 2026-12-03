@@ -750,6 +750,7 @@ const stepId = z.string().min(1).max(60);
  */
 const sendSmsQuietHoursSchema = z.object({
   timezone,
+  lockTimezone: z.boolean().optional(),
   noSendAfter: hhmm,
   resumeAt: hhmm,
   emailFallbackVar: varName.optional(),
