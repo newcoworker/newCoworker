@@ -1696,6 +1696,179 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.state.facts[0]?.source_text).toBe("Saturday 9am-5pm.");
   });
 
+  /**
+   * A bare-price conflict whose only live rewrite is a memory fact:
+   * the identity location already says the confirmed price, so the
+   * memory fact is the one spot the confirm touches. Lupe R2ZK.
+   */
+  function memoryFactBarePriceConflict(): KnowledgeConflictRow {
+    return {
+      ...kypConflict(),
+      fact_key: "price:amount",
+      kind: "price",
+      values: [
+        {
+          displayValue: "$100",
+          displayValues: ["$100"],
+          normalized: 100,
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact price",
+              excerpt: "$100",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "price",
+                subjectEntityId: "entity-1"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "$150",
+          displayValues: ["$150"],
+          normalized: 150,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "$150", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+  }
+
+  it("fails a memory fact price confirm whose excerpt sits inside a range", async () => {
+    // Lupe R2ZK ("memory-fact price rewrite corrupts ranges and
+    // decimals"): a price confirm replaces the money excerpt as a
+    // raw substring, so "$100/week" inside "$50-$100/week" becomes
+    // "$150/week" and the range is corrupted. On the parent head
+    // the object value becomes "Weekly fee of $50-$150/week." and
+    // the conflict is marked resolved.
+    const factConflict = memoryFactPriceConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Pricing", content: "Our weekly rate is $150/week." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: "Weekly fee of $50-$100/week.",
+        object_entity_id: null,
+        source_text: "Weekly fee of $50-$100/week."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "$150/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.deps.replaceFact).not.toHaveBeenCalled();
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+    expect(harness.state.facts[0]?.object_value).toBe("Weekly fee of $50-$100/week.");
+    expect(harness.state.facts[0]?.source_text).toBe("Weekly fee of $50-$100/week.");
+  });
+
+  it("fails a memory fact price confirm whose excerpt sits inside a decimal amount", async () => {
+    // Lupe R2ZK: "$100" inside "$100.50" becomes "$150.50" on the
+    // parent head, and the conflict is marked resolved.
+    const factConflict = memoryFactBarePriceConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Pricing", content: "The price is $150." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "price",
+        object_value: "The price is $100.50.",
+        object_entity_id: null,
+        source_text: "The price is $100.50."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "$150", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.deps.replaceFact).not.toHaveBeenCalled();
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+    expect(harness.state.facts[0]?.object_value).toBe("The price is $100.50.");
+    expect(harness.state.facts[0]?.source_text).toBe("The price is $100.50.");
+  });
+
+  it("fails a memory fact price confirm whose excerpt sits inside a thousands-separated amount", async () => {
+    // Lupe R2ZK: "$100" inside "$100,000" becomes "$150,000" on the
+    // parent head, and the conflict is marked resolved.
+    const factConflict = memoryFactBarePriceConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Pricing", content: "The price is $150." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "price",
+        object_value: "Budget is $100,000.",
+        object_entity_id: null,
+        source_text: "Budget is $100,000."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "$150", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.deps.replaceFact).not.toHaveBeenCalled();
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+    expect(harness.state.facts[0]?.object_value).toBe("Budget is $100,000.");
+    expect(harness.state.facts[0]?.source_text).toBe("Budget is $100,000.");
+  });
+
+  it("rewrites an exact price excerpt standing alone in a memory fact", async () => {
+    // Lupe R2ZK control: a price excerpt standing alone still
+    // rewrites to the confirmed value. This already holds; it stays
+    // as a regression guard.
+    const factConflict = memoryFactPriceConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Pricing", content: "Our weekly rate is $150/week." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: "The weekly fee is $100/week.",
+        object_entity_id: null,
+        source_text: "The weekly fee is $100/week."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "$150/week", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "The weekly fee is $150/week.",
+      sourceText: "The weekly fee is $150/week."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("The weekly fee is $100/week.");
+    expect(factEdit?.after).toBe("The weekly fee is $150/week.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
   it("rewrites both copies of a stale phone in a memory fact", async () => {
     // Bugbot K-e0 ("Memory fact rewrite leaves stale copies"):
     // replaceFirstCollapsedExcerpt rewrites only the first raw
