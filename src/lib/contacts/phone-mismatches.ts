@@ -331,19 +331,60 @@ export async function applyMismatchNumber(
   } catch (err) {
     // The merge failed after the bare row landed: remove it again, so a
     // retry does not trip over a half-created contact. Best-effort: the
-    // merge failure is the error worth surfacing.
+    // merge failure is the error worth surfacing. supabase-js returns
+    // { error } instead of throwing, so a failed delete (SSYI: RLS
+    // denied 42501 leaves the empty contact owning the number) must be
+    // read and included in the thrown error, with the merge error
+    // staying primary.
+    let cleanupNote = "";
     try {
-      await db
+      const { error: delErr } = await db
         .from("contacts")
         .delete()
         .eq("business_id", businessId)
         .eq("customer_e164", phone);
+      if (delErr) {
+        cleanupNote = ` (bare-row cleanup also failed: ${delErr.message})`;
+      }
     } catch {
       // Best-effort cleanup only.
     }
+    if (cleanupNote) {
+      // Append the cleanup failure to the merge error's message (the
+      // merge error stays primary, first in the message). The original
+      // error object (and its stack) is preserved.
+      (err as Error).message += cleanupNote;
+    }
     throw err;
   }
-  return { newE164: phone, remaining };
+  // The merge RPC derives the remaining mismatches from the live from-list
+  // under its row lock (SSYT), so the survivor's list is the live one: a
+  // number appended concurrently is kept, not lost.
+  return { newE164: phone, remaining: asStringArray(survivor.imported_phone_mismatches) };
+}
+
+/**
+ * Atomically remove one number from a contact's imported_phone_mismatches
+ * (SSYT): the remove_imported_phone_mismatch RPC locks the row and applies
+ * array_remove to the live list, so a number appended concurrently via
+ * append_imported_phone_mismatch survives. Returns the live list after the
+ * removal. A read-modify-write from the loaded snapshot would lose the
+ * concurrent append.
+ */
+async function removeMismatchFromList(
+  db: SupabaseClient,
+  businessId: string,
+  contactId: string,
+  phone: string,
+  caller: string
+): Promise<string[]> {
+  const { data, error } = await db.rpc("remove_imported_phone_mismatch", {
+    p_business_id: businessId,
+    p_contact_id: contactId,
+    p_phone: phone
+  });
+  if (error) throw new Error(`${caller}: ${error.message}`);
+  return asStringArray(data);
 }
 
 /**
@@ -358,7 +399,7 @@ export async function addMismatchAsAlias(
   rawPhone: string
 ): Promise<{ aliases: string[]; remaining: string[] }> {
   const phone = requireE164(rawPhone);
-  const { contact, remaining } = await loadPendingContact(db, businessId, customerE164, phone);
+  const { contact } = await loadPendingContact(db, businessId, customerE164, phone);
   // Another contact already owns the number as a primary or as an alias:
   // adding it here would let two contacts share one number. Refuse, and
   // leave the number on the review list. The same contact owning it
@@ -381,17 +422,30 @@ export async function addMismatchAsAlias(
   const aliases = contact.alias_e164s.includes(phone)
     ? contact.alias_e164s
     : [...contact.alias_e164s, phone];
-  const { error } = await db
+  // The alias write touches only alias_e164s: the mismatch list is
+  // removed atomically below, so a number appended concurrently is not
+  // overwritten by the stale snapshot (SSYT). The alias update goes
+  // first, so a failure there leaves the number on the review list.
+  const { error: aliasErr } = await db
     .from("contacts")
-    .update({ alias_e164s: aliases, imported_phone_mismatches: remaining })
+    .update({ alias_e164s: aliases })
     .eq("id", contact.id);
-  if (error) throw new Error(`addMismatchAsAlias: ${error.message}`);
+  if (aliasErr) throw new Error(`addMismatchAsAlias: ${aliasErr.message}`);
+  const remaining = await removeMismatchFromList(
+    db,
+    businessId,
+    contact.id,
+    phone,
+    "addMismatchAsAlias"
+  );
   return { aliases, remaining };
 }
 
 /**
  * "Dismiss": drop only that number from the review list. Other pending
- * numbers on the same contact are untouched.
+ * numbers on the same contact are untouched. The removal is atomic
+ * (SSYT): the RPC locks the row and applies array_remove to the live
+ * list, so a number appended concurrently survives.
  */
 export async function dismissMismatchPhone(
   db: SupabaseClient,
@@ -400,11 +454,6 @@ export async function dismissMismatchPhone(
   rawPhone: string
 ): Promise<string[]> {
   const phone = requireE164(rawPhone);
-  const { contact, remaining } = await loadPendingContact(db, businessId, customerE164, phone);
-  const { error } = await db
-    .from("contacts")
-    .update({ imported_phone_mismatches: remaining })
-    .eq("id", contact.id);
-  if (error) throw new Error(`dismissMismatchPhone: ${error.message}`);
-  return remaining;
+  const { contact } = await loadPendingContact(db, businessId, customerE164, phone);
+  return removeMismatchFromList(db, businessId, contact.id, phone, "dismissMismatchPhone");
 }
