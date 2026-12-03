@@ -185,6 +185,9 @@ type McpBodyRead =
 async function readMcpRequestBody(req: Request): Promise<McpBodyRead> {
   const body = req.clone().body;
   if (!body) return { ok: true, text: "" };
+  // The clone tees the body, so the original carries a body exactly when
+  // the clone does; the early return above is the only null case.
+  const originalBody = req.body as ReadableStream<Uint8Array>;
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let received = 0;
@@ -193,15 +196,32 @@ async function readMcpRequestBody(req: Request): Promise<McpBodyRead> {
   const timeout = new Promise<"timeout">((resolve) => {
     timer = setTimeout(() => resolve("timeout"), MCP_BODY_READ_TIMEOUT_MS);
   });
+  // Release both tee branches (the clone being read here, and the original
+  // request body) so a stalled or oversized body does not keep the incoming
+  // connection referenced after the 408/413 is sent. Cancelling only the
+  // clone branch hangs: the tee cancels the source only once both branches
+  // are cancelled, and the original branch is never read on this path.
+  // allSettled, not awaited, so a slow or failing source cancel cannot
+  // delay the error response. The pending read, if any, is rejected by the
+  // cancel; its rejection is swallowed where the read is created.
+  const releaseBody = (reason: string): void => {
+    void Promise.allSettled([reader.cancel(reason), originalBody.cancel(reason)]);
+  };
   try {
     for (;;) {
-      const read = await Promise.race([reader.read(), timeout]);
+      const readPromise = reader.read();
+      // The release above cancels the reader while a read may be pending;
+      // that rejects the read. Swallow it here so it never surfaces as an
+      // unhandled rejection; the race below still observes the rejection.
+      void readPromise.catch(() => undefined);
+      const read = await Promise.race([readPromise, timeout]);
       if (read === "timeout") {
-        // Do NOT cancel the reader: this body is a tee of the original
-        // request, and cancel on one branch waits for the other branch
-        // (which is never read on this path), so awaiting it hangs. The
-        // clone is discarded and the platform closes the connection once
-        // the 408 is sent.
+        // Do NOT await the release: awaiting cancel on one tee branch
+        // hangs because the other branch is never read, and the release
+        // above cancels both branches without waiting. The clone is
+        // discarded and the connection is released once both branches
+        // are cancelled.
+        releaseBody("body-read-timeout");
         return {
           ok: false,
           status: 408,
@@ -213,6 +233,7 @@ async function readMcpRequestBody(req: Request): Promise<McpBodyRead> {
       if (done) break;
       received += value.byteLength;
       if (received > MCP_MAX_REQUEST_BODY_BYTES) {
+        releaseBody("body-too-large");
         return {
           ok: false,
           status: 413,
