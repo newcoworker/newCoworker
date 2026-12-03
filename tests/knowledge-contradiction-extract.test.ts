@@ -1464,6 +1464,33 @@ describe("collapsedExcerptSpans", () => {
     expect(collapsedExcerptSpans("Open 9am-5pm.", "")).toEqual([]);
     expect(collapsedExcerptSpans("Open 9am-5pm.", "   ")).toEqual([]);
   });
+
+  it("does not match an excerpt as a prefix of a longer token", () => {
+    // Bugbot K-e9 ("Excerpt replace clips longer tokens"): the
+    // excerpt "100 Main St" is a prefix of "100 Main Street", so a
+    // boundary-free match splices the confirmed address into the
+    // longer token and produces "200 Oak Avereet.". The excerpt
+    // must not match there, in either direction.
+    expect(collapsedExcerptSpans("Visit 100 Main Street.", "100 Main St")).toEqual([]);
+    expect(collapsedExcerptSpans("Visit 2100 Main St.", "100 Main St")).toEqual([]);
+    expect(collapsedExcerptSpans("Visit 100 Main Street, then 100 Main St.", "100 Main St")).toEqual([
+      { start: 28, end: 39 }
+    ]);
+  });
+
+  it("still matches an exact excerpt at a word boundary", () => {
+    // K-e9 control: the exact spelling still matches when it ends
+    // at a word boundary (period, comma, or end of text).
+    expect(collapsedExcerptSpans("Visit 100 Main St.", "100 Main St")).toEqual([
+      { start: 6, end: 17 }
+    ]);
+    expect(collapsedExcerptSpans("Visit 100 Main St", "100 Main St")).toEqual([
+      { start: 6, end: 17 }
+    ]);
+    expect(collapsedExcerptSpans("100 Main St, Suite 2", "100 Main St")).toEqual([
+      { start: 0, end: 11 }
+    ]);
+  });
 });
 
 describe("dayQualifiedExcerptSpans", () => {

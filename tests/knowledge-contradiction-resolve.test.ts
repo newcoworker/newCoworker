@@ -1114,6 +1114,411 @@ describe("knowledge-contradiction resolve", () => {
   });
 
   /**
+   * A weekday-hours conflict whose only live rewrite is a memory
+   * fact: the identity location already says the confirmed weekday
+   * hours, so the memory fact is the one spot the confirm touches.
+   */
+  function memoryFactWeekdayHoursConflict(): KnowledgeConflictRow {
+    return {
+      ...kypConflict(),
+      fact_key: "hours:weekday",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact hours",
+              excerpt: "9am-5pm",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "hours",
+                subjectEntityId: "entity-1"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "8am-6pm",
+          displayValues: ["8am-6pm"],
+          normalized: "480-1080",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "8am-6pm", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+  }
+
+  /**
+   * An address conflict whose only live rewrite is a memory fact:
+   * the identity location already says the confirmed address, so
+   * the memory fact is the one spot the confirm touches.
+   */
+  function memoryFactAddressConflict(): KnowledgeConflictRow {
+    return {
+      ...kypConflict(),
+      fact_key: "address",
+      kind: "address",
+      values: [
+        {
+          displayValue: "100 Main St",
+          displayValues: ["100 Main St"],
+          normalized: "100 main st",
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact address",
+              excerpt: "100 Main St",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "address",
+                subjectEntityId: "entity-1"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "200 Oak Ave",
+          displayValues: ["200 Oak Ave"],
+          normalized: "200 oak ave",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "200 Oak Ave", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+  }
+
+  it("rewrites only the weekday range in a memory fact that states Saturday first", async () => {
+    // Bugbot K-eu ("Memory facts skip day-aware rewrite"): the
+    // memory-fact path calls rewriteMemoryFactLocation without the
+    // day qualifier and always splices the first collapsed excerpt.
+    // The Saturday range is rewritten and the weekday stale copy
+    // stays live. On the parent head the object value becomes
+    // "Saturday 8am-6pm, weekdays 9am-5pm".
+    const factConflict = memoryFactWeekdayHoursConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Hours", content: "Weekdays 8am-6pm." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Saturday 9am-5pm, weekdays 9am-5pm",
+        object_entity_id: null,
+        source_text: "Saturday 9am-5pm, weekdays 9am-5pm"
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      subjectEntityId: "entity-1",
+      retirePredicate: "hours",
+      predicate: "hours",
+      objectValue: "Saturday 9am-5pm, weekdays 8am-6pm",
+      sourceText: "Saturday 9am-5pm, weekdays 8am-6pm",
+      confirmRemoval: true
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("Saturday 9am-5pm, weekdays 9am-5pm");
+    expect(factEdit?.after).toBe("Saturday 9am-5pm, weekdays 8am-6pm");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites only the weekday range when the weekday range comes first", async () => {
+    // K-eu control: the weekday-first string must rewrite only the
+    // weekday range and leave Saturday alone. On the parent head
+    // this passes by accident, because the first collapsed excerpt
+    // is the weekday one; it stays as a regression guard.
+    const factConflict = memoryFactWeekdayHoursConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Hours", content: "Weekdays 8am-6pm." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Weekdays 9am-5pm, Saturday 9am-5pm",
+        object_entity_id: null,
+        source_text: "Weekdays 9am-5pm, Saturday 9am-5pm"
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Weekdays 8am-6pm, Saturday 9am-5pm",
+      sourceText: "Weekdays 8am-6pm, Saturday 9am-5pm"
+    });
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails closed when the weekday hours live in two sentences and cannot be pinned down", async () => {
+    // K-eu / K-e0: the object value states the weekday hours in two
+    // sentences, so the day-aware rewrite cannot pin the day to one
+    // sentence and leaves the value alone. The stale weekday copy
+    // remains, so the confirm fails closed instead of marking the
+    // conflict resolved with the stale value still live.
+    const factConflict = memoryFactWeekdayHoursConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Hours", content: "Weekdays 8am-6pm." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Weekdays 9am-5pm. Weekdays 9am-5pm.",
+        object_entity_id: null,
+        source_text: "Weekdays 9am-5pm. Weekdays 9am-5pm."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.deps.replaceFact).not.toHaveBeenCalled();
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+    expect(harness.state.facts[0]?.object_value).toBe("Weekdays 9am-5pm. Weekdays 9am-5pm.");
+    expect(harness.state.facts[0]?.source_text).toBe("Weekdays 9am-5pm. Weekdays 9am-5pm.");
+  });
+
+  it("leaves a Saturday-only source text alone while rewriting the weekday object value", async () => {
+    // K-eu: the object value states both days, so the weekday range
+    // is rewritten, but the source text states only Saturday hours.
+    // The day-aware rewrite cannot target it, so it is left alone
+    // rather than canned or rewritten, and the Saturday spelling is
+    // not a stale weekday copy, so the confirm still succeeds.
+    const factConflict = memoryFactWeekdayHoursConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Hours", content: "Weekdays 8am-6pm." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Saturday 9am-5pm, weekdays 9am-5pm",
+        object_entity_id: null,
+        source_text: "Saturday 9am-5pm"
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Saturday 9am-5pm, weekdays 8am-6pm",
+      sourceText: "Saturday 9am-5pm"
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.sourceTextBefore).toBe("Saturday 9am-5pm");
+    expect(factEdit?.sourceTextAfter).toBe("Saturday 9am-5pm");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites both copies of a stale phone in a memory fact", async () => {
+    // Bugbot K-e0 ("Memory fact rewrite leaves stale copies"):
+    // replaceFirstCollapsedExcerpt rewrites only the first raw
+    // spelling and there is no leftover stale-copy check. On the
+    // parent head the object value becomes
+    // "Call 602-555-0100 or 480 555-0199" and the second stale copy
+    // stays live while the conflict is marked resolved.
+    const factConflict = memoryFactPhoneConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Contact", content: "Call 602-555-0100." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "phone",
+        object_value: "Call 480 555-0199 or 480 555-0199",
+        object_entity_id: null,
+        source_text: "Call 480 555-0199 or 480 555-0199"
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "602-555-0100", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Call 602-555-0100 or 602-555-0100",
+      sourceText: "Call 602-555-0100 or 602-555-0100"
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("Call 480 555-0199 or 480 555-0199");
+    expect(factEdit?.after).toBe("Call 602-555-0100 or 602-555-0100");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a longer address alone when the excerpt is a prefix of it", async () => {
+    // Bugbot K-e9 ("Excerpt replace clips longer tokens"):
+    // collapsedExcerptSpans has no token boundary, so the excerpt
+    // "100 Main St" matches as a prefix of "100 Main Street" and
+    // the rewrite splices the confirmed address into the longer
+    // token. On the parent head the confirm succeeds and the object
+    // value becomes the garbled "Visit 200 Oak Avereet.".
+    const factConflict = memoryFactAddressConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Contact", content: "Visit 200 Oak Ave." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "address",
+        object_value: "Visit 100 Main Street.",
+        object_entity_id: null,
+        source_text: "Visit 100 Main Street."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "200 Oak Ave", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.deps.replaceFact).not.toHaveBeenCalled();
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+    expect(harness.state.facts[0]?.object_value).toBe("Visit 100 Main Street.");
+    expect(harness.state.facts[0]?.source_text).toBe("Visit 100 Main Street.");
+  });
+
+  it("still rewrites an exact address spelling in a memory fact", async () => {
+    // K-e9 control: the exact excerpt "100 Main St" still rewrites
+    // to the confirmed address; only the longer-token prefix is
+    // left alone.
+    const factConflict = memoryFactAddressConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Contact", content: "Visit 200 Oak Ave." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "address",
+        object_value: "Visit 100 Main St.",
+        object_entity_id: null,
+        source_text: "Visit 100 Main St."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "200 Oak Ave", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Visit 200 Oak Ave.",
+      sourceText: "Visit 200 Oak Ave."
+    });
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores both copies on undo of a two-copy phone memory fact rewrite", async () => {
+    // K-e0 undo: the undo must restore the original object value
+    // and source text, both stale copies and all, not a
+    // half-rewritten value.
+    const factConflict = memoryFactPhoneConflict();
+    const facts: Array<Record<string, unknown>> = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "phone",
+        object_value: "Call 480 555-0199 or 480 555-0199",
+        object_entity_id: null,
+        source_text: "Call 480 555-0199 or 480 555-0199"
+      }
+    ];
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Contact", content: "Call 602-555-0100." }],
+        total_chars: 30
+      })),
+      replaceFact: movingReplaceFact(facts)
+    });
+    harness.state.facts = facts;
+    const result = await resolveConflict(BIZ, "conflict-1", "602-555-0100", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const confirmCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(confirmCall[1]).toMatchObject({
+      objectValue: "Call 602-555-0100 or 602-555-0100",
+      sourceText: "Call 602-555-0100 or 602-555-0100"
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("Call 480 555-0199 or 480 555-0199");
+    expect(factEdit?.after).toBe("Call 602-555-0100 or 602-555-0100");
+    expect(factEdit?.sourceTextBefore).toBe("Call 480 555-0199 or 480 555-0199");
+    expect(factEdit?.sourceTextAfter).toBe("Call 602-555-0100 or 602-555-0100");
+
+    const resolution = harness.deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const resolvedRow: KnowledgeConflictRow = {
+      ...factConflict,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...harness.deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(2);
+    const undoCall = harness.deps.replaceFact.mock.calls[1] as unknown[];
+    expect(undoCall[1]).toMatchObject({
+      objectValue: "Call 480 555-0199 or 480 555-0199",
+      sourceText: "Call 480 555-0199 or 480 555-0199"
+    });
+    expect(facts[0]?.object_value).toBe("Call 480 555-0199 or 480 555-0199");
+    expect(facts[0]?.source_text).toBe("Call 480 555-0199 or 480 555-0199");
+  });
+
+  /**
    * A conflict whose only live rewrite is a memory fact: the identity
    * location already says the confirmed value, so the memory fact is
    * the one spot the confirm touches.
