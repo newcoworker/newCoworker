@@ -400,9 +400,18 @@ function staleSpellingsIn(
   confirmedValue: string,
   claim?: string,
   dayQualifier?: string | null,
-  context?: HoursOccurrenceContext
+  context?: HoursOccurrenceContext,
+  kind?: ExtractedFact["kind"]
 ): string[] {
   const fact = excerptFact(location);
+  // Bugbot R8VE: when the caller knows the conflict's kind, the
+  // hours and price branches gate on it, not on a fact re-extracted
+  // from the excerpt. A policy sentence that merely contains a
+  // day-tied time range re-extracts as hours, so gating on the
+  // re-extracted fact would treat it as hours and refuse to rewrite
+  // it. Callers that pass no kind (the identity and flow paths) keep
+  // the re-extracted fact, as before.
+  const effectiveKind = kind ?? fact?.kind;
   // A policy location's excerpt is a whole grounded sentence, not a
   // money mention: a dollar amount inside it ("Cancellation fee is
   // $50, no refunds.") is not the stale value, and the money path
@@ -411,10 +420,17 @@ function staleSpellingsIn(
   // sentence path below: the whole stored sentence is the stale
   // spelling, and only when it is still present verbatim. No re-scan:
   // a loose word-overlap match would rewrite unrelated sentences.
-  if (!fact || claim !== undefined) {
+  // An excerpt that extracts no fact takes the sentence path too,
+  // unless the caller supplied the conflict's kind: the hours branch
+  // needs no fact, so a kind of "hours" still reaches it.
+  if (claim !== undefined || (kind === undefined && !fact)) {
     return literalStaleSpellings(text, location, confirmedValue, dayQualifier, context);
   }
-  if (fact.kind === "price" && typeof fact.normalized === "number") {
+  if (
+    effectiveKind === "price" &&
+    fact?.kind === "price" &&
+    typeof fact.normalized === "number"
+  ) {
     return moneySpellings(
       text,
       fact.factKey,
@@ -436,7 +452,7 @@ function staleSpellingsIn(
   // 1): the occurrence is classified against the full document when
   // context is given, so main hours in another section still make an
   // amenity occurrence secondary.
-  if (fact.kind === "hours" && !dayQualifier) {
+  if (effectiveKind === "hours" && !dayQualifier) {
     if (location.excerpt === confirmedValue) return [];
     // Round 38: the stale spellings are the RAW spellings of the
     // qualifying plain-hours occurrences, not the collapsed excerpt.
@@ -603,9 +619,12 @@ function hasStaleSpelling(
   confirmedValue: string,
   claim?: string,
   dayQualifier?: string | null,
-  context?: HoursOccurrenceContext
+  context?: HoursOccurrenceContext,
+  kind?: ExtractedFact["kind"]
 ): boolean {
-  return staleSpellingsIn(text, location, confirmedValue, claim, dayQualifier, context).length > 0;
+  return (
+    staleSpellingsIn(text, location, confirmedValue, claim, dayQualifier, context, kind).length > 0
+  );
 }
 
 /**
@@ -1095,7 +1114,17 @@ function replaceAllCollapsedExcerpts(
   // Splice from the end so earlier span offsets stay valid.
   for (let i = spans.length - 1; i >= 0; i -= 1) {
     const span = spans[i] as { start: number; end: number };
-    next = next.slice(0, span.start) + replacement + next.slice(span.end);
+    // Bugbot R8VE: the stored excerpt drops a trailing sentence
+    // terminator, so a confirmed sentence ending in the same
+    // terminator would double it ("...anytime.."). Skip the source
+    // terminator when the replacement already ends with it; any
+    // other following character is kept.
+    const after = next[span.end];
+    const end =
+      after !== undefined && ".!?".includes(after) && replacement.endsWith(after)
+        ? span.end + 1
+        : span.end;
+    next = next.slice(0, span.start) + replacement + next.slice(end);
   }
   return next;
 }
@@ -1112,14 +1141,18 @@ function replaceAllCollapsedExcerpts(
  * confirmed, and the day-tied copies are different facts. Returns
  * null when no occurrence states plain hours, so the caller can
  * leave the field alone instead of rewriting the wrong day.
- * Bugbot PBBg.
+ * Bugbot PBBg. Bugbot R8VQ: `context` carries the combined document
+ * detection scans (object_value plus source_text), so an amenity
+ * range is not rewritten as plain hours when the main hours live in
+ * the other field.
  */
 function replacePlainHoursFactExcerpt(
   text: string,
   excerpt: string,
-  confirmedValue: string
+  confirmedValue: string,
+  context?: HoursOccurrenceContext
 ): string | null {
-  const occurrences = plainHoursOccurrences(text, excerpt);
+  const occurrences = plainHoursOccurrences(text, excerpt, context);
   const plain = occurrences.filter((found) => found.days.size === 0 && !found.skipped);
   if (plain.length === 0) return null;
   // Splice to the raw span end, not the excerpt length: the stored
@@ -1180,13 +1213,21 @@ function replaceDayQualifiedCollapsedExcerpt(
  * fact, which rewrites only the occurrences stating plain hours
  * (Bugbot PBBg), and a price fact, which rewrites only exact money
  * spellings (Lupe R2ZK). Returns null when the field holds no occurrence
- * the rewrite can target.
+ * the rewrite can target. `kind` is the conflict's kind: the hours
+ * and price branches gate on it, not on a fact re-extracted from the
+ * excerpt (Bugbot R8VE), so a policy sentence that merely contains a
+ * day-tied range takes the plain rewrite path. The confirm loop always
+ * supplies it; the parameter is optional only because it follows the
+ * optional day qualifier. `context` classifies hours occurrences
+ * against the combined fact document (Bugbot R8VQ).
  */
 function rewriteFactField(
   text: string,
   location: ConflictLocation,
   confirmedValue: string,
-  dayQualifier?: string | null
+  dayQualifier?: string | null,
+  kind?: ExtractedFact["kind"],
+  context?: HoursOccurrenceContext
 ): string | null {
   if (dayQualifier) {
     return replaceDayQualifiedCollapsedExcerpt(text, location.excerpt, dayQualifier, confirmedValue);
@@ -1195,7 +1236,13 @@ function rewriteFactField(
   // Lupe R2ZK: a price fact rewrites only exact money spellings; a
   // range, decimal, or thousands-separated amount that merely
   // contains the stale digits is never rewritten as the stale price.
-  if (fact?.kind === "price" && typeof fact.normalized === "number") {
+  // Bugbot R8VE: the price branch runs only for a price conflict,
+  // even when the excerpt re-extracts as a price.
+  if (
+    kind === "price" &&
+    fact?.kind === "price" &&
+    typeof fact.normalized === "number"
+  ) {
     return replaceExactMoneyFactExcerpt(
       text,
       fact.factKey,
@@ -1209,9 +1256,11 @@ function rewriteFactField(
   }
   // Bugbot PBBg: a plain hours fact rewrites only the occurrences
   // stating plain hours; a day-tied copy is never rewritten as plain
-  // hours, and a skipped range is never rewritten either.
-  if (fact?.kind === "hours") {
-    return replacePlainHoursFactExcerpt(text, location.excerpt, confirmedValue);
+  // hours, and a skipped range is never rewritten either. Bugbot
+  // R8VE: the hours branch runs only for an hours conflict, even
+  // when the excerpt re-extracts as hours.
+  if (kind === "hours") {
+    return replacePlainHoursFactExcerpt(text, location.excerpt, confirmedValue, context);
   }
   return replaceAllCollapsedExcerpts(text, location.excerpt, confirmedValue);
 }
@@ -1234,17 +1283,30 @@ function holdsStaleExcerpt(
   text: string,
   location: ConflictLocation,
   confirmedValue: string,
-  dayQualifier?: string | null
+  dayQualifier?: string | null,
+  kind?: ExtractedFact["kind"],
+  context?: HoursOccurrenceContext
 ): boolean {
   if (dayQualifier) {
     return staleSpellingsIn(text, location, confirmedValue, undefined, dayQualifier).length > 0;
   }
   const fact = excerptFact(location);
-  if (fact?.kind === "hours") {
-    return staleSpellingsIn(text, location, confirmedValue, undefined, null).length > 0;
+  // Bugbot R8VE: the hours and price branches gate on the
+  // conflict's kind, as in rewriteFactField, so a policy sentence
+  // that merely contains a day-tied range is not treated as hours.
+  if (kind === "hours") {
+    return (
+      staleSpellingsIn(text, location, confirmedValue, undefined, null, context, kind).length > 0
+    );
   }
-  if (fact?.kind === "price" && typeof fact.normalized === "number") {
-    return staleSpellingsIn(text, location, confirmedValue, undefined, null).length > 0;
+  if (
+    kind === "price" &&
+    fact?.kind === "price" &&
+    typeof fact.normalized === "number"
+  ) {
+    return (
+      staleSpellingsIn(text, location, confirmedValue, undefined, null, context, kind).length > 0
+    );
   }
   return holdsCollapsedExcerpt(text, location.excerpt);
 }
@@ -1268,17 +1330,26 @@ function holdsStaleExcerptAfterRewrite(
   text: string,
   location: ConflictLocation,
   confirmedValue: string,
-  dayQualifier?: string | null
+  dayQualifier?: string | null,
+  kind?: ExtractedFact["kind"],
+  context?: HoursOccurrenceContext
 ): boolean {
   if (dayQualifier) {
     return hasStaleSpelling(text, location, confirmedValue, undefined, dayQualifier);
   }
   const fact = excerptFact(location);
-  if (fact?.kind === "hours") {
-    return hasStaleSpelling(text, location, confirmedValue, undefined, null);
+  // Bugbot R8VE: the hours and price branches gate on the
+  // conflict's kind, as in rewriteFactField, so a policy sentence
+  // that merely contains a day-tied range is not treated as hours.
+  if (kind === "hours") {
+    return hasStaleSpelling(text, location, confirmedValue, undefined, null, context, kind);
   }
-  if (fact?.kind === "price" && typeof fact.normalized === "number") {
-    return hasStaleSpelling(text, location, confirmedValue, undefined, null);
+  if (
+    kind === "price" &&
+    fact?.kind === "price" &&
+    typeof fact.normalized === "number"
+  ) {
+    return hasStaleSpelling(text, location, confirmedValue, undefined, null, context, kind);
   }
   return collapsedExcerptSpans(text, location.excerpt).length > 0;
 }
@@ -1297,7 +1368,8 @@ async function rewriteMemoryFactLocation(
   location: ConflictLocation,
   confirmedValue: string,
   deps: ResolvedDeps,
-  dayQualifier?: string | null
+  dayQualifier?: string | null,
+  kind?: ExtractedFact["kind"]
 ): Promise<ConflictEditRecord[]> {
   const ref = location.ref;
   /* c8 ignore next 3 -- unreachable by construction: rewriteLocation only
@@ -1306,40 +1378,93 @@ async function rewriteMemoryFactLocation(
     return [failedEdit(location, "This location is not a memory fact.")];
   }
   const current = await deps.listFacts(businessId, ref.subjectEntityId, ref.predicate);
+  // Bugbot R8VQ: detection scans a fact as one document,
+  // `${object_value} ${source_text}`, so the hours classification
+  // for either field uses that combined text: main hours in the other
+  // field make an amenity range secondary. The stale checks and the
+  // rewrite classify each field against its own row's combined
+  // document, so the two agree: a field holding only a skipped copy
+  // is neither the row to rewrite nor a leftover after the rewrite.
+  // With a day qualifier the match stays day-aware with no combined
+  // context, as before.
+  const hoursContextsForRow = (row: {
+    object_value?: string | null;
+    source_text?: string | null;
+  }): { object: HoursOccurrenceContext; source: HoursOccurrenceContext } | undefined => {
+    if (dayQualifier) return undefined;
+    const rowObjectValue = row.object_value ?? "";
+    const combined = `${rowObjectValue} ${row.source_text ?? ""}`;
+    return {
+      object: { fullText: combined, offset: 0 },
+      source: { fullText: combined, offset: rowObjectValue.length + 1 }
+    };
+  };
   // Bugbot K-eu: with a day qualifier the match is day-aware. A row
   // holding the excerpt only for another day is not the row to
   // rewrite; a row holding the confirmed value plus only another
   // day's spelling is already correct for the target day.
-  const matching = current.find(
-    (row) =>
-      !row.object_entity_id &&
-      (holdsStaleExcerpt(row.object_value ?? "", location, confirmedValue, dayQualifier) ||
-        holdsStaleExcerpt(row.source_text ?? "", location, confirmedValue, dayQualifier))
-  );
-  const already = current.find(
-    (row) =>
-      !row.object_entity_id &&
-      ((row.object_value ?? "") === confirmedValue ||
-        // Round 31: the confirmed value may live inside a longer
-        // object value ("weekly fee of $150/week") or only in
-        // source_text (an object value of "Premium" whose source text
-        // carried the price), so exact equality is not the only
-        // already-rewritten shape. A row still holding the excerpt is
-        // never "already": it is the fact to rewrite. Without this, a
-        // retry after a partial confirm fails the location with "The
-        // fact changed since detection" even though the rewrite
-        // already landed.
-        (((row.object_value ?? "").includes(confirmedValue) ||
-          (row.source_text ?? "").includes(confirmedValue)) &&
-          // Round 39: a row still holding a collapsed spelling of the
-          // excerpt is never "already": the raw spelling is the stale
-          // value, even though the exact excerpt string is absent.
-          // With a day qualifier the check is day-aware, so a row
-          // holding the confirmed weekday value plus only a Saturday
-          // spelling is already correct for the weekday.
-          !holdsStaleExcerpt(row.object_value ?? "", location, confirmedValue, dayQualifier) &&
-          !holdsStaleExcerpt(row.source_text ?? "", location, confirmedValue, dayQualifier)))
-  );
+  const matching = current.find((row) => {
+    if (row.object_entity_id) return false;
+    const contexts = hoursContextsForRow(row);
+    return (
+      holdsStaleExcerpt(
+        row.object_value ?? "",
+        location,
+        confirmedValue,
+        dayQualifier,
+        kind,
+        contexts?.object
+      ) ||
+      holdsStaleExcerpt(
+        row.source_text ?? "",
+        location,
+        confirmedValue,
+        dayQualifier,
+        kind,
+        contexts?.source
+      )
+    );
+  });
+  const already = current.find((row) => {
+    if (row.object_entity_id) return false;
+    const contexts = hoursContextsForRow(row);
+    return (
+      (row.object_value ?? "") === confirmedValue ||
+      // Round 31: the confirmed value may live inside a longer
+      // object value ("weekly fee of $150/week") or only in
+      // source_text (an object value of "Premium" whose source text
+      // carried the price), so exact equality is not the only
+      // already-rewritten shape. A row still holding the excerpt is
+      // never "already": it is the fact to rewrite. Without this, a
+      // retry after a partial confirm fails the location with "The
+      // fact changed since detection" even though the rewrite
+      // already landed.
+      (((row.object_value ?? "").includes(confirmedValue) ||
+        (row.source_text ?? "").includes(confirmedValue)) &&
+        // Round 39: a row still holding a collapsed spelling of the
+        // excerpt is never "already": the raw spelling is the stale
+        // value, even though the exact excerpt string is absent.
+        // With a day qualifier the check is day-aware, so a row
+        // holding the confirmed weekday value plus only a Saturday
+        // spelling is already correct for the weekday.
+        !holdsStaleExcerpt(
+          row.object_value ?? "",
+          location,
+          confirmedValue,
+          dayQualifier,
+          kind,
+          contexts?.object
+        ) &&
+        !holdsStaleExcerpt(
+          row.source_text ?? "",
+          location,
+          confirmedValue,
+          dayQualifier,
+          kind,
+          contexts?.source
+        ))
+    );
+  });
   // Round 8 (lmSN): a fact that already holds the confirmed value only
   // short-circuits to unchanged when no active fact still holds the
   // stale excerpt. When another fact for the same subject and predicate
@@ -1389,17 +1514,45 @@ async function rewriteMemoryFactLocation(
   // resolved with the stale value still live.
   const objectValue = matching.object_value ?? "";
   const sourceText = matching.source_text ?? "";
+  const hoursContexts = hoursContextsForRow(matching);
   const newObjectValue =
-    rewriteFactField(objectValue, location, confirmedValue, dayQualifier) ??
-    (objectValue === "" ? confirmedValue : objectValue);
+    rewriteFactField(
+      objectValue,
+      location,
+      confirmedValue,
+      dayQualifier,
+      kind,
+      hoursContexts?.object
+    ) ?? (objectValue === "" ? confirmedValue : objectValue);
   const newSourceText =
-    rewriteFactField(sourceText, location, confirmedValue, dayQualifier) ??
+    rewriteFactField(
+      sourceText,
+      location,
+      confirmedValue,
+      dayQualifier,
+      kind,
+      hoursContexts?.source
+    ) ??
     (holdsCollapsedExcerpt(sourceText, location.excerpt)
       ? sourceText
       : `Owner-confirmed value: ${confirmedValue}`);
   if (
-    holdsStaleExcerptAfterRewrite(newObjectValue, location, confirmedValue, dayQualifier) ||
-    holdsStaleExcerptAfterRewrite(newSourceText, location, confirmedValue, dayQualifier)
+    holdsStaleExcerptAfterRewrite(
+      newObjectValue,
+      location,
+      confirmedValue,
+      dayQualifier,
+      kind,
+      hoursContexts?.object
+    ) ||
+    holdsStaleExcerptAfterRewrite(
+      newSourceText,
+      location,
+      confirmedValue,
+      dayQualifier,
+      kind,
+      hoursContexts?.source
+    )
   ) {
     return [
       failedEdit(
@@ -1452,7 +1605,8 @@ async function rewriteLocation(
   deps: ResolvedDeps,
   claim?: string,
   clusterAgrees?: boolean,
-  dayQualifier?: string | null
+  dayQualifier?: string | null,
+  kind?: ExtractedFact["kind"]
 ): Promise<ConflictEditRecord[]> {
   switch (location.ref.kind) {
     case "identity":
@@ -1505,7 +1659,17 @@ async function rewriteLocation(
       // the fact already holds the confirmed value.
       // Bugbot K-eu: the day qualifier is passed through, so a
       // day-qualified hours fact rewrites only that day's range.
-      return rewriteMemoryFactLocation(businessId, location, confirmedValue, deps, dayQualifier);
+      // Bugbot R8VE: the conflict's kind is passed through too, so
+      // the hours and price branches gate on it, not on a fact
+      // re-extracted from the excerpt.
+      return rewriteMemoryFactLocation(
+        businessId,
+        location,
+        confirmedValue,
+        deps,
+        dayQualifier,
+        kind
+      );
     case "outbound":
       return [
         skippedEdit(
@@ -1648,7 +1812,11 @@ export async function resolveConflict(
             // the stale copy it leaves behind.
             clusterAgreesWithConfirmedValue(value, confirmedValue, conflict.kind) &&
               agreedLocationMayBeSkipped(location, confirmedValue, isPolicy),
-            dayQualifier
+            dayQualifier,
+            // Bugbot R8VE: the memory-fact hours and price branches
+            // gate on the conflict's kind, not on a fact re-extracted
+            // from the excerpt.
+            conflict.kind
           ))
         );
       } catch (error) {

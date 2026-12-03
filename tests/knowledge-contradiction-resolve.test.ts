@@ -2174,6 +2174,18 @@ describe("knowledge-contradiction resolve", () => {
       }))
     });
     harness.state.facts = [
+      // An entity-linked row holding the same stale values is never
+      // the row to rewrite: the match skips it and rewrites the
+      // plain fact below instead.
+      {
+        id: "fact-0",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Pool 9am-5pm.",
+        object_entity_id: "entity-2",
+        source_text: "Open 9am-5pm."
+      },
       {
         id: "fact-1",
         business_id: BIZ,
