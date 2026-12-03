@@ -175,4 +175,88 @@ describe("POST /api/security/csp-report", () => {
     expect(logger.warn).not.toHaveBeenCalled();
     expect(logger.error).not.toHaveBeenCalled();
   });
+
+  it("accepts a 10,000-character document-uri and stores only a capped sampler key", async () => {
+    const longUri = "https://www.newcoworker.com/cap-long-" + "x".repeat(10_000);
+    const body = JSON.stringify({
+      "csp-report": {
+        "document-uri": longUri,
+        "violated-directive": "script-src",
+        "blocked-uri": "inline"
+      }
+    });
+
+    const res = await POST(reportRequest(body, ip()));
+
+    expect(res.status).toBe(204);
+    expect(logger.info).toHaveBeenCalledOnce();
+
+    // The stored sampler key is capped at 200 characters per component, so
+    // a report whose document-uri is exactly the first 200 characters of
+    // the long one is the SAME pair, not a new one: it is sampled out.
+    // If the key held the full 10,000-character string, this would be a
+    // distinct pair and would be logged.
+    const prefixBody = JSON.stringify({
+      "csp-report": {
+        "document-uri": longUri.slice(0, 200),
+        "violated-directive": "script-src",
+        "blocked-uri": "inline"
+      }
+    });
+    const prefixRes = await POST(reportRequest(prefixBody, `198.51.100.${ipCounter + 200}`));
+
+    expect(prefixRes.status).toBe(204);
+    expect(logger.info).toHaveBeenCalledOnce();
+  });
+
+  it("treats two uris sharing only the first 200 characters as one pair", async () => {
+    const shared = "https://www.newcoworker.com/cap-shared-" + "a".repeat(200);
+    const first = JSON.stringify({
+      "csp-report": {
+        "document-uri": shared + "one",
+        "violated-directive": "script-src",
+        "blocked-uri": "inline"
+      }
+    });
+    const second = JSON.stringify({
+      "csp-report": {
+        "document-uri": shared + "two",
+        "violated-directive": "script-src",
+        "blocked-uri": "inline"
+      }
+    });
+
+    await POST(reportRequest(first, ip()));
+    expect(logger.info).toHaveBeenCalledOnce();
+
+    // Same pair (the first 200 characters match), so the second is
+    // sampled out rather than logged.
+    await POST(reportRequest(second, `198.51.100.${ipCounter + 201}`));
+    expect(logger.info).toHaveBeenCalledOnce();
+  });
+
+  it("keeps uris that differ within the first 200 characters as distinct pairs", async () => {
+    const base = "https://www.newcoworker.com/cap-distinct-";
+    const first = JSON.stringify({
+      "csp-report": {
+        "document-uri": base + "alpha/" + "x".repeat(300),
+        "violated-directive": "script-src",
+        "blocked-uri": "inline"
+      }
+    });
+    const second = JSON.stringify({
+      "csp-report": {
+        "document-uri": base + "beta/" + "x".repeat(300),
+        "violated-directive": "script-src",
+        "blocked-uri": "inline"
+      }
+    });
+
+    await POST(reportRequest(first, ip()));
+    await POST(reportRequest(second, `198.51.100.${ipCounter + 202}`));
+
+    // Different within the first 200 characters, so distinct pairs: both
+    // first reports are logged.
+    expect(logger.info).toHaveBeenCalledTimes(2);
+  });
 });
