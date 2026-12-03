@@ -30,6 +30,9 @@ describe("resolveNotificationCategory", () => {
     expect(resolveNotificationCategory("contact_email_bounce")).toBe("system");
     expect(resolveNotificationCategory("do_not_contact")).toBe("system");
     expect(resolveNotificationCategory("number_not_reachable")).toBe("system");
+    // A wrong number is the same kind of delivery fault: the owner has to
+    // fix the contact's number, and muting leads must not hide it.
+    expect(resolveNotificationCategory("wrong_number")).toBe("system");
     expect(resolveNotificationCategory("zoom_attendance_scope")).toBe("system");
     expect(resolveNotificationCategory("aiflow_queue_stuck")).toBe("system");
     expect(resolveNotificationCategory("aiflow_calendar_precheck_burst")).toBe("system");
