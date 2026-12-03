@@ -27,6 +27,7 @@ import {
   CALL_SUMMARY_MAX_CHARS,
   CALL_SUMMARY_MAX_TRANSCRIPT_CHARS,
   clampTranscriptText,
+  formatCallSummaryTranscript,
   parseCallSummaryJson,
   summarizeCallTranscript
 } from "@/lib/call-summaries/summarizer";
@@ -912,5 +913,228 @@ describe("summarizeCallTranscript", () => {
     const instruction = spy.mock.calls[0]?.[0]?.systemInstruction ?? "";
     expect(instruction).not.toContain("the partner's claim system, not the lead");
     expect(instruction).toContain("traceable to something the caller actually said");
+  });
+});
+
+// Dec 3 2026: outbound call cfdc1b0e to Deannda Martinez reached her
+// answering machine, and her greeting ("She left me a message. I'll call
+// you right back. Beep.") was stored as a Client turn, so the dashboard
+// summary said she called back. The bridge stores every far-end turn as
+// role caller, so the summarizer must label the far-end by what it is:
+// a voicemail greeting, a call screener, or the lead.
+describe("formatCallSummaryTranscript", () => {
+  const DEANNDA_GREETING = "She left me a message. I'll call you right back. Beep.";
+
+  it("labels every far-end turn 'Voicemail greeting' when AMD said machine", () => {
+    const text = formatCallSummaryTranscript(
+      [
+        { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+        { role: "caller", content: DEANNDA_GREETING }
+      ],
+      { mailbox: true }
+    );
+    expect(text).toContain(`Voicemail greeting: ${DEANNDA_GREETING}`);
+    expect(text).not.toContain(`Caller: ${DEANNDA_GREETING}`);
+    expect(text).toContain("Assistant: Hi, this is Example Realty calling for Pat.");
+  });
+
+  it("labels a carrier greeting 'Voicemail greeting' from its machine phrasing alone", () => {
+    const text = formatCallSummaryTranscript(
+      [
+        { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+        { role: "caller", content: "Your call is important to us, please hold." }
+      ],
+      { mailbox: false }
+    );
+    expect(text).toContain("Voicemail greeting: Your call is important to us, please hold.");
+    expect(text).not.toContain("Caller: Your call is important");
+  });
+
+  it("keeps an outbound live person as 'Caller'", () => {
+    const text = formatCallSummaryTranscript(
+      [
+        { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+        { role: "caller", content: "Hi, this is Pat, I want to sell my house." }
+      ],
+      { mailbox: false }
+    );
+    expect(text).toContain("Caller: Hi, this is Pat, I want to sell my house.");
+    expect(text).not.toContain("Voicemail greeting:");
+    expect(text).not.toContain("Call screener:");
+  });
+
+  it("keeps a live person whose line contains 'message' as 'Caller'", () => {
+    // "message" alone is not a machine phrase: only "leave a message",
+    // "record your message", and the rest of MACHINE_PHRASES count.
+    const text = formatCallSummaryTranscript(
+      [
+        { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+        { role: "caller", content: "Can you text me a message with the address?" }
+      ],
+      { mailbox: false }
+    );
+    expect(text).toContain("Caller: Can you text me a message with the address?");
+    expect(text).not.toContain("Voicemail greeting:");
+  });
+
+  it("labels a screener prompt 'Call screener' and the person after it 'Caller'", () => {
+    const text = formatCallSummaryTranscript(
+      [
+        { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+        {
+          role: "caller",
+          content: "This is a screening service. Please state your name and why you're calling."
+        },
+        { role: "caller", content: "Hi, this is Pat, I want to sell my house." }
+      ],
+      { mailbox: false }
+    );
+    expect(text).toContain(
+      "Call screener: This is a screening service. Please state your name and why you're calling."
+    );
+    expect(text).toContain("Caller: Hi, this is Pat, I want to sell my house.");
+    expect(text).not.toContain("Voicemail greeting:");
+  });
+
+  it("labels a machine phrase 'Voicemail greeting' even when a person speaks later", () => {
+    const text = formatCallSummaryTranscript(
+      [
+        { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+        { role: "caller", content: "Please leave a message after the tone." },
+        { role: "caller", content: "Hi, this is Pat, I want to sell my house." }
+      ],
+      { mailbox: false }
+    );
+    expect(text).toContain("Voicemail greeting: Please leave a message after the tone.");
+    expect(text).toContain("Caller: Hi, this is Pat, I want to sell my house.");
+  });
+});
+
+describe("greeting and screener labeling in summarizeCallTranscript", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubEnv("GOOGLE_API_KEY", "google-key");
+    vi.stubEnv("GEMINI_API_KEY", "");
+    vi.stubEnv("GEMINI_CALL_SUMMARY_MODEL", "");
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  async function runSummary(opts: { row?: DbResult; turns?: DbResult }) {
+    const generate = generateOk();
+    const { db } = makeDb(opts);
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    const spy = generate as unknown as {
+      mock: { calls: Array<[{ systemInstruction?: string; userText?: string }]> };
+    };
+    return {
+      result,
+      systemInstruction: spy.mock.calls[0]?.[0]?.systemInstruction ?? "",
+      userText: spy.mock.calls[0]?.[0]?.userText ?? ""
+    };
+  }
+
+  it("Deannda greeting: labels the greeting and never frames the lead as calling back", async () => {
+    const { result, systemInstruction, userText } = await runSummary({
+      row: {
+        data: {
+          ...COMPLETED_ROW,
+          direction: "outbound",
+          answering_machine_result: "machine",
+          voicemail_left: true
+        },
+        error: null
+      },
+      turns: {
+        data: [
+          { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+          {
+            role: "caller",
+            content: "She left me a message. I'll call you right back. Beep."
+          }
+        ],
+        error: null
+      }
+    });
+    expect(result.ok).toBe(true);
+    expect(userText).toContain(
+      "Voicemail greeting: She left me a message. I'll call you right back. Beep."
+    );
+    expect(userText).not.toContain("Caller: She left me a message");
+    expect(systemInstruction).toContain("machine audio");
+    expect(systemInstruction).toContain("Never describe the lead as calling back");
+    expect(systemInstruction).toContain("placed the call");
+  });
+
+  it("outbound live person: 'Caller' label and the business-placed-the-call prompt", async () => {
+    const { result, systemInstruction, userText } = await runSummary({
+      row: {
+        data: { ...COMPLETED_ROW, direction: "outbound" },
+        error: null
+      },
+      turns: {
+        data: [
+          { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+          { role: "caller", content: "Hi, this is Pat, I want to sell my house." }
+        ],
+        error: null
+      }
+    });
+    expect(result.ok).toBe(true);
+    expect(userText).toContain("Caller: Hi, this is Pat, I want to sell my house.");
+    expect(userText).not.toContain("Voicemail greeting:");
+    expect(systemInstruction).toContain("placed the call");
+    expect(systemInstruction).not.toContain("machine audio");
+  });
+
+  it("inbound live call: 'Caller' label and the default prompt", async () => {
+    const { result, systemInstruction, userText } = await runSummary({
+      row: {
+        data: { ...COMPLETED_ROW, direction: "inbound" },
+        error: null
+      },
+      turns: {
+        data: [
+          { role: "assistant", content: "Hi, thanks for calling Example Realty." },
+          { role: "caller", content: "Hi, I want to sell my house." }
+        ],
+        error: null
+      }
+    });
+    expect(result.ok).toBe(true);
+    expect(userText).toContain("Caller: Hi, I want to sell my house.");
+    expect(systemInstruction).toContain("traceable to something the caller actually said");
+    expect(systemInstruction).not.toContain("placed the call");
+    expect(systemInstruction).not.toContain("machine audio");
+  });
+
+  it("screener-then-person: screener labeled, person stays 'Caller'", async () => {
+    const { result, userText } = await runSummary({
+      row: {
+        data: { ...COMPLETED_ROW, direction: "outbound" },
+        error: null
+      },
+      turns: {
+        data: [
+          { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+          {
+            role: "caller",
+            content: "This is a screening service. Please state your name and why you're calling."
+          },
+          { role: "caller", content: "Hi, this is Pat, I want to sell my house." }
+        ],
+        error: null
+      }
+    });
+    expect(result.ok).toBe(true);
+    expect(userText).toContain(
+      "Call screener: This is a screening service. Please state your name and why you're calling."
+    );
+    expect(userText).toContain("Caller: Hi, this is Pat, I want to sell my house.");
   });
 });
