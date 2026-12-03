@@ -2084,7 +2084,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       const rawName = step.nameVar ? scope.vars?.[step.nameVar] : "";
       const leadFirst = warmCallFirstName(typeof rawName === "string" ? rawName : "");
       const authored = step.offerTemplate?.trim()
-        ? renderTemplate(step.offerTemplate, scope).trim()
+        ? renderTemplate(step.offerTemplate, scope, { collapseEmpty: true }).trim()
         : "";
       return {
         ok: true,
