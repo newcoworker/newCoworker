@@ -159,6 +159,11 @@ export const sendSmsTool = defineMcpTool({
           err instanceof Error ? err.message : "The text could not be queued."
         );
       }
+      // The sweep does not upsert, so the schedule path must: otherwise the
+      // number can still have no contact row after the held text goes out.
+      // Best-effort, same as the immediate send: a failed upsert never
+      // fails a successful queue.
+      await upsertRecipientContact(businessId, to, "sms", args.contact_name, db);
       return {
         sent: false,
         to,

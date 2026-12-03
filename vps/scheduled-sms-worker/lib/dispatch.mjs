@@ -21,9 +21,16 @@
 // seam). Those need a Supabase client and are ported as dispatchOne in
 // Phase 2 (see EXECUTION_PORT_PLAN.md).
 
-/** Tiers entitled to scheduled + template SMS. */
-export function scheduledSmsTierAllowed(tier) {
-  return tier === 'standard' || tier === 'enterprise';
+/**
+ * Tiers entitled to scheduled + template SMS.
+ *
+ * A held MCP text is a deferral of a send the owner already asked for, not
+ * the Standard queue-for-later perk, so a created_by='mcp' row still
+ * dispatches on Starter. Every other creator still fails there.
+ */
+export function scheduledSmsTierAllowed(tier, createdBy) {
+  if (tier === 'standard' || tier === 'enterprise') return true;
+  return createdBy === 'mcp' && tier === 'starter';
 }
 
 // One non-GSM character anywhere forces UCS-2 for the whole message:
@@ -65,7 +72,8 @@ export function gsmSafeSmsText(text) {
  * them re-encodes the whole message as UCS-2 and cuts the per-segment
  * budget from 153 to 67, doubling what the send costs against the tenant's
  * monthly allowance while looking identical. So it gets the gsmSafeSmsText
- * pass every AiFlow send has always had.
+ * pass every AiFlow send has always had. A held MCP text is model-written
+ * too, so it gets the same pass.
  *
  * A body the OWNER typed into the dashboard composer is left exactly as
  * written. Their composer warns them about encoding as they type and
@@ -73,7 +81,9 @@ export function gsmSafeSmsText(text) {
  * up the model's.
  */
 export function dispatchBody(row) {
-  return row.created_by === 'sms_coworker' || row.created_by === 'warm_call_followup'
+  return row.created_by === 'sms_coworker' ||
+    row.created_by === 'warm_call_followup' ||
+    row.created_by === 'mcp'
     ? gsmSafeSmsText(row.body)
     : row.body;
 }
