@@ -950,6 +950,22 @@ describe("formatCallSummaryTranscript", () => {
     expect(text).not.toContain("Caller: Your call is important");
   });
 
+  it("labels the Deannda greeting 'Voicemail greeting' even without the word Beep", () => {
+    // Follow-up pin (Dec 3 12:59 PM): the live line is "She left me a
+    // message. I'll call you right back" with no Beep, and neither that
+    // sentence nor "Beep" is a machine phrase, so the label comes from the
+    // call-level mailbox flag alone, never from the words.
+    const text = formatCallSummaryTranscript(
+      [
+        { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+        { role: "caller", content: "She left me a message. I'll call you right back" }
+      ],
+      { mailbox: true }
+    );
+    expect(text).toContain("Voicemail greeting: She left me a message. I'll call you right back");
+    expect(text).not.toContain("Caller: She left me a message");
+  });
+
   it("keeps an outbound live person as 'Caller'", () => {
     const text = formatCallSummaryTranscript(
       [
@@ -1069,6 +1085,153 @@ describe("greeting and screener labeling in summarizeCallTranscript", () => {
     expect(systemInstruction).toContain("machine audio");
     expect(systemInstruction).toContain("Never describe the lead as calling back");
     expect(systemInstruction).toContain("placed to a lead");
+  });
+
+  it("outbound mailbox without Beep: greeting labeled and the prompt says the business placed a call that reached a mailbox", async () => {
+    // Follow-up pin (Dec 3 12:59 PM): the exact live line, no Beep, then
+    // the assistant voicemail. The prompt must say the business placed a
+    // call that reached a mailbox, and must never describe the lead as
+    // calling back.
+    const { result, systemInstruction, userText } = await runSummary({
+      row: {
+        data: {
+          ...COMPLETED_ROW,
+          direction: "outbound",
+          answering_machine_result: "machine",
+          voicemail_left: true
+        },
+        error: null
+      },
+      turns: {
+        data: [
+          { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+          { role: "caller", content: "She left me a message. I'll call you right back" },
+          {
+            role: "assistant",
+            content: "[Voicemail] Hi Pat, Example Realty calling back. Call us at 602-555-0100."
+          }
+        ],
+        error: null
+      }
+    });
+    expect(result.ok).toBe(true);
+    expect(userText).toContain(
+      "Voicemail greeting: She left me a message. I'll call you right back"
+    );
+    expect(userText).not.toContain("Caller: She left me a message");
+    expect(systemInstruction).toContain("placed to a lead");
+    expect(systemInstruction).toContain("reached a mailbox");
+    expect(systemInstruction).toContain("machine audio");
+    expect(systemInstruction).toContain("Never describe the lead as calling back");
+  });
+
+  // Persist guard (Dec 3 12:59 PM): even with the mailbox prompt, the
+  // model can still land the bad sentence, so a summary claiming the lead
+  // called back must never be written to voice_call_transcripts.summary
+  // on an outbound mailbox call. The guard is narrow: outbound mailbox
+  // calls only, and only the "called back" wording trips it.
+  async function runSummaryWithUpdates(opts: {
+    row?: DbResult;
+    turns?: DbResult;
+    modelText?: string;
+  }) {
+    const generate = generateOk(opts.modelText ?? GOOD_JSON);
+    const { db, updates } = makeDb({ row: opts.row, turns: opts.turns });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    const persisted = updates.filter(
+      (u) => typeof u.summary === "string"
+    ) as Array<{ summary: string; sentiment: unknown }>;
+    return { result, persisted };
+  }
+
+  const OUTBOUND_MAILBOX_ROW = {
+    data: {
+      ...COMPLETED_ROW,
+      direction: "outbound",
+      answering_machine_result: "machine",
+      voicemail_left: true
+    },
+    error: null
+  };
+
+  const OUTBOUND_MAILBOX_TURNS = {
+    data: [
+      { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+      { role: "caller", content: "She left me a message. I'll call you right back" },
+      {
+        role: "assistant",
+        content: "[Voicemail] Hi Pat, Example Realty calling back. Call us at 602-555-0100."
+      }
+    ],
+    error: null
+  };
+
+  it("never writes a 'called back' summary to the row on an outbound mailbox call", async () => {
+    const badJson = JSON.stringify({
+      summary:
+        "Pat called back after receiving a voicemail message, and the call was disconnected or ended immediately.",
+      sentiment: "neutral"
+    });
+    const { result, persisted } = await runSummaryWithUpdates({
+      modelText: badJson,
+      row: OUTBOUND_MAILBOX_ROW,
+      turns: OUTBOUND_MAILBOX_TURNS
+    });
+    expect(result.ok).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].summary).not.toContain("called back");
+    expect(persisted[0].summary).not.toContain("disconnected");
+    expect(persisted[0].summary).toContain("reached voicemail");
+    expect(result.summary).toBe(persisted[0].summary);
+  });
+
+  it("persists a good summary unchanged on an outbound mailbox call", async () => {
+    const goodJson = JSON.stringify({
+      summary: "The office called Pat and reached voicemail, then left a message.",
+      sentiment: "neutral"
+    });
+    const { result, persisted } = await runSummaryWithUpdates({
+      modelText: goodJson,
+      row: OUTBOUND_MAILBOX_ROW,
+      turns: OUTBOUND_MAILBOX_TURNS
+    });
+    expect(result.ok).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].summary).toBe(
+      "The office called Pat and reached voicemail, then left a message."
+    );
+    expect(result.summary).toBe(persisted[0].summary);
+  });
+
+  it("leaves a live outbound call's summary unchanged even when it says 'called back'", async () => {
+    // The guard is scoped to outbound mailbox calls only. A live outbound
+    // talk is never rewritten, even if the model words it oddly.
+    const badJson = JSON.stringify({
+      summary: "Pat called back to confirm the appointment time.",
+      sentiment: "positive"
+    });
+    const { result, persisted } = await runSummaryWithUpdates({
+      modelText: badJson,
+      row: {
+        data: { ...COMPLETED_ROW, direction: "outbound" },
+        error: null
+      },
+      turns: {
+        data: [
+          { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+          { role: "caller", content: "Hi, this is Pat, I want to sell my house." }
+        ],
+        error: null
+      }
+    });
+    expect(result.ok).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].summary).toBe("Pat called back to confirm the appointment time.");
+    expect(result.summary).toBe(persisted[0].summary);
   });
 
   it("outbound live person: 'Caller' label and the business-placed-the-call prompt", async () => {
