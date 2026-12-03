@@ -240,6 +240,7 @@ describe("wrongPersonOnCall", () => {
     "Sorry, not the right person.",
     "Sorry, not the right person!",
     "Oh, sorry, not the right person.",
+    "Oh sorry, not the right person.",
     "No, not the right person.",
     "Um, not the right person.",
     "Hi, not the right person."
