@@ -302,9 +302,21 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
         id: "s_classify_decide_now",
         /**
          * Stage 3 of the Dec 2 2026 narrowing: runs only when stage 2 said
-         * automated_important, and overwrites email_kind with the fine tier,
-         * so every branch arm and organize step below reads the same var as
-         * before. Same shape as stage 2 overwriting stage 1.
+         * automated_important, and saves the fine tier into decide_now_kind,
+         * NOT into email_kind. A branch step below (s_route_decide_now)
+         * routes on that var: still-important (or unclear) texts and
+         * labels, demoted labels only.
+         *
+         * It must not save into email_kind. classifyStep always writes
+         * parseClassifyChoice into vars[saveAs], and an unparseable or
+         * missing model response becomes the reserved fallback "unclear".
+         * When stage 3 saved into email_kind, that fallback overwrote the
+         * successful stage 2 automated_important, and the mail then matched
+         * no branch arm, no notify, and no organize step: it neither texted
+         * nor got an HQ/Automated label. There is no authorable set_vars
+         * step in the schema, so the demotion is expressed as a branch on
+         * the new var instead: prefer an explicit branch to an LLM classify
+         * step when the rule is knowable.
          *
          * Brian's decision: the automated_important owner-notify text fires
          * ONLY when he must decide right now. Password reminders, OTP codes,
@@ -335,7 +347,11 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
          * classes. A real outage or unrecognized-login mail must never fall
          * to notice, so the important side is worded to win ties on those
          * four cases: it leads with them, and the notice side names only
-         * the demoted classes, never the decide-now ones.
+         * the demoted classes, never the decide-now ones. A parse failure
+         * is different from a tie: it lands in the reserved "unclear", and
+         * the branch below treats unclear as still important, so a model
+         * failure on decide-now mail texts once rather than dropping the
+         * mail silently.
          */
         type: "classify",
         when: { var: "email_kind", equals: "automated_important" },
@@ -353,7 +369,80 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
               "Everything else: password reminders, one-time codes, Meta billing hygiene, add-payment deadlines with no failed charge, expected sign-in mail, OAuth or domain verification, app-review rejections."
           }
         ],
-        saveAs: "email_kind"
+        saveAs: "decide_now_kind"
+      },
+      /**
+       * Decide-now routing for mail stage 2 already marked
+       * automated_important.
+       *
+       * Stage 3 saves its fine tier into decide_now_kind (see above), so
+       * this branch is the step that acts on it. It is gated on email_kind
+       * itself, which is exactly the condition stage 3 ran under, so
+       * decide_now_kind is always set inside: the notEquals arm below is
+       * safe, because a missing var would pass notEquals and a branch with
+       * no gate would text for mail stage 3 never saw.
+       *
+       * - b_still_important: stage 3 said automated_important, or it could
+       *   not pick a category (unclear). The mail still texts once and
+       *   still gets HQ/Automated. A rare model failure on a demoted class
+       *   stays important and texts once; that is the accepted cost, and
+       *   it is strictly better than a decide-now mail falling silent.
+       * - b_demoted: stage 3 said automated_notice. Label only, never a
+       *   text. The label comes from the organize step in this arm, not
+       *   from s_org_automated below: email_kind is still
+       *   automated_important here, so that step's when does not match.
+       */
+      {
+        id: "s_route_decide_now",
+        type: "branch",
+        when: { var: "email_kind", equals: "automated_important" },
+        question: "Did stage 3 keep this mail important, or demote it to label only?",
+        branches: [
+          {
+            id: "b_still_important",
+            label: "Still important: text and label",
+            condition: { var: "decide_now_kind", notEquals: "automated_notice" },
+            steps: [
+              /**
+               * The automated mail that DOES matter: an outage, a security alert, a
+               * lapsing plan, a broken integration. One text, and the mail is left
+               * in the inbox on purpose, so the owner's own inbox still shows the
+               * thing needing action. Labelled but never archived.
+               */
+              {
+                id: "s_notify_automated",
+                type: "notify_owner",
+                when: { var: "email_kind", equals: "automated_important" },
+                cooldown: THREAD_COOLDOWN,
+                message: `Automated alert from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
+              },
+              {
+                id: "s_org_automated_important",
+                type: "email_organize",
+                connectionId: GMAIL_CONNECTION_ROW_ID,
+                importanceTemplate: "{{vars.email_importance}}",
+                when: { var: "email_kind", equals: "automated_important" },
+                addLabels: ["HQ/Automated"]
+              }
+            ]
+          },
+          {
+            id: "b_demoted",
+            label: "Demoted: label only, never text",
+            condition: { var: "decide_now_kind", equals: "automated_notice" },
+            steps: [
+              {
+                id: "s_org_automated_demoted",
+                type: "email_organize",
+                connectionId: GMAIL_CONNECTION_ROW_ID,
+                importanceTemplate: "{{vars.email_importance}}",
+                when: { var: "email_kind", equals: "automated_important" },
+                addLabels: ["HQ/Automated"]
+              }
+            ]
+          }
+        ],
+        else: []
       },
       /**
        * Sales leads get answered, not just announced.
@@ -540,8 +629,10 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
             ]
           }
         ],
-        // automated_notice and the reserved "unclear" land here: filed by the
-        // organize steps below, and silent.
+        // automated_notice lands here: filed by s_org_automated below, and
+        // silent. Stage 3's "unclear" never reaches this branch as a value:
+        // stage 3 saves into decide_now_kind, and s_route_decide_now keeps
+        // unclear mail important, so it texts and labels before s_route.
         else: []
       },
       /**
@@ -669,27 +760,6 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
         connectionId: GMAIL_CONNECTION_ROW_ID,
         importanceTemplate: "{{vars.email_importance}}",
         when: { var: "email_kind", equals: "automated_bulk" },
-        addLabels: ["HQ/Automated"]
-      },
-      /**
-       * The automated mail that DOES matter: an outage, a security alert, a
-       * lapsing plan, a broken integration. One text, and the mail is left
-       * in the inbox on purpose, so the owner's own inbox still shows the
-       * thing needing action. Labelled but never archived.
-       */
-      {
-        id: "s_notify_automated",
-        type: "notify_owner",
-        when: { var: "email_kind", equals: "automated_important" },
-        cooldown: THREAD_COOLDOWN,
-        message: `Automated alert from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
-      },
-      {
-        id: "s_org_automated_important",
-        type: "email_organize",
-        connectionId: GMAIL_CONNECTION_ROW_ID,
-        importanceTemplate: "{{vars.email_importance}}",
-        when: { var: "email_kind", equals: "automated_important" },
         addLabels: ["HQ/Automated"]
       }
     ]

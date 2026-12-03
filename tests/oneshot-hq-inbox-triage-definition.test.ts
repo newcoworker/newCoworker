@@ -40,7 +40,13 @@ import {
   buildHqInboxTriageDefinition
 } from "../scripts/oneshot/hq-inbox-triage-definition";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
-import { renderTemplate } from "../supabase/functions/_shared/ai_flows/engine";
+import { evaluateStepCondition, renderTemplate } from "../supabase/functions/_shared/ai_flows/engine";
+import { branchChoiceVar, isOnActivePath } from "../supabase/functions/_shared/ai_flows/branching";
+import { planStep } from "../supabase/functions/_shared/ai_flows/steps";
+import type {
+  FlowStep as EngineFlowStep,
+  StepCondition
+} from "../supabase/functions/_shared/ai_flows/types";
 import { prepareSmsBody } from "../supabase/functions/_shared/ai_flows/compliance";
 
 type StepJson = {
@@ -50,7 +56,16 @@ type StepJson = {
   /** run_agent: the rendered text handed to the saved agent instructions. */
   input?: string;
   cooldown?: { key?: string; minutes?: number };
-  when?: { var?: string; equals?: string };
+  when?: { var?: string; equals?: string; notEquals?: string };
+  /** branch: the arms, each with its own condition and steps. */
+  branches?: {
+    id?: string;
+    label?: string;
+    condition?: { var?: string; equals?: string; notEquals?: string };
+    steps?: StepJson[];
+  }[];
+  /** branch: the steps that run when no arm matches. */
+  else?: StepJson[];
   fields?: { name?: string; description?: string }[];
   categories?: { value?: string; description?: string }[];
   /** classify: the question the model answers. */
@@ -183,7 +198,7 @@ describe("HQ inbox triage: one alert per conversation", () => {
     // The cooldown silences notify_owner only. If filing ever became
     // conditional on the alert, a quiet reply would sit unlabeled forever.
     const organize = steps.filter((s) => s.type === "email_organize");
-    expect(organize).toHaveLength(9);
+    expect(organize).toHaveLength(10);
     for (const step of organize) {
       expect(step.cooldown, step.id).toBeUndefined();
       expect(step.addLabels?.[0], step.id).toMatch(/^HQ\//);
@@ -436,11 +451,13 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
     for (const step of steps) {
       expect(step.when?.var, step.id).not.toBe("email_importance");
     }
-    const branch = definition.steps.find((s) => s.type === "branch") as
-      | { branches?: { condition?: { var?: string } }[] }
-      | undefined;
-    for (const arm of branch?.branches ?? []) {
-      expect(arm.condition?.var).not.toBe("email_importance");
+    const branches = definition.steps.filter((s) => s.type === "branch") as {
+      branches?: { condition?: { var?: string } }[];
+    }[];
+    for (const branch of branches) {
+      for (const arm of branch.branches ?? []) {
+        expect(arm.condition?.var).not.toBe("email_importance");
+      }
     }
   });
 
@@ -654,7 +671,7 @@ describe("HQ inbox triage: two-stage classify keeps partner mail out of sales", 
   });
 
   it("answers vendor mail with a text only, never a draft or a send", () => {
-    const branch = definition.steps.find((s) => s.type === "branch") as {
+    const branch = definition.steps.find((s) => s.id === "s_route") as {
       branches?: {
         id: string;
         condition?: { var?: string; equals?: string };
@@ -1009,7 +1026,7 @@ describe("HQ inbox triage: nothing sends without a human saying so", () => {
      * guardsNextSteps, puts unapproved mail in front of a stranger.
      */
     const arm = (
-      definition.steps.find((s) => s.type === "branch") as {
+      definition.steps.find((s) => s.id === "s_route") as {
         branches?: { id: string; steps: { id: string; type: string }[] }[];
       }
     ).branches?.find((b) => b.id === "b_sales");
@@ -1026,7 +1043,7 @@ describe("HQ inbox triage: nothing sends without a human saying so", () => {
     // Derived rather than hard-coded, so adding a third send fails here
     // instead of silently escaping the approval.
     const arm = (
-      definition.steps.find((s) => s.type === "branch") as {
+      definition.steps.find((s) => s.id === "s_route") as {
         branches?: { id: string; steps: { id: string; type: string }[] }[];
       }
     ).branches?.find((b) => b.id === "b_sales");
@@ -1081,16 +1098,20 @@ describe("HQ inbox triage: stage 3 narrows automated_important to decide-now onl
   const stage1 = steps.find((s) => s.id === "s_classify");
   const stage2 = steps.find((s) => s.id === "s_classify_detail");
 
-  it("exists, runs only on automated_important, and overwrites the same var", () => {
+  it("exists, runs only on automated_important, and saves into decide_now_kind", () => {
     expect(stage3?.type).toBe("classify");
     expect(stage3?.when).toEqual({ var: "email_kind", equals: "automated_important" });
-    expect(stage3?.saveAs).toBe("email_kind");
+    // Never email_kind: classifyStep writes the reserved "unclear" fallback
+    // into saveAs on an unparseable response, which would overwrite the
+    // successful stage 2 tier. s_route_decide_now routes on this var.
+    expect(stage3?.saveAs).toBe("decide_now_kind");
   });
 
-  it("sits after s_classify_detail and before s_route", () => {
+  it("sits after s_classify_detail and before s_route_decide_now", () => {
     const ids = definition.steps.map((s) => s.id);
     expect(ids.indexOf("s_classify_decide_now")).toBe(ids.indexOf("s_classify_detail") + 1);
-    expect(ids.indexOf("s_classify_decide_now")).toBe(ids.indexOf("s_route") - 1);
+    expect(ids.indexOf("s_classify_decide_now")).toBe(ids.indexOf("s_route_decide_now") - 1);
+    expect(ids.indexOf("s_route_decide_now")).toBe(ids.indexOf("s_route") - 1);
   });
 
   it("has exactly two categories, both 200 characters or fewer", () => {
@@ -1220,5 +1241,170 @@ describe("HQ inbox triage: stage 3 narrows automated_important to decide-now onl
 
   it("still passes the real authoring validator with stage 3 in place", () => {
     expect(() => parseAiFlowDefinition(buildHqInboxTriageDefinition(AGENT_ID))).not.toThrow();
+  });
+});
+
+describe("HQ inbox triage: a stage 3 unclear must not drop already-important mail", () => {
+  /**
+   * Dec 3 2026 follow-up fix. Stage 3 used to save into email_kind, and
+   * classifyStep always writes parseClassifyChoice into vars[saveAs], so an
+   * unparseable or missing model response became the reserved fallback
+   * "unclear" and overwrote the successful stage 2 automated_important.
+   * After that the mail matched no branch arm, no notify, and no organize
+   * step: it neither texted nor got an HQ/Automated label. The comment on
+   * s_route that unclear is "filed by the organize steps below" was wrong:
+   * no organize when matches unclear.
+   *
+   * Stage 3 now saves into decide_now_kind, and a branch step after it
+   * routes on that var: still-important (or unclear) texts and labels,
+   * demoted labels only. email_kind is never overwritten by stage 3, so an
+   * unclear keeps the mail important. A failed parse on a demoted class
+   * stays important and texts once; that is the accepted cost, and it is
+   * strictly better than a decide-now mail falling silent.
+   *
+   * The simulation below is the worker's own planner: planStep for stage 3
+   * (which returns the classify action with its saveAs), then the worker's
+   * write of the model's parsed choice into that var, then planStep for the
+   * branch (which records the chosen arm). No model call runs here.
+   */
+  const stage3 = definition.steps.find((s) => s.id === "s_classify_decide_now");
+  const branch = definition.steps.find((s) => s.id === "s_route_decide_now");
+  const notify = steps.find((s) => s.id === "s_notify_automated");
+  const orgImportant = steps.find((s) => s.id === "s_org_automated_important");
+  const orgDemoted = steps.find((s) => s.id === "s_org_automated_demoted");
+  const orgNotice = steps.find((s) => s.id === "s_org_automated");
+
+  const asEngine = (s: StepJson | undefined) => s as unknown as EngineFlowStep;
+  const asCondition = (c: StepJson["when"]) => c as unknown as StepCondition;
+
+  type Stage3Outcome = "automated_important" | "automated_notice" | "unclear";
+
+  /**
+   * Run the planner the way the worker would after stage 2 said
+   * automated_important and stage 3 answered with `outcome`. Returns the
+   * run vars after the worker's write of the parsed choice.
+   */
+  function runStage3(outcome: Stage3Outcome): Record<string, unknown> {
+    const vars: Record<string, unknown> = { email_kind: "automated_important" };
+    const plan = planStep(asEngine(stage3), { vars });
+    expect(plan.ok).toBe(true);
+    if (!plan.ok || plan.action.kind !== "classify") {
+      throw new Error("stage 3 did not plan as a classify step");
+    }
+    // The worker writes the model's parsed choice (or the reserved
+    // "unclear" on an unparseable or missing response) into saveAs.
+    vars[plan.action.saveAs] = outcome;
+    return vars;
+  }
+
+  /** Plan the decide-now branch on the vars stage 3 left; record its choice. */
+  function runBranch(vars: Record<string, unknown>): string {
+    expect(branch?.when).toBeDefined();
+    expect(evaluateStepCondition(asCondition(branch?.when), { vars })).toBe(true);
+    const plan = planStep(asEngine(branch), { vars });
+    expect(plan.ok).toBe(true);
+    if (!plan.ok || plan.action.kind !== "set_vars") {
+      throw new Error("decide-now branch did not plan as a set_vars step");
+    }
+    const chosen = plan.action.vars[branchChoiceVar("s_route_decide_now")];
+    expect(typeof chosen).toBe("string");
+    vars[branchChoiceVar("s_route_decide_now")] = chosen;
+    return chosen;
+  }
+
+  it("stage 3 saves into decide_now_kind, never into email_kind", () => {
+    expect(stage3?.type).toBe("classify");
+    expect(stage3?.saveAs).toBe("decide_now_kind");
+    expect(stage3?.saveAs).not.toBe("email_kind");
+  });
+
+  it("after a stage 3 unclear, email_kind is still automated_important", () => {
+    const vars = runStage3("unclear");
+    expect(vars.decide_now_kind).toBe("unclear");
+    expect(vars.email_kind).toBe("automated_important");
+  });
+
+  it("after a stage 3 unclear, the mail still texts and still gets the HQ/Automated label", () => {
+    const vars = runStage3("unclear");
+    expect(runBranch(vars)).toBe("b_still_important");
+    // The notify and organize steps sit on the still-important arm, and
+    // their own whens still match: email_kind was never overwritten.
+    const path = [{ branchStepId: "s_route_decide_now", armId: "b_still_important" }];
+    expect(isOnActivePath(path, vars)).toBe(true);
+    expect(evaluateStepCondition(asCondition(notify?.when), { vars })).toBe(true);
+    expect(evaluateStepCondition(asCondition(orgImportant?.when), { vars })).toBe(true);
+    expect(notify?.type).toBe("notify_owner");
+    expect(notify?.cooldown).toEqual(THREAD_COOLDOWN);
+    expect(orgImportant?.addLabels).toEqual(["HQ/Automated"]);
+  });
+
+  it("a successful automated_notice still demotes: no text, label only", () => {
+    const vars = runStage3("automated_notice");
+    expect(runBranch(vars)).toBe("b_demoted");
+    // The notify step is on the other arm, so the worker skips it as
+    // branch_not_taken; the demoted organize step is on the taken arm.
+    const stillPath = [{ branchStepId: "s_route_decide_now", armId: "b_still_important" }];
+    const demotedPath = [{ branchStepId: "s_route_decide_now", armId: "b_demoted" }];
+    expect(isOnActivePath(stillPath, vars)).toBe(false);
+    expect(isOnActivePath(demotedPath, vars)).toBe(true);
+    expect(evaluateStepCondition(asCondition(orgDemoted?.when), { vars })).toBe(true);
+    expect(orgDemoted?.type).toBe("email_organize");
+    expect(orgDemoted?.addLabels).toEqual(["HQ/Automated"]);
+    // The label comes from the demoted arm's own organize step, not from
+    // s_org_automated: email_kind is still automated_important, so that
+    // step's when (automated_notice) does not match demoted mail.
+    expect(evaluateStepCondition(asCondition(orgNotice?.when), { vars })).toBe(false);
+  });
+
+  it("a successful automated_important still texts and labels", () => {
+    const vars = runStage3("automated_important");
+    expect(runBranch(vars)).toBe("b_still_important");
+    const path = [{ branchStepId: "s_route_decide_now", armId: "b_still_important" }];
+    expect(isOnActivePath(path, vars)).toBe(true);
+    expect(evaluateStepCondition(asCondition(notify?.when), { vars })).toBe(true);
+    expect(evaluateStepCondition(asCondition(orgImportant?.when), { vars })).toBe(true);
+  });
+
+  it("the branch runs only on automated_important, so its arms cannot fire for other mail", () => {
+    // Stage 3 never ran here, so decide_now_kind is absent: a bare
+    // notEquals arm would pass on the missing var. The branch's own when
+    // is the guard that closes that trap.
+    for (const kind of ["support", "automated_notice", "automated_bulk", "billing"]) {
+      expect(
+        evaluateStepCondition(asCondition(branch?.when), { vars: { email_kind: kind } })
+      ).toBe(false);
+    }
+    expect(
+      evaluateStepCondition(asCondition(branch?.when), {
+        vars: { email_kind: "automated_important" }
+      })
+    ).toBe(true);
+  });
+
+  it("the branch sits after stage 3 and before s_route, with two arms and an empty else", () => {
+    const ids = definition.steps.map((s) => s.id);
+    expect(ids.indexOf("s_route_decide_now")).toBe(ids.indexOf("s_classify_decide_now") + 1);
+    expect(ids.indexOf("s_route_decide_now")).toBe(ids.indexOf("s_route") - 1);
+    expect(branch?.type).toBe("branch");
+    expect(branch?.when).toEqual({ var: "email_kind", equals: "automated_important" });
+    expect(branch?.branches?.map((b) => b.id)).toEqual(["b_still_important", "b_demoted"]);
+    expect(branch?.branches?.[0].condition).toEqual({
+      var: "decide_now_kind",
+      notEquals: "automated_notice"
+    });
+    expect(branch?.branches?.[1].condition).toEqual({
+      var: "decide_now_kind",
+      equals: "automated_notice"
+    });
+    expect(branch?.else).toEqual([]);
+  });
+
+  it("the demoted organize step labels HQ/Automated and never reads, archives, or trashes", () => {
+    expect(orgDemoted?.type).toBe("email_organize");
+    expect(orgDemoted?.addLabels).toEqual(["HQ/Automated"]);
+    expect(orgDemoted?.markRead).toBeUndefined();
+    expect(orgDemoted?.markUnread).toBeUndefined();
+    expect(orgDemoted?.archive).toBeUndefined();
+    expect(orgDemoted?.trash).toBeUndefined();
   });
 });

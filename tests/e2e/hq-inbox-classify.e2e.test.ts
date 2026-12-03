@@ -64,7 +64,9 @@ async function classify(text: string): Promise<string> {
  * only when stage 2 said automated_important, and re-sorts it into
  * decide-now (still texts) and everything else (label only). Rows that
  * stage 2 puts anywhere else never reach stage 3, so they come back
- * unchanged.
+ * unchanged. Since Dec 3 2026 stage 3 saves into decide_now_kind and a
+ * branch routes on it, so an unclear stage 3 keeps the mail
+ * automated_important (it still texts and labels) instead of dropping it.
  */
 async function classifyWithDecideNow(text: string): Promise<string> {
   const kind = await classify(text);
@@ -72,7 +74,8 @@ async function classifyWithDecideNow(text: string): Promise<string> {
   const raw3 = await geminiJson(
     buildClassifyPrompt(STAGE3_CATEGORIES, text, STAGE3_QUESTION)
   );
-  return parseClassifyChoice(raw3, STAGE3_CATEGORIES);
+  const third = parseClassifyChoice(raw3, STAGE3_CATEGORIES);
+  return third === "unclear" ? "automated_important" : third;
 }
 
 /** The flow renders the mail into windowText as subject + body. */
