@@ -168,6 +168,95 @@ describe("nextTimeOfDayMs across DST transitions", () => {
   });
 });
 
+describe("nextTimeOfDayMs in zero and positive-offset zones across the fall-back", () => {
+  // In a zone whose offset is zero or positive, the wall-clock time
+  // treated as UTC is already past the fall-back, so resolving the target
+  // from that instant alone returns the LATER pass. The earliest
+  // occurrence is the first pass, and a target inside the repeated hour
+  // must take it while it is still ahead (or while now is inside it).
+  const LON = "Europe/London";
+  const PAR = "Europe/Paris";
+  const SYD = "Australia/Sydney";
+
+  it("a target inside the repeated hour takes the first pass while it is still ahead (London)", () => {
+    // 25 Oct 2026: 02:00 BST becomes 01:00 GMT. 01:30 occurs twice:
+    // 01:30 BST = 00:30 UTC, then 01:30 GMT = 01:30 UTC.
+    // 01:00 BST (00:00 UTC): the first 01:30 is still ahead.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 0, 0), LON, 90)).toBe(
+      Date.UTC(2026, 9, 25, 0, 30)
+    );
+  });
+
+  it("already sitting in the target minute on the first pass returns that minute's start (London)", () => {
+    // 01:30:45 BST (00:30:45 UTC): "that minute" is the current
+    // first-pass occurrence, not the second pass an hour later.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 0, 30, 45), LON, 90)).toBe(
+      Date.UTC(2026, 9, 25, 0, 30)
+    );
+    // Same at the exact first-pass start: 00:30:00 UTC.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 0, 30), LON, 90)).toBe(
+      Date.UTC(2026, 9, 25, 0, 30)
+    );
+  });
+
+  it("between the two passes takes the second pass, and after both it wraps to the next day (London)", () => {
+    // 01:45 BST (00:45 UTC): the first 01:30 has passed, but the second
+    // pass, 01:30 GMT (01:30 UTC), is still ahead.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 0, 45), LON, 90)).toBe(
+      Date.UTC(2026, 9, 25, 1, 30)
+    );
+    // 02:00 GMT (02:00 UTC): both passes have passed, so the next 01:30
+    // is Oct 26, 01:30 GMT (01:30 UTC Oct 26).
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 2, 0), LON, 90)).toBe(
+      Date.UTC(2026, 9, 26, 1, 30)
+    );
+  });
+
+  it("a 9 AM London resume still lands correctly across the fall-back", () => {
+    // 01:30 BST (00:30 UTC): 09:00 occurs only once after the jump, at
+    // 09:00 GMT (09:00 UTC), not 08:00 GMT.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 0, 30), LON, 540)).toBe(
+      Date.UTC(2026, 9, 25, 9, 0)
+    );
+  });
+
+  it("a target inside the repeated hour takes the first pass while it is still ahead (Paris)", () => {
+    // 25 Oct 2026: 03:00 CEST becomes 02:00 CET. 02:30 occurs twice:
+    // 02:30 CEST = 00:30 UTC, then 02:30 CET = 01:30 UTC.
+    // 02:00 CEST (00:00 UTC): the first 02:30 is still ahead.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 0, 0), PAR, 150)).toBe(
+      Date.UTC(2026, 9, 25, 0, 30)
+    );
+    // 02:30:45 CEST (00:30:45 UTC): already sitting in the first-pass
+    // minute returns that minute's start.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 0, 30, 45), PAR, 150)).toBe(
+      Date.UTC(2026, 9, 25, 0, 30)
+    );
+  });
+
+  it("a target inside the repeated hour takes the first pass while it is still ahead (Sydney)", () => {
+    // 4 Apr 2027: 03:00 AEDT becomes 02:00 AEST. 02:30 occurs twice:
+    // 02:30 AEDT = 15:30 UTC Apr 3, then 02:30 AEST = 16:30 UTC Apr 3.
+    // 02:00 AEDT Apr 4 (15:00 UTC Apr 3): the first 02:30 is still ahead.
+    expect(nextTimeOfDayMs(Date.UTC(2027, 3, 3, 15, 0), SYD, 150)).toBe(
+      Date.UTC(2027, 3, 3, 15, 30)
+    );
+  });
+
+  it("already sitting in the target minute on the first pass returns that minute's start (Sydney)", () => {
+    // 02:30:45 AEDT Apr 4 (15:30:45 UTC Apr 3): "that minute" is the
+    // current first-pass occurrence, not the second pass an hour later.
+    expect(nextTimeOfDayMs(Date.UTC(2027, 3, 3, 15, 30, 45), SYD, 150)).toBe(
+      Date.UTC(2027, 3, 3, 15, 30)
+    );
+    // 02:45 AEDT (15:45 UTC Apr 3): between the passes, the second pass
+    // 02:30 AEST (16:30 UTC Apr 3) is still ahead.
+    expect(nextTimeOfDayMs(Date.UTC(2027, 3, 3, 15, 45), SYD, 150)).toBe(
+      Date.UTC(2027, 3, 3, 16, 30)
+    );
+  });
+});
+
 describe("offerRespondByMs", () => {
   const window = { timezone: PHX, quietStart: "21:00", quietEnd: "08:30" };
   it("is now + responseMinutes outside the window (and without a window)", () => {
