@@ -1050,3 +1050,158 @@ describe("HQ inbox triage: nothing sends without a human saying so", () => {
     expect(gate?.guardsNextSteps).toBe(sends.length);
   });
 });
+
+describe("HQ inbox triage: stage 3 narrows automated_important to decide-now only", () => {
+  /**
+   * Dec 2 2026, Brian's decision: the automated_important owner-notify text
+   * fires ONLY when he must decide right now. Password reminders, OTP codes,
+   * Meta billing hygiene, add-payment deadlines with no failed charge, and
+   * routine expected sign-in mail all reached stage 2's important tier and
+   * texted him, because stage 2's wording was written when the tier was the
+   * only one that could page.
+   *
+   * Stage 3 is a small classify step after s_classify_detail and before
+   * s_route that re-sorts automated_important into decide-now (still texts)
+   * and everything else (label only). Stage 1 and stage 2 text stays byte
+   * for byte identical: the Nov 2026 history says reworded tier wording is
+   * how the nightly regressed (#2298 tried "decide now" wording in stage 2
+   * and the Nov 23 nightly moved six pinned rows at once; #2321 restored the
+   * August wording).
+   */
+  const stage3 = definition.steps.find((s) => s.id === "s_classify_decide_now");
+  const stage1 = steps.find((s) => s.id === "s_classify");
+  const stage2 = steps.find((s) => s.id === "s_classify_detail");
+
+  it("exists, runs only on automated_important, and overwrites the same var", () => {
+    expect(stage3?.type).toBe("classify");
+    expect(stage3?.when).toEqual({ var: "email_kind", equals: "automated_important" });
+    expect(stage3?.saveAs).toBe("email_kind");
+  });
+
+  it("sits after s_classify_detail and before s_route", () => {
+    const ids = definition.steps.map((s) => s.id);
+    expect(ids.indexOf("s_classify_decide_now")).toBe(ids.indexOf("s_classify_detail") + 1);
+    expect(ids.indexOf("s_classify_decide_now")).toBe(ids.indexOf("s_route") - 1);
+  });
+
+  it("has exactly two categories, both 200 characters or fewer", () => {
+    expect(stage3?.categories?.map((c) => c.value)).toEqual([
+      "automated_important",
+      "automated_notice"
+    ]);
+    for (const c of stage3?.categories ?? []) {
+      expect(c.description?.length, c.value).toBeGreaterThan(0);
+      expect(c.description?.length, c.value).toBeLessThanOrEqual(200);
+    }
+  });
+
+  it("names the four decide-now cases on the important side", () => {
+    const important = stage3?.categories?.find((c) => c.value === "automated_important");
+    expect(important?.description).toMatch(/outage|incident/i);
+    expect(important?.description).toMatch(/suspension/i);
+    expect(important?.description).toMatch(/failed payment/i);
+    expect(important?.description).toMatch(/unrecognized login/i);
+    // And keeps the pinned asks: a reviewer or platform asking us to verify,
+    // respond or fix, and a reply that continues a conversation we are in.
+    expect(important?.description).toMatch(/verify, respond or fix/i);
+    expect(important?.description).toMatch(/conversation we are in/i);
+  });
+
+  it("names the five demoted classes on the notice side", () => {
+    const notice = stage3?.categories?.find((c) => c.value === "automated_notice");
+    expect(notice?.description).toMatch(/password/i);
+    expect(notice?.description).toMatch(/one-time code/i);
+    expect(notice?.description).toMatch(/add-payment|billing hygiene/i);
+    expect(notice?.description).toMatch(/expected sign-in/i);
+  });
+
+  it("asks whether Brian must act now, on mail that already counts as important", () => {
+    expect(stage3?.question).toMatch(/already counts as important/i);
+    expect(stage3?.question).toMatch(/decide or act|act now|must act/i);
+  });
+
+  it("leaves stage 1 and stage 2 category descriptions byte for byte identical", () => {
+    // Pinned exactly as main has them today. Any rewording here is how the
+    // Nov 23 nightly moved six pinned rows at once; #2321 restored the
+    // August wording, and this is the tripwire that keeps it restored.
+    expect(stage1?.categories).toEqual([
+      {
+        value: "sales_lead",
+        description:
+          "A NEW prospect's first actionable ask about buying or trying New Coworker. Not a vendor, partner, or anyone we already work with. A [Contact form] subject or a thank-you is not enough."
+      },
+      {
+        value: "vendor_partner",
+        description:
+          "A vendor, partner, or existing working relationship. Follow-ups, playbooks, status updates, or collaboration asks from people we correspond with. Not a new sales lead. Not bulk or vendor notices."
+      },
+      {
+        value: "other_mail",
+        description:
+          "Everything else: support, billing, receipts, bulk, platform reviews, and routine or important automated notices."
+      }
+    ]);
+    expect(stage2?.categories).toEqual([
+      {
+        value: "support",
+        description:
+          "An existing customer or user needing help, reporting a problem, or asking an account question"
+      },
+      {
+        value: "billing",
+        description:
+          "Invoice we owe, declined card, dispute/chargeback on a service we KEEP. NOT paid receipts, NOT statement-available with no receipt, NOT hosting notices."
+      },
+      {
+        value: "automated_important",
+        description:
+          "Automated mail we must act on: asks us to do, verify or respond, reports an outage, incident, security alert, suspension or breakage, OR continues a conversation we are in. NOT hosting notices"
+      },
+      {
+        value: "billing_receipt",
+        description:
+          "Paid receipt/invoice PDF or charge confirmation IN the email or attachment. Statement-available / log-in-to-view with NO receipt is NOT this."
+      },
+      {
+        value: "automated_bulk",
+        description:
+          "Bulk mail nobody ever needs to read again and that we are not already corresponding on: marketing, newsletters, product announcements, promotions, event invitations, vendor drip campaigns"
+      },
+      {
+        value: "automated_review",
+        description:
+          "A platform outcome that is DONE and needs no reply: our app review approved or published, a marketplace listing live, OAuth or domain verified, a rate change on a service we run on"
+      },
+      {
+        value: "automated_notice",
+        description:
+          "Routine mail that asks nothing of us, not part of a conversation we are in: alert copies, calendar invites, digests. ANY hosting renewal or server notice, even canceled or asking us to restore"
+      }
+    ]);
+  });
+
+  it("keeps the full stage 2 category list unchanged", () => {
+    expect(stage2?.categories?.map((c) => c.value).sort()).toEqual([
+      "automated_bulk",
+      "automated_important",
+      "automated_notice",
+      "automated_review",
+      "billing",
+      "billing_receipt",
+      "support"
+    ]);
+  });
+
+  it("still texts only on automated_important, with the cooldown", () => {
+    const notify = steps.find((s) => s.id === "s_notify_automated");
+    expect(notify?.when).toEqual({ var: "email_kind", equals: "automated_important" });
+    expect(notify?.cooldown).toEqual(THREAD_COOLDOWN);
+    // No notify_owner step is reachable for automated_notice: the demoted
+    // classes are label only.
+    expect(notifySteps.some((n) => n.when?.equals === "automated_notice")).toBe(false);
+  });
+
+  it("still passes the real authoring validator with stage 3 in place", () => {
+    expect(() => parseAiFlowDefinition(buildHqInboxTriageDefinition(AGENT_ID))).not.toThrow();
+  });
+});
