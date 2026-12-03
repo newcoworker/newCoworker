@@ -351,7 +351,13 @@ export async function summarizeCallTranscript(
         !looksMachineOrScreenerGenerated(t.content)
     );
   const isMailbox = (reachedMailbox || hasMachineTurn) && !leadSpokeAfterRecording;
-  const transcriptText = formatCallSummaryTranscript(turns, { mailbox: reachedMailbox });
+  // The formatter takes the tightened mailbox flag, not the raw AMD flag:
+  // when a person spoke after the recording, the call is live, so the
+  // person's turns are labeled "Caller" and the mailbox prompt that would
+  // explain a "Voicemail greeting" label is not added. The labels and the
+  // prompt agree. A machine-phrase turn still reads "Voicemail greeting"
+  // through looksMachineGenerated, even when a person speaks later.
+  const transcriptText = formatCallSummaryTranscript(turns, { mailbox: isMailbox });
 
   if (transcriptText.length === 0) {
     // Terminal skip: an empty call will never grow content. Mark it so the
