@@ -13,12 +13,14 @@
  */
 
 import { redirect } from "next/navigation";
+import Link from "next/link";
 import { getTranslations } from "next-intl/server";
 import { resolveActiveBusinessContext } from "@/lib/dashboard/active-business";
 import { getAuthUser } from "@/lib/auth";
 import { resolveDashboardOwnerEmail } from "@/lib/admin/view-as";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { Card } from "@/components/ui/Card";
+import { listContactsWithPhoneMismatches } from "@/lib/contacts/phone-mismatches";
 import { loadContactDirectoryPage } from "@/lib/dashboard/contact-directory";
 import { findDuplicateContactPairs } from "@/lib/customer-memory/dedup";
 import { listTeamMembers } from "@/lib/db/employees";
@@ -88,7 +90,7 @@ export default async function DashboardCustomersPage() {
   //   directory page must render even if the segments read fails.
   // - teamMembers: owner badges + the "owned by" filter show the roster
   //   member's NAME; one roster read covers every row (id → name).
-  const [duplicatePairs, segments, teamMembers, viewerEmployeeId] = await Promise.all([
+  const [duplicatePairs, segments, teamMembers, viewerEmployeeId, pendingMismatches] = await Promise.all([
       findDuplicateContactPairs(business.id).catch(() => []),
       listContactSegments(business.id, db).catch(() => []),
       listTeamMembers(business.id, db).catch(() => []),
@@ -96,7 +98,10 @@ export default async function DashboardCustomersPage() {
       // Gates the per-row Claim buttons: no roster identity, no claim. The
       // REAL login's email on purpose, matching the claim endpoint's own
       // resolution, so admin view-as sees no button it could only 403 on.
-      resolveCallerEmployeeId(business.id, user.email, db)
+      resolveCallerEmployeeId(business.id, user.email, db),
+      // Contacts with imported numbers waiting for review. Best-effort: a
+      // read failure must never take down the directory page.
+      listContactsWithPhoneMismatches(db, business.id).catch(() => [])
     ]);
   const directory = await loadContactDirectoryPage(business.id, {
     sort: "lastInteractionAt",
@@ -124,6 +129,36 @@ export default async function DashboardCustomersPage() {
 
       {duplicatePairs.length > 0 ? (
         <DuplicateContactsCard businessId={business.id} pairs={duplicatePairs} />
+      ) : null}
+
+      {pendingMismatches.length > 0 ? (
+        <Card>
+          <h2 className="text-sm font-semibold text-parchment">
+            Phone numbers waiting for review
+          </h2>
+          <p className="text-xs text-parchment/50 mt-0.5">
+            Imports carried these numbers for a contact&apos;s email while the
+            contact already had a different phone. Each one waits on its
+            contact&apos;s page: use it, add it as a second number, or dismiss it.
+          </p>
+          <ul className="mt-3 space-y-2">
+            {pendingMismatches.map((row) => (
+              <li key={row.customerE164} className="text-sm">
+                <Link
+                  href={`/dashboard/customers/${encodeURIComponent(row.customerE164)}#imported-phones`}
+                  className="text-parchment/90 hover:text-signal-teal transition-colors"
+                >
+                  {row.displayName ? `${row.displayName} (${row.customerE164})` : row.customerE164}
+                  <span className="text-amber-300">
+                    {" "}
+                    {row.mismatches.length} number{row.mismatches.length === 1 ? "" : "s"} to
+                    review →
+                  </span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </Card>
       ) : null}
 
       <CustomersList
