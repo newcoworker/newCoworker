@@ -243,7 +243,15 @@ export function nextTimeOfDayMs(
   const [year, month, day] = date.split("-").map(Number);
   const today = resolveTargetOnLocalDate(year, month, day, targetMinutes, timeZone);
   if (today !== null) {
-    if (today >= nowMs || clock.minutesOfDay === targetMinutes) return today;
+    if (today >= nowMs) return today;
+    // Already sitting inside the target minute: "that minute" is the
+    // current occurrence, so return this minute's second-aligned start,
+    // the same rule as the previous minute-delta version. On the
+    // fall-back's second pass this is the second pass, not the first
+    // pass an hour earlier (today is the earliest occurrence).
+    if (clock.minutesOfDay === targetMinutes) {
+      return nowMs - clock.seconds * 1000 - (nowMs % 1000);
+    }
     // Repeated hour: the first pass has passed, but the second pass may
     // still be ahead and is the next instant with this wall-clock time.
     const second = today + 3_600_000;
