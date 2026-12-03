@@ -1356,6 +1356,31 @@ describe("knowledge-contradiction extract", () => {
     ).toEqual([{ index: 5, days: 0 }]);
   });
 
+  it("finds plain hours occurrences through collapsed spellings with raw ends", () => {
+    // Round 38 (Bugbot PRRT_kwDOOKLE_c6_CIT5): the stored excerpt is
+    // collapsed ("9am- 5pm") but the raw source has two spaces in
+    // the plain occurrence and an exact Saturday one. Both are
+    // found, with raw starts and ends, so the caller splices to the
+    // raw span end, not the excerpt length.
+    expect(
+      plainHoursOccurrences("Hours 9am-  5pm. Sat 9am-  5pm", "9am- 5pm").map((found) => ({
+        index: found.index,
+        end: found.end,
+        days: found.days.size
+      }))
+    ).toEqual([
+      { index: 6, end: 15, days: 0 },
+      { index: 21, end: 30, days: 1 }
+    ]);
+    expect(
+      plainHoursOccurrences("Hours 9am-\n5pm.", "9am- 5pm").map((found) => ({
+        index: found.index,
+        end: found.end,
+        days: found.days.size
+      }))
+    ).toEqual([{ index: 6, end: 14, days: 0 }]);
+  });
+
   it("skips in the rewrite classifier exactly the occurrences detection skips", () => {
     // Round 18 (item 2): detection skips the second, ambiguous
     // 9am-5pm in "Mon-Fri 9am-5pm, open 9am-5pm, Sat.", so the

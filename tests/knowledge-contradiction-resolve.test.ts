@@ -6400,4 +6400,298 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.state.identityDoc).toBe(original);
     expect(harness.deps.reopen).toHaveBeenCalledWith("conflict-1");
   });
+
+  it("rewrites plain hours with a double space when it is the only section", async () => {
+    // Round 38 (Bugbot PRRT_kwDOOKLE_c6_CIT5, case 1): the stored
+    // plain-hours excerpt is collapsed ("9am- 5pm") but the raw
+    // source has two spaces, so plainHoursOccurrences never finds
+    // it with exact indexOf and the old head fails the confirm
+    // safe: the conflict stays open and the hold-off stays up. The
+    // rewrite must find the raw spelling and replace it.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours",
+      fact_label: "hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am- 5pm",
+          displayValues: ["9am- 5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am- 5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "8am-6pm",
+          displayValues: ["8am-6pm"],
+          normalized: "480-1080",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "8am-6pm", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Hours 9am-  5pm.";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Hours 8am-6pm.");
+    expect(harness.state.identityDoc).not.toContain("9am-  5pm");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites plain hours split by a line break when another section already holds the confirmed value", async () => {
+    // Round 38 (Bugbot PRRT_kwDOOKLE_c6_CIT5, case 2): the stored
+    // plain-hours excerpt is collapsed ("9am- 5pm") but the raw
+    // source breaks the range across a line, so the exact indexOf
+    // in plainHoursOccurrences never finds it as a rewrite target.
+    // The Contact section already holds the confirmed value, so the
+    // old head takes the alreadyConfirmedEdit branch, resolves, and
+    // leaves the stale spelling live and quotable. The rewrite must
+    // replace the raw spelling and only then resolve.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours",
+      fact_label: "hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am- 5pm",
+          displayValues: ["9am- 5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am- 5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "8am-6pm",
+          displayValues: ["8am-6pm"],
+          normalized: "480-1080",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "8am-6pm", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "## Hours\nHours 9am-\n5pm.\n\n## Contact\nOpen 8am-6pm.";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("## Hours\nHours 8am-6pm.\n\n## Contact\nOpen 8am-6pm.");
+    expect(harness.state.identityDoc).not.toContain("9am-\n5pm");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites plain hours with a double space after 'to' when it is the only section", async () => {
+    // Round 38 (Bugbot PRRT_kwDOOKLE_c6_CIT5, case 3): the stored
+    // excerpt is "9 AM to 5 PM" but the raw source has two spaces
+    // after "9", so confirming alone fails safe on the old head the
+    // same way as case 1.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours",
+      fact_label: "hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9 AM to 5 PM",
+          displayValues: ["9 AM to 5 PM"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9 AM to 5 PM", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "8 AM to 6 PM",
+          displayValues: ["8 AM to 6 PM"],
+          normalized: "480-1080",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "8 AM to 6 PM", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Open 9  AM to 5 PM.";
+    harness.state.memoryDoc = "Open 8 AM to 6 PM.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8 AM to 6 PM", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Open 8 AM to 6 PM.");
+    expect(harness.state.identityDoc).not.toContain("9  AM to 5 PM");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("still rewrites exact plain hours and resolves", async () => {
+    // Round 38 (Bugbot PRRT_kwDOOKLE_c6_CIT5, case 4, control):
+    // with single spaces the raw spelling is the excerpt, so
+    // exact-match behavior is unchanged.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours",
+      fact_label: "hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am-5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "8am-6pm",
+          displayValues: ["8am-6pm"],
+          normalized: "480-1080",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "8am-6pm", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Hours 9am-5pm.";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Hours 8am-6pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("undoes a collapsed-spelling plain hours rewrite and restores the raw spelling", async () => {
+    // Round 38 (Bugbot PRRT_kwDOOKLE_c6_CIT5): the undo of the
+    // line-broken plain hours rewrite. The resolution stores the raw
+    // before text, so the undo puts the line-broken spelling back
+    // and re-opens the conflict.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours",
+      fact_label: "hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am- 5pm",
+          displayValues: ["9am- 5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am- 5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "8am-6pm",
+          displayValues: ["8am-6pm"],
+          normalized: "480-1080",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "8am-6pm", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    const original = "## Hours\nHours 9am-\n5pm.\n\n## Contact\nOpen 8am-6pm.";
+    harness.state.identityDoc = original;
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("## Hours\nHours 8am-6pm.\n\n## Contact\nOpen 8am-6pm.");
+    const resolution = harness.deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    expect(resolution.edits.filter((edit) => edit.status === "rewritten")).toHaveLength(1);
+    const resolvedRow: KnowledgeConflictRow = {
+      ...conflict,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...harness.deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe(original);
+    expect(harness.deps.reopen).toHaveBeenCalledWith("conflict-1");
+  });
+
+  it("rewrites only the collapsed plain hours occurrence when a skipped range shares the excerpt", async () => {
+    // Round 38 (Bugbot PRRT_kwDOOKLE_c6_CIT5): the round-22
+    // skipped-range rule through the raw spans. The plain
+    // occurrence is collapsed ("9am-  5pm") and the holidays
+    // occurrence is exact ("9am-5pm"); the confirm rewrites only
+    // the plain one and leaves the holidays range exactly as
+    // written.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours",
+      fact_label: "hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am- 5pm",
+          displayValues: ["9am- 5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am- 5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "8am-6pm",
+          displayValues: ["8am-6pm"],
+          normalized: "480-1080",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "8am-6pm", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Open 9am-  5pm, holidays 9am-5pm.";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe("Open 8am-6pm, holidays 9am-5pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("still fails a collapsed plain hours location when another occurrence names a day", async () => {
+    // Round 38 (Bugbot PRRT_kwDOOKLE_c6_CIT5): the round-10
+    // day-named rule through the raw spans. The plain occurrence
+    // is collapsed ("9am-  5pm") and the Saturday sentence states
+    // the same hours for a day, so the location fails and the
+    // conflict stays open instead of rewriting Saturday's hours
+    // as plain hours.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours",
+      fact_label: "hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am- 5pm",
+          displayValues: ["9am- 5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "9am- 5pm", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "8am-6pm",
+          displayValues: ["8am-6pm"],
+          normalized: "480-1080",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "8am-6pm", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Hours 9am-  5pm. Sat 9am-  5pm.";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.state.identityDoc).toBe("Hours 9am-  5pm. Sat 9am-  5pm.");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("failed");
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
 });
