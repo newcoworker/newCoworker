@@ -1,5 +1,8 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
+import { planStep } from "../supabase/functions/_shared/ai_flows/steps";
+import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
 import { reminderText } from "../supabase/functions/_shared/ai_flows/offer_reminders";
 import {
   HOMELIGHT_CONTACT_DETAILS_ALTERNATES,
@@ -845,5 +848,125 @@ describe("HomeLight late details: the park runs after the step epilogue (source 
     // Two call sites: the in-loop hook and the hook after the loop.
     const calls = worker.split("maybeSendLateHomeLightDetails(supabase, run, scope)").length - 1;
     expect(calls).toBe(2);
+  });
+});
+
+describe("HomeLight contact delivery: email_extract subjectFirstName schema and planner", () => {
+  const base = {
+    id: "read",
+    type: "email_extract",
+    connectionId: "00000000-0000-4000-8000-000000000001",
+    fromContains: "homelight.com",
+    fields: [{ name: "lead_phone", description: "phone" }],
+    fillOnlyEmpty: false
+  };
+
+  it("the schema accepts a first-name subject guard", () => {
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [{ ...base, subjectFirstName: "{{vars.lead_first_name}}" }]
+    });
+    const step = def.steps[0] as { subjectFirstName?: string };
+    expect(step.subjectFirstName).toBe("{{vars.lead_first_name}}");
+  });
+
+  it("the schema rejects a non-string or over-long guard", () => {
+    expect(() =>
+      parseAiFlowDefinition({
+        version: 1,
+        trigger: { channel: "manual" },
+        steps: [{ ...base, subjectFirstName: 42 }]
+      })
+    ).toThrow();
+    expect(() =>
+      parseAiFlowDefinition({
+        version: 1,
+        trigger: { channel: "manual" },
+        steps: [{ ...base, subjectFirstName: "x".repeat(201) }]
+      })
+    ).toThrow();
+  });
+
+  it("the planner forwards the rendered first name to the worker action", () => {
+    const plan = planStep(
+      { ...base, subjectFirstName: "{{vars.lead_first_name}}" } as unknown as FlowStep,
+      { vars: { lead_first_name: "Joseph" } }
+    );
+    expect(plan.ok).toBe(true);
+    if (!plan.ok) return;
+    expect((plan.action as { subjectFirstName?: string }).subjectFirstName).toBe("Joseph");
+  });
+
+  it("the planner omits the guard when the step has none or it renders blank", () => {
+    const plan = planStep(base as unknown as FlowStep, { vars: { lead_first_name: "Joseph" } });
+    expect(plan.ok).toBe(true);
+    if (!plan.ok) return;
+    expect("subjectFirstName" in (plan.action as Record<string, unknown>)).toBe(false);
+    const blank = planStep(
+      { ...base, subjectFirstName: "{{vars.lead_first_name}}" } as unknown as FlowStep,
+      { vars: {} }
+    );
+    expect(blank.ok).toBe(true);
+    if (!blank.ok) return;
+    expect("subjectFirstName" in (blank.action as Record<string, unknown>)).toBe(false);
+  });
+});
+
+describe("HomeLight contact delivery: the subject guard runs before extraction (source pin)", () => {
+  /**
+   * The worker is Deno-side and outside `npx tsc --noEmit` and the vitest
+   * coverage gate, so these pins are the CI guard for the structural claim,
+   * matching the style of the whole-word fetch filter pin above.
+   * The bug they pin: emailExtractStep ran the Gemini extraction, merged
+   * the result into scope.vars, and sent the street follow-up text BEFORE
+   * tryHomeLightContactEmail checked the subject, so a newer "Contact
+   * information for Josephine King" email already overwrote Joseph's
+   * lead_phone, lead_email, and lead_address. The whole-word check only
+   * gated the later absorb call, so Bug A was not actually closed.
+   */
+  const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+  const fnStart = worker.indexOf("async function emailExtractStep(");
+  const fnEnd = worker.indexOf("\nasync function ", fnStart + 1);
+  const fn = worker.slice(fnStart, fnEnd);
+
+  it("checks the subject guard before any extraction", () => {
+    expect(fnStart).toBeGreaterThan(-1);
+    // The guard runs on the fetched subject, before the Gemini call.
+    const guardAt = fn.indexOf(
+      "if (!isHomeLightContactEmailSubject(subject, action.subjectFirstName)) {"
+    );
+    expect(guardAt).toBeGreaterThan(-1);
+    const extractAt = fn.indexOf(
+      "extractFieldsOrRecover(supabase, run, scope, action.fields, data.bodyText)"
+    );
+    expect(extractAt).toBeGreaterThan(guardAt);
+  });
+
+  it("returns found:false with the skipped subject and merges nothing when the guard fails", () => {
+    // The guard-fail return carries the skipped subject so the caller can log it.
+    expect(fn).toContain(
+      'return { kind: "ok", result: { found: false, skipped_subject: subject } };'
+    );
+    // The guard-fail return sits before the merge and the follow-up, so a
+    // guarded-out message never touches scope.vars or sends a text.
+    const guardReturnAt = fn.indexOf(
+      'return { kind: "ok", result: { found: false, skipped_subject: subject } };'
+    );
+    const mergeAt = fn.indexOf("Object.assign(scope.vars, out);");
+    const followUpAt = fn.indexOf("await maybeSendStreetAddressFollowUp(supabase, run, scope);");
+    expect(guardReturnAt).toBeGreaterThan(-1);
+    expect(mergeAt).toBeGreaterThan(guardReturnAt);
+    expect(followUpAt).toBeGreaterThan(guardReturnAt);
+  });
+
+  it("passes the first name as the guard from the HomeLight contact retry", () => {
+    const retryStart = worker.indexOf("async function tryHomeLightContactEmail(");
+    const retryEnd = worker.indexOf("\nasync function ", retryStart + 1);
+    const retry = worker.slice(retryStart, retryEnd);
+    expect(retryStart).toBeGreaterThan(-1);
+    expect(retry).toContain("subjectFirstName: firstName");
+    // A guard-fail result is logged as the skipped subject.
+    expect(retry).toContain("skippedSubject = result.skipped_subject;");
   });
 });
