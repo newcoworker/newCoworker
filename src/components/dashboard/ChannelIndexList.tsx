@@ -14,7 +14,7 @@ export function ChannelIndexList({
   businessId,
   rows,
   initialCursor,
-  hrefFor,
+  hrefBase,
   endpoint,
   emptyTitle,
   emptyDetail,
@@ -24,7 +24,8 @@ export function ChannelIndexList({
   businessId: string;
   rows: ChannelIndexRow[];
   initialCursor: string | null;
-  hrefFor: (id: string) => string;
+  /** Plain string so it can cross the server to client boundary; rows link to `${hrefBase}/${id}`. */
+  hrefBase: string;
   endpoint: "webchat" | "messenger";
   emptyTitle: string;
   emptyDetail: string;
@@ -66,7 +67,7 @@ export function ChannelIndexList({
         {page.rows.map((row) => (
           <li key={row.id}>
             <a
-              href={hrefFor(row.id)}
+              href={`${hrefBase}/${row.id}`}
               className="flex items-center justify-between gap-4 py-3 px-1 hover:bg-parchment/5 rounded-lg transition-colors"
             >
               <div className="min-w-0">
