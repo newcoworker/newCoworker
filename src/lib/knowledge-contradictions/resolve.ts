@@ -1101,6 +1101,39 @@ function replaceAllCollapsedExcerpts(
 }
 
 /**
+ * Replace `excerpt` with `confirmedValue` only where it states plain
+ * hours in a memory fact: occurrences in segments naming no day and
+ * not skipped. A day-tied copy is never rewritten as plain hours,
+ * and a skipped range (holidays, lunch) is never rewritten either.
+ * Unlike replacePlainHoursExcerpt, which returns the text unchanged
+ * when any occurrence names a day (so the identity/flow location
+ * fails), a memory fact rewrites the undayed copies and leaves the
+ * day-tied ones alone: the fact's plain hours are the ones being
+ * confirmed, and the day-tied copies are different facts. Returns
+ * null when no occurrence states plain hours, so the caller can
+ * leave the field alone instead of rewriting the wrong day.
+ * Bugbot PBBg.
+ */
+function replacePlainHoursFactExcerpt(
+  text: string,
+  excerpt: string,
+  confirmedValue: string
+): string | null {
+  const occurrences = plainHoursOccurrences(text, excerpt);
+  const plain = occurrences.filter((found) => found.days.size === 0 && !found.skipped);
+  if (plain.length === 0) return null;
+  // Splice to the raw span end, not the excerpt length: the stored
+  // excerpt is collapsed, so a raw spelling can be longer than it.
+  let next = "";
+  let cursor = 0;
+  for (const found of plain) {
+    next += text.slice(cursor, found.index) + confirmedValue;
+    cursor = found.end;
+  }
+  return next + text.slice(cursor);
+}
+
+/**
  * Replace the occurrences of `excerpt` in `text` that state it for
  * `dayQualifier` with `replacement`, through
  * replaceExcerptInDaySentence. Returns null when the text holds no
@@ -1122,8 +1155,10 @@ function replaceDayQualifiedCollapsedExcerpt(
  * Rewrite one fact field (object_value or source_text) for the
  * confirmed value. With a day qualifier only the occurrences that
  * state the excerpt for that day are rewritten; without one every
- * raw spelling of the excerpt is rewritten. Returns null when the
- * field holds no occurrence the rewrite can target.
+ * raw spelling of the excerpt is rewritten, except a plain hours
+ * fact, which rewrites only the occurrences stating plain hours
+ * (Bugbot PBBg). Returns null when the field holds no occurrence
+ * the rewrite can target.
  */
 function rewriteFactField(
   text: string,
@@ -1134,6 +1169,12 @@ function rewriteFactField(
   if (dayQualifier) {
     return replaceDayQualifiedCollapsedExcerpt(text, location.excerpt, dayQualifier, confirmedValue);
   }
+  // Bugbot PBBg: a plain hours fact rewrites only the occurrences
+  // stating plain hours; a day-tied copy is never rewritten as plain
+  // hours, and a skipped range is never rewritten either.
+  if (excerptFact(location)?.kind === "hours") {
+    return replacePlainHoursFactExcerpt(text, location.excerpt, confirmedValue);
+  }
   return replaceAllCollapsedExcerpts(text, location.excerpt, confirmedValue);
 }
 
@@ -1141,7 +1182,11 @@ function rewriteFactField(
  * Whether `text` holds a stale spelling of the excerpt for the
  * target day. With a day qualifier this is the day-aware stale
  * check, so a Saturday spelling is not a weekday stale spelling;
- * without one it is the collapsed-spelling check.
+ * without one it is the collapsed-spelling check, except a plain
+ * hours fact, whose stale spellings are only the occurrences
+ * stating plain hours (Bugbot PBBg): a day-tied copy is not a stale
+ * spelling for the plain hours, so a row holding the excerpt only
+ * for a day is not the row to rewrite.
  */
 function holdsStaleExcerpt(
   text: string,
@@ -1152,6 +1197,9 @@ function holdsStaleExcerpt(
   if (dayQualifier) {
     return staleSpellingsIn(text, location, confirmedValue, undefined, dayQualifier).length > 0;
   }
+  if (excerptFact(location)?.kind === "hours") {
+    return staleSpellingsIn(text, location, confirmedValue, undefined, null).length > 0;
+  }
   return holdsCollapsedExcerpt(text, location.excerpt);
 }
 
@@ -1161,7 +1209,10 @@ function holdsStaleExcerpt(
  * check; without one it is the literal collapsed-spelling check,
  * because the shared stale-spelling check only covers price,
  * hours, and policy excerpts and returns nothing for a phone or
- * address excerpt.
+ * address excerpt. A plain hours fact is the exception (Bugbot
+ * PBBg): after the rewrite only an undayed copy still counts as
+ * stale, because a day-tied copy is a different fact's hours, not
+ * a leftover of the plain hours.
  */
 function holdsStaleExcerptAfterRewrite(
   text: string,
@@ -1171,6 +1222,9 @@ function holdsStaleExcerptAfterRewrite(
 ): boolean {
   if (dayQualifier) {
     return hasStaleSpelling(text, location, confirmedValue, undefined, dayQualifier);
+  }
+  if (excerptFact(location)?.kind === "hours") {
+    return hasStaleSpelling(text, location, confirmedValue, undefined, null);
   }
   return collapsedExcerptSpans(text, location.excerpt).length > 0;
 }

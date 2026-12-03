@@ -1664,6 +1664,38 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
+  it("fails a plain hours memory fact whose excerpt only names a day", async () => {
+    // Bugbot PBBg: the fact's object value states the range only for
+    // Saturday, so there is no plain-hours occurrence to rewrite. The
+    // location fails and the conflict stays open instead of rewriting
+    // Saturday's hours as plain hours.
+    const factConflict = memoryFactPlainHoursConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Hours", content: "Open 8am-6pm." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Saturday 9am-5pm.",
+        object_entity_id: null,
+        source_text: "Saturday 9am-5pm."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.deps.replaceFact).not.toHaveBeenCalled();
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+    expect(harness.state.facts[0]?.object_value).toBe("Saturday 9am-5pm.");
+    expect(harness.state.facts[0]?.source_text).toBe("Saturday 9am-5pm.");
+  });
+
   it("rewrites both copies of a stale phone in a memory fact", async () => {
     // Bugbot K-e0 ("Memory fact rewrite leaves stale copies"):
     // replaceFirstCollapsedExcerpt rewrites only the first raw
