@@ -849,6 +849,20 @@ describe("knowledge-contradiction extract", () => {
     expect(facts[0]?.normalized).toBe("4805551234");
   });
 
+  it("keeps the leading paren of a parenthesized phone number", () => {
+    // lupe O7wh ("phone excerpt drops the leading '('"): PHONE_RE's
+    // prefix group consumes the "(" before the area code, then the
+    // excerpt is sliced from the area-code digits, so "(480) 555-1234"
+    // extracts as "480) 555-1234" with an unbalanced close paren.
+    // The excerpt and display value must keep the opening paren.
+    const facts = extractFacts(input("Call us at (480) 555-1234."));
+    expect(facts).toHaveLength(1);
+    expect(facts[0]?.factKey).toBe("phone");
+    expect(facts[0]?.excerpt).toBe("(480) 555-1234");
+    expect(facts[0]?.displayValue).toBe("(480) 555-1234");
+    expect(facts[0]?.normalized).toBe("4805551234");
+  });
+
   it("extracts a street address and normalizes case and punctuation", () => {
     const facts = extractFacts(input("Visit us at 123 Main Street, Tempe."));
     expect(facts).toHaveLength(1);

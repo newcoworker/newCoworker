@@ -1457,6 +1457,169 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
+  it("rewrites a parenthesized phone in a memory fact without leaving a stray paren", async () => {
+    // lupe O7wh ("phone excerpt drops the leading '('"): the excerpt
+    // is stored as "480) 555-1234", so the confirm splices the
+    // confirmed value over that span only and the "(" stays behind.
+    // On the parent head the object value becomes
+    // "Call us at ((480) 555-9999." and the conflict is marked
+    // resolved. The excerpt here comes from extractFacts, the
+    // production pipeline: the source is extracted, the excerpt is
+    // stored on a memory-fact location whose object_value is the
+    // same raw text, then the confirm runs.
+    const source = "Call us at (480) 555-1234.";
+    const extracted = extractFacts({
+      source: "identity",
+      location: "identity.md",
+      text: source,
+      ref: { kind: "identity" }
+    });
+    const phoneFact = extracted.find((fact) => fact.factKey === "phone");
+    const factConflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "phone",
+      kind: "phone",
+      values: [
+        {
+          displayValue: phoneFact?.displayValue ?? "",
+          displayValues: [phoneFact?.displayValue ?? ""],
+          normalized: 4805551234,
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact phone",
+              excerpt: phoneFact?.excerpt ?? "",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "phone",
+                subjectEntityId: "entity-1"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "(480) 555-9999",
+          displayValues: ["(480) 555-9999"],
+          normalized: 4805559999,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "(480) 555-9999", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Contact", content: "Call us at (480) 555-9999." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "phone",
+        object_value: source,
+        object_entity_id: null,
+        source_text: source
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "(480) 555-9999", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Call us at (480) 555-9999.",
+      sourceText: "Call us at (480) 555-9999."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe(source);
+    expect(factEdit?.after).toBe("Call us at (480) 555-9999.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("still rewrites a bare phone in a memory fact", async () => {
+    // lupe O7wh control: "Call us at 480-555-1234." excerpt
+    // "480-555-1234" [11, 23], confirm 602-555-0100, becomes
+    // "Call us at 602-555-0100." The bare-phone path must stay green.
+    const source = "Call us at 480-555-1234.";
+    const extracted = extractFacts({
+      source: "identity",
+      location: "identity.md",
+      text: source,
+      ref: { kind: "identity" }
+    });
+    const phoneFact = extracted.find((fact) => fact.factKey === "phone");
+    expect(phoneFact?.excerpt).toBe("480-555-1234");
+    const factConflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "phone",
+      kind: "phone",
+      values: [
+        {
+          displayValue: phoneFact?.displayValue ?? "",
+          displayValues: [phoneFact?.displayValue ?? ""],
+          normalized: 4805551234,
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact phone",
+              excerpt: phoneFact?.excerpt ?? "",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "phone",
+                subjectEntityId: "entity-1"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "602-555-0100",
+          displayValues: ["602-555-0100"],
+          normalized: 6025550100,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "602-555-0100", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Contact", content: "Call us at 602-555-0100." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "phone",
+        object_value: source,
+        object_entity_id: null,
+        source_text: source
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "602-555-0100", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Call us at 602-555-0100.",
+      sourceText: "Call us at 602-555-0100."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe(source);
+    expect(factEdit?.after).toBe("Call us at 602-555-0100.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
   it("restores both copies on undo of a two-copy phone memory fact rewrite", async () => {
     // K-e0 undo: the undo must restore the original object value
     // and source text, both stale copies and all, not a
