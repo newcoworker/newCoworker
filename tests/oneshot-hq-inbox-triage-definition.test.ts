@@ -1060,6 +1060,15 @@ describe("HQ inbox triage: stage 3 narrows automated_important to decide-now onl
    * texted him, because stage 2's wording was written when the tier was the
    * only one that could page.
    *
+   * Follow-up, Brian's call Dec 2 11:13 PM: OAuth verification
+   * acknowledgements, "verify your domain" style requests, and app-review
+   * rejections asking for an updated build are label only too. They do not
+   * text, even though stage 2 still files them as automated_important.
+   * Only the four decide-now cases keep texting, plus a reply that
+   * continues a conversation we are in (the part 1 hard constraint that
+   * the conversation-we-are-in rows keep their tier still stands; the
+   * follow-up changed only the three platform-ask rows).
+   *
    * Stage 3 is a small classify step after s_classify_detail and before
    * s_route that re-sorts automated_important into decide-now (still texts)
    * and everything else (label only). Stage 1 and stage 2 text stays byte
@@ -1101,18 +1110,26 @@ describe("HQ inbox triage: stage 3 narrows automated_important to decide-now onl
     expect(important?.description).toMatch(/suspension/i);
     expect(important?.description).toMatch(/failed payment/i);
     expect(important?.description).toMatch(/unrecognized login/i);
-    // And keeps the pinned asks: a reviewer or platform asking us to verify,
-    // respond or fix, and a reply that continues a conversation we are in.
-    expect(important?.description).toMatch(/verify, respond or fix/i);
+    // And keeps the conversation reply: a reply that continues a
+    // conversation we are in still texts.
     expect(important?.description).toMatch(/conversation we are in/i);
+    // But NOT the three platform asks Brian pulled from texting Dec 2
+    // 11:13 PM: OAuth verification, domain verification, and app-review
+    // rejections are label only now, so the important side must not name
+    // them.
+    expect(important?.description).not.toMatch(/verify|OAuth|domain|app-review/i);
   });
 
-  it("names the five demoted classes on the notice side", () => {
+  it("names the demoted classes on the notice side", () => {
     const notice = stage3?.categories?.find((c) => c.value === "automated_notice");
     expect(notice?.description).toMatch(/password/i);
     expect(notice?.description).toMatch(/one-time code/i);
     expect(notice?.description).toMatch(/add-payment|billing hygiene/i);
     expect(notice?.description).toMatch(/expected sign-in/i);
+    // The three Brian pulled from texting Dec 2 11:13 PM.
+    expect(notice?.description).toMatch(/OAuth/i);
+    expect(notice?.description).toMatch(/domain verification/i);
+    expect(notice?.description).toMatch(/app-review/i);
   });
 
   it("asks whether Brian must act now, on mail that already counts as important", () => {

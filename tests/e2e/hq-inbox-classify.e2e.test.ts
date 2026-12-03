@@ -875,18 +875,21 @@ describe("HQ inbox classify: the decide-now stage demotes routine mail to notice
   );
 });
 
-describe("HQ inbox classify: the decide-now stage keeps the #2321 rows important", () => {
+describe("HQ inbox classify: the decide-now stage demotes the three rows Brian pulled from texting", () => {
   /**
-   * The #2321 nightly rows, through the helper that includes stage 3. The
-   * five pinned asks must still end as automated_important: the OAuth ack
-   * and the domain verification are asks to verify and respond, the
-   * app-review rejection is a reviewer asking us to fix, and the outage
-   * and the unrecognized device are decide-now cases outright. If stage 3
-   * demoted any of these, the narrowing would have broken the tier it was
-   * built to protect.
+   * Brian's call Dec 2 11:13 PM, changing the original brief: OAuth
+   * verification acknowledgements, "verify your domain" style requests,
+   * and app-review rejections asking for an updated build are label only
+   * now. Stage 2 still files all three as automated_important (its wording
+   * is byte for byte identical to main, and the #2321 stage-2 pins stay as
+   * they are); stage 3 demotes them to automated_notice, so they no longer
+   * text. This outcome change is intentional, not a nightly regression.
+   *
+   * The other two #2321 rows in this block, the live outage and the
+   * unrecognized device, are decide-now cases and stay important.
    */
   it(
-    "the OAuth verification acknowledgement stays important",
+    "the OAuth verification acknowledgement becomes notice",
     { retry: 1, timeout: 120_000 },
     async () => {
       const kind = await classifyWithDecideNow(
@@ -905,12 +908,12 @@ describe("HQ inbox classify: the decide-now stage keeps the #2321 rows important
           ].join("\n")
         )
       );
-      expect(kind).toBe("automated_important");
+      expect(kind).toBe("automated_notice");
     }
   );
 
   it(
-    "a plain domain verification request stays important",
+    "a plain domain verification request becomes notice",
     { retry: 1, timeout: 120_000 },
     async () => {
       const kind = await classifyWithDecideNow(
@@ -919,12 +922,12 @@ describe("HQ inbox classify: the decide-now stage keeps the #2321 rows important
           "Please verify ownership of newcoworker.com within 7 days to keep sending."
         )
       );
-      expect(kind).toBe("automated_important");
+      expect(kind).toBe("automated_notice");
     }
   );
 
   it(
-    "an app-review rejection asking for an updated build stays important",
+    "an app-review rejection asking for an updated build becomes notice",
     { retry: 1, timeout: 120_000 },
     async () => {
       const kind = await classifyWithDecideNow(
@@ -933,7 +936,7 @@ describe("HQ inbox classify: the decide-now stage keeps the #2321 rows important
           "Reviewers found issues with your integration. Respond with an updated build to continue."
         )
       );
-      expect(kind).toBe("automated_important");
+      expect(kind).toBe("automated_notice");
     }
   );
 
