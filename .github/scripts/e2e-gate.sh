@@ -69,10 +69,18 @@ while true; do
   blockers=""
 
   # --- Check runs (Actions jobs across ALL workflows + most GitHub Apps) ---
-  # filter=latest (the default) returns only the newest attempt per check,
-  # so a re-run never trips over its own failed history.
+  # filter=latest does NOT collapse separate workflow runs that share a
+  # check name: NCPO queried one SHA three ways (filter=latest, filter=all,
+  # no filter) and all three returned both lupe runs on #2411, an older
+  # cancelled run and a newer successful one. They are two workflow runs,
+  # not two attempts of one run. So the script collapses to the newest run
+  # per name itself: later started_at, then completed_at, then id, so a
+  # later in-progress attempt is not hidden behind an older completed
+  # success. lupe_ok, hard_failed, and not_green below all read this
+  # reduced set.
   check_runs=$(gh api "repos/${REPO}/commits/${SHA}/check-runs" --paginate -q '
-    .check_runs[] | {name, status, conclusion}' | jq -s '.')
+    .check_runs[] | {name, status, conclusion, started_at, completed_at, id}' | jq -s '
+    sort_by([.name, .started_at, .completed_at, .id]) | group_by(.name) | map(last)')
   # lupe SUCCESS covers a non-success Bugbot for this deploy gate. Once it
   # has success, a non-success Cursor Bugbot (NEUTRAL spend cap,
   # missing is already absent, failure, cancelled, skipped) is not a deploy
