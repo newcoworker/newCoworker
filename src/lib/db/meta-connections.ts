@@ -343,19 +343,24 @@ export async function getActiveMetaConnectionByInstagramId(
  * ACTIVE or PAUSED. Distinct from getActiveMetaConnectionByPageId: paused
  * rows keep both the claim and the Meta subscription, so unsubscribe
  * decisions must consult THIS, never the active-only lookup.
+ *
+ * Returns the holding row's id alongside its business so the route can
+ * tell "this row already holds the Page" (a reconnect re-picking the same
+ * Page) apart from "another row holds it" (refuse the pick, and never
+ * unsubscribe on its behalf).
  */
 export async function getMetaPageClaim(
   pageId: string,
   client?: SupabaseClient
-): Promise<{ business_id: string } | null> {
+): Promise<{ id: string; business_id: string } | null> {
   const db = client ?? (await createSupabaseServiceClient());
   const { data, error } = await db
     .from("meta_connections")
-    .select("business_id")
+    .select("id,business_id")
     .eq("page_id", pageId)
     .maybeSingle();
   if (error) throw new Error(`getMetaPageClaim: ${error.message}`);
-  return (data as { business_id: string } | null) ?? null;
+  return (data as { id: string; business_id: string } | null) ?? null;
 }
 
 export class MetaConnectionValidationError extends Error {
@@ -786,9 +791,12 @@ export async function deleteMetaConnection(
   client?: SupabaseClient
 ): Promise<void> {
   const db = client ?? (await createSupabaseServiceClient());
-  const { error } = await db
-    .from("meta_connections")
-    .delete()
-    .eq("business_id", businessId);
-  if (error) throw new Error(`deleteMetaConnection: ${error.message}`);
+  // Delegates to the first row by id, the same way the other business-keyed
+  // writers do. A bare business_id delete erases every row the business
+  // holds, while the route only unsubscribes the first row's Page: the
+  // other Pages would stay subscribed after their rows are gone (Bugbot
+  // Y52o). No row is the same as today's zero-row delete: no error.
+  const first = await readFirstConnectionRow(businessId, db, "deleteMetaConnection");
+  if (!first) return;
+  await deleteMetaConnectionById(first.id, db);
 }

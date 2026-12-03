@@ -568,7 +568,7 @@ describe("POST /api/integrations/meta with connectionId", () => {
     expect(res.status).toBe(400);
     const json = (await res.json()) as { error: { message: string } };
     expect(json.error.message).toContain("another of this business's connections");
-    expect(json.error.message).toContain("disconnect it there first");
+    expect(json.error.message).toContain("Disconnect it there first");
     // Refused BEFORE the Meta-side subscribe, so a rejected pick leaves no
     // dangling subscription to clean up.
     expect(subscribePageToLeadgen).not.toHaveBeenCalled();

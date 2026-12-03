@@ -202,9 +202,20 @@ export async function POST(request: Request) {
     // Without this check the activation below hits that unique index and the
     // owner is told "An unexpected error occurred", with no hint that the
     // Page is simply spoken for. Checked BEFORE the subscribe so a refused
-    // pick never leaves a Meta-side subscription behind either.
+    // pick never leaves a Meta-side subscription behind either. The claim
+    // is compared by CONNECTION id, not business: a second connection in
+    // this same business can otherwise pick a Page another of its rows
+    // already holds, and activation then fails on the unique index (Bugbot
+    // Y520). Re-picking the SAME Page on the SAME connection (reconnect)
+    // still succeeds.
     const existingClaim = await getMetaPageClaim(page.id);
-    if (existingClaim && existingClaim.business_id !== body.businessId) {
+    if (existingClaim && existingClaim.id !== connection.id) {
+      if (existingClaim.business_id === body.businessId) {
+        return errorResponse(
+          "VALIDATION_ERROR",
+          `"${page.name}" is already connected on another of this business's connections. Disconnect it there first, then pick it here.`
+        );
+      }
       // Deliberately NAMELESS. uq_meta_connections_page is global, so the
       // holder can be an unrelated customer who merely shares a Facebook Page
       // admin with this caller; naming them would disclose another tenant's
@@ -250,11 +261,14 @@ export async function POST(request: Request) {
       // Roll the Meta side back (best-effort) so a failed activation never
       // leaves a dangling subscription delivering events no row routes.
       // The subscription is a single platform-app<->page edge shared by
-      // whoever holds the Page, so only unsubscribe if no OTHER tenant
-      // (active or paused) claims it, otherwise the rollback would sever
-      // that tenant's delivery.
+      // whoever holds the Page, so only unsubscribe when no remaining row
+      // claims it, or when the only remaining claim is the row being
+      // activated. If another row, of this business or any other, still
+      // holds the Page, leave that subscription in place: unsubscribing
+      // because the claim's business matched would sever that row's
+      // delivery (Bugbot Y520).
       const claim = await getMetaPageClaim(page.id).catch(() => null);
-      if (!claim || claim.business_id === body.businessId) {
+      if (!claim || claim.id === connection.id) {
         await unsubscribePage(page.id, page.accessToken);
       }
       throw err;
