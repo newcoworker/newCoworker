@@ -396,6 +396,35 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
     expect(cat("billing")).toMatch(/invoice we owe/i);
   });
 
+  /**
+   * Dec 3 2026 nightly (run 47100691726): "Add a payment method by Dec 15 /
+   * Please add a payment method to your account by Dec 15 to keep your
+   * service running" classified `billing` at stage 2, so stage 3 never ran
+   * and the row stuck as billing instead of demoting to automated_notice.
+   * "by Dec 15" plus "keep your service running" reads as an invoice we
+   * owe. The billing description therefore names the carve-out explicitly:
+   * an add-payment deadline with no failed charge is NOT billing, so the
+   * row falls to automated_important (it asks us to do something) and stage
+   * 3 demotes it to automated_notice, the path #2403 already wrote.
+   */
+  it("keeps an add-payment deadline with no failed charge out of billing", () => {
+    const cat = (v: string) =>
+      (steps.find((s) => s.id === "s_classify_detail")?.categories ?? []).find((c) => c.value === v)
+        ?.description ?? "";
+
+    expect(cat("billing")).toMatch(/add-payment deadline/i);
+    expect(cat("billing")).toMatch(/no failed charge/i);
+
+    // The new carve-out must not swallow real money problems, and must not
+    // drop the existing carve-outs.
+    expect(cat("billing")).toMatch(/declined card/i);
+    expect(cat("billing")).toMatch(/dispute\/chargeback/i);
+    expect(cat("billing")).toMatch(/invoice we owe/i);
+    expect(cat("billing")).toMatch(/NOT paid receipts/i);
+    expect(cat("billing")).toMatch(/NOT statement-available with no receipt/i);
+    expect(cat("billing")).toMatch(/NOT hosting notices/i);
+  });
+
   it("keeps a platform outcome that still asks us something OUT of the review tier", () => {
     /**
      * The neighbour ABOVE the review tier, which the first wording missed.
@@ -1188,7 +1217,7 @@ describe("HQ inbox triage: stage 3 narrows automated_important to decide-now onl
       {
         value: "billing",
         description:
-          "Invoice we owe, declined card, dispute/chargeback on a service we KEEP. NOT paid receipts, NOT statement-available with no receipt, NOT hosting notices."
+          "Invoice we owe, declined card, dispute/chargeback on a service we KEEP. NOT paid receipts, NOT statement-available with no receipt, NOT hosting notices, NOT add-payment deadline with no failed charge."
       },
       {
         value: "automated_important",
