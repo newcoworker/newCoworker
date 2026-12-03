@@ -135,6 +135,7 @@ function connection(overrides: Partial<MetaConnectionRow> = {}): MetaConnectionR
     token_invalid_at: null,
     instagram_account_id: "ig-1",
     instagram_username: "trulyinsurance",
+    label: null,
     dataset_id: null,
     capi_enabled: true,
     dm_auto_reply_enabled: true,
