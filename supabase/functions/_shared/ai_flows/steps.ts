@@ -2305,8 +2305,15 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             : {}),
           ...(step.untilTime ? { untilTime: step.untilTime } : {}),
           // A literal zone stays literal; blank or "recipient" resolves
-          // against the run contact / step location / business.
-          ...(step.timezone ? { timezone: resolveRecipientZone(scope, step.timezone) } : {}),
+          // against the run contact / step location / business. The typed
+          // zone is locked (Nov 23 rule: sleep keeps the zone typed into
+          // the step): the contact clock must not override a sleep the
+          // author anchored to a zone, even though a literal is otherwise
+          // the location-level default and loses to a known contact zone.
+          // "recipient" is not a literal, so the lock is a no-op there.
+          ...(step.timezone
+            ? { timezone: resolveRecipientZone(scope, step.timezone, true) }
+            : {}),
           ...(untilIso !== undefined ? { untilIso } : {}),
           marker
         }
