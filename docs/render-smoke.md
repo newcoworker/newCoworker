@@ -52,7 +52,11 @@ Unit tests for the helpers live in `tests/render-smoke.test.ts`:
   ("passed directly to Client Components", #2412): the HTML render
   succeeds (SSR calls the function fine), so no error boundary appears in
   the visible HTML; the rejection surfaces in the RSC payload embedded in
-  the page, which the check scans as part of the body.
+  the page, which the check scans as part of the body. The check also
+  fetches every 200 route a second time as an RSC payload (header
+  `RSC: 1`, the client-navigation path) and fails the route when that
+  payload errors or carries the rejection, because that is the request
+  shape that surfaces the serialization failure.
 - The app server log is scanned for "Error:" lines written while the
   check ran.
 
