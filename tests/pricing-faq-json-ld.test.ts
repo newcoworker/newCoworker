@@ -6,7 +6,7 @@ import en from "../messages/en.json";
 import es from "../messages/es.json";
 import { CONTACT_EMAIL } from "@/lib/marketing/contact-email";
 import { faqPageJsonLd, stripFaqRichMarkup } from "@/lib/marketing/faq-json-ld";
-import { PRICING_FAQ_KEYS, pricingFaqEntries, type PricingFaqTranslate } from "@/lib/marketing/pricing-faqs";
+import { PRICING_FAQ_KEYS, pricingFaqEntries, type PricingFaqRichTranslate, type PricingFaqTranslate } from "@/lib/marketing/pricing-faqs";
 import { CARRIER_REGISTRATION_FEE_CENTS } from "@/lib/plans/carrier-fee";
 import { CANADA_MESSAGING_FEE_MONTHLY_CENTS } from "@/lib/plans/canadian-messaging";
 import { MEXICO_MESSAGING_FEE_MONTHLY_CENTS } from "@/lib/plans/mexican-messaging";
@@ -86,7 +86,9 @@ describe.each(CATALOGS)("pricing FAQPage entries match visible FAQs (%s)", (_loc
   const pairs = catalogFaqPairs(copy);
   const values = pricingVars();
   const t: PricingFaqTranslate = (key, interpolations) => interpolate(copy[key], interpolations);
-  const entries = pricingFaqEntries(t, values);
+  const rich: PricingFaqRichTranslate = (key, interpolations) =>
+    interpolate(copy[key], interpolations);
+  const entries = pricingFaqEntries(t, values, rich);
   const jsonLd = faqPageJsonLd(entries);
 
   it("is a FAQPage with one Question per visible pricing FAQ", () => {
