@@ -444,6 +444,18 @@ export function zonedWeekday(ms: number, timeZone: string): number | null {
   return idx === -1 ? null : idx;
 }
 
+/**
+ * One entry of a FlowTimeWindowConfig `windows` list: a half-open
+ * [start, end) range on its own days of the week (0=Sun..6=Sat; absent
+ * means every day). Same shape as CallWindowEntry in types.ts, kept
+ * structurally identical (no cross-file import) so the two stay assignable.
+ */
+export type TimeWindowListEntry = {
+  start: string;
+  end: string;
+  daysOfWeek?: number[];
+};
+
 export type FlowTimeWindowConfig = {
   timezone: string;
   /** Window opens, 24h "HH:MM". */
@@ -452,6 +464,13 @@ export type FlowTimeWindowConfig = {
   end: string;
   /** Days the window is open (0=Sun..6=Sat). Default: every day. */
   daysOfWeek?: number[];
+  /**
+   * Optional list of windows, each with its own days and [start, end)
+   * range. When present it IS the allowed set: the single start/end/
+   * daysOfWeek above are ignored. A list with no valid entry fails open,
+   * like a malformed single window.
+   */
+  windows?: TimeWindowListEntry[];
 };
 
 export type TimeWindowDecision =
@@ -471,6 +490,108 @@ export type TimeWindowDecision =
     };
 
 /**
+ * The valid entries of a `windows` list. An entry needs a parseable
+ * start/end that differ, and a day list that is absent, empty (every day),
+ * or has at least one valid day (0-6). A non-object entry, a non-string
+ * clock, a zero-length range, a non-array day list, or a day list with no
+ * valid day is skipped. A list with no valid entry is empty, and the
+ * caller fails open.
+ */
+function validListEntries(windows: unknown): {
+  start: number;
+  end: number;
+  days: Set<number> | null;
+}[] {
+  if (!Array.isArray(windows)) return [];
+  const entries: { start: number; end: number; days: Set<number> | null }[] = [];
+  for (const raw of windows) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const { start, end, daysOfWeek } = raw as {
+      start?: unknown;
+      end?: unknown;
+      daysOfWeek?: unknown;
+    };
+    if (typeof start !== "string" || typeof end !== "string") continue;
+    // A day list that is present but not an array is malformed: skip the entry.
+    if (daysOfWeek !== undefined && !Array.isArray(daysOfWeek)) {
+      continue;
+    }
+    const s = parseHHMM(start);
+    const e = parseHHMM(end);
+    if (s === null || e === null || s === e) continue;
+    const days =
+      Array.isArray(daysOfWeek) && daysOfWeek.length > 0
+        ? new Set(daysOfWeek.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
+        : null;
+    if (days !== null && days.size === 0) continue;
+    entries.push({ start: s, end: e, days });
+  }
+  return entries;
+}
+
+/**
+ * Next instant a single window entry opens at or after nowMs: the next
+ * occurrence of the entry's `start`, then 24h hops until an allowed
+ * weekday (max 7). nextTimeOfDayMs never fails here, zonedClock already
+ * succeeded for this zone.
+ */
+function nextOpenForEntry(
+  nowMs: number,
+  timezone: string,
+  entry: { start: number; days: Set<number> | null }
+): number | null {
+  let resume = nextTimeOfDayMs(nowMs, timezone, entry.start);
+  /* c8 ignore next -- zonedClock succeeded before this is called, so the same zone can't fail here */
+  if (resume === null) return null;
+  for (let i = 0; i < 8; i++) {
+    const d = zonedWeekday(resume, timezone);
+    /* c8 ignore next -- the zone was valid above; a weekday always resolves */
+    if (d === null) return null;
+    if (entry.days === null || entry.days.has(d)) return resume;
+    resume += 24 * 60 * 60_000;
+  }
+  /* c8 ignore next -- unreachable: 8 daily hops always hit one of <=7 allowed weekdays */
+  return null;
+}
+
+/**
+ * Shared core of timeWindowDecision: allowed iff the local time is inside
+ * ANY entry (its own days + half-open [start, end)); when blocked, the
+ * resume is the earliest next opening across the entries. An unresolvable
+ * zone fails closed: defer UNRESOLVED_ZONE_DEFER_MS and try again, rather
+ * than send or dial at an unknown local time.
+ */
+function timeWindowDecisionEntries(
+  nowMs: number,
+  timezone: string,
+  entries: { start: number; end: number; days: Set<number> | null }[]
+): TimeWindowDecision {
+  const clock = zonedClock(nowMs, timezone);
+  const weekday = zonedWeekday(nowMs, timezone);
+  if (!clock || weekday === null) {
+    return {
+      allowed: false,
+      resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS,
+      unresolvedZone: true
+    };
+  }
+  for (const entry of entries) {
+    const dayAllowed = entry.days === null || entry.days.has(weekday);
+    if (dayAllowed && inDailyWindow(clock.minutesOfDay, entry.start, entry.end)) {
+      return { allowed: true };
+    }
+  }
+  let resume: number | null = null;
+  for (const entry of entries) {
+    const next = nextOpenForEntry(nowMs, timezone, entry);
+    if (next !== null && (resume === null || next < resume)) resume = next;
+  }
+  /* c8 ignore next -- nextOpenForEntry returns null only when the zone fails, and it succeeded above */
+  if (resume === null) return { allowed: true };
+  return { allowed: false, resumeAtMs: resume };
+}
+
+/**
  * Flow-level time window: may a communication step execute right now? Allowed
  * iff the local time in cfg.timezone is inside [start, end) AND the current
  * local day is in daysOfWeek (absent = every day). When blocked, resumeAtMs is
@@ -481,44 +602,28 @@ export type TimeWindowDecision =
  * day list fails open (no window). An unresolvable zone fails closed:
  * defer UNRESOLVED_ZONE_DEFER_MS and try again, rather than send or dial
  * at an unknown local time.
+ *
+ * A `windows` list governs when present: the allowed set is the list, and
+ * the single start/end/daysOfWeek are ignored. The list is parsed before
+ * the zone check, so a malformed list fails open the same way a malformed
+ * single window does. When blocked, resumeAtMs is the earliest instant any
+ * listed window opens.
  */
 export function timeWindowDecision(nowMs: number, cfg: FlowTimeWindowConfig): TimeWindowDecision {
+  if (cfg.windows !== undefined) {
+    const entries = validListEntries(cfg.windows);
+    if (entries.length === 0) return { allowed: true };
+    return timeWindowDecisionEntries(nowMs, cfg.timezone, entries);
+  }
   const start = parseHHMM(cfg.start);
   const end = parseHHMM(cfg.end);
   if (start === null || end === null || start === end) return { allowed: true };
-  const clock = zonedClock(nowMs, cfg.timezone);
-  const weekday = zonedWeekday(nowMs, cfg.timezone);
-  if (!clock || weekday === null) {
-    return {
-      allowed: false,
-      resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS,
-      unresolvedZone: true
-    };
-  }
   const days =
     cfg.daysOfWeek && cfg.daysOfWeek.length > 0
       ? new Set(cfg.daysOfWeek.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
       : null;
   if (days && days.size === 0) return { allowed: true };
-  const dayAllowed = (d: number) => days === null || days.has(d);
-  if (dayAllowed(weekday) && inDailyWindow(clock.minutesOfDay, start, end)) {
-    return { allowed: true };
-  }
-  // Next open instant: the next occurrence of `start`, then 24h hops until an
-  // allowed weekday (max 7). nextTimeOfDayMs never fails here, zonedClock
-  // already succeeded for this zone.
-  let resume = nextTimeOfDayMs(nowMs, cfg.timezone, start);
-  /* c8 ignore next -- zonedClock succeeded above, so the same zone can't fail here */
-  if (resume === null) return { allowed: true };
-  for (let i = 0; i < 8; i++) {
-    const d = zonedWeekday(resume, cfg.timezone);
-    /* c8 ignore next -- the zone was valid above; a weekday always resolves */
-    if (d === null) return { allowed: true };
-    if (dayAllowed(d)) return { allowed: false, resumeAtMs: resume };
-    resume += 24 * 60 * 60_000;
-  }
-  /* c8 ignore next 2 -- unreachable: 8 daily hops always hit one of <=7 allowed weekdays */
-  return { allowed: true };
+  return timeWindowDecisionEntries(nowMs, cfg.timezone, [{ start, end, days }]);
 }
 
 /**
@@ -535,11 +640,21 @@ export function timeWindowDecision(nowMs: number, cfg: FlowTimeWindowConfig): Ti
  */
 export function timeWindowDecisionMultiZone(
   nowMs: number,
-  cfg: { timezones: string[]; start: string; end: string; daysOfWeek?: number[] }
+  cfg: {
+    timezones: string[];
+    start: string;
+    end: string;
+    daysOfWeek?: number[];
+    windows?: TimeWindowListEntry[];
+  }
 ): TimeWindowDecision {
-  const start = parseHHMM(cfg.start);
-  const end = parseHHMM(cfg.end);
-  if (start === null || end === null || start === end) return { allowed: true };
+  // A `windows` list governs when present: the single start/end are
+  // ignored, so a malformed legacy pair must not fail the list open.
+  if (cfg.windows === undefined) {
+    const start = parseHHMM(cfg.start);
+    const end = parseHHMM(cfg.end);
+    if (start === null || end === null || start === end) return { allowed: true };
+  }
   const zones = [...new Set(cfg.timezones.map((zone) => zone.trim()).filter(Boolean))];
   if (zones.length === 0) {
     return {
@@ -566,7 +681,8 @@ export function timeWindowDecisionMultiZone(
         timezone: zone,
         start: cfg.start,
         end: cfg.end,
-        daysOfWeek: cfg.daysOfWeek
+        daysOfWeek: cfg.daysOfWeek,
+        windows: cfg.windows
       });
       if (!decision.allowed && (blocked === null || decision.resumeAtMs > blocked.resumeAtMs)) {
         blocked = { zone, resumeAtMs: decision.resumeAtMs };

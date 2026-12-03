@@ -227,6 +227,19 @@ describe("timeWindowDecision with a window list", () => {
         ] as unknown as never[]
       })
     ).toEqual({ allowed: true });
+    // An entry with a non-string clock is malformed too (either side).
+    expect(
+      timeWindowDecision(phxDay(3, 20, 30), {
+        ...WEEKDAY_WEEKEND,
+        windows: [{ start: 1700, end: "20:00", daysOfWeek: [1] }] as unknown as never[]
+      })
+    ).toEqual({ allowed: true });
+    expect(
+      timeWindowDecision(phxDay(3, 20, 30), {
+        ...WEEKDAY_WEEKEND,
+        windows: [{ start: "17:00", end: 2000, daysOfWeek: [1] }] as unknown as never[]
+      })
+    ).toEqual({ allowed: true });
   });
 
   it("a malformed entry is skipped while a valid entry still governs", () => {

@@ -887,6 +887,25 @@ const flowTimeWindowSchema = z
   });
 
 /**
+ * One entry of a CallWindow `windows` list: a half-open [start, end) range
+ * on its own days of the week (0 = Sunday through 6 = Saturday; absent
+ * means every day). Same rules as the single window: start and end are
+ * "HH:MM", and a zero-length entry is rejected.
+ */
+const callWindowEntrySchema = z
+  .object({
+    start: hhmm,
+    end: hhmm,
+    daysOfWeek: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional()
+  })
+  .refine((w) => w.start !== w.end, {
+    message: "the calling window can't start and end at the same time"
+  });
+
+/** Max entries in a CallWindow `windows` list (two per day of the week). */
+export const MAX_CALL_WINDOW_ENTRIES = 14;
+
+/**
  * Per-step calling window on a `place_ai_call` step. Same fields as the
  * flow-level window, plus the one thing that window cannot express: what to do
  * OUTSIDE it.
@@ -901,11 +920,17 @@ const flowTimeWindowSchema = z
  * Defaults to "defer" so a curated template or another tenant keeps the
  * conservative behavior; only a step that explicitly opts into "skip" trades
  * the call away to keep the rest of the run moving.
+ *
+ * Optional `windows` is a list of windows, each with its own days and
+ * [start, end) range. When present it IS the allowed set: the single
+ * start/end/daysOfWeek above are ignored by the runtime. The legacy pair
+ * still rides along (first touch reads it, and older surfaces render it).
  */
 const callWindowSchema = z
   .object({
     ...timeWindowShape,
-    outside: z.enum(["defer", "skip"]).optional()
+    outside: z.enum(["defer", "skip"]).optional(),
+    windows: z.array(callWindowEntrySchema).min(1).max(MAX_CALL_WINDOW_ENTRIES).optional()
   })
   .refine((w) => w.start !== w.end, {
     message: "the calling window can't start and end at the same time"

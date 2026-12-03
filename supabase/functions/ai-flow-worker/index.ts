@@ -14088,7 +14088,8 @@ async function placeAiCallStep(
           timezones: candidates,
           start: action.callWindow.start,
           end: action.callWindow.end,
-          daysOfWeek: action.callWindow.daysOfWeek
+          daysOfWeek: action.callWindow.daysOfWeek,
+          windows: action.callWindow.windows
         })
       : timeWindowDecision(Date.now(), { ...action.callWindow, timezone: windowZone });
     if (!decision.allowed) {
