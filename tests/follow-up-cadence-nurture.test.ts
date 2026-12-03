@@ -14,6 +14,7 @@ import {
   continueAfterCadenceSend,
   decideFollowUp,
   emptyCadenceState,
+  matchedNurtureStopTag,
   nurtureEnteredOnSend,
   nurturePauseDays,
   orderNurtureContactRows,
@@ -704,6 +705,25 @@ describe("nurture contact row preference", () => {
       { id: "b", customer_e164: "+15550002222" }
     ];
     expect(orderNurtureContactRows(rows, null).map((r) => r.id)).toEqual(["a", "b", "c"]);
+  });
+});
+
+describe("matchedNurtureStopTag", () => {
+  it("returns the configured stop tag a contact carries, in configured spelling", () => {
+    const custom = nurtureCadence({}, { stopTags: ["Sold", "Under Contract"] });
+    expect(matchedNurtureStopTag(custom, ["Seller", "sold"])).toBe("Sold");
+    expect(matchedNurtureStopTag(custom, ["Under Contract"])).toBe("Under Contract");
+    expect(matchedNurtureStopTag(nurtureCadence(), ["listed"])).toBe("Listed");
+    expect(matchedNurtureStopTag(nurtureCadence(), ["Booked"])).toBe("Booked");
+  });
+
+  it("returns null when no stop tag matches, or the tags were never read", () => {
+    const custom = nurtureCadence({}, { stopTags: ["Sold"] });
+    expect(matchedNurtureStopTag(custom, ["Seller"])).toBeNull();
+    expect(matchedNurtureStopTag(custom, [])).toBeNull();
+    expect(matchedNurtureStopTag(custom, null)).toBeNull();
+    expect(matchedNurtureStopTag(custom, undefined)).toBeNull();
+    expect(matchedNurtureStopTag(nurtureCadence(), ["Nurture"])).toBeNull();
   });
 });
 
