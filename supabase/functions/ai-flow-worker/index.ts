@@ -4949,9 +4949,25 @@ async function runStep(
         step.type === "send_sms"
           ? step.quietHours
             ? !smsQuietDecision(Date.now(), {
-                timezone: resolveRecipientZone(scope, step.quietHours.timezone),
+                // The multi-zone intersection decides together, the same
+                // way the approval-gate offer does: a split area code
+                // (701 is Chicago and Denver) defers when ANY candidate
+                // zone is inside the window. Without the candidates the
+                // resolution falls through to the business clock, so a
+                // Chicago-centered window already reads as closed in New
+                // York and the first-touch gate parks the run instead.
+                // A locked literal decides alone, as in the approval gate.
+                timezone: resolveRecipientZone(
+                  scope,
+                  step.quietHours.timezone,
+                  step.quietHours.lockTimezone === true
+                ),
                 noSendAfter: step.quietHours.noSendAfter,
-                resumeAt: step.quietHours.resumeAt
+                resumeAt: step.quietHours.resumeAt,
+                candidateTimezones:
+                  step.quietHours.lockTimezone === true
+                    ? undefined
+                    : scope.contactTimezoneCandidates
               }).allowed
             : false
           : step.callWindow

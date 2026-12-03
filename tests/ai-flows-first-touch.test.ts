@@ -17,7 +17,8 @@ import {
 } from "../supabase/functions/_shared/ai_flows/skip_if_booked";
 import {
   FIRST_TOUCH_DEFER_REASON,
-  firstTouchWindowDecision
+  firstTouchWindowDecision,
+  smsQuietDecision
 } from "../supabase/functions/_shared/ai_flows/quiet_hours";
 import { inferContactTimezone } from "../supabase/functions/_shared/ai_flows/contact_timezone";
 import { resolveRecipientZone } from "../supabase/functions/_shared/ai_flows/steps";
@@ -503,7 +504,7 @@ describe("runStep first-touch gate wiring", () => {
     const gate = worker.indexOf("runHasFirstTouch(supabase, run.id", runStep);
     // Wide enough to reach the gate's outer if (step.type checks) past
     // the step-window and stand-aside lines between it and the lookup.
-    const block = worker.slice(gate - 3200, gate + 500);
+    const block = worker.slice(gate - 4200, gate + 500);
     // Only send_sms and place_ai_call reach the gate; notify_owner and
     // notify_lead_owner never do.
     expect(block).toContain('step.type === "send_sms"');
@@ -549,15 +550,60 @@ describe("runStep first-touch gate wiring", () => {
     expect(runStep).toBeGreaterThan(-1);
     const gate = worker.indexOf("runHasFirstTouch(supabase, run.id", runStep);
     expect(gate).toBeGreaterThan(-1);
-    const block = worker.slice(gate - 2600, gate + 500);
+    const block = worker.slice(gate - 3600, gate + 500);
     // The place_ai_call stand-aside check resolves the call window with
     // the contact zone winning, not the typed zone.
     expect(block).toContain("resolveCallWindowZone(scope, step.callWindow.timezone)");
     // The first-touch decision receives the step window's resolved zone.
     expect(block).toContain("stepWindowZone");
     expect(block).toContain("firstTouchWindowDecision(Date.now(), zone, stepWindow, stepWindowZone)");
-    // The send_sms stand-aside check keeps its own resolution (typed zone
-    // wins, matching the planner's quiet-hours resolution).
+    // The step window's own zone keeps the plain resolution (typed zone
+    // wins, matching the planner's quiet-hours resolution); the send_sms
+    // stand-aside passes the lock flag too (pinned by the test below).
     expect(block).toContain("resolveRecipientZone(scope, step.quietHours.timezone)");
+  });
+
+  it("a 701 webhook send defers on sms_quiet_hours at a fixed 02:21 Chicago instant", () => {
+    // The Dec 3 Worker Integration failure (job 144110368480): at 08:21 UTC
+    // (02:21 Chicago, 01:21 Denver, 03:21 New York) a 701 webhook send with
+    // a Chicago-centered 01:00-03:00 quiet window parked on
+    // first_touch_window instead of deferring on sms_quiet_hours. The
+    // stand-aside read the window on the business clock (New York, 03:21,
+    // past the 03:00 resume) instead of the multi-zone intersection.
+    const nowMs = Date.parse("2026-12-03T08:21:00Z");
+    const window = { noSendAfter: "01:00", resumeAt: "03:00" };
+    // The multi-zone intersection defers: Chicago 02:21 is inside 01:00-03:00.
+    expect(
+      smsQuietDecision(nowMs, {
+        timezone: "America/New_York",
+        ...window,
+        candidateTimezones: ["America/Chicago", "America/Denver"]
+      }).allowed
+    ).toBe(false);
+    // Without candidates the business clock alone allows: New York 03:21 is
+    // past the 03:00 resume, so the old stand-aside let the run through to
+    // the first-touch gate.
+    expect(
+      smsQuietDecision(nowMs, { timezone: "America/New_York", ...window }).allowed
+    ).toBe(true);
+    // And first-touch would then park it: New York 03:21 is outside 9-8.
+    expect(firstTouchWindowDecision(nowMs, "America/New_York").allowed).toBe(false);
+  });
+
+  it("the send_sms stand-aside passes the multi-zone candidates, like the approval gate", () => {
+    // The stand-aside must agree with the send-time gate for split area
+    // codes: it passes candidateTimezones (and the lock flag) into
+    // smsQuietDecision, the same way the approval-gate offer does, so a
+    // 701 webhook send defers on sms_quiet_hours instead of parking on
+    // first_touch_window.
+    const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const runStep = worker.indexOf("async function runStep(");
+    expect(runStep).toBeGreaterThan(-1);
+    const gate = worker.indexOf("runHasFirstTouch(supabase, run.id", runStep);
+    expect(gate).toBeGreaterThan(-1);
+    const block = worker.slice(gate - 2600, gate + 500);
+    expect(block).toContain("candidateTimezones:");
+    expect(block).toContain("step.quietHours.lockTimezone === true");
+    expect(block).toContain("scope.contactTimezoneCandidates");
   });
 });

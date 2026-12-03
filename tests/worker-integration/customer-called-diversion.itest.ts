@@ -11,6 +11,7 @@ import {
   minutesAgo,
   seedBusiness,
   seedContact,
+  seedContactInFirstTouchWindow,
   serviceDb,
   tickWorker
 } from "./harness";
@@ -826,7 +827,7 @@ describe("customer-called diversion (real worker)", () => {
 
   it("(x) P1-e (round 3): a webhook booking confirmation keeps running when the contact calls", async () => {
     const biz = await seedBusiness(db, "IT customer-called booking confirmation");
-    await seedContact(db, biz, LEAD);
+    await seedContactInFirstTouchWindow(db, biz, LEAD);
     await seedSmsConfig(biz);
     // KYP's webhook "Booking confirmation (SMS + email)": sends only, no
     // wait, no call. Under the round-3 P1 scope it is not lead
