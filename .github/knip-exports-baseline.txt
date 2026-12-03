@@ -886,6 +886,7 @@ src/lib/db/integrations.ts :: upsertIntegration
 src/lib/db/logs.ts :: getRecentLogsAll
 src/lib/db/meta-connections.ts :: MetaConnectionStatus
 src/lib/db/meta-connections.ts :: MetaConnectionValidationError
+src/lib/db/meta-connections.ts :: listMetaConnections
 src/lib/db/meta-connections.ts :: setMetaConnectionUserId
 src/lib/db/meta-connections.ts :: toPublicMetaConnection
 src/lib/db/notification-preferences.ts :: initialNotificationPreferenceContactsFromSeeds
@@ -1157,8 +1158,14 @@ src/lib/mcp/registry.ts :: authFromContext
 src/lib/mcp/registry.ts :: registerMcpWidgets
 src/lib/mcp/resource-id.ts :: MCP_RESOURCE_KINDS
 src/lib/mcp/resource-id.ts :: McpResourceKind
+src/lib/mcp/server.ts :: MCP_BODY_READ_TIMEOUT_MS
 src/lib/mcp/server.ts :: MCP_MAX_DURATION_SECONDS
+src/lib/mcp/server.ts :: MCP_MAX_REQUEST_BODY_BYTES
+src/lib/mcp/server.ts :: MCP_SLOW_REQUEST_WARN_MS
+src/lib/mcp/server.ts :: mcpRequestMethod
+src/lib/mcp/server.ts :: mcpUserAgentFamily
 src/lib/mcp/server.ts :: withMcpAuthMeta
+src/lib/mcp/server.ts :: withMcpExchangeCompletion
 src/lib/mcp/text-quiet-gate.ts :: formatLocalLabel
 src/lib/mcp/text-quiet-gate.ts :: isValidIanaZone
 src/lib/mcp/text-quiet-gate.ts :: leadLocalParts

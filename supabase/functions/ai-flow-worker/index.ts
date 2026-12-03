@@ -346,6 +346,7 @@ import {
   applyForceWhenText,
   classifyBrowseActionFailure,
   classifyPageMarkers,
+  firstMatchingMarker,
   MISSING_CONTROL_VAR_VALUE
 } from "../_shared/ai_flows/page_markers.ts";
 import {
@@ -7085,7 +7086,11 @@ async function browseStep(
   const browseVerdict = classifyPageMarkers([pageText, page.html], action);
   if (browseVerdict !== "none") {
     const ending = browseVerdict === "end_run";
-    const marker = (ending ? action.skipWhenText : action.continueWhenText) ?? "";
+    const marker =
+      firstMatchingMarker(
+        [pageText, page.html],
+        ending ? action.skipWhenText : action.continueWhenText
+      ) ?? "";
     // Persist the page we already fetched so the investigate view shows WHY the
     // read was skipped (best-effort; a storage failure must not fail the skip).
     const shotPath = await storeScreenshotBestEffort(supabase, run, index, page.screenshotBase64);
@@ -8250,10 +8255,11 @@ async function browseActionStepAttempt(
           const ending = actionVerdict === "end_run";
           const missing = actionVerdict === "missing_control_continue";
           const marker = ending
-            ? (action.skipWhenText ?? "")
+            ? (firstMatchingMarker([readPageSource(parsedBody)], action.skipWhenText) ?? "")
             : missing
               ? ""
-              : (action.continueWhenText ?? "");
+              : (firstMatchingMarker([readPageSource(parsedBody)], action.continueWhenText) ??
+                "");
           if (missing && action.missingControlSaveAs) {
             scope.vars[action.missingControlSaveAs] = MISSING_CONTROL_VAR_VALUE;
           }

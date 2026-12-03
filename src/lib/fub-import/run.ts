@@ -35,6 +35,7 @@ import type { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { fireContactEvent } from "@/lib/ai-flows/contact-event-hooks";
 import { normalizeContactTags } from "@/lib/customer-memory/types";
 import { upsertContactIdentity } from "@/lib/contacts/identity";
+import type { EmailChangeDetail, PhoneMismatchDetail } from "@/lib/contacts/identity";
 import { parseCsv } from "@/lib/csv/csv";
 import { MAX_IMPORT_ROWS } from "@/lib/csv/contacts";
 import {
@@ -240,7 +241,33 @@ export type FubImportSummary = {
   updated: number;
   skipped: number;
   failures: string[];
+  /** Rows merged into an existing contact by email (not mismatches). */
+  merged: number;
+  /** Rows whose email matched a contact with a different real phone. */
+  mismatched: number;
+  /** One entry per mismatched row, for the owner to review. */
+  mismatches: PhoneMismatchDetail[];
+  /** Rows that changed the email on an existing contact (same phone). */
+  emailChanged: number;
+  /** One entry per email-changed row. */
+  emailChanges: EmailChangeDetail[];
 };
+
+/** One row's outcome, plus the detail the summary reports. */
+type FubRowOutcome =
+  | {
+      outcome: "created" | "updated";
+      /** True when the row merged into an existing contact by email. */
+      merged: boolean;
+      emailChange?: EmailChangeDetail;
+    }
+  | {
+      outcome: "mismatched";
+      /** True when the row merged into an existing contact by email. */
+      merged: boolean;
+      mismatch: PhoneMismatchDetail;
+      emailChange?: EmailChangeDetail;
+    };
 
 /**
  * One person through the shared identity core, then the import-only
@@ -252,8 +279,9 @@ async function importOnePerson(
   db: SupabaseClient,
   businessId: string,
   jobId: string,
-  mapped: MappedFubContact
-): Promise<"created" | "updated"> {
+  mapped: MappedFubContact,
+  fileRow: number
+): Promise<FubRowOutcome> {
   const { key, email, name, leadSource, tags } = mapped;
   const nowIso = new Date().toISOString();
   const result = await upsertContactIdentity(db, businessId, {
@@ -271,22 +299,52 @@ async function importOnePerson(
       ...(leadSource ? { lead_source: leadSource } : {}),
       ...(tags.length > 0 ? { tags } : {})
     },
-    readColumns: ["tags", "lead_source"]
+    readColumns: ["tags", "lead_source", "email"]
   });
+
+  // Events and flow enrollments address the ESTABLISHED number on a phone
+  // mismatch, never the imported one: the imported number is review-only,
+  // and no text may ever go to it.
+  const eventKey = result.mismatch?.establishedPhone ?? key;
+  const mismatch: PhoneMismatchDetail | undefined =
+    result.via === "phone_mismatch" && result.mismatch && email
+      ? {
+          row: fileRow,
+          contactId: result.mismatch.contactId,
+          email,
+          establishedPhone: result.mismatch.establishedPhone,
+          importedPhone: result.mismatch.importedPhone
+        }
+      : undefined;
+  // Same phone, different email: the row's email wins on the existing
+  // contact (current behavior), reported here.
+  const beforeEmail =
+    typeof result.before?.email === "string" ? (result.before.email as string) : "";
+  const emailChange: EmailChangeDetail | undefined =
+    result.kind === "updated" && email && beforeEmail && beforeEmail.toLowerCase() !== email.toLowerCase()
+      ? { row: fileRow, from: beforeEmail, to: email }
+      : undefined;
+
+  // A row merged into an existing contact by email is a merge, not a
+  // mismatch: the identity core's via says which it was.
+  const mergedByEmail =
+    result.via === "fold_patch" ||
+    result.via === "phone_promoted" ||
+    result.via === "fold_merge";
 
   if (result.kind === "created" && result.via === "insert") {
     // The insert payload already carried tags + lead_source.
     await fireContactEvent(businessId, {
       kind: "contact_created",
       contact: {
-        e164: key,
+        e164: eventKey,
         ...(name ? { name } : {}),
         ...(email ? { email } : {}),
         ...(tags.length > 0 ? { tags } : {})
       },
-      dedupeKey: `ce:created:${key}:fub:${jobId}`
+      dedupeKey: `ce:created:${eventKey}:fub:${jobId}`
     });
-    return "created";
+    return { outcome: "created", merged: mergedByEmail, emailChange };
   }
 
   // Updated (or promoted from a failed fold, where `before` is null and the
@@ -314,27 +372,40 @@ async function importOnePerson(
     await fireContactEvent(businessId, {
       kind: "contact_created",
       contact: {
-        e164: key,
+        e164: eventKey,
         ...(name ? { name } : {}),
         ...(email ? { email } : {}),
         ...(merged.length > 0 ? { tags: merged } : {})
       },
-      dedupeKey: `ce:created:${key}:fub:${jobId}`
+      dedupeKey: `ce:created:${eventKey}:fub:${jobId}`
     });
-    return "created";
+    return { outcome: "created", merged: mergedByEmail, emailChange };
   }
   // tag_changed per newly added tag, the dashboard tag-edit convention, so
   // "when this tag is added" automations run for imported stage tags too.
   for (const tag of addedTags) {
     await fireContactEvent(businessId, {
       kind: "tag_changed",
-      contact: { e164: key, tags: merged },
+      contact: { e164: eventKey, tags: merged },
       tag,
       change: "added",
-      dedupeKey: `ce:tag:${key}:${tag.toLowerCase()}:added:fub:${jobId}`
+      dedupeKey: `ce:tag:${eventKey}:${tag.toLowerCase()}:added:fub:${jobId}`
     });
   }
-  return "updated";
+  if (mismatch) {
+    // A mismatch always matched on the email, so there is never an email
+    // change on this path (before.email equals the row email).
+    return {
+      outcome: "mismatched",
+      merged: mergedByEmail,
+      mismatch
+    };
+  }
+  return {
+    outcome: "updated",
+    merged: mergedByEmail,
+    ...(emailChange ? { emailChange } : {})
+  };
 }
 
 /**
@@ -353,7 +424,12 @@ export async function importFubCsv(
     created: 0,
     updated: 0,
     skipped: 0,
-    failures: []
+    failures: [],
+    merged: 0,
+    mismatched: 0,
+    mismatches: [],
+    emailChanged: 0,
+    emailChanges: []
   };
   const record = (reason: string) => {
     summary.skipped += 1;
@@ -366,9 +442,20 @@ export async function importFubCsv(
       continue;
     }
     try {
-      const outcome = await importOnePerson(db, businessId, jobId, mapped.value);
-      if (outcome === "created") summary.created += 1;
-      else summary.updated += 1;
+      const outcome = await importOnePerson(db, businessId, jobId, mapped.value, i + 2);
+      if (outcome.outcome === "created") summary.created += 1;
+      else if (outcome.outcome === "mismatched") {
+        summary.updated += 1;
+        summary.mismatched += 1;
+        summary.mismatches.push(outcome.mismatch);
+      } else {
+        summary.updated += 1;
+        if (outcome.merged) summary.merged += 1;
+      }
+      if (outcome.emailChange) {
+        summary.emailChanged += 1;
+        summary.emailChanges.push(outcome.emailChange);
+      }
     } catch (e) {
       record(`row ${i + 2}: ${e instanceof Error ? e.message : "unexpected error"}`);
     }

@@ -19,6 +19,7 @@ import {
   renderTemplate,
   type PhoneCountry
 } from "./engine.ts";
+import { normalizeMarkerValue } from "./page_markers.ts";
 import { branchChoiceVar, chooseBranchArm } from "./branching.ts";
 import { goalReachedVar } from "./goal_events.ts";
 import { resolveNotificationMessage } from "./extract_recovery.ts";
@@ -411,14 +412,14 @@ export type StepAction =
        * "skipped", run "done") instead of extracting from a page that has
        * nothing to read, see FlowStep (browse_extract).skipWhenText.
        */
-      skipWhenText?: string;
+      skipWhenText?: string | string[];
       /**
        * Already-satisfied marker: same trigger, but the worker records the step
        * "skipped" and CARRIES ON with the rest of the run instead of ending it,
        * see FlowStep (browse_extract).continueWhenText. skipWhenText wins when
        * both match.
        */
-      continueWhenText?: string;
+      continueWhenText?: string | string[];
       /**
        * Page phrases that overwrite extracted vars after the model answers.
        * See FlowStep (browse_extract).forceWhenText.
@@ -888,13 +889,13 @@ export type StepAction =
        * (case-insensitive) text, the worker ends the run gracefully (step
        * "skipped", run "done") instead of failing, see FlowStep.skipWhenText.
        */
-      skipWhenText?: string;
+      skipWhenText?: string | string[];
       /**
        * Already-satisfied marker: same trigger, but the worker records the step
        * "skipped" and CARRIES ON with the rest of the run instead of ending it,
        * see FlowStep.continueWhenText. skipWhenText wins when both match.
        */
-      continueWhenText?: string;
+      continueWhenText?: string | string[];
       /**
        * Soft-fail: skip this step and keep the run going when the action error
        * is "no matching control on the page" after the appear wait. See
@@ -1225,6 +1226,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       if (typeof url !== "string" || !url) {
         return { ok: false, error: `browse_extract: urlVar "${step.urlVar}" is not set` };
       }
+      const skipMarker = normalizeMarkerValue(step.skipWhenText);
+      const continueMarker = normalizeMarkerValue(step.continueWhenText);
       return {
         ok: true,
         action: {
@@ -1237,12 +1240,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           auth: step.auth,
           screenshot: step.screenshot,
           ...(step.fillOnlyEmpty === true ? { fillOnlyEmpty: true } : {}),
-          ...(step.skipWhenText && step.skipWhenText.trim()
-            ? { skipWhenText: step.skipWhenText.trim() }
-            : {}),
-          ...(step.continueWhenText && step.continueWhenText.trim()
-            ? { continueWhenText: step.continueWhenText.trim() }
-            : {}),
+          ...(skipMarker !== undefined ? { skipWhenText: skipMarker } : {}),
+          ...(continueMarker !== undefined ? { continueWhenText: continueMarker } : {}),
           ...(step.forceWhenText && step.forceWhenText.length > 0
             ? {
                 forceWhenText: step.forceWhenText
@@ -2245,6 +2244,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       // Pass the remember-key VAR NAME (not a resolved value): the worker reads
       // and normalizes it AFTER any same-pass extraction, so a phone this step
       // itself extracts can serve as the key.
+      const skipMarker = normalizeMarkerValue(step.skipWhenText);
+      const continueMarker = normalizeMarkerValue(step.continueWhenText);
       return {
         ok: true,
         action: {
@@ -2257,12 +2258,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           ...(step.rememberUrlKeyedByVar ? { rememberKeyVar: step.rememberUrlKeyedByVar } : {}),
           ...(step.forEachLink ? { forEachLink: step.forEachLink } : {}),
           ...(forEachMatch !== undefined ? { forEachMatch } : {}),
-          ...(step.skipWhenText && step.skipWhenText.trim()
-            ? { skipWhenText: step.skipWhenText.trim() }
-            : {}),
-          ...(step.continueWhenText && step.continueWhenText.trim()
-            ? { continueWhenText: step.continueWhenText.trim() }
-            : {}),
+          ...(skipMarker !== undefined ? { skipWhenText: skipMarker } : {}),
+          ...(continueMarker !== undefined ? { continueWhenText: continueMarker } : {}),
           ...(step.continueWhenMissingControl === true
             ? { continueWhenMissingControl: true }
             : {}),

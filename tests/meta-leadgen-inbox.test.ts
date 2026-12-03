@@ -66,6 +66,7 @@ const NOW = "2026-10-07T12:00:00.000Z";
 const EVENT = { pageId: "p1", leadgenId: "lg-1", formId: "form-1" };
 
 const READY = {
+  id: "mc-1",
   business_id: BIZ,
   pageToken: "page-tok",
   page_id: "p1",
@@ -173,7 +174,7 @@ describe("ingestMetaLeadgenEvent", () => {
       form_id: "form-1",
       last_error: null
     });
-    expect(clearMock).toHaveBeenCalledWith(BIZ);
+    expect(clearMock).toHaveBeenCalledWith(BIZ, "mc-1");
     expect(recordSystemLogMock).not.toHaveBeenCalled();
   });
 
@@ -402,7 +403,10 @@ describe("ingestMetaLeadgenEvent", () => {
       business_id: BIZ
     });
     expect(lastUpdate()).not.toHaveProperty("attempts");
-    expect(reportMock).toHaveBeenCalledWith(BIZ, err, { surface: "lead_fetch" });
+    expect(reportMock).toHaveBeenCalledWith(BIZ, err, {
+      surface: "lead_fetch",
+      connectionId: "mc-1"
+    });
     expect(clearMock).not.toHaveBeenCalled();
     expect(recordSystemLogMock).not.toHaveBeenCalled();
   });
@@ -436,7 +440,7 @@ describe("ingestMetaLeadgenEvent", () => {
   it("fails a starter-plan lead without paging it as an outage", async () => {
     flowMock.mockResolvedValue({ enqueued: 0, flowsMatched: 0, tierBlocked: true });
     expect(await ingestMetaLeadgenEvent(EVENT)).toBe("failed");
-    expect(clearMock).toHaveBeenCalledWith(BIZ);
+    expect(clearMock).toHaveBeenCalledWith(BIZ, "mc-1");
     expect(lastUpdate()).toMatchObject({ status: "failed", attempts: 0 });
     expect(recordSystemLogMock).toHaveBeenCalledWith(
       expect.objectContaining({
