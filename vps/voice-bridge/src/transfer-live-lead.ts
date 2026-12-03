@@ -8,13 +8,117 @@
  * These are the pure, unit-testable pieces of the fix. The model-facing
  * detail for a failed transfer must say three things at once: the caller
  * is live on the line, the voicemail script is not to be read, and the
- * next move is an apology plus a callback time. The voicemail tool
+ * next move is an apology plus asking for the caller's name and best
+ * callback number, read back digit by digit. The voicemail tool
  * itself refuses once a transfer has failed on a live lead, so even a
  * model that still reaches for voicemail_reached cannot play the script.
  *
  * Pure module: no I/O, no imports from the bridge, so root vitest can
  * import it directly (same pattern as transfer-gate.ts).
+ *
+ * The no-pickup capture (Dec 2 2026, Brian: "keep ladder as is, but allow
+ * the ai to capture lead's info Name and number to send to team"): when a
+ * live transfer gets no teammate pickup, the model asks for the caller's
+ * name and best callback number, reads it back digit by digit, and records
+ * it with capture_lead. A spoken number is never trusted as-is: the model
+ * fabricates callback numbers on voicemail, so the owner SMS resolves the
+ * captured value deterministically with resolveCallbackNumber below, and
+ * falls back to caller ID when the captured value is not a real number.
  */
+
+/** Spoken digit words, so a number read aloud normalizes to digits. */
+const DIGIT_WORDS: Record<string, string> = {
+  zero: "0",
+  oh: "0",
+  one: "1",
+  two: "2",
+  three: "3",
+  four: "4",
+  five: "5",
+  six: "6",
+  seven: "7",
+  eight: "8",
+  nine: "9"
+};
+
+/** Caller-ID values that are not a real number. */
+const NON_NUMBER_CALLER_IDS = new Set([
+  "",
+  "anonymous",
+  "restricted",
+  "unknown",
+  "private"
+]);
+
+/** Digits in a value: spoken digit words map to digits, separators drop out. */
+function digitsOf(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) => DIGIT_WORDS[word] ?? word)
+    .join("")
+    .replace(/[^0-9]/g, "");
+}
+
+/**
+ * Normalize a captured or caller-ID value to E.164, or null when it is not
+ * a real number. A valid number is 10 digits, or 11 starting with 1.
+ * Spoken digit words ("five five five, oh one one, one two two two")
+ * normalize the same way as typed digits. Rejected: too short, too long,
+ * a single digit repeated for the whole number, and any of the business's
+ * own numbers.
+ */
+function normalizeToE164(value: string | undefined, businessNumbers: readonly string[]): string | null {
+  if (!value) return null;
+  const digits = digitsOf(value);
+  const e164 =
+    digits.length === 10
+      ? `+1${digits}`
+      : digits.length === 11 && digits.startsWith("1")
+        ? `+${digits}`
+        : null;
+  if (!e164) return null;
+  if (/^(\d)\1+$/.test(digits)) return null;
+  for (const business of businessNumbers) {
+    const businessDigits = digitsOf(business);
+    const businessE164 =
+      businessDigits.length === 10
+        ? `+1${businessDigits}`
+        : businessDigits.length === 11 && businessDigits.startsWith("1")
+          ? `+${businessDigits}`
+          : null;
+    if (businessE164 && businessE164 === e164) return null;
+  }
+  return e164;
+}
+
+/**
+ * Resolve the callback number for the owner SMS. `captured` is the lead
+ * fields object the model recorded with capture_lead; the callback_phone
+ * in it wins when it is a real number. Otherwise caller ID when it is a
+ * real number (not empty, anonymous, restricted, unknown, private, or one
+ * of the business's own numbers); otherwise null. The source tells the
+ * team whether the number was confirmed on the call or is only the
+ * caller ID. "This number" (the caller offering the line they are on)
+ * carries no digits, so it falls through to caller ID.
+ */
+export function resolveCallbackNumber(input: {
+  captured?: { callback_phone?: string };
+  callerIdE164?: string;
+  businessNumbers?: readonly string[];
+}): { e164: string; source: "confirmed" | "caller_id" } | null {
+  const businessNumbers = input.businessNumbers ?? [];
+  const captured = normalizeToE164(input.captured?.callback_phone, businessNumbers);
+  if (captured) return { e164: captured, source: "confirmed" };
+  const callerId = (input.callerIdE164 ?? "").trim();
+  if (NON_NUMBER_CALLER_IDS.has(callerId.toLowerCase())) return null;
+  const resolved = normalizeToE164(callerId, businessNumbers);
+  if (!resolved) return null;
+  return { e164: resolved, source: "caller_id" };
+}
 
 /**
  * A caller turn counts when it carries any non-whitespace content.
@@ -38,32 +142,47 @@ export type TransferFailureKind =
 /**
  * Model-facing detail for a transfer that failed while the lead is live.
  * Every kind says the caller is live, forbids the voicemail script, and
- * points at a callback offer. The exhausted-ladder kind keeps the
- * do-not-retry rule (a re-dial burst hung up a ringing phone on
+ * asks for the caller's name and best callback number, read back digit by
+ * digit and recorded with capture_lead; the team follows up, never at a
+ * named time and never by a named person. The exhausted-ladder kind keeps
+ * the do-not-retry rule (a re-dial burst hung up a ringing phone on
  * 2026-09-06), and the refused-dials kind keeps the truth that nobody
- * was actually rung.
+ * was actually rung. A caller who declines to leave details is accepted
+ * politely and never pushed.
  */
 export function transferFailedDetail(kind: TransferFailureKind): string {
+  const capture =
+    "Apologize and ask for the caller's name if you do not already know " +
+    "it, then ask for the best callback number and read it back digit by " +
+    "digit to confirm. If the caller says to use this number or the " +
+    "number they are calling from, record that number with capture_lead. " +
+    "Say the team will follow up; never name a specific time or person. " +
+    "If the caller declines to give a name or number, accept it politely, " +
+    "record 'declined to leave details' in notes with capture_lead, and " +
+    "do not push.";
   switch (kind) {
     case "nobody_answered":
       return (
         "Nobody answered; the team was texted the heads-up. The caller is " +
-        "live on the line: do not read the voicemail script. Apologize and " +
-        "offer a callback time. Do not call this tool again on this call."
+        "live on the line: do not read the voicemail script. " +
+        capture +
+        " Do not call this tool again on this call."
       );
     case "dials_refused":
       return (
         "Could not reach the team's phone lines just now; nobody was " +
         "actually rung, so do not blame the team for missing a call that " +
         "never reached them. The caller is live on the line: do not read " +
-        "the voicemail script. Apologize and offer a callback time or " +
-        "offer to take a message."
+        "the voicemail script. " +
+        capture +
+        " Do not call transfer_to_owner again on this call."
       );
     case "telnyx_error":
       return (
         "The transfer failed; nobody was reached. The caller is live on " +
-        "the line: do not read the voicemail script. Apologize and offer " +
-        "a callback time."
+        "the line: do not read the voicemail script. " +
+        capture +
+        " Do not call transfer_to_owner again on this call."
       );
   }
 }
@@ -71,8 +190,8 @@ export function transferFailedDetail(kind: TransferFailureKind): string {
 /**
  * The voicemail tool's refusal once a transfer has failed on a live lead.
  * The caller is on the line, so there is no voicemail to leave; the model
- * apologizes and offers a callback time instead.
+ * apologizes and asks for a callback number instead.
  */
 export const VOICEMAIL_REFUSAL_AFTER_FAILED_TRANSFER =
   "The caller is live on the line after a failed transfer: do not leave " +
-  "a voicemail message. Apologize and offer a callback time instead.";
+  "a voicemail message. Apologize and ask for a callback number instead.";
