@@ -110,8 +110,11 @@ const ROLE_TOKEN_LEAK = /(^|[\s.!?"'])(user|assistant|model)\s*[:\n]/i;
  * fetching the person (BA Fitness, call 10f2aa1d, 2026-11-17: "I'll see if
  * this person is available."), so the phrase alone must never stamp the leg
  * as a machine. A carrier hold announcement is still caught by
- * "your call is important". Lockstep with
- * vps/voice-bridge/src/machine-phrases.ts.
+ * "your call is important". Call screener prompts are deliberately ABSENT
+ * for the same reason a screen is not a mailbox: a robotic voice asking for
+ * a name is screening for a real person who is listening (PR #2407
+ * follow-up). They live only in SCREENER_PHRASES below, used for quote
+ * filtering. Lockstep with vps/voice-bridge/src/machine-phrases.ts.
  */
 export const MACHINE_PHRASES = [
   "press one",
@@ -126,14 +129,25 @@ export const MACHINE_PHRASES = [
   "re-record",
   "voicemail",
   "is not available",
-  "your call is important",
-  // iOS call screening and Google call screen prompts (Amy 621a5b0d, Nov
-  // 2026): a screener prompt quoted in an offer reads as if the lead said
-  // it. The other two prompts from that bug ("record your name after the
-  // tone", "leave a message after the tone") are already covered above.
-  "screening service",
-  "state your name and why you're calling"
+  "your call is important"
 ];
+
+/**
+ * Phrases a live call screener says (iOS call screening, Google Call
+ * Screen). Deliberately NOT in MACHINE_PHRASES: a screener is screening
+ * for a real person who is listening, not a mailbox, so these prompts must
+ * never arm beep-speak (the bridge's heardMachinePhrase) or flag
+ * talked_to_recording (PR #2407 follow-up). They only ever filter quotes:
+ * a screener prompt quoted in an offer still reads as if the lead said it
+ * (Amy 621a5b0d, Nov 2026), so loadContactSaid drops them through
+ * looksMachineOrScreenerGenerated. The other two prompts from that bug
+ * ("record your name after the tone", "leave a message after the tone")
+ * are already covered by MACHINE_PHRASES above.
+ *
+ * Edge-only on purpose: the bridge never filters quotes, so it has no
+ * screener list; its MACHINE_PHRASES stays the voicemail and IVR list.
+ */
+const SCREENER_PHRASES = ["screening service", "state your name and why you're calling"];
 
 /**
  * Assistant turns before "it held a conversation with the machine".
@@ -401,6 +415,20 @@ export function collectAllowedNumbers(src: AllowedNumberSources): Set<string> {
 export function looksMachineGenerated(text: string): boolean {
   const t = text.toLowerCase();
   return MACHINE_PHRASES.some((p) => t.includes(p));
+}
+
+/**
+ * Machine OR screener evidence, for quote filtering only. A screener prompt
+ * on a call that later reached a person is still not the lead's own words,
+ * so loadContactSaid drops it; but it is not a recording, so nothing else
+ * may use this helper: beep-speak and talked_to_recording read
+ * looksMachineGenerated, never this.
+ */
+export function looksMachineOrScreenerGenerated(text: string): boolean {
+  const t = text.toLowerCase();
+  return (
+    MACHINE_PHRASES.some((p) => t.includes(p)) || SCREENER_PHRASES.some((p) => t.includes(p))
+  );
 }
 
 function isAssistant(turn: IntegrityTurn): boolean {

@@ -24,7 +24,7 @@
 import { inboundSmsBody } from "../telnyx_sms_compliance.ts";
 import { resolveContactNumbers } from "../contact_context.ts";
 import { normalizeIanaTimezone } from "../timezone.ts";
-import { looksMachineGenerated } from "../call_integrity.ts";
+import { looksMachineOrScreenerGenerated } from "../call_integrity.ts";
 import { classifyAmdResult } from "../voice_amd.ts";
 
 /** How far back the lead's own words still count as context. */
@@ -232,8 +232,11 @@ export async function loadContactSaid(
           .map((t) => t.content ?? "")
           .filter((t) => t.trim().length > 0)
           // A screener prompt on a call that later reached a person is still
-          // a machine's words, not the lead's (same Amy 621a5b0d bug).
-          .filter((t) => !looksMachineGenerated(t));
+          // not the lead's own words (same Amy 621a5b0d bug). The filter uses
+          // the machine-or-screener union, never looksMachineGenerated alone:
+          // a live screen is not a recording, so the screener phrases must
+          // not live in MACHINE_PHRASES (PR #2407 follow-up).
+          .filter((t) => !looksMachineOrScreenerGenerated(t));
         const highlights = pickCallerHighlights(contents, SAID_MAX_TURNS_PER_CALL);
         if (highlights.length > 0) {
           events.push({

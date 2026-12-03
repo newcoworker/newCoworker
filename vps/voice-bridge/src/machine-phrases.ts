@@ -12,7 +12,11 @@
  * fetching the person (BA Fitness, call 10f2aa1d, 2026-11-17: "I'll see if
  * this person is available."), so the phrase alone must never stamp the leg
  * as a machine. A carrier hold announcement is still caught by
- * "your call is important".
+ * "your call is important". Call screener prompts are deliberately ABSENT
+ * for the same reason a screen is not a mailbox: a robotic voice asking for
+ * a name is screening for a real person who is listening (PR #2407
+ * follow-up). They live only in the edge's SCREENER_PHRASES, used for quote
+ * filtering; the bridge must never treat a screen as a machine.
  */
 export const MACHINE_PHRASES = [
   "press one",
@@ -27,13 +31,7 @@ export const MACHINE_PHRASES = [
   "re-record",
   "voicemail",
   "is not available",
-  "your call is important",
-  // iOS call screening and Google call screen prompts (Amy 621a5b0d, Nov
-  // 2026): a screener prompt quoted in an offer reads as if the lead said
-  // it. The other two prompts from that bug ("record your name after the
-  // tone", "leave a message after the tone") are already covered above.
-  "screening service",
-  "state your name and why you're calling"
+  "your call is important"
 ];
 
 export function looksMachineGenerated(text: string): boolean {

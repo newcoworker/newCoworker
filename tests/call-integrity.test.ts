@@ -18,6 +18,7 @@ import {
   kindPhrase,
   isAcceptPrompt,
   looksMachineGenerated,
+  looksMachineOrScreenerGenerated,
   partitionBlockedFindings,
   spokenAmounts,
   spokenNumberForm
@@ -101,6 +102,29 @@ describe("looksMachineGenerated", () => {
     expect(looksMachineGenerated("Please send me a message tomorrow with the offer.")).toBe(
       false
     );
+  });
+});
+
+describe("looksMachineOrScreenerGenerated", () => {
+  it("matches a machine phrase", () => {
+    expect(looksMachineOrScreenerGenerated("Please leave a message after the tone")).toBe(true);
+    expect(looksMachineOrScreenerGenerated("Press one to be connected")).toBe(true);
+  });
+
+  it("matches a screener phrase a machine list must not", () => {
+    // PR #2407 follow-up: quote filtering still drops these, through the
+    // union helper, while looksMachineGenerated stays silent on them.
+    expect(
+      looksMachineOrScreenerGenerated("The person you're calling is using a screening service.")
+    ).toBe(true);
+    expect(looksMachineOrScreenerGenerated("Please state your name and why you're calling.")).toBe(
+      true
+    );
+  });
+
+  it("leaves ordinary seller speech alone", () => {
+    expect(looksMachineOrScreenerGenerated("Hi, I want to sell my house in Mesa.")).toBe(false);
+    expect(looksMachineOrScreenerGenerated("")).toBe(false);
   });
 });
 
