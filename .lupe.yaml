@@ -3,7 +3,7 @@
 # win over this file. The file is what a local `lupe` run and the Action's
 # checkout both see, so the two cannot drift.
 #
-# The fork Action at newcoworker/lupe c415d82aa3fa57dfdace26eeec9011425d09713f (tag v0.2.2-nc.9) enables Sonnet 5.5. // pragma: allowlist secret
+# The fork Action at newcoworker/lupe 7546a8a7d12a9df91f86a9b26855b2095c114362 (tag v0.2.2-nc.10) enables Sonnet 5.5. // pragma: allowlist secret
 # review, verify, and deep use claude-sonnet-5-5. Triage stays on
 # claude-haiku-4-5.
 profile: chill

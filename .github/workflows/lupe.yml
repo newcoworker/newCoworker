@@ -16,7 +16,7 @@ name: lupe
 # projects over 2 dollars after the first chunk, and a second dispatched
 # run leaves a cancelled lupe check that blocks auto-merge. Remove the
 # 2206 clause after that pull request merges.
-# v0.2.2-nc.9 also fails a single chunk whose actual cost is over that
+# v0.2.2-nc.10 also fails a single chunk whose actual cost is over that
 # cap. The pull_request cap stays 2. Dispatch still uses max_cost
 # (default 10).
 # A dispatched run checks out the target PR head from the API. The ref that
@@ -191,7 +191,7 @@ jobs:
           LUPE_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}
           LUPE_THOROUGH: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}
           LUPE_MAX_COST: ${{ github.event.pull_request.number == 2206 && '50' || (github.event_name == 'workflow_dispatch' && inputs.max_cost || '2') }}
-          LUPE_SHA: c415d82aa3fa57dfdace26eeec9011425d09713f
+          LUPE_SHA: 7546a8a7d12a9df91f86a9b26855b2095c114362
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           set -euo pipefail
@@ -214,7 +214,7 @@ jobs:
 
           dest="$RUNNER_TEMP/lupe"
           rm -rf "$dest"
-          # v0.2.2-nc.9 is a lightweight tag that can be moved, so the pin
+          # v0.2.2-nc.10 is a lightweight tag that can be moved, so the pin
           # is the commit SHA, not the tag. Fetch that exact SHA and fail
           # the step if the checkout is not it.
           git init -q "$dest"
