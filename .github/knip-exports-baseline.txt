@@ -1155,8 +1155,14 @@ src/lib/mcp/registry.ts :: authFromContext
 src/lib/mcp/registry.ts :: registerMcpWidgets
 src/lib/mcp/resource-id.ts :: MCP_RESOURCE_KINDS
 src/lib/mcp/resource-id.ts :: McpResourceKind
+src/lib/mcp/server.ts :: MCP_BODY_READ_TIMEOUT_MS
 src/lib/mcp/server.ts :: MCP_MAX_DURATION_SECONDS
+src/lib/mcp/server.ts :: MCP_MAX_REQUEST_BODY_BYTES
+src/lib/mcp/server.ts :: MCP_SLOW_REQUEST_WARN_MS
+src/lib/mcp/server.ts :: mcpRequestMethod
+src/lib/mcp/server.ts :: mcpUserAgentFamily
 src/lib/mcp/server.ts :: withMcpAuthMeta
+src/lib/mcp/server.ts :: withMcpExchangeCompletion
 src/lib/mcp/tooling.ts :: jsonResult
 src/lib/mcp/tools/agents.ts :: createAgentTool
 src/lib/mcp/tools/agents.ts :: deleteAgentTool
