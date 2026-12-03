@@ -1653,6 +1653,13 @@ describe("send_sms quietHours semantics", () => {
     expect(validateDefinitionSemantics(def)).toEqual([]);
   });
 
+  it("accepts an opt-in author lock on the quietHours zone", () => {
+    const def = parseAiFlowDefinition(smsDef({ ...goodQuiet, lockTimezone: true }));
+    const step = def.steps[2];
+    expect(step.type === "send_sms" && step.quietHours?.lockTimezone).toBe(true);
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
   it("rejects a malformed HH:MM boundary", () => {
     expect(() => parseAiFlowDefinition(smsDef({ ...goodQuiet, noSendAfter: "10pm" }))).toThrow(
       AiFlowValidationError

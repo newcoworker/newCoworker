@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import {
   DEFAULT_OFFER_GRACE_MINUTES,
+  UNRESOLVED_ZONE_DEFER_MS,
   applyResumeJitter,
   calendarEventStartMs,
   calendarReminderHoldDecision,
@@ -14,6 +15,7 @@ import {
   offerRespondByMs,
   parseHHMM,
   smsQuietDecision,
+  smsQuietDecisionMultiZone,
   timeWindowDecision,
   zonedCalendarDate,
   zonedClock
@@ -129,14 +131,190 @@ describe("smsQuietDecision", () => {
   it("allows exactly at the resume boundary", () => {
     expect(smsQuietDecision(phx(8, 30), cfg)).toEqual({ allowed: true });
   });
-  it("fails open on bad config", () => {
+  it("fails open on a malformed clock and closed on an unresolvable zone", () => {
     expect(smsQuietDecision(phx(23, 0), { ...cfg, noSendAfter: "late" })).toEqual({
       allowed: true
     });
     expect(smsQuietDecision(phx(23, 0), { ...cfg, resumeAt: "early" })).toEqual({ allowed: true });
     expect(smsQuietDecision(phx(23, 0), { ...cfg, timezone: "Not/AZone" })).toEqual({
+      allowed: false,
+      resumeAtMs: phx(23, 0) + UNRESOLVED_ZONE_DEFER_MS
+    });
+    expect(smsQuietDecision(phx(23, 0), { ...cfg, timezone: "" })).toEqual({
+      allowed: false,
+      resumeAtMs: phx(23, 0) + UNRESOLVED_ZONE_DEFER_MS
+    });
+  });
+});
+
+describe("smsQuietDecisionMultiZone", () => {
+  // A split ET/CT area code (812) with a 20:00-08:00 window. November: EST
+  // is UTC-5, CST is UTC-6, so an instant is written in UTC and read in
+  // each candidate zone below.
+  const zones = ["America/New_York", "America/Chicago"];
+  const cfg = { timezones: zones, noSendAfter: "20:00", resumeAt: "08:00" };
+  /** Epoch ms for a UTC wall-clock time on 2026-11-17. */
+  const utc = (hour: number, minute: number): number => Date.UTC(2026, 10, 17, hour, minute);
+  /** Epoch ms for a UTC wall-clock time on 2026-11-18. */
+  const utcNext = (hour: number, minute: number): number => Date.UTC(2026, 10, 18, hour, minute);
+
+  it("defers at 8:30 PM ET, when the Eastern candidate is inside quiet hours", () => {
+    // 8:30 PM ET is 01:30 UTC next day; ET is inside 20:00-08:00, CT (7:30 PM) is not.
+    // ET resumes at 08:00 ET, when CT is 07:00 and still quiet, so the
+    // all-zones resume is 08:00 CT, 09:00 ET.
+    expect(smsQuietDecisionMultiZone(utcNext(1, 30), cfg)).toEqual({
+      allowed: false,
+      resumeAtMs: utcNext(14, 0),
+      resumeTimeZone: "America/Chicago"
+    });
+  });
+
+  it("defers at 7:30 AM CT, when the Central candidate is inside quiet hours", () => {
+    // 7:30 AM CT is 13:30 UTC; CT is inside 20:00-08:00, ET (8:30 AM) is not.
+    // CT resumes at 08:00 CT, 09:00 ET, when ET is already open.
+    expect(smsQuietDecisionMultiZone(utc(13, 30), cfg)).toEqual({
+      allowed: false,
+      resumeAtMs: utc(14, 0),
+      resumeTimeZone: "America/Chicago"
+    });
+  });
+
+  it("sends at midday, when no candidate zone is inside quiet hours", () => {
+    expect(smsQuietDecisionMultiZone(utc(17, 0), cfg)).toEqual({ allowed: true });
+  });
+
+  it("defers when both candidates are inside quiet hours", () => {
+    // 2:00 AM ET is 1:00 AM CT: both inside, both resume 08:00 local, so
+    // the all-zones resume is the later one, 08:00 CT (09:00 ET).
+    expect(smsQuietDecisionMultiZone(utc(7, 0), cfg)).toEqual({
+      allowed: false,
+      resumeAtMs: utc(14, 0),
+      resumeTimeZone: "America/Chicago"
+    });
+  });
+
+  it("stops after eight hops when the zones never open together", () => {
+    // London (UTC+0) and Wake (UTC+12) are twelve hours apart, so the
+    // 20:00-08:00 window never opens in both at once: each hop lands on
+    // one zone's 08:00 resume while the other zone is at 20:00, inside
+    // quiet hours. Eight hops advance four days, to Nov 20 20:00 UTC,
+    // and the scan stops there instead of hopping forever.
+    const twelveApart = {
+      timezones: ["Europe/London", "Pacific/Wake"],
+      noSendAfter: "20:00",
+      resumeAt: "08:00"
+    };
+    expect(smsQuietDecisionMultiZone(utc(0, 0), twelveApart)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 20, 20, 0),
+      resumeTimeZone: "Pacific/Wake"
+    });
+  });
+
+  it("fails open on a malformed clock and closed on an unreadable zone", () => {
+    expect(smsQuietDecisionMultiZone(utc(7, 0), { ...cfg, noSendAfter: "late" })).toEqual({
       allowed: true
     });
+    expect(
+      smsQuietDecisionMultiZone(utc(7, 0), {
+        ...cfg,
+        timezones: ["America/Chicago", "Not/AZone"]
+      })
+    ).toEqual({ allowed: false, resumeAtMs: utc(7, 0) + UNRESOLVED_ZONE_DEFER_MS });
+    expect(smsQuietDecisionMultiZone(utc(7, 0), { ...cfg, timezones: [] })).toEqual({
+      allowed: false,
+      resumeAtMs: utc(7, 0) + UNRESOLVED_ZONE_DEFER_MS
+    });
+  });
+
+  it("routes through smsQuietDecision when candidateTimezones are present", () => {
+    expect(
+      smsQuietDecision(utcNext(1, 30), {
+        timezone: "",
+        noSendAfter: "20:00",
+        resumeAt: "08:00",
+        candidateTimezones: zones
+      })
+    ).toEqual({
+      allowed: false,
+      resumeAtMs: utcNext(14, 0),
+      resumeTimeZone: "America/Chicago"
+    });
+    expect(
+      smsQuietDecision(utc(17, 0), {
+        timezone: "",
+        noSendAfter: "20:00",
+        resumeAt: "08:00",
+        candidateTimezones: zones
+      })
+    ).toEqual({ allowed: true });
+  });
+
+  it("drops a non-string candidate instead of treating it as a zone", () => {
+    // A candidate that is not a string (untyped runtime data) is dropped
+    // by the typeof guard, so the single remaining zone decides alone:
+    // 8:30 PM ET defers to 08:00 ET, not to the one-hour fail-closed
+    // deferral a multi-zone call with an unreadable zone would give.
+    expect(
+      smsQuietDecision(utcNext(1, 30), {
+        timezone: "America/New_York",
+        noSendAfter: "20:00",
+        resumeAt: "08:00",
+        candidateTimezones: ["America/New_York", 42 as unknown as string]
+      })
+    ).toEqual({
+      allowed: false,
+      resumeAtMs: utcNext(13, 0)
+    });
+  });
+});
+
+describe("smsQuietDecision across DST transitions", () => {
+  // US DST 2026: spring forward Mar 8 (2 AM CST becomes 3 AM CDT), fall
+  // back Nov 1 (2 AM EDT becomes 1 AM EST). nextTimeOfDayMs works in
+  // wall-clock minutes, so a resume computed across the jump lands within
+  // an hour of the boundary (documented on nextTimeOfDayMs): an hour late
+  // in March, which is safe, and an hour early for the first pass through
+  // the repeated hour in November, where a re-check at the resume instant
+  // defers again to the true 9 AM instead of sending during quiet hours.
+  const cfg = { noSendAfter: "21:00", resumeAt: "09:00" };
+
+  it("defers across the March spring-forward jump, resuming after 9 AM CDT", () => {
+    // 1:30 AM CST Mar 8, before the jump: 07:30 UTC. The 2 AM hour is
+    // skipped, so the resume lands at 10 AM CDT (15:00 UTC), an hour past
+    // the 9 AM boundary, never before it.
+    expect(
+      smsQuietDecision(Date.UTC(2026, 2, 8, 7, 30), { timezone: "America/Chicago", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 2, 8, 15, 0) });
+    // 3:30 AM CDT Mar 8, after the jump: 08:30 UTC. The resume is the
+    // true 9 AM CDT (14:00 UTC).
+    expect(
+      smsQuietDecision(Date.UTC(2026, 2, 8, 8, 30), { timezone: "America/Chicago", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 2, 8, 14, 0) });
+  });
+
+  it("defers across the November fall-back jump, resuming at the true 9 AM EST", () => {
+    // 2:30 AM EST Nov 1, after the fallback: 07:30 UTC. The resume is
+    // the true 9 AM EST (14:00 UTC).
+    expect(
+      smsQuietDecision(Date.UTC(2026, 10, 1, 7, 30), { timezone: "America/New_York", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
+    // 1:30 AM EDT Nov 1, the first pass through the repeated hour:
+    // 05:30 UTC. The resume lands at 8 AM EST (13:00 UTC), an hour
+    // before the boundary, so a re-check at that instant defers again
+    // to 9 AM EST instead of sending during quiet hours.
+    expect(
+      smsQuietDecision(Date.UTC(2026, 10, 1, 5, 30), { timezone: "America/New_York", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 13, 0) });
+    expect(
+      smsQuietDecision(Date.UTC(2026, 10, 1, 13, 0), { timezone: "America/New_York", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
+    // 1:30 AM EST Nov 1, the second pass through the repeated hour:
+    // 06:30 UTC. The fallback already happened, so the resume is the
+    // true 9 AM EST (14:00 UTC).
+    expect(
+      smsQuietDecision(Date.UTC(2026, 10, 1, 6, 30), { timezone: "America/New_York", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
   });
 });
 
@@ -341,16 +519,43 @@ describe("calendarReminderHoldDecision", () => {
     ).toEqual({ action: "skip", reason: "today_on_another_day" });
   });
 
-  it("fails closed on a today line when the zone cannot be dated", () => {
-    expect(
-      calendarReminderHoldDecision({
-        nowMs: nightBefore,
-        heldSendMs: nineAm,
-        eventStartMs: event10am,
-        timeZone: "Not/AZone",
-        body: TODAY_BODY
-      })
-    ).toEqual({ action: "skip", reason: "today_on_another_day" });
+  it("defers a today line when the zone cannot be dated: a missing zone cannot prove the day", () => {
+    // JeRS: the hold path treated a failed day comparison as a different
+    // day, so a today reminder was dropped instead of deferred when the
+    // zone was empty. The send path already refuses to skip when the zone
+    // is missing; the hold path now does the same.
+    for (const zone of ["", "Not/AZone"]) {
+      // Held send still lands before the event: hold, not skip.
+      expect(
+        calendarReminderHoldDecision({
+          nowMs: nightBefore,
+          heldSendMs: nineAm,
+          eventStartMs: event10am,
+          timeZone: zone,
+          body: TODAY_BODY
+        })
+      ).toEqual({ action: "hold" });
+      // Held send is at or after the event: send now, not skip.
+      expect(
+        calendarReminderHoldDecision({
+          nowMs: nightBefore,
+          heldSendMs: nineAm,
+          eventStartMs: event8am,
+          timeZone: zone,
+          body: TODAY_BODY
+        })
+      ).toEqual({ action: "send_now" });
+      // Event already started: keep the ordinary hold, not skip.
+      expect(
+        calendarReminderHoldDecision({
+          nowMs: et(17, 23),
+          heldSendMs: et(18, 9),
+          eventStartMs: et(17, 14),
+          timeZone: zone,
+          body: TODAY_BODY
+        })
+      ).toEqual({ action: "hold" });
+    }
   });
 });
 
@@ -640,8 +845,17 @@ describe("firstTouchWindowDecision", () => {
     expect(firstTouchWindowDecision(etNov25(14, 0), ET, loose)).toEqual({ allowed: true });
   });
 
-  it("fails open on an unresolvable zone, matching the on-main quiet-hours helpers", () => {
-    expect(firstTouchWindowDecision(torNov25(1, 22), "Not/AZone")).toEqual({ allowed: true });
+  it("fails closed on an unresolvable zone, matching the contact gates", () => {
+    // Main's #2393 test pinned fail-open here, but this PR fails closed on
+    // an unresolvable zone (the #2261 rule the contact clock carries): a
+    // first text must not go out at an unknown local time. The default 9-8
+    // decision delegates to timeWindowDecision, which defers one hour with
+    // unresolvedZone set, the same way smsQuietDecision does.
+    expect(firstTouchWindowDecision(torNov25(1, 22), "Not/AZone")).toEqual({
+      allowed: false,
+      resumeAtMs: torNov25(1, 22) + UNRESOLVED_ZONE_DEFER_MS,
+      unresolvedZone: true
+    });
   });
 
   it("a malformed step window falls back to the default, it does not disable it", () => {

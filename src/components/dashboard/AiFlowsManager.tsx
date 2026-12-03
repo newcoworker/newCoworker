@@ -8334,7 +8334,9 @@ function Field({
  * a business_locations row id; there is no locations picker in the dashboard
  * yet, so the id is pasted in and the save validator rejects a non-UUID.
  * At run time the location time zone sits between the contact and the
- * business when quiet hours or the call/offer window resolve.
+ * business when quiet hours or the call window resolve. The offer window
+ * on a route_to_team step resolves on the staff clock instead: the team
+ * member first, then the location, then the business.
  */
 function LocationIdField({
   value,
@@ -8348,7 +8350,7 @@ function LocationIdField({
       label="Location id (optional)"
       value={value}
       onChange={onChange}
-      help="The clinic or office this step belongs to, as a business_locations id. Its time zone sits between the contact and the business when quiet hours or the call/offer window resolve. Leave blank for no location clock."
+      help="The clinic or office this step belongs to, as a business_locations id. Its time zone sits between the contact and the business when quiet hours or the call window resolve; the offer window on a route_to_team step resolves on the staff clock instead (team member, then location, then business). Leave blank for no location clock."
     />
   );
 }
