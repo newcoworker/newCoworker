@@ -344,6 +344,13 @@ export type SendSmsQuietHours = {
    * see resolveTimezone in _shared/timezone.ts.
    */
   timezone: string;
+  /**
+   * Opt-in author lock: when true, the literal timezone above wins over a
+   * known contact zone, the old behavior. Default off. A step literal is
+   * otherwise the location-level default, below the contact. No existing
+   * flow sets this.
+   */
+  lockTimezone?: boolean;
   /** Last sendable local time, 24h "HH:MM" (e.g. "22:00"). */
   noSendAfter: string;
   /** Local time texting resumes, 24h "HH:MM" (e.g. "08:30"). */

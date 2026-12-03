@@ -11,6 +11,7 @@ import {
   type StepScope
 } from "../supabase/functions/_shared/ai_flows/steps";
 import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
+import { smsQuietDecision } from "../supabase/functions/_shared/ai_flows/quiet_hours";
 
 describe("planStep: send_whatsapp", () => {
   const base = { id: "w", type: "send_whatsapp", body: "Hi {{vars.name}}" };
@@ -3757,13 +3758,108 @@ describe("planStep: send_sms quietHours resolve the recipient zone", () => {
     expect(quietZone(r)).toBe("America/New_York");
   });
 
-  it("lets an explicit IANA zone win over the contact zone", () => {
+  it("lets a known contact zone beat an explicit IANA zone (the literal is the location default)", () => {
     const explicit: FlowStep = {
       ...base,
       quietHours: { timezone: "America/Denver", noSendAfter: "22:00", resumeAt: "08:30" }
     };
-    const r = planStep(explicit, { vars: {}, contactTimezone: "America/Chicago" });
+    const r = planStep(explicit, {
+      vars: {},
+      contactTimezone: "America/Chicago",
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(quietZone(r)).toBe("America/Chicago");
+  });
+
+  it("lets an opt-in author lock restore the literal-wins order", () => {
+    const locked: FlowStep = {
+      ...base,
+      quietHours: {
+        timezone: "America/Denver",
+        lockTimezone: true,
+        noSendAfter: "22:00",
+        resumeAt: "08:30"
+      }
+    };
+    const r = planStep(locked, { vars: {}, contactTimezone: "America/Chicago" });
     expect(quietZone(r)).toBe("America/Denver");
+  });
+
+  it("lets a locked literal beat ambiguous candidate zones", () => {
+    // A 701 lead with a locked Denver window: the ambiguous-candidates
+    // branch must not run first and drag the Chicago/Denver intersection
+    // in front of the lock.
+    const locked: FlowStep = {
+      ...base,
+      quietHours: {
+        timezone: "America/Denver",
+        lockTimezone: true,
+        noSendAfter: "22:00",
+        resumeAt: "08:30"
+      }
+    };
+    const r = planStep(locked, {
+      vars: {},
+      contactTimezoneCandidates: ["America/Chicago", "America/Denver"],
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(quietZone(r)).toBe("America/Denver");
+    expect(
+      r.ok && r.action.kind === "send_sms" ? r.action.quiet?.candidateTimezones : undefined
+    ).toBeUndefined();
+  });
+
+  it("carries the author lock on the quiet plan so the worker can honor it downstream", () => {
+    // The stale-reminder check runs in the worker, after planning, so the
+    // plan must carry the lock: a locked Denver step dates the "today"
+    // check in Denver even when the contact is on the Chicago clock.
+    const locked: FlowStep = {
+      ...base,
+      quietHours: {
+        timezone: "America/Denver",
+        lockTimezone: true,
+        noSendAfter: "22:00",
+        resumeAt: "08:30"
+      }
+    };
+    const r = planStep(locked, { vars: {}, contactTimezone: "America/Chicago" });
+    expect(
+      r.ok && r.action.kind === "send_sms" ? r.action.quiet?.lockTimezone : undefined
+    ).toBe(true);
+    // Pin: an unlocked plan carries no lock flag.
+    const unlocked = planStep(base, { vars: {}, contactTimezone: "America/Chicago" });
+    expect(
+      unlocked.ok && unlocked.action.kind === "send_sms"
+        ? unlocked.action.quiet?.lockTimezone
+        : undefined
+    ).toBeUndefined();
+  });
+
+  it("carries ambiguous candidate zones and leaves the single zone empty", () => {
+    const r = planStep(base, {
+      vars: {},
+      contactTimezoneCandidates: ["America/New_York", "America/Chicago"],
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(quietZone(r)).toBe("");
+    expect(
+      r.ok && r.action.kind === "send_sms" ? r.action.quiet?.candidateTimezones : undefined
+    ).toEqual(["America/New_York", "America/Chicago"]);
+  });
+
+  it("prefers a known unique contact zone over ambiguous candidates", () => {
+    const r = planStep(base, {
+      vars: {},
+      contactTimezone: "America/Chicago",
+      contactTimezoneCandidates: ["America/New_York", "America/Chicago"]
+    });
+    expect(quietZone(r)).toBe("America/Chicago");
+    expect(
+      r.ok && r.action.kind === "send_sms" ? r.action.quiet?.candidateTimezones : undefined
+    ).toBeUndefined();
   });
 
   it("keeps a literal zone unchanged when the scope carries no zones", () => {
@@ -3775,9 +3871,131 @@ describe("planStep: send_sms quietHours resolve the recipient zone", () => {
     expect(quietZone(r)).toBe("America/Phoenix");
   });
 
-  it("resolves to empty when nothing resolves (fail-open on main; #2261 flips this to defer)", () => {
+  it("resolves to empty when nothing resolves (the quiet helpers defer an hour on an empty zone)", () => {
     const r = planStep(base, { vars: {} });
     expect(quietZone(r)).toBe("");
+  });
+});
+
+describe("planStep + smsQuietDecision: a 701 lead on the Chicago clock", () => {
+  // BA Fitness run cee8911b: the mountain steps hardcode quietHours.timezone
+  // America/Denver, the WLC location is America/Denver, the business is
+  // America/New_York, and the lead is in Fargo, on the Chicago clock. The
+  // 701 area code alone is multi-zone (Chicago plus Denver, southwestern ND
+  // is Mountain), so it never infers a single zone; this case carries the
+  // known Chicago zone on the scope, and planStep resolves the
+  // Denver-authored window onto the Chicago clock.
+  const step: FlowStep = {
+    id: "x",
+    type: "send_sms",
+    to: "+17015550100",
+    body: "hi",
+    quietHours: { timezone: "America/Denver", noSendAfter: "21:00", resumeAt: "09:00" }
+  };
+  const scope: StepScope = {
+    vars: {},
+    contactTimezone: "America/Chicago",
+    locationTimezone: "America/Denver",
+    businessTimezone: "America/New_York"
+  };
+  const quietZone = (r: ReturnType<typeof planStep>): string | undefined =>
+    r.ok && r.action.kind === "send_sms" ? r.action.quiet?.timezone : undefined;
+  // Nov 17 2026: Denver is MST (UTC-7), Chicago is CST (UTC-6).
+  // 8:53 PM MST is 9:53 PM CST; 9 AM CST the next morning is 15:00 UTC.
+  const atMst = (hour: number, minute: number): number =>
+    Date.UTC(2026, 10, 17, hour + 7, minute);
+  const resume9amChicago = Date.UTC(2026, 10, 18, 15, 0);
+
+  it("resolves the Denver-authored window onto the Chicago clock", () => {
+    expect(quietZone(planStep(step, scope))).toBe("America/Chicago");
+  });
+
+  it("defers the Nov 17 8:53 PM MST send to 9 AM Chicago", () => {
+    const zone = quietZone(planStep(step, scope)) ?? "";
+    expect(
+      smsQuietDecision(atMst(20, 53), { timezone: zone, noSendAfter: "21:00", resumeAt: "09:00" })
+    ).toEqual({ allowed: false, resumeAtMs: resume9amChicago });
+  });
+
+  it("defers at 8:30 PM MST and sends at 7:30 PM MST", () => {
+    const zone = quietZone(planStep(step, scope)) ?? "";
+    expect(
+      smsQuietDecision(atMst(20, 30), { timezone: zone, noSendAfter: "21:00", resumeAt: "09:00" })
+    ).toEqual({ allowed: false, resumeAtMs: resume9amChicago });
+    expect(
+      smsQuietDecision(atMst(19, 30), { timezone: zone, noSendAfter: "21:00", resumeAt: "09:00" })
+    ).toEqual({ allowed: true });
+  });
+});
+
+describe("planStep + smsQuietDecision: a 701 lead on the multi-zone intersection", () => {
+  // 701 / North Dakota spans Chicago and Denver (southwestern ND is
+  // Mountain), so the area code alone never infers one zone: the worker
+  // sets scope.contactTimezoneCandidates to both, planStep leaves the
+  // single quiet zone empty, and the decision defers when ANY candidate
+  // zone is inside quiet hours. Gail's case still defers: at 8:53 PM MST
+  // the Chicago clock reads 9:53 PM, inside the 21:00-09:00 window, even
+  // though Denver is still open. The all-zones resume is 9 AM Denver
+  // (10 AM Chicago), the later of the two morning resumes.
+  const step: FlowStep = {
+    id: "x",
+    type: "send_sms",
+    to: "+17015550100",
+    body: "hi",
+    quietHours: { timezone: "America/Denver", noSendAfter: "21:00", resumeAt: "09:00" }
+  };
+  const scope: StepScope = {
+    vars: {},
+    contactTimezoneCandidates: ["America/Chicago", "America/Denver"],
+    locationTimezone: "America/Denver",
+    businessTimezone: "America/New_York"
+  };
+  const quiet = (r: ReturnType<typeof planStep>) =>
+    r.ok && r.action.kind === "send_sms" ? r.action.quiet : undefined;
+  // Nov 17 2026: Denver is MST (UTC-7), Chicago is CST (UTC-6).
+  // 8:53 PM MST is 9:53 PM CST; 9 AM MST the next morning is 16:00 UTC.
+  const atMst = (hour: number, minute: number): number =>
+    Date.UTC(2026, 10, 17, hour + 7, minute);
+  const resume9amDenver = Date.UTC(2026, 10, 18, 16, 0);
+
+  it("carries both candidate zones and leaves the single zone empty", () => {
+    const q = quiet(planStep(step, scope));
+    expect(q?.timezone).toBe("");
+    expect(q?.candidateTimezones).toEqual(["America/Chicago", "America/Denver"]);
+  });
+
+  it("defers the Nov 17 8:53 PM MST send to 9 AM Denver", () => {
+    const q = quiet(planStep(step, scope));
+    expect(q).toBeDefined();
+    expect(
+      smsQuietDecision(atMst(20, 53), {
+        timezone: q?.timezone ?? "",
+        noSendAfter: q?.noSendAfter ?? "",
+        resumeAt: q?.resumeAt ?? "",
+        candidateTimezones: q?.candidateTimezones
+      })
+    ).toEqual({
+      allowed: false,
+      resumeAtMs: resume9amDenver,
+      resumeTimeZone: "America/Denver"
+    });
+  });
+
+  it("defers at 8:30 PM MST and sends at 7:30 PM MST", () => {
+    const q = quiet(planStep(step, scope));
+    expect(q).toBeDefined();
+    const cfg = {
+      timezone: q?.timezone ?? "",
+      noSendAfter: q?.noSendAfter ?? "",
+      resumeAt: q?.resumeAt ?? "",
+      candidateTimezones: q?.candidateTimezones
+    };
+    expect(smsQuietDecision(atMst(20, 30), cfg)).toEqual({
+      allowed: false,
+      resumeAtMs: resume9amDenver,
+      resumeTimeZone: "America/Denver"
+    });
+    expect(smsQuietDecision(atMst(19, 30), cfg)).toEqual({ allowed: true });
   });
 });
 
@@ -3803,8 +4021,19 @@ describe("resolveRecipientZone", () => {
     );
   });
 
-  it("resolves to empty when nothing resolves (fail-open on main; #2261 flips this to defer)", () => {
+  it("resolves to empty when nothing resolves (the quiet helpers defer an hour on an empty zone)", () => {
     expect(resolveRecipientZone({ vars: {} })).toBe("");
+  });
+
+  it("lets an opt-in author lock restore the literal-wins order", () => {
+    const scope: StepScope = {
+      vars: {},
+      contactTimezone: "America/Chicago",
+      businessTimezone: "America/New_York"
+    };
+    expect(resolveRecipientZone(scope, "America/Denver", true)).toBe("America/Denver");
+    expect(resolveRecipientZone(scope, "America/Denver", false)).toBe("America/Chicago");
+    expect(resolveRecipientZone(scope, "America/Denver")).toBe("America/Chicago");
   });
 });
 
@@ -3841,7 +4070,7 @@ describe("resolveStaffZone", () => {
     );
   });
 
-  it("resolves to empty when nothing resolves (fail-open on main; #2261 flips this to defer)", () => {
+  it("resolves to empty when nothing resolves (the quiet helpers defer an hour on an empty zone)", () => {
     expect(resolveStaffZone({ vars: {} }, "recipient")).toBe("");
   });
 });

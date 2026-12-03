@@ -17,8 +17,11 @@ import {
 } from "../supabase/functions/_shared/ai_flows/skip_if_booked";
 import {
   FIRST_TOUCH_DEFER_REASON,
-  firstTouchWindowDecision
+  firstTouchWindowDecision,
+  smsQuietDecision
 } from "../supabase/functions/_shared/ai_flows/quiet_hours";
+import { inferContactTimezone } from "../supabase/functions/_shared/ai_flows/contact_timezone";
+import { resolveRecipientZone } from "../supabase/functions/_shared/ai_flows/steps";
 import {
   firstTouchGateApplies,
   isLeadFacingSmsStep,
@@ -412,6 +415,55 @@ describe("firstTouchGateApplies (cold-outreach scoping)", () => {
   });
 });
 
+describe("first touch uses the contact zone, not the business zone", () => {
+  it("805 lead, Phoenix business, 7:20 AM Pacific holds until 9 AM Pacific", () => {
+    // Jan 15, 2026 is standard time: Pacific is PST (UTC-8) while Phoenix
+    // stays MST (UTC-7), so the two clocks differ by an hour and the test
+    // can tell which zone the gate read. In summer the offsets coincide
+    // and the two zones would resume at the same instant.
+    const now = Date.UTC(2026, 0, 15, 15, 20); // 7:20 AM PST
+    // The lead has no stored zone and no address: the 805 area code alone
+    // infers the Pacific clock.
+    const inference = inferContactTimezone({
+      storedZone: null,
+      storedSource: null,
+      address: null,
+      phone: "+18055550123"
+    });
+    expect(inference).toEqual({
+      kind: "unique",
+      zone: "America/Los_Angeles",
+      source: "area_code",
+      persist: { zone: "America/Los_Angeles", source: "area_code" }
+    });
+    if (inference.kind !== "unique") throw new Error("expected a unique inference");
+    // The recipient resolution prefers the contact zone over the business
+    // zone: the claim-start inference sets scope.contactTimezone, and the
+    // first-touch gate reads that same zone.
+    const zone = resolveRecipientZone({
+      vars: {},
+      contactTimezone: inference.zone,
+      businessTimezone: "America/Phoenix"
+    });
+    expect(zone).toBe("America/Los_Angeles");
+    // 7:20 AM Pacific is before 9 AM Pacific, so the first text holds
+    // until 9 AM Pacific (17:00 UTC).
+    expect(firstTouchWindowDecision(now, zone)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 0, 15, 17, 0)
+    });
+    // The business clock would have resumed an hour earlier: 7:20 AM
+    // Pacific is 8:20 AM Phoenix, before 9 AM Phoenix, so a gate reading
+    // the business zone would resume at 9 AM Phoenix (16:00 UTC), which
+    // is 8 AM Pacific. The contact zone is what holds the text to 9 AM
+    // Pacific.
+    expect(firstTouchWindowDecision(now, "America/Phoenix")).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 0, 15, 16, 0)
+    });
+  });
+});
+
 describe("runStep first-touch gate wiring", () => {
   it("the worker gates the first send_sms / place_ai_call on the 9-8 default", () => {
     const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
@@ -438,6 +490,12 @@ describe("runStep first-touch gate wiring", () => {
     const classifier = worker.indexOf("firstTouchGateApplies(scope.trigger", runStep);
     expect(classifier).toBeGreaterThan(-1);
     expect(classifier).toBeLessThan(gate);
+    // The gate reads the lead's resolved clock, not the business clock:
+    // resolveRecipientZone with no explicit zone, so the contact zone the
+    // claim-start inference set (area code or address) wins over the
+    // location and business zones. A Phoenix business with an 805 lead
+    // holds the first text to 9 AM Pacific, not 9 AM Phoenix.
+    expect(worker).toContain("const zone = resolveRecipientZone(scope);");
   });
 
   it("owner/staff alerts and internal teammate texts are exempt from the gate", () => {
@@ -446,7 +504,7 @@ describe("runStep first-touch gate wiring", () => {
     const gate = worker.indexOf("runHasFirstTouch(supabase, run.id", runStep);
     // Wide enough to reach the gate's outer if (step.type checks) past
     // the step-window and stand-aside lines between it and the lookup.
-    const block = worker.slice(gate - 3200, gate + 500);
+    const block = worker.slice(gate - 4200, gate + 500);
     // Only send_sms and place_ai_call reach the gate; notify_owner and
     // notify_lead_owner never do.
     expect(block).toContain('step.type === "send_sms"');
@@ -492,15 +550,60 @@ describe("runStep first-touch gate wiring", () => {
     expect(runStep).toBeGreaterThan(-1);
     const gate = worker.indexOf("runHasFirstTouch(supabase, run.id", runStep);
     expect(gate).toBeGreaterThan(-1);
-    const block = worker.slice(gate - 2600, gate + 500);
+    const block = worker.slice(gate - 3600, gate + 500);
     // The place_ai_call stand-aside check resolves the call window with
     // the contact zone winning, not the typed zone.
     expect(block).toContain("resolveCallWindowZone(scope, step.callWindow.timezone)");
     // The first-touch decision receives the step window's resolved zone.
     expect(block).toContain("stepWindowZone");
     expect(block).toContain("firstTouchWindowDecision(Date.now(), zone, stepWindow, stepWindowZone)");
-    // The send_sms stand-aside check keeps its own resolution (typed zone
-    // wins, matching the planner's quiet-hours resolution).
+    // The step window's own zone keeps the plain resolution (typed zone
+    // wins, matching the planner's quiet-hours resolution); the send_sms
+    // stand-aside passes the lock flag too (pinned by the test below).
     expect(block).toContain("resolveRecipientZone(scope, step.quietHours.timezone)");
+  });
+
+  it("a 701 webhook send defers on sms_quiet_hours at a fixed 02:21 Chicago instant", () => {
+    // The Dec 3 Worker Integration failure (job 144110368480): at 08:21 UTC
+    // (02:21 Chicago, 01:21 Denver, 03:21 New York) a 701 webhook send with
+    // a Chicago-centered 01:00-03:00 quiet window parked on
+    // first_touch_window instead of deferring on sms_quiet_hours. The
+    // stand-aside read the window on the business clock (New York, 03:21,
+    // past the 03:00 resume) instead of the multi-zone intersection.
+    const nowMs = Date.parse("2026-12-03T08:21:00Z");
+    const window = { noSendAfter: "01:00", resumeAt: "03:00" };
+    // The multi-zone intersection defers: Chicago 02:21 is inside 01:00-03:00.
+    expect(
+      smsQuietDecision(nowMs, {
+        timezone: "America/New_York",
+        ...window,
+        candidateTimezones: ["America/Chicago", "America/Denver"]
+      }).allowed
+    ).toBe(false);
+    // Without candidates the business clock alone allows: New York 03:21 is
+    // past the 03:00 resume, so the old stand-aside let the run through to
+    // the first-touch gate.
+    expect(
+      smsQuietDecision(nowMs, { timezone: "America/New_York", ...window }).allowed
+    ).toBe(true);
+    // And first-touch would then park it: New York 03:21 is outside 9-8.
+    expect(firstTouchWindowDecision(nowMs, "America/New_York").allowed).toBe(false);
+  });
+
+  it("the send_sms stand-aside passes the multi-zone candidates, like the approval gate", () => {
+    // The stand-aside must agree with the send-time gate for split area
+    // codes: it passes candidateTimezones (and the lock flag) into
+    // smsQuietDecision, the same way the approval-gate offer does, so a
+    // 701 webhook send defers on sms_quiet_hours instead of parking on
+    // first_touch_window.
+    const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const runStep = worker.indexOf("async function runStep(");
+    expect(runStep).toBeGreaterThan(-1);
+    const gate = worker.indexOf("runHasFirstTouch(supabase, run.id", runStep);
+    expect(gate).toBeGreaterThan(-1);
+    const block = worker.slice(gate - 2600, gate + 500);
+    expect(block).toContain("candidateTimezones:");
+    expect(block).toContain("step.quietHours.lockTimezone === true");
+    expect(block).toContain("scope.contactTimezoneCandidates");
   });
 });

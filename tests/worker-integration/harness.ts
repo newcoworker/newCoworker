@@ -120,6 +120,88 @@ export async function seedContact(
   if (error) throw new Error(`seedContact: ${error.message}`);
 }
 
+/**
+ * IANA zones spanning the globe, for picking a contact clock that is
+ * inside the first-touch 9-8 window right now. No single US zone is in
+ * 9-8 at every hour (at 08:21 UTC none of them is), so the list runs
+ * Honolulu to Auckland; at any hour some zone is in 9-8.
+ */
+const FIRST_TOUCH_OPEN_ZONES = [
+  "Pacific/Honolulu",
+  "America/Anchorage",
+  "America/Los_Angeles",
+  "America/Denver",
+  "America/Chicago",
+  "America/New_York",
+  "America/Halifax",
+  "America/Sao_Paulo",
+  "Atlantic/Azores",
+  "Europe/London",
+  "Europe/Paris",
+  "Africa/Cairo",
+  "Asia/Dubai",
+  "Asia/Karachi",
+  "Asia/Kolkata",
+  "Asia/Bangkok",
+  "Asia/Singapore",
+  "Asia/Tokyo",
+  "Australia/Sydney",
+  "Pacific/Auckland"
+];
+
+/** Local hour (0-23) of `now` in `timeZone`, via Intl like the 701 tests. */
+function hourInZone(now: Date, timeZone: string): number {
+  return Number(
+    new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hour: "numeric",
+      hourCycle: "h23"
+    }).format(now)
+  );
+}
+
+/**
+ * A zone whose local time is inside the first-touch 9-8 window right now.
+ * Prefers the evening band (17:00-19:00): still inside 9-8, so a first
+ * webhook text goes out, but outside the 09:00-17:00 business-hours window
+ * the skip-if-booked tests park their recovery runs on, so those
+ * flow-window defers keep working (the flow window is read in the contact
+ * zone when one is known). Falls back to any zone in 9-8.
+ */
+function firstTouchOpenZone(now = new Date()): string {
+  for (const zone of FIRST_TOUCH_OPEN_ZONES) {
+    const hour = hourInZone(now, zone);
+    if (hour >= 17 && hour < 19) return zone;
+  }
+  for (const zone of FIRST_TOUCH_OPEN_ZONES) {
+    const hour = hourInZone(now, zone);
+    if (hour >= 9 && hour < 20) return zone;
+  }
+  return "America/New_York";
+}
+
+/**
+ * Seed a contact whose stored zone is inside the first-touch 9-8 window
+ * right now, so a first webhook text goes out during the test instead of
+ * holding to 9 AM lead local. The stored zone uses source "contact_said",
+ * which the inference always trusts, so the area code never overrides it.
+ * The zone is a made-up test fixture (the contact's real location is not
+ * under test here); it only sets the clock the first-touch gate reads.
+ * Extra `over` fields (email, do_not_contact, ...) are preserved.
+ */
+export async function seedContactInFirstTouchWindow(
+  db: SupabaseClient,
+  businessId: string,
+  e164: string,
+  over: Record<string, unknown> = {}
+): Promise<void> {
+  await seedContact(db, businessId, e164, {
+    timezone: firstTouchOpenZone(),
+    timezone_source: "contact_said",
+    ...over
+  });
+}
+
 export async function createFlow(
   db: SupabaseClient,
   businessId: string,

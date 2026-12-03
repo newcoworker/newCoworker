@@ -28,6 +28,7 @@ import {
   resumeReplyLikeWebhook,
   seedBusiness,
   seedContact,
+  seedContactInFirstTouchWindow,
   serviceDb,
   SUPABASE_URL,
   tickWorker
@@ -174,7 +175,7 @@ async function seedBookedRun(
   options?: Record<string, unknown>
 ): Promise<{ businessId: string; flowId: string; runId: string }> {
   const businessId = await seedBusiness(db, businessName);
-  await seedContact(db, businessId, leadPhone);
+  await seedContactInFirstTouchWindow(db, businessId, leadPhone);
   const flowId = await createFlow(db, businessId, twoTextFlow(options));
   const runId = await enqueueRun(
     db,
@@ -836,7 +837,7 @@ describe("already_booked recovery from a parked original, via the script", () =>
     const leadPhone = "+17805550114";
     const businessId = await seedBusiness(db, "SkipIfBooked Parked Original");
     await seedTelnyx(businessId);
-    await seedContact(db, businessId, leadPhone);
+    await seedContactInFirstTouchWindow(db, businessId, leadPhone);
     const flowId = await createFlow(db, businessId, parkedFlow());
     const runId = await enqueueRun(
       db,
@@ -956,7 +957,7 @@ describe("already_booked recovery from a parked original, via the script", () =>
     const leadPhone = "+17805550115";
     const businessId = await seedBusiness(db, "SkipIfBooked Opted Out Recovery");
     await seedTelnyx(businessId);
-    await seedContact(db, businessId, leadPhone, {
+    await seedContactInFirstTouchWindow(db, businessId, leadPhone, {
       do_not_contact: true,
       phone_unreachable_at: new Date().toISOString()
     });
@@ -1152,7 +1153,7 @@ describe("already_booked recovery from a parked original, via the script", () =>
     const leadPhone = "+17805550119";
     const businessId = await seedBusiness(db, "SkipIfBooked No Booked Steps Step Filter");
     await seedTelnyx(businessId);
-    await seedContact(db, businessId, leadPhone);
+    await seedContactInFirstTouchWindow(db, businessId, leadPhone);
     const flowId = await createFlow(db, businessId, twoTextFlow());
     const runId = await enqueueRun(
       db,
@@ -1226,7 +1227,7 @@ describe("already_booked recovery from a parked original, via the script", () =>
   ): Promise<{ businessId: string; flowId: string; runId: string }> {
     const businessId = await seedBusiness(db, businessName);
     await seedTelnyx(businessId);
-    await seedContact(db, businessId, leadPhone);
+    await seedContactInFirstTouchWindow(db, businessId, leadPhone);
     const flowId = await createFlow(db, businessId, parkedFlow());
     const runId = await enqueueRun(
       db,
@@ -1534,7 +1535,7 @@ describe("named --run-id selectors resolve outside the --limit window", () => {
     const leadPhone = "+17805550126";
     const businessId = await seedBusiness(db, "SkipIfBooked Named Run Limit");
     await seedTelnyx(businessId);
-    await seedContact(db, businessId, leadPhone);
+    await seedContactInFirstTouchWindow(db, businessId, leadPhone);
     const flowId = await createFlow(db, businessId, twoTextFlow());
     // Two originals for the same lead, the older one clearly outside a
     // --limit 1 scan (explicit created_at so the window is deterministic).
@@ -2273,7 +2274,7 @@ describe("durable-fix follow-up: one step per apply, pacing, inbound-reply guard
     const DUP_EMAIL = "duplicate-lead@example.com";
     const businessId = await seedBusiness(db, "SkipIfBooked Duplicate Leads");
     await seedTelnyx(businessId);
-    await seedContact(db, businessId, REAL, { email: DUP_EMAIL });
+    await seedContactInFirstTouchWindow(db, businessId, REAL, { email: DUP_EMAIL });
     await seedContact(db, businessId, TYPO, { email: DUP_EMAIL });
     const flowId = await createFlow(db, businessId, twoTextFlow());
     // The typo run is enqueued first so the corrected run is newer: the
