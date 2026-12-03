@@ -404,7 +404,11 @@ const RPC_SURFACES: Record<string, string> = {
   find_contact_by_lower_email:
     "business-scoped lookup of contacts by lowercase email, granted to service_role only. contacts is KEPT central, so a central read is the fresh copy and correct today",
   promote_email_contact_to_phone:
-    "rekeys an email-keyed contacts row onto a phone and repoints sms_rowboat_threads (both KEPT central) plus pending scheduled_sms. scheduled_sms terminal rows are what the purge deletes; a pending row is still central, and a vps tenant's box copy is not this function's job. contacts stays the fresh copy"
+    "rekeys an email-keyed contacts row onto a phone and repoints sms_rowboat_threads (both KEPT central) plus pending scheduled_sms. scheduled_sms terminal rows are what the purge deletes; a pending row is still central, and a vps tenant's box copy is not this function's job. contacts stays the fresh copy",
+  append_imported_phone_mismatch:
+    "appends a number to contacts.imported_phone_mismatches. contacts is KEPT central, so a central append is the fresh copy and correct today. It becomes the blocker the day contacts is purged",
+  remove_imported_phone_mismatch:
+    "removes a number from contacts.imported_phone_mismatches. contacts is KEPT central, so a central remove is the fresh copy and correct today. It becomes the blocker the day contacts is purged"
 };
 
 // ── migration scan for the RPC surface ──────────────────────────────────
