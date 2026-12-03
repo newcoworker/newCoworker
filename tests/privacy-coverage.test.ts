@@ -169,6 +169,8 @@ const EXEMPT: Record<string, string> = {
   ai_flow_run_steps: "FK cascade from ai_flow_runs (covered)",
   aiflow_sms_trigger_watermarks:
     "FK cascade from ai_flows (covered) and businesses (covered): per-flow SMS trigger watermark (business_id, flow_id, not_before_ms), no person columns, rows die with the flow/business",
+  contact_partner_links:
+    "FK cascade from contacts (covered): the partner lead page for a contact dies with the contact row the erasure sweep already deletes",
   sms_link_clicks: "FK cascade from sms_links (covered); rows carry no person columns",
   notification_link_clicks:
     "FK cascade from sms_links (covered), same footing as sms_link_clicks above: an owner/teammate tap on an UNTRACKED alert link, carrying link_id + channel + source + a prefetch flag and deliberately no recipient column, so it opens no erasure surface of its own",

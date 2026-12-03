@@ -94,6 +94,7 @@ export const SWEEP_EXPECTATIONS: Record<
   "booking-attendance-backstop": { maxGapMinutes: 45, schedule: "*/10 * * * *" },
   // Every fifteen minutes. Setmore's own feed can lag much longer than this.
   "setmore-ical-sweep": { maxGapMinutes: 60, schedule: "*/15 * * * *" },
+  "portal-update-sweep": { maxGapMinutes: 60, schedule: "*/15 * * * *" },
   // Hourly.
   "aiflow-library-refresh": { maxGapMinutes: 150, schedule: "7 * * * *" },
   // Daily.
