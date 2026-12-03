@@ -30,22 +30,38 @@ export function smsToolsAllowedForTier(tier: string | null | undefined): boolean
 }
 
 /**
- * Whether the Messages page's dead-perk banner may claim held texts won't
- * send.
+ * Whether one upcoming row would actually fail the tier gate at dispatch,
+ * so the Messages list may warn on that row alone. A held MCP text still
+ * dispatches on Starter (see scheduledSmsTierAllowed in the dispatch
+ * sweep), so it never fails; every other creator (owner, sms_coworker,
+ * warm_call_followup, or an unset legacy creator) fails while the tools
+ * are disabled.
+ */
+export function scheduledSmsRowFailsTierGate(
+  toolsEnabled: boolean,
+  createdBy?: string | null
+): boolean {
+  if (toolsEnabled) return false;
+  return createdBy !== "mcp";
+}
+
+/**
+ * Whether the Messages page's list-wide dead-perk banner may claim the
+ * queued texts won't send.
  *
- * The banner is about rows that will actually fail the tier gate at
- * dispatch. A held MCP text is a deferral of a send the owner already asked
- * for, not the Standard queue-for-later perk, so created_by='mcp' still
- * dispatches on Starter (see scheduledSmsTierAllowed in the dispatch sweep)
- * and must never trigger the banner. Only an upcoming row whose creator
- * would fail the gate counts.
+ * The list-wide claim is only accurate when every upcoming row would
+ * actually fail the tier gate. A mixed queue (a held MCP text plus a
+ * leftover owner row) must not show it (WNjV): the MCP row still
+ * dispatches, so the banner would wrongly claim it won't send. The
+ * failing rows carry their own per-row warning instead.
  */
 export function scheduledSmsDeadPerkBannerVisible(
   toolsEnabled: boolean,
   createdBy: Array<string | undefined>
 ): boolean {
   if (toolsEnabled) return false;
-  return createdBy.some((cb) => cb !== "mcp");
+  if (createdBy.length === 0) return false;
+  return createdBy.every((cb) => scheduledSmsRowFailsTierGate(toolsEnabled, cb));
 }
 
 /**

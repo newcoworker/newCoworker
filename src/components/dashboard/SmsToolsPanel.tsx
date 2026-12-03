@@ -20,6 +20,13 @@ export type ScheduledSmsItem = {
    * from.
    */
   createdBy?: string;
+  /**
+   * Server-computed: true only when this row would actually fail the tier
+   * gate at dispatch. A held MCP text still dispatches on Starter, so it
+   * is never marked won't-send; only the leftover perk rows carry the
+   * warning (WNjV). The panel renders the flag, it never re-derives it.
+   */
+  willNotSend?: boolean;
 };
 
 type Props = {
@@ -33,10 +40,12 @@ type Props = {
    */
   toolsEnabled?: boolean;
   /**
-   * Server-computed: true only when at least one upcoming row would actually
-   * fail the tier gate. A held MCP text still dispatches on Starter, so an
-   * mcp-only queue never shows the "won't send" banner (TQX4). The panel
-   * must not re-derive this from the raw upcoming count.
+   * Server-computed: true only when every upcoming row would actually fail
+   * the tier gate. A held MCP text still dispatches on Starter, so an
+   * mcp-only queue never shows the "won't send" banner (TQX4), and a mixed
+   * queue never shows the list-wide banner either (WNjV) — the failing
+   * rows carry their own per-row warning instead. The panel must not
+   * re-derive this from the raw upcoming count.
    */
   showDeadPerkBanner?: boolean;
 };
@@ -163,6 +172,11 @@ export function SmsToolsPanel({ businessId, templates, scheduled, toolsEnabled =
                     {new Date(s.sendAt).toLocaleString()}
                     {s.createdBy === "sms_coworker" ? " · queued by your coworker" : ""}
                   </p>
+                  {s.willNotSend && (
+                    <p className="text-xs text-amber-300/80">
+                      {"Won't send on your current plan."}
+                    </p>
+                  )}
                 </div>
                 <button
                   type="button"

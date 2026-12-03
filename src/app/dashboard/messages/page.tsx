@@ -19,7 +19,7 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { Card } from "@/components/ui/Card";
 import { listSmsThreadPage } from "@/lib/dashboard/sms-threads";
 import { rcsChannelActiveForBusiness } from "@/lib/telnyx/messaging";
-import { scheduledSmsDeadPerkBannerVisible, smsToolsAllowedForTier } from "@/lib/plans/sms-tools";
+import { scheduledSmsDeadPerkBannerVisible, scheduledSmsRowFailsTierGate, smsToolsAllowedForTier } from "@/lib/plans/sms-tools";
 import { listAiFlows } from "@/lib/ai-flows/db";
 import { flowUpsertsBeforeOutreach } from "@/lib/email/replay";
 import { flowHasSmsTrigger } from "@/lib/sms/replay";
@@ -162,12 +162,17 @@ export default async function DashboardMessagesPage() {
     status: s.status,
     error: s.error,
     // So a text the owner never wrote is labelled, not a mystery.
-    createdBy: s.created_by ?? undefined
+    createdBy: s.created_by ?? undefined,
+    // Per-row: only the rows that would actually fail the tier gate carry
+    // a warning. A held MCP text still dispatches, so it must never be
+    // marked as won't-send (WNjV).
+    willNotSend: scheduledSmsRowFailsTierGate(smsToolsEnabled, s.created_by ?? undefined)
   }));
 
-  // The dead-perk banner must only claim held texts won't send when at least
-  // one upcoming row would actually fail the tier gate. A held MCP text
-  // still dispatches on Starter, so an mcp-only queue never shows it (TQX4).
+  // The list-wide dead-perk banner may only claim the queued texts won't
+  // send when every upcoming row would actually fail the tier gate. A
+  // mixed queue (a held MCP text plus a leftover owner row) must not show
+  // it; the failing rows carry their own per-row warning instead (WNjV).
   const showDeadPerkBanner = scheduledSmsDeadPerkBannerVisible(
     smsToolsEnabled,
     scheduled.filter((s) => s.status === "pending").map((s) => s.createdBy)
