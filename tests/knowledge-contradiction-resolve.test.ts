@@ -1155,6 +1155,88 @@ describe("knowledge-contradiction resolve", () => {
   }
 
   /**
+   * A plain hours conflict whose only live rewrite is a memory fact:
+   * the identity location already says the confirmed hours, so the
+   * memory fact is the one spot the confirm touches. Bugbot PBBg.
+   */
+  function memoryFactPlainHoursConflict(): KnowledgeConflictRow {
+    return {
+      ...kypConflict(),
+      fact_key: "hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact hours",
+              excerpt: "9am-5pm",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "hours",
+                subjectEntityId: "entity-1"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "8am-6pm",
+          displayValues: ["8am-6pm"],
+          normalized: "480-1080",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "8am-6pm", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+  }
+
+  /**
+   * A Saturday-qualified hours conflict whose only live rewrite is a
+   * memory fact. Bugbot PBBg control: the day-qualified path already
+   * rewrites only the Saturday range.
+   */
+  function memoryFactSaturdayHoursConflict(): KnowledgeConflictRow {
+    return {
+      ...kypConflict(),
+      fact_key: "hours:saturday",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact hours",
+              excerpt: "9am-5pm",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "hours",
+                subjectEntityId: "entity-1"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "8am-6pm",
+          displayValues: ["8am-6pm"],
+          normalized: "480-1080",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "8am-6pm", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+  }
+
+  /**
    * An address conflict whose only live rewrite is a memory fact:
    * the identity location already says the confirmed address, so
    * the memory fact is the one spot the confirm touches.
@@ -1345,6 +1427,240 @@ describe("knowledge-contradiction resolve", () => {
     expect(factEdit?.status).toBe("rewritten");
     expect(factEdit?.sourceTextBefore).toBe("Saturday 9am-5pm");
     expect(factEdit?.sourceTextAfter).toBe("Saturday 9am-5pm");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites only the undayed copy in a memory fact when a Saturday copy shares the range", async () => {
+    // Bugbot PBBg ("Plain hours rewrite clobbers day ranges"): a
+    // plain hours confirm (fact_key "hours", no day) rewrites every
+    // copy of the range, including day-tied ones. On the parent head
+    // the object value becomes "Open 8am-6pm. Saturday 8am-6pm."
+    // and the conflict is marked resolved.
+    const factConflict = memoryFactPlainHoursConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Hours", content: "Open 8am-6pm." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Open 9am-5pm. Saturday 9am-5pm.",
+        object_entity_id: null,
+        source_text: "Open 9am-5pm. Saturday 9am-5pm."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Open 8am-6pm. Saturday 9am-5pm.",
+      sourceText: "Open 8am-6pm. Saturday 9am-5pm."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("Open 9am-5pm. Saturday 9am-5pm.");
+    expect(factEdit?.after).toBe("Open 8am-6pm. Saturday 9am-5pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites only the undayed copy in a memory fact when a Weekdays copy shares the range", async () => {
+    // Bugbot PBBg: the same clobber with a weekday-tied copy. On
+    // the parent head the object value becomes
+    // "Open 8am-6pm. Weekdays 8am-6pm." and is marked resolved.
+    const factConflict = memoryFactPlainHoursConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Hours", content: "Open 8am-6pm." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Open 9am-5pm. Weekdays 9am-5pm.",
+        object_entity_id: null,
+        source_text: "Open 9am-5pm. Weekdays 9am-5pm."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Open 8am-6pm. Weekdays 9am-5pm.",
+      sourceText: "Open 8am-6pm. Weekdays 9am-5pm."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("Open 9am-5pm. Weekdays 9am-5pm.");
+    expect(factEdit?.after).toBe("Open 8am-6pm. Weekdays 9am-5pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites only the Saturday range for a Saturday-qualified memory fact", async () => {
+    // Bugbot PBBg control: the same raw text as the plain case, but
+    // fact_key hours:saturday, so the day-qualified path rewrites
+    // only the Saturday range. This already holds; it stays as a
+    // regression guard.
+    const factConflict = memoryFactSaturdayHoursConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Hours", content: "Open 8am-6pm." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Open 9am-5pm. Saturday 9am-5pm.",
+        object_entity_id: null,
+        source_text: "Open 9am-5pm. Saturday 9am-5pm."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Open 9am-5pm. Saturday 8am-6pm.",
+      sourceText: "Open 9am-5pm. Saturday 8am-6pm."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("Open 9am-5pm. Saturday 9am-5pm.");
+    expect(factEdit?.after).toBe("Open 9am-5pm. Saturday 8am-6pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites a lone undayed range in a memory fact", async () => {
+    // Bugbot PBBg control: a plain hours fact with only the undayed
+    // copy rewrites as before. This already holds; it stays as a
+    // regression guard.
+    const factConflict = memoryFactPlainHoursConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Hours", content: "Open 8am-6pm." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Open 9am-5pm.",
+        object_entity_id: null,
+        source_text: "Open 9am-5pm."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Open 8am-6pm.",
+      sourceText: "Open 8am-6pm."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("Open 9am-5pm.");
+    expect(factEdit?.after).toBe("Open 8am-6pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("rewrites only the undayed copy in a memory fact when a holidays range shares the excerpt", async () => {
+    // Bugbot PBBg: a skipped range (holidays) shares the excerpt, so
+    // it must stay exactly as written while the plain hours rewrite.
+    // On the parent head the object value becomes
+    // "Open 8am-6pm, holidays 8am-6pm." and is marked resolved.
+    const factConflict = memoryFactPlainHoursConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Hours", content: "Open 8am-6pm." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Open 9am-5pm, holidays 9am-5pm.",
+        object_entity_id: null,
+        source_text: "Open 9am-5pm, holidays 9am-5pm."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Open 8am-6pm, holidays 9am-5pm.",
+      sourceText: "Open 8am-6pm, holidays 9am-5pm."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("Open 9am-5pm, holidays 9am-5pm.");
+    expect(factEdit?.after).toBe("Open 8am-6pm, holidays 9am-5pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a Saturday-only source text alone while rewriting the plain object value", async () => {
+    // Bugbot PBBg: the object value states the plain hours, so it is
+    // rewritten, but the source text states only Saturday hours. The
+    // plain-hours rewrite cannot target it, so it is left alone
+    // rather than canned or rewritten, and the Saturday spelling is
+    // not a stale plain-hours copy, so the confirm still succeeds.
+    const factConflict = memoryFactPlainHoursConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Hours", content: "Open 8am-6pm." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Open 9am-5pm.",
+        object_entity_id: null,
+        source_text: "Saturday 9am-5pm."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Open 8am-6pm.",
+      sourceText: "Saturday 9am-5pm."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.sourceTextBefore).toBe("Saturday 9am-5pm.");
+    expect(factEdit?.sourceTextAfter).toBe("Saturday 9am-5pm.");
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
