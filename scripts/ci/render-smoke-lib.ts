@@ -70,7 +70,8 @@ export const RENDER_ERROR_MARKERS: string[] = [
   "Algo salió mal de nuestro lado",
   "Application error",
   "Error reference:",
-  "Referencia del error:"
+  "Referencia del error:",
+  "passed directly to Client Components"
 ];
 
 /** Rendered-markup patterns for the markers above, in the same order. */
@@ -81,7 +82,14 @@ const RENDER_ERROR_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
   { label: "Application error", pattern: /Application error/ },
   // A real digest value (alphanumeric), never the "{digest}" placeholder the bundle carries.
   { label: "Error reference:", pattern: /Error reference: [A-Za-z0-9_-]{4,}/ },
-  { label: "Referencia del error:", pattern: /Referencia del error: [A-Za-z0-9_-]{4,}/ }
+  { label: "Referencia del error:", pattern: /Referencia del error: [A-Za-z0-9_-]{4,}/ },
+  // React rejects a function passed from a server component to a client
+  // component (#2412: hrefFor). The HTML render succeeds (SSR calls the
+  // function fine), so no error boundary appears in the visible HTML; the
+  // rejection surfaces in the RSC payload embedded in the page, which is
+  // why this marker is matched against the whole body. A plain match is
+  // safe: this is a React error string, never normal page content.
+  { label: "passed directly to Client Components", pattern: /passed directly to Client Components/ }
 ];
 
 /** Markers from RENDER_ERROR_MARKERS present in `body` as rendered markup, in marker order. */

@@ -87,6 +87,16 @@ describe("findRenderErrorMarkers", () => {
     expect(findRenderErrorMarkers("<p>Something went wrong on our side</p>")).toEqual([]);
   });
 
+  it("flags the React server-to-client function rejection (#2412)", () => {
+    // The HTML render succeeds (SSR calls the function fine), so no error
+    // boundary appears; the rejection surfaces in the RSC payload embedded
+    // in the page.
+    const body =
+      '<script>self.__next_f.push([1,"E:Functions cannot be passed directly to Client Components unless you explicitly expose it by marking it with \'use server\'."])</script>' +
+      "<h1>Webchat</h1>";
+    expect(findRenderErrorMarkers(body)).toEqual(["passed directly to Client Components"]);
+  });
+
   it("does not flag the digest placeholder", () => {
     expect(findRenderErrorMarkers("<p>Error reference: {digest}</p>")).toEqual([]);
     expect(findRenderErrorMarkers("<p>Referencia del error: {digest}</p>")).toEqual([]);
@@ -314,7 +324,8 @@ describe("RENDER_SMOKE_ROUTES", () => {
       "Algo salió mal de nuestro lado",
       "Application error",
       "Error reference:",
-      "Referencia del error:"
+      "Referencia del error:",
+      "passed directly to Client Components"
     ]);
   });
 });

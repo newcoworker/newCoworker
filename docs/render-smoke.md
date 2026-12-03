@@ -47,7 +47,12 @@ Unit tests for the helpers live in `tests/render-smoke.test.ts`:
   digest label only when followed by a real digest value (never the
   "{digest}" placeholder). The bare word "digest" is not a marker: it
   appears in normal content (calls "AI digest", aiflows portal digest,
-  notification digest labels).
+  notification digest labels). One more marker is the React rejection of a
+  function passed from a server component to a client component
+  ("passed directly to Client Components", #2412): the HTML render
+  succeeds (SSR calls the function fine), so no error boundary appears in
+  the visible HTML; the rejection surfaces in the RSC payload embedded in
+  the page, which the check scans as part of the body.
 - The app server log is scanned for "Error:" lines written while the
   check ran.
 
