@@ -2193,10 +2193,15 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
   for (const match of text.matchAll(PHONE_RE)) {
     // Groups are the country/prefix part, then area, exchange, subscriber.
     // The match also swallows one leading non-digit character (the
-    // (?:^|[^\d(]) guard), so the verbatim excerpt starts at the area code.
+    // (?:^|[^\d(]) guard). The verbatim excerpt starts at the area code,
+    // except the "(" the prefix group consumed just before it: that paren
+    // is part of the number as written ("(480) 555-1234"), so include it,
+    // or the excerpt comes out as the unbalanced "480) 555-1234" and a
+    // confirm splices over that span only and leaves the "(" behind.
     const digits = `${match[2]}${match[3]}${match[4]}`;
     const areaAt = match[0].indexOf(match[2] as string);
-    const display = match[0].slice(areaAt).trim().replace(/\s+/g, " ");
+    const start = match[0][areaAt - 1] === "(" ? areaAt - 1 : areaAt;
+    const display = match[0].slice(start).trim().replace(/\s+/g, " ");
     push({
       kind: "phone",
       factKey: "phone",
