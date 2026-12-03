@@ -95,6 +95,7 @@ describe("wrongPersonOnCall", () => {
   it.each([
     "That's the wrong time for me, call back later",
     "You have the wrong address, we moved",
+    "You have the wrong address.",
     "I'm not interested right now",
     "Please stop calling me",
     "Can you call back tomorrow?",
@@ -191,12 +192,19 @@ describe("wrongPersonOnCall", () => {
   // ...but the tight claim cues still count: "wrong house", "you've got
   // the wrong", "you called the wrong", and "nobody by that name". The
   // noun after "wrong" is a closed list (number|person|house|home|place|
-  // phone, thread PRRT_kwDOOKLE_c6-6emP): "wrong address" and "wrong one"
-  // no longer count, see the block below.
+  // phone|address, thread PRRT_kwDOOKLE_c6-6emP): "wrong address" counts
+  // only here, in the co-claim arm (on a home-seller line it is the
+  // caller saying we reached the wrong household), while "wrong one"
+  // still does not count, see the block below. A bare "you have the
+  // wrong address" with no "not the right person" must stay false (a
+  // property-address correction), see the ordinary-speech block above.
   it.each([
     "Not the right person, you called the wrong house.",
     "Not the right person, you have the wrong house.",
     "Not the right person, you called the wrong place.",
+    "Not the right person, you have the wrong address.",
+    "Not the right person, you've got the wrong address.",
+    "Not the right person, you called the wrong address.",
     "Not the right person, nobody by that name."
   ])("still flags 'not the right person' with a tight claim cue: %s", async (text) => {
     const db = transcriptClient([{ content: text }]);
@@ -208,10 +216,12 @@ describe("wrongPersonOnCall", () => {
   // scheduling phrases ("you called the wrong time", "you've got the
   // wrong day") and other non-number nouns ("wrong idea", "wrong guy")
   // flag a live lead. The noun is a closed list (number|person|house|
-  // home|place|phone); the bare "you called wrong" is dropped too.
-  // "wrong address" and "wrong one" no longer count either: neither noun
-  // is in the list, and "wrong address" is deliberately not a wrong
-  // number (see the WRONG_PHRASE comment in call_outcome.ts).
+  // home|place|phone|address); the bare "you called wrong" is dropped
+  // too. "Wrong one" still does not count: the noun is not in the list.
+  // "Wrong address" counts, but only in the co-claim arm (see the block
+  // above): the main WRONG_PHRASE comment still leaves "wrong address"
+  // out of the wrong-number phrases, so a bare "you have the wrong
+  // address" stays false.
   it.each([
     "Not the right person, you called the wrong time.",
     "Not the right person, you have the wrong time.",
@@ -219,7 +229,6 @@ describe("wrongPersonOnCall", () => {
     "Not the right person, you've got the wrong idea.",
     "Not the right person, you called the wrong guy.",
     "Not the right person, you called wrong.",
-    "Not the right person, you've got the wrong address.",
     "Not the right person, you called the wrong one."
   ])("does not flag 'not the right person' when the word after 'wrong' is not a wrong-number noun: %s", async (text) => {
     const db = transcriptClient([{ content: text }]);
@@ -242,7 +251,8 @@ describe("wrongPersonOnCall", () => {
     "Not the right person, you don't have the wrong number.",
     "Not the right person, you haven't got the wrong number.",
     "Not the right person, you don't have the wrong house.",
-    "Not the right person, it's not the wrong house."
+    "Not the right person, it's not the wrong house.",
+    "Not the right person, you don't have the wrong address."
   ])("does not flag 'not the right person' with a negated co-claim: %s", async (text) => {
     const db = transcriptClient([{ content: text }]);
     await expect(wrongPersonOnCall(db, CALL)).resolves.toBe(false);
