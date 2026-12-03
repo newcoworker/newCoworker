@@ -73,6 +73,16 @@ import {
 } from "../_shared/ai_flows/clinic_welcome_email.ts";
 import { telemetryRecord } from "../_shared/telemetry.ts";
 import {
+  enqueuePortalUpdateForTransition,
+  partnerFromIntegrationLabel,
+  portalReachedEvidence,
+  portalReplyVarNames,
+  readPortalReachedFlag,
+  recordPartnerLink,
+  stampPortalReachedFlag,
+  type PortalConversionKind
+} from "../_shared/portal_updates.ts";
+import {
   contactAliasOrFilter,
   contactKeyEmail,
   emailIlikePattern,
@@ -349,6 +359,7 @@ import {
   followUpHumanReplied,
   followUpLatestReplyNotInterested,
   isNurtureCadence,
+  matchedNurtureStopTag,
   nurtureEnteredOnSend,
   nurturePauseDays,
   orderNurtureContactRows,
@@ -4472,6 +4483,79 @@ async function followUpCadenceStep(
       typeof scope.vars.lead_name === "string" ? scope.vars.lead_name : ""
     )
   };
+  // Portal write-back facts, shared by every transition below. A lead
+  // counts as reached when they replied, booked, or answered a call, and
+  // the flag is sticky on the run: once any wake sees reach evidence it
+  // is stamped into scope.vars (which persist with the run), so a later
+  // wake cannot lose it when the anchor moves, a reply pauses, or a later
+  // call overwrites call_outcome.
+  const portalReached =
+    readPortalReachedFlag(scope.vars) ||
+    portalReachedEvidence({
+      humanReplied,
+      booked,
+      callOutcome:
+        typeof scope.vars.call_outcome === "string" ? scope.vars.call_outcome : null,
+      vars: scope.vars,
+      replyVarNames: portalReplyVarNames(
+        flattenSteps(Array.isArray(scope.definition?.steps) ? scope.definition.steps : [])
+      )
+    });
+  if (portalReached) stampPortalReachedFlag(scope.vars);
+  const portalConversionKind: PortalConversionKind | undefined = booked
+    ? "booked"
+    : contactTagsContain(contactTags, "Listed")
+      ? "listed"
+      : contactTagsContain(contactTags, "Booked")
+        ? "booked"
+        : undefined;
+  // A custom stop tag converts the run without a booking or a listing:
+  // the portal note names the tag instead of claiming a team claim.
+  const portalStopTag: string | undefined =
+    portalConversionKind === undefined
+      ? (matchedNurtureStopTag(cadence, contactTags) ?? undefined)
+      : undefined;
+  /**
+   * One nurture transition for the portal write-back: the same payload
+   * goes into the transition telemetry and the portal_updates enqueue, so
+   * the event is self-contained. Best-effort: the enqueue never throws.
+   * `nextTouchAt` is the next scheduled touch for paused and entered,
+   * null once the series is done.
+   */
+  const portalFor = (
+    transition: NurtureTransition,
+    reason: string,
+    nextTouchAt: string | null
+  ) => {
+    const conversionKind: PortalConversionKind | undefined =
+      transition === "converted" ? (portalConversionKind ?? "claimed") : undefined;
+    return {
+      transition,
+      reason,
+      reached: portalReached,
+      firstName: facts.leadName,
+      nextTouchAt,
+      leadPhone: dial ?? "",
+      leadEmail: email,
+      conversionKind,
+      stopTag:
+        transition === "converted" && conversionKind === "claimed"
+          ? portalStopTag
+          : undefined
+    };
+  };
+  const enqueuePortal = async (
+    transition: NurtureTransition,
+    reason: string,
+    nextTouchAt: string | null
+  ): Promise<void> => {
+    await enqueuePortalUpdateForTransition(supabase, {
+      businessId: run.business_id,
+      runId: run.id,
+      flowId: run.flow_id,
+      ...portalFor(transition, reason, nextTouchAt)
+    });
+  };
   const decision = decideFollowUp({ cadence, state: prior, facts });
   const persist = (state: CadenceRuntimeState) => {
     writeCadenceState(scope.vars as Record<string, string>, action.stepId, state);
@@ -4487,9 +4571,14 @@ async function followUpCadenceStep(
           : "ended"
         : null;
       if (transition) {
-        await emitNurtureTransition(supabase, run, index, transition, {
-          reason: decision.reason
-        });
+        await emitNurtureTransition(
+          supabase,
+          run,
+          index,
+          transition,
+          portalFor(transition, decision.reason, null)
+        );
+        await enqueuePortal(transition, decision.reason, null);
       }
       return {
         kind: "ok",
@@ -4500,7 +4589,18 @@ async function followUpCadenceStep(
       };
     }
     if (nurture && decision.reason === "paused") {
-      await emitNurtureTransition(supabase, run, index, "paused", {});
+      await emitNurtureTransition(
+        supabase,
+        run,
+        index,
+        "paused",
+        portalFor("paused", "paused", new Date(decision.resumeAtMs).toISOString())
+      );
+      await enqueuePortal(
+        "paused",
+        "paused",
+        new Date(decision.resumeAtMs).toISOString()
+      );
     }
     return {
       kind: "defer",
@@ -4571,9 +4671,14 @@ async function followUpCadenceStep(
         : "ended"
       : null;
     if (transition) {
-      await emitNurtureTransition(supabase, run, index, transition, {
-        reason: settled.reason
-      });
+      await emitNurtureTransition(
+        supabase,
+        run,
+        index,
+        transition,
+        portalFor(transition, settled.reason, null)
+      );
+      await enqueuePortal(transition, settled.reason, null);
     }
     return {
       kind: "ok",
@@ -4589,7 +4694,18 @@ async function followUpCadenceStep(
   // rotation, and later pool messages are already inside nurture.
   const entered = nurture && nurtureEnteredOnSend(prior, settled.state);
   if (entered) {
-    await emitNurtureTransition(supabase, run, index, "entered", {});
+    await emitNurtureTransition(
+      supabase,
+      run,
+      index,
+      "entered",
+      portalFor("entered", "entered", new Date(settled.resumeAtMs).toISOString())
+    );
+    await enqueuePortal(
+      "entered",
+      "entered",
+      new Date(settled.resumeAtMs).toISOString()
+    );
   }
   return {
     kind: "defer",
@@ -4635,6 +4751,14 @@ async function loadFollowUpCadence(
   return parsed;
 }
 
+
+/** Case-insensitive tag membership, the same match tagsContain uses. */
+function contactTagsContain(tags: readonly string[] | null, tag: string): boolean {
+  const want = tag.trim().toLowerCase();
+  return (tags ?? []).some(
+    (t) => typeof t === "string" && t.trim().toLowerCase() === want
+  );
+}
 
 /** Nurture state transitions, emitted for the portal write-back. */
 type NurtureTransition = "entered" | "paused" | "ended" | "converted";
@@ -8315,6 +8439,24 @@ async function browseActionStepAttempt(
         payload: { run_id: run.id, flow_id: run.flow_id, step_index: index }
       });
     }
+  }
+
+  // Record the partner lead page this browse just opened, so the portal
+  // write-back can find it when the cadence later ends. Best-effort: a
+  // failed write is logged inside recordPartnerLink, never thrown, so
+  // intake can never fail on bookkeeping. The phone is the remember key
+  // when this step stored one, else the lead_phone var.
+  if (parsed.finalUrl) {
+    await recordPartnerLink(supabase, {
+      businessId: run.business_id,
+      partner: partnerFromIntegrationLabel(action.auth?.integrationLabel ?? null),
+      leadUrl: parsed.finalUrl,
+      externalId: referralIdFromVars(scope.vars) ?? "",
+      phone:
+        rememberKey ??
+        (typeof scope.vars.lead_phone === "string" ? scope.vars.lead_phone : null),
+      email: typeof scope.vars.lead_email === "string" ? scope.vars.lead_email : null
+    });
   }
 
   return {
