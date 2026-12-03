@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   flagContactPhoneUnreachable,
   isContactPhoneUnreachable,
-  numberNotReachableNotification
+  numberNotReachableNotification,
+  wrongNumberNotification
 } from "../supabase/functions/_shared/phone_unreachable";
 import { NUMBER_NOT_REACHABLE_PHRASE } from "../supabase/functions/_shared/voice_outbound";
 
@@ -168,6 +169,42 @@ describe("flagContactPhoneUnreachable", () => {
     await expect(flagContactPhoneUnreachable(client, BIZ, PHONE, "10010")).rejects.toThrow(
       /flag unreachable phone: denied/
     );
+  });
+});
+
+describe("wrongNumberNotification", () => {
+  it("asks the owner for a correct number and names the contact when known", () => {
+    const note = wrongNumberNotification({
+      id: "n2",
+      businessId: BIZ,
+      toE164: PHONE,
+      flowId: "flow-1",
+      contactName: "Ray Gonzales"
+    });
+    expect(note.kind).toBe("wrong_number");
+    expect(note.delivery_channel).toBe("dashboard");
+    expect(note.status).toBe("sent");
+    expect(note.summary).toContain("Ray Gonzales");
+    expect(note.summary).toContain(PHONE);
+    expect(note.summary).toContain("correct number");
+    expect(note.payload).toMatchObject({
+      to_e164: PHONE,
+      flow_id: "flow-1",
+      reason: "wrong_number",
+      contact_name: "Ray Gonzales"
+    });
+  });
+
+  it("names the number alone when the contact has no name", () => {
+    const note = wrongNumberNotification({
+      id: "n3",
+      businessId: BIZ,
+      toE164: PHONE,
+      flowId: "flow-1"
+    });
+    expect(note.summary).toContain(PHONE);
+    expect(note.summary).toContain("correct number");
+    expect(note.payload).toMatchObject({ reason: "wrong_number" });
   });
 });
 
