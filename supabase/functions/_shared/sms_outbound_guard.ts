@@ -107,6 +107,202 @@ export function smsBodyIncompleteReason(body: string): string | null {
 }
 
 /**
+ * Physical-presence claims (KYP Ads / Maryam, 2026-11-26): the assistant
+ * told a lead "You bet, Maryam. He is heading over now." for a remote
+ * agency with no booking and no visit. The prompt line
+ * (SMS_NO_PHYSICAL_PRESENCE_LINE) is the primary fix; this is the
+ * deterministic backstop at send time.
+ *
+ * A claim is a person subject (the owner, a teammate, the assistant
+ * itself) plus a motion or arrival predicate. Subject-anchored patterns
+ * keep the auxiliary tight, so a negation breaks the match by
+ * construction ("is not heading over", "will not be there" never
+ * match). The one bare motion phrase ("waiting outside") can only be a
+ * person, so it checks the words just before the match for a negation.
+ * "Will be there" and "arriving" are ambiguous with virtual presence
+ * ("on the Zoom call"), so those also check the words around the match
+ * for a call context. "Will be there", "will be over", and "going to be
+ * there" also need a time or place cue ("at 3", "tomorrow", "in 20
+ * minutes", "today", "there", "to your", "shortly", "soon"): "We'll be
+ * there for you whenever you need us" is reassurance, not a visit.
+ * "Outside" needs an allowed follower (your, the door, the house, the
+ * building, the gate, the front, now, right now, or end of sentence):
+ * "outside our hours" is a schedule, not a visit. "Over budget / the
+ * quote / $" is a cost statement, not a visit. A thing as subject
+ * ("your proposal is on the way", "the market is heading over $500k")
+ * never matches: the subject must be a person.
+ *
+ * The subject group is built per call: generic person subjects plus the
+ * owner and team first names the caller supplies. A bare first name only
+ * counts when supplied, so the guard works for every tenant instead of
+ * hardcoding one owner's name.
+ */
+type PresencePattern = {
+  /** Regex source with {S} for the person-subject group. */
+  src: string;
+  /** Motion phrase with no subject: needs the negation lookbehind. */
+  bare?: boolean;
+  /** "Will be there" / "arriving" also describe a phone or video call. */
+  virtualAmbiguous?: boolean;
+  /** "Will be there" needs a time or place cue in the sentence. */
+  needsTimePlaceCue?: boolean;
+  /** "Outside" needs an allowed follower after it (brief 4, fix 3). */
+  outsideFollower?: boolean;
+};
+
+/** Person subjects that need no name list: anyone, the team, a role. */
+const GENERIC_PERSON_SUBJECTS = [
+  "someone",
+  "somebody",
+  "our team",
+  "the team",
+  "a teammate",
+  "our tech",
+  "technician",
+  "rep",
+  "agent",
+  "crew",
+  "driver",
+  "the owner"
+] as const;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** The person-subject alternation: pronouns, generic subjects, supplied names. */
+function presenceSubjectGroup(personNames: string[] = []): string {
+  const names = personNames
+    .map((name) => name.trim().toLowerCase())
+    .filter((name) => name.length > 0 && /^[a-z][a-z'-]*$/.test(name))
+    .map(escapeRegExp);
+  const subjects = ["he", "she", "they", "i", "we", ...GENERIC_PERSON_SUBJECTS, ...names];
+  return `(?:${subjects.join("|")})`;
+}
+
+const PHYSICAL_PRESENCE_PATTERNS: PresencePattern[] = [
+  // Every pattern but one is subject-anchored on purpose: a bare motion
+  // phrase also matches a thing ("the market is heading over $500k",
+  // "your proposal is on the way to your inbox"), so the subject must be
+  // a person. "Waiting outside" is the one bare phrase: nothing but a
+  // person waits outside, so it keeps the negation lookbehind instead.
+  { src: "\\b{S}\\b\\s*(is|'s|are|'re|am|'m|will|'ll)\\s+heading over\\b" },
+  { src: "\\b{S}\\b\\s*(will|'ll|can|could)\\s+head over\\b(?! heels)" },
+  { src: "\\bwaiting outside\\b", bare: true, outsideFollower: true },
+  {
+    src: "\\b{S}\\b\\s*(is|'s|are|'re|am|'m|will be|'ll be|was|were)\\s+on\\s+(the|his|her|their|my|our)\\s+way\\b"
+  },
+  {
+    src: "\\b{S}\\b\\s*(is|'s|are|'re|am|'m|will|'ll)\\s+coming\\s+(over|by)\\b"
+  },
+  {
+    src: "\\b{S}\\b\\s*(is|'s|are|'re|am|'m|will|'ll)\\s+coming\\s+to\\s+(your|the)\\s+(house|place|home|office)\\b"
+  },
+  { src: "\\b(i|we)\\b\\s*(will|'ll)\\s+come\\s+(by|over)\\b" },
+  {
+    src: "\\b{S}\\b\\s*(will|'ll)\\s+be\\s+there\\b",
+    virtualAmbiguous: true,
+    needsTimePlaceCue: true
+  },
+  {
+    src: "\\b{S}\\b\\s*(am|'m|is|'s|are|'re)\\s+going to be there\\b",
+    virtualAmbiguous: true,
+    needsTimePlaceCue: true
+  },
+  {
+    src: "\\b{S}\\b\\s*(will|'ll)\\s+be\\s+over\\b",
+    needsTimePlaceCue: true
+  },
+  {
+    src: "\\b{S}\\b\\s*(is|'s|are|'re|am|'m)\\s+(waiting\\s+)?outside\\b",
+    outsideFollower: true
+  },
+  {
+    src: "\\b{S}\\b\\s*(is|'s|are|'re|am|'m|will|'ll|has|have)\\s+(arriving|arrived)\\b",
+    virtualAmbiguous: true
+  },
+  {
+    src: "\\b{S}\\b\\s*(will|'ll|can|could)\\s+(drop|stop|swing|come)\\s+by\\b"
+  },
+  { src: "\\b{S}\\b\\s*(will|'ll)\\s+be\\s+right\\s+over\\b" },
+  { src: "\\b{S}\\b\\s*(is|'s|are|'re|am|'m)\\s+right\\s+over\\b" },
+  {
+    src: "\\b{S}\\b\\s*(will|'ll)\\s+be\\s+at\\s+(your|the)\\s+(office|house|place|home)\\b"
+  }
+];
+
+const NEGATION_BEFORE = /\b(not|never|no)\b|n't\b/;
+const VIRTUAL_CONTEXT = /\b(zoom|video call|on the (phone|call)|virtually)\b/;
+/**
+ * A time or place cue for "will be there" / "will be over" / "going to
+ * be there": at a time or place, in N minutes, tomorrow, today, there, to
+ * your, shortly, soon (brief 4, fix 4). Checked against the sentence with
+ * the matched span removed, so the "there" in "be there" cannot count as
+ * its own cue.
+ */
+const TIME_PLACE_CUE =
+  /\b(?:at\s+(?:\d|your\s+(?:office|house|place|home)|the\s+(?:office|house|place|home))|in\s+\d+\s+minutes?|tomorrow\b|today\b|there\b|to\s+your\b|shortly\b|soon\b)/;
+/**
+ * What may follow "outside" (brief 4, fix 3; brief 6 adds "right now"):
+ * your, the door, the house, the building, the gate, the front, now,
+ * right now, or the end of the sentence (a comma is a clause boundary,
+ * so "waiting outside, come to the door" still counts). "Outside of",
+ * "outside our/the (hours, scope, area, budget)" never count.
+ */
+const OUTSIDE_FOLLOWER =
+  /^\s*(?:[,;]|$|your\b|the\s+(?:door|house|building|gate|front)\b|(?:right\s+)?now\b)/;
+/**
+ * "Over budget / over the quote / over $" is a cost statement, not a
+ * visit (brief 4, fix 4). Checked right after a match ending in "over".
+ */
+const OVER_COST_FOLLOWER = /^\s*(?:budget\b|the\s+quote\b|\$)/;
+const LOOKAROUND_CHARS = 30;
+
+/** Reason a body claims a physical visit, or null when it makes none. */
+export function smsBodyPhysicalPresenceClaim(
+  body: string,
+  opts?: { personNames?: string[] }
+): string | null {
+  const text = body.replace(/['’]/g, "'").toLowerCase();
+  const subject = presenceSubjectGroup(opts?.personNames);
+  const compiled = PHYSICAL_PRESENCE_PATTERNS.map((pattern) => ({
+    ...pattern,
+    re: new RegExp(pattern.src.replaceAll("{S}", () => subject))
+  }));
+  const sentences = text.split(/[.!?\n]+/).filter((part) => part.trim().length > 0);
+  for (const sentence of sentences) {
+    for (const { re, bare, virtualAmbiguous, needsTimePlaceCue, outsideFollower } of compiled) {
+      const match = re.exec(sentence);
+      if (!match || match.index === undefined) continue;
+      const after = sentence.slice(match.index + match[0].length);
+      if (bare) {
+        const before = sentence.slice(Math.max(0, match.index - LOOKAROUND_CHARS), match.index);
+        if (NEGATION_BEFORE.test(before)) continue;
+      }
+      if (virtualAmbiguous) {
+        const around = sentence.slice(
+          Math.max(0, match.index - LOOKAROUND_CHARS),
+          match.index + match[0].length + LOOKAROUND_CHARS
+        );
+        if (VIRTUAL_CONTEXT.test(around)) continue;
+      }
+      // "Over budget / the quote / $" is a cost statement, not a visit.
+      if (/over$/.test(match[0]) && OVER_COST_FOLLOWER.test(after)) continue;
+      if (outsideFollower && !OUTSIDE_FOLLOWER.test(after)) continue;
+      if (needsTimePlaceCue) {
+        // The cue is read from the sentence with the matched span
+        // removed, so the "there" in "be there" cannot count as its own
+        // cue ("We'll be there" alone is reassurance, not a visit).
+        const withoutMatch = `${sentence.slice(0, match.index)} ${after}`;
+        if (!TIME_PLACE_CUE.test(withoutMatch)) continue;
+      }
+      return "physical_presence_claim";
+    }
+  }
+  return null;
+}
+
+/**
  * Append the locale footer, or strip one that is already trailing.
  * `alreadyOnThread` means an earlier outbound in this thread already carried
  * the instruction. A control token is never rewritten.
@@ -285,6 +481,22 @@ export type GuardedLeadSms = { ok: true; text: string } | { ok: false; reason: s
  * the roster). A non-lead consumer number is not internal, so it keeps the
  * footer on its first SMS.
  */
+/**
+ * Map a booking-line status to the guard's booking flag: booked or
+ * rescheduled means a visit exists; a missing or canceled booking means
+ * none; "unknown" (the booking lookup failed, brief 3 fix 4) and
+ * "unsupported" (the tenant's calendar provider has no booking lookup,
+ * Google / Microsoft / CalDAV, brief 4 fix 1) mean the caller does not
+ * know, so the guard fails open instead of refusing a reply on a guess.
+ * "None" is different: a supported provider ran and found nothing, which
+ * is a known no-booking state, so the guard refuses.
+ */
+export function hasUpcomingBookingFromStatus(status: string | null): boolean | undefined {
+  if (status === "booked" || status === "rescheduled") return true;
+  if (status === "unknown" || status === "unsupported") return undefined;
+  return false;
+}
+
 export async function guardLeadOutboundSms(
   db: Db,
   args: {
@@ -293,10 +505,30 @@ export async function guardLeadOutboundSms(
     body: string;
     locale?: string | null;
     skipFooter?: boolean;
+    /**
+     * Whether this contact has an upcoming booking (booked or
+     * rescheduled) right now. A presence claim with no upcoming booking
+     * is definitionally false and is refused. Undefined means the caller
+     * does not know the booking state, so the check is skipped, fail
+     * open. A booking that exists leaves the claim to the prompt line,
+     * which knows whether the booking is in person.
+     */
+    hasUpcomingBooking?: boolean;
+    /** Owner and team first names, so a named visit claim is caught. */
+    personNames?: string[];
   }
 ): Promise<GuardedLeadSms> {
   const reason = smsBodyIncompleteReason(args.body);
   if (reason) return { ok: false, reason };
+  // A physical-presence claim with no upcoming booking is definitionally
+  // false (KYP Ads / Maryam, 2026-11-26). Refused like a cut-off body:
+  // the job retries with a fresh reply and the owner is escalated if it
+  // dead-letters. Runs before the skipFooter early return, the same way
+  // the cut-off refusal does.
+  if (args.hasUpcomingBooking === false) {
+    const presence = smsBodyPhysicalPresenceClaim(args.body, { personNames: args.personNames });
+    if (presence) return { ok: false, reason: presence };
+  }
   if (args.skipFooter === true) return { ok: true, text: args.body.trim() };
   const recipients = (Array.isArray(args.toE164) ? args.toE164 : [args.toE164])
     .map((value) => value.trim())

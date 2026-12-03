@@ -7,6 +7,7 @@ import {
   TRANSFER_REFUSED_DETAIL,
   TRANSFER_RETRY_COOLDOWN_MS
 } from "../vps/voice-bridge/src/transfer-gate";
+import { transferFailedDetail } from "../vps/voice-bridge/src/transfer-live-lead";
 
 /**
  * One transfer/ladder per live call. Concurrent ladders on 2026-09-06 hung
@@ -135,7 +136,14 @@ describe("the reach execute closure maps ladder details for the model", () => {
   const src = readFileSync(join(__dirname, "../vps/voice-bridge/src/index.ts"), "utf8");
 
   it("tells the model not to retry after nobody_answered", () => {
-    expect(src).toContain("Do not call this tool again on this call");
+    // The wording moved into transferFailedDetail when the failed-transfer
+    // fix centralized the model-facing detail (the caller is live, never
+    // read the voicemail script, offer a callback). Pin the wiring (the
+    // reach ladder routes nobody_answered through it) and the wording.
+    expect(src).toContain('transferFailedDetail("nobody_answered")');
+    expect(transferFailedDetail("nobody_answered")).toContain(
+      "Do not call this tool again on this call"
+    );
   });
 
   it("forwards the AbortSignal and maps caller_gone without blaming the team", () => {

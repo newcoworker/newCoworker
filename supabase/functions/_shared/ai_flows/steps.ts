@@ -1766,8 +1766,11 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
     }
     case "send_email": {
       const to = renderTemplate(step.to, scope).trim();
-      let subject = renderTemplate(step.subject, scope).trim();
-      let body = renderTemplate(step.body, scope).trim();
+      // collapseEmpty like send_sms: a sentinel location drops its
+      // prepositional phrase ("your move in {{vars.lead_city}}" with no city
+      // reads "your move"), instead of printing the model's "the area" filler.
+      let subject = renderTemplate(step.subject, scope, { collapseEmpty: true }).trim();
+      let body = renderTemplate(step.body, scope, { collapseEmpty: true }).trim();
       // Only mail whose recipient is the lead. A QT email to the owner keeps
       // the internal source name in the body. A business with a display-name
       // override is the exception: the tenant chose that spelling for every
