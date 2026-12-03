@@ -131,12 +131,13 @@ const MAILBOX_CALL_SUMMARY_ADDENDUM = `This call reached a mailbox: the far-end 
  * A model summary claiming the lead called back, on an outbound call that
  * reached a mailbox. Past and present tense only: a request that the lead
  * call back ("asked Pat to call back") is a legitimate summary and does
- * not trip the guard. The guard only runs on outbound mailbox calls,
+ * not trip the guard, and neither does a business follow-up ("said they
+ * would be calling back"). The guard only runs on outbound mailbox calls,
  * where the lead never spoke, so any called-back claim is false by
  * construction.
  */
 const OUTBOUND_MAILBOX_CALLBACK_CLAIM =
-  /\b(?:called back|calls back|calling back|called us back|returned (?:the|a|our|my) call)\b/i;
+  /\b(?:called back|calls back|called us back|returned (?:the|a|our|my) call)\b/i;
 
 /**
  * Short safe summary persisted when the guard trips: the business placed
@@ -320,7 +321,36 @@ export async function summarizeCallTranscript(
   const hasMachineTurn = turns.some(
     (t) => t.role !== "assistant" && looksMachineGenerated(t.content)
   );
-  const isMailbox = reachedMailbox || hasMachineTurn;
+  // The mailbox flag is call-level, but only while the lead never spoke
+  // after the recording: a live outbound talk can open with a carrier
+  // greeting ("Please leave a message after the tone") and then reach a
+  // real person, and that person is the lead speaking, not a recording.
+  // The recording is the first machine-evidence turn: a machine phrase,
+  // or the greeting itself when AMD or a left message says the call
+  // reached a mailbox. A far-end turn after it that reads as a real
+  // person (neither a machine phrase nor a screener prompt) means the
+  // call is live, so neither the mailbox prompt addendum nor the persist
+  // guard runs. A carrier greeting with no later person still counts as
+  // a mailbox, even when AMD is missing. The per-turn labels are
+  // unchanged: a machine-phrase turn still reads "Voicemail greeting"
+  // even when a person speaks later.
+  const firstMachineEvidenceIndex = (() => {
+    const phraseIndex = turns.findIndex(
+      (t) => t.role !== "assistant" && looksMachineGenerated(t.content)
+    );
+    if (phraseIndex >= 0) return phraseIndex;
+    if (reachedMailbox) return turns.findIndex((t) => t.role !== "assistant");
+    return -1;
+  })();
+  const leadSpokeAfterRecording =
+    firstMachineEvidenceIndex >= 0 &&
+    turns.some(
+      (t, i) =>
+        i > firstMachineEvidenceIndex &&
+        t.role !== "assistant" &&
+        !looksMachineOrScreenerGenerated(t.content)
+    );
+  const isMailbox = (reachedMailbox || hasMachineTurn) && !leadSpokeAfterRecording;
   const transcriptText = formatCallSummaryTranscript(turns, { mailbox: reachedMailbox });
 
   if (transcriptText.length === 0) {
