@@ -9496,7 +9496,8 @@ async function classifyChoiceAfterRetiredBoxGate(
   const silenced = await shouldSilenceRetiredBoxMail(
     subject,
     resolveRetiredBoxGateText(scope.trigger.newestText, action.text),
-    retiredBoxLiveLookups(supabase)
+    retiredBoxLiveLookups(supabase),
+    scope.trigger.from
   );
   return silenced ? "automated_notice" : choice;
 }
@@ -9536,7 +9537,8 @@ async function classifyStep(
       await shouldSilenceRetiredBoxMail(
         subject,
         resolveRetiredBoxGateText(scope.trigger.newestText, action.text),
-        retiredBoxLiveLookups(supabase)
+        retiredBoxLiveLookups(supabase),
+        scope.trigger.from
       )
     ) {
       scope.vars[action.saveAs] = "automated_notice";

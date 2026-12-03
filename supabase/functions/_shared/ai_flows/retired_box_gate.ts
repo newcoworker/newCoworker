@@ -23,7 +23,16 @@
  * database. A lookup error leaves the classify result unchanged.
  */
 
-const SERVER_ID_PATTERN = /srv(\d+)\.hstgr\.cloud/gi;
+/**
+ * A complete srv host only: the match must not be a suffix of a longer
+ * label (xsrv123) or a prefix of a longer host (srv9999999.hstgr.cloud
+ * .evil.com). The lookbehind rejects a label character before srv; the
+ * lookaheads reject a label character after .cloud and a dot followed by
+ * a label character (a subdomain continuation). A trailing sentence
+ * period, a port, a path, or a closing bracket still parse, since the
+ * character after .cloud is not a label character in those cases.
+ */
+const SERVER_ID_PATTERN = /(?<![A-Za-z0-9-])srv(\d+)\.hstgr\.cloud(?![A-Za-z0-9-])(?!\.[A-Za-z0-9-])/gi;
 
 /** All distinct Hostinger VM ids named in the text, in first-seen order. */
 export function parseHostingerServerIds(text: string): number[] {
@@ -33,6 +42,51 @@ export function parseHostingerServerIds(text: string): number[] {
   }
   return [...ids];
 }
+
+/**
+ * Hostinger's official sending domains, per
+ * https://www.hostinger.com/support/5394387-official-hostinger-email-addresses/
+ */
+const HOSTINGER_SENDER_DOMAINS = [
+  "abuse.hostinger.com",
+  "account.hostinger.com",
+  "emails.hostinger.com",
+  "hostinger.com",
+  "hostingerdomains.com",
+  "hostinger-domains.com",
+  "hostingermedia.com",
+  "info.hostinger.com",
+  "support.hostinger.com",
+  "updates.hostinger.com",
+  "user.hostinger.com"
+] as const;
+
+/**
+ * True when the From header belongs to one of Hostinger's official sending
+ * domains. Extracts the domain from a bare address
+ * (no-reply@hostinger.com) or a display name plus angle-bracket address
+ * (Hostinger <no-reply@hostinger.com>). The domain must equal an official
+ * domain or be a subdomain of one, so hostinger.com.evil.com and a
+ * lookalike such as nothostinger.com both fail. A missing, empty, or
+ * non-address From is not a Hostinger sender.
+ */
+export function isHostingerSender(from: unknown): boolean {
+  if (typeof from !== "string") return false;
+  const trimmed = from.trim();
+  if (trimmed === "") return false;
+  const bracketed = trimmed.match(/<([^<>]+)>/);
+  const address = (bracketed ? bracketed[1] : trimmed).trim();
+  const at = address.lastIndexOf("@");
+  if (at < 0) return false;
+  const domain = address.slice(at + 1).trim().toLowerCase();
+  if (domain === "") return false;
+  return HOSTINGER_SENDER_DOMAINS.some(
+    (official) => domain === official || domain.endsWith(`.${official}`)
+  );
+}
+
+/** A mail naming more than this many distinct server IDs is not a single-box expiry. */
+const MAX_PARSED_SERVER_IDS = 20;
 
 /**
  * The body text the retired-box gate scans for server IDs. The email
@@ -69,16 +123,22 @@ export type RetiredBoxLookups = {
 
 /**
  * True when the mail names at least one Hostinger server ID and every named
- * ID is a dead box (see above). False when no ID parses, any ID is live, a
- * lookup errors, or an ID sits in an unexpected inventory state.
+ * ID is a dead box (see above). False when the sender is not Hostinger, no
+ * ID parses, more than 20 distinct IDs parse, any ID is live, a lookup
+ * errors, or an ID sits in an unexpected inventory state. The sender check
+ * runs first: only Hostinger itself can name a retired box, so an outside
+ * sender quoting a dead srv ID can never force automated_notice.
  */
 export async function shouldSilenceRetiredBoxMail(
   subject: string,
   body: string,
-  lookups: RetiredBoxLookups
+  lookups: RetiredBoxLookups,
+  from: unknown
 ): Promise<boolean> {
+  if (!isHostingerSender(from)) return false;
   const ids = parseHostingerServerIds(`${subject}\n${body}`);
   if (ids.length === 0) return false;
+  if (ids.length > MAX_PARSED_SERVER_IDS) return false;
   try {
     for (const id of ids) {
       // A business pointing at the ID is a live assigned box: veto the gate

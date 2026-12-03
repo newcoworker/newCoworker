@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  isHostingerSender,
   parseHostingerServerIds,
   resolveRetiredBoxGateText,
   shouldSilenceRetiredBoxMail,
@@ -268,6 +269,47 @@ describe("shouldSilenceRetiredBoxMail", () => {
         HOSTINGER_FROM
       )
     ).toBe(false);
+  });
+});
+
+describe("isHostingerSender", () => {
+  it("accepts a bare Hostinger address", () => {
+    expect(isHostingerSender("no-reply@hostinger.com")).toBe(true);
+    expect(isHostingerSender("no-reply@info.hostinger.com")).toBe(true);
+    expect(isHostingerSender("no-reply@user.hostinger.com")).toBe(true);
+    expect(isHostingerSender("No-Reply@HOSTINGER.COM")).toBe(true);
+  });
+
+  it("accepts a display name plus angle-bracket address", () => {
+    expect(isHostingerSender("Hostinger <no-reply@hostinger.com>")).toBe(true);
+    expect(isHostingerSender("Hostinger <no-reply@support.hostinger.com>")).toBe(true);
+  });
+
+  it("accepts a subdomain of an official sending domain", () => {
+    expect(isHostingerSender("x@mail.hostinger.com")).toBe(true);
+  });
+
+  it("rejects a longer host that only extends a Hostinger domain", () => {
+    expect(isHostingerSender("x@hostinger.com.evil.com")).toBe(false);
+    expect(isHostingerSender("x@hostinger.com.attacker.net")).toBe(false);
+  });
+
+  it("rejects a lookalike domain", () => {
+    expect(isHostingerSender("x@nothostinger.com")).toBe(false);
+    expect(isHostingerSender("x@fakehostinger.com")).toBe(false);
+  });
+
+  it("rejects a missing, empty, or non-address From", () => {
+    expect(isHostingerSender(undefined)).toBe(false);
+    expect(isHostingerSender("")).toBe(false);
+    expect(isHostingerSender("   ")).toBe(false);
+    expect(isHostingerSender("Hostinger")).toBe(false);
+    expect(isHostingerSender("user@")).toBe(false);
+    expect(isHostingerSender(42)).toBe(false);
+  });
+
+  it("rejects a non-Hostinger sender", () => {
+    expect(isHostingerSender("attacker@evil.com")).toBe(false);
   });
 });
 
