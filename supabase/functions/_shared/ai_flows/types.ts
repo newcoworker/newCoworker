@@ -641,6 +641,15 @@ export type FlowStep =
        * so an earlier read's real value is never clobbered by a later no-match.
        */
       noMatchVars?: Record<string, string>;
+      /**
+       * Optional whole-word subject guard (a template, rendered at plan
+       * time): the first name the fetched message's subject must name as a
+       * whole word. When set and the subject fails the test, the worker
+       * returns { found: false, skipped_subject } before any extraction,
+       * merge, or follow-up. The HomeLight contact retry sets this. Omit it
+       * to keep today's behavior.
+       */
+      subjectFirstName?: string;
       when?: StepCondition;
     }
   | {

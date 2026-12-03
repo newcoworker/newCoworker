@@ -6996,6 +6996,18 @@ async function emailExtractStep(
     return { kind: "ok", result: { found: false } };
   }
 
+  // The fetch matcher is substring: a bare-first-name query can return
+  // another lead's contact email (Josephine for Joseph). When the caller
+  // pins a first name, never extract from, merge, or follow up on a message
+  // that does not name this lead as a whole word in its subject; report it
+  // as a miss instead, before any Gemini spend.
+  if (action.subjectFirstName) {
+    const subject = typeof data.subject === "string" ? data.subject : "";
+    if (!isHomeLightContactEmailSubject(subject, action.subjectFirstName)) {
+      return { kind: "ok", result: { found: false, skipped_subject: subject } };
+    }
+  }
+
   let extracted: Record<string, string>;
   try {
     extracted = await extractFieldsOrRecover(supabase, run, scope, action.fields, data.bodyText);
@@ -7182,7 +7194,12 @@ async function tryHomeLightContactEmail(
       bodyContains: [query],
       lookbackMinutes,
       fields: [...HOMELIGHT_CONTACT_EMAIL_FIELDS],
-      fillOnlyEmpty: false
+      fillOnlyEmpty: false,
+      // The fetch matcher is substring, so a bare-first-name query can
+      // return another lead's contact email (Josephine for Joseph). The
+      // guard rejects such a message before any extraction, merge, or
+      // follow-up, so the wrong lead's contact never reaches scope.vars.
+      subjectFirstName: firstName
     };
     let messageCount = 0;
     let chosenSubject = "";
@@ -7198,6 +7215,7 @@ async function tryHomeLightContactEmail(
                 found?: boolean;
                 subject?: string;
                 receivedAt?: string;
+                skipped_subject?: string;
               })
             : undefined;
         if (result?.found === true) {
@@ -7205,7 +7223,10 @@ async function tryHomeLightContactEmail(
           // The fetch matcher is substring: a bare-first-name query can
           // return another lead's contact email (Josephine for Joseph).
           // Never absorb from a message that does not name this lead as a
-          // whole word; skip it and log it as a miss instead.
+          // whole word; skip it and log it as a miss instead. Belt and
+          // braces now that the step's subject guard rejects such a message
+          // before any extraction, but kept so a later guard change cannot
+          // silently re-open the absorb.
           if (isHomeLightContactEmailSubject(subject, firstName)) {
             messageCount = 1;
             chosenSubject = subject;
@@ -7214,6 +7235,10 @@ async function tryHomeLightContactEmail(
           } else {
             skippedSubject = subject;
           }
+        } else if (typeof result?.skipped_subject === "string" && result.skipped_subject) {
+          // The step's subject guard rejected the message before any
+          // extraction or merge; log it as the skipped subject.
+          skippedSubject = result.skipped_subject;
         }
       }
       if (outcome.kind === "fail" && contactBrowseFailureIsTerminal(outcome.error)) {

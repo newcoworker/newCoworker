@@ -422,6 +422,15 @@ export type StepAction =
        * unset var that no equals/contains gate can match.
        */
       noMatchVars?: Record<string, string>;
+      /**
+       * Optional whole-word subject guard: the first name the fetched
+       * message's subject must name as a whole word
+       * (isHomeLightContactEmailSubject). When set and the subject fails
+       * the test, the step returns { found: false, skipped_subject } before
+       * any extraction, merge, or follow-up. Omit it to keep today's
+       * behavior.
+       */
+      subjectFirstName?: string;
     }
   | {
       // Document field extraction. The planner resolves the source ref
@@ -1287,6 +1296,11 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       const bodyContains = (step.matchTemplates ?? [])
         .map((t) => renderTemplate(t, scope).trim())
         .filter((t) => t.length > 0);
+      // The whole-word subject guard, rendered the same way; a blank render
+      // means "no guard", so the worker keeps today's behavior.
+      const subjectFirstName = step.subjectFirstName
+        ? renderTemplate(step.subjectFirstName, scope).trim()
+        : "";
       return {
         ok: true,
         action: {
@@ -1300,7 +1314,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           ...(step.continueOnFailure === true ? { continueOnFailure: true } : {}),
           ...(step.noMatchVars && Object.keys(step.noMatchVars).length > 0
             ? { noMatchVars: step.noMatchVars }
-            : {})
+            : {}),
+          ...(subjectFirstName ? { subjectFirstName } : {})
         }
       };
     }
