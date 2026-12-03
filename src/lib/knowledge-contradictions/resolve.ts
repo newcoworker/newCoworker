@@ -131,10 +131,6 @@ function resolveDeps(deps: ResolveDeps): ResolvedDeps {
   /* c8 ignore stop */
 }
 
-function replaceAll(haystack: string, needle: string, replacement: string): string {
-  return haystack.split(needle).join(replacement);
-}
-
 /** The stale value behind one location's excerpt, as extraction reads it. */
 function excerptFact(location: ConflictLocation): ExtractedFact | undefined {
   return extractFacts({
@@ -554,7 +550,8 @@ function literalStaleSpellings(
  * spellings of the stale value, so a range, decimal, or
  * thousands-separated amount that merely contains the stale digits
  * is left alone ("$50-$100/week", "$100.50", "$100,000"). Anything
- * else keeps the literal split/join on the excerpt.
+ * else rewrites through the collapsed-excerpt spans, so only complete
+ * spellings are replaced.
  */
 function replaceStaleSpellings(
   text: string,
@@ -605,11 +602,19 @@ function replaceStaleSpellings(
   if (claim === undefined && fact?.kind === "hours") {
     return replacePlainHoursExcerpt(text, location.excerpt, confirmedValue, context);
   }
-  let next = text;
-  for (const spelling of staleSpellingsIn(text, location, confirmedValue, claim, undefined, context)) {
-    next = replaceAll(next, spelling, confirmedValue);
-  }
-  return next;
+  // Bugbot bRBp: rewrite through the collapsed-excerpt spans, not a
+  // split/join on the raw spelling: a split/join also rewrites the
+  // spelling where it sits inside a longer token ("602-555-0100"
+  // inside "602-555-01001", "100 Main St" inside "100 Main Street"),
+  // and the leftover check then passes because the longer token never
+  // matched the excerpt. collapsedExcerptSpans refuses a prefix or
+  // suffix of a longer spelling, so splicing to its spans rewrites
+  // only complete spellings.
+  /* c8 ignore next -- unreachable by construction: every caller only
+     reaches this path for a section the stale-spelling check already
+     matched, so a spelling is always present; the fallback is a
+     seatbelt, not a branch. */
+  return replaceAllCollapsedExcerpts(text, location.excerpt, confirmedValue) ?? text;
 }
 
 /** Whether any stale spelling of this location still survives in `text`. */
@@ -1425,7 +1430,14 @@ async function rewriteMemoryFactLocation(
       )
     );
   });
-  const already = current.find((row) => {
+  // Whether one live fact row already holds the confirmed value: an
+  // exact match, or the confirmed value inside a longer object value
+  // or source text with no stale spelling left in either field.
+  const rowHoldsConfirmedValue = (row: {
+    object_value?: string | null;
+    source_text?: string | null;
+    object_entity_id?: string | null;
+  }): boolean => {
     if (row.object_entity_id) return false;
     const contexts = hoursContextsForRow(row);
     return (
@@ -1464,7 +1476,8 @@ async function rewriteMemoryFactLocation(
           contexts?.source
         ))
     );
-  });
+  };
+  const already = current.find((row) => rowHoldsConfirmedValue(row));
   // Round 8 (lmSN): a fact that already holds the confirmed value only
   // short-circuits to unchanged when no active fact still holds the
   // stale excerpt. When another fact for the same subject and predicate
@@ -1472,23 +1485,35 @@ async function rewriteMemoryFactLocation(
   // returning unchanged here would leave it live while the conflict is
   // marked resolved, and the per-predicate dedupe would skip it.
   if (already && !matching) {
-    // A retry after a partial confirm: the fact already says the
-    // confirmed value. Record it as unchanged, with no undo entry:
-    // a "rewritten" record with before set to the excerpt would hand
-    // the undo an invented "before" value and rewrite the fact back
-    // to a value it never held. Revert only touches "rewritten"
-    // edits, so "unchanged" is never restored.
-    return [
-      {
-        location: location.location,
-        source: location.source,
-        before: confirmedValue,
-        after: confirmedValue,
-        status: "unchanged",
-        reason: "This fact already holds the confirmed value, so there was nothing to rewrite.",
-        ref: location.ref
-      }
-    ];
+    // Bugbot bRBw: the short-circuit only applies when this
+    // location's own fact is the one already holding the confirmed
+    // value, or is gone (retired by an earlier rewrite). When the
+    // location's own fact is still live and holds neither the
+    // confirmed value nor a stale spelling, the automatic rewrite
+    // cannot verify it, so the confirm must fail instead of recording
+    // unchanged and marking the conflict resolved with the fact
+    // untouched: fall through to the changed-since-detection failure
+    // below.
+    const ownFact = current.find((row) => row.id === ref.factId);
+    if (ownFact === undefined || rowHoldsConfirmedValue(ownFact)) {
+      // A retry after a partial confirm: the fact already says the
+      // confirmed value. Record it as unchanged, with no undo entry:
+      // a "rewritten" record with before set to the excerpt would hand
+      // the undo an invented "before" value and rewrite the fact back
+      // to a value it never held. Revert only touches "rewritten"
+      // edits, so "unchanged" is never restored.
+      return [
+        {
+          location: location.location,
+          source: location.source,
+          before: confirmedValue,
+          after: confirmedValue,
+          status: "unchanged",
+          reason: "This fact already holds the confirmed value, so there was nothing to rewrite.",
+          ref: location.ref
+        }
+      ];
+    }
   }
   if (!matching) {
     return [failedEdit(location, "The fact changed since detection, so it was left unchanged.")];
@@ -1773,7 +1798,10 @@ export async function resolveConflict(
     // the second would record a second edit whose undo cannot find the
     // confirmed value, and the whole undo would fail partway through.
     // Rewrite each (subject, predicate) once; the extras have nothing
-    // separate left to rewrite.
+    // separate left to rewrite. The key is marked only after a location
+    // actually rewrites something (Bugbot bRBw): a first location that
+    // returns unchanged must not skip a later fact that still holds the
+    // old price.
     const rewrittenMemoryFacts = new Set<string>();
     // A policy location passes the cluster's canonical claim so the
     // rewrite keeps policy locations off the money path (a dollar amount
@@ -1787,46 +1815,57 @@ export async function resolveConflict(
     const dayQualifier = dayQualifierForConflict(conflict.fact_key);
     let markError: string | null = null;
     for (const { value, location } of allLocations(conflict)) {
-      if (location.ref.kind === "memory_fact") {
-        const key = `${location.ref.subjectEntityId}|${location.ref.predicate}`;
-        if (rewrittenMemoryFacts.has(key)) {
-          edits.push(
-            skippedEdit(
-              location,
-              "Another location for the same subject and predicate was already rewritten, so there is nothing separate to rewrite."
-            )
-          );
-          continue;
-        }
-        rewrittenMemoryFacts.add(key);
+      // Bugbot bRBw: the per-predicate skip only runs after a location
+      // that actually rewrote something. Marking the key before the
+      // rewrite lets a first location that returns unchanged (its
+      // excerpt is already gone) skip a later fact that still holds
+      // the old price, so the confirm succeeds with the live fact
+      // untouched.
+      const memoryFactKey =
+        location.ref.kind === "memory_fact"
+          ? `${location.ref.subjectEntityId}|${location.ref.predicate}`
+          : null;
+      if (memoryFactKey !== null && rewrittenMemoryFacts.has(memoryFactKey)) {
+        edits.push(
+          skippedEdit(
+            location,
+            "Another location for the same subject and predicate was already rewritten, so there is nothing separate to rewrite."
+          )
+        );
+        continue;
       }
       try {
-        edits.push(
-          ...(await rewriteLocation(
-            businessId,
-            location,
-            confirmedValue,
-            actor,
-            resolved,
-            isPolicy ? value.displayValue : undefined,
-            // Round 8 (lmSG): a location whose cluster already agrees with
-            // the confirmed value is left alone and recorded unchanged,
-            // never rewritten to the bare canonical fragment. Memory facts
-            // ignore this flag in rewriteLocation: their live value is read
-            // from the graph. The flag is only consulted once the live text
-            // proves the excerpt is still there, so a moved spot still fails.
-            // A money spelling and a restatement are never skipped: the money
-            // path normalizes the spelling, and a restatement must fail on
-            // the stale copy it leaves behind.
-            clusterAgreesWithConfirmedValue(value, confirmedValue, conflict.kind) &&
-              agreedLocationMayBeSkipped(location, confirmedValue, isPolicy),
-            dayQualifier,
-            // Bugbot R8VE: the memory-fact hours and price branches
-            // gate on the conflict's kind, not on a fact re-extracted
-            // from the excerpt.
-            conflict.kind
-          ))
+        const locationEdits = await rewriteLocation(
+          businessId,
+          location,
+          confirmedValue,
+          actor,
+          resolved,
+          isPolicy ? value.displayValue : undefined,
+          // Round 8 (lmSG): a location whose cluster already agrees with
+          // the confirmed value is left alone and recorded unchanged,
+          // never rewritten to the bare canonical fragment. Memory facts
+          // ignore this flag in rewriteLocation: their live value is read
+          // from the graph. The flag is only consulted once the live text
+          // proves the excerpt is still there, so a moved spot still fails.
+          // A money spelling and a restatement are never skipped: the money
+          // path normalizes the spelling, and a restatement must fail on
+          // the stale copy it leaves behind.
+          clusterAgreesWithConfirmedValue(value, confirmedValue, conflict.kind) &&
+            agreedLocationMayBeSkipped(location, confirmedValue, isPolicy),
+          dayQualifier,
+          // Bugbot R8VE: the memory-fact hours and price branches
+          // gate on the conflict's kind, not on a fact re-extracted
+          // from the excerpt.
+          conflict.kind
         );
+        edits.push(...locationEdits);
+        if (
+          memoryFactKey !== null &&
+          locationEdits.some((edit) => edit.status === "rewritten")
+        ) {
+          rewrittenMemoryFacts.add(memoryFactKey);
+        }
       } catch (error) {
         // Round 11 (o1U2): a save that throws is a failed edit, not a
         // lost confirm: the failed path below rolls the earlier
