@@ -1163,6 +1163,12 @@ src/lib/mcp/server.ts :: mcpRequestMethod
 src/lib/mcp/server.ts :: mcpUserAgentFamily
 src/lib/mcp/server.ts :: withMcpAuthMeta
 src/lib/mcp/server.ts :: withMcpExchangeCompletion
+src/lib/mcp/text-quiet-gate.ts :: formatLocalLabel
+src/lib/mcp/text-quiet-gate.ts :: isValidIanaZone
+src/lib/mcp/text-quiet-gate.ts :: leadLocalParts
+src/lib/mcp/text-quiet-gate.ts :: looksLikeBookingConfirmation
+src/lib/mcp/text-quiet-gate.ts :: nextQuietOpenMs
+src/lib/mcp/text-quiet-gate.ts :: zonedWallTimeUtc
 src/lib/mcp/tooling.ts :: jsonResult
 src/lib/mcp/tools/agents.ts :: createAgentTool
 src/lib/mcp/tools/agents.ts :: deleteAgentTool
