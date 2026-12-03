@@ -640,6 +640,90 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
+  it("fails the confirm when a second fact still holds the old price in different words", async () => {
+    // Bugbot bRBw: two memory facts share one subject and predicate.
+    // The first fact already holds "$200/week" (excerpt gone). The
+    // second still holds the old price as "100 dollars each week",
+    // which does not contain the stored excerpt "$100/week". On the
+    // parent head the first location returns unchanged, the
+    // per-predicate dedupe skips the second, no fact replacement runs,
+    // and the confirm still succeeds with the live fact untouched.
+    const factConflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      values: [
+        {
+          displayValue: "$100/week",
+          displayValues: ["$100/week"],
+          normalized: (100 * 52) / 12,
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact weekly_price",
+              excerpt: "$100/week",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-1",
+                predicate: "weekly_price",
+                subjectEntityId: "entity-1"
+              }
+            },
+            {
+              source: "memory_fact",
+              location: "memory fact weekly_price",
+              excerpt: "$100/week",
+              ref: {
+                kind: "memory_fact",
+                factId: "fact-2",
+                predicate: "weekly_price",
+                subjectEntityId: "entity-1"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "$200/week",
+          displayValues: ["$200/week"],
+          normalized: (200 * 52) / 12,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "$200/week", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => factConflict) });
+    harness.state.identityDoc = "## Pricing\nOur weekly rate is $200/week.";
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: "$200/week",
+        object_entity_id: null
+      },
+      {
+        id: "fact-2",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "weekly_price",
+        object_value: "100 dollars each week",
+        object_entity_id: null
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, harness.deps);
+    // The confirm must not succeed while the live fact still holds the
+    // old price: no fact replacement ran, and the conflict stays open.
+    expect(result.ok).toBe(false);
+    expect(harness.deps.replaceFact).not.toHaveBeenCalled();
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+    expect(result.message).toContain("Some locations could not be updated, so the conflict stays open.");
+    const factEdits = result.edits.filter((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdits).toHaveLength(2);
+    expect(factEdits[0]?.status).toBe("unchanged");
+    expect(factEdits[1]?.status).toBe("failed");
+    expect(result.edits.map((edit) => edit.status)).toEqual(["unchanged", "failed", "skipped"]);
+  });
+
   it("rewrites only the stale excerpt inside a memory fact's object value", async () => {
     // Round 31 (lupe 4738218457): rewriteMemoryFactLocation matched
     // when the stale excerpt appeared in object_value or source_text,
@@ -953,6 +1037,84 @@ describe("knowledge-contradiction resolve", () => {
     expect(factEdit?.after).toBe("Office");
     expect(factEdit?.sourceTextBefore).toBe("Call us at 480\n555-0199");
     expect(factEdit?.sourceTextAfter).toBe("Call us at 602-555-0100");
+  });
+
+  it("rewrites a phone number without corrupting a longer number that contains it as a prefix", async () => {
+    // Bugbot bRBp: replaceStaleSpellings rewrote through a split/join
+    // of the exact stale spelling, so "602-555-0100" also rewrote
+    // inside "602-555-01001", and the leftover check then passed
+    // because the longer number never matched the excerpt. Expected
+    // spans counted on the raw document: the exact stale
+    // "602-555-0100" is at 16-28, the longer "602-555-01001" at
+    // 37-50. Only the complete span is rewritten.
+    const phoneConflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "phone",
+      kind: "phone",
+      values: [
+        {
+          displayValue: "602-555-0100",
+          displayValues: ["602-555-0100"],
+          normalized: 6025550100,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "602-555-0100", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "480-555-0199",
+          displayValues: ["480-555-0199"],
+          normalized: 4805550199,
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "480-555-0199", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => phoneConflict) });
+    harness.state.identityDoc = "## Contact\nCall 602-555-0100. Ticket 602-555-01001 is open.";
+    const result = await resolveConflict(BIZ, "conflict-1", "480-555-0199", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe(
+      "## Contact\nCall 480-555-0199. Ticket 602-555-01001 is open."
+    );
+  });
+
+  it("rewrites an address without corrupting a longer address that contains it as a prefix", async () => {
+    // Bugbot bRBp, the address form of the same split/join miss:
+    // "100 Main St" also rewrote inside "100 Main Street", yielding
+    // "200 Oak Avereet". Expected spans counted on the raw document:
+    // "100 Main St" is at 17-28, "100 Main Street" at 37-52. Only the
+    // complete span is rewritten.
+    const addressConflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "address",
+      kind: "address",
+      values: [
+        {
+          displayValue: "100 Main St",
+          displayValues: ["100 Main St"],
+          normalized: "100 main st",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "100 Main St", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "200 Oak Ave",
+          displayValues: ["200 Oak Ave"],
+          normalized: "200 oak ave",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "200 Oak Ave", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => addressConflict) });
+    harness.state.identityDoc = "## Contact\nMail: 100 Main St. Depot: 100 Main Street.";
+    const result = await resolveConflict(BIZ, "conflict-1", "200 Oak Ave", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe(
+      "## Contact\nMail: 200 Oak Ave. Depot: 100 Main Street."
+    );
   });
 
   it("rewrites a collapsed hours spelling in a memory fact's object value", async () => {
