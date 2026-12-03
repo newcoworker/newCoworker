@@ -1511,9 +1511,11 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     callDirection: "outbound" as const
   };
 
-  it("drops the missed-warm-handoff claim and uses the follow-up header", () => {
+  it("drops the missed-warm-handoff claim and uses the caps follow-up header", () => {
     const text = composeIntakeLeadSms(base);
-    expect(text).toContain("Amy Laidlaw Real Estate: AI follow-up call summary (AI intake).");
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Amy Laidlaw Real Estate");
     expect(text).not.toContain("missed the warm handoff");
     expect(text).not.toContain("New live-transfer lead");
   });
@@ -3644,8 +3646,10 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
 
   it("keeps the header, outcome, lead, and briefing while trimming the transcript middle", () => {
     const text = composeIntakeLeadSms(karenLike);
-    expect(text).toContain("BA Fitness: AI follow-up call summary (AI intake).");
-    expect(text).toContain("Outcome: reached voicemail, left the scripted message, and sent text.");
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: reached voicemail, left the scripted message, and sent text.");
+    expect(lines).toContain("BA Fitness");
     expect(text).toContain("Lead: Pat Example (+16025550102)");
     expect(text).toContain("Call briefing: Patient name: Pat Example.");
     expect(text).toContain("Transcript:");
@@ -3737,8 +3741,10 @@ describe("composeIntakeLeadSms: over-cap body with a transcript shrinks above th
     expect(briefingLine).toBeDefined();
     expect(briefingLine?.endsWith("...")).toBe(true);
     // The header, outcome and lead survive the trim intact.
-    expect(text).toContain("Acme: AI follow-up call summary (AI intake).");
-    expect(text).toContain("Outcome: spoke with the lead.");
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: spoke with the lead.");
+    expect(lines).toContain("Acme");
     expect(text).toContain("Lead: Pat Example (+16025550100)");
   });
 
@@ -3752,7 +3758,9 @@ describe("composeIntakeLeadSms: over-cap body with a transcript shrinks above th
       flowContextNote: `Briefing: ${"word ".repeat(600)}ENDMARKER`
     });
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
-    expect(text).toContain("Acme: AI follow-up call summary (AI intake).");
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Acme");
     // The tail slice cut the end of the briefing, which is the last line.
     expect(text).not.toContain("ENDMARKER");
     expect(text).toContain("Call briefing: Briefing: word word");
@@ -4310,7 +4318,10 @@ describe("composeIntakeLeadSms: trimming floors hold at their floors", () => {
     });
     expect(smsSegmentCount(gsm)).toBeLessThanOrEqual(10);
     expect(gsm.length).toBeGreaterThanOrEqual(160);
-    expect(gsm).toContain("Acme: AI follow-up call summary (AI intake).");
+    const lines = gsm.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: spoke with the lead.");
+    expect(lines).toContain("Acme");
     expect(gsm).not.toContain("ENDMARKER");
     const ucs2 = composeIntakeLeadSms({
       ...noTranscriptBase,
