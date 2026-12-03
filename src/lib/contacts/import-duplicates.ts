@@ -18,6 +18,7 @@
  */
 
 import { isEmailContactKey } from "../../../supabase/functions/_shared/contact_key";
+import { quoteFilterLiteral } from "@/lib/dashboard/keyset";
 import type { createSupabaseServiceClient } from "@/lib/supabase/server";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
@@ -128,10 +129,16 @@ export async function loadDuplicateReportRows(
     }
   };
   for (let page = 0; ; page++) {
+    // Quote the ISO value: PostgREST treats `.` and `:` as reserved in the
+    // .or() grammar, so an unquoted timestamp breaks the read (Bugbot
+    // round 4, Ewmo). Same helper the rest of the codebase uses in .or()
+    // filters (src/lib/dashboard/keyset).
     let query = db
       .from("contacts")
       .select("id, business_id, customer_e164, email, created_at, updated_at")
-      .or(`created_at.gte.${sinceIso},updated_at.gte.${sinceIso}`)
+      .or(
+        `created_at.gte.${quoteFilterLiteral(sinceIso)},updated_at.gte.${quoteFilterLiteral(sinceIso)}`
+      )
       .order("created_at", { ascending: true })
       .range(page * pageSize, page * pageSize + pageSize - 1);
     if (businessId) query = query.eq("business_id", businessId);

@@ -26,7 +26,8 @@
 --     owner_employee_id, birthday, sms_reply_mode, preferred_language,
 --     language_source, lead_source, never_auto_follow_up, do_not_contact,
 --     do_not_contact_at, do_not_contact_reason, do_not_contact_quote,
---     do_not_contact_source, do_not_contact_source_id, and
+--     do_not_contact_source, do_not_contact_source_id,
+--     marketing_unsubscribed_at, and
 --     imported_phone_mismatches for the remaining pending numbers). A key
 --     that is absent leaves the survivor's value alone; null means no
 --     carry at all, so existing callers are unaffected.
@@ -157,6 +158,8 @@ begin
            then p_carried->>'do_not_contact_source' else v_into.do_not_contact_source end,
          do_not_contact_source_id = case when p_carried ? 'do_not_contact_source_id'
            then p_carried->>'do_not_contact_source_id' else v_into.do_not_contact_source_id end,
+         marketing_unsubscribed_at = case when p_carried ? 'marketing_unsubscribed_at'
+           then (p_carried->>'marketing_unsubscribed_at')::timestamptz else v_into.marketing_unsubscribed_at end,
          imported_phone_mismatches = case when p_carried ? 'imported_phone_mismatches'
            then (select coalesce(array_agg(x), '{}'::text[]) from jsonb_array_elements_text(p_carried->'imported_phone_mismatches') x)
            else v_into.imported_phone_mismatches end,

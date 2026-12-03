@@ -79,6 +79,10 @@ type MismatchContact = {
   do_not_contact_quote: string | null;
   do_not_contact_source: string | null;
   do_not_contact_source_id: string | null;
+  // Marketing suppression stamp, carried with the DNC flags (Bugbot
+  // round 4, Ewm3): without it a contact who unsubscribed from campaigns
+  // is treated as subscribed again after Use this number.
+  marketing_unsubscribed_at: string | null;
 };
 
 export type PendingMismatchContact = {
@@ -118,7 +122,7 @@ async function loadMismatchContact(
         "tags,owner_employee_id,birthday,sms_reply_mode,preferred_language," +
         "language_source,lead_source,never_auto_follow_up,do_not_contact," +
         "do_not_contact_at,do_not_contact_reason,do_not_contact_quote," +
-        "do_not_contact_source,do_not_contact_source_id"
+        "do_not_contact_source,do_not_contact_source_id,marketing_unsubscribed_at"
     )
     .eq("business_id", businessId);
   const filter = contactAliasOrFilter(customerE164);
@@ -147,7 +151,8 @@ async function loadMismatchContact(
     do_not_contact_reason: asNullableString(row.do_not_contact_reason),
     do_not_contact_quote: asNullableString(row.do_not_contact_quote),
     do_not_contact_source: asNullableString(row.do_not_contact_source),
-    do_not_contact_source_id: asNullableString(row.do_not_contact_source_id)
+    do_not_contact_source_id: asNullableString(row.do_not_contact_source_id),
+    marketing_unsubscribed_at: asNullableString(row.marketing_unsubscribed_at)
   };
 }
 
@@ -232,6 +237,9 @@ function carriedFields(contact: MismatchContact): Record<string, unknown> {
   }
   if (contact.do_not_contact_source_id) {
     carried.do_not_contact_source_id = contact.do_not_contact_source_id;
+  }
+  if (contact.marketing_unsubscribed_at) {
+    carried.marketing_unsubscribed_at = contact.marketing_unsubscribed_at;
   }
   return carried;
 }
