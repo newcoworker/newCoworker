@@ -28,6 +28,9 @@ function stubLookups(opts: {
 
 const RETIRED_2104436 = { state: "retired", never_renew: true };
 
+/** A Hostinger sender, the only kind the gate may silence for. */
+const HOSTINGER_FROM = "no-reply@hostinger.com";
+
 describe("parseHostingerServerIds", () => {
   it("returns an empty list when no server ID is present", () => {
     expect(parseHostingerServerIds("Your KVM 2 plan has expired")).toEqual([]);
@@ -58,7 +61,26 @@ describe("parseHostingerServerIds", () => {
   it("ignores lookalikes with no digits or a different host", () => {
     expect(parseHostingerServerIds("srv.hstgr.cloud")).toEqual([]);
     expect(parseHostingerServerIds("srv123.example.com")).toEqual([]);
-    expect(parseHostingerServerIds("srv2104436.hstgr.cloud.evil.com")).toEqual([2104436]);
+    expect(parseHostingerServerIds("srv2104436.hstgr.cloud.evil.com")).toEqual([]);
+  });
+
+  it("rejects a longer host that only extends hstgr.cloud", () => {
+    expect(
+      parseHostingerServerIds("open https://srv9999999.hstgr.cloud.evil.com/login")
+    ).toEqual([]);
+  });
+
+  it("rejects a hostname with a letter prefix before srv", () => {
+    expect(parseHostingerServerIds("see xsrv123.hstgr.cloud in the footer")).toEqual([]);
+  });
+
+  it("still parses a real host in prose or a URL", () => {
+    expect(parseHostingerServerIds("open https://srv2104436.hstgr.cloud/")).toEqual([2104436]);
+    expect(parseHostingerServerIds("(srv2101058.hstgr.cloud)")).toEqual([2101058]);
+    expect(parseHostingerServerIds("Your srv2104436.hstgr.cloud. VPS is offline")).toEqual([
+      2104436
+    ]);
+    expect(parseHostingerServerIds("srv2104436.hstgr.cloud:8443")).toEqual([2104436]);
   });
 });
 
@@ -68,7 +90,8 @@ describe("shouldSilenceRetiredBoxMail", () => {
     const silenced = await shouldSilenceRetiredBoxMail(
       "Your VPS has expired today",
       "Your srv2104436.hstgr.cloud VPS is offline\nYour KVM 2 plan expired today.",
-      lookups
+      lookups,
+      HOSTINGER_FROM
     );
     expect(silenced).toBe(true);
   });
@@ -78,7 +101,8 @@ describe("shouldSilenceRetiredBoxMail", () => {
     const silenced = await shouldSilenceRetiredBoxMail(
       "KVM 2 plan has expired",
       "Your KVM 2 for srv2104436.hstgr.cloud plan expired 5 days ago.\nKVM 2 (srv2104436.hstgr.cloud)",
-      lookups
+      lookups,
+      HOSTINGER_FROM
     );
     expect(silenced).toBe(true);
   });
@@ -89,7 +113,8 @@ describe("shouldSilenceRetiredBoxMail", () => {
       await shouldSilenceRetiredBoxMail(
         "KVM 2 plan has expired",
         "Your KVM 2 for srv2101058.hstgr.cloud plan expired.",
-        lookups
+        lookups,
+        "no-reply@info.hostinger.com"
       )
     ).toBe(true);
   });
@@ -100,7 +125,8 @@ describe("shouldSilenceRetiredBoxMail", () => {
       await shouldSilenceRetiredBoxMail(
         "Your KVM 2 plan hasn't renewed",
         "Your KVM 2 for srv2071799.hstgr.cloud plan expired on November 17, 2026.",
-        lookups
+        lookups,
+        "no-reply@user.hostinger.com"
       )
     ).toBe(true);
   });
@@ -113,7 +139,8 @@ describe("shouldSilenceRetiredBoxMail", () => {
       await shouldSilenceRetiredBoxMail(
         "Your VPS has expired today",
         "Your srv2104436.hstgr.cloud VPS is offline",
-        lookups
+        lookups,
+        HOSTINGER_FROM
       )
     ).toBe(true);
   });
@@ -124,7 +151,8 @@ describe("shouldSilenceRetiredBoxMail", () => {
       await shouldSilenceRetiredBoxMail(
         "Your VPS has expired today",
         "Your srv9999999.hstgr.cloud VPS is offline",
-        lookups
+        lookups,
+        HOSTINGER_FROM
       )
     ).toBe(true);
   });
@@ -135,7 +163,8 @@ describe("shouldSilenceRetiredBoxMail", () => {
     const silenced = await shouldSilenceRetiredBoxMail(
       "Your invoice is ready",
       "Please log in to view your statement.",
-      { getVpsInventoryByVmId, listBusinessesByHostingerVpsId }
+      { getVpsInventoryByVmId, listBusinessesByHostingerVpsId },
+      HOSTINGER_FROM
     );
     expect(silenced).toBe(false);
     expect(getVpsInventoryByVmId).not.toHaveBeenCalled();
@@ -151,7 +180,8 @@ describe("shouldSilenceRetiredBoxMail", () => {
       await shouldSilenceRetiredBoxMail(
         "Your VPS renews soon",
         "Your srv2206540.hstgr.cloud VPS renews on Dec 27.",
-        lookups
+        lookups,
+        HOSTINGER_FROM
       )
     ).toBe(false);
   });
@@ -168,7 +198,8 @@ describe("shouldSilenceRetiredBoxMail", () => {
       await shouldSilenceRetiredBoxMail(
         "Your VPS has expired today",
         "srv2104436.hstgr.cloud is offline. srv2206540.hstgr.cloud renews soon.",
-        lookups
+        lookups,
+        HOSTINGER_FROM
       )
     ).toBe(false);
   });
@@ -181,7 +212,8 @@ describe("shouldSilenceRetiredBoxMail", () => {
       await shouldSilenceRetiredBoxMail(
         "Your VPS has expired today",
         "srv2104436.hstgr.cloud and srv2101058.hstgr.cloud are offline.",
-        lookups
+        lookups,
+        HOSTINGER_FROM
       )
     ).toBe(true);
   });
@@ -194,7 +226,8 @@ describe("shouldSilenceRetiredBoxMail", () => {
       await shouldSilenceRetiredBoxMail(
         "Your VPS has expired today",
         "Your srv2104436.hstgr.cloud VPS is offline",
-        lookups
+        lookups,
+        HOSTINGER_FROM
       )
     ).toBe(false);
   });
@@ -207,7 +240,8 @@ describe("shouldSilenceRetiredBoxMail", () => {
       await shouldSilenceRetiredBoxMail(
         "Your VPS has expired today",
         "Your srv2104436.hstgr.cloud VPS is offline",
-        lookups
+        lookups,
+        HOSTINGER_FROM
       )
     ).toBe(false);
   });
@@ -218,7 +252,8 @@ describe("shouldSilenceRetiredBoxMail", () => {
       await shouldSilenceRetiredBoxMail(
         "Your VPS has expired today",
         "Your srv2104436.hstgr.cloud VPS is offline",
-        lookups
+        lookups,
+        HOSTINGER_FROM
       )
     ).toBe(false);
   });
@@ -229,9 +264,131 @@ describe("shouldSilenceRetiredBoxMail", () => {
       await shouldSilenceRetiredBoxMail(
         "Your VPS has expired today",
         "Your srv2104436.hstgr.cloud VPS is offline",
-        lookups
+        lookups,
+        HOSTINGER_FROM
       )
     ).toBe(false);
+  });
+});
+
+describe("shouldSilenceRetiredBoxMail sender check", () => {
+  it("does not silence a retired-box expiry from a non-Hostinger sender", async () => {
+    const lookups = stubLookups({ inventory: { 2104436: RETIRED_2104436 } });
+    expect(
+      await shouldSilenceRetiredBoxMail(
+        "Your VPS has expired today",
+        "Your srv2104436.hstgr.cloud VPS is offline",
+        lookups,
+        "attacker@evil.com"
+      )
+    ).toBe(false);
+  });
+
+  it("does not silence a retired-box expiry from a lookalike domain", async () => {
+    const lookups = stubLookups({ inventory: { 2104436: RETIRED_2104436 } });
+    expect(
+      await shouldSilenceRetiredBoxMail(
+        "Your VPS has expired today",
+        "Your srv2104436.hstgr.cloud VPS is offline",
+        lookups,
+        "no-reply@nothostinger.com"
+      )
+    ).toBe(false);
+    expect(
+      await shouldSilenceRetiredBoxMail(
+        "Your VPS has expired today",
+        "Your srv2104436.hstgr.cloud VPS is offline",
+        lookups,
+        "no-reply@hostinger.com.evil.com"
+      )
+    ).toBe(false);
+  });
+
+  it("does not silence when the From is missing or empty", async () => {
+    const lookups = stubLookups({ inventory: { 2104436: RETIRED_2104436 } });
+    expect(
+      await shouldSilenceRetiredBoxMail(
+        "Your VPS has expired today",
+        "Your srv2104436.hstgr.cloud VPS is offline",
+        lookups,
+        undefined
+      )
+    ).toBe(false);
+    expect(
+      await shouldSilenceRetiredBoxMail(
+        "Your VPS has expired today",
+        "Your srv2104436.hstgr.cloud VPS is offline",
+        lookups,
+        ""
+      )
+    ).toBe(false);
+    expect(
+      await shouldSilenceRetiredBoxMail(
+        "Your VPS has expired today",
+        "Your srv2104436.hstgr.cloud VPS is offline",
+        lookups,
+        42
+      )
+    ).toBe(false);
+  });
+
+  it("still silences a retired-box expiry from a display-name Hostinger sender", async () => {
+    const lookups = stubLookups({ inventory: { 2104436: RETIRED_2104436 } });
+    expect(
+      await shouldSilenceRetiredBoxMail(
+        "Your VPS has expired today",
+        "Your srv2104436.hstgr.cloud VPS is offline",
+        lookups,
+        "Hostinger <no-reply@hostinger.com>"
+      )
+    ).toBe(true);
+  });
+
+  it("does not silence an untracked ID quoted by an outside sender", async () => {
+    const lookups = stubLookups({});
+    expect(
+      await shouldSilenceRetiredBoxMail(
+        "Your VPS has expired today",
+        "Your srv9999999.hstgr.cloud VPS is offline",
+        lookups,
+        "someone@example.com"
+      )
+    ).toBe(false);
+  });
+});
+
+describe("shouldSilenceRetiredBoxMail ID cap", () => {
+  it("leaves the classify result unchanged when a mail names more than 20 distinct IDs", async () => {
+    const getVpsInventoryByVmId = vi.fn(async (_vmId: number) => null);
+    const listBusinessesByHostingerVpsId = vi.fn(async (_vpsId: string) => []);
+    const ids = Array.from({ length: 21 }, (_, i) => `srv${2100000 + i}.hstgr.cloud`).join(
+      " "
+    );
+    expect(
+      await shouldSilenceRetiredBoxMail(
+        "Your VPS has expired today",
+        ids,
+        { getVpsInventoryByVmId, listBusinessesByHostingerVpsId },
+        HOSTINGER_FROM
+      )
+    ).toBe(false);
+    expect(getVpsInventoryByVmId).not.toHaveBeenCalled();
+    expect(listBusinessesByHostingerVpsId).not.toHaveBeenCalled();
+  });
+
+  it("still silences a mail naming exactly 20 distinct dead IDs", async () => {
+    const lookups = stubLookups({});
+    const ids = Array.from({ length: 20 }, (_, i) => `srv${2100000 + i}.hstgr.cloud`).join(
+      " "
+    );
+    expect(
+      await shouldSilenceRetiredBoxMail(
+        "Your VPS has expired today",
+        ids,
+        lookups,
+        HOSTINGER_FROM
+      )
+    ).toBe(true);
   });
 });
 
@@ -266,7 +423,12 @@ describe("retired-box gate reads newestText, not windowText", () => {
     const newestText = "Please send the invoice\nPlease send the invoice.";
     const body = resolveRetiredBoxGateText(newestText, windowText);
     expect(
-      await shouldSilenceRetiredBoxMail("Please send the invoice", body, lookups)
+      await shouldSilenceRetiredBoxMail(
+        "Please send the invoice",
+        body,
+        lookups,
+        HOSTINGER_FROM
+      )
     ).toBe(false);
   });
 
@@ -287,7 +449,12 @@ describe("retired-box gate reads newestText, not windowText", () => {
       "Your VPS has expired today\nYour srv2104436.hstgr.cloud VPS is offline.";
     const body = resolveRetiredBoxGateText(newestText, windowText);
     expect(
-      await shouldSilenceRetiredBoxMail("Your VPS has expired today", body, lookups)
+      await shouldSilenceRetiredBoxMail(
+        "Your VPS has expired today",
+        body,
+        lookups,
+        HOSTINGER_FROM
+      )
     ).toBe(true);
   });
 });
