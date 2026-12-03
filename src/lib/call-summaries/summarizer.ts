@@ -142,19 +142,56 @@ const OUTBOUND_MAILBOX_CALLBACK_CLAIM =
 /**
  * Short safe summary persisted when the guard trips: the business placed
  * the call, it reached voicemail, a message was left. No lead name is
- * invented; the row does not carry one.
+ * invented; the row does not carry one. When the row says no message was
+ * left (voicemail_left false or null), the sentence must not claim one,
+ * so the no-message variant drops the "and left a message" clause.
  */
 const OUTBOUND_VOICEMAIL_SUMMARY =
   "The business placed an outbound call that reached voicemail and left a message.";
+const OUTBOUND_VOICEMAIL_SUMMARY_NO_MESSAGE =
+  "The business placed an outbound call that reached voicemail.";
 
 /**
  * A turn that is just the beep sound, transcribed. A live person never
  * says "Beep." as a turn, so it is part of the recording, not the lead
  * speaking. "Beep" is deliberately not in MACHINE_PHRASES, so the
  * mailbox check catches it here instead of by the phrase list.
+ *
+ * Linear-time by construction: trim, split on whitespace, and require
+ * every piece to be "beep" with optional trailing "." or "!" only. The
+ * old nested-quantifier regex backtracked exponentially on a string of
+ * repeated " beep" (CodeQL js/redos #135), so it must never come back.
  */
 function isBeepTurn(content: string): boolean {
-  return /^(\s*beep\s*[.!]*)+$/i.test(content);
+  const pieces = content.trim().split(/\s+/);
+  return pieces.every((piece) => {
+    const lower = piece.toLowerCase();
+    return lower === "beep" || lower === "beep." || lower === "beep!";
+  });
+}
+
+/**
+ * Phrases a recorded greeting uses to continue after its opening line.
+ * STT splits a voicemail greeting into turns, so a greeting can arrive
+ * as "She left me a message." then "I'll call you right back." then
+ * "Beep." — none of those is the lead speaking. Used only for the
+ * mailbox flag (leadSpokeAfterRecording); deliberately not in
+ * MACHINE_PHRASES, so the per-turn labels are unchanged and a live
+ * person who happens to say one of these lines is still labeled Caller.
+ * Matched whole-turn only, after trimming, lowercasing, and stripping
+ * trailing sentence punctuation: a longer live line that merely contains
+ * one of these phrases is not a continuation.
+ */
+const GREETING_CONTINUATION_PHRASES = [
+  "she left me a message",
+  "i'll call you right back",
+  "i will call you right back",
+  "thank you for calling"
+];
+
+function isGreetingContinuation(content: string): boolean {
+  const normalized = content.trim().toLowerCase().replace(/[.!?]+$/, "");
+  return GREETING_CONTINUATION_PHRASES.includes(normalized);
 }
 
 export type CallSummaryFailureReason =
@@ -338,14 +375,18 @@ export async function summarizeCallTranscript(
   // The recording is the first machine-evidence turn: a machine phrase,
   // or the greeting itself when AMD or a left message says the call
   // reached a mailbox. A far-end turn after it that reads as a real
-  // person (neither a machine phrase nor a screener prompt) means the
-  // call is live, so neither the mailbox prompt addendum nor the persist
-  // guard runs. A bare beep turn is part of the recording, not the lead:
-  // a mailbox greeting can span several turns, and the beep is the
-  // recording's beep sound, never a person speaking. A carrier greeting
-  // with no later person still counts as a mailbox, even when AMD is
-  // missing. The per-turn labels are unchanged: a machine-phrase turn
-  // still reads "Voicemail greeting" even when a person speaks later.
+  // person (neither a machine phrase nor a screener prompt, nor a beep,
+  // nor a greeting continuation) means the call is live, so neither the
+  // mailbox prompt addendum nor the persist guard runs. A bare beep turn
+  // is part of the recording, not the lead: a mailbox greeting can span
+  // several turns, and the beep is the recording's beep sound, never a
+  // person speaking. A greeting continuation ("She left me a message.",
+  // "I'll call you right back.", "Thank you for calling.") is likewise
+  // the recording finishing its greeting, not the lead speaking. A
+  // carrier greeting with no later person still counts as a mailbox, even
+  // when AMD is missing. The per-turn labels are unchanged: a
+  // machine-phrase turn still reads "Voicemail greeting" even when a
+  // person speaks later.
   const firstMachineEvidenceIndex = (() => {
     const phraseIndex = turns.findIndex(
       (t) => t.role !== "assistant" && looksMachineGenerated(t.content)
@@ -361,7 +402,8 @@ export async function summarizeCallTranscript(
         i > firstMachineEvidenceIndex &&
         t.role !== "assistant" &&
         !looksMachineOrScreenerGenerated(t.content) &&
-        !isBeepTurn(t.content)
+        !isBeepTurn(t.content) &&
+        !isGreetingContinuation(t.content)
     );
   const isMailbox = (reachedMailbox || hasMachineTurn) && !leadSpokeAfterRecording;
   // The formatter takes the tightened mailbox flag, not the raw AMD flag:
@@ -489,13 +531,17 @@ export async function summarizeCallTranscript(
   // prompt: Deannda's outbound voicemail was summarized as her calling
   // back. On an outbound call that reached a mailbox, a summary claiming
   // the lead called back is impossible, so it never reaches the row;
-  // persist a short outbound-voicemail sentence instead. Live outbound
+  // persist a short outbound-voicemail sentence instead. The wording
+  // follows the row: when voicemail_left is false or null, no message
+  // was left, so the sentence must not claim one. Live outbound
   // talks are untouched: the guard only runs on outbound mailbox calls.
   const summary =
     direction === "outbound" &&
     isMailbox &&
     OUTBOUND_MAILBOX_CALLBACK_CLAIM.test(parsed.summary)
-      ? OUTBOUND_VOICEMAIL_SUMMARY
+      ? row.voicemail_left === true
+        ? OUTBOUND_VOICEMAIL_SUMMARY
+        : OUTBOUND_VOICEMAIL_SUMMARY_NO_MESSAGE
       : parsed.summary;
 
   const { error: writeErr } = await db
