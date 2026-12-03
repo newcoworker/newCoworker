@@ -232,7 +232,7 @@ const NOT_THE_RIGHT_PERSON_REDIRECT_CUES: RegExp[] = [
  * claim: the turn also says it is a wrong house, says "you've/you have
  * (got) (the|a) wrong" or "you called (the) wrong" with a wrong-number
  * noun after "wrong", or says nobody by that name is there. The noun
- * after "wrong" is a closed list (number|person|house|home|place|phone|
+ * after "wrong" is a closed list (number|house|home|place|phone|
  * address): the cues used to accept any word after wrong, so scheduling
  * phrases ("you called the wrong time", "you've got the wrong day")
  * and other non-number nouns ("wrong idea", "wrong guy") flagged a live
@@ -250,12 +250,19 @@ const NOT_THE_RIGHT_PERSON_REDIRECT_CUES: RegExp[] = [
  * house") does not count. The noun alternatives share no prefix that
  * lets one match the start of another ("house" vs "home" differ at the
  * third letter), and the group is not repeated, so there is no
- * backtracking blowup (see the whole-turn comment below).
+ * backtracking blowup (see the whole-turn comment below). "Person" is
+ * NOT in the list: un-negated "wrong person" already returns from the
+ * main WRONG_PHRASE loop when isWrongPersonClaim accepts it, so the
+ * co-claim arm only reaches "person" after that gate has rejected a
+ * redirect suffix ("to talk to", "to ask", "for that", "for this"), and
+ * combined with "not the right person" those rejected redirects still
+ * flagged. A co-claim match on "person" would only fire for a case the
+ * main gate already refused.
  */
 const NOT_THE_RIGHT_PERSON_WRONG_NUMBER_CLAIMS: RegExp[] = [
   /\bwrong house\b/g,
-  /\byou('ve| have) (got )?(the |a )?wrong (number|person|house|home|place|phone|address)\b/g,
-  /\byou called (the )?wrong (number|person|house|home|place|phone|address)\b/g,
+  /\byou('ve| have) (got )?(the |a )?wrong (number|house|home|place|phone|address)\b/g,
+  /\byou called (the )?wrong (number|house|home|place|phone|address)\b/g,
   /\b(no one|nobody) (here )?by that name\b/g
 ];
 
