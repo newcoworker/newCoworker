@@ -18,6 +18,7 @@ export function resolveNotificationCategory(kind: string): NotificationCategory 
     case "voice_capture":
     case "silent_inbound_call":
     case "link_click":
+    case "agreed_callback":
       return "leads";
     case "voice_team_notify":
     case "sms_team_notify":
