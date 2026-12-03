@@ -7,10 +7,14 @@
  * unit suite can cover them without a running stack; the job itself is the
  * integration test.
  *
- * STUB: the detection / guard / cookie functions below are placeholders.
- * They return the "safe" wrong answer on purpose so the fail-first tests in
- * tests/render-smoke.test.ts fail for the right reason. The real
- * implementation lands in the next commit.
+ * Cookie format (verified against @supabase/ssr 0.12.7, the version the app
+ * uses): the session cookie is named `sb-<project-ref>-auth-token` where the
+ * ref is the first label of the Supabase URL hostname, its value is
+ * `base64-` + base64url(JSON session), and values longer than 3180 encoded
+ * chars are split into numbered `key.0`, `key.1`, ... chunks on
+ * percent-escape boundaries. buildSsrSessionCookies reproduces that
+ * encoding exactly so the app reads the cookie back through its own
+ * createServerClient.
  */
 
 export type RenderSmokeRoute = {
@@ -65,18 +69,31 @@ export const RENDER_ERROR_MARKERS: string[] = [
 ];
 
 /** Markers from RENDER_ERROR_MARKERS present in `body`, in marker order. */
-export function findRenderErrorMarkers(_body: string): string[] {
-  return [];
+export function findRenderErrorMarkers(body: string): string[] {
+  return RENDER_ERROR_MARKERS.filter((marker) => body.includes(marker));
+}
+
+/** Loopback hostnames a local URL may use. */
+const LOCAL_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1"]);
+
+/** True only for a local URL: plain http on a loopback host. */
+function isLocalHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" && LOCAL_HOSTNAMES.has(parsed.hostname);
+  } catch {
+    return false;
+  }
 }
 
 /** True only for a local Supabase URL (http on loopback). Anything else is a refusal. */
-export function isLocalSupabaseUrl(_url: string): boolean {
-  return true;
+export function isLocalSupabaseUrl(url: string): boolean {
+  return isLocalHttpUrl(url);
 }
 
 /** True only for a local app URL (http on loopback). Anything else is a refusal. */
-export function isLocalAppUrl(_url: string): boolean {
-  return true;
+export function isLocalAppUrl(url: string): boolean {
+  return isLocalHttpUrl(url);
 }
 
 /** The session shape signInWithPassword returns (the part the cookie carries). */
@@ -94,8 +111,9 @@ export type SsrSession = {
  * `sb-<hostname first label>-auth-token`. For the local stack
  * (http://127.0.0.1:54321) that is `sb-127-auth-token`.
  */
-export function ssrStorageKey(_supabaseUrl: string): string {
-  return "";
+export function ssrStorageKey(supabaseUrl: string): string {
+  const hostname = new URL(supabaseUrl).hostname;
+  return `sb-${hostname.split(".")[0]}-auth-token`;
 }
 
 /**
@@ -104,26 +122,66 @@ export function ssrStorageKey(_supabaseUrl: string): string {
  * same way @supabase/ssr does (numbered `key.0`, `key.1`, ...).
  */
 export function buildSsrSessionCookies(
-  _session: SsrSession,
-  _supabaseUrl: string
+  session: SsrSession,
+  supabaseUrl: string
 ): Array<{ name: string; value: string }> {
-  return [];
+  const key = ssrStorageKey(supabaseUrl);
+  const value = `base64-${Buffer.from(JSON.stringify(session), "utf8").toString("base64url")}`;
+  return chunkCookieValue(key, value);
 }
 
 /**
  * Split a cookie value the @supabase/ssr way: URI-encode it, and if it is
  * longer than `maxChunkSize` (3180 by default) split it into numbered
  * chunks on percent-escape boundaries, each chunk holding the decoded piece.
+ * Mirrors @supabase/ssr's createChunks so the app's combineChunks reads
+ * the pieces back exactly.
  */
 export function chunkCookieValue(
-  _name: string,
-  _value: string,
-  _maxChunkSize = 3180
+  name: string,
+  value: string,
+  maxChunkSize = 3180
 ): Array<{ name: string; value: string }> {
-  return [];
+  const resolvedChunkSize = maxChunkSize;
+  let encodedValue = encodeURIComponent(value);
+  if (encodedValue.length <= resolvedChunkSize) {
+    return [{ name, value }];
+  }
+  const chunks: string[] = [];
+  while (encodedValue.length > 0) {
+    let encodedChunkHead = encodedValue.slice(0, resolvedChunkSize);
+    // Do not cut inside a %XX escape.
+    const lastEscapePos = encodedChunkHead.lastIndexOf("%");
+    if (lastEscapePos > resolvedChunkSize - 3) {
+      encodedChunkHead = encodedChunkHead.slice(0, lastEscapePos);
+    }
+    let valueHead = "";
+    // Do not split along a multi-byte UTF-8 boundary: keep trimming the
+    // last escape until the head decodes cleanly.
+    while (encodedChunkHead.length > 0) {
+      try {
+        valueHead = decodeURIComponent(encodedChunkHead);
+        break;
+      } catch (error) {
+        if (
+          error instanceof URIError &&
+          encodedChunkHead[encodedChunkHead.length - 3] === "%" &&
+          encodedChunkHead.length > 3
+        ) {
+          encodedChunkHead = encodedChunkHead.slice(0, encodedChunkHead.length - 3);
+        } else {
+          throw error;
+        }
+      }
+    }
+    chunks.push(valueHead);
+    encodedValue = encodedValue.slice(encodedChunkHead.length);
+  }
+  return chunks.map((chunkValue, i) => ({ name: `${name}.${i}`, value: chunkValue }));
 }
 
 /** Lines of a server log that report a render error ("Error: ..."). */
-export function findServerLogErrors(_log: string): string[] {
-  return [];
+export function findServerLogErrors(log: string): string[] {
+  if (!log) return [];
+  return log.split("\n").filter((line) => line.includes("Error:"));
 }

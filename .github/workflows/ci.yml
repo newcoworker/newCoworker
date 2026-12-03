@@ -333,6 +333,143 @@ jobs:
         if: failure()
         run: tail -200 /tmp/functions-serve.log || true
 
+  # Pre-merge render check (PR #2416, BRIEF G): build the app, start it
+  # against a local Supabase with seeded Starter / Standard / Enterprise
+  # businesses, sign in as each, and fetch every dashboard route, failing on
+  # any server render error. This is the check that would have caught the
+  # web-chat outage (#2412: a function passed to a client list component).
+  #
+  # NOT part of the merge gate yet: the check name is in EXCLUDED_CHECKS in
+  # .github/scripts/e2e-gate.sh until it has been green on 10 runs, then
+  # NCPO removes it from the exclusion list. It is a normal job (not in
+  # vercel-deploy's needs) so it runs and reports on every PR without
+  # blocking the merge.
+  #
+  # The heavy steps run only when the PR touches a path that can change a
+  # render (src/app, src/components, src/lib, messages, package files, the
+  # job itself, or the check script). On other PRs the job reports success
+  # without doing the heavy work: the steps no-op, the JOB is not skipped,
+  # so the e2e gate (which hard-fails a skipped check) stays green.
+  render-smoke:
+    name: Render Smoke (local Supabase)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # The paths step diffs against the PR base, which needs history.
+          fetch-depth: 0
+
+      - name: Determine whether a render can change
+        id: paths
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+            if git diff --name-only "$BASE...$HEAD" > /tmp/render-smoke-changed.txt 2>/tmp/render-smoke-diff.err; then
+              if grep -Eq '^(src/app/|src/components/|src/lib/|messages/|package\.json$|package-lock\.json$|\.github/workflows/ci\.yml$|scripts/ci/render-smoke)' /tmp/render-smoke-changed.txt; then
+                echo "run=true" >> "$GITHUB_OUTPUT"
+                echo "relevant paths changed:"
+                grep -E '^(src/app/|src/components/|src/lib/|messages/|package\.json$|package-lock\.json$|\.github/workflows/ci\.yml$|scripts/ci/render-smoke)' /tmp/render-smoke-changed.txt
+              else
+                echo "run=false" >> "$GITHUB_OUTPUT"
+                echo "no relevant paths changed; the render check is a no-op on this PR"
+              fi
+            else
+              echo "run=true" >> "$GITHUB_OUTPUT"
+              echo "could not diff against the PR base; running the check (fail open)"
+              cat /tmp/render-smoke-diff.err || true
+            fi
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "push to main: always run the check"
+          fi
+
+      - name: Setup Node.js
+        if: steps.paths.outputs.run == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        if: steps.paths.outputs.run == 'true'
+        run: npm ci
+
+      # Same pin as worker-integration: bump deliberately, not implicitly.
+      - name: Setup Supabase CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: supabase/setup-cli@v3
+        with:
+          version: 2.78.1
+
+      - name: Start local Supabase (applies all migrations)
+        if: steps.paths.outputs.run == 'true'
+        run: bash .github/scripts/supabase-start-retry.sh -x studio,imgproxy,mailpit,realtime,storage-api
+
+      - name: Resolve local Supabase keys
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          KEY=$(supabase status --output json | jq -r '.SERVICE_ROLE_KEY // .SECRET_KEY // empty')
+          if [ -z "$KEY" ] || [ "$KEY" = "null" ]; then
+            echo "::error::could not resolve the service key from supabase status; available keys:"
+            supabase status --output json | jq 'keys'
+            exit 1
+          fi
+          ANON=$(supabase status --output json | jq -r '.ANON_KEY // .anon_key // .PUBLISHABLE_KEY // empty')
+          if [ -z "$ANON" ] || [ "$ANON" = "null" ]; then
+            echo "::error::could not resolve the anon key from supabase status; available keys:"
+            supabase status --output json | jq 'keys'
+            exit 1
+          fi
+          # Local throwaway keys for a local throwaway stack; shared across
+          # the build / start / check steps below via the job environment.
+          {
+            echo "SUPABASE_URL=http://127.0.0.1:54321"
+            echo "SUPABASE_SERVICE_ROLE_KEY=$KEY"
+            echo "SUPABASE_ANON_KEY=$ANON"
+          } >> "$GITHUB_ENV"
+
+      - name: Build the app against the local stack
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          NODE_OPTIONS="--max-old-space-size=8192" \
+          NEXT_PUBLIC_SUPABASE_URL="$SUPABASE_URL" \
+          NEXT_PUBLIC_SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY" \
+          NEXT_PUBLIC_APP_URL="http://localhost:3000" \
+          npm run build
+
+      - name: Start the app
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          NEXT_PUBLIC_SUPABASE_URL="$SUPABASE_URL" \
+          NEXT_PUBLIC_SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY" \
+          SUPABASE_SERVICE_ROLE_KEY="$SUPABASE_SERVICE_ROLE_KEY" \
+          NEXT_PUBLIC_APP_URL="http://localhost:3000" \
+          npm start > /tmp/render-smoke-app.log 2>&1 &
+          # Ready when a public page answers 200 (retry ~60s).
+          for i in $(seq 1 30); do
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/pricing || true)
+            if [ "$CODE" = "200" ]; then echo "app ready"; exit 0; fi
+            sleep 2
+          done
+          echo "::error::app never came up"; tail -100 /tmp/render-smoke-app.log; exit 1
+
+      - name: Run render-smoke check
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          SUPABASE_URL="$SUPABASE_URL" \
+          SUPABASE_SERVICE_ROLE_KEY="$SUPABASE_SERVICE_ROLE_KEY" \
+          SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY" \
+          APP_URL="http://localhost:3000" \
+          RENDER_SMOKE_SERVER_LOG=/tmp/render-smoke-app.log \
+          npx tsx scripts/ci/render-smoke.ts
+
+      - name: Dump app log on failure
+        if: failure()
+        run: tail -200 /tmp/render-smoke-app.log || true
+
   # Catches Supabase migration problems at REVIEW time instead of at deploy
   # time on main: a duplicate version stamp against the live tip of main
   # (migration-stamp-guard.sh), then ledger drift. No `needs`: it starts the
