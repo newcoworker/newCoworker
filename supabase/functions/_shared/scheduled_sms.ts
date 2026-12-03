@@ -32,6 +32,10 @@ import { retrySmsReserveAfterAutoReload } from "./sms_cap_recovery.ts";
 import { smsTextUnits } from "./sms_text_units.ts";
 import { smsDestinationCountry, smsDestinationMultiplier } from "./sms_destination_rates.ts";
 import { isContactDoNotContact } from "./do_not_contact.ts";
+import {
+  isContactPhoneUnreachable,
+  PHONE_UNREACHABLE_SKIP_REASON
+} from "./phone_unreachable.ts";
 
 type Row = { data: unknown; error: { message: string } | null };
 
@@ -224,6 +228,23 @@ async function dispatchOne(
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return await fail(`do_not_contact_lookup:${message}`);
+    }
+
+    // Flagged unreachable after a wrong-person call (or a dead carrier
+    // number): the number does not reach the contact, so a scheduled text
+    // to it is canceled, never sent. Same posture as do-not-contact above
+    // it, and a lookup error fails closed the same way.
+    try {
+      if (await isContactPhoneUnreachable(supabase, row.business_id, row.to_e164)) {
+        await markRow(supabase, row.id, {
+          status: "canceled",
+          error: PHONE_UNREACHABLE_SKIP_REASON
+        });
+        return { id: row.id, status: "canceled", detail: PHONE_UNREACHABLE_SKIP_REASON };
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return await fail(`phone_unreachable_lookup:${message}`);
     }
 
     const { data: tsetData } = await supabase

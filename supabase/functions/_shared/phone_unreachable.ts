@@ -7,6 +7,7 @@
  * a minimal customer row so the next dial still sees the flag.
  */
 import { isDialableE164 } from "./do_not_contact.ts";
+import { CALL_REASON } from "./ai_flows/call_outcome_meta.ts";
 import {
   NUMBER_NOT_REACHABLE_PHRASE,
   TELNYX_UNREACHABLE_NUMBER_CODE
@@ -14,6 +15,9 @@ import {
 
 // deno-lint-ignore no-explicit-any
 export type PhoneUnreachableClient = any;
+
+/** Logged on a skipped call or SMS outreach step to a flagged number. */
+export const PHONE_UNREACHABLE_SKIP_REASON = "phone_unreachable";
 
 type DbError = { message: string; code?: string };
 type DbResult = { data: unknown; error: DbError | null };
@@ -109,6 +113,43 @@ export function numberNotReachableNotification(input: {
       to_e164: input.toE164,
       flow_id: input.flowId,
       telnyx_code: TELNYX_UNREACHABLE_NUMBER_CODE
+    }
+  };
+}
+
+/**
+ * Dashboard notice row for a wrong number: the AI reached a live person
+ * who is not the contact. The summary names the number (and the contact
+ * when known) and asks the owner for a correct one, because the flag alone
+ * only stops the retries; only the owner can fix the number.
+ */
+export function wrongNumberNotification(input: {
+  businessId: string;
+  toE164: string;
+  flowId: string;
+  id: string;
+  contactName?: string | null;
+}): Record<string, unknown> {
+  const who =
+    typeof input.contactName === "string" && input.contactName.trim()
+      ? ` for ${input.contactName.trim()}`
+      : "";
+  const summary =
+    `Wrong number${who} (${input.toE164}): the AI reached the wrong person. ` +
+    "Please update the contact with the correct number.";
+  return {
+    id: input.id,
+    business_id: input.businessId,
+    delivery_channel: "dashboard",
+    status: "sent",
+    kind: "wrong_number",
+    summary,
+    payload: {
+      summary,
+      to_e164: input.toE164,
+      flow_id: input.flowId,
+      reason: CALL_REASON.WRONG_NUMBER,
+      contact_name: typeof input.contactName === "string" ? input.contactName : null
     }
   };
 }

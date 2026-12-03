@@ -9,6 +9,9 @@ describe("resolveNotificationCategory", () => {
     expect(resolveNotificationCategory("voice_capture")).toBe("leads");
     expect(resolveNotificationCategory("silent_inbound_call")).toBe("leads");
     expect(resolveNotificationCategory("link_click")).toBe("leads");
+    // An agreed callback is a lead event: an owner who muted "leads"
+    // must not be paged for the owner alert (the to-do is still created).
+    expect(resolveNotificationCategory("agreed_callback")).toBe("leads");
   });
 
   it("maps team-notify kinds to team", () => {
@@ -27,6 +30,9 @@ describe("resolveNotificationCategory", () => {
     expect(resolveNotificationCategory("contact_email_bounce")).toBe("system");
     expect(resolveNotificationCategory("do_not_contact")).toBe("system");
     expect(resolveNotificationCategory("number_not_reachable")).toBe("system");
+    // A wrong number is the same kind of delivery fault: the owner has to
+    // fix the contact's number, and muting leads must not hide it.
+    expect(resolveNotificationCategory("wrong_number")).toBe("system");
     expect(resolveNotificationCategory("zoom_attendance_scope")).toBe("system");
     expect(resolveNotificationCategory("aiflow_queue_stuck")).toBe("system");
     expect(resolveNotificationCategory("aiflow_calendar_precheck_burst")).toBe("system");

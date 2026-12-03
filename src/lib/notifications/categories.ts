@@ -18,6 +18,7 @@ export function resolveNotificationCategory(kind: string): NotificationCategory 
     case "voice_capture":
     case "silent_inbound_call":
     case "link_click":
+    case "agreed_callback":
       return "leads";
     case "voice_team_notify":
     case "sms_team_notify":
@@ -36,6 +37,9 @@ export function resolveNotificationCategory(kind: string): NotificationCategory 
     // A carrier-dead number is the tenant's to act on (call another way,
     // fix the lead). Muting leads must not hide it.
     case "number_not_reachable":
+    // A wrong number is the same kind of delivery fault: the owner has to
+    // fix the contact's number. Muting leads must not hide it.
+    case "wrong_number":
     case ZOOM_ATTENDANCE_SCOPE_KIND:
     // A stuck automation queue and a burst of calendar precheck failures
     // are operational faults. Muting leads must not hide them.

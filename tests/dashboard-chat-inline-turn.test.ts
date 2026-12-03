@@ -41,6 +41,8 @@ import {
   runInlineChatTurn,
   type InlineTurnAttachment
 } from "@/lib/dashboard-chat/inline-turn";
+import { ownerMessageAsksToBookOrConfirmSlot } from "@/lib/dashboard-chat/booking-ask";
+import { describeAiFlowDraft } from "@/lib/dashboard-chat/draft-summary";
 import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 import { DASHBOARD_CHAT_TURN_BUDGET_MS } from "@/lib/dashboard-chat/inline-background";
@@ -490,7 +492,8 @@ describe("runInlineChatTurn, creation tools", () => {
     const res = await runInlineChatTurn(baseArgs(), { chatStep, compileFlow });
     expect(res).toEqual({
       ok: true,
-      content: "Drafted! Open it in the builder.",
+      content:
+        "Drafted! Open it in the builder.\n\nTrigger: Manual only (Run now button).\nSteps:\n1. Notify the owner: \"hi\"",
       drafts: [{ kind: "aiflow", definition: VALID_DEFINITION, warnings: ["check step 2"] }]
     });
     expect(compileFlow).toHaveBeenCalledWith({ businessId: BIZ, description: "text every new lead" });
@@ -500,6 +503,43 @@ describe("runInlineChatTurn, creation tools", () => {
     expect(secondContents[2].parts[0]).toMatchObject({
       functionResponse: { name: "create_aiflow" }
     });
+  });
+
+  it("create_aiflow: appends the draft summary once when the model wrap-up is non-empty", async () => {
+    const compileFlow = vi.fn(async () => ({
+      ok: true as const,
+      definition: VALID_DEFINITION,
+      warnings: [] as string[]
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("create_aiflow", { description: "text every new lead" }))
+      .mockResolvedValueOnce(textStep("Drafted! Open it in the builder."));
+    const res = await runInlineChatTurn(baseArgs(), { chatStep, compileFlow });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toContain("Drafted! Open it in the builder.");
+    expect(res.content).toContain("Trigger: Manual only (Run now button).");
+    expect(res.content).toContain('1. Notify the owner: "hi"');
+    expect(res.content.match(/Trigger: Manual only/g)).toHaveLength(1);
+  });
+
+  it("create_aiflow: does not repeat the summary when the model already stated it", async () => {
+    const compileFlow = vi.fn(async () => ({
+      ok: true as const,
+      definition: VALID_DEFINITION,
+      warnings: [] as string[]
+    }));
+    const summary = describeAiFlowDraft(VALID_DEFINITION);
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("create_aiflow", { description: "text every new lead" }))
+      .mockResolvedValueOnce(textStep(`Drafted! Here it is:\n\n${summary}`));
+    const res = await runInlineChatTurn(baseArgs(), { chatStep, compileFlow });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(`Drafted! Here it is:\n\n${summary}`);
+    expect(res.content.match(/Trigger: Manual only/g)).toHaveLength(1);
   });
 
   it("create_aiflow: surfaces a compile failure into the tool response", async () => {
@@ -2885,5 +2925,177 @@ describe("owner schedule pastes skip the customer availability guard", () => {
     expect(res.ok).toBe(true);
     if (!res.ok) return;
     expect(res.content).toBe(REPORT);
+  });
+});
+
+describe("owner booking-check gate: only booking asks run the availability guard (BA Fitness, Nov 21)", () => {
+  const DRAFT_REPLY =
+    "The flow is confirmed: it sends a text to the lead at 9:00 AM and an email at 5:00 PM. " +
+    "The trigger is a new lead, then it waits 2 hours.";
+
+  it("Brett's draft-explanation turn passes through unguarded", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep(DRAFT_REPLY));
+    const res = await runInlineChatTurn(
+      baseArgs({
+        userMessage:
+          "[Dashboard] I have no idea what the draft says or when it sends, just tell me the flow of it"
+      }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(DRAFT_REPLY);
+  });
+
+  it("a real 'book Pat at 3 PM' still runs the guard", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
+      textStep("Pat is booked for 3pm.")
+    );
+    const res = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] book Pat at 3 PM" }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).not.toContain("Pat is booked for 3pm");
+    expect(res.content).toContain("booking page");
+  });
+
+  it("a draft fallback reply lists the trigger, each step, and the send times", async () => {
+    const definition = parseAiFlowDefinition({
+      version: 1,
+      trigger: {
+        channel: "schedule",
+        time: "09:00",
+        timezone: "America/Phoenix",
+        daysOfWeek: [1, 2, 3, 4, 5]
+      },
+      steps: [
+        { id: "s1", type: "send_sms", to: "+14805551234", body: "Hi, this is BA Fitness." },
+        { id: "s2", type: "sleep", minutes: 120 },
+        {
+          id: "s3",
+          type: "send_email",
+          to: "lead@example.com",
+          subject: "Your intro",
+          body: "Come in for a tour."
+        }
+      ]
+    });
+    const compileFlow = vi.fn(async () => ({
+      ok: true as const,
+      definition,
+      warnings: [] as string[]
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("create_aiflow", { description: "text every new lead at 9am" }))
+      .mockResolvedValueOnce(textStep(""))
+      .mockResolvedValueOnce(textStep(""));
+    const res = await runInlineChatTurn(
+      baseArgs({
+        userMessage: "[Dashboard] Create a flow that texts every new lead at 9am and emails them later"
+      }),
+      { chatStep, compileFlow }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toContain("9:00 AM");
+    expect(res.content).toContain("America/Phoenix");
+    expect(res.content).toContain("Send a text");
+    expect(res.content).toContain("Wait 120 minutes");
+    expect(res.content).toContain("Send an email");
+    expect(res.content).not.toContain(
+      "Done, I've prepared a draft for you. Open it from the card below to review and save."
+    );
+  });
+});
+
+describe("ownerMessageAsksToBookOrConfirmSlot", () => {
+  it.each([
+    ["book Pat at 3 PM", true],
+    ["schedule her for tomorrow at 10am", true],
+    ["confirm the appointment with the client at noon", true],
+    ["is 2pm free for him", true],
+    ["that works, book them at 4:30", true],
+    ["3pm works for the lead", true],
+    ["reschedule Dr. Smith to 11:00", true],
+    ["is the customer available at midnight", true],
+    ["book at 3 PM", false],
+    ["book Pat", false],
+    ["what time does the flow send", false],
+    ["I have no idea what the draft says or when it sends", false],
+    ["book Monday at 3 PM", false],
+    ["schedule January at 3 PM", false]
+  ])("%s -> %s", (message, expected) => {
+    expect(ownerMessageAsksToBookOrConfirmSlot(message)).toBe(expected);
+  });
+});
+
+describe("runInlineChatTurn, flow draft summaries survive the availability guard (brief 21)", () => {
+  // The summary carries a 9:00 AM send time (schedule trigger) and a
+  // "booked" goal line, exactly the clocks and wording the guard reads
+  // as a slot claim when they sit in the reply it guards.
+  const SUMMARY_DEFINITION = parseAiFlowDefinition({
+    version: 1,
+    trigger: {
+      channel: "schedule",
+      time: "09:00",
+      timezone: "America/Phoenix",
+      daysOfWeek: [1, 2, 3, 4, 5]
+    },
+    steps: [{ id: "s1", type: "goal", label: "Booked", events: [{ kind: "appointment_booked" }] }]
+  });
+
+  function draftTurn(wrapUp: string) {
+    const compileFlow = vi.fn(async () => ({
+      ok: true as const,
+      definition: SUMMARY_DEFINITION,
+      warnings: [] as string[]
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("create_aiflow", { description: "follow up after booking" }))
+      .mockResolvedValueOnce(textStep(wrapUp));
+    return runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] book Sam at 2pm and set up a follow-up flow" }),
+      { chatStep, compileFlow }
+    );
+  }
+
+  it("keeps the full draft summary when the guard rewrites the model text", async () => {
+    const summary = describeAiFlowDraft(SUMMARY_DEFINITION);
+    expect(summary).toContain("9:00 AM");
+    expect(summary).toContain("booked");
+    const res = await draftTurn("Sam is booked for 2pm.");
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    // The guard rewrote the model text (the slot claim is unverified).
+    expect(res.content).not.toContain("Sam is booked for 2pm");
+    expect(res.content).toContain("booking page");
+    // The deterministic summary survives the rewrite, in full.
+    expect(res.content).toContain(summary);
+  });
+
+  it("a guard rewrite yields guard text plus the summary, once", async () => {
+    const summary = describeAiFlowDraft(SUMMARY_DEFINITION);
+    const res = await draftTurn("Sam is booked for 2pm.");
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toContain("booking page");
+    expect(res.content).toContain(summary);
+    expect(res.content.split(summary).length - 1).toBe(1);
+  });
+
+  it("no draft: a guard rewrite behaves exactly as before", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep("Sam is booked for 2pm."));
+    const res = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] book Sam at 2pm" }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).not.toContain("Sam is booked for 2pm");
+    expect(res.content).toContain("booking page");
   });
 });

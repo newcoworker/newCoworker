@@ -34,6 +34,7 @@ import {
   VAULT_SYNC_STDIN_WRAPPER,
   type VaultSyncDeps
 } from "@/lib/vps/sync-vault";
+import { BRAND_POLICY_GUARD_LINE } from "@/lib/brand-sections";
 import { logger } from "@/lib/logger";
 import type { KnowledgeConflictRow } from "@/lib/knowledge-contradictions/store";
 
@@ -273,6 +274,102 @@ describe("buildAgentInstructions", () => {
   it("seeds the same precedence line from deploy-client.sh", () => {
     const bash = readFileSync("vps/scripts/deploy-client.sh", "utf8");
     expect(bash).toContain(KNOWLEDGE_WINS_LINE);
+  });
+});
+
+describe("buildAgentInstructions brand-scoped knowledge", () => {
+  // KYP Ads tenant (056034a7) serves two businesses: KYP Ads and Vantage
+  // Flow Media (VFM). The VFM facts live in a marker-delimited section of
+  // identity_md (apply-vfm-brand.ts / vfm-brand-content.ts). Nov 26, 2026
+  // a KYP lead (Proudly Pools) asking about a one-week trial heard VFM's
+  // "no long-term contracts" wording because the prompt assembly injected
+  // the VFM section into every conversation. These tests pin the fix:
+  // a section marked for a named brand is only injected into a
+  // conversation attributed to that brand; unknown brand withholds.
+  const KYP_VFM_CONFIG = {
+    business_id: BIZ,
+    soul_md: [
+      "You are the owner's assistant: warm, concise, helpful.",
+      "<!-- vfm-brand:soul:start -->",
+      "## Serving two businesses",
+      "",
+      "You help with BOTH of the owner's businesses: KYP Ads and Vantage Flow Media.",
+      "Do NOT ask which business a contact means. Never mention the other business to a lead.",
+      "<!-- vfm-brand:soul:end -->"
+    ].join("\n"),
+    identity_md: [
+      "Business Name: KYP Ads",
+      "We run Meta ads for home service businesses.",
+      "",
+      "<!-- vfm-brand:identity:start -->",
+      "## Second business: Vantage Flow Media",
+      "",
+      "This account serves TWO businesses. Alongside KYP Ads, the owner also runs",
+      "Vantage Flow Media (VFM), a paid-advertising agency that builds and manages",
+      "Facebook and Instagram ad campaigns for local businesses on a",
+      "month-to-month basis with no long-term contracts.",
+      "<!-- vfm-brand:identity:end -->"
+    ].join("\n"),
+    memory_md: "",
+    website_md: "",
+    profile_md: ""
+  };
+
+  it("a KYP lead never gets the VFM contract wording (the Nov 26 leak)", () => {
+    const out = buildAgentInstructions(KYP_VFM_CONFIG, "", { brand: "KYP Ads" });
+    expect(out).toContain("Business Name: KYP Ads");
+    expect(out).toContain("We run Meta ads for home service businesses.");
+    expect(out).not.toContain("no long-term contracts");
+    expect(out).not.toContain("month-to-month");
+    expect(out).not.toContain("Second business: Vantage Flow Media");
+    expect(out).not.toContain("paid-advertising agency that builds and manages");
+    // The shared two-business soul rule is kept (it is behavior, not VFM
+    // policy facts), so it still names Vantage Flow Media and carries the
+    // vfm-brand markers; the VFM policy section above is what must be gone.
+  });
+
+  it("a VFM lead still gets the VFM contract wording", () => {
+    const out = buildAgentInstructions(KYP_VFM_CONFIG, "", { brand: "Vantage Flow Media" });
+    expect(out).toContain("month-to-month basis with no long-term contracts");
+    expect(out).toContain("Vantage Flow Media");
+  });
+
+  it("matches the brand case-insensitively", () => {
+    const out = buildAgentInstructions(KYP_VFM_CONFIG, "", { brand: "vantage flow media" });
+    expect(out).toContain("month-to-month basis with no long-term contracts");
+  });
+
+  it("an unknown brand withholds the VFM facts and hands to the owner", () => {
+    const out = buildAgentInstructions(KYP_VFM_CONFIG, "");
+    expect(out).toContain("Business Name: KYP Ads");
+    expect(out).not.toContain("no long-term contracts");
+    expect(out).not.toContain("month-to-month");
+    expect(out).not.toContain("Second business: Vantage Flow Media");
+    expect(out).toContain(BRAND_POLICY_GUARD_LINE);
+  });
+
+  it("an explicit null brand is the same as unknown", () => {
+    const out = buildAgentInstructions(KYP_VFM_CONFIG, "", { brand: null });
+    expect(out).not.toContain("no long-term contracts");
+    expect(out).toContain(BRAND_POLICY_GUARD_LINE);
+  });
+
+  it("the shared two-business soul rule is kept for every brand (it is behavior, not VFM policy facts)", () => {
+    const kyp = buildAgentInstructions(KYP_VFM_CONFIG, "", { brand: "KYP Ads" });
+    const unknown = buildAgentInstructions(KYP_VFM_CONFIG, "");
+    expect(kyp).toContain("Do NOT ask which business a contact means");
+    expect(unknown).toContain("Do NOT ask which business a contact means");
+  });
+
+  it("a config with no brand sections is unchanged by the brand option (backward compatible)", () => {
+    const base = buildAgentInstructions(FULL_CONFIG);
+    expect(buildAgentInstructions(FULL_CONFIG, "", { brand: "KYP Ads" })).toBe(base);
+    expect(buildAgentInstructions(FULL_CONFIG, "", { brand: null })).toBe(base);
+    expect(buildAgentInstructions(FULL_CONFIG)).toBe(base);
+  });
+
+  it("the guard line never tells the AI to ask which business (owner standing rule)", () => {
+    expect(BRAND_POLICY_GUARD_LINE).not.toMatch(/ask which business/i);
   });
 });
 
