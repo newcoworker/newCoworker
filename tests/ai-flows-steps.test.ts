@@ -4140,6 +4140,45 @@ describe("planStep: place_ai_call callWindow resolves the recipient zone", () =>
   });
 });
 
+describe("planStep: place_ai_call callWindow windows list is preserved and zoned", () => {
+  // The list is the allowed set; the legacy pair rides along untouched
+  // (first touch reads it) and the contact zone still wins.
+  const base = {
+    id: "call",
+    type: "place_ai_call",
+    toVar: "lead_phone",
+    personaTemplate: "Hi",
+    callWindow: {
+      timezone: "recipient",
+      start: "08:30",
+      end: "20:00",
+      windows: [
+        { start: "17:00", end: "20:00", daysOfWeek: [1, 2, 3, 4, 5] },
+        { start: "10:00", end: "18:00", daysOfWeek: [0, 6] }
+      ]
+    }
+  } as FlowStep;
+  const plannedWindow = (r: ReturnType<typeof planStep>) =>
+    r.ok && r.action.kind === "place_ai_call" ? r.action.callWindow : undefined;
+
+  it("passes the list through and stamps the contact zone (contact wins)", () => {
+    const r = planStep(base, {
+      vars: { lead_phone: "+16025550100" },
+      contactTimezone: "America/Chicago",
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    const w = plannedWindow(r);
+    expect(w?.timezone).toBe("America/Chicago");
+    expect(w?.windows).toEqual([
+      { start: "17:00", end: "20:00", daysOfWeek: [1, 2, 3, 4, 5] },
+      { start: "10:00", end: "18:00", daysOfWeek: [0, 6] }
+    ]);
+    expect(w?.start).toBe("08:30");
+    expect(w?.end).toBe("20:00");
+  });
+});
+
 describe("planStep: sleep untilTime resolves the recipient zone", () => {
   const base = { id: "z2", type: "sleep", untilTime: "08:30", timezone: "recipient" } as FlowStep;
   const sleepZone = (r: ReturnType<typeof planStep>): string | undefined =>
