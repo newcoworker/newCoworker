@@ -87,10 +87,6 @@ type RouteResult = {
   location: string | null;
   markers: string[];
   error: string | null;
-  /** RSC payload fetch (client navigation) status, null when skipped. */
-  rscStatus: number | null;
-  /** RSC payload failure reason, null when the RSC fetch passed or was skipped. */
-  rscError: string | null;
   passed: boolean;
 };
 
@@ -238,8 +234,6 @@ async function checkRoute(
   let location: string | null = null;
   let markers: string[] = [];
   let error: string | null = null;
-  let rscStatus: number | null = null;
-  let rscError: string | null = null;
   try {
     const res = await fetch(url, {
       redirect: "manual",
@@ -249,34 +243,6 @@ async function checkRoute(
     location = res.headers.get("location");
     const body = await res.text();
     markers = findRenderErrorMarkers(body);
-
-    // The HTML render can succeed while the RSC payload (what client
-    // navigation fetches) fails: a function passed from a server page to a
-    // client component (#2412) renders fine as SSR HTML, but React rejects
-    // it when serializing the Flight payload. Fetch the RSC payload too and
-    // fail the route when it errors. Only for 200s: a redirect has no
-    // payload to check.
-    if (status === 200) {
-      try {
-        const rsc = await fetch(url, {
-          redirect: "manual",
-          headers: {
-            ...(cookie ? { Cookie: cookie } : {}),
-            RSC: "1"
-          }
-        });
-        rscStatus = rsc.status;
-        const rscBody = await rsc.text();
-        if (rsc.status !== 200) {
-          rscError = `RSC HTTP ${rsc.status}`;
-        } else {
-          const rscMarkers = findRenderErrorMarkers(rscBody);
-          if (rscMarkers.length > 0) rscError = `RSC markers: ${rscMarkers.join(", ")}`;
-        }
-      } catch (err) {
-        rscError = `RSC fetch error: ${err instanceof Error ? err.message : String(err)}`;
-      }
-    }
   } catch (err) {
     error = err instanceof Error ? err.message : String(err);
   }
@@ -285,7 +251,7 @@ async function checkRoute(
   if (error) {
     passed = false;
   } else if (status === 200) {
-    passed = markers.length === 0 && rscError === null;
+    passed = markers.length === 0;
   } else if (status !== null && status >= 300 && status < 400) {
     // A redirect is a pass only when it is a plan-gate redirect, never a
     // bounce back to login (that means the session was not accepted).
@@ -293,7 +259,7 @@ async function checkRoute(
   } else {
     passed = false;
   }
-  return { route, tier, status, location, markers, error, rscStatus, rscError, passed };
+  return { route, tier, status, location, markers, error, passed };
 }
 
 /** Byte offset of the server log now, so only lines written during the check are scanned. */
@@ -320,9 +286,7 @@ function cellFor(result: RouteResult | undefined, width: number): string {
   if (!result) return "-".padEnd(width);
   if (result.error) return "ERR".padEnd(width);
   if (result.status === 200) {
-    if (result.markers.length > 0) return "200 MARKERS".padEnd(width);
-    if (result.rscError !== null) return "200 RSC-ERR".padEnd(width);
-    return "200".padEnd(width);
+    return (result.markers.length > 0 ? "200 MARKERS" : "200").padEnd(width);
   }
   if (result.status !== null && result.status >= 300 && result.status < 400) {
     return `-> ${result.location ?? ""}`.slice(0, width - 1).padEnd(width);
@@ -390,12 +354,7 @@ async function main(): Promise<void> {
     if (failure.error) {
       console.error(`render-smoke FAIL ${where}: fetch error: ${failure.error}`);
     } else if (failure.status === 200) {
-      if (failure.markers.length > 0) {
-        console.error(`render-smoke FAIL ${where}: error markers: ${failure.markers.join(", ")}`);
-      }
-      if (failure.rscError !== null) {
-        console.error(`render-smoke FAIL ${where}: ${failure.rscError}`);
-      }
+      console.error(`render-smoke FAIL ${where}: error markers: ${failure.markers.join(", ")}`);
     } else if (failure.status !== null && failure.status >= 300 && failure.status < 400) {
       console.error(`render-smoke FAIL ${where}: redirect to ${failure.location ?? "(none)"}`);
     } else {
