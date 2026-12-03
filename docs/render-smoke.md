@@ -52,11 +52,14 @@ Unit tests for the helpers live in `tests/render-smoke.test.ts`:
   ("passed directly to Client Components", #2412): the HTML render
   succeeds (SSR calls the function fine), so no error boundary appears in
   the visible HTML; the rejection surfaces in the RSC payload embedded in
-  the page, which the check scans as part of the body. The check also
-  fetches every 200 route a second time as an RSC payload (header
-  `RSC: 1`, the client-navigation path) and fails the route when that
-  payload errors or carries the rejection, because that is the request
-  shape that surfaces the serialization failure.
+  the page, which the check scans as part of the body. Known limitation:
+  the #2412 bug class (a function passed from a server page to a client
+  component) is a client hydration error with no server-side signal in a
+  plain HTML fetch, so this check passes on the broken commit 4d3df5b9^.
+  Catching that class needs a browser-based hydration check; see the PR
+  body for the proof runs. A bare `RSC: 1` fetch was tried and reverted:
+  the app redirects every such request (HTTP 307), so it cannot be used
+  as a payload probe without the full router-state headers.
 - The app server log is scanned for "Error:" lines written while the
   check ran.
 
