@@ -1500,7 +1500,10 @@ async function rewriteMemoryFactLocation(
   // excerpt lives only in source_text keeps its object value
   // ("Premium") and only rewrites source_text. A field that does not
   // hold the excerpt keeps its text, except an empty object value,
-  // which takes the confirmed value as before.
+  // which takes the confirmed value as before. The same holds for
+  // source_text: an unrelated sentence that never held the excerpt
+  // is kept, and only an empty source text takes the canned
+  // "Owner-confirmed value" line (Bugbot XOJQ).
   // Round 39: find and replace through collapsedExcerptSpans, the same
   // way the identity and flow paths do, and splice to the raw span
   // end, not the excerpt length. The stored excerpt is collapsed, so
@@ -1533,9 +1536,14 @@ async function rewriteMemoryFactLocation(
       kind,
       hoursContexts?.source
     ) ??
-    (holdsCollapsedExcerpt(sourceText, location.excerpt)
-      ? sourceText
-      : `Owner-confirmed value: ${confirmedValue}`);
+    // Bugbot XOJQ: a source text that does not hold the stale
+    // excerpt keeps its sentence. The canned "Owner-confirmed
+    // value" line is only for an empty source text, which has no
+    // sentence to preserve; stamping it over an unrelated sentence
+    // discards the original source.
+    (sourceText === ""
+      ? `Owner-confirmed value: ${confirmedValue}`
+      : sourceText);
   if (
     holdsStaleExcerptAfterRewrite(
       newObjectValue,
