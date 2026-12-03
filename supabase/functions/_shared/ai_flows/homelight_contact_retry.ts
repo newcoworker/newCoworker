@@ -577,7 +577,9 @@ export type HomeLightLateDetailsSendDecision =
  * slot instead of dropping the send: the sent stamp stays unset, so the
  * send happens once the run resumes inside the window. No window means
  * no restriction, send now. A corrupt window fails open, so it never
- * strands a run.
+ * strands a run. An unresolvable zone fails open too, same as a missing
+ * window: parking on the fail-closed retry would wake every hour and park
+ * again, which is the stranding this hook exists to prevent.
  */
 export function decideHomeLightLateDetailsSend(
   nowMs: number,
@@ -588,6 +590,7 @@ export function decideHomeLightLateDetailsSend(
   if (!timeWindow) return { kind: "send" };
   const decision = timeWindowDecision(nowMs, timeWindow);
   if (decision.allowed) return { kind: "send" };
+  if (decision.unresolvedZone) return { kind: "send" };
   return { kind: "park", resumeAtMs: decision.resumeAtMs };
 }
 

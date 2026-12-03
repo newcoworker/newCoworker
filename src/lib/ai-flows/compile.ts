@@ -213,7 +213,7 @@ export const FLOW_COMPILE_SYSTEM_PROMPT = [
   "falls back to the owner). Mutually exclusive with",
   "agentName/agentRef/agentNames/broadcastAll. An optional offerWindow",
   "extends overnight offer deadlines to quietEnd + graceMinutes. Optional",
-  '"locationId":"<uuid of a business_locations row>" pins the offer to that clinic or office: its time zone sits between the contact and the business when the offerWindow resolves. Optional',
+  '"locationId":"<uuid of a business_locations row>" pins the offer to that clinic or office: the offer window resolves on the staff clock, the team member first, then the location, then the business. Optional',
   '"preferContactOwner":true offers a repeat lead to the teammate who already',
   "owns that contact (from an earlier claim or manual assignment) before the",
   "normal rotation. Use it when the owner says leads should go back to",
