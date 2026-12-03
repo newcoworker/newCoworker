@@ -125,6 +125,62 @@ describe("send_sms with the MCP text quiet toggle ON", () => {
     expect(sendTelnyxSmsMock).not.toHaveBeenCalled();
   });
 
+  it("upserts the recipient contact on the schedule path", async () => {
+    gateMocks.decide.mockResolvedValue({
+      action: "schedule",
+      timeZone: "America/New_York",
+      sendAtIso: "2026-11-23T14:00:00.000Z",
+      sendAtLocal: "Monday, November 23, 2026 at 9:00 AM EST"
+    });
+    const out = await runTool(
+      sendSmsTool,
+      { to: "+15550001111", text: "Good morning!", contact_name: "Jia Hao He" },
+      AUTH
+    );
+    expect(out).toEqual({
+      sent: false,
+      to: "+15550001111",
+      message_id: null,
+      channel: "sms",
+      scheduled: true,
+      send_at: "2026-11-23T14:00:00.000Z",
+      send_at_local: "Monday, November 23, 2026 at 9:00 AM EST",
+      detail:
+        "Held for quiet hours: outside 9:00 AM to 8:00 PM lead local, so " +
+        "this text is queued for Monday, November 23, 2026 at 9:00 AM EST instead of going out now."
+    });
+    // The sweep does not upsert, so the schedule path must: otherwise the
+    // number can still have no contact row after the held text goes out.
+    expect(recordInteractionMock).toHaveBeenCalledWith(
+      "b1",
+      "+15550001111",
+      "sms",
+      { displayName: "Jia Hao He" },
+      expect.anything()
+    );
+    expect(sendTelnyxSmsMock).not.toHaveBeenCalled();
+  });
+
+  it("still queues when the schedule-path contact upsert fails", async () => {
+    gateMocks.decide.mockResolvedValue({
+      action: "schedule",
+      timeZone: "America/New_York",
+      sendAtIso: "2026-11-23T14:00:00.000Z",
+      sendAtLocal: "Monday, November 23, 2026 at 9:00 AM EST"
+    });
+    recordInteractionMock.mockRejectedValueOnce(new Error("contacts down"));
+    const out = await runTool(
+      sendSmsTool,
+      { to: "+15550001111", text: "Good morning!", contact_name: "Jia Hao He" },
+      AUTH
+    );
+    expect(out).toEqual(
+      expect.objectContaining({ sent: false, scheduled: true, send_at: "2026-11-23T14:00:00.000Z" })
+    );
+    expect(recordInteractionMock).toHaveBeenCalled();
+    expect(sendTelnyxSmsMock).not.toHaveBeenCalled();
+  });
+
   it("throws a generic tool error when the queue fails with a non-Error", async () => {
     gateMocks.decide.mockResolvedValue({
       action: "schedule",

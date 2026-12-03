@@ -120,12 +120,23 @@ describe("scheduled SMS dispatch", () => {
     vi.clearAllMocks();
   });
 
-  it("scheduledSmsTierAllowed gates on standard/enterprise", () => {
+  it("scheduledSmsTierAllowed gates on standard/enterprise, except a held MCP text on Starter", () => {
     expect(scheduledSmsTierAllowed("standard")).toBe(true);
     expect(scheduledSmsTierAllowed("enterprise")).toBe(true);
     expect(scheduledSmsTierAllowed("starter")).toBe(false);
     expect(scheduledSmsTierAllowed(null)).toBe(false);
     expect(scheduledSmsTierAllowed(undefined)).toBe(false);
+    // A held MCP text is a deferral of a send the owner already asked for,
+    // not the Standard queue-for-later perk, so it still dispatches on Starter.
+    expect(scheduledSmsTierAllowed("starter", "mcp")).toBe(true);
+    expect(scheduledSmsTierAllowed("standard", "mcp")).toBe(true);
+    expect(scheduledSmsTierAllowed("enterprise", "mcp")).toBe(true);
+    expect(scheduledSmsTierAllowed(null, "mcp")).toBe(false);
+    expect(scheduledSmsTierAllowed(undefined, "mcp")).toBe(false);
+    // Every other creator still fails on Starter.
+    expect(scheduledSmsTierAllowed("starter", "owner")).toBe(false);
+    expect(scheduledSmsTierAllowed("starter", "sms_coworker")).toBe(false);
+    expect(scheduledSmsTierAllowed("starter", "warm_call_followup")).toBe(false);
   });
 
   it("throws when the claim RPC errors", async () => {
@@ -168,6 +179,13 @@ describe("scheduled SMS dispatch", () => {
       const out = dispatchBody({ ...ROW, body: TIMED, created_by: "warm_call_followup" });
       expect(out).toContain("6:30 PM");
       expect(out).not.toContain("\u202F");
+    });
+
+    it("normalizes a held MCP text the same way, its body is model-written too", () => {
+      const out = dispatchBody({ ...ROW, body: TIMED, created_by: "mcp" });
+      expect(out).toContain("6:30 PM");
+      expect(out).not.toContain("\u202F");
+      expect(/[^\x00-\x7F]/.test(out)).toBe(false);
     });
 
     it("leaves a body the owner typed exactly as written", () => {
@@ -454,6 +472,30 @@ describe("scheduled SMS dispatch", () => {
 
     const ghost = makeSupabase({ business: { data: null, error: null } });
     expect((await processDueScheduledSms(ghost.supabase, baseOpts)).outcomes[0]).toEqual({
+      id: "sched-1",
+      status: "failed",
+      detail: "tier_not_allowed"
+    });
+  });
+
+  it("dispatches a held MCP text on Starter, and still fails other creators there", async () => {
+    // The hold is a deferral of a send the owner already asked for, not the
+    // Standard queue-for-later perk, so a created_by='mcp' row still goes
+    // out on Starter even though the tier gate would stop an owner row.
+    const mcp = makeSupabase({
+      business: { data: { tier: "starter" }, error: null },
+      claim: { data: [{ ...ROW, created_by: "mcp" }], error: null }
+    });
+    const fetchFn = okFetch("msg_mcp");
+    const result = await processDueScheduledSms(mcp.supabase, { ...baseOpts, fetchFn });
+    expect(result.outcomes).toEqual([{ id: "sched-1", status: "sent" }]);
+    expect(fetchFn).toHaveBeenCalled();
+
+    const coworker = makeSupabase({
+      business: { data: { tier: "starter" }, error: null },
+      claim: { data: [{ ...ROW, created_by: "sms_coworker" }], error: null }
+    });
+    expect((await processDueScheduledSms(coworker.supabase, baseOpts)).outcomes[0]).toEqual({
       id: "sched-1",
       status: "failed",
       detail: "tier_not_allowed"
