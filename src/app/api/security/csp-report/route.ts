@@ -48,10 +48,16 @@ const MAX_REPORT_CHARS = 2_000;
  * MAX_SAMPLED_PAIRS pairs it is cleared and sampling restarts from the
  * first report of each pair, which is safe (just noisier briefly) and keeps
  * a hostile flood of distinct document-uris from growing memory without
- * bound. Same in-memory pattern as the rate limiter above.
+ * bound. Same in-memory pattern as the rate limiter above. Each key
+ * component is also capped at MAX_SAMPLER_KEY_CHARS, so a flood of
+ * distinct very long document-uris cannot grow memory through key bytes
+ * either: two uris that agree on the first 200 characters count as one
+ * pair, which is fine for a sampler that only needs to know WHICH
+ * directives fire.
  */
 const SAMPLE_EVERY = 20;
 const MAX_SAMPLED_PAIRS = 10_000;
+const MAX_SAMPLER_KEY_CHARS = 200;
 const sampledPairs = new Map<string, number>();
 
 function shouldLogReport(report: unknown): boolean {
@@ -67,7 +73,10 @@ function shouldLogReport(report: unknown): boolean {
     typeof record["violated-directive"] === "string"
       ? record["violated-directive"]
       : "";
-  const key = `${documentUri}\n${violatedDirective}`;
+  // Cap each key component: the logged payload is already sliced to
+  // MAX_REPORT_CHARS, but the sampler key is not, so an uncapped key
+  // would let distinct long document-uris grow memory through the map.
+  const key = `${documentUri.slice(0, MAX_SAMPLER_KEY_CHARS)}\n${violatedDirective.slice(0, MAX_SAMPLER_KEY_CHARS)}`;
   if (sampledPairs.size >= MAX_SAMPLED_PAIRS && !sampledPairs.has(key)) {
     sampledPairs.clear();
   }
