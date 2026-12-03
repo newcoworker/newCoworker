@@ -2074,7 +2074,8 @@ describe("extractIntakeAlertContext", () => {
       machineDetected: true,
       voicemailSpoken: true,
       voicemailBeingLeft: false,
-      voicemailCutShort: false
+      voicemailCutShort: false,
+      transferFailed: false
     });
   });
 
@@ -4634,10 +4635,10 @@ describe("composeIntakeLeadSms: cleanup never strips real transcript lines", () 
 });
 
 describe("voicemailMessageBeingLeft", () => {
-  const held = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: true, voicemailCutShort: false };
+  const held = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: true, voicemailCutShort: false, transferFailed: false };
   const cutShort = { ...held, voicemailCutShort: true };
-  const spoken = { machineDetected: true, voicemailSpoken: true, voicemailBeingLeft: false, voicemailCutShort: false };
-  const noClaim = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: false, voicemailCutShort: false };
+  const spoken = { machineDetected: true, voicemailSpoken: true, voicemailBeingLeft: false, voicemailCutShort: false, transferFailed: false };
+  const noClaim = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: false, voicemailCutShort: false, transferFailed: false };
 
   it("is true only for a held claim on the deterministic path", () => {
     expect(voicemailMessageBeingLeft(held, true)).toBe(true);
