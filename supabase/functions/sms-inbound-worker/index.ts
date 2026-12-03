@@ -49,6 +49,7 @@ import {
   formatFlowAnswerNote,
   loadFlowRunContextDetailed
 } from "../_shared/ai_flows/run_context.ts";
+import { reportAgreedCallback as reportAgreedCallbackShared } from "../_shared/ai_flows/agreed_callback_report.ts";
 import { loadContactTimeline, loadOwnerManualContext, loadOwnerOfferLines } from "../_shared/contact_context.ts";
 import {
   directHandlingTurnLine,
@@ -1161,6 +1162,35 @@ async function finalizeDeliveredReply(
       updated_at: new Date().toISOString()
     })
     .eq("id", jobId);
+}
+
+/**
+ * A callback the AI agreed to in a delivered reply is a dated to-do.
+ * Staff-gated: only a lead reply can promise a callback to a lead. The
+ * shared shape check runs first so the app route is only called when an
+ * agreement is actually there; the route re-parses with the contact zone
+ * and dedupes, so a retried post is safe. Best-effort: a failure here never blocks the
+ * send that already happened, and never throws. The POST lives in the
+ * shared module so its 8 s timeout is testable from vitest; this is a
+ * thin wrapper that only resolves the deployment's base URL and token.
+ */
+async function reportAgreedCallback(args: {
+  businessId: string;
+  contactE164: string;
+  reply: string;
+  /** The lead's message this reply answers; gates "tomorrow ... works". */
+  leadText: string;
+  jobId: string;
+  isStaff: boolean;
+}): Promise<void> {
+  await reportAgreedCallbackShared(
+    {
+      fetchImpl: fetch,
+      base: platformBaseUrl(),
+      token: Deno.env.get("ROWBOAT_GATEWAY_TOKEN") ?? ""
+    },
+    args
+  );
 }
 
 serve(async (req: Request) => {
@@ -4347,6 +4377,14 @@ serve(async (req: Request) => {
       // Delivered: persist the durable reply for dashboard history and clear
       // the transient retry buffer in one update.
       await finalizeDeliveredReply(supabase, job.id, reply, replyChannel);
+      await reportAgreedCallback({
+        businessId: job.business_id,
+        contactE164: fromE164,
+        reply,
+        leadText: userText,
+        jobId: job.id,
+        isStaff
+      });
       await telemetryRecord(supabase, "sms_inbound_worker_sent", {
         job_id: job.id,
         business_id: job.business_id
@@ -4380,6 +4418,14 @@ serve(async (req: Request) => {
           // and persist the durable reply for dashboard history. replyChannel
           // is already correct: "rcs" only when the RCS send itself succeeded.
           await finalizeDeliveredReply(supabase, job.id, reply, replyChannel);
+          await reportAgreedCallback({
+            businessId: job.business_id,
+            contactE164: fromE164,
+            reply,
+            leadText: userText,
+            jobId: job.id,
+            isStaff
+          });
           await systemLog(supabase, {
             businessId: job.business_id,
             source: "sms_worker",
