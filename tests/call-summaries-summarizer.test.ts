@@ -1369,6 +1369,47 @@ describe("greeting and screener labeling in summarizeCallTranscript", () => {
     });
   }
 
+  // Lupe follow-up on the tightener (Dec 3 3:15 PM, thread a8wC): when
+  // AMD says machine but a person spoke after the recording, the labels
+  // and the prompt must agree. The formatter gets isMailbox, not the raw
+  // AMD flag, so the person's real words are labeled "Caller", never
+  // "Voicemail greeting" with no mailbox prompt to explain the label.
+  // The machine-phrase turn still reads "Voicemail greeting".
+  it("AMD machine plus a later person: person is 'Caller', machine phrase stays 'Voicemail greeting'", async () => {
+    const { result, persisted, systemInstruction, userText } = await runSummaryWithUpdates({
+      modelText: JSON.stringify({
+        summary: "Pat called back to confirm the appointment time.",
+        sentiment: "positive"
+      }),
+      row: {
+        data: {
+          ...COMPLETED_ROW,
+          direction: "outbound",
+          answering_machine_result: "machine",
+          voicemail_left: true
+        },
+        error: null
+      },
+      turns: {
+        data: [
+          { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+          { role: "caller", content: "Please leave a message after the tone." },
+          { role: "caller", content: "Hi, this is Pat, I want to sell my house." }
+        ],
+        error: null
+      }
+    });
+    expect(result.ok).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].summary).toBe("Pat called back to confirm the appointment time.");
+    expect(result.summary).toBe(persisted[0].summary);
+    expect(systemInstruction).not.toContain("machine audio");
+    expect(systemInstruction).not.toContain("Never describe the lead as calling back");
+    expect(userText).toContain("Voicemail greeting: Please leave a message after the tone.");
+    expect(userText).toContain("Caller: Hi, this is Pat, I want to sell my house.");
+    expect(userText).not.toContain("Voicemail greeting: Hi, this is Pat");
+  });
+
   it("outbound live person: 'Caller' label and the business-placed-the-call prompt", async () => {
     const { result, systemInstruction, userText } = await runSummary({
       row: {
