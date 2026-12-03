@@ -193,6 +193,9 @@ export function readLeadAddress(vars: Record<string, unknown>): string {
 const STATE_ZIP = /^[A-Za-z]{2}\s+\d{5}(?:-\d{4})?$/;
 const STATE_ONLY = /^[A-Za-z]{2}$/;
 const TRAILING_COUNTRY = /^(?:USA|U\.S\.A\.|United States)$/i;
+// A last segment that keeps city and state together ("Mesa AZ 85209",
+// "Mesa AZ"): the trailing state, or state and ZIP, inside the segment.
+const TRAILING_STATE_ZIP = /\s+[A-Za-z]{2}(?:\s+\d{5}(?:-\d{4})?)?$/;
 
 /**
  * The city to print when a city placeholder ({{vars.lead_city}} and kin)
@@ -221,7 +224,10 @@ export function cityForSentinelCityVar(vars: Record<string, unknown>, path: stri
   const tail = rest[rest.length - 1];
   if (STATE_ZIP.test(tail) || STATE_ONLY.test(tail)) rest = rest.slice(0, -1);
   if (rest.length === 0) return "";
-  const city = rest[rest.length - 1];
+  let city = rest[rest.length - 1];
+  // A last segment that keeps city and state together ("Mesa AZ 85209",
+  // "Mesa AZ"): peel the trailing state or ZIP and keep the city.
+  city = city.replace(TRAILING_STATE_ZIP, "");
   if (!city || isSentinel(city)) return "";
   // A street fragment ("Suite 200") is not a city.
   if (/\d/.test(city)) return "";
