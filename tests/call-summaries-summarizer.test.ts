@@ -1410,6 +1410,45 @@ describe("greeting and screener labeling in summarizeCallTranscript", () => {
     expect(userText).not.toContain("Voicemail greeting: Hi, this is Pat");
   });
 
+  // Bugbot follow-up on the tightener (Dec 3 3:20 PM, thread bBJ4): a
+  // mailbox greeting can span several turns, and a later turn that is
+  // just the beep is part of the recording, not the lead speaking. A
+  // bare "Beep." turn after the machine phrase must not clear the
+  // mailbox flag, so the addendum and the persist guard still run.
+  it("split greeting: a bare 'Beep.' turn after the machine phrase is still a mailbox", async () => {
+    const { result, persisted, systemInstruction, userText } = await runSummaryWithUpdates({
+      modelText: JSON.stringify({
+        summary: "Pat called back after receiving a voicemail message.",
+        sentiment: "neutral"
+      }),
+      row: {
+        data: {
+          ...COMPLETED_ROW,
+          direction: "outbound",
+          answering_machine_result: "machine",
+          voicemail_left: true
+        },
+        error: null
+      },
+      turns: {
+        data: [
+          { role: "assistant", content: "Hi, this is Example Realty calling for Pat." },
+          { role: "caller", content: "Please leave a message after the tone." },
+          { role: "caller", content: "Beep." }
+        ],
+        error: null
+      }
+    });
+    expect(result.ok).toBe(true);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].summary).toContain("reached voicemail");
+    expect(persisted[0].summary).not.toContain("called back");
+    expect(systemInstruction).toContain("machine audio");
+    expect(systemInstruction).toContain("Never describe the lead as calling back");
+    expect(userText).toContain("Voicemail greeting: Please leave a message after the tone.");
+    expect(userText).toContain("Voicemail greeting: Beep.");
+  });
+
   it("outbound live person: 'Caller' label and the business-placed-the-call prompt", async () => {
     const { result, systemInstruction, userText } = await runSummary({
       row: {
