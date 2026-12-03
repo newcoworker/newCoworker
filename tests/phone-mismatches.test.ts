@@ -187,6 +187,36 @@ describe("applyMismatchNumber", () => {
     expect(updates).toEqual([]);
   });
 
+  it("carries marketing_unsubscribed_at with the DNC flags to the survivor inside the merge RPC (Bugbot round 4, Ewm3)", async () => {
+    const { db, rpcCalls } = makeDb([
+      loadResult({ ...CARRY_ROW, marketing_unsubscribed_at: "2026-11-15T10:00:00Z" }),
+      optOutAbsent(), // sms_is_opted_out
+      dncAbsent(), // do-not-contact read on the imported number
+      { data: null, error: null }, // no other contact owns the number
+      { data: [{ id: "bare-1" }], error: null }, // bare temp row insert
+      { data: { id: "contact-1", customer_e164: IMPORTED }, error: null } // merge rpc
+    ]);
+    const result = await applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED);
+    expect(result.newE164).toBe(IMPORTED);
+    expect(result.remaining).toEqual([OTHER]);
+    // An unsubscribed contact must stay unsubscribed after Use this
+    // number: without the stamp in p_carried the survivor is treated as
+    // subscribed again. The RPC handles the key inside the existing
+    // unmerged migration (same stamp, no new migration).
+    expect(rpcCalls).toContainEqual({
+      fn: "merge_customer_memories",
+      args: {
+        p_business_id: BIZ,
+        p_from_e164: ESTABLISHED,
+        p_into_e164: IMPORTED,
+        p_carried: expect.objectContaining({
+          marketing_unsubscribed_at: "2026-11-15T10:00:00Z"
+        }),
+        p_repoint_linked: true
+      }
+    });
+  });
+
   it("refuses when the number is opted out, and performs no rekey", async () => {
     const { db, rpcCalls } = makeDb([
       loadResult(),

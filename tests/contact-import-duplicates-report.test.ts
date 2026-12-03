@@ -199,16 +199,20 @@ type Scripted = { data?: unknown; error?: unknown };
 
 function makeReportDb(results: Scripted[]) {
   let idx = 0;
+  const orCalls: unknown[][] = [];
   const next = () => results[idx++] ?? { data: null, error: null };
   const from = () => {
     const builder: Record<string, unknown> = {};
     for (const m of ["select", "or", "order", "range", "eq", "like"]) {
-      builder[m] = (..._args: unknown[]) => builder;
+      builder[m] = (...args: unknown[]) => {
+        if (m === "or") orCalls.push(args);
+        return builder;
+      };
     }
     builder["then"] = (resolve: (v: unknown) => unknown) => Promise.resolve(next()).then(resolve);
     return builder;
   };
-  return { db: { from } as never };
+  return { db: { from } as never, orCalls };
 }
 
 describe("loadDuplicateReportRows", () => {
@@ -337,5 +341,20 @@ describe("loadDuplicateReportRows", () => {
     );
     expect(changedCount).toBe(0);
     expect(rows).toHaveLength(0);
+  });
+
+  it("quotes the --since timestamp in the changed-since .or() filter (Bugbot round 4, Ewmo)", async () => {
+    const since = "2026-12-03T00:00:00.000Z";
+    const { db, orCalls } = makeReportDb([
+      { data: [], error: null }, // changed-since page (empty, stop)
+      { data: [], error: null } // placeholders page (empty, stop)
+    ]);
+    await loadDuplicateReportRows(db, BIZ, since);
+    // PostgREST treats `.` and `:` as reserved in the .or() grammar, so
+    // an unquoted ISO timestamp breaks the read and the report never runs
+    // (the placeholder fetch never starts either).
+    expect(orCalls).toEqual([
+      [`created_at.gte."${since}",updated_at.gte."${since}"`]
+    ]);
   });
 });
