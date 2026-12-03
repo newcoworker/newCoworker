@@ -27,7 +27,13 @@ export const MACHINE_PHRASES = [
   "re-record",
   "voicemail",
   "is not available",
-  "your call is important"
+  "your call is important",
+  // iOS call screening and Google call screen prompts (Amy 621a5b0d, Nov
+  // 2026): a screener prompt quoted in an offer reads as if the lead said
+  // it. The other two prompts from that bug ("record your name after the
+  // tone", "leave a message after the tone") are already covered above.
+  "screening service",
+  "state your name and why you're calling"
 ];
 
 export function looksMachineGenerated(text: string): boolean {

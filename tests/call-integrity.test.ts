@@ -74,6 +74,27 @@ describe("looksMachineGenerated", () => {
     expect(looksMachineGenerated("Hi, I want to sell my house in Mesa.")).toBe(false);
     expect(looksMachineGenerated("")).toBe(false);
   });
+
+  it("drops iOS call screening and Google call screen prompts", () => {
+    // Amy 621a5b0d, Nov 2026: a screener prompt quoted in an offer reads as
+    // if the lead said it, so these prompts are machine evidence too.
+    expect(
+      looksMachineGenerated("The person you're calling is using a screening service.")
+    ).toBe(true);
+    expect(looksMachineGenerated("Please state your name and why you're calling.")).toBe(true);
+    expect(looksMachineGenerated("Record your name after the tone.")).toBe(true);
+    expect(
+      looksMachineGenerated(
+        "The person you're calling is not available. Please leave a message after the tone."
+      )
+    ).toBe(true);
+  });
+
+  it("keeps a real person's line that happens to mention a message", () => {
+    expect(looksMachineGenerated("Please send me a message tomorrow with the offer.")).toBe(
+      false
+    );
+  });
 });
 
 describe("detectCallIntegrity", () => {

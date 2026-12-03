@@ -76,6 +76,10 @@ describe("machine-phrase lockstep (bridge vs sweep)", () => {
       "Press one to be connected to the client",
       "Please leave a message after the tone",
       "say hi AT THE BEEP",
+      "The person you're calling is using a screening service.",
+      "Please state your name and why you're calling.",
+      "Record your name after the tone.",
+      "Please send me a message tomorrow with the offer.",
       "Hi, I want to sell my house in Mesa.",
       ""
     ];
