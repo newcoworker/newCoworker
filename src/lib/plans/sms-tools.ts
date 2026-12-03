@@ -30,6 +30,25 @@ export function smsToolsAllowedForTier(tier: string | null | undefined): boolean
 }
 
 /**
+ * Whether the Messages page's dead-perk banner may claim held texts won't
+ * send.
+ *
+ * The banner is about rows that will actually fail the tier gate at
+ * dispatch. A held MCP text is a deferral of a send the owner already asked
+ * for, not the Standard queue-for-later perk, so created_by='mcp' still
+ * dispatches on Starter (see scheduledSmsTierAllowed in the dispatch sweep)
+ * and must never trigger the banner. Only an upcoming row whose creator
+ * would fail the gate counts.
+ */
+export function scheduledSmsDeadPerkBannerVisible(
+  toolsEnabled: boolean,
+  createdBy: Array<string | undefined>
+): boolean {
+  if (toolsEnabled) return false;
+  return createdBy.some((cb) => cb !== "mcp");
+}
+
+/**
  * Resolve whether the business's tier allows the SMS tools. Throws on lookup
  * failure (routes surface it via handleRouteError as a 500).
  */

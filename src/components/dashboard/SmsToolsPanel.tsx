@@ -32,6 +32,13 @@ type Props = {
    * new-tool affordances are hidden.
    */
   toolsEnabled?: boolean;
+  /**
+   * Server-computed: true only when at least one upcoming row would actually
+   * fail the tier gate. A held MCP text still dispatches on Starter, so an
+   * mcp-only queue never shows the "won't send" banner (TQX4). The panel
+   * must not re-derive this from the raw upcoming count.
+   */
+  showDeadPerkBanner?: boolean;
 };
 
 /**
@@ -39,7 +46,7 @@ type Props = {
  * rendered under the Text history list. Server component passes the initial
  * data; mutations go through the dashboard API routes and refresh the page.
  */
-export function SmsToolsPanel({ businessId, templates, scheduled, toolsEnabled = true }: Props) {
+export function SmsToolsPanel({ businessId, templates, scheduled, toolsEnabled = true, showDeadPerkBanner = false }: Props) {
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -132,7 +139,7 @@ export function SmsToolsPanel({ businessId, templates, scheduled, toolsEnabled =
     <div className="grid gap-4 md:grid-cols-2">
       <div className="rounded-xl border border-parchment/15 bg-deep-ink/40 p-4 space-y-3">
         <h2 className="text-sm font-semibold text-parchment">Scheduled texts</h2>
-        {!toolsEnabled && upcoming.length > 0 && (
+        {showDeadPerkBanner && (
           <p className="text-xs text-amber-300/80">
             Scheduling is a Standard plan perk. These were queued on your previous
             plan and won&apos;t send; cancel them or upgrade to keep scheduling.

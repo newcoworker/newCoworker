@@ -19,7 +19,7 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { Card } from "@/components/ui/Card";
 import { listSmsThreadPage } from "@/lib/dashboard/sms-threads";
 import { rcsChannelActiveForBusiness } from "@/lib/telnyx/messaging";
-import { smsToolsAllowedForTier } from "@/lib/plans/sms-tools";
+import { scheduledSmsDeadPerkBannerVisible, smsToolsAllowedForTier } from "@/lib/plans/sms-tools";
 import { listAiFlows } from "@/lib/ai-flows/db";
 import { flowUpsertsBeforeOutreach } from "@/lib/email/replay";
 import { flowHasSmsTrigger } from "@/lib/sms/replay";
@@ -165,6 +165,14 @@ export default async function DashboardMessagesPage() {
     createdBy: s.created_by ?? undefined
   }));
 
+  // The dead-perk banner must only claim held texts won't send when at least
+  // one upcoming row would actually fail the tier gate. A held MCP text
+  // still dispatches on Starter, so an mcp-only queue never shows it (TQX4).
+  const showDeadPerkBanner = scheduledSmsDeadPerkBannerVisible(
+    smsToolsEnabled,
+    scheduled.filter((s) => s.status === "pending").map((s) => s.createdBy)
+  );
+
   const rows: MessageListRow[] = threadRows.map((c) => ({
     customerE164: c.e164,
     name: c.display_name?.trim() || c.e164,
@@ -199,6 +207,7 @@ export default async function DashboardMessagesPage() {
           templates={templates}
           scheduled={scheduled}
           toolsEnabled={smsToolsEnabled}
+          showDeadPerkBanner={showDeadPerkBanner}
         />
       )}
 

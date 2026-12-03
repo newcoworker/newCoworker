@@ -396,7 +396,11 @@ async function dispatchOne(
       to_e164: row.to_e164,
       from_e164: fromE164 || null,
       body: outboundBody,
-      source: "owner_scheduled",
+      // A held MCP dispatch logs the same source family as the immediate
+      // MCP path (which logs `mcp` / `mcp_chatgpt`); the row carries no
+      // OAuth client name, so it is plain `mcp`. Anything else is an
+      // owner-scheduled send (TQYI).
+      source: row.created_by === "mcp" ? "mcp" : "owner_scheduled",
       run_id: null,
       flow_id: null,
       telnyx_message_id: messageId,
