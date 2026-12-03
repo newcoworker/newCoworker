@@ -232,12 +232,16 @@ function replacePlainHoursExcerpt(
 ): string {
   const occurrences = plainHoursOccurrences(text, excerpt, context);
   if (occurrences.some((found) => found.days.size > 0)) return text;
+  // Round 38: splice to the raw span end, not the excerpt length.
+  // The stored excerpt is collapsed, so a raw spelling can be longer
+  // than it ("9am-  5pm", "9am-\n5pm"); advancing by the excerpt
+  // length would leave the extra whitespace behind.
   let next = "";
   let cursor = 0;
   for (const found of occurrences) {
     if (found.skipped) continue;
     next += text.slice(cursor, found.index) + confirmedValue;
-    cursor = found.index + excerpt.length;
+    cursor = found.end;
   }
   return next + text.slice(cursor);
 }
@@ -434,11 +438,24 @@ function staleSpellingsIn(
   // amenity occurrence secondary.
   if (fact.kind === "hours" && !dayQualifier) {
     if (location.excerpt === confirmedValue) return [];
-    return plainHoursOccurrences(text, location.excerpt, context).some(
-      (found) => found.days.size === 0 && !found.skipped
-    )
-      ? [location.excerpt]
-      : [];
+    // Round 38: the stale spellings are the RAW spellings of the
+    // qualifying plain-hours occurrences, not the collapsed excerpt.
+    // The stored excerpt is collapsed, so a raw spelling can hold
+    // extra whitespace ("9am-  5pm", "9am-\n5pm") and the collapsed
+    // form is not present to replace. Only occurrences in segments
+    // naming no day and not skipped count, exactly as before: a
+    // day-named occurrence still fails the location instead of
+    // rewriting one day's hours as plain hours, and a location
+    // whose excerpt sits only in skipped ranges still has no stale
+    // spelling. With single spaces the raw spelling is the excerpt,
+    // so exact-match behavior is unchanged.
+    const spellings = new Set<string>();
+    for (const found of plainHoursOccurrences(text, location.excerpt, context)) {
+      if (found.days.size === 0 && !found.skipped) {
+        spellings.add(text.slice(found.index, found.end));
+      }
+    }
+    return [...spellings];
   }
   return literalStaleSpellings(text, location, confirmedValue, dayQualifier, context);
 }

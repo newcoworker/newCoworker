@@ -1633,22 +1633,24 @@ export function plainHoursOccurrences(
   text: string,
   excerpt: string,
   context?: { fullText: string; offset: number }
-): Array<{ index: number; days: Set<string>; skipped: boolean }> {
-  const found: Array<{ index: number; days: Set<string>; skipped: boolean }> = [];
-  let from = 0;
-  while (true) {
-    const index = text.indexOf(excerpt, from);
-    if (index === -1) break;
+): Array<{ index: number; end: number; days: Set<string>; skipped: boolean }> {
+  const found: Array<{ index: number; end: number; days: Set<string>; skipped: boolean }> = [];
+  // Round 38: find occurrences through the raw spans, not an exact
+  // indexOf, so a whitespace-split spelling still classifies. The
+  // returned offsets are the raw starts and ends, unchanged for
+  // exact matches; callers splice to the raw span end, not the
+  // excerpt length. Each range binds to the raw span end, so the
+  // day and skip classification sees the spelling as written.
+  for (const span of collapsedExcerptSpans(text, excerpt)) {
     const { days, skipped } =
       context === undefined
-        ? bindRangeDays(text, index, index + excerpt.length)
+        ? bindRangeDays(text, span.start, span.end)
         : bindRangeDays(
             context.fullText,
-            context.offset + index,
-            context.offset + index + excerpt.length
+            context.offset + span.start,
+            context.offset + span.end
           );
-    found.push({ index, days, skipped });
-    from = index + excerpt.length;
+    found.push({ index: span.start, end: span.end, days, skipped });
   }
   return found;
 }
