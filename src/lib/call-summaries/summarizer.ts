@@ -147,6 +147,16 @@ const OUTBOUND_MAILBOX_CALLBACK_CLAIM =
 const OUTBOUND_VOICEMAIL_SUMMARY =
   "The business placed an outbound call that reached voicemail and left a message.";
 
+/**
+ * A turn that is just the beep sound, transcribed. A live person never
+ * says "Beep." as a turn, so it is part of the recording, not the lead
+ * speaking. "Beep" is deliberately not in MACHINE_PHRASES, so the
+ * mailbox check catches it here instead of by the phrase list.
+ */
+function isBeepTurn(content: string): boolean {
+  return /^(\s*beep\s*[.!]*)+$/i.test(content);
+}
+
 export type CallSummaryFailureReason =
   | "not_found"
   | "not_completed"
@@ -330,10 +340,12 @@ export async function summarizeCallTranscript(
   // reached a mailbox. A far-end turn after it that reads as a real
   // person (neither a machine phrase nor a screener prompt) means the
   // call is live, so neither the mailbox prompt addendum nor the persist
-  // guard runs. A carrier greeting with no later person still counts as
-  // a mailbox, even when AMD is missing. The per-turn labels are
-  // unchanged: a machine-phrase turn still reads "Voicemail greeting"
-  // even when a person speaks later.
+  // guard runs. A bare beep turn is part of the recording, not the lead:
+  // a mailbox greeting can span several turns, and the beep is the
+  // recording's beep sound, never a person speaking. A carrier greeting
+  // with no later person still counts as a mailbox, even when AMD is
+  // missing. The per-turn labels are unchanged: a machine-phrase turn
+  // still reads "Voicemail greeting" even when a person speaks later.
   const firstMachineEvidenceIndex = (() => {
     const phraseIndex = turns.findIndex(
       (t) => t.role !== "assistant" && looksMachineGenerated(t.content)
@@ -348,7 +360,8 @@ export async function summarizeCallTranscript(
       (t, i) =>
         i > firstMachineEvidenceIndex &&
         t.role !== "assistant" &&
-        !looksMachineOrScreenerGenerated(t.content)
+        !looksMachineOrScreenerGenerated(t.content) &&
+        !isBeepTurn(t.content)
     );
   const isMailbox = (reachedMailbox || hasMachineTurn) && !leadSpokeAfterRecording;
   // The formatter takes the tightened mailbox flag, not the raw AMD flag:
