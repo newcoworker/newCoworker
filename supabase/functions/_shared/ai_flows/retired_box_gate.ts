@@ -34,6 +34,23 @@ export function parseHostingerServerIds(text: string): number[] {
   return [...ids];
 }
 
+/**
+ * The body text the retired-box gate scans for server IDs. The email
+ * poller keeps trigger.newestText as the newest subject plus body only;
+ * trigger conditions already use it so older messages cannot decide the
+ * new one. The gate must do the same: action.text is planned from
+ * trigger.windowText, which prepends prior-thread context, so a dead srv
+ * ID in history could silence a new message that names no server, and a
+ * live ID in history could block silencing a real retired-box expiry.
+ * Fall back to action.text only when newestText is absent (non-email
+ * channels set no newestText and have no prior-thread context to confuse
+ * the gate). windowText must never be scanned.
+ */
+export function resolveRetiredBoxGateText(newestText: unknown, actionText: string): string {
+  if (typeof newestText === "string" && newestText !== "") return newestText;
+  return actionText;
+}
+
 export type RetiredBoxInventoryRow = {
   state: string;
   never_renew: boolean;

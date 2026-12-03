@@ -296,6 +296,7 @@ import {
 } from "../_shared/ai_flows/homelight_contact_retry.ts";
 import { saveLeadOnFirstSight } from "../_shared/ai_flows/lead_contact_sight.ts";
 import {
+  resolveRetiredBoxGateText,
   shouldSilenceRetiredBoxMail,
   type RetiredBoxLookups
 } from "../_shared/ai_flows/retired_box_gate.ts";
@@ -9494,7 +9495,7 @@ async function classifyChoiceAfterRetiredBoxGate(
   const subject = typeof scope.trigger.subject === "string" ? scope.trigger.subject : "";
   const silenced = await shouldSilenceRetiredBoxMail(
     subject,
-    action.text,
+    resolveRetiredBoxGateText(scope.trigger.newestText, action.text),
     retiredBoxLiveLookups(supabase)
   );
   return silenced ? "automated_notice" : choice;
@@ -9532,7 +9533,11 @@ async function classifyStep(
   if (action.saveAs === "email_kind" || action.saveAs === "decide_now_kind") {
     const subject = typeof scope.trigger.subject === "string" ? scope.trigger.subject : "";
     if (
-      await shouldSilenceRetiredBoxMail(subject, action.text, retiredBoxLiveLookups(supabase))
+      await shouldSilenceRetiredBoxMail(
+        subject,
+        resolveRetiredBoxGateText(scope.trigger.newestText, action.text),
+        retiredBoxLiveLookups(supabase)
+      )
     ) {
       scope.vars[action.saveAs] = "automated_notice";
       return {
