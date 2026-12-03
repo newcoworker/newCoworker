@@ -1423,6 +1423,76 @@ describe("processPortalUpdate", () => {
     ).toBe(true);
   });
 
+  it("never writes tags on a dry-run missing-link skip", async () => {
+    const { db, calls } = makeDb([
+      { data: contactRow() },
+      { data: contactRow() },
+      { data: [] },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    const out = await processPortalUpdate(db, updateRow({ dry_run: true }), deps);
+    expect(out).toEqual({
+      outcome: "skipped",
+      rowId: updateRow().id,
+      businessId: BIZ,
+      reason: "missing_link"
+    });
+    // A dry run must never write tags, even though a live skip tags first.
+    expect(applyGoalEvent).not.toHaveBeenCalled();
+    expect(enqueueContactEventRuns).not.toHaveBeenCalled();
+    const contactUpdate = calls.filter((c) => c.table === "contacts" && c.name === "update");
+    expect(contactUpdate).toHaveLength(0);
+    const rowUpdate = calls.filter((c) => c.table === "portal_updates" && c.name === "update");
+    expect(rowUpdate).toHaveLength(1);
+    expect(rowUpdate[0].args[0]).toMatchObject({ status: "skipped" });
+  });
+
+  it("never writes tags on a dry-run host-mismatch skip", async () => {
+    const { db, calls } = makeDb([
+      { data: contactRow() },
+      { data: linkRow({ lead_url: "https://www.clever.com/leads/9", external_id: "9" }) },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    const row = updateRow({ partner: "referral_exchange", dry_run: true });
+    const out = await processPortalUpdate(db, row, deps);
+    expect(out).toEqual({
+      outcome: "skipped",
+      rowId: row.id,
+      businessId: BIZ,
+      reason: "host_mismatch"
+    });
+    expect(applyGoalEvent).not.toHaveBeenCalled();
+    expect(enqueueContactEventRuns).not.toHaveBeenCalled();
+    const contactUpdate = calls.filter((c) => c.table === "contacts" && c.name === "update");
+    expect(contactUpdate).toHaveLength(0);
+  });
+
+  it("never writes tags on a dry-run unsupported-partner skip", async () => {
+    const { db, calls } = makeDb([
+      { data: contactRow() },
+      { data: contactRow() },
+      { data: [linkRow({ partner: "clever", lead_url: "https://www.clever.com/leads/9", external_id: "9" })] },
+      { data: { tags: ["Needs Follow Up"] } },
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    const out = await processPortalUpdate(db, updateRow({ dry_run: true }), deps);
+    expect(out).toEqual({
+      outcome: "skipped",
+      rowId: updateRow().id,
+      businessId: BIZ,
+      reason: "partner_not_supported"
+    });
+    expect(applyGoalEvent).not.toHaveBeenCalled();
+    expect(enqueueContactEventRuns).not.toHaveBeenCalled();
+    const contactUpdate = calls.filter((c) => c.table === "contacts" && c.name === "update");
+    expect(contactUpdate).toHaveLength(0);
+  });
+
   it("still posts when the tag write is refused, recording the tag error", async () => {
     staffNumberCheck.mockResolvedValueOnce({ staff: true, readFailed: false });
     const { db } = makeDb([
