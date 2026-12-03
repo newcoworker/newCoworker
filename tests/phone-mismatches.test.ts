@@ -440,6 +440,66 @@ describe("applyMismatchNumber", () => {
     expect(rpcCalls.filter((c) => c.fn === "merge_customer_memories")).toEqual([]);
   });
 
+  it("throws when a linked-rows capture errors, and removes the bare temp row", async () => {
+    const { db, log } = makeDb([
+      loadResult(),
+      optOutAbsent(),
+      dncAbsent(),
+      { data: null, error: null },
+      { data: [{ id: "bare-1" }], error: null },
+      { data: null, error: { message: "capture down" } }, // first capture errors
+      { error: null } // bare row cleanup delete
+    ]);
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
+      /applyMismatchNumber: capture down/
+    );
+    const deletes = log.flatMap((t) => t.calls).filter((c) => c.name === "delete");
+    expect(deletes).toHaveLength(1);
+  });
+
+  it("treats a null capture page as no linked rows, and drops non-string ids", async () => {
+    const { db, log } = makeDb([
+      loadResult(),
+      optOutAbsent(),
+      dncAbsent(),
+      { data: null, error: null },
+      { data: [{ id: "bare-1" }], error: null },
+      { data: null, error: null }, // deals: null page
+      { data: [{ id: "note-1" }, { id: 42 }], error: null }, // contact_notes
+      ...emptyCaptures().slice(0, 6), // the other six tables
+      { data: { id: "contact-1", customer_e164: IMPORTED }, error: null },
+      { error: null }, // carry
+      { error: null } // re-point contact_notes only
+    ]);
+    const result = await applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED);
+    expect(result.newE164).toBe(IMPORTED);
+    const repointed = new Map<string, unknown[]>();
+    for (const entry of log) {
+      for (const call of entry.calls) {
+        if (call.name === "in") repointed.set(entry.table, call.args);
+      }
+    }
+    expect([...repointed.keys()]).toEqual(["contact_notes"]);
+    expect(repointed.get("contact_notes")).toEqual(["id", ["note-1"]]);
+  });
+
+  it("throws when a re-point update errors", async () => {
+    const { db } = makeDb([
+      loadResult(),
+      optOutAbsent(),
+      dncAbsent(),
+      { data: null, error: null },
+      { data: [{ id: "bare-1" }], error: null },
+      ...captureWithRows(),
+      { data: { id: "contact-1", customer_e164: IMPORTED }, error: null },
+      { error: null }, // carry
+      { error: { message: "repoint down" } } // first re-point (deals) errors
+    ]);
+    await expect(applyMismatchNumber(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
+      /applyMismatchNumber: repoint down/
+    );
+  });
+
   it("loads by plain eq when the customer key is an email key", async () => {
     const { db, log, rpcCalls } = makeDb([
       loadResult(),
@@ -517,6 +577,16 @@ describe("addMismatchAsAlias", () => {
     expect(result.aliases).toEqual([IMPORTED]);
     const update = log.flatMap((t) => t.calls).find((c) => c.name === "update");
     expect((update?.args[0] as { alias_e164s: string[] }).alias_e164s).toEqual([IMPORTED]);
+  });
+
+  it("throws when the ownership check errors", async () => {
+    const { db } = makeDb([
+      loadResult(),
+      { data: null, error: { message: "owner check down" } }
+    ]);
+    await expect(addMismatchAsAlias(db, BIZ, ESTABLISHED, IMPORTED)).rejects.toThrow(
+      /addMismatchAsAlias: owner check down/
+    );
   });
 
   it("throws when the alias update errors", async () => {

@@ -18,6 +18,9 @@
  */
 
 import { isEmailContactKey } from "../../../supabase/functions/_shared/contact_key";
+import type { createSupabaseServiceClient } from "@/lib/supabase/server";
+
+type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
 export type DuplicateReportRow = {
   id: string;
@@ -98,4 +101,60 @@ export function findDuplicateEmailGroups(
     });
   }
   return groups;
+}
+
+/**
+ * Load the rows the duplicates report groups: contacts changed at or after
+ * sinceIso, plus every email-keyed placeholder contact regardless of date.
+ * The date filter alone never fetches an old placeholder, so a
+ * placeholder-plus-phone pair drops to one row and is never grouped;
+ * the placeholder fetch fixes that (Bugbot round 3, item 3). Rows are
+ * deduped by id, so a placeholder that also changed since --since appears
+ * once. changedCount is the changed-since count only, for the summary line.
+ */
+export async function loadDuplicateReportRows(
+  db: SupabaseClient,
+  businessId: string | null,
+  sinceIso: string,
+  pageSize = 1000
+): Promise<{ rows: DuplicateReportRow[]; changedCount: number }> {
+  const rows: DuplicateReportRow[] = [];
+  const seen = new Set<string>();
+  const pushBatch = (batch: DuplicateReportRow[]) => {
+    for (const row of batch) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      rows.push(row);
+    }
+  };
+  for (let page = 0; ; page++) {
+    let query = db
+      .from("contacts")
+      .select("id, business_id, customer_e164, email, created_at, updated_at")
+      .or(`created_at.gte.${sinceIso},updated_at.gte.${sinceIso}`)
+      .order("created_at", { ascending: true })
+      .range(page * pageSize, page * pageSize + pageSize - 1);
+    if (businessId) query = query.eq("business_id", businessId);
+    const { data, error } = await query;
+    if (error) throw new Error(`loadDuplicateReportRows: ${error.message}`);
+    const batch = (data ?? []) as DuplicateReportRow[];
+    pushBatch(batch);
+    if (batch.length < pageSize) break;
+  }
+  const changedCount = rows.length;
+  for (let page = 0; ; page++) {
+    let query = db
+      .from("contacts")
+      .select("id, business_id, customer_e164, email, created_at, updated_at")
+      .like("customer_e164", "email:%")
+      .order("created_at", { ascending: true })
+      .range(page * pageSize, page * pageSize + pageSize - 1);
+    if (businessId) query = query.eq("business_id", businessId);
+    const { data, error } = await query;
+    if (error) throw new Error(`loadDuplicateReportRows: ${error.message}`);
+    const batch = (data ?? []) as DuplicateReportRow[];
+    pushBatch(batch);
+    if (batch.length < pageSize) break;
+  }
+  return { rows, changedCount };
 }

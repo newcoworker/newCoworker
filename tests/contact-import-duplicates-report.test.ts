@@ -261,4 +261,81 @@ describe("loadDuplicateReportRows", () => {
     expect(changedCount).toBe(2);
     expect(rows).toHaveLength(2);
   });
+
+  it("throws when the changed-since read errors", async () => {
+    const { db } = makeReportDb([
+      { data: null, error: { message: "changed read down" } }
+    ]);
+    await expect(
+      loadDuplicateReportRows(db, BIZ, "2026-11-23T00:00:00.000Z")
+    ).rejects.toThrow(/loadDuplicateReportRows: changed read down/);
+  });
+
+  it("throws when the placeholder read errors", async () => {
+    const { db } = makeReportDb([
+      { data: [row({ customer_e164: "+16025551234" })], error: null },
+      { data: null, error: { message: "placeholder read down" } }
+    ]);
+    await expect(
+      loadDuplicateReportRows(db, BIZ, "2026-11-23T00:00:00.000Z")
+    ).rejects.toThrow(/loadDuplicateReportRows: placeholder read down/);
+  });
+
+  it("works without a business filter", async () => {
+    const today = "2026-11-23T00:00:00.000Z";
+    const phone = row({ customer_e164: "+16025551234" });
+    const placeholder = row({
+      id: "id-placeholder",
+      customer_e164: "email:jane@example.com",
+      created_at: "2026-10-15T10:00:00.000Z",
+      updated_at: "2026-10-15T10:00:00.000Z"
+    });
+    const { db } = makeReportDb([
+      { data: [phone], error: null },
+      { data: [placeholder], error: null }
+    ]);
+    const { rows, changedCount } = await loadDuplicateReportRows(db, null, today);
+    expect(changedCount).toBe(1);
+    expect(rows).toHaveLength(2);
+  });
+
+  it("pages through full pages", async () => {
+    const today = "2026-11-23T00:00:00.000Z";
+    const phone1 = row({ customer_e164: "+16025551234" });
+    const phone2 = row({
+      id: "id-phone-2",
+      customer_e164: "+17025550000",
+      created_at: "2026-11-23T09:00:00.000Z"
+    });
+    const placeholder = row({
+      id: "id-placeholder",
+      customer_e164: "email:jane@example.com",
+      created_at: "2026-10-15T10:00:00.000Z",
+      updated_at: "2026-10-15T10:00:00.000Z"
+    });
+    const { db } = makeReportDb([
+      { data: [phone1], error: null }, // changed page 0 (full at pageSize 1)
+      { data: [phone2], error: null }, // changed page 1 (full)
+      { data: [], error: null }, // changed page 2 (empty, stop)
+      { data: [placeholder], error: null }, // placeholders page 0 (full)
+      { data: [], error: null } // placeholders page 1 (empty, stop)
+    ]);
+    const { rows, changedCount } = await loadDuplicateReportRows(db, BIZ, today, 1);
+    expect(changedCount).toBe(2);
+    expect(rows).toHaveLength(3);
+  });
+
+  it("treats a null page as empty", async () => {
+    const { db } = makeReportDb([
+      { data: null, error: null },
+      { data: null, error: null }
+    ]);
+    const { rows, changedCount } = await loadDuplicateReportRows(
+      db,
+      BIZ,
+      "2026-11-23T00:00:00.000Z"
+    );
+    expect(changedCount).toBe(0);
+    expect(rows).toHaveLength(0);
+  });
 });

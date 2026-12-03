@@ -20,9 +20,8 @@ import { loadEnv } from "./_shared.ts";
 loadEnv();
 
 const { createSupabaseServiceClient } = await import("../src/lib/supabase/server.ts");
-const { findDuplicateEmailGroups, parseReportSince } = await import(
-  "../src/lib/contacts/import-duplicates.ts"
-);
+const { findDuplicateEmailGroups, loadDuplicateReportRows, parseReportSince } =
+  await import("../src/lib/contacts/import-duplicates.ts");
 const { isEmailContactKey } = await import("../supabase/functions/_shared/contact_key.ts");
 
 const argv = process.argv.slice(2);
@@ -60,31 +59,10 @@ try {
 
 const db = await createSupabaseServiceClient();
 
-type ContactRow = {
-  id: string;
-  business_id: string;
-  customer_e164: string;
-  email: string | null;
-  created_at: string;
-  updated_at: string | null;
-};
-
-const PAGE = 1000;
-const rows: ContactRow[] = [];
-for (let page = 0; ; page++) {
-  let query = db
-    .from("contacts")
-    .select("id, business_id, customer_e164, email, created_at, updated_at")
-    .or(`created_at.gte.${since},updated_at.gte.${since}`)
-    .order("created_at", { ascending: true })
-    .range(page * PAGE, page * PAGE + PAGE - 1);
-  if (businessId) query = query.eq("business_id", businessId);
-  const { data, error } = await query;
-  if (error) throw new Error(`contacts read: ${error.message}`);
-  const batch = (data ?? []) as ContactRow[];
-  rows.push(...batch);
-  if (batch.length < PAGE) break;
-}
+// Changed-since rows plus every old email-keyed placeholder (the loader
+// fetches placeholders regardless of date, so a placeholder-plus-phone
+// pair is grouped instead of dropping to one row).
+const { rows, changedCount } = await loadDuplicateReportRows(db, businessId, since);
 
 const groups = findDuplicateEmailGroups(rows, since);
 
@@ -100,5 +78,5 @@ for (const group of groups) {
 }
 
 console.log(
-  `\n${rows.length} contacts changed since ${since}; ${groups.length} duplicate email groups (${duplicateContacts} contacts).`
+  `\n${changedCount} contacts changed since ${since}; ${groups.length} duplicate email groups (${duplicateContacts} contacts).`
 );
