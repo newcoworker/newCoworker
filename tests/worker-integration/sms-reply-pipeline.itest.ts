@@ -721,7 +721,7 @@ describe("sms-inbound-worker reply pipeline (real worker, fake Rowboat wire)", (
     expect((contact as { total_interaction_count: number }).total_interaction_count).toBe(1);
     const { data: optOuts, error: optErr } = await db
       .from("sms_opt_outs")
-      .select("id")
+      .select("sender_e164")
       .eq("business_id", biz)
       .eq("sender_e164", LEAD);
     if (optErr) throw new Error(optErr.message);
