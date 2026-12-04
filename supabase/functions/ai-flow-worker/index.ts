@@ -38,6 +38,19 @@ import {
   SKIP_IF_BOOKED_RECOVERY_STEPS_VAR,
   SKIP_IF_BOOKED_RECOVERY_VAR
 } from "../_shared/ai_flows/skip_if_booked.ts";
+import {
+  BOOKING_LINK_CLICK_LOOKBACK_DAYS,
+  BOOKING_LINK_NUDGE_SENT_VAR,
+  BOOKING_LINK_REROUTED_VAR,
+  bookingClickCheckAppliesForRun,
+  bookingClickNudgeText,
+  bookingClickRerouteAlert,
+  formatClickTime,
+  formatLinkClickSummary,
+  isColdLeadOwnerAlert,
+  listRecentLinkClicks,
+  recentBookingClick
+} from "../_shared/ai_flows/booking_link_click.ts";
 import { resolveSmsSender } from "../_shared/ai_flows/sender_identity.ts";
 import {
   applyBookingPrecheckHoldVars,
@@ -204,6 +217,7 @@ import {
   resolveOfferWindow,
   resolveRecipientZone,
   stepOverridesFlowTimeWindow,
+  type SendSmsQuietPlan,
   type StepAction
 } from "../_shared/ai_flows/steps.ts";
 import {
@@ -532,6 +546,7 @@ import type {
   ExtractField,
   FlowStep,
   FlowTimeWindow,
+  SendSmsQuietHours,
   SmsTrigger
 } from "../_shared/ai_flows/types.ts";
 import {
@@ -864,6 +879,16 @@ type Scope = {
    * texts as a first touch. Derived only; buildContext omits it.
    */
   leadFacingSmsStepIndexes?: ReadonlySet<number>;
+  // Whether the booking link click check before mark Inactive applies to
+  // this run (flow option checkBookingLinkBeforeInactive, default on).
+  // Derived once per claim from the definition; never persisted in run
+  // context (buildContext omits it).
+  bookingLinkCheckApplies?: boolean;
+  // The flow's lead-facing quiet hours, from the first lead-facing
+  // send_sms step that carries them. The one extra booking link text
+  // reuses them so it respects the same overnight window as the flow's
+  // own texts. Derived only; never persisted.
+  flowQuietHours?: SendSmsQuietHours;
   // Does this flow deal in lead phone numbers anywhere in its DEFINITION?
   // Read once per claim (flowDealsInLeadPhone), because the alternative,
   // asking the variable bag, only becomes true once the extracting step has
@@ -1635,6 +1660,21 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // only steps the original run already skipped, so re-checking would
   // re-skip the very sends it exists to deliver.
   const bookingPrecheckApplies = bookingPrecheckAppliesForRun(def, scope.vars);
+  // Booking link click check before mark Inactive (options
+  // .checkBookingLinkBeforeInactive, default on): derived once per claim
+  // like the booking precheck, so runStep never re-reads the definition.
+  scope.bookingLinkCheckApplies = bookingLinkCheckAppliesForRun(def);
+  // The flow's lead-facing quiet hours for the one extra booking link
+  // text: the first lead-facing send_sms step that carries quietHours. A
+  // flow with none falls back to its flow time window in the nudge.
+  for (const [i, entry] of flat.entries()) {
+    if (!leadFacingSmsStepIndexes.has(i)) continue;
+    const entryStep = entry.step;
+    if (entryStep.type === "send_sms" && entryStep.quietHours) {
+      scope.flowQuietHours = entryStep.quietHours;
+      break;
+    }
+  }
   // Flat step indexes this run may send. Null on a normal run (every step
   // may send); on a recovery run, only the listed already_booked steps.
   const recoverySteps = parseRecoveryStepIndexes(scope.vars);
@@ -5331,7 +5371,7 @@ async function runStep(
       return shareDocumentStep(supabase, run, index, scope, action);
     case "run_agent":
       return runAgentStep(scope, run, action);
-    case "notify_owner":
+    case "notify_owner": {
       if (skipHomeLightDetailsNotify(scope, step)) {
         return {
           kind: "ok",
@@ -5339,8 +5379,16 @@ async function runStep(
           result: { skipped: "contact_details_missing" }
         };
       }
-      return notifyOwnerStep(supabase, run, index, action);
-    case "notify_lead_owner":
+      const alertAction = await applyBookingLinkClickToOwnerAlert(
+        supabase,
+        run,
+        scope,
+        action,
+        { reroute: true }
+      );
+      return notifyOwnerStep(supabase, run, index, alertAction);
+    }
+    case "notify_lead_owner": {
       if (skipHomeLightDetailsNotify(scope, step)) {
         return {
           kind: "ok",
@@ -5348,7 +5396,15 @@ async function runStep(
           result: { skipped: "contact_details_missing" }
         };
       }
-      return notifyLeadOwnerStep(supabase, run, index, scope, action);
+      const alertAction = await applyBookingLinkClickToOwnerAlert(
+        supabase,
+        run,
+        scope,
+        action,
+        { reroute: false }
+      );
+      return notifyLeadOwnerStep(supabase, run, index, scope, alertAction);
+    }
     case "arm_voice_transfer":
       return armVoiceTransferStep(supabase, run, scope, action);
     case "voice_brief":
@@ -5411,8 +5467,17 @@ async function runStep(
         }
       }
       return upsertCustomerStep(supabase, run, scope, action);
-    case "update_contact":
+    case "update_contact": {
+      const rerouted = await maybeRerouteInactiveForBookingClick(
+        supabase,
+        run,
+        index,
+        scope,
+        action
+      );
+      if (rerouted) return rerouted;
       return updateContactStep(supabase, run, scope, action);
+    }
     case "classify":
       return classifyStep(supabase, run, scope, action);
     case "generate_image":
@@ -12297,6 +12362,179 @@ async function deliverOwnerMailboxEmail(
       provider: parsed.data?.provider ?? null,
       sent_from: "owner_mailbox"
     }
+  };
+}
+
+/**
+ * Booking link click guard (KYP Ads, NCPO brief Dec 4): a lead who tapped
+ * a tracked booking link must not be tagged Inactive as a cold lead.
+ *
+ * The guard runs in runStep, not the planner: planStep is pure and cannot
+ * read sms_links. It hooks the two steps the cold sequence already has,
+ * in order: a cold notify_owner alert is rerouted to the "opened the
+ * calendar but didn't book" alert, and the update_contact step that adds
+ * the Inactive tag is skipped, with the lead getting one more text with
+ * the same booking link. No flow edit is needed: the check is default-on
+ * for every flow (options.checkBookingLinkBeforeInactive opts out), and
+ * the reroute/nudge markers in scope.vars keep each send to once per run.
+ */
+function bookingLinkLeadPhone(scope: Scope): string {
+  const raw = scope.vars?.lead_phone;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+function bookingLinkLeadName(scope: Scope): string {
+  const raw = scope.vars?.lead_name;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : "This lead";
+}
+
+function bookingLinkClickZone(scope: Scope): string {
+  return scope.businessTimezone ?? scope.contactTimezone ?? "UTC";
+}
+
+/**
+ * The quiet-hours plan for the one extra booking link text: the flow's
+ * own lead-facing quiet hours when it has any, else the flow time window
+ * as a quiet plan (do not send after it closes, resume when it opens).
+ * Undefined when the flow configures neither, so the text goes out
+ * immediately, exactly like the flow's own sends would.
+ */
+function bookingLinkNudgeQuiet(scope: Scope): SendSmsQuietPlan | undefined {
+  const q = scope.flowQuietHours;
+  if (q) {
+    return {
+      timezone: resolveRecipientZone(scope, q.timezone, q.lockTimezone === true),
+      ...(q.lockTimezone === true ? { lockTimezone: true as const } : {}),
+      noSendAfter: q.noSendAfter,
+      resumeAt: q.resumeAt,
+      ...(scope.contactTimezoneCandidates?.length
+        ? { candidateTimezones: scope.contactTimezoneCandidates }
+        : {}),
+      emailTo: "",
+      emailSubject: "Following up on your inquiry"
+    };
+  }
+  const window = scope.timeWindow;
+  if (!window) return undefined;
+  return {
+    timezone: resolveRecipientZone(scope, window.timezone),
+    noSendAfter: window.end,
+    resumeAt: window.start,
+    ...(scope.contactTimezoneCandidates?.length
+      ? { candidateTimezones: scope.contactTimezoneCandidates }
+      : {}),
+    emailTo: "",
+    emailSubject: "Following up on your inquiry"
+  };
+}
+
+/**
+ * Cold lead owner alerts gain the lead's tracked link clicks, and when
+ * the lead tapped a booking link in the last 3 days the alert is
+ * rerouted to the "opened the calendar but didn't book" text instead.
+ * Non-cold alerts are untouched, and an alert with no clicks reads
+ * exactly as today.
+ */
+async function applyBookingLinkClickToOwnerAlert(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  action:
+    | Extract<StepAction, { kind: "notify_owner" }>
+    | Extract<StepAction, { kind: "notify_lead_owner" }>,
+  opts: { reroute: boolean }
+): Promise<typeof action> {
+  if (scope.bookingLinkCheckApplies === false) return action;
+  if (!isColdLeadOwnerAlert(action.message)) return action;
+  const phone = bookingLinkLeadPhone(scope);
+  if (!phone) return action;
+  const clicks = await listRecentLinkClicks(supabase, {
+    businessId: run.business_id,
+    toE164: phone,
+    days: BOOKING_LINK_CLICK_LOOKBACK_DAYS,
+    now: new Date()
+  });
+  if (clicks.length === 0) return action;
+  const zone = bookingLinkClickZone(scope);
+  const recent = recentBookingClick(clicks, new Date());
+  if (opts.reroute && recent) {
+    scope.vars[BOOKING_LINK_REROUTED_VAR] = "1";
+    return {
+      ...action,
+      message: bookingClickRerouteAlert(bookingLinkLeadName(scope), recent, zone, clicks)
+    };
+  }
+  return { ...action, message: `${action.message}\n${formatLinkClickSummary(clicks, zone)}` };
+}
+
+/**
+ * The Inactive tag guard: when the lead tapped a tracked booking link in
+ * the last 3 days, skip the tag, alert the owner (unless the cold alert
+ * step already rerouted this run), and send the lead the booking link
+ * once more. Returns null when the tag should land as today.
+ */
+async function maybeRerouteInactiveForBookingClick(
+  supabase: Supabase,
+  run: RunRow,
+  index: number,
+  scope: Scope,
+  action: Extract<StepAction, { kind: "update_contact" }>
+): Promise<StepOutcome | null> {
+  if (scope.bookingLinkCheckApplies === false) return null;
+  if (action.skipReason) return null;
+  if (!action.addTags.some((tag) => tag.trim().toLowerCase() === "inactive")) return null;
+  const phone = bookingLinkLeadPhone(scope);
+  if (!phone) return null;
+  const clicks = await listRecentLinkClicks(supabase, {
+    businessId: run.business_id,
+    toE164: phone,
+    days: BOOKING_LINK_CLICK_LOOKBACK_DAYS,
+    now: new Date()
+  });
+  const recent = recentBookingClick(clicks, new Date());
+  if (!recent) return null;
+  const zone = bookingLinkClickZone(scope);
+  const leadName = bookingLinkLeadName(scope);
+  // Owner alert first, unless the cold alert step already rerouted this run.
+  if (scope.vars[BOOKING_LINK_REROUTED_VAR] !== "1") {
+    const alertOutcome = await notifyOwnerStep(supabase, run, index, {
+      kind: "notify_owner",
+      message: bookingClickRerouteAlert(leadName, recent, zone, clicks)
+    });
+    if (alertOutcome.kind !== "ok") return alertOutcome;
+    scope.vars[BOOKING_LINK_REROUTED_VAR] = "1";
+  }
+  // One extra booking link text, through the normal send path so quiet
+  // hours, DNC, and link shortening all apply. A defer parks the run and
+  // the step retries at resume; a failed send is noted, not fatal: the
+  // tag skip is the decision, the nudge is best-effort.
+  if (scope.vars[BOOKING_LINK_NUDGE_SENT_VAR] !== "1") {
+    const quiet = bookingLinkNudgeQuiet(scope);
+    const nudgeOutcome = await sendSmsStep(supabase, run, index, scope, {
+      kind: "send_sms",
+      to: phone,
+      body: bookingClickNudgeText(leadName, recent.originalUrl),
+      ...(quiet ? { quiet } : {})
+    });
+    if (nudgeOutcome.kind === "defer") return nudgeOutcome;
+    if (nudgeOutcome.kind === "ok" && !nudgeOutcome.skipped) {
+      scope.vars[BOOKING_LINK_NUDGE_SENT_VAR] = "1";
+    } else {
+      appendActionTaken(
+        scope,
+        `the booking link nudge to ${leadName} did not go out ` +
+          `(${nudgeOutcome.kind === "ok" ? "skipped" : "failed"}), the Inactive tag was still skipped`
+      );
+    }
+  }
+  appendActionTaken(
+    scope,
+    `${leadName} tapped the booking link ${formatClickTime(recent.clickedAt, zone)} so the Inactive tag was skipped`
+  );
+  return {
+    kind: "ok",
+    skipped: true,
+    result: { skipped: "booking_link_click_reroute", customer_e164: phone }
   };
 }
 
