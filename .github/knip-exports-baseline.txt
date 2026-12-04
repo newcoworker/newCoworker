@@ -1333,6 +1333,10 @@ src/lib/meta/client.ts :: flattenLeadFields
 src/lib/meta/client.ts :: getTokenUserId
 src/lib/meta/client.ts :: getUserName
 src/lib/meta/client.ts :: graphPathId
+src/lib/meta/tier-cap.ts :: countConnectedMetaPages
+src/lib/meta/tier-cap.ts :: countLiveMetaPages
+src/lib/meta/tier-cap.ts :: metaAddAllowed
+src/lib/meta/tier-cap.ts :: metaPageCapForTier
 src/lib/meta/token-health.ts :: META_TOKEN_ALERT_EVENT
 src/lib/meta/webhook.ts :: CommentPlatform
 src/lib/meta/webhook.ts :: FACEBOOK_COMMENT_FLOW_SOURCE
