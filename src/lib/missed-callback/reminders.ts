@@ -1,0 +1,386 @@
+/**
+ * Missed-callback reminder sweep: when a lead asks for a callback and no
+ * platform call to them happens within the window, remind the owner or
+ * the assigned teammate.
+ *
+ * The Joseph Fellenz case (Amy 621a5b0d, Dec 2026): the AI promised a call
+ * "tomorrow", Gabrielle claimed him, and nobody called him the next day;
+ * he wrote "No response?" at 5:11 PM. There was no setting that watches a
+ * promised callback and pages anyone when it never occurs.
+ *
+ * Source of truth for "a callback was promised" is the agreed-callback
+ * to-do (src/lib/ai-flows/agreed-callback.ts): one row per agreement,
+ * carrying the [agreed-callback] marker and the promised instant as
+ * due_at. The window ends at that promised instant, or, when no time
+ * could be parsed, at the agreement time plus the business's configured
+ * window (default 24 hours).
+ *
+ * Call evidence is a voice_call_transcripts row for the business and the
+ * contact's number, started after the agreement, with a conversation
+ * behind it (completed, or in progress right now). A personal-phone call
+ * leaves no such row, so it can never suppress the reminder; that is the
+ * brief's rule, not a gap. An errored or missed leg never reached the
+ * lead, so it does not count either.
+ *
+ * One reminder per agreement, ever: the sweep claims the to-do by
+ * stamping its details with [missed-callback-reminded] (or
+ * [missed-callback-call-found] when a call turns up) BEFORE sending, so
+ * an overlapping tick, a retry, or a redeploy mid-sweep can never page
+ * twice about the same promise. The claim is conditional on the marker
+ * still being absent, so the loser of a race sees zero rows and stands
+ * down. A claimed-but-unsent reminder is lost, never doubled: the
+ * booking reminders take the same trade on purpose.
+ *
+ * Delivery rides dispatchUrgentNotification with the contact's number as
+ * the "about" phone, so the existing ladder routes the page to the
+ * contact's lead owner when one is assigned, else the business owner, on
+ * the same urgent channels they already use. The lead is never texted by
+ * this sweep.
+ */
+
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import {
+  dispatchUrgentNotification,
+  type DispatchInput
+} from "@/lib/notifications/dispatch";
+import { formatTodoDueAt } from "@/lib/todos/core";
+import { logger } from "@/lib/logger";
+
+type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
+
+/** Default window (hours) after an unparseable agreement. */
+export const MISSED_CALLBACK_DEFAULT_WINDOW_HOURS = 24;
+/** Longest configurable window: one week. */
+export const MISSED_CALLBACK_MAX_WINDOW_HOURS = 168;
+/** Marker on an agreed-callback to-do: the AI promised a callback. */
+export const AGREED_CALLBACK_MARKER = "[agreed-callback]";
+/** Marker the sweep appends when the reminder goes out. */
+export const MISSED_CALLBACK_REMINDED_MARKER = "[missed-callback-reminded]";
+/** Marker the sweep appends when a platform call to the contact is found. */
+export const MISSED_CALLBACK_CALL_FOUND_MARKER = "[missed-callback-call-found]";
+/** Prefix both sweep markers share, so one filter excludes both. */
+const MISSED_CALLBACK_MARKER_PREFIX = "[missed-callback-";
+
+/** Per-pass ceiling on opted-in businesses, so one pass stays bounded. */
+export const MISSED_CALLBACK_BUSINESS_LIMIT = 200;
+/** Per-business ceiling on due agreed-callback to-dos per pass. */
+export const MISSED_CALLBACK_TODO_LIMIT = 50;
+
+export type MissedCallbackReminderResult = {
+  scanned: number;
+  remindersSent: number;
+  callsFound: number;
+  skipped: number;
+};
+
+export type MissedCallbackSweepOptions = {
+  client?: SupabaseClient;
+  nowMs?: number;
+  /** Override for tests; the route uses dispatchUrgentNotification. */
+  dispatch?: (input: DispatchInput) => Promise<unknown>;
+};
+
+type BusinessRow = {
+  id: string;
+  name: string | null;
+  timezone: string | null;
+  missed_callback_reminder_window_hours?: unknown;
+};
+
+type AgreedCallbackTodoRow = {
+  id: string;
+  business_id: string;
+  contact_id: string | null;
+  title: string | null;
+  details: string | null;
+  due_at: string | null;
+  created_at: string;
+  assignee_employee_id: string | null;
+};
+
+type ContactRow = {
+  id: string;
+  phone_e164: string | null;
+  name: string | null;
+};
+
+/**
+ * The configured window, in hours, clamped to the 1-hour to one-week
+ * range the settings route enforces. Anything unreadable falls back to
+ * the 24-hour default rather than failing the sweep over a bad value.
+ */
+export function resolveWindowHours(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return MISSED_CALLBACK_DEFAULT_WINDOW_HOURS;
+  }
+  return Math.min(Math.floor(value), MISSED_CALLBACK_MAX_WINDOW_HOURS);
+}
+
+/**
+ * When the reminder window ends for one agreed callback: the promised
+ * instant when the to-do carries one, else the agreement time plus the
+ * business's window. An unparseable due instant counts as missing, never
+ * as a window that already passed.
+ */
+export function missedCallbackWindowEndMs(
+  todo: Pick<AgreedCallbackTodoRow, "due_at" | "created_at">,
+  windowHours: number
+): number {
+  const dueMs = todo.due_at === null ? Number.NaN : Date.parse(todo.due_at);
+  if (!Number.isNaN(dueMs)) return dueMs;
+  return Date.parse(todo.created_at) + windowHours * 60 * 60 * 1000;
+}
+
+/** True when the sweep already handled this to-do (reminded or call found). */
+export function hasMissedCallbackMarker(details: string | null): boolean {
+  const text = details ?? "";
+  return (
+    text.includes(MISSED_CALLBACK_REMINDED_MARKER) ||
+    text.includes(MISSED_CALLBACK_CALL_FOUND_MARKER)
+  );
+}
+
+/**
+ * The owner-facing reminder copy: who, by when, and the fact no platform
+ * call is recorded. The due label renders in the business zone, the same
+ * clock the lead heard the promise on.
+ */
+export function buildMissedCallbackSummary(args: {
+  contactName: string | null;
+  contactPhone: string;
+  dueAt: string | null;
+  businessZone: string | null;
+  now: Date;
+}): string {
+  const name = (args.contactName ?? "").trim() || "the lead";
+  const dueLabel =
+    formatTodoDueAt(args.dueAt, args.businessZone, args.now) ?? "the agreed time";
+  return (
+    `Nobody called ${name} back: the AI promised a callback by ${dueLabel} ` +
+    `and no platform call to ${args.contactPhone} is recorded. ` +
+    `Please call ${name} at ${args.contactPhone}.`
+  );
+}
+
+const BUSINESS_COLUMNS =
+  "id, name, timezone, missed_callback_reminder_window_hours";
+const TODO_COLUMNS =
+  "id,business_id,contact_id,title,details,due_at,created_at,assignee_employee_id";
+
+/** Businesses with the reminder switched on, oldest first is unnecessary. */
+async function listOptedInBusinesses(db: SupabaseClient): Promise<BusinessRow[]> {
+  const { data, error } = await db
+    .from("businesses")
+    .select(BUSINESS_COLUMNS)
+    .eq("missed_callback_reminder_enabled", true)
+    .limit(MISSED_CALLBACK_BUSINESS_LIMIT);
+  if (error) throw new Error(`listOptedInBusinesses: ${error.message}`);
+  return (data ?? []) as BusinessRow[];
+}
+
+/**
+ * Due agreed-callback to-dos for one business: still open, past their
+ * promised instant (or with no instant parsed), carrying the agreement
+ * marker, and not yet handled by this sweep. The or-filter keeps
+ * no-due-time rows in the scan so their fallback window still applies.
+ */
+async function listDueAgreedCallbackTodos(
+  db: SupabaseClient,
+  businessId: string,
+  nowIso: string
+): Promise<AgreedCallbackTodoRow[]> {
+  const { data, error } = await db
+    .from("todos")
+    .select(TODO_COLUMNS)
+    .eq("business_id", businessId)
+    .is("completed_at", null)
+    .or(`due_at.lte.${nowIso},due_at.is.null`)
+    .ilike("details", `%${AGREED_CALLBACK_MARKER}%`)
+    .not("details", "ilike", `%${MISSED_CALLBACK_MARKER_PREFIX}%`)
+    .order("due_at", { ascending: true })
+    .limit(MISSED_CALLBACK_TODO_LIMIT);
+  if (error) throw new Error(`listDueAgreedCallbackTodos: ${error.message}`);
+  return (data ?? []) as AgreedCallbackTodoRow[];
+}
+
+async function loadContact(
+  db: SupabaseClient,
+  businessId: string,
+  contactId: string
+): Promise<ContactRow | null> {
+  const { data, error } = await db
+    .from("contacts")
+    .select("id, phone_e164, name")
+    .eq("business_id", businessId)
+    .eq("id", contactId)
+    .maybeSingle();
+  if (error) throw new Error(`loadContact: ${error.message}`);
+  return (data as ContactRow | null) ?? null;
+}
+
+/**
+ * A platform call to the contact since the agreement: a transcript row
+ * for the business and the contact's number, started after the agreement
+ * was recorded, with a conversation behind it. Only the id is needed.
+ */
+async function findCallSinceAgreement(
+  db: SupabaseClient,
+  businessId: string,
+  phone: string,
+  agreementCreatedAt: string
+): Promise<boolean> {
+  const { data, error } = await db
+    .from("voice_call_transcripts")
+    .select("id")
+    .eq("business_id", businessId)
+    .eq("caller_e164", phone)
+    .gte("started_at", agreementCreatedAt)
+    .in("status", ["completed", "in_progress"])
+    .is("deleted_at", null)
+    .limit(1);
+  if (error) throw new Error(`findCallSinceAgreement: ${error.message}`);
+  return ((data ?? []) as unknown[]).length > 0;
+}
+
+/**
+ * Claim one to-do for this sweep by stamping its details with the marker.
+ * Conditional on the marker still being absent, so two overlapping passes
+ * cannot both claim it: the loser matches no row and gets false.
+ */
+async function claimTodo(
+  db: SupabaseClient,
+  todo: AgreedCallbackTodoRow,
+  marker: string
+): Promise<boolean> {
+  const nextDetails = `${todo.details ?? ""} ${marker}`.trim();
+  const { data, error } = await db
+    .from("todos")
+    .update({ details: nextDetails })
+    .eq("id", todo.id)
+    .not("details", "ilike", `%${MISSED_CALLBACK_MARKER_PREFIX}%`)
+    .select("id");
+  if (error) throw new Error(`claimTodo: ${error.message}`);
+  return ((data ?? []) as unknown[]).length > 0;
+}
+
+async function processTodo(
+  db: SupabaseClient,
+  business: BusinessRow,
+  todo: AgreedCallbackTodoRow,
+  windowHours: number,
+  nowMs: number,
+  dispatch: (input: DispatchInput) => Promise<unknown>,
+  result: MissedCallbackReminderResult
+): Promise<void> {
+  // Defensive: the scan query already excludes handled to-dos, so a
+  // marked row here means the filter and the marker drifted apart.
+  if (hasMissedCallbackMarker(todo.details)) {
+    result.skipped += 1;
+    return;
+  }
+  const windowEndMs = missedCallbackWindowEndMs(todo, windowHours);
+  if (nowMs < windowEndMs) {
+    result.skipped += 1;
+    return;
+  }
+  if (!todo.contact_id) {
+    result.skipped += 1;
+    return;
+  }
+  const contact = await loadContact(db, business.id, todo.contact_id);
+  if (!contact || !contact.phone_e164) {
+    result.skipped += 1;
+    return;
+  }
+  const phone = contact.phone_e164;
+  const callFound = await findCallSinceAgreement(db, business.id, phone, todo.created_at);
+  const marker = callFound
+    ? MISSED_CALLBACK_CALL_FOUND_MARKER
+    : MISSED_CALLBACK_REMINDED_MARKER;
+  if (!(await claimTodo(db, todo, marker))) {
+    // Another tick claimed it first; the reminder is its job now.
+    result.skipped += 1;
+    return;
+  }
+  if (callFound) {
+    result.callsFound += 1;
+    return;
+  }
+  const summary = buildMissedCallbackSummary({
+    contactName: contact.name,
+    contactPhone: phone,
+    dueAt: todo.due_at,
+    businessZone: business.timezone,
+    now: new Date(nowMs)
+  });
+  await dispatch({
+    businessId: business.id,
+    summary,
+    kind: "missed_callback_reminder",
+    payload: {
+      todoId: todo.id,
+      contactId: todo.contact_id,
+      dueAt: todo.due_at,
+      source: "missed_callback_reminder"
+    },
+    contactE164: phone,
+    ctaPath: "/dashboard/todos"
+  });
+  result.remindersSent += 1;
+}
+
+/** One line for the sweep's warn logs, whatever the failure threw. */
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * One reminder pass. Per-business and per-to-do failures are isolated: a
+ * bad read on one tenant must not stop the rest of the fleet's reminders.
+ */
+export async function sweepMissedCallbacks(
+  options: MissedCallbackSweepOptions = {}
+): Promise<MissedCallbackReminderResult> {
+  const db = options.client ?? (await createSupabaseServiceClient());
+  const nowMs = options.nowMs ?? Date.now();
+  const dispatch = options.dispatch ?? dispatchUrgentNotification;
+  const result: MissedCallbackReminderResult = {
+    scanned: 0,
+    remindersSent: 0,
+    callsFound: 0,
+    skipped: 0
+  };
+
+  const businesses = await listOptedInBusinesses(db);
+  if (businesses.length === 0) return result;
+  const nowIso = new Date(nowMs).toISOString();
+
+  for (const business of businesses) {
+    const windowHours = resolveWindowHours(
+      business.missed_callback_reminder_window_hours
+    );
+    try {
+      const todos = await listDueAgreedCallbackTodos(db, business.id, nowIso);
+      for (const todo of todos) {
+        result.scanned += 1;
+        try {
+          await processTodo(db, business, todo, windowHours, nowMs, dispatch, result);
+        } catch (err) {
+          result.skipped += 1;
+          logger.warn("missed-callback-reminders: to-do skipped", {
+            businessId: business.id,
+            todoId: todo.id,
+            error: errorMessage(err)
+          });
+        }
+      }
+    } catch (err) {
+      logger.warn("missed-callback-reminders: business skipped", {
+        businessId: business.id,
+        error: errorMessage(err)
+      });
+    }
+  }
+
+  return result;
+}
