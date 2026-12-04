@@ -309,6 +309,97 @@ describe("GET /api/integrations/meta/callback", () => {
     expect(unsubscribePage).toHaveBeenCalledWith("page-9", "page-tok");
   });
 
+  it("refuses a bare callback when the first row is a paused extra and another Page is live", async () => {
+    // Same Bugbot case (d07479c6) as the connect route: the bare callback
+    // would reset the paused first row (clearing its Page grant and
+    // unsubscribing it) and then activate would refuse the pick. Refuse
+    // with the dashboard error banner before savePendingMetaConnection,
+    // leaving the row untouched: still paused, still subscribed.
+    vi.mocked(getMetaConnection).mockResolvedValue({
+      id: "row-a",
+      business_id: BIZ,
+      page_id: "page-a",
+      pageToken: "page-tok-a"
+    } as never);
+    const rows = [
+      {
+        id: "row-a",
+        status: "active",
+        is_active: false,
+        page_id: "page-a",
+        created_at: "2026-12-01T00:00:00Z"
+      },
+      {
+        id: "row-b",
+        status: "active",
+        is_active: true,
+        page_id: "page-b",
+        created_at: "2026-12-02T00:00:00Z"
+      }
+    ];
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 2,
+      liveCount: 1,
+      rows
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(false);
+    const res = await get(`?code=code-1&state=state-1`);
+    expect(res.status).toBe(307);
+    expect(queryOf(res).get("error")).toMatch(
+      /exceed this business's Facebook Page limit/
+    );
+    expect(metaUnpauseAllowed).toHaveBeenCalledWith("standard", rows, "row-a");
+    expect(savePendingMetaConnection).not.toHaveBeenCalled();
+    expect(unsubscribePage).not.toHaveBeenCalled();
+  });
+
+  it("lets a bare callback reconnect the already-live first row with paused extras present", async () => {
+    // The first row is live and the extras are paused: reconnecting the
+    // live first row is a no-op unpause, so the callback still completes.
+    vi.mocked(getMetaConnection).mockResolvedValue({
+      id: "row-a",
+      business_id: BIZ,
+      page_id: "page-a",
+      pageToken: "page-tok-a"
+    } as never);
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 3,
+      liveCount: 1,
+      rows: [
+        {
+          id: "row-a",
+          status: "active",
+          is_active: true,
+          page_id: "page-a",
+          created_at: "2026-12-01T00:00:00Z"
+        },
+        {
+          id: "row-b",
+          status: "active",
+          is_active: false,
+          page_id: "page-b",
+          created_at: "2026-12-02T00:00:00Z"
+        },
+        {
+          id: "row-c",
+          status: "active",
+          is_active: false,
+          page_id: "page-c",
+          created_at: "2026-12-03T00:00:00Z"
+        }
+      ]
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(true);
+    const res = await get(`?code=code-1&state=state-1`);
+    expect(res.status).toBe(307);
+    expect(queryOf(res).get("meta")).toBe("connected");
+    expect(savePendingMetaConnection).toHaveBeenCalled();
+  });
+
   it("redirects a cancelled dialog and a missing code/state to the dashboard", async () => {
     const cancelled = await get(`?error=access_denied&error_description=nope`);
     expect(cancelled.status).toBe(307);

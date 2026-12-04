@@ -251,6 +251,85 @@ describe("GET /api/integrations/meta/connect", () => {
     expect(buildMetaLoginUrl).toHaveBeenCalled();
   });
 
+  it("refuses a bare connect when the first row is a paused extra and another Page is live", async () => {
+    // Hand-written Bugbot case (d07479c6): Enterprise connects Page A then
+    // Page B; the owner pauses A (the oldest row) and keeps B live; after
+    // a downgrade to Standard, B stays live and A stays paused. A bare
+    // connect would reset A, clearing its Page grant and unsubscribing it,
+    // and then activate would refuse the pick, leaving A pending with no
+    // grant and no subscription. Refuse before any redirect instead.
+    const rows = [
+      {
+        id: "row-a",
+        status: "active",
+        is_active: false,
+        page_id: "page-a",
+        created_at: "2026-12-01T00:00:00Z"
+      },
+      {
+        id: "row-b",
+        status: "active",
+        is_active: true,
+        page_id: "page-b",
+        created_at: "2026-12-02T00:00:00Z"
+      }
+    ];
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 2,
+      liveCount: 1,
+      rows
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(false);
+    const res = await get(`?businessId=${BIZ}`);
+    expect(res.status).toBe(400);
+    const json = (await res.json()) as { error: { message: string } };
+    expect(json.error.message).toMatch(/exceed this business's Facebook Page limit/);
+    expect(metaUnpauseAllowed).toHaveBeenCalledWith("standard", rows, "row-a");
+    expect(buildMetaLoginUrl).not.toHaveBeenCalled();
+  });
+
+  it("redirects a bare connect of the already-live first row with paused extras present", async () => {
+    // The first row is live and the extras are paused: reconnecting the
+    // live first row is a no-op unpause, so the login still starts.
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 3,
+      liveCount: 1,
+      rows: [
+        {
+          id: "row-a",
+          status: "active",
+          is_active: true,
+          page_id: "page-a",
+          created_at: "2026-12-01T00:00:00Z"
+        },
+        {
+          id: "row-b",
+          status: "active",
+          is_active: false,
+          page_id: "page-b",
+          created_at: "2026-12-02T00:00:00Z"
+        },
+        {
+          id: "row-c",
+          status: "active",
+          is_active: false,
+          page_id: "page-c",
+          created_at: "2026-12-03T00:00:00Z"
+        }
+      ]
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(true);
+    const res = await get(`?businessId=${BIZ}`);
+    expect(res.status).toBe(307);
+    expect(createMetaOAuthState).toHaveBeenCalledWith(BIZ);
+    expect(stateFrom(res)).toEqual({ businessId: BIZ, issuedAt: 123 });
+    expect(buildMetaLoginUrl).toHaveBeenCalled();
+  });
+
   it("requires authentication and a valid businessId", async () => {
     vi.mocked(getAuthUser).mockResolvedValue(null as never);
     const res = await get(`?businessId=${BIZ}`);
