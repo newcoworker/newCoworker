@@ -240,3 +240,32 @@ export function resolveBrowseSelfNameRetries(
   }
   return { values, corrected, blocked };
 }
+
+/**
+ * Clear the run's existing value for each blocked field when that value is
+ * itself one of our own names, and return the fields cleared. A browse
+ * self-name block clears the field the page just answered with, but a
+ * fillOnlyEmpty merge would keep a previous value (including the agent's own
+ * name) even though the run note says the field was left empty, so the
+ * owner text never fired and the self name could still be saved (Dec 4 2026
+ * Bugbot thread 65_C). The block must also apply to the existing var: the
+ * caller runs this on the run's vars before the merge, so the merge sees an
+ * empty previous value and cannot resurrect a prior self name. A previous
+ * REAL name is left alone: the block only ever clears our own name, and a
+ * later step that backfilled a real name stays silent at upsert time.
+ */
+export function clearBlockedPriorSelfNames(
+  vars: Record<string, unknown>,
+  blockedFieldNames: readonly string[],
+  selfNames: readonly string[]
+): string[] {
+  const cleared: string[] = [];
+  for (const name of blockedFieldNames) {
+    const current = vars[name];
+    if (typeof current === "string" && isSelfNameValue(current, selfNames)) {
+      vars[name] = "";
+      cleared.push(name);
+    }
+  }
+  return cleared;
+}

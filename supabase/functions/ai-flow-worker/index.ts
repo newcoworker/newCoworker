@@ -91,6 +91,7 @@ import {
 } from "../_shared/contact_key.ts";
 import {
   acceptSelfNameRetryValue,
+  clearBlockedPriorSelfNames,
   isPersonNameField,
   isSelfNameValue,
   isSelfPhone,
@@ -5412,29 +5413,32 @@ async function runStep(
           console.error("self-phone scrub owner notice failed", e);
         }
       }
-      // When the self-name block emptied THIS step's name var earlier in
-      // the run, the contact is about to be filed without a name, text the
-      // owner a plain-words explanation so they can fill in the real one
+      // When the self-name block touched THIS step's name var earlier in
+      // the run, the contact is about to be filed without a real name, text
+      // the owner a plain-words explanation so they can fill in the real one
       // (the Nov 30 2026 ReferralExchange case, where the assigned agent's
       // name was saved as the lead's). Gated on the step's own nameVar
-      // being among the blocked vars AND still empty now, so a later step
-      // that backfilled a real name stays silent. Best-effort + idempotent
-      // per run; never sent for test runs (they return from the simulation
-      // path before reaching this dispatch).
-      if (
-        step.type === "upsert_customer" &&
-        step.nameVar &&
-        selfNameBlockedAndEmpty(scope, step.nameVar)
-      ) {
-        try {
-          await sendOwnerSms(
-            supabase,
-            run,
-            "A lead just came in, but the name on their page matched your own name, so I left the name blank instead of saving it as the lead's name (this happens when a lead page shows your name as the agent). Check the lead and fill in their real name.",
-            `aiflow-selfname:${run.id}`
-          );
-        } catch (e) {
-          console.error("self-name block owner notice failed", e);
+      // being among the blocked vars, and on the field's real final state:
+      // blank means the block left it empty, "self" means the name on file
+      // is still our own name, and a later step that backfilled a real name
+      // stays silent. Best-effort + idempotent per run; never sent for test
+      // runs (they return from the simulation path before reaching this
+      // dispatch).
+      if (step.type === "upsert_customer" && step.nameVar) {
+        const alertState = await selfNameBlockAlertState(supabase, run, scope, step.nameVar);
+        if (alertState) {
+          try {
+            await sendOwnerSms(
+              supabase,
+              run,
+              alertState === "blank"
+                ? "A lead just came in, but the name on their page matched your own name, so I left the name blank instead of saving it as the lead's name (this happens when a lead page shows your name as the agent). Check the lead and fill in their real name."
+                : "A lead just came in, but the name on file for them matched your own name, so it may not be the lead's real name (this happens when a lead page shows your name as the agent). Check the lead and fill in their real name.",
+              `aiflow-selfname:${run.id}`
+            );
+          } catch (e) {
+            console.error("self-name block owner notice failed", e);
+          }
         }
       }
       return upsertCustomerStep(supabase, run, scope, action);
@@ -7088,6 +7092,16 @@ async function retryBrowseSelfNameSuspects(
     scope.vars[SELF_NAME_BLOCKED_VAR] = [
       ...new Set([...selfNameBlockedVars(scope), ...outcome.blocked])
     ].join(",");
+    // The block also applies to the existing var: a previous value that is
+    // itself our own name is cleared, so the merge below cannot keep it on
+    // a fillOnlyEmpty browse (Dec 4 2026 Bugbot thread 65_C).
+    const priorCleared = clearBlockedPriorSelfNames(scope.vars, outcome.blocked, selfNames);
+    if (priorCleared.length > 0) {
+      appendActionTaken(
+        scope,
+        `also cleared the previous value for ${priorCleared.join(", ")}: it was our own name, not the lead's`
+      );
+    }
     await telemetryRecord(supabase, "ai_flow_self_name_retry", {
       business_id: run.business_id,
       run_id: run.id,
@@ -7117,6 +7131,16 @@ async function retryBrowseSelfNameSuspects(
     scope.vars[SELF_NAME_BLOCKED_VAR] = [
       ...new Set([...selfNameBlockedVars(scope), ...outcome.blocked])
     ].join(",");
+    // The block also applies to the existing var: a previous value that is
+    // itself our own name is cleared, so the merge below cannot keep it on
+    // a fillOnlyEmpty browse (Dec 4 2026 Bugbot thread 65_C).
+    const priorCleared = clearBlockedPriorSelfNames(scope.vars, outcome.blocked, selfNames);
+    if (priorCleared.length > 0) {
+      appendActionTaken(
+        scope,
+        `also cleared the previous value for ${priorCleared.join(", ")}: it was our own name, not the lead's`
+      );
+    }
   }
   await telemetryRecord(supabase, "ai_flow_self_name_retry", {
     business_id: run.business_id,
@@ -7162,6 +7186,31 @@ function selfNameBlockedAndEmpty(scope: Scope, nameVar: string): boolean {
   if (!selfNameBlockedVars(scope).includes(nameVar)) return false;
   const value = scope.vars[nameVar];
   return !(typeof value === "string" && value.trim());
+}
+
+/**
+ * The owner-alert state for a blocked name var at upsert time: "blank"
+ * when the block left the var empty, "self" when the var still holds one of
+ * our own names, null when the var was never blocked or now holds a real
+ * name. The check must reflect the field's real final state (Dec 4 2026
+ * Bugbot thread 65_C): a blocked var that is non-empty because a real name
+ * was backfilled stays silent, but a blocked var that still holds our own
+ * name must alert, because the contact is about to be filed under our name.
+ * The self-name lookup only runs when the var was blocked, so most upserts
+ * pay nothing for it.
+ */
+async function selfNameBlockAlertState(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  nameVar: string
+): Promise<"blank" | "self" | null> {
+  if (!selfNameBlockedVars(scope).includes(nameVar)) return null;
+  if (selfNameBlockedAndEmpty(scope, nameVar)) return "blank";
+  const value = scope.vars[nameVar];
+  if (typeof value !== "string") return null;
+  const selfNames = await businessSelfNames(supabase, run.business_id);
+  return isSelfNameValue(value, selfNames) ? "self" : null;
 }
 
 async function browseStep(
