@@ -504,6 +504,76 @@ describe("AiFlowsManager Meta Page picker", () => {
     );
   });
 
+  it("saving with a prefix source drops the Page pin", async () => {
+    const flow = pinnedLeadFlow();
+    installFetch([flow]);
+    await mountEditor([flow], flow.id);
+
+    // Typing keeps the pin while the value is still incomplete...
+    await setSourceValue("facebook");
+    expect(bodyText()).toContain("Page equals Acme Bakery");
+
+    // ...but the value is final at save time, so the pin drops.
+    await click(saveButton());
+    await settle();
+    const conditions = savedConditions();
+    expect(conditions).toContainEqual({ type: "from_matches", value: "facebook" });
+    expect(conditions).not.toContainEqual(
+      expect.objectContaining({ type: "field_equals" })
+    );
+  });
+
+  it("saving with an Instagram prefix source drops the Page pin", async () => {
+    const flow = pinnedIgFlow();
+    installFetch([flow]);
+    await mountEditor([flow], flow.id);
+
+    await setSourceValue("instagram");
+    expect(bodyText()).toContain("Page equals Acme Bakery");
+
+    await click(saveButton());
+    await settle();
+    const conditions = savedConditions();
+    expect(conditions).toContainEqual({ type: "from_matches", value: "instagram" });
+    expect(conditions).not.toContainEqual(
+      expect.objectContaining({ type: "field_equals" })
+    );
+  });
+
+  it("saving with an extended source drops the Page pin", async () => {
+    const flow = pinnedLeadFlow();
+    installFetch([flow]);
+    await mountEditor([flow], flow.id);
+
+    await setSourceValue("facebook_lead_ads_v2");
+    expect(bodyText()).toContain("Page equals Acme Bakery");
+
+    await click(saveButton());
+    await settle();
+    const conditions = savedConditions();
+    expect(conditions).toContainEqual({ type: "from_matches", value: "facebook_lead_ads_v2" });
+    expect(conditions).not.toContainEqual(
+      expect.objectContaining({ type: "field_equals" })
+    );
+  });
+
+  it("saving with an exact Meta source keeps the matching pin and drops a stale one", async () => {
+    const flow = stalePinFlow();
+    installFetch([flow]);
+    await mountEditor([flow], flow.id);
+
+    // No typing: the save-time cleanup alone reconciles the pins against
+    // the final source.
+    await click(saveButton());
+    await settle();
+    const conditions = savedConditions();
+    expect(conditions).toContainEqual({ type: "from_matches", value: "facebook_lead_ads" });
+    expect(conditions).toContainEqual({ type: "field_equals", field: "page_id", value: "p1" });
+    expect(conditions).not.toContainEqual(
+      expect.objectContaining({ type: "field_equals", field: "instagram_account_id" })
+    );
+  });
+
   it("picking a Page removes every field_equals pin, not only the current field", async () => {
     const flow = stalePinFlow();
     installFetch([flow]);
