@@ -62,9 +62,9 @@ export const MISSED_CALLBACK_CALL_FOUND_MARKER = "[missed-callback-call-found]";
 const MISSED_CALLBACK_MARKER_PREFIX = "[missed-callback-";
 
 /** Per-pass ceiling on opted-in businesses, so one pass stays bounded. */
-export const MISSED_CALLBACK_BUSINESS_LIMIT = 200;
+const MISSED_CALLBACK_BUSINESS_LIMIT = 200;
 /** Per-business ceiling on due agreed-callback to-dos per pass. */
-export const MISSED_CALLBACK_TODO_LIMIT = 50;
+const MISSED_CALLBACK_TODO_LIMIT = 50;
 
 export type MissedCallbackReminderResult = {
   scanned: number;
