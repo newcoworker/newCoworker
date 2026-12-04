@@ -94,7 +94,9 @@ import {
   isPersonNameField,
   isSelfNameValue,
   isSelfPhone,
+  resolveBrowseSelfNameRetries,
   scrubSelfPhones,
+  withBrowseSelfNameRetryHint,
   withSelfNameRetryHint
 } from "../_shared/ai_flows/extracted_contact.ts";
 import { resolveSoloOwner } from "../_shared/solo_owner.ts";
@@ -5410,6 +5412,31 @@ async function runStep(
           console.error("self-phone scrub owner notice failed", e);
         }
       }
+      // When the self-name block emptied THIS step's name var earlier in
+      // the run, the contact is about to be filed without a name, text the
+      // owner a plain-words explanation so they can fill in the real one
+      // (the Nov 30 2026 ReferralExchange case, where the assigned agent's
+      // name was saved as the lead's). Gated on the step's own nameVar
+      // being among the blocked vars AND still empty now, so a later step
+      // that backfilled a real name stays silent. Best-effort + idempotent
+      // per run; never sent for test runs (they return from the simulation
+      // path before reaching this dispatch).
+      if (
+        step.type === "upsert_customer" &&
+        step.nameVar &&
+        selfNameBlockedAndEmpty(scope, step.nameVar)
+      ) {
+        try {
+          await sendOwnerSms(
+            supabase,
+            run,
+            "A lead just came in, but the name on their page matched your own name, so I left the name blank instead of saving it as the lead's name (this happens when a lead page shows your name as the agent). Check the lead and fill in their real name.",
+            `aiflow-selfname:${run.id}`
+          );
+        } catch (e) {
+          console.error("self-name block owner notice failed", e);
+        }
+      }
       return upsertCustomerStep(supabase, run, scope, action);
     case "update_contact":
       return updateContactStep(supabase, run, scope, action);
@@ -7012,6 +7039,101 @@ async function retrySelfNameSuspects(
   return out;
 }
 
+/**
+ * Self-NAME guard for browse_extract (Nov 30 2026 ReferralExchange
+ * regression): the same one-hint retry as extract_text, but with the
+ * page-anchored hint and a different terminal rule. A retry that names
+ * someone else replaces the first answer; a retry that still returns our
+ * own name (or nothing) BLOCKS the field, the name is left empty and the
+ * owner is alerted at upsert time instead of saving our own name as the
+ * lead's. Unlike extract_text, a browse retry that "confirms" the self
+ * name is NOT trusted: a portal page names the agent prominently, so a
+ * model that insists twice is grabbing the agent mention. A retry error
+ * fails closed the same way (the name is cleared, the run continues):
+ * the first answer was our own name, so keeping it would save the bug.
+ */
+async function retryBrowseSelfNameSuspects(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  fields: ExtractField[],
+  text: string,
+  extracted: Record<string, string>
+): Promise<Record<string, string>> {
+  const nameFields = fields.filter((f) => isPersonNameField(f.name));
+  if (nameFields.length === 0) return extracted;
+  const selfNames = await businessSelfNames(supabase, run.business_id);
+  if (selfNames.length === 0) return extracted;
+  const suspects = nameFields.filter((f) =>
+    isSelfNameValue(extracted[f.name] ?? "", selfNames)
+  );
+  if (suspects.length === 0) return extracted;
+
+  const suspectNames = suspects.map((f) => f.name);
+  let retry: Record<string, string>;
+  try {
+    retry = await extractFields(
+      supabase,
+      run,
+      withBrowseSelfNameRetryHint(fields, suspectNames, selfNames),
+      text
+    );
+  } catch (e) {
+    console.error("browse self-name retry extraction failed", e);
+    const outcome = resolveBrowseSelfNameRetries(extracted, {}, suspectNames, selfNames);
+    appendActionTaken(
+      scope,
+      `left ${outcome.blocked.join(", ")} empty: the page answered with the business's own name and the re-check failed, so the name was not saved`
+    );
+    scope.vars[SELF_NAME_BLOCKED_VAR] = [
+      ...new Set([...selfNameBlockedVars(scope), ...outcome.blocked])
+    ].join(",");
+    await telemetryRecord(supabase, "ai_flow_self_name_retry", {
+      business_id: run.business_id,
+      run_id: run.id,
+      fields: suspectNames,
+      outcome: "retry_error",
+      corrected: [],
+      blocked: outcome.blocked
+    });
+    return outcome.values;
+  }
+
+  const outcome = resolveBrowseSelfNameRetries(extracted, retry, suspectNames, selfNames);
+  if (outcome.corrected.length > 0) {
+    appendActionTaken(
+      scope,
+      `re-checked extracted ${outcome.corrected.join(", ")}, the first answer matched the business's own name, not the lead's`
+    );
+  }
+  if (outcome.blocked.length > 0) {
+    appendActionTaken(
+      scope,
+      `left ${outcome.blocked.join(", ")} empty: the page still answered with the business's own name, not the lead's`
+    );
+    // Record WHICH vars were blocked (in persisted vars, like the
+    // wait_for_reply `__waited_*` markers) so a DOWNSTREAM upsert can tell
+    // the owner why in plain words. Merged across browse extracts.
+    scope.vars[SELF_NAME_BLOCKED_VAR] = [
+      ...new Set([...selfNameBlockedVars(scope), ...outcome.blocked])
+    ].join(",");
+  }
+  await telemetryRecord(supabase, "ai_flow_self_name_retry", {
+    business_id: run.business_id,
+    run_id: run.id,
+    fields: suspectNames,
+    outcome:
+      outcome.blocked.length > 0
+        ? outcome.corrected.length > 0
+          ? "corrected_blocked"
+          : "blocked"
+        : "corrected",
+    corrected: outcome.corrected,
+    blocked: outcome.blocked
+  });
+  return outcome.values;
+}
+
 /** Persisted-vars marker: comma-joined var names the self-scrub cleared. */
 const SELF_PHONE_SCRUBBED_VAR = "__self_phone_scrubbed";
 
@@ -7019,6 +7141,27 @@ const SELF_PHONE_SCRUBBED_VAR = "__self_phone_scrubbed";
 function selfScrubbedVars(scope: Scope): string[] {
   const raw = scope.vars[SELF_PHONE_SCRUBBED_VAR];
   return typeof raw === "string" && raw.length > 0 ? raw.split(",") : [];
+}
+
+/** Persisted-vars marker: comma-joined var names the self-name block cleared. */
+const SELF_NAME_BLOCKED_VAR = "__self_name_blocked";
+
+/** Var names this run's self-name block cleared so far (possibly empty). */
+function selfNameBlockedVars(scope: Scope): string[] {
+  const raw = scope.vars[SELF_NAME_BLOCKED_VAR];
+  return typeof raw === "string" && raw.length > 0 ? raw.split(",") : [];
+}
+
+/**
+ * True when this run's self-name block cleared the given var AND it is
+ * still empty now, so a later step that backfilled a real name stays
+ * silent. (A local binding is what narrows scope.vars, whose values are
+ * unknown, so the empty check cannot inline the index expression twice.)
+ */
+function selfNameBlockedAndEmpty(scope: Scope, nameVar: string): boolean {
+  if (!selfNameBlockedVars(scope).includes(nameVar)) return false;
+  const value = scope.vars[nameVar];
+  return !(typeof value === "string" && value.trim());
 }
 
 async function browseStep(
@@ -7152,6 +7295,22 @@ async function browseStep(
       // (the run loop records them when finalizing the failed step).
       throw new StepDiagnosticError(e instanceof Error ? e.message : String(e), diag);
     }
+  }
+
+  // Self-name guard: a person-name answer matching the owner/roster gets one
+  // hinted re-extraction over the page text (the Nov 30 2026 ReferralExchange
+  // regression, where the assigned agent's name was saved as the lead's). A
+  // retry that still returns our own name leaves the field empty and the
+  // owner is alerted at upsert time instead of saving it.
+  if (action.fields && action.fields.length > 0) {
+    extracted = await retryBrowseSelfNameSuspects(
+      supabase,
+      run,
+      scope,
+      action.fields,
+      pageText,
+      extracted
+    );
   }
 
   const raw: Record<string, string> = {};

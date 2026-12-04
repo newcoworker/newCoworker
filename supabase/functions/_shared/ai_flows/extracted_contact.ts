@@ -164,3 +164,79 @@ export function withSelfNameRetryHint<F extends { name: string; description?: st
       : f
   );
 }
+
+/**
+ * Self-NAME retry hint for browse_extract (Nov 30 2026 ReferralExchange
+ * regression): the portal page names the tenant's own agent (the assigned
+ * agent) alongside the lead, and the extractor answered with the agent's
+ * name for the lead's name, which was then saved as the contact. A page
+ * has no opening greeting to anchor on, so this hint anchors on the lead
+ * shown on the page instead, and tells the model to use the page's
+ * alternate name for the subject when the main name is missing
+ * (ReferralExchange lists the buyer as "A Acluche" with alternate name
+ * "Sandy P Acluche"; the full name is the alternate). There is
+ * deliberately no same-name escape hatch here: a browse retry that still
+ * returns our own name is cleared by the worker, never saved, because a
+ * portal page names the agent prominently and a model that insists twice
+ * is grabbing the agent mention, not a lead who genuinely shares the name.
+ */
+export function withBrowseSelfNameRetryHint<F extends { name: string; description?: string }>(
+  fields: readonly F[],
+  suspectFieldNames: readonly string[],
+  selfNames: readonly string[]
+): F[] {
+  const suspects = new Set(suspectFieldNames);
+  const hint =
+    `IMPORTANT: ${selfNames.join(", ")} is our own agent/business owner, ` +
+    "NOT the subject of this field. The subject is the lead shown on the page. " +
+    "Answer with that person's name. If the page shows an alternate name for " +
+    "the subject, use the alternate name when the main name is missing. " +
+    "Do not answer with our own agent's name.";
+  return fields.map((f) =>
+    suspects.has(f.name)
+      ? { ...f, description: f.description ? `${f.description}. ${hint}` : hint }
+      : f
+  );
+}
+
+/**
+ * The outcome of a browse_extract self-name retry, decided per suspect
+ * field. A retry that names someone else replaces the first answer; a
+ * retry that still returns our own name (or nothing) BLOCKS the field: the
+ * caller clears it to "" and alerts the owner instead of saving our own
+ * name as the lead's. Unlike extract_text, a browse retry that "confirms"
+ * the self name is NOT trusted: a portal page names the agent prominently,
+ * so a model that insists twice is grabbing the agent mention, not a lead
+ * who genuinely shares the name.
+ */
+export type BrowseSelfNameRetryOutcome = {
+  /** First-pass values with corrected fields replaced and blocked fields cleared to "". */
+  values: Record<string, string>;
+  /** Suspect fields the retry corrected to a different, non-self name. */
+  corrected: string[];
+  /** Suspect fields the retry still answered with our own name (or nothing). */
+  blocked: string[];
+};
+
+export function resolveBrowseSelfNameRetries(
+  first: Record<string, string>,
+  second: Record<string, string>,
+  suspectFieldNames: readonly string[],
+  selfNames: readonly string[]
+): BrowseSelfNameRetryOutcome {
+  const values = { ...first };
+  const corrected: string[] = [];
+  const blocked: string[] = [];
+  for (const name of suspectFieldNames) {
+    const firstValue = (first[name] ?? "").trim();
+    const secondValue = (second[name] ?? "").trim();
+    if (acceptSelfNameRetryValue(firstValue, secondValue, selfNames)) {
+      values[name] = secondValue;
+      corrected.push(name);
+    } else {
+      values[name] = "";
+      blocked.push(name);
+    }
+  }
+  return { values, corrected, blocked };
+}
