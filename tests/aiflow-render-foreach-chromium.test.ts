@@ -43,11 +43,6 @@ interface ChromiumPageLike {
   locator(selector: string): { count(): Promise<number> };
   evaluate<T>(fn: (arg: any) => T, arg?: any): Promise<T>;
   waitForTimeout(ms: number): Promise<void>;
-  waitForFunction(
-    fn: (arg: any) => unknown,
-    arg?: any,
-    options?: { timeout?: number }
-  ): Promise<void>;
   keyboard: { press(key: string): Promise<void> };
   close(): Promise<void>;
 }
@@ -469,6 +464,48 @@ describeChromium("forEachLink in-place loop on the Clever beta /today pulse", ()
         expect(out.succeeded).toBe(0);
         expect(out.errors.length).toBeGreaterThan(0);
         expect(await betaSaved(page)).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    },
+    60_000
+  );
+});
+
+/**
+ * The href path still navigates after the move of performForEach into
+ * actions.mjs. This pins the NAV_WAIT_UNTIL move: the first version of the
+ * move left that constant in server.mjs, so every href row failed with
+ * "NAV_WAIT_UNTIL is not defined" while the in-place tests above stayed
+ * green (they never navigate). The item page is a data: URL so the test
+ * needs no network and no server.
+ */
+describeChromium("forEachLink href rows still navigate after the move", () => {
+  it(
+    "visits each row href and runs the actions there",
+    async () => {
+      const page = await browser!.newPage();
+      try {
+        const itemHtml =
+          "<!doctype html><html><body>" +
+          "<p>Lead detail page for Lead One, reached through the list link.</p>" +
+          '<button type="button" onclick="window.__spoke=1">We Spoke</button>' +
+          "</body></html>";
+        const itemUrl = "data:text/html," + encodeURIComponent(itemHtml);
+        await page.setContent(
+          `<!doctype html><html><body>` +
+            `<div id="list"><a class="lead-card" href="${itemUrl}">Lead One</a></div>` +
+            `</body></html>`
+        );
+        const actions = parseActions([{ kind: "click_text", target: "We Spoke", value: "" }])!;
+        const out = await performForEach(page as never, "a.lead-card", actions, null, null);
+        expect(out).toMatchObject({ items: 1, succeeded: 1, failed: 0, remaining: 0 });
+        expect(out.errors).toEqual([]);
+        const spoke = await page.evaluate(() => {
+          const w = window as unknown as { __spoke?: number };
+          return w.__spoke ?? 0;
+        });
+        expect(spoke).toBe(1);
       } finally {
         await page.close();
       }

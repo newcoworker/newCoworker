@@ -1110,17 +1110,21 @@ function sanitizeStepForSave(step: FlowStep): FlowStep {
       actions: step.actions,
       forEachLink: step.forEachLink,
       ...(step.forEachLinkMatchVar ? { forEachLinkMatchVar: step.forEachLinkMatchVar } : {}),
+      ...(step.forEachSetupActions && step.forEachSetupActions.length > 0
+        ? { forEachSetupActions: step.forEachSetupActions }
+        : {}),
       ...(step.skipWhenText ? { skipWhenText: step.skipWhenText } : {}),
       ...(step.continueWhenText ? { continueWhenText: step.continueWhenText } : {}),
       ...(step.auth ? { auth: step.auth } : {}),
       ...(step.when ? { when: step.when } : {})
     };
   }
-  // forEachLinkMatchVar is only valid alongside forEachLink. The editor hides
-  // (but keeps) it when the selector is cleared, so drop a stale value here,
-  // otherwise parseAiFlowDefinition rejects the otherwise-valid flow on save.
-  if (step.forEachLinkMatchVar) {
-    const { forEachLinkMatchVar: _drop, ...rest } = step;
+  // forEachLinkMatchVar and forEachSetupActions are only valid alongside
+  // forEachLink. The editor hides (but keeps) them when the selector is
+  // cleared, so drop stale values here, otherwise parseAiFlowDefinition
+  // rejects the otherwise-valid flow on save.
+  if (step.forEachLinkMatchVar || step.forEachSetupActions) {
+    const { forEachLinkMatchVar: _drop, forEachSetupActions: _dropSetup, ...rest } = step;
     return rest;
   }
   return step;
@@ -5923,6 +5927,98 @@ function StepFields({
               }
               help="A variable from an earlier step holding a list of names (comma/newline/semicolon separated). Only list links whose text contains one of those names are acted on. Leave blank to act on every matching link."
             />
+            <label className={labelClass}>
+              Actions to run once before the list is collected (optional; e.g. open the tab
+              holding the rows)
+            </label>
+            {(step.forEachSetupActions ?? []).map((a, ai) => (
+              <div key={ai} className="flex flex-wrap items-center gap-2">
+                <select
+                  className={`${inputClass} w-auto`}
+                  value={a.kind}
+                  onChange={(ev) =>
+                    patchStep(index, {
+                      forEachSetupActions: (step.forEachSetupActions ?? []).map((x, xi) =>
+                        xi === ai
+                          ? { ...x, kind: ev.target.value as (typeof BROWSE_ACTION_KINDS)[number] }
+                          : x
+                      )
+                    })
+                  }
+                >
+                  {BROWSE_ACTION_KINDS.map((k) => (
+                    <option key={k} value={k}>
+                      {BROWSE_ACTION_LABELS[k]}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  className={`${inputClass} flex-1`}
+                  value={a.target}
+                  placeholder={
+                    a.kind === "select_option" || a.kind.endsWith("_selector")
+                      ? "CSS selector"
+                      : a.kind === "click_role"
+                        ? "ARIA role (e.g. option, button)"
+                        : "visible text / placeholder"
+                  }
+                  onChange={(ev) =>
+                    patchStep(index, {
+                      forEachSetupActions: (step.forEachSetupActions ?? []).map((x, xi) =>
+                        xi === ai ? { ...x, target: ev.target.value } : x
+                      )
+                    })
+                  }
+                />
+                {(a.kind.startsWith("fill") || a.kind === "click_role" || a.kind === "select_option") && (
+                  <input
+                    className={`${inputClass} flex-1`}
+                    value={a.valueTemplate ?? ""}
+                    placeholder={
+                      a.kind === "click_role"
+                        ? "accessible name to click"
+                        : a.kind === "select_option"
+                          ? "option to choose"
+                          : "value to type"
+                    }
+                    onChange={(ev) =>
+                      patchStep(index, {
+                        forEachSetupActions: (step.forEachSetupActions ?? []).map((x, xi) =>
+                          xi === ai
+                            ? { ...x, valueTemplate: ev.target.value ? ev.target.value : undefined }
+                            : x
+                        )
+                      })
+                    }
+                  />
+                )}
+                <button
+                  onClick={() => {
+                    const next = (step.forEachSetupActions ?? []).filter((_, xi) => xi !== ai);
+                    patchStep(index, {
+                      forEachSetupActions: next.length > 0 ? next : undefined
+                    });
+                  }}
+                  className="text-parchment/40 hover:text-spark-orange"
+                  aria-label="Remove setup action"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              </div>
+            ))}
+            <button
+              onClick={() =>
+                patchStep(index, {
+                  forEachSetupActions: [
+                    ...(step.forEachSetupActions ?? []),
+                    { kind: "click_text", target: "" }
+                  ]
+                })
+              }
+              className="text-xs text-signal-teal hover:underline"
+            >
+              + setup action
+            </button>
             <p className="text-xs text-parchment/50">
               Looping over each matching link, so per-page field extraction, screenshot, and
               remember-link are unavailable. Clear the selector above to re-enable them.

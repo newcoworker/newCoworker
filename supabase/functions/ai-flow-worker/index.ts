@@ -8129,6 +8129,11 @@ async function browseActionStepAttempt(
         // Forward the name filter even when it's an EMPTY array: a requested
         // filter that resolved to no names must update NOTHING, not every row.
         ...(Array.isArray(action.forEachMatch) ? { forEachMatch: action.forEachMatch } : {}),
+        // Pre-loop setup runs once on the landing page before the list is
+        // collected (e.g. open the tab holding the rows). The planner only
+        // attaches it alongside forEachLink; an older render service ignores
+        // the unknown field and sweeps the landing page as before.
+        ...(action.forEachSetupActions ? { forEachSetupActions: action.forEachSetupActions } : {}),
         // Postcondition: the render service holds the page to this marker after
         // the actions and reports action_failed when it never appears, so the
         // marker classification below applies to expectation misses unchanged.

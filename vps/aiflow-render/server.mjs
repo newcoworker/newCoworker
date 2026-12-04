@@ -98,6 +98,7 @@ import {
   condenseError,
   MAX_ACTIONS,
   NAV_TIMEOUT_MS,
+  NAV_WAIT_UNTIL,
   parseActions,
   failedActionResult,
   performActions,
@@ -132,25 +133,6 @@ import {
 import { randomUUID } from "node:crypto";
 
 const PORT = Number(process.env.PORT ?? 8080);
-/**
- * What `page.goto` waits for before returning.
- *
- * NOT "networkidle", which is what it used to be, because on a page that polls
- * (websockets, analytics beacons, an SPA that long-polls) the network never
- * goes quiet for 500ms and goto THROWS at NAV_TIMEOUT_MS. That is a hard
- * `render_failed` for a page that was perfectly readable: HomeLight's portal
- * timed out this way repeatedly on lead reads, retried, and the runs then
- * completed fine.
- *
- * Raising the timeout cannot fix it (a page that never idles never idles, and
- * three navigations x 30s already sits against a 120s worker abort and a ~100s
- * Cloudflare 524 ceiling). Instead the network-quiet wait moved into
- * settlePage() as a best-effort, non-throwing step, so a page that DOES idle
- * behaves exactly as before and one that never does proceeds with whatever
- * rendered. settlePage runs immediately after every navigation below, and its
- * innerText poll was always the real "is this SPA painted" signal anyway.
- */
-const NAV_WAIT_UNTIL = "domcontentloaded";
 const RENDER_TOKEN = process.env.AIFLOW_RENDER_TOKEN ?? "";
 const PLATFORM_URL = (process.env.AIFLOW_PLATFORM_URL ?? "").replace(/\/+$/, "");
 const GATEWAY_TOKEN = process.env.AIFLOW_GATEWAY_TOKEN ?? "";
@@ -737,6 +719,7 @@ async function respondWithActions(
   forEachLink,
   wantDebug,
   forEachMatch,
+  forEachSetupActions,
   expectText,
   referralId
 ) {
@@ -749,7 +732,13 @@ async function respondWithActions(
     // recorded on the run (see performForEach) so a 0-card result carries
     // its wait outcome (confirmed-empty vs timed-out) in notes and listWait.
     // Best effort: a genuinely empty list still reports 0 items.
-    const listWait = await waitForForEachListSettled(page, forEachLink);
+    // With setup actions the wait must run AFTER setup (a tab click changes
+    // which rows exist), so pass null and let performForEach wait once setup
+    // has run. The before-shot below then shows the landing page, not the
+    // post-setup list; the post-setup wait outcome still rides in listWait.
+    const listWait = forEachSetupActions
+      ? null
+      : await waitForForEachListSettled(page, forEachLink);
     // A Clever announcement modal (e.g. AgentProfileAnnouncementModal) can
     // sit over the list page: enumeration reads the DOM, so the rows are
     // still found, but the debug screenshot would show the modal instead of
@@ -772,7 +761,9 @@ async function respondWithActions(
     const wantListDebug = wantDebug || wantScreenshot;
     const beforeBase64 = wantListDebug ? await captureScreenshot(page) : null;
     const beforeSource = wantListDebug ? await capturePageSource(page) : null;
-    const fe = await performForEach(page, forEachLink, actions, forEachMatch, listWait);
+    const fe = await performForEach(page, forEachLink, actions, forEachMatch, listWait, {
+      setupActions: forEachSetupActions
+    });
     // An empty or partially failed loop returns the list-page evidence
     // instead of empty strings, just like single-page respondWithActions
     // returns the stuck page on action_failed: the owner (and the worker,
@@ -993,6 +984,20 @@ const renderHandler = async (req, res) => {
   if (forEachMatch && !forEachLink) {
     return res.status(400).json({ error: "invalid_for_each_match" });
   }
+  // Optional pre-loop actions for a forEachLink sweep: run once on the landing
+  // page after it settles and before the list is collected (e.g. click the
+  // tab holding the rows). Only valid alongside forEachLink; a malformed value
+  // is rejected, not dropped, so a mistyped setup cannot silently sweep the
+  // wrong tab. An ABSENT list (undefined) means no setup, same as before.
+  const forEachSetupRaw = req.body?.forEachSetupActions;
+  const forEachSetupActions =
+    forEachSetupRaw === undefined ? null : parseActions(forEachSetupRaw);
+  if (forEachSetupRaw !== undefined && !forEachSetupActions) {
+    return res.status(400).json({ error: "invalid_for_each_setup_actions" });
+  }
+  if (forEachSetupActions && !forEachLink) {
+    return res.status(400).json({ error: "invalid_for_each_setup_actions" });
+  }
   // Post-action expectation (browse_action.expectText): after every action
   // completed, the page's VISIBLE text must contain this marker within
   // EXPECT_TEXT_TIMEOUT_MS or the step reports action_failed with the standard
@@ -1041,6 +1046,7 @@ const renderHandler = async (req, res) => {
               forEachLink,
               wantDebug,
               forEachMatch,
+              forEachSetupActions,
               expectText,
               referralId
             );
@@ -1142,6 +1148,7 @@ const renderHandler = async (req, res) => {
             forEachLink,
             wantDebug,
             forEachMatch,
+            forEachSetupActions,
             expectText,
             referralId
           );

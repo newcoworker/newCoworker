@@ -2044,6 +2044,11 @@ const nonBranchStepMembers = [
     // in this earlier-produced var (split on commas/newlines/semicolons). Only
     // valid alongside forEachLink (enforced in validateDefinitionSemantics).
     forEachLinkMatchVar: varName.optional(),
+    // Pre-loop actions for a forEachLink sweep: run once on the landing page,
+    // after it settles and before the list is collected (e.g. click_text
+    // "This week" to reveal the tab holding the rows). Only valid alongside
+    // forEachLink (enforced in validateDefinitionSemantics).
+    forEachSetupActions: z.array(browseActionItemSchema).min(1).max(15).optional(),
     // Terminal-state guard: when an action fails AND the page contains this
     // marker text (case-insensitive), the goal is already met (e.g. a lead
     // another agent already claimed) so the run ENDS gracefully; the step is
@@ -3286,6 +3291,16 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       if (!vars.has(step.forEachLinkMatchVar) && !ENGINE_VARS.has(step.forEachLinkMatchVar)) {
         issues.push(
           `Step "${step.id}" filters its forEachLink by {{vars.${step.forEachLinkMatchVar}}} which no earlier step produces.`
+        );
+      }
+    }
+
+    // forEachSetupActions runs once on the landing page before the loop's list
+    // is collected. It's meaningless without forEachLink.
+    if (step.type === "browse_action" && step.forEachSetupActions) {
+      if (!step.forEachLink) {
+        issues.push(
+          `Step "${step.id}" sets forEachSetupActions but has no forEachLink to prepare.`
         );
       }
     }

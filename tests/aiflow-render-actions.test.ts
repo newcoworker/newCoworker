@@ -881,9 +881,14 @@ describe("waitForForEachLinks", () => {
     expect(branchWaitAt).toBeGreaterThan(-1);
     expect(branchWaitAt).toBeLessThan(dismissAt);
     expect(branchWaitAt).toBeLessThan(shotAt);
+    // The branch threads its wait outcome AND the pre-loop setup actions into
+    // performForEach: with setup actions the branch passes null for the wait
+    // (it must run after setup changed the list) and the setup runs inside
+    // performForEach, before its own wait and snapshot.
     expect(server).toContain(
-      "performForEach(page, forEachLink, actions, forEachMatch, listWait)"
+      "performForEach(page, forEachLink, actions, forEachMatch, listWait, {"
     );
+    expect(server).toContain("setupActions: forEachSetupActions");
   });
 });
 
