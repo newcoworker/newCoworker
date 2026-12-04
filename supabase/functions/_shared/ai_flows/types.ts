@@ -1982,6 +1982,14 @@ export type AiFlowOptions = {
    */
   skipIfBooked?: boolean;
   /**
+   * Booking link click check opt-out: when EXPLICITLY false, the worker
+   * skips the check for a recent tracked booking link tap before the
+   * step that tags a contact Inactive (or the cold lead owner alert).
+   * Default (undefined/true) = the check runs, so a lead who opened
+   * the calendar but did not book is not marked Inactive.
+   */
+  checkBookingLinkBeforeInactive?: boolean;
+  /**
    * Post-extraction lead dedupe: when true, the worker cancels a run before
    * its FIRST communication step if the extracted lead identity
    * (vars.lead_phone / vars.lead_email, contact-expanded), plus the
