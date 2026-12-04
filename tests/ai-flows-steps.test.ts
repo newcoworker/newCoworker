@@ -2757,6 +2757,48 @@ describe("planStep: browse_action rememberUrlKeyedByVar", () => {
     const r = planStep(loop, { vars: { lead_url: "https://x", lead_names: "Jane" } });
     expect(r.ok && r.action.kind === "browse_action" && "forEachMatch" in r.action).toBe(false);
   });
+  it("forwards forEachSetupActions with templates rendered", () => {
+    const loop = {
+      id: "loop",
+      type: "browse_action",
+      urlVar: "lead_url",
+      forEachLink: ".todo-row",
+      forEachSetupActions: [
+        { kind: "click_text", target: "This week" },
+        { kind: "click_text", target: "{{vars.tab_label}}" }
+      ],
+      actions: [{ kind: "click_text", target: "We Spoke" }]
+    } as FlowStep;
+    const r = planStep(loop, { vars: { lead_url: "https://x", tab_label: "This week" } });
+    expect(r.ok && r.action.kind === "browse_action" && r.action.forEachSetupActions).toEqual([
+      { kind: "click_text", target: "This week", value: "" },
+      { kind: "click_text", target: "This week", value: "" }
+    ]);
+  });
+  it("fails when a forEachSetupActions target renders empty", () => {
+    const loop = {
+      id: "loop",
+      type: "browse_action",
+      urlVar: "lead_url",
+      forEachLink: ".todo-row",
+      forEachSetupActions: [{ kind: "click_text", target: "{{vars.missing_tab}}" }],
+      actions: [{ kind: "click_text", target: "We Spoke" }]
+    } as FlowStep;
+    const r = planStep(loop, { vars: { lead_url: "https://x" } });
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.error).toContain("setup action");
+  });
+  it("omits forEachSetupActions when unset", () => {
+    const loop: FlowStep = {
+      id: "loop",
+      type: "browse_action",
+      urlVar: "lead_url",
+      forEachLink: "a.needs-action",
+      actions: [{ kind: "click_text", target: "Provide Update" }]
+    };
+    const r = planStep(loop, { vars: { lead_url: "https://x" } });
+    expect(r.ok && r.action.kind === "browse_action" && "forEachSetupActions" in r.action).toBe(false);
+  });
   it("renders click_role / select_option values", () => {
     const step: FlowStep = {
       id: "a",

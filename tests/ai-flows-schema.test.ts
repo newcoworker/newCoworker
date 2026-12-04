@@ -3368,6 +3368,48 @@ describe("Clever weekly update: browse_action forEachLink", () => {
       'Step "loop" filters its forEachLink by {{vars.lead_names}} which no earlier step produces.'
     );
   });
+
+  it("accepts forEachSetupActions with forEachLink and keeps them on the parsed step", () => {
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "3142707635" }] },
+      steps: [
+        { id: "u", type: "extract_url", saveAs: "portal_url" },
+        {
+          id: "loop",
+          type: "browse_action",
+          urlVar: "portal_url",
+          auth: { integrationLabel: "Clever" },
+          forEachLink: ".todo-row",
+          forEachSetupActions: [{ kind: "click_text", target: "This week" }],
+          actions: [
+            { kind: "click_text", target: "We Spoke" },
+            { kind: "click_text", target: "Save update" }
+          ]
+        }
+      ]
+    });
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+    const loop = def.steps[1] as { forEachSetupActions?: unknown };
+    expect(loop.forEachSetupActions).toEqual([{ kind: "click_text", target: "This week" }]);
+  });
+
+  it("rejects forEachSetupActions without forEachLink", () => {
+    const def = baseDef();
+    def.steps = [
+      { id: "u", type: "extract_url", saveAs: "portal_url" },
+      {
+        id: "loop",
+        type: "browse_action",
+        urlVar: "portal_url",
+        forEachSetupActions: [{ kind: "click_text", target: "This week" }],
+        actions: [{ kind: "click_text", target: "Provide Update" }]
+      }
+    ] as AiFlowDefinition["steps"];
+    expect(validateDefinitionSemantics(def)).toContain(
+      'Step "loop" sets forEachSetupActions but has no forEachLink to prepare.'
+    );
+  });
 });
 
 describe("Clever auto-update: recall_url + rememberUrlKeyedByVar", () => {

@@ -2,7 +2,9 @@ import { createRequire } from "node:module";
 import { describe, it, expect, afterAll } from "vitest";
 import {
   waitForForEachListSettled,
-  FOREACH_LINK_APPEAR_MS
+  FOREACH_LINK_APPEAR_MS,
+  performForEach,
+  parseActions
 } from "../vps/aiflow-render/actions.mjs";
 
 /**
@@ -39,7 +41,14 @@ const SEL = "a.lead-card";
 interface ChromiumPageLike {
   setContent(html: string): Promise<void>;
   locator(selector: string): { count(): Promise<number> };
-  evaluate<T>(fn: (arg: { sel: string }) => T, arg: { sel: string }): Promise<T>;
+  evaluate<T>(fn: (arg: any) => T, arg?: any): Promise<T>;
+  waitForTimeout(ms: number): Promise<void>;
+  waitForFunction(
+    fn: (arg: any) => unknown,
+    arg?: any,
+    options?: { timeout?: number }
+  ): Promise<void>;
+  keyboard: { press(key: string): Promise<void> };
   close(): Promise<void>;
 }
 interface ChromiumBrowserLike {
@@ -194,6 +203,272 @@ describeChromium("forEachLink list wait in real Chromium", () => {
         // far short of the 15s overall budget.
         expect(elapsed).toBeLessThan(FOREACH_LINK_APPEAR_MS / 2);
         expect(await snapshotHrefs(page)).toHaveLength(5);
+      } finally {
+        await page.close();
+      }
+    },
+    60_000
+  );
+});
+
+/**
+ * forEachLink in-place loop on the Clever beta /today pulse (Dec 3 shape).
+ *
+ * The beta pulse is a new app, not the old portal list: heading "Your
+ * to-dos", default tab "Today" (0 items), second tab "This week" (named
+ * Update tasks), no InfiniteList, no a.clickable-card, and each row opens a
+ * drawer on the same page instead of navigating. The Dec 3 runs of Amy's
+ * daily Clever Chris flow (db6da831) all finished done with
+ * "found no matching list items to update" because the old forEachLink
+ * snapshot only collects a[href] rows.
+ *
+ * The fixture mirrors that shape: tab buttons switch panels, each row is a
+ * div (not a link) carrying tel/mailto/sms contact links and a "Log update"
+ * button that opens a drawer with "We Spoke" / "No Status Change", a
+ * follow-up date field, a notes field, and "Save update". Saving records the
+ * update on window.__saved and marks the row data-updated="1".
+ */
+
+const BETA_ROW_SEL = ".todo-row";
+// The old portal selector from db6da831: InfiniteList "Needs Action" cards.
+const OLD_PORTAL_SEL =
+  'section[data-sentry-component="InfiniteList"]:first-of-type a.clickable-card';
+const WEEK_NAMES = [
+  "Regina Alba Lumpkin",
+  "Julia McLellan",
+  "Daniel P Milton",
+  "Barry Hatch"
+];
+
+const BETA_UPDATE_ACTIONS = parseActions([
+  { kind: "click_text", target: "We Spoke", value: "" },
+  { kind: "fill_placeholder", target: "Follow-up date", value: "2026-12-08" },
+  { kind: "fill_placeholder", target: "Add notes", value: "Spoke, will follow up" },
+  { kind: "click_text", target: "Save update", value: "" }
+])!;
+
+function betaPulsePage(todayNames: string[], weekNames: string[]): string {
+  const row = (name: string) => `
+    <div class="todo-row" data-name="${name}">
+      <span class="todo-name">${name}</span>
+      <span class="todo-meta">Update task, due in 4 days</span>
+      <a href="tel:+13142077635" onclick="window.__telClicked=(window.__telClicked||0)+1;return false;">Call</a>
+      <a href="mailto:lead@example.invalid" onclick="window.__mailtoClicked=(window.__mailtoClicked||0)+1;return false;">Email</a>
+      <a href="sms:+13142077635" onclick="window.__smsClicked=(window.__smsClicked||0)+1;return false;">Text</a>
+      <button type="button" class="log-update">Log update</button>
+    </div>`;
+  return `<!doctype html><html><body>
+    <h1>Your to-dos</h1>
+    <div role="tablist">
+      <button type="button" id="tab-today">Today</button>
+      <button type="button" id="tab-week">This week <span>10</span></button>
+    </div>
+    <div id="panel-today">${todayNames.map(row).join("")}</div>
+    <div id="panel-week" style="display:none">${weekNames.map(row).join("")}</div>
+    <div id="drawer" role="dialog" style="display:none">
+      <h2>Log update</h2>
+      <button type="button" class="status">We Spoke</button>
+      <button type="button" class="status">No Status Change</button>
+      <input placeholder="Follow-up date">
+      <textarea placeholder="Add notes"></textarea>
+      <button type="button" id="save-update">Save update</button>
+    </div>
+    <script>
+      window.__saved = [];
+      window.__drawerRow = null;
+      window.__drawerStatus = null;
+      const today = document.getElementById("panel-today");
+      const week = document.getElementById("panel-week");
+      document.getElementById("tab-today").addEventListener("click", () => {
+        today.style.display = ""; week.style.display = "none";
+      });
+      document.getElementById("tab-week").addEventListener("click", () => {
+        week.style.display = ""; today.style.display = "none";
+      });
+      const drawer = document.getElementById("drawer");
+      for (const btn of document.querySelectorAll(".log-update")) {
+        btn.addEventListener("click", () => {
+          window.__drawerRow = btn.closest(".todo-row").dataset.name;
+          window.__drawerStatus = null;
+          drawer.style.display = "";
+        });
+      }
+      for (const s of document.querySelectorAll(".status")) {
+        s.addEventListener("click", () => { window.__drawerStatus = s.textContent.trim(); });
+      }
+      document.getElementById("save-update").addEventListener("click", () => {
+        const date = drawer.querySelector('input[placeholder="Follow-up date"]').value;
+        const notes = drawer.querySelector('textarea[placeholder="Add notes"]').value;
+        window.__saved.push({ name: window.__drawerRow, status: window.__drawerStatus, date, notes });
+        const row = document.querySelector('.todo-row[data-name="' + window.__drawerRow + '"]');
+        if (row) row.dataset.updated = "1";
+        drawer.style.display = "none";
+      });
+    </script>
+  </body></html>`;
+}
+
+type BetaSaved = { name: string; status: string | null; date: string; notes: string };
+
+async function betaSaved(page: ChromiumPageLike): Promise<BetaSaved[]> {
+  return page.evaluate(() => {
+    const w = window as unknown as { __saved: BetaSaved[] };
+    return w.__saved;
+  });
+}
+
+async function betaLinkClicks(page: ChromiumPageLike): Promise<{
+  tel: number;
+  mailto: number;
+  sms: number;
+}> {
+  return page.evaluate(() => {
+    const w = window as unknown as {
+      __telClicked?: number;
+      __mailtoClicked?: number;
+      __smsClicked?: number;
+    };
+    return {
+      tel: w.__telClicked ?? 0,
+      mailto: w.__mailtoClicked ?? 0,
+      sms: w.__smsClicked ?? 0
+    };
+  });
+}
+
+async function betaUpdatedRowNames(page: ChromiumPageLike): Promise<string[]> {
+  return page.evaluate(() => {
+    const rows = [...document.querySelectorAll(".todo-row[data-updated='1']")];
+    return rows.map((el) => (el as HTMLElement).dataset.name ?? "");
+  });
+}
+
+describeChromium("forEachLink in-place loop on the Clever beta /today pulse", () => {
+  it(
+    "the old portal selector reports 0 items on the beta pulse (the Dec 3 shape)",
+    async () => {
+      const page = await browser!.newPage();
+      try {
+        await page.setContent(betaPulsePage([], WEEK_NAMES));
+        const out = await performForEach(page as never, OLD_PORTAL_SEL, BETA_UPDATE_ACTIONS, null, null);
+        expect(out.items).toBe(0);
+        expect(out.succeeded).toBe(0);
+        expect(await betaSaved(page)).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    },
+    60_000
+  );
+
+  it(
+    "a pre-loop click on This week reveals the rows and the in-place loop updates the named row",
+    async () => {
+      const page = await browser!.newPage();
+      try {
+        await page.setContent(betaPulsePage([], WEEK_NAMES));
+        const setup = parseActions([{ kind: "click_text", target: "This week", value: "" }])!;
+        const out = await performForEach(page as never, BETA_ROW_SEL, BETA_UPDATE_ACTIONS, ["Regina Alba Lumpkin"], null, {
+          setupActions: setup
+        });
+        expect(out).toMatchObject({ items: 1, succeeded: 1, failed: 0, remaining: 0 });
+        expect(out.errors).toEqual([]);
+        expect(await betaSaved(page)).toEqual([
+          {
+            name: "Regina Alba Lumpkin",
+            status: "We Spoke",
+            date: "2026-12-08",
+            notes: "Spoke, will follow up"
+          }
+        ]);
+        // Unmatched rows are left alone.
+        expect(await betaUpdatedRowNames(page)).toEqual(["Regina Alba Lumpkin"]);
+        // The contact links on the card are never treated as list rows.
+        expect(await betaLinkClicks(page)).toEqual({ tel: 0, mailto: 0, sms: 0 });
+      } finally {
+        await page.close();
+      }
+    },
+    60_000
+  );
+
+  it(
+    "a row on the Today tab is included too",
+    async () => {
+      const page = await browser!.newPage();
+      try {
+        await page.setContent(betaPulsePage(["Today Person"], WEEK_NAMES));
+        const setup = parseActions([{ kind: "click_text", target: "This week", value: "" }])!;
+        const out = await performForEach(page as never, BETA_ROW_SEL, BETA_UPDATE_ACTIONS, null, null, {
+          setupActions: setup
+        });
+        expect(out).toMatchObject({ items: 5, succeeded: 5, failed: 0, remaining: 0 });
+        expect(await betaUpdatedRowNames(page)).toEqual([
+          "Today Person",
+          ...WEEK_NAMES
+        ]);
+      } finally {
+        await page.close();
+      }
+    },
+    60_000
+  );
+
+  it(
+    "an empty name filter updates nothing",
+    async () => {
+      const page = await browser!.newPage();
+      try {
+        await page.setContent(betaPulsePage([], WEEK_NAMES));
+        const setup = parseActions([{ kind: "click_text", target: "This week", value: "" }])!;
+        const out = await performForEach(page as never, BETA_ROW_SEL, BETA_UPDATE_ACTIONS, [], null, {
+          setupActions: setup
+        });
+        expect(out).toMatchObject({ items: 0, succeeded: 0, failed: 0 });
+        expect(await betaSaved(page)).toEqual([]);
+        expect(await betaUpdatedRowNames(page)).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    },
+    60_000
+  );
+
+  it(
+    "tel, mailto and sms links on the card are never treated as list rows",
+    async () => {
+      const page = await browser!.newPage();
+      try {
+        await page.setContent(betaPulsePage([], WEEK_NAMES));
+        const setup = parseActions([{ kind: "click_text", target: "This week", value: "" }])!;
+        const out = await performForEach(page as never, BETA_ROW_SEL, BETA_UPDATE_ACTIONS, null, null, {
+          setupActions: setup
+        });
+        expect(out.items).toBe(WEEK_NAMES.length);
+        expect(out.succeeded).toBe(WEEK_NAMES.length);
+        expect(await betaLinkClicks(page)).toEqual({ tel: 0, mailto: 0, sms: 0 });
+        expect(await betaSaved(page)).toHaveLength(WEEK_NAMES.length);
+      } finally {
+        await page.close();
+      }
+    },
+    60_000
+  );
+
+  it(
+    "a failing setup action fails the loop instead of reporting an empty list",
+    async () => {
+      const page = await browser!.newPage();
+      try {
+        await page.setContent(betaPulsePage([], WEEK_NAMES));
+        const setup = parseActions([{ kind: "click_text", target: "No such tab", value: "" }])!;
+        const out = await performForEach(page as never, BETA_ROW_SEL, BETA_UPDATE_ACTIONS, null, null, {
+          setupActions: setup
+        });
+        expect(out.items).toBe(0);
+        expect(out.succeeded).toBe(0);
+        expect(out.errors.length).toBeGreaterThan(0);
+        expect(await betaSaved(page)).toEqual([]);
       } finally {
         await page.close();
       }
