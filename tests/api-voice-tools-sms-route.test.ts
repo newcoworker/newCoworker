@@ -18,6 +18,11 @@ vi.mock("@/lib/sms/opt-outs", () => ({
   checkSmsOptOut: vi.fn()
 }));
 
+vi.mock("@/lib/do-not-contact/guard", () => ({
+  checkDoNotContactByPhone: vi.fn(),
+  checkDoNotContactByEmail: vi.fn()
+}));
+
 vi.mock("@/lib/db/businesses", () => ({
   getSmsShorteningSettings: vi.fn()
 }));
@@ -38,6 +43,7 @@ import { getSmsShorteningSettings } from "@/lib/db/businesses";
 import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
 import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messaging";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 
@@ -67,6 +73,11 @@ describe("POST /api/voice/tools/sms", () => {
     });
     vi.mocked(sendTelnyxSms).mockResolvedValue({ id: "msg_1", channel: "sms" });
     vi.mocked(checkSmsOptOut).mockResolvedValue({ ok: true, optedOut: false });
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+      ok: true,
+      blocked: false,
+      matchedBy: null
+    });
     vi.mocked(getSmsShorteningSettings).mockResolvedValue({
       shorteningEnabled: true,
       neverShortenDomains: []
@@ -155,6 +166,31 @@ describe("POST /api/voice/tools/sms", () => {
     );
     const body = await res.json();
     expect(body).toEqual({ ok: false, detail: "opt_out_check_failed" });
+    expect(sendTelnyxSms).not.toHaveBeenCalled();
+  });
+
+  it("refuses a tag-only do-not-contact recipient (do_not_contact)", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+      ok: true,
+      blocked: true,
+      matchedBy: "tag"
+    });
+    const res = await POST(
+      req({ businessId: BIZ, callerE164: "+15555550100", args: { body: "hi" } })
+    );
+    const body = await res.json();
+    expect(body).toEqual({ ok: false, detail: "do_not_contact" });
+    expect(sendTelnyxSms).not.toHaveBeenCalled();
+    expect(checkDoNotContactByPhone).toHaveBeenCalledWith(BIZ, "+15555550100");
+  });
+
+  it("fails CLOSED when the do-not-contact check errors", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({ ok: false, error: "db down" });
+    const res = await POST(
+      req({ businessId: BIZ, callerE164: "+15555550100", args: { body: "hi" } })
+    );
+    const body = await res.json();
+    expect(body).toEqual({ ok: false, detail: "do_not_contact_check_failed" });
     expect(sendTelnyxSms).not.toHaveBeenCalled();
   });
 

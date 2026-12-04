@@ -19,6 +19,7 @@ function ledger(answer: (filters: Filters, how: "one" | "list") => unknown) {
           filters[column] = value;
           return api;
         },
+        or: () => api,
         not: (column: string, _op: string, value: unknown) => {
           filters[`not:${column}`] = String(value);
           return api;
@@ -66,6 +67,46 @@ describe("unsubscribedProspectBlocks", () => {
     expect(
       await unsubscribedProspectBlocks(BIZ, { contactId: " contact-1 " }, db)
     ).toEqual({ blocked: true, uncertain: false, detail: "this contact is already unsubscribed" });
+  });
+
+  it("blocks a tag-only do-not-contact contact by contact id", async () => {
+    const db = ledger((filters) => {
+      if (filters.contact_id) return null; // not on the outreach ledger
+      if (filters.id === "contact-1") {
+        return { do_not_contact: false, tags: ["Opted out", "Do Not Contact"] };
+      }
+      return null;
+    });
+    expect(await unsubscribedProspectBlocks(BIZ, { contactId: " contact-1 " }, db)).toEqual({
+      blocked: true,
+      uncertain: false,
+      detail: "this contact asked not to be contacted"
+    });
+  });
+
+  it("blocks a tag-only do-not-contact contact by email", async () => {
+    const db = ledger((_filters, how) => {
+      if (how === "one") return null; // not on the outreach ledger
+      return [{ do_not_contact: false, tags: ["Do Not Contact"] }];
+    });
+    expect(await unsubscribedProspectBlocks(BIZ, { email: "margarita@example.com" }, db)).toEqual({
+      blocked: true,
+      uncertain: false,
+      detail: "this contact asked not to be contacted"
+    });
+  });
+
+  it("blocks a tag-only do-not-contact contact by phone", async () => {
+    const db = ledger((filters) => {
+      if (filters["not:phone"] === "null") return []; // no unsubscribed rows
+      if (filters.business_id) return [{ do_not_contact: false, tags: ["dnc"] }];
+      return null;
+    });
+    expect(await unsubscribedProspectBlocks(BIZ, { phone: "(602) 555-0100" }, db)).toEqual({
+      blocked: true,
+      uncertain: false,
+      detail: "this contact asked not to be contacted"
+    });
   });
 
   it("blocks a phone whether it is stored raw or as E.164", async () => {

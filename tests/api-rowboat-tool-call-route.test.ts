@@ -49,6 +49,11 @@ vi.mock("@/lib/sms/opt-outs", () => ({
   checkSmsOptOut: vi.fn()
 }));
 
+vi.mock("@/lib/do-not-contact/guard", () => ({
+  checkDoNotContactByPhone: vi.fn(),
+  checkDoNotContactByEmail: vi.fn()
+}));
+
 // send_sms writes a best-effort sms_outbound_log row after a successful send.
 const { outboundLogInsert } = vi.hoisted(() => ({
   outboundLogInsert: vi.fn(async () => ({ error: null }))
@@ -155,6 +160,7 @@ vi.mock("@/lib/notifications/preferences-tool", async (importOriginal) => {
 
 import { POST } from "@/app/api/rowboat/tool-call/route";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 import { verifyRowboatWebhookJwt } from "@/lib/rowboat/webhook-jwt";
 import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
 import {
@@ -222,6 +228,11 @@ beforeEach(() => {
   vi.mocked(getTelnyxMessagingForBusiness).mockResolvedValue({} as never);
   vi.mocked(sendTelnyxSms).mockResolvedValue({ id: "msg-1", channel: "sms" } as never);
   vi.mocked(checkSmsOptOut).mockResolvedValue({ ok: true, optedOut: false });
+  vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+    ok: true,
+    blocked: false,
+    matchedBy: null
+  });
 });
 
 describe("POST /api/rowboat/tool-call auth", () => {
@@ -488,6 +499,28 @@ describe("POST /api/rowboat/tool-call dispatch", () => {
     vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
     const res = await POST(makeRequest(content));
     expect(await res.json()).toEqual({ ok: false, detail: "opt_out_check_failed" });
+    expect(sendTelnyxSms).not.toHaveBeenCalled();
+  });
+
+  it("refuses send_sms to a tag-only do-not-contact lead", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+      ok: true,
+      blocked: true,
+      matchedBy: "tag"
+    });
+    const content = makeContent("send_sms", { toE164: "+15551230000", body: "On my way" });
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+    const res = await POST(makeRequest(content));
+    expect(await res.json()).toEqual({ ok: false, detail: "do_not_contact" });
+    expect(sendTelnyxSms).not.toHaveBeenCalled();
+  });
+
+  it("fails send_sms CLOSED when the do-not-contact check errors", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({ ok: false, error: "db down" });
+    const content = makeContent("send_sms", { toE164: "+15551230000", body: "On my way" });
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+    const res = await POST(makeRequest(content));
+    expect(await res.json()).toEqual({ ok: false, detail: "do_not_contact_check_failed" });
     expect(sendTelnyxSms).not.toHaveBeenCalled();
   });
 

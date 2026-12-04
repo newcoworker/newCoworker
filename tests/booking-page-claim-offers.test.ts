@@ -12,6 +12,10 @@ vi.mock("@/lib/telnyx/messaging", () => ({
   sendTelnyxSms: vi.fn(async () => ({}))
 }));
 vi.mock("@/lib/sms/opt-outs", () => ({ checkSmsOptOut: vi.fn() }));
+vi.mock("@/lib/do-not-contact/guard", () => ({
+  checkDoNotContactByPhone: vi.fn(),
+  checkDoNotContactByEmail: vi.fn()
+}));
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
 }));
@@ -23,6 +27,7 @@ import {
   findInvitedPhonesForBooking
 } from "@/lib/booking-page/claim-offers";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 import { sendTelnyxSms } from "@/lib/telnyx/messaging";
 import { logger } from "@/lib/logger";
 import type { TeamMemberRow } from "@/lib/db/employees";
@@ -71,6 +76,11 @@ function makeDb(insertResult: InsertResult = { error: null }) {
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(checkSmsOptOut).mockResolvedValue({ ok: true, optedOut: false } as never);
+  vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+    ok: true,
+    blocked: false,
+    matchedBy: null
+  });
   vi.mocked(sendTelnyxSms).mockResolvedValue({} as never);
 });
 
@@ -135,6 +145,25 @@ describe("broadcastBookingClaim", () => {
       "booking-claim: invite text failed (booking unaffected)",
       expect.objectContaining({ memberId: "m-dead" })
     );
+  });
+
+  it("a tag-only do-not-contact teammate is skipped; the others still get the invite", async () => {
+    const { db } = makeDb();
+    vi.mocked(checkDoNotContactByPhone)
+      .mockResolvedValueOnce({ ok: true, blocked: true, matchedBy: "tag" })
+      .mockResolvedValue({ ok: true, blocked: false, matchedBy: null });
+    const texted = await broadcastBookingClaim(
+      BIZ,
+      "dedupe-1",
+      [
+        member({ id: "m-dnc", phone_e164: "+14805550110" }),
+        member({ id: "m-ok", phone_e164: "+14805550114" })
+      ],
+      NOTICE,
+      db
+    );
+    expect(texted).toEqual(["+14805550114"]);
+    expect(sendTelnyxSms).toHaveBeenCalledTimes(1);
   });
 
   it("no textable recipients writes nothing at all", async () => {

@@ -39,6 +39,17 @@ import { fireContactEvent } from "@/lib/ai-flows/contact-event-hooks";
 import { getMcpOAuthClient } from "@/lib/mcp/oauth-store";
 import { runTool } from "./helpers/run-mcp-tool";
 
+vi.mock("@/lib/do-not-contact/guard", () => ({
+  checkDoNotContactByPhone: vi.fn(),
+  checkDoNotContactByEmail: vi.fn()
+}));
+import { checkDoNotContactByEmail, checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
+
+const guard = {
+  phone: vi.mocked(checkDoNotContactByPhone),
+  email: vi.mocked(checkDoNotContactByEmail)
+};
+
 const AUTH = { userId: "user-1", email: "owner@biz.com" };
 const CONFIG = {
   apiKey: "k",
@@ -60,6 +71,8 @@ beforeEach(() => {
   vi.mocked(recordInteractionAndIncrement).mockResolvedValue({} as never);
   insertMock.mockResolvedValue({ error: null });
   vi.mocked(getMcpOAuthClient).mockReset();
+  guard.phone.mockResolvedValue({ ok: true, blocked: false, matchedBy: null });
+  guard.email.mockResolvedValue({ ok: true, blocked: false, matchedBy: null });
 });
 
 describe("send_sms", () => {
@@ -205,6 +218,27 @@ describe("send_sms", () => {
     ).rejects.toThrow(/Could not send/);
     expect(recordInteractionAndIncrement).not.toHaveBeenCalled();
   });
+
+  it("refuses a tag-only do-not-contact lead even when quiet hours are off", async () => {
+    // The old quiet-hours gate returned early when quiet hours were off,
+    // so the DNC check must sit in the handler, not inside that gate.
+    guard.phone.mockResolvedValue({ ok: true, blocked: true, matchedBy: "tag" });
+    const result = await runTool(sendSmsTool, { to: "+15550001111", text: "x" }, AUTH);
+    expect(result).toEqual(
+      expect.objectContaining({ sent: false, skipped: true, reason: "do_not_contact" })
+    );
+    expect(sendTelnyxSms).not.toHaveBeenCalled();
+    expect(recordInteractionAndIncrement).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the do-not-contact lookup fails, rather than sending blind", async () => {
+    guard.phone.mockResolvedValue({ ok: false, error: "db down" });
+    const result = await runTool(sendSmsTool, { to: "+15550001111", text: "x" }, AUTH);
+    expect(result).toEqual(
+      expect.objectContaining({ sent: false, skipped: true, reason: "do_not_contact" })
+    );
+    expect(sendTelnyxSms).not.toHaveBeenCalled();
+  });
 });
 
 describe("send_whatsapp", () => {
@@ -244,6 +278,16 @@ describe("send_whatsapp", () => {
       runTool(sendWhatsAppTool, { to: "+15550001111", text: "x" }, AUTH)
     ).rejects.toThrow(/rate limit/i);
     expect(deliverWhatsApp).not.toHaveBeenCalled();
+  });
+
+  it("refuses a tag-only do-not-contact lead and never delivers", async () => {
+    guard.phone.mockResolvedValue({ ok: true, blocked: true, matchedBy: "tag" });
+    const result = await runTool(sendWhatsAppTool, { to: "+15550001111", text: "x" }, AUTH);
+    expect(result).toEqual(
+      expect.objectContaining({ sent: false, skipped: true, reason: "do_not_contact" })
+    );
+    expect(deliverWhatsApp).not.toHaveBeenCalled();
+    expect(recordInteractionAndIncrement).not.toHaveBeenCalled();
   });
 
   it("upserts the recipient as a contact after a successful delivery (whatsapp channel)", async () => {

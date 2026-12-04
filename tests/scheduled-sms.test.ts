@@ -595,6 +595,28 @@ describe("scheduled SMS dispatch", () => {
     });
   });
 
+  it("cancels a row to a tag-only contact and never calls Telnyx", async () => {
+    const tagged = makeSupabase({
+      contacts: {
+        data: [{ do_not_contact: false, tags: ["Opted out", "Do Not Contact"] }],
+        error: null
+      }
+    });
+    const fetchFn = okFetch();
+    expect(
+      (await processDueScheduledSms(tagged.supabase, { ...baseOpts, fetchFn })).outcomes[0]
+    ).toEqual({
+      id: "sched-1",
+      status: "canceled",
+      detail: "do_not_contact"
+    });
+    expect(tagged.update).toHaveBeenCalledWith({
+      status: "canceled",
+      error: "do_not_contact"
+    });
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
   it("cancels a row to a number flagged unreachable after a wrong-person call", async () => {
     const flagged = makeSupabase({
       contacts: { data: [{ phone_unreachable_at: "2026-11-20T00:00:00.000Z" }], error: null }

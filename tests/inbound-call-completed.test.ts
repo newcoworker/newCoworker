@@ -524,6 +524,14 @@ describe("handleInboundCallCompleted", () => {
       { over: { rpc: { data: true, error: null } }, reason: "opted_out" },
       { over: { rpc: { data: null, error: { message: "opt" } } }, reason: "exclusion_check_failed" },
       { over: { contact: contact({ do_not_contact: true }) }, reason: "do_not_contact" },
+      {
+        over: { contact: contact({ do_not_contact: false, tags: ["Do Not Contact"] }) },
+        reason: "do_not_contact"
+      },
+      {
+        over: { contact: contact({ do_not_contact: false, tags: ["Contacted"] }) },
+        reason: null
+      },
       { over: { contact: contact({ never_auto_follow_up: true }) }, reason: "never_auto_follow_up" }
     ];
     for (const c of cases) {

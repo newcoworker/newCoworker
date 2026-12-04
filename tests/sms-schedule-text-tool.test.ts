@@ -27,6 +27,10 @@ vi.mock("@/lib/plans/sms-tools", async (importOriginal) => {
   return { ...original, smsToolsAllowedForBusiness: vi.fn() };
 });
 vi.mock("@/lib/sms/opt-outs", () => ({ checkSmsOptOut: vi.fn() }));
+vi.mock("@/lib/do-not-contact/guard", () => ({
+  checkDoNotContactByPhone: vi.fn(),
+  checkDoNotContactByEmail: vi.fn()
+}));
 vi.mock("@/lib/db/businesses", () => ({ getBusinessTimezone: vi.fn() }));
 vi.mock("@/lib/customer-tools/handlers", () => ({ appendCustomerPinnedNote: vi.fn() }));
 // Node's local ICU often emits a PLAIN space where production ICU emits
@@ -38,6 +42,7 @@ import { SCHEDULED_SMS_MIN_LEAD_MS } from "@/lib/plans/sms-tools";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { smsToolsAllowedForBusiness } from "@/lib/plans/sms-tools";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 import { getBusinessTimezone } from "@/lib/db/businesses";
 import { appendCustomerPinnedNote } from "@/lib/customer-tools/handlers";
 import { formatBookingStartLocal } from "@/lib/calendar-tools/handlers";
@@ -120,6 +125,11 @@ beforeEach(() => {
   vi.setSystemTime(NOW);
   vi.mocked(smsToolsAllowedForBusiness).mockResolvedValue(true);
   vi.mocked(checkSmsOptOut).mockResolvedValue({ ok: true, optedOut: false });
+  vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+    ok: true,
+    blocked: false,
+    matchedBy: null
+  });
   vi.mocked(getBusinessTimezone).mockResolvedValue("America/Toronto");
   vi.mocked(appendCustomerPinnedNote).mockResolvedValue({ ok: true, data: {} } as never);
   // Production ICU shape: a NARROW NO-BREAK SPACE before PM.
@@ -600,6 +610,24 @@ describe("refusals that must not become a promise", () => {
     vi.mocked(checkSmsOptOut).mockResolvedValue({ ok: false, error: "down" });
     mockDb({});
     expect((await schedule()).detail).toBe("opt_out_unknown");
+  });
+
+  it("refuses a tag-only do-not-contact contact, and never queues the text", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+      ok: true,
+      blocked: true,
+      matchedBy: "tag"
+    });
+    mockDb({});
+    const result = await schedule();
+    expect(result.detail).toBe("do_not_contact");
+    expect(calls.insert).toHaveLength(0);
+  });
+
+  it("fails closed when the do-not-contact lookup cannot be read", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({ ok: false, error: "down" });
+    mockDb({});
+    expect((await schedule()).detail).toBe("do_not_contact_unknown");
   });
 
   it("never claims success when the insert fails", async () => {
