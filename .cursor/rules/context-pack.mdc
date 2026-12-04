@@ -58,7 +58,9 @@ The pack orients; it does not replace reading. Go to the source when:
 
 - you are changing code: read the actual files, not a summary of them,
 - the task names a specific tenant: read `docs/tenants/<slug>.md` first, then
-  the live rows,
+  the live rows (tenant dossiers live in the private repo, mounted at
+  `.nc-private`; if the file is missing, pull latest private main with
+  `git submodule update --init --remote .nc-private`),
 - the task depends on a README contract (tool parity, KG source coverage, i18n,
   migration stamps): read that section in full, since the pack only links it,
 - you need what a past session actually decided: open its transcript by id.
