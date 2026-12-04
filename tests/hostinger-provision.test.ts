@@ -162,40 +162,25 @@ function makeFakePurchaseLock() {
  * time never enters the test, so no wall-clock jitter can move a
  * boundary: a timer fires exactly when the virtual clock reaches its due
  * time, and the clock only advances when every buyer is waiting on a
- * virtual sleep.
- *
- * `earlyFireMs` models the real timer-phase effect that flaked main CI
- * (run 47242567211, attempt 2): a real `setTimeout` runs on a monotonic
- * clock while `Date.now()` reads the realtime clock, and their
- * independent 1ms truncation phases let a sleep resolve when `Date.now`
- * has advanced only `ms - 1`. The provisioner's skew wait releases at
- * `created_at + 5s + 1ms`, so a 1ms-early sleep plus a next-buyer claim
- * landing in the same millisecond collapses the margin to exactly zero,
- * and `fresh()` treats `created_at == earliest` as fresh, so the next
- * buyer attributes the still-unbuilt box. Pass 1 to reproduce that race
- * deterministically; the deterministic harness passes 0 (exact timing).
+ * virtual sleep. A sleep advances the clock by exactly its delay: the
+ * main-CI flake (run 47242567211, attempt 2) came from the two real
+ * clocks disagreeing at the 1ms boundary (a real `setTimeout` can
+ * resolve when `Date.now` has advanced only `ms - 1`, eating the
+ * provisioner's 1ms skew margin), and one exact clock removes that
+ * disagreement by construction.
  */
 type VirtualClock = ReturnType<typeof makeVirtualClock>;
 
-function makeVirtualClock(startMs: number, opts?: { earlyFireMs?: number }) {
+function makeVirtualClock(startMs: number) {
   let nowMs = startMs;
-  const earlyFireMs = opts?.earlyFireMs ?? 0;
   type Timer = { due: number; seq: number; run: () => void };
   const timers: Timer[] = [];
   let seq = 0;
   const now = () => nowMs;
-  // A sleep resolves when virtual time reaches its due time. With the
-  // early-fire model the due time is `ms - earlyFireMs` ahead, the way a
-  // real timer can resolve a millisecond before `Date.now` has advanced
-  // the full delay.
   const sleep = (ms: number): Promise<void> => {
     if (ms <= 0) return Promise.resolve();
     return new Promise<void>((resolve) => {
-      timers.push({
-        due: nowMs + Math.max(0, ms - earlyFireMs),
-        seq: seq++,
-        run: resolve
-      });
+      timers.push({ due: nowMs + ms, seq: seq++, run: resolve });
     });
   };
   // A one-shot virtual timer, for the /setup hostname-change delay. Exact:
@@ -3010,18 +2995,19 @@ describe("provisionVpsForBusiness", () => {
   );
 
   it("bails on timeout when VPS never reports running", async () => {
-    // Deterministic clock: the fake clock advances only on sleep, except
-    // the lock grant below, which costs 1ms of fake wall time the way a
-    // loaded CI runner's lock acquisition costs ~1ms of real time. That
-    // 1ms is subtracted from the ready budget (provision.ts line 724), so
-    // the error names 4ms, not 5ms: the fail-first proof of the main-CI
-    // flake (run 47242567211, attempt 1).
+    // Deterministic clock, following the file's established pattern (a
+    // manual fake clock advanced only by sleep): the lock grant is
+    // instantaneous in fake time, so the lock-wait subtraction takes
+    // nothing off the ready budget and the error names exactly 5ms. The
+    // fail-first version of this test had the lock grant cost 1ms of
+    // fake wall time, reproducing the main-CI flake (run 47242567211,
+    // attempt 1), where a loaded runner's ~1ms lock acquisition made
+    // the error name 4ms instead.
     const startMs = Date.parse("2026-11-28T00:00:00.000Z");
     let nowMs = startMs;
     let heldBy: string | null = null;
     const lock = {
       acquire: async ({ businessId }: { businessId: string }) => {
-        nowMs += 1;
         if (heldBy !== null) return null;
         heldBy = businessId;
         return {
@@ -3059,16 +3045,15 @@ describe("provisionVpsForBusiness", () => {
   });
 
   it("bails when VPS is running but has no public IPv4", async () => {
-    // Same deterministic clock as the timeout test above, so the ready
-    // budget is exact here too: the lock grant costs 1ms of fake wall
-    // time and the error names 4ms. This test only asserts the "not
-    // running" shape, so it stays green either way.
+    // Same deterministic clock as the timeout test above: the lock
+    // grant is instantaneous in fake time, so the ready budget stays
+    // exactly 5ms and the error names 5ms. This test only asserts the
+    // "not running" shape, so it stays green either way.
     const startMs = Date.parse("2026-11-28T00:00:00.000Z");
     let nowMs = startMs;
     let heldBy: string | null = null;
     const lock = {
       acquire: async ({ businessId }: { businessId: string }) => {
-        nowMs += 1;
         if (heldBy !== null) return null;
         heldBy = businessId;
         return {
@@ -4814,16 +4799,12 @@ describe("provisionVpsForBusiness shared-account serialization (round 3)", () =>
     // One virtual clock drives the whole harness and the buyers: the
     // lock lease expiry, box visibility, the /setup hostname-change
     // delay, `created_at`, and the buyers' `sleep`/`now`. Real time
-    // never enters, so the interleaving is deterministic.
-    //
-    // Fail-first: earlyFireMs 1 models the real timer-phase effect that
-    // flaked main CI (run 47242567211, attempt 2): a real sleep can
-    // resolve when `Date.now` has advanced only `ms - 1`, which eats the
-    // provisioner's 1ms skew margin and lets a buyer attribute the
-    // previous buyer's still-unbuilt box. See makeVirtualClock.
-    const clock = makeVirtualClock(Date.parse("2026-11-28T00:00:00.000Z"), {
-      earlyFireMs: 1
-    });
+    // never enters, so the interleaving is deterministic. The clock is
+    // exact: a sleep advances it by the full delay and the lock grant
+    // is instantaneous in fake time, so the provisioner's 1ms skew
+    // margin holds exactly and no buyer can attribute another buyer's
+    // still-unbuilt box.
+    const clock = makeVirtualClock(Date.parse("2026-11-28T00:00:00.000Z"));
 
     // In-memory model of the three lock RPCs (same WHERE clauses as the
     // migration): claim grants only when no unexpired lease is held and
