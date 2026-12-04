@@ -121,7 +121,7 @@ function hydratedListPage(rowBatches: { atMs: number; count: number }[]): string
 }
 
 async function snapshotHrefs(page: ChromiumPageLike): Promise<string[]> {
-  // Same shape as performForEach's snapshot in vps/aiflow-render/server.mjs:
+  // Same shape as performForEach's snapshot in vps/aiflow-render/actions.mjs:
   // one synchronous querySelectorAll, collected after the wait.
   return page.evaluate(({ sel }: { sel: string }) => {
     const out: string[] = [];

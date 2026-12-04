@@ -101,7 +101,9 @@ import {
   parseActions,
   failedActionResult,
   performActions,
+  performForEach,
   referralIdFromRequest,
+  settlePage,
   waitForExpectedText,
   waitForForEachListSettled,
   formatForEachWaitNote,
@@ -615,48 +617,6 @@ const SCREENSHOT_QUALITY = Number(process.env.AIFLOW_SCREENSHOT_QUALITY ?? 60);
 const SOURCE_MAX_CHARS = Number(process.env.AIFLOW_SOURCE_MAX_CHARS ?? 4_000_000);
 
 
-// How long settlePage waits for a JS-rendered (SPA) page to actually paint
-// content before we screenshot / read / act on it. networkidle alone fires on
-// the empty app shell, which is why early captures came back blank-white and
-// extraction returned empty fields.
-const SETTLE_TIMEOUT_MS = Number(process.env.AIFLOW_SETTLE_TIMEOUT_MS ?? 8000);
-const SETTLE_MIN_TEXT = Number(process.env.AIFLOW_SETTLE_MIN_TEXT ?? 40);
-const SETTLE_POST_DELAY_MS = Number(process.env.AIFLOW_SETTLE_POST_DELAY_MS ?? 600);
-// The network-quiet wait, moved OFF page.goto and in here. Same signal, but
-// best-effort: see the note on NAV_WAIT_UNTIL. Its own (smaller) budget so
-// three navigations plus three settles still fit inside the caller's ceiling.
-const SETTLE_IDLE_TIMEOUT_MS = Number(process.env.AIFLOW_SETTLE_IDLE_TIMEOUT_MS ?? 6000);
-
-/**
- * Wait for an SPA to finish painting before we capture/read/act. Best-effort
- * and bounded: a page that never fills in still proceeds after the timeout so
- * a slow render degrades to "maybe blank" rather than a hang. Steps:
- *   0) wait for the network to go quiet (what page.goto used to require), then
- *   1) wait for the `load` event (subresources), then
- *   2) poll until the body has real visible text (> SETTLE_MIN_TEXT chars), then
- *   3) a short fixed delay so late layout/fonts settle before the shot.
- * Never throws.
- */
-async function settlePage(page) {
-  try {
-    await page
-      .waitForLoadState("networkidle", { timeout: SETTLE_IDLE_TIMEOUT_MS })
-      .catch(() => {});
-    await page.waitForLoadState("load", { timeout: SETTLE_TIMEOUT_MS }).catch(() => {});
-    await page
-      .waitForFunction(
-        (min) => (document.body?.innerText?.trim().length ?? 0) > min,
-        SETTLE_MIN_TEXT,
-        { timeout: SETTLE_TIMEOUT_MS }
-      )
-      .catch(() => {});
-    if (SETTLE_POST_DELAY_MS > 0) await page.waitForTimeout(SETTLE_POST_DELAY_MS);
-  } catch {
-    // A settle failure must never break the browse, proceed with whatever
-    // rendered so text/screenshots still flow.
-  }
-}
-
 /**
  * Read the page's visible text for extraction, with image ALT text inlined at
  * each image's position. Some lead pages render a key value ONLY as a logo
@@ -739,120 +699,6 @@ async function capturePageSource(page) {
   } catch {
     return null;
   }
-}
-
-/**
- * Loop-over-list: collect every `forEachLink` row's href up front (the list
- * page is replaced as we navigate into each), then visit each href and run the
- * SAME action sequence. Per-item failures are recorded but DON'T abort the loop,
- * a weekly bulk update shouldn't stop because one lead's page changed.
- */
-async function performForEach(page, forEachLink, actions, matchNames, listWait = null) {
-  // The snapshot below is a single synchronous querySelectorAll: on a
-  // hydrating SPA it runs before the rows exist and reports 0 items on a page
-  // that is about to show 25 (Amy's Clever sweep, 2026-11-18). The
-  // forEachLink branch in respondWithActions already waited at the top of the
-  // branch, before its first snapshot/count, and passes the outcome in; this
-  // wait is the fallback for any other entry into performForEach, so the
-  // snapshot is never taken on an un-waited page. Best effort either way, so
-  // a genuinely empty list still snapshots to 0 exactly as before.
-  listWait = listWait ?? (await waitForForEachListSettled(page, forEachLink));
-  let hrefs = [];
-  try {
-    hrefs = await page.evaluate(
-      ({ sel, names }) => {
-        // `names` is an ARRAY when the caller requested a name filter (act only
-        // on rows naming one of them) or NULL when no filter was requested (act
-        // on every row). A filter that's present but empty therefore matches
-        // NOTHING, we never silently fall back to acting on every row.
-        const filtering = Array.isArray(names);
-        const wanted = filtering
-          ? names.map((n) => String(n).toLowerCase()).filter(Boolean)
-          : [];
-        const out = [];
-        const seen = new Set();
-        for (const el of document.querySelectorAll(sel)) {
-          const a = el.matches("a[href]") ? el : el.closest("a[href]");
-          const href = a && a.href ? a.href : null;
-          if (!href || seen.has(href)) continue;
-          if (filtering) {
-            // Match against the row's text (the anchor when available, else the
-            // matched element) so we only act on rows naming a requested lead.
-            const text = ((a || el).textContent || "").toLowerCase();
-            if (!wanted.some((n) => text.includes(n))) continue;
-          }
-          seen.add(href);
-          out.push(href);
-        }
-        return out;
-      },
-      { sel: forEachLink, names: matchNames }
-    );
-  } catch (e) {
-    return {
-      items: 0,
-      succeeded: 0,
-      failed: 0,
-      remaining: 0,
-      actionsCompleted: 0,
-      listWait,
-      notes: [],
-      errors: [`forEachLink "${forEachLink}": ${String(e?.message ?? e)}`.slice(0, 200)]
-    };
-  }
-  // Report the TRUE match count and surface any overflow as failures so the
-  // worker never logs a misleading "updated N of N" while silently skipping
-  // leads past the cap. (`items` stays the pre-slice total; the skipped tail
-  // is counted inside `failed` with an explicit error for older workers, AND
-  // reported separately as `remaining`, which is what tells a chaining-aware
-  // worker to defer and come back for the next slice.)
-  const totalMatched = hrefs.length;
-  const cap = capForEachList(hrefs);
-  hrefs = cap.kept;
-  let succeeded = 0;
-  let failed = cap.remaining;
-  let actionsCompleted = 0;
-  const errors = [];
-  if (cap.capNote) errors.push(cap.capNote);
-  // Record the wait outcome so a 0-card result is distinguishable from a
-  // wait timeout in later debugging: a timed-out wait, or a snapshot that
-  // found nothing at all, always leaves a note; a clean stable sweep stays
-  // quiet. The note goes in `notes`, never in `errors`: an empty list, or a
-  // filter matching 0 rows, must finish as list_drained, not fail_collect
-  // (Bugbot discussion_r4649856064). The structured outcome rides along as
-  // `listWait` in the return (and the response) either way.
-  const notes = [];
-  if (listWait.timedOut || totalMatched === 0) {
-    notes.push(formatForEachWaitNote(listWait, forEachLink));
-  }
-  for (const href of hrefs) {
-    try {
-      await page.goto(href, { waitUntil: NAV_WAIT_UNTIL, timeout: NAV_TIMEOUT_MS });
-      await settlePage(page);
-    } catch (e) {
-      failed++;
-      errors.push(`goto ${href}: ${String(e?.message ?? e)}`.slice(0, 200));
-      continue;
-    }
-    const acted = await performActions(page, actions);
-    actionsCompleted += acted.completed;
-    if (acted.error) {
-      failed++;
-      errors.push(`${href}: ${acted.error}`.slice(0, 200));
-    } else {
-      succeeded++;
-    }
-  }
-  return {
-    items: totalMatched,
-    succeeded,
-    failed,
-    remaining: cap.remaining,
-    actionsCompleted,
-    listWait,
-    notes,
-    errors: errors.slice(0, 20)
-  };
 }
 
 /**
