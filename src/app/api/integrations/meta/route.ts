@@ -50,6 +50,7 @@ import {
   subscribePageToLeadgen,
   unsubscribePage
 } from "@/lib/meta/client";
+import { getMetaPageCapState, metaUnpauseAllowed } from "@/lib/meta/tier-cap";
 import { logger } from "@/lib/logger";
 
 const businessIdSchema = z.string().uuid();
@@ -189,6 +190,33 @@ export async function POST(request: Request) {
       );
     }
 
+    // Activating a pending add would flip it into a connected Page, taking
+    // a slot under the tier cap. Refuse BEFORE listManagedPages/subscribe
+    // so a refused pick never leaves a Meta-side subscription behind.
+    // Re-picking on a row that already holds a Page is a reconnect: it
+    // takes a live slot, not a new connected slot, so it is checked with
+    // the unpause allowance instead. The row is pending after the
+    // callback reset, so the live count excludes it: re-picking the row
+    // that was live still fits, while a paused extra on a full plan is
+    // refused, the same as an unpause.
+    if (connection.page_id == null) {
+      const capState = await getMetaPageCapState(body.businessId);
+      if (capState.connectedCount >= capState.cap) {
+        return errorResponse(
+          "VALIDATION_ERROR",
+          `This business is already at its Facebook Page limit (${capState.cap} Page${capState.cap > 1 ? "s" : ""}). Disconnect a Page first, then pick this one.`
+        );
+      }
+    } else {
+      const capState = await getMetaPageCapState(body.businessId);
+      if (!metaUnpauseAllowed(capState.tier, capState.rows, connection.id)) {
+        return errorResponse(
+          "VALIDATION_ERROR",
+          "Unpausing this Page would exceed this business's Facebook Page limit."
+        );
+      }
+    }
+
     const pages = await listManagedPages(connection.userToken);
     const page = pages.find((p) => p.id === body.pageId);
     if (!page) {
@@ -311,6 +339,19 @@ export async function PATCH(request: Request) {
         ? await setMetaConnectionDmAutoReplyById(body.connectionId, body.dmAutoReply)
         : await setMetaConnectionDmAutoReply(body.businessId, body.dmAutoReply);
       return successResponse(row);
+    }
+
+    // Unpausing takes a live slot under the tier cap; pausing never does.
+    // `existing` is already the resolved target row, so this covers both
+    // the by-id and the first-row unpause paths.
+    if (body.isActive === true) {
+      const capState = await getMetaPageCapState(body.businessId);
+      if (!metaUnpauseAllowed(capState.tier, capState.rows, existing.id)) {
+        return errorResponse(
+          "VALIDATION_ERROR",
+          "Unpausing this Page would exceed this business's Facebook Page limit."
+        );
+      }
     }
 
     const row = body.connectionId
