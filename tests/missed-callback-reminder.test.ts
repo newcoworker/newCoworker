@@ -1,0 +1,520 @@
+import { describe, expect, it, vi } from "vitest";
+import type { DispatchInput } from "@/lib/notifications/dispatch";
+import {
+  AGREED_CALLBACK_MARKER,
+  MISSED_CALLBACK_CALL_FOUND_MARKER,
+  MISSED_CALLBACK_DEFAULT_WINDOW_HOURS,
+  MISSED_CALLBACK_REMINDED_MARKER,
+  buildMissedCallbackSummary,
+  hasMissedCallbackMarker,
+  missedCallbackWindowEndMs,
+  resolveWindowHours,
+  sweepMissedCallbacks
+} from "@/lib/missed-callback/reminders";
+
+// The default client and default dispatch are the route's path: the
+// sweep creates its own service client and dispatches through the real
+// urgent-notification sender. Both are mocked here so one test can prove
+// the defaults wire up without touching a real database or sending a text.
+const serverClientHolder = vi.hoisted(() => ({ current: null as unknown }));
+const mockDispatch = vi.hoisted(() => vi.fn(async (_args: DispatchInput) => undefined));
+vi.mock("@/lib/supabase/server", () => ({
+  createSupabaseServiceClient: vi.fn(async () => serverClientHolder.current)
+}));
+vi.mock("@/lib/notifications/dispatch", () => ({
+  dispatchUrgentNotification: mockDispatch
+}));
+
+const BIZ = "11111111-1111-4111-8111-111111111111";
+const PHONE = "+14802988069";
+const NOW = Date.parse("2026-12-04T12:00:00.000Z");
+
+type DbResult = { data: unknown; error: { message: string } | null };
+
+/**
+ * Scripted fake client, the do-not-contact-sweep pattern: results come
+ * back in the order the code issues queries, and an unscripted query
+ * errors so a test fails loudly instead of passing on a wrong shape.
+ * `consumed()` counts how many scripted results were used, so a test
+ * can prove a code path issued exactly the queries it should have.
+ */
+function fakeClient(results: DbResult[]) {
+  let i = 0;
+  const next = (): DbResult =>
+    results[i++] ?? { data: null, error: { message: "unscripted query" } };
+  const builder = (): Record<string, unknown> => {
+    const b: Record<string, unknown> = {};
+    const self = () => b;
+    b.select = self;
+    b.eq = self;
+    b.is = self;
+    b.lt = self;
+    b.lte = self;
+    b.gte = self;
+    b.order = self;
+    b.limit = self;
+    b.ilike = self;
+    b.not = self;
+    b.in = self;
+    b.or = self;
+    b.update = self;
+    b.maybeSingle = () => Promise.resolve(next());
+    b.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
+      Promise.resolve(next()).then(resolve, reject);
+    return b;
+  };
+  return {
+    from: () => builder(),
+    consumed: () => i
+  };
+}
+
+const ok = (data: unknown): DbResult => ({ data, error: null });
+const bad = (message: string): DbResult => ({ data: null, error: { message } });
+
+function business(over: Record<string, unknown> = {}) {
+  return {
+    id: BIZ,
+    name: "Amy Laidlaw",
+    timezone: "America/Phoenix",
+    missed_callback_reminder_enabled: true,
+    missed_callback_reminder_window_hours: 24,
+    ...over
+  };
+}
+
+function todo(over: Record<string, unknown> = {}) {
+  return {
+    id: "todo-1",
+    business_id: BIZ,
+    contact_id: "contact-1",
+    title: "Call Joseph Fellenz back",
+    details: `${AGREED_CALLBACK_MARKER} I will call you tomorrow morning. (via sms; America/Phoenix)`,
+    due_at: "2026-12-03T16:00:00.000Z",
+    created_at: "2026-12-02T18:18:00.000Z",
+    assignee_employee_id: null,
+    ...over
+  };
+}
+
+function contact(over: Record<string, unknown> = {}) {
+  return { id: "contact-1", phone_e164: PHONE, name: "Joseph Fellenz", ...over };
+}
+
+describe("resolveWindowHours", () => {
+  it("defaults to 24 when unset, zero, negative, or not a number", () => {
+    expect(resolveWindowHours(undefined)).toBe(24);
+    expect(resolveWindowHours(null)).toBe(24);
+    expect(resolveWindowHours(0)).toBe(24);
+    expect(resolveWindowHours(-5)).toBe(24);
+    expect(resolveWindowHours(Number.NaN)).toBe(24);
+    expect(resolveWindowHours("24")).toBe(24);
+  });
+
+  it("passes a sane value through and clamps above one week", () => {
+    expect(resolveWindowHours(1)).toBe(1);
+    expect(resolveWindowHours(48)).toBe(48);
+    expect(resolveWindowHours(168)).toBe(168);
+    expect(resolveWindowHours(500)).toBe(168);
+  });
+});
+
+describe("missedCallbackWindowEndMs", () => {
+  it("uses the parsed promised time when the to-do has one", () => {
+    const end = missedCallbackWindowEndMs(todo(), 24);
+    expect(end).toBe(Date.parse("2026-12-03T16:00:00.000Z"));
+  });
+
+  it("falls back to agreement time plus the window when no due time was parsed", () => {
+    const end = missedCallbackWindowEndMs(todo({ due_at: null }), 24);
+    expect(end).toBe(Date.parse("2026-12-02T18:18:00.000Z") + 24 * 60 * 60 * 1000);
+  });
+
+  it("treats an unparseable due time the same as a missing one", () => {
+    const end = missedCallbackWindowEndMs(todo({ due_at: "not-a-date" }), 24);
+    expect(end).toBe(Date.parse("2026-12-02T18:18:00.000Z") + 24 * 60 * 60 * 1000);
+  });
+});
+
+describe("hasMissedCallbackMarker", () => {
+  it("is true for either sweep marker and false otherwise", () => {
+    expect(hasMissedCallbackMarker(`${AGREED_CALLBACK_MARKER} foo`)).toBe(false);
+    expect(hasMissedCallbackMarker(`foo ${MISSED_CALLBACK_REMINDED_MARKER}`)).toBe(true);
+    expect(hasMissedCallbackMarker(`foo ${MISSED_CALLBACK_CALL_FOUND_MARKER}`)).toBe(true);
+    expect(hasMissedCallbackMarker(null)).toBe(false);
+    expect(hasMissedCallbackMarker("")).toBe(false);
+  });
+});
+
+describe("buildMissedCallbackSummary", () => {
+  it("names the lead, the promised time, and the phone, with no em dash", () => {
+    const summary = buildMissedCallbackSummary({
+      contactName: "Joseph Fellenz",
+      contactPhone: PHONE,
+      dueAt: "2026-12-03T16:00:00.000Z",
+      businessZone: "America/Phoenix",
+      now: new Date(NOW)
+    });
+    expect(summary).toContain("Joseph Fellenz");
+    expect(summary).toContain(PHONE);
+    expect(summary).toContain("Dec 3");
+    expect(summary).toContain("no platform call");
+    expect(summary).not.toMatch(/—/);
+  });
+
+  it("falls back to the lead and the agreed time when the details are missing", () => {
+    const summary = buildMissedCallbackSummary({
+      contactName: null,
+      contactPhone: PHONE,
+      dueAt: null,
+      businessZone: null,
+      now: new Date(NOW)
+    });
+    expect(summary).toContain("the lead");
+    expect(summary).toContain("the agreed time");
+    expect(summary).not.toMatch(/—/);
+  });
+});
+
+describe("sweepMissedCallbacks", () => {
+  it("sends zero reminders when no business has the setting on", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([ok([])]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 0, remindersSent: 0, callsFound: 0, skipped: 0 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(1);
+  });
+
+  it("fires once when the setting is on, a callback was promised, and no call happened", async () => {
+    const dispatch = vi.fn(async (_args: DispatchInput) => undefined);
+    const db = fakeClient([
+      ok([business()]),
+      ok([todo()]),
+      ok(contact()),
+      ok([]),
+      ok([{ id: "todo-1" }])
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 1, callsFound: 0, skipped: 0 });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0][0];
+    expect(sent.kind).toBe("missed_callback_reminder");
+    expect(sent.contactE164).toBe(PHONE);
+    expect(sent.summary).toContain("Joseph Fellenz");
+    expect(db.consumed()).toBe(5);
+  });
+
+  it("does not re-fire for a to-do the sweep already reminded about", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const marked = todo({
+      details: `${AGREED_CALLBACK_MARKER} I will call you tomorrow morning. ${MISSED_CALLBACK_REMINDED_MARKER}`
+    });
+    const db = fakeClient([ok([business()]), ok([marked])]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 0, skipped: 1 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(2);
+  });
+
+  it("sends no reminder when a platform call to the contact happened after the agreement", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([
+      ok([business()]),
+      ok([todo()]),
+      ok(contact()),
+      ok([{ id: "transcript-1" }]),
+      ok([{ id: "todo-1" }])
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 1, skipped: 0 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(5);
+  });
+
+  it("skips a to-do whose window has not passed yet", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const future = todo({ due_at: "2026-12-05T16:00:00.000Z" });
+    const db = fakeClient([ok([business()]), ok([future])]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 0, skipped: 1 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(2);
+  });
+
+  it("skips a to-do with no contact phone and never checks for a call", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([ok([business()]), ok([todo()]), ok(contact({ phone_e164: null }))]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 0, skipped: 1 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(3);
+  });
+
+  it("skips when another tick already claimed the to-do and never dispatches", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([
+      ok([business()]),
+      ok([todo()]),
+      ok(contact()),
+      ok([]),
+      ok([])
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 0, skipped: 1 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(5);
+  });
+
+  it("isolates a failed contact read so the next to-do still gets reminded", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const second = todo({ id: "todo-2", contact_id: "contact-2" });
+    const db = fakeClient([
+      ok([business()]),
+      ok([todo(), second]),
+      bad("contact read failed"),
+      ok(contact({ id: "contact-2" })),
+      ok([]),
+      ok([{ id: "todo-2" }])
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 2, remindersSent: 1, callsFound: 0, skipped: 1 });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(db.consumed()).toBe(6);
+  });
+
+  it("throws when the business scan fails", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([bad("business scan failed")]);
+    await expect(
+      sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch })
+    ).rejects.toThrow("business scan failed");
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("isolates a failed to-do scan so the other businesses still get swept", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const secondBiz = business({
+      id: "22222222-2222-4222-8222-222222222222",
+      name: "Second Business"
+    });
+    const db = fakeClient([
+      ok([business(), secondBiz]),
+      bad("to-do scan failed"),
+      ok([todo({ business_id: secondBiz.id })]),
+      ok(contact()),
+      ok([]),
+      ok([{ id: "todo-1" }])
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 1, callsFound: 0, skipped: 0 });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(db.consumed()).toBe(6);
+  });
+
+  it("skips a to-do with no contact linked and never loads a contact", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([ok([business()]), ok([todo({ contact_id: null })])]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 0, skipped: 1 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(2);
+  });
+
+  it("skips a to-do whose contact row is gone", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([ok([business()]), ok([todo()]), ok(null)]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 0, skipped: 1 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(3);
+  });
+
+  it("skips when the call check itself errors and never claims or dispatches", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([
+      ok([business()]),
+      ok([todo()]),
+      ok(contact()),
+      bad("call check failed")
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 0, skipped: 1 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(4);
+  });
+
+  it("skips when the claim write errors and never dispatches", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([
+      ok([business()]),
+      ok([todo()]),
+      ok(contact()),
+      ok([]),
+      bad("claim failed")
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 0, skipped: 1 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(5);
+  });
+
+  it("counts a failed dispatch as skipped and never double-counts it sent", async () => {
+    const dispatch = vi.fn(async () => {
+      throw new Error("dispatch failed");
+    });
+    const db = fakeClient([
+      ok([business()]),
+      ok([todo()]),
+      ok(contact()),
+      ok([]),
+      ok([{ id: "todo-1" }])
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 0, skipped: 1 });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(db.consumed()).toBe(5);
+  });
+
+  it("still reminds a to-do whose details are null, stamping just the marker", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([
+      ok([business()]),
+      ok([todo({ details: null })]),
+      ok(contact()),
+      ok([]),
+      ok([{ id: "todo-1" }])
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 1, callsFound: 0, skipped: 0 });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(db.consumed()).toBe(5);
+  });
+
+  it("treats a null business list the same as an empty one", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([ok(null)]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 0, remindersSent: 0, callsFound: 0, skipped: 0 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(1);
+  });
+
+  it("treats a null to-do list the same as an empty one", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([ok([business()]), ok(null)]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 0, remindersSent: 0, callsFound: 0, skipped: 0 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(2);
+  });
+
+  it("treats a null call list as no call and reminds", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([
+      ok([business()]),
+      ok([todo()]),
+      ok(contact()),
+      ok(null),
+      ok([{ id: "todo-1" }])
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 1, callsFound: 0, skipped: 0 });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(db.consumed()).toBe(5);
+  });
+
+  it("treats a null claim result as a lost claim and never dispatches", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([
+      ok([business()]),
+      ok([todo()]),
+      ok(contact()),
+      ok([]),
+      ok(null)
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 0, skipped: 1 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(5);
+  });
+
+  it("uses the real clock when the caller passes no time", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([
+      ok([business()]),
+      ok([todo()]),
+      ok(contact()),
+      ok([]),
+      ok([{ id: "todo-1" }])
+    ]);
+    // The fixture to-do was due Dec 3, which is in the past on any real
+    // clock after that date, so the window has passed and it reminds.
+    const result = await sweepMissedCallbacks({ client: db as never, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 1, callsFound: 0, skipped: 0 });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(db.consumed()).toBe(5);
+  });
+
+  it("logs a non-Error failure as its string instead of crashing the sweep", async () => {
+    const dispatch = vi.fn(async () => {
+      throw "plain string failure";
+    });
+    const db = fakeClient([
+      ok([business()]),
+      ok([todo()]),
+      ok(contact()),
+      ok([]),
+      ok([{ id: "todo-1" }])
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 0, skipped: 1 });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(db.consumed()).toBe(5);
+  });
+
+  it("uses the default client and dispatch when the caller passes neither", async () => {
+    mockDispatch.mockClear();
+    const db = fakeClient([
+      ok([business()]),
+      ok([todo()]),
+      ok(contact()),
+      ok([]),
+      ok([{ id: "todo-1" }])
+    ]);
+    serverClientHolder.current = db;
+    const result = await sweepMissedCallbacks({ nowMs: NOW });
+    expect(result).toEqual({ scanned: 1, remindersSent: 1, callsFound: 0, skipped: 0 });
+    expect(mockDispatch).toHaveBeenCalledTimes(1);
+    const sent = mockDispatch.mock.calls[0][0];
+    expect(sent.kind).toBe("missed_callback_reminder");
+    expect(db.consumed()).toBe(5);
+  });
+
+  it("uses the business window hours for the fallback when no due time was parsed", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const undated = todo({ due_at: null, created_at: "2026-12-03T12:00:00.000Z" });
+    const db = fakeClient([
+      ok([business({ missed_callback_reminder_window_hours: 48 })]),
+      ok([undated]),
+      ok(contact()),
+      ok([]),
+      ok([{ id: "todo-1" }])
+    ]);
+    // Created Dec 3 12:00 + 48h = Dec 5 12:00, which is after NOW (Dec 4
+    // 12:00), so the window has not passed and the to-do is skipped.
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 0, skipped: 1 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(2);
+  });
+
+  it("defaults the window to 24 hours when the business row has none stored", () => {
+    expect(MISSED_CALLBACK_DEFAULT_WINDOW_HOURS).toBe(24);
+    const end = missedCallbackWindowEndMs(
+      todo({ due_at: null, created_at: "2026-12-03T12:00:00.000Z" }),
+      resolveWindowHours(undefined)
+    );
+    expect(end).toBe(Date.parse("2026-12-04T12:00:00.000Z"));
+  });
+});
