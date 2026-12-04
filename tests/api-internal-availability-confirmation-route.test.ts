@@ -164,6 +164,42 @@ describe("api/internal/availability-confirmation route", () => {
     });
   });
 
+  it("forwards the send surface path for the unbacked-claim telemetry, and rejects an unknown path", async () => {
+    vi.mocked(guardOutgoingTimeConfirmation).mockResolvedValue({
+      reply: "Thanks, I've passed that time to the team and they'll confirm shortly.",
+      rewritten: true,
+      reason: "no_upcoming_booking"
+    });
+    const res = await POST(
+      req({
+        businessId: BIZ,
+        reply: "You're all set, Sabrina!",
+        customerText: "Thursday at 12 PM works perfect",
+        path: "mcp"
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(guardOutgoingTimeConfirmation).toHaveBeenCalledWith({
+      businessId: BIZ,
+      reply: "You're all set, Sabrina!",
+      customerText: "Thursday at 12 PM works perfect",
+      timezone: undefined,
+      path: "mcp"
+    });
+    expect(
+      (
+        await POST(
+          req({
+            businessId: BIZ,
+            reply: "hi",
+            customerText: "hi",
+            path: "carrier_pigeon"
+          })
+        )
+      ).status
+    ).toBe(400);
+  });
+
   it("forwards the owner audience so owner chat never alerts, and rejects an unknown audience", async () => {
     vi.mocked(guardOutgoingTimeConfirmation).mockResolvedValue({
       reply: "Yes, that time works for the team.",

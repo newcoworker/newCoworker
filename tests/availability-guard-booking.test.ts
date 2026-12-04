@@ -299,8 +299,12 @@ describe("availability guard asserted booking time (Connor, KYP Ads Nov 26)", ()
     );
     expect(result.rewritten).toBe(true);
     expect(result.reason).toBe("no_upcoming_booking");
-    expect(result.reply).not.toContain("11:30");
-    expect(result.reply).toContain("booking page");
+    // Dec 4 brief: an asserted booking rewrites to the neutral handoff
+    // naming the time the lead chose, never to the booking page: the lead
+    // already picked a time, so sending them to pick one is the wrong
+    // handoff.
+    expect(result.reply).toContain("Friday, November 27 at 11:30 AM");
+    expect(result.reply).not.toContain("booking page");
     expect(findSlots).not.toHaveBeenCalled();
   });
 
@@ -345,7 +349,8 @@ describe("availability guard asserted booking time (Connor, KYP Ads Nov 26)", ()
       }
     );
     expect(result.rewritten).toBe(true);
-    expect(result.reply).not.toContain("11:30");
+    expect(result.reply).toContain("Friday, November 27 at 11:30 AM");
+    expect(result.reply).not.toContain("booking page");
     expect(findSlots).not.toHaveBeenCalled();
   });
 
@@ -723,7 +728,8 @@ describe("availability guard asserted booking time (Connor, KYP Ads Nov 26)", ()
     );
     expect(result.rewritten).toBe(true);
     expect(result.reason).toBe("no_upcoming_booking");
-    expect(result.reply).not.toContain("11:30");
+    expect(result.reply).toContain("Friday, November 27 at 11:30 AM");
+    expect(result.reply).not.toContain("booking page");
     expect(findSlots).not.toHaveBeenCalled();
   });
 
@@ -749,7 +755,8 @@ describe("availability guard asserted booking time (Connor, KYP Ads Nov 26)", ()
     );
     expect(result.rewritten).toBe(true);
     expect(result.reason).toBe("no_upcoming_booking");
-    expect(result.reply).not.toContain("11:30");
+    expect(result.reply).toContain("Friday, November 27 at 11:30 AM");
+    expect(result.reply).not.toContain("booking page");
     expect(findSlots).not.toHaveBeenCalled();
 
     const backed = await guardOutgoingTimeConfirmation(
@@ -846,7 +853,8 @@ describe("availability guard asserted booking time (Connor, KYP Ads Nov 26)", ()
     );
     expect(result.rewritten).toBe(true);
     expect(result.reason).toBe("booking_lookup_failed");
-    expect(result.reply).not.toContain("11:30");
+    expect(result.reply).toContain("Friday, November 27 at 11:30 AM");
+    expect(result.reply).not.toContain("booking page");
     expect(findSlots).not.toHaveBeenCalled();
   });
 

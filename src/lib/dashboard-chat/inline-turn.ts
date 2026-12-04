@@ -1472,7 +1472,8 @@ export async function runInlineChatTurn(
             reply: fallback,
             customerText: args.userMessage,
             currentTurnText: args.userMessage,
-            audience: "owner"
+            audience: "owner",
+            path: "dashboard"
           })
         ).reply;
   // A turn that created flow drafts must state the trigger, steps and
