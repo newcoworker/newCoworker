@@ -18,10 +18,19 @@
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/calendar-tools/handlers", () => ({
-  findCalendarSlots: vi.fn()
+  // Closed slots: the requested instant is never open, so the old slot
+  // path rewrites with the closed reply instead of crashing on undefined.
+  findCalendarSlots: vi.fn(async () => ({
+    ok: true,
+    data: { provider: "google", slots: [{ startIso: "2026-12-04T16:00:00.000Z" }] }
+  }))
 }));
 vi.mock("@/lib/booking-page/service", () => ({
-  listSlotsForBusiness: vi.fn()
+  listSlotsForBusiness: vi.fn(async () => ({
+    ok: true,
+    slots: [{ startIso: "2026-12-04T16:00:00.000Z" }],
+    timezone: "America/Denver"
+  }))
 }));
 vi.mock("@/lib/db/businesses", () => ({
   getBusinessTimezone: vi.fn()
