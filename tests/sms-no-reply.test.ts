@@ -97,9 +97,12 @@ describe("customerAskedNoReply", () => {
       "Please don't respond\nWhat time works tomorrow?",
       // An internal comma or period must not glue a refusal onto a request.
       "no, response needed",
+      "No, reply needed",
       "no. reply needed",
+      "No. Need to reply",
       "please, don't respond!",
       "don't respond. please respond",
+      "Please don't. Respond",
       ""
     ]) {
       expect(customerAskedNoReply(t), t).toBe(false);
