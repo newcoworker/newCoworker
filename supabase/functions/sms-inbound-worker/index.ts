@@ -135,6 +135,10 @@ import {
   isBareAcknowledgmentText,
   isEmojiOnlyText
 } from "../_shared/sms_ack.ts";
+import {
+  CUSTOMER_ASKED_NO_REPLY_REASON,
+  customerAskedNoReply
+} from "../_shared/sms_no_reply.ts";
 // Tracked short links for AI replies, the same rewrite AiFlow sends get, so
 // one customer thread never mixes raw booking URLs with /s/<code> links
 // (KYP Jul 20 2026) and AI-reply link clicks land in the same analytics.
@@ -3458,9 +3462,64 @@ serve(async (req: Request) => {
         const split = splitReplyReasoning(parsed.reply);
         reply = ownerFallback && !skipRowboatCall ? coerceOwnerFallbackReply(split.reply) : split.reply;
         if (!reply.trim()) {
+          // Trailer-only completion. For any ordinary inbound this stays a
+          // failed turn: throw, retry, then dead-letter and escalate
+          // (PR #845). The one exception is an inbound burst that is itself
+          // only an explicit "do not reply" request. The empty draw is the
+          // model agreeing, so close the job the way a suppressed ack does:
+          // done, no send, no retry, no dead letter, no "reply yourself"
+          // page. Earlier turns keep their own team notifications. This is
+          // not STOP, and it does not run before the model call: a non-empty
+          // reply to the same words still goes out on the normal path.
+          if (!isStaff && !ownerFallback && customerAskedNoReply(userText)) {
+            await supabase.rpc("complete_sms_inbound_job", {
+              p_job_id: job.id,
+              p_status: "done",
+              p_telnyx_outbound_message_id: null,
+              p_rowboat_conversation_id: null,
+              p_last_error: CUSTOMER_ASKED_NO_REPLY_REASON
+            });
+            await clearJobReplyCache(supabase, job.id);
+            const { error: noReplyStampErr } = await supabase
+              .from("sms_inbound_jobs")
+              .update({ customer_e164: fromE164 })
+              .eq("id", job.id)
+              .is("customer_e164", null);
+            if (noReplyStampErr) {
+              console.error("no-reply customer_e164 stamp", noReplyStampErr);
+            }
+            const { error: noReplyMemErr } = await supabase.rpc("record_customer_interaction", {
+              p_business_id: job.business_id,
+              p_customer_e164: fromE164,
+              p_channel: "sms",
+              p_display_name: null
+            });
+            if (noReplyMemErr) {
+              console.error("record_customer_interaction (no-reply sms)", noReplyMemErr);
+            }
+            await telemetryRecord(supabase, "sms_inbound_no_reply", {
+              job_id: job.id,
+              business_id: job.business_id,
+              reason: CUSTOMER_ASKED_NO_REPLY_REASON
+            });
+            await systemLog(supabase, {
+              businessId: job.business_id,
+              source: "sms_worker",
+              level: "info",
+              event: "sms_inbound_no_reply",
+              message: `No reply sent to ${fromE164}: the customer asked not to be answered`,
+              payload: {
+                job_id: job.id,
+                reason: CUSTOMER_ASKED_NO_REPLY_REASON,
+                preview: userText.slice(0, 120)
+              }
+            });
+            processed += 1;
+            continue;
+          }
           // Degenerate turn: the model answered with ONLY the trailer. Treat
-          // it like an empty assistant reply (throw → retry/dead-letter)
-          // rather than caching/sending an empty SMS.
+          // it like an empty assistant reply (throw, retry, dead-letter)
+          // rather than caching or sending an empty SMS.
           throw new Error("rowboat_empty_assistant_after_reasoning_strip");
         }
         // Before short links, so a confirmation is judged on the model's
