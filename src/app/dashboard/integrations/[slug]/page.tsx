@@ -205,7 +205,11 @@ function IntegrationBody({
       );
     case "meta":
       return (
-        <MetaIntegrationCard businessId={businessId} initialConnection={ctx.metaConnection} />
+        <MetaIntegrationCard
+          businessId={businessId}
+          initialConnections={ctx.metaConnections}
+          tier={ctx.metaTier}
+        />
       );
     case "whatsapp":
       return (
