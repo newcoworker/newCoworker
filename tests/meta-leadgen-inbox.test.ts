@@ -70,6 +70,8 @@ const READY = {
   business_id: BIZ,
   pageToken: "page-tok",
   page_id: "p1",
+  page_name: "Truly Insurance",
+  label: "Main Page",
   status: "active" as const,
   is_active: true,
   needs_reauth: false
@@ -165,7 +167,9 @@ describe("ingestMetaLeadgenEvent", () => {
         ad_id: "ad-1",
         created_time: "2026-07-14T00:00:00+0000",
         platform: "ig",
-        page_id: "p1"
+        page_id: "p1",
+        page_name: "Truly Insurance",
+        connection_label: "Main Page"
       }
     });
     expect(lastUpdate()).toMatchObject({
@@ -176,6 +180,15 @@ describe("ingestMetaLeadgenEvent", () => {
     });
     expect(clearMock).toHaveBeenCalledWith(BIZ, "mc-1");
     expect(recordSystemLogMock).not.toHaveBeenCalled();
+  });
+
+  it("omits page_name and connection_label when the connection has neither", async () => {
+    getConnectionMock.mockResolvedValue({ ...READY, page_name: null, label: null });
+    await ingestMetaLeadgenEvent(EVENT);
+    const data = flowMock.mock.calls[0][1].data as Record<string, unknown>;
+    expect(data.page_id).toBe("p1");
+    expect(data).not.toHaveProperty("page_name");
+    expect(data).not.toHaveProperty("connection_label");
   });
 
   it("omits null lead metadata and backfills a missing form id from Graph", async () => {

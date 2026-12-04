@@ -24,6 +24,7 @@ import {
   getActiveMetaConnectionByPageId,
   getMetaConnection,
   getMetaConnectionById,
+  getMetaConnectionByInstagramId,
   getMetaConnectionByPageId,
   getMetaPageClaim,
   getPublicMetaConnection,
@@ -382,6 +383,33 @@ describe("getActiveMetaConnectionByInstagramId", () => {
     await expect(
       getActiveMetaConnectionByInstagramId("ig-9", makeDb(c2))
     ).rejects.toThrow(/ig down/);
+  });
+});
+
+describe("getMetaConnectionByInstagramId", () => {
+  it("returns the IG account's connection even when it needs reconnect", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({
+      data: { ...ACTIVE, needs_reauth: true },
+      error: null
+    });
+    const row = await getMetaConnectionByInstagramId("ig-9", makeDb(c));
+    expect(row?.pageToken).toBe("page-token");
+    expect(row?.needs_reauth).toBe(true);
+    expect(c.eq).toHaveBeenCalledTimes(1);
+    expect(c.eq).toHaveBeenCalledWith("instagram_account_id", "ig-9");
+  });
+
+  it("returns null when absent and throws on error", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: null, error: null });
+    expect(await getMetaConnectionByInstagramId("ig-9", makeDb(c))).toBeNull();
+
+    const c2 = chain();
+    c2.maybeSingle.mockResolvedValue({ data: null, error: { message: "ig down" } });
+    await expect(getMetaConnectionByInstagramId("ig-9", makeDb(c2))).rejects.toThrow(
+      /ig down/
+    );
   });
 });
 
