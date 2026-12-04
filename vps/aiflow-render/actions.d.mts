@@ -34,6 +34,7 @@ export interface RenderAction {
 }
 
 export const NAV_TIMEOUT_MS: number;
+export const NAV_WAIT_UNTIL: string;
 export const ACTION_TIMEOUT_MS: number;
 export const MAX_ACTIONS: number;
 export const MAX_WHILE_PRESENT_CLICKS: number;
@@ -242,6 +243,34 @@ export function formatForEachWaitNote(
   listWait: ForEachListWaitOutcome | null | undefined,
   selector: string
 ): string;
+/** Best-effort SPA settle: network quiet, load, visible text, short delay. */
+export function settlePage(page: RenderPage): Promise<void>;
+
+/** Loop-over-list outcome: the shape the worker reads as `forEach`. */
+export interface ForEachLoopResult {
+  items: number;
+  succeeded: number;
+  failed: number;
+  remaining: number;
+  actionsCompleted: number;
+  listWait: ForEachListWaitOutcome;
+  notes: string[];
+  errors: string[];
+}
+/**
+ * Loop `actions` over every row matching `forEachLink`. Rows with a usable
+ * href are visited; rows without one are acted on in place (drawer). When
+ * `opts.setupActions` is set, those actions run once on the landing page
+ * before the list wait and snapshot.
+ */
+export function performForEach(
+  page: RenderPage,
+  forEachLink: string,
+  actions: readonly RenderAction[],
+  matchNames: readonly string[] | null,
+  listWait?: ForEachListWaitOutcome | null,
+  opts?: { setupActions?: readonly RenderAction[] | null }
+): Promise<ForEachLoopResult>;
 
 /**
  * One action's dry-run verdict. `options` is present only on

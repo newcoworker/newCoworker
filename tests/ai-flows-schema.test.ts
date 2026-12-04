@@ -3413,6 +3413,96 @@ describe("Clever weekly update: browse_action forEachLink", () => {
       'Step "loop" filters its forEachLink by {{vars.lead_names}} which no earlier step produces.'
     );
   });
+
+  it("accepts forEachSetupActions with forEachLink and keeps them on the parsed step", () => {
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "5555550105" }] },
+      steps: [
+        { id: "u", type: "extract_url", saveAs: "portal_url" },
+        {
+          id: "loop",
+          type: "browse_action",
+          urlVar: "portal_url",
+          auth: { integrationLabel: "Clever" },
+          forEachLink: ".todo-row",
+          forEachSetupActions: [{ kind: "click_text", target: "This week" }],
+          actions: [
+            { kind: "click_text", target: "We Spoke" },
+            { kind: "click_text", target: "Save update" }
+          ]
+        }
+      ]
+    });
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+    const loop = def.steps[1] as { forEachSetupActions?: unknown };
+    expect(loop.forEachSetupActions).toEqual([{ kind: "click_text", target: "This week" }]);
+  });
+
+  it("rejects forEachSetupActions without forEachLink", () => {
+    const def = baseDef();
+    def.steps = [
+      { id: "u", type: "extract_url", saveAs: "portal_url" },
+      {
+        id: "loop",
+        type: "browse_action",
+        urlVar: "portal_url",
+        forEachSetupActions: [{ kind: "click_text", target: "This week" }],
+        actions: [{ kind: "click_text", target: "Provide Update" }]
+      }
+    ] as AiFlowDefinition["steps"];
+    expect(validateDefinitionSemantics(def)).toContain(
+      'Step "loop" sets forEachSetupActions but has no forEachLink to prepare.'
+    );
+  });
+
+  it("rejects forEachSetupActions templates referencing a var no earlier step produces", () => {
+    const def = baseDef();
+    def.steps = [
+      { id: "u", type: "extract_url", saveAs: "portal_url" },
+      {
+        id: "loop",
+        type: "browse_action",
+        urlVar: "portal_url",
+        forEachLink: ".todo-row",
+        forEachSetupActions: [
+          { kind: "click_text", target: "{{vars.missing_tab}}" },
+          { kind: "fill_placeholder", target: "Add notes", valueTemplate: "{{vars.missing_note}}" }
+        ],
+        actions: [{ kind: "click_text", target: "We Spoke" }]
+      }
+    ] as AiFlowDefinition["steps"];
+    // Both the templated target and the valueTemplate are checked, same as
+    // the loop's own actions: an undefined {{vars.*}} must fail at author
+    // time, not at runtime when planStep renders the setup actions.
+    expect(validateDefinitionSemantics(def)).toContain(
+      'Step "loop" uses {{vars.missing_tab}} before any step produces it.'
+    );
+    expect(validateDefinitionSemantics(def)).toContain(
+      'Step "loop" uses {{vars.missing_note}} before any step produces it.'
+    );
+  });
+
+  it("accepts forEachSetupActions templates referencing an earlier-produced var", () => {
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "5555550104" }] },
+      steps: [
+        { id: "u", type: "extract_url", saveAs: "portal_url" },
+        { id: "n", type: "extract_text", fields: [{ name: "lead_names" }] },
+        {
+          id: "loop",
+          type: "browse_action",
+          urlVar: "portal_url",
+          auth: { integrationLabel: "Clever" },
+          forEachLink: ".todo-row",
+          forEachSetupActions: [{ kind: "click_text", target: "{{vars.lead_names}}" }],
+          actions: [{ kind: "click_text", target: "We Spoke" }]
+        }
+      ]
+    });
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
 });
 
 describe("Clever auto-update: recall_url + rememberUrlKeyedByVar", () => {

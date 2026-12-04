@@ -1257,6 +1257,12 @@ export type FlowStep =
        */
       forEachLinkMatchVar?: string;
       /**
+       * Pre-loop actions for a `forEachLink` sweep: run once on the landing
+       * page after it settles and before the list is collected (e.g. open the
+       * tab holding the rows). Only meaningful with `forEachLink`.
+       */
+      forEachSetupActions?: BrowseActionItem[];
+      /**
        * Terminal-state guard: when a UI action fails AND the loaded page contains
        * this marker text (case-insensitive substring of the page source), the
        * automation's goal is already met (e.g. a lead another agent already
