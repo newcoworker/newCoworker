@@ -21,9 +21,14 @@ the Spanish equivalents). On a match, the worker completes the job
 `done` with `last_error` `customer_asked_no_reply`, sends nothing, does
 not retry, does not dead-letter, and does not call `escalateToHuman`.
 It logs `sms_inbound_no_reply` at info. The model call still runs: a
-non-empty reply to the same words still sends. Do not short-circuit
-before the call, and do not weaken the throw for any other inbound
-(PR #845).
+non-empty reply to the same words still sends. The continuation that
+call produced is written to `sms_rowboat_threads` before the job
+closes. Do not short-circuit before the call, and do not weaken the
+throw for any other inbound (PR #845).
+
+An internal comma or period is not folded away. "no, response needed"
+must not become the phrase "no response needed". Trailing punctuation
+still matches.
 
 This is not STOP. `matchesExplicitStopRequest` is unchanged, and the
 phrase must not set `do_not_contact` or `sms_opt_outs`. "don't text me"

@@ -34,8 +34,10 @@ export const CUSTOMER_ASKED_NO_REPLY_REASON = "customer_asked_no_reply";
 export const CUSTOMER_NO_REPLY_MAX_CHARS = 80;
 
 /**
- * Normalized (lowercase, apostrophes removed, punctuation dropped,
+ * Normalized (lowercase, apostrophes removed, edge punctuation dropped,
  * diacritics stripped, single-spaced) phrases. Exact match only.
+ * A comma or period in the middle of the line is not dropped: folding it
+ * into a space would turn "no, response needed" into "no response needed".
  */
 const NO_REPLY_PHRASES = new Set([
   // English. "don't" and "do not" are both stored so the apostrophe fold
@@ -91,28 +93,41 @@ const NO_REPLY_PHRASES = new Set([
   "no me escriba de vuelta"
 ]);
 
-function normalizeCustomerNoReplyLine(text: string): string {
-  return text
+/** Comma, period, and the other marks that separate clauses. */
+const CLAUSE_PUNCT = /[.,;:!?¡¿]/;
+
+/**
+ * One burst line, or null when an internal clause mark would have to be
+ * erased to match. Null is a refusal, not an empty line: the caller must
+ * not drop it and keep matching the other lines.
+ */
+function normalizeCustomerNoReplyLine(text: string): string | null {
+  const folded = text
     .toLowerCase()
     .normalize("NFD")
     .replace(/\p{M}/gu, "")
-    .replace(/[\u2018\u2019\u201B\u2032']/g, "")
-    .replace(/[^a-z0-9\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+    .replace(/[\u2018\u2019\u201B\u2032']/g, "");
+  // Only the punctuation that wraps the whole line. An internal comma or
+  // period is a second clause ("no, response needed").
+  const core = folded.trim().replace(/^[^a-z0-9]+/, "").replace(/[^a-z0-9]+$/, "");
+  if (CLAUSE_PUNCT.test(core)) return null;
+  return core.replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
 }
 
 /**
  * Matches when the inbound burst is only an explicit request not to reply.
  * Burst lines are joined with newlines (close_sms_reply_burst). Every
  * non-empty line has to be one of the phrases, and the joined text has
- * to stay under the short-message cap.
+ * to stay under the short-message cap. A line with an internal clause
+ * mark fails the whole burst.
  */
 export function customerAskedNoReply(text: string): boolean {
-  const lines = text
-    .split(/\n+/)
-    .map(normalizeCustomerNoReplyLine)
-    .filter((line) => line.length > 0);
+  const lines: string[] = [];
+  for (const raw of text.split(/\n+/)) {
+    const normalized = normalizeCustomerNoReplyLine(raw);
+    if (normalized === null) return false;
+    if (normalized.length > 0) lines.push(normalized);
+  }
   if (lines.length === 0) return false;
   if (lines.join(" ").length > CUSTOMER_NO_REPLY_MAX_CHARS) return false;
   return lines.every((line) => NO_REPLY_PHRASES.has(line));

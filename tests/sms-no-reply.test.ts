@@ -25,7 +25,7 @@ describe("customerAskedNoReply", () => {
       "Please don't respond ",
       "Please don't respond\r",
       "PLEASE DON'T RESPOND.",
-      "please, don't respond!",
+      "Please don't respond!",
       "Please do not respond",
       "don't respond",
       "do not respond",
@@ -95,6 +95,11 @@ describe("customerAskedNoReply", () => {
       "No respondas al otro agente, respondeme a mi",
       "Necesito que me respondas",
       "Please don't respond\nWhat time works tomorrow?",
+      // An internal comma or period must not glue a refusal onto a request.
+      "no, response needed",
+      "no. reply needed",
+      "please, don't respond!",
+      "don't respond. please respond",
       ""
     ]) {
       expect(customerAskedNoReply(t), t).toBe(false);

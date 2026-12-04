@@ -31,6 +31,7 @@ import { systemLog } from "../_shared/system_log.ts";
 import { evaluateCustomerChannelGate } from "../_shared/customer_channel_gate.ts";
 import {
   callSmsRowboatWithStatelessFallback,
+  persistSmsRowboatContinuation,
   STATELESS_5XX_MIN_ATTEMPT,
   type StatelessFallbackResult
 } from "../_shared/sms_rowboat.ts";
@@ -3472,11 +3473,23 @@ serve(async (req: Request) => {
           // not STOP, and it does not run before the model call: a non-empty
           // reply to the same words still goes out on the normal path.
           if (!isStaff && !ownerFallback && customerAskedNoReply(userText)) {
+            // The model call already advanced the Rowboat thread. Persist
+            // that continuation before closing, the same write a sent reply
+            // does, or the next inbound resumes a stale or missing id.
+            const noReplyConvId = await persistSmsRowboatContinuation({
+              supabase,
+              businessId: job.business_id,
+              customerE164: fromE164,
+              keepExistingThread: turnPlan.stateless,
+              parsed,
+              existingConversationId: existingConv,
+              existingState: thread?.rowboat_state ?? null
+            });
             await supabase.rpc("complete_sms_inbound_job", {
               p_job_id: job.id,
               p_status: "done",
               p_telnyx_outbound_message_id: null,
-              p_rowboat_conversation_id: null,
+              p_rowboat_conversation_id: noReplyConvId ?? null,
               p_last_error: CUSTOMER_ASKED_NO_REPLY_REASON
             });
             await clearJobReplyCache(supabase, job.id);
@@ -3721,74 +3734,18 @@ serve(async (req: Request) => {
           });
         }
 
-        if (turnPlan.stateless) {
-          // Over-cap local ($0) turn: we forced a stateless call so Rowboat
-          // would honor startAgent=CoworkerLocal. Do NOT bind the thread to the
-          // local agent, leave the stored (Gemini-bound) thread untouched so it
-          // resumes on Gemini once the period resets. The returned (local)
-          // conversationId is intentionally discarded. Keep the existing
-          // continuation on the completed job row for bookkeeping.
-          convId = existingConv ?? undefined;
-        } else {
-          // When the stateless retry fired, Rowboat treated this turn as
-          // a fresh conversation, its response carries a NEW
-          // conversationId. We must NOT preserve the stale `existingConv`
-          // here; doing so would replay the same fail-then-retry cycle
-          // on every subsequent SMS until the model evicts again.
-          // (Same-shape bug as Cursor Bugbot Low on PR #71's dashboard
-          // chat retry path.)
-          const stableConvId = parsed.retriedStateless
-            ? (parsed.conversationId ?? "").trim()
-            : (parsed.conversationId ?? existingConv ?? "").trim();
-          if (stableConvId) {
-            // On a stateless retry, drop whatever state was paired with
-            // the now-evicted continuation. Otherwise carry the existing
-            // state forward unless Rowboat returned a new value.
-            let nextState: unknown | null = parsed.retriedStateless
-              ? null
-              : thread?.rowboat_state ?? null;
-            if (parsed.hasStateKey) {
-              nextState = parsed.state ?? null;
-            }
-            const { error: threadErr } = await supabase.from("sms_rowboat_threads").upsert(
-              {
-                business_id: job.business_id,
-                customer_e164: fromE164,
-                rowboat_conversation_id: stableConvId,
-                rowboat_state: nextState,
-                updated_at: new Date().toISOString()
-              },
-              { onConflict: "business_id,customer_e164" }
-            );
-            if (threadErr) {
-              console.error("sms_rowboat_threads upsert", threadErr);
-            }
-          } else if (parsed.retriedStateless) {
-            // Stateless retry succeeded but Rowboat didn't echo a fresh
-            // conversationId. Clear the stored row anyway, the existing
-            // conversationId is known-stale (we just proved that by
-            // succeeding without it). Leaving it would re-run the
-            // fail-then-retry on the next SMS.
-            await supabase
-              .from("sms_rowboat_threads")
-              .delete()
-              .eq("business_id", job.business_id)
-              .eq("customer_e164", fromE164);
-          }
-
-          // When the stateless retry succeeded WITHOUT a fresh
-          // conversationId from Rowboat, the existing conversationId is
-          // known-stale (the retry just proved that by succeeding
-          // without it). Falling back to existingConv here would persist
-          // the stale ID via complete_sms_inbound_job_done, advertising
-          // a known-invalid continuation on the completed job record
-          // (Cursor Bugbot Low on PR #74). Leave convId undefined in
-          // that case so the job row's rowboat_conversation_id is set
-          // to NULL, matching the sms_rowboat_threads delete above.
-          convId = parsed.retriedStateless
-            ? (stableConvId || (parsed.conversationId ?? "").trim() || undefined)
-            : (stableConvId || (parsed.conversationId ?? "").trim() || existingConv || undefined);
-        }
+        // Same continuation write as a no-reply completion above. An
+        // over-cap local turn keeps the stored Gemini thread. A stateless
+        // retry that returns no fresh id clears the stale row (PR #74).
+        convId = await persistSmsRowboatContinuation({
+          supabase,
+          businessId: job.business_id,
+          customerE164: fromE164,
+          keepExistingThread: turnPlan.stateless,
+          parsed,
+          existingConversationId: existingConv,
+          existingState: thread?.rowboat_state ?? null
+        });
 
         // A later run that only paraphrases a reply already sent, or one
         // still cached on an in-flight job, must not go out. Checked on the

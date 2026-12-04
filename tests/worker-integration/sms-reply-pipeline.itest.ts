@@ -696,6 +696,17 @@ describe("sms-inbound-worker reply pipeline (real worker, fake Rowboat wire)", (
     expect(job.last_error).toBe(CUSTOMER_ASKED_NO_REPLY_REASON);
     expect(job.rowboat_reply_cached).toBeNull();
     expect(job.customer_e164).toBe(LEAD);
+    // The model call advanced the thread. The continuation is saved even
+    // though nothing was sent, so the next inbound does not resume a stale id.
+    expect(job.rowboat_conversation_id).toMatch(/^fake-conv-/);
+    const { data: threadRow, error: threadErr } = await db
+      .from("sms_rowboat_threads")
+      .select("rowboat_conversation_id")
+      .eq("business_id", biz)
+      .eq("customer_e164", LEAD)
+      .maybeSingle();
+    if (threadErr) throw new Error(threadErr.message);
+    expect(threadRow?.rowboat_conversation_id).toBe(job.rowboat_conversation_id);
 
     // Not STOP: no opt-out, no do-not-contact, no needs-human page.
     expect(await getContactTags(db, biz, LEAD)).not.toContain(NEEDS_HUMAN_TAG);
