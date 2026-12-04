@@ -95,6 +95,7 @@ import {
   SMS_CONVERSATION_QUALITY_LINE,
   SMS_GROUNDED_ACTIONS_LINE,
   SMS_IDENTITY_LINE,
+  SMS_NO_CALL_CLAIM_LINE,
   SMS_NO_PHYSICAL_PRESENCE_LINE,
   OWNER_SMS_FALLBACK_PREAMBLE,
   SMS_STAFF_CLAIM_LINE,
@@ -121,6 +122,7 @@ import { capSmsBody, gsmSafeSmsText, splitTrailingOptOut } from "../_shared/ai_f
 import {
   guardLeadOutboundSms,
   hasUpcomingBookingFromStatus,
+  smsBodyCallClaim,
   smsBodyIncompleteReason,
   smsBodyPhysicalPresenceClaim
 } from "../_shared/sms_outbound_guard.ts";
@@ -2677,6 +2679,9 @@ serve(async (req: Request) => {
         // Staff compose outbound customer texts, so the no-phantom-visit
         // rule rides here too (KYP Ads / Maryam, 2026-11-26).
         SMS_NO_PHYSICAL_PRESENCE_LINE,
+        // Staff compose outbound customer texts, so the no-unbacked-call
+        // rule rides here too (Joseph Fellenz, 2026-12-03).
+        SMS_NO_CALL_CLAIM_LINE,
         // Staff ask the assistant to compose outbound customer texts, so the
         // timezone rule applies here too (the Ayanna "3:00 PM" confirmation
         // was owner-initiated).
@@ -2899,7 +2904,7 @@ serve(async (req: Request) => {
         `(customer_lookup_by_phone, customer_set_display_name, ` +
         `customer_append_pinned_note), pass this exact value as the phone ` +
         `argument unless the texter explicitly refers to a different number.`;
-      const dateAndPhoneLines = [identityLine, groundedActionsLine, SMS_NO_PHYSICAL_PRESENCE_LINE, SMS_BOOKING_PICK_LINE, conversationQualityLine, SMS_TIMEZONE_LINE, unknownTimezoneLine, SMS_TIME_HONESTY_LINE, emojiIntensityLine, NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE, dateLine, phoneLine, languageLine]
+      const dateAndPhoneLines = [identityLine, groundedActionsLine, SMS_NO_PHYSICAL_PRESENCE_LINE, SMS_NO_CALL_CLAIM_LINE, SMS_BOOKING_PICK_LINE, conversationQualityLine, SMS_TIMEZONE_LINE, unknownTimezoneLine, SMS_TIME_HONESTY_LINE, emojiIntensityLine, NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE, dateLine, phoneLine, languageLine]
         .filter(Boolean)
         .join("\n\n");
       customerPreamble = [dateAndPhoneLines, salesMode, signupLine, memoryPreamble, bookingStatus, handlingLine, agentFlowsBlock, contactTimeline, ownerManualContext, flowContext, mailboxLine]
@@ -4047,28 +4052,32 @@ serve(async (req: Request) => {
     reply = gsmSafeSmsText(reply);
     if (!isStaff) {
       // The guard only checks for a presence claim when no booking
-      // exists, so the owner and team first names are only fetched then:
-      // a named person ("Brian is heading over") is a claim only when
-      // the name belongs to the business (brief 3, fix 1). Best-effort;
-      // a lookup miss leaves the generic person subjects.
+      // exists, so the owner and team first names are only fetched when
+      // no booking is known: a named person ("Brian is heading over",
+      // "Amy will call you") is a claim only when the name belongs to
+      // the business (brief 3, fix 1). Best-effort; a lookup miss leaves
+      // the generic person subjects. Unknown booking state counts as no
+      // booking known, so the names are fetched then too (a call claim
+      // with an unknown booking still needs its name checked).
       const personNames =
-        hasUpcomingBooking === false
+        hasUpcomingBooking !== true
           ? await fetchTeamFirstNames(supabase, job.business_id)
           : undefined;
       // The model may have booked during this turn
       // (calendar_book_appointment), so the pre-turn booking read is
-      // stale: when the reply claims a visit and the pre-turn read said
-      // no booking, re-read once before refusing, so the confirmation
-      // of a booking made moments ago is sent (brief 4, fix 2). Gated
-      // on the claim itself, so the common no-booking turn pays no
-      // second round-trip; a re-read that fails leaves the guard off
-      // (undefined). Skipped on cached re-sends, where the guard
+      // stale: when the reply claims a visit or a call and the pre-turn
+      // read said no booking, re-read once before refusing, so the
+      // confirmation of a booking made moments ago is sent (brief 4,
+      // fix 2). Gated on the claim itself, so the common no-booking turn
+      // pays no second round-trip; a re-read that fails leaves the guard
+      // off (undefined). Skipped on cached re-sends, where the guard
       // already fails open.
       let effectiveBooking = hasUpcomingBooking;
       if (
         effectiveBooking === false &&
         !cachedResend &&
-        smsBodyPhysicalPresenceClaim(reply, { personNames })
+        (smsBodyPhysicalPresenceClaim(reply, { personNames }) ||
+          smsBodyCallClaim(reply, { personNames }))
       ) {
         const fresh = await fetchContactBookingLine(job.business_id, fromE164, knownZone);
         effectiveBooking = hasUpcomingBookingFromStatus(fresh.status) ?? null;
@@ -4082,10 +4091,13 @@ serve(async (req: Request) => {
       });
       if (!guarded.ok) {
         const isPresenceClaim = guarded.reason === "physical_presence_claim";
+        const isCallClaim = guarded.reason === "call_claim";
         console.warn(
           isPresenceClaim
             ? "sms reply claimed a physical visit and was not sent"
-            : "sms reply looks cut off and was not sent",
+            : isCallClaim
+              ? "sms reply claimed a call with no backing and was not sent"
+              : "sms reply looks cut off and was not sent",
           job.id,
           guarded.reason
         );
@@ -4094,7 +4106,9 @@ serve(async (req: Request) => {
         const deadLetter = job.attempt_count >= MAX_ATTEMPTS;
         const detail = isPresenceClaim
           ? "physical_presence_claim"
-          : `incomplete_sms:${guarded.reason}`;
+          : isCallClaim
+            ? "call_claim"
+            : `incomplete_sms:${guarded.reason}`;
         if (deadLetter) {
           await supabase.rpc("complete_sms_inbound_job", {
             p_job_id: job.id,
@@ -4118,10 +4132,16 @@ serve(async (req: Request) => {
           businessId: job.business_id,
           source: "sms_worker",
           level: "warn",
-          event: isPresenceClaim ? "sms_reply_presence_claim" : "sms_reply_incomplete",
+          event: isPresenceClaim
+            ? "sms_reply_presence_claim"
+            : isCallClaim
+              ? "sms_reply_call_claim"
+              : "sms_reply_incomplete",
           message: isPresenceClaim
             ? `Reply not sent: it claimed someone is on the way with no upcoming booking. ${deadLetter ? "Gave up and asked the owner to answer." : "Cleared the cached reply so the next attempt writes a new one."}`
-            : `Reply not sent: it looks cut off (${guarded.reason}). ${deadLetter ? "Gave up and asked the owner to answer." : "Cleared the cached reply so the next attempt writes a new one."}`,
+            : isCallClaim
+              ? `Reply not sent: it claimed someone called, is calling, or will call with no call record or scheduled task backing it. ${deadLetter ? "Gave up and asked the owner to answer." : "Cleared the cached reply so the next attempt writes a new one."}`
+              : `Reply not sent: it looks cut off (${guarded.reason}). ${deadLetter ? "Gave up and asked the owner to answer." : "Cleared the cached reply so the next attempt writes a new one."}`,
           payload: { job_id: job.id, attempt: job.attempt_count, reason: guarded.reason }
         });
         if (deadLetter) {
@@ -4130,7 +4150,9 @@ serve(async (req: Request) => {
             contactE164: fromE164,
             reason: isPresenceClaim
               ? "Their text never got a reply, the AI answer claimed someone from the business is on the way and was not sent. Reply to them yourself."
-              : "Their text never got a reply, the AI answer was cut off and was not sent. Reply to them yourself.",
+              : isCallClaim
+                ? "Their text never got a reply, the AI answer claimed someone from the business called or will call and was not sent. Reply to them yourself."
+                : "Their text never got a reply, the AI answer was cut off and was not sent. Reply to them yourself.",
             intent: "no_reply_sent",
             inboundPreview: userText.slice(0, 300),
             notifyUrl: `${supabaseUrl}/functions/v1/notifications`,

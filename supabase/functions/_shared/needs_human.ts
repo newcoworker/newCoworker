@@ -28,13 +28,61 @@
  * unit-tested under the shared 100% coverage gate.
  */
 import { applyGoalEvent } from "./ai_flows/goal_events.ts";
-import { enqueueContactEventRuns } from "./ai_flows/contact_events.ts";
+import { enqueueContactEventRuns, type ContactEventInput } from "./ai_flows/contact_events.ts";
 
 /** The lead-state tag that marks an OPEN "needs a human" conversation. */
 export const NEEDS_HUMAN_TAG = "Needs Human";
 
 /** coworker_logs-shaped task_type routed through the notifications function. */
 export const NEEDS_HUMAN_TASK_TYPE = "sms_needs_human";
+
+/**
+ * Seeded team-first handoff flow name (the toggle's lookup key). Written
+ * with a unicode escape so no literal em dash appears in this file; the
+ * value is identical to NEEDS_HUMAN_TEAM_FLOW_NAME in
+ * src/lib/ai-flows/needs-human-flow.ts.
+ */
+export const NEEDS_HUMAN_TEAM_FLOW_NAME = "Human handoff \u2014 offer to team first";
+
+/**
+ * The seeded team-first flow definition, a Deno-side copy of
+ * needsHumanTeamFlowDefinition() in src/lib/ai-flows/needs-human-flow.ts.
+ * The parity test (tests/team-first-flow-definition-parity.test.ts) fails
+ * the build if the two drift apart. The flow's route_to_team step owns the
+ * 10-minute owner fallback (responseMinutes), so a restored flow pages the
+ * owner only after 10 minutes with no claim.
+ */
+export const TEAM_FIRST_FLOW_DEFINITION: Record<string, unknown> = {
+  version: 1,
+  trigger: {
+    channel: "tag_changed",
+    tag: NEEDS_HUMAN_TAG,
+    change: "added",
+    conditions: []
+  },
+  steps: [
+    {
+      id: "offer-team",
+      type: "route_to_team",
+      broadcastAll: true,
+      responseMinutes: 10,
+      offerTemplate:
+        "{{trigger.contact_name}} ({{trigger.from}}) asked to speak with a person. " +
+        "{{trigger.note}}\n" +
+        "Reply 1 to take this conversation (first to reply wins) or 2 to pass. " +
+        "Claim by {{offer.deadline}}.",
+      ownerFallbackTemplate:
+        "Nobody on the team claimed the human handoff for {{trigger.contact_name}} " +
+        "({{trigger.from}}) within 10 minutes. {{trigger.note}}\n" +
+        "Please take over the conversation.",
+      claimedNotifyTemplate:
+        "{{agent.name}} took the human handoff for {{trigger.contact_name}} ({{trigger.from}})."
+    }
+  ]
+};
+
+/** Minutes the seeded team-first flow waits for a claim before paging the owner. */
+export const TEAM_FIRST_FALLBACK_MINUTES = 10;
 
 /** Same cap as every other tag write path (DB check constraint). */
 const MAX_TAGS = 25;
@@ -122,6 +170,33 @@ type EscalationContactRow = {
 };
 
 /**
+ * The tag_changed event openNeedsHumanState fires (and the re-enqueue
+ * fires again after a seeded-flow restore). A fresh dedupeKey per call:
+ * the first enqueue inserted nothing, but a reused key would collide with
+ * the run the restored flow inserts on the retry. The event carries the
+ * customer's message as the trigger note, so a team-offer flow can show
+ * WHAT the person needs, not just who they are.
+ */
+function needsHumanTagEvent(
+  input: EscalationInput,
+  contact: EscalationContactRow,
+  nextTags: string[]
+): ContactEventInput {
+  return {
+    kind: "tag_changed",
+    tag: NEEDS_HUMAN_TAG,
+    change: "added",
+    contact: {
+      e164: contact.customer_e164 || input.contactE164,
+      name: contact.display_name ?? undefined,
+      tags: nextTags
+    },
+    note: `They said: "${input.inboundPreview.slice(0, 300)}"`,
+    dedupeKey: `needs-human:${input.contactE164}:${Date.now()}`
+  };
+}
+
+/**
  * Open the needs-human state: write the tag, then fire the SAME hooks as
  * every other tag write path, goal events on every linked number, and the
  * tag_changed contact-event trigger (which is what starts a team-offer
@@ -160,19 +235,84 @@ async function openNeedsHumanState(
       tag: NEEDS_HUMAN_TAG
     });
   }
-  const enqueued = await enqueueContactEventRuns(supabase, input.businessId, {
-    kind: "tag_changed",
-    tag: NEEDS_HUMAN_TAG,
-    change: "added",
-    contact: {
-      e164: contact.customer_e164 || input.contactE164,
-      name: contact.display_name ?? undefined,
-      tags: nextTags
-    },
-    note: `They said: "${input.inboundPreview.slice(0, 300)}"`,
-    dedupeKey: `needs-human:${input.contactE164}:${Date.now()}`
-  });
+  const enqueued = await enqueueContactEventRuns(
+    supabase,
+    input.businessId,
+    needsHumanTagEvent(input, contact, nextTags)
+  );
   return { tagOk: true, enqueued };
+}
+
+/**
+ * Self-heal the seeded team-first flow (Deno-side mirror of
+ * ensureNeedsHumanTeamFlow in src/lib/ai-flows/needs-human-flow.ts):
+ * restore a soft-deleted row, re-enable a disabled one, or insert the
+ * seeded definition when no row exists. Best-effort: false on any DB
+ * failure, and the caller pages the owner directly instead. Never throws.
+ *
+ * This is what makes businesses.needs_human_team_first self-sufficient:
+ * the setting no longer depends on a hand-built automation row surviving.
+ * When the flow is present and enabled, the setting works exactly as
+ * before (the tag_changed hook enqueues it on the first try and this
+ * function is never called).
+ */
+async function ensureTeamFirstFlow(supabase: AnyClient, businessId: string): Promise<boolean> {
+  try {
+    const { data, error } = await supabase
+      .from("ai_flows")
+      .select("id, enabled, deleted_at")
+      .eq("business_id", businessId)
+      .eq("name", NEEDS_HUMAN_TEAM_FLOW_NAME)
+      .order("created_at", { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    if (error) {
+      console.error("needs_human: team-first flow lookup", error);
+      return false;
+    }
+    const existing = data as { id: string; enabled?: boolean; deleted_at?: string | null } | null;
+    if (existing) {
+      if (existing.deleted_at) {
+        const { error: restoreErr } = await supabase
+          .from("ai_flows")
+          .update({ deleted_at: null, enabled: true })
+          .eq("id", existing.id);
+        if (restoreErr) {
+          console.error("needs_human: team-first flow restore", restoreErr);
+          return false;
+        }
+      } else if (!existing.enabled) {
+        const { error: enableErr } = await supabase
+          .from("ai_flows")
+          .update({ enabled: true })
+          .eq("id", existing.id)
+          .is("deleted_at", null);
+        if (enableErr) {
+          console.error("needs_human: team-first flow re-enable", enableErr);
+          return false;
+        }
+      }
+      return true;
+    }
+    const { error: insertErr } = await supabase
+      .from("ai_flows")
+      .insert({
+        business_id: businessId,
+        name: NEEDS_HUMAN_TEAM_FLOW_NAME,
+        enabled: true,
+        definition: TEAM_FIRST_FLOW_DEFINITION
+      })
+      .select("id")
+      .maybeSingle();
+    if (insertErr) {
+      console.error("needs_human: team-first flow create", insertErr);
+      return false;
+    }
+    return true;
+  } catch (e) {
+    console.error("needs_human: team-first flow ensure", e);
+    return false;
+  }
 }
 
 /**
@@ -243,12 +383,28 @@ export async function escalateToHuman(
       teamFirstTagWritten = opened.tagOk;
       if (opened.tagOk && opened.enqueued > 0) return "team_offered";
       if (opened.tagOk) {
-        // Team-first is ON but no enabled flow listens for the Needs Human
-        // tag, so "the flow owns notification" is an empty promise and this
-        // pages directly. Stamp the why so the notification row explains a
-        // direct page on a team-first tenant (Amy Laidlaw: team-first on
-        // since Jul 28 2026 with no matching flow, every handoff silently
-        // degraded to a page).
+        // Team-first is ON but no enabled flow listened for the Needs Human
+        // tag. The setting must not depend on a hand-built automation row:
+        // self-heal the seeded flow (restore, re-enable, or create it by
+        // name) and re-enqueue the tag event once. When the restored flow
+        // enqueues, it owns notification: the team is offered and the owner
+        // is paged only by the flow's 10-minute fallback. Only when the
+        // heal (or the re-enqueue) still yields nothing do we page
+        // directly, stamped team_first_fallthrough, so silence is never
+        // the end state (Amy Laidlaw: team-first on since Jul 28 2026 with
+        // no matching flow, every handoff silently degraded to a page).
+        const healed = await ensureTeamFirstFlow(supabase, input.businessId);
+        if (healed) {
+          const reenqueued = await enqueueContactEventRuns(
+            supabase,
+            input.businessId,
+            needsHumanTagEvent(input, contact as EscalationContactRow, [
+              ...existingTags,
+              NEEDS_HUMAN_TAG
+            ])
+          );
+          if (reenqueued > 0) return "team_offered";
+        }
         teamFirstFallthrough = true;
         console.error(
           "needs_human: team-first enabled but no flow enqueued; paging directly",

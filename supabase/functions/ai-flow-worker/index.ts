@@ -151,6 +151,11 @@ import {
 } from "../_shared/ai_flows/untextable_sms.ts";
 import { resendApiBase } from "../_shared/resend_api_base.ts";
 import { normalizeE164 } from "../_shared/normalize_e164.ts";
+import {
+  correctClaimNotice,
+  type ClaimNoticeFacts
+} from "../_shared/claim_notice_accuracy.ts";
+import { resolveSmsReplyMode } from "../_shared/contact_reply_mode.ts";
 import { sendQuotaReservedSms } from "../_shared/sms_operational_meter.ts";
 import { sendAdminAlertEmail } from "../_shared/admin_alert_email.ts";
 import { resolveRcsAgentId } from "../_shared/channel_settings.ts";
@@ -11132,13 +11137,20 @@ async function sendSmsStep(
       skipFooter: action.ownerFacing === true || ownerCheck.owner
     });
     if (!guarded.ok) {
-      console.warn("send_sms: text looks cut off and was not sent", guarded.reason);
+      console.warn(
+        guarded.reason === "physical_presence_claim"
+          ? "send_sms: text claimed a physical visit and was not sent"
+          : guarded.reason === "call_claim"
+            ? "send_sms: text claimed a call with no backing and was not sent"
+            : "send_sms: text looks cut off and was not sent",
+        guarded.reason
+      );
       await systemLog(supabase, {
         businessId: run.business_id,
         source: "aiflow",
         level: "warn",
         event: "ai_flow_sms_incomplete",
-        message: `send_sms refused: the text to ${toE164} looks cut off (${guarded.reason})`,
+        message: `send_sms refused: the text to ${toE164} was refused (${guarded.reason})`,
         payload: { run_id: run.id, flow_id: run.flow_id, step_index: index, to: toE164, reason: guarded.reason }
       });
       return {
@@ -11433,13 +11445,20 @@ async function sendGroupSmsStep(
     locale: typeof scope.vars.contact_language === "string" ? scope.vars.contact_language : null
   });
   if (!groupGuarded.ok) {
-    console.warn("send_sms: group text looks cut off and was not sent", groupGuarded.reason);
+    console.warn(
+      groupGuarded.reason === "physical_presence_claim"
+        ? "send_sms: group text claimed a physical visit and was not sent"
+        : groupGuarded.reason === "call_claim"
+          ? "send_sms: group text claimed a call with no backing and was not sent"
+          : "send_sms: group text looks cut off and was not sent",
+      groupGuarded.reason
+    );
     await systemLog(supabase, {
       businessId: run.business_id,
       source: "aiflow",
       level: "warn",
       event: "ai_flow_sms_incomplete",
-      message: `send_sms refused: the group text looks cut off (${groupGuarded.reason})`,
+      message: `send_sms refused: the group text was refused (${groupGuarded.reason})`,
       payload: {
         run_id: run.id,
         flow_id: run.flow_id,
@@ -15009,6 +15028,11 @@ async function routeToTeamStep(
     if (lateClaim) routing.late_claimed = true;
     const claimerLabel = claimedName || claimedBy || "A teammate";
     const leadLabel = claimEmailLeadLabel(scope);
+    // The claim notice must state what actually happened (Joseph Fellenz,
+    // 2026-12-02): the facts are read once here and applied to the SMS
+    // notice and its email twin, so a custom template that over-claims
+    // ("the AI has stopped working this lead") is corrected at send time.
+    const claimNoticeFacts = await readClaimNoticeFacts(supabase, run, scope, claimedBy);
     // A late claim must not render the flow's spoke-check template. That
     // copy ("confirmed they spoke") is only true for an on-time live claim.
     // The platform line is neutral, and it still goes out when the flow has
@@ -15016,7 +15040,12 @@ async function routeToTeamStep(
     if (lateClaim) {
       let body = lateClaimOwnerNotice(claimerLabel, leadLabel);
       if (claimTimeframe) body += `\nETA to contact lead: ${claimTimeframe}`;
-      await sendOwnerSms(supabase, run, body, `aiflow-late-claimed:${run.id}`);
+      await sendOwnerSms(
+        supabase,
+        run,
+        correctClaimNotice(body, claimNoticeFacts),
+        `aiflow-late-claimed:${run.id}`
+      );
     } else if (action.claimedNotifyTemplate) {
       let body = renderTemplate(
         action.claimedNotifyTemplate,
@@ -15026,7 +15055,12 @@ async function routeToTeamStep(
       // Appended (not templated) so EVERY flow's live claim notice carries
       // the ETA without editing each template, and an empty ETA adds nothing.
       if (claimTimeframe) body += `\nETA to contact lead: ${claimTimeframe}`;
-      await sendOwnerSms(supabase, run, body, `aiflow-claimed:${run.id}`);
+      await sendOwnerSms(
+        supabase,
+        run,
+        correctClaimNotice(body, claimNoticeFacts),
+        `aiflow-claimed:${run.id}`
+      );
     }
     // Email twin of the claim notice (claimedNotifyEmail): fires here for
     // BOTH on-time and late claims, so the inbox record is corrected even
@@ -15053,7 +15087,7 @@ async function routeToTeamStep(
         subject: lateClaim
           ? `Lead claimed (late, after the no-claim notice): ${leadLabel} by ${claimerLabel}`
           : `Lead claimed: ${leadLabel} by ${claimerLabel}`,
-        body: emailBody,
+        body: correctClaimNotice(emailBody, claimNoticeFacts),
         idempotencyKey: lateClaim
           ? `aiflow-late-claimed-email:${run.id}`
           : `aiflow-claimed-email:${run.id}`
@@ -15383,23 +15417,36 @@ async function routeToTeamStep(
           payload: { run_id: run.id, flow_id: run.flow_id, agent: agent.phone }
         });
       }
-      if (action.claimedNotifyTemplate) {
-        const ownerBody = renderTemplate(action.claimedNotifyTemplate, agentScope(scope, agent), { collapseEmpty: true });
-        await sendOwnerSms(supabase, run, ownerBody, `aiflow-claimed:${run.id}`);
-      }
-      // Email twin of the assignment notice (same recipient/shape as a claim:
-      // auto-assign IS the claim in this mode).
-      if (action.claimedNotifyEmail) {
-        const assigneeLabel = agent.name || agent.phone;
-        const leadLabel = claimEmailLeadLabel(scope);
-        await sendClaimOutcomeEmail(supabase, run, {
-          to: action.claimedNotifyEmail,
-          subject: `Lead assigned: ${leadLabel} to ${assigneeLabel}`,
-          body: action.claimedNotifyTemplate
-            ? renderTemplate(action.claimedNotifyTemplate, agentScope(scope, agent), { collapseEmpty: true })
-            : `${assigneeLabel} was auto-assigned the lead ${leadLabel}.`,
-          idempotencyKey: `aiflow-claimed-email:${run.id}`
-        });
+      if (action.claimedNotifyTemplate || action.claimedNotifyEmail) {
+        // The assignment notice must state what actually happened
+        // (Joseph Fellenz, 2026-12-02): same correction as a claim.
+        const assignNoticeFacts = await readClaimNoticeFacts(supabase, run, scope, agent.phone);
+        if (action.claimedNotifyTemplate) {
+          const ownerBody = renderTemplate(action.claimedNotifyTemplate, agentScope(scope, agent), { collapseEmpty: true });
+          await sendOwnerSms(
+            supabase,
+            run,
+            correctClaimNotice(ownerBody, assignNoticeFacts),
+            `aiflow-claimed:${run.id}`
+          );
+        }
+        // Email twin of the assignment notice (same recipient/shape as a claim:
+        // auto-assign IS the claim in this mode).
+        if (action.claimedNotifyEmail) {
+          const assigneeLabel = agent.name || agent.phone;
+          const leadLabel = claimEmailLeadLabel(scope);
+          await sendClaimOutcomeEmail(supabase, run, {
+            to: action.claimedNotifyEmail,
+            subject: `Lead assigned: ${leadLabel} to ${assigneeLabel}`,
+            body: correctClaimNotice(
+              action.claimedNotifyTemplate
+                ? renderTemplate(action.claimedNotifyTemplate, agentScope(scope, agent), { collapseEmpty: true })
+                : `${assigneeLabel} was auto-assigned the lead ${leadLabel}.`,
+              assignNoticeFacts
+            ),
+            idempotencyKey: `aiflow-claimed-email:${run.id}`
+          });
+        }
       }
       appendActionTaken(scope, `lead auto-assigned to ${agent.name || agent.phone} (round robin)`);
       // Same ordering rule as the claim path above: jump the runs that already
@@ -16768,19 +16815,33 @@ async function finalizeOwnerAssigned(
   } catch (e) {
     console.error("route_to_team owner-assign FYI send failed", e);
   }
-  if (action.claimedNotifyTemplate) {
-    const ownerBody = renderTemplate(action.claimedNotifyTemplate, agentScope(scope, owner), { collapseEmpty: true });
-    await sendOwnerSms(supabase, run, ownerBody, `aiflow-claimed:${run.id}`);
-  }
-  if (action.claimedNotifyEmail) {
-    const assigneeLabel = owner.name || owner.phone;
-    const leadLabel = claimEmailLeadLabel(scope);
-    await sendClaimOutcomeEmail(supabase, run, {
-      to: action.claimedNotifyEmail,
-      subject: `Lead assigned: ${leadLabel} to ${assigneeLabel}`,
-      body: `${assigneeLabel} was assigned the lead ${leadLabel}: they already own this contact from an earlier lead.`,
-      idempotencyKey: `aiflow-claimed-email:${run.id}`
-    });
+  if (action.claimedNotifyTemplate || action.claimedNotifyEmail) {
+    // The assignment notice must state what actually happened (Joseph
+    // Fellenz, 2026-12-02): same correction as a claim. This contact
+    // already has an owner, so the facts read reports the cadence stopped.
+    const ownerAssignFacts = await readClaimNoticeFacts(supabase, run, scope, owner.phone);
+    if (action.claimedNotifyTemplate) {
+      const ownerBody = renderTemplate(action.claimedNotifyTemplate, agentScope(scope, owner), { collapseEmpty: true });
+      await sendOwnerSms(
+        supabase,
+        run,
+        correctClaimNotice(ownerBody, ownerAssignFacts),
+        `aiflow-claimed:${run.id}`
+      );
+    }
+    if (action.claimedNotifyEmail) {
+      const assigneeLabel = owner.name || owner.phone;
+      const leadLabel = claimEmailLeadLabel(scope);
+      await sendClaimOutcomeEmail(supabase, run, {
+        to: action.claimedNotifyEmail,
+        subject: `Lead assigned: ${leadLabel} to ${assigneeLabel}`,
+        body: correctClaimNotice(
+          `${assigneeLabel} was assigned the lead ${leadLabel}: they already own this contact from an earlier lead.`,
+          ownerAssignFacts
+        ),
+        idempotencyKey: `aiflow-claimed-email:${run.id}`
+      });
+    }
   }
   appendActionTaken(
     scope,
@@ -16891,6 +16952,66 @@ async function contactOwnerAgent(
  * is never stolen by a later claim). Best-effort: a failure logs and moves on;
  * the claim itself already succeeded.
  */
+/**
+ * The two facts a claim/accept notice must state accurately (Joseph
+ * Fellenz, 2026-12-02): whether claiming stopped the cadence/outreach,
+ * and whether SMS auto-replies will continue.
+ *
+ * Cadence: the nurture stop rule fires when the owner recorded at entry
+ * is no longer among the current owners, so a claim that gives a
+ * previously-unowned contact an owner stops it. A contact that already
+ * has an owner is counted as stopped too: the claim does not move the
+ * owner, and the owner now owns the follow-up either way. Whether the
+ * claim assigns an owner is read the same way assignContactOwnerOnClaim
+ * decides it (the claimer must be a roster member); the assignment
+ * itself still happens in that function, after the notice.
+ *
+ * SMS auto-replies: the contact's sms_reply_mode, defaulting to auto on
+ * any read failure (today's behavior). Best-effort throughout: a failed
+ * read degrades to "stopped, auto-replies continue", never blocks the
+ * notice.
+ */
+async function readClaimNoticeFacts(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  assigneePhone: string
+): Promise<ClaimNoticeFacts> {
+  const leadPhone = leadContactPhone(scope);
+  let smsReplyMode = resolveSmsReplyMode(undefined);
+  let owned = false;
+  try {
+    if (leadPhone) {
+      const { data } = await supabase
+        .from("contacts")
+        .select("sms_reply_mode, owner_employee_id")
+        .eq("business_id", run.business_id)
+        .or(`customer_e164.eq.${leadPhone},alias_e164s.cs.{${leadPhone}}`)
+        .maybeSingle();
+      const row = data as { sms_reply_mode?: unknown; owner_employee_id?: string | null } | null;
+      smsReplyMode = resolveSmsReplyMode(row?.sms_reply_mode);
+      owned = Boolean(row?.owner_employee_id);
+    }
+  } catch (e) {
+    console.error("claim notice facts: contact read failed", e);
+  }
+  let assignsOwner = false;
+  if (!owned && assigneePhone) {
+    try {
+      const { data: member } = await supabase
+        .from("ai_flow_team_members")
+        .select("id")
+        .eq("business_id", run.business_id)
+        .eq("phone_e164", assigneePhone)
+        .maybeSingle();
+      assignsOwner = Boolean((member as { id?: string } | null)?.id);
+    } catch (e) {
+      console.error("claim notice facts: roster read failed", e);
+    }
+  }
+  return { cadenceStopped: owned || assignsOwner, smsReplyMode };
+}
+
 async function assignContactOwnerOnClaim(
   supabase: Supabase,
   run: RunRow,
