@@ -2720,10 +2720,20 @@ function templateStringsForStep(step: FlowStep): string[] {
       // (see planStep), so a templated target needs the same scope check as a
       // valueTemplate: a var no step produces would otherwise surface as a
       // runtime "rendered empty" failure instead of an authoring error.
-      return step.actions.flatMap((a) => [
-        a.valueTemplate ?? "",
-        a.target.includes("{{") ? a.target : ""
-      ]);
+      // forEachSetupActions get the same treatment: planStep renders them
+      // via renderBrowseActionItems, so an undefined {{vars.*}} in a setup
+      // action's target/valueTemplate must fail at author time, not at
+      // runtime when the loop's pre-loop actions run.
+      return [
+        ...step.actions.flatMap((a) => [
+          a.valueTemplate ?? "",
+          a.target.includes("{{") ? a.target : ""
+        ]),
+        ...(step.forEachSetupActions ?? []).flatMap((a) => [
+          a.valueTemplate ?? "",
+          a.target.includes("{{") ? a.target : ""
+        ])
+      ];
     case "email_extract":
       return step.matchTemplates ?? [];
     // The document source and the filing title are ordinary templates (the

@@ -478,7 +478,11 @@ async function forEachDrawerOpen(page) {
       const visible = (el) => !!el && el.getClientRects().length > 0;
       // The beta drawer is a dialog; the fallback is its submit control, so a
       // drawer without dialog semantics still counts once "Save update" is up.
-      if (visible(document.querySelector('[role="dialog"], [aria-modal="true"]'))) return true;
+      // Check EVERY matching dialog, not just the first: a hidden or closed
+      // dialog earlier in the DOM would otherwise hide the open drawer (the
+      // first match is not visible, the fallback only knows "Save update",
+      // and a drawer submitting with another label never counts as open).
+      if ([...document.querySelectorAll('[role="dialog"], [aria-modal="true"]')].some(visible)) return true;
       return [...document.querySelectorAll("button")].some(
         (b) => /save update/i.test(b.textContent || "") && visible(b)
       );
