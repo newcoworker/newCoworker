@@ -3,6 +3,7 @@ import {
   AMOUNT_MATCH_TOLERANCE,
   DEFAULT_MIN_ASSISTANT_TURNS,
   MIN_REPORTABLE_AMOUNT,
+  acceptedPressDigits,
   amountIsSourced,
   amountsFromCallBrief,
   callerAmounts,
@@ -692,6 +693,94 @@ describe("detectCallIntegrity: the partner never let us in", () => {
     expect(findings.map((f) => f.kind)).not.toContain("gate_never_cleared");
   });
 
+  /**
+   * c9fa14f7 (HomeLight claim, Amy Laidlaw, 2026-12-01 16:33 MST): the last
+   * caller turn is one string, "Press one to agree Connecting you now. Say
+   * hi at the beep." With no period between "agree" and "Connecting",
+   * isAcceptPrompt is true and the rule fired, even though the AI had
+   * pressed 1 and the partner was already connecting us. The press records
+   * are what separate this from the lost referral below.
+   */
+  it("stays quiet when the AI pressed the requested key and the partner connected us in the same turn", () => {
+    const findings = detectCallIntegrity(
+      [
+        t("caller", ACCEPT_FEE),
+        t("caller", "Press one to agree Connecting you now. Say hi at the beep.")
+      ],
+      { acceptedPresses: ["1"] }
+    );
+    expect(findings.map((f) => f.kind)).not.toContain("gate_never_cleared");
+  });
+
+  it("still flags when no press was recorded, even on the accept prompt", () => {
+    const findings = detectCallIntegrity([t("caller", ACCEPT_FEE)], { acceptedPresses: [] });
+    expect(findings.find((f) => f.kind === "gate_never_cleared")).toBeDefined();
+  });
+
+  it("still flags when the recorded press hit a different key than the prompt asked for", () => {
+    const findings = detectCallIntegrity(
+      [
+        t("caller", ACCEPT_FEE),
+        t("caller", "Press one to agree Connecting you now. Say hi at the beep.")
+      ],
+      { acceptedPresses: ["2"] }
+    );
+    expect(findings.find((f) => f.kind === "gate_never_cleared")).toBeDefined();
+  });
+
+  it("still flags when the press landed but the partner never said a connecting line", () => {
+    // A provider OK on the press is not proof the partner accepted: on the
+    // 3578b1a7 shape the last turn is only the accept prompt, so the press
+    // alone must not clear the flag. Uses the digit form of the prompt so
+    // the spoken-key mapping is covered both ways.
+    const findings = detectCallIntegrity(
+      [
+        t(
+          "caller",
+          "Press 1 to agree to our referral fee specified in the referral agreement " +
+            "and to be connected to the client on a recorded line."
+        )
+      ],
+      { acceptedPresses: ["1"] }
+    );
+    expect(findings.find((f) => f.kind === "gate_never_cleared")).toBeDefined();
+  });
+
+  /**
+   * The connecting line has to come AFTER the accept prompt in the same
+   * last turn. Here the connecting line comes first and the accept prompt
+   * is still the last thing the partner said, so the gate was never
+   * cleared: the press hit the key, but the partner never connected us
+   * after asking.
+   */
+  it("still flags when the connecting line comes before the accept prompt in the same turn", () => {
+    const findings = detectCallIntegrity(
+      [
+        t(
+          "caller",
+          "Connecting you now. Press one to agree to our referral fee and to be " +
+            "connected to the client on a recorded line."
+        )
+      ],
+      { acceptedPresses: ["1"] }
+    );
+    expect(findings.find((f) => f.kind === "gate_never_cleared")).toBeDefined();
+  });
+
+  it("still flags when the connecting line comes before a later accept prompt in the same turn", () => {
+    const findings = detectCallIntegrity(
+      [
+        t(
+          "caller",
+          "Connecting you now. Say hi at the beep. Press one to be connected to the " +
+            "client on a recorded line."
+        )
+      ],
+      { acceptedPresses: ["1"] }
+    );
+    expect(findings.find((f) => f.kind === "gate_never_cleared")).toBeDefined();
+  });
+
   it("stays quiet on a call with no caller side at all", () => {
     const findings = detectCallIntegrity([t("assistant", "Hello, anyone there?")]);
     expect(findings.map((f) => f.kind)).not.toContain("gate_never_cleared");
@@ -709,6 +798,37 @@ describe("detectCallIntegrity: the partner never let us in", () => {
       }
     ]);
     expect(body).toContain("the referral was lost");
+  });
+});
+
+/**
+ * acceptedPressDigits: the DTMF press records for one call, from
+ * telemetry_events rows. Only successful presses count.
+ */
+describe("acceptedPressDigits", () => {
+  it("keeps successful presses and reads their digits, trimmed", () => {
+    expect(
+      acceptedPressDigits([
+        { event_type: "voice_bridge_ivr_gate_pressed", payload: { digits: "1" } },
+        { event_type: "voice_bridge_ivr_gate_repressed", payload: { digits: " 2 " } }
+      ])
+    ).toEqual(["1", "2"]);
+  });
+
+  it("ignores failed, listening, and malformed rows", () => {
+    expect(
+      acceptedPressDigits([
+        { event_type: "voice_bridge_ivr_gate_press_failed", payload: { digits: "1" } },
+        { event_type: "voice_bridge_ivr_gate_listening", payload: { digits: "1" } },
+        { event_type: "some_other_event", payload: { digits: "1" } },
+        { event_type: "voice_bridge_ivr_gate_pressed", payload: null },
+        { event_type: "voice_bridge_ivr_gate_pressed", payload: "1" },
+        { event_type: "voice_bridge_ivr_gate_pressed", payload: { digits: 1 } },
+        { event_type: "voice_bridge_ivr_gate_pressed", payload: { digits: "" } },
+        { event_type: "voice_bridge_ivr_gate_pressed", payload: { digits: "   " } },
+        { event_type: "voice_bridge_ivr_gate_pressed", payload: {} }
+      ])
+    ).toEqual([]);
   });
 });
 
