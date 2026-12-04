@@ -22,10 +22,17 @@ vi.mock("@/lib/mcp/oauth-store", () => ({ getMcpOAuthClient: vi.fn() }));
 vi.mock("@/lib/ai-flows/contact-event-hooks", () => ({ fireContactEvent: vi.fn() }));
 
 const insertMock = vi.fn();
+const guardMock = vi.fn();
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn(async () => ({
     from: vi.fn(() => ({ insert: insertMock }))
   }))
+}));
+// The booking-claim guard is dynamically imported by the send path; the
+// mock echoes the text by default so existing send tests are unaffected,
+// and individual tests override the verdict.
+vi.mock("@/lib/calendar-tools/availability-guard", () => ({
+  guardOutgoingTimeConfirmation: (...args: unknown[]) => guardMock(...args)
 }));
 
 import { requireMcpBusinessRole } from "@/lib/mcp/auth";
@@ -60,6 +67,11 @@ beforeEach(() => {
   vi.mocked(recordInteractionAndIncrement).mockResolvedValue({} as never);
   insertMock.mockResolvedValue({ error: null });
   vi.mocked(getMcpOAuthClient).mockReset();
+  guardMock.mockImplementation(async (args: { reply: string }) => ({
+    reply: args.reply,
+    rewritten: false,
+    reason: "not_a_confirmation"
+  }));
 });
 
 describe("send_sms", () => {
@@ -88,6 +100,48 @@ describe("send_sms", () => {
       to: "+15550001111",
       message_id: "msg-1",
       channel: "sms"
+    });
+  });
+
+  it("rewrites an unbacked booking claim to neutral wording (Sabrina, MCP path)", async () => {
+    const connectorText =
+      "You're all set, Sabrina! Brett will call you tomorrow, Thursday 12/3, at 12:00 PM Mountain time";
+    const neutral =
+      "Thanks, I've passed Thursday, December 3 at 12:00 PM to the team and they'll confirm shortly.";
+    guardMock.mockResolvedValueOnce({ reply: neutral, rewritten: true, reason: "no_upcoming_booking" });
+    const result = await runTool(sendSmsTool,
+      { to: "+15550001111", text: connectorText },
+      AUTH
+    );
+    expect(guardMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: "biz-1",
+        reply: connectorText,
+        customerPhone: "+15550001111",
+        path: "mcp"
+      })
+    );
+    expect(sendTelnyxSms).toHaveBeenCalledWith(CONFIG, "+15550001111", neutral, {
+      meterBusinessId: "biz-1"
+    });
+    expect(insertMock).toHaveBeenCalledWith(expect.objectContaining({ body: neutral }));
+    expect(result).toEqual({
+      sent: true,
+      to: "+15550001111",
+      message_id: "msg-1",
+      channel: "sms"
+    });
+  });
+
+  it("passes a backed booking claim through unchanged", async () => {
+    const connectorText =
+      "You're all set, Sabrina! Brett will call you tomorrow, Thursday 12/3, at 12:00 PM Mountain time";
+    await runTool(sendSmsTool, { to: "+15550001111", text: connectorText }, AUTH);
+    expect(guardMock).toHaveBeenCalledWith(
+      expect.objectContaining({ reply: connectorText, path: "mcp" })
+    );
+    expect(sendTelnyxSms).toHaveBeenCalledWith(CONFIG, "+15550001111", connectorText, {
+      meterBusinessId: "biz-1"
     });
   });
 

@@ -860,7 +860,8 @@ export async function runMessengerGeminiTurn(
           // The verified booking phone for this conversation, so a time
           // the lead already booked passes even when the slot read cannot
           // see it. Null means no identity and no booking lookup.
-          customerPhone: bookingPhone
+          customerPhone: bookingPhone,
+          path: "messenger"
         });
         return { reply: guarded.reply, refusedOverCap: false, suppressedOverCap: false, toolRounds };
       }

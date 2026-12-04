@@ -105,6 +105,14 @@ describe("replyAssertsExistingBooking, widened phrases (Sabrina)", () => {
     expect(groups.groups.flat()).toContain(Date.parse(THURSDAY_NOON_MST));
   });
 
+  it("catches the claim in one sentence and the time in another", () => {
+    const cross =
+      "You're all set, Sabrina! Thursday, December 3 at 12:00 PM. Brett will call you then.";
+    expect(replyAssertsExistingBooking(cross)).toBe(true);
+    const groups = assertedBookingInstantsBySentence(cross, "America/Denver", NOW);
+    expect(groups.groups.flat()).toContain(Date.parse(THURSDAY_NOON_MST));
+  });
+
   it("still catches the original #2398 phrases", () => {
     expect(replyAssertsExistingBooking("See you tomorrow at 11:30 AM!")).toBe(true);
     expect(replyAssertsExistingBooking("Your call is at 11:30 AM tomorrow.")).toBe(true);

@@ -198,10 +198,35 @@ export const sendSmsTool = defineMcpTool({
     // resolveRcs: connector sends are customer-facing, same as dashboard compose.
     const config = await getTelnyxMessagingForBusiness(businessId, db, { resolveRcs: true });
 
+    // Booking confirmations only after a confirmed booking (NCPO brief,
+    // Brian Dec 4 audit pt1418u): a connector text stating a booked time
+    // ("You're all set, Sabrina! Brett will call you tomorrow, Thursday
+    // 12/3, at 12:00 PM Mountain time") is checked against live bookings
+    // for this contact and time, and rewritten to neutral wording with a
+    // team alert when no booking backs it. The connector has no inbound
+    // text to pass, so the check is reply-scoped. Held texts are guarded
+    // again by the scheduled sweep at send time. The guard is dynamically
+    // imported like the quiet-hours gate above, so the MCP route's static
+    // graph does not gain the calendar module's tree.
+    let sendText = args.text;
+    {
+      const { guardOutgoingTimeConfirmation } = await import(
+        "@/lib/calendar-tools/availability-guard"
+      );
+      const guarded = await guardOutgoingTimeConfirmation({
+        businessId,
+        reply: args.text,
+        customerText: "",
+        customerPhone: to,
+        path: "mcp"
+      });
+      sendText = guarded.reply;
+    }
+
     let telnyxMessageId: string;
     let channel: "sms" | "rcs";
     try {
-      ({ id: telnyxMessageId, channel } = await sendTelnyxSms(config, to, args.text, {
+      ({ id: telnyxMessageId, channel } = await sendTelnyxSms(config, to, sendText, {
         meterBusinessId: businessId
       }));
     } catch (err) {
@@ -219,7 +244,7 @@ export const sendSmsTool = defineMcpTool({
       business_id: businessId,
       to_e164: to,
       from_e164: config.fromE164 ?? null,
-      body: args.text,
+      body: sendText,
       // Route source, kept for the ChatGPT-vs-everyone split and the
       // Connected badge. The visible name is connectorName, not this value.
       source: auth.client === "chatgpt" ? "mcp_chatgpt" : "mcp",
@@ -250,7 +275,7 @@ export const sendSmsTool = defineMcpTool({
     }
 
     await upsertRecipientContact(businessId, to, "sms", args.contact_name, db);
-    await applyOwnerCorrectionEffects({ businessId, toE164: to, text: args.text });
+    await applyOwnerCorrectionEffects({ businessId, toE164: to, text: sendText });
 
     return { sent: true, to, message_id: telnyxMessageId, channel };
   }

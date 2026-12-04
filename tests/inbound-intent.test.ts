@@ -46,6 +46,7 @@ import {
   type ClassifiedInboundIntent
 } from "../supabase/functions/_shared/inbound_intent";
 import { reviewDoNotContact } from "@/lib/do-not-contact/review";
+import { guardBookingClaimText } from "../supabase/functions/_shared/booking_claim_guard";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const PHONE = "+15551234567";
@@ -691,5 +692,83 @@ describe("interested_pain reply", () => {
     const alert = interestedPainOwnerAlert({ name: "Chrissy Randel", quote: CHRISSY_TEXT });
     expect(alert).toContain("shared a pain point");
     expect(alert).toContain("Running ads now zero anything from them");
+  });
+});
+
+describe("guardBookingClaimText", () => {
+  const base = {
+    businessId: BIZ,
+    customerText: "Thursday at 12 PM works perfect",
+    customerPhone: PHONE,
+    timezone: "America/Denver",
+    platformBaseUrl: "https://platform.example",
+    bearer: "secret",
+    path: "flow" as const
+  };
+  const mcpText =
+    "You're all set, Sabrina! Brett will call you tomorrow, Thursday 12/3, at 12:00 PM Mountain time";
+
+  it("rewrites an unbacked booking claim from the flow route verdict", async () => {
+    const fetchFn = vi.fn(async () =>
+      Response.json({
+        ok: true,
+        data: {
+          reply: "Thanks, I've passed Thursday, December 3 at 12:00 PM to the team and they'll confirm shortly.",
+          rewritten: true,
+          reason: "no_upcoming_booking"
+        }
+      })
+    );
+    const result = await guardBookingClaimText({ ...base, body: mcpText, fetchFn });
+    expect(result.rewritten).toBe(true);
+    expect(result.body).toContain("Thanks, I've passed");
+    expect(result.body).not.toContain("You're all set");
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a backed claim untouched", async () => {
+    const fetchFn = vi.fn(async () =>
+      Response.json({ ok: true, data: { reply: mcpText, rewritten: false, reason: "existing_booking" } })
+    );
+    const result = await guardBookingClaimText({ ...base, body: mcpText, fetchFn });
+    expect(result).toEqual({ body: mcpText, rewritten: false, reason: "existing_booking" });
+  });
+
+  it("never calls the route for a text that states no booking", async () => {
+    const fetchFn = vi.fn(async () => Response.json({ ok: true, data: {} }));
+    const result = await guardBookingClaimText({
+      ...base,
+      body: "Thanks for reaching out, what can I help with?",
+      fetchFn
+    });
+    expect(result.rewritten).toBe(false);
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("fails closed to the neutral handoff when the route is unreachable", async () => {
+    const fetchFn = vi.fn(async () => {
+      throw new Error("unreachable");
+    });
+    const result = await guardBookingClaimText({ ...base, body: mcpText, fetchFn });
+    expect(result.rewritten).toBe(true);
+    expect(result.body).toContain("Thanks, I've passed");
+  });
+
+  it("falls back to the unverified rewrite when the route is unreachable and nothing is asserted", async () => {
+    // "That time works" affirms a slot but asserts no booking, so the
+    // unreachable route degrades to the unverified reply, not the
+    // neutral booking handoff.
+    const fetchFn = vi.fn(async () => {
+      throw new Error("unreachable");
+    });
+    const result = await guardBookingClaimText({
+      ...base,
+      body: "That time works for Dave.",
+      customerText: "Tell Dave that 5pm works for him",
+      fetchFn
+    });
+    expect(result.rewritten).toBe(true);
+    expect(result.body).toContain("can't confirm that time");
+    expect(result.body).not.toContain("Thanks, I've passed");
   });
 });

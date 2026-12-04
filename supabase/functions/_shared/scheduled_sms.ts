@@ -28,6 +28,7 @@ import { telnyxSendSms } from "./telnyx_sms_compliance.ts";
 import { gsmSafeSmsText } from "./ai_flows/compliance.ts";
 import { resolveSmsSender } from "./ai_flows/sender_identity.ts";
 import { guardLeadOutboundSms } from "./sms_outbound_guard.ts";
+import { guardBookingClaimText } from "./booking_claim_guard.ts";
 import { resolveRcsAgentId } from "./channel_settings.ts";
 import { sendCapAlertOnce, smsCapPeriodKey } from "./cap_alerts.ts";
 import { retrySmsReserveAfterAutoReload } from "./sms_cap_recovery.ts";
@@ -302,6 +303,43 @@ async function dispatchOne(
         return await fail(`incomplete_sms:${guarded.reason}`);
       }
       outboundBody = guarded.text;
+    }
+    // Booking confirmations only after a confirmed booking (NCPO brief,
+    // Brian Dec 4 audit pt1418u): an owner-scheduled or held MCP text
+    // stating a booked time is checked against live bookings for this
+    // contact and time, and rewritten to neutral wording with a team
+    // alert when no booking backs it. Runs before metering so the
+    // reserved units match the body that goes out. Only when the platform
+    // URL is configured; without it there is no route to check against,
+    // and the row sends as scheduled. A text that states no booking never
+    // calls the route.
+    if (opts.platformUrl && opts.cronBearer) {
+      try {
+        const claimed = await guardBookingClaimText({
+          businessId: row.business_id,
+          body: outboundBody,
+          customerText: "",
+          customerPhone: row.to_e164,
+          timezone: null,
+          platformBaseUrl: opts.platformUrl,
+          bearer: opts.cronBearer,
+          path: "scheduled_sms",
+          ...(opts.fetchFn ? { fetchFn: opts.fetchFn } : {})
+        });
+        if (claimed.rewritten) {
+          console.warn("scheduled sms booking claim rewritten", {
+            row_id: row.id,
+            reason: claimed.reason
+          });
+        }
+        outboundBody = claimed.body;
+        /* v8 ignore next 3 -- the guard catches its own fetch and parse
+           failures and returns a fallback, so this only fires if the guard
+           itself throws before its try block, which the truthy platform
+           check above rules out for configured callers. */
+      } catch (err) {
+        console.error("scheduled sms booking claim guard failed", row.id, err);
+      }
     }
     const scheduledUnits =
       smsTextUnits(outboundBody) * smsDestinationMultiplier(smsDestinationCountry(row.to_e164));

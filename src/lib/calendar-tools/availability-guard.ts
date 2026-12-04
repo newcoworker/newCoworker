@@ -17,12 +17,12 @@ import {
   assertedBookingInstantsBySentence,
   currentCustomerTurn,
   customerTurnClaimsExistingBooking,
+  neutralBookingHandoffReply,
   parseCustomerTurn,
   parseRequestedInstants,
   replyAssertsExistingBooking,
   replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
-  UNVERIFIED_TIME_REPLY,
   zonedWallToUtc,
   slotsFromUnknown,
   type AssertedBookingGroups,
@@ -113,6 +113,22 @@ function ownerTurnPastesSchedule(text: string): boolean {
   );
   return clocks.size > 1;
 }
+
+/**
+ * Telemetry event when a text states a booked time with no live booking
+ * behind it. The path names the send surface that made the claim.
+ */
+export const BOOKING_CLAIM_UNBACKED_EVENT = "sms_booking_claim_unbacked";
+
+/** Send surfaces that can state a booked time. */
+export type BookingClaimPath =
+  | "worker"
+  | "flow"
+  | "mcp"
+  | "scheduled_sms"
+  | "dashboard"
+  | "webchat"
+  | "messenger";
 
 type AvailabilityGuardResult = { reply: string; rewritten: boolean; reason: string };
 
@@ -658,15 +674,32 @@ async function checkAssertedBooking(
     customerPhone?: string | null;
     customerEmail?: string | null;
     audience?: "lead" | "owner";
+    /** Send surface that made the claim, for the unbacked-claim telemetry. */
+    path?: BookingClaimPath;
+    businessTimezone?: string | null;
+    now?: Date;
   },
   replyParsed: AssertedBookingGroups,
   deps?: AvailabilityGuardDeps
 ): Promise<{ result: AvailabilityGuardResult; bookingLookup: string }> {
-  const rewrite = (reason: string): AvailabilityGuardResult => ({
-    reply: UNVERIFIED_TIME_REPLY,
-    rewritten: true,
-    reason
-  });
+  // An asserted booking with no live booking behind it is rewritten to
+  // the neutral handoff, never to the booking-page reply: the lead already
+  // chose a time, so sending them to pick one is the wrong handoff, and
+  // the team alert says the lead chose a time, not that they booked one.
+  const rewrite = (reason: string): AvailabilityGuardResult => {
+    const reply = neutralBookingHandoffReply({
+      reply: args.reply,
+      businessTimezone: args.businessTimezone ?? null,
+      now: args.now ?? new Date()
+    });
+    logger.info(BOOKING_CLAIM_UNBACKED_EVENT, {
+      businessId: args.businessId,
+      surface: "availability_guard",
+      path: args.path ?? null,
+      reason
+    });
+    return { reply, rewritten: true, reason };
+  };
   const alert = async (reason: string): Promise<void> => {
     // No owner check here: owner audience returns before any rewrite
     // above, so this alert only ever fires for a lead-facing rewrite.
@@ -766,6 +799,12 @@ export async function guardOutgoingTimeConfirmation(
      * Every other caller is lead-facing and defaults to "lead".
      */
     audience?: "lead" | "owner";
+    /**
+     * Send surface that produced the reply ("worker", "flow", "mcp",
+     * ...). Recorded on the sms_booking_claim_unbacked telemetry line
+     * when an asserted booking has no live booking behind it.
+     */
+    path?: BookingClaimPath;
   },
   deps?: AvailabilityGuardDeps
 ): Promise<AvailabilityGuardResult> {
@@ -927,10 +966,29 @@ export async function guardOutgoingTimeConfirmation(
   // checked: a second clock in another sentence ("We close at 5 PM.")
   // must not block a real booking (fix brief 2), and the decision is
   // per asserted sentence, so an unbacked sentence cannot ride along
-  // on another sentence's match (fix brief 4).
-  if (replyAssertsExistingBooking(args.reply)) {
+  // on another sentence's match (fix brief 4). One exception, owner
+  // chat: a reply that BOTH asserts a booking and affirms a slot
+  // ("That time works for Dave, you are booked for 5pm PST") is an
+  // operational ask that still runs the slot check below, never the
+  // alert, as the defaults suite pins. A reply that only asserts
+  // ("See you tomorrow at 11:30 AM") is the owner stating their own
+  // booking and takes this branch's owner pass-through. Widening the
+  // asserted phrases (Sabrina: "you are booked") must not swallow the
+  // owner slot check into that pass-through.
+  const ownerSlotAsk =
+    args.audience === "owner" &&
+    replyNeedsAvailabilityCheck(args.reply, args.customerText);
+  if (!ownerSlotAsk && replyAssertsExistingBooking(args.reply)) {
     const assertedParsed = assertedBookingInstantsBySentence(args.reply, businessTimezone, now);
-    const asserted = await checkAssertedBooking(args, assertedParsed, deps);
+    const asserted = await checkAssertedBooking(
+      {
+        ...args,
+        businessTimezone,
+        now
+      },
+      assertedParsed,
+      deps
+    );
     logDecision(asserted.result, asserted.bookingLookup);
     return asserted.result;
   }

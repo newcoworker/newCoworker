@@ -405,6 +405,7 @@ import {
   fastPathInboundIntent,
   needsReviewOwnerAlert
 } from "../_shared/inbound_intent.ts";
+import { guardBookingClaimText } from "../_shared/booking_claim_guard.ts";
 import {
   isContactPhoneUnreachable,
   PHONE_UNREACHABLE_SKIP_REASON
@@ -10785,6 +10786,55 @@ async function emailUntextableLead(
   }
 }
 
+/**
+ * Booking-claim guard for flow send_sms (NCPO brief, Brian Dec 4 audit
+ * pt1418u, test 12): the single availability-confirmation check, shared
+ * with the SMS worker, MCP send_sms, and the scheduled sweep. A text that
+ * states a booked time ("I have you down for", "you're all set") needs a
+ * live booking for that contact and time; with none it comes back as the
+ * neutral handoff and the team is alerted, and the route logs
+ * sms_booking_claim_unbacked with path "flow". Lead-facing only. A text
+ * that states no booking never calls the route.
+ */
+async function guardFlowBookingClaim(args: {
+  businessId: string;
+  body: string;
+  customerText: string;
+  customerPhone?: string | null;
+  timezone?: string | null;
+  runId: string;
+}): Promise<string> {
+  const base = (
+    Deno.env.get("AIFLOW_PLATFORM_URL") ??
+    Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+    ""
+  )
+    .trim()
+    .replace(/\/$/, "");
+  try {
+    const guarded = await guardBookingClaimText({
+      businessId: args.businessId,
+      body: args.body,
+      customerText: args.customerText,
+      ...(args.customerPhone ? { customerPhone: args.customerPhone } : {}),
+      timezone: args.timezone ?? null,
+      platformBaseUrl: base,
+      bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
+      path: "flow"
+    });
+    if (guarded.rewritten) {
+      console.warn("ai-flow send_sms booking claim rewritten", {
+        run_id: args.runId,
+        reason: guarded.reason
+      });
+    }
+    return guarded.body;
+  } catch (err) {
+    console.error("ai-flow send_sms booking claim guard failed", err);
+    return args.body;
+  }
+}
+
 async function sendSmsStep(
   supabase: Supabase,
   run: RunRow,
@@ -11343,6 +11393,25 @@ async function sendSmsStep(
     }
   }
 
+  // Booking confirmations only after a confirmed booking (NCPO brief,
+  // Brian Dec 4 audit pt1418u, test 12): a lead-facing text stating a
+  // booked time is checked against live bookings for this contact and
+  // time, and rewritten to neutral wording with a team alert when no
+  // booking backs it. Runs before the reserve so the metered units match
+  // the body that actually goes out. Teammate texts are internal and
+  // skip the check.
+  if (!internalAgentSend) {
+    outboundSource = await guardFlowBookingClaim({
+      businessId: run.business_id,
+      body: outboundSource,
+      customerText:
+        typeof scope.trigger.newestText === "string" ? scope.trigger.newestText : "",
+      customerPhone: toE164,
+      timezone: action.quiet?.timezone ?? null,
+      runId: run.id
+    });
+  }
+
   // Billable units for this send, computed on the prepared body BEFORE link
   // shortening (the reserve deliberately precedes link minting, and
   // shortening only ever shrinks the body, so this is a tight upper bound
@@ -11703,7 +11772,25 @@ async function sendGroupSmsStep(
     neverShortenDomains: groupSmsShortening.neverShortenDomains
   });
 
-  const text = prepareSmsBody(groupShortened.text);
+  let text = prepareSmsBody(groupShortened.text);
+
+  // Group replies are lead-facing too: same booking-claim check as the
+  // 1:1 path. The lead is the inbound thread's sender; only their number
+  // is used for the booking lookup, a teammate's number would rewrite a
+  // backed booking.
+  const groupLeadPhone =
+    typeof scope.trigger.from === "string" && recipients.includes(scope.trigger.from)
+      ? scope.trigger.from
+      : null;
+  text = await guardFlowBookingClaim({
+    businessId: run.business_id,
+    body: text,
+    customerText:
+      typeof scope.trigger.newestText === "string" ? scope.trigger.newestText : "",
+    ...(groupLeadPhone ? { customerPhone: groupLeadPhone } : {}),
+    timezone: action.quiet?.timezone ?? null,
+    runId: run.id
+  });
 
   const release = async () => {
     const { error } = await supabase.rpc("release_sms_outbound_slot", {

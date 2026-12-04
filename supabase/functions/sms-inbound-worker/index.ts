@@ -527,7 +527,8 @@ async function guardSmsReply(args: {
         reply: args.reply,
         customerText: args.customerText,
         timezone: args.timezone,
-        ...(args.customerPhone ? { customerPhone: args.customerPhone } : {})
+        ...(args.customerPhone ? { customerPhone: args.customerPhone } : {}),
+        path: "worker"
       }),
       signal: AbortSignal.timeout(AVAILABILITY_GUARD_TIMEOUT_MS)
     });

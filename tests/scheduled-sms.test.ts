@@ -324,6 +324,104 @@ describe("scheduled SMS dispatch", () => {
     expect(updateEq).toHaveBeenCalledWith("id", "sched-1");
   });
 
+  it("rewrites an unbacked booking claim through the platform route (scheduled_sms path)", async () => {
+    const claimRow = {
+      ...ROW,
+      body: "You're all set, Sabrina! Brett will call you tomorrow, Thursday 12/3, at 12:00 PM Mountain time"
+    };
+    const { supabase, insert } = makeSupabase({ claim: { data: [claimRow], error: null } });
+    const telnyx = okFetch("msg_sched");
+    const fetchFn = vi.fn(async (url: unknown, init?: unknown) => {
+      if (String(url).includes("/api/internal/availability-confirmation")) {
+        const sent = JSON.parse((init as { body: string }).body);
+        expect(sent.path).toBe("scheduled_sms");
+        expect(sent.customerPhone).toBe("+15551234567");
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            data: {
+              reply:
+                "Thanks, I've passed Thursday, December 3 at 12:00 PM to the team and they'll confirm shortly.",
+              rewritten: true,
+              reason: "no_upcoming_booking"
+            }
+          })
+        };
+      }
+      return (telnyx as unknown as (u: unknown, i?: unknown) => Promise<unknown>)(url, init);
+    }) as unknown as typeof fetch;
+
+    const result = await processDueScheduledSms(supabase, {
+      ...baseOpts,
+      fetchFn,
+      platformUrl: "https://app.example",
+      cronBearer: "secret"
+    });
+
+    expect(result).toEqual({ claimed: 1, outcomes: [{ id: "sched-1", status: "sent" }] });
+    const [url, init] = (telnyx as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(url).toBe("https://api.telnyx.com/v2/messages");
+    const body = JSON.parse((init as { body: string }).body);
+    expect(body.text).toContain("Thanks, I've passed");
+    expect(body.text).not.toContain("You're all set");
+    expect(insert).toHaveBeenCalledWith(
+      expect.objectContaining({ body: expect.stringContaining("Thanks, I've passed") })
+    );
+  });
+
+  it("leaves a backed booking claim untouched", async () => {
+    const claimRow = {
+      ...ROW,
+      body: "You're all set, Sabrina! Brett will call you tomorrow, Thursday 12/3, at 12:00 PM Mountain time"
+    };
+    const { supabase } = makeSupabase({ claim: { data: [claimRow], error: null } });
+    const telnyx = okFetch("msg_backed");
+    const fetchFn = vi.fn(async (url: unknown, init?: unknown) => {
+      if (String(url).includes("/api/internal/availability-confirmation")) {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            data: { reply: claimRow.body, rewritten: false, reason: "existing_booking" }
+          })
+        };
+      }
+      return (telnyx as unknown as (u: unknown, i?: unknown) => Promise<unknown>)(url, init);
+    }) as unknown as typeof fetch;
+
+    const result = await processDueScheduledSms(supabase, {
+      ...baseOpts,
+      fetchFn,
+      platformUrl: "https://app.example",
+      cronBearer: "secret"
+    });
+
+    expect(result).toEqual({ claimed: 1, outcomes: [{ id: "sched-1", status: "sent" }] });
+    const [, init] = (telnyx as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(JSON.parse((init as { body: string }).body).text).toBe(claimRow.body);
+  });
+
+  it("sends an asserted booking as scheduled when the platform URL is not configured", async () => {
+    const claimRow = {
+      ...ROW,
+      body: "You're all set, Sabrina! Brett will call you tomorrow, Thursday 12/3, at 12:00 PM Mountain time"
+    };
+    const { supabase } = makeSupabase({ claim: { data: [claimRow], error: null } });
+    const fetchFn = okFetch("msg_noguard");
+
+    const result = await processDueScheduledSms(supabase, { ...baseOpts, fetchFn });
+
+    expect(result).toEqual({ claimed: 1, outcomes: [{ id: "sched-1", status: "sent" }] });
+    // The only fetch is the Telnyx send: no route to check against, so
+    // the row sends as scheduled.
+    expect((fetchFn as ReturnType<typeof vi.fn>).mock.calls.map(([u]) => String(u))).toEqual([
+      "https://api.telnyx.com/v2/messages"
+    ]);
+    const [, init] = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(JSON.parse((init as { body: string }).body).text).toBe(claimRow.body);
+  });
+
   it("a held MCP text logs source mcp, not owner_scheduled", async () => {
     // TQYI: a Starter tenant's held MCP text dispatches at 9:00 AM, but the
     // outbound log said "owner_scheduled" ("You · scheduled") while an
