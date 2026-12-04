@@ -23,6 +23,16 @@ root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
 main=$(dirname "$common")
 
+# Private repo mount: memory, tenant docs and live fixtures live in
+# newcoworker/newCoworker-private, mounted at .nc-private and reached
+# through symlinks. Pull latest private main so the session sees current
+# memory without a public commit per memory change. Quiet, and never fails
+# the session when the private repo is unreachable (CI checkouts have no
+# private access; the symlinks just dangle there).
+if [ -f "$root/.gitmodules" ]; then
+  git -C "$root" submodule update --init --remote .nc-private >/dev/null 2>&1 || true
+fi
+
 if [ "$root" != "$main" ] && [ -f "$main/$rel" ]; then
   if [ ! -f "$root/$rel" ] || [ "$main/$rel" -nt "$root/$rel" ]; then
     mkdir -p "$root/docs"
@@ -35,8 +45,10 @@ if [ ! -f "$root/$rel" ]; then
   echo "Context pack: $rel is missing. Generate it with: npx tsx scripts/context-pack.ts (works from this checkout; writes the pack into every checkout, this one included)."
 else
   # Age from mtime: the file is generated, never hand-edited, and the copy
-  # above preserves timestamps. stat -f is macOS, stat -c the GNU fallback.
-  mtime=$(stat -f %m "$root/$rel" 2>/dev/null || stat -c %Y "$root/$rel" 2>/dev/null || echo 0)
+  # above preserves timestamps. stat -c is the GNU (Linux) form, stat -f
+  # the macOS form; GNU stat must go first because GNU stat -f prints a
+  # filesystem dump for %m instead of failing cleanly.
+  mtime=$(stat -c %Y "$root/$rel" 2>/dev/null || stat -f %m "$root/$rel" 2>/dev/null || echo 0)
   age_h=$(( ($(date +%s) - mtime) / 3600 ))
   if [ "$age_h" -ge 24 ]; then
     echo "Context pack: $rel is ${age_h}h old. Regenerate it before leaning on it: npx tsx scripts/context-pack.ts (works from this checkout; refreshes every checkout, this one included)."

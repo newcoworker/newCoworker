@@ -1,9 +1,18 @@
 name: CI
 
+# .nc-private is a pointer into newcoworker/newCoworker-private; a bump of
+# that pointer alone changes nothing the build reads, so CI skips it. Note
+# a pointer-only PR leaves the required CI checks unreported (the ruleset
+# has no bypass actors), so it needs a ruleset exception to merge; normal
+# PRs are unaffected because any other changed file still triggers CI.
 on:
   pull_request:
+    paths-ignore:
+      - '.nc-private'
   push:
     branches: [main]
+    paths-ignore:
+      - '.nc-private'
   # cursor-automerge.yml squash-merges with GITHUB_TOKEN, which does not
   # emit a push event. After a successful merge it dispatches this
   # workflow on main so migrations and production Vercel still run.
