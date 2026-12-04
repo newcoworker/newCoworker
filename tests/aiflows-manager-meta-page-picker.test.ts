@@ -18,6 +18,7 @@ import type { AiFlowRow } from "@/lib/ai-flows/db";
 import {
   click,
   mount,
+  setInputValue,
   settle,
   unmount,
   withIntl
@@ -116,6 +117,51 @@ const BRIDGE_FLOW = webhookFlow(
   "zapier"
 );
 
+function pinnedLeadFlow(): AiFlowRow {
+  return flowRow("55555555-5555-4555-8555-555555555555", "Pinned lead flow", {
+    version: 1,
+    trigger: {
+      channel: "webhook",
+      conditions: [
+        { type: "from_matches", value: "facebook_lead_ads" },
+        { type: "field_equals", field: "page_id", value: "p1" }
+      ]
+    },
+    steps: []
+  } as AiFlowRow["definition"]);
+}
+
+function pinnedIgFlow(): AiFlowRow {
+  return flowRow("66666666-6666-4666-8666-666666666666", "Pinned IG flow", {
+    version: 1,
+    trigger: {
+      channel: "webhook",
+      conditions: [
+        { type: "from_matches", value: "instagram_comment" },
+        { type: "field_equals", field: "instagram_account_id", value: "ig-1" }
+      ]
+    },
+    steps: []
+  } as AiFlowRow["definition"]);
+}
+
+function stalePinFlow(): AiFlowRow {
+  // A leftover instagram pin on a Facebook flow (from an earlier source
+  // switch): the picker must clear it the next time a Page is picked.
+  return flowRow("77777777-7777-4777-8777-777777777777", "Stale pin flow", {
+    version: 1,
+    trigger: {
+      channel: "webhook",
+      conditions: [
+        { type: "from_matches", value: "facebook_lead_ads" },
+        { type: "field_equals", field: "instagram_account_id", value: "ig-1" },
+        { type: "field_equals", field: "page_id", value: "p1" }
+      ]
+    },
+    steps: []
+  } as AiFlowRow["definition"]);
+}
+
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -173,6 +219,19 @@ async function setSelectValue(select: HTMLSelectElement, value: string) {
 
 function bodyText(): string {
   return document.body.textContent ?? "";
+}
+
+function sourceInput(): HTMLInputElement {
+  const found = document.querySelector(
+    'input[placeholder="text / sender"]'
+  ) as HTMLInputElement | null;
+  if (!found) throw new Error("from_matches source input not found");
+  return found;
+}
+
+async function setSourceValue(value: string) {
+  await setInputValue(sourceInput(), value);
+  await settle();
 }
 
 function saveButton(): HTMLButtonElement {
@@ -306,5 +365,97 @@ describe("AiFlowsManager Meta Page picker", () => {
     installFetch([BRIDGE_FLOW]);
     await mountEditor([BRIDGE_FLOW], BRIDGE_FLOW.id);
     expect(pagePicker()).toBeNull();
+  });
+
+  it("switching facebook_lead_ads to instagram_comment drops the stale Page pin", async () => {
+    const flow = pinnedLeadFlow();
+    installFetch([flow]);
+    await mountEditor([flow], flow.id);
+
+    expect(pagePicker()).not.toBeNull();
+    expect(bodyText()).toContain("Page equals Acme Bakery");
+
+    await setSourceValue("instagram_comment");
+    expect(bodyText()).not.toContain("Page equals Acme Bakery");
+
+    await click(saveButton());
+    await settle();
+    const conditions = savedConditions();
+    expect(conditions).toContainEqual({ type: "from_matches", value: "instagram_comment" });
+    expect(conditions).not.toContainEqual(
+      expect.objectContaining({ type: "field_equals" })
+    );
+  });
+
+  it("switching instagram_comment to facebook_lead_ads drops the stale pin", async () => {
+    const flow = pinnedIgFlow();
+    installFetch([flow]);
+    await mountEditor([flow], flow.id);
+
+    expect(pagePicker()).not.toBeNull();
+    expect(bodyText()).toContain("Page equals Acme Bakery");
+
+    await setSourceValue("facebook_lead_ads");
+    expect(bodyText()).not.toContain("Page equals Acme Bakery");
+
+    await click(saveButton());
+    await settle();
+    const conditions = savedConditions();
+    expect(conditions).toContainEqual({ type: "from_matches", value: "facebook_lead_ads" });
+    expect(conditions).not.toContainEqual(
+      expect.objectContaining({ type: "field_equals" })
+    );
+  });
+
+  it("switching facebook_lead_ads to facebook_comment may keep the page_id pin", async () => {
+    const flow = pinnedLeadFlow();
+    installFetch([flow]);
+    await mountEditor([flow], flow.id);
+
+    await setSourceValue("facebook_comment");
+    expect(bodyText()).toContain("Page equals Acme Bakery");
+
+    await click(saveButton());
+    await settle();
+    const conditions = savedConditions();
+    expect(conditions).toContainEqual({ type: "from_matches", value: "facebook_comment" });
+    expect(conditions).toContainEqual({ type: "field_equals", field: "page_id", value: "p1" });
+  });
+
+  it("switching to a non-Meta source drops every Page pin", async () => {
+    const flow = pinnedLeadFlow();
+    installFetch([flow]);
+    await mountEditor([flow], flow.id);
+
+    await setSourceValue("zapier");
+    expect(bodyText()).not.toContain("Page equals Acme Bakery");
+
+    await click(saveButton());
+    await settle();
+    const conditions = savedConditions();
+    expect(conditions).toContainEqual({ type: "from_matches", value: "zapier" });
+    expect(conditions).not.toContainEqual(
+      expect.objectContaining({ type: "field_equals" })
+    );
+  });
+
+  it("picking a Page removes every field_equals pin, not only the current field", async () => {
+    const flow = stalePinFlow();
+    installFetch([flow]);
+    await mountEditor([flow], flow.id);
+
+    const picker = pagePicker();
+    expect(picker).not.toBeNull();
+    await setSelectValue(picker!, "p2");
+    expect(bodyText()).toContain("Page equals Second Shop");
+
+    await click(saveButton());
+    await settle();
+    const conditions = savedConditions();
+    expect(conditions).toContainEqual({ type: "field_equals", field: "page_id", value: "p2" });
+    expect(conditions).not.toContainEqual(
+      expect.objectContaining({ type: "field_equals", field: "instagram_account_id" })
+    );
+    expect(conditions.filter((c) => c.type === "field_equals")).toHaveLength(1);
   });
 });

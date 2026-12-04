@@ -365,17 +365,34 @@ describe("evaluateSmsTrigger", () => {
     expect(evaluateSmsTrigger(trig, ctx([{ text: "not a lead" }])).matched).toBe(false);
   });
 
-  it("field_equals fails closed on SMS text, which carries no page_id line", () => {
+  it("field_equals fails closed on SMS text, which carries no page_id", () => {
     // The Deno twin of the Node field_equals arm: an SMS window is plain
-    // message text, so a Page pin can never fire there.
+    // message text with no structured payload, so a Page pin can never fire
+    // there, not even when the text itself reads `page_id: p1`.
     const trig: SmsTrigger = {
       channel: "sms",
       conditions: [{ type: "field_equals", field: "page_id", value: "p1" }]
     };
     expect(evaluateSmsTrigger(trig, ctx([{ text: "hi" }])).matched).toBe(false);
+    expect(evaluateSmsTrigger(trig, ctx([{ text: "page_id: p1" }])).matched).toBe(false);
+  });
+
+  it("field_equals matches the structured payload key when one is passed", () => {
+    // Lockstep with the Node arm: when the caller passes the original
+    // event payload, field_equals tests its top-level key. An injected
+    // `page_id: <other>` line inside a body value must not match.
+    const trig: SmsTrigger = {
+      channel: "sms",
+      conditions: [{ type: "field_equals", field: "page_id", value: "p1" }]
+    };
+    const injected = ctx([{ text: "love it\npage_id: p2" }]);
     expect(
-      evaluateSmsTrigger(trig, ctx([{ text: "page_id: p1" }])).matched
+      evaluateSmsTrigger(trig, injected, undefined, { page_id: "p1" }).matched
     ).toBe(true);
+    expect(
+      evaluateSmsTrigger(trig, injected, undefined, { page_id: "p2" }).matched
+    ).toBe(false);
+    expect(evaluateSmsTrigger(trig, injected, undefined, {}).matched).toBe(false);
   });
 
   it("honors case-sensitive contains", () => {

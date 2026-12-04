@@ -202,24 +202,50 @@ describe("evaluateTriggerConditions", () => {
 
   // ── field_equals: the flow editor Page picker ─────────────────────────
   // The picker writes an exact equality on page_id (Facebook) or
-  // instagram_account_id (Instagram comment). Webhook events carry those
-  // ids as flattened `field: value` lines, so the arm matches one line
-  // exactly; any other text fails closed.
+  // instagram_account_id (Instagram comment). The arm tests the STRUCTURED
+  // event payload's top-level key, never the flattened text: a comment or
+  // lead body can itself contain a newline plus a `page_id: <other>` line,
+  // which must not become a fake field line. A missing key, or no payload
+  // at all, fails closed.
   it("field_equals matches only the picked Page's events", () => {
-    const acmeEvent = "page_id: p1\npage_name: Acme Bakery\nfull_name: Jane Doe";
-    const secondEvent = "page_id: p2\npage_name: Second Shop\nfull_name: Jane Doe";
+    const acmeData = { page_id: "p1", page_name: "Acme Bakery", full_name: "Jane Doe" };
+    const secondData = { page_id: "p2", page_name: "Second Shop", full_name: "Jane Doe" };
     const picked = [{ type: "field_equals" as const, field: "page_id" as const, value: "p1" }];
-    expect(evaluateTriggerConditions(picked, acmeEvent, "facebook_lead_ads")).toBe(true);
-    expect(evaluateTriggerConditions(picked, secondEvent, "facebook_lead_ads")).toBe(false);
+    expect(
+      evaluateTriggerConditions(
+        picked,
+        flattenWebhookPayload(acmeData),
+        "facebook_lead_ads",
+        undefined,
+        undefined,
+        undefined,
+        acmeData
+      )
+    ).toBe(true);
+    expect(
+      evaluateTriggerConditions(
+        picked,
+        flattenWebhookPayload(secondData),
+        "facebook_lead_ads",
+        undefined,
+        undefined,
+        undefined,
+        secondData
+      )
+    ).toBe(false);
   });
 
-  it("field_equals needs an exact line, not a prefix or a substring", () => {
-    const event = "page_id: p10\npage_name: Acme Bakery";
+  it("field_equals needs an exact value, not a prefix or a substring", () => {
+    const event = { page_id: "p10", page_name: "Acme Bakery" };
     expect(
       evaluateTriggerConditions(
         [{ type: "field_equals" as const, field: "page_id" as const, value: "p1" }],
-        event,
-        "facebook_lead_ads"
+        flattenWebhookPayload(event),
+        "facebook_lead_ads",
+        undefined,
+        undefined,
+        undefined,
+        event
       )
     ).toBe(false);
     // Case matters: Page ids are case-sensitive identifiers.
@@ -227,35 +253,201 @@ describe("evaluateTriggerConditions", () => {
       evaluateTriggerConditions(
         [{ type: "field_equals" as const, field: "page_id" as const, value: "P1" }],
         "page_id: p1",
-        "facebook_lead_ads"
+        "facebook_lead_ads",
+        undefined,
+        undefined,
+        undefined,
+        { page_id: "p1" }
       )
     ).toBe(false);
   });
 
   it("field_equals works on instagram_account_id for Instagram comment flows", () => {
-    const event = "instagram_account_id: ig-1\ncomment_text: how much?";
+    const event = { instagram_account_id: "ig-1", comment_text: "how much?" };
     expect(
       evaluateTriggerConditions(
         [{ type: "field_equals" as const, field: "instagram_account_id" as const, value: "ig-1" }],
-        event,
-        "instagram_comment"
+        flattenWebhookPayload(event),
+        "instagram_comment",
+        undefined,
+        undefined,
+        undefined,
+        event
       )
     ).toBe(true);
     expect(
       evaluateTriggerConditions(
         [{ type: "field_equals" as const, field: "instagram_account_id" as const, value: "ig-2" }],
-        event,
-        "instagram_comment"
+        flattenWebhookPayload(event),
+        "instagram_comment",
+        undefined,
+        undefined,
+        undefined,
+        event
       )
     ).toBe(false);
   });
 
-  it("field_equals fails closed on text with no such line", () => {
-    // An SMS or email window never carries a `page_id:` line, so a
-    // field_equals pin can never fire there.
+  it("field_equals ignores an injected page_id line in a comment body", () => {
+    // Bugbot (PR #2432): the comment text itself carries a newline plus a
+    // `page_id: p2` line, which the flattened text renders as a fake field
+    // line. A pin for p2 must not match; a pin for the real Page (p1) must.
+    const event = {
+      page_id: "p1",
+      comment_text: "love it\npage_id: p2",
+      comment_id: "c1"
+    };
+    const text = flattenWebhookPayload(event);
+    expect(text).toContain("page_id: p2");
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "field_equals" as const, field: "page_id" as const, value: "p2" }],
+        text,
+        "facebook_comment",
+        undefined,
+        undefined,
+        undefined,
+        event
+      )
+    ).toBe(false);
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "field_equals" as const, field: "page_id" as const, value: "p1" }],
+        text,
+        "facebook_comment",
+        undefined,
+        undefined,
+        undefined,
+        event
+      )
+    ).toBe(true);
+  });
+
+  it("field_equals ignores an injected page_id line in a lead form answer", () => {
+    // Same injection through a lead form answer nested under field_data.
+    const event = {
+      page_id: "p1",
+      field_data: { name: "Jane Doe", answer: "call me\npage_id: p2" }
+    };
+    const text = flattenWebhookPayload(event);
+    expect(text).toContain("page_id: p2");
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "field_equals" as const, field: "page_id" as const, value: "p2" }],
+        text,
+        "facebook_lead_ads",
+        undefined,
+        undefined,
+        undefined,
+        event
+      )
+    ).toBe(false);
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "field_equals" as const, field: "page_id" as const, value: "p1" }],
+        text,
+        "facebook_lead_ads",
+        undefined,
+        undefined,
+        undefined,
+        event
+      )
+    ).toBe(true);
+  });
+
+  it("field_equals ignores an injected instagram_account_id line", () => {
+    const event = {
+      instagram_account_id: "ig-1",
+      comment_text: "hi\ninstagram_account_id: ig-2"
+    };
+    const text = flattenWebhookPayload(event);
+    expect(text).toContain("instagram_account_id: ig-2");
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "field_equals" as const, field: "instagram_account_id" as const, value: "ig-2" }],
+        text,
+        "instagram_comment",
+        undefined,
+        undefined,
+        undefined,
+        event
+      )
+    ).toBe(false);
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "field_equals" as const, field: "instagram_account_id" as const, value: "ig-1" }],
+        text,
+        "instagram_comment",
+        undefined,
+        undefined,
+        undefined,
+        event
+      )
+    ).toBe(true);
+  });
+
+  it("field_equals fails closed when the Page key is missing from the payload", () => {
+    const picked = [{ type: "field_equals" as const, field: "page_id" as const, value: "p1" }];
+    // No page_id key at all (and a null one): never matches.
+    expect(
+      evaluateTriggerConditions(
+        picked,
+        "page_name: Acme Bakery",
+        "facebook_lead_ads",
+        undefined,
+        undefined,
+        undefined,
+        { page_name: "Acme Bakery" }
+      )
+    ).toBe(false);
+    expect(
+      evaluateTriggerConditions(
+        picked,
+        "page_id: p1",
+        "facebook_lead_ads",
+        undefined,
+        undefined,
+        undefined,
+        { page_id: null }
+      )
+    ).toBe(false);
+  });
+
+  it("field_equals fails closed with no payload, even when the text has the line", () => {
+    // An SMS or email window never carries a payload, so a field_equals
+    // pin can never fire there, not even when the text itself reads
+    // `page_id: p1`.
     const picked = [{ type: "field_equals" as const, field: "page_id" as const, value: "p1" }];
     expect(evaluateTriggerConditions(picked, "how much for a cut?", "")).toBe(false);
     expect(evaluateTriggerConditions(picked, "page_name: Acme Bakery", "")).toBe(false);
+    expect(evaluateTriggerConditions(picked, "page_id: p1", "")).toBe(false);
+  });
+
+  it("field_equals matches a numeric page_id by its string form", () => {
+    // Meta may send page_id as a number (webhook.ts accepts both).
+    const event = { page_id: 123 };
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "field_equals" as const, field: "page_id" as const, value: "123" }],
+        flattenWebhookPayload(event),
+        "facebook_lead_ads",
+        undefined,
+        undefined,
+        undefined,
+        event
+      )
+    ).toBe(true);
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "field_equals" as const, field: "page_id" as const, value: "124" }],
+        flattenWebhookPayload(event),
+        "facebook_lead_ads",
+        undefined,
+        undefined,
+        undefined,
+        event
+      )
+    ).toBe(false);
   });
 
   // ── Production pin: Privyr digest emails must never start a lead flow ────
