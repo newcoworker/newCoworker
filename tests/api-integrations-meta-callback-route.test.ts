@@ -92,6 +92,22 @@ describe("GET /api/integrations/meta/callback", () => {
     vi.mocked(getMetaPageClaim).mockResolvedValue(null as never);
     vi.mocked(savePendingMetaConnection).mockResolvedValue({ id: "mc-1" } as never);
     vi.mocked(insertPendingMetaConnection).mockResolvedValue({ id: "mc-2" } as never);
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 1,
+      liveCount: 1,
+      rows: [
+        {
+          id: CONN,
+          status: "active",
+          is_active: true,
+          page_id: "page-9",
+          created_at: "2026-12-01T00:00:00Z"
+        }
+      ]
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(true);
   });
 
   it("inserts a fresh pending row for mode=add and never resets the first row", async () => {

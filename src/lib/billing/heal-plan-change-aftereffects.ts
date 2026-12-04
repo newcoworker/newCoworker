@@ -52,7 +52,7 @@ export type HealPlanChangeDeps = {
   listOnline: () => Promise<OnlineBusinessVpsPointer[]>;
   getSubscription: (businessId: string) => Promise<SubscriptionRow | null>;
   updateTier: typeof updateBusinessEntitlementTier;
-  pauseExtraMeta: (businessId: string) => Promise<{ pausedIds: string[] }>;
+  pauseExtraMeta: (businessId: string) => Promise<{ pausedIds: string[]; failedIds: string[] }>;
   countAssigned: (businessId: string) => Promise<number>;
   getInventoryByVmId: (vmId: number) => Promise<VpsInventoryRow | null>;
   claimSpecific: typeof claimSpecificAvailableVps;
@@ -123,26 +123,37 @@ export async function healPlanChangeAftereffects(
         if (
           sub &&
           sub.status === "active" &&
-          (sub.tier === "starter" || sub.tier === "standard" || sub.tier === "enterprise") &&
-          sub.tier !== biz.tier
+          (sub.tier === "starter" || sub.tier === "standard" || sub.tier === "enterprise")
         ) {
-          await resolved.updateTier(biz.id, sub.tier);
-          actions.push({
-            businessId: biz.id,
-            action: "tier_synced",
-            detail: `${biz.tier} -> ${sub.tier}`
-          });
-          logger.info("heal-plan-change: synced businesses.tier from live subscription", {
-            businessId: biz.id,
-            fromTier: biz.tier,
-            toTier: sub.tier
-          });
+          if (sub.tier !== biz.tier) {
+            await resolved.updateTier(biz.id, sub.tier);
+            actions.push({
+              businessId: biz.id,
+              action: "tier_synced",
+              detail: `${biz.tier} -> ${sub.tier}`
+            });
+            logger.info("heal-plan-change: synced businesses.tier from live subscription", {
+              businessId: biz.id,
+              fromTier: biz.tier,
+              toTier: sub.tier
+            });
+          }
           // A sync onto a non-enterprise tier pauses the extra Facebook
-          // Pages instead of deleting them. A pause failure must not stop
-          // the assignment heal that follows.
+          // Pages instead of deleting them. This runs whenever the live
+          // subscription is active and not enterprise, including when
+          // businesses.tier already matches: a pause that failed on an
+          // earlier tick must be retried, and the helper is a no-op when
+          // at most one Page is live. A pause failure must not stop the
+          // assignment heal that follows.
           if (sub.tier !== "enterprise") {
             try {
-              await resolved.pauseExtraMeta(biz.id);
+              const pauseResult = await resolved.pauseExtraMeta(biz.id);
+              if (pauseResult.failedIds.length > 0) {
+                logger.error("heal-plan-change: meta downgrade pause failed (continuing)", {
+                  businessId: biz.id,
+                  failedIds: pauseResult.failedIds
+                });
+              }
             } catch (err) {
               logger.error("heal-plan-change: meta downgrade pause failed (continuing)", {
                 businessId: biz.id,

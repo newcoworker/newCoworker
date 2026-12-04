@@ -285,7 +285,7 @@ describe("pauseExtraMetaConnectionsOnDowngrade", () => {
     ];
     const { db, chains } = makePauseDb({ data: rows, error: null });
     const result = await pauseExtraMetaConnectionsOnDowngrade(BIZ, db);
-    expect(result).toEqual({ pausedIds: ["mid", "new"] });
+    expect(result).toEqual({ pausedIds: ["mid", "new"], failedIds: [] });
     // One read chain + two update chains.
     expect(chains).toHaveLength(2);
     expect(chains[0].update).toHaveBeenCalledWith(
@@ -305,21 +305,21 @@ describe("pauseExtraMetaConnectionsOnDowngrade", () => {
       error: null
     });
     const result = await pauseExtraMetaConnectionsOnDowngrade(BIZ, db);
-    expect(result).toEqual({ pausedIds: [] });
+    expect(result).toEqual({ pausedIds: [], failedIds: [] });
     expect(chains).toHaveLength(0);
   });
 
   it("makes no writes when nothing is live", async () => {
     const { db, chains } = makePauseDb({ data: [], error: null });
     const result = await pauseExtraMetaConnectionsOnDowngrade(BIZ, db);
-    expect(result).toEqual({ pausedIds: [] });
+    expect(result).toEqual({ pausedIds: [], failedIds: [] });
     expect(chains).toHaveLength(0);
   });
 
   it("treats a null read as no rows", async () => {
     const { db, chains } = makePauseDb({ data: null, error: null });
     const result = await pauseExtraMetaConnectionsOnDowngrade(BIZ, db);
-    expect(result).toEqual({ pausedIds: [] });
+    expect(result).toEqual({ pausedIds: [], failedIds: [] });
     expect(chains).toHaveLength(0);
   });
 
@@ -340,26 +340,27 @@ describe("pauseExtraMetaConnectionsOnDowngrade", () => {
     expect(chains[1].eq).toHaveBeenCalledWith("id", "c");
   });
 
-  it("throws when the read fails and when an update fails", async () => {
+  it("throws when the read fails", async () => {
     const { db } = makePauseDb({ data: null, error: { message: "read boom" } });
     await expect(pauseExtraMetaConnectionsOnDowngrade(BIZ, db)).rejects.toThrow(
       /read boom/
     );
+  });
 
+  it("reports a lone failed update instead of throwing", async () => {
     const rows = [row({ id: "a" }), row({ id: "b", page_id: "page-2" })];
-    const bad = makePauseDb(
+    const { db } = makePauseDb(
       { data: rows, error: null },
       { data: null, error: { message: "update boom" } }
     );
-    await expect(pauseExtraMetaConnectionsOnDowngrade(BIZ, bad.db)).rejects.toThrow(
-      /update boom/
-    );
+    const result = await pauseExtraMetaConnectionsOnDowngrade(BIZ, db);
+    expect(result).toEqual({ pausedIds: [], failedIds: ["b"] });
   });
 
   it("falls back to the service client when no client is passed", async () => {
     const readChain = chain({ data: [row({ id: "only" })], error: null });
     defaultClientSpy.mockReturnValue({ from: vi.fn(() => readChain) });
     const result = await pauseExtraMetaConnectionsOnDowngrade(BIZ);
-    expect(result).toEqual({ pausedIds: [] });
+    expect(result).toEqual({ pausedIds: [], failedIds: [] });
   });
 });

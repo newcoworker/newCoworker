@@ -860,7 +860,13 @@ export async function runChangePlanFromCheckout(
   // ever admits enterprise, without fighting the type.
   if (entitlementTierWritten && (tier as HardwareTier) !== "enterprise") {
     try {
-      await pauseExtraMetaConnectionsOnDowngrade(businessId);
+      const pauseResult = await pauseExtraMetaConnectionsOnDowngrade(businessId);
+      if (pauseResult.failedIds.length > 0) {
+        logger.error("changePlan: meta downgrade pause failed", {
+          businessId,
+          failedIds: pauseResult.failedIds
+        });
+      }
     } catch (err) {
       logger.error("changePlan: meta downgrade pause failed", {
         businessId,

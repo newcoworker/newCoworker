@@ -379,7 +379,7 @@ beforeEach(() => {
     id: "biz-1",
     tier: t
   }));
-  pauseExtraMetaConnectionsOnDowngradeMock.mockResolvedValue({ pausedIds: [] });
+  pauseExtraMetaConnectionsOnDowngradeMock.mockResolvedValue({ pausedIds: [], failedIds: [] });
   getVpsInventoryByVmIdMock.mockImplementation(async (vmId: number) =>
     assignedInventory(vmId, isoFromNow(TEN_DAYS_MS))
   );
@@ -3508,6 +3508,22 @@ describe("runChangePlanFromCheckout meta downgrade pause", () => {
     await runChangePlanFromCheckout(makeSession(), "evt_meta_pause_tier_fail");
     expect(updateBusinessEntitlementTierMock).toHaveBeenCalledWith("biz-1", "standard");
     expect(pauseExtraMetaConnectionsOnDowngradeMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the plan change when the Meta pause only partly fails", async () => {
+    // A mid-loop pause error leaves failedIds behind; the failure is
+    // logged and the paid tier change still stands, with heal retrying
+    // the pause on a later tick.
+    pauseExtraMetaConnectionsOnDowngradeMock.mockResolvedValueOnce({
+      pausedIds: ["mc-2"],
+      failedIds: ["mc-3"]
+    });
+    await runChangePlanFromCheckout(makeSession(), "evt_meta_pause_partial");
+    expect(updateBusinessEntitlementTierMock).toHaveBeenCalledWith("biz-1", "standard");
+    expect(pauseExtraMetaConnectionsOnDowngradeMock).toHaveBeenCalledWith("biz-1");
+    expect(createSubscriptionMock).toHaveBeenCalledWith(
+      expect.objectContaining({ business_id: "biz-1", tier: "standard" })
+    );
   });
 
   it("keeps the plan change when the Meta pause itself fails", async () => {

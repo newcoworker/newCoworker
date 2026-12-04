@@ -20,7 +20,8 @@ import {
 import { getMetaConnectionById } from "@/lib/db/meta-connections";
 import {
   MAX_META_CONNECTIONS_ENTERPRISE,
-  getMetaPageCapState
+  getMetaPageCapState,
+  metaUnpauseAllowed
 } from "@/lib/meta/tier-cap";
 
 export const dynamic = "force-dynamic";
@@ -81,11 +82,22 @@ export async function GET(request: NextRequest) {
     }
 
     if (connectionId) {
-      // Reconnect one named row (a paused or reauth row). No cap check:
-      // reconnecting an existing row takes no new slot.
+      // Reconnect one named row (a paused or reauth row). Reconnecting a
+      // paused extra would bring it live past the plan cap, the same as
+      // an unpause, so refuse before any redirect. Reconnecting the
+      // already-live row, or the only remaining Page when nothing else is
+      // live, still starts the Facebook login: changing a Page never
+      // consumes an extra slot.
       const row = await getMetaConnectionById(connectionId);
       if (!row || row.business_id !== businessId) {
         return errorResponse("NOT_FOUND", "No Meta connection");
+      }
+      const capState = await getMetaPageCapState(businessId);
+      if (!metaUnpauseAllowed(capState.tier, capState.rows, connectionId)) {
+        return errorResponse(
+          "VALIDATION_ERROR",
+          "Unpausing this Page would exceed this business's Facebook Page limit."
+        );
       }
       const loginUrl = buildMetaLoginUrl({
         redirectUri: metaCallbackUrl(request.nextUrl.origin),

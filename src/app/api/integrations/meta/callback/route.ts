@@ -28,6 +28,7 @@ import {
   insertPendingMetaConnection,
   savePendingMetaConnection
 } from "@/lib/db/meta-connections";
+import { getMetaPageCapState, metaUnpauseAllowed } from "@/lib/meta/tier-cap";
 import { logger } from "@/lib/logger";
 
 export const dynamic = "force-dynamic";
@@ -118,6 +119,19 @@ export async function GET(request: NextRequest) {
     const existing = oauthState.connectionId
       ? await getMetaConnectionById(oauthState.connectionId)
       : await getMetaConnection(businessId);
+
+    if (oauthState.connectionId) {
+      // A reconnect of a paused extra would bring it live past the plan
+      // cap, the same as an unpause. Refuse with the dashboard error
+      // banner before the reset, while the row is still paused, so the
+      // owner never lands on a pending pick they cannot finish.
+      const capState = await getMetaPageCapState(businessId);
+      if (!metaUnpauseAllowed(capState.tier, capState.rows, oauthState.connectionId)) {
+        return dashboardRedirect(request, {
+          error: "Unpausing this Page would exceed this business's Facebook Page limit."
+        });
+      }
+    }
 
     await savePendingMetaConnection({
       businessId,

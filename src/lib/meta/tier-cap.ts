@@ -113,12 +113,15 @@ export async function getMetaPageCapState(
 /**
  * Downgrade guard: pause every live Page after the oldest one. Never
  * deletes anything, leaves already-paused and pending rows alone, and
- * never auto-unpauses (this helper only pauses).
+ * never auto-unpauses (this helper only pauses). Every extra live row
+ * is attempted even when an earlier update fails; the failures come
+ * back in failedIds so the caller can log them and retry on a later
+ * tick. Only the initial read still throws (nothing to attempt).
  */
 export async function pauseExtraMetaConnectionsOnDowngrade(
   businessId: string,
   client?: SupabaseClient
-): Promise<{ pausedIds: string[] }> {
+): Promise<{ pausedIds: string[]; failedIds: string[] }> {
   const db = client ?? (await createSupabaseServiceClient());
   const { data, error } = await db
     .from("meta_connections")
@@ -129,8 +132,9 @@ export async function pauseExtraMetaConnectionsOnDowngrade(
   if (error) throw new Error(`pauseExtraMetaConnectionsOnDowngrade: ${error.message}`);
   const rows = (data ?? []) as MetaConnectionCapRow[];
   const live = rows.filter(isLive);
-  if (live.length <= 1) return { pausedIds: [] };
+  if (live.length <= 1) return { pausedIds: [], failedIds: [] };
   const pausedIds: string[] = [];
+  const failedIds: string[] = [];
   for (const row of live.slice(1)) {
     const { error: updateError } = await db
       .from("meta_connections")
@@ -138,9 +142,10 @@ export async function pauseExtraMetaConnectionsOnDowngrade(
       .eq("id", row.id)
       .select("id");
     if (updateError) {
-      throw new Error(`pauseExtraMetaConnectionsOnDowngrade: ${updateError.message}`);
+      failedIds.push(row.id);
+      continue;
     }
     pausedIds.push(row.id);
   }
-  return { pausedIds };
+  return { pausedIds, failedIds };
 }

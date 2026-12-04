@@ -423,7 +423,11 @@ describe("POST /api/integrations/meta (page pick)", () => {
     expect(activateMetaConnection).toHaveBeenCalled();
   });
 
-  it("skips the cap check entirely when re-picking on an already-connected row", async () => {
+  it("cap-checks a re-pick on an already-connected row and allows it when the live cap fits", async () => {
+    // Re-picking on a row that already holds a Page is a reconnect, not a
+    // new slot, so it is checked with the unpause allowance: the row is
+    // pending after the callback reset and nothing else is live, so it
+    // still fits under the cap.
     vi.mocked(getMetaConnection).mockResolvedValue({
       id: "mc-1",
       business_id: BIZ,
@@ -436,9 +440,11 @@ describe("POST /api/integrations/meta (page pick)", () => {
       id: "mc-1",
       business_id: BIZ
     } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(true);
     const res = await post({ businessId: BIZ, pageId: PAGE.id });
     expect(res.status).toBe(200);
-    expect(getMetaPageCapState).not.toHaveBeenCalled();
+    expect(getMetaPageCapState).toHaveBeenCalledWith(BIZ);
+    expect(metaUnpauseAllowed).toHaveBeenCalledWith("starter", [], "mc-1");
     expect(subscribePageToLeadgen).toHaveBeenCalledWith(PAGE.id, PAGE.accessToken);
   });
 

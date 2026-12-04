@@ -193,14 +193,26 @@ export async function POST(request: Request) {
     // Activating a pending add would flip it into a connected Page, taking
     // a slot under the tier cap. Refuse BEFORE listManagedPages/subscribe
     // so a refused pick never leaves a Meta-side subscription behind.
-    // Re-picking on a row that already holds a Page is a change, not a
-    // new slot, so it skips the check entirely.
+    // Re-picking on a row that already holds a Page is a reconnect: it
+    // takes a live slot, not a new connected slot, so it is checked with
+    // the unpause allowance instead. The row is pending after the
+    // callback reset, so the live count excludes it: re-picking the row
+    // that was live still fits, while a paused extra on a full plan is
+    // refused, the same as an unpause.
     if (connection.page_id == null) {
       const capState = await getMetaPageCapState(body.businessId);
       if (capState.connectedCount >= capState.cap) {
         return errorResponse(
           "VALIDATION_ERROR",
           `This business is already at its Facebook Page limit (${capState.cap} Page${capState.cap > 1 ? "s" : ""}). Disconnect a Page first, then pick this one.`
+        );
+      }
+    } else {
+      const capState = await getMetaPageCapState(body.businessId);
+      if (!metaUnpauseAllowed(capState.tier, capState.rows, connection.id)) {
+        return errorResponse(
+          "VALIDATION_ERROR",
+          "Unpausing this Page would exceed this business's Facebook Page limit."
         );
       }
     }
