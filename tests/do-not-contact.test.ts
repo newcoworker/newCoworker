@@ -6,11 +6,13 @@ import {
   DO_NOT_CONTACT_NEUTRAL_ACK,
   DO_NOT_CONTACT_STOPPABLE_STATUSES,
   DO_NOT_CONTACT_SYSTEM_INSTRUCTION,
+  INBOUND_INTENT_REVIEW_KIND,
   applyDoNotContact,
   clampForDoNotContact,
   clearDoNotContact,
   clipQuote,
   ensureStopIsDoNotContact,
+  insertInboundIntentNotice,
   isContactDoNotContact,
   isDialableE164,
   matchesExplicitStopRequest,
@@ -18,6 +20,7 @@ import {
   postDoNotContactReview,
   postDoNotContactReviewWithRetry,
   readDoNotContactFlag,
+  resolveInboundIntent,
   stopReplyText
 } from "../supabase/functions/_shared/do_not_contact";
 import {
@@ -629,6 +632,47 @@ describe("postDoNotContactReview and STOP", () => {
     );
   });
 
+  it("surfaces the intent verdicts instead of a generic clear (Daniel)", async () => {
+    // The review route settles the intent first: wants_human, not_now, and
+    // no_reply are decisions, not failures, and needs_review (terminal
+    // false) must never fall through to a local opt-out apply.
+    for (const [reason, terminal, expected] of [
+      ["wants_human", true, "wants_human"],
+      ["not_now", true, "not_now"],
+      ["no_reply", true, "no_reply"],
+      ["needs_review", false, "needs_review"]
+    ] as const) {
+      const fetchFn = vi.fn(async () =>
+        Response.json({ ok: true, data: { flagged: false, terminal, reason } })
+      );
+      await expect(
+        postDoNotContactReview({
+          platformBaseUrl: "https://app.example",
+          bearer: "s",
+          body,
+          fetchFn: fetchFn as unknown as typeof fetch
+        })
+      ).resolves.toBe(expected);
+    }
+  });
+
+  it("returns clear when the route settles a text without flagging it", async () => {
+    // A 200 with flagged false and terminal true is a real "not a stop"
+    // when the reason is not one of the intent verdicts: the contact was
+    // reviewed and cleared, so the caller must not apply locally.
+    const fetchFn = vi.fn(async () =>
+      Response.json({ ok: true, data: { flagged: false, terminal: true, reason: "not_a_match" } })
+    );
+    await expect(
+      postDoNotContactReview({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        body,
+        fetchFn: fetchFn as unknown as typeof fetch
+      })
+    ).resolves.toBe("clear");
+  });
+
   it("skips without a destination and fails when the route is down", async () => {
     await expect(
       postDoNotContactReview({ platformBaseUrl: "", bearer: "s", body })
@@ -866,6 +910,179 @@ describe("postDoNotContactReview and STOP", () => {
       })
     ).resolves.toBe("local_failed");
   });
+
+  it("returns not_a_stop when the route settles wants_human, and when the route is down on a human-preference text (Daniel)", async () => {
+    const wantsHuman = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        ok: true,
+        data: { flagged: false, terminal: true, reason: "wants_human" }
+      })
+    );
+    const db = client([]);
+    await expect(
+      ensureStopIsDoNotContact({
+        client: db,
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        fromE164: PHONE,
+        sourceId: "evt",
+        keyword:
+          "Good morning Amy yeah you can call anytime. I really don't care but I'm not gonna talk to AI. Call me as a real person or don't call me at all.",
+        fetchFn: wantsHuman
+      })
+    ).resolves.toBe("not_a_stop");
+    expect(db.calls).toHaveLength(0);
+
+    // The route is down and no verdict exists: a text that mentions a
+    // real person is never opted out on a regex hit alone.
+    const down = vi.fn(async () => {
+      throw new Error("down");
+    });
+    const db2 = client([]);
+    await expect(
+      ensureStopIsDoNotContact({
+        client: db2,
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        fromE164: PHONE,
+        sourceId: "evt",
+        keyword: "Call me as a real person or don't call me at all.",
+        fetchFn: down as unknown as typeof fetch
+      })
+    ).resolves.toBe("not_a_stop");
+    expect(db2.calls).toHaveLength(0);
+  });
+});
+
+describe("resolveInboundIntent", () => {
+  it("reads the decided action, so needs_review survives the route's intent mapping", async () => {
+    const fetchFn = vi.fn(async () =>
+      Response.json({
+        ok: true,
+        data: {
+          intent: "other",
+          action: "needs_review",
+          confidence: 0,
+          quote: "Call me as a real person",
+          source: "route"
+        }
+      })
+    );
+    await expect(
+      resolveInboundIntent({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        text: "Call me as a real person",
+        fetchFn: fetchFn as unknown as typeof fetch
+      })
+    ).resolves.toEqual({
+      intent: "needs_review",
+      confidence: 0,
+      quote: "Call me as a real person",
+      source: "route"
+    });
+    expect(fetchFn).toHaveBeenCalledWith(
+      "https://app.example/api/internal/inbound-intent",
+      expect.objectContaining({ method: "POST" })
+    );
+  });
+
+  it("returns null when the fetch itself throws", async () => {
+    const fetchFn = vi.fn(async () => {
+      throw new Error("network down");
+    });
+    await expect(
+      resolveInboundIntent({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        text: "Call me as a real person",
+        fetchFn: fetchFn as unknown as typeof fetch
+      })
+    ).resolves.toBeNull();
+  });
+
+  it("falls back to the intent field and returns null on a missing or nonsense verdict", async () => {
+    const optOut = vi.fn(async () =>
+      Response.json({
+        ok: true,
+        data: { intent: "opt_out", confidence: 1, quote: "Stop.", source: "fast_path" }
+      })
+    );
+    await expect(
+      resolveInboundIntent({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        text: "Stop.",
+        fetchFn: optOut as unknown as typeof fetch
+      })
+    ).resolves.toEqual({
+      intent: "opt_out",
+      confidence: 1,
+      quote: "Stop.",
+      source: "fast_path"
+    });
+
+    await expect(
+      resolveInboundIntent({ platformBaseUrl: "", bearer: "s", businessId: BIZ, text: "hi" })
+    ).resolves.toBeNull();
+    await expect(
+      resolveInboundIntent({
+        platformBaseUrl: "https://app.example",
+        bearer: "",
+        businessId: BIZ,
+        text: "hi"
+      })
+    ).resolves.toBeNull();
+    const notOk = vi.fn(async () => ({ ok: false, json: async () => ({}) }));
+    await expect(
+      resolveInboundIntent({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        text: "hi",
+        fetchFn: notOk as unknown as typeof fetch
+      })
+    ).resolves.toBeNull();
+    const bogus = vi.fn(async () =>
+      Response.json({ ok: true, data: { intent: "bogus", action: "bogus" } })
+    );
+    await expect(
+      resolveInboundIntent({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        text: "hi",
+        fetchFn: bogus as unknown as typeof fetch
+      })
+    ).resolves.toBeNull();
+  });
+
+  it("writes the intent review dashboard row without saying the contact opted out", async () => {
+    const db = client([ok([])]);
+    await insertInboundIntentNotice({
+      client: db,
+      businessId: BIZ,
+      phoneE164: PHONE,
+      contactName: "Daniel P Milton",
+      quote: "Call me as a real person",
+      summary: "Daniel P Milton wants to talk to a real person, not the AI: 'Call me as a real person'",
+      intent: "wants_human",
+      sourceId: "evt-1"
+    });
+    const notice = db.calls.find((c) => c.table === "notifications");
+    expect(notice?.op).toBe("insert");
+    expect(notice?.payload).toMatchObject({
+      business_id: BIZ,
+      kind: INBOUND_INTENT_REVIEW_KIND,
+      summary: expect.stringContaining("wants to talk to a real person")
+    });
+    expect(JSON.stringify(notice?.payload)).not.toContain("asked not to be contacted");
+  });
 });
 
 describe("matchesExplicitStopRequest", () => {
@@ -907,7 +1124,10 @@ describe("matchesExplicitStopRequest", () => {
     expect(matchesExplicitStopRequest("take me off tomorrow's 6am class")).toBe(false);
     expect(matchesExplicitStopRequest("remove me from the Thursday session")).toBe(false);
     expect(matchesExplicitStopRequest("please stop the reminders for the 3pm class")).toBe(false);
-    expect(matchesExplicitStopRequest("please stop")).toBe(false);
+    // Dec 4 brief: a bare "please stop" with nothing after it is an opt
+    // out through the shared fast path (Hannah / Margarita), while the
+    // same words with an object above still go to the classifier.
+    expect(matchesExplicitStopRequest("please stop")).toBe(true);
     expect(matchesExplicitStopRequest("stop sending")).toBe(false);
     expect(matchesExplicitStopRequest("stop sending me texts")).toBe(true);
   });
