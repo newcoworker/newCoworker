@@ -3,9 +3,13 @@
  * Ads connection (mirrors /api/integrations/calendly).
  *
  *   GET    ?businessId=…[&connectionId=…] → connection state (masked) +
- *                               the Page picker options while the
+ *                               the Page picker options while the named
  *                               connection is pending, plus a `connections`
- *                               array (all public rows) for the UI
+ *                               array (all public rows) for the UI. A GET
+ *                               without connectionId never lists Pages: the
+ *                               card's mount refresh must not wait on
+ *                               Facebook, and each pending row loads its own
+ *                               options with its connectionId.
  *   POST   {businessId, pageId[, connectionId]} → finish setup: store the
  *                               page token, subscribe the Page to leadgen,
  *                               activate
@@ -14,6 +18,8 @@
  *                               Conversions API dataset
  *   PATCH  {businessId, dmAutoReply[, connectionId]} → AI replies to
  *                               Messenger and Instagram DMs
+ *   PATCH  {businessId, label[, connectionId]} → owner-facing label for
+ *                               one Page (blank stores null)
  *   DELETE {businessId[, connectionId]} → best-effort unsubscribe, then
  *                               remove
  *
@@ -42,7 +48,9 @@ import {
   setMetaConnectionDataset,
   setMetaConnectionDatasetById,
   setMetaConnectionDmAutoReply,
-  setMetaConnectionDmAutoReplyById
+  setMetaConnectionDmAutoReplyById,
+  setMetaConnectionLabel,
+  setMetaConnectionLabelById
 } from "@/lib/db/meta-connections";
 import {
   getLinkedInstagramAccount,
@@ -65,9 +73,10 @@ const selectPageSchema = z.object({
 
 /**
  * Exactly one of `isActive` (soft-disable/re-enable), `datasetId` (the
- * owner-entered Conversions API dataset, "" clearing it), or `dmAutoReply`
- * (AI replies to Messenger and Instagram DMs) per call, so a single PATCH
- * can never half-apply two unrelated intents.
+ * owner-entered Conversions API dataset, "" clearing it), `dmAutoReply`
+ * (AI replies to Messenger and Instagram DMs), or `label` (the
+ * owner-facing label for one Page, "" clearing it) per call, so a single
+ * PATCH can never half-apply two unrelated intents.
  */
 const patchSchema = z
   .object({
@@ -77,12 +86,16 @@ const patchSchema = z
     // rather than storing a value every upload would 400 on.
     datasetId: z.union([z.string().regex(/^\d{1,32}$/), z.literal("")]).optional(),
     dmAutoReply: z.boolean().optional(),
+    // Owner-facing label for one Page; blank stores null (see the setter).
+    label: z.string().max(64).optional(),
     connectionId: connectionIdSchema
   })
   .refine((b) => {
-    const intents = [b.isActive, b.datasetId, b.dmAutoReply].filter((v) => v !== undefined);
+    const intents = [b.isActive, b.datasetId, b.dmAutoReply, b.label].filter(
+      (v) => v !== undefined
+    );
     return intents.length === 1;
-  }, "Provide exactly one of isActive, datasetId, or dmAutoReply");
+  }, "Provide exactly one of isActive, datasetId, dmAutoReply, or label");
 
 async function authorize(businessId: string) {
   const user = await getAuthUser();
@@ -145,9 +158,12 @@ export async function GET(request: Request) {
     const connections = await listPublicMetaConnections(parsed.data);
 
     // While pending, surface the Page options (ids + names only, the page
-    // tokens stay server-side until one is chosen).
+    // tokens stay server-side until one is chosen). Only for a named
+    // connection: a list GET without connectionId has no row to offer
+    // Pages for, and waiting on Facebook there would stall the card's
+    // mount refresh behind a call whose Pages it never uses.
     let pages: Array<{ id: string; name: string }> = [];
-    if (connection?.status === "pending") {
+    if (connectionId && connection?.status === "pending") {
       const decrypted = await resolveDecryptedConnection(parsed.data, connectionId);
       if (decrypted?.userToken) {
         try {
@@ -338,6 +354,13 @@ export async function PATCH(request: Request) {
       const row = body.connectionId
         ? await setMetaConnectionDmAutoReplyById(body.connectionId, body.dmAutoReply)
         : await setMetaConnectionDmAutoReply(body.businessId, body.dmAutoReply);
+      return successResponse(row);
+    }
+
+    if (body.label !== undefined) {
+      const row = body.connectionId
+        ? await setMetaConnectionLabelById(body.connectionId, body.label)
+        : await setMetaConnectionLabel(body.businessId, body.label);
       return successResponse(row);
     }
 

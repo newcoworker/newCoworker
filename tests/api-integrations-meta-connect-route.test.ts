@@ -52,6 +52,24 @@ function get(query: string) {
   );
 }
 
+/** A document navigation: a link click sends text/html. */
+function getNav(query: string) {
+  return GET(
+    new NextRequest(`http://localhost/api/integrations/meta/connect${query}`, {
+      headers: { accept: "text/html,application/xhtml+xml" }
+    })
+  );
+}
+
+/** A fetch from the card: it asks for JSON and handles both outcomes. */
+function getJson(query: string) {
+  return GET(
+    new NextRequest(`http://localhost/api/integrations/meta/connect${query}`, {
+      headers: { accept: "application/json" }
+    })
+  );
+}
+
 /** Decode the mocked OAuth state out of the redirect location. */
 function stateFrom(res: Response): Record<string, unknown> {
   const location = res.headers.get("location") ?? "";
@@ -222,6 +240,69 @@ describe("GET /api/integrations/meta/connect", () => {
     const json = (await res.json()) as { error: { message: string } };
     expect(json.error.message).toMatch(/exceed this business's Facebook Page limit/);
     expect(buildMetaLoginUrl).not.toHaveBeenCalled();
+  });
+
+  it("redirects a document navigation for a refused reconnect back to the integrations page with the refusal", async () => {
+    // The Reconnect link is a document navigation: a JSON error would
+    // leave the integrations page, so the refusal rides back as ?error=.
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 3,
+      liveCount: 1,
+      rows: [
+        {
+          id: "live-row",
+          status: "active",
+          is_active: true,
+          page_id: "page-1",
+          created_at: "2026-12-01T00:00:00Z"
+        },
+        {
+          id: CONN,
+          status: "active",
+          is_active: false,
+          page_id: "page-2",
+          created_at: "2026-12-02T00:00:00Z"
+        }
+      ]
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(false);
+    const res = await getNav(`?businessId=${BIZ}&connectionId=${CONN}`);
+    expect(res.status).toBe(307);
+    const url = new URL(res.headers.get("location") ?? "");
+    expect(url.pathname).toBe("/dashboard/integrations/meta");
+    expect(url.searchParams.get("error")).toMatch(
+      /exceed this business's Facebook Page limit/
+    );
+    expect(buildMetaLoginUrl).not.toHaveBeenCalled();
+  });
+
+  it("redirects a document navigation for a refused mode=add back to the integrations page with the refusal", async () => {
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 1,
+      liveCount: 1,
+      rows: []
+    } as never);
+    const res = await getNav(`?businessId=${BIZ}&mode=add`);
+    expect(res.status).toBe(307);
+    const url = new URL(res.headers.get("location") ?? "");
+    expect(url.pathname).toBe("/dashboard/integrations/meta");
+    expect(url.searchParams.get("error")).toMatch(/Enterprise plan/);
+    expect(buildMetaLoginUrl).not.toHaveBeenCalled();
+  });
+
+  it("answers a JSON client with the login URL instead of a redirect", async () => {
+    // The card fetches the connect URL and navigates itself, so it needs
+    // the Facebook URL in JSON; a redirect would be followed blindly.
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(true);
+    const res = await getJson(`?businessId=${BIZ}&connectionId=${CONN}`);
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { data: { loginUrl: string } };
+    expect(json.data.loginUrl).toContain("facebook.com/dialog/oauth");
+    expect(createMetaOAuthState).toHaveBeenCalledWith(BIZ, { connectionId: CONN });
   });
 
   it("redirects a reconnect of the already-live row", async () => {

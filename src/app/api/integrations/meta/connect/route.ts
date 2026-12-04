@@ -7,11 +7,18 @@
  * dialog with an HMAC-signed `state` that binds the callback to this
  * business. The registered redirect URI is /api/integrations/meta/callback
  * on the app's public origin.
+ *
+ * A document navigation (a link click, Accept: text/html) cannot show a
+ * JSON error, so a refusal redirects back to the Meta integrations page,
+ * where the ?error= banner already renders it. A JSON client (the card's
+ * fetch, Accept: application/json) gets the refusal as JSON so it can
+ * show it in the card banner without leaving the page, and gets the
+ * Facebook login URL as JSON on success so it can navigate itself.
  */
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
-import { errorResponse, handleRouteError } from "@/lib/api-response";
+import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import {
   buildMetaLoginUrl,
   createMetaOAuthState,
@@ -31,6 +38,33 @@ const connectQuerySchema = z.object({
   mode: z.enum(["add"]).optional(),
   connectionId: z.string().uuid().optional()
 });
+
+function wantsJson(request: NextRequest): boolean {
+  return (request.headers.get("accept") ?? "").includes("application/json");
+}
+
+function isDocumentNavigation(request: NextRequest): boolean {
+  const accept = request.headers.get("accept") ?? "";
+  return !accept.includes("application/json") && accept.includes("text/html");
+}
+
+/** A cap/tier refusal, answered the way this caller can show it. */
+function refuse(request: NextRequest, message: string) {
+  if (isDocumentNavigation(request)) {
+    const url = new URL("/dashboard/integrations/meta", request.nextUrl.origin);
+    url.searchParams.set("error", message);
+    return NextResponse.redirect(url);
+  }
+  return errorResponse("VALIDATION_ERROR", message);
+}
+
+/** Hand the Facebook login URL over, as a redirect or as JSON. */
+function startLogin(request: NextRequest, loginUrl: string) {
+  if (wantsJson(request)) {
+    return successResponse({ loginUrl });
+  }
+  return NextResponse.redirect(loginUrl);
+}
 
 export async function GET(request: NextRequest) {
   try {
@@ -63,14 +97,14 @@ export async function GET(request: NextRequest) {
       // for a login that cannot produce a usable connection.
       const capState = await getMetaPageCapState(businessId);
       if (capState.tier !== "enterprise") {
-        return errorResponse(
-          "VALIDATION_ERROR",
+        return refuse(
+          request,
           "Adding another Facebook Page needs the Enterprise plan."
         );
       }
       if (capState.connectedCount >= MAX_META_CONNECTIONS_ENTERPRISE) {
-        return errorResponse(
-          "VALIDATION_ERROR",
+        return refuse(
+          request,
           "This business already has 10 connected Facebook Pages."
         );
       }
@@ -78,7 +112,7 @@ export async function GET(request: NextRequest) {
         redirectUri: metaCallbackUrl(request.nextUrl.origin),
         state: createMetaOAuthState(businessId, { mode: "add" })
       });
-      return NextResponse.redirect(loginUrl);
+      return startLogin(request, loginUrl);
     }
 
     if (connectionId) {
@@ -94,8 +128,8 @@ export async function GET(request: NextRequest) {
       }
       const capState = await getMetaPageCapState(businessId);
       if (!metaUnpauseAllowed(capState.tier, capState.rows, connectionId)) {
-        return errorResponse(
-          "VALIDATION_ERROR",
+        return refuse(
+          request,
           "Unpausing this Page would exceed this business's Facebook Page limit."
         );
       }
@@ -103,7 +137,7 @@ export async function GET(request: NextRequest) {
         redirectUri: metaCallbackUrl(request.nextUrl.origin),
         state: createMetaOAuthState(businessId, { connectionId })
       });
-      return NextResponse.redirect(loginUrl);
+      return startLogin(request, loginUrl);
     }
 
     // A bare connect resets the business's first row. If that row is a
@@ -120,8 +154,8 @@ export async function GET(request: NextRequest) {
       firstRow &&
       !metaUnpauseAllowed(capState.tier, capState.rows, firstRow.id)
     ) {
-      return errorResponse(
-        "VALIDATION_ERROR",
+      return refuse(
+        request,
         "Unpausing this Page would exceed this business's Facebook Page limit."
       );
     }
@@ -130,7 +164,7 @@ export async function GET(request: NextRequest) {
       redirectUri: metaCallbackUrl(request.nextUrl.origin),
       state: createMetaOAuthState(businessId)
     });
-    return NextResponse.redirect(loginUrl);
+    return startLogin(request, loginUrl);
   } catch (err) {
     return handleRouteError(err);
   }
