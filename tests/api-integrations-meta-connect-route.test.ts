@@ -31,14 +31,15 @@ vi.mock("@/lib/db/meta-connections", () => ({
 
 vi.mock("@/lib/meta/tier-cap", () => ({
   MAX_META_CONNECTIONS_ENTERPRISE: 10,
-  getMetaPageCapState: vi.fn()
+  getMetaPageCapState: vi.fn(),
+  metaUnpauseAllowed: vi.fn()
 }));
 
 import { GET } from "@/app/api/integrations/meta/connect/route";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { getMetaConnectionById } from "@/lib/db/meta-connections";
 import { buildMetaLoginUrl, createMetaOAuthState } from "@/lib/meta/client";
-import { getMetaPageCapState } from "@/lib/meta/tier-cap";
+import { getMetaPageCapState, metaUnpauseAllowed } from "@/lib/meta/tier-cap";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const CONN = "aaaaaaaa-1111-4111-8111-111111111111";
@@ -170,12 +171,84 @@ describe("GET /api/integrations/meta/connect", () => {
   });
 
   it("redirects with a state carrying the connectionId for a reconnect", async () => {
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(true);
     const res = await get(`?businessId=${BIZ}&connectionId=${CONN}`);
     expect(res.status).toBe(307);
     expect(getMetaConnectionById).toHaveBeenCalledWith(CONN);
-    expect(getMetaPageCapState).not.toHaveBeenCalled();
+    expect(getMetaPageCapState).toHaveBeenCalledWith(BIZ);
     expect(createMetaOAuthState).toHaveBeenCalledWith(BIZ, { connectionId: CONN });
     expect(stateFrom(res).connectionId).toBe(CONN);
+  });
+
+  it("refuses a reconnect of a paused extra on standard when one Page is already live", async () => {
+    // A Standard business downgraded from Enterprise has one live Page
+    // plus paused extras. Reconnecting a paused extra would bring it
+    // live past the cap, the same as an unpause, so it is refused before
+    // any redirect to Facebook.
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 3,
+      liveCount: 1,
+      rows: [
+        {
+          id: "live-row",
+          status: "active",
+          is_active: true,
+          page_id: "page-1",
+          created_at: "2026-12-01T00:00:00Z"
+        },
+        {
+          id: CONN,
+          status: "active",
+          is_active: false,
+          page_id: "page-2",
+          created_at: "2026-12-02T00:00:00Z"
+        },
+        {
+          id: "other-paused",
+          status: "active",
+          is_active: false,
+          page_id: "page-3",
+          created_at: "2026-12-03T00:00:00Z"
+        }
+      ]
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(false);
+    const res = await get(`?businessId=${BIZ}&connectionId=${CONN}`);
+    expect(res.status).toBe(400);
+    const json = (await res.json()) as { error: { message: string } };
+    expect(json.error.message).toMatch(/exceed this business's Facebook Page limit/);
+    expect(buildMetaLoginUrl).not.toHaveBeenCalled();
+  });
+
+  it("redirects a reconnect of the already-live row", async () => {
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(true);
+    const res = await get(`?businessId=${BIZ}&connectionId=${CONN}`);
+    expect(res.status).toBe(307);
+    expect(createMetaOAuthState).toHaveBeenCalledWith(BIZ, { connectionId: CONN });
+  });
+
+  it("redirects a reconnect of the only remaining Page when nothing else is live", async () => {
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 1,
+      liveCount: 0,
+      rows: [
+        {
+          id: CONN,
+          status: "active",
+          is_active: false,
+          page_id: "page-2",
+          created_at: "2026-12-02T00:00:00Z"
+        }
+      ]
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(true);
+    const res = await get(`?businessId=${BIZ}&connectionId=${CONN}`);
+    expect(res.status).toBe(307);
+    expect(buildMetaLoginUrl).toHaveBeenCalled();
   });
 
   it("requires authentication and a valid businessId", async () => {

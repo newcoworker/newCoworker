@@ -282,6 +282,33 @@ describe("healPlanChangeAftereffects", () => {
     expect(result.actions.map((a) => a.action)).toEqual(["tier_synced"]);
   });
 
+  it("retries the Meta pause when the tier already matches the live subscription", async () => {
+    // A failed downgrade pause on an earlier tick left two extras live
+    // while businesses.tier already reads standard. Heal must run the
+    // pause again even though no tier sync is needed.
+    const pauseExtraMeta = vi
+      .fn()
+      .mockResolvedValue({ pausedIds: ["mc-2", "mc-3"], failedIds: [] });
+    const updateTier = vi.fn();
+    const result = await healPlanChangeAftereffects({
+      pauseExtraMeta,
+      listOnline: async () => [
+        { id: "biz-std", tier: "standard", hostinger_vps_id: "1" }
+      ],
+      getSubscription: async () => ({ status: "active", tier: "standard" } as never),
+      updateTier,
+      countAssigned: async () => 1,
+      getInventoryByVmId: async () => assignedRow(1, "biz-std"),
+      claimSpecific: vi.fn(),
+      startVirtualMachine: vi.fn(),
+      waitHeartbeat: vi.fn()
+    });
+    expect(updateTier).not.toHaveBeenCalled();
+    expect(pauseExtraMeta).toHaveBeenCalledWith("biz-std");
+    expect(pauseExtraMeta).toHaveBeenCalledTimes(1);
+    expect(result.actions).toEqual([]);
+  });
+
   it("does not pause Meta Pages when the synced tier is enterprise", async () => {
     const pauseExtraMeta = vi.fn().mockResolvedValue({ pausedIds: [] });
     await healPlanChangeAftereffects({

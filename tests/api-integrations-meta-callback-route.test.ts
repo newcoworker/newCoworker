@@ -36,6 +36,11 @@ vi.mock("@/lib/db/meta-connections", () => ({
   }
 }));
 
+vi.mock("@/lib/meta/tier-cap", () => ({
+  getMetaPageCapState: vi.fn(),
+  metaUnpauseAllowed: vi.fn()
+}));
+
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
 }));
@@ -57,6 +62,7 @@ import {
   insertPendingMetaConnection,
   savePendingMetaConnection
 } from "@/lib/db/meta-connections";
+import { getMetaPageCapState, metaUnpauseAllowed } from "@/lib/meta/tier-cap";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const CONN = "aaaaaaaa-1111-4111-8111-111111111111";
@@ -165,6 +171,84 @@ describe("GET /api/integrations/meta/callback", () => {
     // while no other row claims it.
     expect(getMetaPageClaim).toHaveBeenCalledWith("page-9");
     expect(unsubscribePage).toHaveBeenCalledWith("page-9", "page-tok");
+  });
+
+  it("refuses a reconnect of a paused extra on standard before saving the pending row", async () => {
+    // A Standard business with one live Page reconnecting a paused extra
+    // would bring it live past the cap. The callback refuses with the
+    // dashboard error banner before savePendingMetaConnection, while the
+    // row is still paused.
+    vi.mocked(verifyMetaOAuthState).mockReturnValue({
+      businessId: BIZ,
+      connectionId: CONN
+    } as never);
+    vi.mocked(getMetaConnectionById).mockResolvedValue({
+      id: CONN,
+      business_id: BIZ,
+      page_id: "page-2",
+      pageToken: "page-tok"
+    } as never);
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 3,
+      liveCount: 1,
+      rows: [
+        {
+          id: "live-row",
+          status: "active",
+          is_active: true,
+          page_id: "page-1",
+          created_at: "2026-12-01T00:00:00Z"
+        },
+        {
+          id: CONN,
+          status: "active",
+          is_active: false,
+          page_id: "page-2",
+          created_at: "2026-12-02T00:00:00Z"
+        }
+      ]
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(false);
+    const res = await get(`?code=code-1&state=state-1`);
+    expect(res.status).toBe(307);
+    expect(queryOf(res).get("error")).toMatch(/exceed this business's Facebook Page limit/);
+    expect(savePendingMetaConnection).not.toHaveBeenCalled();
+    expect(unsubscribePage).not.toHaveBeenCalled();
+  });
+
+  it("lets a reconnect of the already-live row through at the callback", async () => {
+    vi.mocked(verifyMetaOAuthState).mockReturnValue({
+      businessId: BIZ,
+      connectionId: CONN
+    } as never);
+    vi.mocked(getMetaConnectionById).mockResolvedValue({
+      id: CONN,
+      business_id: BIZ,
+      page_id: "page-9",
+      pageToken: "page-tok"
+    } as never);
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 1,
+      liveCount: 1,
+      rows: [
+        {
+          id: CONN,
+          status: "active",
+          is_active: true,
+          page_id: "page-9",
+          created_at: "2026-12-01T00:00:00Z"
+        }
+      ]
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(true);
+    const res = await get(`?code=code-1&state=state-1`);
+    expect(res.status).toBe(307);
+    expect(queryOf(res).get("meta")).toBe("connected");
+    expect(savePendingMetaConnection).toHaveBeenCalled();
   });
 
   it("does not unsubscribe the named row's Page when another row claims it", async () => {

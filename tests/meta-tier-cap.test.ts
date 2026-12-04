@@ -254,12 +254,18 @@ describe("getMetaPageCapState", () => {
 });
 
 describe("pauseExtraMetaConnectionsOnDowngrade", () => {
-  function makePauseDb(readTerminal: unknown, updateTerminal?: unknown) {
+  function makePauseDb(readTerminal: unknown, updateTerminal?: unknown | unknown[]) {
     const chains: Chain[] = [];
     const readChain = chain(readTerminal);
+    const terminals = Array.isArray(updateTerminal)
+      ? updateTerminal
+      : [updateTerminal ?? { data: [{ id: "x" }], error: null }];
+    let nextUpdate = 0;
     const db = {
       from: vi.fn(() => {
-        const c = chain(updateTerminal ?? { data: [{ id: "x" }], error: null });
+        const terminal = terminals[Math.min(nextUpdate, terminals.length - 1)];
+        nextUpdate += 1;
+        const c = chain(terminal);
         chains.push(c);
         return c;
       })
@@ -315,6 +321,23 @@ describe("pauseExtraMetaConnectionsOnDowngrade", () => {
     const result = await pauseExtraMetaConnectionsOnDowngrade(BIZ, db);
     expect(result).toEqual({ pausedIds: [] });
     expect(chains).toHaveLength(0);
+  });
+
+  it("still pauses the remaining extras when a mid-loop update fails and reports the failures", async () => {
+    const rows = [
+      row({ id: "a" }),
+      row({ id: "b", page_id: "page-2" }),
+      row({ id: "c", page_id: "page-3" })
+    ];
+    const { db, chains } = makePauseDb({ data: rows, error: null }, [
+      { data: null, error: { message: "update boom" } },
+      { data: [{ id: "c" }], error: null }
+    ]);
+    const result = await pauseExtraMetaConnectionsOnDowngrade(BIZ, db);
+    expect(result).toEqual({ pausedIds: ["c"], failedIds: ["b"] });
+    expect(chains).toHaveLength(2);
+    expect(chains[0].eq).toHaveBeenCalledWith("id", "b");
+    expect(chains[1].eq).toHaveBeenCalledWith("id", "c");
   });
 
   it("throws when the read fails and when an update fails", async () => {

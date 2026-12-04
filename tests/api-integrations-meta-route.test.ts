@@ -442,6 +442,83 @@ describe("POST /api/integrations/meta (page pick)", () => {
     expect(subscribePageToLeadgen).toHaveBeenCalledWith(PAGE.id, PAGE.accessToken);
   });
 
+  it("refuses activating a paused extra on standard when one Page is already live", async () => {
+    // The row is pending after the callback reset, but it already holds
+    // a Page, so activating it would bring a paused extra live past the
+    // Standard cap. Refused before listManagedPages/subscribe, the same
+    // as an unpause.
+    vi.mocked(getMetaConnection).mockResolvedValue({
+      id: "mc-1",
+      business_id: BIZ,
+      status: "pending",
+      page_id: "page-2",
+      dataset_id: null,
+      userToken: "user-tok"
+    } as never);
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 3,
+      liveCount: 1,
+      rows: [
+        {
+          id: "other",
+          status: "active",
+          is_active: true,
+          page_id: "page-1",
+          created_at: "2026-12-01T00:00:00Z"
+        },
+        {
+          id: "mc-1",
+          status: "pending",
+          is_active: false,
+          page_id: "page-2",
+          created_at: "2026-12-02T00:00:00Z"
+        }
+      ]
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(false);
+    const res = await post({ businessId: BIZ, pageId: PAGE.id });
+    expect(res.status).toBe(400);
+    const json = (await res.json()) as { error: { message: string } };
+    expect(json.error.message).toMatch(/exceed this business's Facebook Page limit/);
+    expect(subscribePageToLeadgen).not.toHaveBeenCalled();
+    expect(activateMetaConnection).not.toHaveBeenCalled();
+  });
+
+  it("lets the row that was live re-pick its Page after a reconnect", async () => {
+    // The row is pending after the callback reset and holds its Page, but
+    // nothing else is live, so re-picking it still fits under the cap.
+    vi.mocked(getMetaConnection).mockResolvedValue({
+      id: "mc-1",
+      business_id: BIZ,
+      status: "pending",
+      page_id: "page-9",
+      dataset_id: null,
+      userToken: "user-tok"
+    } as never);
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 1,
+      liveCount: 0,
+      rows: [
+        {
+          id: "mc-1",
+          status: "pending",
+          is_active: false,
+          page_id: "page-9",
+          created_at: "2026-12-01T00:00:00Z"
+        }
+      ]
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(true);
+    const res = await post({ businessId: BIZ, pageId: PAGE.id });
+    expect(res.status).toBe(200);
+    expect(subscribePageToLeadgen).toHaveBeenCalledWith(PAGE.id, PAGE.accessToken);
+    expect(activateMetaConnection).toHaveBeenCalled();
+  });
+
   it("refuses without naming the business that holds the Page", async () => {
     // uq_meta_connections_page is GLOBAL: the holder can be an unrelated
     // customer who merely shares a Facebook Page admin with this caller.
