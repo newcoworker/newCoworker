@@ -240,19 +240,25 @@ const CONNECTING_LINE = /connecting\s+(you|now)\b/i;
 
 /**
  * Whether the gate was cleared by a recorded press: the press hit the key
- * the prompt asked for AND the same last caller turn also carries a
- * connecting line. A press alone is not enough (a provider OK on the press
- * is not proof the partner accepted), and a press of a different key still
- * flags even with a connecting line in the turn.
+ * the prompt asked for AND the same last caller turn carries a connecting
+ * line AFTER the accept prompt. A press alone is not enough (a provider OK
+ * on the press is not proof the partner accepted), and a press of a
+ * different key still flags even with a connecting line in the turn. The
+ * order matters: if the connecting line comes first and a later accept
+ * prompt is still the last thing the partner said, the flag stays, because
+ * the partner never connected us after asking. promptEnd is the end of the
+ * accept-prompt match (its defining verb), so a connecting line before
+ * that point does not clear the flag.
  */
 function gateClearedByPress(
   lastText: string,
   requestedKey: string,
-  acceptedPresses: readonly string[] | undefined
+  acceptedPresses: readonly string[] | undefined,
+  promptEnd: number
 ): boolean {
   if (!acceptedPresses || acceptedPresses.length === 0) return false;
   if (!acceptedPresses.includes(spokenKeyToDigit(requestedKey))) return false;
-  return CONNECTING_LINE.test(lastText);
+  return CONNECTING_LINE.test(lastText.slice(promptEnd));
 }
 
 /**
@@ -673,7 +679,15 @@ export function detectCallIntegrity(
   if (lastCaller) {
     const lastText = textOf(lastCaller);
     const keyMatch = ACCEPT_PROMPT.exec(lastText);
-    if (keyMatch !== null && !gateClearedByPress(lastText, keyMatch[1], opts.acceptedPresses)) {
+    if (
+      keyMatch !== null &&
+      !gateClearedByPress(
+        lastText,
+        keyMatch[1],
+        opts.acceptedPresses,
+        keyMatch.index + keyMatch[0].length
+      )
+    ) {
       findings.push({
         kind: "gate_never_cleared",
         detail:
