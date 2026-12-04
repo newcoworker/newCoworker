@@ -23,16 +23,20 @@ import {
 import { planStep } from "../supabase/functions/_shared/ai_flows/steps";
 import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
 
+const NO_REPLY_MESSAGE =
+  "BLACK FRIDAY: {{vars.lead_name}} never replied to any of the 3 texts.";
+
 const NO_REPLY_STEP = {
   id: "l4",
   type: "notify_owner",
-  message: "BLACK FRIDAY: {{vars.lead_name}} never replied to any of the 3 texts.",
+  message: NO_REPLY_MESSAGE,
   when: { var: "reply3", equals: "no_reply" }
 } as unknown as FlowStep;
 
 const NOW = Date.UTC(2026, 11, 4, 20, 0, 0); // Fri Dec 4 2026, 15:00 EST
 
 function entry(overrides: Partial<NotifyBatchEntry> = {}): NotifyBatchEntry {
+  const createdAtMs = overrides.createdAtMs ?? NOW - NOTIFY_BATCH_HOLD_MS - 60_000;
   return {
     id: "step-1",
     runId: "run-1",
@@ -45,8 +49,10 @@ function entry(overrides: Partial<NotifyBatchEntry> = {}): NotifyBatchEntry {
     prefix: "BLACK FRIDAY:",
     rest: "any of the 3 texts",
     message: "BLACK FRIDAY: Cynthia Brown never replied to any of the 3 texts.",
-    createdAtMs: NOW - NOTIFY_BATCH_HOLD_MS - 60_000,
-    ...overrides
+    result: { notified: "batched", batch: "no_reply" },
+    updatedAtIso: new Date(createdAtMs).toISOString(),
+    ...overrides,
+    createdAtMs
   };
 }
 
@@ -110,7 +116,7 @@ describe("classifyNotifyOwnerForBatch", () => {
   });
 
   it("batches on the message signal alone when the step carries no when-condition", () => {
-    const step = { id: "l4", type: "notify_owner", message: NO_REPLY_STEP.message } as unknown as FlowStep;
+    const step = { id: "l4", type: "notify_owner", message: NO_REPLY_MESSAGE } as unknown as FlowStep;
     const res = classifyNotifyOwnerForBatch({
       step,
       message: "BLACK FRIDAY: Deana Scheddin never replied to any of the 3 texts.",
@@ -166,9 +172,9 @@ describe("buildNoReplySummary", () => {
   });
 
   it("caps a long name list with an and-N-more tail instead of truncating mid-name", () => {
-    const names = Array.from({ length: 40 }, (_, i) => `Contact ${i + 1}`);
+    const names = Array.from({ length: 60 }, (_, i) => `Very Long Contact Name Number ${i + 1}`);
     const summary = buildNoReplySummary({ prefix: "BLACK FRIDAY:", rest: "any of the 3 texts", names });
-    expect(summary).toContain("40 people never replied");
+    expect(summary).toContain("60 people never replied");
     expect(summary).toContain("and");
     expect(summary).toContain("more");
     expect(summary.length).toBeLessThanOrEqual(1500);
@@ -236,8 +242,20 @@ describe("flushDueNoReplyBatches", () => {
     const entries = [
       entry({ id: "a1", leadName: "Cynthia Brown" }),
       entry({ id: "a2", runId: "run-2", leadName: "Deana Scheddin" }),
-      entry({ id: "b1", runId: "run-3", flowId: "flow-2", leadName: "Other Flow Person" }),
-      entry({ id: "c1", runId: "run-4", stepId: "l5", leadName: "Other Step Person" })
+      entry({
+        id: "b1",
+        runId: "run-3",
+        flowId: "flow-2",
+        leadName: "Other Flow Person",
+        message: "BLACK FRIDAY: Other Flow Person never replied to any of the 3 texts."
+      }),
+      entry({
+        id: "c1",
+        runId: "run-4",
+        stepId: "l5",
+        leadName: "Other Step Person",
+        message: "BLACK FRIDAY: Other Step Person never replied to any of the 3 texts."
+      })
     ];
     const { store } = memoryStore(entries);
     const { sender, calls } = recordingSender();

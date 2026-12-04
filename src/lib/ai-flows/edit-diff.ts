@@ -235,6 +235,50 @@ export function diffFlowDefinitions(
 }
 
 /**
+ * The narrow Fix 1 exception: the compiled edit's ONLY step-list change is
+ * removing one or more notify_owner steps, plus (optionally) dropping a
+ * `when`-condition that only fired one of those removed steps. A surviving
+ * step keeps every other field, the trigger and top-level settings are
+ * untouched, and nothing is added or renamed.
+ *
+ * The `when` allowance is deliberately tight: the dropped condition must be
+ * byte-identical to a `when` on one of the removed notify_owner steps, and
+ * it must be REMOVED, not retargeted. A `when` retarget on a surviving step
+ * changes when that step runs, which stays refused on a text surface.
+ * Callers still refuse `in_flight` before consulting this: a parked run
+ * that would resume on the wrong step is never staged by text.
+ */
+export function isNotifyOwnerRemovalOnly(
+  before: AiFlowDefinition,
+  after: AiFlowDefinition,
+  diff: FlowEditDiff
+): boolean {
+  if (diff.stepsRemoved.length === 0) return false;
+  if (diff.stepsAdded.length > 0) return false;
+  if (diff.triggerChanged || diff.topLevelChange !== "none" || diff.renamedTo !== null) {
+    return false;
+  }
+  const beforeSteps = stepsById(before);
+  const afterSteps = stepsById(after);
+  const removedWhens = new Set<string>();
+  for (const id of diff.stepsRemoved) {
+    const step = beforeSteps.get(id);
+    if (!step || String(step.type) !== "notify_owner") return false;
+    if (step.when !== undefined) removedWhens.add(JSON.stringify(step.when));
+  }
+  for (const id of diff.stepsChanged) {
+    const b = beforeSteps.get(id);
+    const a = afterSteps.get(id);
+    if (!b || !a) return false;
+    const fields = changedFields(b, a);
+    if (fields.length !== 1 || fields[0] !== "when") return false;
+    if (a.when !== undefined && a.when !== null) return false;
+    if (b.when === undefined || !removedWhens.has(JSON.stringify(b.when))) return false;
+  }
+  return true;
+}
+
+/**
  * How dangerous the edit is, given how far the flow's live runs have already
  * progressed.
  *

@@ -1,0 +1,316 @@
+/**
+ * No-reply owner-alert batching.
+ *
+ * A wait_for_reply timeout at the end of a bulk campaign fires one
+ * notify_owner per run, so the owner gets one text per contact that never
+ * replied (BA Fitness got 48 in one morning). Those results batch: a short
+ * hold gathers the burst, then one summary goes out.
+ *
+ * Only no-reply / end-of-wait results batch. Anything that needs a
+ * per-person reply (interested, a question, "please reply personally", a
+ * quoted customer text) is never folded in, and neither is an ordinary
+ * owner alert with no no-reply signal.
+ *
+ * Durable state, no migration: a run that queues a batched notify is
+ * complete once its step result is recorded in ai_flow_run_steps (the
+ * worker's normal recordStep path), carrying the batch metadata. The
+ * per-minute cron tick flushes due groups. A flush failure releases the
+ * claim so the next tick retries the summary instead of dropping names.
+ * The flush re-checks the flow's timeWindow before sending; outside the
+ * window the group stays queued for a later tick. Owner alerts carry no
+ * separate quiet-hours config, so the flow window is the operative gate,
+ * the same one the run path defers the original step on.
+ */
+import { timeWindowDecision } from "./quiet_hours.ts";
+import type { StepCondition } from "./types.ts";
+
+/** Hold after the last event in a burst before flushing. */
+export const NOTIFY_BATCH_HOLD_MS = 2 * 60 * 1000;
+/** Longest a burst may gather before it flushes anyway. */
+export const NOTIFY_BATCH_MAX_MS = 10 * 60 * 1000;
+/** Longest a summary text may run; the name list is capped to fit. */
+export const NOTIFY_BATCH_MAX_CHARS = 1500;
+
+/** A `when` that fires only when a reply var came back no_reply. */
+export function isNoReplyCondition(when?: StepCondition | null): boolean {
+  if (!when || typeof when.var !== "string") return false;
+  if (!/reply/i.test(when.var)) return false;
+  return typeof when.equals === "string" && when.equals.trim().toLowerCase() === "no_reply";
+}
+
+/**
+ * Phrases that mean the owner must reply to THIS person. Never batchable,
+ * even if the message also mentions a reply that never came.
+ */
+const PER_PERSON_SIGNALS = [
+  /interested/i,
+  /please reply personally/i,
+  /has a question/i,
+  /asked\b.{0,20}\bquestion/i,
+  /replied:\s*["']/i,
+  /replied with/i
+];
+
+/** "BLACK FRIDAY: Cynthia Brown never replied to any of the 3 texts." */
+const NO_REPLY_LINE_RE =
+  /^(?:([^:\n]+:)\s*)?(.+?)\s+never replied to\s+(.+?)\s*\.?\s*$/i;
+
+export type NoReplyLine = { prefix: string; leadName: string; rest: string };
+
+/** The first line of a rendered message shaped like a no-reply result. */
+export function findNoReplyLine(message: string): NoReplyLine | null {
+  for (const line of message.split("\n")) {
+    const match = NO_REPLY_LINE_RE.exec(line.trim());
+    if (!match) continue;
+    return {
+      prefix: (match[1] ?? "").trim(),
+      leadName: (match[2] ?? "").trim(),
+      rest: (match[3] ?? "").trim()
+    };
+  }
+  return null;
+}
+
+function readLeadName(vars: Record<string, unknown>, fallback: string): string {
+  for (const key of ["lead_name", "leadName", "name"]) {
+    const value = vars[key];
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed !== "" && !/^(none|unknown|null)$/i.test(trimmed)) return trimmed;
+    }
+  }
+  return fallback;
+}
+
+export type NotifyBatchClassification =
+  | {
+      batchable: true;
+      stepId: string;
+      leadName: string;
+      prefix: string;
+      rest: string;
+    }
+  | { batchable: false };
+
+/**
+ * Decide whether one rendered notify_owner result may join a no-reply
+ * batch. Fails OPEN to immediate send: a message with a no-reply gate but
+ * no parseable "never replied to" line cannot be summarized honestly, so
+ * it goes out on its own exactly as before.
+ */
+export function classifyNotifyOwnerForBatch(args: {
+  step: { id: string; when?: StepCondition | null };
+  message: string;
+  vars: Record<string, unknown>;
+}): NotifyBatchClassification {
+  if (PER_PERSON_SIGNALS.some((re) => re.test(args.message))) return { batchable: false };
+  const line = findNoReplyLine(args.message);
+  if (!line) return { batchable: false };
+  // The signal is the line itself ("never replied to ..."). A step whose
+  // `when` is a reply var equals no_reply (see isNoReplyCondition) is the
+  // primary BA shape, and its message always carries that line; a template
+  // whose body never says so cannot be summarized honestly, so it goes out
+  // on its own.
+  return {
+    batchable: true,
+    stepId: args.step.id,
+    leadName: readLeadName(args.vars, line.leadName),
+    prefix: line.prefix,
+    rest: line.rest
+  };
+}
+
+/**
+ * One summary for a burst: "BLACK FRIDAY: 34 people never replied to any
+ * of the 3 texts. Cynthia Brown, Deana Scheddin, ..." No lead header is
+ * added: the summary is about many leads, so stamping one lead's type or
+ * address on it would be dishonest, and no "Lead type: Unknown" line is
+ * ever printed.
+ */
+export function buildNoReplySummary(args: {
+  prefix: string;
+  rest: string;
+  names: string[];
+}): string {
+  const count = args.names.length;
+  const head = `${args.prefix ? `${args.prefix} ` : ""}${count} ${
+    count === 1 ? "person" : "people"
+  } never replied to ${args.rest}.`;
+  const seen = new Set<string>();
+  const unique = args.names
+    .map((name) => name.trim())
+    .filter((name) => name !== "" && !seen.has(name) && (seen.add(name), true));
+  if (unique.length === 0) return head;
+  let shown = unique;
+  let remaining = 0;
+  while (shown.length > 0) {
+    const tail = remaining > 0 ? `, and ${remaining} more` : "";
+    const text = `${head} ${shown.join(", ")}${tail}`;
+    if (text.length <= NOTIFY_BATCH_MAX_CHARS) return text;
+    remaining = unique.length - shown.length + 1;
+    shown = shown.slice(0, -1);
+  }
+  return `${head} and ${unique.length} more`;
+}
+
+/** Grouping for one burst: business, flow, notify step, owner destination. */
+export function noReplyBatchGroupKey(args: {
+  businessId: string;
+  flowId: string;
+  stepId: string;
+  destination: string;
+}): string {
+  return [args.businessId, args.flowId, args.stepId, args.destination].join("|");
+}
+
+/** Flush once the burst has been quiet for the hold, or at the max age. */
+export function shouldFlushBatch(args: {
+  firstAtMs: number;
+  lastAtMs: number;
+  nowMs: number;
+}): boolean {
+  return (
+    args.nowMs - args.lastAtMs >= NOTIFY_BATCH_HOLD_MS ||
+    args.nowMs - args.firstAtMs >= NOTIFY_BATCH_MAX_MS
+  );
+}
+
+/**
+ * One queued batch entry, read back out of ai_flow_run_steps. `result` is
+ * the step result as recorded (it carries the batch metadata), and
+ * `updatedAtIso` is the row's optimistic-claim token.
+ */
+export type NotifyBatchEntry = {
+  id: string;
+  runId: string;
+  businessId: string;
+  flowId: string;
+  stepIndex: number;
+  stepId: string;
+  destination: string;
+  leadName: string;
+  prefix: string;
+  rest: string;
+  message: string;
+  createdAtMs: number;
+  result: Record<string, unknown>;
+  updatedAtIso: string;
+};
+
+export type NotifyBatchFlowInfo = {
+  timeWindow?: {
+    timezone: string;
+    start: string;
+    end: string;
+    daysOfWeek?: number[];
+  } | null;
+} | null;
+
+export interface NotifyBatchStore {
+  /** Batched entries whose summary has not gone out yet. */
+  listUnflushedEntries(): Promise<NotifyBatchEntry[]>;
+  /** Atomically stamp a flush claim; returns the ids actually claimed. */
+  claimEntries(ids: string[], flushId: string): Promise<string[]>;
+  /** Give a failed or deferred claim back so the next tick retries it. */
+  releaseEntries(ids: string[]): Promise<void>;
+  getFlowDefinition(businessId: string, flowId: string): Promise<NotifyBatchFlowInfo>;
+}
+
+export interface NotifyBatchSender {
+  sendSummary(args: {
+    representative: NotifyBatchEntry;
+    entries: NotifyBatchEntry[];
+    message: string;
+  }): Promise<{ ok: true } | { ok: false }>;
+}
+
+export type NotifyBatchFlushResult = { flushed: number; deferred: number; failed: number };
+
+/**
+ * Flush every due group. A group of one sends its original message
+ * unchanged; a group of two or more sends one summary. A send failure or
+ * a closed flow window releases the claim, so the names are retried on a
+ * later tick instead of dropped. A group still inside its hold is left
+ * alone. Never throws for a single bad group: one group's failure must
+ * not block the rest of the tick.
+ */
+export async function flushDueNoReplyBatches(
+  store: NotifyBatchStore,
+  sender: NotifyBatchSender,
+  nowMs: number
+): Promise<NotifyBatchFlushResult> {
+  const result: NotifyBatchFlushResult = { flushed: 0, deferred: 0, failed: 0 };
+  let entries: NotifyBatchEntry[];
+  try {
+    entries = await store.listUnflushedEntries();
+  } catch (err) {
+    console.error("notify_batch: listing unflushed entries failed", err);
+    return result;
+  }
+  const groups = new Map<string, NotifyBatchEntry[]>();
+  for (const entry of entries) {
+    const key = noReplyBatchGroupKey(entry);
+    const group = groups.get(key);
+    if (group) group.push(entry);
+    else groups.set(key, [entry]);
+  }
+  for (const group of groups.values()) {
+    try {
+      group.sort((a, b) => a.createdAtMs - b.createdAtMs);
+      const first = group[0];
+      const last = group[group.length - 1];
+      if (!first || !last) continue;
+      if (
+        !shouldFlushBatch({ firstAtMs: first.createdAtMs, lastAtMs: last.createdAtMs, nowMs })
+      ) {
+        result.deferred += 1;
+        continue;
+      }
+      const flushId = `nb:${noReplyBatchGroupKey(first)}:${first.createdAtMs}`;
+      const claimedIds = await store.claimEntries(
+        group.map((e) => e.id),
+        flushId
+      );
+      if (claimedIds.length === 0) continue;
+      const claimed = group.filter((e) => claimedIds.includes(e.id));
+      const rep = claimed[0];
+      if (!rep) continue;
+      // Quiet hours and the flow timeWindow still apply to the flushed
+      // send: outside the window the group waits for a later tick.
+      const flow = await store.getFlowDefinition(rep.businessId, rep.flowId);
+      const window = flow?.timeWindow;
+      if (window && window.timezone && window.start && window.end) {
+        const decision = timeWindowDecision(nowMs, {
+          timezone: window.timezone,
+          start: window.start,
+          end: window.end,
+          ...(window.daysOfWeek ? { daysOfWeek: window.daysOfWeek } : {})
+        });
+        if (!decision.allowed) {
+          await store.releaseEntries(claimedIds);
+          result.deferred += 1;
+          continue;
+        }
+      }
+      const message =
+        claimed.length === 1
+          ? rep.message
+          : buildNoReplySummary({
+              prefix: rep.prefix,
+              rest: rep.rest,
+              names: claimed.map((e) => e.leadName)
+            });
+      const sent = await sender.sendSummary({ representative: rep, entries: claimed, message });
+      if (!sent.ok) {
+        await store.releaseEntries(claimedIds);
+        result.failed += 1;
+        continue;
+      }
+      result.flushed += 1;
+    } catch (err) {
+      console.error("notify_batch: flushing one group failed", err);
+      result.failed += 1;
+    }
+  }
+  return result;
+}

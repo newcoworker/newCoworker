@@ -195,6 +195,13 @@ import { businessDefaultPhoneCountry } from "../_shared/business_country.ts";
 import { callRowboatChatOnce } from "../_shared/sms_rowboat.ts";
 import { resolveRowboatBearerForBusiness } from "../_shared/gateway_token.ts";
 import {
+  flushDueNoReplyBatches,
+  noReplyBatchGroupKey,
+  type NotifyBatchEntry,
+  type NotifyBatchSender,
+  type NotifyBatchStore
+} from "../_shared/ai_flows/notify_batch.ts";
+import {
   CALL_NOT_PLACED_SENTINEL,
   MAX_WAIT_MINUTES,
   SHARE_URL_TOKEN,
@@ -926,6 +933,18 @@ serve(async (req: Request): Promise<Response> => {
   // Re-queue place_ai_call runs whose call-end webhook never arrived before
   // the wait ceiling, with the no_answer sentinel (lost-webhook backstop).
   await supabase.rpc("resume_overdue_call_waits");
+
+  // Flush due no-reply owner-alert batches: one summary per burst instead
+  // of one text per contact. Failure-isolated like the sweeps below: a
+  // flush problem must never stall run processing.
+  try {
+    const batchFlush = await flushDueNoReplyNotifyBatches(supabase);
+    if (batchFlush.flushed > 0 || batchFlush.failed > 0) {
+      console.log("notify_batch flush", batchFlush);
+    }
+  } catch (err) {
+    console.error("notify_batch flush failed", err instanceof Error ? err.message : err);
+  }
 
   // Non-SMS trigger sources, all failure-isolated so a bad schedule or a
   // mailbox/calendar outage never stalls run processing below. The email and
@@ -12305,11 +12324,19 @@ async function notifyOwnerStep(
   run: RunRow,
   index: number,
   action: Extract<StepAction, { kind: "notify_owner" }>,
-  mediaUrls?: string[]
+  mediaUrls?: string[],
+  opts?: { skipRender?: boolean }
 ): Promise<StepOutcome> {
-  const rendered = await renderOwnerAlert(supabase, run, action.message);
-  if (rendered.kind === "wait") return rendered.wait;
-  action = { ...action, message: rendered.text };
+  // A batched no-reply result and a flush send both skip the render: the
+  // planned message already carries its lead header, and rendering would
+  // stamp this run as alerted (stampOwnerAlert) before anything went out.
+  // A flush summary must never gain the representative run's single-lead
+  // header either, so it travels verbatim.
+  if (!action.notifyBatch && !opts?.skipRender) {
+    const rendered = await renderOwnerAlert(supabase, run, action.message);
+    if (rendered.kind === "wait") return rendered.wait;
+    action = { ...action, message: rendered.text };
+  }
   await telemetryRecord(supabase, "ai_flow_notify_owner", {
     run_id: run.id,
     business_id: run.business_id,
@@ -12331,6 +12358,42 @@ async function notifyOwnerStep(
   if (destination) {
     const filtered = await filterFlowAlertPhones(supabase, run.business_id, [destination]);
     destination = filtered.recipients[0] ?? "";
+  }
+  // Batched no-reply results never reach the send ladder below: the run is
+  // complete once this result is recorded (recordStep stores the outcome in
+  // ai_flow_run_steps), and the per-minute tick flushes the burst as one
+  // summary. The cooldown claim is deliberately skipped here: the batch
+  // window IS the coalescing, and claiming at queue time would stamp a
+  // window for a text that has not gone out yet and silently drop later
+  // names when the key is shared across leads.
+  if (action.notifyBatch) {
+    const batch = action.notifyBatch;
+    const batchKey = noReplyBatchGroupKey({
+      businessId: run.business_id,
+      flowId: run.flow_id,
+      stepId: batch.stepId,
+      destination
+    });
+    await telemetryRecord(supabase, "ai_flow_notify_owner_batched", {
+      run_id: run.id,
+      business_id: run.business_id,
+      step_id: batch.stepId,
+      batch_key: batchKey
+    });
+    return {
+      kind: "ok",
+      result: {
+        notified: "batched",
+        batch: "no_reply",
+        batch_key: batchKey,
+        batch_step_id: batch.stepId,
+        batch_lead_name: batch.leadName,
+        batch_prefix: batch.prefix,
+        batch_rest: batch.rest,
+        batch_message: action.message,
+        batch_destination: destination
+      }
+    };
   }
   const cfg = await messagingConfig(supabase, run.business_id);
   // Email-fallback plumbing (owner_notify_fallback.ts): the notify CONTENT
@@ -12672,6 +12735,229 @@ async function notifyOwnerStep(
     }
     throw e;
   }
+}
+
+/**
+ * No-reply batch ledger, backed by ai_flow_run_steps (no new table, no
+ * migration): a batched notify's step result carries `notified: "batched"`
+ * plus the batch metadata, and the flush claim stamps
+ * `batch_flushed_at` / `batch_flush_id` onto that same result JSON.
+ * The claim is optimistic on `updated_at`: a concurrent tick's claim
+ * moves the row first, so this tick's guarded update affects zero rows
+ * and the group waits. If the guard never matches (a timestamptz
+ * round-trip quirk), one re-read verifies the row is still unflushed
+ * before an unguarded claim, and the Telnyx idempotency key on the
+ * representative run + step index still dedupes a double send.
+ */
+function createNoReplyBatchStore(supabase: Supabase): NotifyBatchStore {
+  const byId = new Map<string, NotifyBatchEntry>();
+  const claimedFlushId = new Map<string, string>();
+  const toEntry = (row: Record<string, unknown>): NotifyBatchEntry | null => {
+    const result = (row.result ?? {}) as Record<string, unknown>;
+    if (result.notified !== "batched") return null;
+    if (result.batch_flushed_at) return null;
+    const runs = row.ai_flow_runs as { flow_id?: string } | { flow_id?: string }[] | null;
+    const flowId = Array.isArray(runs) ? runs[0]?.flow_id : runs?.flow_id;
+    if (typeof flowId !== "string" || flowId === "") return null;
+    const createdAtMs = Date.parse(String(row.created_at ?? ""));
+    if (Number.isNaN(createdAtMs)) return null;
+    const entry: NotifyBatchEntry = {
+      id: String(row.id ?? ""),
+      runId: String(row.run_id ?? ""),
+      businessId: String(row.business_id ?? ""),
+      flowId,
+      stepIndex: typeof row.step_index === "number" ? row.step_index : 0,
+      stepId: String(result.batch_step_id ?? ""),
+      destination: String(result.batch_destination ?? ""),
+      leadName: String(result.batch_lead_name ?? ""),
+      prefix: String(result.batch_prefix ?? ""),
+      rest: String(result.batch_rest ?? ""),
+      message: String(result.batch_message ?? ""),
+      createdAtMs,
+      result,
+      updatedAtIso: String(row.updated_at ?? "")
+    };
+    if (entry.id === "" || entry.runId === "" || entry.stepId === "") return null;
+    return entry;
+  };
+  return {
+    listUnflushedEntries: async () => {
+      const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      const { data, error } = await supabase
+        .from("ai_flow_run_steps")
+        .select(
+          "id, run_id, business_id, step_index, step_type, status, result, created_at, updated_at, ai_flow_runs!inner(flow_id)"
+        )
+        .eq("step_type", "notify_owner")
+        .eq("status", "done")
+        .gte("created_at", since)
+        .order("created_at", { ascending: true })
+        .limit(1000);
+      if (error) {
+        console.error("notify_batch: listing batched steps failed", error.message);
+        throw error;
+      }
+      const entries: NotifyBatchEntry[] = [];
+      for (const row of (data ?? []) as Record<string, unknown>[]) {
+        const entry = toEntry(row);
+        if (!entry) continue;
+        byId.set(entry.id, entry);
+        entries.push(entry);
+      }
+      return entries;
+    },
+    claimEntries: async (ids, flushId) => {
+      const claimed: string[] = [];
+      for (const id of ids) {
+        const entry = byId.get(id);
+        if (!entry) continue;
+        const stamp = new Date().toISOString();
+        const nextResult = {
+          ...entry.result,
+          batch_flushed_at: stamp,
+          batch_flush_id: flushId
+        };
+        const guarded = await supabase
+          .from("ai_flow_run_steps")
+          .update({ result: nextResult, updated_at: stamp })
+          .eq("id", id)
+          .eq("updated_at", entry.updatedAtIso)
+          .select("id");
+        if (!guarded.error && (guarded.data?.length ?? 0) > 0) {
+          claimed.push(id);
+          claimedFlushId.set(id, flushId);
+          byId.set(id, { ...entry, result: nextResult, updatedAtIso: stamp });
+          continue;
+        }
+        // Guard missed: re-read, and claim only if still unflushed.
+        const reread = await supabase
+          .from("ai_flow_run_steps")
+          .select("result, updated_at")
+          .eq("id", id)
+          .maybeSingle();
+        const current = (reread.data?.result ?? {}) as Record<string, unknown>;
+        if (reread.error || current.batch_flushed_at) continue;
+        const retry = await supabase
+          .from("ai_flow_run_steps")
+          .update({ result: nextResult, updated_at: stamp })
+          .eq("id", id)
+          .select("id");
+        if (!retry.error && (retry.data?.length ?? 0) > 0) {
+          claimed.push(id);
+          claimedFlushId.set(id, flushId);
+          byId.set(id, { ...entry, result: nextResult, updatedAtIso: stamp });
+        } else if (retry.error) {
+          console.warn("notify_batch: claim retry failed", retry.error.message);
+        }
+      }
+      return claimed;
+    },
+    releaseEntries: async (ids) => {
+      for (const id of ids) {
+        const flushId = claimedFlushId.get(id);
+        if (!flushId) continue;
+        const reread = await supabase
+          .from("ai_flow_run_steps")
+          .select("result, updated_at")
+          .eq("id", id)
+          .maybeSingle();
+        if (reread.error || !reread.data) continue;
+        const current = { ...((reread.data.result ?? {}) as Record<string, unknown>) };
+        if (current.batch_flush_id !== flushId) continue;
+        delete current.batch_flushed_at;
+        delete current.batch_flush_id;
+        const stamp = new Date().toISOString();
+        await supabase
+          .from("ai_flow_run_steps")
+          .update({ result: current, updated_at: stamp })
+          .eq("id", id)
+          .eq("updated_at", String(reread.data.updated_at ?? ""));
+        claimedFlushId.delete(id);
+        const entry = byId.get(id);
+        if (entry) byId.set(id, { ...entry, result: current, updatedAtIso: stamp });
+      }
+    },
+    getFlowDefinition: async (businessId, flowId) => {
+      const { data, error } = await supabase
+        .from("ai_flows")
+        .select("definition")
+        .eq("business_id", businessId)
+        .eq("id", flowId)
+        .maybeSingle();
+      if (error || !data) return null;
+      const definition = (data as { definition?: Record<string, unknown> }).definition ?? {};
+      const tw = definition.timeWindow as
+        | { timezone?: unknown; start?: unknown; end?: unknown; daysOfWeek?: unknown }
+        | null
+        | undefined;
+      if (!tw || typeof tw !== "object") return { timeWindow: null };
+      if (typeof tw.timezone !== "string" || typeof tw.start !== "string" || typeof tw.end !== "string") {
+        return { timeWindow: null };
+      }
+      return {
+        timeWindow: {
+          timezone: tw.timezone,
+          start: tw.start,
+          end: tw.end,
+          ...(Array.isArray(tw.daysOfWeek) ? { daysOfWeek: tw.daysOfWeek as number[] } : {})
+        }
+      };
+    }
+  };
+}
+
+/**
+ * Flush due no-reply batches through the normal notify_owner ladder,
+ * using one entry's own run as the representative: its id + step index
+ * form the Telnyx idempotency key, so a retried flush cannot double-send.
+ * The summary travels verbatim (skipRender): it must never gain the
+ * representative run's single-lead header. A send that notifies nobody
+ * (no number and the email fallback post failed, or no messaging profile)
+ * counts as failed, so the claim is released and the next tick retries.
+ */
+async function flushDueNoReplyNotifyBatches(
+  supabase: Supabase
+): Promise<{ flushed: number; deferred: number; failed: number }> {
+  const sender: NotifyBatchSender = {
+    sendSummary: async ({ representative, message }) => {
+      const { data: runRow, error } = await supabase
+        .from("ai_flow_runs")
+        .select("*")
+        .eq("id", representative.runId)
+        .maybeSingle();
+      if (error || !runRow) {
+        console.error(
+          "notify_batch: representative run missing",
+          representative.runId,
+          error?.message ?? ""
+        );
+        return { ok: false };
+      }
+      try {
+        const outcome = await notifyOwnerStep(
+          supabase,
+          runRow as RunRow,
+          representative.stepIndex,
+          { kind: "notify_owner", message },
+          undefined,
+          { skipRender: true }
+        );
+        if (outcome.kind === "ok" && outcome.result?.notified != null) return { ok: true };
+        return { ok: false };
+      } catch (err) {
+        console.error(
+          "notify_batch: summary send threw",
+          err instanceof Error ? err.message : err
+        );
+        return { ok: false };
+      }
+    }
+  };
+  return await flushDueNoReplyBatches(
+    createNoReplyBatchStore(supabase),
+    sender,
+    Date.now()
+  );
 }
 
 /**
