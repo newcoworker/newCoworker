@@ -439,6 +439,71 @@ describe("AiFlowsManager Meta Page picker", () => {
     );
   });
 
+  it("typing through a partial value keeps the pin", async () => {
+    const flow = pinnedLeadFlow();
+    installFetch([flow]);
+    await mountEditor([flow], flow.id);
+
+    expect(pagePicker()).not.toBeNull();
+    expect(bodyText()).toContain("Page equals Acme Bakery");
+
+    // A backspace leaves the source mid-word: the pin must survive the
+    // partial value, and retyping the full source must not lose it.
+    await setSourceValue("facebook_lead_ad");
+    expect(bodyText()).toContain("Page equals Acme Bakery");
+
+    await setSourceValue("facebook_lead_ads");
+    expect(bodyText()).toContain("Page equals Acme Bakery");
+
+    await click(saveButton());
+    await settle();
+    const conditions = savedConditions();
+    expect(conditions).toContainEqual({ type: "from_matches", value: "facebook_lead_ads" });
+    expect(conditions).toContainEqual({ type: "field_equals", field: "page_id", value: "p1" });
+  });
+
+  it("typing between Facebook sources through a partial value keeps the page_id pin", async () => {
+    const flow = pinnedLeadFlow();
+    installFetch([flow]);
+    await mountEditor([flow], flow.id);
+
+    // The Bugbot case: a backspace or a character between
+    // facebook_lead_ads and facebook_comment must not drop the pin.
+    await setSourceValue("facebook_lead_ad");
+    expect(bodyText()).toContain("Page equals Acme Bakery");
+
+    await setSourceValue("facebook_comment");
+    expect(bodyText()).toContain("Page equals Acme Bakery");
+
+    await click(saveButton());
+    await settle();
+    const conditions = savedConditions();
+    expect(conditions).toContainEqual({ type: "from_matches", value: "facebook_comment" });
+    expect(conditions).toContainEqual({ type: "field_equals", field: "page_id", value: "p1" });
+  });
+
+  it("typing a non-Meta source drops the pin once it is committed", async () => {
+    const flow = pinnedLeadFlow();
+    installFetch([flow]);
+    await mountEditor([flow], flow.id);
+
+    // Typing "zapier" one character at a time: no intermediate value can
+    // become a Meta source, so the pin drops and the committed source
+    // saves without it.
+    for (const partial of ["z", "za", "zap", "zapi", "zapier"]) {
+      await setSourceValue(partial);
+    }
+    expect(bodyText()).not.toContain("Page equals Acme Bakery");
+
+    await click(saveButton());
+    await settle();
+    const conditions = savedConditions();
+    expect(conditions).toContainEqual({ type: "from_matches", value: "zapier" });
+    expect(conditions).not.toContainEqual(
+      expect.objectContaining({ type: "field_equals" })
+    );
+  });
+
   it("picking a Page removes every field_equals pin, not only the current field", async () => {
     const flow = stalePinFlow();
     installFetch([flow]);
