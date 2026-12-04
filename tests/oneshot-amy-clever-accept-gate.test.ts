@@ -33,8 +33,8 @@ import {
   ALERT_NO_NAME_NONE_STEP_ID,
   ALERT_NO_NAME_STEP_ID,
   ALERT_NO_NAME_UNKNOWN_STEP_ID,
+  ADDRESS_GATE_STEP_ID,
   GATE_STEP_ID,
-  NAME_GATE_STEP_ID,
   PRICE_GATE_STEP_ID,
   QT_EMAIL_NO_ADDRESS_STEP_ID,
   QT_EMAIL_STEP_ID,
@@ -203,32 +203,38 @@ describe("patchAcceptGate", () => {
     ]);
     const gate = def.steps.find((s) => s.id === GATE_STEP_ID)!;
     expect(gate.type).toBe("branch");
-    // The no-address arm holds the nested price gate, not a second qt_email.
-    const noAddressArm = (gate.branches as Array<{ id: string; steps: Step[] }>).find(
+    // The outer gate holds the four name checks (blank plus the three
+    // placeholder values) as its arms, so a placeholder name alerts
+    // whatever the address and price are.
+    expect((gate.branches as Array<{ id: string }>).map((a) => a.id)).toEqual([
+      "clever_dg_no_name",
+      "clever_dg_name_none",
+      "clever_dg_name_unknown",
+      "clever_dg_name_na"
+    ]);
+    // The address check nests in the outer else, and the price gate nests
+    // under the no-address arm.
+    expect((gate.else as Step[]).map((s) => s.id)).toEqual([ADDRESS_GATE_STEP_ID]);
+    const addressGate = (gate.else as Step[])[0];
+    expect(addressGate.type).toBe("branch");
+    const noAddressArm = (addressGate.branches as Array<{ id: string; steps: Step[] }>).find(
       (a) => a.id === "clever_dg_no_address"
     )!;
     expect(noAddressArm.steps.map((s) => s.id)).toEqual([PRICE_GATE_STEP_ID]);
     const priceGate = noAddressArm.steps[0];
     expect(priceGate.type).toBe("branch");
     expect((priceGate.else as Step[]).map((s) => s.id)).toEqual([QT_EMAIL_NO_ADDRESS_STEP_ID]);
-    // The outer gate holds at most four arms, so the three placeholder-name
-    // values get their own nested branch in the else arm instead of three
-    // more outer arms. The original qt_email sits at the end of that
-    // nested else, not in the outer else directly.
-    expect((gate.else as Step[]).map((s) => s.id)).toEqual([NAME_GATE_STEP_ID]);
-    const nameGate = (gate.else as Step[])[0];
-    expect(nameGate.type).toBe("branch");
-    expect((nameGate.else as Step[]).map((s) => s.id)).toEqual([QT_EMAIL_STEP_ID]);
+    expect((addressGate.else as Step[]).map((s) => s.id)).toEqual([QT_EMAIL_STEP_ID]);
   });
 
   it("keeps the original qt_email byte for byte on the name-and-address path", () => {
     const def = fixture();
     patchAcceptGate(def);
     const gate = def.steps.find((s) => s.id === GATE_STEP_ID)!;
-    // The original is the else of the nested name gate, not the outer else.
-    const nameGate = (gate.else as Step[]).find((s) => s.id === NAME_GATE_STEP_ID)!;
-    expect((nameGate.else as Step[]).map((s) => s.id)).toEqual([QT_EMAIL_STEP_ID]);
-    expect((nameGate.else as Step[])[0]).toEqual(qtEmailStep());
+    // The original is the else of the nested address gate, not the outer else.
+    const addressGate = (gate.else as Step[]).find((s) => s.id === ADDRESS_GATE_STEP_ID)!;
+    expect((addressGate.else as Step[]).map((s) => s.id)).toEqual([QT_EMAIL_STEP_ID]);
+    expect((addressGate.else as Step[])[0]).toEqual(qtEmailStep());
     // And it exists exactly once under that id: a gate, not a copy.
     expect(walkSteps(def.steps).filter((s) => s.id === QT_EMAIL_STEP_ID)).toHaveLength(1);
   });

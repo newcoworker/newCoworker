@@ -10,12 +10,14 @@
  * address and no price tells Amy nothing and looks like the lead was worked
  * when it was not read at all.
  *
- * The gate: qt_email sends only when lead_name is non-empty AND
- * (lead_address is non-empty OR price is present). When details are missing
- * the owner gets a notify_owner alert saying the Clever lead details could
- * not be read, carrying the invitation link, instead of the empty email.
+ * The gate: qt_email sends only when lead_name is a real name AND
+ * (lead_address is non-empty OR price is present). A blank, whitespace-only
+ * or unset price counts as missing, and a placeholder name (none, unknown,
+ * n/a) counts as missing. When details are missing the owner gets a
+ * notify_owner alert saying the Clever lead details could not be read,
+ * carrying the invitation link, instead of the empty email.
  *
- * Why the gate is two branches, not one. A `when` holds exactly one
+ * Why the gate is three branches, not one. A `when` holds exactly one
  * condition (one var, one operator), so the OR forks qt_email into two
  * leaves: name+address (price "none") and name+price (no address). The
  * second leaf is a CLONE of the live qt_email step, id qt_email_no_address,
@@ -24,7 +26,33 @@
  * dossier entry for this script says so, and the test pins the two copies
  * identical except for the id. The original qt_email keeps its id and stays
  * on the common path (name + address present), so parked runs resuming at
- * qt_email find it where it was.
+ * qt_email find it where it was. The outer gate holds the four name checks
+ * (blank plus the three placeholder values) as its arms, because a
+ * placeholder name must alert whatever the address and price are: checked
+ * after the address, a placeholder name with no address and a price would
+ * have fallen through to the clone and emailed under a fake name. The
+ * address check nests in the outer else, and the price gate nests under
+ * the no-address arm with a second arm for a blank price (the first arm
+ * only matched price equals "none", so a blank price fell through to the
+ * clone and emailed with an empty Price). Each value needs its own alert
+ * step because step ids are unique across the whole definition, and a
+ * branch holds at most four arms.
+ *
+ * Known gap, not fixed here: a placeholder ADDRESS (none, unknown, n/a)
+ * is not treated as missing. Fixing it would need the placeholder arms to
+ * lead to the price gate, and step ids are unique, so each value would
+ * need its own copy of the whole price-gate subtree; that is twelve new
+ * steps for a case where the email still carries a real name and the
+ * invitation link. The follow-up is an engine-level placeholder condition
+ * operator, or accepting the gap. The lupe thread is told.
+ *
+ * Parked runs: a run already parked on qt_email never recorded the gate's
+ * branch choice, so after patching isOnActivePath would skip it as
+ * branch_not_taken and the email would never send. The script refuses to
+ * patch while any run is parked on qt_email, even with --force; wait for
+ * those runs to finish (or cancel them) and re-run. A parked run is found
+ * by its __resume_step_id marker, falling back to the flat index for runs
+ * parked before the marker existed.
  *
  * The beta page is NOT fixed here, and there is nothing in the codebase to
  * fix it with: agents-beta.listwithclever.com appears nowhere in the repo,
@@ -43,7 +71,8 @@
  *
  * Read-modify-write, validated through parseAiFlowDefinition, idempotent,
  * and it aborts rather than guessing when the live shape has moved. Refuses
- * while a run is in flight unless --force. Dry-run by default,
+ * while a run is in flight unless --force, and always refuses while a run
+ * is parked on qt_email, even with --force. Dry-run by default,
  * ledger-recorded. Enqueues nothing and sends nothing.
  *
  * Usage:
@@ -53,6 +82,11 @@
  *   npx tsx scripts/oneshot/amy-clever-accept-gate.ts --business <uuid> --revert --apply
  */
 import { CLEVER_FLOW_NAME, walkSteps } from "./amy-clever-lead-type";
+import {
+  RESUME_STEP_ID_VAR,
+  flattenSteps
+} from "../../supabase/functions/_shared/ai_flows/branching";
+import type { FlowStep } from "../../supabase/functions/_shared/ai_flows/types";
 
 export { CLEVER_FLOW_NAME };
 
@@ -60,13 +94,33 @@ export { CLEVER_FLOW_NAME };
 export const GATE_STEP_ID = "clever_details_gate";
 export const PRICE_GATE_STEP_ID = "clever_price_gate";
 
+/** The branch that checks the address, nested in the outer else. */
+export const ADDRESS_GATE_STEP_ID = "clever_address_gate";
+
+/**
+ * Placeholder lead names the gate treats as missing. The engine's
+ * PLACEHOLDER_LEAD_NAMES set is larger, but each value costs its own alert
+ * step (step ids are unique across the whole definition) and a branch holds
+ * at most four arms, so the gate covers the three the lupe review named.
+ */
+export const SENTINEL_NAME_VALUES = ["none", "unknown", "n/a"] as const;
+
 /** The step being gated, and its clone for the price-only leaf. */
 export const QT_EMAIL_STEP_ID = "qt_email";
 export const QT_EMAIL_NO_ADDRESS_STEP_ID = "qt_email_no_address";
 
-/** The two alert steps, one per missing-details case. */
+/** The alert steps, one per missing-details case. */
 export const ALERT_NO_NAME_STEP_ID = "clever_details_alert";
 export const ALERT_NO_ADDRESS_PRICE_STEP_ID = "clever_details_alert_no_address_price";
+
+/** The alert steps for the placeholder-name arms, one per value. */
+export const ALERT_NO_NAME_NONE_STEP_ID = "clever_details_alert_name_none";
+export const ALERT_NO_NAME_UNKNOWN_STEP_ID = "clever_details_alert_name_unknown";
+export const ALERT_NO_NAME_NA_STEP_ID = "clever_details_alert_name_na";
+
+/** The alert step for a blank price on the no-address path. */
+export const ALERT_NO_ADDRESS_PRICE_BLANK_STEP_ID =
+  "clever_details_alert_no_address_price_blank";
 
 /** Which details are missing, for the alert copy. */
 export type MissingDetails = "no_name" | "no_address_price";
@@ -98,6 +152,36 @@ type AnyDef = { steps?: unknown } & Record<string, unknown>;
 export function alreadyPatched(def: AnyDef): boolean {
   const ids = walkSteps(def.steps).map((s) => s.id);
   return ids.includes(GATE_STEP_ID) && ids.includes(PRICE_GATE_STEP_ID);
+}
+
+/** A run row as the in-flight check reads it (id, status, position, vars). */
+export type ParkedRunRow = {
+  id: string;
+  status?: string;
+  current_step?: number;
+  context?: { vars?: Record<string, unknown> } | null;
+};
+
+/**
+ * The in-flight runs parked on one step id, in the LIVE definition. A run
+ * is parked on the step when its __resume_step_id marker says so; runs
+ * parked before the marker existed have no marker, so fall back to the
+ * flat index the worker resumes from. The marker wins when the two
+ * disagree: a stale index must not overrule what the worker stamped.
+ */
+export function runsParkedOnStep(
+  def: AnyDef,
+  stepId: string,
+  runs: ParkedRunRow[]
+): ParkedRunRow[] {
+  const steps = Array.isArray(def.steps) ? (def.steps as FlowStep[]) : [];
+  const flat = flattenSteps(steps);
+  return runs.filter((run) => {
+    const marker = run.context?.vars?.[RESUME_STEP_ID_VAR];
+    if (typeof marker === "string") return marker === stepId;
+    if (typeof run.current_step !== "number") return false;
+    return flat[run.current_step]?.step.id === stepId;
+  });
 }
 
 /**
@@ -180,7 +264,7 @@ export function patchAcceptGate(def: AnyDef): { changed: string[]; problems: str
   trunk.splice(qtIndex, 1, {
     id: GATE_STEP_ID,
     type: "branch",
-    question: "Did the invitation page give us the lead details?",
+    question: "Did the invitation page give us a real lead name?",
     branches: [
       {
         id: "clever_dg_no_name",
@@ -189,30 +273,72 @@ export function patchAcceptGate(def: AnyDef): { changed: string[]; problems: str
         steps: [alertStep(ALERT_NO_NAME_STEP_ID, urlVar, "no_name")]
       },
       {
-        id: "clever_dg_no_address",
-        label: "No address: check the price first",
-        condition: { var: "lead_address", blank: true },
-        steps: [
-          {
-            id: PRICE_GATE_STEP_ID,
-            type: "branch",
-            question: "No address on the page: is there a price to email about?",
-            branches: [
-              {
-                id: "clever_pg_no_price",
-                label: "No price either: alert, do not email",
-                condition: { var: "price", equals: "none" },
-                steps: [alertStep(ALERT_NO_ADDRESS_PRICE_STEP_ID, urlVar, "no_address_price")]
-              }
-            ],
-            // Name plus price, no address: still worth emailing.
-            else: [qtEmailClone]
-          }
-        ]
+        id: "clever_dg_name_none",
+        label: "Name is none: alert, do not email",
+        condition: { var: "lead_name", equals: "none" },
+        steps: [alertStep(ALERT_NO_NAME_NONE_STEP_ID, urlVar, "no_name")]
+      },
+      {
+        id: "clever_dg_name_unknown",
+        label: "Name is unknown: alert, do not email",
+        condition: { var: "lead_name", equals: "unknown" },
+        steps: [alertStep(ALERT_NO_NAME_UNKNOWN_STEP_ID, urlVar, "no_name")]
+      },
+      {
+        id: "clever_dg_name_na",
+        label: "Name is n/a: alert, do not email",
+        condition: { var: "lead_name", equals: "n/a" },
+        steps: [alertStep(ALERT_NO_NAME_NA_STEP_ID, urlVar, "no_name")]
       }
     ],
-    // The common path, name plus address: the original qt_email, untouched.
-    else: [qtEmail]
+    // The name is real: check the address, then the price.
+    else: [
+      {
+        id: ADDRESS_GATE_STEP_ID,
+        type: "branch",
+        question: "Is there an address, or a price to email about?",
+        branches: [
+          {
+            id: "clever_dg_no_address",
+            label: "No address: check the price first",
+            condition: { var: "lead_address", blank: true },
+            steps: [
+              {
+                id: PRICE_GATE_STEP_ID,
+                type: "branch",
+                question: "No address on the page: is there a price to email about?",
+                branches: [
+                  {
+                    id: "clever_pg_no_price_blank",
+                    label: "Price is blank: alert, do not email",
+                    condition: { var: "price", blank: true },
+                    steps: [
+                      alertStep(
+                        ALERT_NO_ADDRESS_PRICE_BLANK_STEP_ID,
+                        urlVar,
+                        "no_address_price"
+                      )
+                    ]
+                  },
+                  {
+                    id: "clever_pg_no_price",
+                    label: "Price is none: alert, do not email",
+                    condition: { var: "price", equals: "none" },
+                    steps: [
+                      alertStep(ALERT_NO_ADDRESS_PRICE_STEP_ID, urlVar, "no_address_price")
+                    ]
+                  }
+                ],
+                // Name plus price, no address: still worth emailing.
+                else: [qtEmailClone]
+              }
+            ]
+          }
+        ],
+        // The common path, name plus address: the original qt_email, untouched.
+        else: [qtEmail]
+      }
+    ]
   });
   changed.push(`${GATE_STEP_ID}: wraps ${QT_EMAIL_STEP_ID} on name, address and price`);
   changed.push(
@@ -221,6 +347,12 @@ export function patchAcceptGate(def: AnyDef): { changed: string[]; problems: str
   changed.push(`${ALERT_NO_NAME_STEP_ID}: owner alert when the page gives no lead name`);
   changed.push(
     `${ALERT_NO_ADDRESS_PRICE_STEP_ID}: owner alert when the page gives no address and no price`
+  );
+  changed.push(
+    `${ALERT_NO_ADDRESS_PRICE_BLANK_STEP_ID}: owner alert when the price is blank and there is no address`
+  );
+  changed.push(
+    `${ADDRESS_GATE_STEP_ID}: placeholder names (${SENTINEL_NAME_VALUES.join(", ")}) alert instead of emailing`
   );
   return { changed, problems };
 }
@@ -231,9 +363,9 @@ export function revertAcceptGate(def: AnyDef): string[] {
   const gateIndex = trunk.findIndex((s) => s.id === GATE_STEP_ID);
   if (gateIndex < 0) return [];
   const gate = trunk[gateIndex];
-  const original = (Array.isArray(gate.else) ? (gate.else as AnyStep[]) : []).filter(
-    (s) => s.id === QT_EMAIL_STEP_ID
-  );
+  // The original lives under the gate (in the nested name gate's else), so
+  // walk the whole gate subtree for it rather than reading gate.else.
+  const original = walkSteps([gate]).filter((s) => s.id === QT_EMAIL_STEP_ID);
   trunk.splice(gateIndex, 1, ...original);
   return [`${GATE_STEP_ID}: removed, ${QT_EMAIL_STEP_ID} back on the trunk`];
 }
@@ -290,13 +422,32 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 
   const { data: live } = await db
     .from("ai_flow_runs")
-    .select("id,status")
+    .select("id,status,current_step,context")
     .eq("flow_id", row.id)
     .not("status", "in", '("done","failed","canceled")');
-  if ((live ?? []).length > 0 && !FORCE) {
-    console.error(`${(live ?? []).length} run(s) still in flight on this flow:`);
-    for (const r of live ?? []) console.error(`  ${r.id} (${r.status})`);
-    console.error("Re-run with --force to patch anyway (resume is by step id, and no id is removed).");
+  const inFlight = live ?? [];
+  // A run parked on qt_email never recorded the gate's branch choice, so
+  // patching would skip its email as branch_not_taken. Refuse even with
+  // --force; wait for those runs to finish (or cancel them) and re-run.
+  // Reverting is safe for a parked run: qt_email returns to the trunk, so
+  // the marker still resolves.
+  if (!REVERT) {
+    const parked = runsParkedOnStep(row.definition, QT_EMAIL_STEP_ID, inFlight);
+    if (parked.length > 0) {
+      console.error(`${parked.length} run(s) parked on ${QT_EMAIL_STEP_ID}:`);
+      for (const r of parked) console.error(`  ${r.id} (${r.status})`);
+      console.error(
+        "Patching would move qt_email under the gate, and a parked run never recorded the gate's branch choice, so its email would be skipped as branch_not_taken. Wait for these runs to finish (or cancel them) and re-run; --force does not bypass this."
+      );
+      process.exit(2);
+    }
+  }
+  if (inFlight.length > 0 && !FORCE) {
+    console.error(`${inFlight.length} run(s) still in flight on this flow:`);
+    for (const r of inFlight) console.error(`  ${r.id} (${r.status})`);
+    console.error(
+      "Re-run with --force to patch anyway (resume is by step id, and no id is removed; but a run parked on qt_email still blocks the patch, because it never recorded the gate's branch choice and would skip the email as branch_not_taken)."
+    );
     process.exit(2);
   }
 
