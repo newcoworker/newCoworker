@@ -27,20 +27,28 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  ALERT_NO_ADDRESS_PRICE_BLANK_STEP_ID,
   ALERT_NO_ADDRESS_PRICE_STEP_ID,
+  ALERT_NO_NAME_NA_STEP_ID,
+  ALERT_NO_NAME_NONE_STEP_ID,
   ALERT_NO_NAME_STEP_ID,
+  ALERT_NO_NAME_UNKNOWN_STEP_ID,
   GATE_STEP_ID,
+  NAME_GATE_STEP_ID,
   PRICE_GATE_STEP_ID,
   QT_EMAIL_NO_ADDRESS_STEP_ID,
   QT_EMAIL_STEP_ID,
+  SENTINEL_NAME_VALUES,
   alertMessage,
   alreadyPatched,
   patchAcceptGate,
-  revertAcceptGate
+  revertAcceptGate,
+  runsParkedOnStep
 } from "../scripts/oneshot/amy-clever-accept-gate";
 import { walkSteps } from "../scripts/oneshot/amy-clever-lead-type";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 import {
+  RESUME_STEP_ID_VAR,
   branchChoiceVar,
   chooseBranchArm,
   flattenSteps,
@@ -203,14 +211,24 @@ describe("patchAcceptGate", () => {
     const priceGate = noAddressArm.steps[0];
     expect(priceGate.type).toBe("branch");
     expect((priceGate.else as Step[]).map((s) => s.id)).toEqual([QT_EMAIL_NO_ADDRESS_STEP_ID]);
+    // The outer gate holds at most four arms, so the three placeholder-name
+    // values get their own nested branch in the else arm instead of three
+    // more outer arms. The original qt_email sits at the end of that
+    // nested else, not in the outer else directly.
+    expect((gate.else as Step[]).map((s) => s.id)).toEqual([NAME_GATE_STEP_ID]);
+    const nameGate = (gate.else as Step[])[0];
+    expect(nameGate.type).toBe("branch");
+    expect((nameGate.else as Step[]).map((s) => s.id)).toEqual([QT_EMAIL_STEP_ID]);
   });
 
-  it("keeps the original qt_email byte for byte in the else arm", () => {
+  it("keeps the original qt_email byte for byte on the name-and-address path", () => {
     const def = fixture();
     patchAcceptGate(def);
     const gate = def.steps.find((s) => s.id === GATE_STEP_ID)!;
-    expect((gate.else as Step[]).map((s) => s.id)).toEqual([QT_EMAIL_STEP_ID]);
-    expect((gate.else as Step[])[0]).toEqual(qtEmailStep());
+    // The original is the else of the nested name gate, not the outer else.
+    const nameGate = (gate.else as Step[]).find((s) => s.id === NAME_GATE_STEP_ID)!;
+    expect((nameGate.else as Step[]).map((s) => s.id)).toEqual([QT_EMAIL_STEP_ID]);
+    expect((nameGate.else as Step[])[0]).toEqual(qtEmailStep());
     // And it exists exactly once under that id: a gate, not a copy.
     expect(walkSteps(def.steps).filter((s) => s.id === QT_EMAIL_STEP_ID)).toHaveLength(1);
   });
@@ -244,6 +262,24 @@ describe("patchAcceptGate", () => {
     // The shared copy helper says the same thing for both missing cases.
     expect(alertMessage("lead_url", "no_name")).toContain("no lead name");
     expect(alertMessage("lead_url", "no_address_price")).toContain("no address and no price");
+    // The placeholder-name alerts say the same "no lead name" thing, and
+    // the blank-price alert says the same "no address and no price" thing.
+    for (const id of [
+      ALERT_NO_NAME_NONE_STEP_ID,
+      ALERT_NO_NAME_UNKNOWN_STEP_ID,
+      ALERT_NO_NAME_NA_STEP_ID
+    ]) {
+      const alert = walkSteps(def.steps).find((s) => s.id === id)!;
+      expect(alert.type).toBe("notify_owner");
+      expect(String(alert.message)).toContain("no lead name");
+      expect(String(alert.message)).toContain("{{vars.lead_url}}");
+    }
+    const blankPrice = walkSteps(def.steps).find(
+      (s) => s.id === ALERT_NO_ADDRESS_PRICE_BLANK_STEP_ID
+    )!;
+    expect(blankPrice.type).toBe("notify_owner");
+    expect(String(blankPrice.message)).toContain("no address and no price");
+    expect(String(blankPrice.message)).toContain("{{vars.lead_url}}");
   });
 
   it("carries no em dash in any new copy", () => {
@@ -389,5 +425,104 @@ describe("the gate routes each case", () => {
     // The rest of the flow still runs after the email.
     expect(active).toContain("route");
     expect(active).toContain("notify");
+  });
+
+  it("a blank price with no address alerts instead of emailing (Bugbot 566p)", () => {
+    const def = fixture();
+    patchAcceptGate(def);
+    const active = activeIds(def, {
+      lead_name: "Jane Seller",
+      lead_address: "",
+      price: ""
+    });
+    expect(active).toContain(ALERT_NO_ADDRESS_PRICE_BLANK_STEP_ID);
+    expect(active).not.toContain(QT_EMAIL_STEP_ID);
+    expect(active).not.toContain(QT_EMAIL_NO_ADDRESS_STEP_ID);
+  });
+
+  it("a whitespace-only price with no address alerts instead of emailing", () => {
+    const def = fixture();
+    patchAcceptGate(def);
+    const active = activeIds(def, {
+      lead_name: "Jane Seller",
+      lead_address: "",
+      price: "   "
+    });
+    expect(active).toContain(ALERT_NO_ADDRESS_PRICE_BLANK_STEP_ID);
+    expect(active).not.toContain(QT_EMAIL_NO_ADDRESS_STEP_ID);
+  });
+
+  it("an unset price with no address alerts instead of emailing", () => {
+    const def = fixture();
+    patchAcceptGate(def);
+    // No price key at all: absent extract fields are stored as "".
+    const active = activeIds(def, { lead_name: "Jane Seller", lead_address: "" });
+    expect(active).toContain(ALERT_NO_ADDRESS_PRICE_BLANK_STEP_ID);
+    expect(active).not.toContain(QT_EMAIL_NO_ADDRESS_STEP_ID);
+  });
+
+  it("a placeholder name alerts instead of emailing (lupe 52qV)", () => {
+    const alertFor: Record<string, string> = {
+      none: ALERT_NO_NAME_NONE_STEP_ID,
+      unknown: ALERT_NO_NAME_UNKNOWN_STEP_ID,
+      "n/a": ALERT_NO_NAME_NA_STEP_ID
+    };
+    for (const name of SENTINEL_NAME_VALUES) {
+      const def = fixture();
+      patchAcceptGate(def);
+      const active = activeIds(def, {
+        lead_name: name,
+        lead_address: "123 Main St, Phoenix, AZ 85001",
+        price: "$425,000"
+      });
+      expect(active).toContain(alertFor[name]);
+      expect(active).not.toContain(QT_EMAIL_STEP_ID);
+      expect(active).not.toContain(QT_EMAIL_NO_ADDRESS_STEP_ID);
+    }
+  });
+
+  it("a placeholder name with no address and a price still alerts, not the clone", () => {
+    const def = fixture();
+    patchAcceptGate(def);
+    const active = activeIds(def, {
+      lead_name: "unknown",
+      lead_address: "",
+      price: "$425,000"
+    });
+    expect(active).toContain(ALERT_NO_NAME_UNKNOWN_STEP_ID);
+    expect(active).not.toContain(QT_EMAIL_NO_ADDRESS_STEP_ID);
+    expect(active).not.toContain(QT_EMAIL_STEP_ID);
+  });
+});
+
+describe("runsParkedOnStep", () => {
+  it("finds runs parked on qt_email by marker or by flat index (Bugbot 566x)", () => {
+    // In the UNPATCHED fixture qt_email is flat index 5 and route is 6.
+    const runs = [
+      // Marker wins over a stale index: parked on qt_email even though the
+      // index points at route.
+      {
+        id: "run-marker-qt",
+        current_step: 6,
+        context: { vars: { [RESUME_STEP_ID_VAR]: "qt_email" } }
+      },
+      // Marker says route, so not parked even though the index is qt_email.
+      {
+        id: "run-marker-route",
+        current_step: 5,
+        context: { vars: { [RESUME_STEP_ID_VAR]: "route" } }
+      },
+      // No marker (legacy run): fall back to the flat index.
+      { id: "run-legacy-qt", current_step: 5, context: { vars: {} } },
+      { id: "run-legacy-route", current_step: 6, context: {} },
+      // No context at all: no marker, fall back to the flat index.
+      { id: "run-no-context", current_step: 5 }
+    ];
+    const parked = runsParkedOnStep(fixture(), QT_EMAIL_STEP_ID, runs);
+    expect(parked.map((r) => r.id)).toEqual([
+      "run-marker-qt",
+      "run-legacy-qt",
+      "run-no-context"
+    ]);
   });
 });
