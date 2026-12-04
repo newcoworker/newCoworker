@@ -333,13 +333,15 @@ async function dispatchOne(
           });
         }
         outboundBody = claimed.body;
-        /* v8 ignore next 3 -- the guard catches its own fetch and parse
-           failures and returns a fallback, so this only fires if the guard
-           itself throws before its try block, which the truthy platform
-           check above rules out for configured callers. */
+        // The guard catches its own fetch and parse failures and returns a
+        // fallback, so this only fires if the guard itself throws before its
+        // try block, which the truthy platform check above rules out for
+        // configured callers.
+        /* v8 ignore start */
       } catch (err) {
         console.error("scheduled sms booking claim guard failed", row.id, err);
       }
+        /* v8 ignore stop */
     }
     const scheduledUnits =
       smsTextUnits(outboundBody) * smsDestinationMultiplier(smsDestinationCountry(row.to_e164));
