@@ -831,13 +831,22 @@ function varsProducedBefore(steps: FlowStep[], index: number): string[] {
  * Save-time condition cleanup: a from_matches with a picked ref must not also
  * carry stale text (exactly-one rule), and an empty text value is dropped so
  * the semantic "needs a sender" message shows instead of a zod min(1) error.
+ * The final from_matches value is also reconciled against the Page pins:
+ * typing keeps pins while the value is still an incomplete Meta source (a
+ * prefix like "facebook" or an extension like "facebook_lead_ads_v2"), but
+ * a saved flow must never carry a field_equals pin its source cannot match,
+ * so the pins drop here regardless of isIncompleteMetaSourceValue. An exact
+ * Meta source keeps its matching pin and drops only a mismatched one.
+ * field_equals is picker-only (the condition dropdown never offers it), so
+ * the only pins this can drop are Page pins on Meta webhook flows.
  */
 function sanitizeConditions(conditions: TriggerCondition[]): TriggerCondition[] {
-  return conditions.map((c) =>
+  const cleaned = conditions.map((c) =>
     c.type === "from_matches"
       ? { ...c, value: c.ref ? undefined : c.value?.trim() || undefined }
       : c
   );
+  return dropStalePagePins(cleaned, metaPagePickerSource(cleaned));
 }
 
 /**
