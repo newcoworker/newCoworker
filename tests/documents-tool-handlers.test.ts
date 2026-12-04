@@ -290,6 +290,22 @@ describe("shareDocumentTool", () => {
     expect(mint).not.toHaveBeenCalled();
   });
 
+  it("fails closed when the do-not-contact lookup errors (phone and email)", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({ ok: false, error: "db down" });
+    const res = await shareDocumentTool(BIZ, { documentRef: "price", phone: PHONE }, "sms");
+    expect(res).toEqual({ ok: false, detail: "do_not_contact_check_failed" });
+    expect(mint).not.toHaveBeenCalled();
+
+    vi.mocked(checkDoNotContactByEmail).mockResolvedValue({ ok: false, error: "db down" });
+    const emailed = await shareDocumentTool(
+      BIZ,
+      { documentRef: "price", email: "lead@example.com" },
+      "dashboard"
+    );
+    expect(emailed).toEqual({ ok: false, detail: "do_not_contact_check_failed" });
+    expect(mint).not.toHaveBeenCalled();
+  });
+
   it("maps quota errors and generic send failures distinctly, revoking the undelivered link", async () => {
     smsSend.mockRejectedValueOnce(new Error("Monthly SMS limit reached"));
     expect(
@@ -464,6 +480,26 @@ describe("requestDocumentSignatureTool", () => {
         )
       ).detail
     ).toBe("do_not_contact");
+    expect(mintSignatureRequest).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the do-not-contact lookup errors (phone and email)", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({ ok: false, error: "db down" });
+    expect((await requestDocumentSignatureTool(BIZ, args, "dashboard")).detail).toBe(
+      "do_not_contact_check_failed"
+    );
+    expect(mintSignatureRequest).not.toHaveBeenCalled();
+
+    vi.mocked(checkDoNotContactByEmail).mockResolvedValue({ ok: false, error: "db down" });
+    expect(
+      (
+        await requestDocumentSignatureTool(
+          BIZ,
+          { documentRef: "price", signerName: "Jane Customer", email: "jane@example.com" },
+          "dashboard"
+        )
+      ).detail
+    ).toBe("do_not_contact_check_failed");
     expect(mintSignatureRequest).not.toHaveBeenCalled();
   });
 

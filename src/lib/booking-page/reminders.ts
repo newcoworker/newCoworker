@@ -33,6 +33,7 @@ import { sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
 import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messaging";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { checkDoNotContactByEmail, checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 import { getZoomJoinUrl } from "@/lib/zoom/meetings";
 import { bookingTimeLabel } from "@/lib/email/templates/booking-confirmation";
 import { getContactLanguage } from "@/lib/db/contact-language";
@@ -210,10 +211,15 @@ async function sendEmailReminder(
   locale: AppLocale,
   customBody?: string | null,
   senderDisplayName?: string | null,
-  replyToEmail?: string | null
+  replyToEmail?: string | null,
+  db?: SupabaseClient
 ): Promise<boolean> {
   /* c8 ignore next -- callers gate on attendee_email before claiming */
   if (!row.attendee_email) return false;
+  // Do-not-contact flag OR DNC tag, fail closed like the SMS gate below:
+  // a flagged contact or a tagged one gets no reminder email either.
+  const dnc = await checkDoNotContactByEmail(row.business_id, row.attendee_email, db);
+  if (!dnc.ok || dnc.blocked) return false;
   const joinUrl = await joinUrlForRow(row);
   const manageUrl = row.manage_token ? `${siteUrl}/book/manage/${row.manage_token}` : null;
   const email = buildBookingConfirmationEmail({
@@ -260,7 +266,8 @@ async function sendSmsReminder(
   businessTimeZone: string,
   siteUrl: string,
   locale: AppLocale,
-  customBody?: string | null
+  customBody?: string | null,
+  db?: SupabaseClient
 ): Promise<boolean> {
   const phone = attendeePhoneFromKey(row.attendee_key);
   /* c8 ignore next -- callers gate on a phone-keyed booking before claiming */
@@ -268,6 +275,9 @@ async function sendSmsReminder(
   // STOP-list gate, fail closed like every other customer-facing send.
   const optOut = await checkSmsOptOut(row.business_id, phone);
   if (!optOut.ok || optOut.optedOut) return false;
+  // Do-not-contact flag OR DNC tag, same fail-closed posture.
+  const dnc = await checkDoNotContactByPhone(row.business_id, phone, db);
+  if (!dnc.ok || dnc.blocked) return false;
 
   const manageUrl = row.manage_token ? `${siteUrl}/book/manage/${row.manage_token}` : null;
   // Owner-written copy replaces the hardcoded SMS wholesale: the
@@ -387,7 +397,8 @@ export async function sweepBookingReminders(
               locale,
               page.reminder_text ?? null,
               page.sender_display_name ?? null,
-              page.reply_to_email ?? null
+              page.reply_to_email ?? null,
+              db
             )
           ) {
             result.emailsSent += 1;
@@ -404,7 +415,8 @@ export async function sweepBookingReminders(
               business.timezone,
               siteUrl,
               locale,
-              page.reminder_text ?? null
+              page.reminder_text ?? null,
+              db
             )
           ) {
             result.textsSent += 1;

@@ -59,6 +59,7 @@ import {
 } from "@/lib/customer-tools/handlers";
 import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messaging";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 import { deliverWhatsApp } from "@/lib/whatsapp/deliver";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { sendCoworkerEmail } from "@/lib/email/coworker-send";
@@ -1020,6 +1021,19 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
       if (!parsed.success) {
         return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
       }
+      // Same gate as send_sms: a flagged contact or a DNC tag is never
+      // messaged, and a lookup error fails closed.
+      const dnc = await checkDoNotContactByPhone(businessId, parsed.data.toE164);
+      if (!dnc.ok) {
+        logger.error("rowboat/tool-call: do-not-contact check failed; refusing (fail closed)", {
+          businessId,
+          error: dnc.error
+        });
+        return { ok: false, detail: "do_not_contact_check_failed" };
+      }
+      if (dnc.blocked) {
+        return { ok: false, detail: "do_not_contact" };
+      }
       const delivered = await deliverWhatsApp({
         businessId,
         to: parsed.data.toE164,
@@ -1088,6 +1102,19 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
       }
       if (optOut.optedOut) {
         return { ok: false, detail: "recipient_opted_out" };
+      }
+      // Do-not-contact flag OR DNC tag, right after the opt-out check. A
+      // lookup error fails closed.
+      const dnc = await checkDoNotContactByPhone(businessId, parsed.data.toE164);
+      if (!dnc.ok) {
+        logger.error("rowboat/tool-call: do-not-contact check failed; refusing (fail closed)", {
+          businessId,
+          error: dnc.error
+        });
+        return { ok: false, detail: "do_not_contact_check_failed" };
+      }
+      if (dnc.blocked) {
+        return { ok: false, detail: "do_not_contact" };
       }
       // Assistant → customer message: eligible tenants go RCS-first w/ SMS fallback.
       const config = await getTelnyxMessagingForBusiness(businessId, undefined, {

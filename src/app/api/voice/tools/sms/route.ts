@@ -9,6 +9,7 @@ import {
 import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messaging";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 import { normalizeContactNumber } from "@/lib/telnyx/format";
 import { logger } from "@/lib/logger";
 import {
@@ -92,6 +93,21 @@ export async function POST(request: Request) {
     }
     if (optOut.optedOut) {
       return voiceToolResponse({ ok: false, detail: "recipient_opted_out" });
+    }
+
+    // Do-not-contact flag OR DNC tag, right after the opt-out check: a
+    // caller who asked not to be contacted must not receive agent
+    // follow-ups either. A lookup error fails closed.
+    const dnc = await checkDoNotContactByPhone(envelope.businessId, toPhone);
+    if (!dnc.ok) {
+      logger.error("voice-tools/sms: do-not-contact check failed; refusing (fail closed)", {
+        businessId: envelope.businessId,
+        error: dnc.error
+      });
+      return voiceToolResponse({ ok: false, detail: "do_not_contact_check_failed" });
+    }
+    if (dnc.blocked) {
+      return voiceToolResponse({ ok: false, detail: "do_not_contact" });
     }
 
     // Customer-facing follow-up: eligible tenants send RCS-first w/ SMS fallback.

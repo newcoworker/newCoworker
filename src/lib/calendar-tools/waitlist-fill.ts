@@ -61,6 +61,7 @@ import {
 import { getBusiness } from "@/lib/db/businesses";
 import { getContactLanguage } from "@/lib/db/contact-language";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messaging";
 import { logger } from "@/lib/logger";
 
@@ -98,6 +99,8 @@ export type WaitlistFillDeps = {
   getLanguage?: typeof getContactLanguage;
   /** Injectable opt-out check (tests). */
   checkOptOut?: typeof checkSmsOptOut;
+  /** Injectable do-not-contact check (tests). */
+  checkDoNotContact?: typeof checkDoNotContactByPhone;
   /** Injectable Telnyx config resolver (tests). */
   getMessaging?: typeof getTelnyxMessagingForBusiness;
   /** Injectable SMS send (tests). */
@@ -255,6 +258,14 @@ async function sendOfferSms(
   try {
     const optOut = await (deps.checkOptOut ?? checkSmsOptOut)(businessId, entry.phone);
     if (!optOut.ok || optOut.optedOut) return false;
+    // Do-not-contact flag OR DNC tag, same fail-closed posture: a tagged
+    // waitlist entry is never offered the freed slot.
+    const dnc = await (deps.checkDoNotContact ?? checkDoNotContactByPhone)(
+      businessId,
+      entry.phone,
+      deps.client
+    );
+    if (!dnc.ok || dnc.blocked) return false;
     const config = await (deps.getMessaging ?? getTelnyxMessagingForBusiness)(
       businessId,
       undefined,

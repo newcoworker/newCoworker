@@ -231,6 +231,21 @@ describe("send_sms", () => {
     expect(recordInteractionAndIncrement).not.toHaveBeenCalled();
   });
 
+  it("names the flag when the recipient is flagged rather than tagged", async () => {
+    guard.phone.mockResolvedValue({ ok: true, blocked: true, matchedBy: "flag" });
+    const result = await runTool(sendSmsTool, { to: "+15550001111", text: "x" }, AUTH);
+    expect(result).toEqual({
+      sent: false,
+      to: "+15550001111",
+      message_id: null,
+      channel: "sms",
+      skipped: true,
+      reason: "do_not_contact",
+      detail: "The recipient asked not to be contacted."
+    });
+    expect(sendTelnyxSms).not.toHaveBeenCalled();
+  });
+
   it("refuses when the do-not-contact lookup fails, rather than sending blind", async () => {
     guard.phone.mockResolvedValue({ ok: false, error: "db down" });
     const result = await runTool(sendSmsTool, { to: "+15550001111", text: "x" }, AUTH);
@@ -288,6 +303,36 @@ describe("send_whatsapp", () => {
     );
     expect(deliverWhatsApp).not.toHaveBeenCalled();
     expect(recordInteractionAndIncrement).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the do-not-contact lookup fails, rather than delivering blind", async () => {
+    guard.phone.mockResolvedValue({ ok: false, error: "db down" });
+    const result = await runTool(sendWhatsAppTool, { to: "+15550001111", text: "x" }, AUTH);
+    expect(result).toEqual({
+      sent: false,
+      to: "+15550001111",
+      message_id: null,
+      via: null,
+      skipped: true,
+      reason: "do_not_contact",
+      detail: "Could not confirm the recipient is contactable, so the message was not sent."
+    });
+    expect(deliverWhatsApp).not.toHaveBeenCalled();
+  });
+
+  it("names the flag when the recipient is flagged rather than tagged", async () => {
+    guard.phone.mockResolvedValue({ ok: true, blocked: true, matchedBy: "flag" });
+    const result = await runTool(sendWhatsAppTool, { to: "+15550001111", text: "x" }, AUTH);
+    expect(result).toEqual({
+      sent: false,
+      to: "+15550001111",
+      message_id: null,
+      via: null,
+      skipped: true,
+      reason: "do_not_contact",
+      detail: "The recipient asked not to be contacted."
+    });
+    expect(deliverWhatsApp).not.toHaveBeenCalled();
   });
 
   it("upserts the recipient as a contact after a successful delivery (whatsapp channel)", async () => {

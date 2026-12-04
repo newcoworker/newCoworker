@@ -135,20 +135,30 @@ function makeDb(
     marketing_unsubscribed_at?: string | null;
   }> | null,
   error: { message: string } | null = null,
-  stages: Array<{ id: string; pipeline_id: string; name: string; position: number }> = []
+  stages: Array<{ id: string; pipeline_id: string; name: string; position: number }> = [],
+  // When set, only the last-mile DNC re-check (select "id, do_not_contact,
+  // tags") errors; the snapshot scan and the unsubscribed re-check answer
+  // normally, so the test pins the DNC half of suppressedContactIds.
+  dncError: { message: string } | null = null
 ) {
   const calls: Array<{ name: string; args: unknown[] }> = [];
   const chainFor = (table: string) => {
     const chain: Record<string, unknown> = {};
+    let selected = "";
     for (const m of ["select", "eq", "not", "is", "in", "order", "limit", "contains"]) {
       chain[m] = vi.fn((...args: unknown[]) => {
         if (table === "contacts") calls.push({ name: m, args });
+        if (m === "select" && typeof args[0] === "string") selected = args[0];
         return chain;
       });
     }
     (chain as { then: unknown }).then = (resolve: (v: unknown) => unknown) =>
       Promise.resolve(
-        table === "pipeline_stages" ? { data: stages, error: null } : { data: contacts, error }
+        table === "pipeline_stages"
+          ? { data: stages, error: null }
+          : dncError && selected === "id, do_not_contact, tags"
+            ? { data: null, error: dncError }
+            : { data: contacts, error }
       ).then(resolve);
     return chain;
   };
@@ -568,6 +578,20 @@ describe("processCampaignSweep, sending", () => {
     expect(sendEmail).toHaveBeenCalledTimes(1);
     expect((sendEmail.mock.calls[0] as unknown[])[1]).toBe("bob@x.test");
     expect(mark).toHaveBeenCalledWith("r1", "skipped", "do_not_contact", db);
+  });
+
+  it("fails the campaign (without emailing) when the do-not-contact re-check errors", async () => {
+    const sendEmail = vi.fn(async () => "resend-id");
+    listSending.mockResolvedValue([campaign({ status: "sending" })]);
+    listPending.mockResolvedValue([recipient("r1", "jane@x.test"), recipient("r2", "bob@x.test")]);
+    const { db } = makeDb([{ id: "contact-r1", email: "jane@x.test" }], null, [], {
+      message: "dnc down"
+    });
+    const result = await processCampaignSweep({ client: db, now: () => NOW, sendEmail });
+    expect(result.sent).toBe(0);
+    expect(sendEmail).not.toHaveBeenCalled();
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0].message).toContain("suppressedContactIds");
   });
 
   it("a lost claim skips the recipient (overlapping sweep can't double-send)", async () => {
