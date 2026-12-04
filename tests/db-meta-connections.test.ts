@@ -39,6 +39,8 @@ import {
   setMetaConnectionDatasetById,
   setMetaConnectionDmAutoReply,
   setMetaConnectionDmAutoReplyById,
+  setMetaConnectionLabel,
+  setMetaConnectionLabelById,
   toPublicMetaConnection,
   deleteMetaConnectionById,
   setMetaConnectionUserId,
@@ -980,7 +982,9 @@ describe("default service client", () => {
     await setMetaConnectionDmAutoReplyById("mc-1", false);
     await setMetaConnectionActiveById("mc-1", true);
     await setMetaTokenInvalidById("mc-1", false);
-    expect(defaultClientSpy).toHaveBeenCalledTimes(24);
+    await setMetaConnectionLabel(BIZ, null);
+    await setMetaConnectionLabelById("mc-1", null);
+    expect(defaultClientSpy).toHaveBeenCalledTimes(26);
   });
 });
 
