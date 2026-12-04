@@ -96,6 +96,44 @@ describe("parseGeminiModelId", () => {
   });
 });
 
+describe("Gemini 4 named models", () => {
+  it("classifies gemini-4-neon, hydrogen, carbon, and argon as flagship version [4, 0]", () => {
+    expect(parseGeminiModelId("gemini-4-neon")).toEqual({
+      id: "gemini-4-neon",
+      family: "flagship",
+      version: [4, 0],
+      unstable: false
+    });
+    for (const name of ["hydrogen", "carbon", "argon"]) {
+      expect(parseGeminiModelId(`gemini-4-${name}`)).toMatchObject({
+        family: "flagship",
+        version: [4, 0],
+        unstable: false
+      });
+    }
+  });
+
+  it("classifies a later gemini-4-<name> id as flagship too", () => {
+    expect(parseGeminiModelId("gemini-4-xenon")).toMatchObject({
+      family: "flagship",
+      version: [4, 0],
+      unstable: false
+    });
+  });
+
+  it("keeps the special gemini-4 families on their current families", () => {
+    expect(parseGeminiModelId("gemini-4-flash")).toMatchObject({ family: "flagship" });
+    expect(parseGeminiModelId("gemini-4-flash-lite")).toMatchObject({ family: "mid" });
+    expect(parseGeminiModelId("gemini-4-live")).toMatchObject({ family: "live" });
+    expect(parseGeminiModelId("gemini-4-pro")).toMatchObject({ family: "pro" });
+  });
+
+  it("keeps preview and experimental gemini-4 ids unstable", () => {
+    expect(parseGeminiModelId("gemini-4-neon-preview")?.unstable).toBe(true);
+    expect(parseGeminiModelId("gemini-4-neon-experimental")?.unstable).toBe(true);
+  });
+});
+
 describe("compareGeminiVersions", () => {
   it("orders by major then minor", () => {
     expect(compareGeminiVersions([3, 8], [3, 7])).toBeGreaterThan(0);
