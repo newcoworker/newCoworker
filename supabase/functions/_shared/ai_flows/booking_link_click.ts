@@ -229,7 +229,9 @@ export function bookingClickRerouteAlert(
 
 /** First name greeting for the one extra booking link text. */
 export function bookingClickNudgeText(leadName: string, url: string): string {
-  const first = leadName.trim().split(/\s+/)[0] ?? "";
+  // `||`, not `??`: split() always yields at least one element, so the
+  // fallback only ever fires on the empty string, which `??` would miss.
+  const first = leadName.trim().split(/\s+/)[0] || "";
   const greeting = first ? `Hi ${first},` : "Hi there,";
   return (
     `${greeting} quick nudge, your booking link is still open if the ` +

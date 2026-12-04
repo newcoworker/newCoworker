@@ -80,7 +80,13 @@ type ClickRow = {
 function stubDb(
   links: LinkRow[],
   clicks: ClickRow[],
-  errors: { linksError?: string; clicksError?: string } = {}
+  errors: {
+    linksError?: string;
+    clicksError?: string;
+    /** Make the read throw instead of answering, to cover the catch path. */
+    throwOn?: "links" | "clicks";
+    throwValue?: unknown;
+  } = {}
 ): BookingLinkClickDb {
   const db: BookingLinkClickDb = {
     from: (table: string) => ({
@@ -113,6 +119,12 @@ function stubDb(
           ) => {
             const message =
               table === "sms_links" ? errors.linksError : errors.clicksError;
+            if (
+              (table === "sms_links" && errors.throwOn === "links") ||
+              (table === "sms_link_clicks" && errors.throwOn === "clicks")
+            ) {
+              throw errors.throwValue ?? new Error("stub db threw");
+            }
             // Apply the recorded filters the way Supabase would, so a
             // test for the tracked-only read cannot pass on unfiltered rows.
             let data: Array<Record<string, unknown>> =
@@ -284,6 +296,63 @@ describe("recentBookingClick (pure window filter)", () => {
     expect(
       recentBookingClick([{ ...kyleClick(), clickedAt: "not-a-date" }], ALERT_NOW)
     ).toBeNull();
+  });
+
+  it("keeps the newer click when an older one comes second", () => {
+    // Both taps are inside the 3 day window; the second is older, so the
+    // `at > newest` side is false and the first click stays the newest.
+    const clicks: BookingLinkClick[] = [
+      kyleClick(),
+      { ...kyleClick(), clickedAt: "2026-11-29T10:04:00.000Z" }
+    ];
+    expect(recentBookingClick(clicks, ALERT_NOW)).toEqual(kyleClick());
+  });
+});
+
+describe("coverage: defaults, root paths, and read failures", () => {
+  it("names a booking host with no path and falls back to plain link", () => {
+    expect(describeLinkDestination("https://calendly.com")).toEqual({
+      label: "booking link",
+      display: "calendly.com"
+    });
+    expect(describeLinkDestination("file:///")).toEqual({
+      label: "link",
+      display: "link"
+    });
+  });
+
+  it("formats in the system zone when no zone is passed", () => {
+    expect(formatClickTime(KYLE_CLICK_AT)).toMatch(/Nov 29/);
+  });
+
+  it("defaults now and days on the list and find helpers", async () => {
+    const freshAt = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const db = stubDb([kyleLink()], [click({ clicked_at: freshAt })]);
+    const listed = await listRecentLinkClicks(db, {
+      businessId: BUSINESS_ID,
+      toE164: KYLE_PHONE
+    });
+    expect(listed).toHaveLength(1);
+    expect(
+      await findRecentBookingLinkClick(db, {
+        businessId: BUSINESS_ID,
+        toE164: KYLE_PHONE
+      })
+    ).toEqual({ ...kyleClick(), clickedAt: freshAt });
+  });
+
+  it("answers [] when a read throws, Error or otherwise", async () => {
+    const base = { businessId: BUSINESS_ID, toE164: KYLE_PHONE, now: ALERT_NOW };
+    const errorThrow = stubDb([kyleLink()], [click()], {
+      throwOn: "links",
+      throwValue: new Error("db blew up")
+    });
+    expect(await listRecentLinkClicks(errorThrow, base)).toEqual([]);
+    const stringThrow = stubDb([kyleLink()], [click()], {
+      throwOn: "clicks",
+      throwValue: "plain string failure"
+    });
+    expect(await listRecentLinkClicks(stringThrow, base)).toEqual([]);
   });
 });
 
