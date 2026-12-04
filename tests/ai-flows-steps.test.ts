@@ -2757,6 +2757,48 @@ describe("planStep: browse_action rememberUrlKeyedByVar", () => {
     const r = planStep(loop, { vars: { lead_url: "https://x", lead_names: "Jane" } });
     expect(r.ok && r.action.kind === "browse_action" && "forEachMatch" in r.action).toBe(false);
   });
+  it("forwards forEachSetupActions with templates rendered", () => {
+    const loop = {
+      id: "loop",
+      type: "browse_action",
+      urlVar: "lead_url",
+      forEachLink: ".todo-row",
+      forEachSetupActions: [
+        { kind: "click_text", target: "This week" },
+        { kind: "click_text", target: "{{vars.tab_label}}" }
+      ],
+      actions: [{ kind: "click_text", target: "We Spoke" }]
+    } as FlowStep;
+    const r = planStep(loop, { vars: { lead_url: "https://x", tab_label: "This week" } });
+    expect(r.ok && r.action.kind === "browse_action" && r.action.forEachSetupActions).toEqual([
+      { kind: "click_text", target: "This week", value: "" },
+      { kind: "click_text", target: "This week", value: "" }
+    ]);
+  });
+  it("fails when a forEachSetupActions target renders empty", () => {
+    const loop = {
+      id: "loop",
+      type: "browse_action",
+      urlVar: "lead_url",
+      forEachLink: ".todo-row",
+      forEachSetupActions: [{ kind: "click_text", target: "{{vars.missing_tab}}" }],
+      actions: [{ kind: "click_text", target: "We Spoke" }]
+    } as FlowStep;
+    const r = planStep(loop, { vars: { lead_url: "https://x" } });
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.error).toContain("setup action");
+  });
+  it("omits forEachSetupActions when unset", () => {
+    const loop: FlowStep = {
+      id: "loop",
+      type: "browse_action",
+      urlVar: "lead_url",
+      forEachLink: "a.needs-action",
+      actions: [{ kind: "click_text", target: "Provide Update" }]
+    };
+    const r = planStep(loop, { vars: { lead_url: "https://x" } });
+    expect(r.ok && r.action.kind === "browse_action" && "forEachSetupActions" in r.action).toBe(false);
+  });
   it("renders click_role / select_option values", () => {
     const step: FlowStep = {
       id: "a",
@@ -3308,7 +3350,21 @@ describe("planStep: reply_to_comment", () => {
       from: "instagram_comment",
       comment_id: "c-1",
       username: "buyer",
-      event_id: "c-1"
+      event_id: "c-1",
+      instagram_account_id: "ig-1"
+    }
+  };
+
+  /** The scope a facebook_comment webhook run actually carries. */
+  const fbCommentScope: StepScope = {
+    vars: {},
+    trigger: {
+      channel: "webhook",
+      from: "facebook_comment",
+      comment_id: "fb-c-1",
+      username: "buyer",
+      event_id: "fb-c-1",
+      page_id: "p1"
     }
   };
 
@@ -3320,9 +3376,48 @@ describe("planStep: reply_to_comment", () => {
         replyMode: "public",
         platform: "instagram",
         commentId: "c-1",
+        instagramAccountId: "ig-1",
         body: "Thanks buyer!"
       }
     });
+  });
+
+  it("carries the triggering Facebook Page so the reply goes out from it", () => {
+    expect(planStep(base as FlowStep, fbCommentScope)).toEqual({
+      ok: true,
+      action: {
+        kind: "reply_to_comment",
+        replyMode: "public",
+        platform: "facebook",
+        commentId: "fb-c-1",
+        pageId: "p1",
+        body: "Thanks buyer!"
+      }
+    });
+  });
+
+  it("omits the Page when the trigger carries no Page or account id", () => {
+    const plan = planStep(base as FlowStep, {
+      vars: {},
+      trigger: { channel: "webhook", from: "instagram_comment", comment_id: "c-1", event_id: "c-1" }
+    });
+    const action = (plan as { action: Record<string, unknown> }).action;
+    expect(action).not.toHaveProperty("pageId");
+    expect(action).not.toHaveProperty("instagramAccountId");
+  });
+
+  it("does NOT carry the trigger Page for an explicitly named comment", () => {
+    // A named comment may live on another Page; routing it by the trigger's
+    // Page would post from the wrong one, so the worker falls back to the
+    // legacy first-connection lookup for that path.
+    const plan = planStep(
+      { ...base, commentId: "{{vars.found_comment}}" } as FlowStep,
+      { vars: { found_comment: "c-other" }, trigger: fbCommentScope.trigger }
+    );
+    const action = (plan as { action: Record<string, unknown> }).action;
+    expect(action.commentId).toBe("c-other");
+    expect(action).not.toHaveProperty("pageId");
+    expect(action).not.toHaveProperty("instagramAccountId");
   });
 
   it("carries the private mode through", () => {
@@ -3440,6 +3535,40 @@ describe("reply_to_comment: owner-facing copy names the right network", () => {
       if (line.includes("no Facebook Page is linked to the Instagram account")) continue;
       expect(line).not.toMatch(/\bInstagram\b/);
     }
+  });
+});
+
+describe("reply_to_comment: the worker sends the Page with the reply", () => {
+  async function replyStepSource(): Promise<string> {
+    const fs = await import("node:fs/promises");
+    const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = src.indexOf("async function replyToCommentStep(");
+    expect(start).toBeGreaterThan(-1);
+    return src.slice(start, src.indexOf("\nasync function ", start + 10));
+  }
+
+  it("posts the trigger Page (Facebook) or IG account (Instagram) to the endpoint", async () => {
+    // The endpoint can only route to the matching Page when the worker tells
+    // it which one the comment was left on. Without these fields every reply
+    // goes out from the business's first connection.
+    const body = await replyStepSource();
+    expect(body).toContain("pageId: action.pageId");
+    expect(body).toContain("instagramAccountId: action.instagramAccountId");
+  });
+
+  it("reports a missing Page as a skip, never as a retryable failure", async () => {
+    // A Page with no connection will not gain one on retry, and retrying
+    // would only burn the budget. The outcome is the existing not_connected:
+    // there is no separate reason for a missing Page row.
+    const body = await replyStepSource();
+    expect(body).not.toContain("no_connection_for_page");
+    const branch = body.slice(
+      body.indexOf('reason === "not_connected"'),
+      body.indexOf('reason === "connection_inactive"')
+    );
+    expect(branch.length).toBeGreaterThan(0);
+    expect(branch).toContain("skipped: true");
+    expect(branch).toContain("is not connected");
   });
 });
 

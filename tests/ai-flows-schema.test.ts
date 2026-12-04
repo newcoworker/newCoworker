@@ -7,6 +7,7 @@ import {
   MAX_EXTRACT_FIELDS,
   parseAiFlowDefinition,
   summarizeDefinition,
+  TRIGGER_CONDITION_TYPES,
   validateDefinitionSemantics,
   type AiFlowDefinition,
   TRIGGER_SCOPE_KEYS
@@ -68,6 +69,50 @@ describe("parseAiFlowDefinition", () => {
     const def = parseAiFlowDefinition(validInput);
     expect(def.steps).toHaveLength(6);
     expect(def.options?.suppressDefaultReply).toBe(true);
+  });
+
+  it("accepts a field_equals Page pin on a Meta webhook trigger", () => {
+    // The flow editor Page picker writes this condition; the schema must
+    // accept it or the save round-trips it away.
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: {
+        channel: "webhook",
+        conditions: [
+          { type: "from_matches", value: "facebook_lead_ads" },
+          { type: "field_equals", field: "page_id", value: "p1" }
+        ]
+      },
+      steps: [{ id: "s1", type: "notify_owner", message: "new lead" }]
+    });
+    expect(def.trigger).toMatchObject({
+      channel: "webhook",
+      conditions: [
+        { type: "from_matches", value: "facebook_lead_ads" },
+        { type: "field_equals", field: "page_id", value: "p1" }
+      ]
+    });
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
+  it("rejects a field_equals pin on any other field", () => {
+    expect(() =>
+      parseAiFlowDefinition({
+        version: 1,
+        trigger: {
+          channel: "webhook",
+          conditions: [{ type: "field_equals", field: "page_name", value: "Acme" }]
+        },
+        steps: [{ id: "s1", type: "notify_owner", message: "new lead" }]
+      })
+    ).toThrow(AiFlowValidationError);
+  });
+
+  it("keeps field_equals out of the generic condition-type dropdown", () => {
+    // Picker-only by design: the dropdown offers the four text/sender
+    // conditions, the Page picker is the only way to write a field_equals.
+    expect(TRIGGER_CONDITION_TYPES).toEqual(["contains", "regex", "has_url", "from_matches"]);
+    expect(TRIGGER_CONDITION_TYPES).not.toContain("field_equals");
   });
 
   it("keeps locationId on send_sms, place_ai_call and route_to_team", () => {
@@ -3367,6 +3412,96 @@ describe("Clever weekly update: browse_action forEachLink", () => {
     expect(validateDefinitionSemantics(def)).toContain(
       'Step "loop" filters its forEachLink by {{vars.lead_names}} which no earlier step produces.'
     );
+  });
+
+  it("accepts forEachSetupActions with forEachLink and keeps them on the parsed step", () => {
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "3142707635" }] },
+      steps: [
+        { id: "u", type: "extract_url", saveAs: "portal_url" },
+        {
+          id: "loop",
+          type: "browse_action",
+          urlVar: "portal_url",
+          auth: { integrationLabel: "Clever" },
+          forEachLink: ".todo-row",
+          forEachSetupActions: [{ kind: "click_text", target: "This week" }],
+          actions: [
+            { kind: "click_text", target: "We Spoke" },
+            { kind: "click_text", target: "Save update" }
+          ]
+        }
+      ]
+    });
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+    const loop = def.steps[1] as { forEachSetupActions?: unknown };
+    expect(loop.forEachSetupActions).toEqual([{ kind: "click_text", target: "This week" }]);
+  });
+
+  it("rejects forEachSetupActions without forEachLink", () => {
+    const def = baseDef();
+    def.steps = [
+      { id: "u", type: "extract_url", saveAs: "portal_url" },
+      {
+        id: "loop",
+        type: "browse_action",
+        urlVar: "portal_url",
+        forEachSetupActions: [{ kind: "click_text", target: "This week" }],
+        actions: [{ kind: "click_text", target: "Provide Update" }]
+      }
+    ] as AiFlowDefinition["steps"];
+    expect(validateDefinitionSemantics(def)).toContain(
+      'Step "loop" sets forEachSetupActions but has no forEachLink to prepare.'
+    );
+  });
+
+  it("rejects forEachSetupActions templates referencing a var no earlier step produces", () => {
+    const def = baseDef();
+    def.steps = [
+      { id: "u", type: "extract_url", saveAs: "portal_url" },
+      {
+        id: "loop",
+        type: "browse_action",
+        urlVar: "portal_url",
+        forEachLink: ".todo-row",
+        forEachSetupActions: [
+          { kind: "click_text", target: "{{vars.missing_tab}}" },
+          { kind: "fill_placeholder", target: "Add notes", valueTemplate: "{{vars.missing_note}}" }
+        ],
+        actions: [{ kind: "click_text", target: "We Spoke" }]
+      }
+    ] as AiFlowDefinition["steps"];
+    // Both the templated target and the valueTemplate are checked, same as
+    // the loop's own actions: an undefined {{vars.*}} must fail at author
+    // time, not at runtime when planStep renders the setup actions.
+    expect(validateDefinitionSemantics(def)).toContain(
+      'Step "loop" uses {{vars.missing_tab}} before any step produces it.'
+    );
+    expect(validateDefinitionSemantics(def)).toContain(
+      'Step "loop" uses {{vars.missing_note}} before any step produces it.'
+    );
+  });
+
+  it("accepts forEachSetupActions templates referencing an earlier-produced var", () => {
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "3142077635" }] },
+      steps: [
+        { id: "u", type: "extract_url", saveAs: "portal_url" },
+        { id: "n", type: "extract_text", fields: [{ name: "lead_names" }] },
+        {
+          id: "loop",
+          type: "browse_action",
+          urlVar: "portal_url",
+          auth: { integrationLabel: "Clever" },
+          forEachLink: ".todo-row",
+          forEachSetupActions: [{ kind: "click_text", target: "{{vars.lead_names}}" }],
+          actions: [{ kind: "click_text", target: "We Spoke" }]
+        }
+      ]
+    });
+    expect(validateDefinitionSemantics(def)).toEqual([]);
   });
 });
 

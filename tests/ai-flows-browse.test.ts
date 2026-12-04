@@ -808,3 +808,62 @@ describe("the forEachLink continue branch carries the list-page evidence", () =>
     expect(handler).toContain("...(outcome.result ?? {})");
   });
 });
+
+/**
+ * Nov 30 2026 ReferralExchange regression: browse_extract saved the
+ * assigned agent's name ("Amy Laidlaw") as the lead's name, because the
+ * self-name guard only ran on extract_text. browse_extract must run the
+ * same guard (with the page-anchored hint), and a retry that still returns
+ * our own name must leave the name empty with an owner alert at upsert
+ * time, never save it.
+ */
+describe("browse_extract runs the self-name guard (ReferralExchange)", () => {
+  const worker = readFileSync(
+    new URL("../supabase/functions/ai-flow-worker/index.ts", import.meta.url),
+    "utf8"
+  );
+  const fnStart = worker.indexOf("async function browseStep(");
+  const fnBody = worker.slice(fnStart, worker.indexOf("\nasync function ", fnStart + 10));
+
+  it("re-checks suspect names over the page text after extraction", () => {
+    expect(fnStart).toBeGreaterThan(-1);
+    expect(fnBody).toContain("retryBrowseSelfNameSuspects(");
+    expect(fnBody).toContain("extractFieldsOrRecover(supabase, run, scope, action.fields, pageText)");
+    // The retry runs AFTER the first extraction and BEFORE the raw map is
+    // built from it, so a corrected name (not the agent's) is what lands.
+    const extractAt = fnBody.indexOf("extractFieldsOrRecover(supabase, run, scope, action.fields, pageText)");
+    const retryAt = fnBody.indexOf("retryBrowseSelfNameSuspects(");
+    const rawAt = fnBody.indexOf("const raw: Record<string, string> = {};");
+    expect(retryAt).toBeGreaterThan(extractAt);
+    expect(rawAt).toBeGreaterThan(retryAt);
+  });
+
+  it("the block also clears a prior self-name value, so a fillOnlyEmpty merge cannot resurrect it", () => {
+    // Dec 4 2026 Bugbot thread 65_C: the retry clears the blocked name and
+    // records __self_name_blocked, but mergeExtractedValue then kept a
+    // previous value (including the agent's own name) on a fillOnlyEmpty
+    // browse, even though the run note said the field was left empty.
+    const retryStart = worker.indexOf("async function retryBrowseSelfNameSuspects(");
+    expect(retryStart).toBeGreaterThan(-1);
+    const retryBody = worker.slice(retryStart, worker.indexOf("\n/**", retryStart + 10));
+    expect(retryBody).toContain("clearBlockedPriorSelfNames(");
+    // The clearing runs inside the retry, which runs before the raw map is
+    // built, so the merge reads an empty previous value for the field.
+    expect(fnBody).toContain("retryBrowseSelfNameSuspects(");
+  });
+
+  it("alerts the owner at upsert time when a name was blocked, not saved", () => {
+    const dispatchAt = worker.indexOf('case "upsert_customer":');
+    expect(dispatchAt).toBeGreaterThan(-1);
+    const dispatch = worker.slice(dispatchAt, worker.indexOf('case "update_contact":', dispatchAt));
+    expect(dispatch).toContain("selfNameBlockAlertState(supabase, run, scope, step.nameVar)");
+    expect(dispatch).toContain("aiflow-selfname:");
+    // The alert reflects the field's real final state: it fires when the
+    // block left the name blank, and also when the name on file is still
+    // our own name (a prior self name the merge kept, or a later step that
+    // re-introduced it). A later step that backfilled a real name stays
+    // silent.
+    expect(dispatch).toContain("the name on file for them matched your own name");
+    expect(dispatch).toContain("step.nameVar");
+  });
+});
