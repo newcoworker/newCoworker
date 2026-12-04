@@ -587,6 +587,19 @@ describe("insertPendingMetaConnection", () => {
     expect(inserted).not.toHaveProperty("meta_user_id");
   });
 
+  it("falls back to the service client when no client is passed", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({ data: PENDING, error: null });
+    defaultClientSpy.mockReturnValueOnce(makeDb(c));
+    const pub = await insertPendingMetaConnection({
+      businessId: BIZ,
+      userToken: "tok",
+      accountName: null
+    });
+    expect(pub.status).toBe("pending");
+    expect(c.insert).toHaveBeenCalled();
+  });
+
   it("turns a 23505 into the clear unfinished-add message", async () => {
     const c = chain();
     c.single.mockResolvedValue({

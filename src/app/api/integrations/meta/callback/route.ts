@@ -21,8 +21,11 @@ import {
   verifyMetaOAuthState
 } from "@/lib/meta/client";
 import {
+  MetaConnectionValidationError,
   getMetaConnection,
+  getMetaConnectionById,
   getMetaPageClaim,
+  insertPendingMetaConnection,
   savePendingMetaConnection
 } from "@/lib/db/meta-connections";
 import { logger } from "@/lib/logger";
@@ -46,17 +49,18 @@ export async function GET(request: NextRequest) {
   }
 
   const code = q.get("code");
-  const state = q.get("state");
-  if (!code || !state) {
+  const stateParam = q.get("state");
+  if (!code || !stateParam) {
     return dashboardRedirect(request, { error: "Missing Facebook login response" });
   }
 
-  const businessId = verifyMetaOAuthState(state);
-  if (!businessId) {
+  const oauthState = verifyMetaOAuthState(stateParam);
+  if (!oauthState) {
     return dashboardRedirect(request, {
       error: "Facebook login session expired - please try connecting again"
     });
   }
+  const businessId = oauthState.businessId;
 
   try {
     // Same session gate as the connect route: the signed state alone stops
@@ -82,19 +86,45 @@ export async function GET(request: NextRequest) {
     const profile = await getUserProfile(longLived).catch(() => ({ id: null, name: null }));
     const accountName = profile.name;
 
+    if (oauthState.mode === "add") {
+      // A fresh login for an additional Page: insert a NEW pending row.
+      // No pre-reset capture and no unsubscribe, nothing is being reset.
+      // A second unfinished add surfaces its clear message in the banner.
+      try {
+        await insertPendingMetaConnection({
+          businessId,
+          userToken: longLived,
+          accountName,
+          metaUserId: profile.id
+        });
+      } catch (err) {
+        if (err instanceof MetaConnectionValidationError) {
+          return dashboardRedirect(request, { error: err.message });
+        }
+        throw err;
+      }
+      return dashboardRedirect(request, { meta: "connected" });
+    }
+
     // A reconnect resets an ACTIVE connection back to pending, which clears
     // its Page. Capture the previous Page BEFORE the reset, persist first,
     // and only then unsubscribe (best-effort, like DELETE): if the DB write
     // fails, the row is still active AND still subscribed (consistent); if
     // the unsubscribe fails, stray deliveries are ignored because the row
     // is no longer active.
-    const existing = await getMetaConnection(businessId);
+    //
+    // A connectionId names the row to reset (a paused or reauth row); the
+    // bare path keeps resetting the business's first row.
+    const existing = oauthState.connectionId
+      ? await getMetaConnectionById(oauthState.connectionId)
+      : await getMetaConnection(businessId);
 
     await savePendingMetaConnection({
       businessId,
       userToken: longLived,
       accountName,
-      metaUserId: profile.id
+      metaUserId: profile.id,
+      ...(oauthState.connectionId ? { connectionId: oauthState.connectionId } : {})
     });
 
     if (existing?.page_id && existing.pageToken) {

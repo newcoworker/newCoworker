@@ -213,6 +213,17 @@ describe("getMetaPageCapState", () => {
     expect(state.liveCount).toBe(1);
   });
 
+  it("treats a null connections read as no rows", async () => {
+    const { db } = makeDb(
+      { data: { tier: "starter" }, error: null },
+      { data: null, error: null }
+    );
+    const state = await getMetaPageCapState(BIZ, db);
+    expect(state.connectedCount).toBe(0);
+    expect(state.liveCount).toBe(0);
+    expect(state.rows).toEqual([]);
+  });
+
   it("throws when the tier read fails", async () => {
     const { db } = makeDb(
       { data: null, error: { message: "tier boom" } },
@@ -294,6 +305,13 @@ describe("pauseExtraMetaConnectionsOnDowngrade", () => {
 
   it("makes no writes when nothing is live", async () => {
     const { db, chains } = makePauseDb({ data: [], error: null });
+    const result = await pauseExtraMetaConnectionsOnDowngrade(BIZ, db);
+    expect(result).toEqual({ pausedIds: [] });
+    expect(chains).toHaveLength(0);
+  });
+
+  it("treats a null read as no rows", async () => {
+    const { db, chains } = makePauseDb({ data: null, error: null });
     const result = await pauseExtraMetaConnectionsOnDowngrade(BIZ, db);
     expect(result).toEqual({ pausedIds: [] });
     expect(chains).toHaveLength(0);

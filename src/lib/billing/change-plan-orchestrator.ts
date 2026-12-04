@@ -122,6 +122,7 @@ import {
 } from "@/lib/db/customer-profiles";
 import { isRefundExposureOpen } from "@/lib/vps/contract-coverage";
 import { logger } from "@/lib/logger";
+import { pauseExtraMetaConnectionsOnDowngrade } from "@/lib/meta/tier-cap";
 import { releaseBillingPauseIfHeld } from "@/lib/billing/billing-pause-effects";
 import {
   sendOpsVpsDeletionEmail,
@@ -847,6 +848,25 @@ export async function runChangePlanFromCheckout(
       newTier: tier,
       error: errorMessage(err)
     });
+  }
+
+  // A downgrade off Enterprise pauses the extra Facebook Pages instead of
+  // deleting them (the owner can re-upgrade or disconnect them by hand).
+  // Skipped when the tier write failed, and never runs for Enterprise
+  // itself. A pause failure must not undo the paid tier change.
+  // ChangePlanMetadata.tier is "starter" | "standard" (the metadata guard
+  // above rejects enterprise), so the enterprise arm is defense-in-depth:
+  // the cast keeps the comparison the design specifies in case the guard
+  // ever admits enterprise, without fighting the type.
+  if (entitlementTierWritten && (tier as HardwareTier) !== "enterprise") {
+    try {
+      await pauseExtraMetaConnectionsOnDowngrade(businessId);
+    } catch (err) {
+      logger.error("changePlan: meta downgrade pause failed", {
+        businessId,
+        error: errorMessage(err)
+      });
+    }
   }
 
   // Same-size Starter image on kvm2 or larger: the VM stays, and the

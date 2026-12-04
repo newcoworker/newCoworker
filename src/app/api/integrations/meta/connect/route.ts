@@ -17,28 +17,86 @@ import {
   createMetaOAuthState,
   metaCallbackUrl
 } from "@/lib/meta/client";
+import { getMetaConnectionById } from "@/lib/db/meta-connections";
+import {
+  MAX_META_CONNECTIONS_ENTERPRISE,
+  getMetaPageCapState
+} from "@/lib/meta/tier-cap";
 
 export const dynamic = "force-dynamic";
 
-const businessIdSchema = z.string().uuid();
+const connectQuerySchema = z.object({
+  businessId: z.string().uuid(),
+  mode: z.enum(["add"]).optional(),
+  connectionId: z.string().uuid().optional()
+});
 
 export async function GET(request: NextRequest) {
   try {
-    const parsed = businessIdSchema.safeParse(
-      request.nextUrl.searchParams.get("businessId")
-    );
+    const parsed = connectQuerySchema.safeParse({
+      businessId: request.nextUrl.searchParams.get("businessId"),
+      mode: request.nextUrl.searchParams.get("mode") ?? undefined,
+      connectionId: request.nextUrl.searchParams.get("connectionId") ?? undefined
+    });
     if (!parsed.success) {
-      return errorResponse("VALIDATION_ERROR", "businessId is required");
+      const businessIdIssue = parsed.error.issues.find(
+        (issue) => issue.path[0] === "businessId"
+      );
+      return errorResponse(
+        "VALIDATION_ERROR",
+        businessIdIssue
+          ? "businessId is required"
+          : (parsed.error.issues[0]?.message ?? "Invalid request")
+      );
     }
+    const { businessId, mode, connectionId } = parsed.data;
     const user = await getAuthUser();
     if (!user?.email) return errorResponse("UNAUTHORIZED", "Authentication required");
     if (!user.isAdmin) {
-      await requireBusinessRole(parsed.data, "manage_settings");
+      await requireBusinessRole(businessId, "manage_settings");
+    }
+
+    if (mode === "add") {
+      // A second Page needs an Enterprise tier and a free slot. Refuse
+      // here, before any redirect, so the owner never lands on Facebook
+      // for a login that cannot produce a usable connection.
+      const capState = await getMetaPageCapState(businessId);
+      if (capState.tier !== "enterprise") {
+        return errorResponse(
+          "VALIDATION_ERROR",
+          "Adding another Facebook Page needs the Enterprise plan."
+        );
+      }
+      if (capState.connectedCount >= MAX_META_CONNECTIONS_ENTERPRISE) {
+        return errorResponse(
+          "VALIDATION_ERROR",
+          "This business already has 10 connected Facebook Pages."
+        );
+      }
+      const loginUrl = buildMetaLoginUrl({
+        redirectUri: metaCallbackUrl(request.nextUrl.origin),
+        state: createMetaOAuthState(businessId, { mode: "add" })
+      });
+      return NextResponse.redirect(loginUrl);
+    }
+
+    if (connectionId) {
+      // Reconnect one named row (a paused or reauth row). No cap check:
+      // reconnecting an existing row takes no new slot.
+      const row = await getMetaConnectionById(connectionId);
+      if (!row || row.business_id !== businessId) {
+        return errorResponse("NOT_FOUND", "No Meta connection");
+      }
+      const loginUrl = buildMetaLoginUrl({
+        redirectUri: metaCallbackUrl(request.nextUrl.origin),
+        state: createMetaOAuthState(businessId, { connectionId })
+      });
+      return NextResponse.redirect(loginUrl);
     }
 
     const loginUrl = buildMetaLoginUrl({
       redirectUri: metaCallbackUrl(request.nextUrl.origin),
-      state: createMetaOAuthState(parsed.data)
+      state: createMetaOAuthState(businessId)
     });
     return NextResponse.redirect(loginUrl);
   } catch (err) {
