@@ -1083,6 +1083,88 @@ describe("resolveInboundIntent", () => {
     });
     expect(JSON.stringify(notice?.payload)).not.toContain("asked not to be contacted");
   });
+
+  it("passes sourceId through and defaults missing verdict fields", async () => {
+    const fetchFn = vi.fn(async () =>
+      Response.json({
+        ok: true,
+        data: { action: "opt_out" }
+      })
+    );
+    await expect(
+      resolveInboundIntent({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        text: "Stop.",
+        sourceId: "evt-9",
+        fetchFn: fetchFn as unknown as typeof fetch
+      })
+    ).resolves.toEqual({
+      intent: "opt_out",
+      confidence: 0,
+      quote: null,
+      source: "route"
+    });
+    expect(fetchFn).toHaveBeenCalledWith(
+      "https://app.example/api/internal/inbound-intent",
+      expect.objectContaining({ body: expect.stringContaining('"sourceId":"evt-9"') })
+    );
+  });
+
+  it("returns null on a failed verdict payload or a non-string verdict", async () => {
+    const notOkJson = vi.fn(async () => Response.json({ ok: false }));
+    await expect(
+      resolveInboundIntent({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        text: "hi",
+        fetchFn: notOkJson as unknown as typeof fetch
+      })
+    ).resolves.toBeNull();
+    const nonString = vi.fn(async () => Response.json({ ok: true, data: { intent: 5 } }));
+    await expect(
+      resolveInboundIntent({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        text: "hi",
+        fetchFn: nonString as unknown as typeof fetch
+      })
+    ).resolves.toBeNull();
+  });
+
+  it("falls back to the global fetch when no fetchFn is given", async () => {
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("network down"));
+    await expect(
+      resolveInboundIntent({
+        platformBaseUrl: "https://app.example",
+        bearer: "s",
+        businessId: BIZ,
+        text: "hi"
+      })
+    ).resolves.toBeNull();
+  });
+
+  it("logs a failed intent review dashboard insert instead of throwing", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const db = client([]);
+    await insertInboundIntentNotice({
+      client: db,
+      businessId: BIZ,
+      phoneE164: PHONE,
+      contactName: "Daniel P Milton",
+      quote: "Call me as a real person",
+      summary: "Daniel P Milton wants to talk to a real person, not the AI",
+      intent: "wants_human",
+      sourceId: "evt-1"
+    });
+    expect(errorSpy).toHaveBeenCalledWith(
+      "inbound intent dashboard notice",
+      expect.stringContaining("unscripted")
+    );
+  });
 });
 
 describe("matchesExplicitStopRequest", () => {

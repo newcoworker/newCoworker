@@ -68,7 +68,6 @@ type ReviewDeps = {
 type NotifyInboundIntentOwnerInput = {
   businessId: string;
   phoneE164: string;
-  displayName: string | null;
   quote: string;
   intent: "wants_human" | "not_now" | "needs_review";
   summary: string;
@@ -81,11 +80,10 @@ type NotifyInboundIntentOwnerInput = {
  * says the contact asked not to be contacted: a wants_human text is the
  * opposite, and a needs_review text is unsettled. The contact is not
  * flagged and AI replies stay paused only for this turn; the owner decides
- * the follow up.
+ * the follow up. The alert is addressed by phone: the review step never
+ * knows the contact's name, so there is no display name to carry here.
  */
 async function notifyInboundIntentOwner(input: NotifyInboundIntentOwnerInput): Promise<void> {
-  const named = input.displayName?.trim();
-  const name = named ? named : input.phoneE164;
   await dispatchUrgentNotification({
     businessId: input.businessId,
     kind: INBOUND_INTENT_REVIEW_KIND,
@@ -94,11 +92,11 @@ async function notifyInboundIntentOwner(input: NotifyInboundIntentOwnerInput): P
     emailSubject: input.summary,
     emailBody: input.summary,
     contactE164: input.phoneE164,
-    leadLabel: named ? named : null,
+    leadLabel: null,
     payload: {
       quote: input.quote,
       intent: input.intent,
-      contact_name: named ?? null,
+      contact_name: null,
       contact_e164: input.phoneE164,
       about_e164: input.phoneE164,
       source: input.source,
@@ -207,7 +205,6 @@ export async function reviewDoNotContact(
       await notifyIntent({
         businessId: input.businessId,
         phoneE164: input.phoneE164,
-        displayName: null,
         quote: args.quote,
         intent: args.intent,
         summary: intentAlertSummary({
@@ -268,7 +265,7 @@ export async function reviewDoNotContact(
       // (decideInboundIntent never returns needs_review here: a failed
       // classifier is settled by the human-preference check above, before
       // decide runs.)
-      quote = clipQuote(input.text) || "STOP";
+      quote = clipQuote(input.text);
       reason = "texted STOP";
     }
   } else if (input.source === "sms") {
