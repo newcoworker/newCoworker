@@ -141,6 +141,20 @@ export function compareGeminiVersions(
 }
 
 /**
+ * True when the id is a named Gemini 4 model (neon, hydrogen, carbon,
+ * argon, and later gemini-4-<name> ids): a flagship gemini-4 id that is
+ * not flash, flash-lite, live, pro, or image. Named models are priced on
+ * their own tier, so they must never inherit a Flash predecessor price:
+ * an inherited 3.8-flash rate would undercount the fuse and let the eval
+ * adopt on a guessed price. A later gemini-4-flash still inherits.
+ */
+export function isNamedGemini4Model(raw: string): boolean {
+  const parsed = parseGeminiModelId(raw);
+  if (!parsed || parsed.family !== "flagship" || parsed.version[0] !== 4) return false;
+  return !parsed.id.includes("flash");
+}
+
+/**
  * Every worker pin. One row per independently-set default, not per file:
  * website ingest, document ingest, meeting classify, and AiFlow doc-extract
  * share GEMINI_SUMMARY_MODEL and move together.

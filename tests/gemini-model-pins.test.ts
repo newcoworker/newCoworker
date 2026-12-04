@@ -7,6 +7,7 @@ import {
 import {
   GEMINI_MODEL_PINS,
   compareGeminiVersions,
+  isNamedGemini4Model,
   isUnstableGeminiId,
   parseGeminiModelId,
   pinById,
@@ -131,6 +132,25 @@ describe("Gemini 4 named models", () => {
   it("keeps preview and experimental gemini-4 ids unstable", () => {
     expect(parseGeminiModelId("gemini-4-neon-preview")?.unstable).toBe(true);
     expect(parseGeminiModelId("gemini-4-neon-experimental")?.unstable).toBe(true);
+  });
+
+  it("isNamedGemini4Model is true for named gemini-4 ids, including later names", () => {
+    for (const name of ["neon", "hydrogen", "carbon", "argon", "xenon"]) {
+      expect(isNamedGemini4Model(`gemini-4-${name}`)).toBe(true);
+    }
+    expect(isNamedGemini4Model("models/gemini-4-hydrogen")).toBe(true);
+    expect(isNamedGemini4Model("gemini-4.1-neon")).toBe(true);
+  });
+
+  it("isNamedGemini4Model is false for flash, flash-lite, live, pro, image, and older ids", () => {
+    expect(isNamedGemini4Model("gemini-4-flash")).toBe(false);
+    expect(isNamedGemini4Model("gemini-4-flash-lite")).toBe(false);
+    expect(isNamedGemini4Model("gemini-4-live")).toBe(false);
+    expect(isNamedGemini4Model("gemini-4-pro")).toBe(false);
+    expect(isNamedGemini4Model("gemini-4-neon-image")).toBe(false);
+    expect(isNamedGemini4Model("gemini-3.9-flash")).toBe(false);
+    expect(isNamedGemini4Model("gpt-4")).toBe(false);
+    expect(isNamedGemini4Model("")).toBe(false);
   });
 });
 
