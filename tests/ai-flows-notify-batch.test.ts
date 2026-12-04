@@ -1,0 +1,324 @@
+/**
+ * No-reply owner-alert batching (Fix 2): one summary text per burst of
+ * no-reply notify_owner results instead of one text per contact.
+ *
+ * Pure classification/summary helpers plus the durable flush sweep, which
+ * reads the batch ledger out of ai_flow_run_steps (a run that queued a
+ * batched notify is complete once its step result is recorded there) and
+ * sends through the normal notify_owner ladder. No new table, no migration.
+ */
+import { describe, expect, it } from "vitest";
+import {
+  buildNoReplySummary,
+  classifyNotifyOwnerForBatch,
+  flushDueNoReplyBatches,
+  noReplyBatchGroupKey,
+  shouldFlushBatch,
+  NOTIFY_BATCH_HOLD_MS,
+  NOTIFY_BATCH_MAX_MS,
+  type NotifyBatchEntry,
+  type NotifyBatchSender,
+  type NotifyBatchStore
+} from "../supabase/functions/_shared/ai_flows/notify_batch";
+import { planStep } from "../supabase/functions/_shared/ai_flows/steps";
+import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
+
+const NO_REPLY_STEP = {
+  id: "l4",
+  type: "notify_owner",
+  message: "BLACK FRIDAY: {{vars.lead_name}} never replied to any of the 3 texts.",
+  when: { var: "reply3", equals: "no_reply" }
+} as unknown as FlowStep;
+
+const NOW = Date.UTC(2026, 11, 4, 20, 0, 0); // Fri Dec 4 2026, 15:00 EST
+
+function entry(overrides: Partial<NotifyBatchEntry> = {}): NotifyBatchEntry {
+  return {
+    id: "step-1",
+    runId: "run-1",
+    businessId: "biz-1",
+    flowId: "flow-1",
+    stepIndex: 3,
+    stepId: "l4",
+    destination: "+16128889005",
+    leadName: "Cynthia Brown",
+    prefix: "BLACK FRIDAY:",
+    rest: "any of the 3 texts",
+    message: "BLACK FRIDAY: Cynthia Brown never replied to any of the 3 texts.",
+    createdAtMs: NOW - NOTIFY_BATCH_HOLD_MS - 60_000,
+    ...overrides
+  };
+}
+
+/** In-memory stand-in for the Supabase-backed store. */
+function memoryStore(
+  entries: NotifyBatchEntry[],
+  flowWindow?: { timeWindow?: { timezone: string; start: string; end: string } } | null
+): {
+  store: NotifyBatchStore;
+  claimed: Set<string>;
+  released: string[][];
+} {
+  const claimed = new Set<string>();
+  const released: string[][] = [];
+  const store: NotifyBatchStore = {
+    listUnflushedEntries: async () => entries.filter((e) => !claimed.has(e.id)),
+    claimEntries: async (ids) => {
+      const fresh = ids.filter((id) => !claimed.has(id));
+      for (const id of fresh) claimed.add(id);
+      return fresh;
+    },
+    releaseEntries: async (ids) => {
+      for (const id of ids) claimed.delete(id);
+      released.push(ids);
+    },
+    getFlowDefinition: async () =>
+      flowWindow !== undefined
+        ? flowWindow
+        : { timeWindow: undefined }
+  };
+  return { store, claimed, released };
+}
+
+function recordingSender(outcome: { ok: true } | { ok: false } = { ok: true }): {
+  sender: NotifyBatchSender;
+  calls: Array<{ message: string; representative: NotifyBatchEntry }>;
+} {
+  const calls: Array<{ message: string; representative: NotifyBatchEntry }> = [];
+  const sender: NotifyBatchSender = {
+    sendSummary: async ({ message, representative }) => {
+      calls.push({ message, representative });
+      return outcome;
+    }
+  };
+  return { sender, calls };
+}
+
+describe("classifyNotifyOwnerForBatch", () => {
+  it("batches a no-reply notify gated on a reply var equals no_reply", () => {
+    const res = classifyNotifyOwnerForBatch({
+      step: NO_REPLY_STEP,
+      message: "BLACK FRIDAY: Cynthia Brown never replied to any of the 3 texts.",
+      vars: { lead_name: "Cynthia Brown" }
+    });
+    expect(res.batchable).toBe(true);
+    if (res.batchable) {
+      expect(res.leadName).toBe("Cynthia Brown");
+      expect(res.prefix).toBe("BLACK FRIDAY:");
+      expect(res.rest).toBe("any of the 3 texts");
+    }
+  });
+
+  it("batches on the message signal alone when the step carries no when-condition", () => {
+    const step = { id: "l4", type: "notify_owner", message: NO_REPLY_STEP.message } as unknown as FlowStep;
+    const res = classifyNotifyOwnerForBatch({
+      step,
+      message: "BLACK FRIDAY: Deana Scheddin never replied to any of the 3 texts.",
+      vars: { lead_name: "Deana Scheddin" }
+    });
+    expect(res.batchable).toBe(true);
+    if (res.batchable) expect(res.leadName).toBe("Deana Scheddin");
+  });
+
+  it("never batches an interested or question alert", () => {
+    for (const message of [
+      "Cynthia Brown is interested, please reply personally.",
+      "Cynthia Brown has a question: \"Do you have Saturday openings?\"",
+      "Cynthia Brown replied: \"Yes, tell me more.\""
+    ]) {
+      expect(
+        classifyNotifyOwnerForBatch({ step: NO_REPLY_STEP, message, vars: {} }).batchable
+      ).toBe(false);
+    }
+  });
+
+  it("does not batch an ordinary owner alert with no no-reply signal", () => {
+    const res = classifyNotifyOwnerForBatch({
+      step: { id: "l4", type: "notify_owner", message: "A new lead arrived" } as unknown as FlowStep,
+      message: "A new lead arrived",
+      vars: {}
+    });
+    expect(res.batchable).toBe(false);
+  });
+
+  it("reads the lead name from vars, not from a garbled render", () => {
+    const res = classifyNotifyOwnerForBatch({
+      step: NO_REPLY_STEP,
+      message: "BLACK FRIDAY: Cynthia Brown never replied to any of the 3 texts.",
+      vars: { lead_name: "  Cynthia Brown " }
+    });
+    expect(res.batchable).toBe(true);
+    if (res.batchable) expect(res.leadName).toBe("Cynthia Brown");
+  });
+});
+
+describe("buildNoReplySummary", () => {
+  it("counts and names the contacts", () => {
+    expect(
+      buildNoReplySummary({
+        prefix: "BLACK FRIDAY:",
+        rest: "any of the 3 texts",
+        names: ["Cynthia Brown", "Deana Scheddin"]
+      })
+    ).toBe(
+      "BLACK FRIDAY: 2 people never replied to any of the 3 texts. Cynthia Brown, Deana Scheddin"
+    );
+  });
+
+  it("caps a long name list with an and-N-more tail instead of truncating mid-name", () => {
+    const names = Array.from({ length: 40 }, (_, i) => `Contact ${i + 1}`);
+    const summary = buildNoReplySummary({ prefix: "BLACK FRIDAY:", rest: "any of the 3 texts", names });
+    expect(summary).toContain("40 people never replied");
+    expect(summary).toContain("and");
+    expect(summary).toContain("more");
+    expect(summary.length).toBeLessThanOrEqual(1500);
+  });
+});
+
+describe("shouldFlushBatch", () => {
+  it("flushes a couple of minutes after the last event", () => {
+    expect(
+      shouldFlushBatch({ firstAtMs: NOW - NOTIFY_BATCH_HOLD_MS, lastAtMs: NOW - NOTIFY_BATCH_HOLD_MS, nowMs: NOW })
+    ).toBe(true);
+    expect(
+      shouldFlushBatch({ firstAtMs: NOW - 60_000, lastAtMs: NOW - 60_000, nowMs: NOW })
+    ).toBe(false);
+  });
+
+  it("flushes at the max from the first event even when events keep arriving", () => {
+    expect(
+      shouldFlushBatch({ firstAtMs: NOW - NOTIFY_BATCH_MAX_MS, lastAtMs: NOW - 1000, nowMs: NOW })
+    ).toBe(true);
+  });
+});
+
+describe("noReplyBatchGroupKey", () => {
+  it("splits on business, flow, step and destination", () => {
+    const base = { businessId: "b", flowId: "f", stepId: "l4", destination: "+1" };
+    expect(noReplyBatchGroupKey(base)).not.toBe(noReplyBatchGroupKey({ ...base, flowId: "other" }));
+    expect(noReplyBatchGroupKey(base)).not.toBe(noReplyBatchGroupKey({ ...base, stepId: "l5" }));
+    expect(noReplyBatchGroupKey(base)).not.toBe(noReplyBatchGroupKey({ ...base, destination: "+2" }));
+    expect(noReplyBatchGroupKey(base)).toBe(noReplyBatchGroupKey(base));
+  });
+});
+
+describe("flushDueNoReplyBatches", () => {
+  it("one no-reply notify still sends the original body unchanged", async () => {
+    const { store } = memoryStore([entry()]);
+    const { sender, calls } = recordingSender();
+    const res = await flushDueNoReplyBatches(store, sender, NOW);
+    expect(res.flushed).toBe(1);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.message).toBe("BLACK FRIDAY: Cynthia Brown never replied to any of the 3 texts.");
+  });
+
+  it("many notifies from the same flow and step in one burst become one summary", async () => {
+    const entries = ["Cynthia Brown", "Deana Scheddin", "Alex Rivera"].map((leadName, i) =>
+      entry({
+        id: `step-${i + 1}`,
+        runId: `run-${i + 1}`,
+        leadName,
+        message: `BLACK FRIDAY: ${leadName} never replied to any of the 3 texts.`
+      })
+    );
+    const { store } = memoryStore(entries);
+    const { sender, calls } = recordingSender();
+    const res = await flushDueNoReplyBatches(store, sender, NOW);
+    expect(res.flushed).toBe(1);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.message).toContain("3 people never replied to any of the 3 texts");
+    expect(calls[0]?.message).toContain("Cynthia Brown");
+    expect(calls[0]?.message).toContain("Deana Scheddin");
+    expect(calls[0]?.message).toContain("Alex Rivera");
+  });
+
+  it("a different flow or step is not mixed in", async () => {
+    const entries = [
+      entry({ id: "a1", leadName: "Cynthia Brown" }),
+      entry({ id: "a2", runId: "run-2", leadName: "Deana Scheddin" }),
+      entry({ id: "b1", runId: "run-3", flowId: "flow-2", leadName: "Other Flow Person" }),
+      entry({ id: "c1", runId: "run-4", stepId: "l5", leadName: "Other Step Person" })
+    ];
+    const { store } = memoryStore(entries);
+    const { sender, calls } = recordingSender();
+    const res = await flushDueNoReplyBatches(store, sender, NOW);
+    expect(res.flushed).toBe(3);
+    expect(calls).toHaveLength(3);
+    const bodies = calls.map((c) => c.message);
+    expect(bodies.find((b) => b.includes("Cynthia Brown"))).toContain("2 people");
+    expect(bodies.find((b) => b.includes("Other Flow Person"))).not.toContain("Cynthia Brown");
+    expect(bodies.find((b) => b.includes("Other Step Person"))).not.toContain("Cynthia Brown");
+  });
+
+  it("a singleton after the window has closed is unaffected", async () => {
+    const old = entry({ createdAtMs: NOW - NOTIFY_BATCH_MAX_MS - 60_000 });
+    const { store } = memoryStore([old]);
+    const { sender, calls } = recordingSender();
+    await flushDueNoReplyBatches(store, sender, NOW);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.message).toBe(old.message);
+  });
+
+  it("does not flush a burst still inside the hold", async () => {
+    const fresh = entry({ createdAtMs: NOW - 30_000 });
+    const { store } = memoryStore([fresh]);
+    const { sender, calls } = recordingSender();
+    const res = await flushDueNoReplyBatches(store, sender, NOW);
+    expect(res.flushed).toBe(0);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("a flush failure releases the claim so the next tick retries instead of dropping names", async () => {
+    const entries = [entry({ id: "a1" }), entry({ id: "a2", runId: "run-2", leadName: "Deana Scheddin" })];
+    const { store, claimed, released } = memoryStore(entries);
+    const failing = recordingSender({ ok: false });
+    const first = await flushDueNoReplyBatches(store, failing.sender, NOW);
+    expect(first.failed).toBe(1);
+    expect(failing.calls).toHaveLength(1);
+    expect(released.length).toBeGreaterThan(0);
+    expect(claimed.size).toBe(0);
+    const succeeding = recordingSender();
+    const second = await flushDueNoReplyBatches(store, succeeding.sender, NOW);
+    expect(second.flushed).toBe(1);
+    expect(succeeding.calls).toHaveLength(1);
+    expect(succeeding.calls[0]?.message).toContain("2 people never replied");
+  });
+
+  it("defers the flush while the flow time window is closed", async () => {
+    // 15:00 EST is outside 09:00-10:00 America/New_York.
+    const { store } = memoryStore([entry()], {
+      timeWindow: { timezone: "America/New_York", start: "09:00", end: "10:00" }
+    });
+    const { sender, calls } = recordingSender();
+    const res = await flushDueNoReplyBatches(store, sender, NOW);
+    expect(res.flushed).toBe(0);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("planStep: notify_owner batch metadata", () => {
+  it("attaches batch info to a no-reply notify_owner action", () => {
+    const planned = planStep(NO_REPLY_STEP, { vars: { lead_name: "Cynthia Brown" } });
+    expect(planned.ok).toBe(true);
+    if (planned.ok) {
+      expect(planned.action.kind).toBe("notify_owner");
+      if (planned.action.kind === "notify_owner") {
+        expect(planned.action.notifyBatch?.stepId).toBe("l4");
+        expect(planned.action.notifyBatch?.leadName).toBe("Cynthia Brown");
+      }
+    }
+  });
+
+  it("attaches no batch info to an interested notify_owner action", () => {
+    const step = {
+      id: "l4",
+      type: "notify_owner",
+      message: "Cynthia Brown is interested, please reply personally."
+    } as unknown as FlowStep;
+    const planned = planStep(step, { vars: { lead_name: "Cynthia Brown" } });
+    expect(planned.ok).toBe(true);
+    if (planned.ok && planned.action.kind === "notify_owner") {
+      expect(planned.action.notifyBatch).toBeUndefined();
+    }
+  });
+});
