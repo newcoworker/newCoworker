@@ -957,6 +957,31 @@ describe("planStep: browse_extract", () => {
       "already been claimed"
     );
   });
+  it("carries a skipWhenText array into the browse action, trimmed, shape kept", () => {
+    const withSkip: FlowStep = {
+      id: "b",
+      type: "browse_extract",
+      urlVar: "lead_url",
+      fields: [{ name: "seller_phone" }],
+      skipWhenText: ["  already been claimed  ", "no longer available"]
+    };
+    const r = planStep(withSkip, { vars: { lead_url: "https://rfrl.to/x" } });
+    expect(r.ok && r.action.kind === "browse" && r.action.skipWhenText).toEqual([
+      "already been claimed",
+      "no longer available"
+    ]);
+  });
+  it("omits a skipWhenText array that is blank after trim", () => {
+    const blank: FlowStep = {
+      id: "b",
+      type: "browse_extract",
+      urlVar: "lead_url",
+      fields: [{ name: "seller_phone" }],
+      skipWhenText: ["", "   "]
+    };
+    const r = planStep(blank, { vars: { lead_url: "https://rfrl.to/x" } });
+    expect(r.ok && r.action.kind === "browse" && "skipWhenText" in r.action).toBe(false);
+  });
   it("omits skipWhenText when unset", () => {
     const r = planStep(step, { vars: { lead_url: "https://rfrl.to/x" } });
     expect(r.ok && r.action.kind === "browse" && "skipWhenText" in r.action).toBe(false);
@@ -2763,6 +2788,17 @@ describe("planStep: browse_action skipWhenText", () => {
     expect(r.ok && r.action.kind === "browse_action" && r.action.skipWhenText).toBe(
       "already been claimed"
     );
+  });
+  it("carries a skipWhenText array through to the action, trimmed, shape kept", () => {
+    const step: FlowStep = {
+      ...base,
+      skipWhenText: ["  already been claimed  ", "no longer available"]
+    };
+    const r = planStep(step, { vars: { lead_url: "https://x" } });
+    expect(r.ok && r.action.kind === "browse_action" && r.action.skipWhenText).toEqual([
+      "already been claimed",
+      "no longer available"
+    ]);
   });
   it("omits skipWhenText when unset", () => {
     const r = planStep(base, { vars: { lead_url: "https://x" } });

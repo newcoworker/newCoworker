@@ -58,6 +58,12 @@ type StoredMetaConnectionRow = {
   /** IG professional account linked to the Page (null when none). */
   instagram_account_id: string | null;
   instagram_username: string | null;
+  /**
+   * Owner-facing label for this connected Page, shown next to the Page
+   * name in the UI (PR 4). Null until the owner sets one. Added in the
+   * multi-Meta-Page schema PR (PR 2 of 6).
+   */
+  label: string | null;
   /** Conversions API dataset (pixel) id, null until discoverable. */
   dataset_id: string | null;
   /** Per-tenant kill switch for the Conversion Leads feedback loop. */
@@ -101,7 +107,7 @@ const ALL_COLUMNS =
   "id,business_id,status,user_token_encrypted,page_id,page_name," +
   "page_token_encrypted,account_name,meta_user_id,token_invalid_at," +
   "needs_reauth,last_healthy_at,reauth_email_count,reauth_email_last_sent_at," +
-  "instagram_account_id,instagram_username," +
+  "instagram_account_id,instagram_username,label," +
   "dataset_id,capi_enabled,dm_auto_reply_enabled,is_active,created_at,updated_at";
 
 function toDecryptedRow(row: StoredMetaConnectionRow): MetaConnectionRow {
@@ -463,6 +469,59 @@ export async function savePendingMetaConnection(
 }
 
 /**
+ * "Add another Page" landing: insert a FRESH pending row holding the new
+ * long-lived user token. It never touches any existing row: each row keeps
+ * its own Facebook login, and the new login gets its own row to pick a
+ * Page from. The partial unique index allows only one unfinished pending
+ * add per business, so a 23505 means the owner must finish picking the
+ * first Page before adding another.
+ */
+export async function insertPendingMetaConnection(
+  input: {
+    businessId: string;
+    userToken: string;
+    accountName: string | null;
+    /** ASID from /me; see meta_user_id on the row type. */
+    metaUserId?: string | null;
+  },
+  client?: SupabaseClient
+): Promise<PublicMetaConnectionRow> {
+  const db = client ?? (await createSupabaseServiceClient());
+
+  const fields = {
+    status: "pending" as const,
+    user_token_encrypted: encryptIntegrationSecret(input.userToken.trim()),
+    // A fresh row has no Page yet, and a pending row must never be able
+    // to send, so the page token is always null.
+    page_token_encrypted: null,
+    account_name: input.accountName,
+    // Only ever write a real value: a login whose /me lookup failed must
+    // not store a null that overwrites nothing anyway (fresh row), but
+    // keeping the field out entirely keeps the insert honest about it.
+    ...(input.metaUserId ? { meta_user_id: input.metaUserId } : {}),
+    instagram_account_id: null,
+    instagram_username: null,
+    is_active: true,
+    ...clearedReauthFields(new Date().toISOString())
+  };
+
+  const { data, error } = await db
+    .from("meta_connections")
+    .insert({ business_id: input.businessId, ...fields })
+    .select(ALL_COLUMNS)
+    .single();
+  if (error) {
+    if (error.code === "23505") {
+      throw new MetaConnectionValidationError(
+        "Another Facebook add is still unfinished for this business. Finish picking its Page first, then add another."
+      );
+    }
+    throw new Error(`insertPendingMetaConnection: ${error.message}`);
+  }
+  return toPublicMetaConnection(data as unknown as StoredMetaConnectionRow);
+}
+
+/**
  * Page picked + leadgen subscribed: store the permanent page token, flip to
  * `active`, and drop the user token (no longer needed; least privilege).
  *
@@ -783,6 +842,47 @@ export async function setMetaConnectionActiveById(
     .select(ALL_COLUMNS)
     .single();
   if (error) throw new Error(`setMetaConnectionActiveById: ${error.message}`);
+  return toPublicMetaConnection(data as unknown as StoredMetaConnectionRow);
+}
+
+/**
+ * Set (or clear) the owner-facing label on the business's connection.
+ * An empty or whitespace-only label stores null, the same "no label yet"
+ * state a row has before the owner sets one. Delegates to the first row
+ * by id, like the other business-keyed writers.
+ */
+export async function setMetaConnectionLabel(
+  businessId: string,
+  label: string | null,
+  client?: SupabaseClient
+): Promise<PublicMetaConnectionRow> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const first = await readFirstConnectionRow(businessId, db, "setMetaConnectionLabel");
+  if (!first) {
+    throw new Error("setMetaConnectionLabel: no Meta connection row for this business");
+  }
+  return setMetaConnectionLabelById(first.id, label, db);
+}
+
+/**
+ * Set (or clear) the owner-facing label on one named row. A blank label
+ * stores null. The route resolves the row first, so a connectionId from
+ * another business never reaches this write.
+ */
+export async function setMetaConnectionLabelById(
+  connectionId: string,
+  label: string | null,
+  client?: SupabaseClient
+): Promise<PublicMetaConnectionRow> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const trimmed = (label ?? "").trim();
+  const { data, error } = await db
+    .from("meta_connections")
+    .update({ label: trimmed === "" ? null : trimmed, updated_at: new Date().toISOString() })
+    .eq("id", connectionId)
+    .select(ALL_COLUMNS)
+    .single();
+  if (error) throw new Error(`setMetaConnectionLabelById: ${error.message}`);
   return toPublicMetaConnection(data as unknown as StoredMetaConnectionRow);
 }
 

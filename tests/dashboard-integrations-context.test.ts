@@ -25,7 +25,10 @@ vi.mock("@/lib/db/calendly-connections", () => ({ listPublicCalendlyConnections:
 vi.mock("@/lib/setmore/db", () => ({ getSetmoreSettings: vi.fn() }));
 vi.mock("@/lib/db/setmore-connections", () => ({ getPublicSetmoreConnection: vi.fn() }));
 vi.mock("@/lib/db/caldav-connections", () => ({ getPublicCaldavConnection: vi.fn() }));
-vi.mock("@/lib/db/meta-connections", () => ({ getPublicMetaConnection: vi.fn() }));
+vi.mock("@/lib/db/meta-connections", () => ({
+  getPublicMetaConnection: vi.fn(),
+  listPublicMetaConnections: vi.fn()
+}));
 vi.mock("@/lib/db/whatsapp-connections", () => ({ getPublicWhatsAppConnection: vi.fn() }));
 vi.mock("@/lib/db/zoom-connections", () => ({ getPublicZoomConnection: vi.fn() }));
 vi.mock("@/lib/db/square-connections", () => ({ getPublicSquareConnection: vi.fn() }));
@@ -56,7 +59,7 @@ import { listPublicCalendlyConnections } from "@/lib/db/calendly-connections";
 import { getSetmoreSettings } from "@/lib/setmore/db";
 import { getPublicSetmoreConnection } from "@/lib/db/setmore-connections";
 import { getPublicCaldavConnection } from "@/lib/db/caldav-connections";
-import { getPublicMetaConnection } from "@/lib/db/meta-connections";
+import { getPublicMetaConnection, listPublicMetaConnections } from "@/lib/db/meta-connections";
 import { getPublicWhatsAppConnection } from "@/lib/db/whatsapp-connections";
 import { getPublicZoomConnection } from "@/lib/db/zoom-connections";
 import { getPublicSquareConnection } from "@/lib/db/square-connections";
@@ -105,6 +108,7 @@ beforeEach(() => {
   vi.mocked(getPublicSetmoreConnection).mockResolvedValue(null);
   vi.mocked(getPublicCaldavConnection).mockResolvedValue(null);
   vi.mocked(getPublicMetaConnection).mockResolvedValue(null);
+  vi.mocked(listPublicMetaConnections).mockResolvedValue([]);
   vi.mocked(getPublicZoomConnection).mockResolvedValue(null);
   vi.mocked(getPublicSquareConnection).mockResolvedValue(null);
   vi.mocked(getPublicSlackConnection).mockResolvedValue(null);
@@ -257,6 +261,21 @@ describe("loadIntegrationsContext", () => {
     expect(listApiKeys).not.toHaveBeenCalled();
   });
 
+  it("loads every Meta connection and the business tier for the card", async () => {
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(
+      mockDb([{ id: BIZ, tier: "enterprise" }]) as never
+    );
+    const rows = [
+      { id: "mc-1", page_name: "Page One" },
+      { id: "mc-2", page_name: "Page Two" }
+    ];
+    vi.mocked(listPublicMetaConnections).mockResolvedValue(rows as never);
+    const ctx = await loadIntegrationsContext("/dashboard/integrations/meta");
+    expect(listPublicMetaConnections).toHaveBeenCalledWith(BIZ);
+    expect(ctx.metaConnections).toEqual(rows);
+    expect(ctx.metaTier).toBe("enterprise");
+  });
+
   it("returns an empty context when the login can manage no business", async () => {
     vi.mocked(resolveActiveBusinessContext).mockResolvedValue({
       businessId: BIZ,
@@ -272,6 +291,8 @@ describe("loadIntegrationsContext", () => {
     expect(ctx.calendlyConnections).toEqual([]);
     expect(ctx.caldavConnection).toBeNull();
     expect(ctx.metaConnection).toBeNull();
+    expect(ctx.metaConnections).toEqual([]);
+    expect(ctx.metaTier).toBeNull();
     expect(ctx.whatsappConnection).toBeNull();
     expect(ctx.zoomConnection).toBeNull();
     expect(ctx.slackConnection).toBeNull();
