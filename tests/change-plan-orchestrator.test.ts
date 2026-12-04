@@ -121,6 +121,14 @@ vi.mock("@/lib/db/businesses", () => ({
   updateBusinessEntitlementTier: updateBusinessEntitlementTierMock
 }));
 
+const { pauseExtraMetaConnectionsOnDowngradeMock } = vi.hoisted(() => ({
+  pauseExtraMetaConnectionsOnDowngradeMock: vi.fn()
+}));
+
+vi.mock("@/lib/meta/tier-cap", () => ({
+  pauseExtraMetaConnectionsOnDowngrade: pauseExtraMetaConnectionsOnDowngradeMock
+}));
+
 vi.mock("@/lib/db/subscriptions", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/db/subscriptions")>();
   return {
@@ -371,6 +379,7 @@ beforeEach(() => {
     id: "biz-1",
     tier: t
   }));
+  pauseExtraMetaConnectionsOnDowngradeMock.mockResolvedValue({ pausedIds: [] });
   getVpsInventoryByVmIdMock.mockImplementation(async (vmId: number) =>
     assignedInventory(vmId, isoFromNow(TEN_DAYS_MS))
   );
@@ -3454,5 +3463,62 @@ describe("runResubscribeFromCheckout", () => {
     // Both guarded calls must NOT fire when their inputs are null.
     expect(stripeCancelMock).not.toHaveBeenCalledWith("sub_new", expect.anything());
     expect(decrementLifetimeSubscriptionCountMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("runChangePlanFromCheckout meta downgrade pause", () => {
+  it("pauses extra Meta Pages after a successful tier write to a non-enterprise tier", async () => {
+    await runChangePlanFromCheckout(makeSession(), "evt_meta_pause");
+    expect(updateBusinessEntitlementTierMock).toHaveBeenCalledWith("biz-1", "standard");
+    expect(pauseExtraMetaConnectionsOnDowngradeMock).toHaveBeenCalledWith("biz-1");
+    expect(pauseExtraMetaConnectionsOnDowngradeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("pauses extra Meta Pages on a downgrade to starter too", async () => {
+    mockUnpinnedStandardBusiness({ paidThrough: "future" });
+    await runChangePlanFromCheckout(starterMonthlySession(), "evt_meta_pause_starter");
+    expect(updateBusinessEntitlementTierMock).toHaveBeenCalledWith("biz-1", "starter");
+    expect(pauseExtraMetaConnectionsOnDowngradeMock).toHaveBeenCalledWith("biz-1");
+  });
+
+  it("skips the Meta pause when the new tier is enterprise", async () => {
+    // Enterprise never reaches the tier write: parseChangePlanSessionMetadata
+    // only accepts starter/standard, so the run bails at the metadata guard
+    // and the hook must never fire for it either.
+    await runChangePlanFromCheckout(
+      makeSession({
+        metadata: {
+          businessId: "biz-1",
+          previousSubscriptionId: "sub-row-old",
+          tier: "enterprise",
+          billingPeriod: "annual",
+          lifecycleAction: "changePlan"
+        }
+      }),
+      "evt_meta_pause_enterprise"
+    );
+    expect(updateBusinessEntitlementTierMock).not.toHaveBeenCalled();
+    expect(pauseExtraMetaConnectionsOnDowngradeMock).not.toHaveBeenCalled();
+  });
+
+  it("skips the Meta pause when the tier write fails", async () => {
+    updateBusinessEntitlementTierMock.mockRejectedValueOnce(
+      new Error("businesses.tier write down")
+    );
+    await runChangePlanFromCheckout(makeSession(), "evt_meta_pause_tier_fail");
+    expect(updateBusinessEntitlementTierMock).toHaveBeenCalledWith("biz-1", "standard");
+    expect(pauseExtraMetaConnectionsOnDowngradeMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the plan change when the Meta pause itself fails", async () => {
+    pauseExtraMetaConnectionsOnDowngradeMock.mockRejectedValueOnce(
+      new Error("meta db down")
+    );
+    await runChangePlanFromCheckout(makeSession(), "evt_meta_pause_fail");
+    expect(updateBusinessEntitlementTierMock).toHaveBeenCalledWith("biz-1", "standard");
+    expect(pauseExtraMetaConnectionsOnDowngradeMock).toHaveBeenCalledWith("biz-1");
+    expect(createSubscriptionMock).toHaveBeenCalledWith(
+      expect.objectContaining({ business_id: "biz-1", tier: "standard" })
+    );
   });
 });
