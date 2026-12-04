@@ -871,6 +871,24 @@ function metaPagePickerField(
 }
 
 /**
+ * A source value still being typed: it is a strict prefix of a Meta source
+ * ("facebook_lead_ad" on the way to facebook_lead_ads) or has a Meta
+ * source as a strict prefix ("facebook_lead_adsx" before a backspace).
+ * An exact Meta source is resolved, not incomplete. While the value is
+ * incomplete, the Page pins stay: reconciling on each keystroke would drop
+ * pins the user is about to retype into a valid source, and retyping does
+ * not restore them. Once the value resolves (an exact Meta source, or a
+ * value that can never become one), reconcile as usual.
+ */
+function isIncompleteMetaSourceValue(value: string): boolean {
+  const text = value.trim();
+  return META_PAGE_PICKER_SOURCES.some(
+    (source) =>
+      source !== text && (source.startsWith(text) || text.startsWith(source))
+  );
+}
+
+/**
  * Drop Page pins that no longer match the webhook source after an edit.
  * `source` is the Meta source the trigger is pinned to now (null when none):
  * a pin testing a different field than the new source's can never match
@@ -3229,13 +3247,20 @@ export function AiFlowsManager({
                     // Changing the webhook source can strand the Page pin:
                     // a pin for the old source's field never matches events
                     // on the new source, so drop it (or every pin, when the
-                    // new source is not a Meta Page-picker source).
+                    // new source is not a Meta Page-picker source). But only
+                    // once the typed value has resolved: while it is still
+                    // an incomplete Meta source (a backspace or a character
+                    // between facebook_lead_ads and facebook_comment), keep
+                    // every pin, or the keystroke would drop pins retyping
+                    // cannot restore.
                     const next = editor.conditions.map((x, xi) =>
                       xi === i ? ({ ...x, value: v, ref: undefined } as TriggerCondition) : x
                     );
                     setEditor({
                       ...editor,
-                      conditions: dropStalePagePins(next, metaPagePickerSource(next))
+                      conditions: isIncompleteMetaSourceValue(v)
+                        ? next
+                        : dropStalePagePins(next, metaPagePickerSource(next))
                     });
                   }}
                   onChangeRef={(ref) => {
