@@ -109,6 +109,13 @@ export function parseGeminiModelId(raw: string): GeminiParsedModel | null {
     family = "mid";
   } else if (/(^|-)flash(-|$)/.test(lower)) {
     family = "flagship";
+  } else if (/^gemini-4(?:[-.]|$)/.test(lower)) {
+    // Named Gemini 4 models (neon, hydrogen, carbon, argon, and later
+    // gemini-4-<name> ids) are flagship text models, not "other". The
+    // image, live, pro, flash-lite, and flash checks above still win, so
+    // a future gemini-4-flash, gemini-4-flash-lite, gemini-4-live, or
+    // gemini-4-pro keeps its current family.
+    family = "flagship";
   } else {
     family = "other";
   }
