@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
@@ -33,9 +33,15 @@ import {
 
 type Step = Record<string, any>;
 
+// The live fixture lives in newcoworker/newCoworker-private, mounted at
+// .nc-private and reached through the tests/fixtures symlink. CI checks out
+// the public repo without the private submodule, so the symlink dangles and
+// the file is absent; skip there and run wherever it is populated.
+const LIVE_FIXTURE = join(__dirname, "fixtures", "homelight-referral-live-2026-09-13.json");
+
 function liveDefinition(): Definition {
   return JSON.parse(
-    readFileSync(join(__dirname, "fixtures", "homelight-referral-live-2026-09-13.json"), "utf8")
+    readFileSync(LIVE_FIXTURE, "utf8")
   ) as Definition;
 }
 
@@ -52,7 +58,7 @@ function byId(def: Definition, id: string): Step {
   return step as Step;
 }
 
-describe("homelight-text-claim-details", () => {
+describe.skipIf(!existsSync(LIVE_FIXTURE), "homelight-text-claim-details", () => {
   it("patches the post-offer_gate snapshot into a valid definition", () => {
     const def = liveDefinition();
     patchClaimThenOffer(def);
