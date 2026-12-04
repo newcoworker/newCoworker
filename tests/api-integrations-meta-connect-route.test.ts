@@ -81,12 +81,14 @@ describe("GET /api/integrations/meta/connect", () => {
   });
 
   it("redirects to Facebook with a bare state for a plain businessId", async () => {
+    // No first row exists yet (a first-time connect), so the cap check
+    // has nothing to refuse and the login still starts.
     const res = await get(`?businessId=${BIZ}`);
     expect(res.status).toBe(307);
     expect(buildMetaLoginUrl).toHaveBeenCalled();
     expect(createMetaOAuthState).toHaveBeenCalledWith(BIZ);
     expect(stateFrom(res)).toEqual({ businessId: BIZ, issuedAt: 123 });
-    expect(getMetaPageCapState).not.toHaveBeenCalled();
+    expect(getMetaPageCapState).toHaveBeenCalledWith(BIZ);
     expect(getMetaConnectionById).not.toHaveBeenCalled();
   });
 

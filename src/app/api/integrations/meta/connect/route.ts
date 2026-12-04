@@ -106,6 +106,26 @@ export async function GET(request: NextRequest) {
       return NextResponse.redirect(loginUrl);
     }
 
+    // A bare connect resets the business's first row. If that row is a
+    // paused extra and another Page is still live on a 1-Page plan,
+    // resetting it would clear its Page grant and unsubscribe it, and
+    // then activate would refuse the pick, leaving the row pending with
+    // no grant and no subscription. Refuse before any redirect, the same
+    // as an unpause. A first-time connect (no row) still starts the
+    // login; reconnecting the already-live first row is a no-op unpause,
+    // so it still starts the login.
+    const capState = await getMetaPageCapState(businessId);
+    const firstRow = capState.rows[0];
+    if (
+      firstRow &&
+      !metaUnpauseAllowed(capState.tier, capState.rows, firstRow.id)
+    ) {
+      return errorResponse(
+        "VALIDATION_ERROR",
+        "Unpausing this Page would exceed this business's Facebook Page limit."
+      );
+    }
+
     const loginUrl = buildMetaLoginUrl({
       redirectUri: metaCallbackUrl(request.nextUrl.origin),
       state: createMetaOAuthState(businessId)

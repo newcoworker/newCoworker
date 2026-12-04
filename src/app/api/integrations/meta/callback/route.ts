@@ -131,6 +131,21 @@ export async function GET(request: NextRequest) {
           error: "Unpausing this Page would exceed this business's Facebook Page limit."
         });
       }
+    } else if (existing) {
+      // A bare callback resets the business's first row. If that row is
+      // a paused extra and another Page is still live on a 1-Page plan,
+      // resetting it would clear its Page grant and unsubscribe it, and
+      // then activate would refuse the pick. Refuse with the dashboard
+      // error banner before the reset, leaving the row untouched: still
+      // paused, still subscribed. A first-time connect (no row) skips
+      // this check and still starts the login; reconnecting the
+      // already-live first row is a no-op unpause, so it still completes.
+      const capState = await getMetaPageCapState(businessId);
+      if (!metaUnpauseAllowed(capState.tier, capState.rows, existing.id)) {
+        return dashboardRedirect(request, {
+          error: "Unpausing this Page would exceed this business's Facebook Page limit."
+        });
+      }
     }
 
     await savePendingMetaConnection({
