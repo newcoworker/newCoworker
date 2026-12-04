@@ -746,6 +746,41 @@ describe("detectCallIntegrity: the partner never let us in", () => {
     expect(findings.find((f) => f.kind === "gate_never_cleared")).toBeDefined();
   });
 
+  /**
+   * The connecting line has to come AFTER the accept prompt in the same
+   * last turn. Here the connecting line comes first and the accept prompt
+   * is still the last thing the partner said, so the gate was never
+   * cleared: the press hit the key, but the partner never connected us
+   * after asking.
+   */
+  it("still flags when the connecting line comes before the accept prompt in the same turn", () => {
+    const findings = detectCallIntegrity(
+      [
+        t(
+          "caller",
+          "Connecting you now. Press one to agree to our referral fee and to be " +
+            "connected to the client on a recorded line."
+        )
+      ],
+      { acceptedPresses: ["1"] }
+    );
+    expect(findings.find((f) => f.kind === "gate_never_cleared")).toBeDefined();
+  });
+
+  it("still flags when the connecting line comes before a later accept prompt in the same turn", () => {
+    const findings = detectCallIntegrity(
+      [
+        t(
+          "caller",
+          "Connecting you now. Say hi at the beep. Press one to be connected to the " +
+            "client on a recorded line."
+        )
+      ],
+      { acceptedPresses: ["1"] }
+    );
+    expect(findings.find((f) => f.kind === "gate_never_cleared")).toBeDefined();
+  });
+
   it("stays quiet on a call with no caller side at all", () => {
     const findings = detectCallIntegrity([t("assistant", "Hello, anyone there?")]);
     expect(findings.map((f) => f.kind)).not.toContain("gate_never_cleared");
