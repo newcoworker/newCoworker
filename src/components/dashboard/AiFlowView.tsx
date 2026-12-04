@@ -95,6 +95,10 @@ function conditionLabel(c: TriggerCondition): string {
         return `${CONDITION_LABELS.from_matches}: ${c.ref.label ?? "a saved contact"} (live number)`;
       }
       return `${CONDITION_LABELS.from_matches}: "${c.value}"`;
+    case "field_equals":
+      // The view has the pinned id, not the Page name: the editor row shows
+      // the name, this line shows the field the pin tests.
+      return `${CONDITION_LABELS.field_equals}: ${c.field} = "${c.value}"`;
   }
 }
 

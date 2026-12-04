@@ -94,6 +94,14 @@ import { sortRows } from "@/lib/dashboard/sort";
 import { usePersistentSort } from "@/components/dashboard/usePersistentSort";
 import { useUnsavedChangesWarning } from "@/components/dashboard/useBusinessConfigSave";
 
+/** One connected Meta Page, for the flow editor Page picker. */
+type MetaPageOption = {
+  pageId: string;
+  pageName: string | null;
+  label: string | null;
+  instagramAccountId?: string | null;
+};
+
 // Sort fields for the flows list. Default is "last run" desc, matching the
 // server's activity ordering so the list opens unchanged.
 const AIFLOW_SORT_OPTIONS: SortOption[] = [
@@ -823,13 +831,102 @@ function varsProducedBefore(steps: FlowStep[], index: number): string[] {
  * Save-time condition cleanup: a from_matches with a picked ref must not also
  * carry stale text (exactly-one rule), and an empty text value is dropped so
  * the semantic "needs a sender" message shows instead of a zod min(1) error.
+ * The final from_matches value is also reconciled against the Page pins:
+ * typing keeps pins while the value is still an incomplete Meta source (a
+ * prefix like "facebook" or an extension like "facebook_lead_ads_v2"), but
+ * a saved flow must never carry a field_equals pin its source cannot match,
+ * so the pins drop here regardless of isIncompleteMetaSourceValue. An exact
+ * Meta source keeps its matching pin and drops only a mismatched one.
+ * field_equals is picker-only (the condition dropdown never offers it), so
+ * the only pins this can drop are Page pins on Meta webhook flows.
  */
 function sanitizeConditions(conditions: TriggerCondition[]): TriggerCondition[] {
-  return conditions.map((c) =>
+  const cleaned = conditions.map((c) =>
     c.type === "from_matches"
       ? { ...c, value: c.ref ? undefined : c.value?.trim() || undefined }
       : c
   );
+  return dropStalePagePins(cleaned, metaPagePickerSource(cleaned));
+}
+
+/**
+ * Meta webhook sources a flow can be pinned to one connected Page. The Page
+ * picker (below) only appears when the trigger's from_matches names one of
+ * these; a bridge webhook or a DM source has no Page pin to write.
+ */
+const META_PAGE_PICKER_SOURCES = [
+  "facebook_lead_ads",
+  "facebook_comment",
+  "instagram_comment"
+] as const;
+type MetaPagePickerSource = (typeof META_PAGE_PICKER_SOURCES)[number];
+
+function metaPagePickerSource(conditions: TriggerCondition[]): MetaPagePickerSource | null {
+  for (const c of conditions) {
+    if (c.type !== "from_matches" || typeof c.value !== "string") continue;
+    const source = c.value.trim();
+    if ((META_PAGE_PICKER_SOURCES as readonly string[]).includes(source)) {
+      return source as MetaPagePickerSource;
+    }
+  }
+  return null;
+}
+
+/** The id field a Page pin tests: the IG account for Instagram comments. */
+function metaPagePickerField(
+  source: MetaPagePickerSource
+): "page_id" | "instagram_account_id" {
+  return source === "instagram_comment" ? "instagram_account_id" : "page_id";
+}
+
+/**
+ * A source value still being typed: it is a strict prefix of a Meta source
+ * ("facebook_lead_ad" on the way to facebook_lead_ads) or has a Meta
+ * source as a strict prefix ("facebook_lead_adsx" before a backspace).
+ * An exact Meta source is resolved, not incomplete. While the value is
+ * incomplete, the Page pins stay: reconciling on each keystroke would drop
+ * pins the user is about to retype into a valid source, and retyping does
+ * not restore them. Once the value resolves (an exact Meta source, or a
+ * value that can never become one), reconcile as usual.
+ */
+function isIncompleteMetaSourceValue(value: string): boolean {
+  const text = value.trim();
+  return META_PAGE_PICKER_SOURCES.some(
+    (source) =>
+      source !== text && (source.startsWith(text) || text.startsWith(source))
+  );
+}
+
+/**
+ * Drop Page pins that no longer match the webhook source after an edit.
+ * `source` is the Meta source the trigger is pinned to now (null when none):
+ * a pin testing a different field than the new source's can never match
+ * (events on the new source never carry that other id), and with no Meta
+ * source at all no pin can match, so every field_equals pin goes. Switching
+ * between two Facebook sources keeps a page_id pin, since both use that
+ * field; switching to or from instagram_comment drops the old pin.
+ */
+function dropStalePagePins(
+  conditions: TriggerCondition[],
+  source: MetaPagePickerSource | null
+): TriggerCondition[] {
+  if (source === null) {
+    return conditions.filter((c) => c.type !== "field_equals");
+  }
+  const field = metaPagePickerField(source);
+  return conditions.filter((c) => !(c.type === "field_equals" && c.field !== field));
+}
+
+/** "Main Page (Acme Bakery)", or the name/id alone when there is no label. */
+function metaPageDisplayName(page: MetaPageOption): string {
+  return page.label
+    ? `${page.label} (${page.pageName ?? page.pageId})`
+    : (page.pageName ?? page.pageId);
+}
+
+/** The name a pinned Page shows as in a condition row, falling back to label, then id. */
+function metaPageShortName(page: MetaPageOption): string {
+  return page.pageName ?? page.label ?? page.pageId;
 }
 
 function editorTrigger(s: EditorState): FlowTrigger {
@@ -1212,6 +1309,9 @@ export function AiFlowsManager({
     { field: "last_run_at", dir: "desc" },
     AIFLOW_SORT_OPTIONS.map((o) => o.key)
   );
+  // Connected Meta Pages, for the Page picker in the trigger editor below.
+  // Best-effort: when the fetch fails the picker simply stays hidden.
+  const [metaPages, setMetaPages] = useState<MetaPageOption[]>([]);
   const [editor, setEditor] = useState<EditorState | null>(() => {
     if (!initialEditId) return null;
     const row = initialFlows.find((f) => f.id === initialEditId);
@@ -1358,6 +1458,48 @@ export function AiFlowsManager({
       }
     })();
   }, [initialAdaptDraft, businessTimezone]);
+
+  // Connected Meta Pages for the Page picker (GET /api/integrations/meta
+  // already lists them for the integrations card). Best-effort: on any
+  // failure the picker simply stays hidden.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(
+          `/api/integrations/meta?businessId=${encodeURIComponent(businessId)}`,
+          { cache: "no-store" }
+        );
+        const json = (await res.json()) as {
+          ok: boolean;
+          data?: {
+            connections?: Array<{
+              page_id?: string | null;
+              page_name?: string | null;
+              label?: string | null;
+              instagram_account_id?: string | null;
+            }>;
+          };
+        };
+        if (cancelled || !json.ok || !json.data?.connections) return;
+        setMetaPages(
+          json.data.connections
+            .filter((c) => typeof c.page_id === "string" && c.page_id.length > 0)
+            .map((c) => ({
+              pageId: c.page_id as string,
+              pageName: c.page_name ?? null,
+              label: c.label ?? null,
+              instagramAccountId: c.instagram_account_id ?? null
+            }))
+        );
+      } catch {
+        /* the picker stays hidden; the list still renders */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [businessId]);
 
   // Connected owner mailboxes for the send_email "From" dropdown (and the
   // quiet-hours email fallback). Best-effort: on any failure the dropdown
@@ -2070,6 +2212,49 @@ export function AiFlowsManager({
         (outboundAiCallsEnabled || t !== "place_ai_call") &&
         (browseActionEnabled || t !== "browse_action")
     );
+    // The Page picker: which Meta source this webhook trigger is pinned to
+    // (if any), the id field the pin tests, and the Page it names. A pin is
+    // one field_equals condition; picking All Pages removes it.
+    const pickerSource =
+      editor.channel === "webhook" ? metaPagePickerSource(editor.conditions) : null;
+    const pickerField = pickerSource ? metaPagePickerField(pickerSource) : null;
+    const pickerPages = pickerField
+      ? metaPages.filter((page) =>
+          pickerField === "page_id" ? true : page.instagramAccountId != null
+        )
+      : [];
+    const pickerPin =
+      pickerField === null
+        ? undefined
+        : editor.conditions.find(
+            (c): c is Extract<TriggerCondition, { type: "field_equals" }> =>
+              c.type === "field_equals" && c.field === pickerField
+          );
+    const pickerSelectedPageId =
+      pickerPin && pickerField
+        ? (pickerPages.find(
+            (page) =>
+              (pickerField === "page_id" ? page.pageId : page.instagramAccountId) ===
+              pickerPin.value
+          )?.pageId ?? "")
+        : "";
+    const setPagePin = (pageId: string) => {
+      if (!pickerField) return;
+      // Remove EVERY field_equals pin, not only the current field's, so a
+      // leftover from an earlier source cannot remain alongside the new one.
+      const withoutPin = editor.conditions.filter((c) => c.type !== "field_equals");
+      if (!pageId) {
+        setEditor({ ...editor, conditions: withoutPin });
+        return;
+      }
+      const page = metaPages.find((p) => p.pageId === pageId);
+      const value = pickerField === "page_id" ? page?.pageId : page?.instagramAccountId;
+      if (!value) return;
+      setEditor({
+        ...editor,
+        conditions: [...withoutPin, { type: "field_equals", field: pickerField, value }]
+      });
+    };
     const canvasAddable =
       editor.channel === "voice"
         ? editor.voiceDirection === "outbound"
@@ -2989,6 +3174,27 @@ export function AiFlowsManager({
               </p>
             </div>
           )}
+          {pickerSource && pickerPages.length > 0 && (
+            <div className="flex items-center gap-2">
+              <label className={labelClass}>Only for this Page</label>
+              <select
+                aria-label="Pin this flow to one Page"
+                className={inputClass}
+                value={pickerSelectedPageId}
+                onChange={(ev) => setPagePin(ev.target.value)}
+              >
+                <option value="">All Pages</option>
+                {pickerPages.map((page) => (
+                  <option key={page.pageId} value={page.pageId}>
+                    {metaPageDisplayName(page)}
+                  </option>
+                ))}
+              </select>
+              <span className="text-[11px] text-parchment/40">
+                Only events from this Page start the flow.
+              </span>
+            </div>
+          )}
           {(editor.channel === "sms" ||
             editor.channel === "email" ||
             editor.channel === "tenant_email" ||
@@ -3000,11 +3206,29 @@ export function AiFlowsManager({
             editor.channel === "birthday") &&
             editor.conditions.map((c, i) => (
             <div key={i} className="flex items-center gap-2">
+              {c.type === "field_equals" ? (
+                // A Page pin, written by the picker above: read-only here,
+                // shown by Page name or label, removed with the trash button
+                // like any other condition (or by picking All Pages above).
+                <span className="flex-1 text-sm text-parchment">
+                  Page equals{" "}
+                  {(() => {
+                    const page = metaPages.find(
+                      (p) =>
+                        (c.field === "page_id" ? p.pageId : p.instagramAccountId) === c.value
+                    );
+                    return page ? metaPageShortName(page) : c.value;
+                  })()}
+                </span>
+              ) : (
+                <>
               <select
                 className={inputClass}
                 value={c.type}
                 onChange={(ev) => {
-                  const type = ev.target.value as TriggerCondition["type"];
+                  // The dropdown offers only the four generic types
+                  // (field_equals is picker-only and renders no select).
+                  const type = ev.target.value as (typeof TRIGGER_CONDITION_TYPES)[number];
                   const next: TriggerCondition =
                     type === "has_url" ? { type } : { type, value: ("value" in c ? c.value : "") ?? "" };
                   setEditor({
@@ -3028,24 +3252,39 @@ export function AiFlowsManager({
                   textValue={c.value ?? ""}
                   refValue={c.ref}
                   people={pickerPeople}
-                  onChangeText={(v) =>
+                  onChangeText={(v) => {
+                    // Changing the webhook source can strand the Page pin:
+                    // a pin for the old source's field never matches events
+                    // on the new source, so drop it (or every pin, when the
+                    // new source is not a Meta Page-picker source). But only
+                    // once the typed value has resolved: while it is still
+                    // an incomplete Meta source (a backspace or a character
+                    // between facebook_lead_ads and facebook_comment), keep
+                    // every pin, or the keystroke would drop pins retyping
+                    // cannot restore.
+                    const next = editor.conditions.map((x, xi) =>
+                      xi === i ? ({ ...x, value: v, ref: undefined } as TriggerCondition) : x
+                    );
                     setEditor({
                       ...editor,
-                      conditions: editor.conditions.map((x, xi) =>
-                        xi === i ? ({ ...x, value: v, ref: undefined } as TriggerCondition) : x
-                      )
-                    })
-                  }
-                  onChangeRef={(ref) =>
+                      conditions: isIncompleteMetaSourceValue(v)
+                        ? next
+                        : dropStalePagePins(next, metaPagePickerSource(next))
+                    });
+                  }}
+                  onChangeRef={(ref) => {
+                    // Switching to a saved-person sender drops the source
+                    // label entirely, so no Page pin can match anymore.
+                    const next = editor.conditions.map((x, xi) =>
+                      // Spread so options like caseInsensitive survive the
+                      // switch to a saved-person sender.
+                      xi === i ? ({ ...x, ref, value: undefined } as TriggerCondition) : x
+                    );
                     setEditor({
                       ...editor,
-                      conditions: editor.conditions.map((x, xi) =>
-                        // Spread so options like caseInsensitive survive the
-                        // switch to a saved-person sender.
-                        xi === i ? ({ ...x, ref, value: undefined } as TriggerCondition) : x
-                      )
-                    })
-                  }
+                      conditions: dropStalePagePins(next, metaPagePickerSource(next))
+                    });
+                  }}
                 />
               ) : (
                 c.type !== "has_url" && (
@@ -3063,6 +3302,8 @@ export function AiFlowsManager({
                     placeholder="text / pattern / sender"
                   />
                 )
+              )}
+                </>
               )}
               <button
                 onClick={() =>
@@ -3501,17 +3742,19 @@ export function AiFlowsManager({
         </p>
       )}
       <div className="flex items-center justify-between gap-3">
-        {flows.length > 0 ? (
-          <SortControl
-            options={AIFLOW_SORT_OPTIONS}
-            field={sort.field}
-            dir={sort.dir}
-            onChange={setSort}
-            idPrefix="aiflow-sort"
-          />
-        ) : (
-          <span />
-        )}
+        <div className="flex flex-wrap items-center gap-3">
+          {flows.length > 0 ? (
+            <SortControl
+              options={AIFLOW_SORT_OPTIONS}
+              field={sort.field}
+              dir={sort.dir}
+              onChange={setSort}
+              idPrefix="aiflow-sort"
+            />
+          ) : (
+            <span />
+          )}
+        </div>
         <button
           onClick={() => {
             resetEditorMessages();
@@ -3521,10 +3764,18 @@ export function AiFlowsManager({
             setEditorBaseline(JSON.stringify(fresh));
           }}
           className="inline-flex items-center gap-1 rounded-md bg-signal-teal px-3 py-2 text-sm font-semibold text-deep-ink hover:bg-signal-teal/90"
->
+        >
           <Plus className="h-4 w-4" /> New AiFlow
         </button>
       </div>
+      {metaPages.length > 0 && (
+        <p className="text-xs text-parchment/50">
+          Leads and comments carry the Page they came from. Each event includes the Page
+          name and its label, so a flow can tell Pages apart, and a comment reply goes
+          out from the Page the comment was left on. Open a Meta lead or comment flow
+          to pin it to one Page.
+        </p>
+      )}
       {runNotice && (
         <p className="rounded-md border border-signal-teal/40 bg-signal-teal/5 px-3 py-2 text-sm text-signal-teal">
           {runNotice}
@@ -3600,8 +3851,7 @@ export function AiFlowsManager({
       {flows.length === 0 ? (
         <Card>
           <p className="py-6 text-center text-sm text-parchment/60">
-            No AiFlows yet. Create one to automate a workflow: start it from a text, an
-            email, a schedule, or run it on demand.
+            No AiFlows yet. Create one to automate a workflow: start it from a text, an email, a schedule, or run it on demand.
           </p>
         </Card>
       ) : (
