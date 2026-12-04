@@ -845,6 +845,47 @@ export async function setMetaConnectionActiveById(
   return toPublicMetaConnection(data as unknown as StoredMetaConnectionRow);
 }
 
+/**
+ * Set (or clear) the owner-facing label on the business's connection.
+ * An empty or whitespace-only label stores null, the same "no label yet"
+ * state a row has before the owner sets one. Delegates to the first row
+ * by id, like the other business-keyed writers.
+ */
+export async function setMetaConnectionLabel(
+  businessId: string,
+  label: string | null,
+  client?: SupabaseClient
+): Promise<PublicMetaConnectionRow> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const first = await readFirstConnectionRow(businessId, db, "setMetaConnectionLabel");
+  if (!first) {
+    throw new Error("setMetaConnectionLabel: no Meta connection row for this business");
+  }
+  return setMetaConnectionLabelById(first.id, label, db);
+}
+
+/**
+ * Set (or clear) the owner-facing label on one named row. A blank label
+ * stores null. The route resolves the row first, so a connectionId from
+ * another business never reaches this write.
+ */
+export async function setMetaConnectionLabelById(
+  connectionId: string,
+  label: string | null,
+  client?: SupabaseClient
+): Promise<PublicMetaConnectionRow> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const trimmed = (label ?? "").trim();
+  const { data, error } = await db
+    .from("meta_connections")
+    .update({ label: trimmed === "" ? null : trimmed, updated_at: new Date().toISOString() })
+    .eq("id", connectionId)
+    .select(ALL_COLUMNS)
+    .single();
+  if (error) throw new Error(`setMetaConnectionLabelById: ${error.message}`);
+  return toPublicMetaConnection(data as unknown as StoredMetaConnectionRow);
+}
+
 export async function deleteMetaConnection(
   businessId: string,
   client?: SupabaseClient
