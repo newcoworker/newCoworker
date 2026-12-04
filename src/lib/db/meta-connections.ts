@@ -469,6 +469,59 @@ export async function savePendingMetaConnection(
 }
 
 /**
+ * "Add another Page" landing: insert a FRESH pending row holding the new
+ * long-lived user token. It never touches any existing row: each row keeps
+ * its own Facebook login, and the new login gets its own row to pick a
+ * Page from. The partial unique index allows only one unfinished pending
+ * add per business, so a 23505 means the owner must finish picking the
+ * first Page before adding another.
+ */
+export async function insertPendingMetaConnection(
+  input: {
+    businessId: string;
+    userToken: string;
+    accountName: string | null;
+    /** ASID from /me; see meta_user_id on the row type. */
+    metaUserId?: string | null;
+  },
+  client?: SupabaseClient
+): Promise<PublicMetaConnectionRow> {
+  const db = client ?? (await createSupabaseServiceClient());
+
+  const fields = {
+    status: "pending" as const,
+    user_token_encrypted: encryptIntegrationSecret(input.userToken.trim()),
+    // A fresh row has no Page yet, and a pending row must never be able
+    // to send, so the page token is always null.
+    page_token_encrypted: null,
+    account_name: input.accountName,
+    // Only ever write a real value: a login whose /me lookup failed must
+    // not store a null that overwrites nothing anyway (fresh row), but
+    // keeping the field out entirely keeps the insert honest about it.
+    ...(input.metaUserId ? { meta_user_id: input.metaUserId } : {}),
+    instagram_account_id: null,
+    instagram_username: null,
+    is_active: true,
+    ...clearedReauthFields(new Date().toISOString())
+  };
+
+  const { data, error } = await db
+    .from("meta_connections")
+    .insert({ business_id: input.businessId, ...fields })
+    .select(ALL_COLUMNS)
+    .single();
+  if (error) {
+    if (error.code === "23505") {
+      throw new MetaConnectionValidationError(
+        "Another Facebook add is still unfinished for this business. Finish picking its Page first, then add another."
+      );
+    }
+    throw new Error(`insertPendingMetaConnection: ${error.message}`);
+  }
+  return toPublicMetaConnection(data as unknown as StoredMetaConnectionRow);
+}
+
+/**
  * Page picked + leadgen subscribed: store the permanent page token, flip to
  * `active`, and drop the user token (no longer needed; least privilege).
  *

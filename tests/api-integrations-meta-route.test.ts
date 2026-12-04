@@ -39,6 +39,12 @@ vi.mock("@/lib/meta/client", () => ({
   unsubscribePage: vi.fn()
 }));
 
+vi.mock("@/lib/meta/tier-cap", () => ({
+  MAX_META_CONNECTIONS_ENTERPRISE: 10,
+  getMetaPageCapState: vi.fn(),
+  metaUnpauseAllowed: vi.fn()
+}));
+
 import { DELETE, GET, PATCH, POST } from "@/app/api/integrations/meta/route";
 import {
   activateMetaConnection,
@@ -58,6 +64,7 @@ import {
   setMetaConnectionDmAutoReplyById
 } from "@/lib/db/meta-connections";
 import { listManagedPages, subscribePageToLeadgen, unsubscribePage } from "@/lib/meta/client";
+import { getMetaPageCapState, metaUnpauseAllowed } from "@/lib/meta/tier-cap";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -96,6 +103,14 @@ describe("PATCH /api/integrations/meta", () => {
       ...CONNECTED,
       dm_auto_reply_enabled: false
     } as never);
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "starter",
+      cap: 1,
+      connectedCount: 0,
+      liveCount: 0,
+      rows: []
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(true);
   });
 
   it("saves a numeric dataset id and returns the updated row", async () => {
@@ -201,6 +216,47 @@ describe("PATCH /api/integrations/meta", () => {
     expect(res.status).toBe(200);
     expect(requireBusinessRole).not.toHaveBeenCalled();
     expect(setMetaConnectionDmAutoReply).toHaveBeenCalledWith(BIZ, false);
+  });
+
+  it("refuses an unpause that would exceed the Page cap", async () => {
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "starter",
+      cap: 1,
+      connectedCount: 1,
+      liveCount: 1,
+      rows: [{ id: "other", status: "active", is_active: true, page_id: "page-1" }]
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(false);
+    const res = await patch({ businessId: BIZ, isActive: true });
+    expect(res.status).toBe(400);
+    const json = (await res.json()) as { error: { message: string } };
+    expect(json.error.message).toMatch(/would exceed.*Facebook Page limit/);
+    expect(setMetaConnectionActive).not.toHaveBeenCalled();
+  });
+
+  it("allows unpausing the same already-live row (no-op re-unpause)", async () => {
+    const res = await patch({ businessId: BIZ, isActive: true });
+    expect(res.status).toBe(200);
+    expect(getMetaPageCapState).toHaveBeenCalledWith(BIZ);
+    expect(metaUnpauseAllowed).toHaveBeenCalled();
+    expect(setMetaConnectionActive).toHaveBeenCalledWith(BIZ, true);
+  });
+
+  it("never cap-checks a pause", async () => {
+    const res = await patch({ businessId: BIZ, isActive: false });
+    expect(res.status).toBe(200);
+    expect(getMetaPageCapState).not.toHaveBeenCalled();
+    expect(metaUnpauseAllowed).not.toHaveBeenCalled();
+    expect(setMetaConnectionActive).toHaveBeenCalledWith(BIZ, false);
+  });
+
+  it("never cap-checks the datasetId or dmAutoReply intents", async () => {
+    const ds = await patch({ businessId: BIZ, datasetId: "1234567890123456" });
+    expect(ds.status).toBe(200);
+    const dm = await patch({ businessId: BIZ, dmAutoReply: true });
+    expect(dm.status).toBe(200);
+    expect(getMetaPageCapState).not.toHaveBeenCalled();
+    expect(metaUnpauseAllowed).not.toHaveBeenCalled();
   });
 });
 
@@ -319,6 +375,202 @@ describe("POST /api/integrations/meta (page pick)", () => {
       status: "active",
       page_id: PAGE.id
     } as never);
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "starter",
+      cap: 1,
+      connectedCount: 0,
+      liveCount: 0,
+      rows: []
+    } as never);
+  });
+
+  it("refuses a pending pick at the Page cap before any subscribe call", async () => {
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "starter",
+      cap: 1,
+      connectedCount: 1,
+      liveCount: 1,
+      rows: [{ id: "other", status: "active", is_active: true, page_id: "page-1" }]
+    } as never);
+    const res = await post({ businessId: BIZ, pageId: PAGE.id });
+    expect(res.status).toBe(400);
+    const json = (await res.json()) as { error: { message: string } };
+    expect(json.error.message).toMatch(/already at its Facebook Page limit \(1 Page\)/);
+    expect(json.error.message).toMatch(/Disconnect a Page first/);
+    expect(subscribePageToLeadgen).not.toHaveBeenCalled();
+    expect(activateMetaConnection).not.toHaveBeenCalled();
+  });
+
+  it("plurals the cap message for an enterprise business at 10 Pages", async () => {
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "enterprise",
+      cap: 10,
+      connectedCount: 10,
+      liveCount: 10,
+      rows: []
+    } as never);
+    const res = await post({ businessId: BIZ, pageId: PAGE.id });
+    expect(res.status).toBe(400);
+    const json = (await res.json()) as { error: { message: string } };
+    expect(json.error.message).toMatch(/already at its Facebook Page limit \(10 Pages\)/);
+  });
+
+  it("lets a pending pick through under the cap", async () => {
+    const res = await post({ businessId: BIZ, pageId: PAGE.id });
+    expect(res.status).toBe(200);
+    expect(getMetaPageCapState).toHaveBeenCalledWith(BIZ);
+    expect(subscribePageToLeadgen).toHaveBeenCalledWith(PAGE.id, PAGE.accessToken);
+    expect(activateMetaConnection).toHaveBeenCalled();
+  });
+
+  it("cap-checks a re-pick on an already-connected row and allows it when the live cap fits", async () => {
+    // Re-picking on a row that already holds a Page is a reconnect, not a
+    // new slot, so it is checked with the unpause allowance: the row is
+    // pending after the callback reset and nothing else is live, so it
+    // still fits under the cap.
+    vi.mocked(getMetaConnection).mockResolvedValue({
+      id: "mc-1",
+      business_id: BIZ,
+      status: "pending",
+      page_id: "page-9",
+      dataset_id: null,
+      userToken: "user-tok"
+    } as never);
+    vi.mocked(getMetaPageClaim).mockResolvedValue({
+      id: "mc-1",
+      business_id: BIZ
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(true);
+    const res = await post({ businessId: BIZ, pageId: PAGE.id });
+    expect(res.status).toBe(200);
+    expect(getMetaPageCapState).toHaveBeenCalledWith(BIZ);
+    expect(metaUnpauseAllowed).toHaveBeenCalledWith("starter", [], "mc-1");
+    expect(subscribePageToLeadgen).toHaveBeenCalledWith(PAGE.id, PAGE.accessToken);
+  });
+
+  it("refuses activating a paused extra on standard when one Page is already live", async () => {
+    // The row is pending after the callback reset, but it already holds
+    // a Page, so activating it would bring a paused extra live past the
+    // Standard cap. Refused before listManagedPages/subscribe, the same
+    // as an unpause.
+    vi.mocked(getMetaConnection).mockResolvedValue({
+      id: "mc-1",
+      business_id: BIZ,
+      status: "pending",
+      page_id: "page-2",
+      dataset_id: null,
+      userToken: "user-tok"
+    } as never);
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 3,
+      liveCount: 1,
+      rows: [
+        {
+          id: "other",
+          status: "active",
+          is_active: true,
+          page_id: "page-1",
+          created_at: "2026-12-01T00:00:00Z"
+        },
+        {
+          id: "mc-1",
+          status: "pending",
+          is_active: false,
+          page_id: "page-2",
+          created_at: "2026-12-02T00:00:00Z"
+        }
+      ]
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(false);
+    const res = await post({ businessId: BIZ, pageId: PAGE.id });
+    expect(res.status).toBe(400);
+    const json = (await res.json()) as { error: { message: string } };
+    expect(json.error.message).toMatch(/exceed this business's Facebook Page limit/);
+    expect(subscribePageToLeadgen).not.toHaveBeenCalled();
+    expect(activateMetaConnection).not.toHaveBeenCalled();
+  });
+
+  it("lets the row that was live re-pick its Page after a reconnect", async () => {
+    // The row is pending after the callback reset and holds its Page, but
+    // nothing else is live, so re-picking it still fits under the cap.
+    vi.mocked(getMetaConnection).mockResolvedValue({
+      id: "mc-1",
+      business_id: BIZ,
+      status: "pending",
+      page_id: "page-9",
+      dataset_id: null,
+      userToken: "user-tok"
+    } as never);
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 1,
+      liveCount: 0,
+      rows: [
+        {
+          id: "mc-1",
+          status: "pending",
+          is_active: false,
+          page_id: "page-9",
+          created_at: "2026-12-01T00:00:00Z"
+        }
+      ]
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(true);
+    const res = await post({ businessId: BIZ, pageId: PAGE.id });
+    expect(res.status).toBe(200);
+    expect(subscribePageToLeadgen).toHaveBeenCalledWith(PAGE.id, PAGE.accessToken);
+    expect(activateMetaConnection).toHaveBeenCalled();
+  });
+
+  it("lets the live first row re-pick its Page with paused extras present", async () => {
+    // After a bare reconnect of the live first row on Standard, the row is
+    // pending and holds its Page while paused extras sit behind it.
+    // Re-picking it is a no-op unpause, so activate still succeeds.
+    vi.mocked(getMetaConnection).mockResolvedValue({
+      id: "mc-1",
+      business_id: BIZ,
+      status: "pending",
+      page_id: "page-9",
+      dataset_id: null,
+      userToken: "user-tok"
+    } as never);
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "standard",
+      cap: 1,
+      connectedCount: 3,
+      liveCount: 0,
+      rows: [
+        {
+          id: "mc-1",
+          status: "pending",
+          is_active: false,
+          page_id: "page-9",
+          created_at: "2026-12-01T00:00:00Z"
+        },
+        {
+          id: "row-b",
+          status: "active",
+          is_active: false,
+          page_id: "page-b",
+          created_at: "2026-12-02T00:00:00Z"
+        },
+        {
+          id: "row-c",
+          status: "active",
+          is_active: false,
+          page_id: "page-c",
+          created_at: "2026-12-03T00:00:00Z"
+        }
+      ]
+    } as never);
+    vi.mocked(metaUnpauseAllowed).mockReturnValue(true);
+    const res = await post({ businessId: BIZ, pageId: PAGE.id });
+    expect(res.status).toBe(200);
+    expect(subscribePageToLeadgen).toHaveBeenCalledWith(PAGE.id, PAGE.accessToken);
+    expect(activateMetaConnection).toHaveBeenCalled();
   });
 
   it("refuses without naming the business that holds the Page", async () => {
@@ -529,6 +781,13 @@ describe("POST /api/integrations/meta with connectionId", () => {
       business_id: BIZ,
       status: "active",
       page_id: PAGE.id
+    } as never);
+    vi.mocked(getMetaPageCapState).mockResolvedValue({
+      tier: "starter",
+      cap: 1,
+      connectedCount: 0,
+      liveCount: 0,
+      rows: []
     } as never);
   });
 

@@ -33,6 +33,7 @@ describe("healPlanChangeAftereffects", () => {
   it("syncs businesses.tier from the live subscription both directions", async () => {
     const updateTier = vi.fn().mockResolvedValue({ tier: "starter" });
     const result = await healPlanChangeAftereffects({
+      pauseExtraMeta: vi.fn().mockResolvedValue({ pausedIds: [], failedIds: [] }),
       listOnline: async () => [
         { id: "biz-down", tier: "standard", hostinger_vps_id: "1" },
         { id: "biz-up", tier: "starter", hostinger_vps_id: "2" }
@@ -62,6 +63,7 @@ describe("healPlanChangeAftereffects", () => {
       restarted: true
     });
     const result = await healPlanChangeAftereffects({
+      pauseExtraMeta: vi.fn().mockResolvedValue({ pausedIds: [], failedIds: [] }),
       listOnline: async () => [
         { id: "biz-kin", tier: "standard", hostinger_vps_id: "1936826" }
       ],
@@ -91,6 +93,7 @@ describe("healPlanChangeAftereffects", () => {
   it("does not steal a VM assigned to another tenant", async () => {
     const claimSpecific = vi.fn();
     const result = await healPlanChangeAftereffects({
+      pauseExtraMeta: vi.fn().mockResolvedValue({ pausedIds: [], failedIds: [] }),
       listOnline: async () => [
         { id: "biz-kin", tier: "starter", hostinger_vps_id: "1936826" },
         { id: "biz-orphan", tier: "starter", hostinger_vps_id: "9" }
@@ -117,6 +120,7 @@ describe("healPlanChangeAftereffects", () => {
 
   it("skips a pointer with no inventory row and a non-numeric hostinger_vps_id", async () => {
     const result = await healPlanChangeAftereffects({
+      pauseExtraMeta: vi.fn().mockResolvedValue({ pausedIds: [], failedIds: [] }),
       listOnline: async () => [
         { id: "biz-missing", tier: "starter", hostinger_vps_id: "1936826" },
         { id: "biz-bad-id", tier: "starter", hostinger_vps_id: "pending" },
@@ -143,6 +147,7 @@ describe("healPlanChangeAftereffects", () => {
       restarted: false
     });
     const lost = await healPlanChangeAftereffects({
+      pauseExtraMeta: vi.fn().mockResolvedValue({ pausedIds: [], failedIds: [] }),
       listOnline: async () => [{ id: "biz-1", tier: "starter", hostinger_vps_id: "9" }],
       getSubscription: async () => ({ status: "active", tier: "starter" } as never),
       updateTier: vi.fn(),
@@ -155,6 +160,7 @@ describe("healPlanChangeAftereffects", () => {
     expect(lost.actions[0]?.action).toBe("skipped_claimed_by_other");
 
     const started = await healPlanChangeAftereffects({
+      pauseExtraMeta: vi.fn().mockResolvedValue({ pausedIds: [], failedIds: [] }),
       listOnline: async () => [{ id: "biz-2", tier: "starter", hostinger_vps_id: "10" }],
       getSubscription: async () => ({ status: "canceled", tier: "starter" } as never),
       updateTier: vi.fn(),
@@ -171,6 +177,7 @@ describe("healPlanChangeAftereffects", () => {
   it("caps assignment heals at one per tick and swallows a per-tenant throw", async () => {
     const claimSpecific = vi.fn().mockResolvedValue(assignedRow(1, "biz-a"));
     const result = await healPlanChangeAftereffects({
+      pauseExtraMeta: vi.fn().mockResolvedValue({ pausedIds: [], failedIds: [] }),
       listOnline: async () => [
         { id: "biz-throw", tier: "starter", hostinger_vps_id: "1" },
         { id: "biz-a", tier: "starter", hostinger_vps_id: "2" },
@@ -197,12 +204,14 @@ describe("healPlanChangeAftereffects", () => {
 
   it("returns scanned 0 when the online list fails", async () => {
     const result = await healPlanChangeAftereffects({
+      pauseExtraMeta: vi.fn().mockResolvedValue({ pausedIds: [], failedIds: [] }),
       listOnline: async () => {
         throw new Error("db down");
       }
     });
     expect(result).toEqual({ scanned: 0, actions: [] });
     const stringThrow = await healPlanChangeAftereffects({
+      pauseExtraMeta: vi.fn().mockResolvedValue({ pausedIds: [], failedIds: [] }),
       listOnline: async () => {
         throw "list exploded";
       }
@@ -213,6 +222,7 @@ describe("healPlanChangeAftereffects", () => {
   it("still reclaims when tier sync throws", async () => {
     const claimSpecific = vi.fn().mockResolvedValue(assignedRow(1936826, "biz-kin"));
     const result = await healPlanChangeAftereffects({
+      pauseExtraMeta: vi.fn().mockResolvedValue({ pausedIds: [], failedIds: [] }),
       listOnline: async () => [
         { id: "biz-kin", tier: "standard", hostinger_vps_id: "1936826" }
       ],
@@ -237,6 +247,7 @@ describe("healPlanChangeAftereffects", () => {
   it("heals an admin-written enterprise row the same way as self-serve tiers", async () => {
     const updateTier = vi.fn().mockResolvedValue({ tier: "enterprise" });
     await healPlanChangeAftereffects({
+      pauseExtraMeta: vi.fn().mockResolvedValue({ pausedIds: [], failedIds: [] }),
       listOnline: async () => [
         { id: "biz-ent", tier: "standard", hostinger_vps_id: "8" }
       ],
@@ -249,5 +260,140 @@ describe("healPlanChangeAftereffects", () => {
       waitHeartbeat: vi.fn()
     });
     expect(updateTier).toHaveBeenCalledWith("biz-ent", "enterprise");
+  });
+
+  it("pauses extra Meta Pages after a successful downgrade sync", async () => {
+    const pauseExtraMeta = vi.fn().mockResolvedValue({ pausedIds: ["mc-2"], failedIds: [] });
+    const result = await healPlanChangeAftereffects({
+      pauseExtraMeta,
+      listOnline: async () => [
+        { id: "biz-down", tier: "enterprise", hostinger_vps_id: "1" }
+      ],
+      getSubscription: async () => ({ status: "active", tier: "starter" } as never),
+      updateTier: vi.fn().mockResolvedValue({ tier: "starter" }),
+      countAssigned: async () => 1,
+      getInventoryByVmId: async () => assignedRow(1, "biz-down"),
+      claimSpecific: vi.fn(),
+      startVirtualMachine: vi.fn(),
+      waitHeartbeat: vi.fn()
+    });
+    expect(pauseExtraMeta).toHaveBeenCalledWith("biz-down");
+    expect(pauseExtraMeta).toHaveBeenCalledTimes(1);
+    expect(result.actions.map((a) => a.action)).toEqual(["tier_synced"]);
+  });
+
+  it("retries the Meta pause when the tier already matches the live subscription", async () => {
+    // A failed downgrade pause on an earlier tick left two extras live
+    // while businesses.tier already reads standard. Heal must run the
+    // pause again even though no tier sync is needed.
+    const pauseExtraMeta = vi
+      .fn()
+      .mockResolvedValue({ pausedIds: ["mc-2", "mc-3"], failedIds: [] });
+    const updateTier = vi.fn();
+    const result = await healPlanChangeAftereffects({
+      pauseExtraMeta,
+      listOnline: async () => [
+        { id: "biz-std", tier: "standard", hostinger_vps_id: "1" }
+      ],
+      getSubscription: async () => ({ status: "active", tier: "standard" } as never),
+      updateTier,
+      countAssigned: async () => 1,
+      getInventoryByVmId: async () => assignedRow(1, "biz-std"),
+      claimSpecific: vi.fn(),
+      startVirtualMachine: vi.fn(),
+      waitHeartbeat: vi.fn()
+    });
+    expect(updateTier).not.toHaveBeenCalled();
+    expect(pauseExtraMeta).toHaveBeenCalledWith("biz-std");
+    expect(pauseExtraMeta).toHaveBeenCalledTimes(1);
+    expect(result.actions).toEqual([]);
+  });
+
+  it("does not pause Meta Pages when the synced tier is enterprise", async () => {
+    const pauseExtraMeta = vi.fn().mockResolvedValue({ pausedIds: [], failedIds: [] });
+    await healPlanChangeAftereffects({
+      pauseExtraMeta,
+      listOnline: async () => [
+        { id: "biz-ent", tier: "standard", hostinger_vps_id: "8" }
+      ],
+      getSubscription: async () => ({ status: "active", tier: "enterprise" } as never),
+      updateTier: vi.fn().mockResolvedValue({ tier: "enterprise" }),
+      countAssigned: async () => 1,
+      getInventoryByVmId: async () => assignedRow(8, "biz-ent"),
+      claimSpecific: vi.fn(),
+      startVirtualMachine: vi.fn(),
+      waitHeartbeat: vi.fn()
+    });
+    expect(pauseExtraMeta).not.toHaveBeenCalled();
+  });
+
+  it("does not pause Meta Pages when the tier sync throws", async () => {
+    const pauseExtraMeta = vi.fn().mockResolvedValue({ pausedIds: [], failedIds: [] });
+    await healPlanChangeAftereffects({
+      pauseExtraMeta,
+      listOnline: async () => [
+        { id: "biz-down", tier: "enterprise", hostinger_vps_id: "1" }
+      ],
+      getSubscription: async () => ({ status: "active", tier: "starter" } as never),
+      updateTier: vi.fn().mockRejectedValue(new Error("tier write down")),
+      countAssigned: async () => 1,
+      getInventoryByVmId: async () => assignedRow(1, "biz-down"),
+      claimSpecific: vi.fn(),
+      startVirtualMachine: vi.fn(),
+      waitHeartbeat: vi.fn()
+    });
+    expect(pauseExtraMeta).not.toHaveBeenCalled();
+  });
+
+  it("logs a partly failed Meta pause and still heals the assignment", async () => {
+    const pauseExtraMeta = vi
+      .fn()
+      .mockResolvedValue({ pausedIds: ["mc-2"], failedIds: ["mc-3"] });
+    const claimSpecific = vi.fn().mockResolvedValue(assignedRow(1936826, "biz-kin"));
+    const result = await healPlanChangeAftereffects({
+      pauseExtraMeta,
+      listOnline: async () => [
+        { id: "biz-kin", tier: "enterprise", hostinger_vps_id: "1936826" }
+      ],
+      getSubscription: async () => ({ status: "active", tier: "starter" } as never),
+      updateTier: vi.fn().mockResolvedValue({ tier: "starter" }),
+      countAssigned: async () => 0,
+      getInventoryByVmId: async () => pooledRow(1936826),
+      claimSpecific,
+      startVirtualMachine: vi.fn(),
+      waitHeartbeat: vi.fn().mockResolvedValue({
+        healthy: true,
+        heartbeatAt: "now",
+        restarted: false
+      })
+    });
+    expect(pauseExtraMeta).toHaveBeenCalledWith("biz-kin");
+    expect(claimSpecific).toHaveBeenCalledWith(1936826, "biz-kin");
+    expect(result.actions.map((a) => a.action)).toContain("reclaimed_pooled_vm");
+  });
+
+  it("logs a failed Meta pause and still heals the assignment", async () => {
+    const pauseExtraMeta = vi.fn().mockRejectedValue(new Error("meta db down"));
+    const claimSpecific = vi.fn().mockResolvedValue(assignedRow(1936826, "biz-kin"));
+    const result = await healPlanChangeAftereffects({
+      pauseExtraMeta,
+      listOnline: async () => [
+        { id: "biz-kin", tier: "enterprise", hostinger_vps_id: "1936826" }
+      ],
+      getSubscription: async () => ({ status: "active", tier: "starter" } as never),
+      updateTier: vi.fn().mockResolvedValue({ tier: "starter" }),
+      countAssigned: async () => 0,
+      getInventoryByVmId: async () => pooledRow(1936826),
+      claimSpecific,
+      startVirtualMachine: vi.fn(),
+      waitHeartbeat: vi.fn().mockResolvedValue({
+        healthy: true,
+        heartbeatAt: "now",
+        restarted: false
+      })
+    });
+    expect(pauseExtraMeta).toHaveBeenCalledWith("biz-kin");
+    expect(claimSpecific).toHaveBeenCalledWith(1936826, "biz-kin");
+    expect(result.actions.map((a) => a.action)).toContain("reclaimed_pooled_vm");
   });
 });

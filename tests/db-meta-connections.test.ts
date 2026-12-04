@@ -28,6 +28,7 @@ import {
   getMetaPageClaim,
   getPublicMetaConnection,
   getPublicMetaConnectionById,
+  insertPendingMetaConnection,
   listMetaConnections,
   listMetaConnectionsByMetaUserId,
   listPublicMetaConnections,
@@ -544,6 +545,92 @@ describe("savePendingMetaConnection", () => {
       )
     ).rejects.toThrow(/no rows/);
     expect(c.insert).not.toHaveBeenCalled();
+  });
+});
+
+describe("insertPendingMetaConnection", () => {
+  it("inserts a fresh pending row and never touches an existing row", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({ data: PENDING, error: null });
+    const pub = await insertPendingMetaConnection(
+      {
+        businessId: BIZ,
+        userToken: " user-token ",
+        accountName: "Brian Lane",
+        metaUserId: "fb-user-1"
+      },
+      makeDb(c)
+    );
+    expect(pub.status).toBe("pending");
+    expect(c.update).not.toHaveBeenCalled();
+    expect(c.select).toHaveBeenCalledWith(expect.stringContaining("id,business_id"));
+    const inserted = c.insert.mock.calls[0][0] as Record<string, unknown>;
+    expect(inserted.business_id).toBe(BIZ);
+    expect(inserted.status).toBe("pending");
+    expect(inserted.user_token_encrypted).toBe("enc(user-token)");
+    expect(inserted.account_name).toBe("Brian Lane");
+    expect(inserted.meta_user_id).toBe("fb-user-1");
+    expect(inserted.page_token_encrypted).toBeNull();
+    expect(inserted.is_active).toBe(true);
+    expect(inserted).not.toHaveProperty("page_id");
+    expect(inserted).not.toHaveProperty("dataset_id");
+  });
+
+  it("omits meta_user_id when none is provided", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({ data: PENDING, error: null });
+    await insertPendingMetaConnection(
+      { businessId: BIZ, userToken: "tok", accountName: null },
+      makeDb(c)
+    );
+    const inserted = c.insert.mock.calls[0][0] as Record<string, unknown>;
+    expect(inserted).not.toHaveProperty("meta_user_id");
+  });
+
+  it("falls back to the service client when no client is passed", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({ data: PENDING, error: null });
+    defaultClientSpy.mockReturnValueOnce(makeDb(c));
+    const pub = await insertPendingMetaConnection({
+      businessId: BIZ,
+      userToken: "tok",
+      accountName: null
+    });
+    expect(pub.status).toBe("pending");
+    expect(c.insert).toHaveBeenCalled();
+  });
+
+  it("turns a 23505 into the clear unfinished-add message", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({
+      data: null,
+      error: { code: "23505", message: "duplicate key value violates unique constraint" }
+    });
+    await expect(
+      insertPendingMetaConnection(
+        { businessId: BIZ, userToken: "tok", accountName: null },
+        makeDb(c)
+      )
+    ).rejects.toThrow(MetaConnectionValidationError);
+    await expect(
+      insertPendingMetaConnection(
+        { businessId: BIZ, userToken: "tok", accountName: null },
+        makeDb(c)
+      )
+    ).rejects.toThrow(
+      /Another Facebook add is still unfinished for this business\. Finish picking its Page first, then add another\./
+    );
+  });
+
+  it("surfaces other insert errors with the function name", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({ data: null, error: { message: "insert fail" } });
+    await expect(
+      insertPendingMetaConnection(
+        { businessId: BIZ, userToken: "tok", accountName: null },
+        makeDb(c)
+      )
+    ).rejects.toThrow(/insertPendingMetaConnection: insert fail/);
   });
 });
 
