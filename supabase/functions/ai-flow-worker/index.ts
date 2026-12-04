@@ -42,7 +42,7 @@ import {
   BOOKING_LINK_CLICK_LOOKBACK_DAYS,
   BOOKING_LINK_NUDGE_SENT_VAR,
   BOOKING_LINK_REROUTED_VAR,
-  bookingClickCheckAppliesForRun,
+  bookingLinkCheckAppliesForRun,
   bookingClickNudgeText,
   bookingClickRerouteAlert,
   formatClickTime,
@@ -12435,15 +12435,17 @@ function bookingLinkNudgeQuiet(scope: Scope): SendSmsQuietPlan | undefined {
  * Non-cold alerts are untouched, and an alert with no clicks reads
  * exactly as today.
  */
-async function applyBookingLinkClickToOwnerAlert(
+async function applyBookingLinkClickToOwnerAlert<
+  A extends
+    | Extract<StepAction, { kind: "notify_owner" }>
+    | Extract<StepAction, { kind: "notify_lead_owner" }>
+>(
   supabase: Supabase,
   run: RunRow,
   scope: Scope,
-  action:
-    | Extract<StepAction, { kind: "notify_owner" }>
-    | Extract<StepAction, { kind: "notify_lead_owner" }>,
+  action: A,
   opts: { reroute: boolean }
-): Promise<typeof action> {
+): Promise<A> {
   if (scope.bookingLinkCheckApplies === false) return action;
   if (!isColdLeadOwnerAlert(action.message)) return action;
   const phone = bookingLinkLeadPhone(scope);

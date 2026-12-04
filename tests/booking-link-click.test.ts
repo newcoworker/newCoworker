@@ -86,6 +86,12 @@ function stubDb(
     /** Make the read throw instead of answering, to cover the catch path. */
     throwOn?: "links" | "clicks";
     throwValue?: unknown;
+    /**
+     * Click rows appended AFTER the filters run, so a click for an
+     * unknown link id can be pinned: the real query filters clicks to
+     * known link ids, so this only happens if the DB surprises us.
+     */
+    rawClicks?: ClickRow[];
   } = {}
 ): BookingLinkClickDb {
   const db: BookingLinkClickDb = {
@@ -147,13 +153,16 @@ function stubDb(
                 );
               }
             }
-            const result = message
+            const result: { data: unknown; error: { message: string } | null } = message
               ? { data: null, error: { message } }
-              : { data, error: null };
-            return Promise.resolve(result).then(
-              onFulfilled as (value: never) => unknown,
-              onRejected
-            );
+              : {
+                  data:
+                    table === "sms_link_clicks" && errors.rawClicks
+                      ? [...data, ...(errors.rawClicks as unknown as Array<Record<string, unknown>>)]
+                      : data,
+                  error: null
+                };
+            return Promise.resolve(result).then(onFulfilled, onRejected);
           }
         };
         return query as unknown as BookingLinkClickQuery;
@@ -341,6 +350,14 @@ describe("coverage: defaults, root paths, and read failures", () => {
     ).toEqual({ ...kyleClick(), clickedAt: freshAt });
   });
 
+  it("defaults now and days on the pure window filter", () => {
+    const freshAt = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    expect(recentBookingClick([{ ...kyleClick(), clickedAt: freshAt }])).toEqual({
+      ...kyleClick(),
+      clickedAt: freshAt
+    });
+  });
+
   it("answers [] when a read throws, Error or otherwise", async () => {
     const base = { businessId: BUSINESS_ID, toE164: KYLE_PHONE, now: ALERT_NOW };
     const errorThrow = stubDb([kyleLink()], [click()], {
@@ -353,6 +370,18 @@ describe("coverage: defaults, root paths, and read failures", () => {
       throwValue: "plain string failure"
     });
     expect(await listRecentLinkClicks(stringThrow, base)).toEqual([]);
+  });
+
+  it("skips a click whose link id has no link row", async () => {
+    const db = stubDb([kyleLink()], [click()], {
+      rawClicks: [click({ id: "click-orphan", link_id: "link-99" })]
+    });
+    const found = await listRecentLinkClicks(db, {
+      businessId: BUSINESS_ID,
+      toE164: KYLE_PHONE,
+      now: ALERT_NOW
+    });
+    expect(found).toEqual([kyleClick()]);
   });
 });
 
