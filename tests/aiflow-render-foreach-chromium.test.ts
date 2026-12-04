@@ -473,6 +473,100 @@ describeChromium("forEachLink in-place loop on the Clever beta /today pulse", ()
 });
 
 /**
+ * forEachDrawerOpen must not be fooled by a hidden dialog earlier in the DOM.
+ *
+ * The beta pulse keeps a closed modal in the page (a stale dialog from an
+ * earlier interaction, display:none) before the update drawer. The old
+ * forEachDrawerOpen asked document.querySelector for the FIRST
+ * [role="dialog"] / [aria-modal="true"] and only fell back to the "Save
+ * update" button when that first dialog was not visible, so a page whose
+ * open drawer submits with a different label ("Submit Update" here) never
+ * counted as open and every in-place row failed with "update drawer did
+ * not open". The fix checks ALL matching dialogs for a visible one.
+ */
+
+function betaPulsePageWithStaleDialog(weekNames: string[]): string {
+  const row = (name: string) => `
+    <div class="todo-row" data-name="${name}">
+      <span class="todo-name">${name}</span>
+      <span class="todo-meta">Update task, due in 4 days</span>
+      <button type="button" class="log-update">Log update</button>
+    </div>`;
+  return `<!doctype html><html><body>
+    <h1>Your to-dos</h1>
+    <div id="stale-dialog" role="dialog" style="display:none">
+      <h2>Closed modal</h2>
+      <button type="button">Dismiss</button>
+    </div>
+    <div id="panel-week">${weekNames.map(row).join("")}</div>
+    <div id="drawer" role="dialog" style="display:none">
+      <h2>Log update</h2>
+      <button type="button" class="status">We Spoke</button>
+      <button type="button" class="status">No Status Change</button>
+      <input placeholder="Follow-up date">
+      <textarea placeholder="Add notes"></textarea>
+      <button type="button" id="save-update">Submit Update</button>
+    </div>
+    <script>
+      window.__saved = [];
+      window.__drawerRow = null;
+      window.__drawerStatus = null;
+      const drawer = document.getElementById("drawer");
+      for (const btn of document.querySelectorAll(".log-update")) {
+        btn.addEventListener("click", () => {
+          window.__drawerRow = btn.closest(".todo-row").dataset.name;
+          window.__drawerStatus = null;
+          drawer.style.display = "";
+        });
+      }
+      for (const s of document.querySelectorAll(".status")) {
+        s.addEventListener("click", () => { window.__drawerStatus = s.textContent.trim(); });
+      }
+      document.getElementById("save-update").addEventListener("click", () => {
+        const date = drawer.querySelector('input[placeholder="Follow-up date"]').value;
+        const notes = drawer.querySelector('textarea[placeholder="Add notes"]').value;
+        window.__saved.push({ name: window.__drawerRow, status: window.__drawerStatus, date, notes });
+        const row = document.querySelector('.todo-row[data-name="' + window.__drawerRow + '"]');
+        if (row) row.dataset.updated = "1";
+        drawer.style.display = "none";
+      });
+    </script>
+  </body></html>`;
+}
+
+describeChromium("forEachDrawerOpen with a hidden dialog earlier in the DOM", () => {
+  it(
+    "a stale hidden dialog does not hide the open drawer",
+    async () => {
+      const page = await browser!.newPage();
+      try {
+        await page.setContent(betaPulsePageWithStaleDialog(WEEK_NAMES));
+        const actions = parseActions([
+          { kind: "click_text", target: "We Spoke", value: "" },
+          { kind: "fill_placeholder", target: "Follow-up date", value: "2026-12-08" },
+          { kind: "fill_placeholder", target: "Add notes", value: "Spoke, will follow up" },
+          { kind: "click_text", target: "Submit Update", value: "" }
+        ])!;
+        const out = await performForEach(page as never, BETA_ROW_SEL, actions, ["Regina Alba Lumpkin"], null);
+        expect(out).toMatchObject({ items: 1, succeeded: 1, failed: 0, remaining: 0 });
+        expect(out.errors).toEqual([]);
+        expect(await betaSaved(page)).toEqual([
+          {
+            name: "Regina Alba Lumpkin",
+            status: "We Spoke",
+            date: "2026-12-08",
+            notes: "Spoke, will follow up"
+          }
+        ]);
+      } finally {
+        await page.close();
+      }
+    },
+    60_000
+  );
+});
+
+/**
  * The href path still navigates after the move of performForEach into
  * actions.mjs. This pins the NAV_WAIT_UNTIL move: the first version of the
  * move left that constant in server.mjs, so every href row failed with
