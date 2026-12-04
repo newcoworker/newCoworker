@@ -32,6 +32,7 @@ import { classifyInboundIntent } from "@/lib/inbound-intent/classify";
 import {
   buildInterestedPainAck,
   clampForInboundIntent,
+  clipInboundQuote,
   decideInboundIntent,
   fastPathInboundIntent,
   flowClassifyPlatformIntent,
@@ -291,6 +292,28 @@ describe("parseInboundIntentDecision", () => {
     expect(parseInboundIntentDecision('{"confidence": 0.9, "quote": "x"}')).toBeNull();
     expect(parseInboundIntentDecision('{"intent": "opt_out", "confidence": }')).toBeNull();
   });
+
+  it("covers the array, missing-confidence, quoteless, and quoteless-actionable shapes", () => {
+    expect(parseInboundIntentDecision('[{"intent": "opt_out"}]')).toBeNull();
+    expect(
+      parseInboundIntentDecision(
+        '{"intent": "interested_pain", "confidence": "high", "quote": "x"}'
+      )
+    ).toEqual({ intent: "interested_pain", confidence: 0, quote: "x" });
+    expect(parseInboundIntentDecision('{"intent": "other", "confidence": 0.5}')).toEqual({
+      intent: "other",
+      confidence: 0.5,
+      quote: null
+    });
+    expect(
+      parseInboundIntentDecision('{"intent": "not_now", "confidence": 0.9, "quote": ""}')
+    ).toBeNull();
+    expect(
+      parseInboundIntentDecision(
+        '{"intent": "interested_pain", "confidence": 0.9, "quote": ""}'
+      )
+    ).toBeNull();
+  });
 });
 
 describe("clampForInboundIntent", () => {
@@ -359,6 +382,45 @@ describe("classifyInboundIntent", () => {
       })
     );
   });
+
+  it("reports model_failed with no API key and no injected deps", async () => {
+    // The test env strips GEMINI_API_KEY, so the default dep chain ends at
+    // the missing-key return without ever calling the model.
+    await expect(
+      classifyInboundIntent({ text: DANIEL_TEXT, businessId: BIZ })
+    ).resolves.toEqual({ ok: false, reason: "model_failed" });
+  });
+
+  it("uses an injected model override instead of the default", async () => {
+    const generate = vi.fn<typeof geminiGenerateTextDetailed>(async () => ({
+      text: '{"intent": "other", "confidence": 0, "quote": null}',
+      usage: { promptTokens: 1, outputTokens: 2 }
+    }));
+    const meter = vi.fn(async () => undefined);
+    const result = await classifyInboundIntent(
+      { text: DANIEL_TEXT, businessId: BIZ },
+      { generate, meter, apiKey: "k", model: "gemini-2.0-flash" }
+    );
+    expect(result).toEqual({
+      ok: true,
+      decision: { intent: "other", confidence: 0, quote: null }
+    });
+    expect(generate.mock.calls[0]?.[0]?.model).toBe("gemini-2.0-flash");
+  });
+
+  it("treats an unparseable model verdict as other with zero confidence", async () => {
+    const generate = vi.fn<typeof geminiGenerateTextDetailed>(async () => ({
+      text: "not json",
+      usage: null
+    }));
+    const meter = vi.fn(async () => undefined);
+    await expect(
+      classifyInboundIntent({ text: DANIEL_TEXT, businessId: BIZ }, { generate, meter, apiKey: "k" })
+    ).resolves.toEqual({
+      ok: true,
+      decision: { intent: "other", confidence: 0, quote: null }
+    });
+  });
 });
 
 describe("reviewDoNotContact with the intent classifier", () => {
@@ -379,14 +441,15 @@ describe("reviewDoNotContact with the intent classifier", () => {
     tagsSweepComplete: true
   };
 
+  // The owner-alert input type is module-private in review.ts, so derive
+  // the mock's parameter type from reviewDoNotContact's deps instead.
+  type NotifyIntentFn = NonNullable<
+    NonNullable<Parameters<typeof reviewDoNotContact>[1]>["notifyIntent"]
+  >;
+
   it("does not flag Daniel and alerts the owner he wants a real person", async () => {
     const classifyIntent = vi.fn(async () => wantsHumanDecision());
     const apply = vi.fn(async () => appliedResult);
-    // The owner-alert input type is module-private in review.ts, so derive
-    // the mock's parameter type from reviewDoNotContact's deps instead.
-    type NotifyIntentFn = NonNullable<
-      NonNullable<Parameters<typeof reviewDoNotContact>[1]>["notifyIntent"]
-    >;
     const notifyIntent = vi.fn(async (...args: Parameters<NotifyIntentFn>) => undefined);
     const result = await reviewDoNotContact(
       {
@@ -443,6 +506,79 @@ describe("reviewDoNotContact with the intent classifier", () => {
     expect(apply).not.toHaveBeenCalled();
     expect(notifyIntent).toHaveBeenCalledTimes(1);
   });
+
+  it("alerts with the text quote when the verdict has none (Daniel, sms_stop)", async () => {
+    const classifyIntent = vi.fn(async () => ({
+      ok: true as const,
+      decision: { intent: "wants_human" as const, confidence: 0.9, quote: null }
+    }));
+    const apply = vi.fn(async () => appliedResult);
+    const notifyIntent = vi.fn(async (...args: Parameters<NotifyIntentFn>) => undefined);
+    const result = await reviewDoNotContact(
+      {
+        source: "sms_stop",
+        businessId: BIZ,
+        phoneE164: PHONE,
+        text: DANIEL_TEXT,
+        sourceId: "job-1"
+      },
+      { classifyIntent, apply, notifyIntent, client: {} }
+    );
+    expect(result).toEqual({ flagged: false, terminal: true, reason: "wants_human" });
+    expect(apply).not.toHaveBeenCalled();
+    expect(notifyIntent).toHaveBeenCalledTimes(1);
+    expect(notifyIntent.mock.calls[0]?.[0]?.quote).toBe(clipInboundQuote(DANIEL_TEXT));
+  });
+
+  it("flags an sms opt_out verdict with no quote using the text quote", async () => {
+    const classifyIntent = vi.fn(async () => ({
+      ok: true as const,
+      decision: { intent: "opt_out" as const, confidence: 0.9, quote: null }
+    }));
+    type ApplyFn = NonNullable<
+      NonNullable<Parameters<typeof reviewDoNotContact>[1]>["apply"]
+    >;
+    const apply = vi.fn(async (...args: Parameters<ApplyFn>) => appliedResult);
+    const notifyIntent = vi.fn(async (...args: Parameters<NotifyIntentFn>) => undefined);
+    const notify = vi.fn(async () => undefined);
+    const result = await reviewDoNotContact(
+      {
+        source: "sms",
+        businessId: BIZ,
+        phoneE164: PHONE,
+        text: "Remove me from all messages please",
+        sourceId: "job-2"
+      },
+      { classifyIntent, apply, notifyIntent, notify, client: {} }
+    );
+    expect(result).toEqual({ flagged: true, terminal: true, reason: "flagged" });
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(apply.mock.calls[0]?.[1]?.quote).toBe("Remove me from all messages please");
+    expect(notifyIntent).not.toHaveBeenCalled();
+  });
+
+  it("alerts with the text quote when an sms verdict has none (wants_human)", async () => {
+    const classifyIntent = vi.fn(async () => ({
+      ok: true as const,
+      decision: { intent: "wants_human" as const, confidence: 0.9, quote: null }
+    }));
+    const apply = vi.fn(async () => appliedResult);
+    const notifyIntent = vi.fn(async (...args: Parameters<NotifyIntentFn>) => undefined);
+    const result = await reviewDoNotContact(
+      {
+        source: "sms",
+        businessId: BIZ,
+        phoneE164: PHONE,
+        text: "Please have a real person call me",
+        sourceId: "job-2"
+      },
+      { classifyIntent, apply, notifyIntent, client: {} }
+    );
+    expect(result).toEqual({ flagged: false, terminal: true, reason: "wants_human" });
+    expect(apply).not.toHaveBeenCalled();
+    expect(notifyIntent).toHaveBeenCalledTimes(1);
+    expect(notifyIntent.mock.calls[0]?.[0]?.quote).toBe("Please have a real person call me");
+  });
 });
 
 describe("flowClassifyPlatformIntent", () => {
@@ -460,6 +596,17 @@ describe("flowClassifyPlatformIntent", () => {
         classified: interestedPainDecision()
       })
     ).toEqual({ intent: "interested_pain", writeOptOut: false });
+  });
+
+  it("surfaces needs_review as other without an opt out (Daniel, model failed)", () => {
+    expect(
+      flowClassifyPlatformIntent({
+        text: DANIEL_TEXT,
+        flowChoice: "not_interested",
+        explicitStop: true,
+        classified: { ok: false, reason: "model_failed" }
+      })
+    ).toEqual({ intent: "other", writeOptOut: false });
   });
 });
 
