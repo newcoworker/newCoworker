@@ -418,6 +418,17 @@ const conditionSchema = z.discriminatedUnion("type", [
     value: z.string().min(1).max(100).optional(),
     ref: contactRefSchema.optional(),
     caseInsensitive: z.boolean().optional()
+  }),
+  z.object({
+    type: z.literal("field_equals"),
+    // Picker-only: the flow editor Page picker writes this, the generic
+    // condition dropdown (TRIGGER_CONDITION_TYPES) never offers it. Only
+    // the two id fields a Meta webhook event carries as a flattened
+    // `field: value` line, so a flow can be pinned to one connected Page
+    // without typing a raw id. Evaluated as an exact line match (see
+    // evaluateTriggerConditions and the Deno twin in engine.ts).
+    field: z.enum(["page_id", "instagram_account_id"]),
+    value: z.string().min(1).max(200)
   })
 ]);
 

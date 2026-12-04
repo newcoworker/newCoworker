@@ -587,6 +587,20 @@ export type StepAction =
       platform: "instagram" | "facebook";
       commentId: string;
       body: string;
+      /**
+       * The Page the triggering comment was left on (facebook_comment
+       * runs), read from the trigger so the worker can route the reply to
+       * the connection that owns that Page instead of the business's first
+       * one. Absent when the trigger carries no page id (or the step names
+       * a different comment outright, whose Page is unknown).
+       */
+      pageId?: string;
+      /**
+       * The IG professional account the triggering comment was left on
+       * (instagram_comment runs). Same routing job as pageId, on the other
+       * surface: the reply goes out through the Page linked to this account.
+       */
+      instagramAccountId?: string;
       /** Nothing to answer (no comment id in scope) → skip, not fail. */
       skipReason?: string;
     }
@@ -1606,6 +1620,16 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           }
         };
       }
+      // The Page the comment was left on, so the worker routes the reply to
+      // the connection that owns it. Only for the triggering comment: a step
+      // naming a different comment outright has no known Page, and routing
+      // it by the trigger's Page would post from the wrong one.
+      const pageId = step.commentId
+        ? ""
+        : renderTemplate("{{trigger.page_id}}", scope).trim();
+      const instagramAccountId = step.commentId
+        ? ""
+        : renderTemplate("{{trigger.instagram_account_id}}", scope).trim();
       return {
         ok: true,
         action: {
@@ -1613,7 +1637,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           replyMode: step.replyMode,
           platform: replyPlatform,
           commentId,
-          body: replyBody
+          body: replyBody,
+          ...(pageId ? { pageId } : {}),
+          ...(instagramAccountId ? { instagramAccountId } : {})
         }
       };
     }

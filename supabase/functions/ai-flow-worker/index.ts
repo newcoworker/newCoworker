@@ -10456,7 +10456,13 @@ async function replyToCommentStep(
         commentId: action.commentId,
         text: action.body,
         mode: action.replyMode,
-        platform: action.platform
+        platform: action.platform,
+        // The Page the comment was left on, so the endpoint routes to the
+        // connection that owns it instead of the business's first one.
+        ...(action.pageId ? { pageId: action.pageId } : {}),
+        ...(action.instagramAccountId
+          ? { instagramAccountId: action.instagramAccountId }
+          : {})
       })
     });
   } catch (err) {
