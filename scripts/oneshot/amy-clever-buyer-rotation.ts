@@ -129,7 +129,7 @@ export function buyerRouteStep(): AnyStep {
     ownerDirectNudges: true,
     responseMinutes: 10,
     attachScreenshot: true,
-    claimedNotifyEmail: "amy@amylaidlaw.com",
+    claimedNotifyEmail: "redacted01@example.com",
     shareContactHistory: true,
     unclaimedReminders: {
       rounds: 3,

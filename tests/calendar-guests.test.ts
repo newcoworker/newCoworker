@@ -30,15 +30,15 @@ describe("resolveCalendarGuests", () => {
     const guests = await resolveCalendarGuests({
       businessId: "biz-1",
       attendees: [
-        "Brett Owner <brett@t3body.com>",
-        "Marketing <bafitnessmarketing@gmail.com>",
+        "Brett Owner <redacted05@example.com>",
+        "Marketing <redacted03@example.com>",
         "Pat Client <pat@example.com>",
         "Pat again <PAT@example.com>",
         "No address",
         "Alex <alex@example.com>"
       ],
-      organizerEmail: "Brett@t3body.com",
-      ownEmails: ["bafitnessmarketing@gmail.com", "not-an-email", ""],
+      organizerEmail: "redacted05@example.com",
+      ownEmails: ["redacted03@example.com", "not-an-email", ""],
       findByEmails
     });
     expect(guests.map((guest) => guest.email)).toEqual(["pat@example.com", "alex@example.com"]);
@@ -61,8 +61,8 @@ describe("resolveCalendarGuests", () => {
     await expect(
       resolveCalendarGuests({
         businessId: "biz-1",
-        attendees: ["Brett <brett@t3body.com>"],
-        organizerEmail: "brett@t3body.com",
+        attendees: ["Brett <redacted05@example.com>"],
+        organizerEmail: "redacted05@example.com",
         findByEmails
       })
     ).resolves.toEqual([]);

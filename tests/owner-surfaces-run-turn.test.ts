@@ -248,8 +248,8 @@ describe("the surface's own configuration is what gets applied", () => {
   });
 
   it("files flow edits against the speaker's channel identity", async () => {
-    await runOwnerSurfaceTurn(args({ speakerRef: "+15145188192" }));
-    expect(vi.mocked(runInlineChatTurn).mock.calls[0][0].flowEditActor).toBe("+15145188192");
+    await runOwnerSurfaceTurn(args({ speakerRef: "+15145550118" }));
+    expect(vi.mocked(runInlineChatTurn).mock.calls[0][0].flowEditActor).toBe("+15145550118");
   });
 
   it("signals the start of the turn only when a model call is really coming", async () => {

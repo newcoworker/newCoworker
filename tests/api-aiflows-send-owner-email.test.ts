@@ -258,7 +258,7 @@ describe("replying inside an existing conversation", () => {
   it("mirrors the live Aug 8 thread: two on To, no Cc invented", async () => {
     /**
      * The exact shape Brian sent. Incoming was addressed to
-     * team@newcoworker.com and jobarmsteam@gmail.com on To, with no Cc and no
+     * team@newcoworker.com and redacted13@example.com on To, with no Cc and no
      * Bcc. The reply went To james, Cc jobarmsteam, which reached everyone but
      * demoted a participant to a bystander and invented a Cc line.
      *
@@ -269,7 +269,7 @@ describe("replying inside an existing conversation", () => {
     vi.mocked(getEmailLogThreadIdentity).mockResolvedValue({
       threadId: "t-live",
       providerMessageId: "m-live",
-      replyToRecipients: ["team@newcoworker.com", "jobarmsteam@gmail.com"],
+      replyToRecipients: ["team@newcoworker.com", "redacted13@example.com"],
       replyCcRecipients: []
     });
     vi.mocked(sendFromMailboxConnection).mockResolvedValue({
@@ -289,7 +289,7 @@ describe("replying inside an existing conversation", () => {
     };
     // The sender keeps the primary slot, the other To recipient joins them.
     expect(sendArgs.toEmail).toBe("lead@example.com");
-    expect(sendArgs.additionalToEmails).toEqual(["jobarmsteam@gmail.com"]);
+    expect(sendArgs.additionalToEmails).toEqual(["redacted13@example.com"]);
     // team@newcoworker.com is OURS and drops out entirely.
     expect(sendArgs.additionalToEmails).not.toContain("team@newcoworker.com");
     // The original had no Cc, so neither does the reply.

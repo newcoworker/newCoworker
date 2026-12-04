@@ -587,7 +587,7 @@ describe("audit-susan SMS/FLOW: explicit stop persists durably", () => {
  * fixed confirmation, never the model's words. No real contact is flagged.
  */
 const GINA_STOP = "Stop texting me.";
-const GINA_PHONE = "+17193387243";
+const GINA_PHONE = "+17195550128";
 
 describe("Gina Consul: natural-language stop records DNC before the only reply", () => {
   it(
@@ -601,7 +601,7 @@ describe("Gina Consul: natural-language stop records DNC before the only reply",
 
       const gina = {
         id: "c-gina",
-        customer_e164: "email:gconsul@icloud.com",
+        customer_e164: "email:redacted09@example.com",
         alias_e164s: [GINA_PHONE],
         display_name: "Gina Consul",
         do_not_contact: false,

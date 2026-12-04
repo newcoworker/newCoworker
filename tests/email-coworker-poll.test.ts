@@ -526,11 +526,11 @@ describe("isSelfSender: the coworker must not answer its own mail", () => {
   });
 
   it("never swallows a real correspondent, which is the worse failure", () => {
-    expect(isSelfSender("james@kypads.com", OURS)).toBe(false);
+    expect(isSelfSender("redacted11@example.com", OURS)).toBe(false);
     expect(isSelfSender("fullvanair@gmail.com", OURS)).toBe(false);
     // Suffix matching would be a real bug: these are not our domain.
     expect(isSelfSender("someone@notnewcoworker.com", OURS)).toBe(false);
-    expect(isSelfSender("someone@newcoworker.com.evil.test", OURS)).toBe(false);
+    expect(isSelfSender("redacted18@example.com", OURS)).toBe(false);
   });
 
   it("degrades safely on junk", () => {

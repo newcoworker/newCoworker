@@ -19,7 +19,7 @@
  *
  * 2. THE EMAIL WAS NEVER READ UNLESS SOMEONE CLAIMED. `email_card` carried
  *    `when claimed_agent notEquals none`, so an unclaimed lead's details sat in
- *    amy@amylaidlaw.com and nothing fetched them, which is backwards: the team
+ *    redacted01@example.com and nothing fetched them, which is backwards: the team
  *    needs the details in order to decide whether to claim.
  *
  * 3. NO PRICE FROM THE EMAIL. Price came only from the alert text ("$560K").

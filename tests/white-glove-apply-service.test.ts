@@ -66,7 +66,7 @@ const FLOW_ID = "44444444-4444-4444-8444-444444444444";
 
 const ANSWERS: IntakeAnswers = {
   business_hours: "11am to 6pm",
-  team: "James - 514-518-8192",
+  team: "James - 514-555-0118",
   lead_sources: ["facebook_instagram", "website_form"],
   lead_sources_other: "",
   greeting: "Hey {name}, grab a time: calendly.com/james-kyp-ads/my-free-scale-plan",
@@ -90,7 +90,7 @@ function intakeRow(overrides: Partial<WhiteGloveIntakeRow> = {}): WhiteGloveInta
     token: "0f0f0f0f-0000-4000-8000-0000000000aa",
     business_name: "Kyp Ads",
     industry: "other",
-    recipient_email: "james@kypads.com",
+    recipient_email: "redacted11@example.com",
     business_id: null,
     answers: ANSWERS,
     status: "completed",

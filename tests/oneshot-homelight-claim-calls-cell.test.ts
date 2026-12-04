@@ -58,7 +58,7 @@ import {
  * homelight-claim-calls-cell.ts.
  *
  * 2026-09-15: Arletta L. (Mesa AZ, ~$360K, run 61550503). Call-mode, the
- * claim page selected a teammate cell not the AI DID 602 805 3377, claim_click
+ * claim page selected a teammate cell not the AI DID 602 555 0123, claim_click
  * completed, card overwrote already_claimed from the post-click modal,
  * wait sat on HomeLight's FROM (415), claim_again treated a referrals-list miss as
  * success.
@@ -257,8 +257,8 @@ describe("homelight-claim-calls-cell", () => {
   });
 
   it("formats the live Telnyx DID the way the claim page shows it", () => {
-    expect(formatAiDidDisplay("+16028053377")).toBe("602 805 3377");
-    expect(formatAiDidDisplay("6028053377")).toBe("602 805 3377");
+    expect(formatAiDidDisplay("+16025550123")).toBe("602 555 0123");
+    expect(formatAiDidDisplay("6025550123")).toBe("602 555 0123");
     expect(formatAiDidDisplay("")).toBe("");
   });
 
@@ -266,7 +266,7 @@ describe("homelight-claim-calls-cell", () => {
     const def = patchedLive();
     const open = byId(def, OPEN_ID);
     const idx = open.fields.findIndex((f: { name?: string }) => f.name === CALLBACK_VAR);
-    open.fields[idx] = callbackField("415 985 1909");
+    open.fields[idx] = callbackField("415 555 0107");
     const edits = patchDefinition(def);
     expect(edits).toEqual([`retarget "${CALLBACK_VAR}" to the AI DID ${AI_DID_DISPLAY}`]);
     expect(open.fields[idx]).toEqual(CALLBACK_FIELD);

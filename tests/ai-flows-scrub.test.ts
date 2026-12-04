@@ -298,7 +298,7 @@ describe("scrubDefinition strips prose across all step/condition shapes", () => 
         channel: "email" as const,
         connectionId: "11111111-1111-1111-1111-111111111111",
         conditions: [
-          { type: "from_matches" as const, value: "amy@amylaidlaw.com" },
+          { type: "from_matches" as const, value: "redacted01@example.com" },
           { type: "contains" as const, value: "Phoenix listing" }
         ]
       },
@@ -415,7 +415,7 @@ describe("scrubDefinition recurses into branch arms", () => {
 
 describe("containsLikelyPii", () => {
   it("flags a literal email or phone", () => {
-    expect(containsLikelyPii({ a: "reach me at amy@amylaidlaw.com" })).toBe(true);
+    expect(containsLikelyPii({ a: "reach me at redacted01@example.com" })).toBe(true);
     expect(containsLikelyPii({ a: "call +15826866672" })).toBe(true);
   });
 

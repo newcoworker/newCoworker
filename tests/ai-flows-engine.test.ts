@@ -57,38 +57,38 @@ import type {
 } from "../supabase/functions/_shared/ai_flows/types";
 
 describe("emailedLeadContactKey", () => {
-  const LEAD = { lead_name: "Valerie Marino", lead_email: "valm0417@gmail.com" };
+  const LEAD = { lead_name: "Valerie Marino", lead_email: "redacted20@example.com" };
 
   it("files a phoneless lead under their address", () => {
     // The ReferralExchange shape: an emailed lead with no number. Before this,
     // the lead was emailed, claimed by a teammate, and followed up for days
     // without ever becoming a contact.
-    expect(emailedLeadContactKey(LEAD, "valm0417@gmail.com", null)).toEqual({
-      key: "email:valm0417@gmail.com",
+    expect(emailedLeadContactKey(LEAD, "redacted20@example.com", null)).toEqual({
+      key: "email:redacted20@example.com",
       name: "Valerie Marino",
-      email: "valm0417@gmail.com"
+      email: "redacted20@example.com"
     });
   });
 
   it("prefers the PHONE when the flow captured one, so one person is one contact", () => {
-    expect(emailedLeadContactKey(LEAD, "valm0417@gmail.com", "+16025551234")).toEqual({
-      key: "+16025551234",
+    expect(emailedLeadContactKey(LEAD, "redacted20@example.com", "+16025550121")).toEqual({
+      key: "+16025550121",
       name: "Valerie Marino",
-      email: "valm0417@gmail.com"
+      email: "redacted20@example.com"
     });
   });
 
   it("matches the recipient case-insensitively and ignores surrounding space", () => {
-    expect(emailedLeadContactKey(LEAD, "  VALM0417@Gmail.com ", null)?.key).toBe(
-      "email:valm0417@gmail.com"
+    expect(emailedLeadContactKey(LEAD, "  redacted20@example.com ", null)?.key).toBe(
+      "email:redacted20@example.com"
     );
   });
 
   it("files NOBODY when the recipient is not the lead", () => {
     // A flow's send_email steps also go to the owner and teammates. Filing one
     // of them as a customer under the lead's name is the Dave Lane defect.
-    expect(emailedLeadContactKey(LEAD, "amy@amylaidlaw.com", null)).toBeNull();
-    expect(emailedLeadContactKey(LEAD, "amy@amylaidlaw.com", "+16025551234")).toBeNull();
+    expect(emailedLeadContactKey(LEAD, "redacted01@example.com", null)).toBeNull();
+    expect(emailedLeadContactKey(LEAD, "redacted01@example.com", "+16025550121")).toBeNull();
   });
 
   it("files NOBODY when the flow captured no lead address to compare against", () => {
@@ -97,7 +97,7 @@ describe("emailedLeadContactKey", () => {
     // not reliably on the roster for the non-lead guard to catch.
     expect(emailedLeadContactKey({ lead_name: "Valerie" }, "someone@x.com", null)).toBeNull();
     expect(
-      emailedLeadContactKey({ lead_name: "Valerie" }, "someone@x.com", "+16025551234")
+      emailedLeadContactKey({ lead_name: "Valerie" }, "someone@x.com", "+16025550121")
     ).toBeNull();
   });
 
@@ -739,8 +739,8 @@ describe("sanitizeExtractedPhone", () => {
 
   it("returns NANP-coercible values canonical regardless of the source", () => {
     expect(sanitizeExtractedPhone("(203) 809-7763", "")).toBe("+12038097763");
-    expect(sanitizeExtractedPhone("1-514-518-8192", "")).toBe("+15145188192");
-    expect(sanitizeExtractedPhone("+15145188192", "")).toBe("+15145188192");
+    expect(sanitizeExtractedPhone("1-514-555-0118", "")).toBe("+15145550118");
+    expect(sanitizeExtractedPhone("+15145550118", "")).toBe("+15145550118");
   });
 
   it("drops a model-invented '+' on bare junk digits (KYP '+492046781', Telnyx 40306)", () => {
@@ -780,47 +780,47 @@ describe("groupLeadPhone", () => {
   it("returns the one participant left after excluding the sender and self numbers", () => {
     expect(
       groupLeadPhone(
-        ["+13144708990", "+16028053377", "+16025551234"],
-        ["+13144708990", "+16028053377"]
+        ["+13144708990", "+16025550123", "+16025550121"],
+        ["+13144708990", "+16025550123"]
       )
-    ).toBe("+16025551234");
+    ).toBe("+16025550121");
   });
   it("normalizes loose formatting on BOTH sides before comparing", () => {
     expect(
       groupLeadPhone(
-        ["(314) 470-8990", "602-805-3377", "6025551234"],
-        ["+13144708990", "602.805.3377"]
+        ["(314) 470-8990", "602-555-0123", "6025550121"],
+        ["+13144708990", "602.555.0123"]
       )
-    ).toBe("+16025551234");
+    ).toBe("+16025550121");
   });
   it("returns '' when the roster leaves no candidate (a plain 1:1 thread)", () => {
-    expect(groupLeadPhone(["+13144708990", "+16028053377"], ["+13144708990", "+16028053377"])).toBe(
+    expect(groupLeadPhone(["+13144708990", "+16025550123"], ["+13144708990", "+16025550123"])).toBe(
       ""
     );
   });
   it("returns '' when 2+ candidates remain (never guess who the lead is)", () => {
     expect(
       groupLeadPhone(
-        ["+13144708990", "+16028053377", "+16025551234", "+16025556789"],
-        ["+13144708990", "+16028053377"]
+        ["+13144708990", "+16025550123", "+16025550121", "+16025556789"],
+        ["+13144708990", "+16025550123"]
       )
     ).toBe("");
   });
   it("keeps a non-NANP international participant (E.164 passes straight through)", () => {
-    expect(groupLeadPhone(["+447911123456", "+16028053377"], ["+16028053377"])).toBe(
+    expect(groupLeadPhone(["+447911123456", "+16025550123"], ["+16025550123"])).toBe(
       "+447911123456"
     );
   });
   it("ignores non-string / unparseable participants and duplicate numbers", () => {
     expect(
       groupLeadPhone(
-        [42, "not-a-phone", "  ", "+16025551234", "(602) 555-1234"],
-        ["+16028053377"]
+        [42, "not-a-phone", "  ", "+16025550121", "(602) 555-0121"],
+        ["+16025550123"]
       )
-    ).toBe("+16025551234");
+    ).toBe("+16025550121");
   });
   it("ignores unparseable exclude entries instead of excluding nothing by accident", () => {
-    expect(groupLeadPhone(["+16025551234"], ["", "garbage"])).toBe("+16025551234");
+    expect(groupLeadPhone(["+16025550121"], ["", "garbage"])).toBe("+16025550121");
   });
 });
 
@@ -838,7 +838,7 @@ describe("senderPinnedByFromMatches", () => {
     // The bug shape: the LEAD sent the matched message, their number is not
     // the pinned service number, so the var must not be seeded.
     const triggers = [smsTrigger([{ type: "from_matches", value: "3144708990" }])];
-    expect(senderPinnedByFromMatches(triggers, "+16025551234")).toBe(false);
+    expect(senderPinnedByFromMatches(triggers, "+16025550121")).toBe(false);
   });
   it("does NOT pin when the flow has no from_matches condition at all", () => {
     const triggers = [

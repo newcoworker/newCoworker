@@ -186,7 +186,7 @@ describe("evaluateTriggerConditions", () => {
     const ref = { source: "employee" as const, id: "11111111-1111-4111-8111-111111111111" };
     const conditions = [{ type: "from_matches" as const, ref }];
     const refValues = new Map([
-      ["employee:11111111-1111-4111-8111-111111111111", ["+16025551234", "dave@x.com"]]
+      ["employee:11111111-1111-4111-8111-111111111111", ["+16025550121", "dave@x.com"]]
     ]);
     expect(evaluateTriggerConditions(conditions, text, "dave@x.com", refValues)).toBe(true);
     expect(evaluateTriggerConditions(conditions, text, "bob@x.y", refValues)).toBe(false);
@@ -595,7 +595,7 @@ describe("emailTriggerScope", () => {
     const scope = emailTriggerScope(
       {
         id: "m11",
-        fromEmail: "james@kypads.com",
+        fromEmail: "redacted11@example.com",
         subject: "Referral for Bobby",
         bodyText: "Meet Bobby.",
         toRecipients: '"team@newcoworker.com" <team@newcoworker.com>, bobby@bobbyjobs.example.com',
@@ -614,7 +614,7 @@ describe("emailTriggerScope", () => {
     const scope = emailTriggerScope(
       {
         id: "m12",
-        fromEmail: "james@kypads.com",
+        fromEmail: "redacted11@example.com",
         subject: "Referral for Bobby",
         bodyText: "Meet Bobby.",
         toRecipients: "team@newcoworker.com"
@@ -629,7 +629,7 @@ describe("emailTriggerScope", () => {
     const scope = emailTriggerScope(
       {
         id: "m13",
-        fromEmail: "james@kypads.com",
+        fromEmail: "redacted11@example.com",
         subject: "s",
         bodyText: "b",
         toRecipients: "bobby@x.com",
@@ -732,7 +732,7 @@ describe("emailTriggerScope", () => {
   it("carries the provider thread id so a notify step can cool down per conversation", () => {
     const scope = emailTriggerScope({
       id: "m4",
-      fromEmail: "james@kypads.com",
+      fromEmail: "redacted11@example.com",
       subject: "Re: Introductions",
       bodyText: "body",
       threadId: "199abc4d5e6f7890"
@@ -918,14 +918,14 @@ describe("flattenWebhookPayload", () => {
     expect(
       flattenWebhookPayload({
         full_name: "Jane Lead",
-        phone_number: "+16025551234",
+        phone_number: "+16025550121",
         field_data: { city: "Phoenix", budget: 500000 },
         tags: ["buyer", "urgent"]
       })
     ).toBe(
       [
         "full_name: Jane Lead",
-        "phone_number: +16025551234",
+        "phone_number: +16025550121",
         "field_data.city: Phoenix",
         "field_data.budget: 500000",
         "tags.0: buyer",

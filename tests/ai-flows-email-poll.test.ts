@@ -515,7 +515,7 @@ describe("pollEmailTriggers", () => {
           internalDate: "1760000000000",
           threadId: "t-1",
           payload: {
-            headers: [{ name: "From", value: "james@kypads.com" }],
+            headers: [{ name: "From", value: "redacted11@example.com" }],
             mimeType: "text/plain",
             body: { data: b64url("hello") }
           }
@@ -566,7 +566,7 @@ describe("pollEmailTriggers", () => {
           threadId: "199abc4d5e6f7890",
           payload: {
             headers: [
-              { name: "From", value: "james@kypads.com" },
+              { name: "From", value: "redacted11@example.com" },
               { name: "Subject", value: "Re: Introductions" },
               { name: "Message-Id", value: "<CAJ=intro@mail.gmail.com>" },
               { name: "To", value: "Brian <brian@newcoworker.com>, king@clinic.example.com" },
@@ -885,7 +885,7 @@ describe("pollEmailTriggers", () => {
           internalDate: "1760000000000",
           payload: {
             headers: [
-              { name: "From", value: "james@kypads.com" },
+              { name: "From", value: "redacted11@example.com" },
               { name: "Subject", value: "Referral for Bobby" },
               {
                 name: "To",
@@ -1958,10 +1958,10 @@ describe("isOwnOutboundSender: the flow must never answer its own mail", () => {
   it("lets real inbound mail through, which is the half that matters most", () => {
     // Over-matching here silently drops leads, which is worse than the loop.
     expect(isOwnOutboundSender("fullvanair@gmail.com", ACCOUNT, DOMAIN)).toBe(false);
-    expect(isOwnOutboundSender("james@kypads.com", ACCOUNT, DOMAIN)).toBe(false);
+    expect(isOwnOutboundSender("redacted11@example.com", ACCOUNT, DOMAIN)).toBe(false);
     // A lookalike domain is NOT ours: suffix matching would be a real bug.
     expect(isOwnOutboundSender("someone@notnewcoworker.com", ACCOUNT, DOMAIN)).toBe(false);
-    expect(isOwnOutboundSender("someone@newcoworker.com.evil.test", ACCOUNT, DOMAIN)).toBe(false);
+    expect(isOwnOutboundSender("redacted18@example.com", ACCOUNT, DOMAIN)).toBe(false);
   });
 
   it("degrades safely on junk", () => {
@@ -1970,7 +1970,7 @@ describe("isOwnOutboundSender: the flow must never answer its own mail", () => {
     expect(isOwnOutboundSender("not-an-address", ACCOUNT, DOMAIN)).toBe(false);
     // No account on the connection row still leaves the domain rule working.
     expect(isOwnOutboundSender("team@newcoworker.com", null, DOMAIN)).toBe(true);
-    expect(isOwnOutboundSender("james@kypads.com", null, DOMAIN)).toBe(false);
+    expect(isOwnOutboundSender("redacted11@example.com", null, DOMAIN)).toBe(false);
   });
 });
 

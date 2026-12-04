@@ -132,7 +132,7 @@ function isHost(participant: PastMeetingParticipant, hostId: string): boolean {
  * Jamie product; "Jamie Smith" is a person.
  *
  * Role words stay on display names. An email is checked only for a product
- * name, because jane@acme.ai and assistant@firm.com are real people. A
+ * name, because redacted12@example.com and redacted02@example.com are real people. A
  * display name that is itself an address follows the email rule.
  */
 const BOT_ROLE =

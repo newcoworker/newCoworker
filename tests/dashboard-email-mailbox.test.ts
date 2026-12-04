@@ -20,7 +20,7 @@ type MailboxRow = {
 
 const SEND_FROM = [
   { id: "", label: "AI coworker: amy@newcoworker.com", email: "amy@newcoworker.com" },
-  { id: "conn-1", label: "Gmail: amy@amylaidlaw.com", email: "amy@amylaidlaw.com" }
+  { id: "conn-1", label: "Gmail: redacted01@example.com", email: "redacted01@example.com" }
 ];
 
 function row(over: Partial<MailboxRow> = {}): MailboxRow {
@@ -64,7 +64,7 @@ describe("email-mailbox", () => {
   it("builds AI + connected chips, labelled by address", () => {
     expect(mailboxOptionsFromSendFrom(SEND_FROM)).toEqual([
       { id: AI_MAILBOX_KEY, label: "AI Mailbox", email: "amy@newcoworker.com" },
-      { id: "conn-1", label: "amy@amylaidlaw.com", email: "amy@amylaidlaw.com" }
+      { id: "conn-1", label: "redacted01@example.com", email: "redacted01@example.com" }
     ]);
   });
 
@@ -111,7 +111,7 @@ describe("email-mailbox", () => {
     ]);
     const inbound = row({
       source: "email_trigger",
-      to_email: "Team <team@x.com>, Amy <amy@amylaidlaw.com>"
+      to_email: "Team <team@x.com>, Amy <redacted01@example.com>"
     });
     expect(rowMatchesMailbox(inbound, "conn-1", options)).toBe(true);
     expect(rowMatchesMailbox(inbound, "conn-2", options)).toBe(false);
@@ -125,7 +125,7 @@ describe("email-mailbox", () => {
     const sent = row({
       direction: "outbound",
       source: "owner_manual",
-      from_email: "Amy <AMY@amylaidlaw.com>",
+      from_email: "Amy <redacted01@example.com>",
       to_email: "lead@example.com"
     });
     expect(rowMatchesMailbox(sent, "conn-1", options)).toBe(true);
@@ -155,7 +155,7 @@ describe("email-mailbox", () => {
     const other = row({
       direction: "outbound",
       source: "owner_manual",
-      from_email: "amy@amylaidlaw.com"
+      from_email: "redacted01@example.com"
     });
     // Sole-connected fallback must not fire when the address DID resolve.
     expect(rowMatchesMailbox(other, "conn-1", options)).toBe(true);
@@ -188,7 +188,7 @@ describe("email-mailbox", () => {
       ...one,
       { id: "conn-2", label: "other@example.com", email: "other@example.com" }
     ];
-    expect(connectedMailboxAddress("conn-1", two)).toBe("amy@amylaidlaw.com");
+    expect(connectedMailboxAddress("conn-1", two)).toBe("redacted01@example.com");
     expect(connectedMailboxAddress("conn-2", two)).toBe("other@example.com");
     expect(
       connectedMailboxAddress("conn-3", [

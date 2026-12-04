@@ -11,7 +11,7 @@ import {
 
 const STEPS: HandoffStep[] = [
   { to_e164: "+16025245719", ring_secs: 20 },
-  { to_e164: "+16026951142", ring_secs: 20 }
+  { to_e164: "+16025550122", ring_secs: 20 }
 ];
 
 describe("voice_handoff client_state", () => {
@@ -44,7 +44,7 @@ describe("planHandoffAdvance", () => {
   it("rings the next human step when one remains", () => {
     expect(
       planHandoffAdvance({ steps: STEPS, failedStep: 0, hasAiTakeover: true })
-    ).toEqual({ kind: "transfer", step: 1, toE164: "+16026951142", ringSecs: 20 });
+    ).toEqual({ kind: "transfer", step: 1, toE164: "+16025550122", ringSecs: 20 });
   });
 
   it("hands to AI takeover after the last human step when configured", () => {
@@ -80,18 +80,18 @@ describe("buildHandoffContext", () => {
       steps: [
         { to_e164: "+16025245719", ring_secs: 20 }, // kept as-is
         null, // null element -> {} -> dropped
-        { to_e164: "+16026951142" }, // ring_secs defaulted to 20
+        { to_e164: "+16025550122" }, // ring_secs defaulted to 20
         { ring_secs: 30 } // no to_e164 -> dropped
       ],
-      aiTakeover: { notify_e164: "+16026951142", persona: "Hi", capture_fields: ["name", 5] }
+      aiTakeover: { notify_e164: "+16025550122", persona: "Hi", capture_fields: ["name", 5] }
     });
     expect(ctx.to_e164).toBe("+14805551212");
     expect(ctx.steps).toEqual([
       { to_e164: "+16025245719", ring_secs: 20 },
-      { to_e164: "+16026951142", ring_secs: 20 }
+      { to_e164: "+16025550122", ring_secs: 20 }
     ]);
     expect(ctx.ai_takeover).toEqual({
-      notify_e164: "+16026951142",
+      notify_e164: "+16025550122",
       persona: "Hi",
       capture_fields: ["name"] // non-string entries filtered out
     });
@@ -150,13 +150,13 @@ describe("buildHandoffContext", () => {
       toE164: "+1a",
       steps: [
         { to_e164: "+16025245719", ring_secs: "45" },
-        { to_e164: "+16026951142", ring_secs: 30 }
+        { to_e164: "+16025550122", ring_secs: 30 }
       ],
       aiTakeover: null
     });
     expect(ctx.steps).toEqual([
       { to_e164: "+16025245719", ring_secs: 45 },
-      { to_e164: "+16026951142", ring_secs: 30 }
+      { to_e164: "+16025550122", ring_secs: 30 }
     ]);
   });
 

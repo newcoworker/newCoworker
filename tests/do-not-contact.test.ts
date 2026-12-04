@@ -1015,13 +1015,13 @@ describe("applyDoNotContact tag cleanup", () => {
 });
 
 describe("Gina Consul alias contact", () => {
-  const GINA_PHONE = "+17193387243";
+  const GINA_PHONE = "+17195550128";
   const GINA_STOP = "Stop texting me.";
 
   it("flags the email-keyed contact, cancels the cadence, then the only reply is the plain confirmation", async () => {
     const gina = {
       id: "c-gina",
-      customer_e164: "email:gconsul@icloud.com",
+      customer_e164: "email:redacted09@example.com",
       alias_e164s: [GINA_PHONE],
       display_name: "Gina Consul",
       do_not_contact: false,

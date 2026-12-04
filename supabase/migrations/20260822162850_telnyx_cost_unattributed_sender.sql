@@ -8,7 +8,7 @@
 -- The August 2026 reconciliation against the July invoice found the whole
 -- bucket was two known platform senders, neither of which can ever match a
 -- tenant DID:
---   * +16028384497, the dedicated P2P international SMS gateway long code
+--   * +16025550124, the dedicated P2P international SMS gateway long code
 --     (TELNYX_INTL_GATEWAY_E164), since released;
 --   * new_coworker_jut3q1af_agent, the RCS agent id, which is not a phone
 --     number at all, so the digits-only DID matcher can never match it.

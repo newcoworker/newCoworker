@@ -13,7 +13,7 @@ import {
 import { waitCallOutcomeFromResume } from "../supabase/functions/_shared/ai_flows/wait_for_call_resume";
 import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
 
-const PARTNER = "+14159851909";
+const PARTNER = "+14155550107";
 
 const waitFlow = (step: Record<string, unknown>, trailing: Record<string, unknown>[] = []) => ({
   version: 1,
@@ -35,7 +35,7 @@ describe("wait_for_call: authoring", () => {
       parseAiFlowDefinition({
         version: 1,
         trigger: { channel: "sms", conditions: [{ type: "has_url" }] },
-        steps: [{ id: "wait", type: "wait_for_call", fromE164: "4159851909" }]
+        steps: [{ id: "wait", type: "wait_for_call", fromE164: "4155550107" }]
       })
     ).toThrow(AiFlowValidationError);
   });
@@ -48,7 +48,7 @@ describe("wait_for_call: authoring", () => {
         {
           id: "tell_dave",
           type: "send_sms",
-          to: "+16025551234",
+          to: "+16025550121",
           body: "Seller said {{vars.call_phone}} ({{vars.call_name}}) at {{vars.call_address}}"
         }
       ])
@@ -62,7 +62,7 @@ describe("wait_for_call: authoring", () => {
         {
           id: "tell_dave",
           type: "send_sms",
-          to: "+16025551234",
+          to: "+16025550121",
           body: "Seller said {{vars.spoken_phone}}"
         }
       ])
@@ -76,7 +76,7 @@ describe("wait_for_call: authoring", () => {
           {
             id: "tell_dave",
             type: "send_sms",
-            to: "+16025551234",
+            to: "+16025550121",
             body: "Seller said {{vars.call_phone}}"
           }
         ])
@@ -100,7 +100,7 @@ describe("wait_for_call: authoring", () => {
         {
           id: "tell_dave",
           type: "send_sms",
-          to: "+16025551234",
+          to: "+16025550121",
           body: "HomeLight claim call: {{vars.hl_call_outcome_label}} ({{vars.hl_call_outcome_reason}}).",
           when: { var: "hl_call_outcome", notEquals: "no_call" }
         }
@@ -118,7 +118,7 @@ describe("wait_for_call: authoring", () => {
           {
             id: "tell_dave",
             type: "send_sms",
-            to: "+16025551234",
+            to: "+16025550121",
             body: "Claim call: {{vars.call_outcome_label}}."
           }
         ])

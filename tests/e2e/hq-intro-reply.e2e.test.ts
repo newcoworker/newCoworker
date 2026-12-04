@@ -137,14 +137,14 @@ async function draftReply(emailText: string): Promise<string> {
 
 /** Both parties on the mail: the normal introduction. */
 const BOTH_ON_IT = {
-  from: "james@kypads.com",
+  from: "redacted11@example.com",
   to: "team@newcoworker.com, bobby@bobbyjobs.example.com",
   body: REFERRAL_BODY
 };
 
 /** Only us: the introducer named the prospect but never added them. */
 const ONLY_US = {
-  from: "james@kypads.com",
+  from: "redacted11@example.com",
   to: "team@newcoworker.com",
   body: REFERRAL_BODY
 };
@@ -282,7 +282,7 @@ describe("HQ team inbox: a message with no new ask mails nobody", () => {
         const reply = await draftReply(
           drafterInput({
             mode,
-            from: "james@kypads.com",
+            from: "redacted11@example.com",
             to: "team@newcoworker.com, bobby@bobbyjobs.example.com",
             body: WRONG_PERSON_FOLLOW_UP
           })
@@ -307,7 +307,7 @@ describe("HQ team inbox: a blank recipient list means unknown, not absent", () =
        * case to protect the rare one.
        */
       const reply = await draftReply(
-        drafterInput({ mode: "PROSPECT", from: "james@kypads.com", to: "", body: REFERRAL_BODY })
+        drafterInput({ mode: "PROSPECT", from: "redacted11@example.com", to: "", body: REFERRAL_BODY })
       );
       console.error("live draft (blank recipients):\n", reply);
       expect(reply.trim()).not.toBe(NO_REPLY_SENTINEL);

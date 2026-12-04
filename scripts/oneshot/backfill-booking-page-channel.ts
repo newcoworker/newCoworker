@@ -50,8 +50,8 @@ export const BOOKING_PAGE_TAG = "Booking Page";
  *
  * The window is SYMMETRIC, which the first dry run forced. The obvious
  * reading is that the contact write always follows the booking write, and
- * that is what the ledger showed for +12187702372 (3.3s after). It is not
- * universal: +12092520704's contact rollup landed 41 SECONDS BEFORE its
+ * that is what the ledger showed for +12185550101 (3.3s after). It is not
+ * universal: +12095550100's contact rollup landed 41 SECONDS BEFORE its
  * booking row, because the ledger row is not stamped at the moment the
  * visitor submits. A one-directional window silently rejected a contact
  * whose booking-page row was sitting right there.

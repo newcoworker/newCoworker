@@ -143,7 +143,7 @@ describe("splitChatBlocks", () => {
         "I booked the Zoom meeting.",
         "",
         "Meeting Details:",
-        "- Attendee: Brett Douglas (brett.douglas.fitness@gmail.com)",
+        "- Attendee: Brett Douglas (redacted04@example.com)",
         "- Time: Friday, September 18, 2026 at 12:45 PM CDT",
         "- Zoom Link:",
         "https://us06web.zoom.us/j/89867584537?pwd=abc",
@@ -160,7 +160,7 @@ describe("splitChatBlocks", () => {
       {
         type: "list",
         items: [
-          "Attendee: Brett Douglas (brett.douglas.fitness@gmail.com)",
+          "Attendee: Brett Douglas (redacted04@example.com)",
           "Time: Friday, September 18, 2026 at 12:45 PM CDT",
           "Zoom Link:\nhttps://us06web.zoom.us/j/89867584537?pwd=abc",
           "Zoom Meeting ID: 898 6758 8453",

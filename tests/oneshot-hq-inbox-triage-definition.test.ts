@@ -5,10 +5,10 @@
  * Every defect this flow shipped was a silent one. On Aug 5 2026 Brian got two
  * texts minutes apart about ONE Gmail thread:
  *
- *   [AiFlow] Sales email in the team inbox from James@kypads.com: - James is
+ *   [AiFlow] Sales email in the team inbox from redacted11@example.com: - James is
  *   introducing Brian and King so Brian can discuss automation options ...
  *
- *   [AiFlow] Sales email in the team inbox from James@kypads.com:
+ *   [AiFlow] Sales email in the team inbox from redacted11@example.com:
  *   Re: Introductions - The sender is clarifying that James replied to the
  *   wrong person in the email thread.
  *
@@ -740,7 +740,7 @@ describe("HQ inbox triage: the text a phone actually receives", () => {
 
   const EMAIL_LOG_ID = "7c1f2ab4-3d5e-4f60-9a81-2b3c4d5e6f70";
   const TRIGGER = {
-    from: "james@kypads.com",
+    from: "redacted11@example.com",
     subject: "Introductions",
     message_id: "199abc4d5e6f7890",
     thread_id: "199abc4d5e6f7890",
@@ -759,18 +759,18 @@ describe("HQ inbox triage: the text a phone actually receives", () => {
         TRIGGER
       )
     ).toBe(
-      "[AiFlow] Sales email from james@kypads.com James (KYP Ads). Subject: Introductions. " +
+      "[AiFlow] Sales email from redacted11@example.com James (KYP Ads). Subject: Introductions. " +
         "Wants to introduce King to discuss automation for a clinic lead flow."
     );
   });
 
   it("leaves NO dangling separator when both extracted fields come back empty", () => {
     // This is the exact failure Brian saw. The old template rendered
-    // "...from James@kypads.com: - James is introducing..." because an empty
+    // "...from redacted11@example.com: - James is introducing..." because an empty
     // subject collapsed and left its separator stranded. Whatever the model
     // returns, the text must still read as a sentence.
     const out = renderAlert("s_notify_sales", { email_sender: "", email_gist: "" }, TRIGGER);
-    expect(out).toBe("[AiFlow] Sales email from james@kypads.com. Subject: Introductions.");
+    expect(out).toBe("[AiFlow] Sales email from redacted11@example.com. Subject: Introductions.");
     expect(out).not.toMatch(/[.:]\s*[-.]\s/);
     expect(out).not.toMatch(/\s{2}/);
   });
@@ -817,7 +817,7 @@ describe("HQ inbox triage: the text a phone actually receives", () => {
         { ...TRIGGER, invite_start_local: "Invite: Tue Nov 24, 9:00 AM MST" }
       )
     ).toBe(
-      "[AiFlow] Sales email from james@kypads.com James (KYP Ads). Subject: Introductions. " +
+      "[AiFlow] Sales email from redacted11@example.com James (KYP Ads). Subject: Introductions. " +
         "Wants a strategy call. Invite: Tue Nov 24, 9:00 AM MST"
     );
   });
@@ -833,7 +833,7 @@ describe("HQ inbox triage: the text a phone actually receives", () => {
     );
     expect(out).not.toContain("Invite");
     expect(out).toBe(
-      "[AiFlow] Sales email from james@kypads.com James (KYP Ads). Subject: Introductions. " +
+      "[AiFlow] Sales email from redacted11@example.com James (KYP Ads). Subject: Introductions. " +
         "Wants pricing."
     );
   });

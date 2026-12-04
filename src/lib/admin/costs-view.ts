@@ -346,13 +346,13 @@ export type UnattributedSender = {
 /**
  * The platform's own Telnyx senders, which can never match a tenant DID.
  * Kept here so a recurring platform sender renders with its role instead of
- * reading as a fresh leak: the bare "+16028384497" row was chased as a
+ * reading as a fresh leak: the bare "+16025550124" row was chased as a
  * leaked number on 2026-08-19, and it was our own two test SMS.
  */
 const PLATFORM_SENDER_LABELS: ReadonlyMap<string, string> = new Map([
   // Ordered as the dedicated P2P international SMS gateway on 2026-08-06 and
   // released the same day, after Telnyx ruled US long codes domestic-only.
-  ["+16028384497", "retired intl SMS gateway (released Aug 6 2026)"],
+  ["+16025550124", "retired intl SMS gateway (released Aug 6 2026)"],
   // RCS traffic bills against the agent id, not a phone number, so the
   // digits-only DID matcher can never attribute it.
   ["new_coworker_jut3q1af_agent", "RCS agent id"]

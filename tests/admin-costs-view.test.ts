@@ -789,8 +789,8 @@ describe("buildUnattributedSenders", () => {
   it("groups unattributed spend by sender, biggest first, ignoring attributed rows", () => {
     const senders = buildUnattributedSenders([
       telnyxRow({ business_id: "biz-1", sender: null, cost_micros: 9_999_999 }),
-      telnyxRow({ business_id: null, sender: "+16028384497", cost_micros: 4_000, record_count: 1 }),
-      telnyxRow({ business_id: null, sender: "+16028384497", cost_micros: 28_100, record_count: 1 }),
+      telnyxRow({ business_id: null, sender: "+16025550124", cost_micros: 4_000, record_count: 1 }),
+      telnyxRow({ business_id: null, sender: "+16025550124", cost_micros: 28_100, record_count: 1 }),
       telnyxRow({
         business_id: null,
         sender: "new_coworker_jut3q1af_agent",
@@ -800,7 +800,7 @@ describe("buildUnattributedSenders", () => {
     ]);
     expect(senders).toEqual([
       {
-        sender: "+16028384497",
+        sender: "+16025550124",
         platformLabel: "retired intl SMS gateway (released Aug 6 2026)",
         costMicros: 32_100,
         recordCount: 2

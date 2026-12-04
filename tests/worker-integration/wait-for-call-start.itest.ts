@@ -34,7 +34,7 @@ import {
  */
 
 const LEAD = "+14165550188";
-const PARTNER = "+14159851909";
+const PARTNER = "+14155550107";
 
 function flow(steps: unknown[]): Record<string, unknown> {
   const def = {

@@ -5,7 +5,7 @@
  * INCIDENT, 2026-09-23. Ron G. (Mesa, AZ, ~$625K), run e7c5e9b3. claim_click
  * reported success. Every later screenshot was the same unclaimed page, with
  * the orange button still reading "Call me to claim referral" and the
- * callback line "We will call you at Amy's Cell (602) 805-3377". claim_verify
+ * callback line "We will call you at Amy's Cell (602) 555-0123". claim_verify
  * answered "Call me again", which is an example of a SUCCESSFUL claim in the
  * field prompt, not a phrase on that page. The retry arm only fires when
  * claim_state contains "NOT CONFIRMED", so it never ran. The team was told

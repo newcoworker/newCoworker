@@ -191,7 +191,7 @@ describe("buildBadPhoneSteps", () => {
       // a later mailbox-read failure can never block it) → sleep → bounce
       // check → additive EMAIL BOUNCED alert.
       const [sent, wait, check, bounced] = armSteps.slice(leadEmails.length);
-      expect(sent).toMatchObject({ type: "send_email", to: "amy@amylaidlaw.com" });
+      expect(sent).toMatchObject({ type: "send_email", to: "redacted01@example.com" });
       expect(sent.when).toBeUndefined(); // unconditional, never blocked
       expect(sent.body).toContain("{{vars.agent_report}}");
       expect(sent.body).toContain("{{vars.claimed_agent}}");
@@ -221,7 +221,7 @@ describe("buildBadPhoneSteps", () => {
       expect(check.fields[0].name).toBe("lead_email_bounced");
       expect(bounced).toMatchObject({
         type: "send_email",
-        to: "amy@amylaidlaw.com",
+        to: "redacted01@example.com",
         when: { var: "lead_email_bounced", equals: "bounced" }
       });
       expect(bounced.subject).toContain("EMAIL BOUNCED");
@@ -244,7 +244,7 @@ describe("buildBadPhoneSteps", () => {
       const noEmailArm = emailBranchOf(cfg).else as Array<Record<string, any>>;
       expect(noEmailArm).toHaveLength(1);
       const report = noEmailArm[0];
-      expect(report).toMatchObject({ type: "send_email", to: "amy@amylaidlaw.com" });
+      expect(report).toMatchObject({ type: "send_email", to: "redacted01@example.com" });
       expect(report.subject).toContain("NO EMAIL");
       expect(report.body).toContain("NO follow-up email was sent");
       expect(report.body).toContain("{{vars.agent_report}}");

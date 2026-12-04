@@ -26,7 +26,7 @@ function row(over: Record<string, unknown> = {}) {
     business_id: "biz-1",
     provider_config_key: "google-calendar",
     connection_id: "provider-conn",
-    metadata: { provider_account_email: "brett@t3body.com" },
+    metadata: { provider_account_email: "redacted05@example.com" },
     transport: "direct",
     is_active: true,
     needs_reauth: false,
@@ -41,13 +41,13 @@ describe("ownAccountEmails", () => {
       ownAccountEmails([
         {
           metadata: {
-            provider_account_email: " Brett@T3Body.com ",
+            provider_account_email: " redacted05@example.com ",
             email: "other@example.com",
-            end_user_email: "owner@example.com"
+            end_user_email: "redacted16@example.com"
           }
         }
       ])
-    ).toEqual(["brett@t3body.com"]);
+    ).toEqual(["redacted05@example.com"]);
   });
 
   it("falls back to the older email field", () => {
@@ -148,12 +148,12 @@ describe("resolvePinnedCalendarAccount", () => {
 describe("listBusinessAccountEmails", () => {
   it("reads every connection row and returns the distinct addresses", async () => {
     vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
-      row({ metadata: { provider_account_email: "brett@t3body.com" } }),
-      row({ metadata: { email: "bafitnessmarketing@gmail.com" } })
+      row({ metadata: { provider_account_email: "redacted05@example.com" } }),
+      row({ metadata: { email: "redacted03@example.com" } })
     ] as never);
     await expect(listBusinessAccountEmails("biz-1")).resolves.toEqual([
-      "brett@t3body.com",
-      "bafitnessmarketing@gmail.com"
+      "redacted05@example.com",
+      "redacted03@example.com"
     ]);
     expect(listWorkspaceOAuthConnections).toHaveBeenCalledWith("biz-1", undefined);
   });
