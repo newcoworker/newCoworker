@@ -44,10 +44,7 @@ import {
   wantsHumanOwnerAlert,
   type ClassifiedInboundIntent
 } from "../supabase/functions/_shared/inbound_intent";
-import {
-  reviewDoNotContact,
-  type NotifyInboundIntentOwnerInput
-} from "@/lib/do-not-contact/review";
+import { reviewDoNotContact } from "@/lib/do-not-contact/review";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const PHONE = "+15551234567";
@@ -292,6 +289,7 @@ describe("parseInboundIntentDecision", () => {
     ).toBeNull();
     expect(parseInboundIntentDecision('{"intent": 5, "confidence": 0.9}')).toBeNull();
     expect(parseInboundIntentDecision('{"confidence": 0.9, "quote": "x"}')).toBeNull();
+    expect(parseInboundIntentDecision('{"intent": "opt_out", "confidence": }')).toBeNull();
   });
 });
 
@@ -384,7 +382,12 @@ describe("reviewDoNotContact with the intent classifier", () => {
   it("does not flag Daniel and alerts the owner he wants a real person", async () => {
     const classifyIntent = vi.fn(async () => wantsHumanDecision());
     const apply = vi.fn(async () => appliedResult);
-    const notifyIntent = vi.fn(async (_input: NotifyInboundIntentOwnerInput) => undefined);
+    // The owner-alert input type is module-private in review.ts, so derive
+    // the mock's parameter type from reviewDoNotContact's deps instead.
+    type NotifyIntentFn = NonNullable<
+      NonNullable<Parameters<typeof reviewDoNotContact>[1]>["notifyIntent"]
+    >;
+    const notifyIntent = vi.fn(async (...args: Parameters<NotifyIntentFn>) => undefined);
     const result = await reviewDoNotContact(
       {
         source: "sms_stop",

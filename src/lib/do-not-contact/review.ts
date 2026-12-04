@@ -65,7 +65,7 @@ type ReviewDeps = {
   notifyIntent?: typeof notifyInboundIntentOwner;
 };
 
-export type NotifyInboundIntentOwnerInput = {
+type NotifyInboundIntentOwnerInput = {
   businessId: string;
   phoneE164: string;
   displayName: string | null;

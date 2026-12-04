@@ -3926,7 +3926,7 @@ serve(async (req: Request) => {
     // fails, so the caller can return it without enqueueing a cadence.
     async function persistExplicitStop(
       stopText: string
-    ): Promise<Response | { dnc: "remote" | "local" }> {
+    ): Promise<Response | { dnc: "remote" | "local" | "not_a_stop" }> {
       if (!eventId || !businessId || !from) {
         return new Response(JSON.stringify({ ok: false, error: "explicit_stop_unrouted" }), {
           status: 503,
@@ -3957,7 +3957,7 @@ serve(async (req: Request) => {
         Deno.env.get("OWNER_SMS_PLATFORM_URL") ??
         Deno.env.get("NEXT_PUBLIC_APP_URL") ??
         "";
-      let dnc: "remote" | "local" | "local_failed" = "local_failed";
+      let dnc: "remote" | "local" | "local_failed" | "not_a_stop" = "local_failed";
       try {
         dnc = await ensureStopIsDoNotContact({
           client: supabase,
