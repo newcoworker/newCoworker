@@ -3,9 +3,13 @@
  * Ads connection (mirrors /api/integrations/calendly).
  *
  *   GET    ?businessId=…[&connectionId=…] → connection state (masked) +
- *                               the Page picker options while the
+ *                               the Page picker options while the named
  *                               connection is pending, plus a `connections`
- *                               array (all public rows) for the UI
+ *                               array (all public rows) for the UI. A GET
+ *                               without connectionId never lists Pages: the
+ *                               card's mount refresh must not wait on
+ *                               Facebook, and each pending row loads its own
+ *                               options with its connectionId.
  *   POST   {businessId, pageId[, connectionId]} → finish setup: store the
  *                               page token, subscribe the Page to leadgen,
  *                               activate
@@ -154,9 +158,12 @@ export async function GET(request: Request) {
     const connections = await listPublicMetaConnections(parsed.data);
 
     // While pending, surface the Page options (ids + names only, the page
-    // tokens stay server-side until one is chosen).
+    // tokens stay server-side until one is chosen). Only for a named
+    // connection: a list GET without connectionId has no row to offer
+    // Pages for, and waiting on Facebook there would stall the card's
+    // mount refresh behind a call whose Pages it never uses.
     let pages: Array<{ id: string; name: string }> = [];
-    if (connection?.status === "pending") {
+    if (connectionId && connection?.status === "pending") {
       const decrypted = await resolveDecryptedConnection(parsed.data, connectionId);
       if (decrypted?.userToken) {
         try {

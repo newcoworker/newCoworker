@@ -28,7 +28,7 @@
  *   DELETE {businessId, connectionId}
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -72,10 +72,6 @@ type Props = {
   tier: string | null;
 };
 
-const ghostLinkClass =
-  "inline-flex items-center justify-center gap-2 px-3 py-1.5 text-sm rounded-md " +
-  "bg-transparent text-parchment border border-parchment/30 hover:bg-parchment/10 " +
-  "focus:outline-none focus:ring-2 focus:ring-parchment/30";
 const secondaryLinkClass =
   "inline-flex items-center justify-center gap-2 px-3 py-1.5 text-sm rounded-md " +
   "bg-signal-teal text-deep-ink hover:bg-signal-teal/90 focus:ring-signal-teal font-semibold " +
@@ -137,7 +133,8 @@ function MetaConnectionRow({
   }
 
   // A pending row needs its Page options (server-side Graph call), scoped
-  // to this row: the list GET only offers Pages for the first row.
+  // to this row: the list GET never offers Pages, only a GET carrying this
+  // row's connectionId does.
   useEffect(() => {
     if (!pending) return;
     let cancelled = false;
@@ -289,6 +286,36 @@ function MetaConnectionRow({
         } | null;
         onBanner(json?.error?.message ?? "Could not disconnect");
       }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /**
+   * Reconnect runs through fetch, not a plain link, so a refusal lands in
+   * the card banner the same way "Turn back on" does instead of leaving
+   * the page. A JSON client gets the Facebook login URL back (see the
+   * connect route); a document navigation would get the redirect instead.
+   */
+  async function reconnect() {
+    onBanner(null);
+    setBusy(true);
+    try {
+      const res = await fetch(
+        connectHref(businessId, { connectionId: connection.id }),
+        { headers: { Accept: "application/json" } }
+      );
+      const json = (await res.json().catch(() => null)) as {
+        data?: { loginUrl?: string };
+        error?: { message?: string };
+      } | null;
+      if (!res.ok || !json?.data?.loginUrl) {
+        onBanner(json?.error?.message ?? "Could not reconnect that Page");
+        return;
+      }
+      window.location.assign(json.data.loginUrl);
+    } catch {
+      onBanner("Network error");
     } finally {
       setBusy(false);
     }
@@ -526,9 +553,15 @@ function MetaConnectionRow({
             >
               {connection.is_active ? "Pause" : "Turn back on"}
             </Button>
-            <a href={connectHref(businessId, { connectionId: connection.id })} className={ghostLinkClass}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => void reconnect()}
+              loading={busy}
+            >
               Reconnect / change Page
-            </a>
+            </Button>
             <Button type="button" variant="ghost" size="sm" onClick={() => void disconnect()} loading={busy}>
               Disconnect
             </Button>
@@ -543,11 +576,18 @@ export function MetaIntegrationCard({ businessId, initialConnections, tier }: Pr
   const [connections, setConnections] = useState<MetaConnection[]>(initialConnections);
   const [banner, setBanner] = useState<string | null>(null);
 
+  // Generation of the list: every local edit bumps it, so a mount refresh
+  // that was already in flight when the edit landed is ignored instead of
+  // wiping the newer state (a pause, disconnect, label save, or Page pick
+  // that finished first, or a removed Page reappearing as connected).
+  const listGenerationRef = useRef(0);
+
   // Refresh the list once on mount: the OAuth callback lands back on this
   // page, and the server-rendered list predates the new row until then.
   // A failed refresh keeps the server-rendered list.
   useEffect(() => {
     let cancelled = false;
+    const generation = listGenerationRef.current;
     void (async () => {
       try {
         const res = await fetch(
@@ -556,7 +596,12 @@ export function MetaIntegrationCard({ businessId, initialConnections, tier }: Pr
         const json = (await res.json()) as {
           data?: { connections?: MetaConnection[] };
         };
-        if (!cancelled && res.ok && Array.isArray(json.data?.connections)) {
+        if (
+          !cancelled &&
+          generation === listGenerationRef.current &&
+          res.ok &&
+          Array.isArray(json.data?.connections)
+        ) {
           setConnections(json.data.connections);
         }
       } catch {
@@ -569,12 +614,14 @@ export function MetaIntegrationCard({ businessId, initialConnections, tier }: Pr
   }, [businessId]);
 
   function updateConnection(next: MetaConnection) {
+    listGenerationRef.current += 1;
     setConnections((current) =>
       current.map((c) => (c.id === next.id ? next : c))
     );
   }
 
   function removeConnection(connectionId: string) {
+    listGenerationRef.current += 1;
     setConnections((current) => current.filter((c) => c.id !== connectionId));
   }
 
@@ -594,9 +641,9 @@ export function MetaIntegrationCard({ businessId, initialConnections, tier }: Pr
       : anyNeedsReconnect
         ? "Needs reconnect"
         : anyActive
-          ? connections.length === 1
+          ? connectedCount === 1
             ? "Connected"
-            : `${connections.length} Pages connected`
+            : `${connectedCount} Pages connected`
           : anyPending
             ? "Almost there"
             : "Not connected";
@@ -633,7 +680,14 @@ export function MetaIntegrationCard({ businessId, initialConnections, tier }: Pr
 
       {banner ? <p className="text-xs text-spark-orange mt-3">{banner}</p> : null}
 
-      {!isEnterprise && anyPausedConnected ? (
+      {/*
+        Downgrade copy only: a paused connected Page plus at least one
+        other connected Page, the leftover after a downgrade (extras
+        paused, one kept). Owners can pause on every plan, so a single
+        paused Page is a manual pause, not a downgrade, and its row's own
+        "Turn back on" is the way back.
+      */}
+      {!isEnterprise && anyPausedConnected && connectedCount >= 2 ? (
         <p className="text-xs text-spark-orange mt-3">
           These Pages were paused because this business is no longer on Enterprise.
           They were not removed. Upgrade to Enterprise to turn them back on, up to{" "}
