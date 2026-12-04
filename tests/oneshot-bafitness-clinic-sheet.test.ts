@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
@@ -19,6 +19,13 @@ import {
   diffIsEmpty,
   formatAiFlowDefinitionDiff
 } from "../scripts/oneshot/_ai-flow-definition-diff";
+
+// The live fixture lives in newcoworker/newCoworker-private, mounted at
+// .nc-private and reached through the tests/fixtures symlink. CI checks out
+// the public repo without the private submodule, so the symlink dangles and
+// the file is absent; skip the fixture tests there and run them wherever the
+// submodule is populated.
+const LIVE_FIXTURE = join(__dirname, "fixtures", "bafitness-clinic-sheet-live-4ad64fd1-2026-11-17.json");
 
 describe("BA Fitness clinic sheet call", () => {
   const OWNER = "+15555550100";
