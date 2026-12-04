@@ -20,7 +20,11 @@ import {
 } from "../_shared/ai_flows/claim_owner_gate.ts";
 import { isE164, normalizeNanpToE164 } from "../_shared/ai_flows/engine.ts";
 import { telemetryRecord } from "../_shared/telemetry.ts";
-import { ensureStopIsDoNotContact, matchesExplicitStopRequest } from "../_shared/do_not_contact.ts";
+import {
+  ensureStopIsDoNotContact,
+  matchesExplicitStopRequest,
+  resolveInboundIntent
+} from "../_shared/do_not_contact.ts";
 import { postOwnerManualCorrection } from "../_shared/owner_manual_context.ts";
 import {
   inboundSmsBody,
@@ -3886,6 +3890,37 @@ serve(async (req: Request) => {
     const helpReplyIdem = `${eventId}:compliance-help`;
     const startReplyIdem = `${eventId}:compliance-start`;
 
+    // The classifier wins over a regex explicit stop (Daniel P Milton,
+    // Dec 4 audit): a text the platform intent calls wants_human, not_now,
+    // or needs_review is not a stop, so no opt-out is written and no stop
+    // confirmation goes out. Callers gate on this BEFORE persistExplicitStop
+    // and fall through to the normal path, where the worker settles the
+    // intent through the review route and alerts the owner. A missing
+    // verdict (route unreachable) behaves as today; the worker is the
+    // backstop. Bare carrier keywords never reach here.
+    async function explicitStopIsNotAStop(stopText: string): Promise<boolean> {
+      if (!businessId) return false;
+      const platformBase =
+        Deno.env.get("PLATFORM_PUBLIC_BASE_URL") ??
+        Deno.env.get("AIFLOW_PLATFORM_URL") ??
+        Deno.env.get("OWNER_SMS_PLATFORM_URL") ??
+        Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+        "";
+      const resolved = await resolveInboundIntent({
+        platformBaseUrl: platformBase,
+        bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
+        businessId,
+        text: stopText,
+        ...(typeof eventId === "string" ? { sourceId: eventId } : {})
+      });
+      if (!resolved) return false;
+      return (
+        resolved.intent === "wants_human" ||
+        resolved.intent === "not_now" ||
+        resolved.intent === "needs_review"
+      );
+    }
+
     // Shared by the normal path and Safe Mode. Writes the opt-out and the
     // do-not-contact flag and returns a 503 Response when either write
     // fails, so the caller can return it without enqueueing a cadence.
@@ -5904,45 +5939,57 @@ serve(async (req: Request) => {
           // to sit above the explicit-stop check, so "Stop texting me." was
           // forwarded to the owner, enqueued a cadence, and never opted out.
           // Keyword STOP is handled before Safe Mode and is unaffected.
+          // A wants_human / not_now / needs_review verdict is not a stop
+          // (Daniel P Milton): skip the opt-out and fall through to the
+          // flow enqueue below, the worker settles it and alerts the owner.
           if (from && businessId && matchesExplicitStopRequest(rawBody)) {
-            const persisted = await persistExplicitStop(rawBody);
-            if (persisted instanceof Response) return persisted;
-            if (canAutoReply) {
-              const send = await sendOperationalSms(supabase, businessId, {
-                apiKey: telnyxApiKey,
-                messagingProfileId,
-                fromE164: smsFromE164,
-                toE164: from,
-                text: edgeMessage("SMS_NATURAL_STOP_REPLY", complianceReplyLocale(bodyNorm)),
-                idempotencyKey: stopReplyIdem
+            if (await explicitStopIsNotAStop(rawBody)) {
+              await telemetryRecord(supabase, "sms_inbound_explicit_stop_not_a_stop", {
+                to,
+                event_id: eventId,
+                business_id: businessId,
+                safe_mode: true
               });
-              if (!send.ok) {
-                console.error(
-                  "safe mode explicit-stop reply",
-                  send.status,
-                  send.body.slice(0, 300)
-                );
-                return new Response(
-                  JSON.stringify({ ok: false, error: "compliance_reply_failed" }),
-                  { status: 503, headers: { "Content-Type": "application/json" } }
-                );
+            } else {
+              const persisted = await persistExplicitStop(rawBody);
+              if (persisted instanceof Response) return persisted;
+              if (canAutoReply) {
+                const send = await sendOperationalSms(supabase, businessId, {
+                  apiKey: telnyxApiKey,
+                  messagingProfileId,
+                  fromE164: smsFromE164,
+                  toE164: from,
+                  text: edgeMessage("SMS_NATURAL_STOP_REPLY", complianceReplyLocale(bodyNorm)),
+                  idempotencyKey: stopReplyIdem
+                });
+                if (!send.ok) {
+                  console.error(
+                    "safe mode explicit-stop reply",
+                    send.status,
+                    send.body.slice(0, 300)
+                  );
+                  return new Response(
+                    JSON.stringify({ ok: false, error: "compliance_reply_failed" }),
+                    { status: 503, headers: { "Content-Type": "application/json" } }
+                  );
+                }
               }
+              await telemetryRecord(supabase, "sms_inbound_explicit_stop", {
+                to,
+                event_id: eventId,
+                business_id: businessId,
+                dnc: persisted.dnc,
+                safe_mode: true
+              });
+              return new Response(
+                JSON.stringify({
+                  ok: true,
+                  skip: "safe_mode_explicit_stop",
+                  dnc: persisted.dnc
+                }),
+                { status: 200, headers: { "Content-Type": "application/json" } }
+              );
             }
-            await telemetryRecord(supabase, "sms_inbound_explicit_stop", {
-              to,
-              event_id: eventId,
-              business_id: businessId,
-              dnc: persisted.dnc,
-              safe_mode: true
-            });
-            return new Response(
-              JSON.stringify({
-                ok: true,
-                skip: "safe_mode_explicit_stop",
-                dnc: persisted.dnc
-              }),
-              { status: 200, headers: { "Content-Type": "application/json" } }
-            );
           }
           // Safe Mode only changes how the CUSTOMER reply is handled (owner does
           // it manually); owner-configured lead automations must still start.
@@ -6154,11 +6201,29 @@ serve(async (req: Request) => {
     // The opt-out and the do-not-contact flag are stored first. The job
     // is inserted already done. The confirmation uses the same
     // idempotency key the worker would use if it still saw the row.
+    // A wants_human / not_now / needs_review verdict is not a stop
+    // (Daniel P Milton): the block below is skipped entirely, so no done
+    // row and no opt-out are written, and the text falls through to the
+    // normal pending insert. The worker settles it and alerts the owner.
+    const stopNotAStop =
+      Boolean(from) &&
+      Boolean(businessId) &&
+      !safeModeForwardDeferred &&
+      matchesExplicitStopRequest(inboundSmsBody(payload)) &&
+      (await explicitStopIsNotAStop(inboundSmsBody(payload)));
+    if (stopNotAStop) {
+      await telemetryRecord(supabase, "sms_inbound_explicit_stop_not_a_stop", {
+        to,
+        event_id: eventId,
+        business_id: businessId
+      });
+    }
     if (
       from &&
       businessId &&
       !safeModeForwardDeferred &&
-      matchesExplicitStopRequest(inboundSmsBody(payload))
+      matchesExplicitStopRequest(inboundSmsBody(payload)) &&
+      !stopNotAStop
     ) {
       const stopText = inboundSmsBody(payload);
       // Insert the done row BEFORE the slow opt-out write. A second copy
@@ -6227,11 +6292,29 @@ serve(async (req: Request) => {
     // the worker can still put the text on the owner's phone, and return
     // before wait-resume and flow enqueue. Falling through used to resume
     // the cadence and start a new run after the opt-out was already stored.
+    // A wants_human / not_now / needs_review verdict is not a stop
+    // (Daniel P Milton): skip the opt-out and fall through to the normal
+    // pending insert below, the worker settles it and alerts the owner.
+    const deferredStopNotAStop =
+      safeModeForwardDeferred &&
+      Boolean(from) &&
+      Boolean(businessId) &&
+      matchesExplicitStopRequest(inboundSmsBody(payload)) &&
+      (await explicitStopIsNotAStop(inboundSmsBody(payload)));
+    if (deferredStopNotAStop) {
+      await telemetryRecord(supabase, "sms_inbound_explicit_stop_not_a_stop", {
+        to,
+        event_id: eventId,
+        business_id: businessId,
+        safe_mode_deferred: true
+      });
+    }
     if (
       safeModeForwardDeferred &&
       from &&
       businessId &&
-      matchesExplicitStopRequest(inboundSmsBody(payload))
+      matchesExplicitStopRequest(inboundSmsBody(payload)) &&
+      !deferredStopNotAStop
     ) {
       const persisted = await persistExplicitStop(inboundSmsBody(payload));
       if (persisted instanceof Response) return persisted;

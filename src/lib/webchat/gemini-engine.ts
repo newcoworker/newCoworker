@@ -570,7 +570,8 @@ export async function runWebchatGeminiTurn(
           customerText: customerTextWithHistory({
             current: userTurn,
             historyText: systemBlocks.join("\n")
-          })
+          }),
+          path: "webchat"
         });
         return {
           reply: guarded.reply,

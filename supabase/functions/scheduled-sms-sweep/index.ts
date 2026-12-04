@@ -34,7 +34,10 @@ serve(async (req: Request) => {
       defaultMessagingProfileId: Deno.env.get("TELNYX_MESSAGING_PROFILE_ID") ?? "",
       defaultFromE164: Deno.env.get("TELNYX_SMS_FROM_E164") ?? "",
       notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
-      notifyBearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? ""
+      notifyBearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
+      platformUrl:
+        Deno.env.get("AIFLOW_PLATFORM_URL") ?? Deno.env.get("NEXT_PUBLIC_APP_URL") ?? "",
+      cronBearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? ""
     });
     return new Response(JSON.stringify({ ok: true, ...result }), {
       status: 200,

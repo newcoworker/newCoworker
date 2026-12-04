@@ -86,22 +86,30 @@ describe("availability guard default dependencies", () => {
     expect(rewritten.rewritten).toBe(true);
     expect(notifyTeam).not.toHaveBeenCalled();
 
+    // The lead half takes the asserted-booking branch ("you are booked"):
+    // with an identity the booking lookup runs, and a failed lookup
+    // rewrites and alerts, where owner chat above rewrites without one.
     const lead = await guardOutgoingTimeConfirmation(
       {
         businessId: "11111111-1111-4111-8111-111111111111",
         reply: "That time works for Dave, you are booked for 5pm PST.",
         customerText: "Tell Dave that 5pm works for him",
         now: NOW,
-        timezone: "America/New_York"
+        timezone: "America/New_York",
+        customerPhone: "+15550001111"
       },
       {
         findSlots: async () => ({ ok: false, detail: "lookup_failed" }),
+        findUpcomingBookings: async () => {
+          throw new Error("ledger down");
+        },
         notifyTeam
       }
     );
     expect(lead.rewritten).toBe(true);
+    expect(lead.reason).toBe("booking_lookup_failed");
     expect(notifyTeam).toHaveBeenCalledTimes(1);
-    expect(notifyTeam).toHaveBeenCalledWith("11111111-1111-4111-8111-111111111111", "lookup_failed");
+    expect(notifyTeam).toHaveBeenCalledWith("11111111-1111-4111-8111-111111111111", "booking_lookup_failed");
   });
 
   it("still checks an owner turn that names no clocks at all", async () => {

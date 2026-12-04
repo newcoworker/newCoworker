@@ -541,8 +541,22 @@ const BOOKING_FOLLOW_UP_RE = /\blink\b|\bbook\b/i;
 const ASSERTED_BOOKING_RES = [
   /\bsee you\b[^.?!]{0,30}\bat\b/i,
   /\btalk to you\b[^.?!]{0,20}\bat\b/i,
-  /\byour (?:call|appointment|meeting|session|visit)\b[^.?!]{0,40}\b(?:is|was)\b[^.?!]{0,30}\b(?:at|scheduled for)\b/i
+  /\byour (?:call|appointment|meeting|session|visit)\b[^.?!]{0,40}\b(?:is|was)\b[^.?!]{0,30}\b(?:at|scheduled for)\b/i,
+  // Sabrina Wilhite (BA Fitness, Dec 2 2026): "I have you down for
+  // Thursday, December 3 at 12:00 PM" and "Brett will call you tomorrow,
+  // Thursday 12/3, at 12:00 PM" both state a booked time. "You're all set"
+  // and "you're booked" are the same claim. The "will call you" arm refuses
+  // "back" right after the verb ("I will call you back at 5 PM" is a
+  // callback promise, not a booked time).
+  /\bi have you down for\b/i,
+  /\bwill call you\b(?!\s+back\b)[^.?!]{0,60}\bat\b/i,
+  /\byou(?:'re| are) booked\b/i,
+  /\byou(?:'re| are) (?:all )?set\b/i
 ];
+
+/** Claim phrases that can sit in one sentence while the time sits in another. */
+const CROSS_SENTENCE_CLAIM_RE =
+  /\byou(?:'re| are) (?:all )?set\b|\byou(?:'re| are) booked\b|\bi have you down for\b/i;
 
 /**
  * "Can't wait" / "cannot wait" is excitement about the booked time, not
@@ -566,7 +580,59 @@ function isAssertedBookingSentence(sentence: string): boolean {
 }
 
 export function replyAssertsExistingBooking(reply: string): boolean {
-  return sentences(reply).some(isAssertedBookingSentence);
+  if (sentences(reply).some(isAssertedBookingSentence)) return true;
+  // Cross-sentence: the claim in one sentence, the time in another
+  // ("You're all set, Sabrina! Thursday, December 3 at 12:00 PM. Brett
+  // will call you then."). The clock sentence must not be a question, a
+  // denial, or an invitation to pick a time.
+  if (!CROSS_SENTENCE_CLAIM_RE.test(reply)) return false;
+  return sentences(reply).some((sentence) => {
+    const trimmed = sentence.trim();
+    if (trimmed.endsWith("?")) return false;
+    if (DENIAL_RE.test(trimmed)) return false;
+    if (INVITATION_RE.test(trimmed)) return false;
+    // A hours clock is not the booking ("You're all set! We open at
+    // 9 AM."): blank hours phrases before asking whether a clock is left.
+    const cleaned = trimmed.replace(HOURS_CLOCK_RE, (match) => " ".repeat(match.length));
+    return hasClock(cleaned);
+  });
+}
+
+/**
+ * The neutral handoff for an asserted booking time with no live booking
+ * behind it: pass the time to the team instead of claiming it is booked,
+ * and never send the lead to pick a time on the booking page (they already
+ * chose one). The asserted time is rendered business-local when it parses;
+ * an unparsed time degrades to the time-less form.
+ */
+export function neutralBookingHandoffReply(args: {
+  reply: string;
+  businessTimezone: string | null;
+  now: Date;
+}): string {
+  const { groups, zone } = assertedBookingInstantsBySentence(
+    args.reply,
+    args.businessTimezone,
+    args.now
+  );
+  const instants = [...new Set(groups.flat())].sort((a, b) => a - b);
+  if (instants.length === 0) {
+    return "Thanks, I've passed that time to the team and they'll confirm shortly.";
+  }
+  const tz = zone ?? args.businessTimezone ?? "UTC";
+  const times = instants
+    .map((instant) =>
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: tz,
+        weekday: "long",
+        month: "long",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit"
+      }).format(new Date(instant))
+    )
+    .join(" and ");
+  return `Thanks, I've passed ${times} to the team and they'll confirm shortly.`;
 }
 
 /**
@@ -632,6 +698,20 @@ export function assertedBookingInstantsBySentence(
 ): AssertedBookingGroups {
   const asserted = sentences(reply).filter(isAssertedBookingSentence);
   const cues: InstantCues = { day: latestDay(reply) };
+  // Cross-sentence claim with no asserted sentence of its own: the time
+  // lives in a sentence by itself ("You're all set, Sabrina! Thursday,
+  // December 3 at 12:00 PM."). Parse the whole reply once so that clock
+  // names the instant; a backed booking still passes, an unbacked one
+  // still rewrites with the time rendered.
+  if (asserted.length === 0 && replyAssertsExistingBooking(reply)) {
+    const cleaned = reply.replace(HOURS_CLOCK_RE, (match) => " ".repeat(match.length));
+    const whole = parseRequestedInstants(cleaned, businessTimezone, now, cues);
+    return {
+      ambiguous: whole.ambiguous,
+      groups: whole.instants.length > 0 ? [whole.instants] : [],
+      zone: whole.zone
+    };
+  }
   let ambiguous = false;
   const groups: number[][] = [];
   let zone: string | null = null;

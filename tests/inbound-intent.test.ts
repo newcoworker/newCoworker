@@ -27,10 +27,11 @@ vi.mock("@/lib/billing/ai-spend-meter", () => ({
   meterGeminiSpendForBusiness: vi.fn().mockResolvedValue(undefined)
 }));
 
-import { geminiGenerateTextDetailed } from "@/lib/gemini-generate-content";
+import { geminiGenerateTextDetailed, GeminiEmptyError } from "@/lib/gemini-generate-content";
 import { classifyInboundIntent } from "@/lib/inbound-intent/classify";
 import {
   buildInterestedPainAck,
+  clampForInboundIntent,
   decideInboundIntent,
   fastPathInboundIntent,
   flowClassifyPlatformIntent,
@@ -38,11 +39,15 @@ import {
   matchesCarrierStopKeyword,
   mentionsHumanPreference,
   needsReviewOwnerAlert,
+  notNowOwnerAlert,
   parseInboundIntentDecision,
   wantsHumanOwnerAlert,
   type ClassifiedInboundIntent
 } from "../supabase/functions/_shared/inbound_intent";
-import { reviewDoNotContact } from "@/lib/do-not-contact/review";
+import {
+  reviewDoNotContact,
+  type NotifyInboundIntentOwnerInput
+} from "@/lib/do-not-contact/review";
 import { guardBookingClaimText } from "../supabase/functions/_shared/booking_claim_guard";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -163,6 +168,71 @@ describe("decideInboundIntent", () => {
       classified: notNowDecision()
     });
     expect(decided.action).toBe("not_now");
+    const alert = notNowOwnerAlert({ name: "Barbara Levy", quote: decided.quote ?? "" });
+    expect(alert).toContain("asked to pause contact for now");
+    expect(alert).toContain("I will call you again when I'm ready");
+  });
+
+  it("takes the fast-path no_reply verdict without a classifier call", () => {
+    const decided = decideInboundIntent({ text: "Please don't respond." });
+    expect(decided).toEqual({
+      action: "no_reply",
+      confidence: 1,
+      quote: "Please don't respond.",
+      source: "no_reply_phrase"
+    });
+  });
+
+  it("opts out on a regex hit when the classifier says opt_out", () => {
+    const decided = decideInboundIntent({
+      text: "stop texting me",
+      explicitStop: true,
+      classified: {
+        ok: true,
+        decision: { intent: "opt_out", confidence: 0.9, quote: "stop texting me" }
+      }
+    });
+    expect(decided.action).toBe("opt_out");
+    expect(decided.source).toBe("classifier");
+  });
+
+  it("falls back to opt out on a regex hit the classifier cannot settle", () => {
+    // The classifier says "other" with high confidence: no human
+    // preference wins, so the regex hit behaves as today.
+    const settled = decideInboundIntent({
+      text: "stop texting me",
+      explicitStop: true,
+      classified: {
+        ok: true,
+        decision: { intent: "other", confidence: 0.9, quote: null }
+      }
+    });
+    expect(settled).toEqual({
+      action: "opt_out",
+      confidence: 0.9,
+      quote: "stop texting me",
+      source: "fallback"
+    });
+    // No classifier verdict at all and no human preference: same fallback.
+    const unclassified = decideInboundIntent({
+      text: "stop texting me",
+      explicitStop: true,
+      classified: null
+    });
+    expect(unclassified.action).toBe("opt_out");
+    expect(unclassified.source).toBe("fallback");
+  });
+
+  it("treats a low-confidence verdict as unsure without a regex hit", () => {
+    const decided = decideInboundIntent({
+      text: CHRISSY_TEXT,
+      classified: {
+        ok: true,
+        decision: { intent: "booking", confidence: 0.5, quote: "Thursday at 12 PM" }
+      }
+    });
+    expect(decided.action).toBe("other");
+    expect(decided.source).toBe("classifier");
   });
 
   it("needs review when the classifier fails on a human-preference text", () => {
@@ -221,6 +291,20 @@ describe("parseInboundIntentDecision", () => {
     expect(
       parseInboundIntentDecision('{"intent": "bogus", "confidence": 0.9, "quote": "x"}')
     ).toBeNull();
+    expect(parseInboundIntentDecision('{"intent": 5, "confidence": 0.9}')).toBeNull();
+    expect(parseInboundIntentDecision('{"confidence": 0.9, "quote": "x"}')).toBeNull();
+  });
+});
+
+describe("clampForInboundIntent", () => {
+  it("keeps a long text's head and tail around the omission marker", () => {
+    const long = `${"head ".repeat(2000)}${"tail ".repeat(2000)}`;
+    const clamped = clampForInboundIntent(long);
+    expect(clamped).toContain("[... omitted ...]");
+    expect(clamped.startsWith("head ")).toBe(true);
+    expect(clamped.endsWith("tail ")).toBe(true);
+    expect(clamped.length).toBeLessThan(long.length);
+    expect(clampForInboundIntent("short text")).toBe("short text");
   });
 });
 
@@ -261,6 +345,23 @@ describe("classifyInboundIntent", () => {
       classifyInboundIntent({ text: DANIEL_TEXT, businessId: BIZ }, { generate, apiKey: "k" })
     ).resolves.toEqual({ ok: false, reason: "model_failed" });
   });
+
+  it("meters an empty model response before reporting the failure", async () => {
+    const generate = vi.fn<typeof geminiGenerateTextDetailed>(async () => {
+      throw new GeminiEmptyError({ promptTokens: 3, outputTokens: 0 });
+    });
+    const meter = vi.fn(async () => undefined);
+    await expect(
+      classifyInboundIntent({ text: DANIEL_TEXT, businessId: BIZ }, { generate, meter, apiKey: "k" })
+    ).resolves.toEqual({ ok: false, reason: "model_failed" });
+    expect(meter).toHaveBeenCalledWith(
+      expect.objectContaining({
+        surface: "inbound_intent",
+        usage: { promptTokens: 3, outputTokens: 0 },
+        outputChars: 0
+      })
+    );
+  });
 });
 
 describe("reviewDoNotContact with the intent classifier", () => {
@@ -284,7 +385,7 @@ describe("reviewDoNotContact with the intent classifier", () => {
   it("does not flag Daniel and alerts the owner he wants a real person", async () => {
     const classifyIntent = vi.fn(async () => wantsHumanDecision());
     const apply = vi.fn(async () => appliedResult);
-    const notifyIntent = vi.fn(async () => undefined);
+    const notifyIntent = vi.fn(async (_input: NotifyInboundIntentOwnerInput) => undefined);
     const result = await reviewDoNotContact(
       {
         source: "sms_stop",
@@ -298,9 +399,9 @@ describe("reviewDoNotContact with the intent classifier", () => {
     expect(result).toEqual({ flagged: false, terminal: true, reason: "wants_human" });
     expect(apply).not.toHaveBeenCalled();
     expect(notifyIntent).toHaveBeenCalledTimes(1);
-    const alert = notifyIntent.mock.calls[0]?.[0] as { summary: string };
-    expect(alert.summary).toContain("wants to talk to a real person");
-    expect(alert.summary).not.toContain("asked not to be contacted");
+    const alert = notifyIntent.mock.calls[0]?.[0];
+    expect(alert?.summary).toContain("wants to talk to a real person");
+    expect(alert?.summary).not.toContain("asked not to be contacted");
   });
 
   it("flags a bare STOP keyword without calling the model", async () => {
@@ -431,5 +532,23 @@ describe("guardBookingClaimText", () => {
     const result = await guardBookingClaimText({ ...base, body: mcpText, fetchFn });
     expect(result.rewritten).toBe(true);
     expect(result.body).toContain("Thanks, I've passed");
+  });
+
+  it("falls back to the unverified rewrite when the route is unreachable and nothing is asserted", async () => {
+    // "That time works" affirms a slot but asserts no booking, so the
+    // unreachable route degrades to the unverified reply, not the
+    // neutral booking handoff.
+    const fetchFn = vi.fn(async () => {
+      throw new Error("unreachable");
+    });
+    const result = await guardBookingClaimText({
+      ...base,
+      body: "That time works for Dave.",
+      customerText: "Tell Dave that 5pm works for him",
+      fetchFn
+    });
+    expect(result.rewritten).toBe(true);
+    expect(result.body).toContain("can't confirm that time");
+    expect(result.body).not.toContain("Thanks, I've passed");
   });
 });

@@ -394,8 +394,16 @@ import {
 } from "../_shared/follow_up_cadence.ts";
 import {
   DO_NOT_CONTACT_SKIP_REASON,
-  isContactDoNotContact
+  applyDoNotContact,
+  insertInboundIntentNotice,
+  isContactDoNotContact,
+  resolveInboundIntent
 } from "../_shared/do_not_contact.ts";
+import {
+  fastPathInboundIntent,
+  needsReviewOwnerAlert
+} from "../_shared/inbound_intent.ts";
+import { guardBookingClaimText } from "../_shared/booking_claim_guard.ts";
 import {
   isContactPhoneUnreachable,
   PHONE_UNREACHABLE_SKIP_REASON
@@ -9509,6 +9517,138 @@ async function classifyChoiceAfterRetiredBoxGate(
 }
 
 /**
+ * Platform intent for a flow classify step (NCPO brief, Brian Dec 4 audit
+ * pt1418u): the flow's own choice is untouched, but the shared inbound
+ * intent is exposed as the __intent var so flows can branch on it, and
+ * when the platform intent is opt_out the platform opt out is written
+ * even when the flow only tags the lead "passed" (Hannah Fagerstrom:
+ * "Stop. " classified not_interested, never opted out). Read-only signal
+ * plus the opt-out write; never fails the classify step. Returns the
+ * __intent value for the step result.
+ */
+async function recordFlowPlatformIntent(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  text: string
+): Promise<string> {
+  const trimmed = text.trim();
+  if (!trimmed) return "other";
+  // SMS only: an email body saying "stop emailing me" is not an SMS
+  // opt out. A missing channel is treated as SMS for older runs that
+  // never stamped one; email and voice triggers set their own channel.
+  const channel = typeof scope.trigger.channel === "string" ? scope.trigger.channel : "";
+  if (channel !== "sms" && channel !== "") return "other";
+  try {
+    // Deterministic fast path first: a bare stop needs no model call.
+    if (fastPathInboundIntent(trimmed)?.intent === "opt_out") {
+      await writeFlowPlatformOptOut(supabase, run, scope, trimmed);
+      return "opt_out";
+    }
+    const base = (
+      Deno.env.get("AIFLOW_PLATFORM_URL") ??
+      Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+      ""
+    )
+      .trim()
+      .replace(/\/$/, "");
+    const resolved = await resolveInboundIntent({
+      platformBaseUrl: base,
+      bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
+      businessId: run.business_id,
+      text: trimmed,
+      sourceId: run.id
+    });
+    if (!resolved) return "other";
+    if (resolved.intent === "opt_out") {
+      await writeFlowPlatformOptOut(supabase, run, scope, trimmed);
+      return "opt_out";
+    }
+    if (resolved.intent === "needs_review") {
+      await insertFlowIntentNotice(supabase, run, scope, trimmed);
+      return "other";
+    }
+    return resolved.intent;
+  } catch (err) {
+    console.error("flow platform intent failed", err);
+    return "other";
+  }
+}
+
+/** The sender's phone for the platform opt-out write, or "" when unknown. */
+function flowTriggerPhone(scope: Scope): string {
+  return typeof scope.trigger.from === "string" ? scope.trigger.from.trim() : "";
+}
+
+/**
+ * Write the platform opt out for a flow-classified opt_out text: the
+ * carrier opt-out row plus the do-not-contact flag and its sweeps. Only
+ * for a phone sender; anything else has no number to opt out.
+ */
+async function writeFlowPlatformOptOut(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  text: string
+): Promise<void> {
+  const from = flowTriggerPhone(scope);
+  if (!from.startsWith("+")) return;
+  try {
+    const { error: optErr } = await supabase.rpc("sms_set_opt_out", {
+      p_business_id: run.business_id,
+      p_sender_e164: from,
+      p_kind: "stop"
+    });
+    if (optErr) {
+      console.error("flow platform intent opt-out rpc", optErr.message);
+      return;
+    }
+    const applied = await applyDoNotContact(supabase, {
+      businessId: run.business_id,
+      phoneE164: from,
+      source: "sms",
+      sourceId: run.id,
+      quote: text,
+      reason: "asked not to be contacted"
+    });
+    if (!applied.ok) console.error("flow platform intent dnc apply failed");
+  } catch (err) {
+    console.error("flow platform intent opt-out failed", err);
+  }
+}
+
+/** Dashboard row when the platform intent could not be settled. */
+async function insertFlowIntentNotice(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  text: string
+): Promise<void> {
+  const from = flowTriggerPhone(scope);
+  if (!from.startsWith("+")) return;
+  try {
+    await insertInboundIntentNotice({
+      client: supabase,
+      businessId: run.business_id,
+      phoneE164: from,
+      contactName: null,
+      quote: text,
+      summary: needsReviewOwnerAlert({ name: from, quote: text }),
+      intent: "needs_review",
+      sourceId: run.id
+    });
+  } catch (err) {
+    console.error("flow platform intent notice failed", err);
+  }
+}
+
+/** The classify subject: the step's own text, else the newest inbound text. */
+function flowClassifySubjectText(scope: Scope, actionText: unknown): string {
+  if (typeof actionText === "string" && actionText.trim()) return actionText;
+  return typeof scope.trigger.newestText === "string" ? scope.trigger.newestText : "";
+}
+
+/**
  * classify step: decide which of the author's categories the message means,
  * writing the winner into vars[saveAs] so a branch can fork on it. Sentinel
  * inputs were pre-resolved by the planner (no model call); a missing API key
@@ -9524,11 +9664,19 @@ async function classifyStep(
   if (action.resolved !== undefined) {
     const gated = await classifyChoiceAfterRetiredBoxGate(supabase, scope, action, action.resolved);
     scope.vars[action.saveAs] = gated;
+    const platformIntent = await recordFlowPlatformIntent(
+      supabase,
+      run,
+      scope,
+      flowClassifySubjectText(scope, action.text)
+    );
+    scope.vars["__intent"] = platformIntent;
     return {
       kind: "ok",
       result: {
         [action.saveAs]: gated,
         pre_resolved: true,
+        __intent: platformIntent,
         ...(gated !== action.resolved ? { retired_box_gate: true } : {})
       }
     };
@@ -9571,7 +9719,14 @@ async function classifyStep(
   const parsed = text === null ? CLASSIFY_UNCLEAR : parseClassifyChoice(text, action.categories);
   const choice = choiceAfterOutreachReplyGuard(parsed, action.categories, action.text);
   scope.vars[action.saveAs] = choice;
-  return { kind: "ok", result: { [action.saveAs]: choice } };
+  const platformIntent = await recordFlowPlatformIntent(
+    supabase,
+    run,
+    scope,
+    flowClassifySubjectText(scope, action.text)
+  );
+  scope.vars["__intent"] = platformIntent;
+  return { kind: "ok", result: { [action.saveAs]: choice, __intent: platformIntent } };
 }
 
 /** Max bytes for a generate_image edit source (matches the coworker tools). */
@@ -10608,6 +10763,55 @@ async function emailUntextableLead(
   }
 }
 
+/**
+ * Booking-claim guard for flow send_sms (NCPO brief, Brian Dec 4 audit
+ * pt1418u, test 12): the single availability-confirmation check, shared
+ * with the SMS worker, MCP send_sms, and the scheduled sweep. A text that
+ * states a booked time ("I have you down for", "you're all set") needs a
+ * live booking for that contact and time; with none it comes back as the
+ * neutral handoff and the team is alerted, and the route logs
+ * sms_booking_claim_unbacked with path "flow". Lead-facing only. A text
+ * that states no booking never calls the route.
+ */
+async function guardFlowBookingClaim(args: {
+  businessId: string;
+  body: string;
+  customerText: string;
+  customerPhone?: string | null;
+  timezone?: string | null;
+  runId: string;
+}): Promise<string> {
+  const base = (
+    Deno.env.get("AIFLOW_PLATFORM_URL") ??
+    Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+    ""
+  )
+    .trim()
+    .replace(/\/$/, "");
+  try {
+    const guarded = await guardBookingClaimText({
+      businessId: args.businessId,
+      body: args.body,
+      customerText: args.customerText,
+      ...(args.customerPhone ? { customerPhone: args.customerPhone } : {}),
+      timezone: args.timezone ?? null,
+      platformBaseUrl: base,
+      bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
+      path: "flow"
+    });
+    if (guarded.rewritten) {
+      console.warn("ai-flow send_sms booking claim rewritten", {
+        run_id: args.runId,
+        reason: guarded.reason
+      });
+    }
+    return guarded.body;
+  } catch (err) {
+    console.error("ai-flow send_sms booking claim guard failed", err);
+    return args.body;
+  }
+}
+
 async function sendSmsStep(
   supabase: Supabase,
   run: RunRow,
@@ -11166,6 +11370,25 @@ async function sendSmsStep(
     }
   }
 
+  // Booking confirmations only after a confirmed booking (NCPO brief,
+  // Brian Dec 4 audit pt1418u, test 12): a lead-facing text stating a
+  // booked time is checked against live bookings for this contact and
+  // time, and rewritten to neutral wording with a team alert when no
+  // booking backs it. Runs before the reserve so the metered units match
+  // the body that actually goes out. Teammate texts are internal and
+  // skip the check.
+  if (!internalAgentSend) {
+    outboundSource = await guardFlowBookingClaim({
+      businessId: run.business_id,
+      body: outboundSource,
+      customerText:
+        typeof scope.trigger.newestText === "string" ? scope.trigger.newestText : "",
+      customerPhone: toE164,
+      timezone: action.quiet?.timezone ?? null,
+      runId: run.id
+    });
+  }
+
   // Billable units for this send, computed on the prepared body BEFORE link
   // shortening (the reserve deliberately precedes link minting, and
   // shortening only ever shrinks the body, so this is a tight upper bound
@@ -11526,7 +11749,25 @@ async function sendGroupSmsStep(
     neverShortenDomains: groupSmsShortening.neverShortenDomains
   });
 
-  const text = prepareSmsBody(groupShortened.text);
+  let text = prepareSmsBody(groupShortened.text);
+
+  // Group replies are lead-facing too: same booking-claim check as the
+  // 1:1 path. The lead is the inbound thread's sender; only their number
+  // is used for the booking lookup, a teammate's number would rewrite a
+  // backed booking.
+  const groupLeadPhone =
+    typeof scope.trigger.from === "string" && recipients.includes(scope.trigger.from)
+      ? scope.trigger.from
+      : null;
+  text = await guardFlowBookingClaim({
+    businessId: run.business_id,
+    body: text,
+    customerText:
+      typeof scope.trigger.newestText === "string" ? scope.trigger.newestText : "",
+    ...(groupLeadPhone ? { customerPhone: groupLeadPhone } : {}),
+    timezone: action.quiet?.timezone ?? null,
+    runId: run.id
+  });
 
   const release = async () => {
     const { error } = await supabase.rpc("release_sms_outbound_slot", {

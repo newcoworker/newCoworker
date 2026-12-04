@@ -34,7 +34,11 @@ const bodySchema = z.object({
   // Who the reply goes to. The box chat worker passes "owner" for
   // dashboard owner-chat jobs: owner chat never fires the "lead accepted
   // a time" alert, and a pasted staff schedule never runs the check.
-  audience: z.enum(["lead", "owner"]).nullish()
+  audience: z.enum(["lead", "owner"]).nullish(),
+  // Send surface that produced the reply ("worker", "flow", "mcp",
+  // "scheduled_sms", ...). Recorded on the sms_booking_claim_unbacked
+  // telemetry line when an asserted booking has no live booking behind it.
+  path: z.enum(["worker", "flow", "mcp", "scheduled_sms", "dashboard", "webchat", "messenger"]).nullish()
 });
 
 export async function POST(request: Request): Promise<Response> {
@@ -51,7 +55,8 @@ export async function POST(request: Request): Promise<Response> {
       ...(body.customerPhone ? { customerPhone: body.customerPhone } : {}),
       ...(body.customerEmail ? { customerEmail: body.customerEmail } : {}),
       ...(body.currentTurnText ? { currentTurnText: body.currentTurnText } : {}),
-      ...(body.audience ? { audience: body.audience } : {})
+      ...(body.audience ? { audience: body.audience } : {}),
+      ...(body.path ? { path: body.path } : {})
     });
     return successResponse(result);
   } catch (err) {

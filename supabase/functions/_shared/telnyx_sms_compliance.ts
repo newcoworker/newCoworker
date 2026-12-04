@@ -59,11 +59,13 @@ export function rcsInboundAgentId(payload: Record<string, unknown>): string | nu
   return null;
 }
 
-/** Single-word STOP variants (case-insensitive). */
+/** Single-word STOP variants (case-insensitive). Trailing punctuation and
+ * emoji are dropped first: "Stop.", "Stop!" and "STOP 🛑" are the same
+ * keyword as "STOP" (Hannah Fagerstrom, Nov 27 2026: "Stop. " missed the
+ * exact match and was never opted out). */
 export function isStopKeyword(normalizedUpper: string): boolean {
-  return /^(STOP|STOPALL|UNSUBSCRIBE|CANCEL|END|QUIT|ALTO|BAJA|BAJAR|SALIR)$/.test(
-    normalizedUpper.trim()
-  );
+  const cleaned = normalizedUpper.trim().replace(/[^\p{L}\p{N}]+$/u, "");
+  return /^(STOP|STOPALL|UNSUBSCRIBE|CANCEL|END|QUIT|ALTO|BAJA|BAJAR|SALIR)$/.test(cleaned);
 }
 
 export function isHelpKeyword(normalizedUpper: string): boolean {
