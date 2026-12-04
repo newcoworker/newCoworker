@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/Input";
 import {
   MISSED_CALLBACK_DEFAULT_WINDOW_HOURS,
   MISSED_CALLBACK_MAX_WINDOW_HOURS
-} from "@/lib/missed-callback/reminders";
+} from "@/lib/missed-callback/constants";
 
 type Props = {
   businessId: string;

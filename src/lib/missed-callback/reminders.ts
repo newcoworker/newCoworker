@@ -45,19 +45,16 @@ import {
 } from "@/lib/notifications/dispatch";
 import { formatTodoDueAt } from "@/lib/todos/core";
 import { logger } from "@/lib/logger";
+import {
+  AGREED_CALLBACK_MARKER,
+  MISSED_CALLBACK_CALL_FOUND_MARKER,
+  MISSED_CALLBACK_DEFAULT_WINDOW_HOURS,
+  MISSED_CALLBACK_MAX_WINDOW_HOURS,
+  MISSED_CALLBACK_REMINDED_MARKER
+} from "./constants";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
-/** Default window (hours) after an unparseable agreement. */
-export const MISSED_CALLBACK_DEFAULT_WINDOW_HOURS = 24;
-/** Longest configurable window: one week. */
-export const MISSED_CALLBACK_MAX_WINDOW_HOURS = 168;
-/** Marker on an agreed-callback to-do: the AI promised a callback. */
-export const AGREED_CALLBACK_MARKER = "[agreed-callback]";
-/** Marker the sweep appends when the reminder goes out. */
-export const MISSED_CALLBACK_REMINDED_MARKER = "[missed-callback-reminded]";
-/** Marker the sweep appends when a platform call to the contact is found. */
-export const MISSED_CALLBACK_CALL_FOUND_MARKER = "[missed-callback-call-found]";
 /** Prefix both sweep markers share, so one filter excludes both. */
 const MISSED_CALLBACK_MARKER_PREFIX = "[missed-callback-";
 

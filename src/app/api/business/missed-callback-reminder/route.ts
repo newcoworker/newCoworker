@@ -17,7 +17,7 @@ import { setMissedCallbackReminder } from "@/lib/db/businesses";
 import {
   MISSED_CALLBACK_DEFAULT_WINDOW_HOURS,
   MISSED_CALLBACK_MAX_WINDOW_HOURS
-} from "@/lib/missed-callback/reminders";
+} from "@/lib/missed-callback/constants";
 import { recordSystemLog } from "@/lib/db/system-logs";
 
 const bodySchema = z.object({
