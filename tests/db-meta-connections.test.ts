@@ -986,6 +986,7 @@ describe("default service client", () => {
     expect(await getActiveMetaConnectionByPageId("page-9")).toBeNull();
     expect(await getMetaConnectionByPageId("page-9")).toBeNull();
     expect(await getActiveMetaConnectionByInstagramId("ig-9")).toBeNull();
+    expect(await getMetaConnectionByInstagramId("ig-9")).toBeNull();
     expect(await getMetaPageClaim("page-9")).toBeNull();
     await savePendingMetaConnection({ businessId: BIZ, userToken: "t", accountName: null });
     await activateMetaConnection({
@@ -1012,7 +1013,7 @@ describe("default service client", () => {
     await setMetaTokenInvalidById("mc-1", false);
     await setMetaConnectionLabel(BIZ, null);
     await setMetaConnectionLabelById("mc-1", null);
-    expect(defaultClientSpy).toHaveBeenCalledTimes(26);
+    expect(defaultClientSpy).toHaveBeenCalledTimes(27);
   });
 });
 
