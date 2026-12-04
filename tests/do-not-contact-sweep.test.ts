@@ -6,11 +6,16 @@ const PHONE = "+13025659889";
 
 type DbResult = { data: unknown; error: { message: string } | null };
 
+type Call = { table: string; op: string; payload?: unknown };
+
 function client(results: DbResult[]) {
   let i = 0;
+  const calls: Call[] = [];
   return {
-    from() {
+    calls,
+    from(table: string) {
       let op = "select";
+      let payload: unknown;
       const b: Record<string, unknown> = {};
       const self = () => b;
       b.select = self;
@@ -20,12 +25,21 @@ function client(results: DbResult[]) {
       b.gte = self;
       b.order = self;
       b.limit = self;
-      b.update = () => {
+      b.in = self;
+      b.or = self;
+      b.update = (value: unknown) => {
         op = "update";
+        payload = value;
+        return b;
+      };
+      b.insert = (value: unknown) => {
+        op = "insert";
+        payload = value;
         return b;
       };
       b.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) => {
         const result = results[i++] ?? { data: null, error: { message: `unscripted ${op}` } };
+        calls.push({ table, op, payload });
         return Promise.resolve(result).then(resolve, reject);
       };
       return b;
@@ -52,6 +66,46 @@ function row(over: Record<string, unknown> = {}) {
     dnc_attempts: 0,
     ...over
   };
+}
+
+/** Results consumed by applyDoNotContact for a new contact with no runs. */
+function applyResults(): DbResult[] {
+  return [
+    ok([]), // findContact: no existing contact
+    ok([{ id: "c-new" }]), // contacts insert: flag written
+    ok([]), // cancelRuns: no pending runs
+    ok([]), // cancelScheduled: nothing queued
+    ok([]), // unsubscribeProspects by contact
+    ok([]) // unsubscribeProspects by phone
+  ];
+}
+
+/** A scripted client for one call whose turns hit the deterministic path. */
+function spokenOptOutDb(turns: unknown[]) {
+  return client([
+    ok([row()]),
+    ok([{ id: "call-1" }]),
+    ok(turns),
+    ...applyResults(),
+    ok([]) // stamp dnc_checked_at
+  ]);
+}
+
+/** True when the sweep stamped the transcript as checked. */
+function wasStamped(db: ReturnType<typeof client>): boolean {
+  return db.calls.some(
+    (c) =>
+      c.table === "voice_call_transcripts" &&
+      c.op === "update" &&
+      typeof c.payload === "object" &&
+      c.payload !== null &&
+      "dnc_checked_at" in (c.payload as Record<string, unknown>)
+  );
+}
+
+function flagInsert(db: ReturnType<typeof client>): Record<string, unknown> | undefined {
+  const found = db.calls.find((c) => c.table === "contacts" && c.op === "insert");
+  return found?.payload as Record<string, unknown> | undefined;
 }
 
 afterEach(() => {
@@ -114,7 +168,7 @@ describe("processDoNotContactSweep", () => {
       client([
         ok([row()]),
         ok([{ id: "call-1" }]),
-        ok([{ role: "assistant", text: "  " }, { role: "caller", text: 5 }]),
+        ok([{ role: "assistant", content: "  " }, { role: "caller", content: 5 }]),
         ok([])
       ]),
       base
@@ -164,10 +218,10 @@ describe("processDoNotContactSweep", () => {
       client([
         ok([row(), row({ id: "call-2" })]),
         ok([{ id: "call-1" }]),
-        ok([{ role: "caller", text: "Please stop calling me" }, { role: "assistant", text: "Sorry" }]),
+        ok([{ role: "caller", content: "I have a question about the listing" }, { role: "assistant", content: "Sorry" }]),
         ok([]),
         ok([{ id: "call-2" }]),
-        ok([{ role: "caller", text: "call me later" }]),
+        ok([{ role: "caller", content: "call me later" }]),
         ok([])
       ]),
       {
@@ -185,7 +239,7 @@ describe("processDoNotContactSweep", () => {
     expect(result).toMatchObject({ dispatched: 1, flagged: 1, deferred: 1 });
     const init = fetchFn.mock.calls[0]?.[1];
     const body = JSON.parse(String(init?.body));
-    expect(body.text).toContain("Caller: Please stop calling me");
+    expect(body.text).toContain("Caller: I have a question about the listing");
     expect(String(fetchFn.mock.calls[0]?.[0])).toBe("https://app.example/api/internal/do-not-contact");
   });
 
@@ -198,7 +252,7 @@ describe("processDoNotContactSweep", () => {
       client([
         ok([row()]),
         ok([{ id: "call-1" }]),
-        ok([{ role: "caller", text: "call me later" }]),
+        ok([{ role: "caller", content: "call me later" }]),
         ok([])
       ]),
       { ...base, fetchFn: clear as unknown as typeof fetch }
@@ -213,7 +267,7 @@ describe("processDoNotContactSweep", () => {
       client([
         ok([row()]),
         ok([{ id: "call-1" }]),
-        ok([{ role: "caller", text: "hello" }])
+        ok([{ role: "caller", content: "hello" }])
       ]),
       { ...base, fetchFn: retry as unknown as typeof fetch }
     );
@@ -227,7 +281,7 @@ describe("processDoNotContactSweep", () => {
       client([
         ok([row({ dnc_attempts: 2 })]),
         ok([{ id: "call-1" }]),
-        ok([{ role: "caller", text: "hello" }]),
+        ok([{ role: "caller", content: "hello" }]),
         ok([])
       ]),
       { ...base, fetchFn: weird as unknown as typeof fetch }
@@ -242,7 +296,7 @@ describe("processDoNotContactSweep", () => {
       client([
         ok([row()]),
         ok([{ id: "call-1" }]),
-        ok([{ role: "caller", text: "stop" }])
+        ok([{ role: "caller", content: "stop" }])
       ]),
       { ...base, fetchFn: flaggedRetry as unknown as typeof fetch }
     );
@@ -256,7 +310,7 @@ describe("processDoNotContactSweep", () => {
       client([
         ok([row()]),
         ok([{ id: "call-1" }]),
-        ok([{ role: "caller", text: "hello" }])
+        ok([{ role: "caller", content: "hello" }])
       ]),
       { ...base, fetchFn: noData as unknown as typeof fetch }
     );
@@ -270,7 +324,7 @@ describe("processDoNotContactSweep", () => {
       client([
         ok([row()]),
         ok([{ id: "call-1" }]),
-        ok([{ role: "caller", text: "stop" }])
+        ok([{ role: "caller", content: "stop" }])
       ]),
       { ...base, fetchFn: http as unknown as typeof fetch }
     );
@@ -281,7 +335,7 @@ describe("processDoNotContactSweep", () => {
       client([
         ok([row({ dnc_attempts: 2 })]),
         ok([{ id: "call-1" }]),
-        ok([{ role: "caller", text: "stop" }]),
+        ok([{ role: "caller", content: "stop" }]),
         ok([])
       ]),
       { ...base, fetchFn: httpDone as unknown as typeof fetch }
@@ -295,7 +349,7 @@ describe("processDoNotContactSweep", () => {
       client([
         ok([row()]),
         ok([{ id: "call-1" }]),
-        ok([{ role: "caller", text: "stop" }])
+        ok([{ role: "caller", content: "stop" }])
       ]),
       { ...base, fetchFn: boom as unknown as typeof fetch }
     );
@@ -308,11 +362,162 @@ describe("processDoNotContactSweep", () => {
       client([
         ok([row({ dnc_attempts: 2 })]),
         ok([{ id: "call-1" }]),
-        ok([{ role: "caller", text: "stop" }]),
+        ok([{ role: "caller", content: "stop" }]),
         ok([])
       ]),
       { ...base, fetchFn: stringBoom as unknown as typeof fetch }
     );
     expect(stringThrown).toMatchObject({ failed: 1 });
+  });
+
+  it("flags a spoken already sold plus cancel directly and never dispatches it", async () => {
+    const fetchFn = vi.fn<typeof fetch>(async () =>
+      Response.json({ ok: true, data: { terminal: true, flagged: false } })
+    );
+    // Barry, Dec 2 10:06 AM. The caller sold the house and asks to cancel.
+    // The assistant offering to remove him must not be what triggers the flag.
+    const db = spokenOptOutDb([
+      { role: "caller", content: "I didn't already sold it. Cancel, please." },
+      {
+        role: "assistant",
+        content: "I'll record that you've sold it and remove you from our contact list."
+      }
+    ]);
+    const result = await processDoNotContactSweep(db, {
+      ...base,
+      fetchFn: fetchFn as unknown as typeof fetch
+    });
+    expect(result).toMatchObject({ dispatched: 0, flagged: 1, clear: 0, failed: 0 });
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(flagInsert(db)).toMatchObject({
+      do_not_contact: true,
+      do_not_contact_source: "voice_call",
+      do_not_contact_source_id: "call-1"
+    });
+    expect(String(flagInsert(db)?.do_not_contact_quote)).toContain("Cancel, please.");
+    expect(wasStamped(db)).toBe(true);
+  });
+
+  it("flags the repeated take me off your list call directly", async () => {
+    const fetchFn = vi.fn<typeof fetch>(async () =>
+      Response.json({ ok: true, data: { terminal: true, flagged: false } })
+    );
+    // Barry, Dec 3 12:43 PM.
+    const db = spokenOptOutDb([
+      {
+        role: "caller",
+        content: "Please take me off your list. Please take me off your list. Stop calling."
+      }
+    ]);
+    const result = await processDoNotContactSweep(db, {
+      ...base,
+      fetchFn: fetchFn as unknown as typeof fetch
+    });
+    expect(result).toMatchObject({ dispatched: 0, flagged: 1, clear: 0, failed: 0 });
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(flagInsert(db)).toMatchObject({
+      do_not_contact: true,
+      do_not_contact_source: "voice_call"
+    });
+    expect(String(flagInsert(db)?.do_not_contact_quote)).toContain("take me off your list");
+    expect(wasStamped(db)).toBe(true);
+  });
+
+  it("flags remove me from your list directly", async () => {
+    const fetchFn = vi.fn<typeof fetch>(async () =>
+      Response.json({ ok: true, data: { terminal: true, flagged: false } })
+    );
+    const db = spokenOptOutDb([
+      { role: "assistant", content: "Hi, this is Amy's office calling about the listing." },
+      { role: "caller", content: "Please remove me from your list." }
+    ]);
+    const result = await processDoNotContactSweep(db, {
+      ...base,
+      fetchFn: fetchFn as unknown as typeof fetch
+    });
+    expect(result).toMatchObject({ dispatched: 0, flagged: 1, clear: 0, failed: 0 });
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(flagInsert(db)).toMatchObject({
+      do_not_contact: true,
+      do_not_contact_source: "voice_call"
+    });
+    expect(String(flagInsert(db)?.do_not_contact_quote)).toContain("remove me from your list");
+    expect(wasStamped(db)).toBe(true);
+  });
+
+  it("still dispatches a call with no spoken opt-out", async () => {
+    const fetchFn = vi.fn(async () =>
+      Response.json({ ok: true, data: { terminal: true, flagged: false } })
+    );
+    const result = await processDoNotContactSweep(
+      client([
+        ok([row()]),
+        ok([{ id: "call-1" }]),
+        ok([
+          { role: "caller", content: "call me later" },
+          { role: "caller", content: "I'm busy right now" }
+        ]),
+        ok([])
+      ]),
+      { ...base, fetchFn: fetchFn as unknown as typeof fetch }
+    );
+    expect(result).toMatchObject({ dispatched: 1, clear: 1, flagged: 0 });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not flag an opt-out the assistant offered but the caller never said", async () => {
+    const fetchFn = vi.fn(async () =>
+      Response.json({ ok: true, data: { terminal: true, flagged: false } })
+    );
+    const result = await processDoNotContactSweep(
+      client([
+        ok([row()]),
+        ok([{ id: "call-1" }]),
+        ok([
+          { role: "assistant", content: "I'll remove you from our contact list." },
+          { role: "caller", content: "Thanks, that helps." }
+        ]),
+        ok([])
+      ]),
+      { ...base, fetchFn: fetchFn as unknown as typeof fetch }
+    );
+    expect(result).toMatchObject({ dispatched: 1, clear: 1, flagged: 0 });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("counts a failed local apply as failed and retries next sweep", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchFn = vi.fn<typeof fetch>(async () =>
+      Response.json({ ok: true, data: { terminal: true, flagged: false } })
+    );
+    const retryDb = client([
+      ok([row()]),
+      ok([{ id: "call-1" }]),
+      ok([{ role: "caller", content: "Please stop calling me" }]),
+      ok([]),
+      bad("flag write")
+    ]);
+    const retry = await processDoNotContactSweep(retryDb, {
+      ...base,
+      fetchFn: fetchFn as unknown as typeof fetch
+    });
+    expect(retry).toMatchObject({ failed: 1, flagged: 0, dispatched: 0 });
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(wasStamped(retryDb)).toBe(false);
+
+    const giveUpDb = client([
+      ok([row({ dnc_attempts: 2 })]),
+      ok([{ id: "call-1" }]),
+      ok([{ role: "caller", content: "Please stop calling me" }]),
+      ok([]),
+      bad("flag write"),
+      ok([])
+    ]);
+    const giveUp = await processDoNotContactSweep(giveUpDb, {
+      ...base,
+      fetchFn: fetchFn as unknown as typeof fetch
+    });
+    expect(giveUp).toMatchObject({ failed: 1, flagged: 0 });
+    expect(wasStamped(giveUpDb)).toBe(true);
   });
 });

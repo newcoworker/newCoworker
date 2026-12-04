@@ -14,6 +14,7 @@ import {
   isContactDoNotContact,
   isDialableE164,
   matchesExplicitStopRequest,
+  matchSpokenOptOut,
   parseDoNotContactDecision,
   postDoNotContactReview,
   postDoNotContactReviewWithRetry,
@@ -921,6 +922,60 @@ describe("matchesExplicitStopRequest", () => {
     expect(matchesExplicitStopRequest("I'm busy right now")).toBe(false);
     expect(matchesExplicitStopRequest("")).toBe(false);
     expect(matchesExplicitStopRequest("   ")).toBe(false);
+  });
+});
+
+describe("matchSpokenOptOut", () => {
+  it("flags the explicit stop family on a call and quotes the caller line", () => {
+    expect(matchSpokenOptOut("Please take me off your list")).toEqual({
+      matched: true,
+      quote: "Please take me off your list"
+    });
+    expect(matchSpokenOptOut("Remove me from your list")).toEqual({
+      matched: true,
+      quote: "Remove me from your list"
+    });
+    expect(matchSpokenOptOut("Stop calling")).toEqual({
+      matched: true,
+      quote: "Stop calling"
+    });
+    expect(matchSpokenOptOut("Never call me again")).toEqual({
+      matched: true,
+      quote: "Never call me again"
+    });
+    expect(matchSpokenOptOut("Leave me alone")).toEqual({
+      matched: true,
+      quote: "Leave me alone"
+    });
+  });
+
+  it("flags already sold plus cancel, and quotes the cancel line", () => {
+    expect(matchSpokenOptOut("I didn't already sold it. Cancel, please.")).toEqual({
+      matched: true,
+      quote: "I didn't already sold it. Cancel, please."
+    });
+    expect(matchSpokenOptOut("Yeah, we already sold the house.\nOkay, cancel then.")).toEqual({
+      matched: true,
+      quote: "Okay, cancel then."
+    });
+  });
+
+  it("does not flag benign uses or half of the already sold combination", () => {
+    expect(matchSpokenOptOut("Stop by the office tomorrow")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("call me back")).toEqual({ matched: false, quote: "" });
+    expect(matchSpokenOptOut("Don't stop calling, I need the update")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("cancel the appointment")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("I already sold it")).toEqual({ matched: false, quote: "" });
+    expect(matchSpokenOptOut("")).toEqual({ matched: false, quote: "" });
   });
 });
 
