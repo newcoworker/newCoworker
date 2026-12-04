@@ -53,7 +53,7 @@ const seedOpts = {
   emailLookbackMinutes: 60
 };
 
-describe.skipIf(!existsSync(LIVE_FIXTURE), "HomeLight portal contact patch", () => {
+describe.skipIf(!existsSync(LIVE_FIXTURE))("HomeLight portal contact patch", () => {
   it("pings on arrival and reads Contact Details before each team offer", () => {
     const def = structuredClone(live);
     patchEmailPrimary(def);

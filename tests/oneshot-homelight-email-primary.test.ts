@@ -36,7 +36,7 @@ function find(def: { steps: unknown[] }, id: string): Record<string, unknown> | 
   return walk(def.steps);
 }
 
-describe.skipIf(!existsSync(LIVE_FIXTURE), "HomeLight email-primary patch", () => {
+describe.skipIf(!existsSync(LIVE_FIXTURE))("HomeLight email-primary patch", () => {
   it("reads the email before the portal and still offers an unconfirmed claim", () => {
     const def = structuredClone(live);
     const edits = patchDefinition(def);

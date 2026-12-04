@@ -93,7 +93,7 @@ function byId(def: Definition, id: string): Step {
   return step as Step;
 }
 
-describe.skipIf(!existsSync(LIVE_FIXTURE), "homelight-claim-calls-cell", () => {
+describe.skipIf(!existsSync(LIVE_FIXTURE))("homelight-claim-calls-cell", () => {
   it("patches the post-nocall snapshot into a valid definition", () => {
     const def = liveDefinition();
     patchClaimThenOffer(def);

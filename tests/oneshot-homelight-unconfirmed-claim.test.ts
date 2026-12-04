@@ -69,7 +69,7 @@ function byId(def: Definition, id: string): Step {
   return step;
 }
 
-describe.skipIf(!existsSync(LIVE_FIXTURE), "homelight-unconfirmed-claim", () => {
+describe.skipIf(!existsSync(LIVE_FIXTURE))("homelight-unconfirmed-claim", () => {
   it("patches the stacked live definition and stays valid at trunk 28", () => {
     const def = stacked();
     const edits = patchDefinition(def);

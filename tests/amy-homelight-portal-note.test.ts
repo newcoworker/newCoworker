@@ -376,7 +376,7 @@ describe("patchPortalNoteRow", () => {
     expect(patchPortalNoteRow(def)).toEqual([]);
   });
 
-  it.skipIf(!existsSync(LIVE_FIXTURE), "rewrites the 2026-09-13 live fixture without moving step ids", () => {
+  it.skipIf(!existsSync(LIVE_FIXTURE))("rewrites the 2026-09-13 live fixture without moving step ids", () => {
     const def = parseAiFlowDefinition(
       JSON.parse(readFileSync(LIVE_FIXTURE, "utf8"))
     );

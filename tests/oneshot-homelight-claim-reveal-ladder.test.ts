@@ -83,7 +83,7 @@ function conditionsOn(def: Definition, varName: string): string[] {
   return hits;
 }
 
-describe.skipIf(!existsSync(LIVE_FIXTURE), "homelight-claim-reveal-ladder", () => {
+describe.skipIf(!existsSync(LIVE_FIXTURE))("homelight-claim-reveal-ladder", () => {
   it("replaces the three late ladders with one branch before the agent-report wait", () => {
     const before = liveDefinition();
     const beforeIds = (before.steps ?? []).map((s) => s.id);

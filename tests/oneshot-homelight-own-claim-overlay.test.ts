@@ -62,7 +62,7 @@ function byId(def: Definition, id: string): Step {
   return step;
 }
 
-describe.skipIf(!existsSync(LIVE_FIXTURE), "homelight-own-claim-overlay", () => {
+describe.skipIf(!existsSync(LIVE_FIXTURE))("homelight-own-claim-overlay", () => {
   it("patches the stacked live definition and stays valid at trunk 28", () => {
     const def = liveDefinition();
     patchClaimThenOffer(def);

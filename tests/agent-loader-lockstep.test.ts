@@ -116,7 +116,7 @@ describe("agent loader lockstep", () => {
   // .nc-private and reached through the .cursor/memory symlink. CI checks
   // out the public repo without the private submodule, so the symlink
   // dangles and the file is absent; skip this assertion there.
-  it.skipIf(!existsSync(MEMORY_MD), "root CLAUDE.md is only @ imports of always-on rules plus MEMORY.md", () => {
+  it.skipIf(!existsSync(MEMORY_MD))("root CLAUDE.md is only @ imports of always-on rules plus MEMORY.md", () => {
     const lines = importLines(readFileSync(CLAUDE_MD, "utf8"));
     expect(lines.length).toBeGreaterThan(0);
     for (const ln of lines) {

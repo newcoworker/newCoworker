@@ -65,7 +65,7 @@ function byId(def: Definition, id: string): Step {
   return step;
 }
 
-describe.skipIf(!existsSync(LIVE_FIXTURE), "homelight-claim-again-missing", () => {
+describe.skipIf(!existsSync(LIVE_FIXTURE))("homelight-claim-again-missing", () => {
   it("patches the stacked live definition and stays valid at trunk 28", () => {
     const def = stacked();
     const edits = patchDefinition(def);
