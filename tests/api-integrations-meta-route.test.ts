@@ -767,6 +767,48 @@ describe("GET /api/integrations/meta", () => {
     expect(res.status).toBe(400);
     expect(getPublicMetaConnectionById).not.toHaveBeenCalled();
   });
+
+  it("never lists managed Pages on a GET without connectionId, even with a pending first row", async () => {
+    // The mount refresh has no connectionId, so it must never wait on
+    // Facebook: each pending row loads its own Page options with its id.
+    vi.mocked(getPublicMetaConnection).mockResolvedValue({
+      ...CONNECTED,
+      status: "pending"
+    } as never);
+    vi.mocked(getMetaConnection).mockResolvedValue({ userToken: "user-tok" } as never);
+    vi.mocked(listManagedPages).mockResolvedValue([
+      { id: "page-9", name: "Page Nine" }
+    ] as never);
+    const res = await get(`?businessId=${BIZ}`);
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      data: { connection: { status: string }; connections: unknown[]; pages: unknown[] };
+    };
+    expect(json.data.connection.status).toBe("pending");
+    expect(json.data.connections).toHaveLength(1);
+    expect(json.data.pages).toEqual([]);
+    expect(listManagedPages).not.toHaveBeenCalled();
+  });
+
+  it("still lists managed Pages for a pending row when connectionId is given", async () => {
+    vi.mocked(getPublicMetaConnectionById).mockResolvedValue({
+      ...NAMED,
+      status: "pending"
+    } as never);
+    vi.mocked(getMetaConnectionById).mockResolvedValue({
+      ...NAMED,
+      status: "pending",
+      userToken: "user-tok"
+    } as never);
+    vi.mocked(listManagedPages).mockResolvedValue([
+      { id: "page-9", name: "Page Nine" }
+    ] as never);
+    const res = await get(`?businessId=${BIZ}&connectionId=${CONN}`);
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { data: { pages: Array<{ id: string }> } };
+    expect(json.data.pages).toEqual([{ id: "page-9", name: "Page Nine" }]);
+    expect(listManagedPages).toHaveBeenCalledWith("user-tok");
+  });
 });
 
 describe("DELETE /api/integrations/meta with connectionId", () => {

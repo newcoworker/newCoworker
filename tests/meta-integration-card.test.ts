@@ -60,10 +60,42 @@ function row(overrides: Partial<FixtureRow> & { id: string }): FixtureRow {
   };
 }
 
-type FetchCall = { url: string; method: string; body: Record<string, unknown> | null };
+type FetchCall = {
+  url: string;
+  method: string;
+  body: Record<string, unknown> | null;
+  headers: unknown;
+};
 
 let rows: FixtureRow[] = [];
 let calls: FetchCall[] = [];
+/** When set, the connect GET for this connection id answers with the cap refusal. */
+let connectErrorFor: string | null = null;
+/** When set, the mount list GET waits until the gate is released. */
+let mountGetGate: { promise: Promise<void>; release: () => void } | null = null;
+
+/** Hold the next mount list GET until the returned release is called. */
+function deferMountGet(): () => void {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  mountGetGate = { promise, release };
+  return () => {
+    mountGetGate = null;
+    release();
+  };
+}
+
+/** Stub window.location.assign so a navigation is observable, not performed. */
+let originalAssign: typeof window.location.assign | null = null;
+
+function stubLocationAssign(): ReturnType<typeof vi.fn> {
+  const assignSpy = vi.fn();
+  originalAssign = window.location.assign;
+  window.location.assign = assignSpy as typeof window.location.assign;
+  return assignSpy;
+}
 
 function jsonOk(payload: unknown, status = 200): Response {
   return {
@@ -79,7 +111,26 @@ function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
   const body = init?.body
     ? (JSON.parse(init.body as string) as Record<string, unknown>)
     : null;
-  calls.push({ url: input, method, body });
+  calls.push({ url: input, method, body, headers: init?.headers ?? null });
+  if (url.pathname === "/api/integrations/meta/connect") {
+    const connectionId = url.searchParams.get("connectionId");
+    if (connectionId && connectErrorFor === connectionId) {
+      return Promise.resolve(
+        jsonOk(
+          {
+            error: {
+              message:
+                "Unpausing this Page would exceed this business's Facebook Page limit."
+            }
+          },
+          400
+        )
+      );
+    }
+    return Promise.resolve(
+      jsonOk({ data: { loginUrl: "https://www.facebook.com/dialog/oauth?state=test" } })
+    );
+  }
   if (url.pathname === "/api/integrations/meta") {
     if (method === "GET") {
       const connectionId = url.searchParams.get("connectionId");
@@ -90,6 +141,21 @@ function fakeFetch(input: string, init?: RequestInit): Promise<Response> {
         connection?.status === "pending" && connectionId
           ? [{ id: "page-9", name: "Page Nine" }]
           : [];
+      // A held mount GET answers with the rows as they were when it was
+      // sent, the stale snapshot a real slow response would carry.
+      if (!connectionId && mountGetGate) {
+        const snapshot = rows.map((r) => ({ ...r }));
+        const gate = mountGetGate;
+        return gate.promise.then(() =>
+          jsonOk({
+            data: {
+              connection: snapshot[0] ?? null,
+              connections: snapshot,
+              pages: []
+            }
+          })
+        );
+      }
       return Promise.resolve(
         jsonOk({ data: { connection, connections: rows, pages } })
       );
@@ -132,12 +198,18 @@ let root: Root | null = null;
 beforeEach(() => {
   rows = [];
   calls = [];
+  connectErrorFor = null;
+  mountGetGate = null;
   vi.stubGlobal("fetch", vi.fn(fakeFetch));
 });
 
 afterEach(async () => {
   if (root) await unmount(root);
   root = null;
+  if (originalAssign) {
+    window.location.assign = originalAssign;
+    originalAssign = null;
+  }
   vi.unstubAllGlobals();
 });
 
@@ -225,9 +297,19 @@ describe("MetaIntegrationCard multi-Page list", () => {
     );
     const second = rowEl("row-2");
 
-    const reconnect = second.querySelector("a[href*=\"connectionId=row-2\"]");
-    expect(reconnect?.getAttribute("href")).toBe(
+    const assign = stubLocationAssign();
+    await click(buttonIn(second, "Reconnect / change Page"));
+    const connectCall = calls.find((c) =>
+      c.url.includes("/api/integrations/meta/connect")
+    );
+    expect(connectCall?.url).toBe(
       `/api/integrations/meta/connect?businessId=${BIZ}&connectionId=row-2`
+    );
+    expect(
+      (connectCall?.headers as Record<string, string> | undefined)?.Accept
+    ).toBe("application/json");
+    expect(assign).toHaveBeenCalledWith(
+      "https://www.facebook.com/dialog/oauth?state=test"
     );
 
     const dmSwitch = second.querySelector('[role="switch"]');
@@ -310,6 +392,91 @@ describe("MetaIntegrationCard multi-Page list", () => {
     expect(document.body.textContent).toContain("paused because");
     expect(document.body.textContent).toContain("not removed");
     expect(document.body.textContent).toContain("Upgrade to Enterprise");
+  });
+
+  it("does not show downgrade copy when the only connected Page is paused", async () => {
+    // A manual pause on a single-Page plan is the owner's own pause, not a
+    // downgrade leftover: the row's own "Turn back on" is the way back.
+    for (const tier of ["starter", "standard"]) {
+      await renderCard(
+        [row({ id: "row-1", page_name: "Page One", is_active: false })],
+        tier
+      );
+      expect(document.body.textContent).not.toContain("paused because");
+      expect(rowEl("row-1").textContent).toContain("Turn back on");
+      if (root) await unmount(root);
+      root = null;
+    }
+  });
+
+  it("labels one active Page plus a pending add as Connected, not 2 Pages connected", async () => {
+    await renderCard(
+      [
+        row({ id: "row-1", page_name: "Page One" }),
+        row({
+          id: "row-2",
+          status: "pending",
+          page_id: null,
+          page_name: null,
+          has_page_token: false
+        })
+      ],
+      "enterprise"
+    );
+    expect(document.body.textContent).toContain("Connected");
+    expect(document.body.textContent).not.toContain("2 Pages connected");
+  });
+
+  it("keeps a pause that finishes before the mount list returns", async () => {
+    const release = deferMountGet();
+    await renderCard(
+      [
+        row({ id: "row-1", page_name: "Page One" }),
+        row({ id: "row-2", page_name: "Page Two" })
+      ],
+      "enterprise"
+    );
+    await click(buttonIn(rowEl("row-1"), "Pause"));
+    expect(rowEl("row-1").textContent).toContain("Paused");
+    release();
+    await settle();
+    expect(rowEl("row-1").textContent).toContain("Paused");
+    expect(rowEl("row-2").textContent).not.toContain("Paused");
+  });
+
+  it("keeps a disconnect that finishes before the mount list returns", async () => {
+    const release = deferMountGet();
+    await renderCard(
+      [
+        row({ id: "row-1", page_name: "Page One" }),
+        row({ id: "row-2", page_name: "Page Two" })
+      ],
+      "enterprise"
+    );
+    await click(buttonIn(rowEl("row-2"), "Disconnect"));
+    expect(document.querySelector('[data-testid="meta-connection-row-2"]')).toBeNull();
+    release();
+    await settle();
+    expect(document.querySelector('[data-testid="meta-connection-row-2"]')).toBeNull();
+    expect(document.querySelector('[data-testid="meta-connection-row-1"]')).not.toBeNull();
+  });
+
+  it("Reconnect of a paused extra on a full plan stays on the card and shows the refusal", async () => {
+    connectErrorFor = "row-2";
+    const assign = stubLocationAssign();
+    await renderCard(
+      [
+        row({ id: "row-1", page_name: "Page One" }),
+        row({ id: "row-2", page_name: "Page Two", is_active: false })
+      ],
+      "standard"
+    );
+    await click(buttonIn(rowEl("row-2"), "Reconnect / change Page"));
+    expect(assign).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain(
+      "exceed this business's Facebook Page limit"
+    );
+    expect(document.querySelector('[data-testid="meta-connection-row-2"]')).not.toBeNull();
   });
 
   it("keeps a single-Page business familiar: one row, same settings, no add-another on Starter", async () => {
