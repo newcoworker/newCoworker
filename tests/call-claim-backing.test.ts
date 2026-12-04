@@ -1,0 +1,443 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// Mock the residency reads so the evidence helper's vps-box arm is
+// coverable without a live box (same pattern as tests/contact-context.test.ts).
+vi.mock("../supabase/functions/_shared/residency", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../supabase/functions/_shared/residency")>();
+  return {
+    ...actual,
+    edgeIsVpsReadMode: vi.fn(),
+    edgeReadMovedRowsOrNull: vi.fn()
+  };
+});
+
+import {
+  edgeIsVpsReadMode,
+  edgeReadMovedRowsOrNull
+} from "../supabase/functions/_shared/residency";
+import { STOP_SUFFIX } from "../supabase/functions/_shared/ai_flows/compliance";
+import {
+  CALL_CLAIM_RECENT_MINUTES,
+  guardLeadOutboundSms,
+  hasCallClaimBacking,
+  smsBodyCallClaim
+} from "../supabase/functions/_shared/sms_outbound_guard";
+
+/**
+ * Call-claim guard (Joseph Fellenz, Amy Laidlaw, Dec 3 2026): after Joseph
+ * texted "No response?" the coworker told him Amy was stepping in right now
+ * to give him a call directly. No platform call to him was placed or
+ * scheduled at that time. A lead must never be told someone called, is
+ * calling, or will call unless a real call record, scheduled task, booking,
+ * or agreed-callback to-do backs it.
+ */
+
+const BIZ = "biz-call-claim";
+const LEAD = "+14802988069";
+const JOSEPH_LINE = "Amy is stepping in right now to give you a call directly.";
+
+type ReadResult = { data: unknown; error: { message: string } | null };
+
+function chain(result: ReadResult | "throw" | "throw-string") {
+  const settle = () => {
+    if (result === "throw") throw new Error("down");
+    if (result === "throw-string") throw "down";
+    return result;
+  };
+  const api: Record<string, (...args: unknown[]) => unknown> = {};
+  for (const m of ["select", "eq", "in", "gte", "is", "or", "ilike", "order", "limit"]) {
+    api[m] = (..._args: unknown[]) => api;
+  }
+  api["maybeSingle"] = () => Promise.resolve().then(settle);
+  // A thenable's `then` must call reject when the settle throws, or the
+  // await never settles (the return value of `then` is ignored by await).
+  api["then"] = (...args: unknown[]) => {
+    const [resolve, reject] = args as [
+      (v: unknown) => unknown,
+      ((reason: unknown) => unknown) | undefined
+    ];
+    return Promise.resolve()
+      .then(settle)
+      .then(resolve, reject);
+  };
+  return api;
+}
+
+function db(tables: Record<string, ReadResult | "throw" | "throw-string">) {
+  return {
+    from(table: string) {
+      return chain(tables[table] ?? { data: [], error: null });
+    }
+  };
+}
+
+beforeEach(() => {
+  vi.mocked(edgeIsVpsReadMode).mockResolvedValue(false);
+  vi.mocked(edgeReadMovedRowsOrNull).mockResolvedValue(null);
+});
+
+afterEach(() => {
+  vi.clearAllMocks();
+});
+
+describe("smsBodyCallClaim", () => {
+  it("catches the Joseph line, with or without the owner's name supplied", () => {
+    expect(smsBodyCallClaim(JOSEPH_LINE, { personNames: ["Amy"] })).toBe("call_claim");
+    expect(smsBodyCallClaim(JOSEPH_LINE)).toBe("call_claim");
+  });
+
+  it("catches will-call, is-calling, and going-to-call promises", () => {
+    expect(smsBodyCallClaim("The owner will call you tomorrow.")).toBe("call_claim");
+    expect(smsBodyCallClaim("I will call you at 3pm.")).toBe("call_claim");
+    expect(smsBodyCallClaim("I'll call you back.")).toBe("call_claim");
+    expect(smsBodyCallClaim("Someone from the team will call you.")).toBe("call_claim");
+    expect(smsBodyCallClaim("He is calling you right now.")).toBe("call_claim");
+    expect(smsBodyCallClaim("I am going to call you.")).toBe("call_claim");
+    expect(smsBodyCallClaim("We will give you a call tomorrow.")).toBe("call_claim");
+  });
+
+  it("catches named call promises when the name is supplied", () => {
+    expect(smsBodyCallClaim("Amy will call you tomorrow.", { personNames: ["Amy"] })).toBe(
+      "call_claim"
+    );
+    expect(smsBodyCallClaim("Amy will give you a call.", { personNames: ["Amy"] })).toBe(
+      "call_claim"
+    );
+    expect(smsBodyCallClaim("Expect a call from Amy tomorrow.", { personNames: ["Amy"] })).toBe(
+      "call_claim"
+    );
+  });
+
+  it("catches past-tense claims that someone already called", () => {
+    expect(smsBodyCallClaim("I called you earlier today.")).toBe("call_claim");
+    expect(smsBodyCallClaim("We tried calling you this morning.")).toBe("call_claim");
+    expect(smsBodyCallClaim("Amy called you yesterday.", { personNames: ["Amy"] })).toBe(
+      "call_claim"
+    );
+  });
+
+  it("does not match requests, questions, invitations, or negations", () => {
+    expect(smsBodyCallClaim("Please call me when you can.")).toBeNull();
+    expect(smsBodyCallClaim("Can you call me back?")).toBeNull();
+    expect(smsBodyCallClaim("Call us at 555-1234.")).toBeNull();
+    expect(smsBodyCallClaim("Amy will not call you.", { personNames: ["Amy"] })).toBeNull();
+    expect(smsBodyCallClaim("I won't call you.")).toBeNull();
+    expect(smsBodyCallClaim("Give me a call tomorrow.")).toBeNull();
+    expect(smsBodyCallClaim("You can call Amy at 555-1234.", { personNames: ["Amy"] })).toBeNull();
+    expect(smsBodyCallClaim("Thanks for calling.")).toBeNull();
+    expect(smsBodyCallClaim("Should I give you a call tomorrow?")).toBeNull();
+    expect(smsBodyCallClaim("Would you like me to call you?")).toBeNull();
+    expect(smsBodyCallClaim("I will text you tomorrow.")).toBeNull();
+    expect(smsBodyCallClaim("")).toBeNull();
+  });
+});
+
+describe("hasCallClaimBacking", () => {
+  it("counts an upcoming booking as backing without touching the database", async () => {
+    const client = db({});
+    expect(
+      await hasCallClaimBacking(client, {
+        businessId: BIZ,
+        contactE164: LEAD,
+        hasUpcomingBooking: true
+      })
+    ).toBe(true);
+  });
+
+  it("counts a recent call transcript as backing", async () => {
+    const out = await hasCallClaimBacking(
+      db({ voice_call_transcripts: { data: [{ id: "t1" }], error: null } }),
+      { businessId: BIZ, contactE164: LEAD }
+    );
+    expect(out).toBe(true);
+  });
+
+  it("counts a just-placed outbound dial as backing", async () => {
+    const out = await hasCallClaimBacking(
+      db({ voice_outbound_dial_log: { data: [{ id: "d1" }], error: null } }),
+      { businessId: BIZ, contactE164: LEAD }
+    );
+    expect(out).toBe(true);
+  });
+
+  it("counts an open agreed-callback to-do as backing", async () => {
+    const out = await hasCallClaimBacking(
+      db({
+        contacts: { data: { id: "c1" }, error: null },
+        todos: { data: [{ id: "todo1" }], error: null }
+      }),
+      { businessId: BIZ, contactE164: LEAD }
+    );
+    expect(out).toBe(true);
+  });
+
+  it("returns false when nothing backs the claim", async () => {
+    const out = await hasCallClaimBacking(db({}), { businessId: BIZ, contactE164: LEAD });
+    expect(out).toBe(false);
+  });
+
+  it("fails closed when a backing read errors", async () => {
+    const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const out = await hasCallClaimBacking(db({ voice_call_transcripts: "throw" }), {
+        businessId: BIZ,
+        contactE164: LEAD
+      });
+      expect(out).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("fails closed when backing reads return error results", async () => {
+    const out = await hasCallClaimBacking(
+      db({
+        voice_call_transcripts: { data: null, error: { message: "boom" } },
+        voice_outbound_dial_log: { data: null, error: { message: "boom" } },
+        contacts: { data: null, error: { message: "boom" } }
+      }),
+      { businessId: BIZ, contactE164: LEAD }
+    );
+    expect(out).toBe(false);
+  });
+
+  it("fails closed when backing reads return null data", async () => {
+    const out = await hasCallClaimBacking(
+      db({
+        voice_call_transcripts: { data: null, error: null },
+        voice_outbound_dial_log: { data: null, error: null },
+        contacts: { data: null, error: null }
+      }),
+      { businessId: BIZ, contactE164: LEAD }
+    );
+    expect(out).toBe(false);
+  });
+
+  it("fails closed when the dial read throws", async () => {
+    const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const out = await hasCallClaimBacking(db({ voice_outbound_dial_log: "throw" }), {
+        businessId: BIZ,
+        contactE164: LEAD
+      });
+      expect(out).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("fails closed when a backing read throws a non-Error", async () => {
+    // The catch logs String(err) for a non-Error throw; each arm needs
+    // one, or the coverage gate drops below 100%.
+    const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        await hasCallClaimBacking(db({ voice_call_transcripts: "throw-string" }), {
+          businessId: BIZ,
+          contactE164: LEAD
+        })
+      ).toBe(false);
+      expect(
+        await hasCallClaimBacking(db({ voice_outbound_dial_log: "throw-string" }), {
+          businessId: BIZ,
+          contactE164: LEAD
+        })
+      ).toBe(false);
+      expect(
+        await hasCallClaimBacking(
+          db({
+            contacts: { data: { id: "c1" }, error: null },
+            todos: "throw-string"
+          }),
+          { businessId: BIZ, contactE164: LEAD }
+        )
+      ).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("fails closed when the to-do read throws", async () => {
+    const warn = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const out = await hasCallClaimBacking(
+        db({
+          contacts: { data: { id: "c1" }, error: null },
+          todos: "throw"
+        }),
+        { businessId: BIZ, contactE164: LEAD }
+      );
+      expect(out).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("fails closed when the to-do read returns an error result", async () => {
+    const out = await hasCallClaimBacking(
+      db({
+        contacts: { data: { id: "c1" }, error: null },
+        todos: { data: null, error: { message: "boom" } }
+      }),
+      { businessId: BIZ, contactE164: LEAD }
+    );
+    expect(out).toBe(false);
+  });
+
+  it("falls through to the to-do when the vps dial log is empty", async () => {
+    vi.mocked(edgeIsVpsReadMode).mockResolvedValue(true);
+    vi.mocked(edgeReadMovedRowsOrNull)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+    const out = await hasCallClaimBacking(
+      db({
+        contacts: { data: { id: "c1" }, error: null },
+        todos: { data: [{ id: "todo1" }], error: null }
+      }),
+      { businessId: BIZ, contactE164: LEAD }
+    );
+    expect(out).toBe(true);
+  });
+
+  it("reads call records from the box for a vps tenant", async () => {
+    vi.mocked(edgeIsVpsReadMode).mockResolvedValue(true);
+    vi.mocked(edgeReadMovedRowsOrNull).mockResolvedValue([{ id: "t1" }]);
+    const out = await hasCallClaimBacking(db({}), { businessId: BIZ, contactE164: LEAD });
+    expect(out).toBe(true);
+    expect(vi.mocked(edgeReadMovedRowsOrNull).mock.calls[0][2]).toMatchObject({
+      table: "voice_call_transcripts"
+    });
+  });
+
+  it("falls through to the dial log when the vps transcript read finds nothing", async () => {
+    vi.mocked(edgeIsVpsReadMode).mockResolvedValue(true);
+    vi.mocked(edgeReadMovedRowsOrNull)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: "d1" }]);
+    const out = await hasCallClaimBacking(db({}), { businessId: BIZ, contactE164: LEAD });
+    expect(out).toBe(true);
+    expect(vi.mocked(edgeReadMovedRowsOrNull).mock.calls[1][2]).toMatchObject({
+      table: "voice_outbound_dial_log"
+    });
+  });
+
+  it("fails closed when a vps box read returns null", async () => {
+    vi.mocked(edgeIsVpsReadMode).mockResolvedValue(true);
+    vi.mocked(edgeReadMovedRowsOrNull).mockResolvedValue(null);
+    const out = await hasCallClaimBacking(db({}), { businessId: BIZ, contactE164: LEAD });
+    expect(out).toBe(false);
+  });
+
+  it("the just-placed window is one hour", () => {
+    expect(CALL_CLAIM_RECENT_MINUTES).toBe(60);
+  });
+});
+
+describe("guardLeadOutboundSms call-claim refusal", () => {
+  it("refuses the Joseph line with no backing", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: BIZ,
+      toE164: LEAD,
+      body: JOSEPH_LINE,
+      personNames: ["Amy"]
+    });
+    expect(out).toEqual({ ok: false, reason: "call_claim" });
+  });
+
+  it("sends a will-call text when a booking is on file", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: BIZ,
+      toE164: LEAD,
+      body: "Amy will call you at 3pm tomorrow.",
+      hasUpcomingBooking: true,
+      personNames: ["Amy"]
+    });
+    expect(out).toEqual({ ok: true, text: `Amy will call you at 3pm tomorrow. ${STOP_SUFFIX}` });
+  });
+
+  it("sends the Joseph line when a recent call record backs it", async () => {
+    const out = await guardLeadOutboundSms(
+      db({ voice_call_transcripts: { data: [{ id: "t1" }], error: null } }),
+      { businessId: BIZ, toE164: LEAD, body: JOSEPH_LINE, personNames: ["Amy"] }
+    );
+    expect(out).toEqual({ ok: true, text: `${JOSEPH_LINE} ${STOP_SUFFIX}` });
+  });
+
+  it("sends the Joseph line when an agreed-callback to-do backs it", async () => {
+    const out = await guardLeadOutboundSms(
+      db({
+        contacts: { data: { id: "c1" }, error: null },
+        todos: { data: [{ id: "todo1" }], error: null }
+      }),
+      { businessId: BIZ, toE164: LEAD, body: JOSEPH_LINE, personNames: ["Amy"] }
+    );
+    expect(out).toEqual({ ok: true, text: `${JOSEPH_LINE} ${STOP_SUFFIX}` });
+  });
+
+  it("skips the check for an internal recipient (skipFooter)", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: BIZ,
+      toE164: LEAD,
+      body: JOSEPH_LINE,
+      skipFooter: true,
+      personNames: ["Amy"]
+    });
+    expect(out).toEqual({ ok: true, text: JOSEPH_LINE });
+  });
+
+  it("sends a body with no call claim without reading call backing evidence", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: BIZ,
+      toE164: LEAD,
+      body: "See you tomorrow."
+    });
+    expect(out).toEqual({ ok: true, text: `See you tomorrow. ${STOP_SUFFIX}` });
+    // The footer history read is the only box read here: no call-claim
+    // evidence lookup ran for a body that makes no call claim.
+    expect(vi.mocked(edgeReadMovedRowsOrNull)).not.toHaveBeenCalled();
+  });
+
+  it("requires backing for every recipient of a group text", async () => {
+    const both = await guardLeadOutboundSms(
+      db({ voice_call_transcripts: { data: [{ id: "t1" }], error: null } }),
+      { businessId: BIZ, toE164: [LEAD, "+15552220000"], body: JOSEPH_LINE }
+    );
+    expect(both.ok).toBe(true);
+
+    // The fake answers the same canned rows for both recipients, so a mixed
+    // outcome needs a client that only backs the first number.
+    const mixed = {
+      from(table: string) {
+        if (table === "voice_call_transcripts") {
+          let inValues: unknown[] = [];
+          const api: Record<string, (...args: unknown[]) => unknown> = {};
+          api["select"] = () => api;
+          api["eq"] = () => api;
+          api["in"] = (...args: unknown[]) => {
+            const values = args[1];
+            inValues = Array.isArray(values) ? values : [];
+            return api;
+          };
+          api["is"] = () => api;
+          api["or"] = () => api;
+          api["limit"] = () => ({
+            then: (resolve: (v: unknown) => unknown) =>
+              Promise.resolve({
+                data: inValues.includes(LEAD) ? [{ id: "t1" }] : [],
+                error: null
+              }).then(resolve)
+          });
+          return api;
+        }
+        return chain({ data: [], error: null });
+      }
+    };
+    const out = await guardLeadOutboundSms(mixed, {
+      businessId: BIZ,
+      toE164: [LEAD, "+15552220000"],
+      body: JOSEPH_LINE
+    });
+    expect(out).toEqual({ ok: false, reason: "call_claim" });
+  });
+});

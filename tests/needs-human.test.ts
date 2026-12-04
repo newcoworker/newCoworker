@@ -374,7 +374,216 @@ describe("escalateToHuman", () => {
       expect(String(ctx.trigger.windowText)).toContain("note:");
     });
 
-    it("toggle ON but NO matching flow enqueued: falls through to the owner page (never silent)", async () => {
+    it("toggle ON but NO matching flow enqueued: the seeded flow is restored and the team is offered, the owner page is NOT sent", async () => {
+      // Joseph Fellenz (Amy Laidlaw, Dec 2 2026): team-first on since Jul 28
+      // 2026 with no matching flow, so every handoff silently degraded to an
+      // immediate owner page, and the team was never offered first. The
+      // setting now heals itself: when no flow enqueues, the platform
+      // restores (or creates) the seeded team-first flow by name and
+      // re-enqueues, so the team is offered and the owner is paged only by
+      // the flow's 10-minute fallback. No direct page goes out here.
+      const fetchFn = okFetch();
+      const { db, calls } = makeDb([
+        { data: contactRow() },
+        toggleOn,
+        { data: null }, // tag update (ok)
+        { data: [] }, // goal-event runs
+        { data: [] }, // flows page #1: nothing enabled matches → 0 runs
+        { data: null }, // seeded-flow lookup: no row
+        { data: { id: "flow-new" } }, // seeded-flow insert
+        { data: [handoffFlowRow] }, // flows page #2: the restored flow matches
+        { data: null } // run insert (ok)
+      ]);
+      expect(await escalateToHuman(db, input(fetchFn))).toBe("team_offered");
+      expect(fetchFn).not.toHaveBeenCalled();
+      // The tag was already written in the team-first attempt, no re-write.
+      expect(calls.filter((c) => c.table === "contacts" && c.name === "update")).toHaveLength(1);
+      // The restore created the seeded flow, enabled, under its managed name.
+      const flowInsert = calls.find((c) => c.table === "ai_flows" && c.name === "insert");
+      expect(flowInsert).toBeDefined();
+      const inserted = flowInsert?.args[0] as {
+        name: string;
+        enabled: boolean;
+        definition: Record<string, unknown>;
+      };
+      expect(inserted.name).toBe("Human handoff \u2014 offer to team first");
+      expect(inserted.enabled).toBe(true);
+      expect((inserted.definition.trigger as { tag: string }).tag).toBe(NEEDS_HUMAN_TAG);
+      // The re-enqueue ran the restored flow: a run was inserted.
+      expect(calls.filter((c) => c.table === "ai_flow_runs" && c.name === "insert")).toHaveLength(1);
+    });
+
+    it("toggle ON, seeded flow exists but disabled: re-enabled and the team is offered", async () => {
+      const fetchFn = okFetch();
+      const { db, calls } = makeDb([
+        { data: contactRow() },
+        toggleOn,
+        { data: null }, // tag update (ok)
+        { data: [] }, // goal-event runs
+        { data: [] }, // flows page #1: the disabled flow is not listed → 0 runs
+        { data: { id: "flow-1", enabled: false, deleted_at: null } }, // seeded-flow lookup
+        { data: null }, // re-enable update (ok)
+        { data: [handoffFlowRow] }, // flows page #2: the re-enabled flow matches
+        { data: null } // run insert (ok)
+      ]);
+      expect(await escalateToHuman(db, input(fetchFn))).toBe("team_offered");
+      expect(fetchFn).not.toHaveBeenCalled();
+      const flowUpdate = calls.find((c) => c.table === "ai_flows" && c.name === "update");
+      expect((flowUpdate?.args[0] as { enabled: boolean }).enabled).toBe(true);
+      expect(calls.filter((c) => c.table === "ai_flow_runs" && c.name === "insert")).toHaveLength(1);
+    });
+
+    it("toggle ON, seeded flow exists but soft-deleted: restored and the team is offered", async () => {
+      const fetchFn = okFetch();
+      const { db, calls } = makeDb([
+        { data: contactRow() },
+        toggleOn,
+        { data: null }, // tag update (ok)
+        { data: [] }, // goal-event runs
+        { data: [] }, // flows page #1: the deleted flow is not listed → 0 runs
+        { data: { id: "flow-1", enabled: true, deleted_at: "2026-11-01T00:00:00.000Z" } }, // seeded-flow lookup
+        { data: null }, // restore update (ok)
+        { data: [handoffFlowRow] }, // flows page #2: the restored flow matches
+        { data: null } // run insert (ok)
+      ]);
+      expect(await escalateToHuman(db, input(fetchFn))).toBe("team_offered");
+      expect(fetchFn).not.toHaveBeenCalled();
+      const flowUpdate = calls.find((c) => c.table === "ai_flows" && c.name === "update");
+      const restored = flowUpdate?.args[0] as { deleted_at: string | null; enabled: boolean };
+      expect(restored.deleted_at).toBeNull();
+      expect(restored.enabled).toBe(true);
+      expect(calls.filter((c) => c.table === "ai_flow_runs" && c.name === "insert")).toHaveLength(1);
+    });
+
+    it("toggle ON, seeded flow exists and enabled but nothing enqueued: re-enqueue offers the team", async () => {
+      // The flow is live but the first enqueue found no run (e.g. its
+      // trigger was edited): the ensure is a no-op and the re-enqueue after
+      // it is what offers the team. No flow row is written.
+      const fetchFn = okFetch();
+      const { db, calls } = makeDb([
+        { data: contactRow() },
+        toggleOn,
+        { data: null }, // tag update (ok)
+        { data: [] }, // goal-event runs
+        { data: [] }, // flows page #1: nothing enqueued
+        { data: { id: "flow-1", enabled: true, deleted_at: null } }, // seeded-flow lookup
+        { data: [handoffFlowRow] }, // flows page #2: the flow matches now
+        { data: null } // run insert (ok)
+      ]);
+      expect(await escalateToHuman(db, input(fetchFn))).toBe("team_offered");
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(calls.filter((c) => c.table === "ai_flows" && c.name === "update")).toHaveLength(0);
+      expect(calls.filter((c) => c.table === "ai_flow_runs" && c.name === "insert")).toHaveLength(1);
+    });
+
+    it("toggle ON, seeded-flow restore update fails: falls through to the owner page (never silent)", async () => {
+      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      const fetchFn = okFetch();
+      const { db } = makeDb([
+        { data: contactRow() },
+        toggleOn,
+        { data: null }, // tag update (ok)
+        { data: [] }, // goal-event runs
+        { data: [] }, // flows page: nothing enabled matches → 0 runs
+        { data: { id: "flow-1", enabled: true, deleted_at: "2026-11-01T00:00:00.000Z" } }, // seeded-flow lookup
+        { data: null, error: { message: "boom" } } // restore update fails
+      ]);
+      expect(await escalateToHuman(db, input(fetchFn))).toBe("escalated");
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      err.mockRestore();
+    });
+
+    it("toggle ON, seeded-flow re-enable update fails: falls through to the owner page (never silent)", async () => {
+      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      const fetchFn = okFetch();
+      const { db } = makeDb([
+        { data: contactRow() },
+        toggleOn,
+        { data: null }, // tag update (ok)
+        { data: [] }, // goal-event runs
+        { data: [] }, // flows page: nothing enabled matches → 0 runs
+        { data: { id: "flow-1", enabled: false, deleted_at: null } }, // seeded-flow lookup
+        { data: null, error: { message: "boom" } } // re-enable update fails
+      ]);
+      expect(await escalateToHuman(db, input(fetchFn))).toBe("escalated");
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      err.mockRestore();
+    });
+
+    it("toggle ON, seeded-flow insert fails: falls through to the owner page (never silent)", async () => {
+      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      const fetchFn = okFetch();
+      const { db } = makeDb([
+        { data: contactRow() },
+        toggleOn,
+        { data: null }, // tag update (ok)
+        { data: [] }, // goal-event runs
+        { data: [] }, // flows page: nothing enabled matches → 0 runs
+        { data: null }, // seeded-flow lookup: no row
+        { data: null, error: { message: "boom" } } // seeded-flow insert fails
+      ]);
+      expect(await escalateToHuman(db, input(fetchFn))).toBe("escalated");
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      err.mockRestore();
+    });
+
+    it("toggle ON, seeded-flow lookup throws: falls through to the owner page (never silent)", async () => {
+      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      const fetchFn = okFetch();
+      const inner = makeDb([
+        { data: contactRow() },
+        toggleOn,
+        { data: null }, // tag update (ok)
+        { data: [] }, // goal-event runs
+        { data: [] } // flows page #1: nothing enabled matches → 0 runs
+      ]);
+      // The second ai_flows read (the ensure lookup) throws; the first
+      // (the enqueue flow page) works.
+      let aiFlowReads = 0;
+      const db = {
+        from: (table: string) => {
+          if (table === "ai_flows" && ++aiFlowReads === 2) throw new Error("boom");
+          return inner.db.from(table);
+        }
+      };
+      expect(await escalateToHuman(db, input(fetchFn))).toBe("escalated");
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      err.mockRestore();
+    });
+
+    it("toggle ON, seeded flow restored but the re-enqueue still finds no run: falls through to the owner page", async () => {
+      // The heal succeeded but the restored flow does not listen for the
+      // tag event (e.g. its trigger was edited): the team still was not
+      // offered, so the page is the backstop, never silence.
+      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      const fetchFn = okFetch();
+      const { db } = makeDb([
+        { data: contactRow() },
+        toggleOn,
+        { data: null }, // tag update (ok)
+        { data: [] }, // goal-event runs
+        { data: [] }, // flows page #1: nothing enabled matches → 0 runs
+        { data: null }, // seeded-flow lookup: no row
+        { data: { id: "flow-new" } }, // seeded-flow insert
+        { data: [] } // flows page #2: the restored flow still does not match → 0 runs
+      ]);
+      expect(await escalateToHuman(db, input(fetchFn))).toBe("escalated");
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      const [, init] = (fetchFn as unknown as ReturnType<typeof vi.fn>).mock.calls[0] as [
+        string,
+        RequestInit
+      ];
+      const posted = JSON.parse(String(init.body)) as {
+        record: { log_payload: Record<string, unknown> };
+      };
+      expect(posted.record.log_payload.team_first_fallthrough).toBe(true);
+      err.mockRestore();
+    });
+
+    it("toggle ON, no flow, and the seeded-flow restore fails: falls through to the owner page (never silent)", async () => {
+      // The restore is best-effort: a lookup failure must not leave the
+      // escalation unheard. The immediate page with team_first_fallthrough
+      // is the backstop, exactly as before.
       const err = vi.spyOn(console, "error").mockImplementation(() => {});
       const fetchFn = okFetch();
       const { db, calls } = makeDb([
@@ -382,16 +591,12 @@ describe("escalateToHuman", () => {
         toggleOn,
         { data: null }, // tag update (ok)
         { data: [] }, // goal-event runs
-        { data: [] } // flows page: nothing enabled matches → 0 runs
+        { data: [] }, // flows page: nothing enabled matches → 0 runs
+        { data: null, error: { message: "boom" } } // seeded-flow lookup fails
       ]);
       expect(await escalateToHuman(db, input(fetchFn))).toBe("escalated");
       expect(fetchFn).toHaveBeenCalledTimes(1);
-      // The tag was already written in the team-first attempt, no re-write.
       expect(calls.filter((c) => c.table === "contacts" && c.name === "update")).toHaveLength(1);
-      // The page body says WHY a team-first tenant still got a direct page;
-      // the notifications function surfaces it on the row as
-      // payload.team_first_fallthrough (Amy Laidlaw: team-first on since
-      // Jul 28 2026 with no matching flow, every handoff silently paged).
       const [, init] = (fetchFn as unknown as ReturnType<typeof vi.fn>).mock.calls[0] as [
         string,
         RequestInit
@@ -488,6 +693,7 @@ describe("escalateToHuman", () => {
         { data: null }, // tag update (ok)
         { data: [] }, // goal runs
         { data: [] }, // flows page → 0 runs
+        { data: null, error: { message: "boom" } }, // seeded-flow lookup fails → backstop page
         { data: null } // rollback update (ok)
       ]);
       expect(await escalateToHuman(db, input(failingFetch))).toBe("notify_failed");
@@ -508,6 +714,7 @@ describe("escalateToHuman", () => {
         { data: null }, // tag update (ok)
         { data: [] }, // goal runs
         { data: [] }, // flows page → 0 runs
+        { data: null, error: { message: "boom" } }, // seeded-flow lookup fails → backstop page
         { data: null, error: { message: "boom" } } // rollback fails
       ]);
       expect(await escalateToHuman(db, input(failingFetch))).toBe("notify_failed");
