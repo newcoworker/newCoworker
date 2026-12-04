@@ -838,14 +838,32 @@ describe("browse_extract runs the self-name guard (ReferralExchange)", () => {
     expect(rawAt).toBeGreaterThan(retryAt);
   });
 
+  it("the block also clears a prior self-name value, so a fillOnlyEmpty merge cannot resurrect it", () => {
+    // Dec 4 2026 Bugbot thread 65_C: the retry clears the blocked name and
+    // records __self_name_blocked, but mergeExtractedValue then kept a
+    // previous value (including the agent's own name) on a fillOnlyEmpty
+    // browse, even though the run note said the field was left empty.
+    const retryStart = worker.indexOf("async function retryBrowseSelfNameSuspects(");
+    expect(retryStart).toBeGreaterThan(-1);
+    const retryBody = worker.slice(retryStart, worker.indexOf("\n/**", retryStart + 10));
+    expect(retryBody).toContain("clearBlockedPriorSelfNames(");
+    // The clearing runs inside the retry, which runs before the raw map is
+    // built, so the merge reads an empty previous value for the field.
+    expect(fnBody).toContain("retryBrowseSelfNameSuspects(");
+  });
+
   it("alerts the owner at upsert time when a name was blocked, not saved", () => {
     const dispatchAt = worker.indexOf('case "upsert_customer":');
     expect(dispatchAt).toBeGreaterThan(-1);
     const dispatch = worker.slice(dispatchAt, worker.indexOf('case "update_contact":', dispatchAt));
-    expect(dispatch).toContain("selfNameBlockedAndEmpty(scope, step.nameVar)");
+    expect(dispatch).toContain("selfNameBlockAlertState(supabase, run, scope, step.nameVar)");
     expect(dispatch).toContain("aiflow-selfname:");
-    // The alert fires only while the name var is still empty, so a later
-    // step that backfilled a real name stays silent.
+    // The alert reflects the field's real final state: it fires when the
+    // block left the name blank, and also when the name on file is still
+    // our own name (a prior self name the merge kept, or a later step that
+    // re-introduced it). A later step that backfilled a real name stays
+    // silent.
+    expect(dispatch).toContain("the name on file for them matched your own name");
     expect(dispatch).toContain("step.nameVar");
   });
 });

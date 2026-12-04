@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   acceptSelfNameRetryValue,
+  clearBlockedPriorSelfNames,
   isPersonNameField,
   isSelfNameValue,
   isSelfPhone,
@@ -334,5 +335,67 @@ describe("resolveBrowseSelfNameRetries", () => {
   it("does not mutate the input maps", () => {
     resolveBrowseSelfNameRetries(FIRST, { lead_name: "Sandy P Acluche" }, ["lead_name"], SELF);
     expect(FIRST.lead_name).toBe("Amy Laidlaw");
+  });
+});
+
+describe("clearBlockedPriorSelfNames", () => {
+  // Dec 4 2026 Bugbot thread 65_C: retryBrowseSelfNameSuspects clears the
+  // blocked name and records __self_name_blocked before browseStep calls
+  // mergeExtractedValue. On a fillOnlyEmpty browse, a previous value
+  // (including the agent's own name) was kept even though the run note said
+  // the field was left empty, so the owner text never fired and the self
+  // name could still be saved. The block must also apply to the existing
+  // var: a prior value that is itself our own name is cleared, so the merge
+  // sees an empty previous value and cannot resurrect it.
+  const SELF = ["Amy Laidlaw"];
+
+  it("clears a blocked field whose existing value is our own full name", () => {
+    const vars: Record<string, unknown> = {
+      lead_name: "Amy Laidlaw",
+      lead_phone: "+19546469759"
+    };
+    const cleared = clearBlockedPriorSelfNames(vars, ["lead_name"], SELF);
+    expect(cleared).toEqual(["lead_name"]);
+    expect(vars.lead_name).toBe("");
+    // Other vars are untouched.
+    expect(vars.lead_phone).toBe("+19546469759");
+  });
+
+  it("clears a blocked field whose existing value is our own first name", () => {
+    const vars: Record<string, unknown> = { lead_name: "Amy" };
+    expect(clearBlockedPriorSelfNames(vars, ["lead_name"], SELF)).toEqual(["lead_name"]);
+    expect(vars.lead_name).toBe("");
+  });
+
+  it("leaves a blocked field whose existing value is a real name alone", () => {
+    const vars: Record<string, unknown> = { lead_name: "Sandy P Acluche" };
+    expect(clearBlockedPriorSelfNames(vars, ["lead_name"], SELF)).toEqual([]);
+    expect(vars.lead_name).toBe("Sandy P Acluche");
+  });
+
+  it("leaves a non-blocked field alone even when it holds our own name", () => {
+    const vars: Record<string, unknown> = { lead_name: "Amy Laidlaw" };
+    expect(clearBlockedPriorSelfNames(vars, [], SELF)).toEqual([]);
+    expect(clearBlockedPriorSelfNames(vars, ["seller_name"], SELF)).toEqual([]);
+    expect(vars.lead_name).toBe("Amy Laidlaw");
+  });
+
+  it("leaves an already-empty or non-string existing value alone", () => {
+    const vars: Record<string, unknown> = { lead_name: "", seller_name: 42 };
+    expect(clearBlockedPriorSelfNames(vars, ["lead_name", "seller_name"], SELF)).toEqual([]);
+    expect(vars.lead_name).toBe("");
+    expect(vars.seller_name).toBe(42);
+  });
+
+  it("clears only the blocked fields that hold our own name", () => {
+    const vars: Record<string, unknown> = {
+      lead_name: "Amy Laidlaw",
+      seller_name: "Sandy P Acluche"
+    };
+    expect(clearBlockedPriorSelfNames(vars, ["lead_name", "seller_name"], SELF)).toEqual([
+      "lead_name"
+    ]);
+    expect(vars.lead_name).toBe("");
+    expect(vars.seller_name).toBe("Sandy P Acluche");
   });
 });
