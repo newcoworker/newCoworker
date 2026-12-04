@@ -118,7 +118,7 @@ function ownerTurnPastesSchedule(text: string): boolean {
  * Telemetry event when a text states a booked time with no live booking
  * behind it. The path names the send surface that made the claim.
  */
-export const BOOKING_CLAIM_UNBACKED_EVENT = "sms_booking_claim_unbacked";
+const BOOKING_CLAIM_UNBACKED_EVENT = "sms_booking_claim_unbacked";
 
 /** Send surfaces that can state a booked time. */
 export type BookingClaimPath =
