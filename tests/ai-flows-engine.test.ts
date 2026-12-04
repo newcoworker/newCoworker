@@ -395,6 +395,20 @@ describe("evaluateSmsTrigger", () => {
     expect(evaluateSmsTrigger(trig, injected, undefined, {}).matched).toBe(false);
   });
 
+  it("field_equals matches a numeric page_id by its string form", () => {
+    // Meta may send page_id as a number; the arm compares String(raw).
+    const trig: SmsTrigger = {
+      channel: "sms",
+      conditions: [{ type: "field_equals", field: "page_id", value: "123" }]
+    };
+    expect(
+      evaluateSmsTrigger(trig, ctx([{ text: "hi" }]), undefined, { page_id: 123 }).matched
+    ).toBe(true);
+    expect(
+      evaluateSmsTrigger(trig, ctx([{ text: "hi" }]), undefined, { page_id: 124 }).matched
+    ).toBe(false);
+  });
+
   it("honors case-sensitive contains", () => {
     const cs: SmsTrigger = {
       channel: "sms",

@@ -870,6 +870,26 @@ function metaPagePickerField(
   return source === "instagram_comment" ? "instagram_account_id" : "page_id";
 }
 
+/**
+ * Drop Page pins that no longer match the webhook source after an edit.
+ * `source` is the Meta source the trigger is pinned to now (null when none):
+ * a pin testing a different field than the new source's can never match
+ * (events on the new source never carry that other id), and with no Meta
+ * source at all no pin can match, so every field_equals pin goes. Switching
+ * between two Facebook sources keeps a page_id pin, since both use that
+ * field; switching to or from instagram_comment drops the old pin.
+ */
+function dropStalePagePins(
+  conditions: TriggerCondition[],
+  source: MetaPagePickerSource | null
+): TriggerCondition[] {
+  if (source === null) {
+    return conditions.filter((c) => c.type !== "field_equals");
+  }
+  const field = metaPagePickerField(source);
+  return conditions.filter((c) => !(c.type === "field_equals" && c.field !== field));
+}
+
 /** "Main Page (Acme Bakery)", or the name/id alone when there is no label. */
 function metaPageDisplayName(page: MetaPageOption): string {
   return page.label
@@ -2193,9 +2213,9 @@ export function AiFlowsManager({
         : "";
     const setPagePin = (pageId: string) => {
       if (!pickerField) return;
-      const withoutPin = editor.conditions.filter(
-        (c) => !(c.type === "field_equals" && c.field === pickerField)
-      );
+      // Remove EVERY field_equals pin, not only the current field's, so a
+      // leftover from an earlier source cannot remain alongside the new one.
+      const withoutPin = editor.conditions.filter((c) => c.type !== "field_equals");
       if (!pageId) {
         setEditor({ ...editor, conditions: withoutPin });
         return;
@@ -3205,24 +3225,32 @@ export function AiFlowsManager({
                   textValue={c.value ?? ""}
                   refValue={c.ref}
                   people={pickerPeople}
-                  onChangeText={(v) =>
+                  onChangeText={(v) => {
+                    // Changing the webhook source can strand the Page pin:
+                    // a pin for the old source's field never matches events
+                    // on the new source, so drop it (or every pin, when the
+                    // new source is not a Meta Page-picker source).
+                    const next = editor.conditions.map((x, xi) =>
+                      xi === i ? ({ ...x, value: v, ref: undefined } as TriggerCondition) : x
+                    );
                     setEditor({
                       ...editor,
-                      conditions: editor.conditions.map((x, xi) =>
-                        xi === i ? ({ ...x, value: v, ref: undefined } as TriggerCondition) : x
-                      )
-                    })
-                  }
-                  onChangeRef={(ref) =>
+                      conditions: dropStalePagePins(next, metaPagePickerSource(next))
+                    });
+                  }}
+                  onChangeRef={(ref) => {
+                    // Switching to a saved-person sender drops the source
+                    // label entirely, so no Page pin can match anymore.
+                    const next = editor.conditions.map((x, xi) =>
+                      // Spread so options like caseInsensitive survive the
+                      // switch to a saved-person sender.
+                      xi === i ? ({ ...x, ref, value: undefined } as TriggerCondition) : x
+                    );
                     setEditor({
                       ...editor,
-                      conditions: editor.conditions.map((x, xi) =>
-                        // Spread so options like caseInsensitive survive the
-                        // switch to a saved-person sender.
-                        xi === i ? ({ ...x, ref, value: undefined } as TriggerCondition) : x
-                      )
-                    })
-                  }
+                      conditions: dropStalePagePins(next, metaPagePickerSource(next))
+                    });
+                  }}
                 />
               ) : (
                 c.type !== "has_url" && (

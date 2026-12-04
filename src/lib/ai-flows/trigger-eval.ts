@@ -39,11 +39,32 @@ function textContains(haystack: string, needle: string, caseInsensitive?: boolea
 }
 
 /**
+ * field_equals against structured event data: the actual top-level value of
+ * the pinned field on the webhook payload. Only strings match exactly
+ * (case-sensitive, Page ids are identifiers); numbers and booleans compare
+ * by their string form, the way flattenWebhookPayload renders them.
+ * Anything else (a missing key, null, an object or array, or no payload at
+ * all) fails closed: a comment or lead body that itself contains a newline
+ * plus a `page_id: <other>` line must never become a fake field line.
+ */
+function fieldEqualsOnPayload(
+  field: string,
+  value: string,
+  eventData?: Record<string, unknown>
+): boolean {
+  if (!eventData) return false;
+  const raw = eventData[field];
+  if (typeof raw === "string") return raw === value;
+  if (typeof raw === "number" || typeof raw === "boolean") return String(raw) === value;
+  return false;
+}
+
+/**
  * Evaluate an AND-ed condition list the way the SMS engine does: `contains`,
  * `regex` and `has_url` test the window text; `from_matches` tests the sender
- * (for email triggers, the sender address); `field_equals` tests one exact
- * `field: value` line in the window text (the flow editor Page picker).
- * Empty list matches everything.
+ * (for email triggers, the sender address); `field_equals` tests the pinned
+ * field against the structured event payload (the flow editor Page picker),
+ * never the flattened text. Empty list matches everything.
  * `refValues` carries pre-resolved identity values (phones/emails) for any
  * `from_matches` contact refs, keyed `${source}:${id}` (see
  * resolveFromMatchesRefValues), a ref with no entry fails closed.
@@ -61,6 +82,12 @@ function textContains(haystack: string, needle: string, caseInsensitive?: boolea
  * classifier, and a keyword in either must not satisfy a condition the new
  * mail does not. Omitted everywhere else, where windowText already is the
  * newest message.
+ *
+ * `eventData` is the original webhook payload, for `field_equals` only:
+ * webhook callers pass it so the pin tests the payload's own top-level
+ * page_id / instagram_account_id key. Every other caller omits it, and a
+ * field_equals pin then fails closed, because those channels never carry a
+ * Page id.
  */
 export function evaluateTriggerConditions(
   conditions: TriggerCondition[],
@@ -68,7 +95,8 @@ export function evaluateTriggerConditions(
   from: string,
   refValues?: ReadonlyMap<string, string[]>,
   alsoMatch?: readonly string[],
-  conditionText?: string
+  conditionText?: string,
+  eventData?: Record<string, unknown>
 ): boolean {
   const matchText = conditionText ?? windowText;
   const texts = alsoMatch ? [matchText, ...alsoMatch] : [matchText];
@@ -90,15 +118,13 @@ export function evaluateTriggerConditions(
           : false;
       }
       case "field_equals": {
-        // The flow editor Page picker: an exact `field: value` line in the
-        // flattened event text. Webhook events carry page_id /
-        // instagram_account_id that way; any other window text has no such
-        // line and fails closed. Exact, not a substring: "p1" must not
-        // match a "page_id: p10" line, and Page ids are case-sensitive.
-        const needle = `${cond.field}: ${cond.value}`;
-        return matchText
-          .split("\n")
-          .some((line) => line.trim() === needle);
+        // The flow editor Page picker: the pin tests the structured event
+        // payload's own top-level key, never the flattened text. A comment
+        // or lead body can itself contain a newline plus a `page_id: x`
+        // line, and matching that line would let a flow pinned to another
+        // Page fire on this event. No payload (or a missing key) fails
+        // closed: only webhook events carry a Page id.
+        return fieldEqualsOnPayload(cond.field, cond.value, eventData);
       }
     }
   });

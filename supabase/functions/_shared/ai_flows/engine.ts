@@ -100,12 +100,35 @@ export function messagesInWindow(ctx: TriggerContext, windowMinutes: number): Co
   return ctx.messages.filter((m) => m.atMs >= cutoff);
 }
 
+/**
+ * field_equals against structured event data: the actual top-level value of
+ * the pinned field on the webhook payload. Only strings match exactly
+ * (case-sensitive, Page ids are identifiers); numbers and booleans compare
+ * by their string form, the way the flattened text renders them. Anything
+ * else (a missing key, null, an object or array, or no payload at all)
+ * fails closed: a body that itself contains a newline plus a
+ * `page_id: <other>` line must never become a fake field line. Twin of the
+ * Node helper in trigger-eval.ts, keep in sync.
+ */
+function fieldEqualsOnPayload(
+  field: string,
+  value: string,
+  eventData?: Record<string, unknown>
+): boolean {
+  if (!eventData) return false;
+  const raw = eventData[field];
+  if (typeof raw === "string") return raw === value;
+  if (typeof raw === "number" || typeof raw === "boolean") return String(raw) === value;
+  return false;
+}
+
 /** Evaluate one condition against the combined window text + latest sender. */
 function evaluateCondition(
   cond: TriggerCondition,
   windowText: string,
   latestFrom: string,
-  refValues?: ReadonlyMap<string, string[]>
+  refValues?: ReadonlyMap<string, string[]>,
+  eventData?: Record<string, unknown>
 ): boolean {
   switch (cond.type) {
     case "contains":
@@ -127,14 +150,12 @@ function evaluateCondition(
         : false;
     }
     case "field_equals": {
-      // Twin of the Node arm in trigger-eval.ts: an exact `field: value`
-      // line in the window text. Webhook events carry page_id /
-      // instagram_account_id that way; SMS text has no such line and fails
-      // closed.
-      const needle = `${cond.field}: ${cond.value}`;
-      return windowText
-        .split("\n")
-        .some((line) => line.trim() === needle);
+      // Twin of the Node arm in trigger-eval.ts: the pin tests the
+      // structured event payload's own top-level key, never the window
+      // text. SMS and contact-event windows carry no payload, so a Page
+      // pin can never fire there; a body that itself contains a newline
+      // plus a `page_id: <other>` line must never become a fake field line.
+      return fieldEqualsOnPayload(cond.field, cond.value, eventData);
     }
     /* c8 ignore next 2 -- exhaustive switch; unreachable for valid conditions */
     default:
@@ -149,6 +170,11 @@ function evaluateCondition(
  * values for any `from_matches` contact refs (see resolveFromMatchesRefValues);
  * evaluation itself stays pure.
  *
+ * `eventData` is the original event payload, for `field_equals` only: when
+ * the caller has one, the pin tests the payload's own top-level page_id /
+ * instagram_account_id key. SMS, birthday and contact-event callers pass
+ * none, so a Page pin fails closed there.
+ *
  * The URL is the LAST distinct http(s) link in the window, not the first.
  * HomeLight (and other "text then link" vendors) send many leads from one
  * sender; the oldest URL in a 15-minute window is a previous referral.
@@ -156,7 +182,8 @@ function evaluateCondition(
 export function evaluateSmsTrigger(
   trigger: SmsTrigger,
   ctx: TriggerContext,
-  refValues?: ReadonlyMap<string, string[]>
+  refValues?: ReadonlyMap<string, string[]>,
+  eventData?: Record<string, unknown>
 ): TriggerResult {
   const windowMinutes = trigger.correlationWindowMinutes ?? DEFAULT_CORRELATION_WINDOW_MINUTES;
   const inWindow = messagesInWindow(ctx, windowMinutes);
@@ -164,7 +191,7 @@ export function evaluateSmsTrigger(
   const latestFrom = inWindow.length > 0 ? inWindow[inWindow.length - 1].from : "";
   const url = lastUrlInText(windowText);
   const matched = trigger.conditions.every((c) =>
-    evaluateCondition(c, windowText, latestFrom, refValues)
+    evaluateCondition(c, windowText, latestFrom, refValues, eventData)
   );
   return { matched, windowText, url };
 }
