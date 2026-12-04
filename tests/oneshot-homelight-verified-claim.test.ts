@@ -69,7 +69,7 @@ function byId(def: Definition, id: string): Step {
   return hits[0]!;
 }
 
-describe.skipIf(!existsSync(LIVE_FIXTURE), "homelight-verified-claim", () => {
+describe.skipIf(!existsSync(LIVE_FIXTURE))("homelight-verified-claim", () => {
   it("patches the live snapshot into a definition the platform validator accepts", () => {
     const def = liveDefinition();
     const edits = patchDefinition(def);
