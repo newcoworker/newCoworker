@@ -186,11 +186,19 @@ async function terminalFail(
   return true;
 }
 
-function flowData(row: MetaLeadgenInboxRow, lead: MetaLead): Record<string, string> {
+function flowData(
+  row: MetaLeadgenInboxRow,
+  lead: MetaLead,
+  connection: MetaConnectionRow
+): Record<string, string> {
   return {
     ...lead.fields,
     leadgen_id: lead.id,
     page_id: row.page_id,
+    // The Page the lead came from, next to its id: flows can tell Pages
+    // apart without another lookup, and {{trigger.page_name}} reads plainly.
+    ...(connection.page_name ? { page_name: connection.page_name } : {}),
+    ...(connection.label ? { connection_label: connection.label } : {}),
     ...(lead.formId ? { form_id: lead.formId } : {}),
     ...(lead.adId ? { ad_id: lead.adId } : {}),
     ...(lead.createdTime ? { created_time: lead.createdTime } : {}),
@@ -308,7 +316,7 @@ async function workRow(row: MetaLeadgenInboxRow): Promise<RowWork> {
     const result = await processWebhookFlowEvent(businessId, {
       source: "facebook_lead_ads",
       eventId: claimed.leadgen_id,
-      data: flowData(claimed, lead)
+      data: flowData(claimed, lead, connection)
     });
     if (result.tierBlocked) {
       const reason = "webhooks require the Standard plan";

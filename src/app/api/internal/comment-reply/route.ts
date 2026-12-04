@@ -18,7 +18,11 @@
 import { z } from "zod";
 import { assertCronAuth } from "@/lib/cron-auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
-import { getMetaConnection } from "@/lib/db/meta-connections";
+import {
+  getMetaConnection,
+  getMetaConnectionByInstagramId,
+  getMetaConnectionByPageId
+} from "@/lib/db/meta-connections";
 import {
   INSTAGRAM_COMMENT_MAX_LENGTH,
   GRAPH_PATH_ID_PATTERN,
@@ -40,7 +44,16 @@ const bodySchema = z.object({
   text: z.string().min(1).max(INSTAGRAM_COMMENT_MAX_LENGTH),
   mode: z.enum(["public", "private"]),
   // Older workers predate this field; Instagram was the only surface then.
-  platform: z.enum(["instagram", "facebook"]).default("instagram")
+  platform: z.enum(["instagram", "facebook"]).default("instagram"),
+  /**
+   * The Page the comment was left on (facebook_comment runs), or the IG
+   * professional account it was left on (instagram_comment runs). The
+   * worker sends the trigger's own id, so the reply goes out from the
+   * matching Page instead of the business's first connection. Absent on
+   * older workers, which keep the first-connection fallback.
+   */
+  pageId: z.string().min(1).max(200).optional(),
+  instagramAccountId: z.string().min(1).max(200).optional()
 });
 
 export type CommentReplyResult =
@@ -76,7 +89,29 @@ export async function POST(request: Request): Promise<Response> {
   }
   try {
     const body = bodySchema.parse(await request.json());
-    const connection = await getMetaConnection(body.businessId);
+    // Route to the connection that owns the Page the comment was left on.
+    // A business with two Pages must never answer a comment from the wrong
+    // one, so a Page with no connection of its own fails loudly here
+    // instead of falling through to the first connection. The business
+    // check keeps a page id from another tenant from resolving at all.
+    // Older workers send neither id and keep the first-connection fallback.
+    let connection;
+    if (body.instagramAccountId) {
+      connection = await getMetaConnectionByInstagramId(body.instagramAccountId);
+    } else if (body.pageId) {
+      connection = await getMetaConnectionByPageId(body.pageId);
+    } else {
+      connection = await getMetaConnection(body.businessId);
+    }
+    if (
+      (body.instagramAccountId ?? body.pageId) &&
+      (!connection || connection.business_id !== body.businessId)
+    ) {
+      return successResponse<CommentReplyResult>({
+        ok: false,
+        reason: "no_connection_for_page"
+      });
+    }
     if (!connection?.pageToken) {
       return successResponse<CommentReplyResult>({
         ok: false,
@@ -130,6 +165,7 @@ export async function POST(request: Request): Promise<Response> {
         businessId: body.businessId,
         mode: body.mode,
         platform: body.platform,
+        pageId: body.pageId ?? body.instagramAccountId ?? null,
         metaCode: meta.metaCode,
         metaSubcode: meta.metaSubcode,
         message: meta.message

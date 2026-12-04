@@ -10456,7 +10456,13 @@ async function replyToCommentStep(
         commentId: action.commentId,
         text: action.body,
         mode: action.replyMode,
-        platform: action.platform
+        platform: action.platform,
+        // The Page the comment was left on, so the endpoint routes to the
+        // connection that owns it instead of the business's first one.
+        ...(action.pageId ? { pageId: action.pageId } : {}),
+        ...(action.instagramAccountId
+          ? { instagramAccountId: action.instagramAccountId }
+          : {})
       })
     });
   } catch (err) {
@@ -10488,6 +10494,16 @@ async function replyToCommentStep(
       appendActionTaken(
         scope,
         `skipped the ${network} ${label}, the ${network} connection is inactive; reconnect it under Integrations`
+      );
+      return { kind: "ok", skipped: true, result: { skipped: reason } };
+    }
+    if (reason === "no_connection_for_page") {
+      // The Page the comment was left on has no connection of its own, and
+      // retrying cannot conjure one. A skip, not a failure: the owner reads
+      // which Page is missing instead of watching a retry loop.
+      appendActionTaken(
+        scope,
+        `skipped the ${network} ${label}, the Page this comment was left on is not connected`
       );
       return { kind: "ok", skipped: true, result: { skipped: reason } };
     }

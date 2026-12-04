@@ -93,6 +93,10 @@ import { SortControl, type SortOption } from "@/components/dashboard/SortControl
 import { sortRows } from "@/lib/dashboard/sort";
 import { usePersistentSort } from "@/components/dashboard/usePersistentSort";
 import { useUnsavedChangesWarning } from "@/components/dashboard/useBusinessConfigSave";
+import {
+  flowMatchesMetaPage,
+  type MetaPageFilterOption
+} from "@/lib/ai-flows/meta-page-filter";
 
 // Sort fields for the flows list. Default is "last run" desc, matching the
 // server's activity ordering so the list opens unchanged.
@@ -1212,6 +1216,12 @@ export function AiFlowsManager({
     { field: "last_run_at", dir: "desc" },
     AIFLOW_SORT_OPTIONS.map((o) => o.key)
   );
+  // Connected Meta Pages, for the Page filter below. Best-effort: when the
+  // fetch fails the filter simply stays hidden and the list renders whole.
+  const [metaPages, setMetaPages] = useState<MetaPageFilterOption[]>([]);
+  // "" is every Page; a page id narrows the list to the flows that listen
+  // to that Page's leads and comments.
+  const [pageFilter, setPageFilter] = useState("");
   const [editor, setEditor] = useState<EditorState | null>(() => {
     if (!initialEditId) return null;
     const row = initialFlows.find((f) => f.id === initialEditId);
@@ -1358,6 +1368,48 @@ export function AiFlowsManager({
       }
     })();
   }, [initialAdaptDraft, businessTimezone]);
+
+  // Connected Meta Pages for the Page filter (GET /api/integrations/meta
+  // already lists them for the integrations card). Best-effort: on any
+  // failure the filter simply stays hidden and the list renders whole.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(
+          `/api/integrations/meta?businessId=${encodeURIComponent(businessId)}`,
+          { cache: "no-store" }
+        );
+        const json = (await res.json()) as {
+          ok: boolean;
+          data?: {
+            connections?: Array<{
+              page_id?: string | null;
+              page_name?: string | null;
+              label?: string | null;
+              instagram_account_id?: string | null;
+            }>;
+          };
+        };
+        if (cancelled || !json.ok || !json.data?.connections) return;
+        setMetaPages(
+          json.data.connections
+            .filter((c) => typeof c.page_id === "string" && c.page_id.length > 0)
+            .map((c) => ({
+              pageId: c.page_id as string,
+              pageName: c.page_name ?? null,
+              label: c.label ?? null,
+              instagramAccountId: c.instagram_account_id ?? null
+            }))
+        );
+      } catch {
+        /* the filter stays hidden; the list still renders */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [businessId]);
 
   // Connected owner mailboxes for the send_email "From" dropdown (and the
   // quiet-hours email fallback). Best-effort: on any failure the dropdown
@@ -3488,6 +3540,15 @@ export function AiFlowsManager({
     );
   }
 
+  // The Page filter selection, if any. A flow with no Page in its trigger
+  // conditions fires for every Page, so it stays visible under any filter.
+  const selectedPage = pageFilter
+    ? (metaPages.find((page) => page.pageId === pageFilter) ?? null)
+    : null;
+  const visibleFlows = selectedPage
+    ? flows.filter((row) => flowMatchesMetaPage(row.definition, selectedPage, metaPages))
+    : flows;
+
   return (
     <div className="space-y-4">
       {error && (
@@ -3501,17 +3562,39 @@ export function AiFlowsManager({
         </p>
       )}
       <div className="flex items-center justify-between gap-3">
-        {flows.length > 0 ? (
-          <SortControl
-            options={AIFLOW_SORT_OPTIONS}
-            field={sort.field}
-            dir={sort.dir}
-            onChange={setSort}
-            idPrefix="aiflow-sort"
-          />
-        ) : (
-          <span />
-        )}
+        <div className="flex flex-wrap items-center gap-3">
+          {flows.length > 0 ? (
+            <SortControl
+              options={AIFLOW_SORT_OPTIONS}
+              field={sort.field}
+              dir={sort.dir}
+              onChange={setSort}
+              idPrefix="aiflow-sort"
+            />
+          ) : (
+            <span />
+          )}
+          {metaPages.length > 0 && (
+            <label className="flex items-center gap-2 text-sm text-parchment/70">
+              Page
+              <select
+                aria-label="Filter flows by Page"
+                value={pageFilter}
+                onChange={(ev) => setPageFilter(ev.target.value)}
+                className="rounded-md border border-parchment/15 bg-deep-ink/40 px-2 py-1 text-sm text-parchment focus:border-signal-teal focus:outline-none"
+              >
+                <option value="">All Pages</option>
+                {metaPages.map((page) => (
+                  <option key={page.pageId} value={page.pageId}>
+                    {page.label
+                      ? `${page.label} (${page.pageName ?? page.pageId})`
+                      : (page.pageName ?? page.pageId)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+        </div>
         <button
           onClick={() => {
             resetEditorMessages();
@@ -3525,6 +3608,13 @@ export function AiFlowsManager({
           <Plus className="h-4 w-4" /> New AiFlow
         </button>
       </div>
+      {metaPages.length > 0 && (
+        <p className="text-xs text-parchment/50">
+          Leads and comments carry the Page they came from. Each event includes the Page
+          name and its label, so a flow can tell Pages apart, and a comment reply goes
+          out from the Page the comment was left on.
+        </p>
+      )}
       {runNotice && (
         <p className="rounded-md border border-signal-teal/40 bg-signal-teal/5 px-3 py-2 text-sm text-signal-teal">
           {runNotice}
@@ -3597,15 +3687,16 @@ export function AiFlowsManager({
           }}
         />
       )}
-      {flows.length === 0 ? (
+      {visibleFlows.length === 0 ? (
         <Card>
           <p className="py-6 text-center text-sm text-parchment/60">
-            No AiFlows yet. Create one to automate a workflow: start it from a text, an
-            email, a schedule, or run it on demand.
+            {selectedPage
+              ? "No flows for this Page yet."
+              : "No AiFlows yet. Create one to automate a workflow: start it from a text, an email, a schedule, or run it on demand."}
           </p>
         </Card>
       ) : (
-        sortRows(flows, (row) => aiFlowSortValue(row, sort.field), sort.dir).map((row) => (
+        sortRows(visibleFlows, (row) => aiFlowSortValue(row, sort.field), sort.dir).map((row) => (
           <Card key={row.id} className="space-y-3">
             {/* Stacks on phones (full-width name, actions row below); the
                 sm+ layout is byte-identical to the original single row. */}

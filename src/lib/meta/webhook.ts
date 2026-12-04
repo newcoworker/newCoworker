@@ -738,7 +738,12 @@ export async function processMetaCommentEvent(event: MetaCommentEvent): Promise<
         ...(event.fromUsername ? { username: event.fromUsername } : {}),
         ...(event.fromId ? { from_id: event.fromId } : {}),
         ...(event.mediaId ? { media_id: event.mediaId } : {}),
-        ...(isInstagram ? { instagram_account_id: accountId } : { page_id: accountId })
+        ...(isInstagram ? { instagram_account_id: accountId } : { page_id: accountId }),
+        // The Page the comment was left on, next to its id: flows can tell
+        // Pages apart, and the reply step routes by it. Same shape as the
+        // lead-ads flow data.
+        ...(connection.page_name ? { page_name: connection.page_name } : {}),
+        ...(connection.label ? { connection_label: connection.label } : {})
       }
     });
     logger.info("meta comment processed", {
