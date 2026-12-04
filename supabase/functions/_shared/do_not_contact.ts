@@ -147,21 +147,70 @@ const EXPLICIT_STOP_PATTERNS: RegExp[] = [
   /\bno more (texts|calls|messages)\b/
 ];
 
-/** True when the text is a high-confidence explicit request to stop contact. */
-export function matchesExplicitStopRequest(text: string): boolean {
+/** Lowercase, straighten smart apostrophes, collapse whitespace. */
+function normalizeStopText(text: string): string {
   // iOS Smart Punctuation sends U+2019. The deny list is written with a
   // straight apostrophe, so a curly one used to miss "don't stop" and
   // then match "stop calling".
-  const normalized = text
+  return text
     .toLowerCase()
     .replace(/[\u2018\u2019\u201B\u2032]/g, "'")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/** True when the text is a high-confidence explicit request to stop contact. */
+export function matchesExplicitStopRequest(text: string): boolean {
+  const normalized = normalizeStopText(text);
   if (!normalized) return false;
   for (const deny of EXPLICIT_STOP_DENY_PATTERNS) {
     if (deny.test(normalized)) return false;
   }
   return EXPLICIT_STOP_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+/**
+ * Deterministic spoken opt-out detector for voice calls. Same explicit-stop
+ * patterns and deny list as matchesExplicitStopRequest, plus the
+ * call-specific "already sold + cancel" combination: a caller who says the
+ * house already sold and asks to cancel is opting out, while "cancel" alone
+ * could be a reschedule and "already sold" alone is just a status update.
+ *
+ * Takes the CALLER's lines only. Only the customer's words count: an
+ * assistant offering to remove the caller must never trigger a flag.
+ * Returns the verbatim caller line that matched, for the stored quote.
+ */
+export function matchSpokenOptOut(callerText: string): {
+  matched: boolean;
+  quote: string;
+} {
+  const no = (): { matched: boolean; quote: string } => ({ matched: false, quote: "" });
+  const lines = callerText
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return no();
+  const normalized = normalizeStopText(callerText);
+  for (const deny of EXPLICIT_STOP_DENY_PATTERNS) {
+    if (deny.test(normalized)) return no();
+  }
+  // The verbatim caller line that matched, or the first line when the match
+  // spans a turn boundary ("stop" on one line, "calling me" on the next).
+  const lineMatching = (pattern: RegExp): string =>
+    lines.find((line) => pattern.test(normalizeStopText(line))) ?? lines[0];
+  for (const pattern of EXPLICIT_STOP_PATTERNS) {
+    if (pattern.test(normalized)) {
+      return { matched: true, quote: lineMatching(pattern) };
+    }
+  }
+  const alreadySold = /\balready sold\b/.test(normalized);
+  const cancel = /\bcancel\b/.test(normalized);
+  if (alreadySold && cancel) {
+    // A whole-text "cancel" always sits on one caller line, so the cancel
+    // line is the quote.
+    return { matched: true, quote: lineMatching(/\bcancel\b/) };
+  }
+  return no();
 }
 
 /**

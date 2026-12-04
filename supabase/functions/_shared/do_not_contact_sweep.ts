@@ -16,8 +16,10 @@
 
 import {
   DO_NOT_CONTACT_MAX_ATTEMPTS,
+  applyDoNotContact,
   clampForDoNotContact,
-  isDialableE164
+  isDialableE164,
+  matchSpokenOptOut
 } from "./do_not_contact.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -62,12 +64,24 @@ function asRows(data: unknown): Record<string, unknown>[] {
 function formatLines(data: unknown): string {
   const lines: string[] = [];
   for (const row of asRows(data)) {
-    const text = typeof row.text === "string" ? row.text.trim() : "";
+    const text = typeof row.content === "string" ? row.content.trim() : "";
     if (!text) continue;
     const role = row.role === "caller" ? "Caller" : "Assistant";
     lines.push(`${role}: ${text}`);
   }
   return lines.join("\n");
+}
+
+/** The caller's own words, one line per turn, in order. */
+function callerLines(data: unknown): string[] {
+  const lines: string[] = [];
+  for (const row of asRows(data)) {
+    if (row.role !== "caller") continue;
+    const text = typeof row.content === "string" ? row.content.trim() : "";
+    if (!text) continue;
+    lines.push(text);
+  }
+  return lines;
 }
 
 async function stamp(
@@ -172,7 +186,7 @@ export async function processDoNotContactSweep(
 
     const turns = (await client
       .from("voice_call_transcript_turns")
-      .select("role, text")
+      .select("role, content")
       .eq("transcript_id", row.id)
       .order("turn_index", { ascending: true })) as Rows;
     if (turns.error) {
@@ -184,6 +198,39 @@ export async function processDoNotContactSweep(
     const text = formatLines(turns.data);
     if (!text) {
       await markClear();
+      continue;
+    }
+
+    // A spoken opt-out is as explicit as a texted STOP: flag it here, on
+    // the caller's own words only, and skip the model dispatch entirely.
+    const spoken = matchSpokenOptOut(callerLines(turns.data).join("\n"));
+    if (spoken.matched) {
+      try {
+        const applied = await applyDoNotContact(client, {
+          businessId: row.business_id,
+          phoneE164: row.caller_e164,
+          source: "voice_call",
+          sourceId: row.id,
+          quote: spoken.quote,
+          reason: "spoken opt-out on call"
+        });
+        if (!applied.ok) {
+          console.error("do_not_contact spoken opt-out", applied.reason);
+          if (exhausted) await stamp(client, row.id, nowIso);
+          failed += 1;
+          continue;
+        }
+      } catch (err) {
+        console.error(
+          "do_not_contact spoken opt-out",
+          err instanceof Error ? err.message : String(err)
+        );
+        if (exhausted) await stamp(client, row.id, nowIso);
+        failed += 1;
+        continue;
+      }
+      await stamp(client, row.id, nowIso);
+      flagged += 1;
       continue;
     }
 

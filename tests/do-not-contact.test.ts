@@ -960,6 +960,13 @@ describe("matchSpokenOptOut", () => {
     });
   });
 
+  it("quotes the first line when the match spans a turn boundary", () => {
+    expect(matchSpokenOptOut("stop\ncalling me")).toEqual({
+      matched: true,
+      quote: "stop"
+    });
+  });
+
   it("does not flag benign uses or half of the already sold combination", () => {
     expect(matchSpokenOptOut("Stop by the office tomorrow")).toEqual({
       matched: false,

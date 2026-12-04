@@ -40,6 +40,7 @@ function client(results: DbResult[]) {
       b.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) => {
         const result = results[i++] ?? { data: null, error: { message: `unscripted ${op}` } };
         calls.push({ table, op, payload });
+        if (typeof result === "string") throw result;
         return Promise.resolve(result).then(resolve, reject);
       };
       return b;
@@ -106,6 +107,11 @@ function wasStamped(db: ReturnType<typeof client>): boolean {
 function flagInsert(db: ReturnType<typeof client>): Record<string, unknown> | undefined {
   const found = db.calls.find((c) => c.table === "contacts" && c.op === "insert");
   return found?.payload as Record<string, unknown> | undefined;
+}
+
+/** A scripted result that makes the mock client throw instead of answering. */
+function throws(value: unknown): DbResult {
+  return value as unknown as DbResult;
 }
 
 afterEach(() => {
@@ -445,6 +451,23 @@ describe("processDoNotContactSweep", () => {
     expect(wasStamped(db)).toBe(true);
   });
 
+  it("ignores blank and non-string caller turns when checking for a spoken opt-out", async () => {
+    const fetchFn = vi.fn<typeof fetch>(async () =>
+      Response.json({ ok: true, data: { terminal: true, flagged: false } })
+    );
+    const db = spokenOptOutDb([
+      { role: "caller", content: "  " },
+      { role: "caller", content: 5 },
+      { role: "caller", content: "Please remove me from your list." }
+    ]);
+    const result = await processDoNotContactSweep(db, {
+      ...base,
+      fetchFn: fetchFn as unknown as typeof fetch
+    });
+    expect(result).toMatchObject({ dispatched: 0, flagged: 1, clear: 0, failed: 0 });
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
   it("still dispatches a call with no spoken opt-out", async () => {
     const fetchFn = vi.fn(async () =>
       Response.json({ ok: true, data: { terminal: true, flagged: false } })
@@ -511,6 +534,41 @@ describe("processDoNotContactSweep", () => {
       ok([{ role: "caller", content: "Please stop calling me" }]),
       ok([]),
       bad("flag write"),
+      ok([])
+    ]);
+    const giveUp = await processDoNotContactSweep(giveUpDb, {
+      ...base,
+      fetchFn: fetchFn as unknown as typeof fetch
+    });
+    expect(giveUp).toMatchObject({ failed: 1, flagged: 0 });
+    expect(wasStamped(giveUpDb)).toBe(true);
+  });
+
+  it("counts a thrown local apply as failed and retries next sweep", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchFn = vi.fn<typeof fetch>(async () =>
+      Response.json({ ok: true, data: { terminal: true, flagged: false } })
+    );
+    const retryDb = client([
+      ok([row()]),
+      ok([{ id: "call-1" }]),
+      ok([{ role: "caller", content: "Please stop calling me" }]),
+      bad("lookup boom")
+    ]);
+    const retry = await processDoNotContactSweep(retryDb, {
+      ...base,
+      fetchFn: fetchFn as unknown as typeof fetch
+    });
+    expect(retry).toMatchObject({ failed: 1, flagged: 0, dispatched: 0 });
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(wasStamped(retryDb)).toBe(false);
+
+    // A non-Error throw and the attempt cap both land in the same catch.
+    const giveUpDb = client([
+      ok([row({ dnc_attempts: 2 })]),
+      ok([{ id: "call-1" }]),
+      ok([{ role: "caller", content: "Please stop calling me" }]),
+      throws("lookup boom"),
       ok([])
     ]);
     const giveUp = await processDoNotContactSweep(giveUpDb, {
