@@ -154,6 +154,148 @@ function makeFakePurchaseLock() {
   };
 }
 
+/**
+ * Deterministic virtual clock for the three-buyer harness. One clock
+ * drives everything the harness and the provisioner read time from: the
+ * buyers' `sleep` and `now`, box visibility (`visibleAtMs`), the /setup
+ * hostname-change delay, the lock lease expiry, and `created_at`. Real
+ * time never enters the test, so no wall-clock jitter can move a
+ * boundary: a timer fires exactly when the virtual clock reaches its due
+ * time, and the clock only advances when every buyer is waiting on a
+ * virtual sleep.
+ *
+ * `earlyFireMs` models the real timer-phase effect that flaked main CI
+ * (run 47242567211, attempt 2): a real `setTimeout` runs on a monotonic
+ * clock while `Date.now()` reads the realtime clock, and their
+ * independent 1ms truncation phases let a sleep resolve when `Date.now`
+ * has advanced only `ms - 1`. The provisioner's skew wait releases at
+ * `created_at + 5s + 1ms`, so a 1ms-early sleep plus a next-buyer claim
+ * landing in the same millisecond collapses the margin to exactly zero,
+ * and `fresh()` treats `created_at == earliest` as fresh, so the next
+ * buyer attributes the still-unbuilt box. Pass 1 to reproduce that race
+ * deterministically; the deterministic harness passes 0 (exact timing).
+ */
+type VirtualClock = ReturnType<typeof makeVirtualClock>;
+
+function makeVirtualClock(startMs: number, opts?: { earlyFireMs?: number }) {
+  let nowMs = startMs;
+  const earlyFireMs = opts?.earlyFireMs ?? 0;
+  type Timer = { due: number; seq: number; run: () => void };
+  const timers: Timer[] = [];
+  let seq = 0;
+  const now = () => nowMs;
+  // A sleep resolves when virtual time reaches its due time. With the
+  // early-fire model the due time is `ms - earlyFireMs` ahead, the way a
+  // real timer can resolve a millisecond before `Date.now` has advanced
+  // the full delay.
+  const sleep = (ms: number): Promise<void> => {
+    if (ms <= 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      timers.push({
+        due: nowMs + Math.max(0, ms - earlyFireMs),
+        seq: seq++,
+        run: resolve
+      });
+    });
+  };
+  // A one-shot virtual timer, for the /setup hostname-change delay. Exact:
+  // the 1ms phase effect on a 100ms delay cannot move the race boundary.
+  const later = (fn: () => void, ms: number): void => {
+    timers.push({ due: nowMs + ms, seq: seq++, run: fn });
+  };
+  const fireDue = (): void => {
+    for (;;) {
+      let best = -1;
+      for (let i = 0; i < timers.length; i++) {
+        const t = timers[i]!;
+        if (
+          t.due <= nowMs &&
+          (best === -1 ||
+            t.due < timers[best]!.due ||
+            (t.due === timers[best]!.due && t.seq < timers[best]!.seq))
+        ) {
+          best = i;
+        }
+      }
+      if (best === -1) return;
+      const [timer] = timers.splice(best, 1);
+      timer!.run();
+    }
+  };
+  const nextDueMs = (): number | null =>
+    timers.length === 0 ? null : Math.min(...timers.map((t) => t.due));
+  const advanceTo = (ms: number): void => {
+    nowMs = ms;
+  };
+  return { now, sleep, later, fireDue, nextDueMs, advanceTo };
+}
+
+/**
+ * Drive `work` under a virtual clock: advance virtual time to the next
+ * due timer only after the microtask queue drains, so the buyers'
+ * interleaving is fully deterministic. Throws loudly instead of hanging
+ * when the buyers wait on something no virtual timer can release (a
+ * real timer or a deadlock), and when virtual time runs past a generous
+ * budget without the work finishing.
+ */
+async function runWithVirtualClock<T>(
+  clock: VirtualClock,
+  work: () => Promise<T>
+): Promise<T> {
+  // The whole three-buyer run is ~16s of virtual time (three ~5s skew
+  // waits plus visibility delays); 10 minutes is a generous ceiling that
+  // still fails fast on a runaway poll loop.
+  const VIRTUAL_TIME_BUDGET_MS = 10 * 60 * 1000;
+  const startMs = clock.now();
+  let settled = false;
+  let result: T | undefined;
+  let failure: unknown;
+  let hasFailure = false;
+  const done = Promise.resolve().then(work);
+  void done.then(
+    (v) => {
+      settled = true;
+      result = v;
+    },
+    (e) => {
+      settled = true;
+      hasFailure = true;
+      failure = e;
+    }
+  );
+  // Let the microtask queue (and any real-timer callbacks the buyers
+  // queued) run out before touching the clock, so no buyer still has
+  // synchronous work to do when virtual time moves.
+  const drain = async () => {
+    await new Promise<void>((r) => setImmediate(r));
+    await new Promise<void>((r) => setImmediate(r));
+  };
+  for (;;) {
+    await drain();
+    if (settled) break;
+    clock.fireDue();
+    await drain();
+    if (settled) break;
+    const next = clock.nextDueMs();
+    if (next === null) {
+      throw new Error(
+        "virtual clock stalled: the buyers are waiting but no virtual timer is pending; " +
+          "a real timer or a hang is holding the test up"
+      );
+    }
+    if (next - startMs > VIRTUAL_TIME_BUDGET_MS) {
+      throw new Error(
+        `virtual clock budget exceeded: advanced past ${VIRTUAL_TIME_BUDGET_MS}ms without finishing`
+      );
+    }
+    clock.advanceTo(next);
+    clock.fireDue();
+  }
+  if (hasFailure) throw failure;
+  return result as T;
+}
+
+
 describe("provisionVpsForBusiness", () => {
   it("runs the full happy path: keypair → upload → purchase → poll → monarx → persist (no Hostinger post-install hook)", async () => {
     const client = makeClientStub({
@@ -2868,6 +3010,28 @@ describe("provisionVpsForBusiness", () => {
   );
 
   it("bails on timeout when VPS never reports running", async () => {
+    // Deterministic clock: the fake clock advances only on sleep, except
+    // the lock grant below, which costs 1ms of fake wall time the way a
+    // loaded CI runner's lock acquisition costs ~1ms of real time. That
+    // 1ms is subtracted from the ready budget (provision.ts line 724), so
+    // the error names 4ms, not 5ms: the fail-first proof of the main-CI
+    // flake (run 47242567211, attempt 1).
+    const startMs = Date.parse("2026-11-28T00:00:00.000Z");
+    let nowMs = startMs;
+    let heldBy: string | null = null;
+    const lock = {
+      acquire: async ({ businessId }: { businessId: string }) => {
+        nowMs += 1;
+        if (heldBy !== null) return null;
+        heldBy = businessId;
+        return {
+          release: async () => {
+            heldBy = null;
+          },
+          heartbeat: async () => true
+        };
+      }
+    };
     const client = makeClientStub({
       getVirtualMachine: vi
         .fn()
@@ -2882,16 +3046,39 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 5
         },
         {
-          purchaseLock: makeFakePurchaseLock().lock as never,
+          purchaseLock: lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
-          sleep: vi.fn().mockResolvedValue(undefined)
+          sleep: async (ms: number) => {
+            nowMs += ms;
+          },
+          now: () => nowMs
         }
       )
     ).rejects.toThrow(/not running after 5ms/);
   });
 
   it("bails when VPS is running but has no public IPv4", async () => {
+    // Same deterministic clock as the timeout test above, so the ready
+    // budget is exact here too: the lock grant costs 1ms of fake wall
+    // time and the error names 4ms. This test only asserts the "not
+    // running" shape, so it stays green either way.
+    const startMs = Date.parse("2026-11-28T00:00:00.000Z");
+    let nowMs = startMs;
+    let heldBy: string | null = null;
+    const lock = {
+      acquire: async ({ businessId }: { businessId: string }) => {
+        nowMs += 1;
+        if (heldBy !== null) return null;
+        heldBy = businessId;
+        return {
+          release: async () => {
+            heldBy = null;
+          },
+          heartbeat: async () => true
+        };
+      }
+    };
     const client = makeClientStub({
       getVirtualMachine: vi
         .fn()
@@ -2909,10 +3096,13 @@ describe("provisionVpsForBusiness", () => {
           readyTimeoutMs: 5
         },
         {
-          purchaseLock: makeFakePurchaseLock().lock as never,
+          purchaseLock: lock as never,
           client: client as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
-          sleep: vi.fn().mockResolvedValue(undefined)
+          sleep: async (ms: number) => {
+            nowMs += ms;
+          },
+          now: () => nowMs
         }
       )
     ).rejects.toThrow(/not running/);
@@ -4585,10 +4775,18 @@ describe("provisionVpsForBusiness shared-account serialization (round 3)", () =>
    * box with Hostinger's default hostname, visible 30ms later for the
    * first order and 200ms later for the second and third; /setup changes
    * the hostname 100ms after it is accepted. The buyers run in
-   * Promise.all with pollIntervalMs 5 and real sleeps, through the real
+   * Promise.all with pollIntervalMs 5, through the real
    * createHostingerPurchaseLockStore over an in-memory model of the three
    * RPCs (same WHERE clauses as migration 20261128065050), with
    * listUnresolvedPurchases stubbed to an empty list to isolate the lock.
+   * All timing runs on a virtual clock (makeVirtualClock): the sleeps,
+   * the visibility delays, the hostname-change delay, the lock lease
+   * expiry, and `created_at` all read the same clock, so the
+   * interleaving is deterministic and no wall-clock jitter can move a
+   * boundary. The harness used real `Date.now()` and real `setTimeout`
+   * before this, and main CI run 47242567211 attempt 2 flaked on it: a
+   * buyer was matched to another buyer's box (expected 3000003, received
+   * 3000002).
    *
    * On 3bcd01b40, biz-b runs /setup on biz-a's box: A releases the lock
    * right after identification, before /setup takes effect, and B's
@@ -4613,6 +4811,19 @@ describe("provisionVpsForBusiness shared-account serialization (round 3)", () =>
     const ownBoxId = new Map<string, number>();
     let nextId = 3000001;
     let purchaseCount = 0;
+    // One virtual clock drives the whole harness and the buyers: the
+    // lock lease expiry, box visibility, the /setup hostname-change
+    // delay, `created_at`, and the buyers' `sleep`/`now`. Real time
+    // never enters, so the interleaving is deterministic.
+    //
+    // Fail-first: earlyFireMs 1 models the real timer-phase effect that
+    // flaked main CI (run 47242567211, attempt 2): a real sleep can
+    // resolve when `Date.now` has advanced only `ms - 1`, which eats the
+    // provisioner's 1ms skew margin and lets a buyer attribute the
+    // previous buyer's still-unbuilt box. See makeVirtualClock.
+    const clock = makeVirtualClock(Date.parse("2026-11-28T00:00:00.000Z"), {
+      earlyFireMs: 1
+    });
 
     // In-memory model of the three lock RPCs (same WHERE clauses as the
     // migration): claim grants only when no unexpired lease is held and
@@ -4622,7 +4833,7 @@ describe("provisionVpsForBusiness shared-account serialization (round 3)", () =>
     let holderSeq = 0;
     const lockDb = {
       rpc: vi.fn(async (fn: string, params: Record<string, unknown>) => {
-        const nowMs = Date.now();
+        const nowMs = clock.now();
         if (fn === "try_claim_hostinger_purchase_lock") {
           if (!row || row.locked_until <= nowMs) {
             const holderId = `00000000-0000-4000-8000-${String(++holderSeq).padStart(12, "0")}`;
@@ -4677,8 +4888,8 @@ describe("provisionVpsForBusiness shared-account serialization (round 3)", () =>
             state: "initial",
             hostname: `srv${id}.hstgr.cloud`,
             plan: "KVM 1",
-            created_at: new Date().toISOString(),
-            visibleAtMs: Date.now() + visibleDelayMs
+            created_at: new Date(clock.now()).toISOString(),
+            visibleAtMs: clock.now() + visibleDelayMs
           };
           boxes.push(box);
           ownBoxId.set(businessId, id);
@@ -4691,13 +4902,14 @@ describe("provisionVpsForBusiness shared-account serialization (round 3)", () =>
         }),
         listVirtualMachines: vi.fn(async () =>
           boxes
-            .filter((b) => b.visibleAtMs <= Date.now())
+            .filter((b) => b.visibleAtMs <= clock.now())
             .map((b) => ({ ...b }))
         ),
         setupVirtualMachine: vi.fn(async (vmId: number) => {
           setupCalls.push({ businessId, vmId });
-          // /setup changes the hostname 100ms after it is accepted.
-          setTimeout(() => {
+          // /setup changes the hostname 100ms after it is accepted, on
+          // the virtual clock so the delay is deterministic.
+          clock.later(() => {
             const box = boxes.find((b) => b.id === vmId);
             if (box) box.hostname = hostname;
           }, 100);
@@ -4723,7 +4935,8 @@ describe("provisionVpsForBusiness shared-account serialization (round 3)", () =>
         {
           client: makeBuyerClient(businessId) as unknown as HostingerClient,
           generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
-          sleep: (ms: number) => new Promise((r) => setTimeout(r, ms)),
+          sleep: clock.sleep,
+          now: clock.now,
           db: {
             insertVpsSshKey: vi.fn().mockResolvedValue({
               id: "row-uuid",
@@ -4745,14 +4958,16 @@ describe("provisionVpsForBusiness shared-account serialization (round 3)", () =>
       );
     }
 
-    return { events, setupCalls, ownBoxId, lockDb, runBuyer };
+    return { events, setupCalls, ownBoxId, lockDb, runBuyer, clock };
   }
 
   it("serializes three concurrent buyers: every /setup targets the caller's own box", async () => {
     const shared = makeSharedAccount();
     const store = createHostingerPurchaseLockStore(shared.lockDb as never);
     const buyers = ["biz-a", "biz-b", "biz-c"];
-    const results = await Promise.all(buyers.map((b) => shared.runBuyer(b, store)));
+    const results = await runWithVirtualClock(shared.clock, () =>
+      Promise.all(buyers.map((b) => shared.runBuyer(b, store)))
+    );
     expect(results).toHaveLength(3);
     for (const [i, result] of results.entries()) {
       expect(result.virtualMachineId).toBe(shared.ownBoxId.get(buyers[i]!));
@@ -4794,7 +5009,9 @@ describe("provisionVpsForBusiness shared-account serialization (round 3)", () =>
       })
     };
     const buyers = ["biz-a", "biz-b", "biz-c"];
-    const results = await Promise.all(buyers.map((b) => shared.runBuyer(b, passThroughLock)));
+    const results = await runWithVirtualClock(shared.clock, () =>
+      Promise.all(buyers.map((b) => shared.runBuyer(b, passThroughLock)))
+    );
     expect(results).toHaveLength(3);
     expect(shared.setupCalls.length).toBeGreaterThan(0);
     const crossSetups = shared.setupCalls.filter(
