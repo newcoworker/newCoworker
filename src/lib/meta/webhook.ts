@@ -741,8 +741,9 @@ export async function processMetaCommentEvent(event: MetaCommentEvent): Promise<
         ...(isInstagram ? { instagram_account_id: accountId } : { page_id: accountId }),
         // The Page the comment was left on, next to its id: flows can tell
         // Pages apart, and the reply step routes by it. Same shape as the
-        // lead-ads flow data.
-        ...(connection.page_name ? { page_name: connection.page_name } : {}),
+        // lead-ads flow data. The id is the fallback name when the row has
+        // none, so the field is always there to filter on.
+        page_name: connection.page_name ?? accountId,
         ...(connection.label ? { connection_label: connection.label } : {})
       }
     });

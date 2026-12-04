@@ -10497,16 +10497,6 @@ async function replyToCommentStep(
       );
       return { kind: "ok", skipped: true, result: { skipped: reason } };
     }
-    if (reason === "no_connection_for_page") {
-      // The Page the comment was left on has no connection of its own, and
-      // retrying cannot conjure one. A skip, not a failure: the owner reads
-      // which Page is missing instead of watching a retry loop.
-      appendActionTaken(
-        scope,
-        `skipped the ${network} ${label}, the Page this comment was left on is not connected`
-      );
-      return { kind: "ok", skipped: true, result: { skipped: reason } };
-    }
     if (reason === "no_page_id") {
       appendActionTaken(
         scope,

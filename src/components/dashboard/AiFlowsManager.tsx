@@ -93,10 +93,14 @@ import { SortControl, type SortOption } from "@/components/dashboard/SortControl
 import { sortRows } from "@/lib/dashboard/sort";
 import { usePersistentSort } from "@/components/dashboard/usePersistentSort";
 import { useUnsavedChangesWarning } from "@/components/dashboard/useBusinessConfigSave";
-import {
-  flowMatchesMetaPage,
-  type MetaPageFilterOption
-} from "@/lib/ai-flows/meta-page-filter";
+
+/** One connected Meta Page, for the flow editor Page picker. */
+type MetaPageOption = {
+  pageId: string;
+  pageName: string | null;
+  label: string | null;
+  instagramAccountId?: string | null;
+};
 
 // Sort fields for the flows list. Default is "last run" desc, matching the
 // server's activity ordering so the list opens unchanged.
@@ -836,6 +840,48 @@ function sanitizeConditions(conditions: TriggerCondition[]): TriggerCondition[] 
   );
 }
 
+/**
+ * Meta webhook sources a flow can be pinned to one connected Page. The Page
+ * picker (below) only appears when the trigger's from_matches names one of
+ * these; a bridge webhook or a DM source has no Page pin to write.
+ */
+const META_PAGE_PICKER_SOURCES = [
+  "facebook_lead_ads",
+  "facebook_comment",
+  "instagram_comment"
+] as const;
+type MetaPagePickerSource = (typeof META_PAGE_PICKER_SOURCES)[number];
+
+function metaPagePickerSource(conditions: TriggerCondition[]): MetaPagePickerSource | null {
+  for (const c of conditions) {
+    if (c.type !== "from_matches" || typeof c.value !== "string") continue;
+    const source = c.value.trim();
+    if ((META_PAGE_PICKER_SOURCES as readonly string[]).includes(source)) {
+      return source as MetaPagePickerSource;
+    }
+  }
+  return null;
+}
+
+/** The id field a Page pin tests: the IG account for Instagram comments. */
+function metaPagePickerField(
+  source: MetaPagePickerSource
+): "page_id" | "instagram_account_id" {
+  return source === "instagram_comment" ? "instagram_account_id" : "page_id";
+}
+
+/** "Main Page (Acme Bakery)", or the name/id alone when there is no label. */
+function metaPageDisplayName(page: MetaPageOption): string {
+  return page.label
+    ? `${page.label} (${page.pageName ?? page.pageId})`
+    : (page.pageName ?? page.pageId);
+}
+
+/** The name a pinned Page shows as in a condition row, falling back to label, then id. */
+function metaPageShortName(page: MetaPageOption): string {
+  return page.pageName ?? page.label ?? page.pageId;
+}
+
 function editorTrigger(s: EditorState): FlowTrigger {
   switch (s.channel) {
     case "sms":
@@ -1216,12 +1262,9 @@ export function AiFlowsManager({
     { field: "last_run_at", dir: "desc" },
     AIFLOW_SORT_OPTIONS.map((o) => o.key)
   );
-  // Connected Meta Pages, for the Page filter below. Best-effort: when the
-  // fetch fails the filter simply stays hidden and the list renders whole.
-  const [metaPages, setMetaPages] = useState<MetaPageFilterOption[]>([]);
-  // "" is every Page; a page id narrows the list to the flows that listen
-  // to that Page's leads and comments.
-  const [pageFilter, setPageFilter] = useState("");
+  // Connected Meta Pages, for the Page picker in the trigger editor below.
+  // Best-effort: when the fetch fails the picker simply stays hidden.
+  const [metaPages, setMetaPages] = useState<MetaPageOption[]>([]);
   const [editor, setEditor] = useState<EditorState | null>(() => {
     if (!initialEditId) return null;
     const row = initialFlows.find((f) => f.id === initialEditId);
@@ -1369,9 +1412,9 @@ export function AiFlowsManager({
     })();
   }, [initialAdaptDraft, businessTimezone]);
 
-  // Connected Meta Pages for the Page filter (GET /api/integrations/meta
+  // Connected Meta Pages for the Page picker (GET /api/integrations/meta
   // already lists them for the integrations card). Best-effort: on any
-  // failure the filter simply stays hidden and the list renders whole.
+  // failure the picker simply stays hidden.
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -1403,7 +1446,7 @@ export function AiFlowsManager({
             }))
         );
       } catch {
-        /* the filter stays hidden; the list still renders */
+        /* the picker stays hidden; the list still renders */
       }
     })();
     return () => {
@@ -2122,6 +2165,49 @@ export function AiFlowsManager({
         (outboundAiCallsEnabled || t !== "place_ai_call") &&
         (browseActionEnabled || t !== "browse_action")
     );
+    // The Page picker: which Meta source this webhook trigger is pinned to
+    // (if any), the id field the pin tests, and the Page it names. A pin is
+    // one field_equals condition; picking All Pages removes it.
+    const pickerSource =
+      editor.channel === "webhook" ? metaPagePickerSource(editor.conditions) : null;
+    const pickerField = pickerSource ? metaPagePickerField(pickerSource) : null;
+    const pickerPages = pickerField
+      ? metaPages.filter((page) =>
+          pickerField === "page_id" ? true : page.instagramAccountId != null
+        )
+      : [];
+    const pickerPin =
+      pickerField === null
+        ? undefined
+        : editor.conditions.find(
+            (c): c is Extract<TriggerCondition, { type: "field_equals" }> =>
+              c.type === "field_equals" && c.field === pickerField
+          );
+    const pickerSelectedPageId =
+      pickerPin && pickerField
+        ? (pickerPages.find(
+            (page) =>
+              (pickerField === "page_id" ? page.pageId : page.instagramAccountId) ===
+              pickerPin.value
+          )?.pageId ?? "")
+        : "";
+    const setPagePin = (pageId: string) => {
+      if (!pickerField) return;
+      const withoutPin = editor.conditions.filter(
+        (c) => !(c.type === "field_equals" && c.field === pickerField)
+      );
+      if (!pageId) {
+        setEditor({ ...editor, conditions: withoutPin });
+        return;
+      }
+      const page = metaPages.find((p) => p.pageId === pageId);
+      const value = pickerField === "page_id" ? page?.pageId : page?.instagramAccountId;
+      if (!value) return;
+      setEditor({
+        ...editor,
+        conditions: [...withoutPin, { type: "field_equals", field: pickerField, value }]
+      });
+    };
     const canvasAddable =
       editor.channel === "voice"
         ? editor.voiceDirection === "outbound"
@@ -3041,6 +3127,27 @@ export function AiFlowsManager({
               </p>
             </div>
           )}
+          {pickerSource && pickerPages.length > 0 && (
+            <div className="flex items-center gap-2">
+              <label className={labelClass}>Only for this Page</label>
+              <select
+                aria-label="Pin this flow to one Page"
+                className={inputClass}
+                value={pickerSelectedPageId}
+                onChange={(ev) => setPagePin(ev.target.value)}
+              >
+                <option value="">All Pages</option>
+                {pickerPages.map((page) => (
+                  <option key={page.pageId} value={page.pageId}>
+                    {metaPageDisplayName(page)}
+                  </option>
+                ))}
+              </select>
+              <span className="text-[11px] text-parchment/40">
+                Only events from this Page start the flow.
+              </span>
+            </div>
+          )}
           {(editor.channel === "sms" ||
             editor.channel === "email" ||
             editor.channel === "tenant_email" ||
@@ -3052,11 +3159,29 @@ export function AiFlowsManager({
             editor.channel === "birthday") &&
             editor.conditions.map((c, i) => (
             <div key={i} className="flex items-center gap-2">
+              {c.type === "field_equals" ? (
+                // A Page pin, written by the picker above: read-only here,
+                // shown by Page name or label, removed with the trash button
+                // like any other condition (or by picking All Pages above).
+                <span className="flex-1 text-sm text-parchment">
+                  Page equals{" "}
+                  {(() => {
+                    const page = metaPages.find(
+                      (p) =>
+                        (c.field === "page_id" ? p.pageId : p.instagramAccountId) === c.value
+                    );
+                    return page ? metaPageShortName(page) : c.value;
+                  })()}
+                </span>
+              ) : (
+                <>
               <select
                 className={inputClass}
                 value={c.type}
                 onChange={(ev) => {
-                  const type = ev.target.value as TriggerCondition["type"];
+                  // The dropdown offers only the four generic types
+                  // (field_equals is picker-only and renders no select).
+                  const type = ev.target.value as (typeof TRIGGER_CONDITION_TYPES)[number];
                   const next: TriggerCondition =
                     type === "has_url" ? { type } : { type, value: ("value" in c ? c.value : "") ?? "" };
                   setEditor({
@@ -3115,6 +3240,8 @@ export function AiFlowsManager({
                     placeholder="text / pattern / sender"
                   />
                 )
+              )}
+                </>
               )}
               <button
                 onClick={() =>
@@ -3540,15 +3667,6 @@ export function AiFlowsManager({
     );
   }
 
-  // The Page filter selection, if any. A flow with no Page in its trigger
-  // conditions fires for every Page, so it stays visible under any filter.
-  const selectedPage = pageFilter
-    ? (metaPages.find((page) => page.pageId === pageFilter) ?? null)
-    : null;
-  const visibleFlows = selectedPage
-    ? flows.filter((row) => flowMatchesMetaPage(row.definition, selectedPage, metaPages))
-    : flows;
-
   return (
     <div className="space-y-4">
       {error && (
@@ -3574,26 +3692,6 @@ export function AiFlowsManager({
           ) : (
             <span />
           )}
-          {metaPages.length > 0 && (
-            <label className="flex items-center gap-2 text-sm text-parchment/70">
-              Page
-              <select
-                aria-label="Filter flows by Page"
-                value={pageFilter}
-                onChange={(ev) => setPageFilter(ev.target.value)}
-                className="rounded-md border border-parchment/15 bg-deep-ink/40 px-2 py-1 text-sm text-parchment focus:border-signal-teal focus:outline-none"
-              >
-                <option value="">All Pages</option>
-                {metaPages.map((page) => (
-                  <option key={page.pageId} value={page.pageId}>
-                    {page.label
-                      ? `${page.label} (${page.pageName ?? page.pageId})`
-                      : (page.pageName ?? page.pageId)}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
         </div>
         <button
           onClick={() => {
@@ -3604,7 +3702,7 @@ export function AiFlowsManager({
             setEditorBaseline(JSON.stringify(fresh));
           }}
           className="inline-flex items-center gap-1 rounded-md bg-signal-teal px-3 py-2 text-sm font-semibold text-deep-ink hover:bg-signal-teal/90"
->
+        >
           <Plus className="h-4 w-4" /> New AiFlow
         </button>
       </div>
@@ -3612,7 +3710,8 @@ export function AiFlowsManager({
         <p className="text-xs text-parchment/50">
           Leads and comments carry the Page they came from. Each event includes the Page
           name and its label, so a flow can tell Pages apart, and a comment reply goes
-          out from the Page the comment was left on.
+          out from the Page the comment was left on. Open a Meta lead or comment flow
+          to pin it to one Page.
         </p>
       )}
       {runNotice && (
@@ -3687,16 +3786,14 @@ export function AiFlowsManager({
           }}
         />
       )}
-      {visibleFlows.length === 0 ? (
+      {flows.length === 0 ? (
         <Card>
           <p className="py-6 text-center text-sm text-parchment/60">
-            {selectedPage
-              ? "No flows for this Page yet."
-              : "No AiFlows yet. Create one to automate a workflow: start it from a text, an email, a schedule, or run it on demand."}
+            No AiFlows yet. Create one to automate a workflow: start it from a text, an email, a schedule, or run it on demand.
           </p>
         </Card>
       ) : (
-        sortRows(visibleFlows, (row) => aiFlowSortValue(row, sort.field), sort.dir).map((row) => (
+        sortRows(flows, (row) => aiFlowSortValue(row, sort.field), sort.dir).map((row) => (
           <Card key={row.id} className="space-y-3">
             {/* Stacks on phones (full-width name, actions row below); the
                 sm+ layout is byte-identical to the original single row. */}

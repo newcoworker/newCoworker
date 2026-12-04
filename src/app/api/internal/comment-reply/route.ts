@@ -107,9 +107,12 @@ export async function POST(request: Request): Promise<Response> {
       (body.instagramAccountId ?? body.pageId) &&
       (!connection || connection.business_id !== body.businessId)
     ) {
+      // The existing not_connected outcome: the Page the comment was left
+      // on has no connection row of its own (or it belongs to another
+      // business), so there is nothing to reply from.
       return successResponse<CommentReplyResult>({
         ok: false,
-        reason: "no_connection_for_page"
+        reason: "not_connected"
       });
     }
     if (!connection?.pageToken) {

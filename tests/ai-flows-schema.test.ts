@@ -7,6 +7,7 @@ import {
   MAX_EXTRACT_FIELDS,
   parseAiFlowDefinition,
   summarizeDefinition,
+  TRIGGER_CONDITION_TYPES,
   validateDefinitionSemantics,
   type AiFlowDefinition,
   TRIGGER_SCOPE_KEYS
@@ -68,6 +69,50 @@ describe("parseAiFlowDefinition", () => {
     const def = parseAiFlowDefinition(validInput);
     expect(def.steps).toHaveLength(6);
     expect(def.options?.suppressDefaultReply).toBe(true);
+  });
+
+  it("accepts a field_equals Page pin on a Meta webhook trigger", () => {
+    // The flow editor Page picker writes this condition; the schema must
+    // accept it or the save round-trips it away.
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: {
+        channel: "webhook",
+        conditions: [
+          { type: "from_matches", value: "facebook_lead_ads" },
+          { type: "field_equals", field: "page_id", value: "p1" }
+        ]
+      },
+      steps: [{ id: "s1", type: "notify_owner", message: "new lead" }]
+    });
+    expect(def.trigger).toMatchObject({
+      channel: "webhook",
+      conditions: [
+        { type: "from_matches", value: "facebook_lead_ads" },
+        { type: "field_equals", field: "page_id", value: "p1" }
+      ]
+    });
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
+  it("rejects a field_equals pin on any other field", () => {
+    expect(() =>
+      parseAiFlowDefinition({
+        version: 1,
+        trigger: {
+          channel: "webhook",
+          conditions: [{ type: "field_equals", field: "page_name", value: "Acme" }]
+        },
+        steps: [{ id: "s1", type: "notify_owner", message: "new lead" }]
+      })
+    ).toThrow(AiFlowValidationError);
+  });
+
+  it("keeps field_equals out of the generic condition-type dropdown", () => {
+    // Picker-only by design: the dropdown offers the four text/sender
+    // conditions, the Page picker is the only way to write a field_equals.
+    expect(TRIGGER_CONDITION_TYPES).toEqual(["contains", "regex", "has_url", "from_matches"]);
+    expect(TRIGGER_CONDITION_TYPES).not.toContain("field_equals");
   });
 
   it("keeps locationId on send_sms, place_ai_call and route_to_team", () => {

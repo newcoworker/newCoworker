@@ -200,6 +200,64 @@ describe("evaluateTriggerConditions", () => {
     expect(evaluateTriggerConditions(conditions, text, "dave@x.com")).toBe(false);
   });
 
+  // ── field_equals: the flow editor Page picker ─────────────────────────
+  // The picker writes an exact equality on page_id (Facebook) or
+  // instagram_account_id (Instagram comment). Webhook events carry those
+  // ids as flattened `field: value` lines, so the arm matches one line
+  // exactly; any other text fails closed.
+  it("field_equals matches only the picked Page's events", () => {
+    const acmeEvent = "page_id: p1\npage_name: Acme Bakery\nfull_name: Jane Doe";
+    const secondEvent = "page_id: p2\npage_name: Second Shop\nfull_name: Jane Doe";
+    const picked = [{ type: "field_equals" as const, field: "page_id" as const, value: "p1" }];
+    expect(evaluateTriggerConditions(picked, acmeEvent, "facebook_lead_ads")).toBe(true);
+    expect(evaluateTriggerConditions(picked, secondEvent, "facebook_lead_ads")).toBe(false);
+  });
+
+  it("field_equals needs an exact line, not a prefix or a substring", () => {
+    const event = "page_id: p10\npage_name: Acme Bakery";
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "field_equals" as const, field: "page_id" as const, value: "p1" }],
+        event,
+        "facebook_lead_ads"
+      )
+    ).toBe(false);
+    // Case matters: Page ids are case-sensitive identifiers.
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "field_equals" as const, field: "page_id" as const, value: "P1" }],
+        "page_id: p1",
+        "facebook_lead_ads"
+      )
+    ).toBe(false);
+  });
+
+  it("field_equals works on instagram_account_id for Instagram comment flows", () => {
+    const event = "instagram_account_id: ig-1\ncomment_text: how much?";
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "field_equals" as const, field: "instagram_account_id" as const, value: "ig-1" }],
+        event,
+        "instagram_comment"
+      )
+    ).toBe(true);
+    expect(
+      evaluateTriggerConditions(
+        [{ type: "field_equals" as const, field: "instagram_account_id" as const, value: "ig-2" }],
+        event,
+        "instagram_comment"
+      )
+    ).toBe(false);
+  });
+
+  it("field_equals fails closed on text with no such line", () => {
+    // An SMS or email window never carries a `page_id:` line, so a
+    // field_equals pin can never fire there.
+    const picked = [{ type: "field_equals" as const, field: "page_id" as const, value: "p1" }];
+    expect(evaluateTriggerConditions(picked, "how much for a cut?", "")).toBe(false);
+    expect(evaluateTriggerConditions(picked, "page_name: Acme Bakery", "")).toBe(false);
+  });
+
   // ── Production pin: Privyr digest emails must never start a lead flow ────
   // On 2026-07-11 a Privyr "Daily Client Summary" email started Truly's
   // lead-intake flow (its subject contains "new leads"), which extracted a

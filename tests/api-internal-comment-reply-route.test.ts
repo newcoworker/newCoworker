@@ -175,14 +175,14 @@ describe("POST /api/internal/comment-reply", () => {
     const payload = (await (
       await POST(req({ ...body, platform: "facebook", pageId: "page-gone" }))
     ).json()) as { data: { ok: boolean; reason: string } };
-    expect(payload.data).toEqual({ ok: false, reason: "no_connection_for_page" });
+    expect(payload.data).toEqual({ ok: false, reason: "not_connected" });
     expect(fbReply).not.toHaveBeenCalled();
     expect(vi.mocked(getMetaConnection)).not.toHaveBeenCalled();
 
     const igPayload = (await (
       await POST(req({ ...body, instagramAccountId: "ig-gone" }))
     ).json()) as { data: { ok: boolean; reason: string } };
-    expect(igPayload.data).toEqual({ ok: false, reason: "no_connection_for_page" });
+    expect(igPayload.data).toEqual({ ok: false, reason: "not_connected" });
     expect(publicReply).not.toHaveBeenCalled();
   });
 

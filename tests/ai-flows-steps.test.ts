@@ -3516,12 +3516,13 @@ describe("reply_to_comment: the worker sends the Page with the reply", () => {
 
   it("reports a missing Page as a skip, never as a retryable failure", async () => {
     // A Page with no connection will not gain one on retry, and retrying
-    // would only burn the budget. The note names the Page, so the owner can
-    // see which one is missing.
+    // would only burn the budget. The outcome is the existing not_connected:
+    // there is no separate reason for a missing Page row.
     const body = await replyStepSource();
+    expect(body).not.toContain("no_connection_for_page");
     const branch = body.slice(
-      body.indexOf('reason === "no_connection_for_page"'),
-      body.indexOf('reason === "refused"')
+      body.indexOf('reason === "not_connected"'),
+      body.indexOf('reason === "connection_inactive"')
     );
     expect(branch.length).toBeGreaterThan(0);
     expect(branch).toContain("skipped: true");

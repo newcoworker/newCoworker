@@ -182,12 +182,13 @@ describe("ingestMetaLeadgenEvent", () => {
     expect(recordSystemLogMock).not.toHaveBeenCalled();
   });
 
-  it("omits page_name and connection_label when the connection has neither", async () => {
+  it("falls back to the Page id for page_name when the connection has no name, and omits the label", async () => {
     getConnectionMock.mockResolvedValue({ ...READY, page_name: null, label: null });
     await ingestMetaLeadgenEvent(EVENT);
     const data = flowMock.mock.calls[0][1].data as Record<string, unknown>;
     expect(data.page_id).toBe("p1");
-    expect(data).not.toHaveProperty("page_name");
+    // The Page id is the fallback name, so a flow can still filter by it.
+    expect(data.page_name).toBe("p1");
     expect(data).not.toHaveProperty("connection_label");
   });
 

@@ -197,7 +197,9 @@ function flowData(
     page_id: row.page_id,
     // The Page the lead came from, next to its id: flows can tell Pages
     // apart without another lookup, and {{trigger.page_name}} reads plainly.
-    ...(connection.page_name ? { page_name: connection.page_name } : {}),
+    // The Page id is the fallback name when the row has none, so the field
+    // is always there to filter on.
+    page_name: connection.page_name ?? row.page_id,
     ...(connection.label ? { connection_label: connection.label } : {}),
     ...(lead.formId ? { form_id: lead.formId } : {}),
     ...(lead.adId ? { ad_id: lead.adId } : {}),

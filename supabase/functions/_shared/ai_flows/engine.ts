@@ -126,6 +126,16 @@ function evaluateCondition(
         ? textContains(latestFrom, cond.value, cond.caseInsensitive)
         : false;
     }
+    case "field_equals": {
+      // Twin of the Node arm in trigger-eval.ts: an exact `field: value`
+      // line in the window text. Webhook events carry page_id /
+      // instagram_account_id that way; SMS text has no such line and fails
+      // closed.
+      const needle = `${cond.field}: ${cond.value}`;
+      return windowText
+        .split("\n")
+        .some((line) => line.trim() === needle);
+    }
     /* c8 ignore next 2 -- exhaustive switch; unreachable for valid conditions */
     default:
       return false;

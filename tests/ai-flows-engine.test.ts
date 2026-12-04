@@ -365,6 +365,19 @@ describe("evaluateSmsTrigger", () => {
     expect(evaluateSmsTrigger(trig, ctx([{ text: "not a lead" }])).matched).toBe(false);
   });
 
+  it("field_equals fails closed on SMS text, which carries no page_id line", () => {
+    // The Deno twin of the Node field_equals arm: an SMS window is plain
+    // message text, so a Page pin can never fire there.
+    const trig: SmsTrigger = {
+      channel: "sms",
+      conditions: [{ type: "field_equals", field: "page_id", value: "p1" }]
+    };
+    expect(evaluateSmsTrigger(trig, ctx([{ text: "hi" }])).matched).toBe(false);
+    expect(
+      evaluateSmsTrigger(trig, ctx([{ text: "page_id: p1" }])).matched
+    ).toBe(true);
+  });
+
   it("honors case-sensitive contains", () => {
     const cs: SmsTrigger = {
       channel: "sms",

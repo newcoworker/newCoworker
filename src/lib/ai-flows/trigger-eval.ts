@@ -41,7 +41,9 @@ function textContains(haystack: string, needle: string, caseInsensitive?: boolea
 /**
  * Evaluate an AND-ed condition list the way the SMS engine does: `contains`,
  * `regex` and `has_url` test the window text; `from_matches` tests the sender
- * (for email triggers, the sender address). Empty list matches everything.
+ * (for email triggers, the sender address); `field_equals` tests one exact
+ * `field: value` line in the window text (the flow editor Page picker).
+ * Empty list matches everything.
  * `refValues` carries pre-resolved identity values (phones/emails) for any
  * `from_matches` contact refs, keyed `${source}:${id}` (see
  * resolveFromMatchesRefValues), a ref with no entry fails closed.
@@ -86,6 +88,17 @@ export function evaluateTriggerConditions(
         return typeof cond.value === "string"
           ? textContains(from, cond.value, cond.caseInsensitive)
           : false;
+      }
+      case "field_equals": {
+        // The flow editor Page picker: an exact `field: value` line in the
+        // flattened event text. Webhook events carry page_id /
+        // instagram_account_id that way; any other window text has no such
+        // line and fails closed. Exact, not a substring: "p1" must not
+        // match a "page_id: p10" line, and Page ids are case-sensitive.
+        const needle = `${cond.field}: ${cond.value}`;
+        return matchText
+          .split("\n")
+          .some((line) => line.trim() === needle);
       }
     }
   });
