@@ -29,7 +29,9 @@ vi.mock("@/lib/db/meta-connections", () => ({
   setMetaConnectionDataset: vi.fn(),
   setMetaConnectionDatasetById: vi.fn(),
   setMetaConnectionDmAutoReply: vi.fn(),
-  setMetaConnectionDmAutoReplyById: vi.fn()
+  setMetaConnectionDmAutoReplyById: vi.fn(),
+  setMetaConnectionLabel: vi.fn(),
+  setMetaConnectionLabelById: vi.fn()
 }));
 
 vi.mock("@/lib/meta/client", () => ({
@@ -61,7 +63,9 @@ import {
   setMetaConnectionDataset,
   setMetaConnectionDatasetById,
   setMetaConnectionDmAutoReply,
-  setMetaConnectionDmAutoReplyById
+  setMetaConnectionDmAutoReplyById,
+  setMetaConnectionLabel,
+  setMetaConnectionLabelById
 } from "@/lib/db/meta-connections";
 import { listManagedPages, subscribePageToLeadgen, unsubscribePage } from "@/lib/meta/client";
 import { getMetaPageCapState, metaUnpauseAllowed } from "@/lib/meta/tier-cap";
@@ -339,6 +343,80 @@ describe("PATCH /api/integrations/meta with connectionId", () => {
     expect(res.status).toBe(400);
     expect(getPublicMetaConnectionById).not.toHaveBeenCalled();
     expect(setMetaConnectionActiveById).not.toHaveBeenCalled();
+  });
+});
+
+describe("PATCH /api/integrations/meta label intent", () => {
+  const CONN = "aaaaaaaa-1111-4111-8111-111111111111";
+  const OTHER_BIZ = "22222222-2222-4222-8222-222222222222";
+  const NAMED = { ...CONNECTED, id: CONN, business_id: BIZ };
+  const FOREIGN = { ...CONNECTED, id: CONN, business_id: OTHER_BIZ };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(getAuthUser).mockResolvedValue(OWNER as never);
+    vi.mocked(requireBusinessRole).mockResolvedValue(OWNER as never);
+    vi.mocked(getPublicMetaConnection).mockResolvedValue(CONNECTED as never);
+    vi.mocked(getPublicMetaConnectionById).mockResolvedValue(NAMED as never);
+    vi.mocked(setMetaConnectionLabel).mockResolvedValue({
+      ...CONNECTED,
+      label: "Main"
+    } as never);
+    vi.mocked(setMetaConnectionLabelById).mockResolvedValue({
+      ...NAMED,
+      label: "Main"
+    } as never);
+  });
+
+  it("saves a label on the named row only", async () => {
+    const res = await patch({ businessId: BIZ, label: "Main", connectionId: CONN });
+    expect(res.status).toBe(200);
+    expect(getPublicMetaConnectionById).toHaveBeenCalledWith(CONN);
+    expect(setMetaConnectionLabelById).toHaveBeenCalledWith(CONN, "Main");
+    expect(setMetaConnectionLabel).not.toHaveBeenCalled();
+  });
+
+  it("passes a blank label through so the setter stores null", async () => {
+    const res = await patch({ businessId: BIZ, label: "   ", connectionId: CONN });
+    expect(res.status).toBe(200);
+    expect(setMetaConnectionLabelById).toHaveBeenCalledWith(CONN, "   ");
+  });
+
+  it("uses the business-keyed setter without a connectionId", async () => {
+    const res = await patch({ businessId: BIZ, label: "Main" });
+    expect(res.status).toBe(200);
+    expect(setMetaConnectionLabel).toHaveBeenCalledWith(BIZ, "Main");
+    expect(setMetaConnectionLabelById).not.toHaveBeenCalled();
+  });
+
+  it("refuses a label combined with another intent", async () => {
+    const res = await patch({
+      businessId: BIZ,
+      label: "Main",
+      isActive: true,
+      connectionId: CONN
+    });
+    expect(res.status).toBe(400);
+    expect(setMetaConnectionLabelById).not.toHaveBeenCalled();
+    expect(setMetaConnectionLabel).not.toHaveBeenCalled();
+  });
+
+  it("404s a connectionId from another business and changes nothing", async () => {
+    vi.mocked(getPublicMetaConnectionById).mockResolvedValue(FOREIGN as never);
+    const res = await patch({ businessId: BIZ, label: "Main", connectionId: CONN });
+    expect(res.status).toBe(404);
+    expect(setMetaConnectionLabelById).not.toHaveBeenCalled();
+    expect(setMetaConnectionLabel).not.toHaveBeenCalled();
+  });
+
+  it("rejects an over-long label instead of storing it", async () => {
+    const res = await patch({
+      businessId: BIZ,
+      label: "x".repeat(65),
+      connectionId: CONN
+    });
+    expect(res.status).toBe(400);
+    expect(setMetaConnectionLabelById).not.toHaveBeenCalled();
   });
 });
 
