@@ -808,3 +808,44 @@ describe("the forEachLink continue branch carries the list-page evidence", () =>
     expect(handler).toContain("...(outcome.result ?? {})");
   });
 });
+
+/**
+ * Nov 30 2026 ReferralExchange regression: browse_extract saved the
+ * assigned agent's name ("Amy Laidlaw") as the lead's name, because the
+ * self-name guard only ran on extract_text. browse_extract must run the
+ * same guard (with the page-anchored hint), and a retry that still returns
+ * our own name must leave the name empty with an owner alert at upsert
+ * time, never save it.
+ */
+describe("browse_extract runs the self-name guard (ReferralExchange)", () => {
+  const worker = readFileSync(
+    new URL("../supabase/functions/ai-flow-worker/index.ts", import.meta.url),
+    "utf8"
+  );
+  const fnStart = worker.indexOf("async function browseStep(");
+  const fnBody = worker.slice(fnStart, worker.indexOf("\nasync function ", fnStart + 10));
+
+  it("re-checks suspect names over the page text after extraction", () => {
+    expect(fnStart).toBeGreaterThan(-1);
+    expect(fnBody).toContain("retryBrowseSelfNameSuspects(");
+    expect(fnBody).toContain("extractFieldsOrRecover(supabase, run, scope, action.fields, pageText)");
+    // The retry runs AFTER the first extraction and BEFORE the raw map is
+    // built from it, so a corrected name (not the agent's) is what lands.
+    const extractAt = fnBody.indexOf("extractFieldsOrRecover(supabase, run, scope, action.fields, pageText)");
+    const retryAt = fnBody.indexOf("retryBrowseSelfNameSuspects(");
+    const rawAt = fnBody.indexOf("const raw: Record<string, string> = {};");
+    expect(retryAt).toBeGreaterThan(extractAt);
+    expect(rawAt).toBeGreaterThan(retryAt);
+  });
+
+  it("alerts the owner at upsert time when a name was blocked, not saved", () => {
+    const dispatchAt = worker.indexOf('case "upsert_customer":');
+    expect(dispatchAt).toBeGreaterThan(-1);
+    const dispatch = worker.slice(dispatchAt, worker.indexOf('case "update_contact":', dispatchAt));
+    expect(dispatch).toContain("selfNameBlockedAndEmpty(scope, step.nameVar)");
+    expect(dispatch).toContain("aiflow-selfname:");
+    // The alert fires only while the name var is still empty, so a later
+    // step that backfilled a real name stays silent.
+    expect(dispatch).toContain("step.nameVar");
+  });
+});

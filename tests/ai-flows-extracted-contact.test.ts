@@ -4,7 +4,9 @@ import {
   isPersonNameField,
   isSelfNameValue,
   isSelfPhone,
+  resolveBrowseSelfNameRetries,
   scrubSelfPhones,
+  withBrowseSelfNameRetryHint,
   withSelfNameRetryHint
 } from "../supabase/functions/_shared/ai_flows/extracted_contact";
 
@@ -186,5 +188,151 @@ describe("isSelfPhone", () => {
     expect(isSelfPhone("Amy", [BUSINESS_DID])).toBe(false);
     expect(isSelfPhone("", [BUSINESS_DID])).toBe(false);
     expect(isSelfPhone(BUSINESS_DID, [])).toBe(false);
+  });
+});
+
+describe("withBrowseSelfNameRetryHint", () => {
+  const FIELDS = [
+    { name: "lead_name", description: "The buyer's full name" },
+    { name: "lead_phone", description: "The buyer's phone" },
+    { name: "no_desc_name" }
+  ];
+
+  it("appends the page-anchored hint ONLY to suspect fields", () => {
+    const out = withBrowseSelfNameRetryHint(FIELDS, ["lead_name"], ["Amy Laidlaw"]);
+    expect(out[0].description).toContain("The buyer's full name. ");
+    expect(out[0].description).toContain("Amy Laidlaw is our own agent/business owner");
+    // A page has no opening greeting to anchor on: the subject is the lead
+    // shown on the page, not a "Hi <name>" greeting.
+    expect(out[0].description).toContain("The subject is the lead shown on the page");
+    expect(out[0].description).not.toContain("Hi <name>");
+    // ReferralExchange lists the buyer as "A Acluche" with alternate name
+    // "Sandy P Acluche": the hint must tell the model to use the alternate
+    // name when the main name is missing.
+    expect(out[0].description).toContain(
+      "If the page shows an alternate name for the subject, use the alternate name when the main name is missing"
+    );
+    // Deliberately NO same-name escape hatch: a browse retry that still
+    // returns our own name is cleared by the worker, never saved.
+    expect(out[0].description).not.toContain("genuinely has that same name");
+    expect(out[0].description).toContain("Do not answer with our own agent's name");
+    // Non-suspect fields pass through untouched (same object shape).
+    expect(out[1]).toEqual(FIELDS[1]);
+    expect(out[2]).toEqual(FIELDS[2]);
+  });
+
+  it("hints a description-less suspect field and joins multiple self names", () => {
+    const out = withBrowseSelfNameRetryHint(FIELDS, ["no_desc_name"], ["Amy Laidlaw", "Dave Lane"]);
+    expect(out[2].description).toMatch(/^IMPORTANT: Amy Laidlaw, Dave Lane is our own/);
+  });
+
+  it("does not mutate the input field list", () => {
+    withBrowseSelfNameRetryHint(FIELDS, ["lead_name"], ["Amy Laidlaw"]);
+    expect(FIELDS[0].description).toBe("The buyer's full name");
+  });
+});
+
+describe("resolveBrowseSelfNameRetries", () => {
+  // Nov 30 2026 ReferralExchange shape: the buyer page shows name
+  // "A Acluche" with alternate name "Sandy P Acluche", and names the
+  // assigned agent "Amy Laidlaw". The first pass answered with the agent.
+  const SELF = ["Amy Laidlaw"];
+  const FIRST = { lead_name: "Amy Laidlaw", lead_phone: "+19546469759" };
+
+  it("corrects a retry that names the page's alternate name", () => {
+    const out = resolveBrowseSelfNameRetries(
+      FIRST,
+      { lead_name: "Sandy P Acluche" },
+      ["lead_name"],
+      SELF
+    );
+    expect(out.values.lead_name).toBe("Sandy P Acluche");
+    expect(out.corrected).toEqual(["lead_name"]);
+    expect(out.blocked).toEqual([]);
+    // Non-suspect fields pass through untouched.
+    expect(out.values.lead_phone).toBe("+19546469759");
+  });
+
+  it("corrects a retry that names the page's main name", () => {
+    const out = resolveBrowseSelfNameRetries(
+      FIRST,
+      { lead_name: "A Acluche" },
+      ["lead_name"],
+      SELF
+    );
+    expect(out.values.lead_name).toBe("A Acluche");
+    expect(out.corrected).toEqual(["lead_name"]);
+    expect(out.blocked).toEqual([]);
+  });
+
+  it("BLOCKS a retry that still returns our own name (cleared, never saved)", () => {
+    const out = resolveBrowseSelfNameRetries(
+      FIRST,
+      { lead_name: "Amy Laidlaw" },
+      ["lead_name"],
+      SELF
+    );
+    expect(out.values.lead_name).toBe("");
+    expect(out.corrected).toEqual([]);
+    expect(out.blocked).toEqual(["lead_name"]);
+  });
+
+  it("BLOCKS an empty retry (the first answer was our own name, keep nothing)", () => {
+    const out = resolveBrowseSelfNameRetries(FIRST, { lead_name: "" }, ["lead_name"], SELF);
+    expect(out.values.lead_name).toBe("");
+    expect(out.blocked).toEqual(["lead_name"]);
+  });
+
+  it("BLOCKS a retry that answers ANOTHER self name", () => {
+    const out = resolveBrowseSelfNameRetries(
+      { lead_name: "Amy" },
+      { lead_name: "Dave Lane" },
+      ["lead_name"],
+      ["Amy Laidlaw", "Dave Lane"]
+    );
+    expect(out.values.lead_name).toBe("");
+    expect(out.blocked).toEqual(["lead_name"]);
+  });
+
+  it("handles mixed outcomes across fields and leaves the rest alone", () => {
+    const out = resolveBrowseSelfNameRetries(
+      { lead_name: "Amy Laidlaw", seller_name: "Amy", lead_phone: "+19546469759" },
+      { lead_name: "Sandy P Acluche", seller_name: "Amy Laidlaw" },
+      ["lead_name", "seller_name"],
+      SELF
+    );
+    expect(out.values.lead_name).toBe("Sandy P Acluche");
+    expect(out.values.seller_name).toBe("");
+    expect(out.values.lead_phone).toBe("+19546469759");
+    expect(out.corrected).toEqual(["lead_name"]);
+    expect(out.blocked).toEqual(["seller_name"]);
+  });
+
+  it("handles empty suspects and missing fields", () => {
+    expect(resolveBrowseSelfNameRetries(FIRST, {}, [], SELF)).toEqual({
+      values: FIRST,
+      corrected: [],
+      blocked: []
+    });
+    const out = resolveBrowseSelfNameRetries(FIRST, {}, ["lead_name"], SELF);
+    expect(out.values.lead_name).toBe("");
+    expect(out.blocked).toEqual(["lead_name"]);
+  });
+
+  it("treats a first-pass map missing the suspect field as empty", () => {
+    const out = resolveBrowseSelfNameRetries(
+      {},
+      { lead_name: "Sandy P Acluche" },
+      ["lead_name"],
+      SELF
+    );
+    expect(out.values.lead_name).toBe("Sandy P Acluche");
+    expect(out.corrected).toEqual(["lead_name"]);
+    expect(out.blocked).toEqual([]);
+  });
+
+  it("does not mutate the input maps", () => {
+    resolveBrowseSelfNameRetries(FIRST, { lead_name: "Sandy P Acluche" }, ["lead_name"], SELF);
+    expect(FIRST.lead_name).toBe("Amy Laidlaw");
   });
 });
