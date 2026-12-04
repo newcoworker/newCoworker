@@ -42,7 +42,7 @@ import {
   BOOKING_LINK_CLICK_LOOKBACK_DAYS,
   BOOKING_LINK_NUDGE_SENT_VAR,
   BOOKING_LINK_REROUTED_VAR,
-  bookingClickCheckAppliesForRun,
+  bookingLinkCheckAppliesForRun,
   bookingClickNudgeText,
   bookingClickRerouteAlert,
   formatClickTime,
@@ -12433,17 +12433,21 @@ function bookingLinkNudgeQuiet(scope: Scope): SendSmsQuietPlan | undefined {
  * the lead tapped a booking link in the last 3 days the alert is
  * rerouted to the "opened the calendar but didn't book" text instead.
  * Non-cold alerts are untouched, and an alert with no clicks reads
- * exactly as today.
+ * exactly as today. Generic over the alert kind so the caller's
+ * notify_owner / notify_lead_owner step still receives its own action
+ * type, not the union.
  */
-async function applyBookingLinkClickToOwnerAlert(
+async function applyBookingLinkClickToOwnerAlert<
+  T extends
+    | Extract<StepAction, { kind: "notify_owner" }>
+    | Extract<StepAction, { kind: "notify_lead_owner" }>
+>(
   supabase: Supabase,
   run: RunRow,
   scope: Scope,
-  action:
-    | Extract<StepAction, { kind: "notify_owner" }>
-    | Extract<StepAction, { kind: "notify_lead_owner" }>,
+  action: T,
   opts: { reroute: boolean }
-): Promise<typeof action> {
+): Promise<T> {
   if (scope.bookingLinkCheckApplies === false) return action;
   if (!isColdLeadOwnerAlert(action.message)) return action;
   const phone = bookingLinkLeadPhone(scope);
