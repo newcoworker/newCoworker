@@ -144,10 +144,13 @@ export const MACHINE_PHRASES = [
  * ("record your name after the tone", "leave a message after the tone")
  * are already covered by MACHINE_PHRASES above.
  *
- * Edge-only on purpose: the bridge never filters quotes, so it has no
- * screener list; its MACHINE_PHRASES stays the voicemail and IVR list.
+ * Exported so the bridge can keep a lockstep copy: the owner SMS relabels
+ * a screener prompt as "Call screener:" instead of quoting it as the
+ * lead's words (Dec 2026, greeting and screener fix), and the bridge
+ * cannot import this Deno `_shared` module. Pinned by
+ * tests/voice-bridge-machine-phrases-lockstep.test.ts.
  */
-const SCREENER_PHRASES = ["screening service", "state your name and why you're calling"];
+export const SCREENER_PHRASES = ["screening service", "state your name and why you're calling"];
 
 /**
  * Assistant turns before "it held a conversation with the machine".

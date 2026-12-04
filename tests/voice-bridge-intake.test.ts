@@ -1013,6 +1013,159 @@ describe("composeIntakeLeadSms", () => {
     expect(text).not.toContain("What was said:");
     expect(text).toContain("Outcome: reached voicemail, left the scripted message");
     expect(text).toContain("I can't take your call, leave a message.");
+    // Dec 3 2026: the mailbox greeting is not the lead's words, so it
+    // renders under "Voicemail greeting:", never "Client:".
+    expect(text).toContain("Voicemail greeting: I can't take your call, leave a message.");
+    expect(text).not.toContain("Client: I can't take your call, leave a message.");
+  });
+
+  it("relabels every Client turn as 'Voicemail greeting' when voicemail was detected (Deannda)", () => {
+    // Dec 3 2026, outbound call cfdc1b0e to Deannda Martinez: her greeting
+    // "She left me a message. I'll call you right back. Beep." was stored
+    // as a Client turn and the dashboard summary said she called back.
+    // The greeting is machine audio, never the lead's words.
+    const transcript = [
+      "AI: Hi, this is Example Realty calling for Pat.",
+      "Client: She left me a message. I'll call you right back. Beep.",
+      "AI: [Voicemail] Hi Pat, Example Realty calling back. Call us at 602-555-0100."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: { name: "Pat Example" },
+      transcript,
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100",
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(text).not.toContain("What was said:");
+    expect(text).toContain(
+      "Voicemail greeting: She left me a message. I'll call you right back. Beep."
+    );
+    expect(text).not.toContain("Client: She left me a message");
+    // The scripted message stays an AI turn.
+    expect(text).toContain("AI: [Voicemail] Hi Pat, Example Realty calling back.");
+  });
+
+  it("relabels a machine-looking Client turn even when a person later speaks", () => {
+    // A carrier greeting mid-call is the machine's line, not the lead's,
+    // even though a person speaks later in the same call.
+    const transcript = [
+      "AI: Hi, this is Example Realty calling for Pat.",
+      "Client: Your call is important to us, please hold while we connect you.",
+      "Client: Hi, this is Pat, I want to sell my house.",
+      "AI: Got it, and what timeframe are you thinking?"
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: { name: "Pat Example" },
+      transcript,
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100"
+    });
+    expect(text).toContain(
+      "Voicemail greeting: Your call is important to us, please hold while we connect you."
+    );
+    expect(text).not.toContain("Client: Your call is important to us");
+    expect(text).toContain("Client: Hi, this is Pat, I want to sell my house.");
+    // The digest quotes the person, never the carrier greeting.
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("They said: Hi, this is Pat, I want to sell my house.");
+    expect(digest).not.toContain("Your call is important");
+  });
+
+  it("relabels a screener-looking Client turn as 'Call screener'", () => {
+    const transcript = [
+      "AI: Hi, this is Example Realty calling for Pat.",
+      "Client: This is a screening service. Please state your name and why you're calling.",
+      "Client: Hi, this is Pat, I want to sell my house.",
+      "AI: Got it, and what timeframe are you thinking?"
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: { name: "Pat Example" },
+      transcript,
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100"
+    });
+    expect(text).toContain(
+      "Call screener: This is a screening service. Please state your name and why you're calling."
+    );
+    expect(text).not.toContain("Client: This is a screening service");
+    expect(text).toContain("Client: Hi, this is Pat, I want to sell my house.");
+    // The digest quotes the person, never the screener prompt.
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("They said: Hi, this is Pat, I want to sell my house.");
+    expect(digest).not.toContain("screening service");
+  });
+
+  it("keeps a live conversation under 'Client:' with its digest", () => {
+    const transcript = [
+      "AI: Hi, this is Example Realty calling for Pat.",
+      "Client: Hi, this is Pat, I want to sell my house.",
+      "AI: Got it, and what timeframe are you thinking?",
+      "Client: Within 2 weeks if we can.",
+      "AI: I will email you the comparables and call you Monday to talk through them."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: { name: "Pat Example", phone: "+16025550100", timeframe: "within 2 weeks" },
+      transcript,
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100"
+    });
+    expect(text).toContain("Client: Hi, this is Pat, I want to sell my house.");
+    expect(text).toContain("Client: Within 2 weeks if we can.");
+    expect(text).not.toContain("Voicemail greeting:");
+    expect(text).not.toContain("Call screener:");
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain(
+      "They said: Hi, this is Pat, I want to sell my house. Within 2 weeks if we can."
+    );
+  });
+
+  it("trims a long voicemail transcript whose turns carry the new prefixes", () => {
+    // The middle trim parses the transcript back into turns, so it must
+    // recognize "Voicemail greeting:" as a turn opener, not a continuation
+    // of the AI turn above it.
+    const turns: string[] = [
+      "AI: Hi, this is Example Realty calling for Pat."
+    ];
+    for (let i = 1; i <= 14; i++) {
+      turns.push(
+        `AI: Filler question number ${i} about the house and the neighborhood and the timeline you have in mind for moving.`
+      );
+      turns.push(
+        `Client: Filler greeting number ${i} about the house and the neighborhood and the timeline we have in mind for moving.`
+      );
+    }
+    turns.push("Client: She left me a message. I'll call you right back. Beep.");
+    turns.push("AI: [Voicemail] Hi Pat, Example Realty calling back. Call us at 602-555-0100.");
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: { name: "Pat Example" },
+      transcript: turns.join("\n"),
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100",
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection.split("\n").some((line) => line === "...")).toBe(true);
+    // The relabeled turns survive as their own lines, never glued onto
+    // the AI turn above them.
+    expect(transcriptSection).toMatch(/^Voicemail greeting: /m);
+    expect(transcriptSection).not.toMatch(/^AI: .*Voicemail greeting: /m);
+    expect(transcriptSection).toContain(
+      "Hi, this is Example Realty calling for Pat."
+    );
+    expect(transcriptSection).toContain("AI: [Voicemail] Hi Pat, Example Realty calling back.");
   });
 
   it("leaves the next step out when it is the transcript's last line", () => {
@@ -3500,11 +3653,15 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
     // not the closing promise (Pat Example, Nov 24 2026: the tail trim cut
     // closing promises and addresses). Scoped to the transcript section so
     // the digest above it cannot stand in for the tail. A voicemail carries
-    // no digest at all, so the trim drops less than it used to: the turn
-    // about the diets now survives, and only the booking turn gives way.
+    // no digest at all. Dec 3 2026: voicemail.detected relabels every
+    // Client turn as "Voicemail greeting:", and the longer label makes the
+    // body longer, so the trim now drops the diets turn too alongside the
+    // booking turn; the head and the tail still survive.
     const transcript = text.slice(text.indexOf("Transcript:"));
     expect(transcript).toContain("have a great day.");
-    expect(transcript).toContain("nothing really stuck for more than a couple of weeks");
+    expect(transcript).toContain("Voicemail greeting: Hi, yes, this is Karen.");
+    expect(transcript).not.toContain("Client: Hi, yes, this is Karen.");
+    expect(transcript).not.toContain("nothing really stuck for more than a couple of weeks");
     expect(transcript).not.toContain("Noted. I will have Brett reach out to book your intro call");
     expect(transcript.split("\n").some((line) => line === "...")).toBe(true);
   });
