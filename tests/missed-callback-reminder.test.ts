@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DispatchInput } from "@/lib/notifications/dispatch";
 import {
   AGREED_CALLBACK_MARKER,
@@ -26,6 +26,19 @@ vi.mock("@/lib/supabase/server", () => ({
 vi.mock("@/lib/notifications/dispatch", () => ({
   dispatchUrgentNotification: mockDispatch
 }));
+
+// The box read for vps tenants: scripted per test, defaulting to no rows.
+const mockReadMovedRows = vi.hoisted(() =>
+  vi.fn(async (_businessId: string, _request: unknown) => [] as Array<{ id: string }>)
+);
+vi.mock("@/lib/residency/read", () => ({
+  readMovedRows: mockReadMovedRows
+}));
+
+beforeEach(() => {
+  mockReadMovedRows.mockReset();
+  mockReadMovedRows.mockResolvedValue([]);
+});
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const PHONE = "+14802988069";
@@ -232,6 +245,65 @@ describe("sweepMissedCallbacks", () => {
     expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 1, skipped: 0 });
     expect(dispatch).not.toHaveBeenCalled();
     expect(db.consumed()).toBe(5);
+  });
+
+  it("reads the transcripts from the box for a vps tenant and finds the call there", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    mockReadMovedRows.mockResolvedValueOnce([{ id: "transcript-1" }]);
+    const db = fakeClient([
+      ok([business({ data_residency_mode: "vps" })]),
+      ok([todo()]),
+      ok(contact()),
+      ok([{ id: "todo-1" }])
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 1, skipped: 0 });
+    expect(dispatch).not.toHaveBeenCalled();
+    // No central transcript query: the call check never touched the fake client.
+    expect(db.consumed()).toBe(4);
+    expect(mockReadMovedRows).toHaveBeenCalledTimes(1);
+    expect(mockReadMovedRows).toHaveBeenCalledWith(BIZ, {
+      table: "voice_call_transcripts",
+      columns: ["id"],
+      filters: [
+        { column: "business_id", op: "eq", value: BIZ },
+        { column: "caller_e164", op: "eq", value: PHONE },
+        { column: "started_at", op: "gte", value: "2026-12-02T18:18:00.000Z" },
+        { column: "status", op: "in", value: ["completed", "in_progress"] },
+        { column: "deleted_at", op: "is", value: null }
+      ],
+      limit: 1
+    });
+  });
+
+  it("reminds a vps tenant when the box has no call for the contact", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([
+      ok([business({ data_residency_mode: "vps" })]),
+      ok([todo()]),
+      ok(contact()),
+      ok([{ id: "todo-1" }])
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 1, callsFound: 0, skipped: 0 });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(db.consumed()).toBe(4);
+    expect(mockReadMovedRows).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips the to-do when the box read fails instead of paging on a silent miss", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    mockReadMovedRows.mockRejectedValueOnce(new Error("box down"));
+    const db = fakeClient([
+      ok([business({ data_residency_mode: "vps" })]),
+      ok([todo()]),
+      ok(contact())
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 0, skipped: 1 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(3);
+    expect(mockReadMovedRows).toHaveBeenCalledTimes(1);
   });
 
   it("skips a to-do whose window has not passed yet", async () => {

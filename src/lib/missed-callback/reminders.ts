@@ -45,6 +45,7 @@ import {
 } from "@/lib/notifications/dispatch";
 import { formatTodoDueAt } from "@/lib/todos/core";
 import { logger } from "@/lib/logger";
+import { readMovedRows } from "@/lib/residency/read";
 import {
   AGREED_CALLBACK_MARKER,
   MISSED_CALLBACK_CALL_FOUND_MARKER,
@@ -82,6 +83,7 @@ type BusinessRow = {
   name: string | null;
   timezone: string | null;
   missed_callback_reminder_window_hours?: unknown;
+  data_residency_mode?: string | null;
 };
 
 type AgreedCallbackTodoRow = {
@@ -160,7 +162,7 @@ export function buildMissedCallbackSummary(args: {
 }
 
 const BUSINESS_COLUMNS =
-  "id, name, timezone, missed_callback_reminder_window_hours";
+  "id, name, timezone, missed_callback_reminder_window_hours, data_residency_mode";
 const TODO_COLUMNS =
   "id,business_id,contact_id,title,details,due_at,created_at,assignee_employee_id";
 
@@ -219,13 +221,35 @@ async function loadContact(
  * A platform call to the contact since the agreement: a transcript row
  * for the business and the contact's number, started after the agreement
  * was recorded, with a conversation behind it. Only the id is needed.
+ *
+ * voice_call_transcripts is a PURGED table: residency_purge_business()
+ * deletes it from central, so for a vps tenant the call evidence lives
+ * on their box and the read goes through readMovedRows. Central tenants
+ * read central exactly as before. A down box raises ResidencyReadError,
+ * which the sweep counts as a skipped to-do (loud, never a silent miss).
  */
 async function findCallSinceAgreement(
   db: SupabaseClient,
   businessId: string,
   phone: string,
-  agreementCreatedAt: string
+  agreementCreatedAt: string,
+  vpsReadMode: boolean
 ): Promise<boolean> {
+  if (vpsReadMode) {
+    const rows = await readMovedRows<{ id: string }>(businessId, {
+      table: "voice_call_transcripts",
+      columns: ["id"],
+      filters: [
+        { column: "business_id", op: "eq", value: businessId },
+        { column: "caller_e164", op: "eq", value: phone },
+        { column: "started_at", op: "gte", value: agreementCreatedAt },
+        { column: "status", op: "in", value: ["completed", "in_progress"] },
+        { column: "deleted_at", op: "is", value: null }
+      ],
+      limit: 1
+    });
+    return rows.length > 0;
+  }
   const { data, error } = await db
     .from("voice_call_transcripts")
     .select("id")
@@ -290,7 +314,17 @@ async function processTodo(
     return;
   }
   const phone = contact.phone_e164;
-  const callFound = await findCallSinceAgreement(db, business.id, phone, todo.created_at);
+  // The business row is loaded fresh each pass, so its mode is the
+  // routing decision: only a vps tenant reads the transcripts from
+  // their box. Dual and supabase tenants read central.
+  const vpsReadMode = business.data_residency_mode === "vps";
+  const callFound = await findCallSinceAgreement(
+    db,
+    business.id,
+    phone,
+    todo.created_at,
+    vpsReadMode
+  );
   const marker = callFound
     ? MISSED_CALLBACK_CALL_FOUND_MARKER
     : MISSED_CALLBACK_REMINDED_MARKER;
