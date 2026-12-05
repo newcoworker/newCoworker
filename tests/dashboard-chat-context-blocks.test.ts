@@ -60,15 +60,15 @@ describe("buildIntegrationsStatusLine", () => {
     const several = await buildIntegrationsStatusLine(BIZ, {
       resolveCalendar: vi.fn(async () => null) as never,
       listMailSenders: vi.fn(async () => [
-        { email: "brett@t3body.com" },
-        { email: "bafitnessmarketing@gmail.com" },
-        { email: "brett.douglas.fitness@gmail.com" }
+        { email: "redacted05@example.com" },
+        { email: "redacted03@example.com" },
+        { email: "redacted04@example.com" }
       ]),
       fetchCoworkerDid: noDid()
     });
-    expect(several).toContain("brett@t3body.com");
-    expect(several).toContain("bafitnessmarketing@gmail.com");
-    expect(several).toContain("brett.douglas.fitness@gmail.com");
+    expect(several).toContain("redacted05@example.com");
+    expect(several).toContain("redacted03@example.com");
+    expect(several).toContain("redacted04@example.com");
     expect(several).toContain("never say only one");
     expect(nothing).toContain("never guess");
     expect(nothing).toContain("Coworker phone: not assigned");
@@ -112,9 +112,9 @@ describe("buildIntegrationsStatusLine", () => {
     const assigned = await buildIntegrationsStatusLine(BIZ, {
       resolveCalendar: vi.fn(async () => null) as never,
       resolveEmail: vi.fn(async () => null) as never,
-      fetchCoworkerDid: vi.fn(async () => ({ to_e164: "+14808061313" }))
+      fetchCoworkerDid: vi.fn(async () => ({ to_e164: "+14805550116" }))
     });
-    expect(assigned).toContain("+14808061313");
+    expect(assigned).toContain("+14805550116");
     expect(assigned).toContain("Never substitute a number the owner described as personal");
 
     const down = await buildIntegrationsStatusLine(BIZ, {

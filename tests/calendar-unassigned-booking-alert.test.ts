@@ -52,7 +52,7 @@ const BIZ = "11111111-1111-4111-8111-111111111111";
 
 const INPUT: UnassignedBookingAlertInput = {
   attendeeName: "Brett Douglas",
-  attendeePhone: "+12187702372",
+  attendeePhone: "+12185550101",
   attendeeEmail: "brett@example.com",
   startIso: "2026-08-14T19:00:00.000Z",
   startLocal: "Friday, August 14, 2026 at 12:00 PM MST",
@@ -415,7 +415,7 @@ describe("maybeAlertUnassignedBooking: what reaches the dispatcher", () => {
     );
 
     const call = dispatched();
-    expect(call.ctaPath).toBe(`/dashboard/customers/${encodeURIComponent("+12187702372")}`);
+    expect(call.ctaPath).toBe(`/dashboard/customers/${encodeURIComponent("+12185550101")}`);
     expect(emailCopy().ctaLabel).toBe("Assign this contact");
     const copy = emailCopy();
     expect(copy.heading).toBe("New appointment needs an owner");
@@ -428,7 +428,7 @@ describe("maybeAlertUnassignedBooking: what reaches the dispatcher", () => {
     expect(call.payload).toMatchObject({
       surface: "booking_page",
       ownership_state: "unowned",
-      contactE164: "+12187702372"
+      contactE164: "+12185550101"
     });
   });
 

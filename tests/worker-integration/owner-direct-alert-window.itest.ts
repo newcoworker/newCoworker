@@ -51,7 +51,7 @@ async function insertParkedRun(
         vars: { lead_phone: LEAD, lead_name: "Robert Braid" },
         routing: {
           owner_direct: true,
-          owner_direct_e164: "+16026951142",
+          owner_direct_e164: "+16025550122",
           ...(over.owner_direct_done ? { owner_direct_done: true } : {})
         }
       }

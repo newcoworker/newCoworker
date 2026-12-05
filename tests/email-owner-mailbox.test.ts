@@ -474,7 +474,7 @@ describe("threaded replies", () => {
     vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: {} } as never);
     const out = await sendFromMailboxConnection(BIZ, MICROSOFT, {
       ...ARGS,
-      ccEmails: ["liz@lizdev.com"],
+      ccEmails: ["redacted14@example.com"],
       thread: { providerMessageId: "graph id/1", threadId: "conv-1" }
     });
     expect(out).toMatchObject({ ok: true, provider: "microsoft" });
@@ -486,7 +486,7 @@ describe("threaded replies", () => {
     const data = (call[2] as { data: Record<string, unknown> }).data;
     expect(data.comment).toBe(ARGS.bodyText);
     expect(data.message).toMatchObject({
-      ccRecipients: [{ emailAddress: { address: "liz@lizdev.com" } }]
+      ccRecipients: [{ emailAddress: { address: "redacted14@example.com" } }]
     });
   });
 

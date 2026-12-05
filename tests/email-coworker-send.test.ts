@@ -55,13 +55,13 @@ describe("tool description and integrations label", () => {
     expect(describeCoworkerSendEmail([])).toContain("Never say there is only one connected mailbox");
     expect(describeCoworkerSendEmail([])).not.toContain("@");
     const many = describeCoworkerSendEmail([
-      "brett@t3body.com",
-      "bafitnessmarketing@gmail.com",
-      "brett.douglas.fitness@gmail.com"
+      "redacted05@example.com",
+      "redacted03@example.com",
+      "redacted04@example.com"
     ]);
-    expect(many).toContain("brett@t3body.com");
-    expect(many).toContain("bafitnessmarketing@gmail.com");
-    expect(many).toContain("brett.douglas.fitness@gmail.com");
+    expect(many).toContain("redacted05@example.com");
+    expect(many).toContain("redacted03@example.com");
+    expect(many).toContain("redacted04@example.com");
     expect(many).toContain("Never say that only one mailbox is connected");
     expect(many).toContain("Omit it to use the default mailbox");
     expect(describeCoworkerSendEmail(["Only@One.co"])).toContain("connected mailbox only@one.co");
@@ -90,15 +90,15 @@ describe("tool description and integrations label", () => {
 describe("listCoworkerMailSenders", () => {
   it("returns only mail-capable connections, in preferred-key order", async () => {
     vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
-      row("outlook", "o1", "brett.douglas.fitness@gmail.com"),
-      row("google", "g-cal", "brett@t3body.com", {
+      row("outlook", "o1", "redacted04@example.com"),
+      row("google", "g-cal", "redacted05@example.com", {
         oauth_scope: "https://www.googleapis.com/auth/calendar.events"
       }),
       row("google-mail", "gm-off", "old@example.com", { is_active: false }),
-      row("google", "g-quinn", " BAFitnessMarketing@gmail.com ", {
+      row("google", "g-quinn", " redacted03@example.com ", {
         oauth_scope: "https://www.googleapis.com/auth/gmail.modify"
       }),
-      row("google", "g-dup", "bafitnessmarketing@gmail.com", {
+      row("google", "g-dup", "redacted03@example.com", {
         oauth_scope: "https://www.googleapis.com/auth/gmail.modify"
       }),
       row("google", "g-blank", null, {
@@ -122,15 +122,15 @@ describe("listCoworkerMailSenders", () => {
         oauth_scope: "https://www.googleapis.com/auth/gmail.modify",
         transport: "direct"
       },
-      row("google", "g-brett", "brett@t3body.com", {
+      row("google", "g-brett", "redacted05@example.com", {
         oauth_scope: "https://www.googleapis.com/auth/gmail.modify"
       })
     ] as never);
     const senders = await listCoworkerMailSenders(BIZ);
     expect(senders.map((s) => s.email)).toEqual([
-      "bafitnessmarketing@gmail.com",
-      "brett@t3body.com",
-      "brett.douglas.fitness@gmail.com"
+      "redacted03@example.com",
+      "redacted05@example.com",
+      "redacted04@example.com"
     ]);
     expect(senders[0].connectionId).toBe("g-quinn");
   });
@@ -155,7 +155,7 @@ describe("sendCoworkerEmail", () => {
 
   it("sends from the named mailbox when it is an active mail connection", async () => {
     vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
-      row("google", "g-quinn", "bafitnessmarketing@gmail.com", {
+      row("google", "g-quinn", "redacted03@example.com", {
         oauth_scope: "https://www.googleapis.com/auth/gmail.modify"
       })
     ] as never);
@@ -164,11 +164,11 @@ describe("sendCoworkerEmail", () => {
       provider: "google",
       messageId: "m",
       threadId: "t",
-      fromEmail: "bafitnessmarketing@gmail.com"
+      fromEmail: "redacted03@example.com"
     });
     const result = await sendCoworkerEmail(BIZ, {
       ...mail,
-      fromAccount: "BAFitnessMarketing@gmail.com"
+      fromAccount: "redacted03@example.com"
     });
     expect(result.ok).toBe(true);
     expect(sendFromOwnerMailbox).not.toHaveBeenCalled();
@@ -179,23 +179,23 @@ describe("sendCoworkerEmail", () => {
         providerConfigKey: "google",
         connectionId: "g-quinn"
       },
-      expect.objectContaining({ fromAccount: "BAFitnessMarketing@gmail.com" })
+      expect.objectContaining({ fromAccount: "redacted03@example.com" })
     );
   });
 
   it("refuses an unknown fromAccount and names the mailboxes that are connected", async () => {
     vi.mocked(listWorkspaceOAuthConnections).mockResolvedValue([
-      row("google", "g1", "brett@t3body.com", {
+      row("google", "g1", "redacted05@example.com", {
         oauth_scope: "https://www.googleapis.com/auth/gmail.modify"
       }),
-      row("google", "g2", "bafitnessmarketing@gmail.com", {
+      row("google", "g2", "redacted03@example.com", {
         oauth_scope: "https://www.googleapis.com/auth/gmail.modify"
       })
     ] as never);
     const refused = await sendCoworkerEmail(BIZ, { ...mail, fromAccount: "nobody@example.com" });
     expect(refused).toEqual({
       ok: false,
-      detail: "unknown_from_account:brett@t3body.com, bafitnessmarketing@gmail.com"
+      detail: "unknown_from_account:redacted05@example.com, redacted03@example.com"
     });
     expect(sendFromMailboxConnection).not.toHaveBeenCalled();
     expect(sendFromOwnerMailbox).not.toHaveBeenCalled();

@@ -86,7 +86,7 @@ const DETAILS = { kind: "click_text", target: "Contact Details" };
 const NOTIFICATION_EMAIL = {
   id: "notif-432",
   subject: "New referral from HomeLight",
-  from: "platform-support@homelight.com",
+  from: "redacted22@example.com",
   bodyText:
     "Joseph K. Selling for $357,500 Mesa, AZ. A new referral is waiting. Contact referral.",
   receivedAt: "2026-12-01T23:32:00.000Z"
@@ -96,7 +96,7 @@ const NOTIFICATION_EMAIL = {
 const CONTACT_EMAIL = {
   id: "contact-436",
   subject: "Contact information for Joseph King",
-  from: "HomeLight Support <platform-support@homelight.com>",
+  from: "HomeLight Support <redacted22@example.com>",
   bodyText:
     "Client Details\n" +
     "Name: Joseph King\n" +
@@ -112,7 +112,7 @@ const CONTACT_EMAIL = {
 const LATER_NOTIFICATION_EMAIL = {
   id: "notif-440",
   subject: "New referral from HomeLight",
-  from: "platform-support@homelight.com",
+  from: "redacted22@example.com",
   bodyText: "Joseph K. Selling for $357,500 Mesa, AZ. Contact referral.",
   receivedAt: "2026-12-01T23:40:00.000Z"
 };
@@ -122,7 +122,7 @@ const LATER_NOTIFICATION_EMAIL = {
 const JOSEPHINE_EMAIL = {
   id: "contact-josephine",
   subject: "Contact information for Josephine King",
-  from: "HomeLight Support <platform-support@homelight.com>",
+  from: "HomeLight Support <redacted22@example.com>",
   bodyText:
     "Client Details\n" +
     "Name: Josephine King\n" +
@@ -609,13 +609,13 @@ describe("HomeLight contact delivery: coverage for the late-delivery helpers", (
     const noDate = {
       id: "nodate",
       subject: "Contact information for Joseph",
-      from: "platform-support@homelight.com",
+      from: "redacted22@example.com",
       bodyText: "Client Details"
     };
     const badDate = {
       id: "baddate",
       subject: "Contact information for Joseph",
-      from: "platform-support@homelight.com",
+      from: "redacted22@example.com",
       bodyText: "Client Details",
       receivedAt: "not-a-date"
     };

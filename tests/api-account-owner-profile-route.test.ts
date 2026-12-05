@@ -36,7 +36,7 @@ import { refreshBusinessProfileMdAndLog } from "@/lib/business-profile/refresh";
 import { syncVaultToVpsAndLog } from "@/lib/vps/sync-vault";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
-const OWNER = { userId: "user-1", email: "owner@example.com", isAdmin: false };
+const OWNER = { userId: "user-1", email: "redacted16@example.com", isAdmin: false };
 
 /**
  * Minimal supabase stub: businesses row lookup plus the two linked-number
@@ -81,7 +81,7 @@ describe("api/account/owner-profile route", () => {
     vi.mocked(getAuthUser).mockResolvedValue(OWNER as never);
     vi.mocked(resolveActiveBusinessIdForAction).mockResolvedValue(BIZ as never);
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(
-      makeDb({ business: { id: BIZ, phone: "+15145188192" } }) as never
+      makeDb({ business: { id: BIZ, phone: "+15145550118" } }) as never
     );
     vi.mocked(updateBusinessProfileFields).mockResolvedValue(undefined as never);
     vi.mocked(updateNotificationPreferences).mockResolvedValue({} as never);
@@ -113,11 +113,11 @@ describe("api/account/owner-profile route", () => {
   it("syncs alert + forwarding numbers that still match the old phone", async () => {
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(
       makeDb({
-        business: { id: BIZ, phone: "+15145188192" },
+        business: { id: BIZ, phone: "+15145550118" },
         // Alert phone matches the old number in a DIFFERENT format; the
         // forwarding cell matches exactly.
-        prefsPhone: "514-518-8192",
-        forwardPhone: "+15145188192"
+        prefsPhone: "514-555-0118",
+        forwardPhone: "+15145550118"
       }) as never
     );
     const res = await POST(request({ phone: "+16025550147", syncLinkedNumbers: true }));
@@ -134,9 +134,9 @@ describe("api/account/owner-profile route", () => {
   it("leaves a linked number alone when it points somewhere else", async () => {
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(
       makeDb({
-        business: { id: BIZ, phone: "+15145188192" },
+        business: { id: BIZ, phone: "+15145550118" },
         prefsPhone: "+16995550000",
-        forwardPhone: "+15145188192"
+        forwardPhone: "+15145550118"
       }) as never
     );
     const res = await POST(request({ phone: "+16025550147", syncLinkedNumbers: true }));
@@ -188,13 +188,13 @@ describe("api/account/owner-profile route", () => {
     // profile save with the default-on checkbox must not resurrect it.
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(
       makeDb({
-        business: { id: BIZ, phone: "+15145188192" },
+        business: { id: BIZ, phone: "+15145550118" },
         prefsPhone: null,
         forwardPhone: null
       }) as never
     );
     const res = await POST(
-      request({ ownerName: "James", phone: "+15145188192", syncLinkedNumbers: true })
+      request({ ownerName: "James", phone: "+15145550118", syncLinkedNumbers: true })
     );
     expect(res.status).toBe(200);
     expect(setForwardToE164).not.toHaveBeenCalled();
@@ -204,9 +204,9 @@ describe("api/account/owner-profile route", () => {
   it("skips a linked column already holding the new number (no pointless write)", async () => {
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(
       makeDb({
-        business: { id: BIZ, phone: "+15145188192" },
+        business: { id: BIZ, phone: "+15145550118" },
         prefsPhone: "+16025550147",
-        forwardPhone: "+15145188192"
+        forwardPhone: "+15145550118"
       }) as never
     );
     const res = await POST(request({ phone: "+16025550147", syncLinkedNumbers: true }));
@@ -221,9 +221,9 @@ describe("api/account/owner-profile route", () => {
   it("a failed linked-number sync stays visible but never fails the save", async () => {
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(
       makeDb({
-        business: { id: BIZ, phone: "+15145188192" },
-        prefsPhone: "+15145188192",
-        forwardPhone: "+15145188192"
+        business: { id: BIZ, phone: "+15145550118" },
+        prefsPhone: "+15145550118",
+        forwardPhone: "+15145550118"
       }) as never
     );
     vi.mocked(setForwardToE164).mockRejectedValue(new Error("db down"));
@@ -246,7 +246,7 @@ describe("api/account/owner-profile route", () => {
   });
 
   it("returns no warning for a Canadian number (every profile covers NANP now)", async () => {
-    const res = await POST(request({ phone: "+15145188192" }));
+    const res = await POST(request({ phone: "+15145550118" }));
     const body = (await res.json()) as { data: { warning: string | null } };
     expect(body.data.warning).toBeNull();
   });

@@ -30,7 +30,7 @@ function entity(overrides: Partial<MemoryEntityRow> = {}): MemoryEntityRow {
     kind: "person",
     canonical_name: "Amy Laidlaw",
     aliases: ["Amy"],
-    phones: ["602-695-1142"],
+    phones: ["602-555-0122"],
     emails: ["amy@example.com"],
     customer_e164: null,
     source: "owner_chat",
@@ -58,7 +58,7 @@ function fact(overrides: Partial<MemoryFactRow> = {}): MemoryFactRow {
     subject_entity_id: entity().id,
     predicate: "phone",
     object_entity_id: null,
-    object_value: "602-695-1142",
+    object_value: "602-555-0122",
     source_text: "- bullet",
     stated_at: "2026-07-10T00:00:00Z",
     active: true,
@@ -102,11 +102,11 @@ describe("renderEntityNote", () => {
     const note = renderEntityNote(entity(), [fact(), edge], byId);
     expect(note).toContain("kind: person");
     expect(note).toContain('aliases: ["Amy"]');
-    expect(note).toContain('phones: ["602-695-1142"]');
+    expect(note).toContain('phones: ["602-555-0122"]');
     expect(note).toContain('emails: ["amy@example.com"]');
     expect(note).toContain("updated: 2026-07-20");
     expect(note).toContain("# Amy Laidlaw");
-    expect(note).toContain("- phone: 602-695-1142 *(stated 2026-07-10)*");
+    expect(note).toContain("- phone: 602-555-0122 *(stated 2026-07-10)*");
     expect(note).toContain("- works_at [[HomeSmart]] *(stated 2026-07-10)*");
 
     const orgNote = renderEntityNote(ORG, [fact(), edge], byId);
@@ -160,7 +160,7 @@ describe("buildGraphJsonl", () => {
     const lines = jsonl.trim().split("\n").map((l) => JSON.parse(l));
     expect(lines).toHaveLength(3);
     expect(lines[0]).toMatchObject({ type: "entity", name: "Amy Laidlaw", kind: "person" });
-    expect(lines[2]).toMatchObject({ type: "fact", predicate: "phone", object_value: "602-695-1142" });
+    expect(lines[2]).toMatchObject({ type: "fact", predicate: "phone", object_value: "602-555-0122" });
     expect(buildGraphJsonl([], [])).toBe("");
   });
 });

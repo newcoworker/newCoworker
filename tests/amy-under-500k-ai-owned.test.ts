@@ -35,7 +35,7 @@ function routeStep(id: string, extra: Step = {}): Step {
     offerTemplate: "New lead: {{vars.lead_name}} ({{vars.lead_phone}})",
     ownerFallbackTemplate: "Nobody claimed {{vars.lead_name}}. It's back to you.",
     responseMinutes: 10,
-    claimedNotifyEmail: "amy@amylaidlaw.com",
+    claimedNotifyEmail: "redacted01@example.com",
     ownerDirectWhen: { var: "price_band", equals: "over_1m" },
     ownerDirectTemplate: "HIGH-VALUE {{vars.lead_name}}",
     ...extra
@@ -73,7 +73,7 @@ function cleverFixture(): Definition {
       {
         id: "qt_email",
         type: "send_email",
-        to: "amy@amylaidlaw.com",
+        to: "redacted01@example.com",
         subject: "{{vars.lead_name}} QT, Clever",
         body: `Details for {{vars.lead_name}}\n${OWNER_LINE}`
       }
@@ -96,7 +96,7 @@ function realtorFixture(): Definition {
       {
         id: "s2",
         type: "send_email",
-        to: "amy@amylaidlaw.com",
+        to: "redacted01@example.com",
         subject: "{{vars.lead_name}}, Realtor.com",
         body: `Details\n${OWNER_LINE}`
       }
@@ -223,7 +223,7 @@ function reFixture(): Definition {
       {
         id: "email_seller",
         type: "send_email",
-        to: "amy@amylaidlaw.com",
+        to: "redacted01@example.com",
         subject: "{{vars.lead_name}} QT RE",
         body: `Details\n${OWNER_LINE}`,
         when: { var: "lead_type", equals: "seller" }
@@ -231,7 +231,7 @@ function reFixture(): Definition {
       {
         id: "email_buyer",
         type: "send_email",
-        to: "amy@amylaidlaw.com",
+        to: "redacted01@example.com",
         subject: "{{vars.lead_name}} BS RE",
         body: `Details\n${OWNER_LINE}`,
         when: { var: "lead_type", equals: "buyer" }
@@ -239,7 +239,7 @@ function reFixture(): Definition {
       {
         id: "email_both",
         type: "send_email",
-        to: "amy@amylaidlaw.com",
+        to: "redacted01@example.com",
         subject: "{{vars.lead_name}} BS QT RE",
         body: `Details\n${OWNER_LINE}`,
         when: { var: "lead_type", equals: "both" }
@@ -318,7 +318,7 @@ describe("Clever", () => {
     expect(transferred.steps[0]).toMatchObject({
       id: "clever_route_promote",
       type: "route_to_team",
-      claimedNotifyEmail: "amy@amylaidlaw.com"
+      claimedNotifyEmail: "redacted01@example.com"
     });
     // A call that reached a machine or a person hands over with the auto
     // note (no immediate cadence call); a call that never went out tags
@@ -348,7 +348,7 @@ describe("promoteRouteFromSource", () => {
     expect(promote).toMatchObject({
       id: "re_route_promote",
       agentNames: ["Gabrielle Mota", "Amy Laidlaw", "Dave Lane"],
-      claimedNotifyEmail: "amy@amylaidlaw.com",
+      claimedNotifyEmail: "redacted01@example.com",
       offerTemplate: "READY: {{vars.lead_name}}"
     });
     expect(promote.when).toBeUndefined();

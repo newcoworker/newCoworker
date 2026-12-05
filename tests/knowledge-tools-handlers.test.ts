@@ -198,11 +198,11 @@ describe("lookupBusinessKnowledge", () => {
     });
     gemini.mockResolvedValue(geminiOk("answer", null));
     const result = await lookupBusinessKnowledge(BIZ, "are you open sundays?", {
-      callerE164: "+16025551234"
+      callerE164: "+16025550121"
     });
     expect(result.ok).toBe(true);
     expect(retrieveGraphContext).toHaveBeenCalledWith(BIZ, "are you open sundays?", {
-      callerE164: "+16025551234",
+      callerE164: "+16025550121",
       charBudget: expect.any(Number)
     });
     const call = gemini.mock.calls[0][0];
@@ -221,7 +221,7 @@ describe("lookupBusinessKnowledge", () => {
       memory_graph_mode: "active"
     } as never);
     vi.mocked(retrieveGraphContext).mockResolvedValue({
-      context: "- Amy Laidlaw (person), phone 602-695-1142",
+      context: "- Amy Laidlaw (person), phone 602-555-0122",
       matchedEntities: 1,
       facts: 1
     });
@@ -229,7 +229,7 @@ describe("lookupBusinessKnowledge", () => {
     await lookupBusinessKnowledge(BIZ, "what is amy's number?");
     const call = gemini.mock.calls[0][0];
     expect(call.userText).toContain("# memory graph (facts most relevant to the question)");
-    expect(call.userText).toContain("602-695-1142");
+    expect(call.userText).toContain("602-555-0122");
     // The graph never crowds out the owner's saved note that answers the
     // question, both sections ride the prompt (Bugbot High on #847).
     expect(call.userText).toContain("# memory.md (saved notes most relevant to the question)");
@@ -251,7 +251,7 @@ describe("lookupBusinessKnowledge", () => {
     });
     gemini.mockResolvedValue(geminiOk("Closed Sundays.", null));
     const result = await lookupBusinessKnowledge(BIZ, "are you open sundays?", {
-      callerE164: "+16025551234"
+      callerE164: "+16025550121"
     });
     expect(result.ok).toBe(true);
     expect(recordKgRetrievalEvent).toHaveBeenCalledWith(
@@ -288,7 +288,7 @@ describe("lookupBusinessKnowledge", () => {
     } as never);
     vi.mocked(retrieveGraphContext).mockResolvedValue({
       context:
-        "- Amy Laidlaw phone: 602-695-1142\n" +
+        "- Amy Laidlaw phone: 602-555-0122\n" +
         "- Bryan Buyer roof_status: replaced 2019, claimed by +14805551234 (unverified)",
       matchedEntities: 2,
       facts: 2

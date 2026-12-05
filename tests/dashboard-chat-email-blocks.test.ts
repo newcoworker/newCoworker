@@ -301,14 +301,14 @@ describe("fulfillOwnerEmailBlocks", () => {
   it("sends through the owner mailbox and files the send under the calling surface", async () => {
     const out = await fulfillOwnerEmailBlocks({
       businessId: BIZ,
-      content: `Sending it now.\n${block('{"to": "beth@lizdev.com", "cc": ["liz@lizdev.com"], "subject": "Discovery call", "body": "Monday works."}')}`,
+      content: `Sending it now.\n${block('{"to": "beth@lizdev.com", "cc": ["redacted14@example.com"], "subject": "Discovery call", "body": "Monday works."}')}`,
       source: "sms_assistant"
     });
     expect(mockSend).toHaveBeenCalledWith(BIZ, {
       toEmail: "beth@lizdev.com",
       subject: "Discovery call",
       bodyText: "Monday works.",
-      ccEmails: ["liz@lizdev.com"],
+      ccEmails: ["redacted14@example.com"],
       bccEmails: []
     });
     expect(mockRecord).toHaveBeenCalledWith(
@@ -385,7 +385,7 @@ describe("fulfillOwnerEmailBlocks", () => {
       {
         provider_config_key: "gmail",
         connection_id: "cx-quinn",
-        metadata: { provider_account_email: "bafitnessmarketing@gmail.com" }
+        metadata: { provider_account_email: "redacted03@example.com" }
       }
     ] as never);
     mockSendFrom.mockResolvedValue({
@@ -393,12 +393,12 @@ describe("fulfillOwnerEmailBlocks", () => {
       provider: "google",
       messageId: "m-q",
       threadId: null,
-      fromEmail: "bafitnessmarketing@gmail.com"
+      fromEmail: "redacted03@example.com"
     });
     const named = await fulfillOwnerEmailBlocks({
       businessId: BIZ,
       content: block(
-        '{"to": "a@b.co", "subject": "s", "body": "b", "from": "BAFitnessMarketing@gmail.com"}'
+        '{"to": "a@b.co", "subject": "s", "body": "b", "from": "Redacted03@Example.com"}'
       ),
       source: "dashboard_chat"
     });
@@ -410,9 +410,9 @@ describe("fulfillOwnerEmailBlocks", () => {
         providerConfigKey: "gmail",
         connectionId: "cx-quinn"
       },
-      expect.objectContaining({ fromAccount: "bafitnessmarketing@gmail.com" })
+      expect.objectContaining({ fromAccount: "redacted03@example.com" })
     );
-    expect(named.content).toContain("sent from bafitnessmarketing@gmail.com");
+    expect(named.content).toContain("sent from redacted03@example.com");
     expect(mockRecord).toHaveBeenCalledTimes(1);
 
     vi.mocked(listMailCapableConnections).mockResolvedValueOnce([]);

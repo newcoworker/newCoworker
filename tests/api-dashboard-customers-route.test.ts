@@ -208,7 +208,7 @@ describe("GET /api/dashboard/customers/:e164 (detail)", () => {
     // has to reach this route rather than 400 before any business logic runs.
     vi.mocked(getAuthUser).mockResolvedValue({ userId: "u", email: "o@o.com", isAdmin: true });
     vi.mocked(getCustomerMemory).mockResolvedValueOnce(null);
-    const key = "email:valm0417@gmail.com";
+    const key = "email:redacted20@example.com";
     const res = await DETAIL_GET(detailUrl(key), params(encodeURIComponent(key)));
     // 404 (no such row in this stub), NOT 400: the key itself was accepted.
     expect(res.status).toBe(404);
@@ -388,12 +388,12 @@ describe("PATCH /api/dashboard/customers/:e164", () => {
 
   it("returns 400, not a raw constraint error, when an edit would change the address an email-keyed contact IS", async () => {
     vi.mocked(getAuthUser).mockResolvedValue({ userId: "u", email: "o@o.com", isAdmin: true });
-    const key = "email:valm0417@gmail.com";
+    const key = "email:redacted20@example.com";
     vi.mocked(getCustomerMemory).mockResolvedValueOnce({
       id: "c1",
       business_id: BIZ,
       customer_e164: key,
-      email: "valm0417@gmail.com"
+      email: "redacted20@example.com"
     } as never);
     vi.mocked(updateCustomerOwnerFields).mockRejectedValueOnce(
       new EmailKeyedContactError(key)

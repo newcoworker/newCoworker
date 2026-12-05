@@ -194,7 +194,7 @@ describe("POST /api/voice/tools/email", () => {
       {
         provider_config_key: "google-mail",
         connection_id: "cx-quinn",
-        metadata: { provider_account_email: "bafitnessmarketing@gmail.com" }
+        metadata: { provider_account_email: "redacted03@example.com" }
       }
     ] as never);
     vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "gmail-q" } } as never);
@@ -205,7 +205,7 @@ describe("POST /api/voice/tools/email", () => {
           toEmail: "lead@example.com",
           subject: "Follow-up",
           bodyText: "Thanks.",
-          fromAccount: "BAFitnessMarketing@gmail.com"
+          fromAccount: "redacted03@example.com"
         }
       })
     );
