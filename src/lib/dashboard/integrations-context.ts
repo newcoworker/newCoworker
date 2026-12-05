@@ -217,14 +217,27 @@ function metaTileStatus(
   if (connections.some((c) => c.needs_reconnect || c.needs_reauth)) {
     return { state: "attention", label: "Needs reconnect" };
   }
-  if (connections.every((c) => c.status === "active")) {
-    return {
-      state: "connected",
-      label:
-        connections.length === 1 ? "Connected" : `${connections.length} Pages connected`
-    };
+  // Healthy means the Page is live AND not paused by the owner. A row
+  // with status "active" but is_active false is a soft pause, not a
+  // healthy Page; a row with no is_active field (an old fixture) stays
+  // on, matching the missing-column convention elsewhere. One healthy
+  // Page keeps the tile Connected even while another Page is still
+  // mid-OAuth; the pending Pages are named in the label instead of
+  // demoting the tile.
+  const healthy = connections.filter(
+    (c) => c.status === "active" && c.is_active !== false
+  );
+  if (healthy.length === 0) {
+    return { state: "attention", label: "Almost there" };
   }
-  return { state: "attention", label: "Almost there" };
+  const label =
+    healthy.length === 1 ? "Connected" : `${healthy.length} Pages connected`;
+  const pending = connections.filter((c) => c.status === "pending").length;
+  if (pending === 0) return { state: "connected", label };
+  return {
+    state: "connected",
+    label: `${label} · ${pending} Page${pending === 1 ? "" : "s"} pending`
+  };
 }
 
 function tileNeedsReconnect(row: { needs_reauth?: boolean } | null | undefined): boolean {

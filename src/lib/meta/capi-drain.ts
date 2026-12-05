@@ -271,12 +271,17 @@ function errorMessage(err: unknown): string {
  * back to the business's first connection, as does a Page connection that
  * is not CAPI-ready. A Page lookup that fails is a transient read, so the
  * caller defers the row instead of sending it to the wrong dataset.
- * Throws on a database error.
+ * A Page connection that belongs to another business (the Page was
+ * disconnected and later connected elsewhere) is treated the same way:
+ * the event never goes out on another business's dataset and token, it
+ * falls back to this business's first connection. Throws on a database
+ * error.
  */
 async function resolveCapiConnection(
   db: SupabaseClient,
   leadgenId: string | null,
-  fallback: MetaConnectionRow | null
+  fallback: MetaConnectionRow | null,
+  businessId: string
 ): Promise<MetaConnectionRow | null> {
   if (!leadgenId) return fallback;
   let receipt;
@@ -291,6 +296,14 @@ async function resolveCapiConnection(
     pageConnection = await getActiveMetaConnectionByPageId(receipt.page_id, db);
   } catch (err) {
     throw new Error(`capi drain: page lookup: ${errorMessage(err)}`);
+  }
+  if (pageConnection && pageConnection.business_id !== businessId) {
+    logger.warn("meta capi drain: page belongs to another business", {
+      businessId,
+      pageId: receipt.page_id,
+      connectionBusinessId: pageConnection.business_id
+    });
+    return fallback;
   }
   return connectionIsSendable(pageConnection) ? pageConnection : fallback;
 }
@@ -432,7 +445,8 @@ export async function drainMetaCapiEvents(
       connection = await resolveCapiConnection(
         db,
         identifiers.leadgenId,
-        connections.get(row.business_id) ?? null
+        connections.get(row.business_id) ?? null,
+        row.business_id
       );
     } catch (err) {
       // Same transient-read treatment as the identifier lookup: the row
