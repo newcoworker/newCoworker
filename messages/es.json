@@ -2756,7 +2756,7 @@
       "brandReplyToLabel": "Correo de respuesta",
       "brandConfirmationTextLabel": "Mensaje de confirmación",
       "brandReminderTextLabel": "Mensaje de recordatorio",
-      "brandCopyPlaceholderHint": "En blanco mantiene el mensaje habitual. Marcadores: {date} {time} {timezone} {relativeTime} {meetingLink} {rescheduleLink}",
+      "brandCopyPlaceholderHint": "En blanco mantiene el mensaje habitual. Marcadores: '{date}' '{time}' '{timezone}' '{relativeTime}' '{meetingLink}' '{rescheduleLink}'",
       "brandHideFooterLabel": "Ocultar el pie de página de New Coworker",
       "brandSave": "Guardar nombre de la marca",
       "brandSecondName": "Segunda marca",

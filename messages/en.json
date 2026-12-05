@@ -2756,7 +2756,7 @@
       "brandReplyToLabel": "Reply-to email",
       "brandConfirmationTextLabel": "Confirmation message",
       "brandReminderTextLabel": "Reminder message",
-      "brandCopyPlaceholderHint": "Blank keeps the usual message. Placeholders: {date} {time} {timezone} {relativeTime} {meetingLink} {rescheduleLink}",
+      "brandCopyPlaceholderHint": "Blank keeps the usual message. Placeholders: '{date}' '{time}' '{timezone}' '{relativeTime}' '{meetingLink}' '{rescheduleLink}'",
       "brandHideFooterLabel": "Hide the Powered by New Coworker footer",
       "brandSave": "Save brand name",
       "brandSecondName": "Second brand",
