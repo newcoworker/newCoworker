@@ -130,6 +130,46 @@ export function missedCallbackWindowEndMs(
   return Date.parse(todo.created_at) + windowHours * 60 * 60 * 1000;
 }
 
+/**
+ * True when a to-do's reminder window ended more than one window ago:
+ * the promise is stale and the sweep must not page for it. The scan
+ * query bounds to recent promises (see missedCallbackDueOrFilter), so
+ * this is the backstop for rows that reach here anyway.
+ */
+export function isMissedCallbackWindowStale(
+  todo: Pick<AgreedCallbackTodoRow, "due_at" | "created_at">,
+  windowHours: number,
+  nowMs: number
+): boolean {
+  const windowEndMs = missedCallbackWindowEndMs(todo, windowHours);
+  return windowEndMs < nowMs - windowHours * 60 * 60 * 1000;
+}
+
+/**
+ * The PostgREST .or() filter for due agreed-callback to-dos. Timestamps
+ * are double-quoted: an ISO value carries . and : which break the filter
+ * grammar unquoted (lupe 9vts: the unquoted value made the to-do read
+ * fail on every pass, and the per-business catch swallowed it, so no
+ * reminder ever sent). The filter also bounds the scan to recent
+ * promises (lupe 9to4): a due_at within the last window, or, for rows
+ * with no due time, a created_at recent enough that the fallback window
+ * (created_at + window) ended within the last window. Stale promises
+ * never enter the 50-row scan, so the first pass after an owner opts in
+ * cannot page once per old to-do and burn the one-reminder guarantee on
+ * them. The bound is tied to the business's own window setting.
+ */
+export function missedCallbackDueOrFilter(nowIso: string, windowHours: number): string {
+  const nowMs = Date.parse(nowIso);
+  const dueCutoffIso = new Date(nowMs - windowHours * 60 * 60 * 1000).toISOString();
+  const createdCutoffIso = new Date(
+    nowMs - 2 * windowHours * 60 * 60 * 1000
+  ).toISOString();
+  return (
+    `and(due_at.lte."${nowIso}",due_at.gte."${dueCutoffIso}"),` +
+    `and(due_at.is.null,created_at.gte."${createdCutoffIso}")`
+  );
+}
+
 /** True when the sweep already handled this to-do (reminded or call found). */
 export function hasMissedCallbackMarker(details: string | null): boolean {
   const text = details ?? "";
@@ -181,19 +221,21 @@ async function listOptedInBusinesses(db: SupabaseClient): Promise<BusinessRow[]>
  * Due agreed-callback to-dos for one business: still open, past their
  * promised instant (or with no instant parsed), carrying the agreement
  * marker, and not yet handled by this sweep. The or-filter keeps
- * no-due-time rows in the scan so their fallback window still applies.
+ * no-due-time rows in the scan so their fallback window still applies,
+ * and bounds both arms to recent promises (see missedCallbackDueOrFilter).
  */
 async function listDueAgreedCallbackTodos(
   db: SupabaseClient,
   businessId: string,
-  nowIso: string
+  nowIso: string,
+  windowHours: number
 ): Promise<AgreedCallbackTodoRow[]> {
   const { data, error } = await db
     .from("todos")
     .select(TODO_COLUMNS)
     .eq("business_id", businessId)
     .is("completed_at", null)
-    .or(`due_at.lte.${nowIso},due_at.is.null`)
+    .or(missedCallbackDueOrFilter(nowIso, windowHours))
     .ilike("details", `%${AGREED_CALLBACK_MARKER}%`)
     .not("details", "ilike", `%${MISSED_CALLBACK_MARKER_PREFIX}%`)
     .order("due_at", { ascending: true })
@@ -304,6 +346,13 @@ async function processTodo(
     result.skipped += 1;
     return;
   }
+  // Stale: the window ended more than one window ago. The promise is
+  // long past; paging the owner now would be noise, and claiming the
+  // to-do would burn its one reminder on a stale promise.
+  if (isMissedCallbackWindowStale(todo, windowHours, nowMs)) {
+    result.skipped += 1;
+    return;
+  }
   if (!todo.contact_id) {
     result.skipped += 1;
     return;
@@ -391,7 +440,7 @@ export async function sweepMissedCallbacks(
       business.missed_callback_reminder_window_hours
     );
     try {
-      const todos = await listDueAgreedCallbackTodos(db, business.id, nowIso);
+      const todos = await listDueAgreedCallbackTodos(db, business.id, nowIso, windowHours);
       for (const todo of todos) {
         result.scanned += 1;
         try {

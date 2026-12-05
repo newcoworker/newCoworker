@@ -9,6 +9,8 @@ import {
 import {
   buildMissedCallbackSummary,
   hasMissedCallbackMarker,
+  isMissedCallbackWindowStale,
+  missedCallbackDueOrFilter,
   missedCallbackWindowEndMs,
   resolveWindowHours,
   sweepMissedCallbacks
@@ -155,6 +157,55 @@ describe("missedCallbackWindowEndMs", () => {
   it("treats an unparseable due time the same as a missing one", () => {
     const end = missedCallbackWindowEndMs(todo({ due_at: "not-a-date" }), 24);
     expect(end).toBe(Date.parse("2026-12-02T18:18:00.000Z") + 24 * 60 * 60 * 1000);
+  });
+});
+
+describe("missedCallbackDueOrFilter", () => {
+  it("quotes both timestamps and bounds both arms to the window (9vts, 9to4)", () => {
+    expect(missedCallbackDueOrFilter("2026-12-04T12:00:00.000Z", 24)).toBe(
+      'and(due_at.lte."2026-12-04T12:00:00.000Z",due_at.gte."2026-12-03T12:00:00.000Z"),' +
+        'and(due_at.is.null,created_at.gte."2026-12-02T12:00:00.000Z")'
+    );
+  });
+
+  it("ties both cutoffs to the business window", () => {
+    expect(missedCallbackDueOrFilter("2026-12-04T12:00:00.000Z", 48)).toBe(
+      'and(due_at.lte."2026-12-04T12:00:00.000Z",due_at.gte."2026-12-02T12:00:00.000Z"),' +
+        'and(due_at.is.null,created_at.gte."2026-11-30T12:00:00.000Z")'
+    );
+  });
+
+  it("never leaves a timestamp unquoted in the filter", () => {
+    const filter = missedCallbackDueOrFilter("2026-12-04T12:00:00.000Z", 24);
+    // Every ISO value in the filter is wrapped in double quotes, so no
+    // bare . or : from a timestamp can reach the filter grammar.
+    expect(filter).not.toMatch(/lte\.[0-9]/);
+    expect(filter).not.toMatch(/gte\.[0-9]/);
+    expect(filter).toContain('lte."2026-12-04T12:00:00.000Z"');
+  });
+});
+
+describe("isMissedCallbackWindowStale", () => {
+  it("is false while the window end is within the last window", () => {
+    expect(isMissedCallbackWindowStale(todo(), 24, NOW)).toBe(false);
+  });
+
+  it("is true once the window ended more than a window ago", () => {
+    const stale = todo({
+      due_at: "2026-11-01T16:00:00.000Z",
+      created_at: "2026-10-31T18:18:00.000Z"
+    });
+    expect(isMissedCallbackWindowStale(stale, 24, NOW)).toBe(true);
+  });
+
+  it("is true for a dateless promise whose fallback window ended more than a window ago", () => {
+    const stale = todo({ due_at: null, created_at: "2026-10-01T12:00:00.000Z" });
+    expect(isMissedCallbackWindowStale(stale, 24, NOW)).toBe(true);
+  });
+
+  it("is false for a dateless promise whose fallback window just ended", () => {
+    const fresh = todo({ due_at: null, created_at: "2026-12-03T12:00:00.000Z" });
+    expect(isMissedCallbackWindowStale(fresh, 24, NOW)).toBe(false);
   });
 });
 
@@ -522,15 +573,21 @@ describe("sweepMissedCallbacks", () => {
 
   it("uses the real clock when the caller passes no time", async () => {
     const dispatch = vi.fn(async () => undefined);
+    // The fixture is relative to the real clock: due one hour ago, so
+    // the window has passed and the promise is still recent enough to
+    // remind about (a fixed Dec 3 date would go stale against the real
+    // clock and be skipped by the age bound).
+    const fresh = todo({
+      due_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      created_at: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()
+    });
     const db = fakeClient([
       ok([business()]),
-      ok([todo()]),
+      ok([fresh]),
       ok(contact()),
       ok([]),
       ok([{ id: "todo-1" }])
     ]);
-    // The fixture to-do was due Dec 3, which is in the past on any real
-    // clock after that date, so the window has passed and it reminds.
     const result = await sweepMissedCallbacks({ client: db as never, dispatch });
     expect(result).toEqual({ scanned: 1, remindersSent: 1, callsFound: 0, skipped: 0 });
     expect(dispatch).toHaveBeenCalledTimes(1);
