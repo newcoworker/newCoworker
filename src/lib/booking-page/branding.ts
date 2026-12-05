@@ -8,6 +8,8 @@
  * palette, the hardcoded copy.
  */
 
+import type { CSSProperties } from "react";
+
 import type { BookingPageRow } from "@/lib/booking-page/db";
 
 /** #RRGGBB, either case. */
@@ -62,6 +64,41 @@ export function brandCopyColor(colors: {
   if (!background) return undefined;
   return readableTextColor(background);
 }
+
+/**
+ * The inline style for a branded surface (booking panel, manage card,
+ * meeting-type menu): the page background, the copy color as the text
+ * color, and a --parchment override so the parchment utilities inside
+ * read against the brand background. Tailwind v4 @theme inline compiles
+ * the parchment utilities to var(--parchment) directly, so overriding
+ * --color-parchment does nothing; the variable the utilities read is
+ * --parchment itself. Returns undefined when the page sets neither a
+ * background nor a text color, so the surface reads as the default
+ * palette.
+ */
+export function brandSurfaceStyle(colors: {
+  text?: string | null;
+  background?: string | null;
+} | null | undefined): CSSProperties | undefined {
+  if (!colors?.background && !colors?.text) return undefined;
+  const copyColor = brandCopyColor(colors);
+  return {
+    ...(colors.background ? { backgroundColor: colors.background } : {}),
+    ...(copyColor ? { color: copyColor, "--parchment": copyColor } : {})
+  } as CSSProperties;
+}
+
+/**
+ * The inline style that restores the theme parchment on a dark surface
+ * inside a branded panel (form inputs, the manage appointment box), so
+ * their parchment text stays on the dark surface instead of taking the
+ * panel's copy color. It reads --parchment-theme, the theme's own value
+ * from the root stylesheet: a self-reference (var(--parchment)) would be
+ * cyclic and inherit the panel's override instead of resetting it.
+ */
+export const themeParchmentStyle: CSSProperties = {
+  "--parchment": "var(--parchment-theme)"
+} as CSSProperties;
 
 type LogoFields = Pick<
   BookingPageRow,

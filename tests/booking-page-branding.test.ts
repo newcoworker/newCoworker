@@ -18,11 +18,13 @@ import {
   isBrandHexColor,
   isReplyToEmail,
   brandCopyColor,
+  brandSurfaceStyle,
   pageLogoUrl,
   readableTextColor,
   renderBookingCopy,
   relativeDayLabel,
   themeForBackground,
+  themeParchmentStyle,
   type BookingCopyVars
 } from "@/lib/booking-page/branding";
 
@@ -146,6 +148,62 @@ describe("brandCopyColor", () => {
   it("reads as the default palette when nothing is set", () => {
     expect(brandCopyColor({})).toBeUndefined();
     expect(brandCopyColor({ text: "   ", background: "" })).toBeUndefined();
+  });
+});
+
+describe("brandSurfaceStyle", () => {
+  it("sets the parchment variable to the readable color on a light background", () => {
+    expect(brandSurfaceStyle({ text: null, background: "#F3EFE6" })).toEqual({
+      backgroundColor: "#F3EFE6",
+      color: "#000000",
+      "--parchment": "#000000"
+    });
+  });
+
+  it("sets the parchment variable to the readable color on a dark background", () => {
+    expect(brandSurfaceStyle({ text: null, background: "#0B0B09" })).toEqual({
+      backgroundColor: "#0B0B09",
+      color: "#FFFFFF",
+      "--parchment": "#FFFFFF"
+    });
+  });
+
+  it("carries the owner's text color into the parchment variable when set", () => {
+    expect(brandSurfaceStyle({ text: "#123456", background: "#F3EFE6" })).toEqual({
+      backgroundColor: "#F3EFE6",
+      color: "#123456",
+      "--parchment": "#123456"
+    });
+  });
+
+  it("sets only the copy color when no background is set", () => {
+    expect(brandSurfaceStyle({ text: "#123456", background: null })).toEqual({
+      color: "#123456",
+      "--parchment": "#123456"
+    });
+  });
+
+  it("reads as the default palette when nothing is set", () => {
+    expect(brandSurfaceStyle(null)).toBeUndefined();
+    expect(brandSurfaceStyle(undefined)).toBeUndefined();
+    expect(brandSurfaceStyle({})).toBeUndefined();
+    expect(brandSurfaceStyle({ text: "", background: "" })).toBeUndefined();
+  });
+
+  it("sets only the background when the copy color is blank", () => {
+    expect(brandSurfaceStyle({ text: null, background: "   " })).toEqual({
+      backgroundColor: "   "
+    });
+  });
+
+  it("sets no copy color for a whitespace-only text color", () => {
+    expect(brandSurfaceStyle({ text: "   ", background: "" })).toEqual({});
+  });
+});
+
+describe("themeParchmentStyle", () => {
+  it("restores the theme parchment, not the panel override", () => {
+    expect(themeParchmentStyle).toEqual({ "--parchment": "var(--parchment-theme)" });
   });
 });
 

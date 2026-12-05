@@ -9,10 +9,9 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties } from "react";
 
 import { LinkifiedText } from "@/components/booking/LinkifiedText";
-import { brandCopyColor, readableTextColor } from "@/lib/booking-page/branding";
+import { brandSurfaceStyle, readableTextColor, themeParchmentStyle } from "@/lib/booking-page/branding";
 
 /** The question shape the server passes down (already validated). */
 export type IntakeQuestionView = {
@@ -349,29 +348,15 @@ export function PublicBookingPage({
     "text-parchment placeholder:text-parchment/30 focus:border-claw-green focus:outline-none";
   // The inputs sit on a dark surface inside the panel, so their parchment
   // text keeps the theme value, not the panel's copy color.
-  const inputParchmentStyle = { "--color-parchment": "var(--parchment)" } as CSSProperties;
+  const inputParchmentStyle = themeParchmentStyle;
 
   // The page's own colors ride as inline styles so they win over the
   // default palette without a class rewrite: background on the panel,
   // text on the brand name, primary on the submit button. Null reads as
-  // today's palette everywhere.
-  const copyColor = brandColors ? brandCopyColor(brandColors) : undefined;
-  const panelStyle: CSSProperties | undefined =
-    brandColors?.background || brandColors?.text
-      ? {
-          ...(brandColors.background ? { backgroundColor: brandColors.background } : {}),
-          // The parchment utilities assume a dark panel. On a light brand
-          // background they read invisible, so the copy color rides as the
-          // panel color and a --color-parchment override: every parchment
-          // utility inside (copy at every muted level, borders, the panel
-          // tint) reads against the brand background. The dark inputs
-          // reset the variable, so their parchment text stays on the dark
-          // input surface.
-          ...(copyColor
-            ? ({ color: copyColor, "--color-parchment": copyColor } as CSSProperties)
-            : {})
-        }
-      : undefined;
+  // today's palette everywhere. The panel style carries the copy color
+  // and the --parchment override; the dark inputs reset the variable, so
+  // their parchment text stays on the dark input surface.
+  const panelStyle = brandSurfaceStyle(brandColors);
   const brandTextStyle = brandColors?.text ? { color: brandColors.text } : undefined;
 
   if (booked) {

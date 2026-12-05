@@ -12,13 +12,12 @@
  * the original single-calendar flow.
  */
 import type { Metadata } from "next";
-import type { CSSProperties } from "react";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getTranslations } from "next-intl/server";
 import { parseBookingPageRef } from "@/lib/booking-page/keys";
 import { getBookingPageContext } from "@/lib/booking-page/service";
-import { bookingPageMeta, brandCopyColor } from "@/lib/booking-page/branding";
+import { bookingPageMeta, brandSurfaceStyle } from "@/lib/booking-page/branding";
 import { visibleMeetingTypes } from "@/lib/booking-page/meeting-types";
 import { BookingSurface, BookingUnavailable } from "@/components/booking/BookingSurface";
 
@@ -77,27 +76,14 @@ export default async function BookPage({
     );
   }
 
-  // The copy color for the menu panel: the owner's text color, else black
-  // or white by contrast against the background. It rides as the panel
-  // color and a --color-parchment override, so the parchment copy inside
-  // reads against the brand background.
-  const menuCopyColor = brandCopyColor(context.brandColors);
+  // The menu panel carries the copy color and the --parchment override,
+  // so the parchment copy inside reads against the brand background.
+  const menuStyle = brandSurfaceStyle(context.brandColors);
 
   return shell(
     <div
       className="rounded-lg border border-parchment/15 bg-ink-800/60 p-6"
-      style={
-        context.brandColors.background || context.brandColors.text
-          ? ({
-              ...(context.brandColors.background
-                ? { backgroundColor: context.brandColors.background }
-                : {}),
-              ...(menuCopyColor
-                ? { color: menuCopyColor, "--color-parchment": menuCopyColor }
-                : {})
-            } as CSSProperties)
-          : undefined
-      }
+      style={menuStyle}
     >
       {context.headerLogoUrl ? (
         <img
