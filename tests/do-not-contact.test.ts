@@ -1659,11 +1659,15 @@ describe("lockstep and wiring", () => {
     describe("explicit-stop claim state machine (round 5 structural fix)", () => {
     // The claim is a row with status "claimed", a marker only the claim
     // has, never plain done. Every later transition is a conditional
-    // update by id AND status "claimed" (claimed -> done on a real stop,
-    // claimed -> pending on not_a_stop), and a zero-row result means
-    // another attempt already owns the settlement: return 200 without
-    // enqueueing or sending anything. Every not_a_stop path either
-    // hands the text to the worker through that one transition or
+    // update by id AND status "claimed" (claimed -> confirming on a
+    // real stop, confirming -> done once the opt-out, the DNC flag and
+    // the confirmation have all succeeded, claimed -> pending on
+    // not_a_stop), and a zero-row result means another attempt already
+    // owns the settlement: return 200 without enqueueing or sending
+    // anything. (Round 6 refined the zero-row stop branch: it returns
+    // 200 without resending only when the row is done or pending; a
+    // confirming row resumes the unfinished steps. See the round-6
+    // block below.) Every not_a_stop path either hands the text to the worker through that one transition or
     // returns; no path falls through to resume waits / enqueue flows /
     // 200 enqueued:true while the row stays done+suppress_reply.
     function claimBlocks() {
@@ -1734,8 +1738,14 @@ describe("lockstep and wiring", () => {
           expect(settleAt).toBeGreaterThan(-1);
           const settle = normal.slice(settleAt);
           expect(settle).toContain('.eq("telnyx_event_id", eventId)');
-          expect(settle).toContain('.eq("status", "claimed")');
+          // The settle is conditional on the from-state (claimed for
+          // the first transition, confirming for the final one).
+          expect(settle).toContain('.eq("status", from)');
           expect(settle).toContain('.select("id")');
+          // Two-phase (round 6): claimed -> confirming before the side
+          // effects, confirming -> done only after they all succeed.
+          expect(normal).toContain('settleStopClaim("confirming", "claimed")');
+          expect(normal).toContain('settleStopClaim("done", "confirming")');
           expect(normal).toContain('skipped: "explicit_stop_already_settled"');
         }
       },
@@ -1748,7 +1758,8 @@ describe("lockstep and wiring", () => {
           expect(precheckAt).toBeGreaterThan(-1);
           expect(claimAt).toBeLessThan(precheckAt);
           // The duplicate guard has no status filter, so a claimed row
-          // counts as a duplicate prior.
+          // counts as a duplicate prior while it is young (round 6
+          // skips a claimed prior older than the takeover threshold).
           expect(guard).toContain('.from("sms_inbound_jobs")');
           expect(guard).not.toContain('.eq("status"');
         }
@@ -1766,7 +1777,7 @@ describe("lockstep and wiring", () => {
           expect(settleAt).toBeGreaterThan(-1);
           const settle = normal.slice(settleAt);
           expect(settle).toContain('.eq("id", stopClaimJobId)');
-          expect(settle).toContain('.eq("status", "claimed")');
+          expect(settle).toContain('.eq("status", from)');
         }
       },
       {
@@ -1778,42 +1789,224 @@ describe("lockstep and wiring", () => {
           expect(settle).toContain('error: "explicit_stop_claim_settle_failed"');
           expect(settle).toContain("status: 500");
         }
-      },
-      {
-        name: "existing opt-out: a stop whose opt-out is already stored returns 200, a missing one retries the persist",
-        assert: ({ normal }) => {
-          // The marker subsumes the opt-out lookup on the not_a_stop
-          // path: a row whose stop was already stored is done, not
-          // claimed, so the settle matches zero rows and returns 200
-          // without touching it. On the stop path a zero-row settle
-          // checks the opt-out first: if it is stored the stop is
-          // processed and the attempt returns 200; if it is not stored
-          // the prior attempt's persist failed with 503, so the persist
-          // and the confirmation are retried here.
-          const settleAt = normal.indexOf("settleStopClaim");
-          expect(settleAt).toBeGreaterThan(-1);
-          const settle = normal.slice(settleAt);
-          expect(settle).toContain('.eq("status", "claimed")');
-          const notAStopAt = normal.indexOf('=== "not_a_stop"');
-          expect(notAStopAt).toBeGreaterThan(-1);
-          const notAStopBranch = normal.slice(notAStopAt, normal.indexOf("} else {", notAStopAt));
-          expect(notAStopBranch).not.toContain('.from("sms_opt_outs")');
-          const stopAt = normal.indexOf('settleStopClaim("done")');
-          expect(stopAt).toBeGreaterThan(-1);
-          const stopBranch = normal.slice(stopAt);
-          const optOutAt = stopBranch.indexOf('.from("sms_opt_outs")');
-          expect(optOutAt).toBeGreaterThan(-1);
-          const settledAt = stopBranch.indexOf("alreadySettled()");
-          expect(settledAt).toBeGreaterThan(-1);
-          expect(optOutAt).toBeLessThan(settledAt);
-          expect(stopBranch).toContain('error: "explicit_stop_opt_out_lookup_failed"');
-          expect(normal).toContain('skipped: "explicit_stop_already_settled"');
-        }
       }
     ];
 
     it.each(cases)("$name", ({ assert }) => assert(claimBlocks()));
   });
+
+  describe("explicit-stop claim recovery (round 6)", () => {
+    // Round 6 fixes the three gaps round 5 left open. Item 1 follows
+    // NCPO's deeper direction: the claim stays non-terminal
+    // (claimed -> confirming) until the opt-out, the DNC flag and the
+    // confirmation have all succeeded, and only then moves to done. A
+    // redelivery resumes an unfinished confirming claim
+    // idempotently; a zero-row settle against a pending (not_a_stop)
+    // claim never writes an opt-out. The sms_opt_outs-row-as-settled
+    // shortcut is removed. Item 2 recovers orphaned claimed and
+    // confirming rows (redelivery takeover + the inbound sweep).
+    // Item 3 widens the duplicate guard window to 30s.
+    function round6Blocks() {
+      const inbound = readFileSync(
+        join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
+        "utf8"
+      );
+      const normal = inbound.slice(
+        inbound.indexOf("Deterministic explicit-stop precedence"),
+        inbound.indexOf("Safe Mode could not forward. Store the stop")
+      );
+      const guard = inbound.slice(
+        inbound.indexOf("Duplicate-delivery guard:"),
+        inbound.indexOf("Deterministic explicit-stop precedence")
+      );
+      const shared = readFileSync(
+        join(ROOT, "supabase/functions/_shared/sms_auto_responder.ts"),
+        "utf8"
+      );
+      const replyWindow = readFileSync(
+        join(ROOT, "supabase/functions/_shared/sms_reply_window.ts"),
+        "utf8"
+      );
+      const migrations = readdirSync(join(ROOT, "supabase/migrations")).filter((f) =>
+        f.endsWith(".sql")
+      );
+      const migrationSql = migrations.map((f) =>
+        readFileSync(join(ROOT, "supabase/migrations", f), "utf8")
+      );
+      const reclaimSql = migrationSql
+        .filter(
+          (sql) =>
+            sql.includes("sms_reclaim_stale_processing_jobs") &&
+            (sql.includes("status = 'claimed'") || sql.includes("status = 'confirming'"))
+        )
+        .join("\n");
+      const confirmingMigration = migrationSql.filter(
+        (sql) =>
+          sql.includes("'confirming'") && sql.includes("sms_inbound_jobs_status_check")
+      );
+      return { inbound, normal, guard, shared, replyWindow, reclaimSql, confirmingMigration };
+    }
+
+    const cases: Array<{ name: string; assert: (b: ReturnType<typeof round6Blocks>) => void }> = [
+      {
+        name: "item 1: a stop verdict moves the claim to confirming before any side effect, and to done only after all three succeed",
+        assert: ({ normal, confirmingMigration }) => {
+          // The claim stays non-terminal until the opt-out, the DNC
+          // flag and the confirmation have all succeeded. The first
+          // transition (claimed -> confirming) serializes the verdict
+          // before any side effect; the final transition
+          // (confirming -> done) happens only after the send.
+          const confirmingAt = normal.indexOf('settleStopClaim("confirming", "claimed")');
+          expect(confirmingAt).toBeGreaterThan(-1);
+          const persistAt = normal.indexOf("persistExplicitStop(stopText, decidedDnc)");
+          expect(persistAt).toBeGreaterThan(-1);
+          expect(confirmingAt).toBeLessThan(persistAt);
+          const sendAt = normal.indexOf("idempotencyKey: stopReplyIdem");
+          expect(sendAt).toBeGreaterThan(-1);
+          const doneAt = normal.indexOf('settleStopClaim("done", "confirming")');
+          expect(doneAt).toBeGreaterThan(-1);
+          expect(sendAt).toBeLessThan(doneAt);
+          // The confirming status needs a migration that adds it to
+          // the sms_inbound_jobs status check.
+          expect(confirmingMigration.length).toBeGreaterThanOrEqual(1);
+          expect(confirmingMigration.join("\n")).toContain("'confirming'");
+        }
+      },
+      {
+        name: "item 1: a zero-row settle against a pending (not_a_stop) claim returns 200 and never writes an opt-out",
+        assert: ({ normal }) => {
+          // Bugbot (ACrSF): a winning not_a_stop attempt settles the
+          // claim to pending and writes no opt-out on purpose. A losing
+          // stop attempt whose settle returns zero rows must not opt
+          // the sender out. The zero-row branch reads the settled row's
+          // status and returns already-settled for a pending row,
+          // without touching the opt-out.
+          const stopAt = normal.indexOf('settleStopClaim("confirming", "claimed")');
+          expect(stopAt).toBeGreaterThan(-1);
+          const stopBranch = normal.slice(stopAt);
+          expect(stopBranch).toContain('.from("sms_inbound_jobs")');
+          expect(stopBranch).toContain("alreadySettled()");
+          // The opt-out shortcut is gone: the branch never reads
+          // sms_opt_outs to decide it is settled.
+          expect(stopBranch).not.toContain('.from("sms_opt_outs")');
+          // The already-settled return for a non-confirming row
+          // precedes the persist, so a pending row never reaches the
+          // opt-out write.
+          const settledAt = stopBranch.indexOf("alreadySettled()");
+          const persistAt = stopBranch.indexOf("persistExplicitStop(stopText, decidedDnc)");
+          expect(settledAt).toBeGreaterThan(-1);
+          expect(persistAt).toBeGreaterThan(-1);
+          expect(settledAt).toBeLessThan(persistAt);
+        }
+      },
+      {
+        name: "item 1: a confirming claim resumes on redelivery, so a 503 on the confirmation send is retried exactly once",
+        assert: ({ normal }) => {
+          // lupe (ACpyo): after a 503 on the confirmation send, the
+          // redelivery must resend, not return already-settled. The
+          // claim is still confirming (it only moves to done after the
+          // send), so the redelivery's zero-row branch falls through
+          // to the persist and the send. The send uses the same
+          // per-event stopReplyIdem key, so Telnyx dedupes if the
+          // first send actually delivered, and the final settle to done
+          // means the next redelivery returns already-settled instead
+          // of resending again. A failed resend returns 503 so Telnyx
+          // redelivers.
+          const stopAt = normal.indexOf('settleStopClaim("confirming", "claimed")');
+          expect(stopAt).toBeGreaterThan(-1);
+          const stopBranch = normal.slice(stopAt);
+          // The zero-row branch checks the row status and only resumes
+          // when it is confirming.
+          expect(stopBranch).toContain('.select("status")');
+          expect(stopBranch).toContain('!== "confirming"');
+          // One send call site on the stop path, with the per-event key.
+          expect(normal.match(/sendOperationalSms/g)?.length ?? 0).toBe(1);
+          expect(stopBranch).toContain("idempotencyKey: stopReplyIdem");
+          // The final settle to done follows the send.
+          const sendAt = stopBranch.indexOf("idempotencyKey: stopReplyIdem");
+          const doneAt = stopBranch.indexOf('settleStopClaim("done", "confirming")');
+          expect(sendAt).toBeGreaterThan(-1);
+          expect(doneAt).toBeGreaterThan(-1);
+          expect(sendAt).toBeLessThan(doneAt);
+          // A failed resend returns 503 so Telnyx redelivers again.
+          expect(stopBranch).toContain('error: "compliance_reply_failed"');
+          expect(stopBranch).toContain("status: 503");
+        }
+      },
+      {
+        name: "item 2a: a claimed or confirming row older than the takeover threshold is taken over by the next redelivery",
+        assert: ({ inbound, guard }) => {
+          // A crash between the claim insert and the settle orphans
+          // the claimed row, and a crash while confirming orphans the
+          // confirming row. The threshold is well above the classifier
+          // timeout (8s) and the worst-case decide (pre-check plus
+          // review retries), so a live attempt is never taken over.
+          expect(inbound).toContain("STALE_CLAIMED_TAKEOVER_MS = 120_000");
+          // The guard fetches the row status and skips a claimed or
+          // confirming prior past the threshold, matching the text by
+          // fingerprint.
+          expect(guard).toContain('.select("id, created_at, telnyx_event_id, payload, status")');
+          expect(guard).toContain('status === "claimed"');
+          expect(guard).toContain('status === "confirming"');
+          expect(guard).toContain("STALE_CLAIMED_TAKEOVER_MS");
+          expect(guard).toContain("normalizeSmsFingerprint");
+          // The guard lookback covers the threshold, or a stale row
+          // would never be fetched.
+          expect(guard).toContain(
+            "Math.max(DUPLICATE_DELIVERY_WINDOW_MS, STALE_CLAIMED_TAKEOVER_MS)"
+          );
+        }
+      },
+      {
+        name: "item 2a: a claimed or confirming row younger than the takeover threshold still suppresses the redelivery",
+        assert: ({ guard }) => {
+          // Only a prior older than the threshold is skipped; a young
+          // one (the first attempt may still be live) still suppresses,
+          // and it must match the text.
+          expect(guard).toContain("incoming.atMs - r.atMs > STALE_CLAIMED_TAKEOVER_MS");
+          expect(guard).toContain("normalizeSmsFingerprint");
+        }
+      },
+      {
+        name: "item 2b: the inbound sweep moves stale claimed and confirming rows back to pending (or settles them)",
+        assert: ({ reclaimSql }) => {
+          // A migration redefines sms_reclaim_stale_processing_jobs to
+          // reclaim stale claimed and confirming rows older than the
+          // sweep interval. A stale claimed row whose stop was already
+          // handled (an opt-out row exists) settles to done with the
+          // reply suppressed; otherwise it goes back to pending with
+          // the reply unsuppressed so the worker still processes the
+          // text. A stale confirming row always goes back to pending:
+          // its opt-out may be written but its confirmation may not
+          // have gone out, so the worker finishes it under this
+          // event's idempotency key.
+          expect(reclaimSql).toContain("status = 'claimed'");
+          expect(reclaimSql).toContain("status = 'confirming'");
+          expect(reclaimSql).toContain("sms_opt_outs");
+          expect(reclaimSql).toContain("status = 'pending'");
+          expect(reclaimSql).toContain("status = 'done'");
+          expect(reclaimSql).toContain("created_at < now() - p_stale");
+          expect(reclaimSql).toContain(
+            "grant execute on function sms_reclaim_stale_processing_jobs(interval) to service_role"
+          );
+        }
+      },
+      {
+        name: "item 3: the duplicate guard window covers the full pre-check plus settle time (at least 30s)",
+        assert: ({ shared, replyWindow }) => {
+          const match = shared.match(/DUPLICATE_DELIVERY_WINDOW_MS = ([\d_]+)/);
+          expect(match).not.toBeNull();
+          const windowMs = Number((match as RegExpMatchArray)[1].replace(/_/g, ""));
+          expect(windowMs).toBeGreaterThanOrEqual(30_000);
+          expect(replyWindow).toContain("30s");
+          expect(replyWindow).not.toContain("10s");
+        }
+      }
+    ];
+
+    it.each(cases)("$name", ({ assert }) => assert(round6Blocks()));
+  });
+
 
   it("the flow opt-out writes the same owner notice as the webhook stop path (3p-)", () => {
     // writeFlowPlatformOptOut stores the carrier opt-out and the flag
