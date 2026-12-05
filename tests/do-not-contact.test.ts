@@ -1534,9 +1534,12 @@ describe("lockstep and wiring", () => {
       inbound.indexOf("Deterministic explicit-stop precedence")
     );
     const optAt = helper.indexOf("sms_set_opt_out");
-    const dncAt = helper.indexOf("ensureStopIsDoNotContact");
+    const decideAt = helper.indexOf("decideExplicitStopDnc");
     expect(optAt).toBeGreaterThan(-1);
-    expect(dncAt).toBeGreaterThan(optAt);
+    // The DNC decision (which can return not_a_stop) is made before the
+    // carrier opt-out is written, so a text that is not a stop writes nothing.
+    expect(decideAt).toBeGreaterThan(-1);
+    expect(decideAt).toBeLessThan(optAt);
     const safeAt = inbound.indexOf('gate.kind === "safe_mode_forward"');
     const safeStop = inbound.indexOf("matchesExplicitStopRequest", safeAt);
     const safeEnqueue = inbound.indexOf("evaluateAndEnqueueAiFlows", safeAt);
@@ -1584,7 +1587,7 @@ describe("lockstep and wiring", () => {
     // not_a_stop verdict falls through to the normal pending insert.
     const normal = inbound.slice(
       inbound.indexOf("Deterministic explicit-stop precedence"),
-      inbound.indexOf("Safe Mode could not forward")
+      inbound.indexOf("Safe Mode could not forward. Store the stop")
     );
     const normalDecide = normal.indexOf("decideExplicitStopDnc");
     const normalNotAStop = normal.indexOf('=== "not_a_stop"');
@@ -1597,7 +1600,7 @@ describe("lockstep and wiring", () => {
     // Safe Mode deferred: a not_a_stop verdict after persist falls through
     // to the normal pending insert instead of storing the stop.
     const deferred = inbound.slice(
-      inbound.indexOf("Safe Mode could not forward"),
+      inbound.indexOf("Safe Mode could not forward. Store the stop"),
       inbound.indexOf("Persist the inbound job BEFORE")
     );
     const deferredCheck = deferred.indexOf('persisted.dnc === "not_a_stop"');

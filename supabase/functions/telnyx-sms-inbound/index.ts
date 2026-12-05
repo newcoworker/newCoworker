@@ -3921,17 +3921,64 @@ serve(async (req: Request) => {
       );
     }
 
-    // Shared by the normal path and Safe Mode. Writes the opt-out and the
-    // do-not-contact flag and returns a 503 Response when either write
-    // fails, so the caller can return it without enqueueing a cadence.
-    async function persistExplicitStop(
+    // Decide whether a regex explicit stop is really a stop, BEFORE any
+    // opt-out or flag is written. The review route settles the intent
+    // first: a wants_human, not_now, no_reply, or needs_review verdict
+    // returns "not_a_stop" and nothing is written here. A failed or
+    // skipped post behaves as today (local apply), unless the text
+    // mentions a person, human, real agent, or "call anytime": then the
+    // model verdict is the only thing that could clear the regex hit,
+    // and without it the text is never opted out on a regex hit alone.
+    // The normal path calls this before inserting its done row, so a
+    // not_a_stop verdict falls through with no done row and no opt-out.
+    async function decideExplicitStopDnc(
       stopText: string
+    ): Promise<"remote" | "local" | "local_failed" | "not_a_stop"> {
+      if (!eventId || !businessId || !from) {
+        return "local_failed";
+      }
+      const platformBase =
+        Deno.env.get("PLATFORM_PUBLIC_BASE_URL") ??
+        Deno.env.get("AIFLOW_PLATFORM_URL") ??
+        Deno.env.get("OWNER_SMS_PLATFORM_URL") ??
+        Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+        "";
+      try {
+        return await ensureStopIsDoNotContact({
+          client: supabase,
+          platformBaseUrl: platformBase,
+          bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
+          businessId,
+          fromE164: from,
+          sourceId: eventId,
+          keyword: stopText
+        });
+      } catch (err) {
+        console.error("do_not_contact explicit stop", err);
+        return "local_failed";
+      }
+    }
+
+    // Shared by the normal path and Safe Mode. Decides first, then writes
+    // the opt-out, and returns a 503 Response when either step fails, so
+    // the caller can return it without enqueueing a cadence. A not_a_stop
+    // verdict writes nothing and returns { dnc: "not_a_stop" }; the caller
+    // falls through the same way it does for stopNotAStop. Callers that
+    // already decided (the normal path, before its done row) pass the
+    // verdict in so the review route is settled exactly once.
+    async function persistExplicitStop(
+      stopText: string,
+      decidedDnc?: "remote" | "local" | "local_failed" | "not_a_stop"
     ): Promise<Response | { dnc: "remote" | "local" | "not_a_stop" }> {
       if (!eventId || !businessId || !from) {
         return new Response(JSON.stringify({ ok: false, error: "explicit_stop_unrouted" }), {
           status: 503,
           headers: { "Content-Type": "application/json" }
         });
+      }
+      const dnc = decidedDnc ?? (await decideExplicitStopDnc(stopText));
+      if (dnc === "not_a_stop") {
+        return { dnc: "not_a_stop" };
       }
       const { error: optErr } = await supabase.rpc("sms_set_opt_out", {
         p_business_id: businessId,
@@ -3950,26 +3997,6 @@ serve(async (req: Request) => {
           status: 503,
           headers: { "Content-Type": "application/json" }
         });
-      }
-      const platformBase =
-        Deno.env.get("PLATFORM_PUBLIC_BASE_URL") ??
-        Deno.env.get("AIFLOW_PLATFORM_URL") ??
-        Deno.env.get("OWNER_SMS_PLATFORM_URL") ??
-        Deno.env.get("NEXT_PUBLIC_APP_URL") ??
-        "";
-      let dnc: "remote" | "local" | "local_failed" | "not_a_stop" = "local_failed";
-      try {
-        dnc = await ensureStopIsDoNotContact({
-          client: supabase,
-          platformBaseUrl: platformBase,
-          bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
-          businessId,
-          fromE164: from,
-          sourceId: eventId,
-          keyword: stopText
-        });
-      } catch (err) {
-        console.error("do_not_contact explicit stop", err);
       }
       if (dnc === "local_failed") {
         await telemetryRecord(supabase, "sms_explicit_stop_dnc_failed", {
@@ -5953,42 +5980,54 @@ serve(async (req: Request) => {
             } else {
               const persisted = await persistExplicitStop(rawBody);
               if (persisted instanceof Response) return persisted;
-              if (canAutoReply) {
-                const send = await sendOperationalSms(supabase, businessId, {
-                  apiKey: telnyxApiKey,
-                  messagingProfileId,
-                  fromE164: smsFromE164,
-                  toE164: from,
-                  text: edgeMessage("SMS_NATURAL_STOP_REPLY", complianceReplyLocale(bodyNorm)),
-                  idempotencyKey: stopReplyIdem
+              // A not_a_stop verdict from the second settle falls through
+              // to the flow enqueue below, the same as the pre-check above:
+              // no confirmation goes out and nothing was written.
+              if (persisted.dnc === "not_a_stop") {
+                await telemetryRecord(supabase, "sms_inbound_explicit_stop_not_a_stop", {
+                  to,
+                  event_id: eventId,
+                  business_id: businessId,
+                  safe_mode: true
                 });
-                if (!send.ok) {
-                  console.error(
-                    "safe mode explicit-stop reply",
-                    send.status,
-                    send.body.slice(0, 300)
-                  );
-                  return new Response(
-                    JSON.stringify({ ok: false, error: "compliance_reply_failed" }),
-                    { status: 503, headers: { "Content-Type": "application/json" } }
-                  );
+              } else {
+                if (canAutoReply) {
+                  const send = await sendOperationalSms(supabase, businessId, {
+                    apiKey: telnyxApiKey,
+                    messagingProfileId,
+                    fromE164: smsFromE164,
+                    toE164: from,
+                    text: edgeMessage("SMS_NATURAL_STOP_REPLY", complianceReplyLocale(bodyNorm)),
+                    idempotencyKey: stopReplyIdem
+                  });
+                  if (!send.ok) {
+                    console.error(
+                      "safe mode explicit-stop reply",
+                      send.status,
+                      send.body.slice(0, 300)
+                    );
+                    return new Response(
+                      JSON.stringify({ ok: false, error: "compliance_reply_failed" }),
+                      { status: 503, headers: { "Content-Type": "application/json" } }
+                    );
+                  }
                 }
+                await telemetryRecord(supabase, "sms_inbound_explicit_stop", {
+                  to,
+                  event_id: eventId,
+                  business_id: businessId,
+                  dnc: persisted.dnc,
+                  safe_mode: true
+                });
+                return new Response(
+                  JSON.stringify({
+                    ok: true,
+                    skip: "safe_mode_explicit_stop",
+                    dnc: persisted.dnc
+                  }),
+                  { status: 200, headers: { "Content-Type": "application/json" } }
+                );
               }
-              await telemetryRecord(supabase, "sms_inbound_explicit_stop", {
-                to,
-                event_id: eventId,
-                business_id: businessId,
-                dnc: persisted.dnc,
-                safe_mode: true
-              });
-              return new Response(
-                JSON.stringify({
-                  ok: true,
-                  skip: "safe_mode_explicit_stop",
-                  dnc: persisted.dnc
-                }),
-                { status: 200, headers: { "Content-Type": "application/json" } }
-              );
             }
           }
           // Safe Mode only changes how the CUSTOMER reply is handled (owner does
@@ -6198,9 +6237,10 @@ serve(async (req: Request) => {
     // realtor. Please stop now.") must win BEFORE a pending job exists,
     // so the worker cannot claim the row and send a second confirmation.
     // Keyword STOP returns before any job insert for the same reason.
-    // The opt-out and the do-not-contact flag are stored first. The job
-    // is inserted already done. The confirmation uses the same
-    // idempotency key the worker would use if it still saw the row.
+    // The stop is settled first (see the decide call below), then the
+    // opt-out and the do-not-contact flag are stored. The job is inserted
+    // already done. The confirmation uses the same idempotency key the
+    // worker would use if it still saw the row.
     // A wants_human / not_now / needs_review verdict is not a stop
     // (Daniel P Milton): the block below is skipped entirely, so no done
     // row and no opt-out are written, and the text falls through to the
@@ -6226,66 +6266,81 @@ serve(async (req: Request) => {
       !stopNotAStop
     ) {
       const stopText = inboundSmsBody(payload);
-      // Insert the done row BEFORE the slow opt-out write. A second copy
-      // of the same text, with a different Telnyx event id, arrives while
-      // that write is in flight. The duplicate guard above only sees rows
-      // that already exist, so the row has to exist first. The worker does
-      // not claim a done row, so it cannot send a second confirmation.
-      const { error: stopJobErr } = await supabase.from("sms_inbound_jobs").insert({
-        business_id: businessId,
-        telnyx_event_id: eventId,
-        payload: envelope as unknown as Record<string, unknown>,
-        status: "done",
-        suppress_reply: true,
-        customer_e164: from,
-        outbound_idempotency_key: crypto.randomUUID(),
-        channel: inboundChannel
-      });
-      if (stopJobErr && (stopJobErr as { code?: string }).code === "23505") {
-        await supabase
-          .from("sms_inbound_jobs")
-          .update({ status: "done", suppress_reply: true })
-          .eq("business_id", businessId)
-          .eq("telnyx_event_id", eventId)
-          .eq("status", "pending");
-      } else if (stopJobErr) {
-        console.error("explicit stop job insert", stopJobErr);
-        return new Response("Queue error", { status: 500 });
-      }
-      const persisted = await persistExplicitStop(stopText);
-      if (persisted instanceof Response) return persisted;
-      if (canAutoReply) {
-        const send = await sendOperationalSms(supabase, businessId, {
-          apiKey: telnyxApiKey,
-          messagingProfileId,
-          fromE164: smsFromE164,
-          toE164: from,
-          text: edgeMessage("SMS_NATURAL_STOP_REPLY", complianceReplyLocale(bodyNorm)),
-          idempotencyKey: stopReplyIdem
+      // Decide BEFORE the done row exists. The pre-check above already
+      // settled once, but it returns false on a flaky route, and the
+      // second settle can land differently; a not_a_stop verdict here
+      // falls through to the normal pending insert with no done row and
+      // no opt-out, the same as the pre-check above. The verdict is
+      // passed into persist so the review route is settled exactly once.
+      const decidedDnc = await decideExplicitStopDnc(stopText);
+      if (decidedDnc === "not_a_stop") {
+        await telemetryRecord(supabase, "sms_inbound_explicit_stop_not_a_stop", {
+          to,
+          event_id: eventId,
+          business_id: businessId
         });
-        if (!send.ok) {
-          console.error("compliance explicit-stop reply", send.status, send.body.slice(0, 300));
-          await telemetryRecord(supabase, "sms_compliance_reply_failed", {
-            keyword: "explicit_stop",
-            event_id: eventId,
-            status: send.status
-          });
-          return new Response(JSON.stringify({ ok: false, error: "compliance_reply_failed" }), {
-            status: 503,
-            headers: { "Content-Type": "application/json" }
-          });
+      } else {
+        // Insert the done row BEFORE the slow opt-out write. A second copy
+        // of the same text, with a different Telnyx event id, arrives while
+        // that write is in flight. The duplicate guard above only sees rows
+        // that already exist, so the row has to exist first. The worker does
+        // not claim a done row, so it cannot send a second confirmation.
+        const { error: stopJobErr } = await supabase.from("sms_inbound_jobs").insert({
+          business_id: businessId,
+          telnyx_event_id: eventId,
+          payload: envelope as unknown as Record<string, unknown>,
+          status: "done",
+          suppress_reply: true,
+          customer_e164: from,
+          outbound_idempotency_key: crypto.randomUUID(),
+          channel: inboundChannel
+        });
+        if (stopJobErr && (stopJobErr as { code?: string }).code === "23505") {
+          await supabase
+            .from("sms_inbound_jobs")
+            .update({ status: "done", suppress_reply: true })
+            .eq("business_id", businessId)
+            .eq("telnyx_event_id", eventId)
+            .eq("status", "pending");
+        } else if (stopJobErr) {
+          console.error("explicit stop job insert", stopJobErr);
+          return new Response("Queue error", { status: 500 });
         }
+        const persisted = await persistExplicitStop(stopText, decidedDnc);
+        if (persisted instanceof Response) return persisted;
+        if (canAutoReply) {
+          const send = await sendOperationalSms(supabase, businessId, {
+            apiKey: telnyxApiKey,
+            messagingProfileId,
+            fromE164: smsFromE164,
+            toE164: from,
+            text: edgeMessage("SMS_NATURAL_STOP_REPLY", complianceReplyLocale(bodyNorm)),
+            idempotencyKey: stopReplyIdem
+          });
+          if (!send.ok) {
+            console.error("compliance explicit-stop reply", send.status, send.body.slice(0, 300));
+            await telemetryRecord(supabase, "sms_compliance_reply_failed", {
+              keyword: "explicit_stop",
+              event_id: eventId,
+              status: send.status
+            });
+            return new Response(JSON.stringify({ ok: false, error: "compliance_reply_failed" }), {
+              status: 503,
+              headers: { "Content-Type": "application/json" }
+            });
+          }
+        }
+        await telemetryRecord(supabase, "sms_inbound_explicit_stop", {
+          to,
+          event_id: eventId,
+          business_id: businessId,
+          dnc: persisted.dnc
+        });
+        return new Response(
+          JSON.stringify({ ok: true, compliance: "explicit_stop", dnc: persisted.dnc }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
       }
-      await telemetryRecord(supabase, "sms_inbound_explicit_stop", {
-        to,
-        event_id: eventId,
-        business_id: businessId,
-        dnc: persisted.dnc
-      });
-      return new Response(
-        JSON.stringify({ ok: true, compliance: "explicit_stop", dnc: persisted.dnc }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
-      );
     }
 
     // Safe Mode could not forward. Store the stop, insert a pending job so
@@ -6318,52 +6373,64 @@ serve(async (req: Request) => {
     ) {
       const persisted = await persistExplicitStop(inboundSmsBody(payload));
       if (persisted instanceof Response) return persisted;
-      const { error: deferredJobErr } = await supabase.from("sms_inbound_jobs").insert({
-        business_id: businessId,
-        telnyx_event_id: eventId,
-        payload: envelope as unknown as Record<string, unknown>,
-        status: "pending",
-        suppress_reply: true,
-        customer_e164: from,
-        outbound_idempotency_key: crypto.randomUUID(),
-        channel: inboundChannel
-      });
-      if (deferredJobErr && (deferredJobErr as { code?: string }).code !== "23505") {
-        console.error("safe mode explicit stop job insert", deferredJobErr);
-        return new Response("Queue error", { status: 500 });
-      }
-      if (canAutoReply) {
-        const send = await sendOperationalSms(supabase, businessId, {
-          apiKey: telnyxApiKey,
-          messagingProfileId,
-          fromE164: smsFromE164,
-          toE164: from,
-          text: edgeMessage("SMS_NATURAL_STOP_REPLY", complianceReplyLocale(bodyNorm)),
-          idempotencyKey: stopReplyIdem
+      // A not_a_stop verdict from the second settle falls through to the
+      // normal pending insert below, the same as the pre-check above: no
+      // pending row is stored here and no confirmation goes out.
+      if (persisted.dnc === "not_a_stop") {
+        await telemetryRecord(supabase, "sms_inbound_explicit_stop_not_a_stop", {
+          to,
+          event_id: eventId,
+          business_id: businessId,
+          safe_mode_deferred: true
         });
-        if (!send.ok) {
-          return new Response(JSON.stringify({ ok: false, error: "compliance_reply_failed" }), {
-            status: 503,
-            headers: { "Content-Type": "application/json" }
-          });
+      } else {
+        const { error: deferredJobErr } = await supabase.from("sms_inbound_jobs").insert({
+          business_id: businessId,
+          telnyx_event_id: eventId,
+          payload: envelope as unknown as Record<string, unknown>,
+          status: "pending",
+          suppress_reply: true,
+          customer_e164: from,
+          outbound_idempotency_key: crypto.randomUUID(),
+          channel: inboundChannel
+        });
+        if (deferredJobErr && (deferredJobErr as { code?: string }).code !== "23505") {
+          console.error("safe mode explicit stop job insert", deferredJobErr);
+          return new Response("Queue error", { status: 500 });
         }
-      }
-      await telemetryRecord(supabase, "sms_inbound_explicit_stop", {
-        to,
-        event_id: eventId,
-        business_id: businessId,
-        dnc: persisted.dnc,
-        safe_mode_deferred: true
-      });
-      return new Response(
-        JSON.stringify({
-          ok: true,
-          compliance: "explicit_stop",
+        if (canAutoReply) {
+          const send = await sendOperationalSms(supabase, businessId, {
+            apiKey: telnyxApiKey,
+            messagingProfileId,
+            fromE164: smsFromE164,
+            toE164: from,
+            text: edgeMessage("SMS_NATURAL_STOP_REPLY", complianceReplyLocale(bodyNorm)),
+            idempotencyKey: stopReplyIdem
+          });
+          if (!send.ok) {
+            return new Response(JSON.stringify({ ok: false, error: "compliance_reply_failed" }), {
+              status: 503,
+              headers: { "Content-Type": "application/json" }
+            });
+          }
+        }
+        await telemetryRecord(supabase, "sms_inbound_explicit_stop", {
+          to,
+          event_id: eventId,
+          business_id: businessId,
           dnc: persisted.dnc,
           safe_mode_deferred: true
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } }
-      );
+        });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            compliance: "explicit_stop",
+            dnc: persisted.dnc,
+            safe_mode_deferred: true
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
     }
 
     // Persist the inbound job BEFORE wait-resume / trigger evaluation so a
