@@ -935,7 +935,7 @@ describe("multi-account row selection (conn.connectionId)", () => {
       ...(DIRECT_ROW as Record<string, unknown>),
       is_active: true,
       needs_reauth: true,
-      account_email: "james@kypads.com"
+      account_email: "redacted11@example.com"
     } as never);
     expect(
       await findCalendlySlots(BIZ, CONN, {

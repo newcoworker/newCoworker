@@ -207,23 +207,23 @@ beforeEach(() => {
 
 describe("the alert audience", () => {
   it("unions owner numbers, the owner/alert emails, and the ACTIVE roster", async () => {
-    vi.mocked(businessOwnerNumbers).mockResolvedValue(["+15145188192"]);
+    vi.mocked(businessOwnerNumbers).mockResolvedValue(["+15145550118"]);
     const { query } = await judgeOne({
-      business: { data: { owner_email: "James@KypAds.com" } },
-      prefs: { data: { alert_email: "james@kypads.com" } },
+      business: { data: { owner_email: "redacted11@example.com" } },
+      prefs: { data: { alert_email: "redacted11@example.com" } },
       roster: { data: [{ phone_e164: " +16045550101 ", email: "Teammate@Example.com" }] }
     });
     expect(query("sms_inbound_jobs")?.filters).toContainEqual([
       "in",
       "customer_e164",
-      ["+15145188192", "+16045550101"]
+      ["+15145550118", "+16045550101"]
     ]);
     // Lowercased and de-duplicated: owner_email and alert_email are the same
     // mailbox in different case on the tenant that motivated this.
     expect(query("email_log")?.filters).toContainEqual([
       "in",
       "to_email",
-      ["james@kypads.com", "teammate@example.com"]
+      ["redacted11@example.com", "teammate@example.com"]
     ]);
     expect(query("ai_flow_team_members")?.filters).toContainEqual(["eq", "active", true]);
   });
@@ -231,13 +231,13 @@ describe("the alert audience", () => {
   it("includes every address on the alert list", async () => {
     const { query } = await judgeOne({
       business: { data: { owner_email: "owner@biz.com" } },
-      prefs: { data: { alert_email: ["amy@blshealing.net", "amy@amylaidlaw.com"] } },
+      prefs: { data: { alert_email: ["amy@blshealing.net", "redacted01@example.com"] } },
       roster: { data: [] }
     });
     expect(query("email_log")?.filters).toContainEqual([
       "in",
       "to_email",
-      ["owner@biz.com", "amy@blshealing.net", "amy@amylaidlaw.com"]
+      ["owner@biz.com", "amy@blshealing.net", "redacted01@example.com"]
     ]);
   });
 
@@ -288,7 +288,7 @@ describe("send counts", () => {
 });
 
 describe("the SMS signal", () => {
-  beforeEach(() => vi.mocked(businessOwnerNumbers).mockResolvedValue(["+15145188192"]));
+  beforeEach(() => vi.mocked(businessOwnerNumbers).mockResolvedValue(["+15145550118"]));
 
   it("only accepts owner/team inbound, never a customer text", async () => {
     const { by, query } = await judgeOne({ sms: { data: [{ created_at: daysAgo(35.1) }] } });
@@ -387,7 +387,7 @@ describe("the SMS signal", () => {
 });
 
 describe("the WhatsApp signal", () => {
-  beforeEach(() => vi.mocked(businessOwnerNumbers).mockResolvedValue(["+15145188192"]));
+  beforeEach(() => vi.mocked(businessOwnerNumbers).mockResolvedValue(["+15145550118"]));
 
   it("reads the OWNER's thread, not the newest lead's", async () => {
     // KYP Ads exactly: four lead threads, the newest of them hours old, and
@@ -399,7 +399,7 @@ describe("the WhatsApp signal", () => {
         data: [
           { psid: "16045610030", last_user_message_at: daysAgo(0.3) },
           { psid: "85295521451", last_user_message_at: daysAgo(0.1) },
-          { psid: "15145188192", last_user_message_at: "1970-01-01T00:00:00+00:00" }
+          { psid: "15145550118", last_user_message_at: "1970-01-01T00:00:00+00:00" }
         ]
       }
     });
@@ -412,7 +412,7 @@ describe("the WhatsApp signal", () => {
   it("matches on contact_phone when the row carries one", async () => {
     const { by } = await judgeOne({
       whatsapp: {
-        data: [{ psid: "opaque", contact_phone: "+15145188192", last_user_message_at: daysAgo(2) }]
+        data: [{ psid: "opaque", contact_phone: "+15145550118", last_user_message_at: daysAgo(2) }]
       }
     });
     expect(by("whatsapp")).toMatchObject({ verdict: "live", attributed: true });
@@ -423,9 +423,9 @@ describe("the WhatsApp signal", () => {
     const ascending = await judgeOne({
       whatsapp: {
         data: [
-          { psid: "15145188192", last_user_message_at: daysAgo(29) },
-          { psid: "15145188192", last_user_message_at: daysAgo(1) },
-          { psid: "15145188192", last_user_message_at: null }
+          { psid: "15145550118", last_user_message_at: daysAgo(29) },
+          { psid: "15145550118", last_user_message_at: daysAgo(1) },
+          { psid: "15145550118", last_user_message_at: null }
         ]
       }
     });
@@ -434,8 +434,8 @@ describe("the WhatsApp signal", () => {
     const descending = await judgeOne({
       whatsapp: {
         data: [
-          { psid: "15145188192", last_user_message_at: daysAgo(1) },
-          { psid: "15145188192", last_user_message_at: daysAgo(29) }
+          { psid: "15145550118", last_user_message_at: daysAgo(1) },
+          { psid: "15145550118", last_user_message_at: daysAgo(29) }
         ]
       }
     });
@@ -487,7 +487,7 @@ describe("the Telegram signal", () => {
 });
 
 describe("the Slack signal", () => {
-  const withOwnerEmail: Legs = { business: { data: { owner_email: "owner@example.com" } } };
+  const withOwnerEmail: Legs = { business: { data: { owner_email: "redacted16@example.com" } } };
 
   it("reads only the SLACK rows out of the shared coworker pipeline", async () => {
     // coworker_conversations holds every team-chat channel now. Without the
@@ -519,7 +519,7 @@ describe("the Slack signal", () => {
       ...withOwnerEmail,
       slack: {
         data: [
-          { is_owner: false, user_email: "Owner@Example.com", last_user_message_at: daysAgo(3) }
+          { is_owner: false, user_email: "redacted16@example.com", last_user_message_at: daysAgo(3) }
         ]
       }
     });
@@ -714,11 +714,11 @@ describe("reportChannelLiveness", () => {
 
 describe("sweepChannelLiveness", () => {
   it("reproduces the KYP Ads verdict end to end", async () => {
-    vi.mocked(businessOwnerNumbers).mockResolvedValue(["+15145188192"]);
+    vi.mocked(businessOwnerNumbers).mockResolvedValue(["+15145550118"]);
     const db = fleetDb([{ id: "kyp", name: "KYP Ads", data_residency_mode: "supabase" }], (q) =>
       answer(q, {
-        business: { data: { owner_email: "james@kypads.com" } },
-        prefs: { data: { alert_email: "james@kypads.com" } },
+        business: { data: { owner_email: "redacted11@example.com" } },
+        prefs: { data: { alert_email: "redacted11@example.com" } },
         sends: { sms: 77, email: 136, dashboard: 109, whatsapp: 16 },
         // Dashboard: read 3.9 days ago, and now provably the owner.
         read: { data: [{ read_at: daysAgo(3.9), read_by_actor: "owner" }] },
@@ -728,7 +728,7 @@ describe("sweepChannelLiveness", () => {
         whatsapp: {
           data: [
             { psid: "85295521451", last_user_message_at: daysAgo(0.3) },
-            { psid: "15145188192", last_user_message_at: "1970-01-01T00:00:00+00:00" }
+            { psid: "15145550118", last_user_message_at: "1970-01-01T00:00:00+00:00" }
           ]
         },
         email: { data: [{ delivery_status: "delivered" }, { delivery_status: "delivered" }] }
@@ -905,7 +905,7 @@ describe("push instead of text, decided by measurement", () => {
     // An owner number is required for the reply to attach to the alert
     // audience at all; without one lastStaffSmsAt has nobody to match and
     // SMS reads silent no matter what the inbox says.
-    vi.mocked(businessOwnerNumbers).mockResolvedValue(["+15145188192"]);
+    vi.mocked(businessOwnerNumbers).mockResolvedValue(["+15145550118"]);
     const db = readsPushIgnoresSms({ sms: { data: [{ created_at: daysAgo(1) }] } });
     const result = await sweepChannelLiveness({ now: NOW, client: db });
     expect(result.pushReplacedSms).toBe(0);
