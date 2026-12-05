@@ -255,6 +255,9 @@ scope_file() {
     debug/* | scripts/*) ;;                                        # operator one-shots, not in the app bundle
     tests/*) ;;                                                    # unit tests (tests/e2e/* handled above)
     .claude/* | .cursor/* | .github/*) ;;                          # repo meta (own workflow files handled above)
+    .nc-private) ;;                                               # submodule pointer into the private repo;
+                                                                    # CI never checks it out, so a pointer bump
+                                                                    # changes nothing the app reads
 
     # --- Scoped AI surfaces (import-audited, see header rule 2) -----------
     supabase/functions/_shared/ai_flows/*) add "$FLOW_TESTS" ;;
