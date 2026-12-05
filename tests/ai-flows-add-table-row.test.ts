@@ -398,6 +398,42 @@ describe("planStep: add_table_row", () => {
     expect(plan.ok).toBe(true);
     if (plan.ok) expect(plan.action).not.toHaveProperty("contactE164");
   });
+
+  it("plans a minimal step with no optional fields and an empty contact var", () => {
+    const plan = planStep(
+      {
+        id: "t1",
+        type: "add_table_row",
+        tableId: TABLE_ID,
+        values: { name: "{{vars.lead_name}}" },
+        contactPhoneVar: "lead_phone"
+      } as unknown as FlowStep,
+      { vars: { lead_name: "Ada", lead_phone: "" }, trigger: { channel: "webhook" } }
+    );
+    expect(plan.ok).toBe(true);
+    if (plan.ok) {
+      expect(plan.action).toEqual({
+        kind: "add_table_row",
+        tableId: TABLE_ID,
+        values: { name: "Ada" }
+      });
+    }
+  });
+
+  it("treats a non-string contact var as no contact link", () => {
+    const plan = planStep(
+      {
+        id: "t1",
+        type: "add_table_row",
+        tableId: TABLE_ID,
+        values: { name: "{{vars.lead_name}}" },
+        contactPhoneVar: "lead_phone"
+      } as unknown as FlowStep,
+      { vars: { lead_name: "Ada", lead_phone: 6025550100 }, trigger: { channel: "webhook" } }
+    );
+    expect(plan.ok).toBe(true);
+    if (plan.ok) expect(plan.action).not.toHaveProperty("contactE164");
+  });
 });
 
 describe("executeAddTableRow (worker-side executor)", () => {
@@ -903,11 +939,12 @@ describe("worker-side validation mirrors src/lib/custom-tables/core", () => {
     }));
     const big = Object.fromEntries(wide.map((f) => [f.id, "x".repeat(2000)]));
     const oversized = validateCustomTableRowValues(wide, big);
-    expect(oversized).toEqual(validateRowValues(wide, big));
+    const theirsBig = validateRowValues(wide, big);
+    expect(oversized).toEqual(theirsBig);
     expect(oversized.ok).toBe(false);
-    if (!oversized.ok) {
+    if (!oversized.ok && !theirsBig.ok) {
       expect(describeCustomTableRowErrors(wide, oversized.errors)).toEqual(
-        describeRowErrors(wide, (validateRowValues(wide, big) as { errors: never[] }).errors)
+        describeRowErrors(wide, theirsBig.errors)
       );
       expect(describeCustomTableRowErrors(wide, oversized.errors)).toContain("too much text");
     }
@@ -933,5 +970,27 @@ describe("test-mode simulation: add_table_row", () => {
       saved: { lead_row_id: "" }
     });
     expect(scope.vars.lead_row_id).toBe("");
+  });
+
+  it("reports the table name and upsert key, and stamps nothing without saveAs", () => {
+    const scope = { vars: {} as Record<string, unknown> };
+    const result = simulateTestAction(
+      {
+        kind: "add_table_row",
+        tableId: TABLE_ID,
+        tableName: "Leads",
+        values: { name: "Ada", email: "ada@example.com" },
+        upsertKeyField: "email"
+      },
+      scope
+    );
+    expect(result).toEqual({
+      simulated: "add_table_row",
+      tableId: TABLE_ID,
+      tableName: "Leads",
+      values: { name: "Ada", email: "ada@example.com" },
+      upsertKeyField: "email"
+    });
+    expect(scope.vars).toEqual({});
   });
 });
