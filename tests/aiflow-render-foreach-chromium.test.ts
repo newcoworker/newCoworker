@@ -247,9 +247,9 @@ function betaPulsePage(todayNames: string[], weekNames: string[]): string {
     <div class="todo-row" data-name="${name}">
       <span class="todo-name">${name}</span>
       <span class="todo-meta">Update task, due in 4 days</span>
-      <a href="tel:+15555550104" onclick="window.__telClicked=(window.__telClicked||0)+1;return false;">Call</a>
+      <a href="tel:+13145550103" onclick="window.__telClicked=(window.__telClicked||0)+1;return false;">Call</a>
       <a href="mailto:lead@example.invalid" onclick="window.__mailtoClicked=(window.__mailtoClicked||0)+1;return false;">Email</a>
-      <a href="sms:+15555550104" onclick="window.__smsClicked=(window.__smsClicked||0)+1;return false;">Text</a>
+      <a href="sms:+13145550103" onclick="window.__smsClicked=(window.__smsClicked||0)+1;return false;">Text</a>
       <button type="button" class="log-update">Log update</button>
     </div>`;
   return `<!doctype html><html><body>
