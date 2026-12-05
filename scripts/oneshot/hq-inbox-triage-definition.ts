@@ -254,6 +254,17 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
          * outcome that is DONE and needs no reply. An outcome that still
          * wants something from us belongs in automated_important, which is
          * the tier that texts.
+         *
+         * Dec 5 2026: the classify step caps every category description
+         * at 200 chars (schema.ts), so both descriptions below are
+         * compressed to fit: billing keeps all three money cases and
+         * every NOT item, automated_important keeps the action cue, the
+         * named cases, the conversation cue and the NOT item, and names
+         * the add-payment deadline case positively. The fuller phrasing
+         * ("a charge that failed or was declined", "including reminders
+         * to add or update a payment method by a date when no charge has
+         * failed") does not fit the cap, so it lives in the unit test
+         * comments instead.
          */
         type: "classify",
         when: { var: "email_kind", equals: "other_mail" },
@@ -268,12 +279,12 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           {
             value: "billing",
             description:
-              "Invoice we owe, declined card, dispute/chargeback on a service we KEEP. NOT paid receipts, NOT statement-available with no receipt, NOT hosting notices, NOT add-payment deadline with no failed charge."
+              "Invoice we owe, failed/declined charge, dispute on a service we keep. NOT paid receipts, NOT statement-available with no receipt, NOT hosting notices, NOT add-payment deadline with no failed charge."
           },
           {
             value: "automated_important",
             description:
-              "Automated mail we must act on: asks us to do, verify or respond, reports an outage, incident, security alert, suspension or breakage, OR continues a conversation we are in. NOT hosting notices"
+              "Asks us to do, verify or respond, outage, incident, security alert, continues a conversation we are in; add-payment deadline reminders with no failed charge (stage 3 sorts these). NOT hosting notices"
           },
           {
             value: "billing_receipt",

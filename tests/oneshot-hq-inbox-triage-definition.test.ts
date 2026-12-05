@@ -389,10 +389,11 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
     expect(cat("billing")).toMatch(/NOT hosting notices/i);
     expect(cat("automated_important")).toMatch(/NOT hosting notices/i);
 
-    // The guard must not swallow real money problems: no cron owns a declined
-    // card, a dispute or an invoice we owe, so billing still claims those.
-    expect(cat("billing")).toMatch(/declined card/i);
-    expect(cat("billing")).toMatch(/dispute\/chargeback/i);
+    // The guard must not swallow real money problems: no cron owns a failed
+    // or declined charge, a dispute or an invoice we owe, so billing still
+    // claims those.
+    expect(cat("billing")).toMatch(/failed\/declined charge/i);
+    expect(cat("billing")).toMatch(/dispute on a service we keep/i);
     expect(cat("billing")).toMatch(/invoice we owe/i);
   });
 
@@ -417,12 +418,24 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
 
     // The new carve-out must not swallow real money problems, and must not
     // drop the existing carve-outs.
-    expect(cat("billing")).toMatch(/declined card/i);
-    expect(cat("billing")).toMatch(/dispute\/chargeback/i);
+    expect(cat("billing")).toMatch(/failed\/declined charge/i);
+    expect(cat("billing")).toMatch(/dispute on a service we keep/i);
     expect(cat("billing")).toMatch(/invoice we owe/i);
     expect(cat("billing")).toMatch(/NOT paid receipts/i);
     expect(cat("billing")).toMatch(/NOT statement-available with no receipt/i);
     expect(cat("billing")).toMatch(/NOT hosting notices/i);
+
+    // The positive half: the deadline row is named as automated_important
+    // now, so stage 2 files it there and stage 3 (not billing) sorts it.
+    // The wording is compressed: the classify step caps every category
+    // description at 200 chars (schema.ts), so the full brief phrasing
+    // ("including reminders to add or update a payment method by a date
+    // when no charge has failed") does not fit alongside the action cue,
+    // the named cases, the conversation cue and the NOT item.
+    expect(cat("automated_important")).toMatch(
+      /add-payment deadline reminders with no failed charge/i
+    );
+    expect(cat("automated_important")).toMatch(/stage 3 sorts these/i);
   });
 
   it("keeps a platform outcome that still asks us something OUT of the review tier", () => {
@@ -1217,12 +1230,12 @@ describe("HQ inbox triage: stage 3 narrows automated_important to decide-now onl
       {
         value: "billing",
         description:
-          "Invoice we owe, declined card, dispute/chargeback on a service we KEEP. NOT paid receipts, NOT statement-available with no receipt, NOT hosting notices, NOT add-payment deadline with no failed charge."
+          "Invoice we owe, failed/declined charge, dispute on a service we keep. NOT paid receipts, NOT statement-available with no receipt, NOT hosting notices, NOT add-payment deadline with no failed charge."
       },
       {
         value: "automated_important",
         description:
-          "Automated mail we must act on: asks us to do, verify or respond, reports an outage, incident, security alert, suspension or breakage, OR continues a conversation we are in. NOT hosting notices"
+          "Asks us to do, verify or respond, outage, incident, security alert, continues a conversation we are in; add-payment deadline reminders with no failed charge (stage 3 sorts these). NOT hosting notices"
       },
       {
         value: "billing_receipt",
