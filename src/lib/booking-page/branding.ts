@@ -161,8 +161,16 @@ function dayParts(iso: string, timeZone: string): [number, number, number] | nul
  * "today", "tomorrow", "in N days", "in N weeks": the relative time a
  * visitor reads at a glance. Days are counted on the business calendar,
  * not UTC, so a 9 AM Phoenix booking never reads as tomorrow at midnight.
+ * In the booking's locale ("es" renders "hoy", "mañana", "dentro de 3
+ * días", "la próxima semana"); anything but "es" reads as English, and
+ * the English strings stay exactly as they were.
  */
-export function relativeDayLabel(startIso: string, timeZone: string, nowMs: number): string {
+export function relativeDayLabel(
+  startIso: string,
+  timeZone: string,
+  nowMs: number,
+  locale: "en" | "es" = "en"
+): string {
   const start = dayParts(startIso, timeZone);
   const now = dayParts(new Date(nowMs).toISOString(), timeZone);
   if (!start || !now) return "";
@@ -171,11 +179,18 @@ export function relativeDayLabel(startIso: string, timeZone: string, nowMs: numb
       (Date.UTC(start[0], start[1] - 1, start[2]) - Date.UTC(now[0], now[1] - 1, now[2])) /
         (24 * 60 * 60 * 1000)
     );
-  if (days <= 0) return "today";
-  if (days === 1) return "tomorrow";
-  if (days < 7) return `in ${days} days`;
-  const weeks = Math.floor(days / 7);
-  return weeks === 1 ? "in 1 week" : `in ${weeks} weeks`;
+  if (locale !== "es") {
+    if (days <= 0) return "today";
+    if (days === 1) return "tomorrow";
+    if (days < 7) return `in ${days} days`;
+    const weeks = Math.floor(days / 7);
+    return weeks === 1 ? "in 1 week" : `in ${weeks} weeks`;
+  }
+  const relative = new Intl.RelativeTimeFormat("es-US", { numeric: "auto" });
+  if (days <= 0) return relative.format(0, "day");
+  if (days === 1) return relative.format(1, "day");
+  if (days < 7) return relative.format(days, "day");
+  return relative.format(Math.floor(days / 7), "week");
 }
 
 /** "Monday, July 27, 2026" in the business zone, for the {date} placeholder. */

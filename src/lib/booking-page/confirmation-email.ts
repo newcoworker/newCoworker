@@ -62,7 +62,7 @@ export async function sendBookingConfirmationEmail(
       date: bookingDateLabel(input.startIso, input.businessTimeZone, locale),
       time: bookingClockLabel(input.startIso, input.businessTimeZone, locale),
       timezone: input.businessTimeZone,
-      relativeTime: relativeDayLabel(input.startIso, input.businessTimeZone, Date.now()),
+      relativeTime: relativeDayLabel(input.startIso, input.businessTimeZone, Date.now(), locale),
       meetingLink: input.joinUrl ?? "",
       rescheduleLink: manageUrl ?? ""
     },

@@ -194,7 +194,7 @@ function reminderCopyVars(
     date: bookingDateLabel(row.start_at, businessTimeZone, locale),
     time: bookingClockLabel(row.start_at, businessTimeZone, locale),
     timezone: businessTimeZone,
-    relativeTime: relativeDayLabel(row.start_at, businessTimeZone, Date.now()),
+    relativeTime: relativeDayLabel(row.start_at, businessTimeZone, Date.now(), locale),
     meetingLink: joinUrl ?? "",
     rescheduleLink: manageUrl ?? ""
   };

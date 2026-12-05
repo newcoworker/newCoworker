@@ -109,6 +109,24 @@ describe("sendBookingConfirmationEmail", () => {
     expect(body).not.toContain("quick reminder");
   });
 
+  it("renders the relative time in the booking locale", async () => {
+    // The start is fixed in the past, so the relative day is today in
+    // either language: "today" in English, "hoy" in Spanish.
+    await sendBookingConfirmationEmail({
+      ...INPUT,
+      customBody: "See you {relativeTime}."
+    });
+    expect(String(mockSend.mock.calls[0][1].bodyText)).toContain("See you today.");
+
+    mockSend.mockClear();
+    await sendBookingConfirmationEmail({
+      ...INPUT,
+      locale: "es",
+      customBody: "Nos vemos {relativeTime}."
+    });
+    expect(String(mockSend.mock.calls[0][1].bodyText)).toContain("Nos vemos hoy.");
+  });
+
   it("sends under the page sender name with the page reply-to", async () => {
     await sendBookingConfirmationEmail({
       ...INPUT,

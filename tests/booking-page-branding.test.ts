@@ -154,6 +154,28 @@ describe("booking copy placeholders", () => {
     expect(relativeDayLabel("2026-08-10T16:00:00Z", "America/Phoenix", Date.parse("2026-07-27T12:00:00Z"))).toBe("in 2 weeks");
   });
 
+  it("formats the relative day in the booking locale, falling back to English", () => {
+    const now = Date.parse("2026-07-27T12:00:00Z");
+    expect(relativeDayLabel("2026-07-27T16:00:00Z", "America/Phoenix", now, "es")).toBe("hoy");
+    expect(relativeDayLabel("2026-07-28T16:00:00Z", "America/Phoenix", now, "es")).toBe("mañana");
+    expect(relativeDayLabel("2026-07-30T16:00:00Z", "America/Phoenix", now, "es")).toBe(
+      "dentro de 3 días"
+    );
+    expect(relativeDayLabel("2026-08-03T16:00:00Z", "America/Phoenix", now, "es")).toBe(
+      "la próxima semana"
+    );
+    expect(relativeDayLabel("2026-08-10T16:00:00Z", "America/Phoenix", now, "es")).toBe(
+      "dentro de 2 semanas"
+    );
+    // English is unchanged, and anything but "es" reads as English.
+    expect(relativeDayLabel("2026-07-28T16:00:00Z", "America/Phoenix", now, "en")).toBe("tomorrow");
+    expect(relativeDayLabel("2026-07-28T16:00:00Z", "America/Phoenix", now)).toBe("tomorrow");
+    expect(relativeDayLabel("2026-07-28T16:00:00Z", "America/Phoenix", now, "fr" as never)).toBe(
+      "tomorrow"
+    );
+    expect(relativeDayLabel("2026-07-27T16:00:00Z", "Not/AZone", now, "es")).toBe("");
+  });
+
   it("falls back to the plain time label when the timezone is not a real zone", () => {
     // No calendar day can be computed in a zone that does not exist, so
     // the relative label is empty rather than a wrong day.
