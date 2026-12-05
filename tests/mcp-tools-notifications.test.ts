@@ -50,7 +50,7 @@ beforeEach(() => {
   vi.mocked(getNotificationPreferences).mockResolvedValue({
     ...defaultNotificationPreferencesRow("biz-1"),
     customer_reply_alerts: true,
-    phone_number: "+15145188192",
+    phone_number: "+15145550118",
     alert_email: null
   });
   vi.mocked(applyNotificationPreferenceToggles).mockResolvedValue({
@@ -90,29 +90,29 @@ describe("update_notification_preferences (MCP)", () => {
     vi.mocked(updateNotificationPreferences).mockResolvedValue({
       ...defaultNotificationPreferencesRow("biz-1"),
       alert_email: ["amy@blshealing.net"],
-      digest_email_weekly: ["amy@blshealing.net", "amy@amylaidlaw.com"]
+      digest_email_weekly: ["amy@blshealing.net", "redacted01@example.com"]
     });
     vi.mocked(getNotificationPreferences).mockResolvedValue({
       ...defaultNotificationPreferencesRow("biz-1"),
       alert_email: ["amy@blshealing.net"],
-      digest_email_weekly: ["amy@blshealing.net", "amy@amylaidlaw.com"]
+      digest_email_weekly: ["amy@blshealing.net", "redacted01@example.com"]
     });
     const result = (await runTool(
       updateNotificationPreferencesTool,
       {
         business_id: "biz-1",
         alert_email: "Amy@BlsHealing.net",
-        digest_email_weekly: ["amy@blshealing.net", "amy@amylaidlaw.com", "Amy@AmyLaidlaw.com"]
+        digest_email_weekly: ["amy@blshealing.net", "redacted01@example.com", "Redacted01@Example.com"]
       },
       AUTH
     )) as { alert_email: string[]; digest_email_weekly: string[] };
     expect(updateNotificationPreferences).toHaveBeenCalledWith("biz-1", {
       alert_email: ["amy@blshealing.net"],
-      digest_email_weekly: ["amy@blshealing.net", "amy@amylaidlaw.com"]
+      digest_email_weekly: ["amy@blshealing.net", "redacted01@example.com"]
     });
     expect(applyNotificationPreferenceToggles).not.toHaveBeenCalled();
     expect(result.alert_email).toEqual(["amy@blshealing.net"]);
-    expect(result.digest_email_weekly).toEqual(["amy@blshealing.net", "amy@amylaidlaw.com"]);
+    expect(result.digest_email_weekly).toEqual(["amy@blshealing.net", "redacted01@example.com"]);
   });
 
   it("answers default lists when the row cannot be reread", async () => {
@@ -184,7 +184,7 @@ describe("get_notification_preferences (MCP)", () => {
     expect(result.alert_phone_configured).toBe(true);
     expect(result.alert_email_configured).toBe(false);
     expect(result.unsubscribed).toBe(false);
-    expect(JSON.stringify(result)).not.toContain("+15145188192");
+    expect(JSON.stringify(result)).not.toContain("+15145550118");
   });
 
   it("returns stored email lists, including a legacy single string", async () => {
