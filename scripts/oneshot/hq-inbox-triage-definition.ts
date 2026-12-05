@@ -265,11 +265,13 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
          * to add or update a payment method by a date when no charge has
          * failed") does not fit the cap, so it lives in the unit test
          * comments instead. The word "method" is load-bearing in the
-         * compressed clause: the first version said "add-payment
-         * deadline reminders", the model read an invoice due in 3 days
-         * as a payment deadline, and that pinned row went 0/3 live.
-         * An invoice due is money owed; this clause is only about the
-         * card on file.
+         * compressed clause, and so is the noun shape: the first version
+         * said "add-payment deadline reminders" (no method) and the model
+         * read an invoice due in 3 days as a payment deadline, so that
+         * pinned row went 0/3 live; the verb version ("add or update a
+         * payment method by a date") moved the vendor surcharge row to
+         * bulk, 0/3. An invoice due is money owed; this clause is only
+         * about the card on file.
          */
         type: "classify",
         when: { var: "email_kind", equals: "other_mail" },
@@ -289,7 +291,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           {
             value: "automated_important",
             description:
-              "Asks us to do, verify or respond, outage, incident, security alert, continues a conversation we are in; add or update a payment method by a date, no failed charge (stage 3 sorts). NOT hosting notices"
+              "Asks us to do, verify or respond, outage, incident, security alert, continues a conversation we are in; add-payment-method deadline reminders with no failed charge (stage 3 sorts). NOT hosting notices"
           },
           {
             value: "billing_receipt",
