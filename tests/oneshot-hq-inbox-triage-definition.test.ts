@@ -431,11 +431,16 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
     // description at 200 chars (schema.ts), so the full brief phrasing
     // ("including reminders to add or update a payment method by a date
     // when no charge has failed") does not fit alongside the action cue,
-    // the named cases, the conversation cue and the NOT item.
+    // the named cases, the conversation cue and the NOT item. The word
+    // "method" is load-bearing: without it the clause read as a payment
+    // deadline, and the model filed a real invoice due in 3 days here
+    // instead of billing (live 0/3, Dec 5 2026). An invoice due is money
+    // owed; this clause is only about the card on file.
     expect(cat("automated_important")).toMatch(
-      /add-payment deadline reminders with no failed charge/i
+      /add or update a payment method by a date/i
     );
-    expect(cat("automated_important")).toMatch(/stage 3 sorts these/i);
+    expect(cat("automated_important")).toMatch(/no failed charge/i);
+    expect(cat("automated_important")).toMatch(/stage 3 sorts/i);
   });
 
   it("keeps a platform outcome that still asks us something OUT of the review tier", () => {
@@ -1235,7 +1240,7 @@ describe("HQ inbox triage: stage 3 narrows automated_important to decide-now onl
       {
         value: "automated_important",
         description:
-          "Asks us to do, verify or respond, outage, incident, security alert, continues a conversation we are in; add-payment deadline reminders with no failed charge (stage 3 sorts these). NOT hosting notices"
+          "Asks us to do, verify or respond, outage, incident, security alert, continues a conversation we are in; add or update a payment method by a date, no failed charge (stage 3 sorts). NOT hosting notices"
       },
       {
         value: "billing_receipt",
