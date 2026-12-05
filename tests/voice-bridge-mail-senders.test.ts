@@ -22,19 +22,19 @@ describe("mailSenderAddresses", () => {
   it("keeps string addresses and drops everything else", () => {
     expect(mailSenderAddresses(null)).toEqual([]);
     expect(mailSenderAddresses({ data: {} })).toEqual([]);
-    expect(mailSenderAddresses({ data: { addresses: "brett@t3body.com" } })).toEqual([]);
+    expect(mailSenderAddresses({ data: { addresses: "redacted05@example.com" } })).toEqual([]);
     expect(
       mailSenderAddresses({
-        data: { addresses: [" Brett@T3body.com ", "", 4, "bafitnessmarketing@gmail.com"] }
+        data: { addresses: [" redacted05@example.com ", "", 4, "redacted03@example.com"] }
       })
-    ).toEqual(["brett@t3body.com", "bafitnessmarketing@gmail.com"]);
+    ).toEqual(["redacted05@example.com", "redacted03@example.com"]);
   });
 });
 
 describe("loadVoiceMailSenders", () => {
   it("POSTs the internal route with the gateway bearer and returns the addresses", async () => {
     const fetchImpl = vi.fn(async () =>
-      okResponse({ ok: true, data: { addresses: ["brett@t3body.com"], line: "CONNECTED MAILBOXES: brett@t3body.com." } })
+      okResponse({ ok: true, data: { addresses: ["redacted05@example.com"], line: "CONNECTED MAILBOXES: redacted05@example.com." } })
     );
     const addresses = await loadVoiceMailSenders({
       appBaseUrl: "https://app.example/",
@@ -42,7 +42,7 @@ describe("loadVoiceMailSenders", () => {
       businessId: BIZ,
       fetchImpl: fetchImpl as unknown as typeof fetch
     });
-    expect(addresses).toEqual(["brett@t3body.com"]);
+    expect(addresses).toEqual(["redacted05@example.com"]);
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("https://app.example/api/internal/mail-senders");
     expect((init.headers as Record<string, string>).authorization).toBe("Bearer gw-token");

@@ -224,7 +224,7 @@ describe("attachAiStream", () => {
       businessId: BUSINESS,
       callControlId: "v3:call-1",
       toE164: DID,
-      fromE164: "+14159851909",
+      fromE164: "+14155550107",
       ...target
     });
     expect(ok).toBe(true);
@@ -240,7 +240,7 @@ describe("attachAiStream", () => {
     expect(qs.get("v")).toBe("2");
     expect(qs.get("business_id")).toBe(BUSINESS);
     expect(qs.get("call_control_id")).toBe("v3:call-1");
-    expect(qs.get("from_e164_info")).toBe("+14159851909");
+    expect(qs.get("from_e164_info")).toBe("+14155550107");
     expect(qs.get("mac")).toBeTruthy();
     // Not a translator call, so the stream is not forked to both legs.
     expect(body.stream_bidirectional_target_legs).toBeUndefined();
@@ -257,7 +257,7 @@ describe("attachAiStream", () => {
       businessId: BUSINESS,
       callControlId: "v3:call-2",
       toE164: DID,
-      fromE164: "+14159851909",
+      fromE164: "+14155550107",
       translatorArmed: true,
       ...target
     });

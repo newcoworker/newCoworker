@@ -16,8 +16,8 @@ describe("settlementMeteringFromHangupPayload", () => {
     expect(
       settlementMeteringFromHangupPayload({
         call_control_id: "cc-1",
-        from: "+16028384497",
-        to: "+19289512316",
+        from: "+16025550124",
+        to: "+19285550132",
         call_duration: 33
       })
     ).toEqual({ terminatingLrn: null, zoneWeight: 1, callLegId: null });
@@ -44,12 +44,12 @@ describe("settlementMeteringFromHangupPayload", () => {
   it("weights Payson Zone 5 when Terminating LRN is actually on the payload", () => {
     expect(
       settlementMeteringFromHangupPayload({
-        terminating_lrn: "9283630020",
+        terminating_lrn: "9283630100",
         call_leg_id: "leg-payson",
-        to: "+19289512316"
+        to: "+19285550132"
       })
     ).toEqual({
-      terminatingLrn: "9283630020",
+      terminatingLrn: "9283630100",
       zoneWeight: 14,
       callLegId: "leg-payson"
     });
@@ -90,7 +90,7 @@ describe("applyVoiceSettlementLrnUpdates", () => {
       {
         callControlId: "cc-default",
         callLegId: null,
-        terminatingLrn: "9283630020",
+        terminatingLrn: "9283630100",
         zoneWeight: 14
       }
     ]);
@@ -109,7 +109,7 @@ describe("applyVoiceSettlementLrnUpdates", () => {
         {
           callControlId: "cc-1",
           callLegId: null,
-          terminatingLrn: "9283630020",
+          terminatingLrn: "9283630100",
           zoneWeight: 14
         }
       ],
@@ -118,7 +118,7 @@ describe("applyVoiceSettlementLrnUpdates", () => {
     expect(result).toEqual({ applied: 1, skipped: 0 });
     expect(rpc).toHaveBeenCalledWith("voice_apply_settlement_lrn", {
       p_call_control_id: "cc-1",
-      p_terminating_lrn: "9283630020",
+      p_terminating_lrn: "9283630100",
       p_zone_weight: 14
     });
   });
