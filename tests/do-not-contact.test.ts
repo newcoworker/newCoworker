@@ -1761,4 +1761,92 @@ describe("lockstep and wiring", () => {
     expect(errBlock).toContain("status: 500");
     expect(errBlock).toContain('error: "explicit_stop_claim_failed"');
   });
+
+  it("a failed claim-to-pending revert returns 500 so Telnyx redelivers (c7ABO8Z)", () => {
+    // On not_a_stop the only thing that makes the text reachable by the
+    // worker is the .update({ status: "pending" }) that converts the
+    // claim. If that update fails and the result is ignored, the row
+    // stays done+suppress_reply, the pending insert below 23505s into
+    // nothing, and the text is silently dropped while Telnyx sees a
+    // 200. The update result (error and affected row count) must be
+    // read, and a failure must return 500 so Telnyx redelivers.
+    const inbound = readFileSync(
+      join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
+      "utf8"
+    );
+    const normal = inbound.slice(
+      inbound.indexOf("Deterministic explicit-stop precedence"),
+      inbound.indexOf("Safe Mode could not forward. Store the stop")
+    );
+    const notAStopAt = normal.indexOf('=== "not_a_stop"');
+    expect(notAStopAt).toBeGreaterThan(-1);
+    const branch = normal.slice(notAStopAt, normal.indexOf("} else {", notAStopAt));
+    expect(branch).toContain('.update({ status: "pending"');
+    // The row count is read back (select) so a zero-row revert is
+    // visible, and a failure returns 500 before the text can drop.
+    expect(branch).toContain('.select("id")');
+    expect(branch).toContain('error: "explicit_stop_claim_revert_failed"');
+    expect(branch).toContain("status: 500");
+  });
+
+  it("a redelivered stop claim only reverts the untouched claim, never a finished job or stored stop (c7ABRYV)", () => {
+    // On a same-event retry the revert must not match every done row
+    // for the event: that would reopen a job the worker already
+    // finished, or a real stop whose opt-out was stored before a 503.
+    // Only a row that is still the untouched claim (done,
+    // suppress_reply, and never claimed by the worker, so processing
+    // never started) and has no opt-out recorded for this contact is
+    // reverted.
+    const inbound = readFileSync(
+      join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
+      "utf8"
+    );
+    const normal = inbound.slice(
+      inbound.indexOf("Deterministic explicit-stop precedence"),
+      inbound.indexOf("Safe Mode could not forward. Store the stop")
+    );
+    const notAStopAt = normal.indexOf('=== "not_a_stop"');
+    expect(notAStopAt).toBeGreaterThan(-1);
+    const branch = normal.slice(notAStopAt, normal.indexOf("} else {", notAStopAt));
+    const existsAt = branch.indexOf("stopClaimExists");
+    expect(existsAt).toBeGreaterThan(-1);
+    const exists = branch.slice(existsAt);
+    expect(exists).toContain('.eq("suppress_reply", true)');
+    expect(exists).toContain('.is("processing_started_at", null)');
+    // The opt-out store is checked before the revert, so a stored stop
+    // is never reopened.
+    const optOutAt = exists.indexOf('.from("sms_opt_outs")');
+    const revertAt = exists.indexOf('.update({ status: "pending"');
+    expect(optOutAt).toBeGreaterThan(-1);
+    expect(revertAt).toBeGreaterThan(-1);
+    expect(optOutAt).toBeLessThan(revertAt);
+  });
+
+  it("a failed stop-branch done update returns 500 before persisting the opt-out (claim-block scan)", () => {
+    // Claim-block scan: the stop branch marks a pre-existing pending
+    // row done+suppressed so the worker cannot send a second
+    // confirmation. That update's result was never read: on failure
+    // the row stays pending, the opt-out is stored and the confirmation
+    // sent, and the worker then processes a text from someone who just
+    // opted out. A failure must return 500 before the opt-out is
+    // written. Zero rows is fine (the claim is already done).
+    const inbound = readFileSync(
+      join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
+      "utf8"
+    );
+    const normal = inbound.slice(
+      inbound.indexOf("Deterministic explicit-stop precedence"),
+      inbound.indexOf("Safe Mode could not forward. Store the stop")
+    );
+    const notAStopAt = normal.indexOf('=== "not_a_stop"');
+    expect(notAStopAt).toBeGreaterThan(-1);
+    const elseAt = normal.indexOf("} else {", notAStopAt);
+    expect(elseAt).toBeGreaterThan(-1);
+    const persistAt = normal.indexOf("persistExplicitStop(stopText", elseAt);
+    expect(persistAt).toBeGreaterThan(-1);
+    const stopBranch = normal.slice(elseAt, persistAt);
+    expect(stopBranch).toContain('.update({ status: "done", suppress_reply: true })');
+    expect(stopBranch).toContain('error: "explicit_stop_job_done_failed"');
+    expect(stopBranch).toContain("status: 500");
+  });
 });
