@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LEAD_STOPPABLE_STATUSES } from "@/lib/customer-tools/cancel-lead-runs";
@@ -1656,39 +1656,146 @@ describe("lockstep and wiring", () => {
     expect(deferredReply).toBeGreaterThan(deferredCheck);
   });
 
-  it("claims the stop before the slow review so a second delivery cannot confirm twice (AARJK)", () => {
-    // A second Telnyx delivery with a different event id passes the
-    // duplicate guard while the slow decide is running, so the normal
-    // stop path must hold a claim row before the review starts. The
-    // claim is a done row with suppress_reply, so the worker never
-    // claims it and a second copy's guard matches its text. It writes
-    // no opt-out and no flag: the decision still comes first.
-    const inbound = readFileSync(
-      join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
-      "utf8"
-    );
-    const normal = inbound.slice(
-      inbound.indexOf("Deterministic explicit-stop precedence"),
-      inbound.indexOf("Safe Mode could not forward. Store the stop")
-    );
-    const claimFromAt = normal.indexOf('.from("sms_inbound_jobs")');
-    const claimAt = claimFromAt === -1 ? -1 : normal.indexOf(".insert(", claimFromAt);
-    const decideAt = normal.indexOf("decideExplicitStopDnc(stopText)");
-    expect(claimAt).toBeGreaterThan(-1);
-    expect(decideAt).toBeGreaterThan(-1);
-    expect(claimAt).toBeLessThan(decideAt);
-    const claim = normal.slice(claimAt, decideAt);
-    expect(claim).toContain('status: "done"');
-    expect(claim).toContain("suppress_reply: true");
-    // The claim is the only job insert on this path: on a stop verdict
-    // it already is the done row, so no second insert follows the decide.
-    expect(normal.match(/\.insert\(/g)?.length ?? 0).toBe(1);
-    // On a not_a_stop verdict the claim becomes the pending job, so the
-    // text still reaches the worker instead of 23505-ing into nothing.
-    const notAStopAt = normal.indexOf('=== "not_a_stop"');
-    const convertAt = normal.indexOf('.update({ status: "pending"');
-    expect(notAStopAt).toBeGreaterThan(-1);
-    expect(convertAt).toBeGreaterThan(notAStopAt);
+    describe("explicit-stop claim state machine (round 5 structural fix)", () => {
+    // The claim is a row with status "claimed", a marker only the claim
+    // has, never plain done. Every later transition is a conditional
+    // update by id AND status "claimed" (claimed -> done on a real stop,
+    // claimed -> pending on not_a_stop), and a zero-row result means
+    // another attempt already owns the settlement: return 200 without
+    // enqueueing or sending anything. Every not_a_stop path either
+    // hands the text to the worker through that one transition or
+    // returns; no path falls through to resume waits / enqueue flows /
+    // 200 enqueued:true while the row stays done+suppress_reply.
+    function claimBlocks() {
+      const inbound = readFileSync(
+        join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
+        "utf8"
+      );
+      const normal = inbound.slice(
+        inbound.indexOf("Deterministic explicit-stop precedence"),
+        inbound.indexOf("Safe Mode could not forward. Store the stop")
+      );
+      const guard = inbound.slice(
+        inbound.indexOf("DUPLICATE_DELIVERY_WINDOW_MS"),
+        inbound.indexOf("Deterministic explicit-stop precedence")
+      );
+      return { inbound, normal, guard };
+    }
+
+    const cases: Array<{ name: string; assert: (b: ReturnType<typeof claimBlocks>) => void }> = [
+      {
+        name: "first delivery stop: claim inserted before the pre-check and the decide with status claimed",
+        assert: ({ normal }) => {
+          const claimAt = normal.indexOf('status: "claimed"');
+          expect(claimAt).toBeGreaterThan(-1);
+          const precheckAt = normal.indexOf("explicitStopIsNotAStop(stopText)");
+          const decideAt = normal.indexOf("decideExplicitStopDnc(stopText)");
+          expect(precheckAt).toBeGreaterThan(-1);
+          expect(decideAt).toBeGreaterThan(-1);
+          expect(claimAt).toBeLessThan(precheckAt);
+          expect(claimAt).toBeLessThan(decideAt);
+          // The claim is the only job insert on this path: on a stop
+          // verdict it already is the settled row, so no second insert
+          // follows the decide.
+          expect(normal.match(/\.insert\(/g)?.length ?? 0).toBe(1);
+          // The claimed status needs a migration that adds it to the
+          // sms_inbound_jobs status check.
+          const migrations = readdirSync(join(ROOT, "supabase/migrations")).filter((f) =>
+            f.endsWith(".sql")
+          );
+          const claimed = migrations.some((f) => {
+            const sql = readFileSync(join(ROOT, "supabase/migrations", f), "utf8");
+            return sql.includes("'claimed'") && sql.includes("sms_inbound_jobs_status_check");
+          });
+          expect(claimed).toBe(true);
+        }
+      },
+      {
+        name: "first delivery not_a_stop: the claim becomes the pending job through the one transition",
+        assert: ({ normal }) => {
+          const notAStopAt = normal.indexOf('=== "not_a_stop"');
+          expect(notAStopAt).toBeGreaterThan(-1);
+          const branch = normal.slice(notAStopAt, normal.indexOf("} else {", notAStopAt));
+          expect(branch).toContain('settleStopClaim("pending")');
+          // A zero-row settle means another attempt owns it: return
+          // 200 without enqueueing or sending anything.
+          expect(branch).toContain("alreadySettled()");
+          // No 200 enqueued in this block: the text reaches the worker
+          // through the pending claim row, not a fresh enqueue here.
+          expect(branch).not.toContain("enqueued: true");
+        }
+      },
+      {
+        name: "same-event redelivery: the settle matches by event id AND the claimed marker, zero rows returns 200",
+        assert: ({ normal }) => {
+          // The 23505 case records that a row for this event exists.
+          expect(normal).toContain("stopClaimExists = true");
+          const settleAt = normal.indexOf("settleStopClaim");
+          expect(settleAt).toBeGreaterThan(-1);
+          const settle = normal.slice(settleAt);
+          expect(settle).toContain('.eq("telnyx_event_id", eventId)');
+          expect(settle).toContain('.eq("status", "claimed")');
+          expect(settle).toContain('.select("id")');
+          expect(normal).toContain('skipped: "explicit_stop_already_settled"');
+        }
+      },
+      {
+        name: "different-event redelivery during the pre-check: the claim exists before the pre-check and the guard sees it",
+        assert: ({ normal, guard }) => {
+          const claimAt = normal.indexOf('status: "claimed"');
+          const precheckAt = normal.indexOf("explicitStopIsNotAStop(stopText)");
+          expect(claimAt).toBeGreaterThan(-1);
+          expect(precheckAt).toBeGreaterThan(-1);
+          expect(claimAt).toBeLessThan(precheckAt);
+          // The duplicate guard has no status filter, so a claimed row
+          // counts as a duplicate prior.
+          expect(guard).toContain('.from("sms_inbound_jobs")');
+          expect(guard).not.toContain('.eq("status"');
+        }
+      },
+      {
+        name: "different-event redelivery during the decide call: the claim is in place and the settle is a compare-and-set",
+        assert: ({ normal }) => {
+          const claimAt = normal.indexOf('status: "claimed"');
+          const decideAt = normal.indexOf("decideExplicitStopDnc(stopText)");
+          expect(claimAt).toBeGreaterThan(-1);
+          expect(decideAt).toBeGreaterThan(-1);
+          expect(claimAt).toBeLessThan(decideAt);
+          // The settle after the decide is conditional on the marker.
+          const settleAt = normal.indexOf("settleStopClaim");
+          expect(settleAt).toBeGreaterThan(-1);
+          const settle = normal.slice(settleAt);
+          expect(settle).toContain('.eq("id", stopClaimJobId)');
+          expect(settle).toContain('.eq("status", "claimed")');
+        }
+      },
+      {
+        name: "update failure: a failed settle returns 500 so Telnyx redelivers",
+        assert: ({ normal }) => {
+          const settleAt = normal.indexOf("settleStopClaim");
+          expect(settleAt).toBeGreaterThan(-1);
+          const settle = normal.slice(settleAt);
+          expect(settle).toContain('error: "explicit_stop_claim_settle_failed"');
+          expect(settle).toContain("status: 500");
+        }
+      },
+      {
+        name: "existing opt-out: only a claimed row is ever transitioned, so a stored stop is never reopened",
+        assert: ({ normal }) => {
+          // The marker subsumes the opt-out lookup: a row whose stop
+          // was already stored is done, not claimed, so the settle
+          // matches zero rows and returns 200 without touching it.
+          const settleAt = normal.indexOf("settleStopClaim");
+          expect(settleAt).toBeGreaterThan(-1);
+          const settle = normal.slice(settleAt);
+          expect(settle).toContain('.eq("status", "claimed")');
+          expect(normal).not.toContain('.from("sms_opt_outs")');
+          expect(normal).toContain('skipped: "explicit_stop_already_settled"');
+        }
+      }
+    ];
+
+    it.each(cases)("$name", ({ assert }) => assert(claimBlocks()));
   });
 
   it("the flow opt-out writes the same owner notice as the webhook stop path (3p-)", () => {
@@ -1712,31 +1819,7 @@ describe("lockstep and wiring", () => {
     expect(noticeAt).toBeGreaterThan(applyAt);
   });
 
-  it("a redelivered stop claim never leaves a done row behind on not_a_stop (AAuhg)", () => {
-    // A same-event redelivery hits the unique constraint, so the claim
-    // insert never returns an id and the row for this event already
-    // exists as done. On a not_a_stop verdict that done row must move
-    // back to pending for this event id only, so the text still reaches
-    // the worker instead of sitting done with suppress_reply.
-    const inbound = readFileSync(
-      join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
-      "utf8"
-    );
-    const normal = inbound.slice(
-      inbound.indexOf("Deterministic explicit-stop precedence"),
-      inbound.indexOf("Safe Mode could not forward. Store the stop")
-    );
-    const notAStopAt = normal.indexOf('=== "not_a_stop"');
-    expect(notAStopAt).toBeGreaterThan(-1);
-    const branch = normal.slice(notAStopAt, normal.indexOf("} else {", notAStopAt));
-    const existsAt = branch.indexOf("stopClaimExists");
-    expect(existsAt).toBeGreaterThan(-1);
-    const convert = branch.slice(existsAt);
-    expect(convert).toContain('.update({ status: "pending"');
-    expect(convert).toContain('.eq("telnyx_event_id", eventId)');
-    expect(convert).toContain('.eq("status", "done")');
-  });
-
+  
   it("a failed stop claim fails closed with 500 before deciding (AAuhk)", () => {
     // A non-unique error inserting the explicit-stop claim must return
     // 500 before deciding, writing the opt-out, or sending a
@@ -1762,91 +1845,6 @@ describe("lockstep and wiring", () => {
     expect(errBlock).toContain('error: "explicit_stop_claim_failed"');
   });
 
-  it("a failed claim-to-pending revert returns 500 so Telnyx redelivers (c7ABO8Z)", () => {
-    // On not_a_stop the only thing that makes the text reachable by the
-    // worker is the .update({ status: "pending" }) that converts the
-    // claim. If that update fails and the result is ignored, the row
-    // stays done+suppress_reply, the pending insert below 23505s into
-    // nothing, and the text is silently dropped while Telnyx sees a
-    // 200. The update result (error and affected row count) must be
-    // read, and a failure must return 500 so Telnyx redelivers.
-    const inbound = readFileSync(
-      join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
-      "utf8"
-    );
-    const normal = inbound.slice(
-      inbound.indexOf("Deterministic explicit-stop precedence"),
-      inbound.indexOf("Safe Mode could not forward. Store the stop")
-    );
-    const notAStopAt = normal.indexOf('=== "not_a_stop"');
-    expect(notAStopAt).toBeGreaterThan(-1);
-    const branch = normal.slice(notAStopAt, normal.indexOf("} else {", notAStopAt));
-    expect(branch).toContain('.update({ status: "pending"');
-    // The row count is read back (select) so a zero-row revert is
-    // visible, and a failure returns 500 before the text can drop.
-    expect(branch).toContain('.select("id")');
-    expect(branch).toContain('error: "explicit_stop_claim_revert_failed"');
-    expect(branch).toContain("status: 500");
+  
+  
   });
-
-  it("a redelivered stop claim only reverts the untouched claim, never a finished job or stored stop (c7ABRYV)", () => {
-    // On a same-event retry the revert must not match every done row
-    // for the event: that would reopen a job the worker already
-    // finished, or a real stop whose opt-out was stored before a 503.
-    // Only a row that is still the untouched claim (done,
-    // suppress_reply, and never claimed by the worker, so processing
-    // never started) and has no opt-out recorded for this contact is
-    // reverted.
-    const inbound = readFileSync(
-      join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
-      "utf8"
-    );
-    const normal = inbound.slice(
-      inbound.indexOf("Deterministic explicit-stop precedence"),
-      inbound.indexOf("Safe Mode could not forward. Store the stop")
-    );
-    const notAStopAt = normal.indexOf('=== "not_a_stop"');
-    expect(notAStopAt).toBeGreaterThan(-1);
-    const branch = normal.slice(notAStopAt, normal.indexOf("} else {", notAStopAt));
-    const existsAt = branch.indexOf("stopClaimExists");
-    expect(existsAt).toBeGreaterThan(-1);
-    const exists = branch.slice(existsAt);
-    expect(exists).toContain('.eq("suppress_reply", true)');
-    expect(exists).toContain('.is("processing_started_at", null)');
-    // The opt-out store is checked before the revert, so a stored stop
-    // is never reopened.
-    const optOutAt = exists.indexOf('.from("sms_opt_outs")');
-    const revertAt = exists.indexOf('.update({ status: "pending"');
-    expect(optOutAt).toBeGreaterThan(-1);
-    expect(revertAt).toBeGreaterThan(-1);
-    expect(optOutAt).toBeLessThan(revertAt);
-  });
-
-  it("a failed stop-branch done update returns 500 before persisting the opt-out (claim-block scan)", () => {
-    // Claim-block scan: the stop branch marks a pre-existing pending
-    // row done+suppressed so the worker cannot send a second
-    // confirmation. That update's result was never read: on failure
-    // the row stays pending, the opt-out is stored and the confirmation
-    // sent, and the worker then processes a text from someone who just
-    // opted out. A failure must return 500 before the opt-out is
-    // written. Zero rows is fine (the claim is already done).
-    const inbound = readFileSync(
-      join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
-      "utf8"
-    );
-    const normal = inbound.slice(
-      inbound.indexOf("Deterministic explicit-stop precedence"),
-      inbound.indexOf("Safe Mode could not forward. Store the stop")
-    );
-    const notAStopAt = normal.indexOf('=== "not_a_stop"');
-    expect(notAStopAt).toBeGreaterThan(-1);
-    const elseAt = normal.indexOf("} else {", notAStopAt);
-    expect(elseAt).toBeGreaterThan(-1);
-    const persistAt = normal.indexOf("persistExplicitStop(stopText", elseAt);
-    expect(persistAt).toBeGreaterThan(-1);
-    const stopBranch = normal.slice(elseAt, persistAt);
-    expect(stopBranch).toContain('.update({ status: "done", suppress_reply: true })');
-    expect(stopBranch).toContain('error: "explicit_stop_job_done_failed"');
-    expect(stopBranch).toContain("status: 500");
-  });
-});
