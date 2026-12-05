@@ -31,7 +31,9 @@ main=$(dirname "$common")
 # submodule commits. Before updating, the hook refuses to move HEAD when
 # it holds commits that are not on any remote branch: a detached HEAD is
 # the normal .nc-private checkout, so unpushed work there is easy to
-# abandon by accident. Quiet, non-interactive (GIT_TERMINAL_PROMPT=0 so a
+# abandon by accident. The check only runs when the submodule is checked
+# out, and the recorded pin is never treated as unpushed work. Quiet,
+# non-interactive (GIT_TERMINAL_PROMPT=0 so a
 # missing login cannot stall the session on /dev/tty), and never fails
 # the session when the private repo is unreachable (CI checkouts have no
 # private access; the symlinks just dangle there).
@@ -57,11 +59,47 @@ if [ -f "$root/.gitmodules" ]; then
   # that existed only on HEAD. Warn and skip the sync instead; the session
   # must never fail because of this, so the message is a warning and the
   # script carries on.
-  if [ -d "$root/.nc-private" ] && [ -n "$(git -C "$root/.nc-private" rev-list HEAD --not --remotes 2>/dev/null)" ]; then
+  #
+  # Two refinements to the guard:
+  # - Only run it when the submodule is actually checked out
+  #   ([ -e .nc-private/.git ]). An uninitialized submodule is an empty
+  #   directory, and `git -C` there would walk up and run the check
+  #   against the parent public repo instead, falsely skipping the
+  #   `submodule update --init` that would populate it.
+  # - The recorded pin and FETCH_HEAD are not unpushed work. A pin bump
+  #   fetches the SHA without moving origin/main, so without these the
+  #   guard would treat the pin itself as unpushed and stop syncing.
+  #   (The pin is only excluded when it resolves locally; FETCH_HEAD
+  #   only when it exists.)
+  unpushed=""
+  if [ -e "$root/.nc-private/.git" ]; then
+    pin=$(git -C "$root" rev-parse "HEAD:.nc-private" 2>/dev/null || true)
+    extra=""
+    if [ -n "$pin" ] && git -C "$root/.nc-private" cat-file -e "$pin" 2>/dev/null; then
+      extra="$pin"
+    fi
+    if git -C "$root/.nc-private" rev-parse --verify -q FETCH_HEAD >/dev/null 2>&1; then
+      extra="$extra FETCH_HEAD"
+    fi
+    # $extra is intentionally unquoted: it holds zero, one, or two
+    # exclusion refs for rev-list (word splitting is the point).
+    # shellcheck disable=SC2086
+    unpushed=$(git -C "$root/.nc-private" rev-list HEAD --not --remotes $extra 2>/dev/null || true)
+  fi
+  if [ -n "$unpushed" ]; then
     echo "Private repo: .nc-private HEAD has commits not on any remote branch. Leaving the submodule alone; push them or move them onto a branch first."
   elif [ "${NC_PRIVATE_PULL:-}" = "1" ]; then
     (
       cd "$root/.nc-private" 2>/dev/null || exit 0
+      # If the submodule is not initialized yet, populate it first. The
+      # pull runs git inside .nc-private; against an empty directory git
+      # would walk up and operate on the parent public repo instead.
+      if [ ! -e .git ]; then
+        if ! GIT_TERMINAL_PROMPT=0 git -C "$root" submodule update --init .nc-private >/dev/null 2>&1; then
+          echo "Private repo: .nc-private is not initialized and the update failed. Skipping the pull."
+          exit 0
+        fi
+      fi
       if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
         echo "Private repo: .nc-private has uncommitted changes. Skipping the pull; commit or stash them first."
         exit 0
