@@ -1676,7 +1676,7 @@ describe("lockstep and wiring", () => {
         inbound.indexOf("Safe Mode could not forward. Store the stop")
       );
       const guard = inbound.slice(
-        inbound.indexOf("DUPLICATE_DELIVERY_WINDOW_MS"),
+        inbound.indexOf("Duplicate-delivery guard:"),
         inbound.indexOf("Deterministic explicit-stop precedence")
       );
       return { inbound, normal, guard };
@@ -1780,16 +1780,33 @@ describe("lockstep and wiring", () => {
         }
       },
       {
-        name: "existing opt-out: only a claimed row is ever transitioned, so a stored stop is never reopened",
+        name: "existing opt-out: a stop whose opt-out is already stored returns 200, a missing one retries the persist",
         assert: ({ normal }) => {
-          // The marker subsumes the opt-out lookup: a row whose stop
-          // was already stored is done, not claimed, so the settle
-          // matches zero rows and returns 200 without touching it.
+          // The marker subsumes the opt-out lookup on the not_a_stop
+          // path: a row whose stop was already stored is done, not
+          // claimed, so the settle matches zero rows and returns 200
+          // without touching it. On the stop path a zero-row settle
+          // checks the opt-out first: if it is stored the stop is
+          // processed and the attempt returns 200; if it is not stored
+          // the prior attempt's persist failed with 503, so the persist
+          // and the confirmation are retried here.
           const settleAt = normal.indexOf("settleStopClaim");
           expect(settleAt).toBeGreaterThan(-1);
           const settle = normal.slice(settleAt);
           expect(settle).toContain('.eq("status", "claimed")');
-          expect(normal).not.toContain('.from("sms_opt_outs")');
+          const notAStopAt = normal.indexOf('=== "not_a_stop"');
+          expect(notAStopAt).toBeGreaterThan(-1);
+          const notAStopBranch = normal.slice(notAStopAt, normal.indexOf("} else {", notAStopAt));
+          expect(notAStopBranch).not.toContain('.from("sms_opt_outs")');
+          const stopAt = normal.indexOf('settleStopClaim("done")');
+          expect(stopAt).toBeGreaterThan(-1);
+          const stopBranch = normal.slice(stopAt);
+          const optOutAt = stopBranch.indexOf('.from("sms_opt_outs")');
+          expect(optOutAt).toBeGreaterThan(-1);
+          const settledAt = stopBranch.indexOf("alreadySettled()");
+          expect(settledAt).toBeGreaterThan(-1);
+          expect(optOutAt).toBeLessThan(settledAt);
+          expect(stopBranch).toContain('error: "explicit_stop_opt_out_lookup_failed"');
           expect(normal).toContain('skipped: "explicit_stop_already_settled"');
         }
       }
