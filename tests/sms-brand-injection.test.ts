@@ -17,6 +17,10 @@ import {
   brandOnlySections
 } from "../supabase/functions/_shared/brand_sections";
 import {
+  applyLeadFacingSourceNames,
+  type PublicLeadSourceOverrides
+} from "../supabase/functions/_shared/leads/public_lead_source";
+import {
   brandInjectionScopingLine,
   buildSmsBrandInjection
 } from "../supabase/functions/_shared/sms_brand";
@@ -285,5 +289,67 @@ describe("persistSmsRowboatContinuation brand", () => {
     });
     expect(db.upserts).toHaveLength(1);
     expect("brand" in db.upserts[0]).toBe(false);
+  });
+});
+
+describe("brand block survives the lead-facing source-name rewrite", () => {
+  // The worker appends the brand block to the customer preamble, then runs
+  // the whole preamble through applyLeadFacingSourceNames before the Rowboat
+  // call (supabase/functions/sms-inbound-worker/index.ts). The block must
+  // reach Rowboat byte-identical: a rewrite that touched it would garble
+  // the brand's own facts (its display name, its persona, its prices).
+  // The block names only the brand, never a mapped lead source, so the
+  // rewrite is a no-op on it; these tests pin that.
+  const BASE_PREAMBLE = [
+    "Current texter phone: +16025550199.",
+    "You are the owner's assistant: warm, concise, helpful."
+  ].join("\n\n");
+
+  function preambleWithBrandBlock(): { preamble: string; block: string } {
+    const block = buildSmsBrandInjection({
+      config: BRAND_CONFIG,
+      identityMd: IDENTITY_MD,
+      soulMd: SOUL_MD,
+      brand: "fillrate"
+    });
+    expect(block).not.toBeNull();
+    return { preamble: [BASE_PREAMBLE, block!].join("\n\n"), block: block! };
+  }
+
+  it("is byte-identical through the rewrite with no tenant overrides", () => {
+    const { preamble, block } = preambleWithBrandBlock();
+    const spoken = applyLeadFacingSourceNames(preamble);
+    expect(spoken.text).toBe(preamble);
+    expect(spoken.mentions).toEqual([]);
+    expect(spoken.text).toContain(block);
+  });
+
+  it("is byte-identical through the rewrite with a tenant override renaming the built-in source", () => {
+    const { preamble } = preambleWithBrandBlock();
+    const overrides: PublicLeadSourceOverrides = { ReferralExchange: "Homes.com" };
+    const spoken = applyLeadFacingSourceNames(preamble, overrides);
+    expect(spoken.text).toBe(preamble);
+    expect(spoken.mentions).toEqual([]);
+  });
+
+  it("is byte-identical when the tenant override's public spelling is the brand name", () => {
+    const { preamble } = preambleWithBrandBlock();
+    const overrides: PublicLeadSourceOverrides = { ReferralExchange: "Fillrate" };
+    const spoken = applyLeadFacingSourceNames(preamble, overrides);
+    expect(spoken.text).toBe(preamble);
+    expect(spoken.mentions).toEqual([]);
+  });
+
+  it("rewrites a preamble that names a mapped source, so the tests above have teeth", () => {
+    const { block } = preambleWithBrandBlock();
+    const preamble = ["The lead inquired through ReferralExchange.", block].join("\n\n");
+    const spoken = applyLeadFacingSourceNames(preamble);
+    expect(spoken.text).toContain("RealEstateAgents.com");
+    expect(spoken.text).not.toContain("ReferralExchange");
+    expect(spoken.mentions).toEqual([
+      { internalName: "ReferralExchange", publicName: "RealEstateAgents.com" }
+    ]);
+    // The brand block itself is still intact inside the rewritten preamble.
+    expect(spoken.text).toContain(block);
   });
 });
