@@ -25,9 +25,9 @@ export const BAFITNESS_OUTREACH_FLOW_NAMES = [
   "Holiday Head Start Promo (Quinn Text)"
 ] as const;
 
-/** Outlook mailbox that sends as CoachBrett@bafitness.net. */
+/** Outlook mailbox that sends as redacted08@example.com. */
 export const BAFITNESS_COACHBRETT_CONNECTION_ID = "4c8f27c4-fadf-4d6c-b380-090324a1edb4";
-/** Google mailbox that sends as brett@t3body.com. */
+/** Google mailbox that sends as redacted05@example.com. */
 export const T3BODY_BRETT_CONNECTION_ID = "e8c68aa9-ed39-4ca1-a2b1-94c391058af9";
 
 export const CLINIC_PATIENT_BOOKING_URL =
