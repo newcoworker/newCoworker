@@ -685,10 +685,8 @@ jobs:
         run: bash .github/scripts/supabase-deploy.sh deploy
 
       - name: Deploy to Vercel
-        if: steps.pointer.outputs.pointer_only != 'true'
-
         id: deploy
-        if: github.event.pull_request.user.login != 'dependabot[bot]'
+        if: steps.pointer.outputs.pointer_only != 'true' && github.event.pull_request.user.login != 'dependabot[bot]'
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
         run: |
@@ -1011,10 +1009,8 @@ jobs:
       # behavior IndexNow asks us not to have. The exception is the 300-file
       # cap below, where a false gate reading is likelier than a true one.
       - name: Announce changed public pages
-        if: steps.pointer.outputs.pointer_only != 'true'
-
         # Production deploys only: a preview must never announce production URLs.
-        if: env.MAIN_DEPLOY == 'true'
+        if: steps.pointer.outputs.pointer_only != 'true' && env.MAIN_DEPLOY == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}

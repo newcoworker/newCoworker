@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
@@ -23,9 +23,9 @@ import {
 // The live fixture lives in newcoworker/newCoworker-private, mounted at
 // .nc-private and reached through the tests/fixtures symlink. CI checks out
 // the public repo without the private submodule, so the symlink dangles and
-// the file is absent; skip the fixture tests there and run them wherever the
-// submodule is populated.
-const LIVE_FIXTURE = join(__dirname, "fixtures", "bafitness-clinic-sheet-live-4ad64fd1-2026-11-17.json");
+// the file is absent; the live-snapshot tests below skip while the fixture
+// is missing or still carries the pre-redaction sha256 (see
+// LIVE_FIXTURE_STALE in that describe block).
 
 describe("BA Fitness clinic sheet call", () => {
   const OWNER = "+15555550100";
