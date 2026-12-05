@@ -70,7 +70,10 @@ const READY_CONNECTION = {
   is_active: true,
   capi_enabled: true,
   dataset_id: "ds-1",
-  pageToken: "page-tok"
+  pageToken: "page-tok",
+  // A real MetaConnectionRow always carries its business: the drain
+  // scopes the Page lookup by business_id, so the fixture must too.
+  business_id: BIZ
 };
 
 function outboxRow(over: Record<string, unknown> = {}) {
@@ -842,6 +845,27 @@ describe("drainMetaCapiEvents", () => {
       getActiveMetaConnectionByPageId.mockResolvedValue({
         ...PAGE_B_CONNECTION,
         dataset_id: null
+      });
+      buildConversionLeadBody.mockReturnValue("{}");
+      sendConversionLeadBody.mockResolvedValue({ eventsReceived: 1 });
+
+      const summary = await drainMetaCapiEvents(db as never);
+      expect(summary).toMatchObject({ claimed: 1, sent: 1 });
+      expect(sendConversionLeadBody).toHaveBeenCalledWith("ds-1", "page-tok", "{}");
+    });
+
+    it("falls back to the first connection when the Page belongs to another business", async () => {
+      const { db } = makeDb(pageBQueues());
+      getMetaConnection.mockResolvedValue(READY_CONNECTION);
+      getMetaLeadgenInboxRowByLeadgenId.mockResolvedValue({
+        leadgen_id: LEADGEN_ID,
+        page_id: "page-B"
+      });
+      // Page B was disconnected and later connected by another business:
+      // its dataset and token belong to that business, never this one.
+      getActiveMetaConnectionByPageId.mockResolvedValue({
+        ...PAGE_B_CONNECTION,
+        business_id: OTHER_BIZ
       });
       buildConversionLeadBody.mockReturnValue("{}");
       sendConversionLeadBody.mockResolvedValue({ eventsReceived: 1 });

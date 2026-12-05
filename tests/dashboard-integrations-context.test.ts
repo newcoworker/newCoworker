@@ -599,6 +599,58 @@ describe("computeIntegrationStatuses", () => {
     expect(statuses.meta).toEqual({ state: "connected", label: "2 Pages connected" });
   });
 
+  it("stays Connected when a second Page is pending (PR 6 fix round 1)", () => {
+    const statuses = computeIntegrationStatuses(
+      baseCtx({
+        metaConnections: [
+          { status: "active", is_active: true, needs_reauth: false, needs_reconnect: false },
+          { status: "pending", is_active: true, needs_reauth: false, needs_reconnect: false }
+        ] as never
+      })
+    );
+    expect(statuses.meta).toEqual({ state: "connected", label: "Connected · 1 Page pending" });
+  });
+
+  it("does not count a soft-paused Page as connected (PR 6 fix round 1)", () => {
+    const statuses = computeIntegrationStatuses(
+      baseCtx({
+        metaConnections: [
+          { status: "active", is_active: true, needs_reauth: false, needs_reconnect: false },
+          { status: "active", is_active: false, needs_reauth: false, needs_reconnect: false }
+        ] as never
+      })
+    );
+    expect(statuses.meta).toEqual({ state: "connected", label: "Connected" });
+  });
+
+  it("does not call an all-paused Meta connection connected (PR 6 fix round 1)", () => {
+    const statuses = computeIntegrationStatuses(
+      baseCtx({
+        metaConnections: [
+          { status: "active", is_active: false, needs_reauth: false, needs_reconnect: false }
+        ] as never
+      })
+    );
+    expect(statuses.meta).toEqual({ state: "attention", label: "Almost there" });
+  });
+
+  it("counts only healthy Pages and surfaces pending Pages (PR 6 fix round 1)", () => {
+    const statuses = computeIntegrationStatuses(
+      baseCtx({
+        metaConnections: [
+          { status: "active", is_active: true, needs_reauth: false, needs_reconnect: false },
+          { status: "active", is_active: true, needs_reauth: false, needs_reconnect: false },
+          { status: "pending", is_active: true, needs_reauth: false, needs_reconnect: false },
+          { status: "pending", is_active: true, needs_reauth: false, needs_reconnect: false }
+        ] as never
+      })
+    );
+    expect(statuses.meta).toEqual({
+      state: "connected",
+      label: "2 Pages connected · 2 Pages pending"
+    });
+  });
+
   it("distinguishes active vs paused WhatsApp connections", () => {
     const active = computeIntegrationStatuses(
       baseCtx({ whatsappConnection: { is_active: true } as never })
