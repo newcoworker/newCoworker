@@ -1711,4 +1711,54 @@ describe("lockstep and wiring", () => {
     expect(noticeAt).toBeGreaterThan(-1);
     expect(noticeAt).toBeGreaterThan(applyAt);
   });
+
+  it("a redelivered stop claim never leaves a done row behind on not_a_stop (AAuhg)", () => {
+    // A same-event redelivery hits the unique constraint, so the claim
+    // insert never returns an id and the row for this event already
+    // exists as done. On a not_a_stop verdict that done row must move
+    // back to pending for this event id only, so the text still reaches
+    // the worker instead of sitting done with suppress_reply.
+    const inbound = readFileSync(
+      join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
+      "utf8"
+    );
+    const normal = inbound.slice(
+      inbound.indexOf("Deterministic explicit-stop precedence"),
+      inbound.indexOf("Safe Mode could not forward. Store the stop")
+    );
+    const notAStopAt = normal.indexOf('=== "not_a_stop"');
+    expect(notAStopAt).toBeGreaterThan(-1);
+    const branch = normal.slice(notAStopAt, normal.indexOf("} else {", notAStopAt));
+    const existsAt = branch.indexOf("stopClaimExists");
+    expect(existsAt).toBeGreaterThan(-1);
+    const convert = branch.slice(existsAt);
+    expect(convert).toContain('.update({ status: "pending"');
+    expect(convert).toContain('.eq("telnyx_event_id", eventId)');
+    expect(convert).toContain('.eq("status", "done")');
+  });
+
+  it("a failed stop claim fails closed with 500 before deciding (AAuhk)", () => {
+    // A non-unique error inserting the explicit-stop claim must return
+    // 500 before deciding, writing the opt-out, or sending a
+    // confirmation, so Telnyx redelivers and the duplicate guard sees
+    // the next attempt. Only the 23505 (row already exists) case
+    // proceeds to the decide.
+    const inbound = readFileSync(
+      join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
+      "utf8"
+    );
+    const normal = inbound.slice(
+      inbound.indexOf("Deterministic explicit-stop precedence"),
+      inbound.indexOf("Safe Mode could not forward. Store the stop")
+    );
+    const claimErrAt = normal.indexOf("stopClaimErr");
+    expect(claimErrAt).toBeGreaterThan(-1);
+    const errBlock = normal.slice(
+      claimErrAt,
+      normal.indexOf("decideExplicitStopDnc(stopText)", claimErrAt)
+    );
+    expect(errBlock).toContain("23505");
+    expect(errBlock).toContain("status: 500");
+    expect(errBlock).toContain('error: "explicit_stop_claim_failed"');
+  });
 });
