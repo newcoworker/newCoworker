@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { filterBrandSections } from "@/lib/brand-sections";
+import { filterBrandSections, findUnbrandedPersonaNames } from "@/lib/brand-sections";
 
 /**
  * Tests for the brand-sections filter (src/lib/brand-sections.ts).
@@ -187,5 +187,70 @@ describe("filterBrandSections", () => {
       expect(out).not.toContain("VFM details here.");
       expect(out).toContain("Open 9 to 5.");
     }
+  });
+});
+
+describe("findUnbrandedPersonaNames", () => {
+  const SOUL_WITH_LEAK = [
+    "You are the owner's assistant: warm, concise, helpful.",
+    "Samantha answers the phone for every brand.",
+    "",
+    "<!-- fillrate-brand:soul:start -->",
+    "## Second business: Fillrate",
+    "",
+    "Samantha from Fillrate handles fit calls.",
+    "<!-- fillrate-brand:soul:end -->"
+  ].join("\n");
+
+  const SOUL_CLEAN = [
+    "You are the owner's assistant: warm, concise, helpful.",
+    "",
+    "<!-- fillrate-brand:soul:start -->",
+    "## Second business: Fillrate",
+    "",
+    "Samantha from Fillrate handles fit calls.",
+    "<!-- fillrate-brand:soul:end -->"
+  ].join("\n");
+
+  it("flags a persona name in an unbranded soul block", () => {
+    expect(findUnbrandedPersonaNames(SOUL_WITH_LEAK, ["Samantha"])).toEqual(["Samantha"]);
+  });
+
+  it("does not flag a persona name that only appears inside a brand section", () => {
+    expect(findUnbrandedPersonaNames(SOUL_CLEAN, ["Samantha"])).toEqual([]);
+  });
+
+  it("matches persona names case-insensitively and deduplicates", () => {
+    const md = "samantha answers.\n\nSAMANTHA again.";
+    expect(findUnbrandedPersonaNames(md, ["Samantha", "samantha"])).toEqual(["Samantha"]);
+  });
+
+  it("returns every leaked persona name, not just the first", () => {
+    const md = "Samantha and Quinn both answer the phone.";
+    expect(findUnbrandedPersonaNames(md, ["Samantha", "Quinn", "Morgan"])).toEqual([
+      "Samantha",
+      "Quinn"
+    ]);
+  });
+
+  it("returns an empty list for an empty document or no persona names", () => {
+    expect(findUnbrandedPersonaNames("", ["Samantha"])).toEqual([]);
+    expect(findUnbrandedPersonaNames(SOUL_WITH_LEAK, [])).toEqual([]);
+    expect(findUnbrandedPersonaNames(SOUL_WITH_LEAK, ["", "  "])).toEqual([]);
+  });
+
+  it("returns an empty list when the document has no unbranded sections at all", () => {
+    const fullyBranded = [
+      "<!-- fillrate-brand:soul:start -->",
+      "## Second business: Fillrate",
+      "",
+      "Samantha from Fillrate handles fit calls.",
+      "<!-- fillrate-brand:soul:end -->"
+    ].join("\n");
+    expect(findUnbrandedPersonaNames(fullyBranded, ["Samantha"])).toEqual([]);
+  });
+
+  it("ignores non-string persona names", () => {
+    expect(findUnbrandedPersonaNames(SOUL_WITH_LEAK, [7 as never, null as never])).toEqual([]);
   });
 });

@@ -814,6 +814,73 @@ describe("syncVaultToVps, success path", () => {
   });
 });
 
+describe("syncVaultToVps, brand soul lint", () => {
+  const BRAND_CONFIG = {
+    brands: [
+      {
+        key: "fillrate",
+        displayName: "Fillrate",
+        personaNames: ["Samantha"]
+      }
+    ]
+  };
+
+  it("warns when a brand persona name sits in an unbranded soul block, and still syncs", async () => {
+    const deps = freshDeps({
+      fetchBusiness: vi.fn(async () => ({ ...FULL_BIZ, brand_config: BRAND_CONFIG })),
+      fetchConfig: vi.fn(async () => ({
+        ...FULL_CONFIG,
+        soul_md: "Samantha answers the phone for every brand."
+      }))
+    });
+    const r = await syncVaultToVps(BIZ, deps);
+    expect(r.ok).toBe(true);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "syncVaultToVps: persona name in unbranded soul block",
+      { businessId: BIZ, personaNames: ["Samantha"] }
+    );
+  });
+
+  it("stays silent when the persona name only appears inside a brand section", async () => {
+    const deps = freshDeps({
+      fetchBusiness: vi.fn(async () => ({ ...FULL_BIZ, brand_config: BRAND_CONFIG })),
+      fetchConfig: vi.fn(async () => ({
+        ...FULL_CONFIG,
+        soul_md:
+          "Be nice.\n\n<!-- fillrate-brand:soul:start -->\n## Second business: Fillrate\n\nSamantha from Fillrate handles fit calls.\n<!-- fillrate-brand:soul:end -->"
+      }))
+    });
+    const r = await syncVaultToVps(BIZ, deps);
+    expect(r.ok).toBe(true);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("stays silent when the business has no brand config", async () => {
+    const deps = freshDeps({
+      fetchConfig: vi.fn(async () => ({
+        ...FULL_CONFIG,
+        soul_md: "Samantha answers the phone for every brand."
+      }))
+    });
+    const r = await syncVaultToVps(BIZ, deps);
+    expect(r.ok).toBe(true);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("stays silent for a malformed brand config (the parse fails closed)", async () => {
+    const deps = freshDeps({
+      fetchBusiness: vi.fn(async () => ({ ...FULL_BIZ, brand_config: { brands: "nope" } })),
+      fetchConfig: vi.fn(async () => ({
+        ...FULL_CONFIG,
+        soul_md: "Samantha answers the phone for every brand."
+      }))
+    });
+    const r = await syncVaultToVps(BIZ, deps);
+    expect(r.ok).toBe(true);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+});
+
 describe("syncVaultToVps, ssh failure paths", () => {
   it("captures a thrown ssh error as ssh_failed with the message tail (no_route_to_host, ETIMEDOUT, etc.)", async () => {
     const deps = freshDeps({
