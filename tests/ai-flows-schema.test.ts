@@ -3315,7 +3315,7 @@ describe("Clever weekly update: browse_action forEachLink", () => {
   it("accepts forEachLink with an actions sequence", () => {
     const def = parseAiFlowDefinition({
       version: 1,
-      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "3145550104" }] },
+      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "3145550130" }] },
       steps: [
         { id: "u", type: "extract_url", saveAs: "portal_url" },
         {
@@ -3689,7 +3689,7 @@ describe("voice trigger + voice steps", () => {
   it("accepts a single voice_transfer flow", () => {
     const def = parseAiFlowDefinition({
       version: 1,
-      trigger: { channel: "voice", fromE164: "+13056133412" },
+      trigger: { channel: "voice", fromE164: "+13055550102" },
       steps: [{ id: "t", type: "voice_transfer", toE164: "+16025550122", whisper: "Connecting you now." }]
     });
     expect(validateDefinitionSemantics(def)).toEqual([]);
@@ -3698,7 +3698,7 @@ describe("voice trigger + voice steps", () => {
   it("accepts a voice_transfer ladder with ordered targets and per-target ring windows", () => {
     const def = parseAiFlowDefinition({
       version: 1,
-      trigger: { channel: "voice", fromE164: "+13056133412" },
+      trigger: { channel: "voice", fromE164: "+13055550102" },
       steps: [
         {
           id: "t",

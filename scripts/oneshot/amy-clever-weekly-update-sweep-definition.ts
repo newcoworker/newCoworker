@@ -12,7 +12,7 @@
  * Two flows exist to answer them. "Clever Update Leads (Chris)" extracts the
  * named leads and updates only those cards; "Clever Update Leads" has no name
  * filter and sweeps every card needing action, which is exactly what the weekly
- * reminder asks for. But the sweep's trigger was seeded as `3145550104` where
+ * reminder asks for. But the sweep's trigger was seeded as `3145550130` where
  * the real sender is `3145550103`: a transposed digit. So the sweep has never
  * run once, and the weekly reminder falls to the (Chris) flow instead, which
  * extracts no names (the weekly text names nobody), filters the list down to
@@ -83,7 +83,7 @@ import type { AiFlowDefinition, FlowStep, FlowTrigger } from "@/lib/ai-flows/sch
 /** The number Clever actually texts from, for BOTH messages. */
 export const CLEVER_SENDER = "3145550103";
 /** The transposed number the sweep was seeded with, which never matched. */
-export const CLEVER_SENDER_TYPO = "3145550104";
+export const CLEVER_SENDER_TYPO = "3145550130";
 
 /** Smallest stable fragment unique to the daily "new customers" message. */
 export const DAILY_NEEDLE = "summary of the new customers";
