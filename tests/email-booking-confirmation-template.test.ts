@@ -106,3 +106,51 @@ describe("buildBookingConfirmationEmail", () => {
     expect(mail.text).not.toMatch(/that is .* for the business/);
   });
 });
+
+describe("buildBookingConfirmationEmail per-page branding", () => {
+  it("uses the display name in the subject and intro", () => {
+    const mail = buildBookingConfirmationEmail({
+      ...BASE,
+      kind: "confirmation",
+      businessName: "Fillrate"
+    });
+    expect(mail.subject).toBe("You are booked with Fillrate");
+    expect(mail.text).toContain("Fillrate");
+    expect(mail.text).not.toContain("New Coworker");
+  });
+
+  it("shows the page logo in the HTML header when set", () => {
+    const mail = buildBookingConfirmationEmail({
+      ...BASE,
+      kind: "confirmation",
+      businessName: "Fillrate",
+      brandLogoUrl: "https://cdn.example.com/fillrate.png"
+    });
+    expect(mail.html).toContain('src="https://cdn.example.com/fillrate.png"');
+    expect(mail.html).toContain('alt="Fillrate"');
+  });
+
+  it("hides the platform signature when the page hides its footer", () => {
+    const mail = buildBookingConfirmationEmail({
+      ...BASE,
+      kind: "confirmation",
+      businessName: "Fillrate",
+      brandLogoUrl: "https://cdn.example.com/fillrate.png",
+      hidePlatformSignature: true
+    });
+    expect(mail.html).not.toContain("The New Coworker Team");
+    expect(mail.html).not.toContain("Brian Lane");
+    // The page logo is still the header logo.
+    expect(mail.html).toContain('src="https://cdn.example.com/fillrate.png"');
+  });
+
+  it("keeps the platform signature by default, even with a page logo", () => {
+    const mail = buildBookingConfirmationEmail({
+      ...BASE,
+      kind: "confirmation",
+      businessName: "Fillrate",
+      brandLogoUrl: "https://cdn.example.com/fillrate.png"
+    });
+    expect(mail.html).toContain("The New Coworker Team");
+  });
+});

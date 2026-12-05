@@ -316,3 +316,43 @@ describe("platformSignatureHtml: legible on both canvases", () => {
     );
   });
 });
+
+describe("branded-html page logo", () => {
+  const base = {
+    siteUrl: "https://app.test",
+    documentTitle: "T",
+    heading: "H",
+    bodyBlocks: [{ kind: "text" as const, text: "Hi" }],
+    recipientEmail: "u@x.y"
+  };
+
+  it("shows the page logo in the header when logoUrl is set", () => {
+    const html = buildBrandedEmailHtml({
+      ...base,
+      logoUrl: "https://cdn.example.com/fillrate.png",
+      logoAlt: "Fillrate"
+    });
+    expect(html).toContain('src="https://cdn.example.com/fillrate.png"');
+    expect(html).toContain('alt="Fillrate"');
+    // The platform logo now appears only in the signature, not the header.
+    expect(html.match(/https:\/\/app\.test\/logo\.png/g) ?? []).toHaveLength(1);
+    expect(html).toContain("The New Coworker Team");
+  });
+
+  it("keeps the platform header logo when no page logo is set", () => {
+    const html = buildBrandedEmailHtml(base);
+    expect(html).toContain('src="https://app.test/logo.png"');
+    expect(html).toContain('alt="New Coworker"');
+  });
+
+  it("escapes a hostile logo URL and alt", () => {
+    const html = buildBrandedEmailHtml({
+      ...base,
+      logoUrl: 'https://cdn.example.com/x.png" onerror="alert(1)',
+      logoAlt: '"><script>'
+    });
+    expect(html).not.toContain('onerror="alert(1)');
+    expect(html).not.toContain("<script>");
+    expect(html).toContain("&quot;");
+  });
+});

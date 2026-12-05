@@ -28,9 +28,14 @@ vi.mock("@/lib/calendar-tools/booking-dedupe", () => ({
 }));
 vi.mock("@/lib/booking-page/db", () => ({
   getBookingPageForBusiness: vi.fn(),
+  getBookingPageById: vi.fn(),
   getBookingByManageToken: vi.fn(),
   moveManagedBooking: vi.fn(),
-  deleteManagedBooking: vi.fn()
+  deleteManagedBooking: vi.fn(),
+  // Same one-line rule as the real helper (unit-tested in booking-page-db):
+  // the page brand when set, else the business name.
+  bookingPageDisplayName: (page: { brand_name?: string | null }, businessName: string) =>
+    page?.brand_name?.trim() || businessName
 }));
 vi.mock("@/lib/booking-page/service", () => ({
   listSlotsForBusiness: vi.fn(),
@@ -73,6 +78,7 @@ import {
 import {
   deleteManagedBooking,
   getBookingByManageToken,
+  getBookingPageById,
   getBookingPageForBusiness,
   moveManagedBooking
 } from "@/lib/booking-page/db";
@@ -104,6 +110,7 @@ const mockFindClaim = vi.mocked(findUpcomingBookingClaim);
 const mockReleaseParked = vi.mocked(releaseParkedSlotClaims);
 const mockRow = vi.mocked(getBookingByManageToken);
 const mockPage = vi.mocked(getBookingPageForBusiness);
+const mockPageById = vi.mocked(getBookingPageById);
 const mockMove = vi.mocked(moveManagedBooking);
 const mockDelete = vi.mocked(deleteManagedBooking);
 const mockSlots = vi.mocked(listSlotsForBusiness);
@@ -173,6 +180,8 @@ describe("getManagedBooking", () => {
       ok: true,
       view: {
         businessName: "New Coworker",
+        logoUrl: null,
+        hidePoweredBy: false,
         timezone: "America/Phoenix",
         startIso: FUTURE,
         durationMinutes: 30,
@@ -280,6 +289,62 @@ describe("getManagedBooking", () => {
     mockBusiness.mockResolvedValue({ name: "New Coworker", timezone: "" } as never);
     const out = await getManagedBooking(TOKEN);
     expect(out.ok && out.view.timezone).toBe("UTC");
+  });
+
+  it("shows the stamped page brand on the manage view, with its own rebook URL", async () => {
+    mockRow.mockResolvedValue(row({ booking_page_id: "page-2" }));
+    mockPageById.mockResolvedValue({
+      min_notice_minutes: 120,
+      max_daily_bookings: null,
+      enabled: true,
+      slug: "fillrate",
+      token: "ncb_" + "f".repeat(64),
+      brand_name: "Fillrate",
+      logo_url: "https://cdn.example.com/fillrate.png",
+      hide_powered_by: true
+    } as never);
+    const out = await getManagedBooking(TOKEN);
+    expect(mockPageById).toHaveBeenCalledWith("page-2", BIZ);
+    expect(out).toMatchObject({
+      ok: true,
+      view: {
+        businessName: "Fillrate",
+        logoUrl: "https://cdn.example.com/fillrate.png",
+        hidePoweredBy: true,
+        bookingPageUrl: "http://localhost:3000/book/fillrate"
+      }
+    });
+  });
+
+  it("falls back to the meeting page when the stamped page is gone", async () => {
+    mockRow.mockResolvedValue(row({ booking_page_id: "page-2" }));
+    mockPageById.mockResolvedValue(null as never);
+    const out = await getManagedBooking(TOKEN);
+    expect(out.ok && out.view.businessName).toBe("New Coworker");
+    expect(out.ok && out.view.logoUrl).toBeNull();
+  });
+
+  it("uses the meeting page brand when no page was stamped", async () => {
+    mockEnabledPage.mockResolvedValue({
+      min_notice_minutes: 120,
+      max_daily_bookings: null,
+      enabled: true,
+      slug: "fillrate",
+      token: "ncb_" + "f".repeat(64),
+      brand_name: "Fillrate",
+      logo_url: "https://cdn.example.com/fillrate.png",
+      hide_powered_by: false
+    } as never);
+    const out = await getManagedBooking(TOKEN);
+    expect(mockPageById).not.toHaveBeenCalled();
+    expect(out).toMatchObject({
+      ok: true,
+      view: {
+        businessName: "Fillrate",
+        logoUrl: "https://cdn.example.com/fillrate.png",
+        hidePoweredBy: false
+      }
+    });
   });
 });
 

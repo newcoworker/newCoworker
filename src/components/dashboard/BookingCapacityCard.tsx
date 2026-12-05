@@ -38,6 +38,8 @@ type PageRow = {
   slug: string | null;
   token: string;
   brand_name: string | null;
+  logo_url: string | null;
+  hide_powered_by: boolean;
   is_primary: boolean;
 };
 
@@ -69,8 +71,12 @@ export function BookingCapacityCard({
   const [employeeId, setEmployeeId] = useState("");
   const [calendarRef, setCalendarRef] = useState("");
   const [brandName, setBrandName] = useState("");
+  const [logoUrl, setLogoUrl] = useState("");
+  const [hidePoweredBy, setHidePoweredBy] = useState(false);
   const [secondName, setSecondName] = useState("");
   const [secondSlug, setSecondSlug] = useState("");
+  const [secondLogoUrl, setSecondLogoUrl] = useState("");
+  const [secondHidePoweredBy, setSecondHidePoweredBy] = useState(false);
 
   const api = `/api/dashboard/booking-page/resources?businessId=${encodeURIComponent(businessId)}`;
   const meetingsApi = `/api/dashboard/booking-page/meeting-types?businessId=${encodeURIComponent(businessId)}`;
@@ -95,6 +101,11 @@ export function BookingCapacityCard({
       setPages(pageRows);
       const primary = pageRows.find((page) => page.is_primary) ?? pageRows[0];
       setBrandName(primary?.brand_name ?? "");
+      setLogoUrl(primary?.logo_url ?? "");
+      setHidePoweredBy(primary?.hide_powered_by ?? false);
+      const second = pageRows.find((page) => !page.is_primary);
+      setSecondLogoUrl(second?.logo_url ?? "");
+      setSecondHidePoweredBy(second?.hide_powered_by ?? false);
       const next: Record<string, Record<string, number>> = {};
       for (const req of reqs) {
         next[req.meeting_type_id] = next[req.meeting_type_id] ?? {};
@@ -469,6 +480,30 @@ export function BookingCapacityCard({
                 onChange={(e) => setBrandName(e.target.value)}
               />
             </div>
+            <div>
+              <label className={label} htmlFor="cap-logo">
+                {t("brandLogoLabel")}
+              </label>
+              <input
+                id="cap-logo"
+                className={field}
+                maxLength={500}
+                type="url"
+                placeholder={t("brandLogoPlaceholder")}
+                value={logoUrl}
+                disabled={saving}
+                onChange={(e) => setLogoUrl(e.target.value)}
+              />
+            </div>
+            <label className="flex items-center gap-2 text-sm text-parchment/70">
+              <input
+                type="checkbox"
+                checked={hidePoweredBy}
+                disabled={saving}
+                onChange={(e) => setHidePoweredBy(e.target.checked)}
+              />
+              {t("brandHideFooterLabel")}
+            </label>
             <button
               type="button"
               disabled={saving}
@@ -477,7 +512,11 @@ export function BookingCapacityCard({
                 void send(
                   {
                     method: "PATCH",
-                    body: JSON.stringify({ brandName: brandName.trim() || null })
+                    body: JSON.stringify({
+                      brandName: brandName.trim() || null,
+                      logoUrl: logoUrl.trim() || null,
+                      hidePoweredBy
+                    })
                   },
                   pageApi
                 )
@@ -487,9 +526,57 @@ export function BookingCapacityCard({
             </button>
           </div>
           {second ? (
-            <p className="mt-3 text-sm text-parchment/70">
-              {t("brandPages")}: {second.brand_name} /{second.slug ?? second.token}
-            </p>
+            <>
+              <p className="mt-3 text-sm text-parchment/70">
+                {t("brandPages")}: {second.brand_name} /{second.slug ?? second.token}
+              </p>
+              <div className="mt-3 flex flex-wrap items-end gap-3">
+                <div>
+                  <label className={label} htmlFor="cap-second-logo">
+                    {t("brandLogoLabel")}
+                  </label>
+                  <input
+                    id="cap-second-logo"
+                    className={field}
+                    maxLength={500}
+                    type="url"
+                    placeholder={t("brandLogoPlaceholder")}
+                    value={secondLogoUrl}
+                    disabled={saving}
+                    onChange={(e) => setSecondLogoUrl(e.target.value)}
+                  />
+                </div>
+                <label className="flex items-center gap-2 text-sm text-parchment/70">
+                  <input
+                    type="checkbox"
+                    checked={secondHidePoweredBy}
+                    disabled={saving}
+                    onChange={(e) => setSecondHidePoweredBy(e.target.checked)}
+                  />
+                  {t("brandHideFooterLabel")}
+                </label>
+                <button
+                  type="button"
+                  disabled={saving}
+                  className="rounded-md border border-parchment/20 px-3 py-2 text-sm text-parchment"
+                  onClick={() =>
+                    void send(
+                      {
+                        method: "PATCH",
+                        body: JSON.stringify({
+                          pageId: second.id,
+                          logoUrl: secondLogoUrl.trim() || null,
+                          hidePoweredBy: secondHidePoweredBy
+                        })
+                      },
+                      pageApi
+                    )
+                  }
+                >
+                  {t("brandSave")}
+                </button>
+              </div>
+            </>
           ) : (
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>

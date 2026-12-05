@@ -46,7 +46,11 @@ import {
   listSlotsForBusiness
 } from "@/lib/booking-page/service";
 import { meetingUsesResources, moveBookingCapacity } from "@/lib/booking-page/capacity-booking";
-import { getBookingPageForBusiness } from "@/lib/booking-page/db";
+import {
+  bookingPageDisplayName,
+  getBookingPageById,
+  getBookingPageForBusiness
+} from "@/lib/booking-page/db";
 import type { BookingPageRow } from "@/lib/booking-page/db";
 import {
   deleteManagedBooking,
@@ -82,6 +86,10 @@ export type ManageFailure = {
 
 export type ManagedBookingView = {
   businessName: string;
+  /** The page logo URL, or null when the page has none. */
+  logoUrl: string | null;
+  /** Hide the "Powered by New Coworker" footer on this page. */
+  hidePoweredBy: boolean;
   timezone: string;
   startIso: string;
   durationMinutes: number;
@@ -115,9 +123,21 @@ type Resolved = {
   minNoticeMinutes: number;
   /**
    * Cap knob for the post-claim recount plus the fields needed to build the
-   * public rebook URL. Null page reads as uncapped / no rebook link.
+   * public rebook URL and brand the view. Null page reads as uncapped / no
+   * rebook link.
    */
-  page: Pick<BookingPageRow, "max_daily_bookings" | "enabled" | "slug" | "token"> | null;
+  page:
+    | Pick<
+        BookingPageRow,
+        | "max_daily_bookings"
+        | "enabled"
+        | "slug"
+        | "token"
+        | "brand_name"
+        | "logo_url"
+        | "hide_powered_by"
+      >
+    | null;
   timezone: string;
 };
 
@@ -139,9 +159,15 @@ async function resolve(rawToken: string): Promise<Resolved | null> {
     getBusiness(row.business_id),
     enabledPageForMeeting(row.business_id, row.meeting_type_id)
   ]);
+  // The page the booking was made on owns the view: its brand, its logo,
+  // its rebook URL. A row written before the stamp existed (or whose page
+  // was deleted since) reads as the meeting page, then the primary page.
   // A disabled primary page still describes an old booking. The slot walk
   // refuses that page on its own.
-  const page = enabled ?? (await getBookingPageForBusiness(row.business_id));
+  const stamped = row.booking_page_id
+    ? await getBookingPageById(row.booking_page_id, row.business_id)
+    : null;
+  const page = stamped ?? enabled ?? (await getBookingPageForBusiness(row.business_id));
   return {
     row,
     durationMinutes: row.duration_minutes ?? DEFAULT_DURATION_MINUTES,
@@ -152,7 +178,10 @@ async function resolve(rawToken: string): Promise<Resolved | null> {
           max_daily_bookings: page.max_daily_bookings,
           enabled: page.enabled,
           slug: page.slug,
-          token: page.token
+          token: page.token,
+          brand_name: page.brand_name,
+          logo_url: page.logo_url,
+          hide_powered_by: page.hide_powered_by
         }
       : null,
     timezone: business?.timezone || "UTC"
@@ -183,7 +212,11 @@ export async function getManagedBooking(
   return {
     ok: true,
     view: {
-      businessName: business.name,
+      businessName: resolved.page
+        ? bookingPageDisplayName(resolved.page as BookingPageRow, business.name)
+        : business.name,
+      logoUrl: resolved.page?.logo_url?.trim() || null,
+      hidePoweredBy: resolved.page?.hide_powered_by ?? false,
       timezone: resolved.timezone,
       startIso: resolved.row.start_at,
       durationMinutes: resolved.durationMinutes,

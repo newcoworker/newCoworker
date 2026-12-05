@@ -104,6 +104,8 @@ export async function GET(request: Request) {
         slug: page.slug,
         token: page.token,
         brand_name: page.brand_name ?? null,
+        logo_url: page.logo_url ?? null,
+        hide_powered_by: page.hide_powered_by ?? false,
         is_primary: page.is_primary !== false
       }))
     });

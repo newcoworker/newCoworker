@@ -64,6 +64,10 @@ export type PublicBookingStrings = {
 type Props = {
   token: string;
   businessName: string;
+  /** The page logo URL, or null when the page has none. */
+  logoUrl?: string | null;
+  /** Hide the "Powered by New Coworker" footer on this page. */
+  hidePoweredBy?: boolean;
   description: string | null;
   allowedDurations: number[];
   videoCall: boolean;
@@ -143,6 +147,8 @@ function fullDayLabel(isoDate: string): string {
 export function PublicBookingPage({
   token,
   businessName,
+  logoUrl,
+  hidePoweredBy,
   description,
   allowedDurations,
   videoCall,
@@ -380,7 +386,9 @@ export function PublicBookingPage({
             </a>
           </p>
         ) : null}
-        <p className="mt-8 text-xs text-parchment/30">{strings.poweredBy}</p>
+        {hidePoweredBy ? null : (
+          <p className="mt-8 text-xs text-parchment/30">{strings.poweredBy}</p>
+        )}
       </div>
     );
   }
@@ -389,6 +397,13 @@ export function PublicBookingPage({
     <div className={`${panel} grid grid-cols-1 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]`}>
       {/* Left panel: business + event details */}
       <div className="border-b border-parchment/10 p-6 md:border-b-0 md:border-r">
+        {logoUrl ? (
+          <img
+            src={logoUrl}
+            alt={businessName}
+            className="mb-3 block max-h-16 w-auto max-w-56 object-contain"
+          />
+        ) : null}
         <p className="text-xs uppercase tracking-wider text-parchment/40">{businessName}</p>
         <h1 className="mt-2 text-xl font-bold text-parchment">{strings.eventTitle}</h1>
         <div className="mt-4 space-y-2 text-sm text-parchment/60">
@@ -432,7 +447,9 @@ export function PublicBookingPage({
             </p>
           ) : null}
         </div>
-        <p className="mt-8 hidden text-xs text-parchment/30 md:block">{strings.poweredBy}</p>
+        {hidePoweredBy ? null : (
+          <p className="mt-8 hidden text-xs text-parchment/30 md:block">{strings.poweredBy}</p>
+        )}
       </div>
 
       {/* Right panel: calendar → times → confirm */}

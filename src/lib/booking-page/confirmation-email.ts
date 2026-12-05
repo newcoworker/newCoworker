@@ -15,6 +15,10 @@ import { logger } from "@/lib/logger";
 export type BookingConfirmationSendInput = {
   businessId: string;
   businessName: string;
+  /** The booking page's own logo, shown in the HTML header. */
+  brandLogoUrl?: string | null;
+  /** Hide the platform signature when the page has its own brand. */
+  hidePlatformSignature?: boolean;
   businessTimeZone: string;
   startIso: string;
   durationMinutes: number;
@@ -38,6 +42,8 @@ export async function sendBookingConfirmationEmail(
   const built = buildBookingConfirmationEmail({
     kind: "confirmation",
     businessName: input.businessName,
+    brandLogoUrl: input.brandLogoUrl ?? null,
+    hidePlatformSignature: input.hidePlatformSignature ?? false,
     startIso: input.startIso,
     durationMinutes: input.durationMinutes,
     businessTimeZone: input.businessTimeZone,

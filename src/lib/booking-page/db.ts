@@ -68,9 +68,22 @@ export type BookingPageRow = {
   is_primary?: boolean;
   /** Visitor-facing brand on this page, when it is not the business name. */
   brand_name?: string | null;
+  /** Public https URL of the page's logo; null = no logo shown. */
+  logo_url?: string | null;
+  /** Hide the "Powered by New Coworker" footer when the page has its own brand. */
+  hide_powered_by?: boolean;
   created_at: string;
   updated_at: string;
 };
+
+/**
+ * The name a visitor sees for this page: its brand when set, else the
+ * business name. A blank brand reads as unset, so a page that only ever
+ * had whitespace behaves exactly like a page with no brand at all.
+ */
+export function bookingPageDisplayName(page: BookingPageRow, businessName: string): string {
+  return page.brand_name?.trim() || businessName;
+}
 
 const ALL_COLUMNS =
   "id,business_id,token,enabled,allowed_durations,min_notice_minutes," +
@@ -79,7 +92,7 @@ const ALL_COLUMNS =
   "send_confirmation_email,reminders_enabled,reminder_email_hours,reminder_sms_hours," +
   "assignment_mode,employee_id,notify_assignee,intake_questions," +
   "payment_required,payment_amount_cents,payment_currency,payment_kind," +
-  "is_primary,brand_name,created_at,updated_at";
+  "is_primary,brand_name,logo_url,hide_powered_by,created_at,updated_at";
 
 /** Resolve a page by its public token. Enabled pages only. */
 export async function getEnabledBookingPageByToken(
@@ -159,6 +172,10 @@ export type BookingPageSettingsPatch = {
   slug?: string | null;
   /** Visitor-facing brand. Null clears it. */
   brandName?: string | null;
+  /** Public logo URL. Null or blank clears it. */
+  logoUrl?: string | null;
+  /** Hide the "Powered by New Coworker" footer on this page. */
+  hidePoweredBy?: boolean;
 };
 
 export class BookingPageValidationError extends Error {
@@ -206,6 +223,17 @@ function validatePatch(patch: BookingPageSettingsPatch): void {
     patch.brandName.trim().length > 80
   ) {
     throw new BookingPageValidationError("Brand name must be 80 characters or fewer");
+  }
+  if (patch.logoUrl !== undefined && patch.logoUrl !== null) {
+    // A logo is a public asset the visitor's browser fetches directly, so
+    // only https URLs are accepted; a blank value clears it (see
+    // patchColumns), never an error.
+    const logo = patch.logoUrl.trim();
+    if (logo !== "" && (logo.length > 500 || !logo.startsWith("https://"))) {
+      throw new BookingPageValidationError(
+        "Logo must be a public https URL of 500 characters or fewer"
+      );
+    }
   }
   if (
     patch.bufferMinutes !== undefined &&
@@ -314,6 +342,10 @@ function patchColumns(patch: BookingPageSettingsPatch): Record<string, unknown> 
     ...(patch.brandName === undefined
       ? {}
       : { brand_name: patch.brandName?.trim() || null }),
+    ...(patch.logoUrl === undefined
+      ? {}
+      : { logo_url: patch.logoUrl?.trim() || null }),
+    ...(patch.hidePoweredBy === undefined ? {} : { hide_powered_by: patch.hidePoweredBy }),
     ...(patch.sendConfirmationEmail === undefined
       ? {}
       : { send_confirmation_email: patch.sendConfirmationEmail }),
@@ -355,6 +387,37 @@ function mapSlugCollision(message: string, action = "upsertBookingPage"): Error 
 }
 
 /**
+ * The resulting-state checks both page writers share: a 'fixed' page with
+ * nobody named silently behaves like an unassigned one, and requiring
+ * payment without a price would refuse every booking while telling the
+ * owner nothing. Checked on the RESULTING state (patch merged over
+ * stored), not the patch shape: switching to fixed without naming anyone,
+ * and clearing the employee on a page already fixed, are the same mistake.
+ * Checked here rather than in validatePatch because only this scope can
+ * see what is stored.
+ */
+function assertResultingPageState(
+  patch: BookingPageSettingsPatch,
+  existing: BookingPageRow | null
+): void {
+  const effectiveMode = patch.assignmentMode ?? existing?.assignment_mode ?? "any";
+  const effectiveEmployee =
+    patch.employeeId === undefined ? (existing?.employee_id ?? null) : patch.employeeId;
+  if (effectiveMode === "fixed" && !effectiveEmployee?.trim()) {
+    throw new BookingPageValidationError("Pick the employee this page books");
+  }
+
+  const effectiveRequired = patch.paymentRequired ?? existing?.payment_required ?? false;
+  const effectiveAmount =
+    patch.paymentAmountCents === undefined
+      ? (existing?.payment_amount_cents ?? null)
+      : patch.paymentAmountCents;
+  if (effectiveRequired && !effectiveAmount) {
+    throw new BookingPageValidationError("Set a price to require payment");
+  }
+}
+
+/**
  * Create-or-update the business's single page row. Creation mints the
  * token; updates never touch it (see rotateBookingPageToken).
  */
@@ -366,31 +429,7 @@ export async function upsertBookingPage(
   validatePatch(patch);
   const db = client ?? (await createSupabaseServiceClient());
   const existing = await getBookingPageForBusiness(businessId, db);
-
-  // A 'fixed' page with nobody named silently behaves like an unassigned
-  // one, so the RESULTING state is what gets checked, not the patch shape:
-  // switching to fixed without naming anyone, and clearing the employee on
-  // a page already fixed, are the same mistake. Checked here rather than in
-  // validatePatch because only this scope can see what is stored.
-  const effectiveMode = patch.assignmentMode ?? existing?.assignment_mode ?? "any";
-  const effectiveEmployee =
-    patch.employeeId === undefined ? (existing?.employee_id ?? null) : patch.employeeId;
-  if (effectiveMode === "fixed" && !effectiveEmployee?.trim()) {
-    throw new BookingPageValidationError("Pick the employee this page books");
-  }
-
-  // Requiring payment without a price would refuse every booking while
-  // telling the owner nothing. Checked on the RESULTING state (patch merged
-  // over stored), so clearing the price on a page already requiring payment
-  // is refused the same as enabling payment without one.
-  const effectiveRequired = patch.paymentRequired ?? existing?.payment_required ?? false;
-  const effectiveAmount =
-    patch.paymentAmountCents === undefined
-      ? (existing?.payment_amount_cents ?? null)
-      : patch.paymentAmountCents;
-  if (effectiveRequired && !effectiveAmount) {
-    throw new BookingPageValidationError("Set a price to require payment");
-  }
+  assertResultingPageState(patch, existing);
 
   if (!existing) {
     const { data, error } = await db
@@ -431,6 +470,53 @@ export async function rotateBookingPageToken(
     .select(ALL_COLUMNS)
     .single();
   if (error) throw new Error(`rotateBookingPageToken: ${error.message}`);
+  return data as unknown as BookingPageRow;
+}
+
+/** One page of the business by id, or null when it is not theirs. */
+export async function getBookingPageById(
+  pageId: string,
+  businessId: string,
+  client?: SupabaseClient
+): Promise<BookingPageRow | null> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("booking_pages")
+    .select(ALL_COLUMNS)
+    .eq("id", pageId)
+    .eq("business_id", businessId)
+    .maybeSingle();
+  if (error) throw new Error(`getBookingPageById: ${error.message}`);
+  return (data as unknown as BookingPageRow | null) ?? null;
+}
+
+/**
+ * Update ANY page of the business by id (the second brand page has no
+ * upsert: upsertBookingPage only ever touches the primary). The patch
+ * columns are the same, and the resulting-state checks run against the
+ * page being written, not the primary.
+ */
+export async function updateBookingPageById(
+  businessId: string,
+  pageId: string,
+  patch: BookingPageSettingsPatch,
+  client?: SupabaseClient
+): Promise<BookingPageRow> {
+  validatePatch(patch);
+  const db = client ?? (await createSupabaseServiceClient());
+  const existing = await getBookingPageById(pageId, businessId, db);
+  if (!existing) {
+    throw new BookingPageValidationError("Booking page not found");
+  }
+  assertResultingPageState(patch, existing);
+
+  const { data, error } = await db
+    .from("booking_pages")
+    .update({ ...patchColumns(patch), updated_at: new Date().toISOString() })
+    .eq("id", pageId)
+    .select(ALL_COLUMNS)
+    .single();
+  if (error) throw mapSlugCollision(error.message, "updateBookingPageById");
   return data as unknown as BookingPageRow;
 }
 
@@ -708,6 +794,8 @@ export type ManagedBookingRow = {
   meet_join_url: string | null;
   duration_minutes: number | null;
   meeting_type_id?: string | null;
+  /** The page the booking was made on; null on rows written before it was stamped. */
+  booking_page_id?: string | null;
 };
 
 /**
@@ -749,7 +837,7 @@ export async function getBookingByManageToken(
   const { data, error } = await db
     .from("calendar_booking_dedupe")
     .select(
-      "id,business_id,attendee_key,start_at,event_id,zoom_meeting_id,meet_join_url,duration_minutes,meeting_type_id"
+      "id,business_id,attendee_key,start_at,event_id,zoom_meeting_id,meet_join_url,duration_minutes,meeting_type_id,booking_page_id"
     )
     .eq("manage_token", token)
     .maybeSingle();
@@ -823,6 +911,8 @@ export async function stampAttendeeContact(
     intakeAnswers?: Record<string, string | string[]> | null;
     /** Which meeting type was booked; null on the typeless page flow. */
     meetingTypeId?: string | null;
+    /** The page the booking was made on; omitted leaves the column alone. */
+    bookingPageId?: string | null;
     /**
      * Ledger provenance. Omitted means the public page. The dashboard
      * contact action passes `dashboard`.
@@ -838,6 +928,7 @@ export async function stampAttendeeContact(
     .from("calendar_booking_dedupe")
     .update({
       booking_source: contact.bookingSource ?? BOOKING_PAGE_SOURCE,
+      ...(contact.bookingPageId ? { booking_page_id: contact.bookingPageId } : {}),
       ...(contact.assigneeMemberId === undefined
         ? {}
         : { assignee_member_id: contact.assigneeMemberId }),

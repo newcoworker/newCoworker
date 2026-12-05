@@ -67,8 +67,15 @@ export default async function BookPage({
 
   return shell(
     <div className="rounded-lg border border-parchment/15 bg-ink-800/60 p-6">
+      {context.logoUrl ? (
+        <img
+          src={context.logoUrl}
+          alt={context.displayName}
+          className="mb-3 block max-h-16 w-auto max-w-56 object-contain"
+        />
+      ) : null}
       <p className="text-xs uppercase tracking-wider text-parchment/40">
-        {context.businessName}
+        {context.displayName}
       </p>
       <h1 className="mt-2 text-xl font-bold text-parchment">{t("pickMeetingHeading")}</h1>
       <p className="mt-1 text-sm text-parchment/60">{t("pickMeetingSubtitle")}</p>
@@ -92,7 +99,9 @@ export default async function BookPage({
           </li>
         ))}
       </ul>
-      <p className="mt-8 text-xs text-parchment/30">{t("poweredBy")}</p>
+      {context.hidePoweredBy ? null : (
+        <p className="mt-8 text-xs text-parchment/30">{t("poweredBy")}</p>
+      )}
     </div>
   );
 }

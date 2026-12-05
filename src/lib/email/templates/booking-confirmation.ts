@@ -42,6 +42,10 @@ export type BookingConfirmationInput = {
   /** App origin without a trailing slash. */
   siteUrl: string;
   locale?: AppLocale;
+  /** The booking page's own logo, shown in the HTML header. */
+  brandLogoUrl?: string | null;
+  /** Hide the platform signature (and footer) when the page has its own brand. */
+  hidePlatformSignature?: boolean;
 };
 
 export type BookingConfirmationEmail = { subject: string; text: string; html: string };
@@ -118,7 +122,9 @@ export function buildBookingConfirmationEmail(
       bodyBlocks: lines.map((text) => ({ kind: "text" as const, text })),
       ...(cta ? { cta } : {}),
       includeFallbackLink: cta !== undefined,
-      recipientEmail: input.recipientEmail
+      recipientEmail: input.recipientEmail,
+      ...(input.brandLogoUrl ? { logoUrl: input.brandLogoUrl, logoAlt: input.businessName } : {}),
+      ...(input.hidePlatformSignature ? { platformSignature: false } : {})
     })
   };
 }

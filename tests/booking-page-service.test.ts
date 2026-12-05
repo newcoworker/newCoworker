@@ -3,6 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/booking-page/db", () => ({
   BOOKING_PAGE_SOURCE: "booking_page",
   DASHBOARD_BOOKING_SOURCE: "dashboard",
+  // Same one-line rule as the real helper (unit-tested in booking-page-db):
+  // the page brand when set, else the business name.
+  bookingPageDisplayName: (page: { brand_name?: string | null }, businessName: string) =>
+    page?.brand_name?.trim() || businessName,
   getEnabledBookingPageByToken: vi.fn(),
   getEnabledBookingPageBySlug: vi.fn(),
   getBookingPageForBusiness: vi.fn(),
@@ -431,6 +435,37 @@ describe("getBookingPageContext", () => {
     expect(fallback).toMatchObject({
       ok: true,
       context: { videoCall: false, timezone: "UTC" }
+    });
+  });
+
+  it("carries the page brand into the context, falling back to the business name", async () => {
+    mockPage.mockResolvedValueOnce({
+      ...PAGE,
+      brand_name: "Fillrate",
+      logo_url: "https://cdn.example.com/fillrate.png",
+      hide_powered_by: true
+    } as never);
+    const branded = await getBookingPageContext(TOKEN);
+    expect(branded).toMatchObject({
+      ok: true,
+      context: {
+        businessName: "Acme Plumbing",
+        displayName: "Fillrate",
+        logoUrl: "https://cdn.example.com/fillrate.png",
+        hidePoweredBy: true
+      }
+    });
+
+    mockPage.mockResolvedValueOnce({
+      ...PAGE,
+      brand_name: "   ",
+      logo_url: null,
+      hide_powered_by: false
+    } as never);
+    const plain = await getBookingPageContext(TOKEN);
+    expect(plain).toMatchObject({
+      ok: true,
+      context: { displayName: "Acme Plumbing", logoUrl: null, hidePoweredBy: false }
     });
   });
 
@@ -1257,6 +1292,28 @@ describe("submitPublicBooking", () => {
     mockConfirmationEmail.mockRejectedValue("string boom");
     mockStampContact.mockRejectedValue("string boom");
     expect((await submitPublicBooking(TOKEN, VALID)).ok).toBe(true);
+  });
+
+  it("brands the confirmation with the page brand, and stamps the page on the row", async () => {
+    mockPage.mockResolvedValue({
+      ...PAGE,
+      brand_name: "Fillrate",
+      logo_url: "https://cdn.example.com/fillrate.png",
+      hide_powered_by: true
+    } as never);
+    const out = await submitPublicBooking(TOKEN, VALID);
+    expect(out.ok).toBe(true);
+    // The confirmation names the brand, never the tenant.
+    expect(mockConfirmationEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ businessName: "Fillrate" })
+    );
+    // The ledger row carries the page, so reminders can brand themselves.
+    expect(mockStampContact).toHaveBeenCalledWith(
+      BIZ,
+      "phone:+14805550100",
+      "2026-01-05T16:00:00.000Z",
+      expect.objectContaining({ bookingPageId: "page-1" })
+    );
   });
 
   it("skips the confirmation email when the owner turned it off", async () => {

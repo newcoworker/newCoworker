@@ -26,6 +26,7 @@ import { randomUUID } from "crypto";
 import {
   BOOKING_PAGE_SOURCE,
   DASHBOARD_BOOKING_SOURCE,
+  bookingPageDisplayName,
   countBookingsBetween,
   countUpcomingByAssignee,
   stampAssigneeIfUnset,
@@ -199,6 +200,12 @@ export type BookingPageMode = "provider" | "platform";
 export type BookingPageContext = {
   businessId: string;
   businessName: string;
+  /** The name visitors see: the page brand when set, else the business name. */
+  displayName: string;
+  /** The page logo URL, or null when the page has none. */
+  logoUrl: string | null;
+  /** Hide the "Powered by New Coworker" footer on this page. */
+  hidePoweredBy: boolean;
   timezone: string;
   description: string | null;
   allowedDurations: number[];
@@ -301,6 +308,9 @@ export async function getBookingPageContext(
     context: {
       businessId: page.business_id,
       businessName: business.name,
+      displayName: bookingPageDisplayName(page, business.name),
+      logoUrl: page.logo_url?.trim() || null,
+      hidePoweredBy: page.hide_powered_by ?? false,
       timezone: business.timezone?.trim() || "UTC",
       description: page.description,
       allowedDurations: page.allowed_durations,
@@ -995,8 +1005,8 @@ async function submitResolvedBooking(
   // meeting type puts its own name on the event, so "Liz + New Coworker:
   // Discovery call" beats a bare duration.
   const summary = meetingType
-    ? `${name} + ${context.businessName}: ${meetingType.name}`
-    : `${name} + ${context.businessName} (${durationMinutes} min)`;
+    ? `${name} + ${context.displayName}: ${meetingType.name}`
+    : `${name} + ${context.displayName} (${durationMinutes} min)`;
 
   // The page's intake questions, answered. Validated here but only REFUSED
   // after the idempotent resubmit check below: a visitor whose first submit
@@ -1129,6 +1139,7 @@ async function submitResolvedBooking(
         name,
         intakeAnswers: intakeLines.length > 0 ? intakeAnswers : null,
         meetingTypeId: meetingType?.id ?? null,
+        bookingPageId: context.page.id,
         bookingSource
       }
     ).catch((err: unknown) => {
@@ -1311,7 +1322,7 @@ async function submitResolvedBooking(
       kind: effective.paymentKind,
       amountCents: effective.paymentAmountCents,
       currency: effective.paymentCurrency,
-      title: effective.title ?? `${context.businessName} (${durationMinutes} min)`,
+      title: effective.title ?? `${context.displayName} (${durationMinutes} min)`,
       catalogObjectId: effective.squareCatalogObjectId,
       startAt: start.toISOString(),
       startLocal: formatBookingStartLocal(start.toISOString(), context.timezone),
@@ -1609,6 +1620,7 @@ async function submitResolvedBooking(
       assigneeMemberId: assignee,
       intakeAnswers: intakeLines.length > 0 ? intakeAnswers : null,
       meetingTypeId: meetingType?.id ?? null,
+      bookingPageId: context.page.id,
       bookingSource
     }
   )
@@ -1725,7 +1737,9 @@ async function submitResolvedBooking(
   if (context.page.send_confirmation_email) {
     await sendBookingConfirmationEmail({
       businessId: context.businessId,
-      businessName: context.businessName,
+      businessName: context.displayName,
+      brandLogoUrl: context.logoUrl,
+      hidePlatformSignature: context.hidePoweredBy,
       businessTimeZone: context.timezone,
       startIso: start.toISOString(),
       durationMinutes,

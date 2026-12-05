@@ -17,6 +17,8 @@ import { getBusiness } from "@/lib/db/businesses";
 import {
   BOOKING_PAGE_SOURCE,
   DASHBOARD_BOOKING_SOURCE,
+  bookingPageDisplayName,
+  getBookingPageById,
   getBookingPageForBusiness,
   type BookingPageRow
 } from "@/lib/booking-page/db";
@@ -60,12 +62,14 @@ type ReminderRow = {
   zoom_meeting_id: string | null;
   meet_join_url: string | null;
   manage_token: string | null;
+  /** The page the booking was made on; null on rows written before it was stamped. */
+  booking_page_id?: string | null;
   reminders_sent: Record<string, unknown> | null;
 };
 
 const COLUMNS =
   "id,business_id,attendee_key,attendee_email,attendee_name,start_at," +
-  "duration_minutes,zoom_meeting_id,meet_join_url,manage_token,reminders_sent";
+  "duration_minutes,zoom_meeting_id,meet_join_url,manage_token,booking_page_id,reminders_sent";
 
 /** SMS reminder copy. Kept beside the email catalog entry it mirrors. */
 function reminderSmsCopy(locale: AppLocale): { body: string; change: string } {
@@ -162,6 +166,8 @@ async function claimReminder(
 async function sendEmailReminder(
   row: ReminderRow,
   businessName: string,
+  brandLogoUrl: string | null,
+  hidePlatformSignature: boolean,
   businessTimeZone: string,
   siteUrl: string,
   locale: AppLocale
@@ -178,6 +184,8 @@ async function sendEmailReminder(
   const email = buildBookingConfirmationEmail({
     kind: "reminder",
     businessName,
+    brandLogoUrl,
+    hidePlatformSignature,
     startIso: row.start_at,
     durationMinutes: row.duration_minutes ?? 30,
     businessTimeZone,
@@ -255,6 +263,7 @@ export async function sweepBookingReminders(
   // Page + business are per-tenant, and one tenant usually owns several of
   // the rows in a pass.
   const pageCache = new Map<string, BookingPageRow | null>();
+  const stampedPageCache = new Map<string, BookingPageRow | null>();
   const businessCache = new Map<string, { name: string; timezone: string } | null>();
 
   for (const row of rows) {
@@ -262,12 +271,7 @@ export async function sweepBookingReminders(
       if (!pageCache.has(row.business_id)) {
         pageCache.set(row.business_id, await getBookingPageForBusiness(row.business_id));
       }
-      const page = pageCache.get(row.business_id) ?? null;
-      if (!page || !page.reminders_enabled) {
-        result.skipped += 1;
-        continue;
-      }
-
+      const primaryPage = pageCache.get(row.business_id) ?? null;
       if (!businessCache.has(row.business_id)) {
         const business = await getBusiness(row.business_id);
         businessCache.set(
@@ -282,6 +286,25 @@ export async function sweepBookingReminders(
         result.skipped += 1;
         continue;
       }
+
+      // The page the booking was made on owns its reminders: its lead
+      // times, its brand, its logo. A row written before the stamp existed
+      // (or whose page was deleted since) reads as the primary page.
+      let page = primaryPage;
+      if (row.booking_page_id) {
+        if (!stampedPageCache.has(row.booking_page_id)) {
+          stampedPageCache.set(
+            row.booking_page_id,
+            await getBookingPageById(row.booking_page_id, row.business_id)
+          );
+        }
+        page = stampedPageCache.get(row.booking_page_id) ?? primaryPage;
+      }
+      if (!page || !page.reminders_enabled) {
+        result.skipped += 1;
+        continue;
+      }
+      const displayName = bookingPageDisplayName(page, business.name);
 
       const startMs = Date.parse(row.start_at);
       const stamps = row.reminders_sent ?? {};
@@ -299,7 +322,15 @@ export async function sweepBookingReminders(
         // reminder, while claiming after would risk sending twice.
         if (await claimReminder(db, row, "email")) {
           if (
-            await sendEmailReminder(row, business.name, business.timezone, siteUrl, locale)
+            await sendEmailReminder(
+              row,
+              displayName,
+              page.logo_url?.trim() || null,
+              page.hide_powered_by ?? false,
+              business.timezone,
+              siteUrl,
+              locale
+            )
           ) {
             result.emailsSent += 1;
           }
@@ -308,7 +339,7 @@ export async function sweepBookingReminders(
 
       if (canText && !stamps.sms && reminderDue(startMs, page.reminder_sms_hours, nowMs)) {
         if (await claimReminder(db, row, "sms")) {
-          if (await sendSmsReminder(row, business.name, business.timezone, siteUrl, locale)) {
+          if (await sendSmsReminder(row, displayName, business.timezone, siteUrl, locale)) {
             result.textsSent += 1;
           }
         }

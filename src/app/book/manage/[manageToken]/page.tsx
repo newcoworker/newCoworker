@@ -57,6 +57,8 @@ export default async function ManageBooking({
         <ManageBookingPage
           token={manageToken}
           businessName={view.businessName}
+          logoUrl={view.logoUrl}
+          hidePoweredBy={view.hidePoweredBy}
           timezone={view.timezone}
           startIso={view.startIso}
           durationMinutes={view.durationMinutes}

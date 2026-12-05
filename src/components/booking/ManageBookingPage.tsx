@@ -40,6 +40,10 @@ type Strings = {
 type Props = {
   token: string;
   businessName: string;
+  /** The page logo URL, or null when the page has none. */
+  logoUrl?: string | null;
+  /** Hide the "Powered by New Coworker" footer on this page. */
+  hidePoweredBy?: boolean;
   timezone: string;
   startIso: string;
   durationMinutes: number;
@@ -55,6 +59,9 @@ type View = "summary" | "picking" | "confirmCancel" | "canceled" | "moved";
 
 export function ManageBookingPage({
   token,
+  businessName,
+  logoUrl,
+  hidePoweredBy,
   timezone,
   startIso,
   durationMinutes,
@@ -214,13 +221,22 @@ export function ManageBookingPage({
             strings.canceledBookAgain
           )}
         </p>
-        <p className="mt-6 text-xs text-parchment/35">{strings.poweredBy}</p>
+        {hidePoweredBy ? null : (
+          <p className="mt-6 text-xs text-parchment/35">{strings.poweredBy}</p>
+        )}
       </div>
     );
   }
 
   return (
     <div className={card}>
+      {logoUrl ? (
+        <img
+          src={logoUrl}
+          alt={businessName}
+          className="mb-3 block max-h-16 w-auto max-w-56 object-contain"
+        />
+      ) : null}
       <h1 className="text-xl font-semibold text-parchment">
         {view === "moved" ? strings.movedHeading : strings.heading}
       </h1>
@@ -335,7 +351,9 @@ export function ManageBookingPage({
         </div>
       )}
 
-      <p className="mt-6 text-xs text-parchment/35">{strings.poweredBy}</p>
+      {hidePoweredBy ? null : (
+        <p className="mt-6 text-xs text-parchment/35">{strings.poweredBy}</p>
+      )}
     </div>
   );
 }

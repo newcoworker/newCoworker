@@ -10,6 +10,11 @@ vi.mock("@/lib/supabase/server", () => ({ createSupabaseServiceClient: vi.fn() }
 vi.mock("@/lib/db/businesses", () => ({ getBusiness: vi.fn() }));
 vi.mock("@/lib/booking-page/db", () => ({
   getBookingPageForBusiness: vi.fn(),
+  getBookingPageById: vi.fn(),
+  // Same one-line rule as the real helper (unit-tested in booking-page-db):
+  // the page brand when set, else the business name.
+  bookingPageDisplayName: (page: { brand_name?: string | null }, businessName: string) =>
+    page?.brand_name?.trim() || businessName,
   BOOKING_PAGE_SOURCE: "booking_page",
   DASHBOARD_BOOKING_SOURCE: "dashboard"
 }));
@@ -31,7 +36,7 @@ import {
   sweepBookingReminders
 } from "@/lib/booking-page/reminders";
 import { getBusiness } from "@/lib/db/businesses";
-import { getBookingPageForBusiness } from "@/lib/booking-page/db";
+import { getBookingPageById, getBookingPageForBusiness } from "@/lib/booking-page/db";
 import { sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
 import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messaging";
@@ -45,6 +50,7 @@ const NOW = Date.parse("2026-07-26T16:00:00.000Z");
 
 const mockBusiness = vi.mocked(getBusiness);
 const mockPage = vi.mocked(getBookingPageForBusiness);
+const mockPageById = vi.mocked(getBookingPageById);
 const mockSendEmail = vi.mocked(sendFromOwnerMailbox);
 const mockRecord = vi.mocked(recordOutboundAssistantEmail);
 const mockTelnyxConfig = vi.mocked(getTelnyxMessagingForBusiness);
@@ -245,6 +251,53 @@ describe("sweepBookingReminders", () => {
     await sweepBookingReminders(SITE, client, NOW);
     expect(String(mockSendEmail.mock.calls[0][1].subject)).toContain("Recordatorio");
     expect(String(mockSendSms.mock.calls[0][2])).toContain("Recordatorio");
+  });
+
+  it("brands reminders with the page the booking was made on, both channels", async () => {
+    mockPageById.mockResolvedValue({
+      reminders_enabled: true,
+      reminder_email_hours: 24,
+      reminder_sms_hours: 2,
+      brand_name: "Fillrate",
+      logo_url: "https://cdn.example.com/fillrate.png",
+      hide_powered_by: true
+    } as never);
+    const { client } = db([
+      booking({
+        booking_page_id: "page-2",
+        start_at: new Date(NOW + 90 * 60_000).toISOString(),
+        reminders_sent: {}
+      })
+    ]);
+    const out = await sweepBookingReminders(SITE, client, NOW);
+    expect(out).toMatchObject({ emailsSent: 1, textsSent: 1 });
+    expect(mockPageById).toHaveBeenCalledWith("page-2", BIZ);
+    expect(String(mockSendEmail.mock.calls[0][1].subject)).toContain("Fillrate");
+    expect(String(mockSendEmail.mock.calls[0][1].subject)).not.toContain("New Coworker");
+    expect(String(mockSendSms.mock.calls[0][2])).toContain("Fillrate");
+    expect(String(mockSendSms.mock.calls[0][2])).not.toContain("New Coworker");
+  });
+
+  it("falls back to the primary page when the stamped page is gone", async () => {
+    mockPageById.mockResolvedValue(null as never);
+    await sweepBookingReminders(
+      SITE,
+      db([booking({ booking_page_id: "page-2" })]).client,
+      NOW
+    );
+    expect(String(mockSendEmail.mock.calls[0][1].subject)).toContain("New Coworker");
+  });
+
+  it("brands reminders with the primary page brand when no page was stamped", async () => {
+    mockPage.mockResolvedValue({
+      reminders_enabled: true,
+      reminder_email_hours: 24,
+      reminder_sms_hours: 2,
+      brand_name: "Fillrate"
+    } as never);
+    await sweepBookingReminders(SITE, db([booking()]).client, NOW);
+    expect(mockPageById).not.toHaveBeenCalled();
+    expect(String(mockSendEmail.mock.calls[0][1].subject)).toContain("Fillrate");
   });
 
   it("falls back to English when the language read fails or the booking has no phone", async () => {
