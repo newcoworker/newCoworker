@@ -3417,7 +3417,7 @@ describe("Clever weekly update: browse_action forEachLink", () => {
   it("accepts forEachSetupActions with forEachLink and keeps them on the parsed step", () => {
     const def = parseAiFlowDefinition({
       version: 1,
-      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "3142707635" }] },
+      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "3145550130" }] },
       steps: [
         { id: "u", type: "extract_url", saveAs: "portal_url" },
         {
@@ -3486,7 +3486,7 @@ describe("Clever weekly update: browse_action forEachLink", () => {
   it("accepts forEachSetupActions templates referencing an earlier-produced var", () => {
     const def = parseAiFlowDefinition({
       version: 1,
-      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "3142077635" }] },
+      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "3145550103" }] },
       steps: [
         { id: "u", type: "extract_url", saveAs: "portal_url" },
         { id: "n", type: "extract_text", fields: [{ name: "lead_names" }] },
