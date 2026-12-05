@@ -54,7 +54,7 @@ export type SocialPostItem = {
 };
 
 /** One publishable Page for the Post to picker: an active connection with a linked IG account. */
-export type SocialPostConnectionOption = {
+type SocialPostConnectionOption = {
   id: string;
   pageId: string;
   pageName: string | null;
