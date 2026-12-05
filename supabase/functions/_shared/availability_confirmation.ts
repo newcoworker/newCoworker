@@ -619,7 +619,13 @@ export function neutralBookingHandoffReply(args: {
   if (instants.length === 0) {
     return "Thanks, I've passed that time to the team and they'll confirm shortly.";
   }
-  const tz = zone ?? args.businessTimezone ?? "UTC";
+  // The parsed zone already carries the business zone (or a zone the
+  // reply names), so a null zone means no zone is known at all. That
+  // cannot happen with a non-empty instant list: the parser only pushes
+  // an instant once it has a zone, so the UTC fallback is unreachable
+  // and exists only to satisfy the type checker.
+  /* v8 ignore next -- zone is non-null whenever instants is non-empty */
+  const tz = zone ?? "UTC";
   const times = instants
     .map((instant) =>
       new Intl.DateTimeFormat("en-US", {

@@ -49,6 +49,7 @@ import { isStopKeyword } from "../supabase/functions/_shared/telnyx_sms_complian
 import { matchesExplicitStopRequest } from "../supabase/functions/_shared/do_not_contact";
 import { customerAskedNoReply } from "../supabase/functions/_shared/sms_no_reply";
 import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
+import { getBusinessTimezone } from "@/lib/db/businesses";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const PHONE = "+15551234567";
@@ -189,5 +190,33 @@ describe("guardOutgoingTimeConfirmation on Sabrina texts", () => {
       expect(result.reason).toBe("existing_booking");
       expect(alerts).toEqual([]);
     }
+  });
+
+  it("rewrites with no business timezone when the lookup finds none", async () => {
+    findUpcomingMock.mockReset();
+    findUpcomingMock.mockResolvedValue([]);
+    vi.mocked(getBusinessTimezone).mockResolvedValue(null);
+    const alerts: string[] = [];
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: AI_REPLY,
+        customerText: CUSTOMER_TEXT,
+        now: NOW,
+        customerPhone: PHONE
+      },
+      {
+        findUpcomingBookings: findUpcomingMock as never,
+        notifyTeam: async (businessId: string, reason: string) => {
+          void businessId;
+          alerts.push(reason);
+        }
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("no_upcoming_booking");
+    expect(result.reply).toContain("Thanks, I've passed");
+    expect(result.reply).not.toContain("I have you down for");
+    expect(alerts).toContain("no_upcoming_booking");
   });
 });

@@ -13,6 +13,7 @@ import {
   customerTurnRequestsCalendarEmail,
   customerTurnRequestsReschedule,
   customerTurnSoftBookingAck,
+  neutralBookingHandoffReply,
   offerBody,
   ownerOfferedInstants,
   OWNER_TIME_HANDOFF_REPLY,
@@ -204,6 +205,19 @@ describe("availability confirmation guard", () => {
     expect(replyAssertsExistingBooking("Your call can't be at 11:30 AM")).toBe(false);
   });
 
+  it("filters questions, denials, invitations, and hours clocks in a cross-sentence claim", () => {
+    // The claim lives in "You're all set!" and the clock in the last
+    // sentence, so the cross-sentence fallback walks every sentence in
+    // between: a question, a denial, an invitation, and an hours clock
+    // must each be skipped without dropping the real clock at the end.
+    expect(
+      replyAssertsExistingBooking(
+        "You're all set! Are we still on? I can't come Friday. " +
+          "Pick a time that works for you. We open at 9 AM. Thursday at 3 PM."
+      )
+    ).toBe(true);
+  });
+
   it("drops incidental clocks in the asserted sentence when picking the clocks to check (fix brief 3)", () => {
     // A closing time, an open-until time, an arrive-by time, or an
     // around time in the asserted sentence is not the booking: it must
@@ -383,6 +397,66 @@ describe("availability confirmation guard", () => {
     expect(
       assertedBookingInstantsBySentence("What time works for you?", "America/New_York", NOW)
     ).toEqual({ ambiguous: false, groups: [], zone: null });
+  });
+
+  it("parses the whole reply when the claim and the clock live in different sentences", () => {
+    // Sabrina's connector text shape: the claim is "You're all set" and
+    // the clock lives in its own sentence, so no single sentence asserts
+    // a booking and the whole reply is parsed once. From NOW (Mon Oct 26)
+    // Thursday resolves to Oct 29, noon Denver time.
+    const grouped = assertedBookingInstantsBySentence(
+      "You're all set, Sabrina! Thursday at 12:00 PM.",
+      "America/Denver",
+      NOW
+    );
+    expect(grouped.ambiguous).toBe(false);
+    expect(grouped.groups.map((group) => group.map((ms) => new Date(ms).toISOString()))).toEqual([
+      ["2026-10-29T18:00:00.000Z"]
+    ]);
+  });
+
+  it("blanks hours clocks when parsing a cross-sentence claim", () => {
+    // The claim is "You're all set!", the hours clock is "We open at
+    // 9 AM", and the real clock is "Thursday at 3 PM": the cross-sentence
+    // parse blanks the hours phrase before parsing, so only the real
+    // clock names an instant.
+    const grouped = assertedBookingInstantsBySentence(
+      "You're all set! We open at 9 AM. Thursday at 3 PM.",
+      "America/Denver",
+      NOW
+    );
+    expect(grouped.ambiguous).toBe(false);
+    expect(grouped.groups.map((group) => group.map((ms) => new Date(ms).toISOString()))).toEqual([
+      ["2026-10-29T21:00:00.000Z"]
+    ]);
+    expect(grouped.zone).toBe("America/Denver");
+  });
+
+  it("falls back to the time-less handoff with no zone known", () => {
+    // No business zone and no zone named in the reply: the parser cannot
+    // resolve any clock without a zone, so no instant is asserted and
+    // the handoff carries no time.
+    const reply = neutralBookingHandoffReply({
+      reply: "You're all set! Thursday at 3 PM.",
+      businessTimezone: null,
+      now: NOW
+    });
+    expect(reply).toBe(
+      "Thanks, I've passed that time to the team and they'll confirm shortly."
+    );
+  });
+
+  it("returns no groups when a cross-sentence claim names no parseable clock", () => {
+    // "13pm" reads as a clock to the predicate but the parser ignores it,
+    // so the cross-sentence branch runs and finds no instants. The zone
+    // still comes back as the business zone.
+    expect(
+      assertedBookingInstantsBySentence(
+        "You're all set! Thursday at 13pm.",
+        "America/Denver",
+        NOW
+      )
+    ).toEqual({ ambiguous: false, groups: [], zone: "America/Denver" });
   });
 
   it("takes the asserted clock only, not every clock in the reply (fix brief 2)", () => {
