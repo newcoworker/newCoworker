@@ -6303,7 +6303,17 @@ serve(async (req: Request) => {
         // known: only a stop verdict turns it done.
         stopClaimExists = true;
       } else if (stopClaimErr) {
+        // Fail closed: without a claim row the duplicate guard cannot
+        // see this delivery, so deciding now could let a second copy
+        // confirm again. Return 500 before deciding, writing the
+        // opt-out, or sending a confirmation, so Telnyx redelivers
+        // and the guard sees the next attempt. This matches the old
+        // done-row insert, which 500'd on a non-unique failure.
         console.error("explicit stop claim insert", stopClaimErr);
+        return new Response(JSON.stringify({ ok: false, error: "explicit_stop_claim_failed" }), {
+          status: 500,
+          headers: { "Content-Type": "application/json" }
+        });
       } else if (typeof (stopClaimJob as { id?: unknown } | null)?.id === "string") {
         stopClaimJobId = (stopClaimJob as { id: string }).id;
       }
@@ -6322,13 +6332,23 @@ serve(async (req: Request) => {
         });
         // The claim becomes the pending job, so the text still reaches
         // the worker instead of 23505-ing into nothing at the insert
-        // below. When a row for this event already existed, it already
-        // is the pending job and there is nothing to convert.
+        // below. When a row for this event already existed, it may
+        // already be the pending job, or it may still be the done
+        // claim a same-event redelivery left behind: move that row
+        // back to pending for this event id only, so not_a_stop never
+        // leaves a done row behind.
         if (stopClaimJobId) {
           await supabase
             .from("sms_inbound_jobs")
             .update({ status: "pending" })
             .eq("id", stopClaimJobId);
+        } else if (stopClaimExists) {
+          await supabase
+            .from("sms_inbound_jobs")
+            .update({ status: "pending" })
+            .eq("business_id", businessId)
+            .eq("telnyx_event_id", eventId)
+            .eq("status", "done");
         }
       } else {
         // A row for this event already existed as pending: mark it done
