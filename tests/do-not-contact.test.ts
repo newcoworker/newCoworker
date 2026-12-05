@@ -1858,7 +1858,7 @@ describe("lockstep and wiring", () => {
           // (confirming -> done) happens only after the send.
           const confirmingAt = normal.indexOf('settleStopClaim("confirming", "claimed")');
           expect(confirmingAt).toBeGreaterThan(-1);
-          const persistAt = normal.indexOf("persistExplicitStop(stopText, decidedDnc)");
+          const persistAt = normal.indexOf("persistExplicitStop(stopText, decidedDnc");
           expect(persistAt).toBeGreaterThan(-1);
           expect(confirmingAt).toBeLessThan(persistAt);
           const sendAt = normal.indexOf("idempotencyKey: stopReplyIdem");
@@ -1893,7 +1893,7 @@ describe("lockstep and wiring", () => {
           // precedes the persist, so a pending row never reaches the
           // opt-out write.
           const settledAt = stopBranch.indexOf("alreadySettled()");
-          const persistAt = stopBranch.indexOf("persistExplicitStop(stopText, decidedDnc)");
+          const persistAt = stopBranch.indexOf("persistExplicitStop(stopText, decidedDnc");
           expect(settledAt).toBeGreaterThan(-1);
           expect(persistAt).toBeGreaterThan(-1);
           expect(settledAt).toBeLessThan(persistAt);
@@ -1968,23 +1968,22 @@ describe("lockstep and wiring", () => {
         }
       },
       {
-        name: "item 2b: the inbound sweep moves stale claimed and confirming rows back to pending (or settles them)",
+        name: "item 2b: the inbound sweep moves stale claimed and confirming rows back to pending",
         assert: ({ reclaimSql }) => {
           // A migration redefines sms_reclaim_stale_processing_jobs to
           // reclaim stale claimed and confirming rows older than the
-          // sweep interval. A stale claimed row whose stop was already
-          // handled (an opt-out row exists) settles to done with the
-          // reply suppressed; otherwise it goes back to pending with
-          // the reply unsuppressed so the worker still processes the
-          // text. A stale confirming row always goes back to pending:
-          // its opt-out may be written but its confirmation may not
-          // have gone out, so the worker finishes it under this
-          // event's idempotency key.
+          // sweep interval. Round 7: a stale claimed row ALWAYS goes
+          // back to pending with the reply unsuppressed so the worker
+          // still processes the text; the sweep never settles on a
+          // per-sender opt-out row. A stale confirming row always goes
+          // back to pending: its opt-out may be written but its
+          // confirmation may not have gone out, so the worker finishes
+          // it under this event's idempotency key.
           expect(reclaimSql).toContain("status = 'claimed'");
           expect(reclaimSql).toContain("status = 'confirming'");
-          expect(reclaimSql).toContain("sms_opt_outs");
+          expect(reclaimSql).not.toContain("sms_opt_outs");
           expect(reclaimSql).toContain("status = 'pending'");
-          expect(reclaimSql).toContain("status = 'done'");
+          expect(reclaimSql).not.toContain("status = 'done'");
           expect(reclaimSql).toContain("created_at < now() - p_stale");
           expect(reclaimSql).toContain(
             "grant execute on function sms_reclaim_stale_processing_jobs(interval) to service_role"
@@ -2008,19 +2007,22 @@ describe("lockstep and wiring", () => {
   });
 
   describe("explicit-stop claim recovery (round 7)", () => {
-    // Round 7 fixes the three gaps round 6 left open. Item 1 (ADvqS):
-    // a redelivery of a confirming claim resumes the unfinished stop
-    // steps on EITHER not_a_stop path, not only on the stop branch, and
-    // alreadySettled is only returned for done or pending rows. The
-    // resume forces the opt-out write for a committed stop even when
-    // the re-decide returns not_a_stop. Item 2 (ADvqV): a stale claimed
-    // or confirming row is taken over atomically (conditional update on
-    // id plus old status and claim time) and adopted as this delivery's
-    // claim row, so there is exactly one row per event and the sweep
-    // never replays it. Item 3 (ADvqX): the sweep only treats a stale
-    // claimed job as settled when the opt-out was written for this
-    // event (set_at at or after the job's created_at); otherwise the
-    // job returns to pending so the worker classifies it.
+    // Round 7 fixes the three gaps round 6 left open, plus the
+    // stop-confirmation 503 redelivery (ACpyo). One table-driven test
+    // covers all four. Item 1 (ADvqS): a redelivery of a confirming
+    // claim resumes the unfinished stop steps on EITHER not_a_stop path,
+    // not only on the stop branch, and alreadySettled is only returned
+    // for done or pending rows. The resume forces the opt-out write for
+    // a committed stop even when the re-decide returns not_a_stop.
+    // Item 2 (ADvqV): a stale claimed or confirming row is taken over
+    // atomically (conditional update on id plus old status and claim
+    // time) and adopted as this delivery's claim row, so there is
+    // exactly one row per event and the sweep never replays it.
+    // Item 3 (ADvqX): the sweep ALWAYS moves stale claimed rows to
+    // pending so the worker classifies them, and never closes them
+    // based on a per-sender opt-out row. Item 4 (ACpyo): after a 503 on
+    // the confirmation send, the redelivery resends under the same
+    // per-event idempotency key instead of returning already-settled.
     function round7Blocks() {
       const inbound = readFileSync(
         join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
@@ -2057,8 +2059,8 @@ describe("lockstep and wiring", () => {
 
     const cases: Array<{ name: string; assert: (b: ReturnType<typeof round7Blocks>) => void }> = [
       {
-        name: "item 1: a confirming claim resumes on a not_a_stop redelivery (pre-check path)",
-        assert: ({ normal }) => {
+        name: "ADvqS: a confirming claim resumes on a not_a_stop redelivery",
+        assert: ({ normal, persistFn }) => {
           // Bugbot (ADvqS): both not_a_stop paths settled to pending
           // and returned alreadySettled on zero rows, so a confirming
           // row never resumed and the compliance reply never went out.
@@ -2077,27 +2079,14 @@ describe("lockstep and wiring", () => {
           expect(precheckBranch).toContain("alreadySettled()");
           expect(precheckBranch).toContain("finishConfirmingStop");
           expect(precheckBranch).not.toContain('.from("sms_opt_outs")');
-        }
-      },
-      {
-        name: "item 1: a confirming claim resumes on a not_a_stop redelivery (decide path)",
-        assert: ({ normal }) => {
-          // The decide-branch not_a_stop path has the same gap: a
-          // zero-row settle must look the row up and resume when it is
-          // confirming, not return already-settled.
           const notAStopAt = normal.indexOf('=== "not_a_stop"');
           expect(notAStopAt).toBeGreaterThan(-1);
-          const branch = normal.slice(notAStopAt, normal.indexOf("} else {", notAStopAt));
-          expect(branch).toContain("lookupStopClaimStatus");
-          expect(branch).toContain('!== "confirming"');
-          expect(branch).toContain("alreadySettled()");
-          expect(branch).toContain("finishConfirmingStop");
-          expect(branch).not.toContain("enqueued: true");
-        }
-      },
-      {
-        name: "item 1: the resume forces the opt-out write for a committed stop",
-        assert: ({ normal, persistFn }) => {
+          const decideBranch = normal.slice(notAStopAt, normal.indexOf("} else {", notAStopAt));
+          expect(decideBranch).toContain("lookupStopClaimStatus");
+          expect(decideBranch).toContain('!== "confirming"');
+          expect(decideBranch).toContain("alreadySettled()");
+          expect(decideBranch).toContain("finishConfirmingStop");
+          expect(decideBranch).not.toContain("enqueued: true");
           // A confirming claim means the stop decision is already
           // committed, but the opt-out may never have been written (the
           // first attempt crashed after the CAS and before persist). A
@@ -2112,43 +2101,23 @@ describe("lockstep and wiring", () => {
         }
       },
       {
-        name: "item 1: the stop branch shares the one resume (ACpyo stays covered)",
-        assert: ({ normal }) => {
-          // The stop branch resumes a confirming claim through the same
-          // shared finishConfirmingStop the not_a_stop paths use, so
-          // there is still exactly one send call site and the 503
-          // confirmation retry (ACpyo) still resends under the same
-          // per-event idempotency key.
-          expect(normal).toContain("finishConfirmingStop(decidedDnc)");
-          expect(normal.match(/sendOperationalSms/g)?.length ?? 0).toBe(1);
-          expect(normal).toContain("idempotencyKey: stopReplyIdem");
-        }
-      },
-      {
-        name: "item 2: the guard captures a stale claimed or confirming row for takeover",
-        assert: ({ guard }) => {
+        name: "ADvqV: the takeover adopts the stale row and the sweep never replays it",
+        assert: ({ normal, guard }) => {
           // Bugbot (ADvqV): a stale claimed row was ignored by the
           // guard and never finished, so the sweep later replayed it.
-          // The guard now captures a stale claimed or confirming row
-          // whose text matches as the takeover candidate (the newest
-          // one wins) instead of dropping it.
+          // The guard captures a stale claimed or confirming row whose
+          // text matches as the takeover candidate (the newest one
+          // wins), and the claim flow adopts it with a conditional
+          // update on id plus old status and claim time, rewriting its
+          // event id and refreshing its claim time, so the claim insert
+          // hits 23505 on the adopted row and the verdict drives it to
+          // its final state. There is exactly one row per event and the
+          // sweep never replays it.
           expect(guard).toContain("takeoverCandidate");
           expect(guard).toContain('status === "claimed"');
           expect(guard).toContain('status === "confirming"');
           expect(guard).toContain("incoming.atMs - r.atMs > STALE_CLAIMED_TAKEOVER_MS");
           expect(guard).toContain("normalizeSmsFingerprint");
-        }
-      },
-      {
-        name: "item 2: the takeover adopts the row with a conditional update and drives it to its final state",
-        assert: ({ normal }) => {
-          // The takeover atomically takes ownership of the same row
-          // (conditional update on id plus old status and claim time),
-          // adopting it as this delivery's claim row by rewriting its
-          // event id and refreshing its claim time, so the claim insert
-          // below hits 23505 on the adopted row and the verdict drives
-          // it to its final state. There is exactly one row per event
-          // and the sweep never replays it.
           const takeoverAt = normal.indexOf("takeoverCandidate");
           expect(takeoverAt).toBeGreaterThan(-1);
           const claimAt = normal.indexOf('status: "claimed"');
@@ -2161,41 +2130,27 @@ describe("lockstep and wiring", () => {
           expect(takeover).toContain('.eq("id", takeoverCandidate.id)');
           expect(takeover).toContain('.eq("status", takeoverCandidate.status)');
           expect(takeover).toContain('.eq("created_at", takeoverCandidate.createdAt)');
+          expect(takeover).toContain("created_at: new Date().toISOString()");
           // The claim is still the only job insert on this path.
           expect(normal.match(/\.insert\(/g)?.length ?? 0).toBe(1);
         }
       },
       {
-        name: "item 2: a taken-over row is fresh, so the sweep never replays it",
-        assert: ({ normal }) => {
-          // The takeover refreshes the adopted row's claim time, so it
-          // is no longer stale by the sweep's created_at test and the
-          // sweep cannot reset it to pending.
-          const takeoverAt = normal.indexOf("takeoverCandidate");
-          expect(takeoverAt).toBeGreaterThan(-1);
-          const takeover = normal.slice(
-            takeoverAt,
-            normal.indexOf('status: "claimed"', takeoverAt)
-          );
-          expect(takeover).toContain("created_at: new Date().toISOString()");
-        }
-      },
-      {
-        name: "item 3: the sweep only settles a stale claimed job when the opt-out was written for this event",
+        name: "ADvqX: the sweep always moves stale claimed rows to pending",
         assert: ({ reclaimSql }) => {
           // Bugbot (ADvqX): the sweep settled a stale claimed job to
           // done whenever ANY opt-out row existed for the sender, so an
           // old stop dropped a wants_human or not_now text with no
-          // owner alert. The opt-out must have been written for this
-          // event: sms_opt_outs.set_at (first written, never refreshed
-          // on upsert) at or after the job's created_at. Otherwise the
-          // job returns to pending so the worker classifies it.
-          expect(reclaimSql).toContain("o.set_at >= j.created_at");
-          expect(reclaimSql).toContain("status = 'done'");
+          // owner alert. The sweep now ALWAYS moves stale claimed rows
+          // to pending so the worker classifies them, and never closes
+          // them based on a per-sender opt-out row. A stale confirming
+          // row always returns to pending too.
+          expect(reclaimSql).not.toContain("sms_opt_outs");
+          expect(reclaimSql).not.toContain("status = 'done'");
+          expect(reclaimSql).toContain("status = 'claimed'");
+          expect(reclaimSql).toContain("status = 'confirming'");
           expect(reclaimSql).toContain("status = 'pending'");
-          // Both the settle-to-done and the requeue-to-pending branches
-          // use the per-event condition.
-          expect(reclaimSql.match(/o\.set_at >= j\.created_at/g)?.length ?? 0).toBe(2);
+          expect(reclaimSql).toContain("created_at < now() - p_stale");
           // The signature and the grant are unchanged.
           expect(reclaimSql).toContain(
             "sms_reclaim_stale_processing_jobs(p_stale interval default interval '15 minutes')"
@@ -2206,13 +2161,33 @@ describe("lockstep and wiring", () => {
         }
       },
       {
-        name: "item 3: a stale confirming row still always returns to pending",
-        assert: ({ reclaimSql }) => {
-          // Confirming rows are unaffected by the opt-out condition:
-          // the confirmation may not have gone out, so the worker
-          // finishes the stop under this event's idempotency key.
-          expect(reclaimSql).toContain("status = 'confirming'");
-          expect(reclaimSql).toContain("created_at < now() - p_stale");
+        name: "ACpyo: a 503 on the confirmation send is retried, not short-circuited",
+        assert: ({ normal }) => {
+          // lupe (ACpyo): after a 503 on the confirmation send, the
+          // redelivery must resend, not return already-settled. The
+          // claim is still confirming (it only moves to done after the
+          // send), so the redelivery's zero-row branch falls through
+          // to the persist and the send. The stop branch resumes a
+          // confirming claim through the same shared
+          // finishConfirmingStop the not_a_stop paths use, so there is
+          // still exactly one send call site and the 503 confirmation
+          // retry resends under the same per-event idempotency key. A
+          // failed resend returns 503 so Telnyx redelivers again.
+          const stopAt = normal.indexOf('settleStopClaim("confirming", "claimed")');
+          expect(stopAt).toBeGreaterThan(-1);
+          const stopBranch = normal.slice(stopAt);
+          expect(stopBranch).toContain("lookupStopClaimStatus");
+          expect(stopBranch).toContain('!== "confirming"');
+          expect(normal).toContain("finishConfirmingStop(decidedDnc)");
+          expect(normal.match(/sendOperationalSms/g)?.length ?? 0).toBe(1);
+          expect(stopBranch).toContain("idempotencyKey: stopReplyIdem");
+          const sendAt = stopBranch.indexOf("idempotencyKey: stopReplyIdem");
+          const doneAt = stopBranch.indexOf('settleStopClaim("done", "confirming")');
+          expect(sendAt).toBeGreaterThan(-1);
+          expect(doneAt).toBeGreaterThan(-1);
+          expect(sendAt).toBeLessThan(doneAt);
+          expect(stopBranch).toContain('error: "compliance_reply_failed"');
+          expect(stopBranch).toContain("status: 503");
         }
       }
     ];

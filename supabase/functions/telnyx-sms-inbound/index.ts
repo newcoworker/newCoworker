@@ -3968,9 +3968,17 @@ serve(async (req: Request) => {
     // falls through the same way it does for the pre-check. Callers that
     // already decided (the normal path, after its claim settles to done)
     // pass the verdict in so the review route is settled exactly once.
+    // A committed stop (opts.committedStop) is different: the claim is
+    // already confirming, so the stop decision is made and the opt-out
+    // must still be written even when the re-decide returns not_a_stop
+    // (the first attempt may have crashed after the CAS and before the
+    // write). Skipping the write would settle the stop done with no
+    // opt-out on file. The DNC flag was set by the first attempt's
+    // decide, so the local application is reported, not the re-decide.
     async function persistExplicitStop(
       stopText: string,
-      decidedDnc?: "remote" | "local" | "local_failed" | "not_a_stop"
+      decidedDnc?: "remote" | "local" | "local_failed" | "not_a_stop",
+      opts?: { committedStop?: boolean }
     ): Promise<Response | { dnc: "remote" | "local" | "not_a_stop" }> {
       if (!eventId || !businessId || !from) {
         return new Response(JSON.stringify({ ok: false, error: "explicit_stop_unrouted" }), {
@@ -3979,7 +3987,7 @@ serve(async (req: Request) => {
         });
       }
       const dnc = decidedDnc ?? (await decideExplicitStopDnc(stopText));
-      if (dnc === "not_a_stop") {
+      if (dnc === "not_a_stop" && !opts?.committedStop) {
         return { dnc: "not_a_stop" };
       }
       const { error: optErr } = await supabase.rpc("sms_set_opt_out", {
@@ -4010,7 +4018,9 @@ serve(async (req: Request) => {
           headers: { "Content-Type": "application/json" }
         });
       }
-      return { dnc };
+      // A committed stop whose re-decide returned not_a_stop still wrote
+      // the opt-out above; report the local application, not the re-decide.
+      return { dnc: dnc === "not_a_stop" ? "local" : dnc };
     }
 
     if (isStopKeyword(bodyNorm)) {
@@ -6182,6 +6192,12 @@ serve(async (req: Request) => {
     // takeover threshold it is orphaned (its attempt crashed) and the
     // redelivery takes it over instead of being suppressed.
     const STALE_CLAIMED_TAKEOVER_MS = 120_000;
+    // The guard below captures an orphaned claimed or confirming row for
+    // the same text here; the claim flow adopts it (conditional update on
+    // id plus old status and claim time) instead of inserting a second
+    // row, so there is exactly one row per event and the sweep never
+    // replays it.
+    let takeoverCandidate: { id: string; createdAt: string; status: string } | null = null;
     if (from) {
       try {
         const dupCheckNowMs = Date.now();
@@ -6202,35 +6218,54 @@ serve(async (req: Request) => {
           .limit(8);
         if (dupErr) throw dupErr;
         // The incoming copy has no row yet, so it carries no id and any
-        // equal-millisecond stored row counts as earlier.
+        // equal-millisecond stored row counts as earlier. Newest first.
         const incoming = { text: inboundSmsBody(payload), atMs: dupCheckNowMs };
-        const dup = (dupRows ?? [])
-          .map((r) => {
-            const env = r.payload as { data?: { payload?: Record<string, unknown> } };
-            return {
-              id: r.id as string,
-              atMs: Date.parse(r.created_at as string),
-              text: inboundSmsBody(env?.data?.payload ?? {}),
-              eventId: (r.telnyx_event_id as string | null) ?? null,
-              status: (r.status as string | null) ?? null
-            };
-          })
-          .find((r) => {
-            if (r.status === "claimed" || r.status === "confirming") {
-              // A claimed or confirming row is the first attempt's lock
-              // on this text. It suppresses a redelivery while the first
-              // attempt may still be live; past the takeover threshold
-              // it is orphaned and the redelivery takes it over. The
-              // text must match (a lock on a different text is a
-              // different conversation) and the prior must be earlier.
-              if (incoming.atMs - r.atMs > STALE_CLAIMED_TAKEOVER_MS) return false;
-              const target = normalizeSmsFingerprint(incoming.text);
-              if (target.length === 0) return false;
-              if (normalizeSmsFingerprint(r.text) !== target) return false;
-              return r.atMs <= incoming.atMs;
+        const mappedDupRows = (dupRows ?? []).map((r) => {
+          const env = r.payload as { data?: { payload?: Record<string, unknown> } };
+          return {
+            id: r.id as string,
+            atMs: Date.parse(r.created_at as string),
+            createdAt: r.created_at as string,
+            text: inboundSmsBody(env?.data?.payload ?? {}),
+            eventId: (r.telnyx_event_id as string | null) ?? null,
+            status: (r.status as string | null) ?? null
+          };
+        });
+        // A young claimed or confirming row for the same text is a
+        // duplicate prior (the first attempt may still be live); a stale
+        // one is orphaned and captured for the takeover in the claim flow
+        // below. The first (newest) stale match wins.
+        let dup: (typeof mappedDupRows)[number] | undefined;
+        for (const r of mappedDupRows) {
+          if (r.status === "claimed" || r.status === "confirming") {
+            // A claimed or confirming row is the first attempt's lock
+            // on this text. It suppresses a redelivery while the first
+            // attempt may still be live; past the takeover threshold
+            // it is orphaned and the redelivery takes it over. The
+            // text must match (a lock on a different text is a
+            // different conversation) and the prior must be earlier.
+            const target = normalizeSmsFingerprint(incoming.text);
+            if (target.length === 0) continue;
+            if (normalizeSmsFingerprint(r.text) !== target) continue;
+            if (r.atMs > incoming.atMs) continue;
+            if (incoming.atMs - r.atMs > STALE_CLAIMED_TAKEOVER_MS) {
+              // Orphaned: capture it for the takeover in the claim
+              // flow below, which adopts this row instead of inserting
+              // a second one. The newest one wins; it is not a
+              // duplicate, so keep looking for a young duplicate.
+              if (!takeoverCandidate) {
+                takeoverCandidate = { id: r.id, createdAt: r.createdAt, status: r.status };
+              }
+              continue;
             }
-            return inboundAlreadyAnswered([r], incoming);
-          });
+            dup = r;
+            break;
+          }
+          if (inboundAlreadyAnswered([r], incoming)) {
+            dup = r;
+            break;
+          }
+        }
         if (dup) {
           const { error: dupJobErr } = await supabase.from("sms_inbound_jobs").insert({
             business_id: businessId,
@@ -6304,6 +6339,36 @@ serve(async (req: Request) => {
       matchesExplicitStopRequest(inboundSmsBody(payload))
     ) {
       const stopText = inboundSmsBody(payload);
+      // The sender is narrowed to a string by the outer if; capture it
+      // so the resume helper below (a nested function declaration, which
+      // does not inherit the narrowing) types it as a string.
+      const senderE164: string = from;
+      // A stale claimed or confirming row for this text (the first attempt
+      // crashed) is taken over here: adopt it as this delivery's claim row
+      // with a conditional update on its id, its old status and its claim
+      // time, so only one attempt owns it and the sweep never replays it.
+      // The claim insert below then hits 23505 on the adopted row and the
+      // verdict drives it to its final state. The claim time is refreshed
+      // so the adopted row is no longer stale. A zero-row result means
+      // another attempt (or the sweep) already took the row; fall through
+      // to the claim insert, which creates this delivery's own row. An
+      // update error fails open the same way.
+      if (takeoverCandidate) {
+        const { error: takeoverErr } = await supabase
+          .from("sms_inbound_jobs")
+          .update({
+            telnyx_event_id: eventId,
+            payload: envelope as unknown as Record<string, unknown>,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+          })
+          .eq("id", takeoverCandidate.id)
+          .eq("status", takeoverCandidate.status)
+          .eq("created_at", takeoverCandidate.createdAt);
+        if (takeoverErr) {
+          console.error("explicit stop claim takeover", takeoverErr);
+        }
+      }
       // Insert the claim BEFORE the pre-check. The duplicate guard
       // above only sees rows that already exist, and the pre-check is
       // slow (classifier plus retries), so a second Telnyx delivery
@@ -6417,7 +6482,18 @@ serve(async (req: Request) => {
         });
         const settled = await settleStopClaim("pending", "claimed");
         if (settled instanceof Response) return settled;
-        if (!settled.settled) return alreadySettled();
+        if (!settled.settled) {
+          // Zero rows: another attempt owns the settlement. A confirming
+          // row means the stop decision is already committed, so resume
+          // the unfinished stop steps instead of returning
+          // already-settled (which would drop the confirmation after
+          // the opt-out was written). A done or pending row returns
+          // already-settled.
+          const statusOrResponse = await lookupStopClaimStatus();
+          if (statusOrResponse instanceof Response) return statusOrResponse;
+          if (statusOrResponse !== "confirming") return alreadySettled();
+          return await finishConfirmingStop(undefined, true);
+        }
         // Fall through to the normal pending insert below (23505 on the
         // now-pending claim row; the worker processes it).
       } else {
@@ -6437,7 +6513,18 @@ serve(async (req: Request) => {
           });
           const settled = await settleStopClaim("pending", "claimed");
           if (settled instanceof Response) return settled;
-          if (!settled.settled) return alreadySettled();
+          if (!settled.settled) {
+            // Zero rows: another attempt owns the settlement. A
+            // confirming row means the stop decision is already
+            // committed, so resume the unfinished stop steps instead of
+            // returning already-settled (which would drop the
+            // confirmation after the opt-out was written). A done or
+            // pending row returns already-settled.
+            const statusOrResponse = await lookupStopClaimStatus();
+            if (statusOrResponse instanceof Response) return statusOrResponse;
+            if (statusOrResponse !== "confirming") return alreadySettled();
+            return await finishConfirmingStop(undefined, true);
+          }
           // Fall through to the normal pending insert below.
         } else {
           // A stop verdict moves the claim to "confirming" first, a
@@ -6453,73 +6540,94 @@ serve(async (req: Request) => {
           const confirming = await settleStopClaim("confirming", "claimed");
           if (confirming instanceof Response) return confirming;
           if (!confirming.settled) {
-            const { data: settledRow, error: settledErr } = await supabase
-              .from("sms_inbound_jobs")
-              .select("status")
-              .eq("business_id", businessId)
-              .eq("telnyx_event_id", eventId)
-              .maybeSingle();
-            if (settledErr) {
-              console.error("explicit stop settlement lookup", settledErr);
-              return new Response(
-                JSON.stringify({ ok: false, error: "explicit_stop_settlement_lookup_failed" }),
-                { status: 500, headers: { "Content-Type": "application/json" } }
-              );
-            }
-            if (!settledRow) {
-              console.error("explicit stop settlement lookup: no row for event", eventId);
-              return new Response(
-                JSON.stringify({ ok: false, error: "explicit_stop_settlement_lookup_failed" }),
-                { status: 500, headers: { "Content-Type": "application/json" } }
-              );
-            }
-            const settledStatus = (settledRow as { status?: unknown }).status;
-            if (settledStatus !== "confirming") return alreadySettled();
+            const statusOrResponse = await lookupStopClaimStatus();
+            if (statusOrResponse instanceof Response) return statusOrResponse;
+            if (statusOrResponse !== "confirming") return alreadySettled();
             // Confirming: fall through and resume the unfinished steps.
           }
-          const persisted = await persistExplicitStop(stopText, decidedDnc);
-          if (persisted instanceof Response) return persisted;
-          if (canAutoReply) {
-            const send = await sendOperationalSms(supabase, businessId, {
-              apiKey: telnyxApiKey,
-              messagingProfileId,
-              fromE164: smsFromE164,
-              toE164: from,
-              text: edgeMessage("SMS_NATURAL_STOP_REPLY", complianceReplyLocale(bodyNorm)),
-              idempotencyKey: stopReplyIdem
-            });
-            if (!send.ok) {
-              console.error("compliance explicit-stop reply", send.status, send.body.slice(0, 300));
-              await telemetryRecord(supabase, "sms_compliance_reply_failed", {
-                keyword: "explicit_stop",
-                event_id: eventId,
-                status: send.status
-              });
-              return new Response(JSON.stringify({ ok: false, error: "compliance_reply_failed" }), {
-                status: 503,
-                headers: { "Content-Type": "application/json" }
-              });
-            }
-          }
-          // All three steps succeeded (opt-out, DNC flag,
-          // confirmation). Only now move the claim to done. A zero-row
-          // result means another attempt settled it first (or the sweep
-          // reclaimed it); the stop was still processed here, so return
-          // 200 without doing anything more.
-          const done = await settleStopClaim("done", "confirming");
-          if (done instanceof Response) return done;
-          if (!done.settled) return alreadySettled();
-          await telemetryRecord(supabase, "sms_inbound_explicit_stop", {
-            to,
-            event_id: eventId,
-            business_id: businessId,
-            dnc: persisted.dnc
-          });
+          return await finishConfirmingStop(decidedDnc);
+        }
+      }
+
+      // A redelivery whose settle returned zero rows looks up the settled
+      // row's status. Returns the status, or a 500 Response when the
+      // lookup fails or the row is gone (Telnyx redelivers).
+      async function lookupStopClaimStatus(): Promise<string | Response> {
+        const { data: settledRow, error: settledErr } = await supabase
+          .from("sms_inbound_jobs")
+          .select("status")
+          .eq("business_id", businessId)
+          .eq("telnyx_event_id", eventId)
+          .maybeSingle();
+        if (settledErr) {
+          console.error("explicit stop settlement lookup", settledErr);
           return new Response(
-            JSON.stringify({ ok: true, compliance: "explicit_stop", dnc: persisted.dnc }),
-            { status: 200, headers: { "Content-Type": "application/json" } }
+            JSON.stringify({ ok: false, error: "explicit_stop_settlement_lookup_failed" }),
+            { status: 500, headers: { "Content-Type": "application/json" } }
           );
         }
+        if (!settledRow) {
+          console.error("explicit stop settlement lookup: no row for event", eventId);
+          return new Response(
+            JSON.stringify({ ok: false, error: "explicit_stop_settlement_lookup_failed" }),
+            { status: 500, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return (settledRow as { status?: unknown }).status as string;
+      }
+
+      // Finish a confirming claim: write the opt-out, send the
+      // confirmation (same per-event idempotency key, so a retry
+      // dedupes), then move the claim to done. A committed stop forces
+      // the opt-out write even when the re-decide returns not_a_stop.
+      // A failed send returns 503 so Telnyx redelivers and the resume
+      // runs again.
+      async function finishConfirmingStop(
+        decidedDnc?: "remote" | "local" | "local_failed" | "not_a_stop",
+        committedStop = false
+      ): Promise<Response> {
+        const persisted = await persistExplicitStop(stopText, decidedDnc, { committedStop });
+        if (persisted instanceof Response) return persisted;
+        if (canAutoReply) {
+          const send = await sendOperationalSms(supabase, businessId, {
+            apiKey: telnyxApiKey,
+            messagingProfileId,
+            fromE164: smsFromE164,
+            toE164: senderE164,
+            text: edgeMessage("SMS_NATURAL_STOP_REPLY", complianceReplyLocale(bodyNorm)),
+            idempotencyKey: stopReplyIdem
+          });
+          if (!send.ok) {
+            console.error("compliance explicit-stop reply", send.status, send.body.slice(0, 300));
+            await telemetryRecord(supabase, "sms_compliance_reply_failed", {
+              keyword: "explicit_stop",
+              event_id: eventId,
+              status: send.status
+            });
+            return new Response(JSON.stringify({ ok: false, error: "compliance_reply_failed" }), {
+              status: 503,
+              headers: { "Content-Type": "application/json" }
+            });
+          }
+        }
+        // All three steps succeeded (opt-out, DNC flag,
+        // confirmation). Only now move the claim to done. A zero-row
+        // result means another attempt settled it first (or the sweep
+        // reclaimed it); the stop was still processed here, so return
+        // 200 without doing anything more.
+        const done = await settleStopClaim("done", "confirming");
+        if (done instanceof Response) return done;
+        if (!done.settled) return alreadySettled();
+        await telemetryRecord(supabase, "sms_inbound_explicit_stop", {
+          to,
+          event_id: eventId,
+          business_id: businessId,
+          dnc: persisted.dnc
+        });
+        return new Response(
+          JSON.stringify({ ok: true, compliance: "explicit_stop", dnc: persisted.dnc }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
       }
     }
 
