@@ -41,6 +41,7 @@ import {
   SENTINEL_NAME_VALUES,
   alertMessage,
   alreadyPatched,
+  inFlightRunsOrThrow,
   patchAcceptGate,
   revertAcceptGate,
   runsParkedOnStep
@@ -530,5 +531,36 @@ describe("runsParkedOnStep", () => {
       "run-legacy-qt",
       "run-no-context"
     ]);
+  });
+});
+
+/**
+ * The in-flight runs read fails closed (lupe 8Wdw). The CLI reads the
+ * ai_flow_runs in-flight query to refuse patching while a run is parked
+ * on qt_email (even with --force) or while any run is in flight (unless
+ * --force). If that query fails and the error is dropped, the read looks
+ * like "no runs in flight" and both refusals pass, so --apply can wrap
+ * qt_email while a run is parked on it. A failed read must refuse.
+ *
+ * The decision lives in inFlightRunsOrThrow so it is unit-testable: the
+ * CLI shell is c8-ignored and spawning it against a fake PostgREST
+ * server takes minutes on a loaded cell (tsx startup under contention),
+ * so the shell wiring itself (try/catch around the helper, exit 1 on
+ * the throw) is four lines mirroring the flow read above it.
+ */
+describe("inFlightRunsOrThrow (lupe 8Wdw)", () => {
+  it("a failed ai_flow_runs query throws instead of reading as no runs", () => {
+    expect(() =>
+      inFlightRunsOrThrow({ data: null, error: { message: "boom" } })
+    ).toThrow("in-flight runs read failed: boom");
+  });
+
+  it("a null data with no error reads as no runs in flight", () => {
+    expect(inFlightRunsOrThrow({ data: null, error: null })).toEqual([]);
+  });
+
+  it("a healthy read passes the rows through", () => {
+    const runs = [{ id: "run-1", status: "running", current_step: 5 }];
+    expect(inFlightRunsOrThrow({ data: runs, error: null })).toEqual(runs);
   });
 });
