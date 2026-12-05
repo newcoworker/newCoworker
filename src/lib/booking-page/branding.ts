@@ -52,9 +52,12 @@ export function readableTextColor(backgroundHex: string | null | undefined): "#0
  * The copy color for a branded surface: the owner's text color when set,
  * else black or white by contrast against the background, else undefined
  * (the default palette). The parchment utilities assume a dark panel, so
- * a light brand background without this reads invisible.
+ * a light brand background without this reads invisible. Module-private:
+ * the only caller is brandSurfaceStyle in this file, so exporting it
+ * would trip the dead-export ratchet (an export whose only caller is a
+ * test).
  */
-export function brandCopyColor(colors: {
+function brandCopyColor(colors: {
   text?: string | null;
   background?: string | null;
 }): string | undefined {
