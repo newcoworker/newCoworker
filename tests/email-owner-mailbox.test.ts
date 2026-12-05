@@ -20,6 +20,10 @@ import { getWorkspaceOAuthConnectionByNangoIds } from "@/lib/db/workspace-oauth-
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const ARGS = { toEmail: "lead@example.com", subject: "Hello", bodyText: "Hi there" };
 
+// 120 code points: 14 "Élise 🎉 " segments (8 each) plus "Élise 🎉!" (8).
+// 180 UTF-8 bytes, so the RFC 2047 encoding must split into several words.
+const LONG_NON_ASCII_NAME = "Élise 🎉 ".repeat(14) + "Élise 🎉!";
+
 beforeEach(() => {
   vi.clearAllMocks();
   // Every send now resolves the stored row for its metadata, so the result
@@ -481,6 +485,30 @@ describe("sender display name and reply-to", () => {
     expect(Buffer.from(match?.[1] ?? "", "base64").toString("utf8")).toBe("José from Fillrate");
   });
 
+  it("Gmail: a long non-ASCII display name splits into encoded words of at most 75 characters", async () => {
+    expect([...LONG_NON_ASCII_NAME].length).toBe(120);
+    vi.mocked(resolveEmailConnection).mockResolvedValue({
+      provider: "google",
+      providerConfigKey: "google-mail",
+      connectionId: "cx-1"
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "gmail-1" } } as never);
+
+    await sendFromOwnerMailbox(BIZ, { ...ARGS, fromDisplayName: LONG_NON_ASCII_NAME });
+    const mime = decodeGmailRaw();
+    const fromLine = mime.split("\r\n").find((line) => line.startsWith("From: ")) ?? "";
+    const words = [...fromLine.matchAll(/=\?UTF-8\?B\?([A-Za-z0-9+/=]+)\?=/g)].map((m) => m[1]);
+    expect(words.length).toBeGreaterThan(1);
+    for (const word of words) {
+      expect(`=?UTF-8?B?${word}?=`.length).toBeLessThanOrEqual(75);
+    }
+    const decoded = Buffer.concat(words.map((w) => Buffer.from(w, "base64"))).toString("utf8");
+    expect(decoded).toBe(LONG_NON_ASCII_NAME);
+    expect(fromLine).toContain(
+      words.map((w) => `=?UTF-8?B?${w}?=`).join(" ")
+    );
+  });
+
   it("Gmail: a stored account address that is a display name writes no From line", async () => {
     vi.mocked(resolveEmailConnection).mockResolvedValue({
       provider: "google",
@@ -521,6 +549,22 @@ describe("sender display name and reply-to", () => {
     const message = (call[2] as { data: { message: Record<string, unknown> } }).data.message;
     expect(message.from).toEqual({
       emailAddress: { address: "owner@biz.com", name: 'The "Best" Team, LLC <HQ>' }
+    });
+  });
+
+  it("Microsoft: a long non-ASCII display name passes through intact in the Graph payload", async () => {
+    vi.mocked(resolveEmailConnection).mockResolvedValue({
+      provider: "microsoft",
+      providerConfigKey: "outlook",
+      connectionId: "cx-ms"
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: {} } as never);
+
+    await sendFromOwnerMailbox(BIZ, { ...ARGS, fromDisplayName: LONG_NON_ASCII_NAME });
+    const call = vi.mocked(workspaceProxyForBusiness).mock.calls[0];
+    const message = (call[2] as { data: { message: Record<string, unknown> } }).data.message;
+    expect(message.from).toEqual({
+      emailAddress: { address: "owner@biz.com", name: LONG_NON_ASCII_NAME }
     });
   });
 

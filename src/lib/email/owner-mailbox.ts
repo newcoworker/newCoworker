@@ -144,12 +144,33 @@ function replyToAddress(args: OwnerMailboxSendArgs): string | null {
  * A display name for a From header. ASCII names ride as a quoted string
  * with backslash escapes, so quotes, commas, and angle brackets in the
  * name survive intact instead of being stripped or splitting the header.
- * A name with non-ASCII characters rides as an RFC 2047 encoded word,
- * because raw MIME headers are ASCII-only.
+ * A name with non-ASCII characters rides as RFC 2047 encoded words,
+ * because raw MIME headers are ASCII-only. One word holds at most 45
+ * UTF-8 bytes (60 base64 characters, 72 with the =?UTF-8?B? and ?=
+ * framing), so a long name splits into several words on character
+ * boundaries, never inside a multi-byte code point; the single-space
+ * join is folding whitespace, which decoders ignore. RFC 2047 caps an
+ * encoded word at 75 characters, and one word for a name up to the
+ * 120-character limit would exceed that.
  */
 function quotedName(name: string): string {
   if (/[^\x20-\x7E]/.test(name)) {
-    return `=?UTF-8?B?${Buffer.from(name, "utf8").toString("base64")}?=`;
+    const bytes = Buffer.from(name, "utf8");
+    const words: string[] = [];
+    let start = 0;
+    while (start < bytes.length) {
+      let end = Math.min(start + 45, bytes.length);
+      // Back off to the last complete code point: a byte in [0x80, 0xC0)
+      // is a continuation byte, so the code point started before end. A
+      // UTF-8 code point is at most 4 bytes, so this backs off at most
+      // 3 bytes and the chunk is never empty.
+      while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) {
+        end -= 1;
+      }
+      words.push(`=?UTF-8?B?${bytes.subarray(start, end).toString("base64")}?=`);
+      start = end;
+    }
+    return words.join(" ");
   }
   return `"${name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
