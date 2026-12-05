@@ -1558,12 +1558,12 @@ describe("lockstep and wiring", () => {
     const block = inbound.slice(start, resume);
     const persistAt = block.indexOf("persistExplicitStop");
     const replyAt = block.indexOf("SMS_NATURAL_STOP_REPLY");
-    const doneAt = block.indexOf('status: "done"');
+    const confirmingAt = block.indexOf('settleStopClaim("confirming", "claimed")');
     expect(persistAt).toBeGreaterThan(-1);
-    expect(doneAt).toBeGreaterThan(-1);
-    // The done row exists before the slow opt-out write, so a second copy
-    // of the same text can see it in the duplicate window.
-    expect(doneAt).toBeLessThan(persistAt);
+    expect(confirmingAt).toBeGreaterThan(-1);
+    // The confirming row exists before the slow opt-out write, so a second
+    // copy of the same text can see it in the duplicate window.
+    expect(confirmingAt).toBeLessThan(persistAt);
     expect(replyAt).toBeGreaterThan(persistAt);
     expect(block).toContain("safeModeForwardDeferred");
     // The claimable pending row is inserted only after the stop has returned.
@@ -1720,7 +1720,7 @@ describe("lockstep and wiring", () => {
           const notAStopAt = normal.indexOf('=== "not_a_stop"');
           expect(notAStopAt).toBeGreaterThan(-1);
           const branch = normal.slice(notAStopAt, normal.indexOf("} else {", notAStopAt));
-          expect(branch).toContain('settleStopClaim("pending")');
+          expect(branch).toContain('settleStopClaim("pending", "claimed")');
           // A zero-row settle means another attempt owns it: return
           // 200 without enqueueing or sending anything.
           expect(branch).toContain("alreadySettled()");
