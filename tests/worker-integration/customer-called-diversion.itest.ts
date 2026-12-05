@@ -751,7 +751,14 @@ describe("customer-called diversion (real worker)", () => {
     const sends = sendsSince(mark);
     const leadSends = sends.filter((s) => s.body.to === LEAD);
     expect(leadSends).toHaveLength(1);
-    expect(leadSends[0].body.text ?? "").toContain("Reminder");
+    // Booking-confirmation guard (PR #2443): this flow carries no live
+    // booking in the harness, so the unbacked reminder is rewritten to
+    // the neutral handoff instead of going out as written. The diversion
+    // pin is the run continuing and the send itself, not the old copy.
+    expect(leadSends[0].body.text ?? "").toContain(
+      "Thanks, I've passed that time to the team and they'll confirm shortly."
+    );
+    expect(leadSends[0].body.text ?? "").not.toContain("Reminder");
     expect(sends.filter((s) => s.body.to === OWNER)).toHaveLength(0);
   });
 
@@ -896,7 +903,14 @@ describe("customer-called diversion (real worker)", () => {
     const sends = sendsSince(mark);
     const leadSends = sends.filter((s) => s.body.to === LEAD);
     expect(leadSends).toHaveLength(1);
-    expect(leadSends[0].body.text ?? "").toContain("Booking confirmation");
+    // Booking-confirmation guard (PR #2443): this flow carries no live
+    // booking in the harness, so the unbacked confirmation is rewritten
+    // to the neutral handoff instead of going out as written. The email
+    // below still carries the confirmation subject: email is not guarded.
+    expect(leadSends[0].body.text ?? "").toContain(
+      "Thanks, I've passed that time to the team and they'll confirm shortly."
+    );
+    expect(leadSends[0].body.text ?? "").not.toContain("Booking confirmation");
     expect(sends.filter((s) => s.body.to === OWNER)).toHaveLength(0);
     const emails = app.resendSends.slice(emailMark);
     expect(emails).toHaveLength(1);
