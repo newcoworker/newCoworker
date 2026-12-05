@@ -384,6 +384,8 @@ export async function listMessengerConversationPage(
     cursor?: string | null;
     query?: string | null;
     platform?: MessengerPlatform;
+    /** Meta page_id: the inbox Page filter (PR 6). */
+    pageId?: string | null;
   } = {},
   client?: SupabaseClient
 ): Promise<MessengerConversationPage> {
@@ -394,6 +396,7 @@ export async function listMessengerConversationPage(
     .select("*, messenger_messages(count)")
     .eq("business_id", businessId);
   if (opts.platform) query = query.eq("platform", opts.platform);
+  if (opts.pageId) query = query.eq("page_id", opts.pageId);
   const search = ilikeOrFilter(["display_name", "contact_phone"], opts.query);
   if (search) query = query.or(search);
   const cursor = decodeKeysetCursor(opts.cursor);
