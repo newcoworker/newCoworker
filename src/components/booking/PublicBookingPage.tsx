@@ -12,7 +12,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 
 import { LinkifiedText } from "@/components/booking/LinkifiedText";
-import { brandCopyColor } from "@/lib/booking-page/branding";
+import { brandCopyColor, readableTextColor } from "@/lib/booking-page/branding";
 
 /** The question shape the server passes down (already validated). */
 export type IntakeQuestionView = {
@@ -723,7 +723,14 @@ export function PublicBookingPage({
                 type="submit"
                 disabled={submitState === "submitting" || (payment?.required === true && !payment.canCollect)}
                 className="w-full rounded-md bg-claw-green px-4 py-2 text-sm font-semibold text-deep-ink hover:opacity-90 disabled:opacity-50"
-                style={brandColors?.primary ? { backgroundColor: brandColors.primary } : undefined}
+                style={
+                  brandColors?.primary
+                    ? {
+                        backgroundColor: brandColors.primary,
+                        color: readableTextColor(brandColors.primary)
+                      }
+                    : undefined
+                }
               >
                 {submitState === "submitting"
                   ? payment?.canCollect
