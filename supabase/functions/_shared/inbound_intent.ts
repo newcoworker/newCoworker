@@ -275,7 +275,9 @@ export type DecidedInboundIntent = {
  * - A regex explicit-stop hit still runs the classifier. wants_human or
  *   not_now at confidence 0.7 or above wins and nothing is opted out.
  *   A classifier opt_out opts out. Anything else on a regex hit behaves
- *   as today (opt out).
+ *   as today (opt out), unless the text mentions a person, human, real
+ *   agent, or "call anytime": an unsure verdict (other, a low-confidence
+ *   wants_human or not_now, or an unparseable reply) goes to needs_review.
  * - When the model fails, times out, or is unsure, and only a regex phrase
  *   matched, a text that mentions a person, human, real agent, or "call
  *   anytime" is never opted out: needs_review, alert the owner, keep AI
@@ -326,6 +328,14 @@ export function decideInboundIntent(args: {
           confidence: decision.confidence,
           quote: decision.quote,
           source: "classifier"
+        };
+      }
+      if (mentionsHumanPreference(text)) {
+        return {
+          action: "needs_review",
+          confidence: 0,
+          quote: clipInboundQuote(text),
+          source: "fallback"
         };
       }
       return {
