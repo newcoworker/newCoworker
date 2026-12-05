@@ -317,6 +317,65 @@ describe("getManagedBooking", () => {
     });
   });
 
+  it("picks the page header logo for the manage view: wide on the page theme", async () => {
+    mockRow.mockResolvedValue(row({ booking_page_id: "page-2" }));
+    mockPageById.mockResolvedValue({
+      min_notice_minutes: 120,
+      max_daily_bookings: null,
+      enabled: true,
+      slug: "fillrate",
+      token: "ncb_fillrate",
+      brand_name: "Fillrate",
+      logo_url: "https://cdn.example.com/fillrate-square-dark.png",
+      logo_url_light: "https://cdn.example.com/fillrate-square-light.png",
+      logo_url_wide: "https://cdn.example.com/fillrate-wide-dark.png",
+      logo_url_wide_light: "https://cdn.example.com/fillrate-wide-light.png",
+      brand_background_color: "#F3EFE6",
+      hide_powered_by: true
+    } as never);
+    const out = await getManagedBooking(TOKEN);
+    // Light background, so the light wide logo: the same selection the
+    // public page header makes, not the base square dark logo.
+    expect(out.ok && out.view.logoUrl).toBe("https://cdn.example.com/fillrate-wide-light.png");
+  });
+
+  it("picks the dark wide logo on a dark manage background", async () => {
+    mockRow.mockResolvedValue(row({ booking_page_id: "page-2" }));
+    mockPageById.mockResolvedValue({
+      min_notice_minutes: 120,
+      max_daily_bookings: null,
+      enabled: true,
+      slug: "fillrate",
+      token: "ncb_fillrate",
+      brand_name: "Fillrate",
+      logo_url: "https://cdn.example.com/fillrate-square-dark.png",
+      logo_url_light: "https://cdn.example.com/fillrate-square-light.png",
+      logo_url_wide: "https://cdn.example.com/fillrate-wide-dark.png",
+      logo_url_wide_light: "https://cdn.example.com/fillrate-wide-light.png",
+      brand_background_color: "#0B0B09",
+      hide_powered_by: true
+    } as never);
+    const out = await getManagedBooking(TOKEN);
+    expect(out.ok && out.view.logoUrl).toBe("https://cdn.example.com/fillrate-wide-dark.png");
+  });
+
+  it("falls back to the base logo when the page set no variants", async () => {
+    mockRow.mockResolvedValue(row({ booking_page_id: "page-2" }));
+    mockPageById.mockResolvedValue({
+      min_notice_minutes: 120,
+      max_daily_bookings: null,
+      enabled: true,
+      slug: "fillrate",
+      token: "ncb_fillrate",
+      brand_name: "Fillrate",
+      logo_url: "https://cdn.example.com/fillrate.png",
+      brand_background_color: "#F3EFE6",
+      hide_powered_by: true
+    } as never);
+    const out = await getManagedBooking(TOKEN);
+    expect(out.ok && out.view.logoUrl).toBe("https://cdn.example.com/fillrate.png");
+  });
+
   it("falls back to the meeting page when the stamped page is gone", async () => {
     mockRow.mockResolvedValue(row({ booking_page_id: "page-2" }));
     mockPageById.mockResolvedValue(null as never);

@@ -59,6 +59,7 @@ import {
   type ManagedBookingRow
 } from "@/lib/booking-page/db";
 import { parseBookingManageToken } from "@/lib/booking-page/keys";
+import { pageLogoUrl, themeForBackground } from "@/lib/booking-page/branding";
 import { logger } from "@/lib/logger";
 
 /** Platform-mode bookings carry a synthetic event id (no provider event). */
@@ -137,6 +138,9 @@ type Resolved = {
         | "token"
         | "brand_name"
         | "logo_url"
+        | "logo_url_light"
+        | "logo_url_wide"
+        | "logo_url_wide_light"
         | "hide_powered_by"
         | "brand_primary_color"
         | "brand_text_color"
@@ -186,6 +190,9 @@ async function resolve(rawToken: string): Promise<Resolved | null> {
           token: page.token,
           brand_name: page.brand_name,
           logo_url: page.logo_url,
+          logo_url_light: page.logo_url_light,
+          logo_url_wide: page.logo_url_wide,
+          logo_url_wide_light: page.logo_url_wide_light,
           hide_powered_by: page.hide_powered_by,
           brand_primary_color: page.brand_primary_color,
           brand_text_color: page.brand_text_color,
@@ -223,7 +230,12 @@ export async function getManagedBooking(
       businessName: resolved.page
         ? bookingPageDisplayName(resolved.page as BookingPageRow, business.name)
         : business.name,
-      logoUrl: resolved.page?.logo_url?.trim() || null,
+      // The same selection the public page header makes: the wide logo for
+      // the page theme, so a light background gets the light mark, not the
+      // dark-background square logo.
+      logoUrl: resolved.page
+        ? pageLogoUrl(resolved.page, "wide", themeForBackground(resolved.page.brand_background_color))
+        : null,
       hidePoweredBy: resolved.page?.hide_powered_by ?? false,
       brandColors: {
         primary: resolved.page?.brand_primary_color?.trim() || null,
