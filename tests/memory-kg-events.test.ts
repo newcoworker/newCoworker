@@ -281,7 +281,7 @@ describe("classifyKgVerdict", () => {
 describe("countUnverifiedClaims / isUnverifiedClaimLine", () => {
   const CONTEXT = [
     "- Amy Laidlaw (person)",
-    "- Amy Laidlaw phone: 602-695-1142",
+    "- Amy Laidlaw phone: 602-555-0122",
     "- Bryan Buyer roof_status: replaced 2019, claimed by +14805551234 (unverified)",
     "- Bryan Buyer budget: 500k, claimed by webchat (unverified)"
   ].join("\n");
@@ -296,7 +296,7 @@ describe("countUnverifiedClaims / isUnverifiedClaimLine", () => {
     // Legacy format: rows written before the em dash sweep are still stored.
     expect(isUnverifiedClaimLine("- x — claimed by a@b.co (unverified)")).toBe(true);
     expect(isUnverifiedClaimLine("- x, claimed by a@b.co (unverified)")).toBe(true);
-    expect(isUnverifiedClaimLine("- Amy Laidlaw phone: 602-695-1142")).toBe(false);
+    expect(isUnverifiedClaimLine("- Amy Laidlaw phone: 602-555-0122")).toBe(false);
   });
 });
 

@@ -18,9 +18,9 @@ describe("notifications/display", () => {
       // the email's own button.
       for (const kind of ["unassigned_booking", "assigned_booking"]) {
         expect(
-          notificationLink({ kind, payload: { contactE164: "+12187702372" } })
+          notificationLink({ kind, payload: { contactE164: "+12185550101" } })
         ).toEqual({
-          href: "/dashboard/customers/%2B12187702372",
+          href: "/dashboard/customers/%2B12185550101",
           label: "Open contact"
         });
       }
@@ -88,7 +88,7 @@ describe("notifications/display", () => {
 
     it("drops a malformed phone rather than linking somewhere broken", () => {
       expect(
-        notificationLink({ kind: "sms_team_notify", payload: { customerPhone: "602-695-1142" } })
+        notificationLink({ kind: "sms_team_notify", payload: { customerPhone: "602-555-0122" } })
       ).toEqual({ href: "/dashboard/activity", label: "Open Activity" });
       expect(
         notificationLink({ kind: "sms_team_notify", payload: { customerPhone: 42 } })
@@ -244,7 +244,7 @@ describe("notifications/display", () => {
       expect(
         notificationLink({
           kind: "zoom_attendance_scope",
-          payload: { contactE164: "+12187702372" }
+          payload: { contactE164: "+12185550101" }
         })
       ).toEqual({
         href: "/dashboard/integrations/zoom",
