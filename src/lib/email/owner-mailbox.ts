@@ -12,6 +12,7 @@ import { resolveEmailConnection } from "@/lib/voice-tools/connections";
 import { workspaceProxyForBusiness } from "@/lib/workspace/proxy";
 import { getWorkspaceOAuthConnectionByNangoIds } from "@/lib/db/workspace-oauth-connections";
 import { connectionEmail } from "@/lib/email/mailbox-options";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 
 export type OwnerMailboxSendArgs = {
   toEmail: string;
@@ -125,9 +126,11 @@ function sendAsAddress(args: OwnerMailboxSendArgs): string | null {
   return address ? address : null;
 }
 
-/** The display name, trimmed, or null when blank. One line only. */
+/** The display name, trimmed, or null when blank. One line only: any
+carriage return or line feed inside the name is stripped, so a pasted
+name can never split the header line it rides on. */
 function displayName(args: OwnerMailboxSendArgs): string | null {
-  const name = args.fromDisplayName?.trim();
+  const name = args.fromDisplayName?.replace(/[\r\n]/g, "").trim();
   return name ? name : null;
 }
 
@@ -138,12 +141,17 @@ function replyToAddress(args: OwnerMailboxSendArgs): string | null {
 }
 
 /**
- * Quote a display name for a From header. Quotes are stripped, not
- * escaped: a name with a quote in it is an owner typo, and an escaped
- * quote inside a quoted string is how header injection starts.
+ * A display name for a From header. ASCII names ride as a quoted string
+ * with backslash escapes, so quotes, commas, and angle brackets in the
+ * name survive intact instead of being stripped or splitting the header.
+ * A name with non-ASCII characters rides as an RFC 2047 encoded word,
+ * because raw MIME headers are ASCII-only.
  */
 function quotedName(name: string): string {
-  return `"${name.replace(/"/g, "")}"`;
+  if (/[^\x20-\x7E]/.test(name)) {
+    return `=?UTF-8?B?${Buffer.from(name, "utf8").toString("base64")}?=`;
+  }
+  return `"${name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
 function encodeRfc2822(args: OwnerMailboxSendArgs, fromEmail: string | null): string {
@@ -297,11 +305,17 @@ export async function sendFromMailboxConnection(
   if (!row) return { ok: false, detail: "email_not_connected" };
   // The override IS the wire From when present, so it is what gets reported
   // and logged; the connection's account address is the answer otherwise.
+  // connectionEmail also falls back to display names, and a display name
+  // on the From line is rejected by the provider, so only an address-shaped
+  // value counts as the stored address. An unshaped value reads as no
+  // stored address: the provider stamps its default identity instead.
   const sendAs = sendAsAddress(args);
-  const fromEmail = sendAs ?? connectionEmail(row.metadata);
+  const accountEmail = connectionEmail(row.metadata);
+  const fromEmail =
+    sendAs ?? (accountEmail && isPlausibleEmail(accountEmail) ? accountEmail : null);
 
   if (conn.provider === "google") {
-    const raw = encodeRfc2822(args, connectionEmail(row.metadata));
+    const raw = encodeRfc2822(args, fromEmail);
     const threadId = args.thread?.threadId?.trim();
     const res = await workspaceProxyForBusiness(
       businessId,

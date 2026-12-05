@@ -432,6 +432,119 @@ describe("sender display name and reply-to", () => {
     expect(message).not.toHaveProperty("from");
     expect(message.replyTo).toEqual([{ emailAddress: { address: "hello@fillrate.media" } }]);
   });
+
+  it("Gmail: a display name with quotes, commas and angle brackets is quoted, not stripped", async () => {
+    vi.mocked(resolveEmailConnection).mockResolvedValue({
+      provider: "google",
+      providerConfigKey: "google-mail",
+      connectionId: "cx-1"
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "gmail-1" } } as never);
+
+    await sendFromOwnerMailbox(BIZ, {
+      ...ARGS,
+      fromDisplayName: 'The "Best" Team, LLC <HQ>'
+    });
+    const mime = decodeGmailRaw();
+    expect(mime).toContain('From: "The \\"Best\\" Team, LLC <HQ>" <owner@biz.com>');
+  });
+
+  it("Gmail: a display name with a line break is flattened to one line", async () => {
+    vi.mocked(resolveEmailConnection).mockResolvedValue({
+      provider: "google",
+      providerConfigKey: "google-mail",
+      connectionId: "cx-1"
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "gmail-1" } } as never);
+
+    await sendFromOwnerMailbox(BIZ, {
+      ...ARGS,
+      fromDisplayName: "Samantha\r\nBcc: evil@x.com"
+    });
+    const mime = decodeGmailRaw();
+    expect(mime).toContain('From: "SamanthaBcc: evil@x.com" <owner@biz.com>');
+    expect(mime).not.toMatch(/^Bcc: evil/m);
+  });
+
+  it("Gmail: a non-ASCII display name rides as an RFC 2047 encoded word", async () => {
+    vi.mocked(resolveEmailConnection).mockResolvedValue({
+      provider: "google",
+      providerConfigKey: "google-mail",
+      connectionId: "cx-1"
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "gmail-1" } } as never);
+
+    await sendFromOwnerMailbox(BIZ, { ...ARGS, fromDisplayName: "José from Fillrate" });
+    const mime = decodeGmailRaw();
+    const match = mime.match(/^From: =\?UTF-8\?B\?([A-Za-z0-9+/=]+)\?= <owner@biz.com>$/m);
+    expect(match).not.toBeNull();
+    expect(Buffer.from(match?.[1] ?? "", "base64").toString("utf8")).toBe("José from Fillrate");
+  });
+
+  it("Gmail: a stored account address that is a display name writes no From line", async () => {
+    vi.mocked(resolveEmailConnection).mockResolvedValue({
+      provider: "google",
+      providerConfigKey: "google-mail",
+      connectionId: "cx-1"
+    });
+    // connectionEmail falls back to display names; a display name is not
+    // an address, so it must never reach the From line.
+    vi.mocked(getWorkspaceOAuthConnectionByNangoIds).mockResolvedValue({
+      metadata: { provider_account_display_name: "Real Owner" }
+    } as never);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { id: "gmail-1" } } as never);
+
+    const out = await sendFromOwnerMailbox(BIZ, {
+      ...ARGS,
+      fromDisplayName: "Samantha from Fillrate",
+      replyTo: "hello@fillrate.media"
+    });
+    expect(out).toMatchObject({ ok: true, fromEmail: null });
+    const mime = decodeGmailRaw();
+    expect(mime).not.toMatch(/^From:/m);
+    expect(mime).toContain("Reply-To: hello@fillrate.media");
+  });
+
+  it("Microsoft: a display name with quotes, commas and angle brackets passes through intact", async () => {
+    vi.mocked(resolveEmailConnection).mockResolvedValue({
+      provider: "microsoft",
+      providerConfigKey: "outlook",
+      connectionId: "cx-ms"
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: {} } as never);
+
+    await sendFromOwnerMailbox(BIZ, {
+      ...ARGS,
+      fromDisplayName: 'The "Best" Team, LLC <HQ>'
+    });
+    const call = vi.mocked(workspaceProxyForBusiness).mock.calls[0];
+    const message = (call[2] as { data: { message: Record<string, unknown> } }).data.message;
+    expect(message.from).toEqual({
+      emailAddress: { address: "owner@biz.com", name: 'The "Best" Team, LLC <HQ>' }
+    });
+  });
+
+  it("Microsoft: a stored account address that is a display name sets no From", async () => {
+    vi.mocked(resolveEmailConnection).mockResolvedValue({
+      provider: "microsoft",
+      providerConfigKey: "outlook",
+      connectionId: "cx-ms"
+    });
+    vi.mocked(getWorkspaceOAuthConnectionByNangoIds).mockResolvedValue({
+      metadata: { provider_account_display_name: "Real Owner" }
+    } as never);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: {} } as never);
+
+    await sendFromOwnerMailbox(BIZ, {
+      ...ARGS,
+      fromDisplayName: "Samantha from Fillrate",
+      replyTo: "hello@fillrate.media"
+    });
+    const call = vi.mocked(workspaceProxyForBusiness).mock.calls[0];
+    const message = (call[2] as { data: { message: Record<string, unknown> } }).data.message;
+    expect(message).not.toHaveProperty("from");
+    expect(message.replyTo).toEqual([{ emailAddress: { address: "hello@fillrate.media" } }]);
+  });
 });
 
 describe("sendFromMailboxConnection", () => {
