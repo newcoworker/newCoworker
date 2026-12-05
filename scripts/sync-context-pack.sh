@@ -23,6 +23,57 @@ root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
 main=$(dirname "$common")
 
+# Private repo mount: memory, tenant docs and live fixtures live in
+# newcoworker/newCoworker-private, mounted at .nc-private and reached
+# through symlinks. By default, check out the pinned commit only
+# (plain `git submodule update --init`): it never moves the gitlink, so
+# the public checkout stays clean, and it never discards unpushed
+# submodule commits. Quiet, non-interactive (GIT_TERMINAL_PROMPT=0 so a
+# missing login cannot stall the session on /dev/tty), and never fails
+# the session when the private repo is unreachable (CI checkouts have no
+# private access; the symlinks just dangle there).
+#
+# To pull the latest private main instead, set NC_PRIVATE_PULL=1. That
+# enters the submodule, checks out its main branch, and pulls --ff-only,
+# but only when the submodule has no unpushed commits and no uncommitted
+# changes (either one skips the pull with a warning, so unpushed work is
+# never discarded). A successful pull moves the submodule HEAD, so the
+# public checkout's gitlink records the new pointer: record it with
+# `git add .nc-private` (and commit it in a pointer-bump PR), or restore
+# the pinned checkout with `git submodule update --init .nc-private`.
+# The pull is opt-in precisely so a routine session start never leaves a
+# dirty gitlink behind.
+if [ -f "$root/.gitmodules" ]; then
+  if [ "${NC_PRIVATE_PULL:-}" = "1" ]; then
+    (
+      cd "$root/.nc-private" 2>/dev/null || exit 0
+      if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+        echo "Private repo: .nc-private has uncommitted changes. Skipping the pull; commit or stash them first."
+        exit 0
+      fi
+      if ! GIT_TERMINAL_PROMPT=0 git fetch -q origin main 2>/dev/null; then
+        echo "Private repo: fetch failed. Leaving the pinned checkout."
+        exit 0
+      fi
+      if [ -n "$(git log origin/main..main 2>/dev/null)" ]; then
+        echo "Private repo: .nc-private main has unpushed commits. Skipping the pull; push them first."
+        exit 0
+      fi
+      if ! git checkout -q main 2>/dev/null; then
+        echo "Private repo: cannot checkout main. Leaving the pinned checkout."
+        exit 0
+      fi
+      if GIT_TERMINAL_PROMPT=0 git pull --ff-only -q origin main 2>/dev/null; then
+        echo "Private repo: pulled latest main into .nc-private. The public gitlink moved; record it with git add .nc-private, or restore the pinned checkout with git submodule update --init .nc-private."
+      else
+        echo "Private repo: pull failed (not fast-forward or unreachable). Leaving the submodule as-is."
+      fi
+    ) || true
+  else
+    GIT_TERMINAL_PROMPT=0 git -C "$root" submodule update --init .nc-private >/dev/null 2>&1 || true
+  fi
+fi
+
 if [ "$root" != "$main" ] && [ -f "$main/$rel" ]; then
   if [ ! -f "$root/$rel" ] || [ "$main/$rel" -nt "$root/$rel" ]; then
     mkdir -p "$root/docs"
@@ -35,8 +86,10 @@ if [ ! -f "$root/$rel" ]; then
   echo "Context pack: $rel is missing. Generate it with: npx tsx scripts/context-pack.ts (works from this checkout; writes the pack into every checkout, this one included)."
 else
   # Age from mtime: the file is generated, never hand-edited, and the copy
-  # above preserves timestamps. stat -f is macOS, stat -c the GNU fallback.
-  mtime=$(stat -f %m "$root/$rel" 2>/dev/null || stat -c %Y "$root/$rel" 2>/dev/null || echo 0)
+  # above preserves timestamps. stat -c is the GNU (Linux) form, stat -f
+  # the macOS form; GNU stat must go first because GNU stat -f prints a
+  # filesystem dump for %m instead of failing cleanly.
+  mtime=$(stat -c %Y "$root/$rel" 2>/dev/null || stat -f %m "$root/$rel" 2>/dev/null || echo 0)
   age_h=$(( ($(date +%s) - mtime) / 3600 ))
   if [ "$age_h" -ge 24 ]; then
     echo "Context pack: $rel is ${age_h}h old. Regenerate it before leaning on it: npx tsx scripts/context-pack.ts (works from this checkout; refreshes every checkout, this one included)."

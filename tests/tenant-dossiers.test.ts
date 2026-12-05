@@ -59,7 +59,11 @@ function dossierText(fileName: string): string {
 
 const oneshotFiles = readdirSync(ONESHOT_DIR).filter((f) => f.endsWith(".ts") && !f.startsWith("_"));
 
-describe("tenant dossiers", () => {
+// The dossiers live in newcoworker/newCoworker-private, mounted at
+// .nc-private and reached through the docs/tenants symlink. CI checks out
+// the public repo without the private submodule, so the symlink dangles
+// and the directory is absent; skip there and run wherever it is populated.
+describe.skipIf(!existsSync(DOSSIER_DIR))("tenant dossiers", () => {
   it("has a dossier file for every tenant token, plus an index", () => {
     expect(existsSync(join(DOSSIER_DIR, "README.md"))).toBe(true);
     for (const { dossiers } of TENANT_TOKENS) {
