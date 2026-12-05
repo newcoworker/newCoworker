@@ -164,8 +164,8 @@ function runSync(
   pub: string,
   opts: { pull?: boolean; stubPull?: boolean } = {},
 ): { output: string; status: number | null } {
-  const env: Record<string, string> = {
-    ...(process.env as Record<string, string>),
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
     GIT_CONFIG_COUNT: "1",
     GIT_CONFIG_KEY_0: "protocol.file.allow",
     GIT_CONFIG_VALUE_0: "always",
