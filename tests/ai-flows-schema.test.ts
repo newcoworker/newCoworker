@@ -113,6 +113,7 @@ describe("parseAiFlowDefinition", () => {
     // conditions, the Page picker is the only way to write a field_equals.
     expect(TRIGGER_CONDITION_TYPES).toEqual(["contains", "regex", "has_url", "from_matches"]);
     expect(TRIGGER_CONDITION_TYPES).not.toContain("field_equals");
+  });
 
   it("registers forceWhenText vars so later steps can use them", () => {
     // The live HomeLight definitions carry forceWhenText rules; when the
