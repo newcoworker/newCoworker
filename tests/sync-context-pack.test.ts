@@ -113,6 +113,14 @@ function makeFixture(opts: {
     git(pub, ["-C", ".nc-private", "branch", "-f", "main", sha]);
   }
 
+  // Record the pin (A) in the public repo BEFORE making any local
+  // submodule commits: in a real checkout the gitlink records the pin,
+  // and local work happens on top of it afterwards. Committing the
+  // gitlink after the detached commit would record the unpushed commit
+  // itself as the pin, which the guard must not treat as safe.
+  git(pub, ["add", ".gitmodules", ".nc-private"]);
+  git(pub, ["commit", "-qm", "add submodule pinned at A"]);
+
   let B: string | undefined;
   if (opts.detachedCommit) {
     writeFileSync(join(pub, ".nc-private", "secret.txt"), "secret\n");
@@ -124,8 +132,6 @@ function makeFixture(opts: {
     git(pub, ["-C", ".nc-private", "checkout", "-q", "main"]);
   }
 
-  git(pub, ["add", ".gitmodules", ".nc-private"]);
-  git(pub, ["commit", "-qm", "add submodule pinned at A"]);
   return { base, pub, origin, O, A, C, B };
 }
 
@@ -133,6 +139,18 @@ function subHead(pub: string): string {
   return spawnSync(REAL_GIT, ["-C", join(pub, ".nc-private"), "rev-parse", "HEAD"], {
     encoding: "utf8",
   }).stdout.trim();
+}
+
+function pubHead(pub: string): string {
+  return spawnSync(REAL_GIT, ["-C", pub, "rev-parse", "HEAD"], {
+    encoding: "utf8",
+  }).stdout.trim();
+}
+
+function deinitSubmodule(pub: string): void {
+  // Leaves .nc-private as an empty directory, the state a fresh clone or
+  // `git worktree add` leaves it in.
+  git(pub, ["submodule", "deinit", "-q", "-f", ".nc-private"]);
 }
 
 function subBranch(pub: string): string {
@@ -253,5 +271,43 @@ describe("sync-context-pack.sh submodule safety (PR #2464, c7ACeOT + c7ACeOU)", 
     // HEAD stays on local main instead of being moved to the pin.
     expect(subHead(f.pub)).not.toBe(f.A);
     expect(r.output).toContain("not on any remote branch");
+  });
+
+  it("default path populates an uninitialized submodule instead of guarding on the public repo (c7AC_G4)", () => {
+    const f = makeFixture();
+    deinitSubmodule(f.pub);
+    const r = runSync(f.pub);
+    expect(r.status).toBe(0);
+    // The public checkout has unpushed commits, so the old guard fired
+    // against the public repo and the submodule was never populated.
+    expect(r.output).not.toContain("not on any remote branch");
+    expect(subHead(f.pub)).toBe(f.A);
+  });
+
+  it("pull path initializes an uninitialized submodule and leaves the public checkout alone (c7AC_G7)", () => {
+    const f = makeFixture({ localMain: "A" });
+    deinitSubmodule(f.pub);
+    const before = pubHead(f.pub);
+    const r = runSync(f.pub, { pull: true });
+    expect(r.status).toBe(0);
+    expect(subHead(f.pub)).toBe(f.C);
+    expect(subBranch(f.pub)).toBe("main");
+    expect(pubHead(f.pub)).toBe(before);
+    expect(r.output).toContain("pulled latest main");
+  });
+
+  it("default path does not treat the recorded pin as unpushed work after a pin bump (c7ADDwR)", () => {
+    const f = makeFixture();
+    // Bump the pin to C (as a pointer-bump PR would) and leave the
+    // submodule's origin/main stale at A: a pin bump fetches the SHA
+    // without moving origin/main.
+    git(f.pub, ["-C", ".nc-private", "checkout", "-q", f.C]);
+    git(f.pub, ["add", ".nc-private"]);
+    git(f.pub, ["commit", "-qm", "bump pin to C"]);
+    git(f.pub, ["-C", ".nc-private", "update-ref", "refs/remotes/origin/main", f.A]);
+    const r = runSync(f.pub);
+    expect(r.status).toBe(0);
+    expect(r.output).not.toContain("not on any remote branch");
+    expect(subHead(f.pub)).toBe(f.C);
   });
 });
