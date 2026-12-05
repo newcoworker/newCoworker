@@ -482,6 +482,59 @@ describe("reviewDoNotContact", () => {
     expect(classifyIntent).not.toHaveBeenCalled();
   });
 
+  it("does not flag a regex explicit stop that needs review (sms_stop, AARJG)", async () => {
+    // decideInboundIntent now returns needs_review for an explicit stop
+    // that mentions a person with an unsure verdict (an unparseable reply
+    // or a low-confidence wants_human). The sms_stop branch must not flag
+    // that: the owner is alerted and nothing is opted out.
+    const daniel = "Call me as a real person or don't call me at all.";
+    const apply = vi.fn<typeof applyDoNotContact>(async () => ({
+      ok: true,
+      already: false,
+      phoneE164: PHONE,
+      displayName: "Jaki",
+      contactId: "c1",
+      canceledRuns: 0,
+      stoppedFlowNames: [],
+      runsSweepComplete: true,
+      canceledScheduled: 0,
+      scheduledSweepComplete: true,
+      unsubscribedProspects: 0,
+      prospectsSweepComplete: true,
+      strippedTags: [],
+      tagsSweepComplete: true
+    }));
+    const unparseable = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: true as const,
+      decision: { intent: "other" as const, confidence: 0, quote: null }
+    }));
+    await expect(
+      reviewDoNotContact(
+        { source: "sms_stop", businessId: BIZ, phoneE164: PHONE, text: daniel, sourceId: "evt" },
+        { classifyIntent: unparseable, apply, client: freshContact("Jaki") }
+      )
+    ).resolves.toEqual({ flagged: false, terminal: false, reason: "needs_review" });
+    expect(apply).not.toHaveBeenCalled();
+    expect(dispatchUrgentNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "inbound_intent_review",
+        summary: expect.stringContaining("please check:")
+      })
+    );
+
+    const lowConfidence = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: true as const,
+      decision: { intent: "wants_human" as const, confidence: 0.5, quote: daniel }
+    }));
+    await expect(
+      reviewDoNotContact(
+        { source: "sms_stop", businessId: BIZ, phoneE164: PHONE, text: daniel, sourceId: "evt" },
+        { classifyIntent: lowConfidence, apply, client: freshContact("Jaki") }
+      )
+    ).resolves.toEqual({ flagged: false, terminal: false, reason: "needs_review" });
+    expect(apply).not.toHaveBeenCalled();
+  });
+
   it("settles classifier no_reply and other verdicts on plain inbound sms", async () => {
     const noReply = vi.fn<typeof classifyInboundIntent>(async () => ({
       ok: true as const,

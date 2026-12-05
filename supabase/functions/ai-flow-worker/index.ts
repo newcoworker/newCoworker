@@ -395,6 +395,8 @@ import {
 import {
   DO_NOT_CONTACT_SKIP_REASON,
   applyDoNotContact,
+  clipQuote,
+  insertDashboardNotice,
   insertInboundIntentNotice,
   isContactDoNotContact,
   resolveInboundIntent
@@ -9610,7 +9612,28 @@ async function writeFlowPlatformOptOut(
       quote: text,
       reason: "asked not to be contacted"
     });
-    if (!applied.ok) console.error("flow platform intent dnc apply failed");
+    if (!applied.ok) {
+      console.error("flow platform intent dnc apply failed");
+      return;
+    }
+    // A flow-classified opt-out used to silence the contact with no owner
+    // alert and no dashboard row, unlike the review and webhook stop
+    // paths. Write the same dashboard notice the webhook stop path
+    // writes, only when the flag was newly applied (a repeat opt-out
+    // does not re-notify). The cross-channel SMS/email leg lives in the
+    // Next.js review route and is not reachable from this worker.
+    if (!applied.already) {
+      const who = applied.displayName?.trim() || from;
+      await insertDashboardNotice(supabase, {
+        businessId: run.business_id,
+        phoneE164: from,
+        contactName: applied.displayName,
+        quote: clipQuote(text),
+        summary: `${who} asked not to be contacted (${clipQuote(text)})`,
+        stoppedFlowNames: applied.stoppedFlowNames,
+        source: "sms"
+      });
+    }
   } catch (err) {
     console.error("flow platform intent opt-out failed", err);
   }
