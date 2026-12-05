@@ -38,6 +38,13 @@ export type MessengerConversationRow = {
   status: "active" | "closed";
   /** Sticky thread language for AI replies (en/es); null until known. */
   preferred_language?: "en" | "es" | null;
+  /**
+   * Resolved brand key for this conversation (migration 20261205165553).
+   * Null = primary brand only. Written by the Messenger engine after
+   * resolving; read back on later turns so the attribution stays
+   * consistent.
+   */
+  brand?: string | null;
   last_user_message_at: string;
   /**
    * Click-to-Messenger / ig.me attribution as Meta sent it, stamped once on
@@ -351,6 +358,24 @@ export async function updateMessengerConversationContact(
     .update(patch)
     .eq("id", conversationId);
   if (error) throw new Error(`updateMessengerConversationContact: ${error.message}`);
+}
+
+/**
+ * Persist the resolved brand key on a Messenger conversation so later
+ * turns stay consistent (the resolver reads it back as the sticky
+ * fallback). Pass null to clear it back to the primary brand.
+ */
+export async function updateMessengerConversationBrand(
+  conversationId: string,
+  brand: string | null,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("messenger_conversations")
+    .update({ brand, updated_at: new Date().toISOString() })
+    .eq("id", conversationId);
+  if (error) throw new Error(`updateMessengerConversationBrand: ${error.message}`);
 }
 
 /** Conversation rows plus message counts, for the owner's Messenger list. */

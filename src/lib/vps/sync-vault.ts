@@ -43,8 +43,10 @@ import {
 } from "../../../supabase/functions/_shared/knowledge_precedence";
 import {
   BRAND_POLICY_GUARD_LINE,
-  filterBrandSections
+  filterBrandSections,
+  findUnbrandedPersonaNames
 } from "@/lib/brand-sections";
+import { brandPersonaNames, parseBrandConfig } from "@/lib/brand-config";
 import { sshExecPinned } from "@/lib/hostinger/ssh-pinned";
 import { getActiveVpsSshKeyForBusiness, type VpsSshKeyRow } from "@/lib/db/vps-ssh-keys";
 import { getBusinessConfig, type ConfigRow } from "@/lib/db/configs";
@@ -511,6 +513,23 @@ export async function syncVaultToVps(
   if (!config) return { ok: false, reason: "no_business_config" };
   if (!biz.hostinger_vps_id) return { ok: false, reason: "no_vps_assigned" };
   if (!key) return { ok: false, reason: "no_ssh_key" };
+
+  // Soul lint (per-conversation brand separation): a persona name inside
+  // an unbranded soul block leaks that brand's persona into every
+  // conversation. Warn so the owner can move the name into the brand's
+  // own section; the sync itself proceeds (the unbranded block stays
+  // shared by design, the warning is the flag, not a block).
+  const brandConfig = parseBrandConfig(biz.brand_config ?? null);
+  const personaNames = brandPersonaNames(brandConfig);
+  if (personaNames.length > 0) {
+    const leaked = findUnbrandedPersonaNames(config.soul_md, personaNames);
+    if (leaked.length > 0) {
+      logger.warn("syncVaultToVps: persona name in unbranded soul block", {
+        businessId,
+        personaNames: leaked
+      });
+    }
+  }
 
   // The default IP resolver short-circuits to `null` when
   // HOSTINGER_API_TOKEN is missing. Treat that as a distinct failure

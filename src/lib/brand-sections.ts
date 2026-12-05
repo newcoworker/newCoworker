@@ -37,6 +37,9 @@
  * the rest of this module is an implementation detail, and the repo's
  * knip-exports ratchet fails CI on any new export whose only caller is a
  * test (see scripts/knip-exports-ratchet.mjs).
+ *
+ * One more export carries a production caller: `findUnbrandedPersonaNames`
+ * (the soul lint, called from the vault sync).
  */
 
 /** A heading that marks a section as belonging to a named brand. */
@@ -200,4 +203,39 @@ export function filterBrandSections(md: string, brand: string | null | undefined
     return normalizeBrand(s.brand) === want;
   });
   return kept.map((s) => s.content).join("\n");
+}
+
+/**
+ * Soul lint: persona names that appear in UNBRANDED sections.
+ *
+ * Unbranded soul blocks stay shared across brands, so a persona name
+ * (e.g. "Samantha" for Fillrate) inside one leaks that brand's persona
+ * into every conversation. The name belongs inside a brand-scoped
+ * section (a `business:` heading or a `<key>-brand:` fenced block).
+ *
+ * Returns the distinct persona names found in unbranded sections
+ * (case-insensitive substring match; persona names are distinctive
+ * enough that a substring hit is a real leak). Empty when the document
+ * has no persona name outside a brand section, or when no persona names
+ * were configured. The vault sync logs a warning with the result so the
+ * owner can move the name into the right block.
+ */
+export function findUnbrandedPersonaNames(md: string, personaNames: string[]): string[] {
+  const names = personaNames
+    .filter((n): n is string => typeof n === "string" && n.trim().length > 0)
+    .map((n) => n.trim());
+  if (md.length === 0 || names.length === 0) return [];
+  const unbranded = splitBrandSections(md).filter((s) => s.brand === null);
+  if (unbranded.length === 0) return [];
+  const haystack = unbranded.map((s) => s.content).join("\n").toLowerCase();
+  const found: string[] = [];
+  const seenLower = new Set<string>();
+  for (const name of names) {
+    const lower = name.toLowerCase();
+    if (haystack.includes(lower) && !seenLower.has(lower)) {
+      seenLower.add(lower);
+      found.push(name);
+    }
+  }
+  return found;
 }
