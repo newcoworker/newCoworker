@@ -983,6 +983,22 @@ export type StepAction =
       skipReason?: string;
     }
   | {
+      // Add a row to one of the business's custom tables. The planner renders
+      // every value template and resolves the contact phone to E.164; the
+      // worker validates the rendered values against the table's schema and
+      // inserts (or upserts) the row. All rendered values empty is a plan
+      // error, never a row of blanks.
+      kind: "add_table_row";
+      tableId: string;
+      tableName?: string;
+      /** Rendered column values, keyed by column id or label. Empty renders are dropped by the planner. */
+      values: Record<string, string>;
+      upsertKeyField?: string;
+      /** E.164 of the lead, for a contact-linked table. Absent when the step names no contact phone var. */
+      contactE164?: string;
+      saveAs?: string;
+    }
+  | {
       /**
        * Classify `text` into exactly one of `values` (or the reserved
        * "unclear" fallback), saving the winner into vars[saveAs]. The planner
@@ -2645,6 +2661,53 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           // same field the flow filled, instead of guessing a convention.
           ...(emailKey && step.emailVar ? { emailVar: step.emailVar } : {}),
           ...(language ? { language } : {})
+        }
+      };
+    }
+    case "add_table_row": {
+      // Render every mapped value template; empty renders drop out (a column
+      // whose template read empty was not answered, and the worker treats a
+      // missing required column as a step failure). All renders empty is a
+      // plan error, never a row of blanks.
+      const rendered: Record<string, string> = {};
+      for (const [key, template] of Object.entries(step.values)) {
+        const value = renderTemplate(template, scope).trim();
+        if (value) rendered[key] = value;
+      }
+      if (Object.keys(rendered).length === 0) {
+        return {
+          ok: false,
+          error: "add_table_row: every value rendered empty"
+        };
+      }
+      // Contact phone: resolve the named var to E.164 when the step names
+      // one. A non-empty but undialable value is a plan error (the worker
+      // would fail the step anyway); no var named means no contact link.
+      let contactE164: string | undefined;
+      if (step.contactPhoneVar) {
+        const raw = scope.vars?.[step.contactPhoneVar];
+        const phone = typeof raw === "string" ? raw.trim() : "";
+        if (phone) {
+          const e164 = coerceDialableE164(phone, { defaultCountry: scope.phoneCountry });
+          if (!e164) {
+            return {
+              ok: false,
+              error: `add_table_row: contactPhoneVar "${step.contactPhoneVar}" is not a usable phone number`
+            };
+          }
+          contactE164 = e164;
+        }
+      }
+      return {
+        ok: true,
+        action: {
+          kind: "add_table_row",
+          tableId: step.tableId,
+          ...(step.tableName ? { tableName: step.tableName } : {}),
+          values: rendered,
+          ...(step.upsertKeyField ? { upsertKeyField: step.upsertKeyField } : {}),
+          ...(contactE164 ? { contactE164 } : {}),
+          ...(step.saveAs ? { saveAs: step.saveAs } : {})
         }
       };
     }

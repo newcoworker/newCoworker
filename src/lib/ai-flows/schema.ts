@@ -111,6 +111,8 @@ export const FLOW_STEP_TYPES = [
   "browse_action",
   "recall_url",
   "upsert_customer",
+  // Add a row to one of the business's custom tables, from a flow run.
+  "add_table_row",
   "update_contact",
   "classify",
   "generate_image",
@@ -255,6 +257,12 @@ export const VAR_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,40}$/;
 export const TRIGGER_SCOPE_KEYS = [
   "url",
   "windowText",
+  // Meta lead flows: the Page the lead came from. leadgen-inbox sets both
+  // (flowData), and the Meta webhook sets page_id / instagram_account_id
+  // plus page_name, so {{trigger.page_name}} reads plainly in a template.
+  "page_id",
+  "page_name",
+  "instagram_account_id",
   // The newest email message only (subject plus body), without the
   // prior-thread context block or the reply markers: the text trigger
   // conditions test against, and the text a step should template when it
@@ -2137,6 +2145,28 @@ const nonBranchStepMembers = [
     languageVar: varName.optional(),
     when: whenSchema.optional()
   }),
+  // Add a row to one of the business's custom tables. `values` maps a column
+  // (by its field id, or the label the author saw in the table picker) to a
+  // template rendered at plan time. `upsertKeyField` names the column that
+  // identifies the row on redelivery: when set, a redelivery updates the row
+  // the first attempt wrote instead of inserting a duplicate. `contactPhoneVar`
+  // names a var holding the lead's phone; on a contact-linked table the row is
+  // linked to that contact. `saveAs` writes the new (or updated) row id into a
+  // var for later steps. The "at least one mapped column" and "upsert key must
+  // name a mapped column" rules live in validateDefinitionSemantics, not a
+  // .refine() here (zod v4 has no .min() on z.record, and a refine would wrap
+  // the member so the step-field parity test's shape introspection breaks).
+  z.object({
+    id: stepId,
+    type: z.literal("add_table_row"),
+    tableId: z.string().uuid(),
+    tableName: z.string().min(1).max(200).optional(),
+    values: z.record(z.string(), z.string().min(1).max(2000)),
+    upsertKeyField: z.string().min(1).max(200).optional(),
+    contactPhoneVar: varName.optional(),
+    saveAs: varName.optional(),
+    when: whenSchema.optional()
+  }),
   // Generate an AI image from a prompt template and save a signed URL to the
   // stored image as {{vars.<saveAs>}}, consumable by a later send_sms
   // (mediaUrlVar → MMS) or embedded in a send_email body. Metered into the
@@ -2813,6 +2843,10 @@ function templateStringsForStep(step: FlowStep): string[] {
     // event note is a template.
     case "update_contact":
       return [step.noteTemplate ?? ""];
+    // add_table_row: every mapped value is a template; tableId/tableName/
+    // upsertKeyField/contactPhoneVar are ids and var NAMES, not templates.
+    case "add_table_row":
+      return Object.values(step.values);
     // wait_for_call carries a literal partner E.164 and var NAMES, no templates.
     case "wait_for_call":
     case "extract_url":
@@ -3705,6 +3739,32 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       }
     }
 
+    // add_table_row: at least one mapped column (zod's .min(1) on the record
+    // only guards the authoring shape, and the union member can't hold the
+    // cross-field refine), the upsert key must name a mapped column, and the
+    // contact phone var must exist.
+    if (step.type === "add_table_row") {
+      if (Object.keys(step.values).length === 0) {
+        issues.push(
+          `Step "${step.id}" adds a table row but maps no columns in values; add at least one column.`
+        );
+      }
+      if (step.upsertKeyField && !Object.prototype.hasOwnProperty.call(step.values, step.upsertKeyField)) {
+        issues.push(
+          `Step "${step.id}" upserts on column "${step.upsertKeyField}" which is not one of its mapped columns.`
+        );
+      }
+      if (
+        step.contactPhoneVar &&
+        !vars.has(step.contactPhoneVar) &&
+        !ENGINE_VARS.has(step.contactPhoneVar)
+      ) {
+        issues.push(
+          `Step "${step.id}" adds a table row using contactPhoneVar {{vars.${step.contactPhoneVar}}} which no earlier step produces.`
+        );
+      }
+    }
+
     // The owner-mailbox send path is plain text (connected Gmail/Outlook);
     // attachments (screenshot or document) only exist on the AI coworker's
     // own Resend path.
@@ -4058,6 +4118,8 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
     } else if (step.type === "check_calendar") {
       vars.add(step.saveAs);
     } else if (step.type === "share_document" && step.saveAs) {
+      vars.add(step.saveAs);
+    } else if (step.type === "add_table_row" && step.saveAs) {
       vars.add(step.saveAs);
     } else if (step.type === "run_agent") {
       vars.add(step.saveAs);

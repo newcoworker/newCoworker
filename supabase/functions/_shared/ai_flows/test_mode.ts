@@ -265,6 +265,19 @@ export function simulateTestAction(
         return { simulated: "upsert_customer", skipped: action.skipReason };
       }
       return { simulated: "upsert_customer", customer_e164: action.e164, name: action.name };
+    case "add_table_row":
+      // A test run must never write a real row. Report what would be written
+      // and stamp saveAs empty, the generate_image precedent, so a later step
+      // that reads the row id sees the same shape a live failure would give.
+      if (action.saveAs) scope.vars[action.saveAs] = "";
+      return {
+        simulated: "add_table_row",
+        tableId: action.tableId,
+        ...(action.tableName ? { tableName: action.tableName } : {}),
+        values: action.values,
+        ...(action.upsertKeyField ? { upsertKeyField: action.upsertKeyField } : {}),
+        ...(action.saveAs ? { saved: { [action.saveAs]: "" } } : {})
+      };
     case "update_contact":
       return {
         simulated: "update_contact",
