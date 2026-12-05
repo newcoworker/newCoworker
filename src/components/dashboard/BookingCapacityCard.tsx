@@ -39,7 +39,17 @@ type PageRow = {
   token: string;
   brand_name: string | null;
   logo_url: string | null;
+  logo_url_light: string | null;
+  logo_url_wide: string | null;
+  logo_url_wide_light: string | null;
   hide_powered_by: boolean;
+  brand_primary_color: string | null;
+  brand_text_color: string | null;
+  brand_background_color: string | null;
+  sender_display_name: string | null;
+  reply_to_email: string | null;
+  confirmation_text: string | null;
+  reminder_text: string | null;
   is_primary: boolean;
 };
 
@@ -72,11 +82,31 @@ export function BookingCapacityCard({
   const [calendarRef, setCalendarRef] = useState("");
   const [brandName, setBrandName] = useState("");
   const [logoUrl, setLogoUrl] = useState("");
+  const [logoUrlLight, setLogoUrlLight] = useState("");
+  const [logoUrlWide, setLogoUrlWide] = useState("");
+  const [logoUrlWideLight, setLogoUrlWideLight] = useState("");
   const [hidePoweredBy, setHidePoweredBy] = useState(false);
+  const [primaryColor, setPrimaryColor] = useState("");
+  const [textColor, setTextColor] = useState("");
+  const [backgroundColor, setBackgroundColor] = useState("");
+  const [senderName, setSenderName] = useState("");
+  const [replyTo, setReplyTo] = useState("");
+  const [confirmationText, setConfirmationText] = useState("");
+  const [reminderText, setReminderText] = useState("");
   const [secondName, setSecondName] = useState("");
   const [secondSlug, setSecondSlug] = useState("");
   const [secondLogoUrl, setSecondLogoUrl] = useState("");
+  const [secondLogoUrlLight, setSecondLogoUrlLight] = useState("");
+  const [secondLogoUrlWide, setSecondLogoUrlWide] = useState("");
+  const [secondLogoUrlWideLight, setSecondLogoUrlWideLight] = useState("");
   const [secondHidePoweredBy, setSecondHidePoweredBy] = useState(false);
+  const [secondPrimaryColor, setSecondPrimaryColor] = useState("");
+  const [secondTextColor, setSecondTextColor] = useState("");
+  const [secondBackgroundColor, setSecondBackgroundColor] = useState("");
+  const [secondSenderName, setSecondSenderName] = useState("");
+  const [secondReplyTo, setSecondReplyTo] = useState("");
+  const [secondConfirmationText, setSecondConfirmationText] = useState("");
+  const [secondReminderText, setSecondReminderText] = useState("");
 
   const api = `/api/dashboard/booking-page/resources?businessId=${encodeURIComponent(businessId)}`;
   const meetingsApi = `/api/dashboard/booking-page/meeting-types?businessId=${encodeURIComponent(businessId)}`;
@@ -102,10 +132,30 @@ export function BookingCapacityCard({
       const primary = pageRows.find((page) => page.is_primary) ?? pageRows[0];
       setBrandName(primary?.brand_name ?? "");
       setLogoUrl(primary?.logo_url ?? "");
+      setLogoUrlLight(primary?.logo_url_light ?? "");
+      setLogoUrlWide(primary?.logo_url_wide ?? "");
+      setLogoUrlWideLight(primary?.logo_url_wide_light ?? "");
       setHidePoweredBy(primary?.hide_powered_by ?? false);
+      setPrimaryColor(primary?.brand_primary_color ?? "");
+      setTextColor(primary?.brand_text_color ?? "");
+      setBackgroundColor(primary?.brand_background_color ?? "");
+      setSenderName(primary?.sender_display_name ?? "");
+      setReplyTo(primary?.reply_to_email ?? "");
+      setConfirmationText(primary?.confirmation_text ?? "");
+      setReminderText(primary?.reminder_text ?? "");
       const second = pageRows.find((page) => !page.is_primary);
       setSecondLogoUrl(second?.logo_url ?? "");
+      setSecondLogoUrlLight(second?.logo_url_light ?? "");
+      setSecondLogoUrlWide(second?.logo_url_wide ?? "");
+      setSecondLogoUrlWideLight(second?.logo_url_wide_light ?? "");
       setSecondHidePoweredBy(second?.hide_powered_by ?? false);
+      setSecondPrimaryColor(second?.brand_primary_color ?? "");
+      setSecondTextColor(second?.brand_text_color ?? "");
+      setSecondBackgroundColor(second?.brand_background_color ?? "");
+      setSecondSenderName(second?.sender_display_name ?? "");
+      setSecondReplyTo(second?.reply_to_email ?? "");
+      setSecondConfirmationText(second?.confirmation_text ?? "");
+      setSecondReminderText(second?.reminder_text ?? "");
       const next: Record<string, Record<string, number>> = {};
       for (const req of reqs) {
         next[req.meeting_type_id] = next[req.meeting_type_id] ?? {};
@@ -504,6 +554,160 @@ export function BookingCapacityCard({
               />
               {t("brandHideFooterLabel")}
             </label>
+          </div>
+          <div className="mt-3 flex flex-wrap items-end gap-3">
+            <div>
+              <label className={label} htmlFor="cap-logo-light">
+                {t("brandLogoLightLabel")}
+              </label>
+              <input
+                id="cap-logo-light"
+                className={field}
+                maxLength={500}
+                type="url"
+                placeholder={t("brandLogoPlaceholder")}
+                value={logoUrlLight}
+                disabled={saving}
+                onChange={(e) => setLogoUrlLight(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className={label} htmlFor="cap-logo-wide">
+                {t("brandLogoWideLabel")}
+              </label>
+              <input
+                id="cap-logo-wide"
+                className={field}
+                maxLength={500}
+                type="url"
+                placeholder={t("brandLogoPlaceholder")}
+                value={logoUrlWide}
+                disabled={saving}
+                onChange={(e) => setLogoUrlWide(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className={label} htmlFor="cap-logo-wide-light">
+                {t("brandLogoWideLightLabel")}
+              </label>
+              <input
+                id="cap-logo-wide-light"
+                className={field}
+                maxLength={500}
+                type="url"
+                placeholder={t("brandLogoPlaceholder")}
+                value={logoUrlWideLight}
+                disabled={saving}
+                onChange={(e) => setLogoUrlWideLight(e.target.value)}
+              />
+            </div>
+          </div>
+          <div className="mt-3 flex flex-wrap items-end gap-3">
+            <div>
+              <label className={label} htmlFor="cap-color-primary">
+                {t("brandPrimaryColorLabel")}
+              </label>
+              <input
+                id="cap-color-primary"
+                className={field}
+                maxLength={7}
+                placeholder="#C6A34F"
+                value={primaryColor}
+                disabled={saving}
+                onChange={(e) => setPrimaryColor(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className={label} htmlFor="cap-color-text">
+                {t("brandTextColorLabel")}
+              </label>
+              <input
+                id="cap-color-text"
+                className={field}
+                maxLength={7}
+                placeholder="#0B0B09"
+                value={textColor}
+                disabled={saving}
+                onChange={(e) => setTextColor(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className={label} htmlFor="cap-color-background">
+                {t("brandBackgroundColorLabel")}
+              </label>
+              <input
+                id="cap-color-background"
+                className={field}
+                maxLength={7}
+                placeholder="#F3EFE6"
+                value={backgroundColor}
+                disabled={saving}
+                onChange={(e) => setBackgroundColor(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className={label} htmlFor="cap-sender">
+                {t("brandSenderNameLabel")}
+              </label>
+              <input
+                id="cap-sender"
+                className={field}
+                maxLength={120}
+                placeholder={t("brandSenderNamePlaceholder")}
+                value={senderName}
+                disabled={saving}
+                onChange={(e) => setSenderName(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className={label} htmlFor="cap-reply-to">
+                {t("brandReplyToLabel")}
+              </label>
+              <input
+                id="cap-reply-to"
+                className={field}
+                maxLength={254}
+                type="email"
+                placeholder="hello@example.com"
+                value={replyTo}
+                disabled={saving}
+                onChange={(e) => setReplyTo(e.target.value)}
+              />
+            </div>
+          </div>
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className={label} htmlFor="cap-confirmation-text">
+                {t("brandConfirmationTextLabel")}
+              </label>
+              <textarea
+                id="cap-confirmation-text"
+                className={field}
+                maxLength={2000}
+                rows={3}
+                placeholder={t("brandCopyPlaceholderHint")}
+                value={confirmationText}
+                disabled={saving}
+                onChange={(e) => setConfirmationText(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className={label} htmlFor="cap-reminder-text">
+                {t("brandReminderTextLabel")}
+              </label>
+              <textarea
+                id="cap-reminder-text"
+                className={field}
+                maxLength={2000}
+                rows={3}
+                placeholder={t("brandCopyPlaceholderHint")}
+                value={reminderText}
+                disabled={saving}
+                onChange={(e) => setReminderText(e.target.value)}
+              />
+            </div>
+          </div>
+          <div className="mt-3 flex flex-wrap items-end gap-3">
             <button
               type="button"
               disabled={saving}
@@ -515,7 +719,17 @@ export function BookingCapacityCard({
                     body: JSON.stringify({
                       brandName: brandName.trim() || null,
                       logoUrl: logoUrl.trim() || null,
-                      hidePoweredBy
+                      logoUrlLight: logoUrlLight.trim() || null,
+                      logoUrlWide: logoUrlWide.trim() || null,
+                      logoUrlWideLight: logoUrlWideLight.trim() || null,
+                      hidePoweredBy,
+                      brandPrimaryColor: primaryColor.trim() || null,
+                      brandTextColor: textColor.trim() || null,
+                      brandBackgroundColor: backgroundColor.trim() || null,
+                      senderDisplayName: senderName.trim() || null,
+                      replyToEmail: replyTo.trim() || null,
+                      confirmationText: confirmationText.trim() || null,
+                      reminderText: reminderText.trim() || null
                     })
                   },
                   pageApi
@@ -555,6 +769,160 @@ export function BookingCapacityCard({
                   />
                   {t("brandHideFooterLabel")}
                 </label>
+              </div>
+              <div className="mt-3 flex flex-wrap items-end gap-3">
+                <div>
+                  <label className={label} htmlFor="cap-second-logo-light">
+                    {t("brandLogoLightLabel")}
+                  </label>
+                  <input
+                    id="cap-second-logo-light"
+                    className={field}
+                    maxLength={500}
+                    type="url"
+                    placeholder={t("brandLogoPlaceholder")}
+                    value={secondLogoUrlLight}
+                    disabled={saving}
+                    onChange={(e) => setSecondLogoUrlLight(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className={label} htmlFor="cap-second-logo-wide">
+                    {t("brandLogoWideLabel")}
+                  </label>
+                  <input
+                    id="cap-second-logo-wide"
+                    className={field}
+                    maxLength={500}
+                    type="url"
+                    placeholder={t("brandLogoPlaceholder")}
+                    value={secondLogoUrlWide}
+                    disabled={saving}
+                    onChange={(e) => setSecondLogoUrlWide(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className={label} htmlFor="cap-second-logo-wide-light">
+                    {t("brandLogoWideLightLabel")}
+                  </label>
+                  <input
+                    id="cap-second-logo-wide-light"
+                    className={field}
+                    maxLength={500}
+                    type="url"
+                    placeholder={t("brandLogoPlaceholder")}
+                    value={secondLogoUrlWideLight}
+                    disabled={saving}
+                    onChange={(e) => setSecondLogoUrlWideLight(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="mt-3 flex flex-wrap items-end gap-3">
+                <div>
+                  <label className={label} htmlFor="cap-second-color-primary">
+                    {t("brandPrimaryColorLabel")}
+                  </label>
+                  <input
+                    id="cap-second-color-primary"
+                    className={field}
+                    maxLength={7}
+                    placeholder="#C6A34F"
+                    value={secondPrimaryColor}
+                    disabled={saving}
+                    onChange={(e) => setSecondPrimaryColor(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className={label} htmlFor="cap-second-color-text">
+                    {t("brandTextColorLabel")}
+                  </label>
+                  <input
+                    id="cap-second-color-text"
+                    className={field}
+                    maxLength={7}
+                    placeholder="#0B0B09"
+                    value={secondTextColor}
+                    disabled={saving}
+                    onChange={(e) => setSecondTextColor(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className={label} htmlFor="cap-second-color-background">
+                    {t("brandBackgroundColorLabel")}
+                  </label>
+                  <input
+                    id="cap-second-color-background"
+                    className={field}
+                    maxLength={7}
+                    placeholder="#F3EFE6"
+                    value={secondBackgroundColor}
+                    disabled={saving}
+                    onChange={(e) => setSecondBackgroundColor(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className={label} htmlFor="cap-second-sender">
+                    {t("brandSenderNameLabel")}
+                  </label>
+                  <input
+                    id="cap-second-sender"
+                    className={field}
+                    maxLength={120}
+                    placeholder={t("brandSenderNamePlaceholder")}
+                    value={secondSenderName}
+                    disabled={saving}
+                    onChange={(e) => setSecondSenderName(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className={label} htmlFor="cap-second-reply-to">
+                    {t("brandReplyToLabel")}
+                  </label>
+                  <input
+                    id="cap-second-reply-to"
+                    className={field}
+                    maxLength={254}
+                    type="email"
+                    placeholder="hello@example.com"
+                    value={secondReplyTo}
+                    disabled={saving}
+                    onChange={(e) => setSecondReplyTo(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className={label} htmlFor="cap-second-confirmation-text">
+                    {t("brandConfirmationTextLabel")}
+                  </label>
+                  <textarea
+                    id="cap-second-confirmation-text"
+                    className={field}
+                    maxLength={2000}
+                    rows={3}
+                    placeholder={t("brandCopyPlaceholderHint")}
+                    value={secondConfirmationText}
+                    disabled={saving}
+                    onChange={(e) => setSecondConfirmationText(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className={label} htmlFor="cap-second-reminder-text">
+                    {t("brandReminderTextLabel")}
+                  </label>
+                  <textarea
+                    id="cap-second-reminder-text"
+                    className={field}
+                    maxLength={2000}
+                    rows={3}
+                    placeholder={t("brandCopyPlaceholderHint")}
+                    value={secondReminderText}
+                    disabled={saving}
+                    onChange={(e) => setSecondReminderText(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="mt-3 flex flex-wrap items-end gap-3">
                 <button
                   type="button"
                   disabled={saving}
@@ -566,7 +934,17 @@ export function BookingCapacityCard({
                         body: JSON.stringify({
                           pageId: second.id,
                           logoUrl: secondLogoUrl.trim() || null,
-                          hidePoweredBy: secondHidePoweredBy
+                          logoUrlLight: secondLogoUrlLight.trim() || null,
+                          logoUrlWide: secondLogoUrlWide.trim() || null,
+                          logoUrlWideLight: secondLogoUrlWideLight.trim() || null,
+                          hidePoweredBy: secondHidePoweredBy,
+                          brandPrimaryColor: secondPrimaryColor.trim() || null,
+                          brandTextColor: secondTextColor.trim() || null,
+                          brandBackgroundColor: secondBackgroundColor.trim() || null,
+                          senderDisplayName: secondSenderName.trim() || null,
+                          replyToEmail: secondReplyTo.trim() || null,
+                          confirmationText: secondConfirmationText.trim() || null,
+                          reminderText: secondReminderText.trim() || null
                         })
                       },
                       pageApi

@@ -1,0 +1,205 @@
+/**
+ * Per-page branding helpers: logo variants by shape and theme, brand
+ * colors, document metadata, and the owner-written confirmation/reminder
+ * copy with its placeholders.
+ *
+ * The concrete example is the real second page in HQ (Fillrate, slug
+ * fillrate, gold #C6A34F on ink #0B0B09 with cream #F3EFE6). Nothing here
+ * hardcodes it: every helper takes the page's own values, and a page with
+ * nothing set reads exactly as today.
+ */
+import { describe, expect, it } from "vitest";
+
+import {
+  bookingClockLabel,
+  bookingCopyError,
+  bookingDateLabel,
+  bookingPageMeta,
+  isBrandHexColor,
+  isReplyToEmail,
+  pageLogoUrl,
+  renderBookingCopy,
+  relativeDayLabel,
+  themeForBackground,
+  type BookingCopyVars
+} from "@/lib/booking-page/branding";
+
+const FILLRATE = {
+  brand_name: "Fillrate",
+  slug: "fillrate",
+  logo_url: "https://cdn.example.com/fillrate-square-dark.png",
+  logo_url_light: "https://cdn.example.com/fillrate-square-light.png",
+  logo_url_wide: "https://cdn.example.com/fillrate-wide-dark.png",
+  logo_url_wide_light: "https://cdn.example.com/fillrate-wide-light.png",
+  brand_primary_color: "#C6A34F",
+  brand_text_color: "#0B0B09",
+  brand_background_color: "#F3EFE6"
+};
+
+const VARS: BookingCopyVars = {
+  date: "Monday, July 27, 2026",
+  time: "9:00 AM MST",
+  timezone: "America/Phoenix",
+  relativeTime: "tomorrow",
+  meetingLink: "https://zoom.example.com/j/1",
+  rescheduleLink: "https://www.newcoworker.com/book/manage/ncbm_abc"
+};
+
+describe("pageLogoUrl", () => {
+  it("picks the matching variant for each shape and theme", () => {
+    expect(pageLogoUrl(FILLRATE as never, "square", "dark")).toBe(
+      "https://cdn.example.com/fillrate-square-dark.png"
+    );
+    expect(pageLogoUrl(FILLRATE as never, "square", "light")).toBe(
+      "https://cdn.example.com/fillrate-square-light.png"
+    );
+    expect(pageLogoUrl(FILLRATE as never, "wide", "dark")).toBe(
+      "https://cdn.example.com/fillrate-wide-dark.png"
+    );
+    expect(pageLogoUrl(FILLRATE as never, "wide", "light")).toBe(
+      "https://cdn.example.com/fillrate-wide-light.png"
+    );
+  });
+
+  it("cascades to the base logo when a variant is missing, and to null when there is no logo", () => {
+    // Only the base logo set: every variant reads as it.
+    const baseOnly = { ...FILLRATE, logo_url_light: null, logo_url_wide: null, logo_url_wide_light: null };
+    expect(pageLogoUrl(baseOnly as never, "wide", "light")).toBe(
+      "https://cdn.example.com/fillrate-square-dark.png"
+    );
+    // A wide light logo falls back to the square light, then the wide dark,
+    // then the base, in that order.
+    const noWideLight = { ...FILLRATE, logo_url_wide_light: null };
+    expect(pageLogoUrl(noWideLight as never, "wide", "light")).toBe(
+      "https://cdn.example.com/fillrate-square-light.png"
+    );
+    const noLightAtAll = { ...FILLRATE, logo_url_light: null, logo_url_wide_light: null };
+    expect(pageLogoUrl(noLightAtAll as never, "wide", "light")).toBe(
+      "https://cdn.example.com/fillrate-wide-dark.png"
+    );
+    // Square on a light page with no light logo, and wide on a dark page
+    // with no wide logo, both read as the base square.
+    expect(pageLogoUrl(baseOnly as never, "square", "light")).toBe(
+      "https://cdn.example.com/fillrate-square-dark.png"
+    );
+    expect(pageLogoUrl(baseOnly as never, "wide", "dark")).toBe(
+      "https://cdn.example.com/fillrate-square-dark.png"
+    );
+    // A page with no logo at all has no variant either.
+    expect(
+      pageLogoUrl(
+        { logo_url: null, logo_url_light: null, logo_url_wide: null, logo_url_wide_light: null } as never,
+        "wide",
+        "light"
+      )
+    ).toBeNull();
+    // A blank logo reads as unset.
+    expect(pageLogoUrl({ ...FILLRATE, logo_url: "   " } as never, "square", "dark")).toBeNull();
+  });
+});
+
+describe("themeForBackground", () => {
+  it("reads light for cream, dark for ink, and dark when unset", () => {
+    expect(themeForBackground("#F3EFE6")).toBe("light");
+    expect(themeForBackground("#0B0B09")).toBe("dark");
+    expect(themeForBackground("#C6A34F")).toBe("light");
+    expect(themeForBackground(null)).toBe("dark");
+    expect(themeForBackground("")).toBe("dark");
+    expect(themeForBackground("not-a-color")).toBe("dark");
+  });
+});
+
+describe("bookingPageMeta", () => {
+  it("names the brand in the title and description", () => {
+    expect(bookingPageMeta("Fillrate")).toEqual({
+      title: "Book a call | Fillrate",
+      description: "Book a call with Fillrate"
+    });
+    expect(bookingPageMeta("Fillrate", "Fillrate Fit Call")).toEqual({
+      title: "Book Fillrate Fit Call | Fillrate",
+      description: "Book Fillrate Fit Call with Fillrate"
+    });
+  });
+});
+
+describe("booking copy placeholders", () => {
+  it("renders every placeholder, and leaves no braces behind", () => {
+    const out = renderBookingCopy(
+      "Hi, your {date} at {time} ({timezone}) is {relativeTime}. Join: {meetingLink} or move it: {rescheduleLink}",
+      VARS
+    );
+    expect(out).toBe(
+      "Hi, your Monday, July 27, 2026 at 9:00 AM MST (America/Phoenix) is tomorrow. Join: https://zoom.example.com/j/1 or move it: https://www.newcoworker.com/book/manage/ncbm_abc"
+    );
+    expect(out).not.toContain("{");
+  });
+
+  it("validates placeholders: unknown names and unbalanced braces are refused", () => {
+    expect(bookingCopyError(null)).toBeNull();
+    expect(bookingCopyError("")).toBeNull();
+    expect(bookingCopyError("   ")).toBeNull();
+    expect(bookingCopyError("See you {date} at {time}.")).toBeNull();
+    expect(bookingCopyError("See you {dat} at {time}.")).toMatch(/dat/);
+    expect(bookingCopyError("See you {date at {time}.")).toMatch(/brace/i);
+    expect(bookingCopyError("See you date} at {time}.")).toMatch(/brace/i);
+    expect(bookingCopyError("See you {{date}} at {time}.")).toMatch(/brace/i);
+  });
+
+  it("names the relative day from the start instant", () => {
+    // Monday July 27 2026 16:00Z is 9:00 AM in America/Phoenix.
+    expect(relativeDayLabel("2026-07-27T16:00:00Z", "America/Phoenix", Date.parse("2026-07-27T12:00:00Z"))).toBe("today");
+    expect(relativeDayLabel("2026-07-28T16:00:00Z", "America/Phoenix", Date.parse("2026-07-27T12:00:00Z"))).toBe("tomorrow");
+    expect(relativeDayLabel("2026-07-30T16:00:00Z", "America/Phoenix", Date.parse("2026-07-27T12:00:00Z"))).toBe("in 3 days");
+    expect(relativeDayLabel("2026-08-03T16:00:00Z", "America/Phoenix", Date.parse("2026-07-27T12:00:00Z"))).toBe("in 1 week");
+    expect(relativeDayLabel("2026-08-10T16:00:00Z", "America/Phoenix", Date.parse("2026-07-27T12:00:00Z"))).toBe("in 2 weeks");
+  });
+
+  it("falls back to the plain time label when the timezone is not a real zone", () => {
+    // No calendar day can be computed in a zone that does not exist, so
+    // the relative label is empty rather than a wrong day.
+    expect(relativeDayLabel("2026-07-27T16:00:00Z", "Not/AZone", Date.parse("2026-07-27T12:00:00Z"))).toBe(
+      ""
+    );
+    expect(bookingClockLabel("2026-07-27T16:00:00Z", "Not/AZone", "en")).toBe(
+      "2026-07-27T16:00:00Z"
+    );
+  });
+});
+
+describe("booking date and clock labels", () => {
+  it("splits the combined time label into a date and a clock for placeholders", () => {
+    // Monday July 27 2026 16:00Z is 9:00 AM in America/Phoenix.
+    expect(bookingDateLabel("2026-07-27T16:00:00Z", "America/Phoenix", "en")).toBe(
+      "Monday, July 27, 2026"
+    );
+    expect(bookingClockLabel("2026-07-27T16:00:00Z", "America/Phoenix", "en")).toContain("9:00 AM");
+    expect(bookingClockLabel("2026-07-27T16:00:00Z", "America/Phoenix", "en")).toMatch(/MST/);
+    expect(bookingDateLabel("2026-07-27T16:00:00Z", "Not/AZone", "en")).toBe(
+      "2026-07-27T16:00:00Z"
+    );
+  });
+});
+
+describe("brand color and reply-to validation", () => {
+  it("accepts #RRGGBB in either case, and nothing else", () => {
+    expect(isBrandHexColor("#C6A34F")).toBe(true);
+    expect(isBrandHexColor("#c6a34f")).toBe(true);
+    expect(isBrandHexColor("#0B0B09")).toBe(true);
+    expect(isBrandHexColor(null)).toBe(false);
+    expect(isBrandHexColor("")).toBe(false);
+    expect(isBrandHexColor("C6A34F")).toBe(false);
+    expect(isBrandHexColor("#C6A34")).toBe(false);
+    expect(isBrandHexColor("#C6A34FG")).toBe(false);
+    expect(isBrandHexColor("gold")).toBe(false);
+  });
+
+  it("accepts a plain email address as a reply-to, and nothing else", () => {
+    expect(isReplyToEmail("hello@fillrate.media")).toBe(true);
+    expect(isReplyToEmail(null)).toBe(false);
+    expect(isReplyToEmail("")).toBe(false);
+    expect(isReplyToEmail("not-an-email")).toBe(false);
+    expect(isReplyToEmail("hello@")).toBe(false);
+    expect(isReplyToEmail("hello@fillrate")).toBe(false);
+    expect(isReplyToEmail("hello fillrate@media.com")).toBe(false);
+  });
+});

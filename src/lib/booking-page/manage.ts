@@ -90,6 +90,8 @@ export type ManagedBookingView = {
   logoUrl: string | null;
   /** Hide the "Powered by New Coworker" footer on this page. */
   hidePoweredBy: boolean;
+  /** The page's own colors, each null when unset. */
+  brandColors: { primary: string | null; text: string | null; background: string | null };
   timezone: string;
   startIso: string;
   durationMinutes: number;
@@ -136,6 +138,9 @@ type Resolved = {
         | "brand_name"
         | "logo_url"
         | "hide_powered_by"
+        | "brand_primary_color"
+        | "brand_text_color"
+        | "brand_background_color"
       >
     | null;
   timezone: string;
@@ -181,7 +186,10 @@ async function resolve(rawToken: string): Promise<Resolved | null> {
           token: page.token,
           brand_name: page.brand_name,
           logo_url: page.logo_url,
-          hide_powered_by: page.hide_powered_by
+          hide_powered_by: page.hide_powered_by,
+          brand_primary_color: page.brand_primary_color,
+          brand_text_color: page.brand_text_color,
+          brand_background_color: page.brand_background_color
         }
       : null,
     timezone: business?.timezone || "UTC"
@@ -217,6 +225,11 @@ export async function getManagedBooking(
         : business.name,
       logoUrl: resolved.page?.logo_url?.trim() || null,
       hidePoweredBy: resolved.page?.hide_powered_by ?? false,
+      brandColors: {
+        primary: resolved.page?.brand_primary_color?.trim() || null,
+        text: resolved.page?.brand_text_color?.trim() || null,
+        background: resolved.page?.brand_background_color?.trim() || null
+      },
       timezone: resolved.timezone,
       startIso: resolved.row.start_at,
       durationMinutes: resolved.durationMinutes,

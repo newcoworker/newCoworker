@@ -1391,6 +1391,114 @@ describe("per-page branding", () => {
     expect(update).not.toHaveProperty("booking_page_id");
   });
 
+  it("validates brand colors, sender identity, and custom copy", async () => {
+    // Colors must be #RRGGBB.
+    await expect(upsertBookingPage(BIZ, { brandPrimaryColor: "gold" })).rejects.toThrow(
+      /#RRGGBB/
+    );
+    await expect(upsertBookingPage(BIZ, { brandTextColor: "#12345" })).rejects.toThrow(/#RRGGBB/);
+    // A sender name is one line of 120 characters at most.
+    await expect(
+      upsertBookingPage(BIZ, { senderDisplayName: "Samantha\nfrom Fillrate" })
+    ).rejects.toThrow(/one line/);
+    await expect(upsertBookingPage(BIZ, { senderDisplayName: "x".repeat(121) })).rejects.toThrow(
+      /120 characters/
+    );
+    // A reply-to must be a real address.
+    await expect(upsertBookingPage(BIZ, { replyToEmail: "not-an-email" })).rejects.toThrow(
+      /valid email/
+    );
+    // Custom copy with an unknown placeholder or a stray brace is refused.
+    await expect(
+      upsertBookingPage(BIZ, { confirmationText: "See you {dat}." })
+    ).rejects.toThrow(/Unknown placeholder \{dat\}/);
+    await expect(
+      upsertBookingPage(BIZ, { reminderText: "See you {date." })
+    ).rejects.toThrow(/brace/);
+    // Custom copy over the length cap is refused.
+    await expect(
+      upsertBookingPage(BIZ, { confirmationText: "x".repeat(2001) })
+    ).rejects.toThrow(/2000 characters/);
+    // A light logo variant takes the same https rule as the base logo.
+    await expect(
+      upsertBookingPage(BIZ, { logoUrlWide: "http://cdn.example.com/wide.png" })
+    ).rejects.toThrow(/https/);
+  });
+
+  it("stores colors, sender identity, custom copy, and logo variants", async () => {
+    const saved = fakeDb([
+      { data: ROW, error: null },
+      {
+        data: {
+          ...ROW,
+          brand_primary_color: "#C6A34F",
+          brand_text_color: "#0B0B09",
+          brand_background_color: "#F3EFE6",
+          sender_display_name: "Samantha from Fillrate",
+          reply_to_email: "hello@fillrate.media",
+          confirmation_text: "See you {date} at {time}.",
+          reminder_text: "Reminder: {date} at {time}.",
+          logo_url_light: "https://cdn.example.com/square-light.png",
+          logo_url_wide: "https://cdn.example.com/wide-dark.png",
+          logo_url_wide_light: "https://cdn.example.com/wide-light.png"
+        },
+        error: null
+      }
+    ]);
+    await upsertBookingPage(
+      BIZ,
+      {
+        brandPrimaryColor: "#C6A34F",
+        brandTextColor: "#0B0B09",
+        brandBackgroundColor: "#F3EFE6",
+        senderDisplayName: "Samantha from Fillrate",
+        replyToEmail: "hello@fillrate.media",
+        confirmationText: "See you {date} at {time}.",
+        reminderText: "Reminder: {date} at {time}.",
+        logoUrlLight: "https://cdn.example.com/square-light.png",
+        logoUrlWide: "https://cdn.example.com/wide-dark.png",
+        logoUrlWideLight: "https://cdn.example.com/wide-light.png"
+      },
+      saved.client
+    );
+    expect(saved.calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      brand_primary_color: "#C6A34F",
+      brand_text_color: "#0B0B09",
+      brand_background_color: "#F3EFE6",
+      sender_display_name: "Samantha from Fillrate",
+      reply_to_email: "hello@fillrate.media",
+      confirmation_text: "See you {date} at {time}.",
+      reminder_text: "Reminder: {date} at {time}.",
+      logo_url_light: "https://cdn.example.com/square-light.png",
+      logo_url_wide: "https://cdn.example.com/wide-dark.png",
+      logo_url_wide_light: "https://cdn.example.com/wide-light.png"
+    });
+
+    // Blank values clear each field, never an error.
+    const cleared = fakeDb([
+      { data: ROW, error: null },
+      { data: ROW, error: null }
+    ]);
+    await upsertBookingPage(
+      BIZ,
+      {
+        brandPrimaryColor: "   ",
+        senderDisplayName: "   ",
+        replyToEmail: "   ",
+        confirmationText: "   ",
+        logoUrlWide: "   "
+      },
+      cleared.client
+    );
+    expect(cleared.calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      brand_primary_color: null,
+      sender_display_name: null,
+      reply_to_email: null,
+      confirmation_text: null,
+      logo_url_wide: null
+    });
+  });
+
   it("reads the booking page id back with the manage token", async () => {
     const row = {
       id: "row-9",

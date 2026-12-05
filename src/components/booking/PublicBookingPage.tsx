@@ -68,6 +68,8 @@ type Props = {
   logoUrl?: string | null;
   /** Hide the "Powered by New Coworker" footer on this page. */
   hidePoweredBy?: boolean;
+  /** The page's own colors, each null when unset. Null reads as today's palette. */
+  brandColors?: { primary: string | null; text: string | null; background: string | null };
   description: string | null;
   allowedDurations: number[];
   videoCall: boolean;
@@ -149,6 +151,7 @@ export function PublicBookingPage({
   businessName,
   logoUrl,
   hidePoweredBy,
+  brandColors,
   description,
   allowedDurations,
   videoCall,
@@ -393,8 +396,24 @@ export function PublicBookingPage({
     );
   }
 
+  // The page's own colors ride as inline styles so they win over the
+  // default palette without a class rewrite: background on the panel,
+  // text on the brand name, primary on the submit button. Null reads as
+  // today's palette everywhere.
+  const panelStyle =
+    brandColors?.background || brandColors?.text
+      ? {
+          ...(brandColors.background ? { backgroundColor: brandColors.background } : {}),
+          ...(brandColors.text ? { color: brandColors.text } : {})
+        }
+      : undefined;
+  const brandTextStyle = brandColors?.text ? { color: brandColors.text } : undefined;
+
   return (
-    <div className={`${panel} grid grid-cols-1 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]`}>
+    <div
+      className={`${panel} grid grid-cols-1 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]`}
+      style={panelStyle}
+    >
       {/* Left panel: business + event details */}
       <div className="border-b border-parchment/10 p-6 md:border-b-0 md:border-r">
         {logoUrl ? (
@@ -404,8 +423,15 @@ export function PublicBookingPage({
             className="mb-3 block max-h-16 w-auto max-w-56 object-contain"
           />
         ) : null}
-        <p className="text-xs uppercase tracking-wider text-parchment/40">{businessName}</p>
-        <h1 className="mt-2 text-xl font-bold text-parchment">{strings.eventTitle}</h1>
+        <p
+          className="text-xs uppercase tracking-wider text-parchment/40"
+          style={brandTextStyle}
+        >
+          {businessName}
+        </p>
+        <h1 className="mt-2 text-xl font-bold text-parchment" style={brandTextStyle}>
+          {strings.eventTitle}
+        </h1>
         <div className="mt-4 space-y-2 text-sm text-parchment/60">
           {allowedDurations.length > 1 && !meetingTypeSlug ? (
             <div className="flex flex-wrap gap-2">
@@ -675,6 +701,7 @@ export function PublicBookingPage({
                 type="submit"
                 disabled={submitState === "submitting" || (payment?.required === true && !payment.canCollect)}
                 className="w-full rounded-md bg-claw-green px-4 py-2 text-sm font-semibold text-deep-ink hover:opacity-90 disabled:opacity-50"
+                style={brandColors?.primary ? { backgroundColor: brandColors.primary } : undefined}
               >
                 {submitState === "submitting"
                   ? payment?.canCollect

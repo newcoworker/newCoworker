@@ -59,6 +59,7 @@ export default async function ManageBooking({
           businessName={view.businessName}
           logoUrl={view.logoUrl}
           hidePoweredBy={view.hidePoweredBy}
+          brandColors={view.brandColors}
           timezone={view.timezone}
           startIso={view.startIso}
           durationMinutes={view.durationMinutes}

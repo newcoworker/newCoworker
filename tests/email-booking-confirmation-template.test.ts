@@ -153,4 +153,38 @@ describe("buildBookingConfirmationEmail per-page branding", () => {
     });
     expect(mail.html).toContain("The New Coworker Team");
   });
+
+  it("renders owner-written copy with its placeholders, replacing the hardcoded lines", () => {
+    const mail = buildBookingConfirmationEmail({
+      ...BASE,
+      kind: "confirmation",
+      businessName: "Fillrate",
+      customBody: "See you {date} at {time} ({timezone}), {relativeTime}. Join: {meetingLink}. Move it: {rescheduleLink}",
+      copyVars: {
+        date: "Monday, July 27, 2026",
+        time: "9:00 AM MST",
+        timezone: "America/Phoenix",
+        relativeTime: "tomorrow",
+        meetingLink: "https://zoom.example.com/j/1",
+        rescheduleLink: "https://www.newcoworker.com/book/manage/ncbm_abc"
+      }
+    });
+    expect(mail.subject).toBe("You are booked with Fillrate");
+    expect(mail.text).toBe(
+      "See you Monday, July 27, 2026 at 9:00 AM MST (America/Phoenix), tomorrow. Join: https://zoom.example.com/j/1. Move it: https://www.newcoworker.com/book/manage/ncbm_abc"
+    );
+    expect(mail.text).not.toContain("{");
+    expect(mail.html).toContain("See you Monday, July 27, 2026");
+  });
+
+  it("falls back to the hardcoded copy when the custom text is blank", () => {
+    const mail = buildBookingConfirmationEmail({
+      ...BASE,
+      kind: "confirmation",
+      businessName: "Fillrate",
+      customBody: "   "
+    });
+    expect(mail.text).toContain("9:00 AM");
+    expect(mail.text).toContain("30 minutes");
+  });
 });

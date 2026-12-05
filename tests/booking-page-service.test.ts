@@ -469,6 +469,43 @@ describe("getBookingPageContext", () => {
     });
   });
 
+  it("carries the page colors, logo theme, and header logo into the context", async () => {
+    mockPage.mockResolvedValueOnce({
+      ...PAGE,
+      brand_name: "Fillrate",
+      logo_url: "https://cdn.example.com/fillrate-square-dark.png",
+      logo_url_light: "https://cdn.example.com/fillrate-square-light.png",
+      logo_url_wide: "https://cdn.example.com/fillrate-wide-dark.png",
+      logo_url_wide_light: "https://cdn.example.com/fillrate-wide-light.png",
+      brand_primary_color: "#C6A34F",
+      brand_text_color: "#0B0B09",
+      brand_background_color: "#F3EFE6"
+    } as never);
+    const branded = await getBookingPageContext(TOKEN);
+    expect(branded).toMatchObject({
+      ok: true,
+      context: {
+        displayName: "Fillrate",
+        brandColors: { primary: "#C6A34F", text: "#0B0B09", background: "#F3EFE6" },
+        logoTheme: "light",
+        headerLogoUrl: "https://cdn.example.com/fillrate-wide-light.png",
+        logoUrl: "https://cdn.example.com/fillrate-square-dark.png"
+      }
+    });
+
+    // A page with nothing set reads as today's dark page with no colors.
+    const plain = await getBookingPageContext(TOKEN);
+    expect(plain).toMatchObject({
+      ok: true,
+      context: {
+        brandColors: { primary: null, text: null, background: null },
+        logoTheme: "dark",
+        headerLogoUrl: null,
+        logoUrl: null
+      }
+    });
+  });
+
   it("promises a video call on Google Meet alone, with no Zoom connected", async () => {
     mockZoom.mockResolvedValueOnce(null);
     mockMeetEnabled.mockResolvedValueOnce(true);
@@ -1257,6 +1294,26 @@ describe("submitPublicBooking", () => {
       ok: false,
       detail: "booking_failed"
     });
+  });
+
+  it("sends the confirmation under the page sender with its custom copy", async () => {
+    mockPage.mockResolvedValue({
+      ...PAGE,
+      brand_name: "Fillrate",
+      sender_display_name: "Samantha from Fillrate",
+      reply_to_email: "hello@fillrate.media",
+      confirmation_text: "See you {date} at {time}."
+    } as never);
+    const out = await submitPublicBooking(TOKEN, VALID);
+    expect(out.ok).toBe(true);
+    expect(mockConfirmationEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessName: "Fillrate",
+        customBody: "See you {date} at {time}.",
+        senderDisplayName: "Samantha from Fillrate",
+        replyToEmail: "hello@fillrate.media"
+      })
+    );
   });
 
   it("sends the confirmation email, and never lets it fail the booking", async () => {

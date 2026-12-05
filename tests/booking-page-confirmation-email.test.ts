@@ -92,4 +92,35 @@ describe("sendBookingConfirmationEmail", () => {
     await sendBookingConfirmationEmail({ ...INPUT, manageLink: null, joinUrl: null });
     expect(String(mockSend.mock.calls[0][1].bodyText)).not.toContain("/book/manage/");
   });
+
+  it("renders the page custom copy with its placeholders filled", async () => {
+    await sendBookingConfirmationEmail({
+      ...INPUT,
+      businessName: "Fillrate",
+      customBody:
+        "Hi, your Fillrate Fit Call is {date} at {time} ({timezone}), {relativeTime}. Join: {meetingLink}. Move it: {rescheduleLink}"
+    });
+    const body = String(mockSend.mock.calls[0][1].bodyText);
+    expect(body).toContain("Monday, July 27, 2026 at 9:00 AM MST (America/Phoenix)");
+    expect(body).toContain("Join: https://zoom.example.com/j/1?pwd=x");
+    expect(body).toContain("/book/manage/ncbm_abc");
+    expect(body).not.toContain("{");
+    // The custom copy replaces the hardcoded lines, it does not add to them.
+    expect(body).not.toContain("quick reminder");
+  });
+
+  it("sends under the page sender name with the page reply-to", async () => {
+    await sendBookingConfirmationEmail({
+      ...INPUT,
+      senderDisplayName: "Samantha from Fillrate",
+      replyToEmail: "hello@fillrate.media"
+    });
+    expect(mockSend).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({
+        fromDisplayName: "Samantha from Fillrate",
+        replyTo: "hello@fillrate.media"
+      })
+    );
+  });
 });

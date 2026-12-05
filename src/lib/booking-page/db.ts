@@ -9,6 +9,7 @@
  * free/busy.
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { bookingCopyError, isBrandHexColor, isReplyToEmail } from "@/lib/booking-page/branding";
 import { mintBookingPageToken, parseBookingPageSlug } from "@/lib/booking-page/keys";
 import { parseIntakeQuestions } from "@/lib/booking-page/intake";
 import {
@@ -70,8 +71,26 @@ export type BookingPageRow = {
   brand_name?: string | null;
   /** Public https URL of the page's logo; null = no logo shown. */
   logo_url?: string | null;
+  /** Square logo for a light background; falls back to logo_url. */
+  logo_url_light?: string | null;
+  /** Wide logo for a dark background; falls back to logo_url. */
+  logo_url_wide?: string | null;
+  /** Wide logo for a light background; falls back toward logo_url. */
+  logo_url_wide_light?: string | null;
   /** Hide the "Powered by New Coworker" footer when the page has its own brand. */
   hide_powered_by?: boolean;
+  /** #RRGGBB brand colors; null = today's palette. */
+  brand_primary_color?: string | null;
+  brand_text_color?: string | null;
+  brand_background_color?: string | null;
+  /** Name shown on confirmation and reminder mail, e.g. "Samantha from Fillrate". */
+  sender_display_name?: string | null;
+  /** Where replies to confirmation and reminder mail go. */
+  reply_to_email?: string | null;
+  /** Owner-written confirmation copy with {date} {time} {timezone} {relativeTime} {meetingLink} {rescheduleLink}. Blank = hardcoded copy. */
+  confirmation_text?: string | null;
+  /** Owner-written reminder copy, same placeholders. Blank = hardcoded copy. */
+  reminder_text?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -92,7 +111,9 @@ const ALL_COLUMNS =
   "send_confirmation_email,reminders_enabled,reminder_email_hours,reminder_sms_hours," +
   "assignment_mode,employee_id,notify_assignee,intake_questions," +
   "payment_required,payment_amount_cents,payment_currency,payment_kind," +
-  "is_primary,brand_name,logo_url,hide_powered_by,created_at,updated_at";
+  "is_primary,brand_name,logo_url,logo_url_light,logo_url_wide,logo_url_wide_light," +
+  "hide_powered_by,brand_primary_color,brand_text_color,brand_background_color," +
+  "sender_display_name,reply_to_email,confirmation_text,reminder_text,created_at,updated_at";
 
 /** Resolve a page by its public token. Enabled pages only. */
 export async function getEnabledBookingPageByToken(
@@ -174,8 +195,26 @@ export type BookingPageSettingsPatch = {
   brandName?: string | null;
   /** Public logo URL. Null or blank clears it. */
   logoUrl?: string | null;
+  /** Square logo for a light background. Null or blank clears it. */
+  logoUrlLight?: string | null;
+  /** Wide logo for a dark background. Null or blank clears it. */
+  logoUrlWide?: string | null;
+  /** Wide logo for a light background. Null or blank clears it. */
+  logoUrlWideLight?: string | null;
   /** Hide the "Powered by New Coworker" footer on this page. */
   hidePoweredBy?: boolean;
+  /** #RRGGBB brand colors. Null or blank clears each one. */
+  brandPrimaryColor?: string | null;
+  brandTextColor?: string | null;
+  brandBackgroundColor?: string | null;
+  /** Name shown on confirmation and reminder mail. Null or blank clears it. */
+  senderDisplayName?: string | null;
+  /** Where replies to confirmation and reminder mail go. Null or blank clears it. */
+  replyToEmail?: string | null;
+  /** Owner-written confirmation copy. Null or blank falls back to the hardcoded copy. */
+  confirmationText?: string | null;
+  /** Owner-written reminder copy. Null or blank falls back to the hardcoded copy. */
+  reminderText?: string | null;
 };
 
 export class BookingPageValidationError extends Error {
@@ -224,15 +263,53 @@ function validatePatch(patch: BookingPageSettingsPatch): void {
   ) {
     throw new BookingPageValidationError("Brand name must be 80 characters or fewer");
   }
-  if (patch.logoUrl !== undefined && patch.logoUrl !== null) {
+  for (const logo of [
+    patch.logoUrl,
+    patch.logoUrlLight,
+    patch.logoUrlWide,
+    patch.logoUrlWideLight
+  ]) {
     // A logo is a public asset the visitor's browser fetches directly, so
     // only https URLs are accepted; a blank value clears it (see
     // patchColumns), never an error.
-    const logo = patch.logoUrl.trim();
-    if (logo !== "" && (logo.length > 500 || !logo.startsWith("https://"))) {
+    if (logo !== undefined && logo !== null) {
+      const trimmed = logo.trim();
+      if (trimmed !== "" && (trimmed.length > 500 || !trimmed.startsWith("https://"))) {
+        throw new BookingPageValidationError(
+          "Logo must be a public https URL of 500 characters or fewer"
+        );
+      }
+    }
+  }
+  for (const color of [patch.brandPrimaryColor, patch.brandTextColor, patch.brandBackgroundColor]) {
+    if (color !== undefined && color !== null && color.trim() !== "" && !isBrandHexColor(color)) {
+      throw new BookingPageValidationError("Brand colors must be #RRGGBB hex colors");
+    }
+  }
+  if (patch.senderDisplayName !== undefined && patch.senderDisplayName !== null) {
+    const name = patch.senderDisplayName.trim();
+    if (
+      name !== "" &&
+      (name.length > 120 || name.includes("\n") || name.includes("\r"))
+    ) {
       throw new BookingPageValidationError(
-        "Logo must be a public https URL of 500 characters or fewer"
+        "Sender name must be 120 characters or fewer, on one line"
       );
+    }
+  }
+  if (patch.replyToEmail !== undefined && patch.replyToEmail !== null) {
+    const address = patch.replyToEmail.trim();
+    if (address !== "" && (address.length > 254 || !isReplyToEmail(address))) {
+      throw new BookingPageValidationError("Reply-to must be a valid email address");
+    }
+  }
+  for (const text of [patch.confirmationText, patch.reminderText]) {
+    if (text !== undefined && text !== null) {
+      if (text.trim().length > 2000) {
+        throw new BookingPageValidationError("Custom text must be 2000 characters or fewer");
+      }
+      const problem = bookingCopyError(text);
+      if (problem) throw new BookingPageValidationError(problem);
     }
   }
   if (
@@ -345,7 +422,37 @@ function patchColumns(patch: BookingPageSettingsPatch): Record<string, unknown> 
     ...(patch.logoUrl === undefined
       ? {}
       : { logo_url: patch.logoUrl?.trim() || null }),
+    ...(patch.logoUrlLight === undefined
+      ? {}
+      : { logo_url_light: patch.logoUrlLight?.trim() || null }),
+    ...(patch.logoUrlWide === undefined
+      ? {}
+      : { logo_url_wide: patch.logoUrlWide?.trim() || null }),
+    ...(patch.logoUrlWideLight === undefined
+      ? {}
+      : { logo_url_wide_light: patch.logoUrlWideLight?.trim() || null }),
     ...(patch.hidePoweredBy === undefined ? {} : { hide_powered_by: patch.hidePoweredBy }),
+    ...(patch.brandPrimaryColor === undefined
+      ? {}
+      : { brand_primary_color: patch.brandPrimaryColor?.trim() || null }),
+    ...(patch.brandTextColor === undefined
+      ? {}
+      : { brand_text_color: patch.brandTextColor?.trim() || null }),
+    ...(patch.brandBackgroundColor === undefined
+      ? {}
+      : { brand_background_color: patch.brandBackgroundColor?.trim() || null }),
+    ...(patch.senderDisplayName === undefined
+      ? {}
+      : { sender_display_name: patch.senderDisplayName?.trim() || null }),
+    ...(patch.replyToEmail === undefined
+      ? {}
+      : { reply_to_email: patch.replyToEmail?.trim() || null }),
+    ...(patch.confirmationText === undefined
+      ? {}
+      : { confirmation_text: patch.confirmationText?.trim() || null }),
+    ...(patch.reminderText === undefined
+      ? {}
+      : { reminder_text: patch.reminderText?.trim() || null }),
     ...(patch.sendConfirmationEmail === undefined
       ? {}
       : { send_confirmation_email: patch.sendConfirmationEmail }),
@@ -504,6 +611,8 @@ export async function updateBookingPageById(
 ): Promise<BookingPageRow> {
   validatePatch(patch);
   const db = client ?? (await createSupabaseServiceClient());
+  /* c8 ignore next -- v8 loses the source mapping for this await (the
+  statements around it count, and the not-found test proves it runs) */
   const existing = await getBookingPageById(pageId, businessId, db);
   if (!existing) {
     throw new BookingPageValidationError("Booking page not found");

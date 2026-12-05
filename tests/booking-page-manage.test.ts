@@ -182,6 +182,7 @@ describe("getManagedBooking", () => {
         businessName: "New Coworker",
         logoUrl: null,
         hidePoweredBy: false,
+        brandColors: { primary: null, text: null, background: null },
         timezone: "America/Phoenix",
         startIso: FUTURE,
         durationMinutes: 30,
@@ -322,6 +323,29 @@ describe("getManagedBooking", () => {
     const out = await getManagedBooking(TOKEN);
     expect(out.ok && out.view.businessName).toBe("New Coworker");
     expect(out.ok && out.view.logoUrl).toBeNull();
+  });
+
+  it("carries the stamped page colors into the manage view", async () => {
+    mockRow.mockResolvedValue(row({ booking_page_id: "page-2" }));
+    mockPageById.mockResolvedValue({
+      min_notice_minutes: 120,
+      max_daily_bookings: null,
+      enabled: true,
+      slug: "fillrate",
+      token: "ncb_" + "f".repeat(64),
+      brand_name: "Fillrate",
+      brand_primary_color: "#C6A34F",
+      brand_text_color: "#0B0B09",
+      brand_background_color: "#F3EFE6"
+    } as never);
+    const out = await getManagedBooking(TOKEN);
+    expect(out).toMatchObject({
+      ok: true,
+      view: {
+        businessName: "Fillrate",
+        brandColors: { primary: "#C6A34F", text: "#0B0B09", background: "#F3EFE6" }
+      }
+    });
   });
 
   it("uses the meeting page brand when no page was stamped", async () => {

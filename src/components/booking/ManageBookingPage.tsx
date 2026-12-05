@@ -44,6 +44,8 @@ type Props = {
   logoUrl?: string | null;
   /** Hide the "Powered by New Coworker" footer on this page. */
   hidePoweredBy?: boolean;
+  /** The page's own colors, each null when unset. Null reads as today's palette. */
+  brandColors?: { primary: string | null; text: string | null; background: string | null };
   timezone: string;
   startIso: string;
   durationMinutes: number;
@@ -62,6 +64,7 @@ export function ManageBookingPage({
   businessName,
   logoUrl,
   hidePoweredBy,
+  brandColors,
   timezone,
   startIso,
   durationMinutes,
@@ -228,8 +231,17 @@ export function ManageBookingPage({
     );
   }
 
+  const cardStyle =
+    brandColors?.background || brandColors?.text
+      ? {
+          ...(brandColors.background ? { backgroundColor: brandColors.background } : {}),
+          ...(brandColors.text ? { color: brandColors.text } : {})
+        }
+      : undefined;
+  const brandTextStyle = brandColors?.text ? { color: brandColors.text } : undefined;
+
   return (
-    <div className={card}>
+    <div className={card} style={cardStyle}>
       {logoUrl ? (
         <img
           src={logoUrl}
@@ -237,7 +249,7 @@ export function ManageBookingPage({
           className="mb-3 block max-h-16 w-auto max-w-56 object-contain"
         />
       ) : null}
-      <h1 className="text-xl font-semibold text-parchment">
+      <h1 className="text-xl font-semibold text-parchment" style={brandTextStyle}>
         {view === "moved" ? strings.movedHeading : strings.heading}
       </h1>
       <p className="mt-1 text-sm text-parchment/60">{strings.withBusiness}</p>

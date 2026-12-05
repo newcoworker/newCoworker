@@ -216,6 +216,39 @@ describe("GET /api/dashboard/booking-page", () => {
     expect(mockUpsert).not.toHaveBeenCalled();
   });
 
+  it("saves colors, sender identity, custom copy, and logo variants on PATCH", async () => {
+    const res = await PATCH(
+      new Request(`${BASE}?businessId=${BIZ}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          brandPrimaryColor: "#C6A34F",
+          brandTextColor: "#0B0B09",
+          brandBackgroundColor: "#F3EFE6",
+          senderDisplayName: "Samantha from Fillrate",
+          replyToEmail: "hello@fillrate.media",
+          confirmationText: "See you {date} at {time}.",
+          reminderText: "Reminder: {date} at {time}.",
+          logoUrlLight: "https://cdn.example.com/square-light.png",
+          logoUrlWide: "https://cdn.example.com/wide-dark.png",
+          logoUrlWideLight: "https://cdn.example.com/wide-light.png"
+        })
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(mockUpsert).toHaveBeenCalledWith(BIZ, {
+      brandPrimaryColor: "#C6A34F",
+      brandTextColor: "#0B0B09",
+      brandBackgroundColor: "#F3EFE6",
+      senderDisplayName: "Samantha from Fillrate",
+      replyToEmail: "hello@fillrate.media",
+      confirmationText: "See you {date} at {time}.",
+      reminderText: "Reminder: {date} at {time}.",
+      logoUrlLight: "https://cdn.example.com/square-light.png",
+      logoUrlWide: "https://cdn.example.com/wide-dark.png",
+      logoUrlWideLight: "https://cdn.example.com/wide-light.png"
+    });
+  });
+
   it("maps a db validation error on PATCH to a 400 (the logo rule lives in the db layer)", async () => {
     // The https-only logo rule is enforced by validatePatch in the db
     // layer (covered in booking-page-db); the route's job is mapping that

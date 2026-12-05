@@ -42,6 +42,7 @@ import {
   deleteManagedBooking
 } from "@/lib/booking-page/db";
 import type { BookingPageRow } from "@/lib/booking-page/db";
+import { pageLogoUrl, themeForBackground } from "@/lib/booking-page/branding";
 import {
   mintBookingManageToken,
   parseBookingPageRef,
@@ -206,6 +207,12 @@ export type BookingPageContext = {
   logoUrl: string | null;
   /** Hide the "Powered by New Coworker" footer on this page. */
   hidePoweredBy: boolean;
+  /** The page's own colors, each null when unset. */
+  brandColors: { primary: string | null; text: string | null; background: string | null };
+  /** "light" when the page background is light, else "dark" (today's default). */
+  logoTheme: "light" | "dark";
+  /** The wide logo for the page's theme, null when unset (falls back to square). */
+  headerLogoUrl: string | null;
   timezone: string;
   description: string | null;
   allowedDurations: number[];
@@ -311,6 +318,13 @@ export async function getBookingPageContext(
       displayName: bookingPageDisplayName(page, business.name),
       logoUrl: page.logo_url?.trim() || null,
       hidePoweredBy: page.hide_powered_by ?? false,
+      brandColors: {
+        primary: page.brand_primary_color?.trim() || null,
+        text: page.brand_text_color?.trim() || null,
+        background: page.brand_background_color?.trim() || null
+      },
+      logoTheme: themeForBackground(page.brand_background_color),
+      headerLogoUrl: pageLogoUrl(page, "wide", themeForBackground(page.brand_background_color)),
       timezone: business.timezone?.trim() || "UTC",
       description: page.description,
       allowedDurations: page.allowed_durations,
@@ -1740,6 +1754,9 @@ async function submitResolvedBooking(
       businessName: context.displayName,
       brandLogoUrl: context.logoUrl,
       hidePlatformSignature: context.hidePoweredBy,
+      customBody: context.page.confirmation_text ?? null,
+      senderDisplayName: context.page.sender_display_name ?? null,
+      replyToEmail: context.page.reply_to_email ?? null,
       businessTimeZone: context.timezone,
       startIso: start.toISOString(),
       durationMinutes,

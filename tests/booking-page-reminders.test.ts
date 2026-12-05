@@ -300,6 +300,75 @@ describe("sweepBookingReminders", () => {
     expect(String(mockSendEmail.mock.calls[0][1].subject)).toContain("Fillrate");
   });
 
+  it("honors the stamped page's own reminder lead times, not the primary's", async () => {
+    // The booking is 20 hours out. The primary page wants email at 24h
+    // (due) and SMS at 2h (not due); the stamped page wants email at 1h
+    // (not due) and SMS at 24h (due). Only the stamped page's windows may
+    // fire, so this pass texts and does not email.
+    mockPageById.mockResolvedValue({
+      reminders_enabled: true,
+      reminder_email_hours: 1,
+      reminder_sms_hours: 24,
+      brand_name: "Fillrate"
+    } as never);
+    const { client } = db([booking({ booking_page_id: "page-2" })]);
+    const out = await sweepBookingReminders(SITE, client, NOW);
+    expect(out).toMatchObject({ emailsSent: 0, textsSent: 1 });
+    expect(mockSendEmail).not.toHaveBeenCalled();
+    expect(mockSendSms).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads the stamped page once for two bookings on it in the same pass", async () => {
+    mockPageById.mockResolvedValue({
+      reminders_enabled: true,
+      reminder_email_hours: 24,
+      reminder_sms_hours: 24,
+      brand_name: "Fillrate"
+    } as never);
+    const { client } = db([
+      booking({ id: "bk-1", booking_page_id: "page-2" }),
+      booking({ id: "bk-2", booking_page_id: "page-2" })
+    ]);
+    const out = await sweepBookingReminders(SITE, client, NOW);
+    expect(out).toMatchObject({ emailsSent: 2, textsSent: 2 });
+    expect(mockPageById).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends the stamped page reminder under its sender with its custom copy", async () => {
+    mockPageById.mockResolvedValue({
+      reminders_enabled: true,
+      reminder_email_hours: 24,
+      reminder_sms_hours: 2,
+      brand_name: "Fillrate",
+      sender_display_name: "Samantha from Fillrate",
+      reply_to_email: "hello@fillrate.media",
+      reminder_text: "Quick one, {relativeTime}: {date} at {time}. Move it: {rescheduleLink}"
+    } as never);
+    const { client } = db([
+      booking({
+        booking_page_id: "page-2",
+        start_at: new Date(NOW + 90 * 60_000).toISOString(),
+        reminders_sent: {}
+      })
+    ]);
+    const out = await sweepBookingReminders(SITE, client, NOW);
+    expect(out).toMatchObject({ emailsSent: 1, textsSent: 1 });
+    expect(mockSendEmail).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({
+        fromDisplayName: "Samantha from Fillrate",
+        replyTo: "hello@fillrate.media"
+      })
+    );
+    const emailBody = String(mockSendEmail.mock.calls[0][1].bodyText);
+    expect(emailBody).toContain("Quick one,");
+    expect(emailBody).not.toContain("{");
+    const smsBody = String(mockSendSms.mock.calls[0][2]);
+    expect(smsBody).toContain("Quick one,");
+    expect(smsBody).toContain("/book/manage/");
+    expect(smsBody).not.toContain("{");
+  });
+
   it("falls back to English when the language read fails or the booking has no phone", async () => {
     mockLanguage.mockRejectedValue(new Error("db down"));
     await sweepBookingReminders(SITE, db([booking()]).client, NOW);

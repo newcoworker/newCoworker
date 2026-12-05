@@ -69,6 +69,16 @@ const patchSchema = z.object({
   brandName: z.string().max(80).nullable().optional(),
   logoUrl: z.string().max(500).nullable().optional(),
   hidePoweredBy: z.boolean().optional(),
+  brandPrimaryColor: z.string().max(7).nullable().optional(),
+  brandTextColor: z.string().max(7).nullable().optional(),
+  brandBackgroundColor: z.string().max(7).nullable().optional(),
+  senderDisplayName: z.string().max(120).nullable().optional(),
+  replyToEmail: z.string().max(254).nullable().optional(),
+  confirmationText: z.string().max(2000).nullable().optional(),
+  reminderText: z.string().max(2000).nullable().optional(),
+  logoUrlLight: z.string().max(500).nullable().optional(),
+  logoUrlWide: z.string().max(500).nullable().optional(),
+  logoUrlWideLight: z.string().max(500).nullable().optional(),
   /** When set, the patch targets that page (the second brand page), not the primary. */
   pageId: z.string().uuid().optional()
 });

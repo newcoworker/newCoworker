@@ -1,0 +1,220 @@
+/**
+ * Per-page branding, pure helpers: logo variants by shape and theme,
+ * brand colors, document metadata, and the owner-written confirmation /
+ * reminder copy with its placeholders.
+ *
+ * Everything here takes the page's own values. A page with nothing set
+ * reads exactly as today: the base logo, the dark theme, the platform
+ * palette, the hardcoded copy.
+ */
+
+import type { BookingPageRow } from "@/lib/booking-page/db";
+
+/** #RRGGBB, either case. */
+const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+
+export function isBrandHexColor(value: string | null | undefined): boolean {
+  return value !== null && value !== undefined && HEX_COLOR_RE.test(value.trim());
+}
+
+/**
+ * Which logo variant a surface needs: "light" when the page background is
+ * a light color, else "dark" (today's page is dark, so an unset background
+ * reads dark). Luminance, not a name list: any owner color decides for
+ * itself.
+ */
+export function themeForBackground(hex: string | null | undefined): "light" | "dark" {
+  if (!hex) return "dark";
+  const match = /^#([0-9A-Fa-f]{6})$/.exec(hex.trim());
+  if (!match) return "dark";
+  const n = parseInt(match[1], 16);
+  const r = (n >> 16) & 0xff;
+  const g = (n >> 8) & 0xff;
+  const b = n & 0xff;
+  // Relative luminance, 0-1. Cream #F3EFE6 is ~0.87, ink #0B0B09 ~0.03,
+  // gold #C6A34F ~0.62: the 0.5 cut keeps gold on the light side.
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return luminance > 0.5 ? "light" : "dark";
+}
+
+type LogoFields = Pick<
+  BookingPageRow,
+  "logo_url" | "logo_url_light" | "logo_url_wide" | "logo_url_wide_light"
+>;
+
+function cleanLogo(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : null;
+}
+
+/**
+ * One logo URL for a shape on a theme. `logo_url` is the square logo for
+ * a dark background (the original column). Variants cascade toward it so
+ * a page that only ever set one logo keeps working everywhere:
+ * wide+light falls back to square+light, then wide+dark, then the base.
+ */
+export function pageLogoUrl(
+  page: LogoFields,
+  shape: "square" | "wide",
+  theme: "light" | "dark"
+): string | null {
+  const base = cleanLogo(page.logo_url);
+  if (shape === "square") {
+    return theme === "light" ? (cleanLogo(page.logo_url_light) ?? base) : base;
+  }
+  if (theme === "light") {
+    return (
+      cleanLogo(page.logo_url_wide_light) ??
+      cleanLogo(page.logo_url_light) ??
+      cleanLogo(page.logo_url_wide) ??
+      base
+    );
+  }
+  return cleanLogo(page.logo_url_wide) ?? base;
+}
+
+/** Document title and description for a public page, branded per page. */
+export function bookingPageMeta(
+  displayName: string,
+  meetingName?: string | null
+): { title: string; description: string } {
+  const what = meetingName?.trim() ? meetingName.trim() : "a call";
+  return {
+    title: `Book ${what} | ${displayName}`,
+    description: `Book ${what} with ${displayName}`
+  };
+}
+
+/** The placeholders owner-written copy may use. */
+export const BOOKING_COPY_PLACEHOLDERS = [
+  "date",
+  "time",
+  "timezone",
+  "relativeTime",
+  "meetingLink",
+  "rescheduleLink"
+] as const;
+
+export type BookingCopyVars = {
+  date: string;
+  time: string;
+  timezone: string;
+  relativeTime: string;
+  meetingLink: string;
+  rescheduleLink: string;
+};
+
+/**
+ * The problem with owner-written copy, or null when it is usable. Blank
+ * reads as usable (blank means "use the hardcoded copy", not an error).
+ * Unknown placeholders and unbalanced braces are refused so a typo can
+ * never reach a visitor as literal `{dat}`.
+ */
+export function bookingCopyError(template: string | null | undefined): string | null {
+  if (!template || !template.trim()) return null;
+  const used = [...template.matchAll(/\{([^{}]*)\}/g)].map((m) => m[1]);
+  for (const name of used) {
+    if (!(BOOKING_COPY_PLACEHOLDERS as readonly string[]).includes(name)) {
+      return (
+        `Unknown placeholder {${name}}: use one of ` +
+        BOOKING_COPY_PLACEHOLDERS.map((p) => `{${p}}`).join(", ")
+      );
+    }
+  }
+  // Whatever braces are left after the valid placeholders came out are
+  // a typo: a missing close, a stray close, or a doubled brace.
+  const stripped = template.replace(/\{[^{}]*\}/g, "");
+  if (stripped.includes("{") || stripped.includes("}")) {
+    return "Custom text has an unbalanced brace: every {placeholder} needs its closing }";
+  }
+  return null;
+}
+
+/** Fill the placeholders. Assumes the template passed validation. */
+export function renderBookingCopy(template: string, vars: BookingCopyVars): string {
+  let out = template;
+  for (const name of BOOKING_COPY_PLACEHOLDERS) {
+    out = out.split(`{${name}}`).join(vars[name]);
+  }
+  return out;
+}
+
+/** Calendar day of an instant in a zone, as [year, month, day]. */
+function dayParts(iso: string, timeZone: string): [number, number, number] | null {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "numeric",
+      day: "numeric"
+    }).formatToParts(new Date(iso));
+    const get = (type: string) => Number(parts.find((p) => p.type === type)?.value);
+    return [get("year"), get("month"), get("day")];
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * "today", "tomorrow", "in N days", "in N weeks": the relative time a
+ * visitor reads at a glance. Days are counted on the business calendar,
+ * not UTC, so a 9 AM Phoenix booking never reads as tomorrow at midnight.
+ */
+export function relativeDayLabel(startIso: string, timeZone: string, nowMs: number): string {
+  const start = dayParts(startIso, timeZone);
+  const now = dayParts(new Date(nowMs).toISOString(), timeZone);
+  if (!start || !now) return "";
+  const days =
+    Math.round(
+      (Date.UTC(start[0], start[1] - 1, start[2]) - Date.UTC(now[0], now[1] - 1, now[2])) /
+        (24 * 60 * 60 * 1000)
+    );
+  if (days <= 0) return "today";
+  if (days === 1) return "tomorrow";
+  if (days < 7) return `in ${days} days`;
+  const weeks = Math.floor(days / 7);
+  return weeks === 1 ? "in 1 week" : `in ${weeks} weeks`;
+}
+
+/** "Monday, July 27, 2026" in the business zone, for the {date} placeholder. */
+export function bookingDateLabel(
+  startIso: string,
+  timeZone: string,
+  locale: "en" | "es"
+): string {
+  try {
+    return new Intl.DateTimeFormat(locale === "es" ? "es-US" : "en-US", {
+      timeZone,
+      weekday: "long",
+      month: "long",
+      day: "numeric",
+      year: "numeric"
+    }).format(new Date(startIso));
+  } catch {
+    return startIso;
+  }
+}
+
+/** "9:00 AM MST" in the business zone, for the {time} placeholder. */
+export function bookingClockLabel(
+  startIso: string,
+  timeZone: string,
+  locale: "en" | "es"
+): string {
+  try {
+    return new Intl.DateTimeFormat(locale === "es" ? "es-US" : "en-US", {
+      timeZone,
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short"
+    }).format(new Date(startIso));
+  } catch {
+    return startIso;
+  }
+}
+
+/** "hello@fillrate.media" shape: one @, a dot in the domain, no spaces. */
+export function isReplyToEmail(value: string | null | undefined): boolean {
+  if (!value) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
+}

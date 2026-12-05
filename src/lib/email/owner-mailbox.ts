@@ -77,6 +77,19 @@ export type OwnerMailboxSendArgs = {
    * other send, which keeps their MIME unchanged.
    */
   outboundMessageId?: string | null;
+  /**
+   * Display name shown on the From line, e.g. "Samantha from Fillrate".
+   * The address stays the connected mailbox (or the sendAs alias): only
+   * the name changes, so a page can sign its mail without a new mailbox.
+   */
+  fromDisplayName?: string | null;
+  /**
+   * Where replies go, e.g. hello@fillrate.media. Without it replies go to
+   * the From address, as today. Independent of sendAs: a page can answer
+   * from its own inbox while the mail still leaves from the tenant's
+   * connected mailbox.
+   */
+  replyTo?: string | null;
 };
 
 export type OwnerMailboxSendResult =
@@ -112,18 +125,55 @@ function sendAsAddress(args: OwnerMailboxSendArgs): string | null {
   return address ? address : null;
 }
 
-function encodeRfc2822(args: OwnerMailboxSendArgs): string {
+/** The display name, trimmed, or null when blank. One line only. */
+function displayName(args: OwnerMailboxSendArgs): string | null {
+  const name = args.fromDisplayName?.trim();
+  return name ? name : null;
+}
+
+/** The reply-to address, trimmed, or null when blank. */
+function replyToAddress(args: OwnerMailboxSendArgs): string | null {
+  const address = args.replyTo?.trim();
+  return address ? address : null;
+}
+
+/**
+ * Quote a display name for a From header. Quotes are stripped, not
+ * escaped: a name with a quote in it is an owner typo, and an escaped
+ * quote inside a quoted string is how header injection starts.
+ */
+function quotedName(name: string): string {
+  return `"${name.replace(/"/g, "")}"`;
+}
+
+function encodeRfc2822(args: OwnerMailboxSendArgs, fromEmail: string | null): string {
   const allTo = [args.toEmail, ...(args.additionalToEmails ?? [])];
   const lines: string[] = [];
   const sendAs = sendAsAddress(args);
+  const name = displayName(args);
+  const replyTo = replyToAddress(args);
   if (sendAs) {
     // Gmail sends as whichever verified alias the From header names, and
-    // stamps its default identity when the header is absent. The bare address
-    // rather than "Name <address>": Gmail applies the alias's own configured
-    // display name, so the owner's Gmail settings stay the one place that
-    // name is decided. Reply-To carries the same address so a client that
-    // ignores From for replies still answers the alias.
-    lines.push(`From: ${sendAs}`, `Reply-To: ${sendAs}`);
+    // stamps its default identity when the header is absent. With no
+    // display name the bare address: Gmail applies the alias's own
+    // configured display name, so the owner's Gmail settings stay the one
+    // place that name is decided. With a display name it rides the From
+    // line instead. Reply-To carries the reply-to address when one is set,
+    // else the alias, so a client that ignores From for replies still
+    // answers the right inbox.
+    const from = name ? `${quotedName(name)} <${sendAs}>` : sendAs;
+    lines.push(`From: ${from}`, `Reply-To: ${replyTo ?? sendAs}`);
+  } else if (name || replyTo) {
+    // No send-as alias: the mail still leaves from the connected mailbox,
+    // but the From line can carry the page's display name and replies can
+    // go to the page's inbox. The address in From is the connection's own;
+    // only the name and Reply-To change. With neither set this block is
+    // skipped entirely, so every existing sender keeps its exact MIME.
+    if (fromEmail) {
+      lines.push(`From: ${name ? `${quotedName(name)} <${fromEmail}>` : fromEmail}`);
+    }
+    if (replyTo) lines.push(`Reply-To: ${replyTo}`);
+    else if (fromEmail) lines.push(`Reply-To: ${fromEmail}`);
   }
   lines.push(`To: ${allTo.join(", ")}`);
   // Gmail's send API honors Cc and Bcc headers in the raw MIME and strips the
@@ -178,16 +228,29 @@ function toGraphRecipients(addresses: string[]) {
 }
 
 /**
- * Graph's half of the send-as override: `from` is the address the message is
+ * Graph's half of the sender override: `from` is the address the message is
  * sent as (Exchange enforces Send As permission on it), `replyTo` where answers
- * go. Empty when there is no override, so an untouched payload stays
- * byte-identical to before the option existed.
+ * go, and a display name rides on From. Without a send-as alias the address
+ * is the connection's own, so a page display name and reply-to can still be
+ * carried without changing the sending mailbox. Empty when there is no
+ * override at all, so an untouched payload stays byte-identical to before
+ * the option existed.
  */
-function graphSenderOverride(sendAs: string | null) {
-  if (!sendAs) return {};
+function graphSenderOverride(args: OwnerMailboxSendArgs, fromEmail: string | null) {
+  const sendAs = sendAsAddress(args);
+  const name = displayName(args);
+  const replyTo = replyToAddress(args);
+  if (!sendAs && !name && !replyTo) return {};
+  const fromAddress = sendAs ?? fromEmail;
   return {
-    from: { emailAddress: { address: sendAs } },
-    replyTo: toGraphRecipients([sendAs])
+    ...(fromAddress
+      ? { from: { emailAddress: { address: fromAddress, ...(name ? { name } : {}) } } }
+      : {}),
+    ...(replyTo
+      ? { replyTo: toGraphRecipients([replyTo]) }
+      : sendAs
+        ? { replyTo: toGraphRecipients([sendAs]) }
+        : {})
   };
 }
 
@@ -238,7 +301,7 @@ export async function sendFromMailboxConnection(
   const fromEmail = sendAs ?? connectionEmail(row.metadata);
 
   if (conn.provider === "google") {
-    const raw = encodeRfc2822(args);
+    const raw = encodeRfc2822(args, connectionEmail(row.metadata));
     const threadId = args.thread?.threadId?.trim();
     const res = await workspaceProxyForBusiness(
       businessId,
@@ -289,7 +352,7 @@ export async function sendFromMailboxConnection(
               ? { toRecipients: toGraphRecipients([args.toEmail, ...extraTo]) }
               : {}),
             ...(html ? { body: { contentType: "HTML", content: html } } : {}),
-            ...graphSenderOverride(sendAs)
+            ...graphSenderOverride(args, fromEmail)
           };
           return {
             comment: html ? "" : args.bodyText,
@@ -323,7 +386,7 @@ export async function sendFromMailboxConnection(
           ...(args.bccEmails && args.bccEmails.length > 0
             ? { bccRecipients: toGraphRecipients(args.bccEmails) }
             : {}),
-          ...graphSenderOverride(sendAs)
+          ...graphSenderOverride(args, fromEmail)
         },
         saveToSentItems: true
       }

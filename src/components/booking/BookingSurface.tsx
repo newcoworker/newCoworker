@@ -46,8 +46,9 @@ export async function BookingSurface({
     <PublicBookingPage
       token={token}
       businessName={context.displayName}
-      logoUrl={context.logoUrl}
+      logoUrl={context.headerLogoUrl}
       hidePoweredBy={context.hidePoweredBy}
+      brandColors={context.brandColors}
       description={effective.description}
       // A meeting type owns its length, so the picker collapses to it.
       allowedDurations={meetingType ? [meetingType.duration_minutes] : context.allowedDurations}
