@@ -6336,32 +6336,93 @@ serve(async (req: Request) => {
         // already be the pending job, or it may still be the done
         // claim a same-event redelivery left behind: move that row
         // back to pending for this event id only, so not_a_stop never
-        // leaves a done row behind.
+        // leaves a done row behind. The revert result is read: a
+        // failed update leaves the claim done+suppress_reply and the
+        // text is silently dropped, so a failure returns 500 and
+        // Telnyx redelivers.
         if (stopClaimJobId) {
-          await supabase
+          // We inserted the claim ourselves, so this row must exist as
+          // done: zero rows reverted is a failure here, not a no-op.
+          const { data: revertedClaim, error: revertClaimErr } = await supabase
             .from("sms_inbound_jobs")
             .update({ status: "pending" })
-            .eq("id", stopClaimJobId);
+            .eq("id", stopClaimJobId)
+            .select("id");
+          if (revertClaimErr || !revertedClaim || revertedClaim.length === 0) {
+            console.error("explicit stop claim revert", revertClaimErr ?? "no row reverted");
+            return new Response(
+              JSON.stringify({ ok: false, error: "explicit_stop_claim_revert_failed" }),
+              { status: 500, headers: { "Content-Type": "application/json" } }
+            );
+          }
         } else if (stopClaimExists) {
-          await supabase
-            .from("sms_inbound_jobs")
-            .update({ status: "pending" })
+          // Narrow the revert to the claim row only. The row for this
+          // event may be a job the worker already finished, or a real
+          // stop whose opt-out was stored before a 503: reopening
+          // either would reprocess a finished text or undo a stored
+          // stop. Only a row that is still the untouched claim (done,
+          // suppress_reply, and never claimed by the worker, so
+          // processing never started) and has no opt-out recorded for
+          // this contact is reverted.
+          const { data: optOut, error: optOutErr } = await supabase
+            .from("sms_opt_outs")
+            .select("sender_e164")
             .eq("business_id", businessId)
-            .eq("telnyx_event_id", eventId)
-            .eq("status", "done");
+            .eq("sender_e164", from)
+            .maybeSingle();
+          if (optOutErr) {
+            console.error("explicit stop opt-out lookup", optOutErr);
+            return new Response(
+              JSON.stringify({ ok: false, error: "explicit_stop_opt_out_lookup_failed" }),
+              { status: 500, headers: { "Content-Type": "application/json" } }
+            );
+          }
+          if (!optOut) {
+            const { data: revertedClaim, error: revertClaimErr } = await supabase
+              .from("sms_inbound_jobs")
+              .update({ status: "pending" })
+              .eq("business_id", businessId)
+              .eq("telnyx_event_id", eventId)
+              .eq("status", "done")
+              .eq("suppress_reply", true)
+              .is("processing_started_at", null)
+              .select("id");
+            if (revertClaimErr) {
+              console.error("explicit stop claim revert", revertClaimErr);
+              return new Response(
+                JSON.stringify({ ok: false, error: "explicit_stop_claim_revert_failed" }),
+                { status: 500, headers: { "Content-Type": "application/json" } }
+              );
+            }
+            // Zero rows reverted means the row was already pending, or
+            // was a finished job: the normal pending insert below
+            // either reuses the pending row (23505) or correctly drops
+            // a duplicate of an already-processed text. No 500 here.
+          }
         }
       } else {
         // A row for this event already existed as pending: mark it done
         // and suppressed, so the worker cannot send a second
         // confirmation. When the claim insert succeeded, the claim row
-        // already is the done row and there is nothing to insert.
+        // already is the done row and there is nothing to insert. The
+        // update result is read: on failure the row stays pending and
+        // the worker would process a text from someone who just opted
+        // out, so a failure returns 500 before the opt-out is written.
+        // Zero rows is fine (the claim is already done).
         if (stopClaimExists) {
-          await supabase
+          const { error: doneJobErr } = await supabase
             .from("sms_inbound_jobs")
             .update({ status: "done", suppress_reply: true })
             .eq("business_id", businessId)
             .eq("telnyx_event_id", eventId)
             .eq("status", "pending");
+          if (doneJobErr) {
+            console.error("explicit stop job done", doneJobErr);
+            return new Response(
+              JSON.stringify({ ok: false, error: "explicit_stop_job_done_failed" }),
+              { status: 500, headers: { "Content-Type": "application/json" } }
+            );
+          }
         }
         const persisted = await persistExplicitStop(stopText, decidedDnc);
         if (persisted instanceof Response) return persisted;
