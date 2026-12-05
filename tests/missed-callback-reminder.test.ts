@@ -55,6 +55,9 @@ type DbResult = { data: unknown; error: { message: string } | null };
  */
 function fakeClient(results: DbResult[]) {
   let i = 0;
+  // Every .or() filter string the code passes, in order, so a test can
+  // assert the exact filter the sweep sends to PostgREST.
+  const orCalls: string[] = [];
   const next = (): DbResult =>
     results[i++] ?? { data: null, error: { message: "unscripted query" } };
   const builder = (): Record<string, unknown> => {
@@ -71,7 +74,10 @@ function fakeClient(results: DbResult[]) {
     b.ilike = self;
     b.not = self;
     b.in = self;
-    b.or = self;
+    b.or = (arg: unknown) => {
+      orCalls.push(String(arg));
+      return b;
+    };
     b.update = self;
     b.maybeSingle = () => Promise.resolve(next());
     b.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
@@ -80,7 +86,8 @@ function fakeClient(results: DbResult[]) {
   };
   return {
     from: () => builder(),
-    consumed: () => i
+    consumed: () => i,
+    orCalls
   };
 }
 
@@ -590,5 +597,64 @@ describe("sweepMissedCallbacks", () => {
       resolveWindowHours(undefined)
     );
     expect(end).toBe(Date.parse("2026-12-04T12:00:00.000Z"));
+  });
+
+  it("quotes the timestamp in the to-do scan filter so the PostgREST .or() parses (9vts)", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const db = fakeClient([
+      ok([business()]),
+      ok([todo()]),
+      ok(contact()),
+      ok([]),
+      ok([{ id: "todo-1" }])
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 1, callsFound: 0, skipped: 0 });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(db.orCalls).toHaveLength(1);
+    // The ISO value carries . and : which break the filter grammar
+    // unquoted, so it must be double-quoted. The scan is also bounded
+    // to recent promises (9to4): a due_at within the last window, or,
+    // for rows with no due time, a created_at recent enough that the
+    // fallback window ended within the last window.
+    expect(db.orCalls[0]).toBe(
+      'and(due_at.lte."2026-12-04T12:00:00.000Z",due_at.gte."2026-12-03T12:00:00.000Z"),' +
+        'and(due_at.is.null,created_at.gte."2026-12-02T12:00:00.000Z")'
+    );
+  });
+
+  it("does not page for a promise that went overdue more than a window ago (9to4)", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const stale = todo({
+      due_at: "2026-11-01T16:00:00.000Z",
+      created_at: "2026-10-31T18:18:00.000Z"
+    });
+    const db = fakeClient([
+      ok([business()]),
+      ok([stale]),
+      ok(contact()),
+      ok([]),
+      ok([{ id: "todo-1" }])
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 0, skipped: 1 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(2);
+  });
+
+  it("does not page for a dateless promise whose fallback window ended more than a window ago (9to4)", async () => {
+    const dispatch = vi.fn(async () => undefined);
+    const stale = todo({ due_at: null, created_at: "2026-10-01T12:00:00.000Z" });
+    const db = fakeClient([
+      ok([business()]),
+      ok([stale]),
+      ok(contact()),
+      ok([]),
+      ok([{ id: "todo-1" }])
+    ]);
+    const result = await sweepMissedCallbacks({ client: db as never, nowMs: NOW, dispatch });
+    expect(result).toEqual({ scanned: 1, remindersSent: 0, callsFound: 0, skipped: 1 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(db.consumed()).toBe(2);
   });
 });
