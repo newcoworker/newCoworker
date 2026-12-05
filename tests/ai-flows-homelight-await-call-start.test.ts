@@ -26,7 +26,7 @@ function flowFixture(extra: Record<string, unknown> = {}): Record<string, unknow
       {
         id: WAIT_STEP_ID,
         type: "wait_for_call",
-        fromE164: "+14159851909",
+        fromE164: "+14155550107",
         withinMinutes: 30,
         timeoutMinutes: 45,
         saveAs: "hl_call_outcome",
@@ -79,7 +79,7 @@ describe("homelight-await-call-start: patchDefinition", () => {
                 {
                   id: WAIT_STEP_ID,
                   type: "wait_for_call",
-                  fromE164: "+14159851909",
+                  fromE164: "+14155550107",
                   saveAs: "hl_call_outcome"
                 }
               ]
