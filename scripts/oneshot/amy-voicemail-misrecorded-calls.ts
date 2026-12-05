@@ -68,7 +68,7 @@ const SCRIPT = "amy-voicemail-misrecorded-calls.ts";
 const BUSINESS_ID = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 
 /** Where the owner alert goes: Amy's mobile, the same number the flows notify. */
-const OWNER_E164 = "+16026951142";
+const OWNER_E164 = "+16025550122";
 
 /**
  * The affected calls, by transcript id. Named rather than discovered: the
