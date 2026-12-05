@@ -244,6 +244,76 @@ describe("decideInboundIntent", () => {
     expect(alert).not.toContain("asked not to be contacted");
   });
 
+  it("needs review on an unparseable classifier reply on a human-preference text", () => {
+    // An unparseable model reply comes back ok:true with intent other and
+    // confidence 0. The human-preference check must apply here too, not
+    // only when classified.ok is false.
+    const decided = decideInboundIntent({
+      text: DANIEL_TEXT,
+      explicitStop: true,
+      classified: { ok: true, decision: { intent: "other", confidence: 0, quote: null } }
+    });
+    expect(decided).toEqual({
+      action: "needs_review",
+      confidence: 0,
+      quote: clipInboundQuote(DANIEL_TEXT),
+      source: "fallback"
+    });
+  });
+
+  it("needs review on a low-confidence wants_human verdict on a human-preference text", () => {
+    const decided = decideInboundIntent({
+      text: DANIEL_TEXT,
+      explicitStop: true,
+      classified: {
+        ok: true,
+        decision: {
+          intent: "wants_human",
+          confidence: 0.5,
+          quote: "Call me as a real person"
+        }
+      }
+    });
+    expect(decided.action).toBe("needs_review");
+    expect(decided.source).toBe("fallback");
+  });
+
+  it("needs review on a low-confidence not_now verdict on a human-preference text", () => {
+    const decided = decideInboundIntent({
+      text: DANIEL_TEXT,
+      explicitStop: true,
+      classified: {
+        ok: true,
+        decision: { intent: "not_now", confidence: 0.5, quote: "call me later" }
+      }
+    });
+    expect(decided.action).toBe("needs_review");
+    expect(decided.source).toBe("fallback");
+  });
+
+  it("still opts out on an unsure verdict when the text mentions no human", () => {
+    const decided = decideInboundIntent({
+      text: "stop texting me",
+      explicitStop: true,
+      classified: { ok: true, decision: { intent: "other", confidence: 0, quote: null } }
+    });
+    expect(decided.action).toBe("opt_out");
+    expect(decided.source).toBe("fallback");
+  });
+
+  it("still opts out when the classifier says opt_out even on a human-preference text", () => {
+    const decided = decideInboundIntent({
+      text: DANIEL_TEXT,
+      explicitStop: true,
+      classified: {
+        ok: true,
+        decision: { intent: "opt_out", confidence: 0.9, quote: "don't call me at all" }
+      }
+    });
+    expect(decided.action).toBe("opt_out");
+    expect(decided.source).toBe("classifier");
+  });
+
   it("opts out via the fast path even when the classifier fails (Stop.)", () => {
     const decided = decideInboundIntent({
       text: "Stop.",

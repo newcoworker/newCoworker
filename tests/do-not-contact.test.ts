@@ -1545,4 +1545,64 @@ describe("lockstep and wiring", () => {
     // Bare STOP keeps the carrier confirmation. Natural-language stops do not.
     expect(inbound).toContain('edgeMessage("SMS_STOP_REPLY"');
   });
+
+  it("decides not_a_stop before writing the carrier opt-out, and every caller falls through", () => {
+    const inbound = readFileSync(
+      join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
+      "utf8"
+    );
+    // The DNC decision (which can return not_a_stop) is made before the
+    // carrier opt-out is written, so a text that is not a stop writes nothing.
+    const helper = inbound.slice(
+      inbound.indexOf("async function persistExplicitStop"),
+      inbound.indexOf("Deterministic explicit-stop precedence")
+    );
+    const decideAt = helper.indexOf("decideExplicitStopDnc");
+    const optAt = helper.indexOf("sms_set_opt_out");
+    expect(decideAt).toBeGreaterThan(-1);
+    expect(optAt).toBeGreaterThan(-1);
+    expect(decideAt).toBeLessThan(optAt);
+    // The decide helper settles the review route before anything is written.
+    const decideHelper = inbound.slice(
+      inbound.indexOf("async function decideExplicitStopDnc"),
+      inbound.indexOf("async function persistExplicitStop")
+    );
+    expect(decideHelper).toContain("ensureStopIsDoNotContact");
+
+    // Safe Mode: a not_a_stop verdict after persist falls through to the
+    // flow enqueue instead of sending the stop confirmation.
+    const safe = inbound.slice(
+      inbound.indexOf("A natural-language stop still has to be stored"),
+      inbound.indexOf("Deterministic explicit-stop precedence")
+    );
+    const safeCheck = safe.indexOf('persisted.dnc === "not_a_stop"');
+    const safeReply = safe.indexOf("SMS_NATURAL_STOP_REPLY");
+    expect(safeCheck).toBeGreaterThan(-1);
+    expect(safeReply).toBeGreaterThan(safeCheck);
+
+    // Normal path: the decision is made before the done row exists, and a
+    // not_a_stop verdict falls through to the normal pending insert.
+    const normal = inbound.slice(
+      inbound.indexOf("Deterministic explicit-stop precedence"),
+      inbound.indexOf("Safe Mode could not forward")
+    );
+    const normalDecide = normal.indexOf("decideExplicitStopDnc");
+    const normalNotAStop = normal.indexOf('=== "not_a_stop"');
+    const normalDone = normal.indexOf('status: "done"');
+    expect(normalDecide).toBeGreaterThan(-1);
+    expect(normalNotAStop).toBeGreaterThan(-1);
+    expect(normalDone).toBeGreaterThan(-1);
+    expect(normalNotAStop).toBeLessThan(normalDone);
+
+    // Safe Mode deferred: a not_a_stop verdict after persist falls through
+    // to the normal pending insert instead of storing the stop.
+    const deferred = inbound.slice(
+      inbound.indexOf("Safe Mode could not forward"),
+      inbound.indexOf("Persist the inbound job BEFORE")
+    );
+    const deferredCheck = deferred.indexOf('persisted.dnc === "not_a_stop"');
+    const deferredReply = deferred.indexOf("SMS_NATURAL_STOP_REPLY");
+    expect(deferredCheck).toBeGreaterThan(-1);
+    expect(deferredReply).toBeGreaterThan(deferredCheck);
+  });
 });
