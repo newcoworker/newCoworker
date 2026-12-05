@@ -28,23 +28,38 @@ main=$(dirname "$common")
 # through symlinks. By default, check out the pinned commit only
 # (plain `git submodule update --init`): it never moves the gitlink, so
 # the public checkout stays clean, and it never discards unpushed
-# submodule commits. Quiet, non-interactive (GIT_TERMINAL_PROMPT=0 so a
+# submodule commits. Before updating, the hook refuses to move HEAD when
+# it holds commits that are not on any remote branch: a detached HEAD is
+# the normal .nc-private checkout, so unpushed work there is easy to
+# abandon by accident. Quiet, non-interactive (GIT_TERMINAL_PROMPT=0 so a
 # missing login cannot stall the session on /dev/tty), and never fails
 # the session when the private repo is unreachable (CI checkouts have no
 # private access; the symlinks just dangle there).
 #
 # To pull the latest private main instead, set NC_PRIVATE_PULL=1. That
-# enters the submodule, checks out its main branch, and pulls --ff-only,
-# but only when the submodule has no unpushed commits and no uncommitted
-# changes (either one skips the pull with a warning, so unpushed work is
-# never discarded). A successful pull moves the submodule HEAD, so the
-# public checkout's gitlink records the new pointer: record it with
-# `git add .nc-private` (and commit it in a pointer-bump PR), or restore
-# the pinned checkout with `git submodule update --init .nc-private`.
-# The pull is opt-in precisely so a routine session start never leaves a
-# dirty gitlink behind.
+# enters the submodule and fast-forwards its main branch to origin/main,
+# but only when the submodule has no unpushed commits, no uncommitted
+# changes, and no HEAD commits that are not on any remote branch (any of
+# those skips the pull with a warning, so unpushed work is never
+# discarded). The fast-forward is checked before HEAD moves, so a failed
+# pull never leaves the submodule off the pinned commit. A successful pull
+# moves the submodule HEAD, so the public checkout's gitlink records the
+# new pointer: record it with `git add .nc-private` (and commit it in a
+# pointer-bump PR), or restore the pinned checkout with
+# `git submodule update --init .nc-private`. The pull is opt-in precisely
+# so a routine session start never leaves a dirty gitlink behind.
 if [ -f "$root/.gitmodules" ]; then
-  if [ "${NC_PRIVATE_PULL:-}" = "1" ]; then
+  # Never move the submodule HEAD when it holds commits that are not on
+  # any remote branch. A detached HEAD is the normal .nc-private checkout,
+  # so unpushed work there is easy to abandon by accident: the default
+  # `git submodule update --init` would move HEAD back to the pinned
+  # commit, and the pull path's `git checkout main` would abandon anything
+  # that existed only on HEAD. Warn and skip the sync instead; the session
+  # must never fail because of this, so the message is a warning and the
+  # script carries on.
+  if [ -d "$root/.nc-private" ] && [ -n "$(git -C "$root/.nc-private" rev-list HEAD --not --remotes 2>/dev/null)" ]; then
+    echo "Private repo: .nc-private HEAD has commits not on any remote branch. Leaving the submodule alone; push them or move them onto a branch first."
+  elif [ "${NC_PRIVATE_PULL:-}" = "1" ]; then
     (
       cd "$root/.nc-private" 2>/dev/null || exit 0
       if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
@@ -59,15 +74,21 @@ if [ -f "$root/.gitmodules" ]; then
         echo "Private repo: .nc-private main has unpushed commits. Skipping the pull; push them first."
         exit 0
       fi
-      if ! git checkout -q main 2>/dev/null; then
-        echo "Private repo: cannot checkout main. Leaving the pinned checkout."
+      # Fast-forward without moving HEAD until the move is known to
+      # succeed: verify local main is an ancestor of origin/main, then
+      # jump straight to origin/main. The old code checked out local main
+      # first, which rewound the submodule off the pinned commit and
+      # dirtied the public gitlink even when the pull then failed.
+      # (No local main yet is fine: checkout -B creates it.)
+      if git show-ref --verify -q refs/heads/main && ! git merge-base --is-ancestor main origin/main 2>/dev/null; then
+        echo "Private repo: .nc-private main has diverged from origin/main. Leaving the submodule as-is."
         exit 0
       fi
-      if GIT_TERMINAL_PROMPT=0 git pull --ff-only -q origin main 2>/dev/null; then
-        echo "Private repo: pulled latest main into .nc-private. The public gitlink moved; record it with git add .nc-private, or restore the pinned checkout with git submodule update --init .nc-private."
-      else
-        echo "Private repo: pull failed (not fast-forward or unreachable). Leaving the submodule as-is."
+      if ! git checkout -q -B main origin/main 2>/dev/null; then
+        echo "Private repo: cannot move main to origin/main. Leaving the submodule as-is."
+        exit 0
       fi
+      echo "Private repo: pulled latest main into .nc-private. The public gitlink moved; record it with git add .nc-private, or restore the pinned checkout with git submodule update --init .nc-private."
     ) || true
   else
     GIT_TERMINAL_PROMPT=0 git -C "$root" submodule update --init .nc-private >/dev/null 2>&1 || true
