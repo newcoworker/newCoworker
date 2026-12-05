@@ -954,6 +954,10 @@ serve(async (req: Request): Promise<Response> => {
     // Booking reminders (email a day out, text a couple of hours out).
     // Cheap when no appointment is inside a reminder window.
     kickTriggerPoll("/api/internal/booking-reminder-sweep"),
+    // Missed-callback reminders (owner page when a promised callback
+    // never happened). Cheap when no business opted in or no agreed
+    // callback is overdue.
+    kickTriggerPoll("/api/internal/missed-callback-sweep"),
     // Clinic Google Sheets (BA Fitness). Cheap when the key is set and the
     // three tabs have not changed. A failed read is logged by the route.
     kickTriggerPoll("/api/internal/clinic-sheet-poll")
