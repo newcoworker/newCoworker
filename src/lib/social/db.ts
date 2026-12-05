@@ -43,6 +43,12 @@ export type SocialPostRow = {
   /** Platform blog slug when this row is a blog cross-post. Null for owner-composed posts. */
   blog_slug: string | null;
   /**
+   * The Meta connection (Facebook Page) the owner picked in the Post to
+   * picker. Null means no pick: the sweep publishes through the
+   * business's first live connection.
+   */
+  meta_connection_id: string | null;
+  /**
    * When the sweep first saw Meta report this media as gone (the owner
    * deleted the post on Instagram). Null while it is still live.
    */
@@ -88,7 +94,9 @@ export async function getSocialPost(
 
 export async function insertSocialPost(
   row: Pick<SocialPostRow, "business_id" | "caption" | "media_url"> &
-    Partial<Pick<SocialPostRow, "status" | "publish_at" | "platform" | "blog_slug">>,
+    Partial<
+      Pick<SocialPostRow, "status" | "publish_at" | "platform" | "blog_slug" | "meta_connection_id">
+    >,
   client?: SupabaseClient
 ): Promise<SocialPostRow> {
   const db = client ?? (await createSupabaseServiceClient());
@@ -115,6 +123,7 @@ export type SocialPostPatch = Partial<
     | "ig_permalink"
     | "fb_post_id"
     | "blog_slug"
+    | "meta_connection_id"
     | "removed_at"
     | "removed_check_at"
     | "error_detail"

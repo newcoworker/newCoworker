@@ -49,6 +49,18 @@ export type SocialPostItem = {
   created_at: string;
   /** Absent on older payloads. Instagram is the default network. */
   platform?: "instagram" | "facebook";
+  /** The picked Page connection (PR 6). Absent = no pick, first live connection. */
+  meta_connection_id?: string | null;
+};
+
+/** One publishable Page for the Post to picker: an active connection with a linked IG account. */
+export type SocialPostConnectionOption = {
+  id: string;
+  pageId: string;
+  pageName: string | null;
+  /** Owner-facing label, shown instead of the Page name when set. */
+  label: string | null;
+  instagramUsername: string | null;
 };
 
 const inputClass =
@@ -83,6 +95,8 @@ type Props = {
   marketingAllowed?: boolean;
   /** IANA zone for scheduled times. UTC when the business has none saved. */
   timeZone: string;
+  /** Publishable Pages for the Post to picker. Empty = no picker. */
+  connections?: SocialPostConnectionOption[];
 };
 
 export function SocialPostsManager({
@@ -90,7 +104,8 @@ export function SocialPostsManager({
   instagramUsername,
   igConnected,
   marketingAllowed = true,
-  timeZone
+  timeZone,
+  connections = []
 }: Props) {
   const router = useRouter();
   const t = useTranslations("dashboard.socialPosts");
@@ -114,6 +129,20 @@ export function SocialPostsManager({
   const [publishAt, setPublishAt] = useState("");
   const [saving, setSaving] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Post to picker (PR 6): only Pages with a linked IG account can publish
+  // these posts. No explicit pick yet means the first live connection.
+  const postableConnections = connections.filter(
+    (connection) => connection.instagramUsername
+  );
+  const [postTo, setPostTo] = useState<string | null>(null);
+  const effectivePostTo = postTo ?? postableConnections[0]?.id ?? null;
+  const connectionNameById = new Map(
+    connections.map((connection) => [
+      connection.id,
+      connection.label ?? connection.pageName ?? connection.pageId
+    ])
+  );
 
   const refresh = useCallback(async () => {
     try {
@@ -215,7 +244,8 @@ export function SocialPostsManager({
           mediaUrl: mediaUrl.trim(),
           ...(caption.trim() ? { caption: caption.trim() } : {}),
           ...(scheduledFor ? { publishAt: scheduledFor } : {}),
-          ...(mode === "now" ? { publishNow: true } : {})
+          ...(mode === "now" ? { publishNow: true } : {}),
+          ...(effectivePostTo ? { connectionId: effectivePostTo } : {})
         })
       });
       const json = (await res.json()) as { ok: boolean; error?: { message?: string } };
@@ -360,6 +390,12 @@ export function SocialPostsManager({
                   <span className="rounded border border-parchment/20 px-1.5 py-0.5 text-[11px] text-parchment/70">
                     {p.platform === "facebook" ? "Facebook" : "Instagram"}
                   </span>
+                  {p.meta_connection_id &&
+                  connectionNameById.get(p.meta_connection_id) ? (
+                    <span className="rounded border border-parchment/20 px-1.5 py-0.5 text-[11px] text-parchment/70">
+                      {connectionNameById.get(p.meta_connection_id)}
+                    </span>
+                  ) : null}
                   <span className={`rounded border px-1.5 py-0.5 text-[11px] ${badge.tone}`}>
                     {badge.text}
                   </span>
@@ -512,6 +548,28 @@ export function SocialPostsManager({
       </h2>
       {igConnected ? (
         <div className="mt-3 space-y-3">
+          {postableConnections.length > 0 ? (
+            <div>
+              <label className={labelClass} htmlFor="social-post-to">
+                Post to
+              </label>
+              <select
+                id="social-post-to"
+                className={inputClass}
+                value={effectivePostTo ?? ""}
+                onChange={(event) => setPostTo(event.target.value || null)}
+              >
+                {postableConnections.map((connection) => (
+                  <option key={connection.id} value={connection.id}>
+                    {connection.label ?? connection.pageName ?? connection.pageId}
+                    {connection.instagramUsername
+                      ? ` (@${connection.instagramUsername})`
+                      : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : null}
           <div>
             <label className={labelClass}>Post image (JPEG, PNG, or WebP)</label>
             <input

@@ -2,7 +2,7 @@ import { getTranslations } from "next-intl/server";
 import { SidebarCustomizer } from "@/components/dashboard/SidebarCustomizer";
 import { getSidebarLayout, mergeSidebarLayout } from "@/lib/dashboard/sidebar-prefs";
 import { filterSidebarItemsForBusiness } from "@/lib/dashboard/sidebar-items";
-import { getPublicMetaConnection } from "@/lib/db/meta-connections";
+import { listPublicMetaConnections } from "@/lib/db/meta-connections";
 import { getPublicWhatsAppConnection } from "@/lib/db/whatsapp-connections";
 import { loadSettingsContext, SettingsPageShell } from "../_shared";
 
@@ -14,13 +14,16 @@ export default async function SidebarSettingsPage() {
 
   // Same conditional-item filter as the dashboard layout: a business
   // without an active Meta/WhatsApp connection never sees the Messenger/
-  // WhatsApp entries, in the nav or in this editor.
+  // WhatsApp entries, in the nav or in this editor. Every Meta connection
+  // counts, not just the first row: a paused first Page must not hide the
+  // entries when a second Page is live.
   let metaConnected = false;
   let whatsappConnected = false;
   if (business?.id) {
-    const metaConnection = await getPublicMetaConnection(business.id).catch(() => null);
-    metaConnected =
-      metaConnection?.status === "active" && metaConnection.is_active === true;
+    const metaConnections = await listPublicMetaConnections(business.id).catch(() => []);
+    metaConnected = metaConnections.some(
+      (connection) => connection.status === "active" && connection.is_active === true
+    );
     const whatsappConnection = await getPublicWhatsAppConnection(business.id).catch(() => null);
     whatsappConnected = whatsappConnection?.is_active === true;
   }

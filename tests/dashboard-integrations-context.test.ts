@@ -325,6 +325,7 @@ describe("computeIntegrationStatuses", () => {
       calendlyConnections: [],
       caldavConnection: null,
       metaConnection: null,
+      metaConnections: [],
       whatsappConnection: null,
       zoomConnection: null,
       apiKeys: [],
@@ -542,7 +543,7 @@ describe("computeIntegrationStatuses", () => {
         caldavConnection: { id: "d", needs_reauth: true } as never,
         whatsappConnection: { is_active: true, needs_reauth: true } as never,
         slackConnection: { is_active: true, has_bot_token: true, needs_reauth: true } as never,
-        metaConnection: { status: "active", needs_reauth: true } as never,
+        metaConnections: [{ status: "active", needs_reauth: true }] as never,
         workspaceConnections: [
           { id: "g-dead", provider_config_key: "google", needs_reauth: true },
           { id: "g-ok", provider_config_key: "google", needs_reauth: false },
@@ -564,14 +565,38 @@ describe("computeIntegrationStatuses", () => {
 
   it("distinguishes active vs pending Meta connections", () => {
     const active = computeIntegrationStatuses(
-      baseCtx({ metaConnection: { status: "active" } as never })
+      baseCtx({ metaConnections: [{ status: "active" }] as never })
     );
     expect(active.meta).toEqual({ state: "connected", label: "Connected" });
 
     const pending = computeIntegrationStatuses(
-      baseCtx({ metaConnection: { status: "pending" } as never })
+      baseCtx({ metaConnections: [{ status: "pending" }] as never })
     );
     expect(pending.meta).toEqual({ state: "attention", label: "Almost there" });
+  });
+
+  it("flags a second Page needing reconnect even when the first is healthy (PR 6)", () => {
+    const statuses = computeIntegrationStatuses(
+      baseCtx({
+        metaConnections: [
+          { status: "active", needs_reauth: false, needs_reconnect: false },
+          { status: "active", needs_reauth: true, needs_reconnect: false }
+        ] as never
+      })
+    );
+    expect(statuses.meta).toEqual({ state: "attention", label: "Needs reconnect" });
+  });
+
+  it("counts every healthy Page in the Meta tile label (PR 6)", () => {
+    const statuses = computeIntegrationStatuses(
+      baseCtx({
+        metaConnections: [
+          { status: "active", needs_reauth: false, needs_reconnect: false },
+          { status: "active", needs_reauth: false, needs_reconnect: false }
+        ] as never
+      })
+    );
+    expect(statuses.meta).toEqual({ state: "connected", label: "2 Pages connected" });
   });
 
   it("distinguishes active vs paused WhatsApp connections", () => {

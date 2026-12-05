@@ -208,6 +208,25 @@ function calendlyTileStatus(
   };
 }
 
+/** Meta tile status over EVERY connection (PR 6), mirroring calendlyTileStatus. */
+function metaTileStatus(
+  connections: IntegrationsContext["metaConnections"]
+): IntegrationStatus {
+  const disconnected: IntegrationStatus = { state: "disconnected", label: "Not connected" };
+  if (connections.length === 0) return disconnected;
+  if (connections.some((c) => c.needs_reconnect || c.needs_reauth)) {
+    return { state: "attention", label: "Needs reconnect" };
+  }
+  if (connections.every((c) => c.status === "active")) {
+    return {
+      state: "connected",
+      label:
+        connections.length === 1 ? "Connected" : `${connections.length} Pages connected`
+    };
+  }
+  return { state: "attention", label: "Almost there" };
+}
+
 function tileNeedsReconnect(row: { needs_reauth?: boolean } | null | undefined): boolean {
   return row?.needs_reauth === true;
 }
@@ -228,13 +247,7 @@ export function computeIntegrationStatuses(
   const connected: IntegrationStatus = { state: "connected", label: "Connected" };
   const disconnected: IntegrationStatus = { state: "disconnected", label: "Not connected" };
 
-  const metaStatus: IntegrationStatus = !ctx.metaConnection
-    ? disconnected
-    : ctx.metaConnection.needs_reconnect || ctx.metaConnection.needs_reauth
-      ? { state: "attention", label: "Needs reconnect" }
-      : ctx.metaConnection.status === "active"
-        ? connected
-        : { state: "attention", label: "Almost there" };
+  const metaStatus: IntegrationStatus = metaTileStatus(ctx.metaConnections);
 
   const zoomStatus: IntegrationStatus = !ctx.zoomConnection
     ? disconnected

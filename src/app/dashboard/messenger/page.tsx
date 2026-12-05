@@ -17,8 +17,11 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { Card } from "@/components/ui/Card";
 import { listMessengerConversationPage } from "@/lib/messenger/db";
 import { ChannelIndexList } from "@/components/dashboard/ChannelIndexList";
-import { messengerIndexRow } from "@/components/dashboard/channel-index-rows";
-import { getPublicMetaConnection } from "@/lib/db/meta-connections";
+import {
+  messengerIndexRow,
+  metaPageDisplayNames
+} from "@/components/dashboard/channel-index-rows";
+import { listPublicMetaConnections } from "@/lib/db/meta-connections";
 import { messengerAllowedForTier } from "@/lib/messenger/tier-gate";
 
 export const dynamic = "force-dynamic";
@@ -65,10 +68,15 @@ export default async function DashboardMessengerPage() {
     );
   }
 
-  const connection = await getPublicMetaConnection(business.id).catch(() => null);
-  // Same gate as the sidebar: paused (is_active=false) connections stop
-  // webhook routing and sends, so the inbox points back to Integrations.
-  if (connection?.status !== "active" || !connection.is_active) {
+  // Same gate as the sidebar, over EVERY connection: a paused first row
+  // must not hide the inbox when a second Page is live. Paused (is_active
+  // false) connections stop webhook routing and sends, so with no live
+  // Page at all the inbox points back to Integrations.
+  const connections = await listPublicMetaConnections(business.id).catch(() => []);
+  const hasActiveConnection = connections.some(
+    (connection) => connection.status === "active" && connection.is_active
+  );
+  if (!hasActiveConnection) {
     return (
       <div className="space-y-6 max-w-4xl">
         {header}
@@ -97,6 +105,20 @@ export default async function DashboardMessengerPage() {
   const aiAllowed = messengerAllowedForTier(
     (business as { tier?: string | null }).tier
   );
+  // Page badge + filter (PR 6): every connected Page, labelled as the
+  // owner named it, so a thread shows which Page it belongs to and the
+  // list can narrow to one Page.
+  const pageNames = metaPageDisplayNames(connections);
+  const pages = connections.flatMap((connection) =>
+    connection.page_id
+      ? [
+          {
+            id: connection.page_id,
+            label: pageNames.get(connection.page_id) ?? connection.page_id
+          }
+        ]
+      : []
+  );
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -123,7 +145,9 @@ export default async function DashboardMessengerPage() {
 
       <ChannelIndexList
         businessId={business.id}
-        rows={conversations.rows.map(messengerIndexRow)}
+        rows={conversations.rows.map((row) =>
+          messengerIndexRow(row, pageNames.get(row.page_id) ?? null)
+        )}
         initialCursor={conversations.nextCursor}
         hrefBase="/dashboard/messenger"
         endpoint="messenger"
@@ -133,6 +157,7 @@ export default async function DashboardMessengerPage() {
             ? "When someone messages your Facebook Page (or Instagram account), the conversation appears here and your coworker replies automatically."
             : "When someone messages your Facebook Page (or Instagram account), the conversation appears here so you can reply. Automatic coworker replies need Standard or Enterprise."
         }
+        pages={pages}
         labels={{
           loading: t("listLoadingMore"),
           failed: t("listLoadFailed"),
