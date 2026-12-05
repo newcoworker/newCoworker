@@ -351,13 +351,46 @@ export function PublicBookingPage({
   // text keeps the theme value, not the panel's copy color.
   const inputParchmentStyle = { "--color-parchment": "var(--parchment)" } as CSSProperties;
 
+  // The page's own colors ride as inline styles so they win over the
+  // default palette without a class rewrite: background on the panel,
+  // text on the brand name, primary on the submit button. Null reads as
+  // today's palette everywhere.
+  const copyColor = brandColors ? brandCopyColor(brandColors) : undefined;
+  const panelStyle: CSSProperties | undefined =
+    brandColors?.background || brandColors?.text
+      ? {
+          ...(brandColors.background ? { backgroundColor: brandColors.background } : {}),
+          // The parchment utilities assume a dark panel. On a light brand
+          // background they read invisible, so the copy color rides as the
+          // panel color and a --color-parchment override: every parchment
+          // utility inside (copy at every muted level, borders, the panel
+          // tint) reads against the brand background. The dark inputs
+          // reset the variable, so their parchment text stays on the dark
+          // input surface.
+          ...(copyColor
+            ? ({ color: copyColor, "--color-parchment": copyColor } as CSSProperties)
+            : {})
+        }
+      : undefined;
+  const brandTextStyle = brandColors?.text ? { color: brandColors.text } : undefined;
+
   if (booked) {
     const localLine =
       booked.startLocal ??
       `${fullDayLabel(isoDateInZone(booked.startIso, timezone))}, ${timeLabelInZone(booked.startIso, timezone)}`;
     return (
-      <div className={`${panel} mx-auto max-w-xl p-8 text-center`}>
-        <h1 className="text-2xl font-bold text-claw-green">{strings.bookedHeading}</h1>
+      <div className={`${panel} mx-auto max-w-xl p-8 text-center`} style={panelStyle}>
+        {logoUrl ? (
+          <img
+            src={logoUrl}
+            alt={businessName}
+            className="mx-auto mb-3 block max-h-16 w-auto max-w-56 object-contain"
+          />
+        ) : null}
+        <p className="text-xs uppercase tracking-wider text-parchment/40" style={brandTextStyle}>
+          {businessName}
+        </p>
+        <h1 className="mt-2 text-2xl font-bold text-claw-green">{strings.bookedHeading}</h1>
         <p className="mt-3 text-sm text-parchment/80">
           {sendsInvite ? strings.bookedBody : strings.bookedBodyNoInvite}
         </p>
@@ -401,28 +434,6 @@ export function PublicBookingPage({
     );
   }
 
-  // The page's own colors ride as inline styles so they win over the
-  // default palette without a class rewrite: background on the panel,
-  // text on the brand name, primary on the submit button. Null reads as
-  // today's palette everywhere.
-  const copyColor = brandColors ? brandCopyColor(brandColors) : undefined;
-  const panelStyle: CSSProperties | undefined =
-    brandColors?.background || brandColors?.text
-      ? {
-          ...(brandColors.background ? { backgroundColor: brandColors.background } : {}),
-          // The parchment utilities assume a dark panel. On a light brand
-          // background they read invisible, so the copy color rides as the
-          // panel color and a --color-parchment override: every parchment
-          // utility inside (copy at every muted level, borders, the panel
-          // tint) reads against the brand background. The dark inputs
-          // reset the variable, so their parchment text stays on the dark
-          // input surface.
-          ...(copyColor
-            ? ({ color: copyColor, "--color-parchment": copyColor } as CSSProperties)
-            : {})
-        }
-      : undefined;
-  const brandTextStyle = brandColors?.text ? { color: brandColors.text } : undefined;
 
   return (
     <div

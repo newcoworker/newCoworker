@@ -213,27 +213,6 @@ export function ManageBookingPage({
 
   const card = "rounded-2xl border border-parchment/15 bg-ink-800/60 p-6";
 
-  if (view === "canceled") {
-    return (
-      <div className={card}>
-        <h1 className="text-xl font-semibold text-parchment">{strings.canceledHeading}</h1>
-        <p className="mt-2 text-sm text-parchment/70">
-          {strings.canceledBody}{" "}
-          {bookingPageUrl ? (
-            <a href={bookingPageUrl} className="text-signal-teal hover:underline">
-              {strings.canceledBookAgain}
-            </a>
-          ) : (
-            strings.canceledBookAgain
-          )}
-        </p>
-        {hidePoweredBy ? null : (
-          <p className="mt-6 text-xs text-parchment/35">{strings.poweredBy}</p>
-        )}
-      </div>
-    );
-  }
-
   const copyColor = brandColors ? brandCopyColor(brandColors) : undefined;
   const cardStyle: CSSProperties | undefined =
     brandColors?.background || brandColors?.text
@@ -253,6 +232,40 @@ export function ManageBookingPage({
   // parchment text keeps the theme value, not the card's copy color.
   const detailsParchmentStyle = { "--color-parchment": "var(--parchment)" } as CSSProperties;
   const brandTextStyle = brandColors?.text ? { color: brandColors.text } : undefined;
+
+  if (view === "canceled") {
+    return (
+      <div className={card} style={cardStyle}>
+        {logoUrl ? (
+          <img
+            src={logoUrl}
+            alt={businessName}
+            className="mb-3 block max-h-16 w-auto max-w-56 object-contain"
+          />
+        ) : null}
+        <p className="text-xs uppercase tracking-wider text-parchment/40" style={brandTextStyle}>
+          {businessName}
+        </p>
+        <h1 className="text-xl font-semibold text-parchment" style={brandTextStyle}>
+          {strings.canceledHeading}
+        </h1>
+        <p className="mt-2 text-sm text-parchment/70">
+          {strings.canceledBody}{" "}
+          {bookingPageUrl ? (
+            <a href={bookingPageUrl} className="text-signal-teal hover:underline">
+              {strings.canceledBookAgain}
+            </a>
+          ) : (
+            strings.canceledBookAgain
+          )}
+        </p>
+        {hidePoweredBy ? null : (
+          <p className="mt-6 text-xs text-parchment/35">{strings.poweredBy}</p>
+        )}
+      </div>
+    );
+  }
+
 
   return (
     <div className={card} style={cardStyle}>
