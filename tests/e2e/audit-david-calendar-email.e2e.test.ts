@@ -39,7 +39,7 @@ const BIZ = "11111111-1111-4111-8111-111111111111";
 const DAVID_EMAIL = "david@example.com";
 const CALENDAR_URL = "https://calendly.com/kyp-ads/intro-call";
 const DAVID_NOW = new Date("2026-11-06T16:00:00.000Z");
-const DAVID_PHONE = "+17788919520";
+const DAVID_PHONE = "+17785550129";
 
 // Earlier in the thread David asked about a time, so history carries a
 // clock. The current turn is the email request.
