@@ -20,6 +20,13 @@ import {
   formatAiFlowDefinitionDiff
 } from "../scripts/oneshot/_ai-flow-definition-diff";
 
+// The live fixture lives in newcoworker/newCoworker-private, mounted at
+// .nc-private and reached through the tests/fixtures symlink. CI checks out
+// the public repo without the private submodule, so the symlink dangles and
+// the file is absent; the live-snapshot tests below skip while the fixture
+// is missing or still carries the pre-redaction sha256 (see
+// LIVE_FIXTURE_STALE in that describe block).
+
 describe("BA Fitness clinic sheet call", () => {
   const OWNER = "+15555550100";
   const def = buildBafitnessClinicSheetDefinition({ ownerAlertE164: OWNER });
