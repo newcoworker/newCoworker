@@ -12,7 +12,7 @@ import Link from "next/link";
 import { resolveActiveBusinessIdForAction } from "@/lib/dashboard/active-business";
 import { getAuthUser } from "@/lib/auth";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
-import { getMetaConnection } from "@/lib/db/meta-connections";
+import { listPublicMetaConnections } from "@/lib/db/meta-connections";
 import { listSystemLogs } from "@/lib/db/system-logs";
 import { countContactsTagged } from "@/lib/campaigns/audience";
 import { listSocialPosts, type SocialPostRow } from "@/lib/social/db";
@@ -146,9 +146,9 @@ export default async function MarketingPage() {
 
   // Lead-sources panel + calendar reads, all best-effort: a failed read
   // renders the panel's empty state, never takes down the campaigns surface.
-  const [metaConnection, webhookLogs, reviewCount, socialPosts] = business
+  const [metaConnections, webhookLogs, reviewCount, socialPosts] = business
     ? await Promise.all([
-        getMetaConnection(business.id, db).catch(() => null),
+        listPublicMetaConnections(business.id, db).catch(() => []),
         listSystemLogs(
           business.id,
           { source: "aiflow", search: "webhook_event_received", limit: WEBHOOK_SCAN_LIMIT },
@@ -157,10 +157,23 @@ export default async function MarketingPage() {
         countContactsTagged(business.id, INSTAGRAM_PROSPECT_TAG, db).catch(() => 0),
         listSocialPosts(business.id, db).catch(() => [] as SocialPostRow[])
       ])
-    : [null, [], 0, []];
+    : [[], [], 0, []];
 
-  const metaActive = metaConnection?.status === "active" && metaConnection.is_active;
-  const igConnected = metaActive && Boolean(metaConnection?.instagram_account_id);
+  // Every live connection counts, not just the first row: a business can
+  // hold one Page per login, and a paused first row must not hide a live
+  // second one (or its Instagram account) from this page.
+  const activeMetaConnections = metaConnections.filter(
+    (connection) => connection.status === "active" && connection.is_active
+  );
+  const metaActive = activeMetaConnections.length > 0;
+  const igConnections = activeMetaConnections.filter(
+    (connection) => connection.instagram_account_id
+  );
+  const igConnected = igConnections.length > 0;
+  const instagramUsername = igConnections[0]?.instagram_username ?? null;
+  const activePageNames = activeMetaConnections
+    .map((connection) => connection.page_name)
+    .filter((name): name is string => Boolean(name));
   const { counts: sourceCounts, clipped: sourcesClipped } = summarizeWebhookSources(webhookLogs);
 
   return (
@@ -201,7 +214,8 @@ export default async function MarketingPage() {
                 <p className="mt-1 text-sm">
                   {metaActive ? (
                     <span className="text-claw-green">
-                      Connected{metaConnection?.page_name ? `, ${metaConnection.page_name}` : ""}
+                      Connected
+                      {activePageNames.length > 0 ? `, ${activePageNames.join(", ")}` : ""}
                     </span>
                   ) : (
                     <span className="text-parchment/60">Not connected</span>
@@ -299,9 +313,16 @@ export default async function MarketingPage() {
           <SocialPostsManager
             businessId={business.id}
             igConnected={igConnected}
-            instagramUsername={metaConnection?.instagram_username ?? null}
+            instagramUsername={instagramUsername}
             marketingAllowed={marketingAllowed}
             timeZone={businessTimezone}
+            connections={igConnections.map((connection) => ({
+              id: connection.id,
+              pageId: connection.page_id ?? "",
+              pageName: connection.page_name,
+              label: connection.label ?? null,
+              instagramUsername: connection.instagram_username ?? null
+            }))}
           />
           <CampaignsManager
             businessId={business.id}
