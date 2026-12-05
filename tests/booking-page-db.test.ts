@@ -1359,6 +1359,19 @@ describe("per-page branding", () => {
     await expect(
       updateBookingPageById(BIZ, "page-2", { slug: "fillrate" }, taken.client)
     ).rejects.toThrow(/already taken/);
+
+    // Without a client the update resolves one from the factory, like the
+    // dashboard route does: the same write, the same resulting-state check.
+    const viaFactory = fakeDb([
+      { data: { ...target, assignment_mode: "any", payment_required: false }, error: null },
+      { data: branded, error: null }
+    ]);
+    mockClientFactory.mockResolvedValue(viaFactory.client);
+    const updatedViaFactory = await updateBookingPageById(BIZ, "page-2", {
+      logoUrl: "https://cdn.example.com/fillrate.png"
+    });
+    expect(updatedViaFactory).toEqual(branded);
+    expect(mockClientFactory).toHaveBeenCalled();
   });
 
   it("stamps the booking page on the ledger row when the submit names it", async () => {
@@ -1483,19 +1496,29 @@ describe("per-page branding", () => {
       BIZ,
       {
         brandPrimaryColor: "   ",
+        brandTextColor: "   ",
+        brandBackgroundColor: "   ",
         senderDisplayName: "   ",
         replyToEmail: "   ",
         confirmationText: "   ",
-        logoUrlWide: "   "
+        reminderText: "   ",
+        logoUrlLight: "   ",
+        logoUrlWide: "   ",
+        logoUrlWideLight: "   "
       },
       cleared.client
     );
     expect(cleared.calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
       brand_primary_color: null,
+      brand_text_color: null,
+      brand_background_color: null,
       sender_display_name: null,
       reply_to_email: null,
       confirmation_text: null,
-      logo_url_wide: null
+      reminder_text: null,
+      logo_url_light: null,
+      logo_url_wide: null,
+      logo_url_wide_light: null
     });
   });
 

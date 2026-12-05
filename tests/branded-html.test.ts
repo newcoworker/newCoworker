@@ -345,6 +345,17 @@ describe("branded-html page logo", () => {
     expect(html).toContain('alt="New Coworker"');
   });
 
+  it("falls back to the platform name when a page logo has no alt text", () => {
+    const html = buildBrandedEmailHtml({
+      ...base,
+      logoUrl: "https://cdn.example.com/fillrate.png"
+    });
+    expect(html).toContain('src="https://cdn.example.com/fillrate.png"');
+    // The header logo carries the fallback name (the signature logo below
+    // it also says New Coworker, so count both).
+    expect(html.match(/alt="New Coworker"/g) ?? []).toHaveLength(2);
+  });
+
   it("escapes a hostile logo URL and alt", () => {
     const html = buildBrandedEmailHtml({
       ...base,
