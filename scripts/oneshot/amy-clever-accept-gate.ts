@@ -72,8 +72,10 @@
  * Read-modify-write, validated through parseAiFlowDefinition, idempotent,
  * and it aborts rather than guessing when the live shape has moved. Refuses
  * while a run is in flight unless --force, and always refuses while a run
- * is parked on qt_email, even with --force. Dry-run by default,
- * ledger-recorded. Enqueues nothing and sends nothing.
+ * is parked on qt_email, even with --force. A failed in-flight runs read
+ * refuses too (exit 1), so a query error is never read as no runs in
+ * flight. Dry-run by default, ledger-recorded. Enqueues nothing and sends
+ * nothing.
  *
  * Usage:
  *   set -a && source .env && set +a
@@ -182,6 +184,23 @@ export function runsParkedOnStep(
     if (typeof run.current_step !== "number") return false;
     return flat[run.current_step]?.step.id === stepId;
   });
+}
+
+/**
+ * Resolve the ai_flow_runs in-flight query or throw. A failed read must
+ * never be read as "no runs in flight": both the parked-on-qt_email
+ * refusal and the --force in-flight refusal pass on an empty list, so a
+ * dropped error would let --apply wrap qt_email while a run is parked
+ * on it. (lupe 8Wdw)
+ */
+export function inFlightRunsOrThrow(result: {
+  data: ParkedRunRow[] | null;
+  error: { message: string } | null;
+}): ParkedRunRow[] {
+  if (result.error) {
+    throw new Error(`in-flight runs read failed: ${result.error.message}`);
+  }
+  return result.data ?? [];
 }
 
 /**
@@ -420,12 +439,20 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     process.exit(2);
   }
 
-  const { data: live } = await db
+  const { data: live, error: liveErr } = await db
     .from("ai_flow_runs")
     .select("id,status,current_step,context")
     .eq("flow_id", row.id)
     .not("status", "in", '("done","failed","canceled")');
-  const inFlight = live ?? [];
+  // A failed read refuses (exit 1) instead of reading as "no runs in
+  // flight": both refusals below pass on an empty list. (lupe 8Wdw)
+  let inFlight: ParkedRunRow[];
+  try {
+    inFlight = inFlightRunsOrThrow({ data: live, error: liveErr });
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exit(1);
+  }
   // A run parked on qt_email never recorded the gate's branch choice, so
   // patching would skip its email as branch_not_taken. Refuse even with
   // --force; wait for those runs to finish (or cancel them) and re-run.
