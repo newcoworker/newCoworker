@@ -113,6 +113,24 @@ describe("parseAiFlowDefinition", () => {
     // conditions, the Page picker is the only way to write a field_equals.
     expect(TRIGGER_CONDITION_TYPES).toEqual(["contains", "regex", "has_url", "from_matches"]);
     expect(TRIGGER_CONDITION_TYPES).not.toContain("field_equals");
+
+  it("registers forceWhenText vars so later steps can use them", () => {
+    // The live HomeLight definitions carry forceWhenText rules; when the
+    // private-repo submodule is absent those tests skip, so this in-code
+    // definition is the only cover for the forceWhenText refine and the
+    // var registration in validateDefinitionSemantics.
+    const withForce = JSON.parse(JSON.stringify(validInput));
+    withForce.steps[1].forceWhenText = [
+      { contains: "Call me", set: { claim_label: "claimed" } }
+    ];
+    withForce.steps[2].body = "Claim: {{vars.claim_label}}";
+    const def = parseAiFlowDefinition(withForce);
+    expect(def.steps).toHaveLength(6);
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+
+    const withoutForce = JSON.parse(JSON.stringify(withForce));
+    delete withoutForce.steps[1].forceWhenText;
+    expect(() => parseAiFlowDefinition(withoutForce)).toThrow(AiFlowValidationError);
   });
 
   it("keeps locationId on send_sms, place_ai_call and route_to_team", () => {
