@@ -15,6 +15,12 @@
 
 import { NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE } from "./sms_prompt_lines.ts";
 import { edgeMessage, type EdgeLocale } from "./edge_messages.ts";
+import {
+  INBOUND_INTENT_LABELS,
+  fastPathInboundIntent,
+  mentionsHumanPreference,
+  type InboundIntentAction
+} from "./inbound_intent.ts";
 
 // deno-lint-ignore no-explicit-any
 export type DoNotContactClient = any;
@@ -158,6 +164,13 @@ export function matchesExplicitStopRequest(text: string): boolean {
     .replace(/\s+/g, " ")
     .trim();
   if (!normalized) return false;
+  // Bare stop with only polite words or "out" ("Stop.", "Stop out") is an
+  // explicit stop too: the carrier keyword check misses the punctuation
+  // and the phrase list below has no bare form (Hannah, Margarita, Dec 4
+  // audit). The fast path applies its own deny list first, so "stop by
+  // the office" and "don't stop calling" still fall through to the deny
+  // check below and return false.
+  if (fastPathInboundIntent(text)?.intent === "opt_out") return true;
   for (const deny of EXPLICIT_STOP_DENY_PATTERNS) {
     if (deny.test(normalized)) return false;
   }
@@ -737,7 +750,17 @@ export async function clearDoNotContact(
   return { ok: true, cleared: asRows(data).length > 0 };
 }
 
-export type DoNotContactPostResult = "flagged" | "clear" | "failed" | "skipped";
+export type DoNotContactPostResult =
+  | "flagged"
+  | "clear"
+  | "failed"
+  | "skipped"
+  /** The review route settled it as wants-human, not-now, or no-reply: a decision, not a failure. */
+  | "wants_human"
+  | "not_now"
+  | "no_reply"
+  /** The review route could not settle it and a person must check: never opt out on this. */
+  | "needs_review";
 
 /**
  * The review route's maxDuration is 15s and the classifier aborts Gemini at
@@ -769,10 +792,22 @@ export async function postDoNotContactReview(args: {
     if (!res.ok) return "failed";
     const json = (await res.json()) as {
       ok?: unknown;
-      data?: { flagged?: unknown; terminal?: unknown };
+      data?: { flagged?: unknown; terminal?: unknown; reason?: unknown };
     };
     if (json.ok !== true) return "failed";
     if (json.data?.flagged === true) return "flagged";
+    // The route's intent verdicts are decisions, not failures: a
+    // wants_human / not_now / no_reply text must never fall through to a
+    // local opt-out apply, and a needs_review text must never be opted out
+    // on a regex hit alone. Surface them so the caller can honor them.
+    const reason = typeof json.data?.reason === "string" ? json.data.reason : "";
+    if (json.data?.terminal === true) {
+      if (reason === "wants_human" || reason === "not_now" || reason === "no_reply") {
+        return reason;
+      }
+      return "clear";
+    }
+    if (reason === "needs_review") return "needs_review";
     // A 200 with flagged false is a real "not a stop" only when the route
     // settled it (terminal true, or an older body that omits terminal).
     // model_failed and flag_write_failed return flagged false AND terminal
@@ -820,7 +855,15 @@ export async function postDoNotContactReviewWithRetry(args: {
   return last;
 }
 
-async function insertDashboardNotice(
+/**
+ * Dashboard owner notice for a stop the webhook or a flow applied locally
+ * (the review route could not be reached, or the flow classified it
+ * itself). Same kind and summary shape as the review route's owner alert,
+ * so the owner sees the stop in the dashboard either way. The payload
+ * source defaults to "sms_stop" for the webhook path; a flow opt-out
+ * passes "sms", matching the source it applied the flag under.
+ */
+export async function insertDashboardNotice(
   client: DoNotContactClient,
   input: {
     businessId: string;
@@ -829,6 +872,7 @@ async function insertDashboardNotice(
     quote: string;
     summary: string;
     stoppedFlowNames: string[];
+    source?: string;
   }
 ): Promise<void> {
   const { error } = (await client.from("notifications").insert({
@@ -844,16 +888,132 @@ async function insertDashboardNotice(
       contact_e164: input.phoneE164,
       about_e164: input.phoneE164,
       stopped_flows: input.stoppedFlowNames,
-      source: "sms_stop"
+      source: input.source ?? "sms_stop"
     }
   })) as DbResult;
   if (error) console.error("do_not_contact dashboard notice", error.message);
+}
+
+/** Dashboard owner alert for an inbound intent that is not an opt out. */
+export const INBOUND_INTENT_REVIEW_KIND = "inbound_intent_review";
+
+/**
+ * The dashboard row that marks a contact as needing review and alerts the
+ * owner when the platform route could not be reached (or the caller never
+ * posts to it). The wording never says the contact asked not to be
+ * contacted: a wants_human text is the opposite. Best-effort: a failed
+ * insert only loses the dashboard row, the telemetry call beside it still
+ * records the decision.
+ */
+export async function insertInboundIntentNotice(args: {
+  client: DoNotContactClient;
+  businessId: string;
+  phoneE164: string;
+  contactName: string | null;
+  quote: string;
+  summary: string;
+  intent: InboundIntentAction;
+  sourceId: string;
+}): Promise<void> {
+  const { error } = (await args.client.from("notifications").insert({
+    business_id: args.businessId,
+    delivery_channel: "dashboard",
+    status: "sent",
+    kind: INBOUND_INTENT_REVIEW_KIND,
+    summary: args.summary,
+    payload: {
+      summary: args.summary,
+      quote: args.quote,
+      contact_name: args.contactName,
+      contact_e164: args.phoneE164,
+      about_e164: args.phoneE164,
+      intent: args.intent,
+      source: "inbound_intent",
+      source_id: args.sourceId
+    }
+  })) as DbResult;
+  if (error) console.error("inbound intent dashboard notice", error.message);
+}
+
+export type InboundIntentRouteResult = {
+  intent: InboundIntentAction;
+  confidence: number;
+  quote: string | null;
+  source: string;
+};
+
+/**
+ * Read-only intent verdict from the platform route, for edge callers that
+ * cannot run the classifier themselves (the flow classify step). Returns
+ * null when the route cannot be reached or answers nonsense: the caller
+ * falls back to the deterministic fast path and never writes an opt out
+ * on a missing verdict.
+ */
+export async function resolveInboundIntent(args: {
+  platformBaseUrl: string;
+  bearer: string;
+  businessId: string;
+  text: string;
+  sourceId?: string;
+  fetchFn?: typeof fetch;
+}): Promise<InboundIntentRouteResult | null> {
+  const base = args.platformBaseUrl.replace(/\/$/, "");
+  if (!base || !args.bearer) return null;
+  const doFetch = args.fetchFn ?? fetch;
+  try {
+    const res = await doFetch(`${base}/api/internal/inbound-intent`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${args.bearer}`
+      },
+      body: JSON.stringify({
+        businessId: args.businessId,
+        text: args.text,
+        ...(args.sourceId ? { sourceId: args.sourceId } : {})
+      }),
+      signal: AbortSignal.timeout(12_000)
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { ok?: unknown; data?: unknown };
+    if (json.ok !== true || !json.data || typeof json.data !== "object") return null;
+    const data = json.data as Record<string, unknown>;
+    // The route carries the decided action (including needs_review) in
+    // `action`; `intent` maps needs_review to "other" for flow branching,
+    // so read the action first and fall back to the intent.
+    const action = data.action;
+    const intent = typeof action === "string" ? action : data.intent;
+    if (typeof intent !== "string") return null;
+    if (
+      intent !== "needs_review" &&
+      !(INBOUND_INTENT_LABELS as string[]).includes(intent)
+    ) {
+      return null;
+    }
+    return {
+      intent: intent as InboundIntentAction,
+      confidence: typeof data.confidence === "number" ? data.confidence : 0,
+      quote: typeof data.quote === "string" ? data.quote : null,
+      source: typeof data.source === "string" ? data.source : "route"
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**
  * STOP keyword path. Prefer the Next route so the owner is alerted on every
  * channel they have on. If that route cannot be reached, still set the flag
  * and cancel follow-ups here, and leave a dashboard row so the undo is visible.
+ *
+ * The route settles the intent first: a wants_human, not_now, no_reply, or
+ * needs_review verdict returns "not_a_stop" and nothing is written here,
+ * neither the carrier opt-out (written by the caller) nor the flag. The
+ * caller must check for that outcome BEFORE writing sms_opt_out. A failed
+ * or skipped post behaves as today (local apply), unless the text mentions
+ * a person, human, real agent, or "call anytime": then the model verdict
+ * is the only thing that could clear the regex hit, and without it the
+ * text is never opted out on a regex hit alone.
  */
 export async function ensureStopIsDoNotContact(args: {
   client: DoNotContactClient;
@@ -864,7 +1024,7 @@ export async function ensureStopIsDoNotContact(args: {
   sourceId: string;
   keyword: string;
   fetchFn?: typeof fetch;
-}): Promise<"remote" | "local" | "local_failed"> {
+}): Promise<"remote" | "local" | "local_failed" | "not_a_stop"> {
   const posted = await postDoNotContactReviewWithRetry({
     platformBaseUrl: args.platformBaseUrl,
     bearer: args.bearer,
@@ -877,9 +1037,20 @@ export async function ensureStopIsDoNotContact(args: {
       sourceId: args.sourceId
     }
   });
+  if (
+    posted === "wants_human" ||
+    posted === "not_now" ||
+    posted === "no_reply" ||
+    posted === "needs_review"
+  ) {
+    return "not_a_stop";
+  }
   // "clear" on a STOP is a failed apply (the route only returns flagged:false
   // when the flag was not written). Fall through and set it here.
   if (posted === "flagged") return "remote";
+  if ((posted === "failed" || posted === "skipped") && mentionsHumanPreference(args.keyword)) {
+    return "not_a_stop";
+  }
   try {
     const applied = await applyDoNotContact(args.client, {
       businessId: args.businessId,
