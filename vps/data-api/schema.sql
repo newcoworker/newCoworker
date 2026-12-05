@@ -538,6 +538,7 @@ create table if not exists sms_rowboat_threads (
   rowboat_conversation_id text not null,
   rowboat_state jsonb,
   updated_at timestamp with time zone not null default now(),
+  brand text,
   constraint sms_rowboat_threads_pkey PRIMARY KEY (business_id, customer_e164)
 );
 
@@ -546,6 +547,7 @@ alter table sms_rowboat_threads add column if not exists customer_e164 text;
 alter table sms_rowboat_threads add column if not exists rowboat_conversation_id text;
 alter table sms_rowboat_threads add column if not exists rowboat_state jsonb;
 alter table sms_rowboat_threads add column if not exists updated_at timestamp with time zone not null default now();
+alter table sms_rowboat_threads add column if not exists brand text;
 
 do $$ declare c record; begin
   for c in select conname from pg_constraint
