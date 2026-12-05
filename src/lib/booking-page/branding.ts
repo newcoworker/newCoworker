@@ -85,8 +85,10 @@ export function bookingPageMeta(
   };
 }
 
-/** The placeholders owner-written copy may use. */
-export const BOOKING_COPY_PLACEHOLDERS = [
+/** The placeholders owner-written copy may use. Module-private: the only
+callers are the validators in this file, so exporting it would trip the
+dead-export ratchet (an export whose only caller is a test). */
+const BOOKING_COPY_PLACEHOLDERS = [
   "date",
   "time",
   "timezone",
