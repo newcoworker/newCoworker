@@ -137,4 +137,17 @@ describe("HomeLight email-primary patch", () => {
     const offer = def.steps.find((step) => step.id === "route") as { offerTemplate?: string };
     expect(offer.offerTemplate).toContain("{{vars.lead_phone}}");
   });
+
+  it("keeps a real newline before the sender in the default lead email body", () => {
+    // The redaction once ate the n of \n in the signature, leaving a \r
+    // escape, so the seeded flow's signature read as a carriage return plus
+    // a garbled address. The default body is module-private, so this pins
+    // the source literal directly.
+    const source = readFileSync(
+      new URL("../scripts/oneshot/seed-homelight-lead-aiflow.ts", import.meta.url),
+      "utf8"
+    );
+    expect(source).not.toContain("\\redacted15@example.com");
+    expect(source).toContain("\\nredacted15@example.com\\n");
+  });
 });
