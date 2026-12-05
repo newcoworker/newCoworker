@@ -20,7 +20,8 @@ vi.mock("@/lib/booking-page/db", async () => {
     listUpcomingBookingsPage: vi.fn(),
     listRecentBookingsPage: vi.fn(),
     rotateBookingPageToken: vi.fn(),
-    upsertBookingPage: vi.fn()
+    upsertBookingPage: vi.fn(),
+    updateBookingPageById: vi.fn()
   };
 });
 vi.mock("@/lib/booking-page/meeting-types", () => ({ ensureDefaultMeetingType: vi.fn() }));
@@ -49,9 +50,11 @@ import { GET, PATCH } from "@/app/api/dashboard/booking-page/route";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { rateLimit } from "@/lib/rate-limit";
 import {
+  BookingPageValidationError,
   getBookingPageForBusiness,
   listRecentBookingsPage,
   listUpcomingBookingsPage,
+  updateBookingPageById,
   upsertBookingPage
 } from "@/lib/booking-page/db";
 import { ensureDefaultMeetingType } from "@/lib/booking-page/meeting-types";
@@ -70,6 +73,7 @@ const mockRole = vi.mocked(requireBusinessRole);
 const mockLimit = vi.mocked(rateLimit);
 const mockGetPage = vi.mocked(getBookingPageForBusiness);
 const mockUpsert = vi.mocked(upsertBookingPage);
+const mockUpdateById = vi.mocked(updateBookingPageById);
 const mockEnsureMeeting = vi.mocked(ensureDefaultMeetingType);
 const mockUpcoming = vi.mocked(listUpcomingBookingsPage);
 const mockRecent = vi.mocked(listRecentBookingsPage);
@@ -92,6 +96,7 @@ beforeEach(() => {
   mockLimit.mockReturnValue({ success: true } as never);
   mockGetPage.mockResolvedValue(page);
   mockUpsert.mockResolvedValue(page);
+  mockUpdateById.mockResolvedValue(page);
   mockEnsureMeeting.mockResolvedValue({ meetingType: null, pageQuestionsCleared: false });
   mockUpcoming.mockResolvedValue({ rows: [], nextCursor: null });
   mockRecent.mockResolvedValue({ rows: [], nextCursor: null });
@@ -171,6 +176,93 @@ describe("GET /api/dashboard/booking-page", () => {
     );
     expect(res.status).toBe(200);
     expect(mockUpsert).toHaveBeenCalledWith(BIZ, { assignmentMode: "broadcast" });
+  });
+
+  it("saves a logo URL and the footer flag on the primary page on PATCH", async () => {
+    const res = await PATCH(
+      new Request(`${BASE}?businessId=${BIZ}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          logoUrl: "https://cdn.example.com/logo.png",
+          hidePoweredBy: true
+        })
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(mockUpsert).toHaveBeenCalledWith(BIZ, {
+      logoUrl: "https://cdn.example.com/logo.png",
+      hidePoweredBy: true
+    });
+    expect(mockUpdateById).not.toHaveBeenCalled();
+  });
+
+  it("routes a PATCH with a pageId to that page instead of the primary", async () => {
+    const pageId = "22222222-2222-4222-8222-222222222222";
+    const res = await PATCH(
+      new Request(`${BASE}?businessId=${BIZ}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          pageId,
+          logoUrl: "https://cdn.example.com/fillrate.png",
+          hidePoweredBy: true
+        })
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(mockUpdateById).toHaveBeenCalledWith(BIZ, pageId, {
+      logoUrl: "https://cdn.example.com/fillrate.png",
+      hidePoweredBy: true
+    });
+    expect(mockUpsert).not.toHaveBeenCalled();
+  });
+
+  it("saves colors, sender identity, custom copy, and logo variants on PATCH", async () => {
+    const res = await PATCH(
+      new Request(`${BASE}?businessId=${BIZ}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          brandPrimaryColor: "#C6A34F",
+          brandTextColor: "#0B0B09",
+          brandBackgroundColor: "#F3EFE6",
+          senderDisplayName: "Samantha from Fillrate",
+          replyToEmail: "hello@fillrate.media",
+          confirmationText: "See you {date} at {time}.",
+          reminderText: "Reminder: {date} at {time}.",
+          logoUrlLight: "https://cdn.example.com/square-light.png",
+          logoUrlWide: "https://cdn.example.com/wide-dark.png",
+          logoUrlWideLight: "https://cdn.example.com/wide-light.png"
+        })
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(mockUpsert).toHaveBeenCalledWith(BIZ, {
+      brandPrimaryColor: "#C6A34F",
+      brandTextColor: "#0B0B09",
+      brandBackgroundColor: "#F3EFE6",
+      senderDisplayName: "Samantha from Fillrate",
+      replyToEmail: "hello@fillrate.media",
+      confirmationText: "See you {date} at {time}.",
+      reminderText: "Reminder: {date} at {time}.",
+      logoUrlLight: "https://cdn.example.com/square-light.png",
+      logoUrlWide: "https://cdn.example.com/wide-dark.png",
+      logoUrlWideLight: "https://cdn.example.com/wide-light.png"
+    });
+  });
+
+  it("maps a db validation error on PATCH to a 400 (the logo rule lives in the db layer)", async () => {
+    // The https-only logo rule is enforced by validatePatch in the db
+    // layer (covered in booking-page-db); the route's job is mapping that
+    // rejection to a 400 instead of a 500.
+    mockUpsert.mockRejectedValueOnce(
+      new BookingPageValidationError("Logo must be a public https URL of 500 characters or fewer")
+    );
+    const res = await PATCH(
+      new Request(`${BASE}?businessId=${BIZ}`, {
+        method: "PATCH",
+        body: JSON.stringify({ logoUrl: "http://cdn.example.com/logo.png" })
+      })
+    );
+    expect(res.status).toBe(400);
   });
 
   it("answers with the page as the ensure pass left it", async () => {
