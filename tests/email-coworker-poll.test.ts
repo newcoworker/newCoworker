@@ -530,14 +530,14 @@ describe("isSelfSender: the coworker must not answer its own mail", () => {
     expect(isSelfSender("fullvanair@gmail.com", OURS)).toBe(false);
     // Suffix matching would be a real bug: these are not our domain.
     expect(isSelfSender("someone@notnewcoworker.com", OURS)).toBe(false);
-    expect(isSelfSender("redacted18@example.com", OURS)).toBe(false);
+    expect(isSelfSender("someone@newcoworker.com.evil.test", OURS)).toBe(false);
   });
 
   it("keeps a lookalike-domain fixture that actually looks like our domain", () => {
     // The lookalike fixture must be adversarial: its domain contains ours as
     // a substring but is not ours, so a regression to suffix matching is
     // caught. An unrelated address passes the assertion for free.
-    const fixture = "redacted18@example.com";
+    const fixture = "someone@newcoworker.com.evil.test";
     const domain = fixture.split("@")[1]!;
     expect(domain).toContain("newcoworker.com");
     expect(domain).not.toBe("newcoworker.com");

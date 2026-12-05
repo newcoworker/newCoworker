@@ -102,7 +102,7 @@ describe("update_notification_preferences (MCP)", () => {
       {
         business_id: "biz-1",
         alert_email: "Amy@BlsHealing.net",
-        digest_email_weekly: ["amy@blshealing.net", "redacted01@example.com", "redacted01@example.com"]
+        digest_email_weekly: ["amy@blshealing.net", "redacted01@example.com", "Redacted01@Example.com"]
       },
       AUTH
     )) as { alert_email: string[]; digest_email_weekly: string[] };

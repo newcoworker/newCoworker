@@ -138,7 +138,7 @@ const DEFAULT_LEAD_EMAIL_BODY =
   "your bottom line 1st in mind!\n\n" +
   "When is a good time to discuss next steps for your free appraisal & to get your " +
   "home listed & sold?\n\n" +
-  "Amy Laidlaw\redacted15@example.com\nHomeSmart\n602-555-0122";
+  "Amy Laidlaw\nredacted15@example.com\nHomeSmart\n602-555-0122";
 
 // Condensed SMS version (kept well under the 1600-char cap).
 const DEFAULT_LEAD_SMS =

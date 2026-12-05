@@ -2,7 +2,7 @@
  * HomeLight call-mode claim confirmation.
  *
  * A claim click is not proof. The claim counts once HomeLight's claim call
- * reaches us (an inbound call from +14155550107 during this run) or the page
+ * reaches us (an inbound call from +14159851909 during this run) or the page
  * shows the referral already claimed by this account's owner. After that
  * call, the flow re-reads the page instead of clicking Claim again. The skip
  * applies only to a HomeLight claim step. An unlinked call counts only
@@ -10,7 +10,7 @@
  */
 
 /** HomeLight's caller id on the claim call. */
-export const HOMELIGHT_CLAIM_FROM_E164 = "+14155550107";
+export const HOMELIGHT_CLAIM_FROM_E164 = "+14159851909";
 
 /**
  * The claim_state value the rest of the HomeLight flow already treats as

@@ -40,7 +40,7 @@ describe("emailContactKey", () => {
   });
 
   it("lowercases and trims, so one person is one contact whatever they typed", () => {
-    expect(emailContactKey("  redacted20@example.com  ")).toBe(EMAIL_KEY);
+    expect(emailContactKey("  Redacted20@Example.com  ")).toBe(EMAIL_KEY);
   });
 
   it("refuses empty, null and undefined", () => {
@@ -115,7 +115,7 @@ describe("isEmailContactKey", () => {
 describe("contactKeyEmail", () => {
   it("returns the address behind an email key", () => {
     expect(contactKeyEmail(EMAIL_KEY)).toBe(ADDRESS);
-    expect(contactKeyEmail(`${EMAIL_CONTACT_KEY_PREFIX} redacted19@example.com `)).toBe(
+    expect(contactKeyEmail(`${EMAIL_CONTACT_KEY_PREFIX} Redacted19@Example.com `)).toBe(
       "redacted19@example.com"
     );
   });

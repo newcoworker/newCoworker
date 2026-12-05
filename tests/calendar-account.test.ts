@@ -41,7 +41,7 @@ describe("ownAccountEmails", () => {
       ownAccountEmails([
         {
           metadata: {
-            provider_account_email: " redacted05@example.com ",
+            provider_account_email: " Redacted05@Example.com ",
             email: "other@example.com",
             end_user_email: "redacted16@example.com"
           }

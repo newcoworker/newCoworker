@@ -1340,7 +1340,7 @@ serve(async (req: Request) => {
           headers,
           body: JSON.stringify({
             from:
-              Deno.env.get("MAILER_EMAIL") ?? "New Coworker <redacted21@example.com>", // pragma: allowlist secret
+              Deno.env.get("MAILER_EMAIL") ?? "New Coworker <contact@newcoworker.com>", // pragma: allowlist secret
             to: recipient,
             reply_to: Deno.env.get("CONTACT_EMAIL") ?? undefined,
             subject,

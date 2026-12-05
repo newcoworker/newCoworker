@@ -125,7 +125,7 @@ describe("email-mailbox", () => {
     const sent = row({
       direction: "outbound",
       source: "owner_manual",
-      from_email: "Amy <redacted01@example.com>",
+      from_email: "Amy <Redacted01@Example.com>",
       to_email: "lead@example.com"
     });
     expect(rowMatchesMailbox(sent, "conn-1", options)).toBe(true);

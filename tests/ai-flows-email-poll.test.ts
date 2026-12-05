@@ -1961,14 +1961,14 @@ describe("isOwnOutboundSender: the flow must never answer its own mail", () => {
     expect(isOwnOutboundSender("redacted11@example.com", ACCOUNT, DOMAIN)).toBe(false);
     // A lookalike domain is NOT ours: suffix matching would be a real bug.
     expect(isOwnOutboundSender("someone@notnewcoworker.com", ACCOUNT, DOMAIN)).toBe(false);
-    expect(isOwnOutboundSender("redacted18@example.com", ACCOUNT, DOMAIN)).toBe(false);
+    expect(isOwnOutboundSender("someone@newcoworker.com.evil.test", ACCOUNT, DOMAIN)).toBe(false);
   });
 
   it("keeps a lookalike-domain fixture that actually looks like our domain", () => {
     // The lookalike fixture must be adversarial: its domain contains ours as
     // a substring but is not ours, so a regression to suffix matching is
     // caught. An unrelated address passes the assertion for free.
-    const fixture = "redacted18@example.com";
+    const fixture = "someone@newcoworker.com.evil.test";
     const domain = fixture.split("@")[1]!;
     expect(domain).toContain(DOMAIN);
     expect(domain).not.toBe(DOMAIN);
