@@ -104,7 +104,7 @@ beforeEach(() => {
   vi.mocked(listCoworkerMessages).mockResolvedValue(HISTORY as never);
   vi.mocked(findChannelIdentity).mockResolvedValue({
     is_owner: true,
-    verified_phone_e164: "+15555550129",
+    verified_phone_e164: "+15145550118",
     employee_id: null
   } as never);
   vi.mocked(resolveSurfaceSpeaker).mockResolvedValue({
@@ -199,7 +199,7 @@ describe("who is speaking is re-checked at turn time", () => {
     // who enrolled with a code.
     await run();
     expect(resolveSurfaceSpeaker).toHaveBeenCalledWith(BIZ, {
-      phoneE164: "+15555550129",
+      phoneE164: "+15145550118",
       externalRef: { channel: "telegram", externalUserId: "4242" }
     });
   });

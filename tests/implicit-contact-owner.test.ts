@@ -37,7 +37,7 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
-const OWNER_PHONE = "+15555550135";
+const OWNER_PHONE = "+16025550122";
 
 const owner = (over: Record<string, unknown> = {}) => ({
   id: "mem-owner",

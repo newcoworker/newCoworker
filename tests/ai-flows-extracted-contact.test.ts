@@ -11,15 +11,15 @@ import {
   withSelfNameRetryHint
 } from "../supabase/functions/_shared/ai_flows/extracted_contact";
 
-const BUSINESS_DID = "+15555550137";
-const OWNER_CELL = "+15555550135";
+const BUSINESS_DID = "+16025550123";
+const OWNER_CELL = "+16025550122";
 
 describe("scrubSelfPhones", () => {
   it("clears extracted values that match a self number (any formatting) and reports them", () => {
     const { values, cleared } = scrubSelfPhones(
       {
         lead_name: "Amy",
-        lead_phone: "(555) 555-0137", // the business DID in page formatting
+        lead_phone: "(602) 555-0123", // the business DID in page formatting
         lead_email: "none",
         alt_phone: OWNER_CELL
       },
@@ -179,10 +179,10 @@ describe("withSelfNameRetryHint", () => {
 
 describe("isSelfPhone", () => {
   it("normalizes BOTH sides (free-form stored self numbers still match)", () => {
-    // businesses.phone is captured verbatim at onboarding, "(555) 555-0137".
-    expect(isSelfPhone("+15555550137", ["(555) 555-0137"])).toBe(true);
-    expect(isSelfPhone("555.555.0137", ["+15555550137"])).toBe(true);
-    expect(isSelfPhone("+14806008501", ["(555) 555-0137"])).toBe(false);
+    // businesses.phone is captured verbatim at onboarding, "(602) 555-0123".
+    expect(isSelfPhone("+16025550123", ["(602) 555-0123"])).toBe(true);
+    expect(isSelfPhone("602.555.0123", ["+16025550123"])).toBe(true);
+    expect(isSelfPhone("+14806008501", ["(602) 555-0123"])).toBe(false);
   });
 
   it("never matches non-phone values or empty inputs", () => {

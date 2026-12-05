@@ -67,8 +67,8 @@ beforeEach(() => {
 });
 
 /** Business texting number and owner cell for the Telnyx profile. */
-const BUSINESS_DID = "+15555550137";
-const OWNER_CELL = "+15555550135";
+const BUSINESS_DID = "+16025550123";
+const OWNER_CELL = "+16025550122";
 
 async function seedTelnyx(businessId: string): Promise<void> {
   const { error } = await db.from("business_telnyx_settings").insert({

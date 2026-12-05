@@ -19,7 +19,7 @@ const baseInput = (fetchFn: typeof fetch, over: Record<string, unknown> = {}) =>
   businessId: BIZ,
   runId: RUN,
   stepIndex: 3,
-  message: "New lead H Eve (+15555550108) booked a call",
+  message: "New lead H Eve (+14165550108) booked a call",
   reason: "sms_unreachable" as const,
   phone: "+85261234567",
   notifyUrl: NOTIFY_URL,
@@ -84,7 +84,7 @@ describe("sendOwnerNotifyFallback", () => {
     expect(body.record.task_type).toBe(OWNER_NOTIFY_FALLBACK_TASK_TYPE);
     expect(body.record.status).toBe("urgent_alert");
     expect(body.record.business_id).toBe(BIZ);
-    expect(body.record.log_payload.message).toBe("New lead H Eve (+15555550108) booked a call");
+    expect(body.record.log_payload.message).toBe("New lead H Eve (+14165550108) booked a call");
     expect(body.record.log_payload.reason).toBe("sms_unreachable");
     expect(body.record.log_payload.phone).toBe("+85261234567");
     expect(body.record.log_payload.run_id).toBe(RUN);

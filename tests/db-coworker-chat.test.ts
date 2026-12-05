@@ -149,11 +149,11 @@ describe("updateCoworkerConversationIdentity", () => {
     const withPhone = chain({ data: null, error: null });
     await updateCoworkerConversationIdentity(
       "conv-1",
-      { displayName: "Sam", email: null, phoneE164: "+15555550129", isOwner: false },
+      { displayName: "Sam", email: null, phoneE164: "+15145550118", isOwner: false },
       makeDb([withPhone])
     );
     expect((withPhone as { update: ReturnType<typeof vi.fn> }).update.mock.calls[0][0]).toMatchObject(
-      { user_phone_e164: "+15555550129" }
+      { user_phone_e164: "+15145550118" }
     );
 
     // And an explicit null still clears it, for an unlink.

@@ -261,10 +261,10 @@ describe("planStep: doc_extract", () => {
     } as FlowStep;
     const plan = planStep(step, {
       ...scopeWithDoc,
-      vars: { lead_phone: " +16025551234 " }
+      vars: { lead_phone: " +16025550121 " }
     });
     expect(plan.ok && plan.action.kind === "doc_extract" ? plan.action : null).toMatchObject({
-      fileContactPhone: "+16025551234",
+      fileContactPhone: "+16025550121",
       fileRecordFields: true,
       fileRenewalField: "renewal_date"
     });
@@ -617,12 +617,12 @@ describe("planStep: wait_for_reply", () => {
   it("defaults the timeout to 24h and caps it at 30 days", () => {
     const noTimeout = planStep(
       { id: "w2", type: "wait_for_reply", phoneVar: "p" } as FlowStep,
-      { vars: { p: "+16025551234" } }
+      { vars: { p: "+16025550121" } }
     );
     expect(noTimeout.ok && noTimeout.action.kind === "wait_for_reply" && noTimeout.action.timeoutMinutes).toBe(1440);
     const capped = planStep(
       { id: "w3", type: "wait_for_reply", phoneVar: "p", timeoutMinutes: 999999 } as FlowStep,
-      { vars: { p: "+16025551234" } }
+      { vars: { p: "+16025550121" } }
     );
     expect(capped.ok && capped.action.kind === "wait_for_reply" && capped.action.timeoutMinutes).toBe(43200);
   });
@@ -636,7 +636,7 @@ describe("planStep: wait_for_reply", () => {
           timeoutMinutes: 60,
           timeoutMinutesTemplate: "{{vars.report_wait_minutes}}"
         } as FlowStep,
-        { vars: { p: "+16025551234", ...vars } }
+        { vars: { p: "+16025550121", ...vars } }
       );
       return plan.ok && plan.action.kind === "wait_for_reply" && plan.action.timeoutMinutes;
     };
@@ -770,7 +770,7 @@ describe("planStep: update_contact", () => {
   it("prefers the phone whenever there is one, even with an email var set", () => {
     const withEmail = { ...step, emailVar: "lead_email" } as FlowStep;
     const plan = planStep(withEmail, {
-      vars: { lead_phone: "+16474494244", lead_email: "val@example.com" }
+      vars: { lead_phone: "+16474494244", lead_email: "redacted19@example.com" }
     });
     expect(plan.ok && plan.action.kind === "update_contact" && plan.action.e164).toBe(
       "+16474494244"
@@ -794,13 +794,13 @@ describe("planStep: update_contact", () => {
         addTags: ["Needs Follow Up"],
         noteTemplate: "auto_first_contact: already called {{vars.lead_name}}"
       } as FlowStep,
-      { vars: { p: "+16025551234", lead_name: "Jessica" } }
+      { vars: { p: "+16025550121", lead_name: "Jessica" } }
     );
     expect(withNote).toEqual({
       ok: true,
       action: {
         kind: "update_contact",
-        e164: "+16025551234",
+        e164: "+16025550121",
         addTags: ["Needs Follow Up"],
         removeTags: [],
         note: "auto_first_contact: already called Jessica"
@@ -816,30 +816,30 @@ describe("planStep: update_contact", () => {
         addTags: ["VIP"],
         noteTemplate: "{{vars.missing_var}}"
       } as FlowStep,
-      { vars: { p: "+16025551234" } }
+      { vars: { p: "+16025550121" } }
     );
     expect(blankNote).toEqual({
       ok: true,
-      action: { kind: "update_contact", e164: "+16025551234", addTags: ["VIP"], removeTags: [] }
+      action: { kind: "update_contact", e164: "+16025550121", addTags: ["VIP"], removeTags: [] }
     });
   });
 
   it("defaults absent tag lists to empty arrays", () => {
     const addOnly = planStep(
       { id: "u2", type: "update_contact", phoneVar: "p", addTags: ["VIP"] } as FlowStep,
-      { vars: { p: "+16025551234" } }
+      { vars: { p: "+16025550121" } }
     );
     expect(addOnly).toEqual({
       ok: true,
-      action: { kind: "update_contact", e164: "+16025551234", addTags: ["VIP"], removeTags: [] }
+      action: { kind: "update_contact", e164: "+16025550121", addTags: ["VIP"], removeTags: [] }
     });
     const removeOnly = planStep(
       { id: "u3", type: "update_contact", phoneVar: "p", removeTags: ["Lost"] } as FlowStep,
-      { vars: { p: "+16025551234" } }
+      { vars: { p: "+16025550121" } }
     );
     expect(removeOnly).toEqual({
       ok: true,
-      action: { kind: "update_contact", e164: "+16025551234", addTags: [], removeTags: ["Lost"] }
+      action: { kind: "update_contact", e164: "+16025550121", addTags: [], removeTags: ["Lost"] }
     });
   });
 
@@ -877,9 +877,9 @@ describe("planStep: unknown step types", () => {
 describe("planStep: voice steps are rejected by the async worker", () => {
   it.each<FlowStep>([
     { id: "r", type: "ring_handoff", toE164: "+16025245719" },
-    { id: "a", type: "voice_ai_intake", notifyE164: "+15555550135" },
-    { id: "t", type: "voice_transfer", toE164: "+15555550135" },
-    { id: "o", type: "outbound_call", notifyE164: "+15555550135" }
+    { id: "a", type: "voice_ai_intake", notifyE164: "+16025550122" },
+    { id: "t", type: "voice_transfer", toE164: "+16025550122" },
+    { id: "o", type: "outbound_call", notifyE164: "+16025550122" }
   ])("fails for %s (runs on the call path, not the worker)", (step) => {
     const r = planStep(step, { trigger: {} });
     expect(r.ok).toBe(false);
@@ -1257,7 +1257,7 @@ describe("planStep: send_sms", () => {
     // planStep, and the 100% coverage gate needs the true side of each.
     const scope: StepScope = {
       vars: { claimed_agent: "Dave Lane" },
-      trigger: { to: "+15550000000", participants: ["+15550000000", "+16025551234"] }
+      trigger: { to: "+15550000000", participants: ["+15550000000", "+16025550121"] }
     };
     const agent = planStep(
       { id: "a", type: "send_sms", toAgentName: "Dave", body: "heads up", ownerFacing: true },
@@ -3249,7 +3249,7 @@ describe("planStep: send_sms mediaUrlVar (MMS attach)", () => {
       {
         id: "s1",
         type: "send_sms",
-        to: "+16025551234",
+        to: "+16025550121",
         body: "See the flyer!",
         mediaUrlVar: "flyer_url"
       } as FlowStep,
@@ -3259,7 +3259,7 @@ describe("planStep: send_sms mediaUrlVar (MMS attach)", () => {
       ok: true,
       action: {
         kind: "send_sms",
-        to: "+16025551234",
+        to: "+16025550121",
         body: "See the flyer!",
         mediaUrl: "https://signed.example/p.png"
       }
@@ -3277,7 +3277,7 @@ describe("planStep: send_sms mediaUrlVar (MMS attach)", () => {
         {
           id: "s1",
           type: "send_sms",
-          to: "+16025551234",
+          to: "+16025550121",
           body: "hi",
           mediaUrlVar: "flyer_url"
         } as FlowStep,
@@ -3290,7 +3290,7 @@ describe("planStep: send_sms mediaUrlVar (MMS attach)", () => {
   it("carries the media URL through the toAgentName / toRef / replyToGroup paths", () => {
     const scope: StepScope = {
       vars: { flyer_url: "https://signed.example/p.png" },
-      trigger: { to: "+15550000000", participants: ["+15550000000", "+16025551234"] }
+      trigger: { to: "+15550000000", participants: ["+15550000000", "+16025550121"] }
     };
     const agent = planStep(
       {

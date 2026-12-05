@@ -37,9 +37,9 @@ const scenarios: Scenario[] = [
     label: "agent numbers + escalation (the message that failed)",
     expectSave: true,
     ownerMessage:
-      "Add these numbers to the agents for memory: Gabrielle Mota 480-720-2013 and Dave Lane 602-524-5719 then change the escalation from Brian Lane to Amy Laidlaw 555-555-0135",
+      "Add these numbers to the agents for memory: Gabrielle Mota 480-720-2013 and Dave Lane 602-524-5719 then change the escalation from Brian Lane to Amy Laidlaw 602-555-0122",
     assistantReply:
-      "Gabrielle Mota: 480-720-2013\nDave Lane: 602-524-5719\n\nEscalation updated to Amy Laidlaw at 555-555-0135.\n\nAll changes have been applied to the business memory."
+      "Gabrielle Mota: 480-720-2013\nDave Lane: 602-524-5719\n\nEscalation updated to Amy Laidlaw at 602-555-0122.\n\nAll changes have been applied to the business memory."
   },
   {
     label: "question about lead handling (should NOT save)",

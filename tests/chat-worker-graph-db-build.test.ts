@@ -30,7 +30,7 @@ const JSONL = [
     kind: "person",
     name: "Amy Laidlaw",
     aliases: ["Amy"],
-    phones: ["555-555-0135"],
+    phones: ["602-555-0122"],
     emails: [],
     updated_at: "2026-07-20T00:00:00Z"
   }),
@@ -56,7 +56,7 @@ const JSONL = [
     subject_id: "e1",
     predicate: "phone",
     object_id: null,
-    object_value: "555-555-0135"
+    object_value: "602-555-0122"
   }),
   "not json, torn line",
   JSON.stringify({ type: "fact", id: "", subject_id: "", predicate: "" }) // invalid, dropped
@@ -85,7 +85,7 @@ describe("maybeBuildGraphDb", () => {
         .all("e1") as Array<Record<string, unknown>>;
       expect(edges).toHaveLength(2);
       expect(edges.find((e) => e.predicate === "works_at")?.object_id).toBe("e2");
-      expect(edges.find((e) => e.predicate === "phone")?.object_value).toBe("555-555-0135");
+      expect(edges.find((e) => e.predicate === "phone")?.object_value).toBe("602-555-0122");
     } finally {
       db.close();
     }

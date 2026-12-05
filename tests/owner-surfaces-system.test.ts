@@ -26,7 +26,7 @@ function build(overrides: Partial<Parameters<typeof buildOwnerSurfaceSystem>[0]>
   return buildOwnerSurfaceSystem({
     surface: ownerTurnSurface("whatsapp"),
     speaker: OWNER,
-    speakerRef: "+15555550129",
+    speakerRef: "+15145550118",
     emailToolEnabled: true,
     timezone: "America/Toronto",
     bridgeToolsDeclared: false,
@@ -81,7 +81,7 @@ describe("buildOwnerSurfaceSystem, persona", () => {
     const blocks = build().split("\n\n");
     expect(build()).toContain(surface.surfaceBlock);
     expect(blocks.indexOf(surface.surfaceBlock.split("\n\n")[0])).toBeGreaterThan(-1);
-    expect(build()).toContain(surface.speakerLine(OWNER, "+15555550129"));
+    expect(build()).toContain(surface.speakerLine(OWNER, "+15145550118"));
   });
 
   it("names the speaker so the model does not ask them to prove who they are", () => {
@@ -172,7 +172,7 @@ describe("buildOwnerSurfaceSystem, per surface", () => {
     const system = buildOwnerSurfaceSystem({
       surface: ownerTurnSurface("sms"),
       speaker: OWNER,
-      speakerRef: "+15555550129",
+      speakerRef: "+15145550118",
       emailToolEnabled: true,
       timezone: null,
       bridgeToolsDeclared: false,
@@ -181,7 +181,7 @@ describe("buildOwnerSurfaceSystem, per surface", () => {
     const blocks = system.split("\n\n");
     expect(blocks[0]).toBe(OWNER_PREAMBLE.split("\n\n")[0]);
     expect(system).toContain("THIS CONVERSATION IS OVER SMS");
-    expect(system).toContain("texting from +15555550129");
+    expect(system).toContain("texting from +15145550118");
   });
 
   it("tells the WhatsApp surface it is WhatsApp", () => {
@@ -209,7 +209,7 @@ describe("buildOwnerSurfaceSystem, surfaces that serve owners only", () => {
     const system = buildOwnerSurfaceSystem({
       surface: ownerTurnSurface("sms"),
       speaker: OWNER,
-      speakerRef: "+15555550129",
+      speakerRef: "+15145550118",
       emailToolEnabled: true,
       timezone: null,
       bridgeToolsDeclared: false

@@ -229,7 +229,7 @@ async function resolveTargets(
     storedAlertEmail = prefs.alert_email;
     // Read-time E.164 normalization, mirroring resolveNotificationTargets in
     // src/lib/notifications/dispatch.ts: pre-validation rows (e.g. a bare
-    // "5555550135") must still deliver instead of failing at Telnyx with
+    // "6025550122") must still deliver instead of failing at Telnyx with
     // 40310. An uncoercible value degrades to null → honest `no_phone` skip.
     prefsPhone = normalizeE164(((prefs.phone_number as string | null) ?? "").trim());
     smsUrgent = Boolean(prefs.sms_urgent);

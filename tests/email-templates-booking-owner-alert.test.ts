@@ -27,7 +27,7 @@ function input(over: Partial<BookingOwnerAlertInput> = {}): BookingOwnerAlertInp
   return {
     state: "unowned",
     attendeeName: "Brett Douglas",
-    attendeePhone: "+15555550102",
+    attendeePhone: "+12185550101",
     attendeeEmail: "brett@example.com",
     startLocal: "Friday, August 14, 2026 at 12:00 PM MST",
     summary: "Brett Douglas + New Coworker: Discovery Call",
@@ -38,7 +38,7 @@ function input(over: Partial<BookingOwnerAlertInput> = {}): BookingOwnerAlertInp
 
 describe("buildBookingOwnerAlert: phone display", () => {
   it("renders a US number readably and leaves other formats alone", () => {
-    expect(buildBookingOwnerAlert(input()).body).toContain("(555) 555-0102");
+    expect(buildBookingOwnerAlert(input()).body).toContain("(218) 555-0101");
     // Mexico and other international numbers stay E.164 rather than being
     // forced into a US shape.
     expect(buildBookingOwnerAlert(input({ attendeePhone: "+525512345678" })).body).toContain(
@@ -65,7 +65,7 @@ describe("buildBookingOwnerAlert: solo business", () => {
     expect(solo.subject).toBe("New appointment: Brett Douglas, Friday, August 14, 2026 at 12:00 PM MST");
     expect(solo.heading).toBe("New appointment booked");
     expect(solo.body).toContain("Brett Douglas booked");
-    expect(solo.body).toContain("(555) 555-0102");
+    expect(solo.body).toContain("(218) 555-0101");
     expect(solo.ctaLabel).toBe("Open contact");
   });
 
@@ -196,7 +196,7 @@ describe("buildBookingOwnerAlert: the detail block", () => {
         intakeLines: ["Company: Acme", "Team size: 12"]
       })
     );
-    expect(full.body).toContain("Phone: (555) 555-0102");
+    expect(full.body).toContain("Phone: (218) 555-0101");
     expect(full.body).toContain("Email: brett@example.com");
     expect(full.body).toContain("Length: 30 minutes");
     expect(full.body).toContain("Video link: https://zoom.us/j/123");
@@ -220,7 +220,7 @@ describe("buildBookingOwnerAlert: the detail block", () => {
 describe("buildBookingOwnerAlert: the link", () => {
   it("points at the contact, where the owner picker lives", () => {
     expect(buildBookingOwnerAlert(input()).ctaPath).toBe(
-      `/dashboard/customers/${encodeURIComponent("+15555550102")}`
+      `/dashboard/customers/${encodeURIComponent("+12185550101")}`
     );
   });
 

@@ -42,7 +42,7 @@ const jason = row({ id: "m3", name: "Jason Lane", phone_e164: JASON, tags: ["buy
 const amy = row({
   id: "m4",
   name: "Amy Laidlaw",
-  phone_e164: "+15555550135",
+  phone_e164: "+16025550122",
   team_broadcast_enabled: false,
   tags: []
 });
@@ -288,7 +288,7 @@ describe("filterRosterByLeadTag", () => {
 });
 
 describe("withClaimer", () => {
-  const AMY = "+15555550135";
+  const AMY = "+16025550122";
 
   it("reads the claim phone from routing, then from the var, and rejects none", () => {
     expect(resolveClaimerPhone(AMY, "none")).toBe(AMY);

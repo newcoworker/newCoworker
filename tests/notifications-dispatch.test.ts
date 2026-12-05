@@ -149,7 +149,7 @@ const PREFS_ON = {
   updated_at: "2026-01-01T00:00:00Z"
 };
 
-const BUSINESS = { id: BIZ, owner_email: "owner@example.com" };
+const BUSINESS = { id: BIZ, owner_email: "redacted16@example.com" };
 
 /** Dave Lane, the roster member who claimed the lead. */
 const DAVE_PHONE = "+16025245719";
@@ -322,13 +322,13 @@ describe("notifications/dispatch", () => {
     );
   });
 
-  it("resolveNotificationTargets coerces a stored bare 10-digit phone to E.164 at read time (pre-validation rows must still deliver, Amy's '5555550135', July 2026)", async () => {
+  it("resolveNotificationTargets coerces a stored bare 10-digit phone to E.164 at read time (pre-validation rows must still deliver, Amy's '6025550122', July 2026)", async () => {
     vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
       ...PREFS_ON,
-      phone_number: "5555550135"
+      phone_number: "6025550122"
     } as never);
     const t = await resolveNotificationTargets(BIZ);
-    expect(t.phone).toBe("+15555550135");
+    expect(t.phone).toBe("+16025550122");
   });
 
   it("resolveNotificationTargets treats an uncoercible stored phone as no phone (falls back to the operator env number instead of failing at Telnyx)", async () => {
@@ -342,7 +342,7 @@ describe("notifications/dispatch", () => {
 
   it("resolveNotificationTargets falls back to owner_email when prefs.alert_email is null", async () => {
     const t = await resolveNotificationTargets(BIZ);
-    expect(t.email).toBe("owner@example.com");
+    expect(t.email).toBe("redacted16@example.com");
     expect(t.phone).toBe("+15555550100"); // env fallback for phone
   });
 
@@ -455,7 +455,7 @@ describe("notifications/dispatch", () => {
     expect(recordNotificationEmail).toHaveBeenCalledWith(
       expect.objectContaining({
         businessId: BIZ,
-        toEmail: "owner@example.com",
+        toEmail: "redacted16@example.com",
         providerMessageId: "re_abc",
         fromEmail: null
       })
@@ -814,16 +814,16 @@ describe("notifications/dispatch", () => {
         businessId: BIZ,
         summary: "URGENT",
         kind: "urgent_alert",
-        ctaPath: "/dashboard/customers/%2B15555550102",
+        ctaPath: "/dashboard/customers/%2B12185550101",
         ctaLabel: "Assign this contact"
       });
       const opts = vi.mocked(sendOwnerEmail).mock.calls[0][3] as { html?: string };
-      expect(opts.html).toContain("https://app.example.com/dashboard/customers/%2B15555550102");
+      expect(opts.html).toContain("https://app.example.com/dashboard/customers/%2B12185550101");
       expect(opts.html).toContain("Assign this contact");
       // A button pointing one place and a text link pointing another is the
       // bug this guards: all three must agree.
       const smsBody = vi.mocked(sendTelnyxSms).mock.calls[0][2] as string;
-      expect(smsBody).toContain("https://app.example.com/dashboard/customers/%2B15555550102");
+      expect(smsBody).toContain("https://app.example.com/dashboard/customers/%2B12185550101");
     });
 
     it("defaults stay the bare dashboard and the localized Open dashboard label", async () => {
@@ -884,7 +884,7 @@ describe("notifications/dispatch", () => {
           const copy = buildBookingOwnerAlert({
             state: "unowned",
             attendeeName: "Brett Douglas",
-            attendeePhone: "+15555550102",
+            attendeePhone: "+12185550101",
             startLocal: "viernes, 14 de agosto de 2026",
             summary: "Discovery Call",
             surface: "booking_page",
@@ -2615,7 +2615,7 @@ describe("notifications/dispatch", () => {
         kind: "sms_team_notify",
         contactE164: LEAD_PHONE
       });
-      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("owner@example.com");
+      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("redacted16@example.com");
       expect(rowsFor("email")[0]).toMatchObject({ status: "sent" });
     });
 
@@ -2758,7 +2758,7 @@ describe("notifications/dispatch", () => {
         kind: "sms_team_notify",
         contactE164: LEAD_PHONE
       });
-      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("owner@example.com");
+      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("redacted16@example.com");
     });
 
     it("one teammate's failed send does not suppress the rest of the team", async () => {
@@ -2967,7 +2967,7 @@ describe("notifications/dispatch", () => {
         contactE164: LEAD_PHONE
       });
       expect(vi.mocked(sendTelnyxSms).mock.calls[0][1]).toBe("+15555550100");
-      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("owner@example.com");
+      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("redacted16@example.com");
     });
 
     it("still delivers to the business owner when the lookup blows up", async () => {
@@ -2981,7 +2981,7 @@ describe("notifications/dispatch", () => {
         contactE164: LEAD_PHONE
       });
       expect(vi.mocked(sendTelnyxSms).mock.calls[0][1]).toBe("+15555550100");
-      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("owner@example.com");
+      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("redacted16@example.com");
 
       // ...and again when the failure is not an Error instance.
       vi.mocked(sendTelnyxSms).mockClear();
@@ -3624,7 +3624,7 @@ describe("alertSummarySimilarity", () => {
 const REACHABLE_PREFS = {
   ...PREFS_ON,
   phone_number: "+15555550100",
-  alert_email: "owner@example.com"
+  alert_email: "redacted16@example.com"
 };
 
 describe("failed alert delivery reaches the admin System Errors card", () => {

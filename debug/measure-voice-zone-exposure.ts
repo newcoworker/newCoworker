@@ -28,8 +28,8 @@
  *
  * LRN VS DIALED. Telnyx bills Global Voice Conversational by Terminating
  * LRN / Term Prefix, not always by the dialed E.164 NPA-NXX. Amy Sep 2026
- * MDR: dialed +15555550148 matches `1928` Zone 1 @ 0.5c, Terminating LRN
- * 5555550146 matches `1928363` High Cost Zone 5 @ 7c. That false Zone 1
+ * MDR: dialed +19285550132 matches `1928` Zone 1 @ 0.5c, Terminating LRN
+ * 9283630100 matches `1928363` High Cost Zone 5 @ 7c. That false Zone 1
  * signal is why auto-cutover PR #1809 (0.9 to 1.03) closed: list price
  * did not change.
  *
@@ -270,7 +270,7 @@ async function main(): Promise<void> {
         legsMatchedOnDialed,
         gap:
           lrnColumns.length === 0
-            ? "No terminating_lrn / term_prefix column on voice_settlements, voice_call_transcripts, or telnyx_cost_daily. HISTORY is dialed-NPA and can understate LRN-ported high-cost legs (Payson +15555550148 billed Zone 5 via LRN 5555550146). actuals from telnyx_cost_daily already include LRN. Do not treat an actuals jump against all-Zone-1 HISTORY as a Zone 1 list-price cutover (PR #1809)."
+            ? "No terminating_lrn / term_prefix column on voice_settlements, voice_call_transcripts, or telnyx_cost_daily. HISTORY is dialed-NPA and can understate LRN-ported high-cost legs (Payson +19285550132 billed Zone 5 via LRN 9283630100). actuals from telnyx_cost_daily already include LRN. Do not treat an actuals jump against all-Zone-1 HISTORY as a Zone 1 list-price cutover (PR #1809)."
             : legsMatchedOnLrn === 0
               ? "terminating_lrn exists on voice_settlements but no HISTORY leg matched on LRN. Hangup webhooks usually omit it; the sip-trunking MDR backfill is the fill path. Dialed-NPA HISTORY can still understate Payson-style Zone 5 legs."
               : null

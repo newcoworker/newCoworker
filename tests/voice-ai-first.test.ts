@@ -200,7 +200,7 @@ describe("buildHandoffContext: AI-first takeover fields", () => {
       steps: [{ to_e164: "+16025245719", ring_secs: 20 }],
       aiTakeover: {
         notify_e164: "+16025245719",
-        also_notify_e164: " +15555550135 ",
+        also_notify_e164: " +16025550122 ",
         answer_first: true,
         accept_digits: [{ digit: "1", after_seconds: "3" }],
         media_start_seconds: 2,
@@ -212,7 +212,7 @@ describe("buildHandoffContext: AI-first takeover fields", () => {
       notify_e164: "+16025245719",
       persona: undefined,
       capture_fields: undefined,
-      also_notify_e164: "+15555550135",
+      also_notify_e164: "+16025550122",
       answer_first: true,
       accept_digits: [{ digit: "1", after_seconds: 3 }],
       media_start_seconds: 2,
@@ -227,7 +227,7 @@ describe("buildHandoffContext: AI-first takeover fields", () => {
     const ctx = buildHandoffContext({
       toE164: "+16023131823",
       steps: [{ to_e164: "+16025245719", ring_secs: 20 }],
-      aiTakeover: { notify_e164: "+15555550135", persona: "Hi" }
+      aiTakeover: { notify_e164: "+16025550122", persona: "Hi" }
     });
     const keys = Object.keys(ctx.ai_takeover ?? {});
     for (const absent of [
@@ -247,7 +247,7 @@ describe("buildHandoffContext: AI-first takeover fields", () => {
       toE164: "+1",
       steps: [{ to_e164: "+16025245719", ring_secs: 20 }],
       aiTakeover: {
-        notify_e164: "+15555550135",
+        notify_e164: "+16025550122",
         answer_first: "yes",
         also_notify_e164: "   ",
         brief_sms_contains: "  ",
@@ -268,7 +268,7 @@ describe("buildHandoffContext: AI-first takeover fields", () => {
     const ctx = buildHandoffContext({
       toE164: "+1",
       steps: [{ to_e164: "+16025245719", ring_secs: 20 }],
-      aiTakeover: { notify_e164: "+15555550135", accept_digits: "1" }
+      aiTakeover: { notify_e164: "+16025550122", accept_digits: "1" }
     });
     expect(Object.keys(ctx.ai_takeover ?? {})).not.toContain("accept_digits");
   });
@@ -278,7 +278,7 @@ describe("buildHandoffContext: AI-first takeover fields", () => {
       toE164: "+1",
       steps: [{ to_e164: "+16025245719", ring_secs: 20 }],
       aiTakeover: {
-        notify_e164: "+15555550135",
+        notify_e164: "+16025550122",
         accept_digits: [{ digit: "1" }, { digit: "2", after_seconds: 0 }]
       }
     });
@@ -298,7 +298,7 @@ describe("buildHandoffContext: AI-first takeover fields", () => {
       toE164: "+1",
       steps: [{ to_e164: "+16025245719", ring_secs: 20 }],
       aiTakeover: {
-        notify_e164: "+15555550135",
+        notify_e164: "+16025550122",
         accept_digits: [{ digit: "1", after_seconds: 99 }],
         media_start_seconds: { nope: true }
       }
@@ -311,7 +311,7 @@ describe("buildHandoffContext: AI-first takeover fields", () => {
     const ctx = buildHandoffContext({
       toE164: "+1",
       steps: [{ to_e164: "+16025245719", ring_secs: 20 }],
-      aiTakeover: { notify_e164: "+15555550135", accept_sent: true }
+      aiTakeover: { notify_e164: "+16025550122", accept_sent: true }
     });
     expect(ctx.ai_takeover?.accept_sent).toBe(true);
     // Absent unless literally true, so an ordinary takeover still presses.
@@ -319,7 +319,7 @@ describe("buildHandoffContext: AI-first takeover fields", () => {
       const other = buildHandoffContext({
         toE164: "+1",
         steps: [{ to_e164: "+16025245719", ring_secs: 20 }],
-        aiTakeover: { notify_e164: "+15555550135", accept_sent: raw }
+        aiTakeover: { notify_e164: "+16025550122", accept_sent: raw }
       });
       expect(Object.keys(other.ai_takeover ?? {})).not.toContain("accept_sent");
     }
@@ -330,7 +330,7 @@ describe("buildHandoffContext: AI-first takeover fields", () => {
       toE164: "+1",
       steps: [{ to_e164: "+16025245719", ring_secs: 20 }],
       aiTakeover: {
-        notify_e164: "+15555550135",
+        notify_e164: "+16025550122",
         accept_digits: [null, { after_seconds: 2 }, { digit: 1 }, { digit: "1", after_seconds: 3 }]
       }
     });

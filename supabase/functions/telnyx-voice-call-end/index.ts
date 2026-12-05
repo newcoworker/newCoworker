@@ -3504,7 +3504,7 @@ serve(async (req: Request) => {
 
   // LRN from the payload only. Never treat payload.to / payload.from as
   // LRN: those are the dialed identity, and guessing the NPA is how
-  // Payson +15555550148 would stay Zone 1 while Telnyx billed Zone 5.
+  // Payson +19285550132 would stay Zone 1 while Telnyx billed Zone 5.
   const metering = settlementMeteringFromHangupPayload(payload);
   if (metering.terminatingLrn) {
     settlementRow.terminating_lrn = metering.terminatingLrn;

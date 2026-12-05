@@ -26,7 +26,7 @@ const CLASSIC_INTRO =
   "In this group text, I'd like to introduce you to Amy Laidlaw,\r\n\r\n" +
   "They will provide you with the instant cash offer you requested, as well " +
   "as explain our 7 Day Sold program, to help sell your home quickly.\r\n\r\n" +
-  "You can reach Amy at: ☎️: +15555550137 📧: redacted01@example.com Amy, when " +
+  "You can reach Amy at: ☎️: +16025550123 📧: redacted01@example.com Amy, when " +
   "is the earliest you'll be able to give Pamela a call?";
 
 /**
@@ -36,7 +36,7 @@ const CLASSIC_INTRO =
 const SECOND_INTRO =
   "Hi Donna, meet your top-rated local Clever agent!\r\n\r\n" +
   "👤 Amy Laidlaw – Homesmart\r\n" +
-  "📞 +15555550137\r\n" +
+  "📞 +16025550123\r\n" +
   "📧 redacted01@example.com\r\n" +
   "⭐ Top agent rated 4.8 / 5 stars\r\n\r\n" +
   "Amy, when is the soonest you can give Donna a quick call?";

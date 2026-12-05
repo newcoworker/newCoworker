@@ -177,16 +177,16 @@ describe("POST /api/voice/tools/owner-append-business-memory", () => {
         businessId: BIZ,
         // First line is a re-send (differs only by case/trailing punctuation);
         // second is genuinely new.
-        args: { bullets: "never discuss budget\nEscalate to Amy Laidlaw 555-555-0135" }
+        args: { bullets: "never discuss budget\nEscalate to Amy Laidlaw 602-555-0122" }
       })
     );
     expect(res.status).toBe(200);
     const json = await res.json();
     expect(json.data.appended).toBe(true);
-    expect(json.data.savedBullets).toEqual(["Escalate to Amy Laidlaw 555-555-0135"]);
+    expect(json.data.savedBullets).toEqual(["Escalate to Amy Laidlaw 602-555-0122"]);
     expect(json.data.skippedDuplicates).toBe(1);
     const written = vi.mocked(patchBusinessConfig).mock.calls[0][1].memory_md as string;
-    expect(written).toContain("- Escalate to Amy Laidlaw 555-555-0135");
+    expect(written).toContain("- Escalate to Amy Laidlaw 602-555-0122");
     // The duplicate is NOT appended a second time (only the pre-existing one).
     expect(written.match(/never discuss budget/gi)?.length).toBe(1);
   });
