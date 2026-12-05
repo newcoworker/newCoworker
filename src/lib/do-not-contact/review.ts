@@ -261,10 +261,26 @@ export async function reviewDoNotContact(
         });
         return { flagged: false, terminal: true, reason: decided.action };
       }
+      if (decided.action === "needs_review") {
+        // An unsure verdict (an unparseable reply, or a low-confidence
+        // wants_human / not_now) on a text that mentions a person must
+        // not flag: the owner is alerted and a person checks it. The
+        // terminal:false + needs_review shape is the same one the
+        // model-failure branch above returns, so the edge caller reads
+        // it as not_a_stop instead of falling through to a local apply.
+        // The quote is the clipped text: decideInboundIntent always sets
+        // it to clipInboundQuote(text) for needs_review, which clips
+        // exactly like clipQuote.
+        await intentAlert({
+          intent: "needs_review",
+          quote: clipQuote(input.text)
+        });
+        return { flagged: false, terminal: false, reason: "needs_review" };
+      }
       // Anything else on a regex explicit stop behaves as today: flag it.
-      // (decideInboundIntent never returns needs_review here: a failed
-      // classifier is settled by the human-preference check above, before
-      // decide runs.)
+      // (decideInboundIntent never returns needs_review here except
+      // through the branch above: a failed classifier is settled by the
+      // human-preference check before decide runs.)
       quote = clipQuote(input.text);
       reason = "texted STOP";
     }

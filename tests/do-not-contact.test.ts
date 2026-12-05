@@ -12,6 +12,7 @@ import {
   clearDoNotContact,
   clipQuote,
   ensureStopIsDoNotContact,
+  insertDashboardNotice,
   insertInboundIntentNotice,
   isContactDoNotContact,
   isDialableE164,
@@ -1084,6 +1085,47 @@ describe("resolveInboundIntent", () => {
     expect(JSON.stringify(notice?.payload)).not.toContain("asked not to be contacted");
   });
 
+  it("writes the stop dashboard notice, defaulting the source to sms_stop (3p-)", async () => {
+    // The flow opt-out routes through this helper, so the owner sees the
+    // stop in the dashboard the same way the webhook stop path shows it.
+    const db = client([ok([])]);
+    await insertDashboardNotice(db, {
+      businessId: BIZ,
+      phoneE164: PHONE,
+      contactName: "Jaki",
+      quote: "stop texting me",
+      summary: "Jaki asked not to be contacted (stop texting me)",
+      stoppedFlowNames: ["Follow up"]
+    });
+    const notice = db.calls.find((c) => c.table === "notifications");
+    expect(notice?.op).toBe("insert");
+    expect(notice?.payload).toMatchObject({
+      business_id: BIZ,
+      delivery_channel: "dashboard",
+      status: "sent",
+      kind: "do_not_contact",
+      summary: "Jaki asked not to be contacted (stop texting me)"
+    });
+    expect(notice?.payload).toMatchObject({
+      payload: expect.objectContaining({ source: "sms_stop" })
+    });
+
+    const flowDb = client([ok([])]);
+    await insertDashboardNotice(flowDb, {
+      businessId: BIZ,
+      phoneE164: PHONE,
+      contactName: null,
+      quote: "stop",
+      summary: "+13025659889 asked not to be contacted (stop)",
+      stoppedFlowNames: [],
+      source: "sms"
+    });
+    const flowNotice = flowDb.calls.find((c) => c.table === "notifications");
+    expect(flowNotice?.payload).toMatchObject({
+      payload: expect.objectContaining({ source: "sms" })
+    });
+  });
+
   it("passes sourceId through and defaults missing verdict fields", async () => {
     const fetchFn = vi.fn(async () =>
       Response.json({
@@ -1516,7 +1558,6 @@ describe("lockstep and wiring", () => {
     const block = inbound.slice(start, resume);
     const persistAt = block.indexOf("persistExplicitStop");
     const replyAt = block.indexOf("SMS_NATURAL_STOP_REPLY");
-    const pendingAt = block.indexOf('status: "pending"');
     const doneAt = block.indexOf('status: "done"');
     expect(persistAt).toBeGreaterThan(-1);
     expect(doneAt).toBeGreaterThan(-1);
@@ -1526,6 +1567,9 @@ describe("lockstep and wiring", () => {
     expect(replyAt).toBeGreaterThan(persistAt);
     expect(block).toContain("safeModeForwardDeferred");
     // The claimable pending row is inserted only after the stop has returned.
+    // (The claim-to-pending convert update sits before the reply and is
+    // not an insert, so the search starts after the reply.)
+    const pendingAt = block.indexOf('status: "pending"', replyAt);
     expect(pendingAt).toBeGreaterThan(replyAt);
     expect(block).not.toContain("SMS_STOP_REPLY");
     expect(block).not.toContain("rowboat");
@@ -1584,18 +1628,21 @@ describe("lockstep and wiring", () => {
     expect(safeReply).toBeGreaterThan(safeCheck);
 
     // Normal path: the decision is made before the done row exists, and a
-    // not_a_stop verdict falls through to the normal pending insert.
+    // not_a_stop verdict falls through to the normal pending insert. The
+    // done row is the claim, placed before the decide by the AARJK fix,
+    // so the pin here is that the not_a_stop branch comes before the
+    // persist call (the opt-out write), not before the claim.
     const normal = inbound.slice(
       inbound.indexOf("Deterministic explicit-stop precedence"),
       inbound.indexOf("Safe Mode could not forward. Store the stop")
     );
     const normalDecide = normal.indexOf("decideExplicitStopDnc");
     const normalNotAStop = normal.indexOf('=== "not_a_stop"');
-    const normalDone = normal.indexOf('status: "done"');
+    const normalPersist = normal.indexOf("persistExplicitStop(stopText");
     expect(normalDecide).toBeGreaterThan(-1);
     expect(normalNotAStop).toBeGreaterThan(-1);
-    expect(normalDone).toBeGreaterThan(-1);
-    expect(normalNotAStop).toBeLessThan(normalDone);
+    expect(normalPersist).toBeGreaterThan(-1);
+    expect(normalNotAStop).toBeLessThan(normalPersist);
 
     // Safe Mode deferred: a not_a_stop verdict after persist falls through
     // to the normal pending insert instead of storing the stop.
@@ -1607,5 +1654,61 @@ describe("lockstep and wiring", () => {
     const deferredReply = deferred.indexOf("SMS_NATURAL_STOP_REPLY");
     expect(deferredCheck).toBeGreaterThan(-1);
     expect(deferredReply).toBeGreaterThan(deferredCheck);
+  });
+
+  it("claims the stop before the slow review so a second delivery cannot confirm twice (AARJK)", () => {
+    // A second Telnyx delivery with a different event id passes the
+    // duplicate guard while the slow decide is running, so the normal
+    // stop path must hold a claim row before the review starts. The
+    // claim is a done row with suppress_reply, so the worker never
+    // claims it and a second copy's guard matches its text. It writes
+    // no opt-out and no flag: the decision still comes first.
+    const inbound = readFileSync(
+      join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
+      "utf8"
+    );
+    const normal = inbound.slice(
+      inbound.indexOf("Deterministic explicit-stop precedence"),
+      inbound.indexOf("Safe Mode could not forward. Store the stop")
+    );
+    const claimFromAt = normal.indexOf('.from("sms_inbound_jobs")');
+    const claimAt = claimFromAt === -1 ? -1 : normal.indexOf(".insert(", claimFromAt);
+    const decideAt = normal.indexOf("decideExplicitStopDnc(stopText)");
+    expect(claimAt).toBeGreaterThan(-1);
+    expect(decideAt).toBeGreaterThan(-1);
+    expect(claimAt).toBeLessThan(decideAt);
+    const claim = normal.slice(claimAt, decideAt);
+    expect(claim).toContain('status: "done"');
+    expect(claim).toContain("suppress_reply: true");
+    // The claim is the only job insert on this path: on a stop verdict
+    // it already is the done row, so no second insert follows the decide.
+    expect(normal.match(/\.insert\(/g)?.length ?? 0).toBe(1);
+    // On a not_a_stop verdict the claim becomes the pending job, so the
+    // text still reaches the worker instead of 23505-ing into nothing.
+    const notAStopAt = normal.indexOf('=== "not_a_stop"');
+    const convertAt = normal.indexOf('.update({ status: "pending"');
+    expect(notAStopAt).toBeGreaterThan(-1);
+    expect(convertAt).toBeGreaterThan(notAStopAt);
+  });
+
+  it("the flow opt-out writes the same owner notice as the webhook stop path (3p-)", () => {
+    // writeFlowPlatformOptOut stores the carrier opt-out and the flag
+    // but never told the owner. It must write the dashboard notice
+    // through the same shared helper the webhook stop path uses, after
+    // the flag is applied.
+    const worker = readFileSync(
+      join(ROOT, "supabase/functions/ai-flow-worker/index.ts"),
+      "utf8"
+    );
+    expect(worker).toContain("insertDashboardNotice");
+    const fn = worker.slice(
+      worker.indexOf("async function writeFlowPlatformOptOut"),
+      worker.indexOf("Dashboard row when the platform intent could not be settled.")
+    );
+    const applyAt = fn.indexOf("applyDoNotContact");
+    const noticeAt = fn.indexOf("insertDashboardNotice");
+    expect(applyAt).toBeGreaterThan(-1);
+    expect(noticeAt).toBeGreaterThan(-1);
+    expect(noticeAt).toBeGreaterThan(applyAt);
   });
 });

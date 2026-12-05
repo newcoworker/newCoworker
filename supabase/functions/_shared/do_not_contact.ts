@@ -855,7 +855,15 @@ export async function postDoNotContactReviewWithRetry(args: {
   return last;
 }
 
-async function insertDashboardNotice(
+/**
+ * Dashboard owner notice for a stop the webhook or a flow applied locally
+ * (the review route could not be reached, or the flow classified it
+ * itself). Same kind and summary shape as the review route's owner alert,
+ * so the owner sees the stop in the dashboard either way. The payload
+ * source defaults to "sms_stop" for the webhook path; a flow opt-out
+ * passes "sms", matching the source it applied the flag under.
+ */
+export async function insertDashboardNotice(
   client: DoNotContactClient,
   input: {
     businessId: string;
@@ -864,6 +872,7 @@ async function insertDashboardNotice(
     quote: string;
     summary: string;
     stoppedFlowNames: string[];
+    source?: string;
   }
 ): Promise<void> {
   const { error } = (await client.from("notifications").insert({
@@ -879,7 +888,7 @@ async function insertDashboardNotice(
       contact_e164: input.phoneE164,
       about_e164: input.phoneE164,
       stopped_flows: input.stoppedFlowNames,
-      source: "sms_stop"
+      source: input.source ?? "sms_stop"
     }
   })) as DbResult;
   if (error) console.error("do_not_contact dashboard notice", error.message);

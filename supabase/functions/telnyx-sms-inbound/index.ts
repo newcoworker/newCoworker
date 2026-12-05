@@ -6238,9 +6238,10 @@ serve(async (req: Request) => {
     // so the worker cannot claim the row and send a second confirmation.
     // Keyword STOP returns before any job insert for the same reason.
     // The stop is settled first (see the decide call below), then the
-    // opt-out and the do-not-contact flag are stored. The job is inserted
-    // already done. The confirmation uses the same idempotency key the
-    // worker would use if it still saw the row.
+    // opt-out and the do-not-contact flag are stored. The job is claimed
+    // before the decide and is already done on a stop verdict. The
+    // confirmation uses the same idempotency key the worker would use if
+    // it still saw the row.
     // A wants_human / not_now / needs_review verdict is not a stop
     // (Daniel P Milton): the block below is skipped entirely, so no done
     // row and no opt-out are written, and the text falls through to the
@@ -6258,6 +6259,12 @@ serve(async (req: Request) => {
         business_id: businessId
       });
     }
+    // Claim row for a natural-language stop, so the slow review below
+    // cannot let a second delivery confirm twice. Set inside the stop
+    // path; read at the normal pending insert, which reuses the claim id
+    // when the claim becomes the pending job.
+    let stopClaimJobId: string | undefined;
+    let stopClaimExists = false;
     if (
       from &&
       businessId &&
@@ -6266,26 +6273,19 @@ serve(async (req: Request) => {
       !stopNotAStop
     ) {
       const stopText = inboundSmsBody(payload);
-      // Decide BEFORE the done row exists. The pre-check above already
-      // settled once, but it returns false on a flaky route, and the
-      // second settle can land differently; a not_a_stop verdict here
-      // falls through to the normal pending insert with no done row and
-      // no opt-out, the same as the pre-check above. The verdict is
-      // passed into persist so the review route is settled exactly once.
-      const decidedDnc = await decideExplicitStopDnc(stopText);
-      if (decidedDnc === "not_a_stop") {
-        await telemetryRecord(supabase, "sms_inbound_explicit_stop_not_a_stop", {
-          to,
-          event_id: eventId,
-          business_id: businessId
-        });
-      } else {
-        // Insert the done row BEFORE the slow opt-out write. A second copy
-        // of the same text, with a different Telnyx event id, arrives while
-        // that write is in flight. The duplicate guard above only sees rows
-        // that already exist, so the row has to exist first. The worker does
-        // not claim a done row, so it cannot send a second confirmation.
-        const { error: stopJobErr } = await supabase.from("sms_inbound_jobs").insert({
+      // Claim the message BEFORE the slow review. The duplicate guard
+      // above only sees rows that already exist, and the decide call is
+      // slow (classifier plus retries), so a second Telnyx delivery
+      // with a different event id would otherwise pass the guard during
+      // that window and both copies would send a stop confirmation. The
+      // claim is a done row with suppress_reply, so the worker never
+      // claims it and a second copy's guard matches its text and
+      // suppresses it. It writes no opt-out and no flag: the decision
+      // still comes first, and on a stop verdict this row already is
+      // the done row, so no second insert follows the decide.
+      const { data: stopClaimJob, error: stopClaimErr } = await supabase
+        .from("sms_inbound_jobs")
+        .insert({
           business_id: businessId,
           telnyx_event_id: eventId,
           payload: envelope as unknown as Record<string, unknown>,
@@ -6294,17 +6294,54 @@ serve(async (req: Request) => {
           customer_e164: from,
           outbound_idempotency_key: crypto.randomUUID(),
           channel: inboundChannel
+        })
+        .select("id")
+        .single();
+      if (stopClaimErr && (stopClaimErr as { code?: string }).code === "23505") {
+        // A row for this event already exists (a redelivery after the
+        // pending insert ran). Leave it alone until the verdict is
+        // known: only a stop verdict turns it done.
+        stopClaimExists = true;
+      } else if (stopClaimErr) {
+        console.error("explicit stop claim insert", stopClaimErr);
+      } else if (typeof (stopClaimJob as { id?: unknown } | null)?.id === "string") {
+        stopClaimJobId = (stopClaimJob as { id: string }).id;
+      }
+      // Decide with the claim in place. The pre-check above already
+      // settled once, but it returns false on a flaky route, and the
+      // second settle can land differently; a not_a_stop verdict here
+      // falls through to the normal pending insert with no opt-out, the
+      // same as the pre-check above. The verdict is passed into persist
+      // so the review route is settled exactly once.
+      const decidedDnc = await decideExplicitStopDnc(stopText);
+      if (decidedDnc === "not_a_stop") {
+        await telemetryRecord(supabase, "sms_inbound_explicit_stop_not_a_stop", {
+          to,
+          event_id: eventId,
+          business_id: businessId
         });
-        if (stopJobErr && (stopJobErr as { code?: string }).code === "23505") {
+        // The claim becomes the pending job, so the text still reaches
+        // the worker instead of 23505-ing into nothing at the insert
+        // below. When a row for this event already existed, it already
+        // is the pending job and there is nothing to convert.
+        if (stopClaimJobId) {
+          await supabase
+            .from("sms_inbound_jobs")
+            .update({ status: "pending" })
+            .eq("id", stopClaimJobId);
+        }
+      } else {
+        // A row for this event already existed as pending: mark it done
+        // and suppressed, so the worker cannot send a second
+        // confirmation. When the claim insert succeeded, the claim row
+        // already is the done row and there is nothing to insert.
+        if (stopClaimExists) {
           await supabase
             .from("sms_inbound_jobs")
             .update({ status: "done", suppress_reply: true })
             .eq("business_id", businessId)
             .eq("telnyx_event_id", eventId)
             .eq("status", "pending");
-        } else if (stopJobErr) {
-          console.error("explicit stop job insert", stopJobErr);
-          return new Response("Queue error", { status: 500 });
         }
         const persisted = await persistExplicitStop(stopText, decidedDnc);
         if (persisted instanceof Response) return persisted;
@@ -6465,11 +6502,13 @@ serve(async (req: Request) => {
     }
     // The row id this reply was persisted as, so the pause below can record
     // it as the pause trigger. A retried webhook dedupes on 23505 and has
-    // no id to pass; the first attempt already recorded the trigger.
+    // no id to pass; the first attempt already recorded the trigger. A
+    // not_a_stop verdict on a natural-language stop converts the claim
+    // row to the pending job instead, so the claim id stands in here.
     const persistedJobId =
       typeof (persistedJob as { id?: unknown } | null)?.id === "string"
         ? (persistedJob as { id: string }).id
-        : undefined;
+        : stopClaimJobId;
 
     // wait_for_reply resume: if a flow run is parked waiting for THIS sender's
     // next text, capture the message into the run and re-queue it so remaining
