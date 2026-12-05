@@ -2250,13 +2250,16 @@ describe("lockstep and wiring", () => {
           expect(staleAt).toBeGreaterThan(-1);
           const staleQuery = guard.slice(staleAt);
           expect(staleQuery).toContain('.in("status", ["claimed", "confirming"])');
-          expect(staleQuery).toContain('.lt("created_at"');
+          expect(staleQuery).toMatch(/\.lt\(\s*"created_at"/);
           expect(staleQuery).toContain("STALE_CLAIMED_TAKEOVER_MS");
           expect(staleQuery).toContain("normalizeSmsFingerprint");
           expect(staleQuery).toContain("takeoverCandidate = {");
-          // The stale query is newest-first and takes the first match.
+          // The stale query is newest-first and takes the first text
+          // match, so a newer stale row for a different text does not
+          // hide an older matching one.
           expect(staleQuery).toContain('.order("created_at", { ascending: false })');
-          expect(staleQuery).toContain(".limit(1)");
+          expect(staleQuery).toContain(".limit(8)");
+          expect(staleQuery).toContain("for (const staleRow of");
         }
       },
       {

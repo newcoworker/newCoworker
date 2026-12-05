@@ -21,6 +21,7 @@ import {
 import { isE164, normalizeNanpToE164 } from "../_shared/ai_flows/engine.ts";
 import { telemetryRecord } from "../_shared/telemetry.ts";
 import {
+  applyDoNotContact,
   ensureStopIsDoNotContact,
   matchesExplicitStopRequest,
   resolveInboundIntent
@@ -3969,12 +3970,13 @@ serve(async (req: Request) => {
     // already decided (the normal path, after its claim settles to done)
     // pass the verdict in so the review route is settled exactly once.
     // A committed stop (opts.committedStop) is different: the claim is
-    // already confirming, so the stop decision is made and the opt-out
-    // must still be written even when the re-decide returns not_a_stop
-    // (the first attempt may have crashed after the CAS and before the
-    // write). Skipping the write would settle the stop done with no
-    // opt-out on file. The DNC flag was set by the first attempt's
-    // decide, so the local application is reported, not the re-decide.
+    // already confirming, so the verdict was serialized when it moved
+    // there and must not be re-decided. The resume applies the DNC flag
+    // directly and idempotently (the first attempt may have crashed
+    // after the CAS and before the flag write, or its decide may have
+    // failed), then writes the opt-out. It never fires an owner alert
+    // on resume: no dashboard notice here, since the first attempt
+    // already sent it, or the stop is being retried after a crash.
     async function persistExplicitStop(
       stopText: string,
       decidedDnc?: "remote" | "local" | "local_failed" | "not_a_stop",
@@ -3986,7 +3988,35 @@ serve(async (req: Request) => {
           headers: { "Content-Type": "application/json" }
         });
       }
-      const dnc = decidedDnc ?? (await decideExplicitStopDnc(stopText));
+      // A committed stop must not re-run the classifier/decide: the
+      // verdict is final, and a re-decide could return not_a_stop (and
+      // alert the owner that the contact wants a human or needs review)
+      // while the stop is already committed, and it would never apply
+      // the DNC flag. Apply the flag directly and idempotently instead.
+      let dnc: "remote" | "local" | "local_failed" | "not_a_stop";
+      if (opts?.committedStop && decidedDnc === undefined) {
+        const applied = await applyDoNotContact(supabase, {
+          businessId,
+          phoneE164: from,
+          source: "sms_stop",
+          sourceId: eventId,
+          quote: stopText,
+          reason: "texted STOP"
+        });
+        if (!applied.ok) {
+          await telemetryRecord(supabase, "sms_explicit_stop_dnc_failed", {
+            event_id: eventId,
+            business_id: businessId
+          });
+          return new Response(JSON.stringify({ ok: false, error: "dnc_persist_failed" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" }
+          });
+        }
+        dnc = "local";
+      } else {
+        dnc = decidedDnc ?? (await decideExplicitStopDnc(stopText));
+      }
       if (dnc === "not_a_stop" && !opts?.committedStop) {
         return { dnc: "not_a_stop" };
       }
@@ -4018,8 +4048,8 @@ serve(async (req: Request) => {
           headers: { "Content-Type": "application/json" }
         });
       }
-      // A committed stop whose re-decide returned not_a_stop still wrote
-      // the opt-out above; report the local application, not the re-decide.
+      // A committed stop reports the local application: the flag was
+      // applied directly above, and the opt-out was written.
       return { dnc: dnc === "not_a_stop" ? "local" : dnc };
     }
 
@@ -6291,6 +6321,55 @@ serve(async (req: Request) => {
             headers: { "Content-Type": "application/json" }
           });
         }
+        // Stale takeover lookup (round 8, c7AEN-6): the main lookup
+        // above only loads rows newer than STALE_CLAIMED_TAKEOVER_MS,
+        // so a stale claimed or confirming row is never in it, and the
+        // takeover candidate is never set. Query stale rows separately:
+        // claimed or confirming rows for this sender older than the
+        // threshold, newest first, matched by text fingerprint. Load
+        // several and take the newest text match: a newer stale row
+        // for a different text must not hide an older matching one.
+        // The newest match becomes the takeover candidate for the claim
+        // flow below; a young duplicate was already returned above, so
+        // this only runs when no duplicate suppressed the delivery.
+        if (!takeoverCandidate) {
+          const { data: staleRows, error: staleErr } = await supabase
+            .from("sms_inbound_jobs")
+            .select("id, created_at, telnyx_event_id, payload, status")
+            .eq("business_id", businessId)
+            .eq("customer_e164", from)
+            .neq("telnyx_event_id", eventId)
+            .in("status", ["claimed", "confirming"])
+            .lt(
+              "created_at",
+              new Date(dupCheckNowMs - STALE_CLAIMED_TAKEOVER_MS).toISOString()
+            )
+            .is("deleted_at", null)
+            .order("created_at", { ascending: false })
+            .limit(8);
+          if (staleErr) throw staleErr;
+          const target = normalizeSmsFingerprint(incoming.text);
+          for (const staleRow of (staleRows ?? []) as Array<{
+            id: string;
+            created_at: string;
+            telnyx_event_id: string | null;
+            payload: unknown;
+            status: string | null;
+          }>) {
+            const staleEnv = staleRow.payload as {
+              data?: { payload?: Record<string, unknown> };
+            };
+            const staleText = inboundSmsBody(staleEnv?.data?.payload ?? {});
+            if (target.length > 0 && normalizeSmsFingerprint(staleText) === target) {
+              takeoverCandidate = {
+                id: staleRow.id,
+                createdAt: staleRow.created_at,
+                status: staleRow.status ?? "claimed"
+              };
+              break;
+            }
+          }
+        }
       } catch (e) {
         console.error("duplicate delivery check", e);
       }
@@ -6350,11 +6429,14 @@ serve(async (req: Request) => {
       // The claim insert below then hits 23505 on the adopted row and the
       // verdict drives it to its final state. The claim time is refreshed
       // so the adopted row is no longer stale. A zero-row result means
-      // another attempt (or the sweep) already took the row; fall through
-      // to the claim insert, which creates this delivery's own row. An
-      // update error fails open the same way.
+      // another attempt (or the sweep) already took the row: re-read it
+      // and fall back to the duplicate path (a suppressed done-state
+      // audit row for this event and a 200 duplicate-suppressed
+      // response), never inserting a second job. Only when the row is
+      // gone (or the re-read fails) does the claim insert below create
+      // this delivery's own row. An update error fails open the same way.
       if (takeoverCandidate) {
-        const { error: takeoverErr } = await supabase
+        const { data: takeoverRows, error: takeoverErr } = await supabase
           .from("sms_inbound_jobs")
           .update({
             telnyx_event_id: eventId,
@@ -6364,9 +6446,56 @@ serve(async (req: Request) => {
           })
           .eq("id", takeoverCandidate.id)
           .eq("status", takeoverCandidate.status)
-          .eq("created_at", takeoverCandidate.createdAt);
+          .eq("created_at", takeoverCandidate.createdAt)
+          .select("id");
         if (takeoverErr) {
           console.error("explicit stop claim takeover", takeoverErr);
+        } else if (!Array.isArray(takeoverRows) || takeoverRows.length === 0) {
+          // Lost the compare-and-set: another attempt (or the sweep)
+          // already took or transitioned the row. Do not insert a
+          // second job. The text is already being handled (its pending
+          // row reaches the worker, or another attempt owns it), so
+          // suppress this delivery as a duplicate of it.
+          const { data: takenRow, error: takenErr } = await supabase
+            .from("sms_inbound_jobs")
+            .select("status, telnyx_event_id, created_at")
+            .eq("id", takeoverCandidate.id)
+            .maybeSingle();
+          if (!takenErr && takenRow) {
+            const taken = takenRow as {
+              status?: unknown;
+              telnyx_event_id?: unknown;
+              created_at?: unknown;
+            };
+            const { error: dupJobErr } = await supabase.from("sms_inbound_jobs").insert({
+              business_id: businessId,
+              telnyx_event_id: eventId,
+              payload: envelope as unknown as Record<string, unknown>,
+              status: "done",
+              suppress_reply: true,
+              customer_e164: senderE164,
+              outbound_idempotency_key: crypto.randomUUID(),
+              channel: inboundChannel
+            });
+            if (dupJobErr && (dupJobErr as { code?: string }).code !== "23505") {
+              console.error("duplicate inbound persist", dupJobErr);
+            }
+            await telemetryRecord(supabase, "sms_inbound_duplicate_suppressed", {
+              business_id: businessId,
+              event_id: eventId,
+              duplicate_of_event_id: (taken.telnyx_event_id as string | null) ?? null,
+              gap_ms:
+                Date.now() -
+                Date.parse((taken.created_at as string | undefined) ?? new Date().toISOString())
+            });
+            return new Response(JSON.stringify({ ok: true, path: "duplicate_suppressed" }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" }
+            });
+          }
+          // The row is gone (or the re-read failed): fall through to
+          // the claim insert below, which creates this delivery's own
+          // row.
         }
       }
       // Insert the claim BEFORE the pre-check. The duplicate guard
@@ -6576,12 +6705,12 @@ serve(async (req: Request) => {
         return (settledRow as { status?: unknown }).status as string;
       }
 
-      // Finish a confirming claim: write the opt-out, send the
-      // confirmation (same per-event idempotency key, so a retry
-      // dedupes), then move the claim to done. A committed stop forces
-      // the opt-out write even when the re-decide returns not_a_stop.
-      // A failed send returns 503 so Telnyx redelivers and the resume
-      // runs again.
+      // Finish a confirming claim: write the opt-out, apply the DNC
+      // flag, send the confirmation (same per-event idempotency key,
+      // so a retry dedupes), then move the claim to done. A committed
+      // stop (resume) applies the flag directly and never re-decides:
+      // the verdict is final. A failed send returns 503 so Telnyx
+      // redelivers and the resume runs again.
       async function finishConfirmingStop(
         decidedDnc?: "remote" | "local" | "local_failed" | "not_a_stop",
         committedStop = false
