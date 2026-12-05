@@ -422,6 +422,32 @@ describe("scheduled SMS dispatch", () => {
     expect(JSON.parse((init as { body: string }).body).text).toBe(claimRow.body);
   });
 
+  it("checks a plain text against the guard with no fetchFn when the platform URL is configured", async () => {
+    // platformUrl and cronBearer are set but no fetchFn is passed: the
+    // guard call spreads no fetchFn, and a plain text states no booking
+    // so the route is never called. The row still sends through the
+    // stubbed global fetch, which only ever sees the Telnyx send.
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(okFetch("msg_nofetch") as unknown as typeof fetch);
+    try {
+      const { supabase } = makeSupabase({
+        claim: { data: [{ ...ROW, body: "Good morning!" }], error: null }
+      });
+      const result = await processDueScheduledSms(supabase, {
+        ...baseOpts,
+        platformUrl: "https://app.example",
+        cronBearer: "secret"
+      });
+      expect(result).toEqual({ claimed: 1, outcomes: [{ id: "sched-1", status: "sent" }] });
+      expect(fetchSpy.mock.calls.map(([u]) => String(u))).toEqual([
+        "https://api.telnyx.com/v2/messages"
+      ]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   it("a held MCP text logs source mcp, not owner_scheduled", async () => {
     // TQYI: a Starter tenant's held MCP text dispatches at 9:00 AM, but the
     // outbound log said "owner_scheduled" ("You · scheduled") while an

@@ -771,4 +771,86 @@ describe("guardBookingClaimText", () => {
     expect(result.body).toContain("can't confirm that time");
     expect(result.body).not.toContain("Thanks, I've passed");
   });
+
+  it("falls back to the global fetch when no fetchFn is given", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("unreachable"));
+    try {
+      const result = await guardBookingClaimText({ ...base, body: mcpText });
+      expect(result.rewritten).toBe(true);
+      expect(result.body).toContain("Thanks, I've passed");
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("passes no customer phone when none is known", async () => {
+    const fetchFn = vi.fn(async () =>
+      Response.json({ ok: true, data: { reply: mcpText, rewritten: false, reason: "existing_booking" } })
+    );
+    const result = await guardBookingClaimText({
+      ...base,
+      body: mcpText,
+      customerPhone: undefined,
+      fetchFn
+    });
+    expect(result).toEqual({ body: mcpText, rewritten: false, reason: "existing_booking" });
+    expect(fetchFn).toHaveBeenCalledWith(
+      "https://platform.example/api/internal/availability-confirmation",
+      expect.objectContaining({ body: expect.not.stringContaining("customerPhone") })
+    );
+  });
+
+  it("fails closed to the neutral handoff when the route answers not-ok", async () => {
+    const fetchFn = vi.fn(async () => ({ ok: false, status: 503 }));
+    const result = await guardBookingClaimText({
+      ...base,
+      body: mcpText,
+      fetchFn: fetchFn as unknown as typeof fetch
+    });
+    expect(result.rewritten).toBe(true);
+    expect(result.body).toContain("Thanks, I've passed");
+  });
+
+  it("fails closed to the neutral handoff when the route answers no reply", async () => {
+    const fetchFn = vi.fn(async () => Response.json({ ok: true, data: {} }));
+    const result = await guardBookingClaimText({ ...base, body: mcpText, fetchFn });
+    expect(result.rewritten).toBe(true);
+    expect(result.body).toContain("Thanks, I've passed");
+  });
+
+  it("defaults a missing verdict reason to guarded", async () => {
+    const fetchFn = vi.fn(async () =>
+      Response.json({ ok: true, data: { reply: mcpText, rewritten: false } })
+    );
+    const result = await guardBookingClaimText({ ...base, body: mcpText, fetchFn });
+    expect(result).toEqual({ body: mcpText, rewritten: false, reason: "guarded" });
+  });
+
+  it("fails closed on a non-Error route failure", async () => {
+    const fetchFn = vi.fn(async () => {
+      throw "boom";
+    });
+    const result = await guardBookingClaimText({ ...base, body: mcpText, fetchFn });
+    expect(result.rewritten).toBe(true);
+    expect(result.body).toContain("Thanks, I've passed");
+  });
+
+  it("falls back to the unverified rewrite with no timezone when the route is unreachable", async () => {
+    const fetchFn = vi.fn(async () => {
+      throw new Error("unreachable");
+    });
+    const result = await guardBookingClaimText({
+      ...base,
+      body: "That time works for Dave.",
+      customerText: "Tell Dave that 5pm works for him",
+      timezone: undefined,
+      fetchFn
+    });
+    expect(result.rewritten).toBe(true);
+    expect(result.body).toContain("can't confirm that time");
+    expect(result.body).not.toContain("Thanks, I've passed");
+  });
 });

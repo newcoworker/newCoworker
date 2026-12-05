@@ -677,7 +677,8 @@ async function checkAssertedBooking(
     /** Send surface that made the claim, for the unbacked-claim telemetry. */
     path?: BookingClaimPath;
     businessTimezone?: string | null;
-    now?: Date;
+    /** Always set by the guard: it defaults a missing now before calling. */
+    now: Date;
   },
   replyParsed: AssertedBookingGroups,
   deps?: AvailabilityGuardDeps
@@ -690,7 +691,7 @@ async function checkAssertedBooking(
     const reply = neutralBookingHandoffReply({
       reply: args.reply,
       businessTimezone: args.businessTimezone ?? null,
-      now: args.now ?? new Date()
+      now: args.now
     });
     logger.info(BOOKING_CLAIM_UNBACKED_EVENT, {
       businessId: args.businessId,
