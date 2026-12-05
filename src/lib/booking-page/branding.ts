@@ -37,6 +37,32 @@ export function themeForBackground(hex: string | null | undefined): "light" | "d
   return luminance > 0.5 ? "light" : "dark";
 }
 
+/**
+ * Black or white, whichever reads against the given background: the same
+ * 0.5 luminance cut the theme picker uses. Null or unparsable reads as
+ * the default dark panel, so white.
+ */
+export function readableTextColor(backgroundHex: string | null | undefined): "#000000" | "#FFFFFF" {
+  return themeForBackground(backgroundHex) === "light" ? "#000000" : "#FFFFFF";
+}
+
+/**
+ * The copy color for a branded surface: the owner's text color when set,
+ * else black or white by contrast against the background, else undefined
+ * (the default palette). The parchment utilities assume a dark panel, so
+ * a light brand background without this reads invisible.
+ */
+export function brandCopyColor(colors: {
+  text?: string | null;
+  background?: string | null;
+}): string | undefined {
+  const text = colors.text?.trim();
+  if (text) return text;
+  const background = colors.background?.trim();
+  if (!background) return undefined;
+  return readableTextColor(background);
+}
+
 type LogoFields = Pick<
   BookingPageRow,
   "logo_url" | "logo_url_light" | "logo_url_wide" | "logo_url_wide_light"

@@ -8,6 +8,9 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import type { CSSProperties } from "react";
+
+import { brandCopyColor } from "@/lib/booking-page/branding";
 
 type Slot = { startIso: string };
 
@@ -231,13 +234,24 @@ export function ManageBookingPage({
     );
   }
 
-  const cardStyle =
+  const copyColor = brandColors ? brandCopyColor(brandColors) : undefined;
+  const cardStyle: CSSProperties | undefined =
     brandColors?.background || brandColors?.text
       ? {
           ...(brandColors.background ? { backgroundColor: brandColors.background } : {}),
-          ...(brandColors.text ? { color: brandColors.text } : {})
+          // Same copy-color rule as the booking page: the parchment
+          // utilities assume a dark card, so on a light brand background
+          // the copy color rides as the card color and a
+          // --color-parchment override. The appointment box below sits on
+          // a dark surface and resets the variable.
+          ...(copyColor
+            ? ({ color: copyColor, "--color-parchment": copyColor } as CSSProperties)
+            : {})
         }
       : undefined;
+  // The appointment box sits on a dark surface inside the card, so its
+  // parchment text keeps the theme value, not the card's copy color.
+  const detailsParchmentStyle = { "--color-parchment": "var(--parchment)" } as CSSProperties;
   const brandTextStyle = brandColors?.text ? { color: brandColors.text } : undefined;
 
   return (
@@ -254,7 +268,10 @@ export function ManageBookingPage({
       </h1>
       <p className="mt-1 text-sm text-parchment/60">{strings.withBusiness}</p>
 
-      <div className="mt-4 rounded-xl border border-parchment/15 bg-deep-ink px-4 py-3">
+      <div
+        className="mt-4 rounded-xl border border-parchment/15 bg-deep-ink px-4 py-3"
+        style={detailsParchmentStyle}
+      >
         <p className="text-base text-parchment">{formatted}</p>
         <p className="mt-1 text-xs text-parchment/50">
           {durationMinutes} {strings.durationMinutes}

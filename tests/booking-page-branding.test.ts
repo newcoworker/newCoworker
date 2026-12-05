@@ -17,7 +17,9 @@ import {
   bookingPageMeta,
   isBrandHexColor,
   isReplyToEmail,
+  brandCopyColor,
   pageLogoUrl,
+  readableTextColor,
   renderBookingCopy,
   relativeDayLabel,
   themeForBackground,
@@ -106,6 +108,44 @@ describe("themeForBackground", () => {
     expect(themeForBackground(null)).toBe("dark");
     expect(themeForBackground("")).toBe("dark");
     expect(themeForBackground("not-a-color")).toBe("dark");
+  });
+});
+
+describe("readableTextColor", () => {
+  it("reads black on a light background and white on a dark one", () => {
+    expect(readableTextColor("#F3EFE6")).toBe("#000000");
+    expect(readableTextColor("#FFFFFF")).toBe("#000000");
+    expect(readableTextColor("#C6A34F")).toBe("#000000");
+    expect(readableTextColor("#0B0B09")).toBe("#FFFFFF");
+    expect(readableTextColor("#000000")).toBe("#FFFFFF");
+  });
+
+  it("reads white when the background is unset or unparsable", () => {
+    expect(readableTextColor(null)).toBe("#FFFFFF");
+    expect(readableTextColor(undefined)).toBe("#FFFFFF");
+    expect(readableTextColor("not-a-color")).toBe("#FFFFFF");
+  });
+
+  it("splits at the same 0.5 luminance cut as the theme picker", () => {
+    expect(readableTextColor("#808080")).toBe("#000000");
+    expect(readableTextColor("#7F7F7F")).toBe("#FFFFFF");
+  });
+});
+
+describe("brandCopyColor", () => {
+  it("prefers the owner's text color when set", () => {
+    expect(brandCopyColor({ text: "#123456", background: "#F3EFE6" })).toBe("#123456");
+  });
+
+  it("picks by contrast against the background when no text color is set", () => {
+    expect(brandCopyColor({ text: null, background: "#F3EFE6" })).toBe("#000000");
+    expect(brandCopyColor({ text: null, background: "#0B0B09" })).toBe("#FFFFFF");
+    expect(brandCopyColor({ background: "#F3EFE6" })).toBe("#000000");
+  });
+
+  it("reads as the default palette when nothing is set", () => {
+    expect(brandCopyColor({})).toBeUndefined();
+    expect(brandCopyColor({ text: "   ", background: "" })).toBeUndefined();
   });
 });
 

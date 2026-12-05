@@ -9,8 +9,10 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 
 import { LinkifiedText } from "@/components/booking/LinkifiedText";
+import { brandCopyColor } from "@/lib/booking-page/branding";
 
 /** The question shape the server passes down (already validated). */
 export type IntakeQuestionView = {
@@ -345,6 +347,9 @@ export function PublicBookingPage({
   const input =
     "mt-1 w-full rounded-md border border-parchment/20 bg-deep-ink px-3 py-2 text-sm " +
     "text-parchment placeholder:text-parchment/30 focus:border-claw-green focus:outline-none";
+  // The inputs sit on a dark surface inside the panel, so their parchment
+  // text keeps the theme value, not the panel's copy color.
+  const inputParchmentStyle = { "--color-parchment": "var(--parchment)" } as CSSProperties;
 
   if (booked) {
     const localLine =
@@ -400,11 +405,21 @@ export function PublicBookingPage({
   // default palette without a class rewrite: background on the panel,
   // text on the brand name, primary on the submit button. Null reads as
   // today's palette everywhere.
-  const panelStyle =
+  const copyColor = brandColors ? brandCopyColor(brandColors) : undefined;
+  const panelStyle: CSSProperties | undefined =
     brandColors?.background || brandColors?.text
       ? {
           ...(brandColors.background ? { backgroundColor: brandColors.background } : {}),
-          ...(brandColors.text ? { color: brandColors.text } : {})
+          // The parchment utilities assume a dark panel. On a light brand
+          // background they read invisible, so the copy color rides as the
+          // panel color and a --color-parchment override: every parchment
+          // utility inside (copy at every muted level, borders, the panel
+          // tint) reads against the brand background. The dark inputs
+          // reset the variable, so their parchment text stays on the dark
+          // input surface.
+          ...(copyColor
+            ? ({ color: copyColor, "--color-parchment": copyColor } as CSSProperties)
+            : {})
         }
       : undefined;
   const brandTextStyle = brandColors?.text ? { color: brandColors.text } : undefined;
@@ -529,6 +544,7 @@ export function PublicBookingPage({
                   required
                   maxLength={200}
                   className={input}
+                  style={inputParchmentStyle}
                   value={form.name}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
                 />
@@ -543,6 +559,7 @@ export function PublicBookingPage({
                   type="tel"
                   maxLength={40}
                   className={input}
+                  style={inputParchmentStyle}
                   value={form.phone}
                   onChange={(e) => setForm({ ...form, phone: e.target.value })}
                 />
@@ -557,6 +574,7 @@ export function PublicBookingPage({
                   type="email"
                   maxLength={320}
                   className={input}
+                  style={inputParchmentStyle}
                   value={form.email}
                   onChange={(e) => setForm({ ...form, email: e.target.value })}
                 />
@@ -570,6 +588,7 @@ export function PublicBookingPage({
                   maxLength={1000}
                   rows={3}
                   className={input}
+                  style={inputParchmentStyle}
                   value={form.note}
                   onChange={(e) => setForm({ ...form, note: e.target.value })}
                 />
@@ -593,6 +612,7 @@ export function PublicBookingPage({
                       id={`bk-q-${q.id}`}
                       required={q.required}
                       className={input}
+                      style={inputParchmentStyle}
                       value={typeof intake[q.id] === "string" ? (intake[q.id] as string) : ""}
                       onChange={(e) =>
                         setIntake((prev) =>
@@ -650,6 +670,7 @@ export function PublicBookingPage({
                       maxLength={500}
                       rows={3}
                       className={input}
+                      style={inputParchmentStyle}
                       value={typeof intake[q.id] === "string" ? (intake[q.id] as string) : ""}
                       onChange={(e) =>
                         setIntake((prev) => ({ ...prev, [q.id]: e.target.value }))
@@ -661,6 +682,7 @@ export function PublicBookingPage({
                       required={q.required}
                       maxLength={500}
                       className={input}
+                      style={inputParchmentStyle}
                       value={typeof intake[q.id] === "string" ? (intake[q.id] as string) : ""}
                       onChange={(e) =>
                         setIntake((prev) => ({ ...prev, [q.id]: e.target.value }))
@@ -801,6 +823,7 @@ export function PublicBookingPage({
                       <select
                         id="bk-tz"
                         className={input}
+                        style={inputParchmentStyle}
                         value={timezone}
                         onChange={(e) => {
                           setTimezone(e.target.value);
