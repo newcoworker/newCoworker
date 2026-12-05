@@ -1698,10 +1698,14 @@ describe("lockstep and wiring", () => {
           expect(decideAt).toBeGreaterThan(-1);
           expect(claimAt).toBeLessThan(precheckAt);
           expect(claimAt).toBeLessThan(decideAt);
-          // The claim is the only job insert on this path: on a stop
-          // verdict it already is the settled row, so no second insert
-          // follows the decide.
-          expect(normal.match(/\.insert\(/g)?.length ?? 0).toBe(1);
+          // The claim is the only job insert that creates a claimed row
+          // on this path: on a stop verdict it already is the settled
+          // row, so no second insert follows the decide. (Round 8
+          // added a second insert in this block: the takeover
+          // fallback's duplicate-suppressed audit row, a done row with
+          // suppress_reply for a suppressed duplicate delivery, not a
+          // claim row.)
+          expect(normal.match(/status: "claimed"/g)?.length ?? 0).toBe(1);
           // The claimed status needs a migration that adds it to the
           // sms_inbound_jobs status check.
           const migrations = readdirSync(join(ROOT, "supabase/migrations")).filter((f) =>
@@ -2131,8 +2135,12 @@ describe("lockstep and wiring", () => {
           expect(takeover).toContain('.eq("status", takeoverCandidate.status)');
           expect(takeover).toContain('.eq("created_at", takeoverCandidate.createdAt)');
           expect(takeover).toContain("created_at: new Date().toISOString()");
-          // The claim is still the only job insert on this path.
-          expect(normal.match(/\.insert\(/g)?.length ?? 0).toBe(1);
+          // The claim is still the only job insert that creates a
+          // claimed row on this path. (Round 8 added a second insert
+          // in this block: the takeover fallback's duplicate-suppressed
+          // audit row, a done row with suppress_reply for a suppressed
+          // duplicate delivery, not a claim row.)
+          expect(normal.match(/status: "claimed"/g)?.length ?? 0).toBe(1);
         }
       },
       {
@@ -2193,6 +2201,132 @@ describe("lockstep and wiring", () => {
     ];
 
     it.each(cases)("$name", ({ assert }) => assert(round7Blocks()));
+  });
+
+  describe("explicit-stop claim recovery (round 8)", () => {
+    // Round 8 fixes the two gaps round 7 left open. Item 1 (c7AEN-6):
+    // the takeover candidate lookup never matched a stale row, because
+    // the duplicate guard only loads rows newer than
+    // STALE_CLAIMED_TAKEOVER_MS while takeover needs a row older than
+    // that same threshold; and a lost takeover compare-and-set still
+    // inserted a second job. Item 2 (c7AEN-9): the confirming resume
+    // re-ran the classifier/decide, which could return not_a_stop (and
+    // alert the owner) while the stop was already committed, and never
+    // applied the DNC flag. One table-driven test covers both.
+    function round8Blocks() {
+      const inbound = readFileSync(
+        join(ROOT, "supabase/functions/telnyx-sms-inbound/index.ts"),
+        "utf8"
+      );
+      const normal = inbound.slice(
+        inbound.indexOf("Deterministic explicit-stop precedence"),
+        inbound.indexOf("Safe Mode could not forward. Store the stop")
+      );
+      const guard = inbound.slice(
+        inbound.indexOf("Duplicate-delivery guard:"),
+        inbound.indexOf("Deterministic explicit-stop precedence")
+      );
+      const persistFn = inbound.slice(
+        inbound.indexOf("async function persistExplicitStop"),
+        inbound.indexOf("if (isStopKeyword(bodyNorm))")
+      );
+      return { inbound, normal, guard, persistFn };
+    }
+
+    const cases: Array<{ name: string; assert: (b: ReturnType<typeof round8Blocks>) => void }> = [
+      {
+        name: "c7AEN-6: the takeover candidate lookup includes stale rows",
+        assert: ({ guard }) => {
+          // Bugbot (c7AEN-6): the duplicate lookup only loads rows
+          // newer than STALE_CLAIMED_TAKEOVER_MS, while takeover needs
+          // a claimed or confirming row older than that same threshold,
+          // so the takeover candidate is never set and an orphaned
+          // explicit-stop row is never adopted. The guard now queries
+          // stale rows separately: claimed or confirming rows for this
+          // sender older than the threshold, newest first, matched by
+          // text fingerprint, and the newest match becomes the
+          // takeover candidate.
+          const staleAt = guard.indexOf("Stale takeover lookup");
+          expect(staleAt).toBeGreaterThan(-1);
+          const staleQuery = guard.slice(staleAt);
+          expect(staleQuery).toContain('.in("status", ["claimed", "confirming"])');
+          expect(staleQuery).toContain('.lt("created_at"');
+          expect(staleQuery).toContain("STALE_CLAIMED_TAKEOVER_MS");
+          expect(staleQuery).toContain("normalizeSmsFingerprint");
+          expect(staleQuery).toContain("takeoverCandidate = {");
+          // The stale query is newest-first and takes the first match.
+          expect(staleQuery).toContain('.order("created_at", { ascending: false })');
+          expect(staleQuery).toContain(".limit(1)");
+        }
+      },
+      {
+        name: "c7AEN-6: a zero-row takeover update re-reads and falls back to the duplicate path, never inserts",
+        assert: ({ normal }) => {
+          // Bugbot (c7AEN-6): the takeover conditional update ignored
+          // a zero-row result, so a lost compare-and-set still
+          // inserted another job. The takeover now reads the updated
+          // rows; on zero rows it re-reads the candidate row by id and
+          // falls back to the duplicate path (a suppressed done-state
+          // audit row for this event and a 200 duplicate-suppressed
+          // response), never inserting a second claim row.
+          const takeoverAt = normal.indexOf("takeoverCandidate");
+          expect(takeoverAt).toBeGreaterThan(-1);
+          const claimAt = normal.indexOf('status: "claimed"');
+          expect(claimAt).toBeGreaterThan(-1);
+          const takeover = normal.slice(takeoverAt, claimAt);
+          expect(takeover).toContain('.select("id")');
+          expect(takeover).toContain("length === 0");
+          // The zero-row branch re-reads the candidate row by id.
+          expect(takeover).toContain('.eq("id", takeoverCandidate.id)');
+          expect(takeover).toContain(".maybeSingle()");
+          // And falls back to the duplicate path, not the claim insert.
+          expect(takeover).toContain('path: "duplicate_suppressed"');
+          expect(takeover).toContain('status: "done"');
+          expect(takeover).toContain("suppress_reply: true");
+          // The claim insert is still the only insert that creates a
+          // claimed row on this path.
+          expect(normal.match(/status: "claimed"/g)?.length ?? 0).toBe(1);
+        }
+      },
+      {
+        name: "c7AEN-9: a committed resume never re-decides, applies the DNC flag directly, and fires no owner alert",
+        assert: ({ normal, persistFn }) => {
+          // Bugbot (c7AEN-9): the confirming resume re-ran
+          // decideExplicitStopDnc. When that returned not_a_stop,
+          // committedStop still wrote the carrier opt-out and sent the
+          // confirmation, but the re-decide could alert the owner and
+          // never applied the DNC flag, so the job closed with SMS
+          // opted out and follow-ups still active. A committed stop
+          // must not re-run the classifier/decide at all: the
+          // serialized verdict is final, so the resume applies the DNC
+          // flag directly and idempotently, writes the carrier
+          // opt-out, sends the one confirmation under the same idem
+          // key, settles done, and never fires an owner alert on
+          // resume.
+          const committedAt = persistFn.indexOf("must not re-run the classifier/decide");
+          expect(committedAt).toBeGreaterThan(-1);
+          const committedBranch = persistFn.slice(
+            committedAt,
+            persistFn.indexOf("} else {", committedAt)
+          );
+          expect(committedBranch).toContain("applyDoNotContact");
+          expect(committedBranch).not.toContain("decideExplicitStopDnc");
+          expect(committedBranch).not.toContain("insertDashboardNotice");
+          expect(committedBranch).not.toContain("postDoNotContactReview");
+          // A failed flag write still 503s so Telnyx redelivers and
+          // the resume retries the flag.
+          expect(committedBranch).toContain('error: "dnc_persist_failed"');
+          expect(committedBranch).toContain("status: 503");
+          // The resume still goes through the one shared
+          // finishConfirmingStop, so there is still exactly one
+          // confirmation send site.
+          expect(normal).toContain("finishConfirmingStop(undefined, true)");
+          expect(normal.match(/sendOperationalSms/g)?.length ?? 0).toBe(1);
+        }
+      }
+    ];
+
+    it.each(cases)("$name", ({ assert }) => assert(round8Blocks()));
   });
 
 
