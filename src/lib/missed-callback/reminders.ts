@@ -136,7 +136,7 @@ export function missedCallbackWindowEndMs(
  * query bounds to recent promises (see missedCallbackDueOrFilter), so
  * this is the backstop for rows that reach here anyway.
  */
-export function isMissedCallbackWindowStale(
+function isMissedCallbackWindowStale(
   todo: Pick<AgreedCallbackTodoRow, "due_at" | "created_at">,
   windowHours: number,
   nowMs: number
@@ -158,7 +158,7 @@ export function isMissedCallbackWindowStale(
  * cannot page once per old to-do and burn the one-reminder guarantee on
  * them. The bound is tied to the business's own window setting.
  */
-export function missedCallbackDueOrFilter(nowIso: string, windowHours: number): string {
+function missedCallbackDueOrFilter(nowIso: string, windowHours: number): string {
   const nowMs = Date.parse(nowIso);
   const dueCutoffIso = new Date(nowMs - windowHours * 60 * 60 * 1000).toISOString();
   const createdCutoffIso = new Date(
