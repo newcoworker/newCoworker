@@ -35,6 +35,9 @@ import {
   STATELESS_5XX_MIN_ATTEMPT,
   type StatelessFallbackResult
 } from "../_shared/sms_rowboat.ts";
+import { parseBrandConfig } from "../_shared/brand_config.ts";
+import { resolveConversationBrand } from "../_shared/brand_resolver.ts";
+import { buildSmsBrandInjection } from "../_shared/sms_brand.ts";
 import {
   resolveRowboatBearerForBusiness,
   sharedEnvRowboatBearer
@@ -904,6 +907,8 @@ type JobRow = {
 type ThreadRow = {
   rowboat_conversation_id: string;
   rowboat_state: unknown | null;
+  /** Resolved brand key for this thread (migration 20261205165553). Null = primary brand only. */
+  brand: string | null;
 };
 
 // Delegates to the shared reader so RCS payloads (nested `body.text` /
@@ -2717,12 +2722,18 @@ serve(async (req: Request) => {
 
     const { data: threadRow } = await supabase
       .from("sms_rowboat_threads")
-      .select("rowboat_conversation_id, rowboat_state")
+      .select("rowboat_conversation_id, rowboat_state, brand")
       .eq("business_id", job.business_id)
       .eq("customer_e164", fromE164)
       .maybeSingle();
 
     const thread = threadRow as ThreadRow | null;
+
+    // Resolved brand key for this turn (per-conversation brand
+    // separation, PR 2). Set in the customer branch below and passed to
+    // the continuation persist, so later turns re-resolve from the live
+    // evidence with the stored brand as the sticky fallback.
+    let conversationBrand: string | null = null;
 
     // Staff texts (owner/team) get the internal-assistant persona, never the
     // customer lead-intake script, and never a customer-memory profile.
@@ -2839,7 +2850,7 @@ serve(async (req: Request) => {
         .select(
           "customer_e164, display_name, timezone, summary_md, pinned_md, " +
             "total_interaction_count, last_channel, last_interaction_at, " +
-            "preferred_language, language_source"
+            "preferred_language, language_source, tags, lead_source"
         )
         .eq("business_id", job.business_id)
         .or(`customer_e164.eq.${fromE164},alias_e164s.cs.{${fromE164}}`)
@@ -2933,6 +2944,69 @@ serve(async (req: Request) => {
           }
         } catch (handlingErr) {
           console.error("direct handling line", handlingErr);
+        }
+      }
+      // Brand attribution (per-conversation brand separation, PR 2):
+      // resolve which brand this conversation belongs to and inject
+      // that brand's sections into the preamble, so Rowboat answers
+      // with the right brand's facts. The stored Rowboat instructions
+      // are brand-free (guard line), so without this injection a
+      // Fillrate-tagged texter would get the hand-off line instead of
+      // Fillrate's facts. Best-effort: any read failure leaves the
+      // preamble without the extra block and the turn proceeds
+      // brand-free (fail-closed, never a leak). Skipped on cached
+      // re-sends (no Rowboat turn runs there).
+      let brandInjection: string | null = null;
+      if (!cachedResend) {
+        try {
+          const [brandConfigRes, businessConfigRes] = await Promise.all([
+            supabase
+              .from("businesses")
+              .select("brand_config")
+              .eq("id", job.business_id)
+              .maybeSingle(),
+            supabase
+              .from("business_configs")
+              .select("identity_md, soul_md")
+              .eq("business_id", job.business_id)
+              .maybeSingle()
+          ]);
+          const config = parseBrandConfig(
+            (brandConfigRes.data as { brand_config?: unknown } | null)?.brand_config ?? null
+          );
+          const businessConfigRow = businessConfigRes.data as {
+            identity_md?: unknown;
+            soul_md?: unknown;
+          } | null;
+          const identityMd =
+            typeof businessConfigRow?.identity_md === "string" ? businessConfigRow.identity_md : "";
+          const soulMd =
+            typeof businessConfigRow?.soul_md === "string" ? businessConfigRow.soul_md : "";
+          const toRaw = telnyxMessagingPhoneString(payload, "to");
+          const inboundNumber = toRaw ? normalizeE164(toRaw) : null;
+          const contactRow = memoryRow as { tags?: unknown; lead_source?: unknown } | null;
+          const contactTags = Array.isArray(contactRow?.tags)
+            ? contactRow.tags.filter((t): t is string => typeof t === "string")
+            : null;
+          const contactLeadSource =
+            typeof contactRow?.lead_source === "string" ? contactRow.lead_source : null;
+          conversationBrand = resolveConversationBrand({
+            config,
+            contactTags,
+            contactLeadSource,
+            inboundNumber,
+            storedBrand: thread?.brand ?? null
+          });
+          brandInjection = buildSmsBrandInjection({
+            config,
+            identityMd,
+            soulMd,
+            brand: conversationBrand
+          });
+        } catch (brandErr) {
+          console.error("sms brand injection", brandErr);
+          conversationBrand = null;
+          brandInjection = null;
         }
       }
       // Sales mode is null for every tenant who leaves the toggle off, so
@@ -3031,7 +3105,7 @@ serve(async (req: Request) => {
       const dateAndPhoneLines = [identityLine, groundedActionsLine, SMS_NO_PHYSICAL_PRESENCE_LINE, SMS_NO_CALL_CLAIM_LINE, SMS_BOOKING_PICK_LINE, conversationQualityLine, SMS_TIMEZONE_LINE, unknownTimezoneLine, SMS_TIME_HONESTY_LINE, emojiIntensityLine, NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE, dateLine, phoneLine, languageLine]
         .filter(Boolean)
         .join("\n\n");
-      customerPreamble = [dateAndPhoneLines, salesMode, signupLine, memoryPreamble, bookingStatus, handlingLine, agentFlowsBlock, contactTimeline, ownerManualContext, flowContext, mailboxLine]
+      customerPreamble = [dateAndPhoneLines, salesMode, signupLine, memoryPreamble, bookingStatus, handlingLine, agentFlowsBlock, contactTimeline, ownerManualContext, flowContext, mailboxLine, brandInjection]
         .filter((part): part is string => Boolean(part))
         .join("\n\n");
       // The whole customer preamble is what the model uses to write back to
@@ -3612,7 +3686,8 @@ serve(async (req: Request) => {
               keepExistingThread: turnPlan.stateless,
               parsed,
               existingConversationId: existingConv,
-              existingState: thread?.rowboat_state ?? null
+              existingState: thread?.rowboat_state ?? null,
+              brand: conversationBrand
             });
             await supabase.rpc("complete_sms_inbound_job", {
               p_job_id: job.id,
@@ -3873,7 +3948,8 @@ serve(async (req: Request) => {
           keepExistingThread: turnPlan.stateless,
           parsed,
           existingConversationId: existingConv,
-          existingState: thread?.rowboat_state ?? null
+          existingState: thread?.rowboat_state ?? null,
+          brand: conversationBrand
         });
 
         // A later run that only paraphrases a reply already sent, or one

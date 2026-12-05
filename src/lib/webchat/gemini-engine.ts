@@ -56,7 +56,18 @@ import {
   type BusinessCustomerLanguages
 } from "@/lib/db/business-language";
 import { getBusinessConfig, type ConfigRow } from "@/lib/db/configs";
-import { getOverCapBehavior } from "@/lib/db/businesses";
+import { getBusinessBrandConfig, getOverCapBehavior } from "@/lib/db/businesses";
+import {
+  getContactBrandSignals,
+  type ContactBrandSignals
+} from "@/lib/db/contact-brand";
+import { resolveConversationBrand } from "@/lib/brand-resolver";
+import type { BrandConfig } from "@/lib/brand-config";
+import {
+  getWebchatSessionById,
+  updateWebchatSessionBrand,
+  type WebchatSessionRow
+} from "@/lib/webchat/db";
 import { LOCAL_HANDOFF_LINE, type OverCapBehavior } from "@/lib/dashboard-chat/local-gate";
 import { sendCapAlertOnce } from "../../../supabase/functions/_shared/cap_alerts";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
@@ -193,6 +204,31 @@ export type WebchatGeminiTurnDeps = {
     sessionId: string;
     periodStart: string;
   }) => Promise<boolean>;
+  /**
+   * Injectable brand-config read (tests). Defaults to the real
+   * businesses.brand_config read. Null = single-brand tenant.
+   */
+  fetchBrandConfig?: (businessId: string) => Promise<BrandConfig | null>;
+  /**
+   * Injectable contact brand-signals read (tests): the contact's tags
+   * and lead source for the session's captured visitor phone. Defaults
+   * to the real contacts read.
+   */
+  fetchContactBrandSignals?: (
+    businessId: string,
+    customerE164: string
+  ) => Promise<ContactBrandSignals | null>;
+  /**
+   * Injectable session read (tests). Defaults to the real
+   * webchat_sessions lookup by id. The lookup needs no business id:
+   * the session id is the primary key.
+   */
+  fetchSession?: (sessionId: string) => Promise<WebchatSessionRow | null>;
+  /**
+   * Injectable resolved-brand persist (tests). Defaults to the real
+   * webchat_sessions.brand update.
+   */
+  persistSessionBrand?: (sessionId: string, brand: string | null) => Promise<void>;
 };
 
 export type WebchatGeminiTurnResult = {
@@ -219,6 +255,49 @@ export type WebchatGeminiTurnResult = {
    */
   costMicros: number;
 };
+
+/**
+ * Resolve this session's brand for the turn (per-conversation brand
+ * separation). Evidence in resolver order: the contact's tags and lead
+ * source (via the session's captured visitor phone), then the brand
+ * already stored on the session row. The page_id, flow, and
+ * inbound-number sources do not apply to webchat (no Meta page, flow
+ * context, or inbound number on this surface). Never throws: any read
+ * failure resolves to null (primary brand only, fail-closed).
+ */
+async function resolveWebchatSessionBrand(args: {
+  businessId: string;
+  session: WebchatSessionRow | null;
+  fetchBrandConfig: (businessId: string) => Promise<BrandConfig | null>;
+  fetchContactBrandSignals: (
+    businessId: string,
+    customerE164: string
+  ) => Promise<ContactBrandSignals | null>;
+}): Promise<string | null> {
+  const sessionId = args.session?.id;
+  try {
+    if (!args.session) return null;
+    const config = await args.fetchBrandConfig(args.businessId);
+    if (!config) return null;
+    const phone = args.session.visitor_phone?.trim() || null;
+    const signals = phone
+      ? await args.fetchContactBrandSignals(args.businessId, phone)
+      : null;
+    return resolveConversationBrand({
+      config,
+      contactTags: signals?.tags ?? null,
+      contactLeadSource: signals?.leadSource ?? null,
+      storedBrand: args.session.brand ?? null
+    });
+  } catch (err) {
+    logger.warn("webchat gemini-engine: brand resolution failed; continuing without brand", {
+      businessId: args.businessId,
+      sessionId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return null;
+  }
+}
 
 /**
  * Run one widget turn against Gemini directly.
@@ -327,6 +406,12 @@ export async function runWebchatGeminiTurn(
         return false;
       }
     });
+  const fetchBrandConfig = deps.fetchBrandConfig ?? getBusinessBrandConfig;
+  const fetchContactBrandSignals =
+    deps.fetchContactBrandSignals ?? getContactBrandSignals;
+  const fetchSession = deps.fetchSession ?? getWebchatSessionById;
+  const persistSessionBrand =
+    deps.persistSessionBrand ?? updateWebchatSessionBrand;
   /* c8 ignore stop */
 
   const apiKey = env.GOOGLE_API_KEY ?? env.GEMINI_API_KEY ?? "";
@@ -438,6 +523,41 @@ export async function runWebchatGeminiTurn(
     getCustomerLanguages(args.businessId)
   ]);
   const documentsMd = buildDocumentsDigestMd(documents, now());
+  // Brand attribution (per-conversation brand separation): resolve which
+  // brand this session belongs to and pass it into the instructions
+  // so only that brand's sections are injected. Best-effort: a session
+  // read or brand resolution failure resolves to null (primary brand
+  // only, fail-closed) and the turn proceeds. The resolved brand is
+  // persisted on the session row so later turns stay consistent; a
+  // persist failure is logged and never fails the turn (the next turn
+  // re-resolves from the live evidence).
+  const session = args.sessionId
+    ? await fetchSession(args.sessionId).catch((err) => {
+        logger.warn("webchat gemini-engine: session read failed; continuing without brand", {
+          businessId: args.businessId,
+          sessionId: args.sessionId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+        return null;
+      })
+    : null;
+  const sessionBrand = await resolveWebchatSessionBrand({
+    businessId: args.businessId,
+    session,
+    fetchBrandConfig,
+    fetchContactBrandSignals
+  });
+  if (sessionBrand !== null && session && sessionBrand !== (session.brand ?? null)) {
+    try {
+      await persistSessionBrand(session.id, sessionBrand);
+    } catch (err) {
+      logger.warn("webchat gemini-engine: brand persist failed; continuing without", {
+        businessId: args.businessId,
+        sessionId: session.id,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  }
   const instructions = buildAgentInstructions(
     {
       soul_md: config?.soul_md ?? "",
@@ -447,7 +567,8 @@ export async function runWebchatGeminiTurn(
       profile_md: config?.profile_md ?? ""
     },
     documentsMd,
-    openConflicts
+    openConflicts,
+    { brand: sessionBrand }
   );
   const languageLine = customerLanguageLine({
     detected: undefined,

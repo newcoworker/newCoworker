@@ -207,6 +207,15 @@ export async function persistSmsRowboatContinuation(args: {
   parsed: StatelessFallbackResult;
   existingConversationId: string | null;
   existingState: unknown;
+  /**
+   * Resolved brand key for this SMS thread (per-conversation brand
+   * separation, PR 2). Written on the upsert only when a non-empty
+   * string; a null or blank brand leaves the stored value alone (the
+   * next turn re-resolves from live evidence, and the resolver only
+   * ever returns a stored brand the config still defines, so a stale
+   * stored brand is harmless).
+   */
+  brand?: string | null;
 }): Promise<string | undefined> {
   if (args.keepExistingThread) {
     return args.existingConversationId ?? undefined;
@@ -222,14 +231,17 @@ export async function persistSmsRowboatContinuation(args: {
     if (args.parsed.hasStateKey) {
       nextState = args.parsed.state ?? null;
     }
+    const brand = typeof args.brand === "string" ? args.brand.trim() : "";
+    const upsertRow: Record<string, unknown> = {
+      business_id: args.businessId,
+      customer_e164: args.customerE164,
+      rowboat_conversation_id: stableConvId,
+      rowboat_state: nextState,
+      updated_at: new Date().toISOString()
+    };
+    if (brand) upsertRow.brand = brand;
     const { error } = await args.supabase.from("sms_rowboat_threads").upsert(
-      {
-        business_id: args.businessId,
-        customer_e164: args.customerE164,
-        rowboat_conversation_id: stableConvId,
-        rowboat_state: nextState,
-        updated_at: new Date().toISOString()
-      },
+      upsertRow,
       { onConflict: "business_id,customer_e164" }
     );
     if (error) console.error("sms_rowboat_threads upsert", error);
