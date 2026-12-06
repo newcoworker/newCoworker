@@ -33,9 +33,9 @@ describe("notificationEmailsFromStored", () => {
         "not-an-email",
         4,
         "   ",
-        "amy@amylaidlaw.com"
+        "redacted01@example.com"
       ])
-    ).toEqual(["amy@blshealing.net", "amy@amylaidlaw.com"]);
+    ).toEqual(["amy@blshealing.net", "redacted01@example.com"]);
   });
 });
 
@@ -56,11 +56,11 @@ describe("parseNotificationEmailInput", () => {
         "amy@blshealing.net",
         " Amy@BlsHealing.net ",
         "",
-        "amy@amylaidlaw.com"
+        "redacted01@example.com"
       ])
     ).toEqual({
       ok: true,
-      emails: ["amy@blshealing.net", "amy@amylaidlaw.com"]
+      emails: ["amy@blshealing.net", "redacted01@example.com"]
     });
   });
 
@@ -181,12 +181,12 @@ describe("recipient resolution", () => {
       resolveDigestRecipientEmails({
         window: "weekly",
         digestDaily: ["daily@biz.com"],
-        digestWeekly: ["amy@blshealing.net", "amy@amylaidlaw.com"],
+        digestWeekly: ["amy@blshealing.net", "redacted01@example.com"],
         alertEmail: ["other@biz.com"],
         ownerEmail: "owner@biz.com",
         adminEmail: "admin@example.com"
       })
-    ).toEqual(["amy@blshealing.net", "amy@amylaidlaw.com"]);
+    ).toEqual(["amy@blshealing.net", "redacted01@example.com"]);
   });
 
   it("uses the daily list for the daily window, and the alert chain when a window is unset", () => {
@@ -205,11 +205,11 @@ describe("recipient resolution", () => {
         window: "weekly",
         digestDaily: null,
         digestWeekly: null,
-        alertEmail: ["amy@blshealing.net", "amy@amylaidlaw.com"],
+        alertEmail: ["amy@blshealing.net", "redacted01@example.com"],
         ownerEmail: "owner@biz.com",
         adminEmail: "admin@example.com"
       })
-    ).toEqual(["amy@blshealing.net", "amy@amylaidlaw.com"]);
+    ).toEqual(["amy@blshealing.net", "redacted01@example.com"]);
     expect(
       resolveDigestRecipientEmails({
         window: "daily",
@@ -246,7 +246,7 @@ describe("EmailAddressList", () => {
     expect(one).toContain("Weekly digest email (optional)");
     expect(one).not.toContain("Remove email");
 
-    const two = renderList(["amy@blshealing.net", "amy@amylaidlaw.com"]);
+    const two = renderList(["amy@blshealing.net", "redacted01@example.com"]);
     expect(two).toContain("Add another email");
     expect(two.match(/data-testid="weekly-remove-/g)).toHaveLength(1);
     expect(two).toContain('data-testid="weekly-remove-1"');

@@ -30,7 +30,7 @@ describe("estimateEnterpriseMonthlyCost", () => {
       vpsSize: "kvm2",
       smsPerMonth: 100,
       voiceMinutesPerMonth: 500,
-      voiceDestinations: ["+14805551234", "+16025551234"]
+      voiceDestinations: ["+14805551234", "+16025550121"]
     });
     const without = estimateEnterpriseMonthlyCost({
       vpsSize: "kvm2",
@@ -103,7 +103,7 @@ describe("estimateEnterpriseMonthlyCost", () => {
       vpsSize: "kvm2",
       smsPerMonth: 100,
       voiceMinutesPerMonth: 500,
-      voiceDestinations: ["+19289512316"]
+      voiceDestinations: ["+19285550132"]
     });
     expect(dialedOnly.items.some((i) => i.label.startsWith("Voice high-cost zones"))).toBe(
       false
@@ -112,7 +112,7 @@ describe("estimateEnterpriseMonthlyCost", () => {
       vpsSize: "kvm2",
       smsPerMonth: 100,
       voiceMinutesPerMonth: 500,
-      voiceDestinations: [{ dialed: "+19289512316", lrn: "9283630020" }]
+      voiceDestinations: [{ dialed: "+19285550132", lrn: "9283630100" }]
     });
     const surcharge = withLrn.items.find((i) => i.label.startsWith("Voice high-cost zones"));
     expect(surcharge?.cents).toBe(500 * 6.5);

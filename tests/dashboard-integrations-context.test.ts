@@ -25,7 +25,10 @@ vi.mock("@/lib/db/calendly-connections", () => ({ listPublicCalendlyConnections:
 vi.mock("@/lib/setmore/db", () => ({ getSetmoreSettings: vi.fn() }));
 vi.mock("@/lib/db/setmore-connections", () => ({ getPublicSetmoreConnection: vi.fn() }));
 vi.mock("@/lib/db/caldav-connections", () => ({ getPublicCaldavConnection: vi.fn() }));
-vi.mock("@/lib/db/meta-connections", () => ({ getPublicMetaConnection: vi.fn() }));
+vi.mock("@/lib/db/meta-connections", () => ({
+  getPublicMetaConnection: vi.fn(),
+  listPublicMetaConnections: vi.fn()
+}));
 vi.mock("@/lib/db/whatsapp-connections", () => ({ getPublicWhatsAppConnection: vi.fn() }));
 vi.mock("@/lib/db/zoom-connections", () => ({ getPublicZoomConnection: vi.fn() }));
 vi.mock("@/lib/db/square-connections", () => ({ getPublicSquareConnection: vi.fn() }));
@@ -56,7 +59,7 @@ import { listPublicCalendlyConnections } from "@/lib/db/calendly-connections";
 import { getSetmoreSettings } from "@/lib/setmore/db";
 import { getPublicSetmoreConnection } from "@/lib/db/setmore-connections";
 import { getPublicCaldavConnection } from "@/lib/db/caldav-connections";
-import { getPublicMetaConnection } from "@/lib/db/meta-connections";
+import { getPublicMetaConnection, listPublicMetaConnections } from "@/lib/db/meta-connections";
 import { getPublicWhatsAppConnection } from "@/lib/db/whatsapp-connections";
 import { getPublicZoomConnection } from "@/lib/db/zoom-connections";
 import { getPublicSquareConnection } from "@/lib/db/square-connections";
@@ -105,6 +108,7 @@ beforeEach(() => {
   vi.mocked(getPublicSetmoreConnection).mockResolvedValue(null);
   vi.mocked(getPublicCaldavConnection).mockResolvedValue(null);
   vi.mocked(getPublicMetaConnection).mockResolvedValue(null);
+  vi.mocked(listPublicMetaConnections).mockResolvedValue([]);
   vi.mocked(getPublicZoomConnection).mockResolvedValue(null);
   vi.mocked(getPublicSquareConnection).mockResolvedValue(null);
   vi.mocked(getPublicSlackConnection).mockResolvedValue(null);
@@ -257,6 +261,21 @@ describe("loadIntegrationsContext", () => {
     expect(listApiKeys).not.toHaveBeenCalled();
   });
 
+  it("loads every Meta connection and the business tier for the card", async () => {
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(
+      mockDb([{ id: BIZ, tier: "enterprise" }]) as never
+    );
+    const rows = [
+      { id: "mc-1", page_name: "Page One" },
+      { id: "mc-2", page_name: "Page Two" }
+    ];
+    vi.mocked(listPublicMetaConnections).mockResolvedValue(rows as never);
+    const ctx = await loadIntegrationsContext("/dashboard/integrations/meta");
+    expect(listPublicMetaConnections).toHaveBeenCalledWith(BIZ);
+    expect(ctx.metaConnections).toEqual(rows);
+    expect(ctx.metaTier).toBe("enterprise");
+  });
+
   it("returns an empty context when the login can manage no business", async () => {
     vi.mocked(resolveActiveBusinessContext).mockResolvedValue({
       businessId: BIZ,
@@ -272,6 +291,8 @@ describe("loadIntegrationsContext", () => {
     expect(ctx.calendlyConnections).toEqual([]);
     expect(ctx.caldavConnection).toBeNull();
     expect(ctx.metaConnection).toBeNull();
+    expect(ctx.metaConnections).toEqual([]);
+    expect(ctx.metaTier).toBeNull();
     expect(ctx.whatsappConnection).toBeNull();
     expect(ctx.zoomConnection).toBeNull();
     expect(ctx.slackConnection).toBeNull();
@@ -304,6 +325,7 @@ describe("computeIntegrationStatuses", () => {
       calendlyConnections: [],
       caldavConnection: null,
       metaConnection: null,
+      metaConnections: [],
       whatsappConnection: null,
       zoomConnection: null,
       apiKeys: [],
@@ -521,7 +543,7 @@ describe("computeIntegrationStatuses", () => {
         caldavConnection: { id: "d", needs_reauth: true } as never,
         whatsappConnection: { is_active: true, needs_reauth: true } as never,
         slackConnection: { is_active: true, has_bot_token: true, needs_reauth: true } as never,
-        metaConnection: { status: "active", needs_reauth: true } as never,
+        metaConnections: [{ status: "active", needs_reauth: true }] as never,
         workspaceConnections: [
           { id: "g-dead", provider_config_key: "google", needs_reauth: true },
           { id: "g-ok", provider_config_key: "google", needs_reauth: false },
@@ -543,14 +565,90 @@ describe("computeIntegrationStatuses", () => {
 
   it("distinguishes active vs pending Meta connections", () => {
     const active = computeIntegrationStatuses(
-      baseCtx({ metaConnection: { status: "active" } as never })
+      baseCtx({ metaConnections: [{ status: "active" }] as never })
     );
     expect(active.meta).toEqual({ state: "connected", label: "Connected" });
 
     const pending = computeIntegrationStatuses(
-      baseCtx({ metaConnection: { status: "pending" } as never })
+      baseCtx({ metaConnections: [{ status: "pending" }] as never })
     );
     expect(pending.meta).toEqual({ state: "attention", label: "Almost there" });
+  });
+
+  it("flags a second Page needing reconnect even when the first is healthy (PR 6)", () => {
+    const statuses = computeIntegrationStatuses(
+      baseCtx({
+        metaConnections: [
+          { status: "active", needs_reauth: false, needs_reconnect: false },
+          { status: "active", needs_reauth: true, needs_reconnect: false }
+        ] as never
+      })
+    );
+    expect(statuses.meta).toEqual({ state: "attention", label: "Needs reconnect" });
+  });
+
+  it("counts every healthy Page in the Meta tile label (PR 6)", () => {
+    const statuses = computeIntegrationStatuses(
+      baseCtx({
+        metaConnections: [
+          { status: "active", needs_reauth: false, needs_reconnect: false },
+          { status: "active", needs_reauth: false, needs_reconnect: false }
+        ] as never
+      })
+    );
+    expect(statuses.meta).toEqual({ state: "connected", label: "2 Pages connected" });
+  });
+
+  it("stays Connected when a second Page is pending (PR 6 fix round 1)", () => {
+    const statuses = computeIntegrationStatuses(
+      baseCtx({
+        metaConnections: [
+          { status: "active", is_active: true, needs_reauth: false, needs_reconnect: false },
+          { status: "pending", is_active: true, needs_reauth: false, needs_reconnect: false }
+        ] as never
+      })
+    );
+    expect(statuses.meta).toEqual({ state: "connected", label: "Connected · 1 Page pending" });
+  });
+
+  it("does not count a soft-paused Page as connected (PR 6 fix round 1)", () => {
+    const statuses = computeIntegrationStatuses(
+      baseCtx({
+        metaConnections: [
+          { status: "active", is_active: true, needs_reauth: false, needs_reconnect: false },
+          { status: "active", is_active: false, needs_reauth: false, needs_reconnect: false }
+        ] as never
+      })
+    );
+    expect(statuses.meta).toEqual({ state: "connected", label: "Connected" });
+  });
+
+  it("does not call an all-paused Meta connection connected (PR 6 fix round 1)", () => {
+    const statuses = computeIntegrationStatuses(
+      baseCtx({
+        metaConnections: [
+          { status: "active", is_active: false, needs_reauth: false, needs_reconnect: false }
+        ] as never
+      })
+    );
+    expect(statuses.meta).toEqual({ state: "attention", label: "Almost there" });
+  });
+
+  it("counts only healthy Pages and surfaces pending Pages (PR 6 fix round 1)", () => {
+    const statuses = computeIntegrationStatuses(
+      baseCtx({
+        metaConnections: [
+          { status: "active", is_active: true, needs_reauth: false, needs_reconnect: false },
+          { status: "active", is_active: true, needs_reauth: false, needs_reconnect: false },
+          { status: "pending", is_active: true, needs_reauth: false, needs_reconnect: false },
+          { status: "pending", is_active: true, needs_reauth: false, needs_reconnect: false }
+        ] as never
+      })
+    );
+    expect(statuses.meta).toEqual({
+      state: "connected",
+      label: "2 Pages connected · 2 Pages pending"
+    });
   });
 
   it("distinguishes active vs paused WhatsApp connections", () => {

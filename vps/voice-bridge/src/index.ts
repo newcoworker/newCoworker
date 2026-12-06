@@ -44,11 +44,15 @@ import {
   runReachLadder,
   type ReachLadderConfig
 } from "./reach-teammate.js";
+import { transferFailedDetail } from "./transfer-live-lead.js";
+import { stampTransferInitiated } from "./transfer-stamps.js";
 import {
   composeIntakeLeadSms,
   extractIntakeAlertContext,
   inboundVoicemailScript,
+  resolveOwnerSummaryClaimCall,
   voicemailMessageBeingLeft,
+  type ClaimCallSummary,
   type IntakeAlertContext,
   type IntakeKnownLead
 } from "./intake.js";
@@ -946,6 +950,18 @@ async function sendIntakeLeadSms(params: {
   noAnswerSummaryNote?: string;
   /** Flow-run vars. The summary prints lead type and address from these. */
   runVars?: Record<string, unknown>;
+  /**
+   * A live transfer on this call failed while the caller was live
+   * (`transfer_failed` stamp on the session). The composer adds the
+   * callback block for it, but only when the caller actually spoke.
+   */
+  transferFailed?: boolean;
+  /**
+   * AI-first claim callback: the caller was the partner's claim line, not
+   * the lead. Renders the claim-call summary instead of the live-transfer
+   * alert. Inbound only; ignored on outbound calls.
+   */
+  claimCall?: ClaimCallSummary;
 }): Promise<void> {
   const { supabase, businessId, settings, notifyE164, callControlId, transferFromE164, businessName, lead } =
     params;
@@ -1042,6 +1058,20 @@ async function sendIntakeLeadSms(params: {
       console.warn("voice-bridge: intake transcript read failed (non-fatal)", err);
     }
 
+    // A failed live transfer: the callback number resolves from the
+    // number the model captured on the call, falling back to the number
+    // the platform dialed (outbound only: the dialed number IS the lead).
+    // On an inbound transfer the ANI is the partner's line, never the
+    // seller, so it must never present as the seller's callback: pass "".
+    // The business's own numbers (the SMS sender and the forward-to
+    // number) can never be a callback number.
+    const transferCallerIdE164 =
+      params.callDirection === "outbound" ? (params.leadE164 ?? "") : "";
+    const transferBusinessNumbers = [
+      settings.smsFromE164,
+      ...(settings.forwardToE164 ? [settings.forwardToE164] : [])
+    ];
+
     const text = composeIntakeLeadSms({
       businessName,
       lead,
@@ -1057,7 +1087,11 @@ async function sendIntakeLeadSms(params: {
       noAnswerSummaryNote: params.noAnswerSummaryNote,
       callerTurns,
       callDurationSec,
-      runVars: params.runVars
+      transferFailed: params.transferFailed,
+      transferCallerIdE164,
+      transferBusinessNumbers,
+      runVars: params.runVars,
+      claimCall: params.claimCall
     });
 
     const res = await deliverBridgeOperationalSms({
@@ -1173,32 +1207,30 @@ type FlowRunLink = {
 };
 
 /**
- * Stamp `transfer_initiated: true` on the handoff session context so
- * telnyx-voice-call-end derives the "transferred" outcome at hangup even if
- * the direct run resume below never landed. Read-modify-write is fine here:
- * the bridge is the only writer of this flag, once, on its own session.
+ * Stamp `transfer_failed: true` on the handoff session context when a
+ * transfer to a teammate fails while the lead is still on the line, so
+ * telnyx-voice-call-end logs the outcome as "transfer failed, lead was
+ * live" instead of the voicemail reason the old flow recorded. Only
+ * stamped for a genuine failure (nobody answered, dials refused, Telnyx
+ * error): never for `caller_gone`, where the lead has already hung up.
+ * Uses the atomic `voice_session_context_merge` RPC, like the other
+ * stamps on this shared row (machine_detected, voicemail_spoken,
+ * silence_hangup): a read-modify-write here could overwrite a stamp
+ * that landed between the select and the update, and call-end reads
+ * those stamps to pick the outcome and reason.
  */
-async function stampTransferInitiated(
+async function stampTransferFailed(
   supabase: SupabaseClient,
   callControlId: string
 ): Promise<void> {
   try {
-    const { data } = await supabase
-      .from("voice_handoff_sessions")
-      .select("context")
-      .eq("call_control_id", callControlId)
-      .maybeSingle();
-    const ctx =
-      (data as { context?: Record<string, unknown> } | null)?.context &&
-      typeof (data as { context?: unknown }).context === "object"
-        ? ((data as { context: Record<string, unknown> }).context)
-        : {};
-    await supabase
-      .from("voice_handoff_sessions")
-      .update({ context: { ...ctx, transfer_initiated: true } })
-      .eq("call_control_id", callControlId);
+    const { error } = await supabase.rpc("voice_session_context_merge", {
+      p_call_control_id: callControlId,
+      p_patch: { transfer_failed: true }
+    });
+    if (error) console.error("voice-bridge: transfer_failed stamp failed", error);
   } catch (err) {
-    console.error("voice-bridge: transfer_initiated stamp failed", err);
+    console.error("voice-bridge: transfer_failed stamp failed", err);
   }
 }
 
@@ -1320,6 +1352,14 @@ type BootedGemini = {
   teardown: (() => Promise<void>) | undefined;
   getLead: (() => CapturedLead) | undefined;
   getUsage: (() => GeminiLiveUsage | null) | undefined;
+  /**
+   * IVR gate outcome for the owner summary: whether a gate was armed,
+   * whether a digit press went through, and whether the partner kept
+   * talking after the press. Undefined when no Gemini Live session ran.
+   */
+  getIvrGateOutcome:
+    | (() => { armed: boolean; pressed: boolean; partnerContinued: boolean })
+    | undefined;
   attachTelnyxSocket: ((socket: WebSocket) => void) | undefined;
   model: string | undefined;
   intake: IntakeCapability | undefined;
@@ -1437,6 +1477,9 @@ async function bootGeminiCall(args: {
   let geminiGetLead: (() => CapturedLead) | undefined;
   // Captured at session end for AI-budget metering (Gemini Live path).
   let geminiGetUsage: (() => GeminiLiveUsage | null) | undefined;
+  let geminiGetIvrGateOutcome:
+    | (() => { armed: boolean; pressed: boolean; partnerContinued: boolean })
+    | undefined;
   let geminiLiveModel: string | undefined;
   let attachTelnyxSocket: ((socket: WebSocket) => void) | undefined;
 
@@ -2026,7 +2069,12 @@ async function bootGeminiCall(args: {
         });
         if (!result.ok) {
           console.error("voice-bridge: telnyx transfer failed", result.status, result.body);
-          return { ok: false, detail: `telnyx ${result.status}` };
+          // The caller is still on the line: the bridge stamps the
+          // failure via onTransferFailedLive when it arms the live-lead
+          // flag, so call-end logs it. Tell the model never to read the
+          // voicemail script to a live caller, but to apologize and offer
+          // a callback time.
+          return { ok: false, detail: transferFailedDetail("telnyx_error") };
         }
         console.log("voice-bridge: transfer initiated", {
           callControlId,
@@ -2112,7 +2160,12 @@ async function bootGeminiCall(args: {
             result.status,
             result.body
           );
-          return { ok: false, detail: `telnyx ${result.status}` };
+          // The caller is still on the line: the bridge stamps the
+          // failure via onTransferFailedLive when it arms the live-lead
+          // flag, so call-end logs it. Tell the model never to read the
+          // voicemail script to a live caller, but to apologize and offer
+          // a callback time.
+          return { ok: false, detail: transferFailedDetail("telnyx_error") };
         }
         console.log("voice-bridge: flow live transfer initiated", {
           callControlId,
@@ -2210,6 +2263,11 @@ async function bootGeminiCall(args: {
           if (result.detail === "caller_gone") {
             return { ok: false, detail: "caller_gone" };
           }
+          // A genuine failure with the lead still on the line: the bridge
+          // stamps it via onTransferFailedLive when it arms the live-lead
+          // flag, so call-end logs "transfer failed, lead was live". Tell
+          // the model the caller is live, never to read the voicemail
+          // script to them, and to offer a callback time instead.
           if (result.detail === "dials_refused") {
             // Every dial was refused before a phone rang (for example a
             // carrier channel-limit 403 on each rung): nobody was rung
@@ -2217,8 +2275,7 @@ async function bootGeminiCall(args: {
             // the team for missing a call that never reached them.
             return {
               ok: false,
-              detail:
-                "could not reach the team's phone lines just now; nobody was actually rung, so offer to take a message or try again shortly"
+              detail: transferFailedDetail("dials_refused")
             };
           }
           // The honest failure the persona's script depends on: the
@@ -2229,8 +2286,7 @@ async function bootGeminiCall(args: {
           // tool eight times on one seller call.
           return {
             ok: false,
-            detail:
-              "nobody answered; the team was texted the heads-up. Do not call this tool again on this call; close out honestly, someone will call back"
+            detail: transferFailedDetail("nobody_answered")
           };
         }
         console.log("voice-bridge: reach ladder bridged", {
@@ -2272,6 +2328,7 @@ async function bootGeminiCall(args: {
     teardown: geminiTeardown,
     getLead: geminiGetLead,
     getUsage: geminiGetUsage,
+    getIvrGateOutcome: geminiGetIvrGateOutcome,
     attachTelnyxSocket,
     model: geminiLiveModel,
     intake,
@@ -2680,12 +2737,35 @@ async function bootGeminiCall(args: {
                 );
                 recordDiag("voice_bridge_beep_speak", { outcome });
               }
-            : undefined
+            : undefined,
+        // FAILED TRANSFER ON A LIVE LEAD: stamp from the one place the
+        // flag is armed (see onTransferFailedLive in the bridge options).
+        // The three execute paths no longer stamp on their ok:false
+        // returns: a throw inside execute skips them, and the RPC merge
+        // makes a second stamp harmless, so the callback is the only
+        // stamp site now.
+        onTransferFailedLive: () => stampTransferFailed(supabase, callControlId),
+        // SILENCE HANGUP: stamp the session context so the call-end webhook
+        // can record the outcome as no-answer, silent (the bridge itself
+        // only knows it hung up; the cadence reason lives in the webhook).
+        // Best-effort like confirmSpoken: a missing stamp only re-opens the
+        // plain no-answer label, it never claims silence that did not happen.
+        onSilenceHangup: async ({ atMs }) => {
+          const { error } = await supabase.rpc("voice_session_context_merge", {
+            p_call_control_id: callControlId,
+            p_patch: {
+              silence_hangup: true,
+              silence_hangup_at: new Date(atMs).toISOString()
+            }
+          });
+          if (error) console.error("voice-bridge: silence_hangup stamp failed", error);
+        }
       });
       onTelnyxGemini = bridge.onTelnyxMessage;
       geminiTeardown = bridge.teardown;
       geminiGetLead = bridge.getLead;
       geminiGetUsage = bridge.getUsage;
+      geminiGetIvrGateOutcome = bridge.getIvrGateOutcome;
       attachTelnyxSocket = bridge.attachTelnyxSocket;
       geminiLiveModel = model;
     } catch (e) {
@@ -3116,6 +3196,7 @@ function main(): void {
       const geminiTeardown = booted.teardown;
       const geminiGetLead = booted.getLead;
       const geminiGetUsage = booted.getUsage;
+      const geminiGetIvrGateOutcome = booted.getIvrGateOutcome;
       const geminiLiveModel = booted.model;
       // Meter from media attach, not from the pre-open. A ring is not audio.
       const geminiStartedAtMs = booted.geminiReady ? Date.now() : undefined;
@@ -3234,7 +3315,8 @@ function main(): void {
             voicemailBeingLeft: false,
             voicemailCutShort: false,
             voicemailClaimed: false,
-            voicemailBeepDetected: false
+            voicemailBeepDetected: false,
+            transferFailed: false
           };
           let liveLink: FlowRunLink | null = null;
           if (intake) {
@@ -3302,6 +3384,24 @@ function main(): void {
               callDirection === "outbound" && trustedFromE164
                 ? await lookupIntakeKnownLead(supabase, businessId, trustedFromE164)
                 : undefined;
+            // An AI-first claim callback is not a live transfer: the caller
+            // was the partner's claim line, not the lead. The summary says
+            // so and names the claim outcome instead of a missed handoff.
+            const claimCall = resolveOwnerSummaryClaimCall({
+              callDirection,
+              ivrGateArmed: intake.ivrGate !== undefined,
+              contextNote: alertCtx.contextNote,
+              briefSmsContains: alertCtx.briefSmsContains,
+              gate: geminiGetIvrGateOutcome?.() ?? null,
+              leadLabel:
+                (geminiGetLead().name ?? "").trim() ||
+                (known?.name ?? "").trim() ||
+                "the referral",
+              // The armed gate is also the live-transfer path: a captured
+              // field means the seller connected and spoke, so this is a
+              // live transfer, not a partner claim line.
+              capturedLeadFields: geminiGetLead()
+            });
             // The details go to whoever works the lead, and (when configured) a
             // copy to the owner. Deduped so one number never gets it twice, and
             // sent in sequence so the primary recipient is never starved by a
@@ -3329,6 +3429,7 @@ function main(): void {
                   lead: geminiGetLead(),
                   starFrame: intakeStarFrame,
                   callDirection,
+                  transferFailed: alertCtx.transferFailed,
                   leadE164: outboundLeadE164,
                   known,
                   // Prefer the live note (voice_brief may have rewritten it
@@ -3357,7 +3458,8 @@ function main(): void {
                   // copy covers a re-read that failed before the note was seen.
                   noAnswerSummaryNote:
                     alertCtx.noAnswerSummaryNote || intakeNoAnswerSummaryNote || undefined,
-                  runVars: await loadIntakeRunVars(supabase, liveLink)
+                  runVars: await loadIntakeRunVars(supabase, liveLink),
+                  claimCall: claimCall ?? undefined
                 });
               } catch (err) {
                 console.error("voice-bridge: intake SMS error", err, { notifyE164 });

@@ -2,11 +2,13 @@
  * Memory-graph write logic (src/lib/memory/graph-write.ts): deterministic
  * entity resolution (identity evidence only), alias/phone/email merging onto
  * existing nodes, and fact supersedence, a changed value replaces the old
- * fact instead of accumulating a contradiction.
+ * fact instead of accumulating a contradiction. One exception: owner_of is
+ * multi-valued, one owner can own more than one business, so a second
+ * owner_of fact adds to the set instead of superseding the first.
  */
 import { describe, expect, it, vi } from "vitest";
 
-import type { GraphExtraction } from "@/lib/memory/graph-extract";
+import type { ExtractedEntity, GraphExtraction } from "@/lib/memory/graph-extract";
 import type { MemoryEntityRow, MemoryFactRow } from "@/lib/memory/graph-db";
 import {
   applyGraphExtraction,
@@ -15,7 +17,8 @@ import {
   normalizeEmail,
   normalizePhone,
   replaceActiveLiteralFact,
-  resolveEntity
+  resolveEntity,
+  type GraphWriteDeps
 } from "@/lib/memory/graph-write";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -27,7 +30,7 @@ function entityRow(overrides: Partial<MemoryEntityRow> = {}): MemoryEntityRow {
     kind: "person",
     canonical_name: "Amy Laidlaw",
     aliases: ["Amy"],
-    phones: ["602-695-1142"],
+    phones: ["602-555-0122"],
     emails: ["amy@example.com"],
     customer_e164: null,
     source: "owner_chat",
@@ -46,7 +49,7 @@ function factRow(overrides: Partial<MemoryFactRow> = {}): MemoryFactRow {
     subject_entity_id: "aaaaaaaa-0000-4000-8000-000000000001",
     predicate: "phone",
     object_entity_id: null,
-    object_value: "602-695-1142",
+    object_value: "602-555-0122",
     source_text: "- old bullet",
     stated_at: "2026-07-01T00:00:00Z",
     active: true,
@@ -61,8 +64,8 @@ function factRow(overrides: Partial<MemoryFactRow> = {}): MemoryFactRow {
 
 describe("normalizePhone / normalizeEmail", () => {
   it("normalizes phones to last-10 digits and rejects short fragments", () => {
-    expect(normalizePhone("+1 (602) 695-1142")).toBe("6026951142");
-    expect(normalizePhone("602 695 1142")).toBe("6026951142");
+    expect(normalizePhone("+1 (602) 555-0122")).toBe("6025550122");
+    expect(normalizePhone("602 555 0122")).toBe("6025550122");
     expect(normalizePhone("123")).toBeNull();
   });
 
@@ -101,7 +104,7 @@ describe("resolveEntity", () => {
       kind: "organization" as const,
       name: "Laidlaw Realty",
       aliases: [],
-      phones: ["602-695-1142"],
+      phones: ["602-555-0122"],
       emails: ["amy@example.com"]
     };
     // The person row shares both the phone and the email, still no match.
@@ -114,7 +117,7 @@ describe("resolveEntity", () => {
       kind: "person" as const,
       name: "Amy L.",
       aliases: [],
-      phones: ["(602) 695 1142"],
+      phones: ["(602) 555 0122"],
       emails: []
     };
     expect(resolveEntity(extracted, index)?.id).toBe(index[0].id);
@@ -153,7 +156,7 @@ describe("resolveEntity", () => {
 
   it("skips malformed phones/emails/aliases stored on existing rows", () => {
     const messyRow = entityRow({
-      phones: ["123", "602-695-1142"],
+      phones: ["123", "602-555-0122"],
       emails: ["not-an-email", "amy@example.com"],
       aliases: ["  ", "Amy"]
     });
@@ -162,7 +165,7 @@ describe("resolveEntity", () => {
       kind: "person" as const,
       name: "X",
       aliases: [],
-      phones: ["6026951142"],
+      phones: ["6025550122"],
       emails: []
     };
     expect(resolveEntity(byPhone, [messyRow])?.id).toBe(messyRow.id);
@@ -215,14 +218,14 @@ describe("mergePatch", () => {
         kind: "person",
         name: "Amy",
         aliases: ["Amy Laidlaw", "Ames"],
-        phones: ["6026951142", "480-111-2222"],
+        phones: ["6025550122", "480-111-2222"],
         emails: ["amy@example.com", "new@example.com"]
       },
       entityRow()
     );
     // "Amy" and "Amy Laidlaw" are already known names; only "Ames" is new.
     expect(patch.aliases).toEqual(["Amy", "Ames"]);
-    expect(patch.phones).toEqual(["602-695-1142", "480-111-2222"]);
+    expect(patch.phones).toEqual(["602-555-0122", "480-111-2222"]);
     expect(patch.emails).toEqual(["amy@example.com", "new@example.com"]);
   });
 
@@ -233,7 +236,7 @@ describe("mergePatch", () => {
         kind: "person",
         name: "Amy",
         aliases: [],
-        phones: ["602-695-1142"],
+        phones: ["602-555-0122"],
         emails: ["amy@example.com"]
       },
       entityRow()
@@ -325,7 +328,7 @@ describe("applyGraphExtraction", () => {
             kind: "person",
             name: "Amy",
             aliases: ["Ames"],
-            phones: ["602-695-1142"],
+            phones: ["602-555-0122"],
             emails: []
           }
         ],
@@ -392,7 +395,7 @@ describe("applyGraphExtraction", () => {
       object_entity_id: "aaaaaaaa-0000-4000-8000-00000000000f",
       object_value: null
     });
-    const existing = factRow({ subject_entity_id: index[0].id, object_value: "602-695-1142" });
+    const existing = factRow({ subject_entity_id: index[0].id, object_value: "602-555-0122" });
     const deps = makeDeps(index, [edge, existing]);
     const result = await applyGraphExtraction(
       BIZ,
@@ -400,7 +403,7 @@ describe("applyGraphExtraction", () => {
         entities: [
           { ref: "e1", kind: "person", name: "Amy", aliases: [], phones: [], emails: [] }
         ],
-        facts: [{ subjectRef: "e1", predicate: "phone", objectValue: "602-695-1142", sourceIndex: 0 }]
+        facts: [{ subjectRef: "e1", predicate: "phone", objectValue: "602-555-0122", sourceIndex: 0 }]
       },
       ["bullet"],
       deps
@@ -474,7 +477,7 @@ describe("applyGraphExtraction", () => {
       ["bullet"],
       deps
     );
-    expect(index[0].phones).toEqual(["602-695-1142", "480-111-2222"]);
+    expect(index[0].phones).toEqual(["602-555-0122", "480-111-2222"]);
     expect(index[0].emails).toEqual(["amy@example.com", "second@example.com"]);
   });
 
@@ -655,6 +658,218 @@ describe("applyGraphExtraction", () => {
   });
 });
 
+describe("owner_of is multi-valued", () => {
+  // In-memory stand-in for the memory tables: entities plus facts with the
+  // same active/superseded_by transitions the real rows carry, so a later
+  // sync sees the state the previous sync left behind. The Nov 26 KYP
+  // incident: an identity sync set "James Lee owner_of KYP Ads" inactive
+  // when "James Lee owner_of Vantage Flow Media" landed, and the two facts
+  // have flipped back and forth since Sep 21 because owner_of was treated
+  // as single-valued.
+  function makeOwnerStore() {
+    const entities: MemoryEntityRow[] = [];
+    const facts: MemoryFactRow[] = [];
+    let next = 1;
+    const newId = (prefix: string) => `${prefix}-${String(next++).padStart(4, "0")}`;
+    const insertEntity = async (e: {
+      business_id: string;
+      kind: string;
+      canonical_name: string;
+      aliases: string[];
+      phones: string[];
+      emails: string[];
+      source?: string;
+      trust?: number;
+      attributed_to?: string | null;
+    }) => {
+      // Do NOT push into entities here: applyGraphExtraction owns the
+      // index and pushes the inserted row itself. Pushing here too would
+      // duplicate the node, and name resolution would then see two
+      // same-name rows and refuse to match either.
+      const row: MemoryEntityRow = {
+        id: newId("ent"),
+        business_id: e.business_id,
+        kind: e.kind,
+        canonical_name: e.canonical_name,
+        aliases: [...e.aliases],
+        phones: [...e.phones],
+        emails: [...e.emails],
+        customer_e164: null,
+        source: e.source ?? "owner_chat",
+        trust: e.trust ?? 3,
+        attributed_to: e.attributed_to ?? null,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-01T00:00:00Z"
+      };
+      return row;
+    };
+    const updateEntity = async (
+      id: string,
+      patch: { aliases?: string[]; phones?: string[]; emails?: string[]; trust?: number }
+    ) => {
+      const row = entities.find((r) => r.id === id);
+      if (!row) return;
+      if (patch.aliases) row.aliases = patch.aliases;
+      if (patch.phones) row.phones = patch.phones;
+      if (patch.emails) row.emails = patch.emails;
+      if (patch.trust !== undefined) row.trust = patch.trust;
+    };
+    const insertFact = async (f: {
+      business_id: string;
+      subject_entity_id: string;
+      predicate: string;
+      object_entity_id?: string | null;
+      object_value?: string | null;
+      source_text: string;
+      source?: string;
+      trust?: number;
+      attributed_to?: string | null;
+    }) => {
+      const row: MemoryFactRow = {
+        id: newId("fact"),
+        business_id: f.business_id,
+        subject_entity_id: f.subject_entity_id,
+        predicate: f.predicate,
+        object_entity_id: f.object_entity_id ?? null,
+        object_value: f.object_value ?? null,
+        source_text: f.source_text,
+        stated_at: "2026-12-01T00:00:00Z",
+        active: true,
+        superseded_by: null,
+        source: f.source ?? "owner_chat",
+        trust: f.trust ?? 3,
+        attributed_to: f.attributed_to ?? null,
+        created_at: "2026-12-01T00:00:00Z"
+      };
+      facts.push(row);
+      return row;
+    };
+    const deps: GraphWriteDeps = {
+      listEntities: async () => entities,
+      insertEntity: insertEntity as never,
+      updateEntity: updateEntity as never,
+      listFacts: async (_businessId: string, subjectId: string, predicate: string) =>
+        facts.filter(
+          (f) => f.subject_entity_id === subjectId && f.predicate === predicate && f.active
+        ),
+      insertFact: insertFact as never,
+      supersedeFacts: async (ids: string[], by: string) => {
+        for (const f of facts) {
+          if (ids.includes(f.id)) {
+            f.active = false;
+            f.superseded_by = by;
+          }
+        }
+      },
+      touchFact: async () => undefined
+    };
+    return { entities, facts, deps };
+  }
+
+  const james: ExtractedEntity = {
+    ref: "e1",
+    kind: "person",
+    name: "James Lee",
+    aliases: [],
+    phones: [],
+    emails: []
+  };
+  const kyp: ExtractedEntity = {
+    ref: "e2",
+    kind: "organization",
+    name: "KYP Ads",
+    aliases: [],
+    phones: [],
+    emails: []
+  };
+  const vfm: ExtractedEntity = {
+    ref: "e3",
+    kind: "organization",
+    name: "Vantage Flow Media",
+    aliases: [],
+    phones: [],
+    emails: []
+  };
+
+  function ownerExtraction(business: ExtractedEntity): GraphExtraction {
+    return {
+      entities: [james, business],
+      facts: [{ subjectRef: "e1", predicate: "owner_of", objectRef: business.ref, sourceIndex: 0 }]
+    };
+  }
+
+  function activeOwnerFacts(facts: MemoryFactRow[]): MemoryFactRow[] {
+    return facts.filter((f) => f.predicate === "owner_of" && f.active);
+  }
+
+  it("keeps both owner_of facts active across repeated syncs", async () => {
+    const store = makeOwnerStore();
+    const first = await applyGraphExtraction(
+      BIZ,
+      ownerExtraction(kyp),
+      ["James Lee owns KYP Ads"],
+      store.deps
+    );
+    expect(first.factsInserted).toBe(1);
+    expect(first.factsSuperseded).toBe(0);
+
+    const second = await applyGraphExtraction(
+      BIZ,
+      ownerExtraction(vfm),
+      ["James Lee owns Vantage Flow Media"],
+      store.deps
+    );
+    expect(second.factsInserted).toBe(1);
+    expect(second.factsSuperseded).toBe(0);
+    expect(activeOwnerFacts(store.facts)).toHaveLength(2);
+
+    // Repeating both syncs re-states, never supersedes.
+    await applyGraphExtraction(BIZ, ownerExtraction(kyp), ["James Lee owns KYP Ads"], store.deps);
+    await applyGraphExtraction(
+      BIZ,
+      ownerExtraction(vfm),
+      ["James Lee owns Vantage Flow Media"],
+      store.deps
+    );
+    expect(activeOwnerFacts(store.facts)).toHaveLength(2);
+    expect(store.facts.filter((f) => f.predicate === "owner_of" && !f.active)).toHaveLength(0);
+  });
+
+  it("keeps both active when the second business syncs first", async () => {
+    const store = makeOwnerStore();
+    await applyGraphExtraction(
+      BIZ,
+      ownerExtraction(vfm),
+      ["James Lee owns Vantage Flow Media"],
+      store.deps
+    );
+    await applyGraphExtraction(BIZ, ownerExtraction(kyp), ["James Lee owns KYP Ads"], store.deps);
+    const active = activeOwnerFacts(store.facts);
+    expect(active).toHaveLength(2);
+    const owned = new Set(
+      active.map((f) => store.entities.find((e) => e.id === f.object_entity_id)?.canonical_name)
+    );
+    expect(owned).toEqual(new Set(["KYP Ads", "Vantage Flow Media"]));
+  });
+
+  it("still supersedes a single-valued predicate (boundary)", async () => {
+    const store = makeOwnerStore();
+    const worksAt = (business: ExtractedEntity): GraphExtraction => ({
+      entities: [james, business],
+      facts: [{ subjectRef: "e1", predicate: "works_at", objectRef: business.ref, sourceIndex: 0 }]
+    });
+    await applyGraphExtraction(BIZ, worksAt(kyp), ["James Lee works at KYP Ads"], store.deps);
+    const moved = await applyGraphExtraction(
+      BIZ,
+      worksAt(vfm),
+      ["James Lee works at Vantage Flow Media"],
+      store.deps
+    );
+    expect(moved.factsSuperseded).toBe(1);
+    expect(store.facts.filter((f) => f.predicate === "works_at" && f.active)).toHaveLength(1);
+  });
+});
+
 describe("replaceActiveLiteralFact", () => {
   const subject = "aaaaaaaa-0000-4000-8000-000000000001";
 
@@ -784,11 +999,11 @@ describe("replaceActiveLiteralFact", () => {
 describe("factRemovedLine", () => {
   it("prefers the stored source text, else predicate and value, else predicate alone", () => {
     expect(
-      factRemovedLine({ predicate: "phone", object_value: "602-695-1142", source_text: "- Amy" })
+      factRemovedLine({ predicate: "phone", object_value: "602-555-0122", source_text: "- Amy" })
     ).toBe("- Amy");
     expect(
-      factRemovedLine({ predicate: "phone", object_value: "602-695-1142", source_text: "   " })
-    ).toBe("phone: 602-695-1142");
+      factRemovedLine({ predicate: "phone", object_value: "602-555-0122", source_text: "   " })
+    ).toBe("phone: 602-555-0122");
     expect(factRemovedLine({ predicate: "phone", object_value: null, source_text: "" })).toBe(
       "phone:"
     );

@@ -2,7 +2,7 @@
 /**
  * One-shot: seed the "Clever Update Leads" AiFlow for a single tenant.
  *
- * A weekly reminder text arrives on a dedicated number (314-270-7635) with a
+ * A weekly reminder text arrives on a dedicated number (314-555-0130) with a
  * link to the Clever portal's Active Connections ("Needs Action (N)") list. This
  * flow opens that link in a credentialed browser session and, for EVERY lead row
  * under Needs Action (browse_action.forEachLink), runs the Provide Update
@@ -37,7 +37,7 @@
  * Required env: NEXT_PUBLIC_SUPABASE_URL (or SUPABASE_URL), SUPABASE_SERVICE_ROLE_KEY.
  * Business id: AIFLOW_SEED_BUSINESS_ID or --business-id <uuid> (defaults to Amy's).
  * Optional overrides:
- *   AIFLOW_CLEVER_UPDATE_FROM            (default "3142077635")
+ *   AIFLOW_CLEVER_UPDATE_FROM            (default "3145550103")
  *   AIFLOW_CLEVER_INTEGRATION_LABEL      (default "Clever")
  *   AIFLOW_CLEVER_NEEDS_ACTION_SELECTOR  (default scopes to the first/"Needs
  *                                         Action" InfiniteList section's cards)

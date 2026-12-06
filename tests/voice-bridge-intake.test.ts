@@ -19,11 +19,15 @@ import {
   OUTBOUND_VOICEMAIL_TOOL_LINE,
   OUTBOUND_VOICEMAIL_TOOL_LINE_DETERMINISTIC,
   resolveVoicemailOutcome,
+  resolveClaimConfirmation,
+  resolveOwnerSummaryClaimCall,
+  partnerNameFromRoutingLabel,
   roboticScreenerLine,
   STAR_ROW,
   streetAddressInText,
   TRANSFER_PARTNER_MENU_LINE,
-  voicemailMessageBeingLeft
+  voicemailMessageBeingLeft,
+  WRONG_PERSON_LINE
 } from "../vps/voice-bridge/src/intake";
 import { looksMachineGenerated as bridgeLooksMachineGenerated } from "../vps/voice-bridge/src/machine-phrases";
 import { looksMachineGenerated as edgeLooksMachineGenerated } from "../supabase/functions/_shared/call_integrity.ts";
@@ -163,6 +167,37 @@ describe("intakeSystemInstruction", () => {
     expect(instr).toContain("capture_lead");
   });
 
+  // Ray Gonzales, Nov 20 2026: the AI reached the wrong person, promised
+  // "the team will reach out", and the flow dialed the same number again.
+  // A wrong number is not a lead to nurture: no follow-up promise, end
+  // the call, and the platform flags the number from the transcript.
+  it("an outbound call never promises follow-up to a wrong person", () => {
+    const outbound = intakeSystemInstruction(
+      "Amy Laidlaw",
+      "Hi, quick call from Amy's office!",
+      null,
+      ["name", "timeframe"],
+      false,
+      undefined,
+      true
+    );
+    expect(outbound).toContain(WRONG_PERSON_LINE);
+    const transfer = intakeSystemInstruction("Acme", undefined, null, [], false, {});
+    expect(transfer).toContain(WRONG_PERSON_LINE);
+    // An inbound caller is the lead themself: the rule has no one to fire on.
+    const inbound = intakeSystemInstruction("Acme", undefined, null, []);
+    expect(inbound).not.toContain(WRONG_PERSON_LINE);
+  });
+
+  // A gatekeeper is not a wrong number: "I'm not Ray, let me get him"
+  // is someone who can fetch the person, so the line must ask for the
+  // person (or wait) instead of ending the call.
+  it("a household member who can fetch the person is asked for them, not hung up on", () => {
+    expect(WRONG_PERSON_LINE).not.toContain("not the person you asked for");
+    expect(WRONG_PERSON_LINE).toContain("ask for the person");
+    expect(WRONG_PERSON_LINE).toContain("household member");
+  });
+
   it("outbound collect lists drop 'phone' (defaults and explicit), degrading to notes", () => {
     // Default field set includes phone, outbound must not list it (Bugbot:
     // listing it contradicts the never-ask rule in the same paragraph).
@@ -194,9 +229,9 @@ describe("intakeSystemInstruction", () => {
       undefined,
       true,
       false,
-      "Hi, this is the Amy Laidlaw Team. Give us a call back at (602) 695-1142. Thanks."
+      "Hi, this is the Amy Laidlaw Team. Give us a call back at (602) 555-0122. Thanks."
     );
-    expect(instr).toContain("the ONLY one you may say is 602-695-1142");
+    expect(instr).toContain("the ONLY one you may say is 602-555-0122");
   });
 
   it("adds no callback line when the script has no number, or there is no script", () => {
@@ -233,7 +268,7 @@ describe("intakeSystemInstruction", () => {
         undefined,
         true,
         false,
-        "Give us a call back at 602-695-1142.",
+        "Give us a call back at 602-555-0122.",
         deterministicMode
       );
     const deterministic = build(true);
@@ -390,7 +425,9 @@ describe("composeIntakeLeadSms", () => {
     expect(text).not.toContain("Dave");
     expect(text).toContain("Name: Javier");
     expect(text).toContain("Callback: +15551112222");
-    expect(text).toContain("Address: 123 Main St");
+    // Nothing is on file, so the captured street is labeled as heard on
+    // the call (it is speech, not the file address).
+    expect(text).toContain("Address (heard on the call): 123 Main St");
     expect(text).toContain("Timeframe: 3 months");
     // The transfer partner's line is labeled as such, never as the callback.
     expect(text).toContain("Transferred via: +14155550109");
@@ -535,8 +572,58 @@ describe("composeIntakeLeadSms", () => {
       runVars: { lead_type: "seller", lead_address: "99 Other Road" }
     });
     const addresses = text.split("\n").filter((line) => /^address\s*:/i.test(line));
-    expect(addresses).toEqual(["Address: 72 Farnsworth Drive, Mesa AZ 85209"]);
+    // The file address wins over the captured street: one Address line, and
+    // it is the one on file, not the one parsed from speech.
+    expect(addresses).toEqual(["Address: 99 Other Road"]);
     expect(text).toContain("Lead type: Seller");
+  });
+
+  it("prefers the file address over a garbled captured address (Stanislaw Kopec)", () => {
+    // The referral has 4155 North Lomond, Mesa on file; the call captured
+    // the garbled "4155 North Loma Mesa" from speech. The alert must show
+    // the file address, never the transcript one.
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Stanislaw Kopec", address: "4155 North Loma Mesa" },
+      transcript: "",
+      maxChars: 3000,
+      runVars: { lead_type: "seller", lead_address: "4155 North Lomond, Mesa" }
+    });
+    expect(text).toContain("Address: 4155 North Lomond, Mesa");
+    expect(text).not.toContain("4155 North Loma Mesa");
+  });
+
+  it("prefers the briefing street over a garbled captured address on outbound", () => {
+    // Outbound: the referral briefing carries the file street and the call
+    // captured a garbled version of it. The briefing is the referral on
+    // file, so it wins over the speech address.
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Jim Deluca", address: "4821 E Calle Venturo" },
+      transcript: "",
+      maxChars: 3000,
+      callDirection: "outbound",
+      flowContextNote:
+        "Jim Deluca, 4821 E Calle Ventura, Phoenix, AZ 85018, seller via RealEstateAgents.com.",
+      // The briefing is the referral on file, so its street is in runVars
+      // (the structured source of truth); the flowContextNote is only the
+      // rendered string. Without the runVars address the captured garble
+      // has nothing on file to lose to.
+      runVars: { lead_type: "seller", lead_address: "4821 E Calle Ventura, Phoenix, AZ 85018" }
+    });
+    expect(text).toContain("Address: 4821 E Calle Ventura, Phoenix, AZ 85018");
+    expect(text).not.toContain("4821 E Calle Venturo");
+  });
+
+  it("labels a captured address as heard on the call when nothing is on file", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Acme",
+      lead: { name: "Sam", address: "123 Main St" },
+      transcript: "",
+      maxChars: 3000
+    });
+    const addresses = text.split("\n").filter((line) => /address/i.test(line));
+    expect(addresses).toEqual(["Address (heard on the call): 123 Main St"]);
   });
 
   it("upgrades a coarse captured address when the run has a street", () => {
@@ -552,7 +639,7 @@ describe("composeIntakeLeadSms", () => {
     expect(text).toContain("Lead type: Buyer");
   });
 
-  it("prints Lead type Unknown and no Address line when the run vars are empty", () => {
+  it("omits the Lead type line and the Address line when the run vars are empty", () => {
     const text = composeIntakeLeadSms({
       businessName: "Acme",
       lead: { name: "Sam" },
@@ -560,7 +647,7 @@ describe("composeIntakeLeadSms", () => {
       maxChars: 3000,
       runVars: {}
     });
-    expect(text.startsWith("Lead type: Unknown\n")).toBe(true);
+    expect(text).not.toContain("Lead type:");
     expect(text.split("\n").some((line) => /^address\s*:/i.test(line))).toBe(false);
   });
 
@@ -744,7 +831,7 @@ describe("composeIntakeLeadSms", () => {
       maxChars: 3000,
       runVars: {}
     });
-    expect(text).toContain("Lead type: Unknown");
+    expect(text).not.toContain("Lead type:");
     const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
     expect(digest).not.toContain("Lead type:");
     expect(digest).toContain("They said: I want to sell my house.");
@@ -926,6 +1013,159 @@ describe("composeIntakeLeadSms", () => {
     expect(text).not.toContain("What was said:");
     expect(text).toContain("Outcome: reached voicemail, left the scripted message");
     expect(text).toContain("I can't take your call, leave a message.");
+    // Dec 3 2026: the mailbox greeting is not the lead's words, so it
+    // renders under "Voicemail greeting:", never "Client:".
+    expect(text).toContain("Voicemail greeting: I can't take your call, leave a message.");
+    expect(text).not.toContain("Client: I can't take your call, leave a message.");
+  });
+
+  it("relabels every Client turn as 'Voicemail greeting' when voicemail was detected (Deannda)", () => {
+    // Dec 3 2026, outbound call cfdc1b0e to Deannda Martinez: her greeting
+    // "She left me a message. I'll call you right back. Beep." was stored
+    // as a Client turn and the dashboard summary said she called back.
+    // The greeting is machine audio, never the lead's words.
+    const transcript = [
+      "AI: Hi, this is Example Realty calling for Pat.",
+      "Client: She left me a message. I'll call you right back. Beep.",
+      "AI: [Voicemail] Hi Pat, Example Realty calling back. Call us at 602-555-0100."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: { name: "Pat Example" },
+      transcript,
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100",
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(text).not.toContain("What was said:");
+    expect(text).toContain(
+      "Voicemail greeting: She left me a message. I'll call you right back. Beep."
+    );
+    expect(text).not.toContain("Client: She left me a message");
+    // The scripted message stays an AI turn.
+    expect(text).toContain("AI: [Voicemail] Hi Pat, Example Realty calling back.");
+  });
+
+  it("relabels a machine-looking Client turn even when a person later speaks", () => {
+    // A carrier greeting mid-call is the machine's line, not the lead's,
+    // even though a person speaks later in the same call.
+    const transcript = [
+      "AI: Hi, this is Example Realty calling for Pat.",
+      "Client: Your call is important to us, please hold while we connect you.",
+      "Client: Hi, this is Pat, I want to sell my house.",
+      "AI: Got it, and what timeframe are you thinking?"
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: { name: "Pat Example" },
+      transcript,
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100"
+    });
+    expect(text).toContain(
+      "Voicemail greeting: Your call is important to us, please hold while we connect you."
+    );
+    expect(text).not.toContain("Client: Your call is important to us");
+    expect(text).toContain("Client: Hi, this is Pat, I want to sell my house.");
+    // The digest quotes the person, never the carrier greeting.
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("They said: Hi, this is Pat, I want to sell my house.");
+    expect(digest).not.toContain("Your call is important");
+  });
+
+  it("relabels a screener-looking Client turn as 'Call screener'", () => {
+    const transcript = [
+      "AI: Hi, this is Example Realty calling for Pat.",
+      "Client: This is a screening service. Please state your name and why you're calling.",
+      "Client: Hi, this is Pat, I want to sell my house.",
+      "AI: Got it, and what timeframe are you thinking?"
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: { name: "Pat Example" },
+      transcript,
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100"
+    });
+    expect(text).toContain(
+      "Call screener: This is a screening service. Please state your name and why you're calling."
+    );
+    expect(text).not.toContain("Client: This is a screening service");
+    expect(text).toContain("Client: Hi, this is Pat, I want to sell my house.");
+    // The digest quotes the person, never the screener prompt.
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain("They said: Hi, this is Pat, I want to sell my house.");
+    expect(digest).not.toContain("screening service");
+  });
+
+  it("keeps a live conversation under 'Client:' with its digest", () => {
+    const transcript = [
+      "AI: Hi, this is Example Realty calling for Pat.",
+      "Client: Hi, this is Pat, I want to sell my house.",
+      "AI: Got it, and what timeframe are you thinking?",
+      "Client: Within 2 weeks if we can.",
+      "AI: I will email you the comparables and call you Monday to talk through them."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: { name: "Pat Example", phone: "+16025550100", timeframe: "within 2 weeks" },
+      transcript,
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100"
+    });
+    expect(text).toContain("Client: Hi, this is Pat, I want to sell my house.");
+    expect(text).toContain("Client: Within 2 weeks if we can.");
+    expect(text).not.toContain("Voicemail greeting:");
+    expect(text).not.toContain("Call screener:");
+    const digest = text.slice(text.indexOf("What was said:"), text.indexOf("Transcript:"));
+    expect(digest).toContain(
+      "They said: Hi, this is Pat, I want to sell my house. Within 2 weeks if we can."
+    );
+  });
+
+  it("trims a long voicemail transcript whose turns carry the new prefixes", () => {
+    // The middle trim parses the transcript back into turns, so it must
+    // recognize "Voicemail greeting:" as a turn opener, not a continuation
+    // of the AI turn above it.
+    const turns: string[] = [
+      "AI: Hi, this is Example Realty calling for Pat."
+    ];
+    for (let i = 1; i <= 14; i++) {
+      turns.push(
+        `AI: Filler question number ${i} about the house and the neighborhood and the timeline you have in mind for moving.`
+      );
+      turns.push(
+        `Client: Filler greeting number ${i} about the house and the neighborhood and the timeline we have in mind for moving.`
+      );
+    }
+    turns.push("Client: She left me a message. I'll call you right back. Beep.");
+    turns.push("AI: [Voicemail] Hi Pat, Example Realty calling back. Call us at 602-555-0100.");
+    const text = composeIntakeLeadSms({
+      businessName: "Example Realty",
+      lead: { name: "Pat Example" },
+      transcript: turns.join("\n"),
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100",
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const transcriptSection = text.slice(text.indexOf("Transcript:"));
+    expect(transcriptSection.split("\n").some((line) => line === "...")).toBe(true);
+    // The relabeled turns survive as their own lines, never glued onto
+    // the AI turn above them.
+    expect(transcriptSection).toMatch(/^Voicemail greeting: /m);
+    expect(transcriptSection).not.toMatch(/^AI: .*Voicemail greeting: /m);
+    expect(transcriptSection).toContain(
+      "Hi, this is Example Realty calling for Pat."
+    );
+    expect(transcriptSection).toContain("AI: [Voicemail] Hi Pat, Example Realty calling back.");
   });
 
   it("leaves the next step out when it is the transcript's last line", () => {
@@ -1108,6 +1348,303 @@ describe("composeIntakeLeadSms", () => {
   });
 });
 
+describe("composeIntakeLeadSms: AI-first claim callback", () => {
+  // Replay of the Dec 1 HomeLight claim call (Amy Laidlaw Real Estate):
+  // the AI answered HomeLight's claim line, pressed digit 1 at the ivr
+  // gate, and the partner's prompt read as if it were the lead. The
+  // summary must say it was a claim call, never a missed warm handoff.
+  const claimArgs = {
+    businessName: "Amy Laidlaw Real Estate",
+    lead: { name: "Joseph K", phone: "+15551112222" },
+    transferFromE164: "+14155550107",
+    transcript:
+      "Client: This is HomeLight. Press 1 to accept this referral.\nAI: [pressed 1]\nClient: Joseph K is looking to sell a home.",
+    maxChars: 3000
+  };
+
+  it("uses the claim-call header and claim line when the digit was pressed", () => {
+    const text = composeIntakeLeadSms({
+      ...claimArgs,
+      claimCall: { partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "yes" }
+    });
+    expect(text).toContain(
+      "Amy Laidlaw Real Estate: HomeLight claim call for Joseph K. Our AI answered HomeLight's claim call."
+    );
+    expect(text).toContain("Claim confirmed: yes");
+    expect(text).not.toContain("missed the warm handoff");
+    expect(text).not.toContain("Transferred via");
+    // The partner's prompt is not quoted as the lead, and the captured
+    // lead block does not ride along: the caller was the claim system.
+    expect(text).not.toContain("Name: Joseph K");
+    expect(text).not.toContain("Callback: +15551112222");
+    expect(text).toContain("Transcript:");
+  });
+
+  it("says the claim was not confirmed when the prompt never came", () => {
+    const text = composeIntakeLeadSms({
+      ...claimArgs,
+      transcript: "Client: Welcome to HomeLight.",
+      claimCall: { partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "no" }
+    });
+    expect(text).toContain("Claim confirmed: no");
+    expect(text).not.toContain("missed the warm handoff");
+    expect(text).not.toContain("Transferred via");
+  });
+
+  it("says the claim is unclear when the digit was pressed but acceptance is unknown", () => {
+    const text = composeIntakeLeadSms({
+      ...claimArgs,
+      claimCall: { partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "unclear" }
+    });
+    expect(text).toContain("Claim confirmed: unclear");
+    expect(text).not.toContain("missed the warm handoff");
+    expect(text).not.toContain("Transferred via");
+  });
+
+  it("keeps an ordinary live transfer from the same line unchanged", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: { name: "Joseph K", phone: "+15551112222" },
+      transferFromE164: "+14155550107",
+      transcript: "AI: Hi\nClient: I want to sell my home.",
+      maxChars: 3000
+    });
+    expect(text).toContain(
+      "New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call."
+    );
+    expect(text).toContain("Transferred via: +14155550107");
+    expect(text).toContain("Name: Joseph K");
+  });
+
+  it("keeps the lead block and live-transfer header when the seller spoke after the press", () => {
+    // The gate was armed and the AI pressed 1, but the partner then
+    // connected the seller and the AI captured a name: a live transfer,
+    // not a claim callback. The classifier returns null, so the composer
+    // keeps the live-transfer header and the captured-lead block.
+    const claimCall = resolveOwnerSummaryClaimCall({
+      callDirection: "inbound",
+      ivrGateArmed: true,
+      contextNote: "Call me to claim referral. Press 1 to accept.",
+      briefSmsContains: "HomeLight Referral",
+      gate: { armed: true, pressed: true, partnerContinued: true },
+      leadLabel: "Joseph K",
+      capturedLeadFields: { name: "Joseph K" }
+    });
+    expect(claimCall).toBeNull();
+    const text = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: { name: "Joseph K", phone: "+15551112222" },
+      transferFromE164: "+14155550107",
+      transcript: "AI: Hi Joseph, this is Amy's office.\nClient: I want to sell my home.",
+      maxChars: 3000,
+      claimCall: claimCall ?? undefined
+    });
+    expect(text).toContain(
+      "New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call."
+    );
+    expect(text).toContain("Name: Joseph K");
+    expect(text).toContain("Transferred via: +14155550107");
+    expect(text).not.toContain("Claim confirmed:");
+  });
+});
+
+describe("resolveClaimConfirmation", () => {
+  it("is yes when the digit was pressed and the partner kept talking", () => {
+    expect(
+      resolveClaimConfirmation({ armed: true, pressed: true, partnerContinued: true })
+    ).toBe("yes");
+  });
+
+  it("is no when no digit was ever pressed", () => {
+    expect(
+      resolveClaimConfirmation({ armed: true, pressed: false, partnerContinued: false })
+    ).toBe("no");
+    expect(
+      resolveClaimConfirmation({ armed: false, pressed: false, partnerContinued: false })
+    ).toBe("no");
+  });
+
+  it("is unclear when the digit was pressed but nobody spoke after", () => {
+    expect(
+      resolveClaimConfirmation({ armed: true, pressed: true, partnerContinued: false })
+    ).toBe("unclear");
+  });
+});
+
+describe("resolveOwnerSummaryClaimCall", () => {
+  it("names the partner from the routing label and the confirmed outcome", () => {
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: true,
+        contextNote: "Call me to claim referral. Press 1 to accept.",
+        briefSmsContains: "HomeLight Referral",
+        gate: { armed: true, pressed: true, partnerContinued: true },
+        leadLabel: "Joseph K"
+      })
+    ).toEqual({ partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "yes" });
+  });
+
+  it("detects the briefed-for-claim path with no gate armed", () => {
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: false,
+        contextNote: "HomeLight claim call for Joseph K.",
+        briefSmsContains: "HomeLight Referral",
+        gate: { armed: false, pressed: false, partnerContinued: false },
+        leadLabel: "Joseph K"
+      })
+    ).toEqual({ partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "no" });
+  });
+
+  it("is honestly unclear when the gate outcome is unavailable", () => {
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: true,
+        contextNote: "",
+        briefSmsContains: "HomeLight Referral",
+        gate: null,
+        leadLabel: "Joseph K"
+      })
+    ).toEqual({ partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "unclear" });
+  });
+
+  it("returns null when the gate was armed but the AI captured lead fields", () => {
+    // The HomeLight live-transfer path arms the same gate: the AI presses 1
+    // on the partner prompt, then the partner connects the seller and the AI
+    // talks to them. A captured field means a seller spoke, so the owner
+    // keeps the live-transfer alert and the captured-lead block.
+    const base = {
+      callDirection: "inbound" as const,
+      ivrGateArmed: true,
+      contextNote: "Call me to claim referral. Press 1 to accept.",
+      briefSmsContains: "HomeLight Referral",
+      gate: { armed: true, pressed: true, partnerContinued: true },
+      leadLabel: "Joseph K"
+    };
+    expect(resolveOwnerSummaryClaimCall({ ...base, capturedLeadFields: { name: "Joseph K" } })).toBeNull();
+    expect(
+      resolveOwnerSummaryClaimCall({
+        ...base,
+        capturedLeadFields: { address: "123 Main St, Phoenix, AZ 85004" }
+      })
+    ).toBeNull();
+  });
+
+  it("still calls it a claim when the gate was armed and nothing was captured", () => {
+    // Dec 1: press accepted, seller never spoke, nothing from capture_lead.
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: true,
+        contextNote: "Call me to claim referral. Press 1 to accept.",
+        briefSmsContains: "HomeLight Referral",
+        gate: { armed: true, pressed: true, partnerContinued: false },
+        leadLabel: "the referral",
+        capturedLeadFields: {}
+      })
+    ).toEqual({ partnerName: "HomeLight", leadLabel: "the referral", confirmed: "unclear" });
+  });
+
+  it("ignores empty captured values", () => {
+    // A blank field is not a captured lead field: the AI learned nothing.
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: true,
+        contextNote: "Call me to claim referral. Press 1 to accept.",
+        briefSmsContains: "HomeLight Referral",
+        gate: { armed: true, pressed: true, partnerContinued: true },
+        leadLabel: "Joseph K",
+        capturedLeadFields: { name: "   " }
+      })
+    ).toEqual({ partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "yes" });
+  });
+
+  it("returns null for a briefed claim when lead fields were captured", () => {
+    // The captured-fields veto applies to the briefed-for-claim path too:
+    // if the AI captured details, somebody spoke to it, so the owner needs
+    // the ordinary alert, not a partner-claim note.
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: false,
+        contextNote: "HomeLight claim call for Joseph K.",
+        briefSmsContains: "HomeLight Referral",
+        gate: { armed: false, pressed: false, partnerContinued: false },
+        leadLabel: "Joseph K",
+        capturedLeadFields: { name: "Joseph K" }
+      })
+    ).toBeNull();
+  });
+
+  it("returns null for an outbound call and for an ordinary inbound call", () => {
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "outbound",
+        ivrGateArmed: true,
+        contextNote: "Call me to claim referral.",
+        briefSmsContains: "HomeLight Referral",
+        gate: { armed: true, pressed: true, partnerContinued: true },
+        leadLabel: "Joseph K"
+      })
+    ).toBeNull();
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: false,
+        contextNote: "Live transfer from HomeLight.",
+        briefSmsContains: "HomeLight Referral",
+        gate: { armed: false, pressed: false, partnerContinued: false },
+        leadLabel: "Joseph K"
+      })
+    ).toBeNull();
+  });
+
+  it("returns null for an insurance-claim note with no gate and no routing label", () => {
+    // NCPO probed it: an inbound call whose context note says the caller
+    // wants to file a roof damage insurance claim is a real lead, not a
+    // partner claim line. With no ivr gate and no partner routing label,
+    // the note alone must not make it a claim call, so the owner gets the
+    // normal alert instead.
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: false,
+        contextNote: "Caller wants to file a roof damage insurance claim.",
+        gate: { armed: false, pressed: false, partnerContinued: false },
+        leadLabel: "Pat Example"
+      })
+    ).toBeNull();
+    // A blank routing label is no label at all.
+    expect(
+      resolveOwnerSummaryClaimCall({
+        callDirection: "inbound",
+        ivrGateArmed: false,
+        contextNote: "Caller wants to file a roof damage insurance claim.",
+        briefSmsContains: "   ",
+        gate: { armed: false, pressed: false, partnerContinued: false },
+        leadLabel: "Pat Example"
+      })
+    ).toBeNull();
+  });
+});
+
+describe("partnerNameFromRoutingLabel", () => {
+  it("strips a trailing generic word and leaves a bare partner alone", () => {
+    expect(partnerNameFromRoutingLabel("HomeLight Referral")).toBe("HomeLight");
+    expect(partnerNameFromRoutingLabel("HomeLight")).toBe("HomeLight");
+    expect(partnerNameFromRoutingLabel("Acme Alert")).toBe("Acme");
+  });
+
+  it("returns empty when there is no label", () => {
+    expect(partnerNameFromRoutingLabel(undefined)).toBe("");
+    expect(partnerNameFromRoutingLabel("  ")).toBe("");
+  });
+});
+
 /**
  * The same summary fires for OUTBOUND `place_ai_call` calls, and the
  * inbound-shaped message was wrong twice over there (Amy Laidlaw's Aug 23
@@ -1220,6 +1757,22 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     expect(text).not.toContain("Address: 4821 E Calle Ventura");
   });
 
+  it("keeps a heard-on-the-call street over the briefing street", () => {
+    // Outbound, captured street, briefing street, no runVars address: the
+    // capture outranks the briefing, so the briefing street must not
+    // replace the heard-on-the-call line, and there is exactly one Address
+    // line. (NCPO fix brief, PR #2397: replaceCoarseAddressLine missed the
+    // labeled form, so it inserted a second Address line next to it.)
+    const text = composeIntakeLeadSms({
+      ...base,
+      lead: { name: "Sam", address: "123 Main St" },
+      flowContextNote: "Sam, 456 Oak Ave, Phoenix, AZ 85018, seller via RealEstateAgents.com."
+    });
+    const addresses = text.split("\n").filter((line) => /address/i.test(line));
+    expect(addresses).toEqual(["Address (heard on the call): 123 Main St"]);
+    expect(text).not.toContain("Address: 456 Oak Ave");
+  });
+
   it("does not invent an address from a briefing with no street in it", () => {
     const text = composeIntakeLeadSms({
       ...base,
@@ -1241,16 +1794,16 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
       "123 Main St., Phoenix, AZ 85004"
     );
     expect(streetAddressInText("Price $1,200,000, Phoenix, AZ 85018.")).toBe("");
-    expect(streetAddressInText("Call back at 602-695-1142, Phoenix, AZ 85018.")).toBe("");
+    expect(streetAddressInText("Call back at 602-555-0122, Phoenix, AZ 85018.")).toBe("");
     expect(streetAddressInText("Seller in Phoenix, AZ.")).toBe("");
     expect(streetAddressInText("")).toBe("");
     // A phone number or listing stats before the city are not a street:
     // the street name must close with a street-type word.
-    expect(streetAddressInText("Call 602 555 1234, Phoenix, AZ 85004.")).toBe("");
+    expect(streetAddressInText("Call 602 555 0121, Phoenix, AZ 85004.")).toBe("");
     // A phone-number run before a real street must not swallow it: the
     // house number cannot sit inside the run, so the street still reads.
     expect(
-      streetAddressInText("Call 602 555 1234 about 123 Main St, Phoenix, AZ 85004")
+      streetAddressInText("Call 602 555 0121 about 123 Main St, Phoenix, AZ 85004")
     ).toBe("123 Main St, Phoenix, AZ 85004");
     expect(streetAddressInText("3 bed 2 bath, Phoenix, AZ 85004.")).toBe("");
     expect(streetAddressInText("1,800 sqft, Phoenix, AZ 85004.")).toBe("");
@@ -1283,37 +1836,37 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     // The phone run is stripped before matching, so the digit groups in it
     // can never read as the house number, whatever separators it uses.
     // Suffix pattern: a real street after the phone still reads.
-    expect(streetAddressInText("Call 602 555 1234 123 Main St, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 602 555 0121 123 Main St, Phoenix, AZ 85004")).toBe(
       "123 Main St, Phoenix, AZ 85004"
     );
-    expect(streetAddressInText("Call 602-555-1234 123 Main St, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 602-555-0121 123 Main St, Phoenix, AZ 85004")).toBe(
       "123 Main St, Phoenix, AZ 85004"
     );
-    expect(streetAddressInText("Call 602.555.1234 123 Main St, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 602.555.0121 123 Main St, Phoenix, AZ 85004")).toBe(
       "123 Main St, Phoenix, AZ 85004"
     );
-    expect(streetAddressInText("Call +1 (602) 555-1234 123 Main St, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call +1 (602) 555-0121 123 Main St, Phoenix, AZ 85004")).toBe(
       "123 Main St, Phoenix, AZ 85004"
     );
     // No house number after the phone run: nothing to return, never a
     // phone digit group dressed up as a street.
-    expect(streetAddressInText("Call 602 555 1234 Main St, Phoenix, AZ 85004")).toBe("");
+    expect(streetAddressInText("Call 602 555 0121 Main St, Phoenix, AZ 85004")).toBe("");
     expect(streetAddressInText("Call 602  555 1234 Main St, Phoenix, AZ 85004")).toBe("");
     // Prefix pattern: the same phone shapes before each Spanish prefix.
-    expect(streetAddressInText("Call 602 555 1234 123 Calle Ventura, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 602 555 0121 123 Calle Ventura, Phoenix, AZ 85004")).toBe(
       "123 Calle Ventura, Phoenix, AZ 85004"
     );
     expect(
-      streetAddressInText("Call 602-555-1234 123 Avenida Ventura, Phoenix, AZ 85004")
+      streetAddressInText("Call 602-555-0121 123 Avenida Ventura, Phoenix, AZ 85004")
     ).toBe("123 Avenida Ventura, Phoenix, AZ 85004");
-    expect(streetAddressInText("Call 602 555 1234 123 Camino Ventura, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 602 555 0121 123 Camino Ventura, Phoenix, AZ 85004")).toBe(
       "123 Camino Ventura, Phoenix, AZ 85004"
     );
-    expect(streetAddressInText("Call 602 555 1234 123 Via Del Sol, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 602 555 0121 123 Via Del Sol, Phoenix, AZ 85004")).toBe(
       "123 Via Del Sol, Phoenix, AZ 85004"
     );
     expect(
-      streetAddressInText("Call +1 (602) 555-1234 123 Avenida Ventura, Phoenix, AZ 85004")
+      streetAddressInText("Call +1 (602) 555-0121 123 Avenida Ventura, Phoenix, AZ 85004")
     ).toBe("123 Avenida Ventura, Phoenix, AZ 85004");
     expect(streetAddressInText("Call 602  555 1234 Calle Ventura, Phoenix, AZ 85004")).toBe("");
   });
@@ -1345,14 +1898,14 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     expect(streetAddressInText("Call 5551234 Main St, Phoenix, AZ 85004")).toBe("");
     // A full 10-digit run still strips, whatever separators it uses,
     // including no separator and a double space.
-    expect(streetAddressInText("Call 6025551234 123 Main St, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 6025550121 123 Main St, Phoenix, AZ 85004")).toBe(
       "123 Main St, Phoenix, AZ 85004"
     );
     expect(streetAddressInText("Call 602  555 1234 123 Main St, Phoenix, AZ 85004")).toBe(
       "123 Main St, Phoenix, AZ 85004"
     );
     // Numbered street names still match after a phone run.
-    expect(streetAddressInText("Call 602 555 1234 123 7th Ave, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 602 555 0121 123 7th Ave, Phoenix, AZ 85004")).toBe(
       "123 7th Ave, Phoenix, AZ 85004"
     );
   });
@@ -1819,7 +2372,8 @@ describe("extractIntakeAlertContext", () => {
       voicemailBeingLeft: false,
       voicemailCutShort: false,
       voicemailClaimed: false,
-      voicemailBeepDetected: false
+      voicemailBeepDetected: false,
+      transferFailed: false
     });
   });
 
@@ -3068,8 +3622,8 @@ describe("intakeSystemInstruction: #2296 round 8 referral is the seller themself
  * Amy Laidlaw, 2026-08-25, about her own AI: "whose phone number is this? I
  * thought they usually put the AI phone number in there."
  *
- * Her coworker had told lead Tami Nelson to call back on 480-256-2580. That
- * is not her line (602-695-1142), not her AI line, not a teammate's, and
+ * Her coworker had told lead Tami Nelson to call back on 480-555-0111. That
+ * is not her line (602-555-0122), not her AI line, not a teammate's, and
  * appears in no flow, config or contact row. Across the previous 45 days it
  * invented THIRTEEN distinct numbers, one per voicemail, all plausible live
  * Phoenix numbers, so strangers were fielding her leads' callbacks. On Tami's
@@ -3269,11 +3823,15 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
     // not the closing promise (Pat Example, Nov 24 2026: the tail trim cut
     // closing promises and addresses). Scoped to the transcript section so
     // the digest above it cannot stand in for the tail. A voicemail carries
-    // no digest at all, so the trim drops less than it used to: the turn
-    // about the diets now survives, and only the booking turn gives way.
+    // no digest at all. Dec 3 2026: voicemail.detected relabels every
+    // Client turn as "Voicemail greeting:", and the longer label makes the
+    // body longer, so the trim now drops the diets turn too alongside the
+    // booking turn; the head and the tail still survive.
     const transcript = text.slice(text.indexOf("Transcript:"));
     expect(transcript).toContain("have a great day.");
-    expect(transcript).toContain("nothing really stuck for more than a couple of weeks");
+    expect(transcript).toContain("Voicemail greeting: Hi, yes, this is Karen.");
+    expect(transcript).not.toContain("Client: Hi, yes, this is Karen.");
+    expect(transcript).not.toContain("nothing really stuck for more than a couple of weeks");
     expect(transcript).not.toContain("Noted. I will have Brett reach out to book your intro call");
     expect(transcript.split("\n").some((line) => line === "...")).toBe(true);
   });
@@ -4404,10 +4962,10 @@ describe("composeIntakeLeadSms: cleanup never strips real transcript lines", () 
 });
 
 describe("voicemailMessageBeingLeft", () => {
-  const held = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: true, voicemailCutShort: false, voicemailClaimed: true, voicemailBeepDetected: false };
+  const held = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: true, voicemailCutShort: false, voicemailClaimed: true, voicemailBeepDetected: false, transferFailed: false };
   const cutShort = { ...held, voicemailCutShort: true };
-  const spoken = { machineDetected: true, voicemailSpoken: true, voicemailBeingLeft: false, voicemailCutShort: false, voicemailClaimed: true, voicemailBeepDetected: false };
-  const noClaim = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: false, voicemailCutShort: false, voicemailClaimed: false, voicemailBeepDetected: false };
+  const spoken = { machineDetected: true, voicemailSpoken: true, voicemailBeingLeft: false, voicemailCutShort: false, voicemailClaimed: true, voicemailBeepDetected: false, transferFailed: false };
+  const noClaim = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: false, voicemailCutShort: false, voicemailClaimed: false, voicemailBeepDetected: false, transferFailed: false };
 
   it("is true only for a held claim on the deterministic path", () => {
     expect(voicemailMessageBeingLeft(held, true)).toBe(true);

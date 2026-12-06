@@ -26,23 +26,26 @@ export type WebhookSourceCopy = {
 export const FIRST_PARTY_WEBHOOK_SOURCES: Record<string, WebhookSourceCopy> = {
   facebook_lead_ads: {
     label: "New lead from your Facebook Page",
-    detail: "Your connected Facebook Page, when someone submits a lead form"
+    detail:
+      "A connected Facebook Page, when someone submits a lead form. Enterprise plans can connect more than one Page; pin this flow to one Page by name or label in the trigger editor."
   },
   instagram_comment: {
     label: "New comment on your Instagram post",
-    detail: "Your connected Instagram account, when someone comments on a post"
+    detail:
+      "A connected Instagram account, when someone comments on a post. Enterprise plans can connect more than one Page; pin this flow to one Page by name or label in the trigger editor."
   },
   facebook_comment: {
     label: "New comment on your Facebook post",
-    detail: "Your connected Facebook Page, when someone comments on a post"
+    detail:
+      "A connected Facebook Page, when someone comments on a post. Enterprise plans can connect more than one Page; pin this flow to one Page by name or label in the trigger editor."
   },
   facebook_messenger: {
     label: "New Messenger conversation",
-    detail: "Your connected Facebook Page, when someone starts a Messenger chat"
+    detail: "A connected Facebook Page, when someone starts a Messenger chat"
   },
   instagram_dm: {
     label: "New Instagram DM",
-    detail: "Your connected Instagram account, when someone starts a DM"
+    detail: "A connected Instagram account, when someone starts a DM"
   },
   whatsapp: {
     label: "New WhatsApp conversation",

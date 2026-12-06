@@ -156,7 +156,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           {
             name: "email_gist",
             description:
-              "Max 18 words: what this sender wants DONE. Start with the ask ('Wants a demo of...', 'Needs pricing for...'), never with 'The sender' or 'They are'. Keep names, amounts, dates. Return an empty string if the message has no new ask (thanks, a thread correction, small talk)."
+              "Max 18 words: what this sender wants DONE. Start with the ask ('Wants a demo...', 'Needs pricing...'), never with 'The sender' or 'They are'. Keep names, amounts, dates. Empty string if no new ask. For invites, do not copy its wall-clock date or time; rendered separately in the owner's time zone."
           }
         ]
       },
@@ -254,6 +254,26 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
          * outcome that is DONE and needs no reply. An outcome that still
          * wants something from us belongs in automated_important, which is
          * the tier that texts.
+         *
+         * Dec 5 2026: the classify step caps every category description
+         * at 200 chars (schema.ts), so both descriptions below are
+         * compressed to fit: billing keeps all three money cases and
+         * every NOT item, automated_important keeps the action cue, the
+         * named cases, the conversation cue and the NOT item, and names
+         * the add-payment deadline case positively. The fuller phrasing
+         * ("a charge that failed or was declined", "including reminders
+         * to add or update a payment method by a date when no charge has
+         * failed") does not fit the cap, so it lives in the unit test
+         * comments instead. The word "method" is load-bearing in the
+         * compressed clause: without it the model read an invoice due in
+         * 3 days as a payment deadline, so that pinned row went 0/3
+         * live. An invoice due is money owed; this clause is only about
+         * the card on file. The wording went through three live rounds:
+         * the verb version moved the vendor surcharge row to bulk
+         * (0/3), and so did the noun version with the shortened
+         * "(stage 3 sorts)" parenthetical; the first version held the
+         * surcharge row 3/3. This version keeps "method" and the full
+         * parenthetical.
          */
         type: "classify",
         when: { var: "email_kind", equals: "other_mail" },
@@ -268,12 +288,12 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           {
             value: "billing",
             description:
-              "Invoice we owe, declined card, dispute/chargeback on a service we KEEP. NOT paid receipts, NOT statement-available with no receipt, NOT hosting notices."
+              "Invoice we owe, failed/declined charge, dispute on a service we keep. NOT paid receipts, NOT statement-available with no receipt, NOT hosting notices, NOT add-payment deadline with no failed charge."
           },
           {
             value: "automated_important",
             description:
-              "Automated mail we must act on: asks us to do, verify or respond, reports an outage, incident, security alert, suspension or breakage, OR continues a conversation we are in. NOT hosting notices"
+              "Asks us to do, verify or respond, outage, incident, security alert, continues a conversation we are in; add-payment-method reminders with no failed charge (stage 3 sorts these). NOT hosting notices"
           },
           {
             value: "billing_receipt",
@@ -297,6 +317,152 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           }
         ],
         saveAs: "email_kind"
+      },
+      {
+        id: "s_classify_decide_now",
+        /**
+         * Stage 3 of the Dec 2 2026 narrowing: runs only when stage 2 said
+         * automated_important, and saves the fine tier into decide_now_kind,
+         * NOT into email_kind. A branch step below (s_route_decide_now)
+         * routes on that var: still-important (or unclear) texts and
+         * labels, demoted labels only.
+         *
+         * It must not save into email_kind. classifyStep always writes
+         * parseClassifyChoice into vars[saveAs], and an unparseable or
+         * missing model response becomes the reserved fallback "unclear".
+         * When stage 3 saved into email_kind, that fallback overwrote the
+         * successful stage 2 automated_important, and the mail then matched
+         * no branch arm, no notify, and no organize step: it neither texted
+         * nor got an HQ/Automated label. There is no authorable set_vars
+         * step in the schema, so the demotion is expressed as a branch on
+         * the new var instead: prefer an explicit branch to an LLM classify
+         * step when the rule is knowable.
+         *
+         * Brian's decision: the automated_important owner-notify text fires
+         * ONLY when he must decide right now. Password reminders, OTP codes,
+         * Meta billing hygiene, add-payment deadlines with no failed charge,
+         * and routine expected sign-in mail all reached stage 2's important
+         * tier and texted him, because stage 2's wording was written when
+         * the tier was the only one that could page.
+         *
+         * Follow-up, Brian's call Dec 2 11:13 PM: OAuth verification
+         * acknowledgements, "verify your domain" style requests, and
+         * app-review rejections asking for an updated build are label only
+         * too, even though stage 2 still files them as automated_important.
+         * Only the four decide-now cases keep texting, plus a reply that
+         * continues a conversation we are in (the part 1 hard constraint
+         * that the conversation-we-are-in rows keep their tier still
+         * stands; the follow-up changed only the three platform-ask rows).
+         *
+         * Stage 1 and stage 2 text stays byte for byte identical: the Nov
+         * 2026 history says reworded tier wording is how the nightly
+         * regressed (#2298 tried "decide now" wording in stage 2 and the
+         * Nov 23 nightly moved six pinned rows at once; #2321 restored the
+         * August wording). Demoting rows here keeps the #2321 rows safe by
+         * construction, gives the demotion its own full character budget,
+         * and costs one cheap extra model call only on mail that was already
+         * going to text.
+         *
+         * Uncertainty lands in automated_notice ONLY for the demoted
+         * classes. A real outage or unrecognized-login mail must never fall
+         * to notice, so the important side is worded to win ties on those
+         * four cases: it leads with them, and the notice side names only
+         * the demoted classes, never the decide-now ones. A parse failure
+         * is different from a tie: it lands in the reserved "unclear", and
+         * the branch below treats unclear as still important, so a model
+         * failure on decide-now mail texts once rather than dropping the
+         * mail silently.
+         */
+        type: "classify",
+        when: { var: "email_kind", equals: "automated_important" },
+        question:
+          "This mail already counts as important. Does Brian have to decide or act on it right now?",
+        categories: [
+          {
+            value: "automated_important",
+            description:
+              "Must act NOW: live outage or incident, suspension, failed payment, unrecognized login or possible unauthorized access. Or a reply in a conversation we are in."
+          },
+          {
+            value: "automated_notice",
+            description:
+              "Everything else: password reminders, one-time codes, Meta billing hygiene, add-payment deadlines with no failed charge, expected sign-in mail, OAuth or domain verification, app-review rejections."
+          }
+        ],
+        saveAs: "decide_now_kind"
+      },
+      /**
+       * Decide-now routing for mail stage 2 already marked
+       * automated_important.
+       *
+       * Stage 3 saves its fine tier into decide_now_kind (see above), so
+       * this branch is the step that acts on it. It is gated on email_kind
+       * itself, which is exactly the condition stage 3 ran under, so
+       * decide_now_kind is always set inside: the notEquals arm below is
+       * safe, because a missing var would pass notEquals and a branch with
+       * no gate would text for mail stage 3 never saw.
+       *
+       * - b_still_important: stage 3 said automated_important, or it could
+       *   not pick a category (unclear). The mail still texts once and
+       *   still gets HQ/Automated. A rare model failure on a demoted class
+       *   stays important and texts once; that is the accepted cost, and
+       *   it is strictly better than a decide-now mail falling silent.
+       * - b_demoted: stage 3 said automated_notice. Label only, never a
+       *   text. The label comes from the organize step in this arm, not
+       *   from s_org_automated below: email_kind is still
+       *   automated_important here, so that step's when does not match.
+       */
+      {
+        id: "s_route_decide_now",
+        type: "branch",
+        when: { var: "email_kind", equals: "automated_important" },
+        question: "Did stage 3 keep this mail important, or demote it to label only?",
+        branches: [
+          {
+            id: "b_still_important",
+            label: "Still important: text and label",
+            condition: { var: "decide_now_kind", notEquals: "automated_notice" },
+            steps: [
+              /**
+               * The automated mail that DOES matter: an outage, a security alert, a
+               * lapsing plan, a broken integration. One text, and the mail is left
+               * in the inbox on purpose, so the owner's own inbox still shows the
+               * thing needing action. Labelled but never archived.
+               */
+              {
+                id: "s_notify_automated",
+                type: "notify_owner",
+                when: { var: "email_kind", equals: "automated_important" },
+                cooldown: THREAD_COOLDOWN,
+                message: `Automated alert from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
+              },
+              {
+                id: "s_org_automated_important",
+                type: "email_organize",
+                connectionId: GMAIL_CONNECTION_ROW_ID,
+                importanceTemplate: "{{vars.email_importance}}",
+                when: { var: "email_kind", equals: "automated_important" },
+                addLabels: ["HQ/Automated"]
+              }
+            ]
+          },
+          {
+            id: "b_demoted",
+            label: "Demoted: label only, never text",
+            condition: { var: "decide_now_kind", equals: "automated_notice" },
+            steps: [
+              {
+                id: "s_org_automated_demoted",
+                type: "email_organize",
+                connectionId: GMAIL_CONNECTION_ROW_ID,
+                importanceTemplate: "{{vars.email_importance}}",
+                when: { var: "email_kind", equals: "automated_important" },
+                addLabels: ["HQ/Automated"]
+              }
+            ]
+          }
+        ],
+        else: []
       },
       /**
        * Sales leads get answered, not just announced.
@@ -433,7 +599,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
                 type: "notify_owner",
                 when: { var: "email_draft_intro", equals: NO_REPLY_SENTINEL },
                 cooldown: THREAD_COOLDOWN,
-                message: `Sales email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}}`
+                message: `Sales email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
               }
             ]
           },
@@ -452,7 +618,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
                 id: "s_notify_partner",
                 type: "notify_owner",
                 cooldown: THREAD_COOLDOWN,
-                message: `Partner or vendor email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}}`
+                message: `Partner or vendor email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
               }
             ]
           },
@@ -465,7 +631,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
                 id: "s_notify_support",
                 type: "notify_owner",
                 cooldown: THREAD_COOLDOWN,
-                message: `Support email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}}`
+                message: `Support email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
               }
             ]
           },
@@ -478,13 +644,15 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
                 id: "s_notify_billing",
                 type: "notify_owner",
                 cooldown: THREAD_COOLDOWN,
-                message: `Billing email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}}`
+                message: `Billing email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
               }
             ]
           }
         ],
-        // automated_notice and the reserved "unclear" land here: filed by the
-        // organize steps below, and silent.
+        // automated_notice lands here: filed by s_org_automated below, and
+        // silent. Stage 3's "unclear" never reaches this branch as a value:
+        // stage 3 saves into decide_now_kind, and s_route_decide_now keeps
+        // unclear mail important, so it texts and labels before s_route.
         else: []
       },
       /**
@@ -612,27 +780,6 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
         connectionId: GMAIL_CONNECTION_ROW_ID,
         importanceTemplate: "{{vars.email_importance}}",
         when: { var: "email_kind", equals: "automated_bulk" },
-        addLabels: ["HQ/Automated"]
-      },
-      /**
-       * The automated mail that DOES matter: an outage, a security alert, a
-       * lapsing plan, a broken integration. One text, and the mail is left
-       * in the inbox on purpose, so the owner's own inbox still shows the
-       * thing needing action. Labelled but never archived.
-       */
-      {
-        id: "s_notify_automated",
-        type: "notify_owner",
-        when: { var: "email_kind", equals: "automated_important" },
-        cooldown: THREAD_COOLDOWN,
-        message: `Automated alert from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}}`
-      },
-      {
-        id: "s_org_automated_important",
-        type: "email_organize",
-        connectionId: GMAIL_CONNECTION_ROW_ID,
-        importanceTemplate: "{{vars.email_importance}}",
-        when: { var: "email_kind", equals: "automated_important" },
         addLabels: ["HQ/Automated"]
       }
     ]

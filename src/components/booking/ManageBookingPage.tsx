@@ -9,6 +9,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 
+import { brandSurfaceStyle, themeParchmentStyle } from "@/lib/booking-page/branding";
+
 type Slot = { startIso: string };
 
 type Strings = {
@@ -40,6 +42,12 @@ type Strings = {
 type Props = {
   token: string;
   businessName: string;
+  /** The page logo URL, or null when the page has none. */
+  logoUrl?: string | null;
+  /** Hide the "Powered by New Coworker" footer on this page. */
+  hidePoweredBy?: boolean;
+  /** The page's own colors, each null when unset. Null reads as today's palette. */
+  brandColors?: { primary: string | null; text: string | null; background: string | null };
   timezone: string;
   startIso: string;
   durationMinutes: number;
@@ -55,6 +63,10 @@ type View = "summary" | "picking" | "confirmCancel" | "canceled" | "moved";
 
 export function ManageBookingPage({
   token,
+  businessName,
+  logoUrl,
+  hidePoweredBy,
+  brandColors,
   timezone,
   startIso,
   durationMinutes,
@@ -200,10 +212,32 @@ export function ManageBookingPage({
 
   const card = "rounded-2xl border border-parchment/15 bg-ink-800/60 p-6";
 
+  // Same copy-color rule as the booking page: the parchment utilities
+  // assume a dark card, so on a light brand background the copy color
+  // rides as the card color and a --parchment override. The appointment
+  // box below sits on a dark surface and resets the variable.
+  const cardStyle = brandSurfaceStyle(brandColors);
+  // The appointment box sits on a dark surface inside the card, so its
+  // parchment text keeps the theme value, not the card's copy color.
+  const detailsParchmentStyle = themeParchmentStyle;
+  const brandTextStyle = brandColors?.text ? { color: brandColors.text } : undefined;
+
   if (view === "canceled") {
     return (
-      <div className={card}>
-        <h1 className="text-xl font-semibold text-parchment">{strings.canceledHeading}</h1>
+      <div className={card} style={cardStyle}>
+        {logoUrl ? (
+          <img
+            src={logoUrl}
+            alt={businessName}
+            className="mb-3 block max-h-16 w-auto max-w-56 object-contain"
+          />
+        ) : null}
+        <p className="text-xs uppercase tracking-wider text-parchment/40" style={brandTextStyle}>
+          {businessName}
+        </p>
+        <h1 className="text-xl font-semibold text-parchment" style={brandTextStyle}>
+          {strings.canceledHeading}
+        </h1>
         <p className="mt-2 text-sm text-parchment/70">
           {strings.canceledBody}{" "}
           {bookingPageUrl ? (
@@ -214,19 +248,32 @@ export function ManageBookingPage({
             strings.canceledBookAgain
           )}
         </p>
-        <p className="mt-6 text-xs text-parchment/35">{strings.poweredBy}</p>
+        {hidePoweredBy ? null : (
+          <p className="mt-6 text-xs text-parchment/35">{strings.poweredBy}</p>
+        )}
       </div>
     );
   }
 
+
   return (
-    <div className={card}>
-      <h1 className="text-xl font-semibold text-parchment">
+    <div className={card} style={cardStyle}>
+      {logoUrl ? (
+        <img
+          src={logoUrl}
+          alt={businessName}
+          className="mb-3 block max-h-16 w-auto max-w-56 object-contain"
+        />
+      ) : null}
+      <h1 className="text-xl font-semibold text-parchment" style={brandTextStyle}>
         {view === "moved" ? strings.movedHeading : strings.heading}
       </h1>
       <p className="mt-1 text-sm text-parchment/60">{strings.withBusiness}</p>
 
-      <div className="mt-4 rounded-xl border border-parchment/15 bg-deep-ink px-4 py-3">
+      <div
+        className="mt-4 rounded-xl border border-parchment/15 bg-deep-ink px-4 py-3"
+        style={detailsParchmentStyle}
+      >
         <p className="text-base text-parchment">{formatted}</p>
         <p className="mt-1 text-xs text-parchment/50">
           {durationMinutes} {strings.durationMinutes}
@@ -335,7 +382,9 @@ export function ManageBookingPage({
         </div>
       )}
 
-      <p className="mt-6 text-xs text-parchment/35">{strings.poweredBy}</p>
+      {hidePoweredBy ? null : (
+        <p className="mt-6 text-xs text-parchment/35">{strings.poweredBy}</p>
+      )}
     </div>
   );
 }

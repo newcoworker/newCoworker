@@ -194,7 +194,7 @@ jobs:
                 "",
                 "If `history.byZone` is still all Zone 1 but `actuals.centsPerMinute` rose,",
                 "that is LRN / high-cost mix, not a Zone 1 list-price cutover. Amy Payson",
-                "`+19289512316` billed Zone 5 via Terminating LRN `9283630020` (PR #1809,",
+                "`+19285550132` billed Zone 5 via Terminating LRN `9283630100` (PR #1809,",
                 "closed). Do not bump `voiceTelnyxCentsPerMinute` for that."
               ].join("\n")
             });

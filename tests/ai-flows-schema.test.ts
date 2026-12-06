@@ -7,6 +7,7 @@ import {
   MAX_EXTRACT_FIELDS,
   parseAiFlowDefinition,
   summarizeDefinition,
+  TRIGGER_CONDITION_TYPES,
   validateDefinitionSemantics,
   type AiFlowDefinition,
   TRIGGER_SCOPE_KEYS
@@ -68,6 +69,69 @@ describe("parseAiFlowDefinition", () => {
     const def = parseAiFlowDefinition(validInput);
     expect(def.steps).toHaveLength(6);
     expect(def.options?.suppressDefaultReply).toBe(true);
+  });
+
+  it("accepts a field_equals Page pin on a Meta webhook trigger", () => {
+    // The flow editor Page picker writes this condition; the schema must
+    // accept it or the save round-trips it away.
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: {
+        channel: "webhook",
+        conditions: [
+          { type: "from_matches", value: "facebook_lead_ads" },
+          { type: "field_equals", field: "page_id", value: "p1" }
+        ]
+      },
+      steps: [{ id: "s1", type: "notify_owner", message: "new lead" }]
+    });
+    expect(def.trigger).toMatchObject({
+      channel: "webhook",
+      conditions: [
+        { type: "from_matches", value: "facebook_lead_ads" },
+        { type: "field_equals", field: "page_id", value: "p1" }
+      ]
+    });
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
+  it("rejects a field_equals pin on any other field", () => {
+    expect(() =>
+      parseAiFlowDefinition({
+        version: 1,
+        trigger: {
+          channel: "webhook",
+          conditions: [{ type: "field_equals", field: "page_name", value: "Acme" }]
+        },
+        steps: [{ id: "s1", type: "notify_owner", message: "new lead" }]
+      })
+    ).toThrow(AiFlowValidationError);
+  });
+
+  it("keeps field_equals out of the generic condition-type dropdown", () => {
+    // Picker-only by design: the dropdown offers the four text/sender
+    // conditions, the Page picker is the only way to write a field_equals.
+    expect(TRIGGER_CONDITION_TYPES).toEqual(["contains", "regex", "has_url", "from_matches"]);
+    expect(TRIGGER_CONDITION_TYPES).not.toContain("field_equals");
+  });
+
+  it("registers forceWhenText vars so later steps can use them", () => {
+    // The live HomeLight definitions carry forceWhenText rules; when the
+    // private-repo submodule is absent those tests skip, so this in-code
+    // definition is the only cover for the forceWhenText refine and the
+    // var registration in validateDefinitionSemantics.
+    const withForce = JSON.parse(JSON.stringify(validInput));
+    withForce.steps[1].forceWhenText = [
+      { contains: "Call me", set: { claim_label: "claimed" } }
+    ];
+    withForce.steps[2].body = "Claim: {{vars.claim_label}}";
+    const def = parseAiFlowDefinition(withForce);
+    expect(def.steps).toHaveLength(6);
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+
+    const withoutForce = JSON.parse(JSON.stringify(withForce));
+    delete withoutForce.steps[1].forceWhenText;
+    expect(() => parseAiFlowDefinition(withoutForce)).toThrow(AiFlowValidationError);
   });
 
   it("keeps locationId on send_sms, place_ai_call and route_to_team", () => {
@@ -208,6 +272,54 @@ describe("parseAiFlowDefinition", () => {
   it("rejects a browse_extract continueWhenText over the length cap", () => {
     const bad = JSON.parse(JSON.stringify(validInput));
     bad.steps[1].continueWhenText = "x".repeat(201);
+    expect(() => parseAiFlowDefinition(bad)).toThrow(AiFlowValidationError);
+  });
+
+  it("accepts a browse_extract skipWhenText array of up to 5 phrases", () => {
+    const withSkip = JSON.parse(JSON.stringify(validInput));
+    withSkip.steps[1].skipWhenText = ["already been claimed", "no longer available"];
+    const def = parseAiFlowDefinition(withSkip);
+    const browse = def.steps[1];
+    expect(browse.type === "browse_extract" && browse.skipWhenText).toEqual([
+      "already been claimed",
+      "no longer available"
+    ]);
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
+  it("accepts a browse_extract continueWhenText array", () => {
+    const withContinue = JSON.parse(JSON.stringify(validInput));
+    withContinue.steps[1].continueWhenText = ["you just accepted your", "details pending"];
+    const def = parseAiFlowDefinition(withContinue);
+    const browse = def.steps[1];
+    expect(browse.type === "browse_extract" && browse.continueWhenText).toEqual([
+      "you just accepted your",
+      "details pending"
+    ]);
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
+  it("rejects a browse_extract skipWhenText array over 5 phrases", () => {
+    const bad = JSON.parse(JSON.stringify(validInput));
+    bad.steps[1].skipWhenText = ["a", "b", "c", "d", "e", "f"];
+    expect(() => parseAiFlowDefinition(bad)).toThrow(AiFlowValidationError);
+  });
+
+  it("rejects a browse_extract skipWhenText empty array", () => {
+    const bad = JSON.parse(JSON.stringify(validInput));
+    bad.steps[1].skipWhenText = [];
+    expect(() => parseAiFlowDefinition(bad)).toThrow(AiFlowValidationError);
+  });
+
+  it("rejects a browse_extract skipWhenText array with a blank phrase", () => {
+    const bad = JSON.parse(JSON.stringify(validInput));
+    bad.steps[1].skipWhenText = ["already been claimed", "   "];
+    expect(() => parseAiFlowDefinition(bad)).toThrow(AiFlowValidationError);
+  });
+
+  it("rejects a browse_extract skipWhenText array phrase over the length cap", () => {
+    const bad = JSON.parse(JSON.stringify(validInput));
+    bad.steps[1].skipWhenText = ["already been claimed", "x".repeat(201)];
     expect(() => parseAiFlowDefinition(bad)).toThrow(AiFlowValidationError);
   });
 
@@ -1218,7 +1330,7 @@ describe("browse_extract screenshot + send_email step", () => {
       {
         id: "email_buyer",
         type: "send_email",
-        to: "amy@amylaidlaw.com",
+        to: "redacted01@example.com",
         subject: "{{vars.lead_name}} BS RX",
         body: "New buyer lead {{vars.lead_name}}, screenshot attached.",
         attachScreenshot: true,
@@ -1653,6 +1765,13 @@ describe("send_sms quietHours semantics", () => {
     expect(validateDefinitionSemantics(def)).toEqual([]);
   });
 
+  it("accepts an opt-in author lock on the quietHours zone", () => {
+    const def = parseAiFlowDefinition(smsDef({ ...goodQuiet, lockTimezone: true }));
+    const step = def.steps[2];
+    expect(step.type === "send_sms" && step.quietHours?.lockTimezone).toBe(true);
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
   it("rejects a malformed HH:MM boundary", () => {
     expect(() => parseAiFlowDefinition(smsDef({ ...goodQuiet, noSendAfter: "10pm" }))).toThrow(
       AiFlowValidationError
@@ -1906,6 +2025,36 @@ describe("browse_action step", () => {
     const step = def.steps[1];
     expect(step.type === "browse_action" && step.skipWhenText).toBe("already been claimed");
     expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
+  it("accepts a browse_action skipWhenText array of up to 5 phrases", () => {
+    const withSkip = JSON.parse(JSON.stringify(actionInput));
+    withSkip.steps[1].skipWhenText = ["already been claimed", "no longer available"];
+    const def = parseAiFlowDefinition(withSkip);
+    const step = def.steps[1];
+    expect(step.type === "browse_action" && step.skipWhenText).toEqual([
+      "already been claimed",
+      "no longer available"
+    ]);
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
+  it("rejects a browse_action skipWhenText array over 5 phrases", () => {
+    const bad = JSON.parse(JSON.stringify(actionInput));
+    bad.steps[1].skipWhenText = ["a", "b", "c", "d", "e", "f"];
+    expect(() => aiFlowDefinitionSchema.parse(bad)).toThrow();
+  });
+
+  it("rejects a browse_action skipWhenText empty array", () => {
+    const bad = JSON.parse(JSON.stringify(actionInput));
+    bad.steps[1].skipWhenText = [];
+    expect(() => aiFlowDefinitionSchema.parse(bad)).toThrow();
+  });
+
+  it("rejects a browse_action skipWhenText array with a blank phrase", () => {
+    const bad = JSON.parse(JSON.stringify(actionInput));
+    bad.steps[1].skipWhenText = ["already been claimed", "  "];
+    expect(() => aiFlowDefinitionSchema.parse(bad)).toThrow();
   });
 
   it("rejects an empty skipWhenText", () => {
@@ -2378,7 +2527,7 @@ describe("trigger channels", () => {
     expect(() =>
       parseAiFlowDefinition({
         version: 1,
-        trigger: { channel: "voice", fromE164: "+16025551234" },
+        trigger: { channel: "voice", fromE164: "+16025550121" },
         triggers: [{ channel: "manual" }],
         steps: [{ id: "v1", type: "voice_transfer", toE164: "+16025556789" }]
       })
@@ -2388,7 +2537,7 @@ describe("trigger channels", () => {
       parseAiFlowDefinition({
         version: 1,
         trigger: { channel: "manual" },
-        triggers: [{ channel: "voice", fromE164: "+16025551234" }],
+        triggers: [{ channel: "voice", fromE164: "+16025550121" }],
         steps: [step]
       })
     ).toThrow(AiFlowValidationError);
@@ -2716,7 +2865,7 @@ describe("Clever engine: browse_action same-pass extraction + click_text_while_p
           screenshot: true
         },
         // A LATER step may reference the vars the browse_action extracted.
-        { id: "e", type: "send_email", to: "amy@amylaidlaw.com", subject: "{{vars.lead_name}} QT, Clever", body: "{{vars.lead_phone}}", attachScreenshot: true }
+        { id: "e", type: "send_email", to: "redacted01@example.com", subject: "{{vars.lead_name}} QT, Clever", body: "{{vars.lead_phone}}", attachScreenshot: true }
       ]
     });
     expect(validateDefinitionSemantics(def)).toEqual([]);
@@ -2809,7 +2958,7 @@ describe("Clever engine: send_sms toAgentName", () => {
   it("accepts toAgentName as the sole recipient and {{agent.*}} in the body", () => {
     const def = parseAiFlowDefinition({
       version: 1,
-      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "4702212279" }] },
+      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "4705550110" }] },
       steps: [
         {
           id: "tell",
@@ -3185,7 +3334,7 @@ describe("Clever weekly update: browse_action forEachLink", () => {
   it("accepts forEachLink with an actions sequence", () => {
     const def = parseAiFlowDefinition({
       version: 1,
-      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "3142707635" }] },
+      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "3145550130" }] },
       steps: [
         { id: "u", type: "extract_url", saveAs: "portal_url" },
         {
@@ -3230,7 +3379,7 @@ describe("Clever weekly update: browse_action forEachLink", () => {
   it("accepts forEachLinkMatchVar pointing at an earlier-produced var", () => {
     const def = parseAiFlowDefinition({
       version: 1,
-      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "3142077635" }] },
+      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "3145550103" }] },
       steps: [
         { id: "u", type: "extract_url", saveAs: "portal_url" },
         { id: "n", type: "extract_text", fields: [{ name: "lead_names" }] },
@@ -3282,6 +3431,96 @@ describe("Clever weekly update: browse_action forEachLink", () => {
     expect(validateDefinitionSemantics(def)).toContain(
       'Step "loop" filters its forEachLink by {{vars.lead_names}} which no earlier step produces.'
     );
+  });
+
+  it("accepts forEachSetupActions with forEachLink and keeps them on the parsed step", () => {
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "3145550130" }] },
+      steps: [
+        { id: "u", type: "extract_url", saveAs: "portal_url" },
+        {
+          id: "loop",
+          type: "browse_action",
+          urlVar: "portal_url",
+          auth: { integrationLabel: "Clever" },
+          forEachLink: ".todo-row",
+          forEachSetupActions: [{ kind: "click_text", target: "This week" }],
+          actions: [
+            { kind: "click_text", target: "We Spoke" },
+            { kind: "click_text", target: "Save update" }
+          ]
+        }
+      ]
+    });
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+    const loop = def.steps[1] as { forEachSetupActions?: unknown };
+    expect(loop.forEachSetupActions).toEqual([{ kind: "click_text", target: "This week" }]);
+  });
+
+  it("rejects forEachSetupActions without forEachLink", () => {
+    const def = baseDef();
+    def.steps = [
+      { id: "u", type: "extract_url", saveAs: "portal_url" },
+      {
+        id: "loop",
+        type: "browse_action",
+        urlVar: "portal_url",
+        forEachSetupActions: [{ kind: "click_text", target: "This week" }],
+        actions: [{ kind: "click_text", target: "Provide Update" }]
+      }
+    ] as AiFlowDefinition["steps"];
+    expect(validateDefinitionSemantics(def)).toContain(
+      'Step "loop" sets forEachSetupActions but has no forEachLink to prepare.'
+    );
+  });
+
+  it("rejects forEachSetupActions templates referencing a var no earlier step produces", () => {
+    const def = baseDef();
+    def.steps = [
+      { id: "u", type: "extract_url", saveAs: "portal_url" },
+      {
+        id: "loop",
+        type: "browse_action",
+        urlVar: "portal_url",
+        forEachLink: ".todo-row",
+        forEachSetupActions: [
+          { kind: "click_text", target: "{{vars.missing_tab}}" },
+          { kind: "fill_placeholder", target: "Add notes", valueTemplate: "{{vars.missing_note}}" }
+        ],
+        actions: [{ kind: "click_text", target: "We Spoke" }]
+      }
+    ] as AiFlowDefinition["steps"];
+    // Both the templated target and the valueTemplate are checked, same as
+    // the loop's own actions: an undefined {{vars.*}} must fail at author
+    // time, not at runtime when planStep renders the setup actions.
+    expect(validateDefinitionSemantics(def)).toContain(
+      'Step "loop" uses {{vars.missing_tab}} before any step produces it.'
+    );
+    expect(validateDefinitionSemantics(def)).toContain(
+      'Step "loop" uses {{vars.missing_note}} before any step produces it.'
+    );
+  });
+
+  it("accepts forEachSetupActions templates referencing an earlier-produced var", () => {
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: { channel: "sms", conditions: [{ type: "from_matches", value: "3145550103" }] },
+      steps: [
+        { id: "u", type: "extract_url", saveAs: "portal_url" },
+        { id: "n", type: "extract_text", fields: [{ name: "lead_names" }] },
+        {
+          id: "loop",
+          type: "browse_action",
+          urlVar: "portal_url",
+          auth: { integrationLabel: "Clever" },
+          forEachLink: ".todo-row",
+          forEachSetupActions: [{ kind: "click_text", target: "{{vars.lead_names}}" }],
+          actions: [{ kind: "click_text", target: "We Spoke" }]
+        }
+      ]
+    });
+    expect(validateDefinitionSemantics(def)).toEqual([]);
   });
 });
 
@@ -3448,14 +3687,14 @@ describe("voice trigger + voice steps", () => {
   it("accepts a handoff chain (ring_handoff x2 + trailing voice_ai_intake)", () => {
     const def = parseAiFlowDefinition({
       version: 1,
-      trigger: { channel: "voice", fromE164: "+14159851909" },
+      trigger: { channel: "voice", fromE164: "+14155550107" },
       steps: [
         { id: "r1", type: "ring_handoff", toE164: "+16025245719", ringSeconds: 20 },
-        { id: "r2", type: "ring_handoff", toE164: "+16026951142", ringSeconds: 20 },
+        { id: "r2", type: "ring_handoff", toE164: "+16025550122", ringSeconds: 20 },
         {
           id: "ai",
           type: "voice_ai_intake",
-          notifyE164: "+16026951142",
+          notifyE164: "+16025550122",
           persona: "Amy's assistant",
           captureFields: ["name", "phone"]
         }
@@ -3463,14 +3702,14 @@ describe("voice trigger + voice steps", () => {
     });
     expect(def.trigger.channel).toBe("voice");
     expect(validateDefinitionSemantics(def)).toEqual([]);
-    expect(summarizeDefinition(def)).toContain("+14159851909");
+    expect(summarizeDefinition(def)).toContain("+14155550107");
   });
 
   it("accepts a single voice_transfer flow", () => {
     const def = parseAiFlowDefinition({
       version: 1,
-      trigger: { channel: "voice", fromE164: "+13056133412" },
-      steps: [{ id: "t", type: "voice_transfer", toE164: "+16026951142", whisper: "Connecting you now." }]
+      trigger: { channel: "voice", fromE164: "+13055550102" },
+      steps: [{ id: "t", type: "voice_transfer", toE164: "+16025550122", whisper: "Connecting you now." }]
     });
     expect(validateDefinitionSemantics(def)).toEqual([]);
   });
@@ -3478,7 +3717,7 @@ describe("voice trigger + voice steps", () => {
   it("accepts a voice_transfer ladder with ordered targets and per-target ring windows", () => {
     const def = parseAiFlowDefinition({
       version: 1,
-      trigger: { channel: "voice", fromE164: "+13056133412" },
+      trigger: { channel: "voice", fromE164: "+13055550102" },
       steps: [
         {
           id: "t",
@@ -3499,7 +3738,7 @@ describe("voice trigger + voice steps", () => {
   it("rejects a voice_transfer with an empty targets list", () => {
     const def = aiFlowDefinitionSchema.parse({
       version: 1,
-      trigger: { channel: "voice", fromE164: "+14159851909" },
+      trigger: { channel: "voice", fromE164: "+14155550107" },
       steps: [{ id: "t", type: "voice_transfer", targets: [] }]
     });
     expect(validateDefinitionSemantics(def)).toContain(
@@ -3510,7 +3749,7 @@ describe("voice trigger + voice steps", () => {
   describe("AI-first intake (answerFirst)", () => {
     const aiFirstFlow = (intake: Record<string, unknown>) => ({
       version: 1,
-      trigger: { channel: "voice", fromE164: "+14159851909" },
+      trigger: { channel: "voice", fromE164: "+14155550107" },
       steps: [
         { id: "r1", type: "ring_handoff", toE164: "+16025245719", ringSeconds: 20 },
         { id: "ai", type: "voice_ai_intake", notifyE164: "+16025245719", ...intake }
@@ -3520,7 +3759,7 @@ describe("voice trigger + voice steps", () => {
     it("accepts the full AI-first configuration", () => {
       const def = parseAiFlowDefinition(
         aiFirstFlow({
-          alsoNotifyE164: "+16026951142",
+          alsoNotifyE164: "+16025550122",
           answerFirst: true,
           acceptDigits: [{ digit: "1", afterSeconds: 3 }],
           mediaStartSeconds: 2,
@@ -3596,7 +3835,7 @@ describe("voice trigger + voice steps", () => {
       expect(
         issuesFor(
           aiFirstFlow({
-            alsoNotifyE164: "+16026951142",
+            alsoNotifyE164: "+16025550122",
             alsoNotifyRef: {
               source: "employee",
               id: "11111111-1111-4111-8111-111111111111"
@@ -3622,7 +3861,7 @@ describe("voice trigger + voice steps", () => {
   it("round-trips options.starAlerts on a handoff chain", () => {
     const def = parseAiFlowDefinition({
       version: 1,
-      trigger: { channel: "voice", fromE164: "+14159851909" },
+      trigger: { channel: "voice", fromE164: "+14155550107" },
       steps: [{ id: "r1", type: "ring_handoff", toE164: "+16025245719", ringSeconds: 20 }],
       options: { starAlerts: true }
     });
@@ -3634,7 +3873,7 @@ describe("voice trigger + voice steps", () => {
     expect(() =>
       parseAiFlowDefinition({
         version: 1,
-        trigger: { channel: "voice", fromE164: "4159851909" },
+        trigger: { channel: "voice", fromE164: "4155550107" },
         steps: [{ id: "r", type: "ring_handoff", toE164: "+16025245719" }]
       })
     ).toThrow(AiFlowValidationError);
@@ -3647,7 +3886,7 @@ describe("voice trigger + voice steps", () => {
     it("accepts refs as the sole number source on every voice step", () => {
       const inbound = parseAiFlowDefinition({
         version: 1,
-        trigger: { channel: "voice", fromE164: "+14159851909" },
+        trigger: { channel: "voice", fromE164: "+14155550107" },
         steps: [
           { id: "r", type: "ring_handoff", toRef: empRef },
           { id: "ai", type: "voice_ai_intake", notifyRef: empRef }
@@ -3657,7 +3896,7 @@ describe("voice trigger + voice steps", () => {
 
       const transfer = parseAiFlowDefinition({
         version: 1,
-        trigger: { channel: "voice", fromE164: "+14159851909" },
+        trigger: { channel: "voice", fromE164: "+14155550107" },
         steps: [{ id: "t", type: "voice_transfer", toRef: conRef }]
       });
       expect(validateDefinitionSemantics(transfer)).toEqual([]);
@@ -3673,7 +3912,7 @@ describe("voice trigger + voice steps", () => {
     it("rejects a ring_handoff with neither toE164 nor toRef", () => {
       const def = aiFlowDefinitionSchema.parse({
         version: 1,
-        trigger: { channel: "voice", fromE164: "+14159851909" },
+        trigger: { channel: "voice", fromE164: "+14155550107" },
         steps: [{ id: "r", type: "ring_handoff" }]
       });
       expect(validateDefinitionSemantics(def)).toContain(
@@ -3684,8 +3923,8 @@ describe("voice trigger + voice steps", () => {
     it("rejects a ring_handoff that sets both toE164 and toRef", () => {
       const def = aiFlowDefinitionSchema.parse({
         version: 1,
-        trigger: { channel: "voice", fromE164: "+14159851909" },
-        steps: [{ id: "r", type: "ring_handoff", toE164: "+16026951142", toRef: empRef }]
+        trigger: { channel: "voice", fromE164: "+14155550107" },
+        steps: [{ id: "r", type: "ring_handoff", toE164: "+16025550122", toRef: empRef }]
       });
       expect(validateDefinitionSemantics(def)).toContain(
         'Step "r" sets both toE164 and toRef; use only one.'
@@ -3695,8 +3934,8 @@ describe("voice trigger + voice steps", () => {
     it("rejects a voice_transfer that sets both toE164 and toRef", () => {
       const def = aiFlowDefinitionSchema.parse({
         version: 1,
-        trigger: { channel: "voice", fromE164: "+14159851909" },
-        steps: [{ id: "t", type: "voice_transfer", toE164: "+16026951142", toRef: empRef }]
+        trigger: { channel: "voice", fromE164: "+14155550107" },
+        steps: [{ id: "t", type: "voice_transfer", toE164: "+16025550122", toRef: empRef }]
       });
       expect(validateDefinitionSemantics(def)).toContain(
         'Step "t" sets both toE164 and toRef; use only one.'
@@ -3706,7 +3945,7 @@ describe("voice trigger + voice steps", () => {
     it("rejects a single-target voice_transfer with neither toE164 nor toRef", () => {
       const def = aiFlowDefinitionSchema.parse({
         version: 1,
-        trigger: { channel: "voice", fromE164: "+14159851909" },
+        trigger: { channel: "voice", fromE164: "+14155550107" },
         steps: [{ id: "t", type: "voice_transfer" }]
       });
       expect(validateDefinitionSemantics(def)).toContain(
@@ -3717,12 +3956,12 @@ describe("voice trigger + voice steps", () => {
     it("rejects a voice_transfer that sets both a single target and a targets list", () => {
       const def = aiFlowDefinitionSchema.parse({
         version: 1,
-        trigger: { channel: "voice", fromE164: "+14159851909" },
+        trigger: { channel: "voice", fromE164: "+14155550107" },
         steps: [
           {
             id: "t",
             type: "voice_transfer",
-            toE164: "+16026951142",
+            toE164: "+16025550122",
             targets: [{ toE164: "+16025245719" }]
           }
         ]
@@ -3735,7 +3974,7 @@ describe("voice trigger + voice steps", () => {
     it("rejects a voice_transfer target with neither or both number sources", () => {
       const neither = aiFlowDefinitionSchema.parse({
         version: 1,
-        trigger: { channel: "voice", fromE164: "+14159851909" },
+        trigger: { channel: "voice", fromE164: "+14155550107" },
         steps: [
           {
             id: "t",
@@ -3749,7 +3988,7 @@ describe("voice trigger + voice steps", () => {
       );
       const both = aiFlowDefinitionSchema.parse({
         version: 1,
-        trigger: { channel: "voice", fromE164: "+14159851909" },
+        trigger: { channel: "voice", fromE164: "+14155550107" },
         steps: [
           {
             id: "t",
@@ -3769,8 +4008,8 @@ describe("voice trigger + voice steps", () => {
         expect(() =>
           parseAiFlowDefinition({
             version: 1,
-            trigger: { channel: "voice", fromE164: "+14159851909" },
-            steps: [{ id: "t", type: "voice_transfer", toE164: "+16026951142", ringSeconds }]
+            trigger: { channel: "voice", fromE164: "+14155550107" },
+            steps: [{ id: "t", type: "voice_transfer", toE164: "+16025550122", ringSeconds }]
           })
         ).toThrow(AiFlowValidationError);
       }
@@ -3779,7 +4018,7 @@ describe("voice trigger + voice steps", () => {
     it("rejects a voice_ai_intake with no notify source (and both sources)", () => {
       const neither = aiFlowDefinitionSchema.parse({
         version: 1,
-        trigger: { channel: "voice", fromE164: "+14159851909" },
+        trigger: { channel: "voice", fromE164: "+14155550107" },
         steps: [
           { id: "r", type: "ring_handoff", toE164: "+16025245719" },
           { id: "ai", type: "voice_ai_intake" }
@@ -3790,10 +4029,10 @@ describe("voice trigger + voice steps", () => {
       );
       const both = aiFlowDefinitionSchema.parse({
         version: 1,
-        trigger: { channel: "voice", fromE164: "+14159851909" },
+        trigger: { channel: "voice", fromE164: "+14155550107" },
         steps: [
           { id: "r", type: "ring_handoff", toE164: "+16025245719" },
-          { id: "ai", type: "voice_ai_intake", notifyE164: "+16026951142", notifyRef: empRef }
+          { id: "ai", type: "voice_ai_intake", notifyE164: "+16025550122", notifyRef: empRef }
         ]
       });
       expect(validateDefinitionSemantics(both)).toContain(
@@ -3812,7 +4051,7 @@ describe("voice trigger + voice steps", () => {
 
       const both = aiFlowDefinitionSchema.parse({
         version: 1,
-        trigger: { channel: "voice", fromE164: "+14159851909", fromRef: conRef },
+        trigger: { channel: "voice", fromE164: "+14155550107", fromRef: conRef },
         steps: [{ id: "r", type: "ring_handoff", toE164: "+16025245719" }]
       });
       expect(validateDefinitionSemantics(both)).toContain(
@@ -3861,7 +4100,7 @@ describe("voice trigger + voice steps", () => {
             type: "outbound_call",
             toE164: "+19178628675",
             toRef: conRef,
-            notifyE164: "+16026951142"
+            notifyE164: "+16025550122"
           }
         ]
       });
@@ -3871,7 +4110,7 @@ describe("voice trigger + voice steps", () => {
       const neither = parseAiFlowDefinition({
         version: 1,
         trigger: { channel: "voice", direction: "outbound" },
-        steps: [{ id: "c", type: "outbound_call", notifyE164: "+16026951142" }]
+        steps: [{ id: "c", type: "outbound_call", notifyE164: "+16025550122" }]
       });
       expect(validateDefinitionSemantics(neither)).toEqual([]);
     });
@@ -3881,7 +4120,7 @@ describe("voice trigger + voice steps", () => {
     expect(() =>
       parseAiFlowDefinition({
         version: 1,
-        trigger: { channel: "voice", fromE164: "+14159851909" },
+        trigger: { channel: "voice", fromE164: "+14155550107" },
         steps: [
           { id: "r", type: "ring_handoff", toE164: "+16025245719" },
           { id: "n", type: "notify_owner", message: "hi" }
@@ -3904,11 +4143,11 @@ describe("voice trigger + voice steps", () => {
   it("rejects voice_ai_intake that isn't the last step", () => {
     const parsed = aiFlowDefinitionSchema.parse({
       version: 1,
-      trigger: { channel: "voice", fromE164: "+14159851909" },
+      trigger: { channel: "voice", fromE164: "+14155550107" },
       steps: [
         { id: "r", type: "ring_handoff", toE164: "+16025245719" },
-        { id: "ai", type: "voice_ai_intake", notifyE164: "+16026951142" },
-        { id: "r2", type: "ring_handoff", toE164: "+16026951142" }
+        { id: "ai", type: "voice_ai_intake", notifyE164: "+16025550122" },
+        { id: "r2", type: "ring_handoff", toE164: "+16025550122" }
       ]
     });
     expect(validateDefinitionSemantics(parsed)).toContain(
@@ -3919,11 +4158,11 @@ describe("voice trigger + voice steps", () => {
   it("rejects more than one voice_ai_intake", () => {
     const parsed = aiFlowDefinitionSchema.parse({
       version: 1,
-      trigger: { channel: "voice", fromE164: "+14159851909" },
+      trigger: { channel: "voice", fromE164: "+14155550107" },
       steps: [
         { id: "r", type: "ring_handoff", toE164: "+16025245719" },
-        { id: "ai1", type: "voice_ai_intake", notifyE164: "+16026951142" },
-        { id: "ai2", type: "voice_ai_intake", notifyE164: "+16026951142" }
+        { id: "ai1", type: "voice_ai_intake", notifyE164: "+16025550122" },
+        { id: "ai2", type: "voice_ai_intake", notifyE164: "+16025550122" }
       ]
     });
     expect(validateDefinitionSemantics(parsed)).toContain(
@@ -3934,9 +4173,9 @@ describe("voice trigger + voice steps", () => {
   it("rejects a voice_transfer mixed with other steps", () => {
     const parsed = aiFlowDefinitionSchema.parse({
       version: 1,
-      trigger: { channel: "voice", fromE164: "+14159851909" },
+      trigger: { channel: "voice", fromE164: "+14155550107" },
       steps: [
-        { id: "t", type: "voice_transfer", toE164: "+16026951142" },
+        { id: "t", type: "voice_transfer", toE164: "+16025550122" },
         { id: "r", type: "ring_handoff", toE164: "+16025245719" }
       ]
     });
@@ -3948,10 +4187,10 @@ describe("voice trigger + voice steps", () => {
   it("flags duplicate step ids inside a voice flow", () => {
     const parsed = aiFlowDefinitionSchema.parse({
       version: 1,
-      trigger: { channel: "voice", fromE164: "+14159851909" },
+      trigger: { channel: "voice", fromE164: "+14155550107" },
       steps: [
         { id: "dup", type: "ring_handoff", toE164: "+16025245719" },
-        { id: "dup", type: "ring_handoff", toE164: "+16026951142" }
+        { id: "dup", type: "ring_handoff", toE164: "+16025550122" }
       ]
     });
     expect(validateDefinitionSemantics(parsed)).toContain('Duplicate step id "dup".');
@@ -3960,8 +4199,8 @@ describe("voice trigger + voice steps", () => {
   it("rejects a voice flow with no ringable step", () => {
     const parsed = aiFlowDefinitionSchema.parse({
       version: 1,
-      trigger: { channel: "voice", fromE164: "+14159851909" },
-      steps: [{ id: "ai", type: "voice_ai_intake", notifyE164: "+16026951142" }]
+      trigger: { channel: "voice", fromE164: "+14155550107" },
+      steps: [{ id: "ai", type: "voice_ai_intake", notifyE164: "+16025550122" }]
     });
     expect(validateDefinitionSemantics(parsed)).toContain(
       "A voice flow needs at least one ring_handoff (or a single voice_transfer)."
@@ -3977,7 +4216,7 @@ describe("voice trigger + voice steps", () => {
           id: "c",
           type: "outbound_call",
           toE164: "+19178628675",
-          notifyE164: "+16026951142",
+          notifyE164: "+16025550122",
           persona: "Amy's assistant",
           captureFields: ["name", "timeline"]
         }
@@ -3992,7 +4231,7 @@ describe("voice trigger + voice steps", () => {
       version: 1,
       trigger: { channel: "voice", direction: "outbound" },
       steps: [
-        { id: "c", type: "outbound_call", notifyE164: "+16026951142" },
+        { id: "c", type: "outbound_call", notifyE164: "+16025550122" },
         { id: "r", type: "ring_handoff", toE164: "+16025245719" }
       ]
     });
@@ -4004,8 +4243,8 @@ describe("voice trigger + voice steps", () => {
   it("rejects outbound_call inside an inbound voice flow", () => {
     const parsed = aiFlowDefinitionSchema.parse({
       version: 1,
-      trigger: { channel: "voice", fromE164: "+14159851909" },
-      steps: [{ id: "c", type: "outbound_call", notifyE164: "+16026951142" }]
+      trigger: { channel: "voice", fromE164: "+14155550107" },
+      steps: [{ id: "c", type: "outbound_call", notifyE164: "+16025550122" }]
     });
     expect(validateDefinitionSemantics(parsed)).toContain(
       'outbound_call is only valid in an outbound voice flow (set the trigger direction to "outbound").'
@@ -4027,7 +4266,7 @@ describe("voice trigger + voice steps", () => {
     id: "c",
     type: "outbound_call" as const,
     toE164: "+19178628675",
-    notifyE164: "+16026951142"
+    notifyE164: "+16025550122"
   };
 
   it("accepts a daily-scheduled outbound voice flow", () => {
@@ -4059,7 +4298,7 @@ describe("voice trigger + voice steps", () => {
     expect(() =>
       aiFlowDefinitionSchema.parse({
         version: 1,
-        trigger: { channel: "voice", fromE164: "+14159851909", everyMinutes: 60 },
+        trigger: { channel: "voice", fromE164: "+14155550107", everyMinutes: 60 },
         steps: [{ id: "r", type: "ring_handoff", toE164: "+16025245719" }]
       })
     ).toThrow(/Only outbound voice flows can be scheduled/);
@@ -4178,7 +4417,7 @@ describe("generate_image step + send_sms mediaUrlVar", () => {
       steps: [
         { id: "g1", type: "generate_image", promptTemplate: "A flyer for the open house", saveAs: "flyer_url" },
         { id: "s1", type: "send_sms", to: "+15550001111", body: "See {{vars.flyer_url}}", mediaUrlVar: "flyer_url" },
-        { id: "e1", type: "send_email", to: "owner@example.com", subject: "Flyer", body: "Link: {{vars.flyer_url}}" }
+        { id: "e1", type: "send_email", to: "redacted16@example.com", subject: "Flyer", body: "Link: {{vars.flyer_url}}" }
       ]
     });
     const gen = def.steps[0];

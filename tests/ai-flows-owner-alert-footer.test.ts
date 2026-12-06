@@ -4,7 +4,7 @@
  *
  * The bug these pin: Brittnee Smith's owner alert ("New clinic lead added:
  * Brittnee Smith - Weight Loss Champion", Nov 17 2026) went to the owner's
- * number +12187702372 down the lead-facing send_sms path and came back
+ * number +12185550101 down the lead-facing send_sms path and came back
  * with "Reply STOP to opt out." because it was the first send in that
  * thread. The footer belongs on a consumer's first SMS.
  *

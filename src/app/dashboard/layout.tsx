@@ -19,7 +19,7 @@ import {
 } from "@/lib/dashboard/active-business";
 import { getSidebarLayout } from "@/lib/dashboard/sidebar-prefs";
 import { filterSidebarItemsForBusiness } from "@/lib/dashboard/sidebar-items";
-import { getPublicMetaConnection } from "@/lib/db/meta-connections";
+import { listPublicMetaConnections } from "@/lib/db/meta-connections";
 import { getPublicWhatsAppConnection } from "@/lib/db/whatsapp-connections";
 import { logger } from "@/lib/logger";
 import { can } from "@/lib/authz/policy";
@@ -155,7 +155,7 @@ export default async function DashboardLayout({ children }: { children: React.Re
       const [
         brandRes,
         subs,
-        metaConnection,
+        metaConnections,
         whatsappConnection,
         calendlyBanners,
         connectionBanners
@@ -174,12 +174,12 @@ export default async function DashboardLayout({ children }: { children: React.Re
               .limit(1)
               .then((r) => r.data)
           : Promise.resolve(null),
-        getPublicMetaConnection(businessId).catch((err: unknown) => {
+        listPublicMetaConnections(businessId).catch((err: unknown) => {
           logger.warn("dashboard layout: meta connection read failed; hiding Messenger nav", {
             businessId,
             error: err instanceof Error ? err.message : String(err)
           });
-          return null;
+          return [];
         }),
         getPublicWhatsAppConnection(businessId).catch((err: unknown) => {
           logger.warn("dashboard layout: whatsapp connection read failed; hiding WhatsApp nav", {
@@ -219,8 +219,12 @@ export default async function DashboardLayout({ children }: { children: React.Re
       }
 
       // is_active matters too: a soft-paused integration stops webhook
-      // routing and sends, so the inbox must disappear with it.
-      metaConnected = metaConnection?.status === "active" && metaConnection.is_active === true;
+      // routing and sends, so the inbox must disappear with it. Every
+      // connection counts, not just the first row: a paused first Page
+      // must not hide the nav when a second Page is live.
+      metaConnected = metaConnections.some(
+        (connection) => connection.status === "active" && connection.is_active === true
+      );
       whatsappConnected = whatsappConnection?.is_active === true;
       calendlyReauthBanners = calendlyBanners;
       connectionReauthBanners = connectionBanners;

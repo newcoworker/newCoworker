@@ -275,7 +275,7 @@ describe("saveLeadOnFirstSight", () => {
     const db = fakeContacts();
     const vars: Record<string, unknown> = {
       lead_name: "Amy Laidlaw",
-      lead_phone: "+16026951142"
+      lead_phone: "+16025550122"
     };
     const skipped = await saveLeadOnFirstSight(db.api, {
       businessId: BIZ_A,
@@ -327,7 +327,7 @@ describe("saveLeadOnFirstSight", () => {
     const staffPhone = fakeContacts();
     const skipped = await saveLeadOnFirstSight(staffPhone.api, {
       businessId: BIZ_A,
-      vars: { lead_name: "Amy Laidlaw", claimed_agent_phone: "+16026951142" },
+      vars: { lead_name: "Amy Laidlaw", claimed_agent_phone: "+16025550122" },
       isStaff: notStaff
     });
     expect(skipped.kind).toBe("waiting");
@@ -423,7 +423,7 @@ describe("saveLeadOnFirstSight", () => {
       {
         id: "owner-row",
         business_id: BIZ_A,
-        customer_e164: "+16026951142",
+        customer_e164: "+16025550122",
         display_name: "Amy Laidlaw",
         email: null,
         tags: null,
@@ -431,7 +431,7 @@ describe("saveLeadOnFirstSight", () => {
         name_source: "auto"
       }
     ]);
-    const vars: Record<string, unknown> = { lead_name: "Amy Laidlaw", lead_phone: "+16026951142" };
+    const vars: Record<string, unknown> = { lead_name: "Amy Laidlaw", lead_phone: "+16025550122" };
     let staffChecks = 0;
     const isStaff = async () => {
       staffChecks += 1;
@@ -442,7 +442,7 @@ describe("saveLeadOnFirstSight", () => {
     expect(first).toEqual({ kind: "skipped", reason: "staff" });
     expect(second).toEqual({ kind: "skipped", reason: "staff" });
     expect(staffChecks).toBe(1);
-    expect(vars.__lead_contact_staff_phone).toBe("+16026951142");
+    expect(vars.__lead_contact_staff_phone).toBe("+16025550122");
     expect(db.rows).toHaveLength(1);
   });
 
@@ -451,7 +451,7 @@ describe("saveLeadOnFirstSight", () => {
       {
         id: "emp-row",
         business_id: BIZ_A,
-        customer_e164: "+16026951142",
+        customer_e164: "+16025550122",
         display_name: "Amy Laidlaw",
         email: "amy@example.com",
         tags: [],
@@ -556,7 +556,7 @@ describe("saveLeadOnFirstSight", () => {
       {
         id: "phone-keyed",
         business_id: BIZ_A,
-        customer_e164: "+16025551234",
+        customer_e164: "+16025550121",
         display_name: "Patrick Dobbs",
         email: "dobbs.3@hotmail.com",
         tags: [],
@@ -596,7 +596,7 @@ describe("saveLeadOnFirstSight", () => {
       isStaff: notStaff
     });
     expect(phoneAgain).toMatchObject({ kind: "already", contactId: "phone-keyed" });
-    expect(db.rows.find((row) => row.id === "phone-keyed")?.customer_e164).toBe("+16025551234");
+    expect(db.rows.find((row) => row.id === "phone-keyed")?.customer_e164).toBe("+16025550121");
     const codeVars: Record<string, unknown> = {
       __lead_contact_id: "short-code",
       lead_name: "Short Code Lead",
@@ -693,7 +693,7 @@ describe("saveLeadOnFirstSight", () => {
     const vars: Record<string, unknown> = {
       __lead_contact_id: "email-keyed",
       lead_name: "Patrick Dobbs",
-      lead_phone: "+16026951142",
+      lead_phone: "+16025550122",
       lead_email: "dobbs.3@hotmail.com"
     };
     const again = await saveLeadOnFirstSight(db.api, {
@@ -703,7 +703,7 @@ describe("saveLeadOnFirstSight", () => {
     });
     expect(again).toMatchObject({ kind: "already", contactId: "email-keyed" });
     expect(db.rows[0]?.customer_e164).toBe("email:dobbs.3@hotmail.com");
-    expect(vars.__lead_contact_staff_phone).toBe("+16026951142");
+    expect(vars.__lead_contact_staff_phone).toBe("+16025550122");
   });
 });
 
@@ -903,7 +903,7 @@ describe("saveLeadOnFirstSight failures", () => {
       ]),
       {
         businessId: BIZ_A,
-        vars: { lead_name: "Amy Laidlaw", lead_phone: "+16026951142" },
+        vars: { lead_name: "Amy Laidlaw", lead_phone: "+16025550122" },
         isStaff: notStaff
       }
     );
@@ -1248,7 +1248,7 @@ describe("saveLeadOnFirstSight phone backfill coverage", () => {
       scripted([
         { data: null, error: null },
         {
-          data: { ...emailKeyedRow, name_source: "manual", customer_e164: "+16025551234" },
+          data: { ...emailKeyedRow, name_source: "manual", customer_e164: "+16025550121" },
           error: null
         }
       ]),
@@ -1262,7 +1262,7 @@ describe("saveLeadOnFirstSight phone backfill coverage", () => {
         isStaff: notStaff
       }
     );
-    expect(saved).toMatchObject({ kind: "saved", contactId: "email-keyed", phone: "+16025551234" });
+    expect(saved).toMatchObject({ kind: "saved", contactId: "email-keyed", phone: "+16025550121" });
   });
 
   it("skips the backfill when the filed contact has no phone yet", async () => {

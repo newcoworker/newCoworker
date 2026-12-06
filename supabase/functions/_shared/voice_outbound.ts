@@ -308,6 +308,13 @@ export const NUMBER_NOT_REACHABLE_ERROR = "number_not_reachable";
 /** Owner-facing phrase for that outcome. Same words on the dashboard notice. */
 export const NUMBER_NOT_REACHABLE_PHRASE = "number not reachable";
 
+/**
+ * Owner-facing phrase for a wrong number: a live person answered and said
+ * the call reached the wrong household. Same words on the dashboard notice
+ * and in the call-end system log.
+ */
+export const WRONG_NUMBER_PHRASE = "reached the wrong person";
+
 /** Logged/telemetry snippet length. Applied AFTER the body is parsed. */
 export const TELNYX_DIAL_ERROR_SNIPPET_MAX = 300;
 

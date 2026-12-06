@@ -615,20 +615,20 @@ describe("orderAndAssignDidForBusiness", () => {
       waitForNumberOrder: vi.fn().mockResolvedValue({
         id: "ord_2",
         status: "success",
-        phone_numbers: [{ phone_number: "+16025551234" }]
+        phone_numbers: [{ phone_number: "+16025550121" }]
       })
     } as never);
     const res = await orderAndAssignDidForBusiness(
       {
         businessId: "biz",
-        specificNumber: "+1 (602) 555-1234",
+        specificNumber: "+1 (602) 555-0121",
         search: { areaCode: "602" }
       },
       { telnyxNumbers: tn }
     );
     expect(tn.searchAvailable).not.toHaveBeenCalled();
     expect(tn.orderNumbers).toHaveBeenCalledWith(
-      expect.objectContaining({ phoneNumbers: ["+16025551234"] })
+      expect.objectContaining({ phoneNumbers: ["+16025550121"] })
     );
     expect(res.orderId).toBe("ord_2");
   });

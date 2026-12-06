@@ -385,7 +385,7 @@ describe("who hears about a reply", () => {
         // The second email Amy asked for: she hears when a promoted lead
         // gets claimed, through the same claimedNotifyEmail mechanism every
         // route on this account uses.
-        expect(r.claimedNotifyEmail).toBe("amy@amylaidlaw.com");
+        expect(r.claimedNotifyEmail).toBe("redacted01@example.com");
       }
     }
   });
@@ -529,7 +529,11 @@ describe("the email arm for a lead with no phone", () => {
  * Aug 26 2026), where every field fell back and the persona rendered
  * "following up on your enquiry through your recent enquiry about your move
  * in the area". Live runs show the fallback case is the COMMON one: lead_city
- * fell back on 14 of 14 in-flight runs the day this was fixed.
+ * fell back on 14 of 14 in-flight runs the day this was fixed. Since the
+ * Dec 2 2026 no-in-the-area-filler fix, the fallback no longer prints that
+ * filler: the platform drops the prepositional phrase when the city is the
+ * sentinel, so the fallback reads "about your move", not "about your move
+ * in the area".
  */
 describe("fallback composition", () => {
   /** Every var the flow produces, at its written fallback. */
@@ -603,8 +607,11 @@ describe("fallback composition", () => {
 
   it("renders the persona naturally in both the unknown and the known case", () => {
     const persona = String(byId("r1_call").personaTemplate);
+    // No "in the area" filler: when the city is the sentinel, the platform
+    // drops the prepositional phrase (Dec 2 2026), so the fallback reads
+    // "about your move", not "about your move in the area".
     expect(renderTemplate(persona, FALLBACK_SCOPE, { collapseEmpty: true })).toContain(
-      "We're following up on your recent inquiry about your move in the area. Is now a good moment?"
+      "We're following up on your recent inquiry about your move. Is now a good moment?"
     );
     expect(renderTemplate(persona, KNOWN_SCOPE, { collapseEmpty: true })).toContain(
       "We're following up on your inquiry through Clever about selling your home in Mesa. Is now a good moment?"
@@ -614,14 +621,16 @@ describe("fallback composition", () => {
   it("renders round 1's voicemail and text naturally in both cases", () => {
     const vm = String(byId("r1_call").voicemailTemplate);
     const text = String(byId("r1_text").body);
+    // Same no-filler rule as the persona: the sentinel city drops its
+    // prepositional phrase in the fallback.
     expect(renderTemplate(vm, FALLBACK_SCOPE, { collapseEmpty: true })).toContain(
-      "following up on your recent inquiry about your move in the area."
+      "following up on your recent inquiry about your move."
     );
     expect(renderTemplate(vm, KNOWN_SCOPE, { collapseEmpty: true })).toContain(
       "following up on your inquiry through Clever about selling your home in Mesa."
     );
     expect(renderTemplate(text, FALLBACK_SCOPE, { collapseEmpty: true })).toContain(
-      "voicemail about your recent inquiry regarding your move in the area."
+      "voicemail about your recent inquiry regarding your move."
     );
   });
 
@@ -692,7 +701,7 @@ describe("fallback composition", () => {
     // number.
     for (const { where, template } of allTemplates()) {
       if (template.includes("602")) {
-        expect(template, where).toContain("602-695-1142");
+        expect(template, where).toContain("602-555-0122");
       }
     }
   });

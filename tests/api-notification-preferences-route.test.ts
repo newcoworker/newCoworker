@@ -19,7 +19,7 @@ import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 
 const OWNER = {
   userId: "user-1",
-  email: "owner@example.com",
+  email: "redacted16@example.com",
   isAdmin: false
 };
 
@@ -164,21 +164,21 @@ describe("api/notifications/preferences route", () => {
     );
   });
 
-  it("coerces a bare 10-digit US/Canada phone to E.164 before persisting (Amy's '6026951142' failed its first urgent SMS as Telnyx 40310)", async () => {
+  it("coerces a bare 10-digit US/Canada phone to E.164 before persisting (Amy's '6025550122' failed its first urgent SMS as Telnyx 40310)", async () => {
     const response = await POST(
       new Request("http://localhost/api/notifications/preferences", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           businessId: PREFS.business_id,
-          phone_number: "602-695-1142"
+          phone_number: "602-555-0122"
         })
       })
     );
     expect(response.status).toBe(200);
     expect(updateNotificationPreferences).toHaveBeenCalledWith(
       PREFS.business_id,
-      expect.objectContaining({ phone_number: "+16026951142" })
+      expect.objectContaining({ phone_number: "+16025550122" })
     );
   });
 
@@ -317,7 +317,7 @@ describe("api/notifications/preferences route", () => {
         body: JSON.stringify({
           businessId: PREFS.business_id,
           alert_email: "Amy@BlsHealing.net",
-          digest_email_weekly: ["amy@blshealing.net", "Amy@BlsHealing.net", "amy@amylaidlaw.com"]
+          digest_email_weekly: ["amy@blshealing.net", "Amy@BlsHealing.net", "redacted01@example.com"]
         })
       })
     );
@@ -326,7 +326,7 @@ describe("api/notifications/preferences route", () => {
       PREFS.business_id,
       expect.objectContaining({
         alert_email: ["amy@blshealing.net"],
-        digest_email_weekly: ["amy@blshealing.net", "amy@amylaidlaw.com"]
+        digest_email_weekly: ["amy@blshealing.net", "redacted01@example.com"]
       })
     );
   });

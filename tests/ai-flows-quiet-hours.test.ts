@@ -2,16 +2,21 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import {
   DEFAULT_OFFER_GRACE_MINUTES,
+  UNRESOLVED_ZONE_DEFER_MS,
   applyResumeJitter,
   calendarEventStartMs,
   calendarReminderHoldDecision,
   calendarReminderSendDecision,
+  dailyWindowsOverlap,
+  firstTouchWindowDecision,
   formatInTimeZone,
   inDailyWindow,
   nextTimeOfDayMs,
   offerRespondByMs,
   parseHHMM,
   smsQuietDecision,
+  smsQuietDecisionMultiZone,
+  timeWindowDecision,
   zonedCalendarDate,
   zonedClock
 } from "../supabase/functions/_shared/ai_flows/quiet_hours";
@@ -77,8 +82,187 @@ describe("nextTimeOfDayMs", () => {
   it("returns now (second-aligned) when already exactly at the target", () => {
     expect(nextTimeOfDayMs(phx(8, 30), PHX, 510)).toBe(phx(8, 30));
   });
+  it("returns the second-aligned start when already seconds into the target minute", () => {
+    expect(nextTimeOfDayMs(phx(8, 30, 30), PHX, 510)).toBe(phx(8, 30));
+  });
   it("returns null for an invalid zone", () => {
     expect(nextTimeOfDayMs(Date.now(), "Not/AZone", 510)).toBeNull();
+  });
+});
+
+describe("nextTimeOfDayMs across DST transitions", () => {
+  // US DST 2026: spring forward Mar 8 (2 AM EST becomes 3 AM EDT),
+  // fall back Nov 1 (2 AM EDT becomes 1 AM EST). The resolution is exact:
+  // the returned instant's wall clock in the zone IS the target, never an
+  // hour early or late the way minute-delta arithmetic landed.
+  const NY = "America/New_York";
+  const CHI = "America/Chicago";
+
+  it("lands on the true 9 AM EST across the November fall-back", () => {
+    // 1:30 AM EDT Nov 1, first pass through the repeated hour: 05:30 UTC.
+    // 9 AM EST is 14:00 UTC, not 13:00 UTC (8 AM EST, the old answer).
+    expect(nextTimeOfDayMs(Date.UTC(2026, 10, 1, 5, 30), NY, 540)).toBe(
+      Date.UTC(2026, 10, 1, 14, 0)
+    );
+    // 2:30 AM EST Nov 1, after the fallback: 07:30 UTC.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 10, 1, 7, 30), NY, 540)).toBe(
+      Date.UTC(2026, 10, 1, 14, 0)
+    );
+    // 1:30 AM EST Nov 1, the second pass through the repeated hour:
+    // 06:30 UTC. The resume is still the true 9 AM EST.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 10, 1, 6, 30), NY, 540)).toBe(
+      Date.UTC(2026, 10, 1, 14, 0)
+    );
+  });
+
+  it("lands on the true 9 AM CDT across the March spring-forward", () => {
+    // 1:30 AM CST Mar 8, before the jump: 07:30 UTC. 9 AM CDT is
+    // 14:00 UTC, not 15:00 UTC (10 AM CDT, the old answer).
+    expect(nextTimeOfDayMs(Date.UTC(2026, 2, 8, 7, 30), CHI, 540)).toBe(
+      Date.UTC(2026, 2, 8, 14, 0)
+    );
+    // 3:30 AM CDT Mar 8, after the jump: 08:30 UTC.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 2, 8, 8, 30), CHI, 540)).toBe(
+      Date.UTC(2026, 2, 8, 14, 0)
+    );
+  });
+
+  it("a target inside the skipped hour resolves to the next day's occurrence", () => {
+    // 2:30 AM never occurs on Mar 8 in New York: the clock jumps from
+    // 1:59:59 EST to 3:00:00 EDT. The next instant whose wall clock reads
+    // 2:30 is Mar 9, 2:30 AM EDT (06:30 UTC), not 3:30 AM EDT the same day.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 2, 8, 5, 30), NY, 150)).toBe(
+      Date.UTC(2026, 2, 9, 6, 30)
+    );
+    // Same from after the jump: 3:30 AM EDT Mar 8 is 07:30 UTC.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 2, 8, 7, 30), NY, 150)).toBe(
+      Date.UTC(2026, 2, 9, 6, 30)
+    );
+  });
+
+  it("a target skipped tomorrow resolves to the day after", () => {
+    // Mar 7, 3:00 AM EST (08:00 UTC): today's 2:30 AM has passed, and
+    // Mar 8 has no 2:30 AM at all, so the next 2:30 AM is Mar 9, 2:30 AM
+    // EDT (06:30 UTC Mar 9).
+    expect(nextTimeOfDayMs(Date.UTC(2026, 2, 7, 8, 0), NY, 150)).toBe(
+      Date.UTC(2026, 2, 9, 6, 30)
+    );
+  });
+
+  it("a target inside the repeated hour takes the second pass when the first has passed", () => {
+    // 1:45 AM EDT Nov 1 (05:45 UTC): the first 1:30 AM has passed, but the
+    // second pass, 1:30 AM EST (06:30 UTC), is still ahead and is the next
+    // instant whose wall clock reads 1:30.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 10, 1, 5, 45), NY, 90)).toBe(
+      Date.UTC(2026, 10, 1, 6, 30)
+    );
+    // 2:30 AM EST Nov 1 (07:30 UTC): both passes have passed, so the next
+    // 1:30 AM is Nov 2, 1:30 AM EST (06:30 UTC Nov 2).
+    expect(nextTimeOfDayMs(Date.UTC(2026, 10, 1, 7, 30), NY, 90)).toBe(
+      Date.UTC(2026, 10, 2, 6, 30)
+    );
+  });
+
+  it("already sitting in the target minute on the second pass returns that minute's start", () => {
+    // 1:30:45 AM EST Nov 1, the second pass through the repeated hour
+    // (06:30:45 UTC): "that minute" is the current occurrence, not the
+    // first pass an hour earlier.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 10, 1, 6, 30, 45), NY, 90)).toBe(
+      Date.UTC(2026, 10, 1, 6, 30)
+    );
+    // Same at the exact second-pass start: 06:30:00 UTC.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 10, 1, 6, 30), NY, 90)).toBe(
+      Date.UTC(2026, 10, 1, 6, 30)
+    );
+  });
+});
+
+describe("nextTimeOfDayMs in zero and positive-offset zones across the fall-back", () => {
+  // In a zone whose offset is zero or positive, the wall-clock time
+  // treated as UTC is already past the fall-back, so resolving the target
+  // from that instant alone returns the LATER pass. The earliest
+  // occurrence is the first pass, and a target inside the repeated hour
+  // must take it while it is still ahead (or while now is inside it).
+  const LON = "Europe/London";
+  const PAR = "Europe/Paris";
+  const SYD = "Australia/Sydney";
+
+  it("a target inside the repeated hour takes the first pass while it is still ahead (London)", () => {
+    // 25 Oct 2026: 02:00 BST becomes 01:00 GMT. 01:30 occurs twice:
+    // 01:30 BST = 00:30 UTC, then 01:30 GMT = 01:30 UTC.
+    // 01:00 BST (00:00 UTC): the first 01:30 is still ahead.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 0, 0), LON, 90)).toBe(
+      Date.UTC(2026, 9, 25, 0, 30)
+    );
+  });
+
+  it("already sitting in the target minute on the first pass returns that minute's start (London)", () => {
+    // 01:30:45 BST (00:30:45 UTC): "that minute" is the current
+    // first-pass occurrence, not the second pass an hour later.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 0, 30, 45), LON, 90)).toBe(
+      Date.UTC(2026, 9, 25, 0, 30)
+    );
+    // Same at the exact first-pass start: 00:30:00 UTC.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 0, 30), LON, 90)).toBe(
+      Date.UTC(2026, 9, 25, 0, 30)
+    );
+  });
+
+  it("between the two passes takes the second pass, and after both it wraps to the next day (London)", () => {
+    // 01:45 BST (00:45 UTC): the first 01:30 has passed, but the second
+    // pass, 01:30 GMT (01:30 UTC), is still ahead.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 0, 45), LON, 90)).toBe(
+      Date.UTC(2026, 9, 25, 1, 30)
+    );
+    // 02:00 GMT (02:00 UTC): both passes have passed, so the next 01:30
+    // is Oct 26, 01:30 GMT (01:30 UTC Oct 26).
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 2, 0), LON, 90)).toBe(
+      Date.UTC(2026, 9, 26, 1, 30)
+    );
+  });
+
+  it("a 9 AM London resume still lands correctly across the fall-back", () => {
+    // 01:30 BST (00:30 UTC): 09:00 occurs only once after the jump, at
+    // 09:00 GMT (09:00 UTC), not 08:00 GMT.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 0, 30), LON, 540)).toBe(
+      Date.UTC(2026, 9, 25, 9, 0)
+    );
+  });
+
+  it("a target inside the repeated hour takes the first pass while it is still ahead (Paris)", () => {
+    // 25 Oct 2026: 03:00 CEST becomes 02:00 CET. 02:30 occurs twice:
+    // 02:30 CEST = 00:30 UTC, then 02:30 CET = 01:30 UTC.
+    // 02:00 CEST (00:00 UTC): the first 02:30 is still ahead.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 0, 0), PAR, 150)).toBe(
+      Date.UTC(2026, 9, 25, 0, 30)
+    );
+    // 02:30:45 CEST (00:30:45 UTC): already sitting in the first-pass
+    // minute returns that minute's start.
+    expect(nextTimeOfDayMs(Date.UTC(2026, 9, 25, 0, 30, 45), PAR, 150)).toBe(
+      Date.UTC(2026, 9, 25, 0, 30)
+    );
+  });
+
+  it("a target inside the repeated hour takes the first pass while it is still ahead (Sydney)", () => {
+    // 4 Apr 2027: 03:00 AEDT becomes 02:00 AEST. 02:30 occurs twice:
+    // 02:30 AEDT = 15:30 UTC Apr 3, then 02:30 AEST = 16:30 UTC Apr 3.
+    // 02:00 AEDT Apr 4 (15:00 UTC Apr 3): the first 02:30 is still ahead.
+    expect(nextTimeOfDayMs(Date.UTC(2027, 3, 3, 15, 0), SYD, 150)).toBe(
+      Date.UTC(2027, 3, 3, 15, 30)
+    );
+  });
+
+  it("already sitting in the target minute on the first pass returns that minute's start (Sydney)", () => {
+    // 02:30:45 AEDT Apr 4 (15:30:45 UTC Apr 3): "that minute" is the
+    // current first-pass occurrence, not the second pass an hour later.
+    expect(nextTimeOfDayMs(Date.UTC(2027, 3, 3, 15, 30, 45), SYD, 150)).toBe(
+      Date.UTC(2027, 3, 3, 15, 30)
+    );
+    // 02:45 AEDT (15:45 UTC Apr 3): between the passes, the second pass
+    // 02:30 AEST (16:30 UTC Apr 3) is still ahead.
+    expect(nextTimeOfDayMs(Date.UTC(2027, 3, 3, 15, 45), SYD, 150)).toBe(
+      Date.UTC(2027, 3, 3, 16, 30)
+    );
   });
 });
 
@@ -108,6 +292,53 @@ describe("offerRespondByMs", () => {
   });
 });
 
+describe("offerRespondByMs across DST transitions", () => {
+  // The staff offer deadline is one of the two paths that consumed
+  // nextTimeOfDayMs's early instant without a re-check: the deadline is
+  // quietEnd + grace, so it must land on the exact resume, not an hour
+  // early (November) or late (March).
+  const NY = "America/New_York";
+  const CHI = "America/Chicago";
+  const window = { timezone: NY, quietStart: "21:00", quietEnd: "09:00" };
+
+  it("extends to the true 9 AM EST + grace across the November fall-back", () => {
+    // Offer at 1:30 AM EDT Nov 1 (05:30 UTC), inside the window: the
+    // deadline is 9:00 AM EST (14:00 UTC) + 10 minutes of grace.
+    expect(offerRespondByMs(Date.UTC(2026, 10, 1, 5, 30), 10, window)).toBe(
+      Date.UTC(2026, 10, 1, 14, 10)
+    );
+  });
+
+  it("extends to the true 9 AM CDT + grace across the March spring-forward", () => {
+    // Offer at 1:30 AM CST Mar 8 (07:30 UTC), inside the window: the
+    // deadline is 9:00 AM CDT (14:00 UTC) + 10 minutes of grace.
+    const chicago = { timezone: CHI, quietStart: "21:00", quietEnd: "09:00" };
+    expect(offerRespondByMs(Date.UTC(2026, 2, 8, 7, 30), 10, chicago)).toBe(
+      Date.UTC(2026, 2, 8, 14, 10)
+    );
+  });
+
+  it("a quietEnd inside the skipped hour resolves to the next day's occurrence", () => {
+    // quietEnd 02:30 never occurs on Mar 8 in New York, so an offer at
+    // 1:30 AM EST Mar 8 (06:30 UTC) waits until Mar 9, 2:30 AM EDT
+    // (06:30 UTC Mar 9) + 10 minutes of grace.
+    const skipped = { timezone: NY, quietStart: "21:00", quietEnd: "02:30" };
+    expect(offerRespondByMs(Date.UTC(2026, 2, 8, 6, 30), 10, skipped)).toBe(
+      Date.UTC(2026, 2, 9, 6, 40)
+    );
+  });
+
+  it("a quietEnd inside the repeated hour takes the first pass", () => {
+    // quietEnd 01:30 occurs twice on Nov 1. An offer at 0:30 AM EDT
+    // (04:30 UTC) resumes at the first pass, 1:30 AM EDT (05:30 UTC)
+    // + 10 minutes of grace.
+    const repeated = { timezone: NY, quietStart: "21:00", quietEnd: "01:30" };
+    expect(offerRespondByMs(Date.UTC(2026, 10, 1, 4, 30), 10, repeated)).toBe(
+      Date.UTC(2026, 10, 1, 5, 40)
+    );
+  });
+});
+
 describe("smsQuietDecision", () => {
   const cfg = { timezone: PHX, noSendAfter: "22:00", resumeAt: "08:30" };
   it("allows daytime and evening-before-cutoff sends", () => {
@@ -126,14 +357,228 @@ describe("smsQuietDecision", () => {
   it("allows exactly at the resume boundary", () => {
     expect(smsQuietDecision(phx(8, 30), cfg)).toEqual({ allowed: true });
   });
-  it("fails open on bad config", () => {
+  it("fails open on a malformed clock and closed on an unresolvable zone", () => {
     expect(smsQuietDecision(phx(23, 0), { ...cfg, noSendAfter: "late" })).toEqual({
       allowed: true
     });
     expect(smsQuietDecision(phx(23, 0), { ...cfg, resumeAt: "early" })).toEqual({ allowed: true });
     expect(smsQuietDecision(phx(23, 0), { ...cfg, timezone: "Not/AZone" })).toEqual({
+      allowed: false,
+      resumeAtMs: phx(23, 0) + UNRESOLVED_ZONE_DEFER_MS
+    });
+    expect(smsQuietDecision(phx(23, 0), { ...cfg, timezone: "" })).toEqual({
+      allowed: false,
+      resumeAtMs: phx(23, 0) + UNRESOLVED_ZONE_DEFER_MS
+    });
+  });
+});
+
+describe("smsQuietDecisionMultiZone", () => {
+  // A split ET/CT area code (812) with a 20:00-08:00 window. November: EST
+  // is UTC-5, CST is UTC-6, so an instant is written in UTC and read in
+  // each candidate zone below.
+  const zones = ["America/New_York", "America/Chicago"];
+  const cfg = { timezones: zones, noSendAfter: "20:00", resumeAt: "08:00" };
+  /** Epoch ms for a UTC wall-clock time on 2026-11-17. */
+  const utc = (hour: number, minute: number): number => Date.UTC(2026, 10, 17, hour, minute);
+  /** Epoch ms for a UTC wall-clock time on 2026-11-18. */
+  const utcNext = (hour: number, minute: number): number => Date.UTC(2026, 10, 18, hour, minute);
+
+  it("defers at 8:30 PM ET, when the Eastern candidate is inside quiet hours", () => {
+    // 8:30 PM ET is 01:30 UTC next day; ET is inside 20:00-08:00, CT (7:30 PM) is not.
+    // ET resumes at 08:00 ET, when CT is 07:00 and still quiet, so the
+    // all-zones resume is 08:00 CT, 09:00 ET.
+    expect(smsQuietDecisionMultiZone(utcNext(1, 30), cfg)).toEqual({
+      allowed: false,
+      resumeAtMs: utcNext(14, 0),
+      resumeTimeZone: "America/Chicago"
+    });
+  });
+
+  it("defers at 7:30 AM CT, when the Central candidate is inside quiet hours", () => {
+    // 7:30 AM CT is 13:30 UTC; CT is inside 20:00-08:00, ET (8:30 AM) is not.
+    // CT resumes at 08:00 CT, 09:00 ET, when ET is already open.
+    expect(smsQuietDecisionMultiZone(utc(13, 30), cfg)).toEqual({
+      allowed: false,
+      resumeAtMs: utc(14, 0),
+      resumeTimeZone: "America/Chicago"
+    });
+  });
+
+  it("sends at midday, when no candidate zone is inside quiet hours", () => {
+    expect(smsQuietDecisionMultiZone(utc(17, 0), cfg)).toEqual({ allowed: true });
+  });
+
+  it("defers when both candidates are inside quiet hours", () => {
+    // 2:00 AM ET is 1:00 AM CT: both inside, both resume 08:00 local, so
+    // the all-zones resume is the later one, 08:00 CT (09:00 ET).
+    expect(smsQuietDecisionMultiZone(utc(7, 0), cfg)).toEqual({
+      allowed: false,
+      resumeAtMs: utc(14, 0),
+      resumeTimeZone: "America/Chicago"
+    });
+  });
+
+  it("stops after eight hops when the zones never open together", () => {
+    // London (UTC+0) and Wake (UTC+12) are twelve hours apart, so the
+    // 20:00-08:00 window never opens in both at once: each hop lands on
+    // one zone's 08:00 resume while the other zone is at 20:00, inside
+    // quiet hours. Eight hops advance four days, to Nov 20 20:00 UTC,
+    // and the scan stops there instead of hopping forever.
+    const twelveApart = {
+      timezones: ["Europe/London", "Pacific/Wake"],
+      noSendAfter: "20:00",
+      resumeAt: "08:00"
+    };
+    expect(smsQuietDecisionMultiZone(utc(0, 0), twelveApart)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 20, 20, 0),
+      resumeTimeZone: "Pacific/Wake"
+    });
+  });
+
+  it("fails open on a malformed clock and closed on an unreadable zone", () => {
+    expect(smsQuietDecisionMultiZone(utc(7, 0), { ...cfg, noSendAfter: "late" })).toEqual({
       allowed: true
     });
+    expect(
+      smsQuietDecisionMultiZone(utc(7, 0), {
+        ...cfg,
+        timezones: ["America/Chicago", "Not/AZone"]
+      })
+    ).toEqual({ allowed: false, resumeAtMs: utc(7, 0) + UNRESOLVED_ZONE_DEFER_MS });
+    expect(smsQuietDecisionMultiZone(utc(7, 0), { ...cfg, timezones: [] })).toEqual({
+      allowed: false,
+      resumeAtMs: utc(7, 0) + UNRESOLVED_ZONE_DEFER_MS
+    });
+  });
+
+  it("routes through smsQuietDecision when candidateTimezones are present", () => {
+    expect(
+      smsQuietDecision(utcNext(1, 30), {
+        timezone: "",
+        noSendAfter: "20:00",
+        resumeAt: "08:00",
+        candidateTimezones: zones
+      })
+    ).toEqual({
+      allowed: false,
+      resumeAtMs: utcNext(14, 0),
+      resumeTimeZone: "America/Chicago"
+    });
+    expect(
+      smsQuietDecision(utc(17, 0), {
+        timezone: "",
+        noSendAfter: "20:00",
+        resumeAt: "08:00",
+        candidateTimezones: zones
+      })
+    ).toEqual({ allowed: true });
+  });
+
+  it("drops a non-string candidate instead of treating it as a zone", () => {
+    // A candidate that is not a string (untyped runtime data) is dropped
+    // by the typeof guard, so the single remaining zone decides alone:
+    // 8:30 PM ET defers to 08:00 ET, not to the one-hour fail-closed
+    // deferral a multi-zone call with an unreadable zone would give.
+    expect(
+      smsQuietDecision(utcNext(1, 30), {
+        timezone: "America/New_York",
+        noSendAfter: "20:00",
+        resumeAt: "08:00",
+        candidateTimezones: ["America/New_York", 42 as unknown as string]
+      })
+    ).toEqual({
+      allowed: false,
+      resumeAtMs: utcNext(13, 0)
+    });
+  });
+});
+
+describe("smsQuietDecision across DST transitions", () => {
+  // US DST 2026: spring forward Mar 8 (2 AM CST becomes 3 AM CDT), fall
+  // back Nov 1 (2 AM EDT becomes 1 AM EST). nextTimeOfDayMs resolves the
+  // wall-clock time exactly in the target zone, so a resume computed across
+  // the jump lands on the true 9 AM, never an hour early or late.
+  const cfg = { noSendAfter: "21:00", resumeAt: "09:00" };
+
+  it("defers across the March spring-forward jump, resuming at the true 9 AM CDT", () => {
+    // 1:30 AM CST Mar 8, before the jump: 07:30 UTC. The 2 AM hour is
+    // skipped, but the resume is the true 9 AM CDT (14:00 UTC).
+    expect(
+      smsQuietDecision(Date.UTC(2026, 2, 8, 7, 30), { timezone: "America/Chicago", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 2, 8, 14, 0) });
+    // 3:30 AM CDT Mar 8, after the jump: 08:30 UTC. The resume is the
+    // true 9 AM CDT (14:00 UTC).
+    expect(
+      smsQuietDecision(Date.UTC(2026, 2, 8, 8, 30), { timezone: "America/Chicago", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 2, 8, 14, 0) });
+  });
+
+  it("defers across the November fall-back jump, resuming at the true 9 AM EST", () => {
+    // 2:30 AM EST Nov 1, after the fallback: 07:30 UTC. The resume is
+    // the true 9 AM EST (14:00 UTC).
+    expect(
+      smsQuietDecision(Date.UTC(2026, 10, 1, 7, 30), { timezone: "America/New_York", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
+    // 1:30 AM EDT Nov 1, the first pass through the repeated hour:
+    // 05:30 UTC. The resume is the true 9 AM EST (14:00 UTC), not the
+    // 8 AM EST the minute-delta guess used to land on.
+    expect(
+      smsQuietDecision(Date.UTC(2026, 10, 1, 5, 30), { timezone: "America/New_York", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
+    // 8 AM EST Nov 1: 13:00 UTC. Still inside quiet hours, so the resume
+    // is the true 9 AM EST (14:00 UTC).
+    expect(
+      smsQuietDecision(Date.UTC(2026, 10, 1, 13, 0), { timezone: "America/New_York", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
+    // 1:30 AM EST Nov 1, the second pass through the repeated hour:
+    // 06:30 UTC. The fallback already happened, so the resume is the
+    // true 9 AM EST (14:00 UTC).
+    expect(
+      smsQuietDecision(Date.UTC(2026, 10, 1, 6, 30), { timezone: "America/New_York", ...cfg })
+    ).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
+  });
+});
+
+describe("after-hours email note prints the exact scheduled text time", () => {
+  // The second path that consumed nextTimeOfDayMs's early instant without
+  // a re-check: the worker's after-hours email note renders the deferred
+  // text's scheduled time from the quiet-hours decision's resumeAtMs via
+  // formatInTimeZone. With the exact resolution the printed time is the
+  // true resume, not an hour early (November) or late (March).
+  const cfg = { noSendAfter: "21:00", resumeAt: "09:00" };
+
+  it("prints the true 9 AM EST resume across the November fall-back", () => {
+    const decision = smsQuietDecision(Date.UTC(2026, 10, 1, 5, 30), {
+      timezone: "America/New_York",
+      ...cfg
+    });
+    expect(decision).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 1, 14, 0) });
+    if (!decision.allowed) {
+      expect(formatInTimeZone(decision.resumeAtMs, "America/New_York")).toBe("9:00 AM on Nov 1");
+    }
+  });
+
+  it("prints the true 9 AM CDT resume across the March spring-forward", () => {
+    const decision = smsQuietDecision(Date.UTC(2026, 2, 8, 7, 30), {
+      timezone: "America/Chicago",
+      ...cfg
+    });
+    expect(decision).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 2, 8, 14, 0) });
+    if (!decision.allowed) {
+      expect(formatInTimeZone(decision.resumeAtMs, "America/Chicago")).toBe("9:00 AM on Mar 8");
+    }
+  });
+
+  it("the worker's after-hours note renders the decision's resume instant", () => {
+    const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const noteAt = worker.indexOf("text scheduled for");
+    expect(noteAt).toBeGreaterThan(-1);
+    const note = worker.slice(noteAt, noteAt + 400);
+    expect(note).toContain("decision.resumeAtMs");
+    expect(note).toContain("formatInTimeZone");
+    expect(note).toContain("decision.resumeTimeZone");
   });
 });
 
@@ -338,16 +783,43 @@ describe("calendarReminderHoldDecision", () => {
     ).toEqual({ action: "skip", reason: "today_on_another_day" });
   });
 
-  it("fails closed on a today line when the zone cannot be dated", () => {
-    expect(
-      calendarReminderHoldDecision({
-        nowMs: nightBefore,
-        heldSendMs: nineAm,
-        eventStartMs: event10am,
-        timeZone: "Not/AZone",
-        body: TODAY_BODY
-      })
-    ).toEqual({ action: "skip", reason: "today_on_another_day" });
+  it("defers a today line when the zone cannot be dated: a missing zone cannot prove the day", () => {
+    // JeRS: the hold path treated a failed day comparison as a different
+    // day, so a today reminder was dropped instead of deferred when the
+    // zone was empty. The send path already refuses to skip when the zone
+    // is missing; the hold path now does the same.
+    for (const zone of ["", "Not/AZone"]) {
+      // Held send still lands before the event: hold, not skip.
+      expect(
+        calendarReminderHoldDecision({
+          nowMs: nightBefore,
+          heldSendMs: nineAm,
+          eventStartMs: event10am,
+          timeZone: zone,
+          body: TODAY_BODY
+        })
+      ).toEqual({ action: "hold" });
+      // Held send is at or after the event: send now, not skip.
+      expect(
+        calendarReminderHoldDecision({
+          nowMs: nightBefore,
+          heldSendMs: nineAm,
+          eventStartMs: event8am,
+          timeZone: zone,
+          body: TODAY_BODY
+        })
+      ).toEqual({ action: "send_now" });
+      // Event already started: keep the ordinary hold, not skip.
+      expect(
+        calendarReminderHoldDecision({
+          nowMs: et(17, 23),
+          heldSendMs: et(18, 9),
+          eventStartMs: et(17, 14),
+          timeZone: zone,
+          body: TODAY_BODY
+        })
+      ).toEqual({ action: "hold" });
+    }
   });
 });
 
@@ -564,5 +1036,523 @@ describe("contact timezone refresh wiring", () => {
     const cancelCheck = worker.indexOf("executeRun cancel check");
     expect(cancelCheck).toBeGreaterThan(-1);
     expect(cancelCheck).toBeLessThan(refresh);
+  });
+});
+
+describe("firstTouchWindowDecision", () => {
+  // Nov 25, 2026 is after DST ends (Nov 1), so Toronto and New York are
+  // both EST (UTC-5). Local (h, m) on Nov 25 = UTC (h + 5, m); Date.UTC
+  // normalizes an hour past 24 onto the next day. Phoenix never observes
+  // DST (UTC-7), so a Phoenix (h, m) on Nov 25 = UTC (h + 7, m): two
+  // hours behind Eastern.
+  const TOR = "America/Toronto";
+  const ET = "America/New_York";
+  const PHX = "America/Phoenix";
+  function torNov25(hour: number, minute: number): number {
+    return Date.UTC(2026, 10, 25, hour + 5, minute, 0);
+  }
+  function etNov25(hour: number, minute: number): number {
+    return Date.UTC(2026, 10, 25, hour + 5, minute, 0);
+  }
+  function phxNov25(hour: number, minute: number): number {
+    return Date.UTC(2026, 10, 25, hour + 7, minute, 0);
+  }
+
+  it("Kyle replay: Toronto 1:22 AM defers to 9:00 AM Toronto", () => {
+    const d = firstTouchWindowDecision(torNov25(1, 22), TOR);
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 14, 0) });
+  });
+
+  it("Joanne replay: Eastern 10:34 PM defers to 9:00 AM Eastern next day", () => {
+    const d = firstTouchWindowDecision(etNov25(22, 34), ET);
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 26, 14, 0) });
+  });
+
+  it("a 2 PM local lead sends now", () => {
+    expect(firstTouchWindowDecision(torNov25(14, 0), TOR)).toEqual({ allowed: true });
+    expect(firstTouchWindowDecision(etNov25(14, 0), ET)).toEqual({ allowed: true });
+  });
+
+  it("boundaries: 9:00 AM is inside, 8:00 PM is outside, 8:59 AM defers to 9:00", () => {
+    expect(firstTouchWindowDecision(torNov25(9, 0), TOR)).toEqual({ allowed: true });
+    expect(firstTouchWindowDecision(torNov25(20, 0), TOR)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 14, 0)
+    });
+    expect(firstTouchWindowDecision(torNov25(8, 59), TOR)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 25, 14, 0)
+    });
+  });
+
+  it("a stricter step window wins: the default does not apply inside 9-8", () => {
+    // A step window fully inside 9-8 (10:00-16:00) governs on its own, so
+    // the default returns allowed even at 1:22 AM; the step's own gate
+    // still defers per its window.
+    const d = firstTouchWindowDecision(torNov25(1, 22), TOR, { start: "10:00", end: "16:00" });
+    expect(d).toEqual({ allowed: true });
+  });
+
+  it("a looser step window is narrowed for the first touch only", () => {
+    // Joanne's flow quietHours (08:30-22:00) would allow 9 PM and 10:34 PM;
+    // the 9-8 default narrows it, deferring both to 9:00 AM.
+    const loose = { start: "08:30", end: "22:00" };
+    expect(firstTouchWindowDecision(etNov25(21, 0), ET, loose)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 14, 0)
+    });
+    expect(firstTouchWindowDecision(etNov25(22, 34), ET, loose)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 14, 0)
+    });
+    // Inside 9-8 the looser window does not bind either.
+    expect(firstTouchWindowDecision(etNov25(14, 0), ET, loose)).toEqual({ allowed: true });
+  });
+
+  it("fails closed on an unresolvable zone, matching the contact gates", () => {
+    // Main's #2393 test pinned fail-open here, but this PR fails closed on
+    // an unresolvable zone (the #2261 rule the contact clock carries): a
+    // first text must not go out at an unknown local time. The default 9-8
+    // decision delegates to timeWindowDecision, which defers one hour with
+    // unresolvedZone set, the same way smsQuietDecision does.
+    expect(firstTouchWindowDecision(torNov25(1, 22), "Not/AZone")).toEqual({
+      allowed: false,
+      resumeAtMs: torNov25(1, 22) + UNRESOLVED_ZONE_DEFER_MS,
+      unresolvedZone: true
+    });
+  });
+
+  it("a malformed step window falls back to the default, it does not disable it", () => {
+    const d = firstTouchWindowDecision(torNov25(1, 22), TOR, { start: "25:00", end: "20:00" });
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 14, 0) });
+  });
+
+  it("a malformed end falls back to the default", () => {
+    const d = firstTouchWindowDecision(torNov25(1, 22), TOR, { start: "10:00", end: "25:00" });
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 14, 0) });
+  });
+
+  it("an overnight step window with no 9-8 overlap governs on its own", () => {
+    // 8 PM-9 AM touches 9-8 at both boundaries but never overlaps it, so
+    // the tenant's window governs: 1:22 AM is inside it and sends, 2 PM
+    // resumes at its 8 PM open instead of 9 AM.
+    const overnight = { start: "20:00", end: "09:00" };
+    expect(firstTouchWindowDecision(torNov25(1, 22), TOR, overnight)).toEqual({ allowed: true });
+    expect(firstTouchWindowDecision(torNov25(14, 0), TOR, overnight)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 1, 0)
+    });
+  });
+
+  it("a step window ending after 8 PM is narrowed for the first touch only", () => {
+    // 10:00-22:00 starts inside 9-8 but ends after it, so the default
+    // narrows it to the intersection. The resume is the later open
+    // (10 AM), not 9 AM: at 9 AM the step window is still closed, so a
+    // 9 AM resume would be pushed straight back to 10 AM by the step's
+    // own gate.
+    const d = firstTouchWindowDecision(torNov25(1, 22), TOR, { start: "10:00", end: "22:00" });
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 15, 0) });
+  });
+
+  it("a disjoint step window governs: 8:30-10 PM sends at 9 PM, parks to 8:30 PM at 2 PM", () => {
+    const evening = { start: "20:30", end: "22:00" };
+    // Inside the tenant's window the first touch sends, even though the
+    // 9-8 default is closed.
+    expect(firstTouchWindowDecision(torNov25(21, 0), TOR, evening)).toEqual({ allowed: true });
+    // Outside it the run resumes at the step window's open, not 9 AM.
+    expect(firstTouchWindowDecision(torNov25(14, 0), TOR, evening)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 1, 30)
+    });
+    // At the window's close the next open is tomorrow evening.
+    expect(firstTouchWindowDecision(torNov25(22, 0), TOR, evening)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 27, 1, 30)
+    });
+  });
+
+  it("an overnight disjoint step window governs: 10 PM-6 AM sends at 11 PM and 5 AM", () => {
+    const overnight = { start: "22:00", end: "06:00" };
+    expect(firstTouchWindowDecision(torNov25(23, 0), TOR, overnight)).toEqual({ allowed: true });
+    // 5 AM next day is still inside the overnight window.
+    expect(firstTouchWindowDecision(Date.UTC(2026, 10, 26, 10, 0), TOR, overnight)).toEqual({
+      allowed: true
+    });
+    // Outside it the run resumes at the window's 10 PM open, not 9 AM.
+    expect(firstTouchWindowDecision(torNov25(14, 0), TOR, overnight)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 3, 0)
+    });
+    expect(firstTouchWindowDecision(torNov25(7, 0), TOR, overnight)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 3, 0)
+    });
+  });
+
+  it("a resume the step window would push back falls through to the step window", () => {
+    // 6-10 PM overlaps 9-8, so the default narrows it, but the default's
+    // 9 AM resume falls outside the step window: the run resumes at the
+    // step window's open (6 PM next day), not 9 AM.
+    expect(firstTouchWindowDecision(torNov25(21, 0), TOR, { start: "18:00", end: "22:00" })).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 26, 23, 0)
+    });
+  });
+
+  it("a zero-length step window falls back to the default", () => {
+    const d = firstTouchWindowDecision(torNov25(1, 22), TOR, { start: "10:00", end: "10:00" });
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 25, 14, 0) });
+  });
+
+  it("a step window in a different zone than the lead is read in its own zone: 8:30-10 PM Phoenix, lead Eastern, 10:30 PM Eastern sends", () => {
+    // 10:30 PM Eastern is 8:30 PM Phoenix, inside the tenant's window, so
+    // the step window governs on its own. Read in the lead zone the same
+    // HH:MM would be outside it (10:30 PM is past 10 PM) and park the run
+    // to tomorrow 8:30 PM Eastern, then the step's own gate would push it
+    // back to 8:30 PM Phoenix: the ping-pong this fix ends.
+    const d = firstTouchWindowDecision(
+      etNov25(22, 30),
+      ET,
+      { start: "20:30", end: "22:00" },
+      PHX
+    );
+    expect(d).toEqual({ allowed: true });
+  });
+
+  it("a step window in a different zone resumes at its own open, not the lead zone's reading", () => {
+    // 2 PM Eastern is noon Phoenix, outside 8:30-10 PM Phoenix. The run
+    // resumes at the step window's open (8:30 PM Phoenix = 10:30 PM
+    // Eastern), not at 8:30 PM Eastern as a lead-zone reading would say.
+    const d = firstTouchWindowDecision(
+      etNov25(14, 0),
+      ET,
+      { start: "20:30", end: "22:00" },
+      PHX
+    );
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 26, 3, 30) });
+  });
+
+  it("a looser step window in a different zone resumes at its own open after the default", () => {
+    // 9 PM Eastern is 7 PM Phoenix, inside the tenant's 8:30 AM-10 PM
+    // window but outside the lead's 9-8, so the default narrows it. The
+    // default's 9 AM Eastern resume falls outside the step window (7 AM
+    // Phoenix), so the run resumes at the step window's open (8:30 AM
+    // Phoenix = 10:30 AM Eastern), not 9 AM Eastern.
+    const d = firstTouchWindowDecision(
+      etNov25(21, 0),
+      ET,
+      { start: "08:30", end: "22:00" },
+      PHX
+    );
+    expect(d).toEqual({ allowed: false, resumeAtMs: Date.UTC(2026, 10, 26, 15, 30) });
+  });
+
+  it("a step window fully inside 9-8 by instant still governs on its own", () => {
+    // 10 AM-4 PM Phoenix is noon-6 PM Eastern, fully inside the lead's
+    // 9-8, so the default returns allowed even at 1:22 AM Eastern; the
+    // step's own gate still defers per its window.
+    const d = firstTouchWindowDecision(
+      etNov25(1, 22),
+      ET,
+      { start: "10:00", end: "16:00" },
+      PHX
+    );
+    expect(d).toEqual({ allowed: true });
+  });
+
+  it("an unresolvable step window zone fails open", () => {
+    // A zone the step window cannot be read in lets the send proceed; the
+    // step's own gate still applies, and it fails open the same way.
+    const d = firstTouchWindowDecision(
+      etNov25(21, 0),
+      ET,
+      { start: "20:30", end: "22:00" },
+      "Not/AZone"
+    );
+    expect(d).toEqual({ allowed: true });
+  });
+
+  it("an unresolvable lead zone fails open even with a readable step window zone", () => {
+    // The step window reads fine in Phoenix, but the 9-8 default cannot
+    // be read in the lead zone, so the decision lets the send proceed;
+    // the step's own gate still applies.
+    const d = firstTouchWindowDecision(
+      etNov25(21, 0),
+      "Not/AZone",
+      { start: "20:30", end: "22:00" },
+      PHX
+    );
+    expect(d).toEqual({ allowed: true });
+  });
+});
+
+describe("dailyWindowsOverlap", () => {
+  it("overlapping daytime windows overlap", () => {
+    expect(dailyWindowsOverlap(540, 1200, 510, 1320)).toBe(true);
+    expect(dailyWindowsOverlap(540, 1200, 600, 700)).toBe(true);
+  });
+
+  it("disjoint daytime windows do not overlap", () => {
+    expect(dailyWindowsOverlap(540, 1200, 1230, 1320)).toBe(false);
+    expect(dailyWindowsOverlap(1230, 1320, 540, 1200)).toBe(false);
+  });
+
+  it("windows that only touch at a boundary do not overlap", () => {
+    expect(dailyWindowsOverlap(1200, 540, 540, 1200)).toBe(false);
+    expect(dailyWindowsOverlap(540, 1200, 1200, 1320)).toBe(false);
+  });
+
+  it("overnight windows overlap where their spans meet", () => {
+    expect(dailyWindowsOverlap(1320, 360, 0, 600)).toBe(true);
+    expect(dailyWindowsOverlap(540, 1200, 1140, 600)).toBe(true);
+    expect(dailyWindowsOverlap(1200, 360, 540, 1200)).toBe(false);
+  });
+
+  it("a zero-length window overlaps nothing", () => {
+    expect(dailyWindowsOverlap(600, 600, 540, 1200)).toBe(false);
+    expect(dailyWindowsOverlap(540, 1200, 600, 600)).toBe(false);
+  });
+});
+
+describe("disjoint step window: the two-hop sequence terminates in a send", () => {
+  const TOR = "America/Toronto";
+  function torNov25(hour: number, minute: number): number {
+    return Date.UTC(2026, 10, 25, hour + 5, minute, 0);
+  }
+
+  type Hop = { gate: "step" | "first-touch"; resumeAtMs: number };
+
+  /**
+   * Simulate the worker's two-gate sequence for one send_sms step: the
+   * step's own quiet-hours gate first, then the first-touch gate. Each hop
+   * advances `now` to the deferring gate's resume; the run sends when both
+   * gates allow. Bounded so a looping pair of windows fails the test
+   * (sentAtMs null) instead of hanging it.
+   */
+  function simulateSmsFirstTouch(
+    startMs: number,
+    quietHours: { noSendAfter: string; resumeAt: string },
+    maxHops = 6
+  ): { hops: Hop[]; sentAtMs: number | null } {
+    const stepWindow = { start: quietHours.resumeAt, end: quietHours.noSendAfter };
+    let now = startMs;
+    const hops: Hop[] = [];
+    for (let i = 0; i < maxHops; i++) {
+      const step = smsQuietDecision(now, {
+        timezone: TOR,
+        noSendAfter: quietHours.noSendAfter,
+        resumeAt: quietHours.resumeAt
+      });
+      if (!step.allowed) {
+        hops.push({ gate: "step", resumeAtMs: step.resumeAtMs });
+        now = step.resumeAtMs;
+        continue;
+      }
+      const first = firstTouchWindowDecision(now, TOR, stepWindow);
+      if (!first.allowed) {
+        hops.push({ gate: "first-touch", resumeAtMs: first.resumeAtMs });
+        now = first.resumeAtMs;
+        continue;
+      }
+      return { hops, sentAtMs: now };
+    }
+    return { hops, sentAtMs: null };
+  }
+
+  /**
+   * Same sequence for a place_ai_call step with a callWindow.
+   */
+  function simulateCallFirstTouch(
+    startMs: number,
+    callWindow: { start: string; end: string },
+    maxHops = 6
+  ): { hops: Hop[]; sentAtMs: number | null } {
+    let now = startMs;
+    const hops: Hop[] = [];
+    for (let i = 0; i < maxHops; i++) {
+      const step = timeWindowDecision(now, { timezone: TOR, ...callWindow });
+      if (!step.allowed) {
+        hops.push({ gate: "step", resumeAtMs: step.resumeAtMs });
+        now = step.resumeAtMs;
+        continue;
+      }
+      const first = firstTouchWindowDecision(now, TOR, callWindow);
+      if (!first.allowed) {
+        hops.push({ gate: "first-touch", resumeAtMs: first.resumeAtMs });
+        now = first.resumeAtMs;
+        continue;
+      }
+      return { hops, sentAtMs: now };
+    }
+    return { hops, sentAtMs: null };
+  }
+
+  it("evening window 8:30-10 PM: 2 PM parks to 8:30 PM, then sends", () => {
+    const { hops, sentAtMs } = simulateSmsFirstTouch(torNov25(14, 0), {
+      noSendAfter: "22:00",
+      resumeAt: "20:30"
+    });
+    expect(hops).toEqual([{ gate: "step", resumeAtMs: Date.UTC(2026, 10, 26, 1, 30) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 1, 30));
+  });
+
+  it("overnight window 10 PM-6 AM: 2 PM parks to 10 PM, then sends", () => {
+    const { hops, sentAtMs } = simulateSmsFirstTouch(torNov25(14, 0), {
+      noSendAfter: "06:00",
+      resumeAt: "22:00"
+    });
+    expect(hops).toEqual([{ gate: "step", resumeAtMs: Date.UTC(2026, 10, 26, 3, 0) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 3, 0));
+  });
+
+  it("overlapping call window 6-10 PM at 9 PM: one first-touch hop to 6 PM next day, then sends", () => {
+    const { hops, sentAtMs } = simulateCallFirstTouch(torNov25(21, 0), {
+      start: "18:00",
+      end: "22:00"
+    });
+    // The first-touch resume is the step window's open, not 9 AM: a 9 AM
+    // resume would be pushed straight back to 6 PM by the step's own gate.
+    expect(hops).toEqual([{ gate: "first-touch", resumeAtMs: Date.UTC(2026, 10, 26, 23, 0) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 23, 0));
+  });
+
+  it("overlapping window 8:30 AM-10 PM at 9 PM: one first-touch hop to 9 AM, then sends", () => {
+    const { hops, sentAtMs } = simulateSmsFirstTouch(torNov25(21, 0), {
+      noSendAfter: "22:00",
+      resumeAt: "08:30"
+    });
+    expect(hops).toEqual([{ gate: "first-touch", resumeAtMs: Date.UTC(2026, 10, 26, 14, 0) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 14, 0));
+  });
+});
+
+describe("step zone different from the lead zone: the two-hop sequence terminates in a send", () => {
+  // Nov 25, 2026: Eastern is EST (UTC-5), Phoenix never observes DST
+  // (UTC-7), so a Phoenix wall time is two hours behind Eastern. The step
+  // window is authored in the business zone (Phoenix) while the lead is in
+  // Eastern: the step's own gate reads the window in Phoenix, the 9-8
+  // default reads in Eastern, and the first-touch decision must compare by
+  // instant, not by wall-clock coincidence.
+  const ET = "America/New_York";
+  const PHX = "America/Phoenix";
+  function etNov25(hour: number, minute: number): number {
+    return Date.UTC(2026, 10, 25, hour + 5, minute, 0);
+  }
+
+  type Hop = { gate: "step" | "first-touch"; resumeAtMs: number };
+
+  /**
+   * Same two-gate sequence as the same-zone simulation above, but the
+   * step's own quiet-hours gate reads the window in the step zone
+   * (Phoenix) while the 9-8 default reads in the lead zone (Eastern).
+   * The first-touch decision takes the step window's resolved zone, so a
+   * resume lands when both windows are open.
+   */
+  function simulateSmsFirstTouchCrossZone(
+    startMs: number,
+    quietHours: { noSendAfter: string; resumeAt: string },
+    maxHops = 6
+  ): { hops: Hop[]; sentAtMs: number | null } {
+    const stepWindow = { start: quietHours.resumeAt, end: quietHours.noSendAfter };
+    let now = startMs;
+    const hops: Hop[] = [];
+    for (let i = 0; i < maxHops; i++) {
+      const step = smsQuietDecision(now, {
+        timezone: PHX,
+        noSendAfter: quietHours.noSendAfter,
+        resumeAt: quietHours.resumeAt
+      });
+      if (!step.allowed) {
+        hops.push({ gate: "step", resumeAtMs: step.resumeAtMs });
+        now = step.resumeAtMs;
+        continue;
+      }
+      const first = firstTouchWindowDecision(now, ET, stepWindow, PHX);
+      if (!first.allowed) {
+        hops.push({ gate: "first-touch", resumeAtMs: first.resumeAtMs });
+        now = first.resumeAtMs;
+        continue;
+      }
+      return { hops, sentAtMs: now };
+    }
+    return { hops, sentAtMs: null };
+  }
+
+  /**
+   * Same sequence for a place_ai_call step with a callWindow: the step's
+   * own window check and the first-touch step window both read in the
+   * step zone (resolveCallWindowZone), the 9-8 default in the lead zone.
+   */
+  function simulateCallFirstTouchCrossZone(
+    startMs: number,
+    callWindow: { start: string; end: string },
+    maxHops = 6
+  ): { hops: Hop[]; sentAtMs: number | null } {
+    let now = startMs;
+    const hops: Hop[] = [];
+    for (let i = 0; i < maxHops; i++) {
+      const step = timeWindowDecision(now, { timezone: PHX, ...callWindow });
+      if (!step.allowed) {
+        hops.push({ gate: "step", resumeAtMs: step.resumeAtMs });
+        now = step.resumeAtMs;
+        continue;
+      }
+      const first = firstTouchWindowDecision(now, ET, callWindow, PHX);
+      if (!first.allowed) {
+        hops.push({ gate: "first-touch", resumeAtMs: first.resumeAtMs });
+        now = first.resumeAtMs;
+        continue;
+      }
+      return { hops, sentAtMs: now };
+    }
+    return { hops, sentAtMs: null };
+  }
+
+  it("sms evening window 8:30-10 PM Phoenix, lead Eastern: 9 PM Eastern parks to 8:30 PM Phoenix, then sends", () => {
+    // 9 PM Eastern is 7 PM Phoenix, outside the tenant's window, so the
+    // step gate parks to 8:30 PM Phoenix (10:30 PM Eastern). There the
+    // step window governs on its own and the send lands: one hop.
+    const { hops, sentAtMs } = simulateSmsFirstTouchCrossZone(etNov25(21, 0), {
+      noSendAfter: "22:00",
+      resumeAt: "20:30"
+    });
+    expect(hops).toEqual([{ gate: "step", resumeAtMs: Date.UTC(2026, 10, 26, 3, 30) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 3, 30));
+    expect(hops.length).toBeLessThanOrEqual(2);
+  });
+
+  it("call evening window 8:30-10 PM Phoenix, lead Eastern: 9 PM Eastern parks to 8:30 PM Phoenix, then sends", () => {
+    const { hops, sentAtMs } = simulateCallFirstTouchCrossZone(etNov25(21, 0), {
+      start: "20:30",
+      end: "22:00"
+    });
+    expect(hops).toEqual([{ gate: "step", resumeAtMs: Date.UTC(2026, 10, 26, 3, 30) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 3, 30));
+    expect(hops.length).toBeLessThanOrEqual(2);
+  });
+
+  it("sms looser window 8:30 AM-10 PM Phoenix, lead Eastern: one first-touch hop to 8:30 AM Phoenix, then sends", () => {
+    // 9 PM Eastern is 7 PM Phoenix, inside the tenant's window but
+    // outside the lead's 9-8, so the first-touch gate defers. Its resume
+    // is the step window's own open (8:30 AM Phoenix = 10:30 AM Eastern),
+    // not the default's 9 AM Eastern, which the step's own gate would
+    // push straight back.
+    const { hops, sentAtMs } = simulateSmsFirstTouchCrossZone(etNov25(21, 0), {
+      noSendAfter: "22:00",
+      resumeAt: "08:30"
+    });
+    expect(hops).toEqual([{ gate: "first-touch", resumeAtMs: Date.UTC(2026, 10, 26, 15, 30) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 15, 30));
+    expect(hops.length).toBeLessThanOrEqual(2);
+  });
+
+  it("call looser window 8:30 AM-10 PM Phoenix, lead Eastern: one first-touch hop to 8:30 AM Phoenix, then sends", () => {
+    const { hops, sentAtMs } = simulateCallFirstTouchCrossZone(etNov25(21, 0), {
+      start: "08:30",
+      end: "22:00"
+    });
+    expect(hops).toEqual([{ gate: "first-touch", resumeAtMs: Date.UTC(2026, 10, 26, 15, 30) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 15, 30));
+    expect(hops.length).toBeLessThanOrEqual(2);
   });
 });

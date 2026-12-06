@@ -27,9 +27,78 @@ import {
 } from "../../../supabase/functions/_shared/ai_flows/warm_call";
 import { smsBodyIncompleteReason } from "../../../supabase/functions/_shared/sms_outbound_guard";
 import { sendWarmCallLeadFollowUp } from "../../../supabase/functions/_shared/warm_call_lead_sms";
+import { NO_EM_DASH_PROMPT_LINE } from "../../../supabase/functions/_shared/sms_prompt_lines";
 
 // Structural client: the summarizer's service client and the unit-test fake.
 type Db = any;
+
+/**
+ * AI-first claim callback: the caller was a transfer partner's automated
+ * claim line (e.g. HomeLight), not the lead. The default instruction reads
+ * the caller as the lead, which produced "Joseph K called to sell a home"
+ * for a call where the seller never spoke. This instruction frames the
+ * summary around the partner claiming the referral instead.
+ */
+const CLAIM_CALL_SUMMARY_INSTRUCTION = `You summarize one phone call between a business's AI phone assistant and a transfer partner's automated claim line.
+
+The caller was the partner's claim system, not the lead. The partner called to claim a referral for a lead: the AI answered the partner's claim call, the partner read the referral details, and the claim was confirmed or not. Do not describe the lead as the caller and do not say the lead called. Name the partner when the transcript states it.
+
+Return STRICT JSON: {"summary": string, "sentiment": "positive"|"neutral"|"negative"|"mixed"}.
+
+summary: 1-3 plain sentences (max ~600 characters) a busy owner can skim: which partner called, which lead the referral was for, whether the claim was confirmed, and any follow-up still owed. No preamble, no speculation beyond the transcript.
+
+Every descriptive word must be traceable to something the caller actually said. Do not add attributes nobody stated. When the caller was vague, stay vague. When they contradicted an earlier statement, follow the later one. If you cannot point to the line that supports a detail, leave the detail out.
+
+sentiment: the CALLER's overall mood. An automated claim line has no mood, so "neutral" unless the transcript shows otherwise.
+
+${NO_EM_DASH_PROMPT_LINE}`;
+
+/**
+ * Whether the session captured any lead field: the bridge persists the
+ * accumulated `capture_lead` fields under `ai_takeover.captured` at call
+ * end, and only when at least one non-empty field was captured. A
+ * non-empty value means the AI talked to the seller, not just the
+ * partner's claim prompt, so the session is a live transfer, not a
+ * partner claim line. Blank or non-string values are not captured fields.
+ * This is the same rule the owner SMS path applies in
+ * `resolveOwnerSummaryClaimCall`, so the two cannot disagree.
+ */
+function hasCapturedLeadFields(captured: unknown): boolean {
+  if (captured === null || typeof captured !== "object") return false;
+  return Object.values(captured).some((v) => typeof v === "string" && v.trim() !== "");
+}
+
+export async function claimSummaryInstructionFor(
+  db: Db,
+  callControlId: string
+): Promise<string | null> {
+  const { data, error } = await db
+    .from("voice_handoff_sessions")
+    .select("context")
+    .eq("call_control_id", callControlId)
+    .maybeSingle();
+  if (error || !data) return null;
+  const context = (data as { context?: unknown }).context;
+  if (typeof context !== "object" || context === null) return null;
+  const ai = (context as { ai_takeover?: unknown }).ai_takeover;
+  if (typeof ai !== "object" || ai === null) return null;
+  const gate = (ai as { ivr_gate?: unknown }).ivr_gate;
+  const note = (ai as { context_note?: unknown }).context_note;
+  const label = (ai as { brief_sms_contains?: unknown }).brief_sms_contains;
+  const captured = (ai as { captured?: unknown }).captured;
+  // A claim callback is an AI-first session: either the ivr_gate
+  // press-digit path was configured, or the flow briefed the AI for a
+  // claim on this partner line (the live context note names a claim AND
+  // the takeover carries the partner's routing label). A note naming a
+  // claim alone is not enough: a real lead calling to file an insurance
+  // claim names a claim too.
+  const gateArmed = gate !== undefined && gate !== null;
+  const briefedForClaim = typeof note === "string" && /\bclaim\b/i.test(note);
+  const hasRoutingLabel = typeof label === "string" && label.trim() !== "";
+  if (hasCapturedLeadFields(captured)) return null;
+  if (!gateArmed && !(briefedForClaim && hasRoutingLabel)) return null;
+  return CLAIM_CALL_SUMMARY_INSTRUCTION;
+}
 
 export async function warmSummaryInstructionFor(
   db: Db,

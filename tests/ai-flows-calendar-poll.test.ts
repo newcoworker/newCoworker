@@ -2116,9 +2116,9 @@ describe("calendar account pin and per-guest fan-out", () => {
     title: "Session",
     createdIso: isoIn(-1),
     calendar: "primary" as const,
-    organizerEmail: "brett@t3body.com",
+    organizerEmail: "redacted05@example.com",
     attendees: [
-      "Brett <brett@t3body.com>",
+      "Brett <redacted05@example.com>",
       "Pat Guest <pat@guest.co>",
       "No Phone <nophone@guest.co>"
     ]
@@ -2252,7 +2252,7 @@ describe("calendar account pin and per-guest fan-out", () => {
       dueEvent(),
       Date.now(),
       undefined,
-      { accountId: null, ownEmails: ["brett@t3body.com"] }
+      { accountId: null, ownEmails: ["redacted05@example.com"] }
     );
     expect(n).toBe(1);
     expect(findContactsByEmails).toHaveBeenCalledWith(BIZ, ["pat@guest.co", "nophone@guest.co"]);
@@ -2282,7 +2282,7 @@ describe("calendar account pin and per-guest fan-out", () => {
       dbWith([]),
       BIZ,
       baseFlow({ perGuest: true }) as never,
-      { ...dueEvent(), attendees: ["Brett <brett@t3body.com>"] },
+      { ...dueEvent(), attendees: ["Brett <redacted05@example.com>"] },
       Date.now(),
       undefined
     );
@@ -2458,7 +2458,7 @@ describe("calendar account pin and per-guest fan-out", () => {
   });
 
   it("loads own account emails and resolves guest phones during a poll", async () => {
-    vi.mocked(listBusinessAccountEmails).mockResolvedValue(["brett@t3body.com"]);
+    vi.mocked(listBusinessAccountEmails).mockResolvedValue(["redacted05@example.com"]);
     vi.mocked(findContactsByEmails).mockResolvedValue(
       new Map([["pat@guest.co", { customerE164: "+15555550991", displayName: "Pat Guest" }]])
     );
@@ -2469,9 +2469,9 @@ describe("calendar account pin and per-guest fan-out", () => {
             id: "ev1",
             summary: "Session",
             created: isoIn(-2),
-            organizer: { email: "brett@t3body.com" },
+            organizer: { email: "redacted05@example.com" },
             attendees: [
-              { email: "brett@t3body.com", displayName: "Brett" },
+              { email: "redacted05@example.com", displayName: "Brett" },
               { email: "pat@guest.co", displayName: "Pat" },
               { email: "nophone@guest.co", displayName: "No Phone" }
             ]
@@ -3205,7 +3205,7 @@ describe("fireCalendarTriggersForPushedEvent", () => {
   });
 
   it("resolves guest phones on a per-guest push", async () => {
-    vi.mocked(listBusinessAccountEmails).mockResolvedValue(["brett@t3body.com"]);
+    vi.mocked(listBusinessAccountEmails).mockResolvedValue(["redacted05@example.com"]);
     vi.mocked(findContactsByEmails).mockResolvedValue(
       new Map([["pat@guest.co", { customerE164: "+15555550991", displayName: "Pat Guest" }]])
     );
@@ -3218,8 +3218,8 @@ describe("fireCalendarTriggersForPushedEvent", () => {
         createdIso: isoIn(-1),
         cancelled: false,
         calendar: "primary",
-        organizerEmail: "brett@t3body.com",
-        attendees: ["Brett <brett@t3body.com>", "Pat <pat@guest.co>"]
+        organizerEmail: "redacted05@example.com",
+        attendees: ["Brett <redacted05@example.com>", "Pat <pat@guest.co>"]
       },
       Date.now(),
       PINNED_ROW

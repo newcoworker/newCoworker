@@ -83,7 +83,7 @@ function liveShape(): Definition {
           "First to reply 1 gets it.",
         ownerFallbackTemplate: "No one claimed the HomeLight referral {{vars.lead_first_name}}.",
         claimedNotifyTemplate: "{{agent.name}} claimed {{vars.lead_first_name}}.",
-        claimedNotifyEmail: "amy@amylaidlaw.com",
+        claimedNotifyEmail: "redacted01@example.com",
         ownerDirectNudges: true,
         ownerDirectWhen: { var: "price_band", equals: "over_1m" },
         ownerDirectTemplate: "HIGH-VALUE HomeLight referral, kept for you."
@@ -135,7 +135,7 @@ function liveShape(): Definition {
       {
         id: "qt_email",
         type: "send_email",
-        to: "amy@amylaidlaw.com",
+        to: "redacted01@example.com",
         subject: "{{vars.lead_name}} QT HL CC DAVE",
         body: "HomeLight referral claimed by {{vars.claimed_agent}}. QT attached.",
         attachScreenshot: true,
@@ -216,7 +216,7 @@ function liveShape(): Definition {
               {
                 id: "bp_email_amy",
                 type: "send_email",
-                to: "amy@amylaidlaw.com",
+                to: "redacted01@example.com",
                 subject: "BAD PHONE NUMBER, {{vars.lead_name}}",
                 body: "{{vars.claimed_agent}} reported a bad number."
               }

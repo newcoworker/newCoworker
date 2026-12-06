@@ -24,7 +24,7 @@ import {
 describe("smsDestinationCountry", () => {
   it("resolves by longest prefix", () => {
     expect(smsDestinationCountry("+16025550100")).toBe("US");
-    expect(smsDestinationCountry("+15145188192")).toBe("US");
+    expect(smsDestinationCountry("+15145550118")).toBe("US");
     // Caribbean +1 territories override the NANP default.
     expect(smsDestinationCountry("+18765550100")).toBe("JM");
     expect(smsDestinationCountry("+18095550100")).toBe("DO");

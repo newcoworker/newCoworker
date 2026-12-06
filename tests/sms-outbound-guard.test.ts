@@ -5,9 +5,11 @@ import {
   applyLeadOptOutFooter,
   bodyHasOptOutInstruction,
   guardLeadOutboundSms,
+  hasUpcomingBookingFromStatus,
   isSmsControlToken,
   leadThreadHasOptOutFooter,
   smsBodyIncompleteReason,
+  smsBodyPhysicalPresenceClaim,
   stripTrailingOptOutFooter
 } from "../supabase/functions/_shared/sms_outbound_guard";
 
@@ -509,7 +511,7 @@ describe("guardLeadOutboundSms", () => {
  *
  * Brittnee Smith's owner alert ("New clinic lead added: Brittnee Smith -
  * Weight Loss Champion", Nov 17 2026) went to the owner's number
- * +12187702372 down the lead-facing send_sms path and came back with
+ * +12185550101 down the lead-facing send_sms path and came back with
  * "Reply STOP to opt out." because it was the first send in that thread.
  * Under the inverted rule that alert skips the footer only because the
  * owner number is positively known (owner tables / owner-facing flag),
@@ -525,7 +527,7 @@ describe("footer scope (inverted rule)", () => {
     // decision is the worker's, pinned in ai-flows-owner-alert-footer.
     const out = await guardLeadOutboundSms(db({}), {
       businessId: "biz-footer-scope",
-      toE164: "+12187702372",
+      toE164: "+12185550101",
       body: "See you tomorrow.",
       skipFooter: false
     });
@@ -540,7 +542,7 @@ describe("guardLeadOutboundSms with skipFooter", () => {
     const throwingDb = { from() { throw new Error("must not read history"); } };
     const out = await guardLeadOutboundSms(throwingDb, {
       businessId: biz,
-      toE164: "+12187702372",
+      toE164: "+12185550101",
       body: "New clinic lead added: Brittnee Smith - Weight Loss Champion",
       skipFooter: true
     });
@@ -553,7 +555,7 @@ describe("guardLeadOutboundSms with skipFooter", () => {
   it("still refuses a cut-off body for a non-lead recipient", async () => {
     const out = await guardLeadOutboundSms(db({}), {
       businessId: biz,
-      toE164: "+12187702372",
+      toE164: "+12185550101",
       body: CAMALOTT_SENT,
       skipFooter: true
     });
@@ -568,5 +570,271 @@ describe("guardLeadOutboundSms with skipFooter", () => {
       skipFooter: false
     });
     expect(out).toEqual({ ok: true, text: `See you tomorrow. ${STOP_SUFFIX}` });
+  });
+});
+
+describe("smsBodyPhysicalPresenceClaim", () => {
+  it.each([
+    // The incident itself: Maryam accepted the Compass Rose proposal and
+    // was told "He is heading over now." for a remote agency, 2026-11-26.
+    "You bet, Maryam. He is heading over now.",
+    "I'm outside now, come to the door.",
+    "I'll stop by tomorrow to drop off the paperwork.",
+    "He's arriving now.",
+    "We are heading over to your place.",
+    "I'll be there at 3pm.",
+    "He is coming to your house.",
+    "I'm on my way!",
+    // The one bare phrase: nothing but a person waits outside.
+    "I'm waiting outside, come to the door.",
+    // Generic person subjects, no name list needed (brief 3, fix 1).
+    "Someone from our team is heading over now.",
+    "Our technician is on the way!",
+    // New claims (brief 3, fix 2).
+    "He'll be right over.",
+    "He will be at your office at 3.",
+    // Will-be-there with a time or place cue (brief 3, fix 3).
+    "We'll be there at 3.",
+    "We'll be there tomorrow at 3.",
+    "We'll be there in 20 minutes.",
+    // "Outside" with an allowed follower (brief 4, fix 3): your, the
+    // door, the house, the building, the gate, the front, now, or end.
+    "I'm outside your house.",
+    "He is outside the front gate.",
+    "I'm outside the building.",
+    "I'm outside.",
+    "He is waiting outside the door.",
+    // "Right now" after outside is a visit claim too (brief 6): "right"
+    // is just an intensifier before "now".
+    "I'm outside right now",
+    "We're outside right now",
+    "I'm outside right now, come to the door.",
+    // "Will be over" / "going to be there" with a time or place cue
+    // (brief 4, fix 4): at, in N minutes, tomorrow, today, there, to
+    // your, shortly, soon.
+    "We're going to be there at 9 tomorrow.",
+    "He will be over there.",
+    "He'll be over soon.",
+    "He'll be over today.",
+    "He'll be over to your place.",
+    "We'll be there shortly."
+  ])("claims a visit: %s", (body) => {
+    expect(smsBodyPhysicalPresenceClaim(body)).toBe("physical_presence_claim");
+  });
+
+  it.each([
+    // A bare first name only counts when the caller supplies it: the
+    // worker passes the owner and team first names (brief 3, fix 1).
+    // James is KYP's owner, so the worker passes "James" for KYP turns.
+    ["James is on his way, he will be there in 20 minutes.", ["James"]],
+    ["James is coming over this afternoon.", ["James"]],
+    ["James will drop by later today.", ["James"]],
+    ["Brian is heading over now.", ["Brian"]],
+    ["Sarah is on her way to you.", ["Sarah"]]
+  ])("claims a visit for a supplied name: %s", (body, personNames) => {
+    expect(smsBodyPhysicalPresenceClaim(body, { personNames })).toBe("physical_presence_claim");
+  });
+
+  it.each([
+    // The compliant move: the owner emails the proposal, nobody travels.
+    "James will email the proposal over to you.",
+    // A negation breaks the subject-anchored match by construction.
+    "James is not heading over, he will email the proposal.",
+    "He's not coming over.",
+    // Virtual: a phone or video call is not in person.
+    "James will be there on the Zoom call at 3pm.",
+    "James will not be there in person, the call is on Zoom.",
+    "I'll be there on the Zoom call at 3.",
+    // Thing subjects never match: a proposal or a market is not a person.
+    "Your proposal is on the way to your inbox.",
+    "The market is heading over $500k.",
+    "The package is on its way to you.",
+    "The email is heading over to your inbox.",
+    // The idiom is not a visit.
+    "We fell head over heels for the new design.",
+    // A negation before the bare phrase breaks it, like the anchored ones.
+    "I'm not waiting outside, James will email the proposal.",
+    "Someone from the team will follow up shortly.",
+    // Will-be-there with no time or place cue is not a visit claim
+    // (brief 3, fix 3).
+    "We'll be there for you whenever you need us.",
+    // "Outside" with a rejected follower (brief 4, fix 3): outside of,
+    // outside our/the (hours, scope, area, budget) is not a visit.
+    "We're outside our hours today, email us instead.",
+    "We're outside our business hours today.",
+    "We're outside the service area.",
+    "That's outside of scope for this visit.",
+    "We're outside our budget for this quarter.",
+    "I'm outside the area, call me when you're ready.",
+    "I'm outside of town this week.",
+    // "Going to be there" with no time or place cue is reassurance, not
+    // a visit (brief 4, fix 4).
+    "We are going to be there for you whenever you need us.",
+    // "Over budget / the quote / $" is a cost statement, not a visit,
+    // even with a time word after it (brief 4, fix 4).
+    "We will be over budget tomorrow.",
+    "We'll be over the quote tomorrow.",
+    "We'll be over $500 tomorrow.",
+    // A bare first name with no supplied name list is not a person
+    // subject: the hardcoded owner name is gone (brief 3, fix 1).
+    "James is coming over this afternoon."
+  ])("makes no claim: %s", (body) => {
+    expect(smsBodyPhysicalPresenceClaim(body)).toBeNull();
+  });
+
+  it("ignores a supplied name that is blank or not a name, and still catches a valid one", () => {
+    expect(
+      smsBodyPhysicalPresenceClaim("Brian is heading over now.", {
+        personNames: ["", "J.", "Brian"]
+      })
+    ).toBe("physical_presence_claim");
+  });
+});
+
+describe("guardLeadOutboundSms with hasUpcomingBooking", () => {
+  const biz = "biz-presence";
+  const claim = "You bet, Maryam. He is heading over now.";
+
+  it("refuses a presence claim when no booking exists", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: claim,
+      hasUpcomingBooking: false
+    });
+    expect(out).toEqual({ ok: false, reason: "physical_presence_claim" });
+  });
+
+  it("refuses a named visit claim when the caller supplies the name", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: "Brian is heading over now.",
+      hasUpcomingBooking: false,
+      personNames: ["Brian"]
+    });
+    expect(out).toEqual({ ok: false, reason: "physical_presence_claim" });
+  });
+
+  it("refuses before the skipFooter early return, like a cut-off body", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: claim,
+      skipFooter: true,
+      hasUpcomingBooking: false
+    });
+    expect(out).toEqual({ ok: false, reason: "physical_presence_claim" });
+  });
+
+  it("lets a claim through when a booking exists (the prompt line judges it)", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: claim,
+      hasUpcomingBooking: true
+    });
+    expect(out).toEqual({ ok: true, text: `${claim} ${STOP_SUFFIX}` });
+  });
+
+  it("fails open when the caller does not know the booking state", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: claim
+    });
+    expect(out).toEqual({ ok: true, text: `${claim} ${STOP_SUFFIX}` });
+  });
+
+  it("a failed booking fetch leaves the guard off (unknown booking state)", async () => {
+    // fetchContactBookingLine returns status "unknown" on its error paths;
+    // the worker maps that to hasUpcomingBooking undefined, so the guard
+    // must not refuse a claim it cannot verify (brief 3, fix 4).
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: claim,
+      hasUpcomingBooking: hasUpcomingBookingFromStatus("unknown")
+    });
+    expect(out).toEqual({ ok: true, text: `${claim} ${STOP_SUFFIX}` });
+  });
+
+  it("fails open when the calendar provider cannot answer (unsupported)", async () => {
+    // A Google / Microsoft / CalDAV tenant's booking lookup never runs
+    // (brief 4, fix 1): the contact-booking-context answers "unsupported",
+    // the worker maps that to hasUpcomingBooking undefined, so the guard
+    // must not refuse a claim it cannot verify. Hand case: a Google
+    // calendar tenant, "Our tech is on the way", is not refused.
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: "Our tech is on the way.",
+      hasUpcomingBooking: hasUpcomingBookingFromStatus("unsupported")
+    });
+    expect(out).toEqual({ ok: true, text: `Our tech is on the way. ${STOP_SUFFIX}` });
+  });
+
+  it("refuses a claim on a successful empty answer (none)", async () => {
+    // A Calendly tenant whose lookup ran and found nothing answers
+    // "none": that IS a known no-booking state (brief 4, fix 1), so the
+    // guard refuses. Hand case: "Our tech is on the way" is refused.
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: "Our tech is on the way.",
+      hasUpcomingBooking: hasUpcomingBookingFromStatus("none")
+    });
+    expect(out).toEqual({ ok: false, reason: "physical_presence_claim" });
+  });
+
+  it("lets a clean body through when no booking exists", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: "James will email the proposal over to you.",
+      hasUpcomingBooking: false
+    });
+    expect(out).toEqual({
+      ok: true,
+      text: `James will email the proposal over to you. ${STOP_SUFFIX}`
+    });
+  });
+
+  it("still refuses a cut-off body before it checks for a presence claim", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+14167260345",
+      body: "He is heading over, I am",
+      hasUpcomingBooking: false
+    });
+    expect(out).toEqual({ ok: false, reason: "dangling_word" });
+  });
+});
+
+describe("hasUpcomingBookingFromStatus", () => {
+  it("maps booked and rescheduled to true", () => {
+    expect(hasUpcomingBookingFromStatus("booked")).toBe(true);
+    expect(hasUpcomingBookingFromStatus("rescheduled")).toBe(true);
+  });
+
+  it("maps a missing or canceled booking to false", () => {
+    expect(hasUpcomingBookingFromStatus(null)).toBe(false);
+    expect(hasUpcomingBookingFromStatus("canceled")).toBe(false);
+  });
+
+  it("maps an unknown booking state to undefined, so the guard fails open", () => {
+    expect(hasUpcomingBookingFromStatus("unknown")).toBeUndefined();
+  });
+
+  it("maps an unsupported provider to undefined, so the guard fails open", () => {
+    // Google / Microsoft / CalDAV: the booking lookup never runs, so
+    // "unsupported" is not a known no-booking state (brief 4, fix 1).
+    expect(hasUpcomingBookingFromStatus("unsupported")).toBeUndefined();
+  });
+
+  it("maps a successful empty answer to false, so the guard refuses", () => {
+    // A supported provider that ran and found nothing answers "none":
+    // that is a known no-booking state (brief 4, fix 1).
+    expect(hasUpcomingBookingFromStatus("none")).toBe(false);
   });
 });

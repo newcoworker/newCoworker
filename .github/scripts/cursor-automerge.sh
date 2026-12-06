@@ -88,14 +88,14 @@ LEGACY_GATE_TEXT="e2e gate: [0-9]+ unresolved review thread"
 BUGBOT_CHECK="${BUGBOT_CHECK:-Cursor Bugbot}"
 LUPE_CHECK="${LUPE_CHECK:-lupe}"
 DEFAULT_BRANCH="${DEFAULT_BRANCH:-main}"
-# The squash commit must be authored by github-actions[bot], not the human
-# PR author, or Vercel's private-repo author check blocks about one in five
-# production deploys. gh pr merge --author-email maps to GraphQL
-# mergePullRequest.authorEmail, and the address must be verified on the
-# merging actor. The workflow merges as github-actions[bot], so this is
-# the official Actions noreply address. If GitHub rejects it, the job
-# fails loudly; it never silently falls back to a human-authored squash.
-MERGE_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+# The squash commit used to be authored by github-actions[bot] via
+# gh pr merge --author-email, so Vercel's private-repo author check
+# would not block production deploys. GitHub rejected that approach:
+# run 46788138168 (Dec 1) failed with "GraphQL: Invalid email address
+# (mergePullRequest)" because the bot noreply address is not a verified
+# email of the merging actor. The merge call below passes no author
+# email, so the squash is authored by the merging actor. The Vercel
+# author check needs a different fix, tracked separately.
 # Budgets for the post-merge waits (seconds). Tests set 0 for a single read.
 MAIN_SHA_WAIT_SECONDS="${MAIN_SHA_WAIT_SECONDS:-60}"
 CI_RUN_WAIT_SECONDS="${CI_RUN_WAIT_SECONDS:-60}"
@@ -172,10 +172,9 @@ poll_async_merge() {
 # Squash, direct, and only this PR's current head.
 # Residual: the merge-async endpoint has no author parameter, and the
 # GraphQL mergePullRequest authorEmail cannot be used here because the
-# synchronous GraphQL merge is exactly what rejects a stacked PR. So a
-# merge that goes through this async path may still be human-authored;
-# the common `gh pr merge` path above is the one that sets the bot author,
-# and that is how almost all Cloud Agent merges land.
+# synchronous GraphQL merge is exactly what rejects a stacked PR. The
+# bot-author approach was rejected by GitHub anyway (run 46788138168),
+# so no merge path passes an author email now.
 stack_merge() {
   local pr="$1"
   local meta sha base body uuid status
@@ -246,7 +245,7 @@ merge_with_retry() {
   MERGE_DONE_BY_US=0
 
   while [ "$attempt" -le "$max" ]; do
-    if out=$(gh pr merge "$pr" --repo "$REPO" --squash --delete-branch --author-email "$MERGE_AUTHOR_EMAIL" 2>&1); then
+    if out=$(gh pr merge "$pr" --repo "$REPO" --squash --delete-branch 2>&1); then
       echo "Merged PR #$pr (attempt $attempt/$max)."
       MERGE_DONE_BY_US=1
       return 0
@@ -258,10 +257,6 @@ merge_with_retry() {
       *"part of a stack"*|*"asynchronous merge REST API"*)
         stack_merge "$pr"
         return $?
-        ;;
-      *"authorEmail"*|*"author email"*|*"verified email"*)
-        echo "GitHub rejected the bot author email $MERGE_AUTHOR_EMAIL for PR #$pr; refusing to fall back to a human-authored squash."
-        return 1
         ;;
     esac
 

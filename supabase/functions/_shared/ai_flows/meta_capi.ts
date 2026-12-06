@@ -50,16 +50,19 @@ export async function recordStageChangeForMeta(
     // yet discovered): readiness is the DRAIN's per-tick check, so a stage
     // move during a pause still uploads once the connection returns inside
     // the 7-day window. Businesses with no connection at all stay row-free.
-    const { data: connection, error: connErr } = await supabase
+    const { data: connections, error: connErr } = await supabase
       .from("meta_connections")
       .select("id")
       .eq("business_id", businessId)
-      .maybeSingle();
+      // First row only (oldest), never maybeSingle: a business with several
+      // connection rows must still record its stage changes.
+      .limit(1);
     if (connErr) {
       console.error("meta_capi: connection lookup", connErr);
       return false;
     }
-    if (!connection) return false;
+    if (!connections || connections.length === 0) return false;
+    const connectionId = connections[0].id;
 
     // Stage tags only: a "VIP" tag is not a funnel transition. Stage names
     // match tags case-insensitively everywhere; compare in JS rather than

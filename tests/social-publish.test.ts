@@ -90,6 +90,7 @@ const containerStatus = vi.fn();
 const mediaPermalink = vi.fn();
 const mediaState = vi.fn();
 const loadConnection = vi.fn();
+const loadConnectionById = vi.fn();
 const sleep = vi.fn(async () => {});
 
 const PERMALINK = "https://www.instagram.com/p/TEST123/";
@@ -114,6 +115,7 @@ function post(overrides: Partial<SocialPostRow> = {}): SocialPostRow {
     ig_permalink: null,
     fb_post_id: null,
     blog_slug: null,
+    meta_connection_id: null,
     removed_at: null,
     removed_check_at: null,
     error_detail: null,
@@ -135,6 +137,7 @@ function connection(overrides: Partial<MetaConnectionRow> = {}): MetaConnectionR
     token_invalid_at: null,
     instagram_account_id: "ig-1",
     instagram_username: "trulyinsurance",
+    label: null,
     dataset_id: null,
     capi_enabled: true,
     dm_auto_reply_enabled: true,
@@ -160,6 +163,7 @@ function deps() {
     mediaPermalink,
     mediaState,
     loadConnection,
+    loadConnectionById,
     publishFacebookPhoto: vi.fn(async () => ({ photoId: "ph-1", postId: "page-1_post-1" })),
     pageTokenGrants: vi.fn(async (_token: string, _permission: string) => true as boolean | null),
     loadBlogSettings: vi.fn(async () => ({ facebook_page_publish_enabled: false })),
@@ -182,6 +186,7 @@ beforeEach(() => {
   patch.mockResolvedValue(undefined);
   transition.mockResolvedValue(true);
   loadConnection.mockResolvedValue(connection());
+  loadConnectionById.mockResolvedValue(null);
   createContainer.mockResolvedValue("container-1");
   containerStatus.mockResolvedValue("FINISHED");
   publishMedia.mockResolvedValue("media-9");
@@ -958,7 +963,7 @@ describe("processSocialPostSweep: a dead Meta token during publish", () => {
     expect(vi.mocked(reportMetaCallFailure)).toHaveBeenCalledWith(
       BIZ,
       expect.any(MetaApiError),
-      { surface: "instagram_publish" }
+      { surface: "instagram_publish", connectionId: "mc-1" }
     );
   });
 });
@@ -1458,7 +1463,7 @@ describe("processSocialPostSweep: Facebook Page photos", () => {
     expect(reportMetaCallFailure).toHaveBeenCalledWith(
       BIZ,
       expect.any(MetaApiError),
-      { surface: "facebook_publish" }
+      { surface: "facebook_publish", connectionId: "mc-1" }
     );
     expect(createContainer).not.toHaveBeenCalled();
   });
@@ -1770,5 +1775,111 @@ describe("processSocialPostSweep: business scoping", () => {
       db,
       BIZ
     );
+  });
+});
+
+describe("processSocialPostSweep: Post to picker (PR 6)", () => {
+  const pickedConnection = () =>
+    connection({
+      id: "mc-2",
+      page_id: "page-B",
+      page_name: "Second Page",
+      instagram_account_id: "ig-B",
+      instagram_username: "secondpage",
+      pageToken: "page-tok-B"
+    });
+
+  it("publishes an Instagram post through its picked Page, not the first connection", async () => {
+    listDue.mockResolvedValue([post({ meta_connection_id: "mc-2" })]);
+    loadConnectionById.mockResolvedValue(pickedConnection());
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ promoted: 1, published: 1, failed: 0 });
+    expect(loadConnectionById).toHaveBeenCalledWith("mc-2", db);
+    expect(loadConnection).not.toHaveBeenCalled();
+    expect(createContainer).toHaveBeenCalledWith(
+      "ig-B",
+      "page-tok-B",
+      expect.anything(),
+      "Spring special!"
+    );
+    expect(publishMedia).toHaveBeenCalledWith("ig-B", "page-tok-B", "container-1");
+  });
+
+  it("falls back to the first connection when the picked row is gone", async () => {
+    listDue.mockResolvedValue([post({ meta_connection_id: "mc-2" })]);
+    loadConnectionById.mockResolvedValue(null);
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ promoted: 1, published: 1, failed: 0 });
+    expect(loadConnection).toHaveBeenCalledWith(BIZ, db);
+    expect(createContainer).toHaveBeenCalledWith(
+      "ig-1",
+      "page-tok",
+      expect.anything(),
+      "Spring special!"
+    );
+  });
+
+  it("fails with reconnect guidance when the picked Page is paused, never posting elsewhere", async () => {
+    listDue.mockResolvedValue([post({ meta_connection_id: "mc-2" })]);
+    loadConnectionById.mockResolvedValue({
+      ...pickedConnection(),
+      is_active: false
+    });
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ promoted: 1, published: 0, failed: 1 });
+    expect(createContainer).not.toHaveBeenCalled();
+    expect(publishMedia).not.toHaveBeenCalled();
+    expect(result.errors[0]?.message).toContain("reconnect on the Integrations page");
+  });
+
+  it("publishes a Facebook post through its picked Page", async () => {
+    vi.mocked(getBusiness).mockResolvedValue({
+      id: BIZ,
+      name: "Test Co",
+      tier: "standard",
+      facebook_publish_enabled: true,
+      instagram_publish_enabled: true
+    } as never);
+    listDue.mockResolvedValue([
+      post({ platform: "facebook", meta_connection_id: "mc-2" })
+    ]);
+    loadConnectionById.mockResolvedValue(pickedConnection());
+    const sweep = deps();
+    sweep.loadBlogSettings = vi.fn(async () => ({ facebook_page_publish_enabled: true }));
+    const result = await processSocialPostSweep(sweep);
+    expect(result).toMatchObject({ promoted: 1, published: 1, failed: 0 });
+    expect(sweep.publishFacebookPhoto).toHaveBeenCalledWith(
+      "page-B",
+      "page-tok-B",
+      expect.anything(),
+      "Spring special!"
+    );
+  });
+
+  it("leaves the post scheduled with guidance when the picked Page connection cannot be read", async () => {
+    listDue.mockResolvedValue([post({ meta_connection_id: "mc-2" })]);
+    loadConnectionById.mockRejectedValue(new Error("connection read down"));
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ promoted: 0, published: 0, failed: 0 });
+    expect(createContainer).not.toHaveBeenCalled();
+    expect(publishMedia).not.toHaveBeenCalled();
+    expect(result.errors[0]?.message).toContain("Could not read the picked Page connection");
+  });
+
+  it("re-checks a published post with its picked Page token", async () => {
+    listRecheck.mockResolvedValue([
+      post({
+        id: "p-9",
+        status: "published",
+        ig_media_id: "media-9",
+        published_at: "2026-07-17T12:00:00Z",
+        meta_connection_id: "mc-2"
+      })
+    ]);
+    loadConnectionById.mockResolvedValue(pickedConnection());
+    const result = await processSocialPostSweep(deps());
+    expect(result).toMatchObject({ removed: 0 });
+    expect(mediaState).toHaveBeenCalledWith("media-9", "page-tok-B");
+    expect(loadConnection).not.toHaveBeenCalled();
   });
 });

@@ -13,14 +13,14 @@
  * Usage:
  *   tsx debug/smoke-owner-email.ts [toEmail] [businessId] [connectionId]
  *
- * Defaults: the operator's inbox, Amy's business, Amy's amy@amylaidlaw.com
+ * Defaults: the operator's inbox, Amy's business, Amy's redacted01@example.com
  * Microsoft connection.
  */
 import { loadEnv } from "./_shared.ts";
 
 loadEnv();
 
-const TO = process.argv[2] ?? "brianlane2@gmail.com";
+const TO = process.argv[2] ?? "redacted06@example.com";
 const BUSINESS_ID = process.argv[3] ?? "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 const CONNECTION_ID = process.argv[4] ?? "9ddd5344-14f2-46df-a89d-dddc2d50e944";
 

@@ -26,6 +26,7 @@ import {
   listUpcomingBookingsPage,
   rotateBookingPageToken,
   upsertBookingPage,
+  updateBookingPageById,
   createBrandBookingPage
 } from "@/lib/booking-page/db";
 import {
@@ -65,7 +66,21 @@ const patchSchema = z.object({
   employeeId: z.string().uuid().nullable().optional(),
   notifyAssignee: z.boolean().optional(),
   intakeQuestions: z.array(z.unknown()).max(20).optional(),
-  brandName: z.string().max(80).nullable().optional()
+  brandName: z.string().max(80).nullable().optional(),
+  logoUrl: z.string().max(500).nullable().optional(),
+  hidePoweredBy: z.boolean().optional(),
+  brandPrimaryColor: z.string().max(7).nullable().optional(),
+  brandTextColor: z.string().max(7).nullable().optional(),
+  brandBackgroundColor: z.string().max(7).nullable().optional(),
+  senderDisplayName: z.string().max(120).nullable().optional(),
+  replyToEmail: z.string().max(254).nullable().optional(),
+  confirmationText: z.string().max(2000).nullable().optional(),
+  reminderText: z.string().max(2000).nullable().optional(),
+  logoUrlLight: z.string().max(500).nullable().optional(),
+  logoUrlWide: z.string().max(500).nullable().optional(),
+  logoUrlWideLight: z.string().max(500).nullable().optional(),
+  /** When set, the patch targets that page (the second brand page), not the primary. */
+  pageId: z.string().uuid().optional()
 });
 
 const actionSchema = z.discriminatedUnion("action", [
@@ -222,8 +237,14 @@ export async function PATCH(request: Request) {
       return errorResponse("CONFLICT", "Too many requests, please wait a moment.", 429);
     }
 
-    const patch = patchSchema.parse(await request.json());
-    const page = await upsertBookingPage(businessId, patch);
+    const { pageId, ...patch } = patchSchema.parse(await request.json());
+    // A pageId routes the patch to that page (the second brand page). The
+    // db layer re-checks the logo shape and the resulting-state rules, and
+    // reads a foreign page as not found, so a bad pageId never touches the
+    // primary.
+    const page = pageId
+      ? await updateBookingPageById(businessId, pageId, patch)
+      : await upsertBookingPage(businessId, patch);
     return successResponse({ page });
   } catch (error) {
     if (error instanceof BookingPageValidationError) {

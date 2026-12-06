@@ -121,12 +121,12 @@ describe("applyGoalEvent", () => {
     // number slots, so a booking never reached their run and the `converted`
     // jump never fired. They kept getting follow-ups after booking.
     const { db, calls } = makeDb([{ data: [], error: null }]);
-    await applyGoalEvent(db, BIZ, "email:valm0417@gmail.com", { kind: "appointment_booked" });
+    await applyGoalEvent(db, BIZ, "email:redacted20@example.com", { kind: "appointment_booked" });
     const filter = String(calls.find((c) => c.name === "or")?.args[0] ?? "");
     // trigger.from carries the KEY on a contact-event run (set by the engine,
     // not by an authored var name), so it is the reliable half.
-    expect(filter).toContain("context->trigger->>from.eq.email:valm0417@gmail.com");
-    expect(filter).toContain("context->vars->>lead_email.ilike.valm0417@gmail.com");
+    expect(filter).toContain("context->trigger->>from.eq.email:redacted20@example.com");
+    expect(filter).toContain("context->vars->>lead_email.ilike.redacted20@example.com");
     // The phone slots are meaningless for this lead and are not searched.
     expect(filter).not.toContain("lead_phone");
     expect(filter).not.toContain("waiting_call");
@@ -138,10 +138,10 @@ describe("applyGoalEvent", () => {
     // match would silently never fire, which is the same casing trap that bit
     // the staff guard and the duplicate-lead guard.
     const { db, calls } = makeDb([{ data: [], error: null }]);
-    await applyGoalEvent(db, BIZ, "Valm0417@Gmail.com", { kind: "appointment_booked" });
+    await applyGoalEvent(db, BIZ, "Redacted20@Example.com", { kind: "appointment_booked" });
     const filter = String(calls.find((c) => c.name === "or")?.args[0] ?? "");
-    expect(filter).toContain("context->trigger->>from.eq.email:valm0417@gmail.com");
-    expect(filter).toContain("context->vars->>lead_email.ilike.valm0417@gmail.com");
+    expect(filter).toContain("context->trigger->>from.eq.email:redacted20@example.com");
+    expect(filter).toContain("context->vars->>lead_email.ilike.redacted20@example.com");
   });
 
   it("escapes the LIKE wildcards in an address so it cannot match a different person", async () => {

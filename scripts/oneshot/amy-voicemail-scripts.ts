@@ -53,7 +53,7 @@ import { recordOneshotApplied } from "./_ledger";
 const DEFAULT_BUSINESS_ID = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 
 /** Amy's own line, the number every message asks them to call. */
-const CALLBACK = "602-695-1142";
+const CALLBACK = "602-555-0122";
 
 /**
  * Clever's seller ladder: first contact, a couple of hours later, then next

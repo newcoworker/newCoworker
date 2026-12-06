@@ -37,7 +37,7 @@ describe("inbound email keeps the identity a reply needs", () => {
     // client on a long thread needs them to nest the reply correctly.
     const scope = emailTriggerScope({
       id: "m1",
-      fromEmail: "james@kypads.com",
+      fromEmail: "redacted11@example.com",
       subject: "Introductions",
       bodyText: "Brian, King - connecting you two.",
       threadId: "199abc4d5e6f7890",
@@ -113,7 +113,7 @@ describe("a flow can send a reply, not just a new conversation", () => {
     const planned = planStep(step, {
       vars: {},
       trigger: {
-        from: "james@kypads.com",
+        from: "redacted11@example.com",
         subject: "Introductions",
         email_log_id: "8f3a5c21-0000-4000-8000-000000000001"
       }
