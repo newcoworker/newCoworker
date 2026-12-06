@@ -103,7 +103,8 @@ async function seedBrandedBusiness(name: string): Promise<string> {
     business_id: biz,
     rowboat_project_id: "itest-project",
     identity_md: IDENTITY_MD,
-    soul_md: SOUL_MD
+    soul_md: SOUL_MD,
+    memory_md: ""
   });
   if (vaultErr) throw new Error(vaultErr.message);
   return biz;

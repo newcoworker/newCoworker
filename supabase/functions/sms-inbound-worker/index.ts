@@ -907,7 +907,7 @@ type JobRow = {
 type ThreadRow = {
   rowboat_conversation_id: string;
   rowboat_state: unknown | null;
-  /** Resolved brand key for this thread (migration 20261205165553). Null = primary brand only. */
+  /** Resolved brand key for this thread (migration 20261206204942). Null = primary brand only. */
   brand: string | null;
 };
 

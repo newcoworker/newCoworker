@@ -60,7 +60,7 @@ export type WebchatSessionRow = {
   rowboat_conversation_id: string | null;
   rowboat_state: unknown | null;
   /**
-   * Resolved brand key for this session (migration 20261205165553).
+   * Resolved brand key for this session (migration 20261206204942).
    * Null = primary brand only. Written by the webchat engine after
    * resolving; read back on later turns so the attribution stays
    * consistent. Optional on the type for rows read before the column
