@@ -208,6 +208,38 @@ function calendlyTileStatus(
   };
 }
 
+/** Meta tile status over EVERY connection (PR 6), mirroring calendlyTileStatus. */
+function metaTileStatus(
+  connections: IntegrationsContext["metaConnections"]
+): IntegrationStatus {
+  const disconnected: IntegrationStatus = { state: "disconnected", label: "Not connected" };
+  if (connections.length === 0) return disconnected;
+  if (connections.some((c) => c.needs_reconnect || c.needs_reauth)) {
+    return { state: "attention", label: "Needs reconnect" };
+  }
+  // Healthy means the Page is live AND not paused by the owner. A row
+  // with status "active" but is_active false is a soft pause, not a
+  // healthy Page; a row with no is_active field (an old fixture) stays
+  // on, matching the missing-column convention elsewhere. One healthy
+  // Page keeps the tile Connected even while another Page is still
+  // mid-OAuth; the pending Pages are named in the label instead of
+  // demoting the tile.
+  const healthy = connections.filter(
+    (c) => c.status === "active" && c.is_active !== false
+  );
+  if (healthy.length === 0) {
+    return { state: "attention", label: "Almost there" };
+  }
+  const label =
+    healthy.length === 1 ? "Connected" : `${healthy.length} Pages connected`;
+  const pending = connections.filter((c) => c.status === "pending").length;
+  if (pending === 0) return { state: "connected", label };
+  return {
+    state: "connected",
+    label: `${label} · ${pending} Page${pending === 1 ? "" : "s"} pending`
+  };
+}
+
 function tileNeedsReconnect(row: { needs_reauth?: boolean } | null | undefined): boolean {
   return row?.needs_reauth === true;
 }
@@ -228,13 +260,7 @@ export function computeIntegrationStatuses(
   const connected: IntegrationStatus = { state: "connected", label: "Connected" };
   const disconnected: IntegrationStatus = { state: "disconnected", label: "Not connected" };
 
-  const metaStatus: IntegrationStatus = !ctx.metaConnection
-    ? disconnected
-    : ctx.metaConnection.needs_reconnect || ctx.metaConnection.needs_reauth
-      ? { state: "attention", label: "Needs reconnect" }
-      : ctx.metaConnection.status === "active"
-        ? connected
-        : { state: "attention", label: "Almost there" };
+  const metaStatus: IntegrationStatus = metaTileStatus(ctx.metaConnections);
 
   const zoomStatus: IntegrationStatus = !ctx.zoomConnection
     ? disconnected

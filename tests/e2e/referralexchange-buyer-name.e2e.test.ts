@@ -32,10 +32,10 @@ const REFERRAL_PAGE =
   "Alternate name: Sandy P Acluche\n" +
   "Price: ~$410,000\n" +
   "Location: Scottsdale, AZ\n" +
-  "Phone: +1 (954) 646-9759\n" +
-  "Email: sandyac@comcast.net\n" +
+  "Phone: +1 (954) 555-0100\n" +
+  "Email: redacted18@example.com\n" +
   "Assigned agent: Amy Laidlaw\n" +
-  "Agent email: amy@amylaidlaw.com";
+  "Agent email: redacted01@example.com";
 
 /** The flow's field: what step 1 browse_extract asks for. */
 const LEAD_NAME_FIELD = {
