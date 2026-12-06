@@ -17,7 +17,7 @@ import { notFound } from "next/navigation";
 import { getTranslations } from "next-intl/server";
 import { parseBookingPageRef } from "@/lib/booking-page/keys";
 import { getBookingPageContext } from "@/lib/booking-page/service";
-import { bookingPageMeta, brandSurfaceStyle } from "@/lib/booking-page/branding";
+import { bookingPageBrandMeta, bookingPageMeta, brandSurfaceStyle } from "@/lib/booking-page/branding";
 import { visibleMeetingTypes } from "@/lib/booking-page/meeting-types";
 import { BookingSurface, BookingUnavailable } from "@/components/booking/BookingSurface";
 
@@ -34,6 +34,34 @@ export async function generateMetadata({
     ? await getBookingPageContext(token)
     : null;
   if (!resolved?.ok) return { title: t("metaTitle"), robots: { index: false } };
+  // A branded page carries its own brand in the metadata: an absolute
+  // title (the root layout template must not append New Coworker), the
+  // brand as the site and app name, and the page logo as the social
+  // image. The site-wide JSON-LD stays as it is: the root layout emits
+  // the Organization block for every page, not per route.
+  const brand = bookingPageBrandMeta(resolved.context.page);
+  if (brand) {
+    return {
+      title: { absolute: brand.title },
+      description: brand.description,
+      applicationName: brand.brandName,
+      appleWebApp: { title: brand.brandName },
+      openGraph: {
+        title: brand.title,
+        description: brand.description,
+        siteName: brand.brandName,
+        ...(brand.imageUrl
+          ? { images: [{ url: brand.imageUrl, alt: brand.brandName }] }
+          : {})
+      },
+      twitter: {
+        title: brand.title,
+        description: brand.description,
+        ...(brand.imageUrl ? { images: [brand.imageUrl] } : {})
+      },
+      robots: { index: false }
+    };
+  }
   const meta = bookingPageMeta(resolved.context.displayName);
   return { title: meta.title, description: meta.description, robots: { index: false } };
 }

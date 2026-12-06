@@ -151,6 +151,38 @@ export function bookingPageMeta(
   };
 }
 
+/** Branded document metadata for a public booking page. */
+export type BookingPageBrandMeta = {
+  brandName: string;
+  title: string;
+  description: string;
+  imageUrl: string | null;
+};
+
+/**
+ * Branded document metadata for a public booking page, or null when the
+ * page has no brand_name set. The title is absolute (the root layout
+ * template must not append New Coworker): "<meeting name> | <brand>" on a
+ * meeting page, "Book a call | <brand>" on the menu. Description is the
+ * page's own when set, else the usual "Book ... with ..." line. The
+ * social image is logo_url_wide, else logo_url, else null (the caller
+ * keeps the site default when null). A blank brand reads as unset, like
+ * bookingPageDisplayName.
+ */
+export function bookingPageBrandMeta(
+  page: Pick<BookingPageRow, "brand_name" | "logo_url" | "logo_url_wide" | "description">,
+  meetingName?: string | null
+): BookingPageBrandMeta | null {
+  const brandName = page.brand_name?.trim();
+  if (!brandName) return null;
+  const meeting = meetingName?.trim();
+  const title = meeting ? `${meeting} | ${brandName}` : `Book a call | ${brandName}`;
+  const what = meeting ?? "a call";
+  const description = page.description?.trim() || `Book ${what} with ${brandName}`;
+  const imageUrl = page.logo_url_wide?.trim() || page.logo_url?.trim() || null;
+  return { brandName, title, description, imageUrl };
+}
+
 /** The placeholders owner-written copy may use. Module-private: the only
 callers are the validators in this file, so exporting it would trip the
 dead-export ratchet (an export whose only caller is a test). */
