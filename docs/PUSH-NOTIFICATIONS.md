@@ -68,6 +68,16 @@ Treating it like a 410 would wipe every subscription we hold in one dispatch.
 Only 404 and 410 revoke; they are the authoritative "this subscription is
 gone" signals.
 
+**web-push 4 has no default export.** `src/lib/push/send.ts` imports the named
+`sendNotification` and `WebPushError` bindings. A default import typechecks
+under `esModuleInterop` and disappears behind the Vitest mock, then fails the
+Turbopack production build with "Export default doesn't exist". VAPID material
+is passed on each `sendNotification` call as `options.vapidDetails`, which is
+the path the library's own CLI uses. `setVapidDetails` is exported unbound and
+writes process-global key material. The package ships no `.d.ts`.
+`@types/web-push` is still 3.6.x and already declares those named functions, so
+it stays.
+
 **Every `push` event must end in a `showNotification`.** Chrome enforces the
 `userVisibleOnly` contract the subscription was granted under, and repeated
 violations revoke the permission.
