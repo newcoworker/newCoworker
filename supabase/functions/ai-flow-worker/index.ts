@@ -12805,8 +12805,18 @@ function bookingLinkLeadPhone(scope: Scope): string {
 }
 
 function bookingLinkLeadName(scope: Scope): string {
+  const raw = bookingLinkLeadNameRaw(scope);
+  return raw ? raw : "This lead";
+}
+
+/**
+ * Raw lead name, "" when absent: the lead-facing nudge greeting. The
+ * "This lead" fallback in bookingLinkLeadName is owner-facing only;
+ * passing it to the nudge would greet a nameless lead as "Hi This,".
+ */
+function bookingLinkLeadNameRaw(scope: Scope): string {
   const raw = scope.vars?.lead_name;
-  return typeof raw === "string" && raw.trim() ? raw.trim() : "This lead";
+  return typeof raw === "string" ? raw.trim() : "";
 }
 
 function bookingLinkClickZone(scope: Scope): string {
@@ -12967,7 +12977,10 @@ async function maybeRerouteInactiveForBookingClick(
     const nudgeOutcome = await sendSmsStep(supabase, run, index, scope, {
       kind: "send_sms",
       to: phone,
-      body: bookingClickNudgeText(leadName, recent.originalUrl),
+      // The nudge is lead-facing, so it gets the raw name (empty when
+      // absent, which bookingClickNudgeText greets as "Hi there,"); the
+      // "This lead" fallback stays with the owner alert above.
+      body: bookingClickNudgeText(bookingLinkLeadNameRaw(scope), recent.originalUrl),
       ...(quiet ? { quiet } : {})
     });
     if (nudgeOutcome.kind === "defer") return nudgeOutcome;

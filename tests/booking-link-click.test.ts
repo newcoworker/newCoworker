@@ -716,6 +716,21 @@ describe("worker wiring pins", () => {
     expect(fn).toContain("action.e164");
   });
 
+  it("the lead nudge gets the raw lead name, not the \"This lead\" fallback", () => {
+    // bookingLinkLeadName falls back to the owner-facing "This lead";
+    // that value must only feed the owner alert. The lead-facing nudge
+    // gets the raw lead_name (empty when absent) so a nameless lead
+    // hears "Hi there," instead of "Hi This,".
+    const start = worker.indexOf("function maybeRerouteInactiveForBookingClick");
+    expect(start).toBeGreaterThan(-1);
+    const end = worker.indexOf("async function notifyOwnerStep", start);
+    const fn = worker.slice(start, end);
+    expect(fn).toContain("bookingClickNudgeText(bookingLinkLeadNameRaw(scope), recent.originalUrl)");
+    expect(fn).not.toContain("bookingClickNudgeText(leadName,");
+    // The owner alert keeps the fallback.
+    expect(fn).toContain("bookingClickRerouteAlert(leadName, recent, zone, clicks)");
+  });
+
   it("the cold owner alert path reads the rerouted flag before rerouting", () => {
     // A flow that tags Inactive before the cold alert already sent the
     // calendar alert from the update_contact path; the notify_owner path
