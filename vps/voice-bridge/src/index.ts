@@ -941,6 +941,12 @@ async function sendIntakeLeadSms(params: {
   /** Flow-run vars. The summary prints lead type and address from these. */
   runVars?: Record<string, unknown>;
   /**
+   * A live transfer on this call failed while the caller was live
+   * (`transfer_failed` stamp on the session). The composer adds the
+   * callback block for it, but only when the caller actually spoke.
+   */
+  transferFailed?: boolean;
+  /**
    * AI-first claim callback: the caller was the partner's claim line, not
    * the lead. Renders the claim-call summary instead of the live-transfer
    * alert. Inbound only; ignored on outbound calls.
@@ -1042,6 +1048,20 @@ async function sendIntakeLeadSms(params: {
       console.warn("voice-bridge: intake transcript read failed (non-fatal)", err);
     }
 
+    // A failed live transfer: the callback number resolves from the
+    // number the model captured on the call, falling back to the number
+    // the platform dialed (outbound only: the dialed number IS the lead).
+    // On an inbound transfer the ANI is the partner's line, never the
+    // seller, so it must never present as the seller's callback: pass "".
+    // The business's own numbers (the SMS sender and the forward-to
+    // number) can never be a callback number.
+    const transferCallerIdE164 =
+      params.callDirection === "outbound" ? (params.leadE164 ?? "") : "";
+    const transferBusinessNumbers = [
+      settings.smsFromE164,
+      ...(settings.forwardToE164 ? [settings.forwardToE164] : [])
+    ];
+
     const text = composeIntakeLeadSms({
       businessName,
       lead,
@@ -1057,6 +1077,9 @@ async function sendIntakeLeadSms(params: {
       noAnswerSummaryNote: params.noAnswerSummaryNote,
       callerTurns,
       callDurationSec,
+      transferFailed: params.transferFailed,
+      transferCallerIdE164,
+      transferBusinessNumbers,
       runVars: params.runVars,
       claimCall: params.claimCall
     });
@@ -3280,7 +3303,8 @@ function main(): void {
             machineDetected: false,
             voicemailSpoken: false,
             voicemailBeingLeft: false,
-            voicemailCutShort: false
+            voicemailCutShort: false,
+            transferFailed: false
           };
           let liveLink: FlowRunLink | null = null;
           if (intake) {
@@ -3393,6 +3417,7 @@ function main(): void {
                   lead: geminiGetLead(),
                   starFrame: intakeStarFrame,
                   callDirection,
+                  transferFailed: alertCtx.transferFailed,
                   leadE164: outboundLeadE164,
                   known,
                   // Prefer the live note (voice_brief may have rewritten it

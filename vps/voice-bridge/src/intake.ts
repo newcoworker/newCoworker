@@ -1,7 +1,8 @@
 /**
  * Pure helpers for the HomeLight AI-takeover intake call. Kept dependency-free
- * (only ./datetime-line) so the root Vitest suite can import and test them
- * without pulling the @google/genai-coupled bridge module.
+ * (only ./datetime-line, ./transfer-live-lead, and the small local helpers
+ * below) so the root Vitest suite can import and test them without pulling
+ * the @google/genai-coupled bridge module.
  */
 import { currentDateTimeLine } from "./datetime-line.js";
 import {
@@ -23,6 +24,11 @@ import {
   type VoiceCustomerLanguage
 } from "./customer-language-line.js";
 import { smsSegmentCount } from "./sms-text-units.js";
+import {
+  looksMachineGenerated,
+  looksMachineOrScreenerGenerated
+} from "./machine-phrases.js";
+import { resolveCallbackNumber } from "./transfer-live-lead.js";
 import { extractSpokenNumbers } from "./spoken-number-guard.js";
 import {
   applyLeadFacingSourceNames,
@@ -734,6 +740,7 @@ const STAR_FRAME_CHARS = (STAR_ROW.length + 1) * 2;
 const INTAKE_FIELD_LABELS: Record<string, string> = {
   name: "Name",
   phone: "Callback",
+  callback_phone: "Callback",
   address: "Address",
   timeframe: "Timeframe",
   notes: "Notes"
@@ -853,6 +860,13 @@ export interface IntakeAlertContext {
    * verdict, not a race: see voicemailMessageBeingLeft.
    */
   voicemailCutShort: boolean;
+  /**
+   * The live transfer on this call failed while the caller was live
+   * (`transfer_failed` stamp, set by onTransferFailedLive). The owner
+   * summary adds the callback block for it, but only when the caller
+   * actually spoke (see composeIntakeLeadSms).
+   */
+  transferFailed: boolean;
 }
 
 /**
@@ -921,7 +935,8 @@ export function extractIntakeAlertContext(ctx: unknown): IntakeAlertContext {
     machineDetected: c.machine_detected === true,
     voicemailSpoken: spoken,
     voicemailBeingLeft: !spoken && c.voicemail_claimed === true,
-    voicemailCutShort: c.voicemail_cut_short === true
+    voicemailCutShort: c.voicemail_cut_short === true,
+    transferFailed: c.transfer_failed === true
   };
 }
 
@@ -1018,7 +1033,7 @@ export function resolveOwnerSummaryClaimCall(input: {
  * street name, then city, state, and ZIP. The full tail is required so a
  * price, a phone number, or a bare city can never read as a street. The
  * street name must close with a street-type word (St, Ave, Rd, ...), so a
- * phone number ("602 555 1234") or listing stats ("3 bed 2 bath",
+ * phone number ("602 555 0121") or listing stats ("3 bed 2 bath",
  * "1,800 sqft") can never match. Spanish street names open with the type
  * word instead ("4821 E Calle Ventura"), so those count too. Via is also
  * an English word ("2 via Zillow"), so it only counts capitalized; the
@@ -1027,9 +1042,9 @@ export function resolveOwnerSummaryClaimCall(input: {
  * for Via while the suffix branch stays case-insensitive. Phone-number
  * runs are replaced with a space before matching, so no digit group in
  * a phone number can read as the house number, whatever separators the
- * number uses ("602 555 1234", "602-555-1234", "+1 (602) 555-1234").
+ * number uses ("602 555 0121", "602-555-0121", "+1 (602) 555-0121").
  * The street name still cannot span a digit-group boundary, so "Call
- * 602 555 1234 about 123 Main St, Phoenix, AZ 85004" still reads the
+ * 602 555 0121 about 123 Main St, Phoenix, AZ 85004" still reads the
  * street. The house number is the last digit group before the street
  * name, so a lot or unit number ahead of it ("Lot 123 4567 E Calle
  * Ventura", "Unit 205 1234 Main St") never reads as the house number.
@@ -1126,7 +1141,8 @@ function replaceCoarseAddressLine(body: string, street: string): string {
  */
 function renderedCapturedFieldLines(
   lead: CapturedLead,
-  runVars?: Record<string, unknown>
+  runVars?: Record<string, unknown>,
+  exclude?: ReadonlySet<string>
 ): string[] {
   const isAddressKey = (key: string): boolean => key.toLowerCase().includes("address");
   // The address on file, when the run actually has a street. A coarse run
@@ -1147,6 +1163,7 @@ function renderedCapturedFieldLines(
   const rendered = new Set<string>();
   const out: string[] = [];
   for (const key of Object.keys(INTAKE_FIELD_LABELS)) {
+    if (exclude?.has(key)) continue;
     const v = lead[key];
     if (typeof v === "string" && v.trim()) {
       if (isAddressKey(key) && isPlaceholderAddress(v)) {
@@ -1164,6 +1181,7 @@ function renderedCapturedFieldLines(
     }
   }
   for (const [key, v] of Object.entries(lead)) {
+    if (exclude?.has(key)) continue;
     if (rendered.has(key)) continue;
     if (typeof v !== "string" || !v.trim()) continue;
     if (isAddressKey(key) && isPlaceholderAddress(v)) continue;
@@ -1179,7 +1197,13 @@ function renderedCapturedFieldLines(
 
 /** One transcript turn: the speaker, its raw lines, and its joined text. */
 type IntakeTranscriptTurn = {
-  who: "AI" | "Client";
+  /**
+   * "Voicemail greeting" and "Call screener" are relabeled Client turns: a
+   * mailbox greeting or a screener prompt is not the lead's words, so the
+   * owner SMS renders them under their own label and the digest skips them
+   * (it quotes only what the lead said).
+   */
+  who: "AI" | "Client" | "Voicemail greeting" | "Call screener";
   /** Raw lines, speaker prefix included on the first line. */
   lines: string[];
   /** Content with the speaker prefix stripped and lines joined with a space. */
@@ -1194,15 +1218,33 @@ type IntakeTranscriptBlock =
 /** A dropped stretch of transcript turns, rendered as one ASCII ellipsis line. */
 const TRANSCRIPT_TRIM_MARKER = "...";
 
-const TRANSCRIPT_TURN_PREFIX = /^(AI|Client):\s?/;
+const TRANSCRIPT_TURN_PREFIX = /^(AI|Client|Voicemail greeting|Call screener):\s?/;
+
+/** The turn label a transcript prefix opens. The regex only matches these
+ * four, so the default is unreachable; it keeps the type total. */
+function intakeTurnWho(prefix: string): IntakeTranscriptTurn["who"] {
+  switch (prefix) {
+    case "AI":
+      return "AI";
+    case "Voicemail greeting":
+      return "Voicemail greeting";
+    case "Call screener":
+      return "Call screener";
+    default:
+      return "Client";
+  }
+}
 
 /**
  * Split transcript lines into turns and trim markers. A line starting with
- * "AI: " or "Client: " opens a turn; any other line continues the current
- * one (a turn can span lines); a lone "..." line is a marker left by the
- * trim. A leading line with no prefix opens a Client turn: the composer
- * always prefixes its turns, so this only fires on a hand-built transcript,
- * and a stray line is the caller's side more often than the AI's.
+ * "AI: ", "Client: ", "Voicemail greeting: ", or "Call screener: " opens a
+ * turn; any other line continues the current one (a turn can span lines);
+ * a lone "..." line is a marker left by the trim. A leading line with no
+ * prefix opens a Client turn: the composer always prefixes its turns, so
+ * this only fires on a hand-built transcript, and a stray line is the
+ * caller's side more often than the AI's. The two relabeled prefixes must
+ * open turns here, or the middle trim would glue a greeting onto the AI
+ * turn above it and drop them together.
  */
 function parseIntakeTranscriptBlocks(lines: readonly string[]): IntakeTranscriptBlock[] {
   const blocks: IntakeTranscriptBlock[] = [];
@@ -1221,7 +1263,7 @@ function parseIntakeTranscriptBlocks(lines: readonly string[]): IntakeTranscript
     if (match) {
       flush();
       current = {
-        who: match[1] === "AI" ? "AI" : "Client",
+        who: intakeTurnWho(match[1]),
         lines: [line],
         text: line.slice(match[0].length).trim()
       };
@@ -1235,6 +1277,66 @@ function parseIntakeTranscriptBlocks(lines: readonly string[]): IntakeTranscript
   }
   flush();
   return blocks;
+}
+
+/**
+ * Relabel the far-end turns of a transcript for the owner SMS. A mailbox
+ * greeting and a call screener prompt are not the lead's words, so they
+ * must never render under "Client:".
+ *
+ * When the call reached voicemail (`voicemailDetected`), every Client turn
+ * is the mailbox greeting, so every one becomes "Voicemail greeting:".
+ * Otherwise only the lines that look machine- or screener-generated are
+ * relabeled ("Voicemail greeting:" for a machine phrase, "Call screener:"
+ * for a screener-only phrase); a live person's turns stay "Client:". The
+ * AI turns (including the scripted "[Voicemail]" message) are untouched.
+ *
+ * The relabeled transcript is parsed again by the digest and the middle
+ * trim, which is why parseIntakeTranscriptBlocks recognizes the new
+ * prefixes as turn openers: the digest then skips the relabeled turns
+ * (it quotes only what the lead said) and the trim drops them as turns.
+ */
+function relabelIntakeTranscriptForOwnerSms(
+  transcript: string,
+  voicemailDetected: boolean
+): string {
+  const blocks = parseIntakeTranscriptBlocks(transcript.split("\n"));
+  const out: string[] = [];
+  for (const block of blocks) {
+    if (block.kind === "marker") {
+      out.push(TRANSCRIPT_TRIM_MARKER);
+      continue;
+    }
+    const turn = block.turn;
+    if (turn.who !== "Client") {
+      out.push(...turn.lines);
+      continue;
+    }
+    const label = voicemailDetected
+      ? "Voicemail greeting"
+      : looksMachineGenerated(turn.text)
+        ? "Voicemail greeting"
+        : looksMachineOrScreenerGenerated(turn.text)
+          ? "Call screener"
+          : "Client";
+    if (label === "Client") {
+      out.push(...turn.lines);
+      continue;
+    }
+    const first = turn.lines[0] ?? "";
+    const match = TRANSCRIPT_TURN_PREFIX.exec(first);
+    if (match) {
+      // The matched prefix consumed the space after the colon, so the
+      // relabeled line restores the standard "Label: text" spacing.
+      const rest = first.slice(match[0].length).trimStart();
+      out.push(rest ? `${label}: ${rest}` : `${label}:`);
+    } else {
+      // A leading line with no prefix opened this Client turn; add one.
+      out.push(first ? `${label}: ${first}` : `${label}:`);
+    }
+    out.push(...turn.lines.slice(1));
+  }
+  return out.join("\n");
 }
 
 /** Words in a turn, for the pleasantry test. Empty text counts zero. */
@@ -2336,7 +2438,7 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
  * opposites:
  *
  * - Inbound (`callDirection` omitted or "inbound"): the ANI is the transfer
- *   partner's line (e.g. HomeLight `+14159851909`), NOT the seller, so it is
+ *   partner's line (e.g. HomeLight `+14155550107`), NOT the seller, so it is
  *   shown only as `transferFromE164` ("Transferred via"), never as the
  *   callback. The only trustworthy callback is the phone the AI captured via
  *   `capture_lead`.
@@ -2356,6 +2458,52 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
  * out in the owner's message list. The body itself is untouched, and the
  * truncation budget shrinks by the frame so the closing row always survives.
  */
+/**
+ * The transfer block for a failed live transfer: the caller was live, the
+ * team never picked up, and the AI asked for a callback on the call.
+ * Declined means the notes say the caller declined and no callback
+ * number was captured: the team hears the refusal and the caller ID
+ * when it is a real number, never an invented callback. A name already
+ * captured does not change that; a present name is not proof the caller
+ * wanted a callback. When a confirmed callback number is present, the
+ * captured number wins and the confirmed copy is shown. Otherwise the
+ * resolved number says whether it was confirmed on the call or is only
+ * the caller ID; with no valid number the team hears that there is none.
+ */
+function transferCallbackLines(input: {
+  lead: CapturedLead;
+  transferCallerIdE164?: string;
+  transferBusinessNumbers?: readonly string[];
+}): string[] {
+  const notes = input.lead.notes ?? "";
+  const declined =
+    /declined to leave details/i.test(notes) &&
+    !(input.lead.callback_phone ?? "").trim();
+  const resolved = resolveCallbackNumber({
+    captured: { callback_phone: input.lead.callback_phone },
+    callerIdE164: input.transferCallerIdE164,
+    businessNumbers: input.transferBusinessNumbers
+  });
+  if (declined) {
+    return [
+      "Transfer not answered.",
+      "Caller declined to leave details.",
+      resolved ? `Caller ID: ${resolved.e164}` : "No callback number available."
+    ];
+  }
+  const lines = ["Transfer not answered, caller wants a callback."];
+  if (resolved) {
+    lines.push(
+      resolved.source === "confirmed"
+        ? `Callback: ${resolved.e164} (confirmed on the call)`
+        : `Callback: ${resolved.e164} (caller ID)`
+    );
+  } else {
+    lines.push("No callback number available.");
+  }
+  return lines;
+}
+
 export function composeIntakeLeadSms(input: {
   businessName: string;
   lead: CapturedLead;
@@ -2394,6 +2542,18 @@ export function composeIntakeLeadSms(input: {
   callerTurns?: number;
   callDurationSec?: number;
   /**
+   * A live transfer on this call failed while the caller was live
+   * (`transfer_failed` stamp). Only with callerTurns > 0 does the summary
+   * add the transfer block: the caller was asked on the call for a name
+   * and a callback number, and the team gets the resolved number here.
+   * `transferCallerIdE164` is the number the caller called from; the
+   * business's own numbers (the numbers a callback must never be) ride
+   * in `transferBusinessNumbers`.
+   */
+  transferFailed?: boolean;
+  transferCallerIdE164?: string;
+  transferBusinessNumbers?: readonly string[];
+  /**
    * Flow-run vars for this call. When present, the summary leads with the
    * standard lead type and address. Omitted leaves older callers unchanged.
    */
@@ -2415,6 +2575,14 @@ export function composeIntakeLeadSms(input: {
   // HomeLight live transfers on record landed in the seller's voicemail, and
   // every one of them alerted under that header with an empty capture.
   const reachedMachine = input.voicemail?.detected === true;
+  // A mailbox greeting and a screener prompt are not the lead's words, so
+  // they render under their own label in the transcript below, and the
+  // digest (built from this same text) skips them: it quotes only what
+  // the lead said.
+  const labeledTranscript = relabelIntakeTranscriptForOwnerSms(
+    input.transcript,
+    reachedMachine
+  );
   const lines: string[] = [
     claim
       ? `${input.businessName}: ${claim.partnerName} claim call for ${claim.leadLabel}. Our AI answered ${claim.partnerName}'s claim call.`
@@ -2495,8 +2663,33 @@ export function composeIntakeLeadSms(input: {
   // partner's claim system, so the captured block stays out entirely.
   // Otherwise the captured fields render with the run vars, so a
   // heard-on-the-call street outranks the briefing street (#2397).
-  const capturedLines = claim ? [] : renderedCapturedFieldLines(input.lead, input.runVars);
+  // A failed live transfer with a caller who spoke: the AI asked for the
+  // caller's name and best callback number on the call, and the team gets
+  // it here through the existing alert. The block shows only when the
+  // transfer failed AND the caller spoke (the same condition call-end
+  // uses for transfer_failed_live_lead); a silent line gets nothing, and
+  // a teammate pickup (no transfer_failed) leaves the summary untouched.
+  // The captured callback_phone renders through this block, never also
+  // as a raw generic line, so the number appears exactly once.
+  const showTransferBlock =
+    !claim && input.transferFailed === true && (input.callerTurns ?? 0) > 0;
+  const capturedLines = claim
+    ? []
+    : renderedCapturedFieldLines(
+        input.lead,
+        input.runVars,
+        showTransferBlock ? new Set(["callback_phone"]) : undefined
+      );
   lines.push(...capturedLines);
+  if (showTransferBlock) {
+    lines.push(
+      ...transferCallbackLines({
+        lead: input.lead,
+        transferCallerIdE164: input.transferCallerIdE164,
+        transferBusinessNumbers: input.transferBusinessNumbers
+      })
+    );
+  }
   // The flow's own briefing, verbatim, and OUTBOUND ONLY. On an outbound
   // `place_ai_call` the note is the flow's rendered `contextTemplate` (name,
   // source site, buy/sell intent, price when known), which is exactly the
@@ -2524,8 +2717,8 @@ export function composeIntakeLeadSms(input: {
   if (!claim && input.transferFromE164 && input.transferFromE164.trim()) {
     lines.push(`Transferred via: ${input.transferFromE164.trim()}`);
   }
-  if (input.transcript.trim()) {
-    lines.push("", "Transcript:", input.transcript.trim());
+  if (labeledTranscript.trim()) {
+    lines.push("", "Transcript:", labeledTranscript.trim());
   }
   const text = lines.join("\n");
   const headed = input.runVars !== undefined ? applyStandardLeadHeader(text, input.runVars) : text;
@@ -2550,7 +2743,7 @@ export function composeIntakeLeadSms(input: {
   let withDigest = withBriefingAddress;
   const digest = reachedMachine
     ? null
-    : buildWhatWasSaidDigest({ transcript: input.transcript });
+    : buildWhatWasSaidDigest({ transcript: labeledTranscript });
   if (digest) {
     const digestLines = withBriefingAddress.split("\n");
     const transcriptIdx = digestLines.findIndex((line) => line === "Transcript:");

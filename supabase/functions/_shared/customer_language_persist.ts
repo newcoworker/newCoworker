@@ -45,7 +45,15 @@ export type ContactLanguageState = {
   primaryE164: string | null;
   /** The row's stored IANA zone, when set; null means unknown. */
   timezone: string | null;
+  /** Provenance of the stored zone (owner, contact_said, address, area_code, location, import). */
+  timezoneSource: string | null;
   exists: boolean;
+  /**
+   * The contacts read failed, so `exists: false` is a guess, not a fact.
+   * Only ever set by readContactLanguageState; callers that must not act
+   * on a stale read (the timezone persist) check it and skip the write.
+   */
+  readError?: boolean;
 };
 
 const NO_STATE: ContactLanguageState = {
@@ -53,6 +61,7 @@ const NO_STATE: ContactLanguageState = {
   source: null,
   primaryE164: null,
   timezone: null,
+  timezoneSource: null,
   exists: false
 };
 
@@ -72,7 +81,7 @@ export async function readContactLanguageState(
   try {
     const base = supabase
       .from("contacts")
-      .select("customer_e164, preferred_language, language_source, timezone")
+      .select("customer_e164, preferred_language, language_source, timezone, timezone_source")
       .eq("business_id", businessId);
     const filter = contactMatchFilter(customerE164);
     const { data } = await (filter
@@ -82,7 +91,10 @@ export async function readContactLanguageState(
     return contactLanguageStateFromRow(data);
   } catch (e) {
     console.error("readContactLanguageState", e);
-    return NO_STATE;
+    // Flag the failure: NO_STATE alone looks exactly like first contact,
+    // and a caller that writes on that guess could overwrite a real owner
+    // or contact_said zone it never saw.
+    return { ...NO_STATE, readError: true };
   }
 }
 
@@ -98,16 +110,19 @@ export function contactLanguageStateFromRow(row: unknown): ContactLanguageState 
         preferred_language?: CustomerLanguage | null;
         language_source?: string | null;
         timezone?: string | null;
+        timezone_source?: string | null;
       }
     | null
     | undefined;
   if (!r) return NO_STATE;
   const zone = typeof r.timezone === "string" ? r.timezone.trim() : "";
+  const zoneSource = typeof r.timezone_source === "string" ? r.timezone_source.trim() : "";
   return {
     preferred: r.preferred_language ?? null,
     source: r.language_source ?? null,
     primaryE164: typeof r.customer_e164 === "string" ? r.customer_e164 : null,
     timezone: zone || null,
+    timezoneSource: zoneSource || null,
     exists: true
   };
 }

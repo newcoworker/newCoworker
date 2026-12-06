@@ -4,9 +4,11 @@ vi.mock("@/lib/supabase/server", () => ({ createSupabaseServiceClient: vi.fn() }
 
 import {
   BookingPageValidationError,
+  bookingPageDisplayName,
   countBookingsBetween,
   deleteManagedBooking,
   getBookingByManageToken,
+  getBookingPageById,
   getBookingPageForBusiness,
   getEnabledBookingPageBySlug,
   getEnabledBookingPageByToken,
@@ -23,6 +25,7 @@ import {
   claimOwnerBookingAlert,
   stampAttendeeContact,
   stampManageToken,
+  updateBookingPageById,
   upsertBookingPage
 } from "@/lib/booking-page/db";
 import { BOOKING_PAGE_TOKEN_REGEX } from "@/lib/booking-page/keys";
@@ -1206,5 +1209,333 @@ describe("brand pages", () => {
     const created = await createBrandBookingPage(BIZ, { brandName: "Aura", slug: "aura-body" });
     expect(created.id).toBe("page-2");
     expect(mockClientFactory).toHaveBeenCalled();
+  });
+});
+
+describe("per-page branding", () => {
+  const branded = {
+    ...ROW,
+    id: "page-2",
+    is_primary: false,
+    brand_name: "Fillrate",
+    logo_url: "https://cdn.example.com/fillrate.png",
+    hide_powered_by: true
+  };
+
+  it("shows the brand name when set, the business name otherwise", () => {
+    expect(bookingPageDisplayName(branded as never, "KYP Ads")).toBe("Fillrate");
+    expect(bookingPageDisplayName({ ...branded, brand_name: "   " } as never, "KYP Ads")).toBe(
+      "KYP Ads"
+    );
+    expect(bookingPageDisplayName({ ...branded, brand_name: null } as never, "KYP Ads")).toBe(
+      "KYP Ads"
+    );
+    // A row read before the column existed has no brand_name at all.
+    const { brand_name: _dropped, ...legacy } = branded;
+    expect(bookingPageDisplayName(legacy as never, "KYP Ads")).toBe("KYP Ads");
+  });
+
+  it("rejects a logo that is not a public https URL, or is too long", async () => {
+    await expect(upsertBookingPage(BIZ, { logoUrl: "http://cdn.example.com/logo.png" })).rejects.toThrow(
+      /https/
+    );
+    await expect(upsertBookingPage(BIZ, { logoUrl: "ftp://cdn.example.com/logo.png" })).rejects.toThrow(
+      /https/
+    );
+    await expect(
+      upsertBookingPage(BIZ, { logoUrl: `https://cdn.example.com/${"a".repeat(490)}.png` })
+    ).rejects.toThrow(/500 characters/);
+  });
+
+  it("stores a trimmed logo URL and the footer flag, and clears a blank logo", async () => {
+    const named = fakeDb([
+      { data: ROW, error: null },
+      { data: { ...ROW, logo_url: "https://cdn.example.com/logo.png", hide_powered_by: true }, error: null }
+    ]);
+    await upsertBookingPage(
+      BIZ,
+      { logoUrl: "  https://cdn.example.com/logo.png  ", hidePoweredBy: true },
+      named.client
+    );
+    expect(named.calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      logo_url: "https://cdn.example.com/logo.png",
+      hide_powered_by: true
+    });
+
+    const cleared = fakeDb([
+      { data: ROW, error: null },
+      { data: ROW, error: null }
+    ]);
+    await upsertBookingPage(BIZ, { logoUrl: "   ", hidePoweredBy: false }, cleared.client);
+    expect(cleared.calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      logo_url: null,
+      hide_powered_by: false
+    });
+  });
+
+  it("resolves a page by id within its business, and passes null through", async () => {
+    const found = fakeDb([{ data: branded, error: null }]);
+    expect(await getBookingPageById("page-2", BIZ, found.client)).toEqual(branded);
+    expect(found.calls.filter((c) => c.method === "eq").map((c) => c.args)).toContainEqual([
+      "id",
+      "page-2"
+    ]);
+    expect(found.calls.filter((c) => c.method === "eq").map((c) => c.args)).toContainEqual([
+      "business_id",
+      BIZ
+    ]);
+
+    const missing = fakeDb([{ data: null, error: null }]);
+    expect(await getBookingPageById("page-2", BIZ, missing.client)).toBeNull();
+
+    const failing = fakeDb([{ data: null, error: { message: "denied" } }]);
+    await expect(getBookingPageById("page-2", BIZ, failing.client)).rejects.toThrow(
+      "getBookingPageById: denied"
+    );
+
+    const fallback = fakeDb([{ data: branded, error: null }]);
+    mockClientFactory.mockResolvedValue(fallback.client);
+    await getBookingPageById("page-2", BIZ);
+    expect(mockClientFactory).toHaveBeenCalled();
+  });
+
+  it("updates any page of the business by id, with the same resulting-state checks", async () => {
+    const target = {
+      ...ROW,
+      id: "page-2",
+      assignment_mode: "fixed",
+      employee_id: null,
+      payment_required: true,
+      payment_amount_cents: null
+    };
+    // Fixed with nobody named is refused on the RESULTING state.
+    const fixed = fakeDb([{ data: target, error: null }]);
+    await expect(
+      updateBookingPageById(BIZ, "page-2", { assignmentMode: "fixed" }, fixed.client)
+    ).rejects.toThrow(/Pick the employee/);
+
+    // Requiring payment without a price is refused the same way (the
+    // target here is not fixed, so the payment check is the one that fires).
+    const priced = fakeDb([
+      { data: { ...target, assignment_mode: "any", employee_id: null }, error: null }
+    ]);
+    await expect(
+      updateBookingPageById(BIZ, "page-2", { paymentRequired: true }, priced.client)
+    ).rejects.toThrow(/Set a price/);
+
+    // A page that is not this business's reads as missing.
+    const missing = fakeDb([{ data: null, error: null }]);
+    await expect(
+      updateBookingPageById(BIZ, "page-2", { logoUrl: "https://cdn.example.com/logo.png" }, missing.client)
+    ).rejects.toThrow(/Booking page not found/);
+
+    // Success writes the branding columns onto that page only.
+    const ok = fakeDb([
+      { data: { ...target, assignment_mode: "any", payment_required: false }, error: null },
+      { data: branded, error: null }
+    ]);
+    const updated = await updateBookingPageById(
+      BIZ,
+      "page-2",
+      { logoUrl: "https://cdn.example.com/fillrate.png", hidePoweredBy: true },
+      ok.client
+    );
+    expect(updated).toEqual(branded);
+    const update = ok.calls.find((c) => c.method === "update")?.args[0] as Record<string, unknown>;
+    expect(update).toMatchObject({
+      logo_url: "https://cdn.example.com/fillrate.png",
+      hide_powered_by: true
+    });
+    expect(ok.calls.filter((c) => c.method === "eq").map((c) => c.args)).toContainEqual([
+      "id",
+      "page-2"
+    ]);
+
+    // A slug collision on the second page reads as "already taken".
+    const taken = fakeDb([
+      { data: { ...target, assignment_mode: "any", payment_required: false }, error: null },
+      { data: null, error: { message: "uq_booking_pages_slug" } }
+    ]);
+    await expect(
+      updateBookingPageById(BIZ, "page-2", { slug: "fillrate" }, taken.client)
+    ).rejects.toThrow(/already taken/);
+
+    // Without a client the update resolves one from the factory, like the
+    // dashboard route does: the same write, the same resulting-state check.
+    const viaFactory = fakeDb([
+      { data: { ...target, assignment_mode: "any", payment_required: false }, error: null },
+      { data: branded, error: null }
+    ]);
+    mockClientFactory.mockResolvedValue(viaFactory.client);
+    const updatedViaFactory = await updateBookingPageById(BIZ, "page-2", {
+      logoUrl: "https://cdn.example.com/fillrate.png"
+    });
+    expect(updatedViaFactory).toEqual(branded);
+    expect(mockClientFactory).toHaveBeenCalled();
+  });
+
+  it("stamps the booking page on the ledger row when the submit names it", async () => {
+    const { client, calls } = fakeDb([{ data: [{ id: "row-1" }], error: null }]);
+    await stampAttendeeContact(
+      BIZ,
+      "phone:+14805550100",
+      "2026-07-27T16:00:00Z",
+      { email: "liz@example.com", name: "Liz", bookingPageId: "page-2" },
+      client
+    );
+    expect(calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      booking_page_id: "page-2"
+    });
+
+    // Without a page the stamp leaves the column alone, so old rows and
+    // dashboard bookings keep reading as the primary page.
+    const { client: plain, calls: plainCalls } = fakeDb([{ data: [{ id: "row-1" }], error: null }]);
+    await stampAttendeeContact(
+      BIZ,
+      "phone:+14805550100",
+      "2026-07-27T16:00:00Z",
+      { email: "liz@example.com", name: "Liz" },
+      plain
+    );
+    const update = plainCalls.find((c) => c.method === "update")?.args[0] as Record<
+      string,
+      unknown
+    >;
+    expect(update).not.toHaveProperty("booking_page_id");
+  });
+
+  it("validates brand colors, sender identity, and custom copy", async () => {
+    // Colors must be #RRGGBB.
+    await expect(upsertBookingPage(BIZ, { brandPrimaryColor: "gold" })).rejects.toThrow(
+      /#RRGGBB/
+    );
+    await expect(upsertBookingPage(BIZ, { brandTextColor: "#12345" })).rejects.toThrow(/#RRGGBB/);
+    // A sender name is one line of 120 characters at most.
+    await expect(
+      upsertBookingPage(BIZ, { senderDisplayName: "Samantha\nfrom Fillrate" })
+    ).rejects.toThrow(/one line/);
+    await expect(upsertBookingPage(BIZ, { senderDisplayName: "x".repeat(121) })).rejects.toThrow(
+      /120 characters/
+    );
+    // A reply-to must be a real address.
+    await expect(upsertBookingPage(BIZ, { replyToEmail: "not-an-email" })).rejects.toThrow(
+      /valid email/
+    );
+    // Custom copy with an unknown placeholder or a stray brace is refused.
+    await expect(
+      upsertBookingPage(BIZ, { confirmationText: "See you {dat}." })
+    ).rejects.toThrow(/Unknown placeholder \{dat\}/);
+    await expect(
+      upsertBookingPage(BIZ, { reminderText: "See you {date." })
+    ).rejects.toThrow(/brace/);
+    // Custom copy over the length cap is refused.
+    await expect(
+      upsertBookingPage(BIZ, { confirmationText: "x".repeat(2001) })
+    ).rejects.toThrow(/2000 characters/);
+    // A light logo variant takes the same https rule as the base logo.
+    await expect(
+      upsertBookingPage(BIZ, { logoUrlWide: "http://cdn.example.com/wide.png" })
+    ).rejects.toThrow(/https/);
+  });
+
+  it("stores colors, sender identity, custom copy, and logo variants", async () => {
+    const saved = fakeDb([
+      { data: ROW, error: null },
+      {
+        data: {
+          ...ROW,
+          brand_primary_color: "#C6A34F",
+          brand_text_color: "#0B0B09",
+          brand_background_color: "#F3EFE6",
+          sender_display_name: "Samantha from Fillrate",
+          reply_to_email: "hello@fillrate.media",
+          confirmation_text: "See you {date} at {time}.",
+          reminder_text: "Reminder: {date} at {time}.",
+          logo_url_light: "https://cdn.example.com/square-light.png",
+          logo_url_wide: "https://cdn.example.com/wide-dark.png",
+          logo_url_wide_light: "https://cdn.example.com/wide-light.png"
+        },
+        error: null
+      }
+    ]);
+    await upsertBookingPage(
+      BIZ,
+      {
+        brandPrimaryColor: "#C6A34F",
+        brandTextColor: "#0B0B09",
+        brandBackgroundColor: "#F3EFE6",
+        senderDisplayName: "Samantha from Fillrate",
+        replyToEmail: "hello@fillrate.media",
+        confirmationText: "See you {date} at {time}.",
+        reminderText: "Reminder: {date} at {time}.",
+        logoUrlLight: "https://cdn.example.com/square-light.png",
+        logoUrlWide: "https://cdn.example.com/wide-dark.png",
+        logoUrlWideLight: "https://cdn.example.com/wide-light.png"
+      },
+      saved.client
+    );
+    expect(saved.calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      brand_primary_color: "#C6A34F",
+      brand_text_color: "#0B0B09",
+      brand_background_color: "#F3EFE6",
+      sender_display_name: "Samantha from Fillrate",
+      reply_to_email: "hello@fillrate.media",
+      confirmation_text: "See you {date} at {time}.",
+      reminder_text: "Reminder: {date} at {time}.",
+      logo_url_light: "https://cdn.example.com/square-light.png",
+      logo_url_wide: "https://cdn.example.com/wide-dark.png",
+      logo_url_wide_light: "https://cdn.example.com/wide-light.png"
+    });
+
+    // Blank values clear each field, never an error.
+    const cleared = fakeDb([
+      { data: ROW, error: null },
+      { data: ROW, error: null }
+    ]);
+    await upsertBookingPage(
+      BIZ,
+      {
+        brandPrimaryColor: "   ",
+        brandTextColor: "   ",
+        brandBackgroundColor: "   ",
+        senderDisplayName: "   ",
+        replyToEmail: "   ",
+        confirmationText: "   ",
+        reminderText: "   ",
+        logoUrlLight: "   ",
+        logoUrlWide: "   ",
+        logoUrlWideLight: "   "
+      },
+      cleared.client
+    );
+    expect(cleared.calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      brand_primary_color: null,
+      brand_text_color: null,
+      brand_background_color: null,
+      sender_display_name: null,
+      reply_to_email: null,
+      confirmation_text: null,
+      reminder_text: null,
+      logo_url_light: null,
+      logo_url_wide: null,
+      logo_url_wide_light: null
+    });
+  });
+
+  it("reads the booking page id back with the manage token", async () => {
+    const row = {
+      id: "row-9",
+      business_id: BIZ,
+      attendee_key: "phone:+14805550100",
+      start_at: "2026-07-27T16:00:00Z",
+      event_id: "evt-1",
+      zoom_meeting_id: null,
+      duration_minutes: 30,
+      booking_page_id: "page-2"
+    };
+    const { client, calls } = fakeDb([{ data: row, error: null }]);
+    expect(await getBookingByManageToken(`ncbm_${"b".repeat(64)}`, client)).toEqual(row);
+    const select = calls.find((c) => c.method === "select")?.args[0] as string;
+    expect(select).toContain("booking_page_id");
   });
 });

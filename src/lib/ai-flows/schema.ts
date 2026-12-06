@@ -366,6 +366,24 @@ const varName = z
   .regex(VAR_NAME_PATTERN, "must start with a letter and use letters/digits/underscore");
 
 /**
+ * One page phrase for a browse step's already-done markers (skipWhenText /
+ * continueWhenText). A single string keeps today's meaning (one phrase, 1 to
+ * 200 chars). An array holds 1 to 5 phrases, each 1 to 200 chars; an empty
+ * array and any empty or whitespace-only phrase are rejected, so a blank
+ * phrase can never match every page. The classifier trims phrases before
+ * matching, so a padded phrase still fires.
+ */
+const markerPhraseSchema = z
+  .string()
+  .min(1)
+  .max(200)
+  .refine((s) => s.trim().length > 0, { message: "marker phrase must not be blank" });
+const markerTextSchema = z.union([
+  z.string().min(1).max(200),
+  z.array(markerPhraseSchema).min(1).max(5)
+]);
+
+/**
  * A dynamic contact reference: a saved person whose phone is resolved LIVE at
  * run time (see ContactRef in _shared/ai_flows/types). `id` is a uuid row key in
  * ai_flow_team_members (employee) or contacts (contact). `label` is an
@@ -400,6 +418,17 @@ const conditionSchema = z.discriminatedUnion("type", [
     value: z.string().min(1).max(100).optional(),
     ref: contactRefSchema.optional(),
     caseInsensitive: z.boolean().optional()
+  }),
+  z.object({
+    type: z.literal("field_equals"),
+    // Picker-only: the flow editor Page picker writes this, the generic
+    // condition dropdown (TRIGGER_CONDITION_TYPES) never offers it. Only
+    // the two id fields a Meta webhook event carries as a flattened
+    // `field: value` line, so a flow can be pinned to one connected Page
+    // without typing a raw id. Evaluated as an exact line match (see
+    // evaluateTriggerConditions and the Deno twin in engine.ts).
+    field: z.enum(["page_id", "instagram_account_id"]),
+    value: z.string().min(1).max(200)
   })
 ]);
 
@@ -750,6 +779,7 @@ const stepId = z.string().min(1).max(60);
  */
 const sendSmsQuietHoursSchema = z.object({
   timezone,
+  lockTimezone: z.boolean().optional(),
   noSendAfter: hhmm,
   resumeAt: hhmm,
   emailFallbackVar: varName.optional(),
@@ -941,7 +971,7 @@ const nonBranchStepMembers = [
       // banner instead of the contact card), so the run ENDS gracefully; the
       // step is recorded "skipped" and the run finishes as done; instead of
       // extracting empty fields and failing downstream.
-      skipWhenText: z.string().min(1).max(200).optional(),
+      skipWhenText: markerTextSchema.optional(),
       // Already-satisfied guard (mirrors browse_action.continueWhenText): the
       // page carries this marker, so there is nothing worth reading HERE, but
       // the rest of the run still matters. Step recorded "skipped", run CARRIES
@@ -952,7 +982,7 @@ const nonBranchStepMembers = [
       // through to the next rung, not end the run. Ending it is what
       // skipWhenText is for. skipWhenText is evaluated FIRST and wins when both
       // markers match.
-      continueWhenText: z.string().min(1).max(200).optional(),
+      continueWhenText: markerTextSchema.optional(),
       // Page text overwrites the model's answer. A swallowed portal click can
       // leave the original button on the page while the model reports the
       // success phrase from its own prompt (HomeLight, Ron G., 2026-09-23:
@@ -1030,6 +1060,16 @@ const nonBranchStepMembers = [
         message: `noMatchVars must carry 1..${MAX_EXTRACT_FIELDS} entries`
       })
       .optional(),
+    // Optional whole-word subject guard: when set, the worker only extracts
+    // from a message whose subject names this first name as a whole word
+    // anywhere in it (subjectNamesFirstName); a message that fails the test
+    // is reported as a miss with skipped_subject, before any extraction,
+    // merge, or follow-up. The HomeLight contact retry sets this and
+    // additionally requires the "Contact information for" prefix on its
+    // own path, so a newer "Contact information for Josephine King" email
+    // never overwrites Joseph's contact. Other callers omit it and keep
+    // today's behavior.
+    subjectFirstName: z.string().min(1).max(200).optional(),
     when: whenSchema.optional()
   }),
   // Read typed fields out of a DOCUMENT, the triggering email's PDF/text
@@ -2015,11 +2055,16 @@ const nonBranchStepMembers = [
     // in this earlier-produced var (split on commas/newlines/semicolons). Only
     // valid alongside forEachLink (enforced in validateDefinitionSemantics).
     forEachLinkMatchVar: varName.optional(),
+    // Pre-loop actions for a forEachLink sweep: run once on the landing page,
+    // after it settles and before the list is collected (e.g. click_text
+    // "This week" to reveal the tab holding the rows). Only valid alongside
+    // forEachLink (enforced in validateDefinitionSemantics).
+    forEachSetupActions: z.array(browseActionItemSchema).min(1).max(15).optional(),
     // Terminal-state guard: when an action fails AND the page contains this
     // marker text (case-insensitive), the goal is already met (e.g. a lead
     // another agent already claimed) so the run ENDS gracefully; the step is
     // recorded "skipped" and the run finishes as done; instead of failing.
-    skipWhenText: z.string().min(1).max(200).optional(),
+    skipWhenText: markerTextSchema.optional(),
     // Already-satisfied guard. Same trigger as skipWhenText (an action failed
     // and the failure page carries this marker) but the OPPOSITE conclusion
     // about the rest of the run:
@@ -2033,7 +2078,7 @@ const nonBranchStepMembers = [
     // of the post-accept confirmation also makes such a step idempotent, so the
     // flow can be safely re-run for the same lead.
     // skipWhenText is evaluated FIRST and wins when both markers match.
-    continueWhenText: z.string().min(1).max(200).optional(),
+    continueWhenText: markerTextSchema.optional(),
     // Soft-fail: when an action fails with "no matching control on the page"
     // AFTER the render service's appear wait, skip this step and keep the rest
     // of the run going. Distinct from continueWhenText, which needs a success
@@ -2686,10 +2731,20 @@ function templateStringsForStep(step: FlowStep): string[] {
       // (see planStep), so a templated target needs the same scope check as a
       // valueTemplate: a var no step produces would otherwise surface as a
       // runtime "rendered empty" failure instead of an authoring error.
-      return step.actions.flatMap((a) => [
-        a.valueTemplate ?? "",
-        a.target.includes("{{") ? a.target : ""
-      ]);
+      // forEachSetupActions get the same treatment: planStep renders them
+      // via renderBrowseActionItems, so an undefined {{vars.*}} in a setup
+      // action's target/valueTemplate must fail at author time, not at
+      // runtime when the loop's pre-loop actions run.
+      return [
+        ...step.actions.flatMap((a) => [
+          a.valueTemplate ?? "",
+          a.target.includes("{{") ? a.target : ""
+        ]),
+        ...(step.forEachSetupActions ?? []).flatMap((a) => [
+          a.valueTemplate ?? "",
+          a.target.includes("{{") ? a.target : ""
+        ])
+      ];
     case "email_extract":
       return step.matchTemplates ?? [];
     // The document source and the filing title are ordinary templates (the
@@ -3257,6 +3312,16 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       if (!vars.has(step.forEachLinkMatchVar) && !ENGINE_VARS.has(step.forEachLinkMatchVar)) {
         issues.push(
           `Step "${step.id}" filters its forEachLink by {{vars.${step.forEachLinkMatchVar}}} which no earlier step produces.`
+        );
+      }
+    }
+
+    // forEachSetupActions runs once on the landing page before the loop's list
+    // is collected. It's meaningless without forEachLink.
+    if (step.type === "browse_action" && step.forEachSetupActions) {
+      if (!step.forEachLink) {
+        issues.push(
+          `Step "${step.id}" sets forEachSetupActions but has no forEachLink to prepare.`
         );
       }
     }

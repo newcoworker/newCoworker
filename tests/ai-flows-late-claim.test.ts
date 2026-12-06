@@ -157,7 +157,7 @@ describe("matchLateClaimReply, buckets", () => {
 });
 
 describe("matchLateClaimReply, owner_ack (finished keep-for-owner park)", () => {
-  const AMY = "+16026951142";
+  const AMY = "+16025550122";
 
   function finishedPark(over: Record<string, unknown> = {}): LateClaimCandidate {
     return row({
@@ -717,7 +717,7 @@ describe("matchLateClaimReply, a name that matches NOTHING", () => {
     });
     const isiah = row({
       routing: { offered: JASON, offered_log: [JASON], step_index: 5 },
-      vars: { lead_name: "Isiah Perez", lead_phone: "+16232622189" }
+      vars: { lead_name: "Isiah Perez", lead_phone: "+16235550126" }
     });
     const r = resolve([sandy, isiah], { timeframe: "Sandy" });
     expect(r.outcome).toBe("unmatched");
@@ -763,7 +763,7 @@ describe("matchLateClaimReply, a name that matches NOTHING", () => {
     const unnamed = row({
       status: "done",
       routing: { tried: [JASON], offered_log: [JASON], step_index: 5 },
-      vars: { lead_phone: "+16232622189" }
+      vars: { lead_phone: "+16235550126" }
     });
     const r = resolve([isiah, unnamed], { timeframe: "Sandy" });
     expect(r.outcome).toBe("unmatched");
@@ -1401,11 +1401,11 @@ describe("offer clock stamps and the late-claim owner notice", () => {
 
   it("records the owner number once and does not replace it", () => {
     const routing: OfferRouting = {};
-    stampOwnerFallback(routing, 90, "  +16026951142  ");
-    expect(routing.owner_fallback_e164).toBe("+16026951142");
+    stampOwnerFallback(routing, 90, "  +16025550122  ");
+    expect(routing.owner_fallback_e164).toBe("+16025550122");
     stampOwnerFallback(routing, 120, "+14805550100");
     expect(routing.owner_fallback_at_ms).toBe(90);
-    expect(routing.owner_fallback_e164).toBe("+16026951142");
+    expect(routing.owner_fallback_e164).toBe("+16025550122");
   });
 
   it("post-route AI stamps once", () => {

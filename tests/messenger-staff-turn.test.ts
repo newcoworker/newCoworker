@@ -58,7 +58,7 @@ function conversation(
     business_id: BIZ,
     platform: "whatsapp",
     page_id: "phone-number-id",
-    psid: "15145188192",
+    psid: "15145550118",
     display_name: "James",
     contact_phone: null,
     last_user_message_at: "2026-08-25T12:00:00Z",
@@ -76,7 +76,7 @@ function context(overrides: Partial<OwnerSurfaceContext> = {}): OwnerSurfaceCont
   return {
     timezone: "America/Toronto",
     tier: "standard" as OwnerSurfaceContext["tier"],
-    ownerEmail: "james@kypads.com",
+    ownerEmail: "redacted11@example.com",
     knowledgeToolEnabled: true,
     emailToolEnabled: true,
     toolStates: {
@@ -194,7 +194,7 @@ describe("only WhatsApp can identify staff", () => {
       const out = await runMessengerStaffTurn(
         {
           businessId: BIZ,
-          conversation: conversation({ platform, contact_phone: "+15145188192" }),
+          conversation: conversation({ platform, contact_phone: "+15145550118" }),
           history: history()
         },
         d

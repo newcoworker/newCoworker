@@ -64,7 +64,7 @@ describe("sendTelnyxSms meterMode: operational (count always, never refuse)", ()
     const fetchMock = okFetch();
     const { id } = await sendTelnyxSms(
       { apiKey: "k", messagingProfileId: "p" },
-      "+15145188192",
+      "+15145550118",
       "Your New Coworker is live!",
       { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1", meterMode: "operational" }
     );
@@ -85,7 +85,7 @@ describe("sendTelnyxSms meterMode: operational (count always, never refuse)", ()
     const fetchMock = okFetch();
     const { id } = await sendTelnyxSms(
       { apiKey: "k", messagingProfileId: "p" },
-      "+15145188192",
+      "+15145550118",
       "Alert",
       { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1", meterMode: "operational" }
     );
@@ -110,7 +110,7 @@ describe("sendTelnyxSms meterMode: operational (count always, never refuse)", ()
     await expect(
       sendTelnyxSms(
         { apiKey: "k", messagingProfileId: "p" },
-        "+15145188192",
+        "+15145550118",
         "Alert",
         { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1", meterMode: "operational" }
       )
@@ -137,7 +137,7 @@ describe("sendTelnyxSms meterMode: operational (count always, never refuse)", ()
     await expect(
       sendTelnyxSms(
         { apiKey: "k", messagingProfileId: "p" },
-        "+15145188192",
+        "+15145550118",
         "Alert",
         { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1", meterMode: "operational" }
       )
@@ -163,7 +163,7 @@ describe("sendTelnyxSms meterMode: operational (count always, never refuse)", ()
     await expect(
       sendTelnyxSms(
         { apiKey: "k", messagingProfileId: "p" },
-        "+15145188192",
+        "+15145550118",
         "Alert",
         { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1", meterMode: "operational" }
       )
@@ -342,13 +342,13 @@ describe("sendTelnyxSms meterBusinessId (atomic reserve)", () => {
   });
 
   it("routes an international send through the gateway from-number", async () => {
-    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16028384497");
+    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16025550124");
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       json: () => Promise.resolve({ data: { id: "m4" } })
     });
     await sendTelnyxSms(
-      { apiKey: "k", messagingProfileId: "p", fromE164: "+14388035806" },
+      { apiKey: "k", messagingProfileId: "p", fromE164: "+14385550109" },
       "+85261234567",
       "Hello James",
       { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1" }
@@ -357,7 +357,7 @@ describe("sendTelnyxSms meterBusinessId (atomic reserve)", () => {
     // The tenant's own A2P number cannot originate international; the P2P
     // gateway substitutes as the visible sender. Metering stays on the
     // tenant regardless of the from-number.
-    expect(body.from).toBe("+16028384497");
+    expect(body.from).toBe("+16025550124");
     expect(rpc).toHaveBeenCalledWith("try_reserve_sms_outbound_slot", {
       p_business_id: "biz-1",
       p_text_units: 1,
@@ -367,19 +367,19 @@ describe("sendTelnyxSms meterBusinessId (atomic reserve)", () => {
   });
 
   it("keeps the tenant from-number for domestic sends even with a gateway configured", async () => {
-    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16028384497");
+    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16025550124");
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       json: () => Promise.resolve({ data: { id: "m5" } })
     });
     await sendTelnyxSms(
-      { apiKey: "k", messagingProfileId: "p", fromE164: "+14388035806" },
+      { apiKey: "k", messagingProfileId: "p", fromE164: "+14385550109" },
       "+16025550100",
       "Hi",
       { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1" }
     );
     const body = JSON.parse((fetchMock.mock.calls[0][1] as { body: string }).body);
-    expect(body.from).toBe("+14388035806");
+    expect(body.from).toBe("+14385550109");
     vi.unstubAllEnvs();
   });
 
@@ -388,14 +388,14 @@ describe("sendTelnyxSms meterBusinessId (atomic reserve)", () => {
     // profile both set, the gateway substitution would have stamped a P2P
     // phone number over the profile's registered alpha identity. The seam
     // must omit `from` entirely for alpha-profile sends.
-    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16028384497");
+    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16025550124");
     vi.stubEnv("TELNYX_INTL_ALPHA_PROFILE_ID", "alpha-prof");
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       json: () => Promise.resolve({ data: { id: "m4a" } })
     });
     await sendTelnyxSms(
-      { apiKey: "k", messagingProfileId: "alpha-prof", fromE164: "+14388035806" },
+      { apiKey: "k", messagingProfileId: "alpha-prof", fromE164: "+14385550109" },
       "+85261234567",
       "Owner alert",
       { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1", meterMode: "operational" }
@@ -407,25 +407,25 @@ describe("sendTelnyxSms meterBusinessId (atomic reserve)", () => {
   });
 
   it("keeps the gateway substitution for non-alpha profiles when both envs are set", async () => {
-    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16028384497");
+    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16025550124");
     vi.stubEnv("TELNYX_INTL_ALPHA_PROFILE_ID", "alpha-prof");
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       json: () => Promise.resolve({ data: { id: "m4b" } })
     });
     await sendTelnyxSms(
-      { apiKey: "k", messagingProfileId: "tenant-prof", fromE164: "+14388035806" },
+      { apiKey: "k", messagingProfileId: "tenant-prof", fromE164: "+14385550109" },
       "+85261234567",
       "Hello James",
       { fetchImpl: fetchMock as typeof fetch, meterBusinessId: "biz-1" }
     );
     const body = JSON.parse((fetchMock.mock.calls[0][1] as { body: string }).body);
-    expect(body.from).toBe("+16028384497");
+    expect(body.from).toBe("+16025550124");
     vi.unstubAllEnvs();
   });
 
   it("refuses international MMS before metering: zero units, zero Telnyx calls", async () => {
-    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16028384497");
+    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16025550124");
     const fetchMock = vi.fn();
     await expect(
       sendTelnyxSms({ apiKey: "k", messagingProfileId: "p" }, "+85261234567", "photo", {

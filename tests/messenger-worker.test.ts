@@ -636,6 +636,30 @@ describe("a dead Meta token during a send", () => {
     }
   });
 
+  it("passes the matched row's id when reporting a dead token", async () => {
+    // The worker resolves the send account from the conversation's Page,
+    // so it knows exactly which row died: flag that row, not the
+    // business's first one.
+    const { reportMetaCallFailure } = await import("@/lib/meta/token-health");
+    vi.mocked(reportMetaCallFailure).mockClear();
+    const deps = makeDeps({
+      claimJob: vi.fn().mockResolvedValueOnce(job({ attempts: 0 })).mockResolvedValue(null),
+      resolveSendAccount: vi.fn(async () => ({
+        token: "page-tok",
+        connectionId: "mc-9"
+      })),
+      send: vi.fn(async () => {
+        throw deadToken();
+      })
+    });
+    await processMessengerJobs({}, deps);
+    expect(vi.mocked(reportMetaCallFailure)).toHaveBeenCalledWith(
+      BIZ,
+      expect.any(Error),
+      { surface: "messenger_send", connectionId: "mc-9" }
+    );
+  });
+
   it("does NOT flag the Facebook connection when WHATSAPP's credential dies", async () => {
     // WhatsApp also goes through graphRequest and can throw a 190, but that
     // is the WhatsApp credential in whatsapp_connections. Flagging

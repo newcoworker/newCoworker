@@ -13,7 +13,7 @@ const OTHER = "22222222-2222-4222-8222-222222222222";
 
 const DAVE = { id: "dave-id", name: "Dave Lane", phone_e164: "+16025550101", active: true };
 const GABBY = { id: "gabby-id", name: "Gabrielle Mota", phone_e164: "+16025550102", active: true };
-const AMY = { id: "amy-id", name: "Amy Laidlaw", phone_e164: "+16026951142", active: true };
+const AMY = { id: "amy-id", name: "Amy Laidlaw", phone_e164: "+16025550122", active: true };
 const PRERANA = {
   customer_e164: "+14805550111",
   display_name: "Prerana Mirchandani",
@@ -27,7 +27,7 @@ function actor(role: BusinessRole | null, over: Partial<ClaimActor> = {}): Claim
   return {
     role,
     email: "person@example.com",
-    phoneE164: "+16026951142",
+    phoneE164: "+16025550122",
     name: "Amy",
     ...over
   };

@@ -438,6 +438,21 @@ export async function deleteEndUserData(
       results.push({ table: "unowned_lead_alerts", central: count(data), box: null });
     }
 
+    // portal_updates (partner-portal write-back queue: the row holds the
+    // lead's first name, phone, email, and lead URL, so erasure has to take
+    // it even though the contact link is not an FK. Central-only engine
+    // state: the sweep reads the central table, never a tenant box.
+    {
+      const { data, error } = await db
+        .from("portal_updates")
+        .delete()
+        .eq("business_id", businessId)
+        .in("lead_phone", phoneKeys)
+        .select("id");
+      if (error) throw new EndUserDeletionError(`portal_updates: ${error.message}`);
+      results.push({ table: "portal_updates", central: count(data), box: null });
+    }
+
     // scheduled_sms (queued + historical sends to the person)
     {
       const { data, error } = await db
@@ -575,6 +590,30 @@ export async function deleteEndUserData(
       }
     }
     results.push({ table: "email_log", central, box });
+
+    // portal_updates rows keyed by email only (a lead with no phone on file
+    // enqueues with an empty lead_phone, so the phone section above never
+    // sees them). Same central-only engine state as the phone block. The
+    // lead_phone filter is what keeps this pass email-only: a shared email
+    // is real (the backfill treats it as such), so a row with a phone
+    // belongs to the lead who owns that phone and was already handled by
+    // the phone pass above; deleting it here would erase another lead's
+    // queued updates.
+    {
+      let emailCentral = 0;
+      for (const em of linkedEmails) {
+        const { data, error } = await db
+          .from("portal_updates")
+          .delete()
+          .eq("business_id", businessId)
+          .ilike("lead_email", escapeLikeLiteral(em))
+          .or("lead_phone.is.null,lead_phone.eq.")
+          .select("id");
+        if (error) throw new EndUserDeletionError(`portal_updates (email): ${error.message}`);
+        emailCentral += count(data);
+      }
+      results.push({ table: "portal_updates", central: emailCentral, box: null });
+    }
 
     if (paths.length > 0) {
       const { error: removeError } = await db.storage.from("email-attachments").remove(paths);

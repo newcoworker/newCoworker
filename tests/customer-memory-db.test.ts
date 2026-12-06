@@ -92,6 +92,7 @@ function memory(overrides: Partial<CustomerMemoryRow> = {}): CustomerMemoryRow {
     last_summarized_at: null,
     last_channel: null,
     alias_e164s: [],
+    imported_phone_mismatches: [],
     tags: [],
     owner_employee_id: null,
     birthday: null,
@@ -722,6 +723,29 @@ describe("mergeCustomerMemories", () => {
       p_business_id: BIZ,
       p_from_e164: FROM,
       p_into_e164: CUSTOMER
+    });
+  });
+
+  it("passes the carried payload and re-point flag through to the RPC when options are given (lupe data-loss round)", async () => {
+    const merged = memory({ alias_e164s: [FROM] });
+    const { client, rpcCalls } = makeClient({ rpcResult: { data: merged, error: null } });
+    const carried = {
+      tags: ["vip"],
+      do_not_contact: true,
+      imported_phone_mismatches: ["+15555550999"]
+    };
+    const result = await mergeCustomerMemories(BIZ, FROM, CUSTOMER, client, {
+      carried,
+      repointLinked: true
+    });
+    expect(result).toEqual(merged);
+    expect(rpcCalls[0]?.name).toBe("merge_customer_memories");
+    expect(rpcCalls[0]?.args).toEqual({
+      p_business_id: BIZ,
+      p_from_e164: FROM,
+      p_into_e164: CUSTOMER,
+      p_carried: carried,
+      p_repoint_linked: true
     });
   });
 
@@ -1700,7 +1724,7 @@ function makeSequencedClient(terminators: Array<{ data?: unknown; error?: unknow
   return { client, fromCalls };
 }
 
-const ADDRESS = "valm0417@gmail.com";
+const ADDRESS = "redacted20@example.com";
 const EMAIL_KEY = `email:${ADDRESS}`;
 
 describe("ensureEmailContact", () => {
@@ -1735,7 +1759,7 @@ describe("ensureEmailContact", () => {
       { data: created, error: null } // createCustomerMemory insert
     ]);
 
-    const result = await ensureEmailContact(BIZ, "  VALM0417@Gmail.com ", { displayName: "Val" }, client);
+    const result = await ensureEmailContact(BIZ, "  Redacted20@Example.com ", { displayName: "Val" }, client);
     expect(result).toEqual({ row: created, created: true });
 
     const insert = fromCalls[1]!.calls.find((c) => c.name === "insert")?.args[0] as Record<
@@ -1857,7 +1881,7 @@ describe("updateCustomerOwnerFields on an email-keyed contact", () => {
 
   it("allows a save that re-sends the SAME address, which is what the edit form posts", async () => {
     const { client, fromCalls } = makeClient({ fromTerminator: { data: null, error: null } });
-    await updateCustomerOwnerFields(BIZ, EMAIL_KEY, { email: " VALM0417@Gmail.com " }, client);
+    await updateCustomerOwnerFields(BIZ, EMAIL_KEY, { email: " Redacted20@Example.com " }, client);
     expect(fromCalls.length).toBeGreaterThan(0);
   });
 

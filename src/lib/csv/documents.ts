@@ -219,7 +219,13 @@ export async function importDocumentsCsv(
     created: 0,
     updated: 0,
     skipped: 0,
-    errors: []
+    errors: [],
+    // Documents import never merges by email, so these stay zero.
+    merged: 0,
+    mismatched: 0,
+    mismatches: [],
+    emailChanged: 0,
+    emailChanges: []
   };
   const parsed = parseCsv(csvText);
   if (!parsed.ok) {

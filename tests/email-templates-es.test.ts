@@ -19,7 +19,7 @@ import { emailDate, fmtEmail } from "@/lib/i18n/email-copy";
 import { whatsappTemplateStateKey } from "@/lib/meta/client";
 
 const SITE = "https://www.newcoworker.com";
-const TO = "owner@example.com";
+const TO = "redacted16@example.com";
 
 describe("fmtEmail", () => {
   it("interpolates known vars and leaves unknown placeholders literal", () => {
@@ -187,7 +187,7 @@ describe("Spanish email variants", () => {
 describe("booking owner alert in Spanish", () => {
   const base = {
     attendeeName: "Brett Douglas",
-    attendeePhone: "+12187702372",
+    attendeePhone: "+12185550101",
     attendeeEmail: "brett@example.com",
     startLocal: "viernes, 14 de agosto de 2026, 12:00 p.m. MST",
     summary: "Brett Douglas + New Coworker: Discovery Call",
@@ -233,7 +233,7 @@ describe("booking owner alert in Spanish", () => {
       note: "Quiere hablar de precios"
     });
     expect(ai.body).toContain("Tu Coworker de IA agendó");
-    expect(ai.body).toContain("Teléfono: (218) 770-2372");
+    expect(ai.body).toContain("Teléfono: (218) 555-0101");
     expect(ai.body).toContain("Correo: brett@example.com");
     expect(ai.body).toContain("Duración: 30 minutos");
     expect(ai.body).toContain("Enlace de video: https://zoom.us/j/123");

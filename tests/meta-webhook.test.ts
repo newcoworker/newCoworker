@@ -883,6 +883,8 @@ describe("processMetaCommentEvent", () => {
     business_id: BIZ,
     pageToken: "tok",
     page_id: "p1",
+    page_name: "Truly Insurance",
+    label: "Main Page",
     instagram_account_id: "ig-1"
   };
 
@@ -915,7 +917,34 @@ describe("processMetaCommentEvent", () => {
         username: "jane_doe",
         from_id: "777",
         media_id: "m-1",
-        instagram_account_id: "ig-1"
+        instagram_account_id: "ig-1",
+        page_name: "Truly Insurance",
+        connection_label: "Main Page"
+      }
+    });
+  });
+
+  it("falls back to the Instagram account id for page_name when the connection has no name, and omits the label", async () => {
+    getActiveMetaConnectionByInstagramIdMock.mockResolvedValue({
+      ...CONNECTION,
+      page_name: null,
+      label: null
+    });
+    processWebhookFlowEventMock.mockResolvedValue({ enqueued: 1, flowsMatched: 1 });
+
+    expect(await processMetaCommentEvent(EVENT)).toBe(true);
+    expect(processWebhookFlowEventMock).toHaveBeenCalledWith(BIZ, {
+      source: "instagram_comment",
+      eventId: "c-1",
+      data: {
+        comment_id: "c-1",
+        comment_text: "how much for a cut?",
+        username: "jane_doe",
+        from_id: "777",
+        media_id: "m-1",
+        instagram_account_id: "ig-1",
+        // The account id is the fallback name, so a flow can still filter by it.
+        page_name: "ig-1"
       }
     });
   });
@@ -937,7 +966,9 @@ describe("processMetaCommentEvent", () => {
       data: {
         comment_id: "c-1",
         comment_text: "how much for a cut?",
-        instagram_account_id: "ig-1"
+        instagram_account_id: "ig-1",
+        page_name: "Truly Insurance",
+        connection_label: "Main Page"
       }
     });
   });
@@ -978,7 +1009,13 @@ describe("processMetaCommentEvent: Facebook", () => {
     fromId: "777",
     fromUsername: "Jane Doe"
   };
-  const CONN = { business_id: BIZ, page_id: "p1", instagram_account_id: "ig-1" };
+  const CONN = {
+    business_id: BIZ,
+    page_id: "p1",
+    page_name: "Truly Insurance",
+    label: "Main Page",
+    instagram_account_id: "ig-1"
+  };
 
   it("resolves the tenant by PAGE id, not Instagram id", async () => {
     getActiveMetaConnectionByPageIdMock.mockResolvedValue(CONN);
@@ -998,7 +1035,34 @@ describe("processMetaCommentEvent: Facebook", () => {
         media_id: "fb-p-1",
         // page_id, not instagram_account_id: a Facebook comment has no IG
         // account, and a flow templating the wrong one would render blank.
-        page_id: "p1"
+        page_id: "p1",
+        page_name: "Truly Insurance",
+        connection_label: "Main Page"
+      }
+    });
+  });
+
+  it("falls back to the Page id for page_name on Facebook when the connection has no name", async () => {
+    getActiveMetaConnectionByPageIdMock.mockResolvedValue({
+      ...CONN,
+      page_name: null,
+      label: null
+    });
+    processWebhookFlowEventMock.mockResolvedValue({ enqueued: 1, flowsMatched: 1 });
+
+    expect(await processMetaCommentEvent(FB_EVENT)).toBe(true);
+    expect(processWebhookFlowEventMock).toHaveBeenCalledWith(BIZ, {
+      source: "facebook_comment",
+      eventId: "fb-c-1",
+      data: {
+        comment_id: "fb-c-1",
+        comment_text: "how much?",
+        username: "Jane Doe",
+        from_id: "777",
+        media_id: "fb-p-1",
+        page_id: "p1",
+        // The Page id is the fallback name, so a flow can still filter by it.
+        page_name: "p1"
       }
     });
   });

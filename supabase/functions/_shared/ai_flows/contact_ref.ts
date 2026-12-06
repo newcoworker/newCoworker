@@ -35,6 +35,8 @@ export type ResolvedContact = {
   phone: string;
   /** Stored IANA zone from the row, when set; absent means unknown. */
   timezone?: string;
+  /** Provenance of the stored zone, when the row names one. */
+  timezoneSource?: string;
 };
 
 /**
@@ -70,12 +72,17 @@ export async function resolveContactRef(
   }
   const { data, error } = await db
     .from("contacts")
-    .select("display_name, customer_e164, timezone")
+    .select("display_name, customer_e164, timezone, timezone_source")
     .eq("business_id", businessId)
     .eq("id", ref.id)
     .maybeSingle();
   if (error) throw new Error(`contact ref: contact query failed: ${error.message}`);
-  const row = data as { display_name?: string; customer_e164?: string; timezone?: string | null } | null;
+  const row = data as {
+    display_name?: string;
+    customer_e164?: string;
+    timezone?: string | null;
+    timezone_source?: string | null;
+  } | null;
   const phone = row?.customer_e164?.trim();
   // A contact key is not necessarily dialable: it may be a lead-source short
   // code, or an `email:` key for someone we only know by address. Returning it
@@ -83,10 +90,12 @@ export async function resolveContactRef(
   // No usable phone is exactly the null this function already documents.
   if (!row || !phone || !isDialableContactKey(phone)) return null;
   const zone = row.timezone?.trim();
+  const zoneSource = row.timezone_source?.trim();
   return {
     name: (row.display_name ?? "").trim() || "contact",
     phone,
-    ...(zone ? { timezone: zone } : {})
+    ...(zone ? { timezone: zone } : {}),
+    ...(zoneSource ? { timezoneSource: zoneSource } : {})
   };
 }
 

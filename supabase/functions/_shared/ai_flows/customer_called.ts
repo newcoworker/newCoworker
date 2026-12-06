@@ -245,8 +245,8 @@ const NOOP: CustomerCalledResult = { resumedWaits: 0, deferredRuns: 0, tagged: f
  * Two tables carry the partner numbers: voice_caller_transfer_rules
  * (per-caller warm-transfer rules, e.g. Clever's +18332253837, seeded
  * per tenant) and voice_handoff_chains (per-caller handoff chains,
- * e.g. HomeLight's +14159851909, the call line, which rings Dave,
- * then Amy, then AI). HomeLight's texting line +14159157879 is in
+ * e.g. HomeLight's +14155550107, the call line, which rings Dave,
+ * then Amy, then AI). HomeLight's texting line +14155550106 is in
  * neither table: it is the sender on the referral SMS, not a routed
  * call line, so it is not denylisted here and must not be treated as
  * the lead either (see isCallerTheRunsLead). A partner who phones in
@@ -294,7 +294,7 @@ async function isRoutedPartnerNumber(
  * ownershipLeadPhone, which returns null for a lead-phone flow with
  * no extracted number. The denylist cannot save this case: a
  * partner line that is in neither routing table (HomeLight's
- * texting line +14159157879, the sender on the referral SMS) would
+ * texting line +14155550106, the sender on the referral SMS) would
  * otherwise match on trigger.from and stamp and cancel every
  * unclaimed run that partner fed, paging each lead's owner about a
  * "called in" lead who never called. A run whose lead phone is

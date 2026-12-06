@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it, expect } from "vitest";
 import {
@@ -38,6 +38,13 @@ import {
   validateDefinitionSemantics,
   type AiFlowDefinition
 } from "@/lib/ai-flows/schema";
+
+// The live fixture lives in newcoworker/newCoworker-private, mounted at
+// .nc-private and reached through the tests/fixtures symlink. CI checks out
+// the public repo without the private submodule, so the symlink dangles and
+// the file is absent; skip the fixture test there and run it wherever the
+// submodule is populated.
+const LIVE_FIXTURE = join(__dirname, "fixtures", "homelight-referral-live-2026-09-13.json");
 
 /**
  * Pins the HomeLight portal-note gate (plan Phase 4b).
@@ -369,11 +376,9 @@ describe("patchPortalNoteRow", () => {
     expect(patchPortalNoteRow(def)).toEqual([]);
   });
 
-  it("rewrites the 2026-09-13 live fixture without moving step ids", () => {
+  it.skipIf(!existsSync(LIVE_FIXTURE))("rewrites the 2026-09-13 live fixture without moving step ids", () => {
     const def = parseAiFlowDefinition(
-      JSON.parse(
-        readFileSync(join(__dirname, "fixtures", "homelight-referral-live-2026-09-13.json"), "utf8")
-      )
+      JSON.parse(readFileSync(LIVE_FIXTURE, "utf8"))
     );
     const idsBefore = allStepIds(def);
     const edits = patchPortalNoteRow(def);

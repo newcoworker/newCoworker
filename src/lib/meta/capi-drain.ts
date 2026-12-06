@@ -29,7 +29,12 @@
  * website lead that was not an Instant Form.
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
-import { getMetaConnection, type MetaConnectionRow } from "@/lib/db/meta-connections";
+import {
+  getActiveMetaConnectionByPageId,
+  getMetaConnection,
+  type MetaConnectionRow
+} from "@/lib/db/meta-connections";
+import { getMetaLeadgenInboxRowByLeadgenId } from "@/lib/db/meta-leadgen-inbox";
 import {
   CAPI_EVENT_MAX_AGE_MS,
   buildConversionLeadBody,
@@ -247,6 +252,62 @@ function connectionIsSendable(
   );
 }
 
+/**
+ * One shared rendering of a caught value for last_error. The per-Page
+ * restructure split the drain loop into several small catches, and a
+ * ternary at each site would leave its String(err) arm unreachable
+ * wherever the guarded call only ever throws Errors, so the branch
+ * lives here once and every site shares it.
+ */
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * The connection whose dataset this event goes to. The lead's Page owns
+ * the dataset: the leadgen receipt names the Page the lead came from, and
+ * the Page's connection holds that Page's dataset. No Page is known (a
+ * website lead with no leadgen id, or a receipt that never landed) falls
+ * back to the business's first connection, as does a Page connection that
+ * is not CAPI-ready. A Page lookup that fails is a transient read, so the
+ * caller defers the row instead of sending it to the wrong dataset.
+ * A Page connection that belongs to another business (the Page was
+ * disconnected and later connected elsewhere) is treated the same way:
+ * the event never goes out on another business's dataset and token, it
+ * falls back to this business's first connection. Throws on a database
+ * error.
+ */
+async function resolveCapiConnection(
+  db: SupabaseClient,
+  leadgenId: string | null,
+  fallback: MetaConnectionRow | null,
+  businessId: string
+): Promise<MetaConnectionRow | null> {
+  if (!leadgenId) return fallback;
+  let receipt;
+  try {
+    receipt = await getMetaLeadgenInboxRowByLeadgenId(leadgenId, db);
+  } catch (err) {
+    throw new Error(`capi drain: page lookup: ${errorMessage(err)}`);
+  }
+  if (!receipt?.page_id) return fallback;
+  let pageConnection;
+  try {
+    pageConnection = await getActiveMetaConnectionByPageId(receipt.page_id, db);
+  } catch (err) {
+    throw new Error(`capi drain: page lookup: ${errorMessage(err)}`);
+  }
+  if (pageConnection && pageConnection.business_id !== businessId) {
+    logger.warn("meta capi drain: page belongs to another business", {
+      businessId,
+      pageId: receipt.page_id,
+      connectionBusinessId: pageConnection.business_id
+    });
+    return fallback;
+  }
+  return connectionIsSendable(pageConnection) ? pageConnection : fallback;
+}
+
 /** Drain one batch. Never throws; per-row failures are recorded on the row. */
 export async function drainMetaCapiEvents(
   client?: SupabaseClient
@@ -329,7 +390,10 @@ export async function drainMetaCapiEvents(
 
   // One connection lookup per business in the batch. The claim already
   // required a CAPI-ready row; this re-check catches a token that does not
-  // decrypt and a connection that changed after the claim.
+  // decrypt and a connection that changed after the claim. This is the
+  // business's FIRST row (the primary connection): the fallback when the
+  // lead's Page is unknown, and the per-row lookup below picks the Page's
+  // own connection when the lead came from a known Page.
   const connections = new Map<string, MetaConnectionRow | null>();
   for (const businessId of new Set(rows.map((r) => r.business_id))) {
     const connection = await getMetaConnection(businessId, db).catch((err) => {
@@ -354,8 +418,49 @@ export async function drainMetaCapiEvents(
       continue;
     }
 
+    // The lead's identifiers come first: the leadgen id names the Page
+    // the lead came from, and the Page picks the dataset below.
+    let identifiers: CapiUserData;
+    try {
+      identifiers = await resolveCapiUserData(db, row.business_id, row.contact_e164);
+    } catch (err) {
+      // Resolution is a DB read, transient. Release the claim WITHOUT
+      // burning an attempt: `attempts` counts real Graph uploads only, so
+      // a flaky read spell can never eat the upload retry budget (the
+      // 7-day expiry still bounds how long a row can wait).
+      await markRow(
+        db,
+        row.id,
+        deferPending(nowMs, CAPI_READ_BACKOFF_MS, {
+          last_error: errorMessage(err)
+        })
+      );
+      summary.deferred += 1;
+      continue;
+    }
+
     // The map was populated for every business in the batch above.
-    const connection = connections.get(row.business_id) ?? null;
+    let connection: MetaConnectionRow | null;
+    try {
+      connection = await resolveCapiConnection(
+        db,
+        identifiers.leadgenId,
+        connections.get(row.business_id) ?? null,
+        row.business_id
+      );
+    } catch (err) {
+      // Same transient-read treatment as the identifier lookup: the row
+      // waits rather than going out on the wrong Page's dataset.
+      await markRow(
+        db,
+        row.id,
+        deferPending(nowMs, CAPI_READ_BACKOFF_MS, {
+          last_error: errorMessage(err)
+        })
+      );
+      summary.deferred += 1;
+      continue;
+    }
     if (!connectionIsSendable(connection)) {
       // Often temporary (paused connection, mid-reconnect, lookup error):
       // release the claim, but not until next_attempt_at, so this row
@@ -375,7 +480,6 @@ export async function drainMetaCapiEvents(
 
     let body: string | null = null;
     try {
-      const identifiers = await resolveCapiUserData(db, row.business_id, row.contact_e164);
       body = buildConversionLeadBody({
         eventName: row.event_name,
         eventTimeMs: Number.isFinite(eventTimeMs) ? eventTimeMs : nowMs,
@@ -385,15 +489,13 @@ export async function drainMetaCapiEvents(
         phoneE164: identifiers.phoneE164
       });
     } catch (err) {
-      // Resolution is a DB read, transient. Release the claim WITHOUT
-      // burning an attempt: `attempts` counts real Graph uploads only, so
-      // a flaky read spell can never eat the upload retry budget (the
-      // 7-day expiry still bounds how long a row can wait).
+      // The builder threw after the identifiers resolved: same transient
+      // treatment, the row waits without burning an attempt.
       await markRow(
         db,
         row.id,
         deferPending(nowMs, CAPI_READ_BACKOFF_MS, {
-          last_error: err instanceof Error ? err.message : String(err)
+          last_error: errorMessage(err)
         })
       );
       summary.deferred += 1;
@@ -432,7 +534,10 @@ export async function drainMetaCapiEvents(
       // attempts and then expired at Meta's 7-day window. Now the first one
       // tells the owner; the row still follows the normal attempt ladder,
       // because a reconnect inside the window should still deliver it.
-      await reportMetaCallFailure(row.business_id, err, { surface: "capi_upload" });
+      await reportMetaCallFailure(row.business_id, err, {
+        surface: "capi_upload",
+        connectionId: connection.id
+      });
       if (attempts >= CAPI_MAX_ATTEMPTS) {
         await markRow(db, row.id, {
           status: "failed",

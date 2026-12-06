@@ -226,8 +226,8 @@ async function textEmployees(
     audience,
     prefs?.booking_alert_member_ids ?? null,
     roster,
-    // Coerced the same way the dispatcher coerces it, so "6026951142" on the
-    // prefs row and "+16026951142" on the roster compare equal.
+    // Coerced the same way the dispatcher coerces it, so "6025550122" on the
+    // prefs row and "+16025550122" on the roster compare equal.
     coerceOwnerPhoneToE164(prefs?.phone_number ?? null)
   );
   // A teammate who already got this booking's claim invite has been told;

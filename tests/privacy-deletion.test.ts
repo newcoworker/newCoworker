@@ -267,10 +267,12 @@ describe("deleteEndUserData, central-only tenants", () => {
       "sms_rowboat_threads",
       "sms_outbound_log",
       "unowned_lead_alerts",
+      "portal_updates",
       "scheduled_sms",
       "sms_owner_reply_prompts",
       "voice_call_transcripts",
       "email_log",
+      "portal_updates",
       "business_document_shares",
       "document_signature_requests",
       "ai_reply_reasoning",
@@ -466,6 +468,8 @@ describe("deleteEndUserData, central-only tenants", () => {
     ["sms_rowboat_threads", /sms_rowboat_threads: boom/, { e164: E164 }],
     ["sms_outbound_log", /sms_outbound_log: boom/, { e164: E164 }],
     ["unowned_lead_alerts", /unowned_lead_alerts: boom/, { e164: E164 }],
+    ["portal_updates", /portal_updates: boom/, { e164: E164 }],
+    ["portal_updates#2", /portal_updates \(email\): boom/, { e164: E164, email: EMAIL }],
     ["scheduled_sms", /scheduled_sms: boom/, { e164: E164 }],
     ["ai_reply_reasoning", /ai_reply_reasoning: boom/, { e164: E164 }],
     ["business_document_shares", /business_document_shares: boom/, { e164: E164 }],
@@ -1277,6 +1281,7 @@ describe("deleteEndUserData, phone-keyed section spans every linked number", () 
   function recordingDb(perCall: Partial<Record<string, TableResult>> = {}) {
     const seen = new Map<string, number>();
     const ins: Array<{ table: string; column: string; values: unknown }> = [];
+    const ors: Array<{ table: string; expr: string }> = [];
     const from = vi.fn((table: string) => {
       const n = (seen.get(table) ?? 0) + 1;
       seen.set(table, n);
@@ -1284,10 +1289,14 @@ describe("deleteEndUserData, phone-keyed section spans every linked number", () 
       const chain: Record<string, unknown> = {};
       for (const m of [
         "delete", "update", "select", "eq", "lt", "not", "neq",
-        "contains", "ilike", "or", "order", "range"
+        "contains", "ilike", "order", "range"
       ]) {
         chain[m] = vi.fn().mockReturnValue(chain);
       }
+      chain.or = vi.fn((expr: string) => {
+        ors.push({ table, expr });
+        return chain;
+      });
       chain.in = vi.fn((column: string, values: unknown) => {
         ins.push({ table, column, values });
         return chain;
@@ -1296,7 +1305,7 @@ describe("deleteEndUserData, phone-keyed section spans every linked number", () 
         Promise.resolve(result).then(resolve, reject);
       return chain;
     });
-    return { db: { from, storage: { from: vi.fn(() => ({ remove: vi.fn() })) } }, ins };
+    return { db: { from, storage: { from: vi.fn(() => ({ remove: vi.fn() })) } }, ins, ors };
   }
 
   it("an email-only request erases the SMS and voice history of the number on their contact row", async () => {
@@ -1342,6 +1351,64 @@ describe("deleteEndUserData, phone-keyed section spans every linked number", () 
         expect.arrayContaining([E164, ALIAS])
       );
     }
+  });
+
+  it("erases portal_updates rows keyed by the lead phone", async () => {
+    const { db, ins } = recordingDb({
+      "contacts#1": {
+        data: [{ customer_e164: E164, alias_e164s: [ALIAS], email: null }],
+        error: null
+      },
+      portal_updates: { data: [{ id: "pu-1" }], error: null }
+    });
+    const res = await deleteEndUserData(BIZ, { e164: E164 }, { client: db as never });
+    const byTable = Object.fromEntries(res.tables.map((t) => [t.table, t]));
+    expect(byTable.portal_updates.central).toBe(1);
+    const call = ins.find((i) => i.table === "portal_updates");
+    expect(call?.column, "portal_updates must filter on lead_phone").toBe("lead_phone");
+    expect(call?.values, "portal_updates must span the alias").toEqual(
+      expect.arrayContaining([E164, ALIAS])
+    );
+  });
+
+  it("erases portal_updates rows keyed by email on an email-only request", async () => {
+    // The contact row carries a phone, so the phone section runs too; the
+    // email section is the second portal_updates entry, and fromEntries
+    // keeps the last one.
+    const { db } = recordingDb({
+      "contacts#1": {
+        data: [{ customer_e164: E164, alias_e164s: [], email: EMAIL }],
+        error: null
+      },
+      portal_updates: { data: [{ id: "pu-2" }], error: null }
+    });
+    const res = await deleteEndUserData(BIZ, { email: EMAIL }, { client: db as never });
+    const entries = res.tables.filter((t) => t.table === "portal_updates");
+    expect(entries).toHaveLength(2);
+    expect(entries[1].central).toBe(1);
+  });
+
+  it("email erasure only deletes email-only portal_updates rows, never another lead's queued rows", async () => {
+    // Lead A (+15551111111 / shared@x.com) and Lead B (+15552222222 /
+    // shared@x.com) share an email. Erasing A takes A's rows on the phone
+    // pass; the email pass must only take rows with no phone, or B's queued
+    // updates go with them. The unit mock cannot see the rows, so this pins
+    // the predicate the email pass issues: lead_phone null or empty.
+    const { db, ors } = recordingDb({
+      "contacts#1": {
+        data: [{ customer_e164: "+15551111111", alias_e164s: [], email: "shared@x.com" }],
+        error: null
+      },
+      portal_updates: { data: [{ id: "pu-a" }], error: null }
+    });
+    await deleteEndUserData(
+      BIZ,
+      { e164: "+15551111111", email: "shared@x.com" },
+      { client: db as never }
+    );
+    const emailOr = ors.filter((o) => o.table === "portal_updates");
+    expect(emailOr).toHaveLength(1);
+    expect(emailOr[0].expr).toBe("lead_phone.is.null,lead_phone.eq.");
   });
 
   it("still skips the section when no number is linked at all", async () => {

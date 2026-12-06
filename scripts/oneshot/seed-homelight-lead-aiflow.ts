@@ -69,7 +69,7 @@
  *   AIFLOW_HOMELIGHT_CLAIM_BUTTON_TEXT    (default "Call me to claim referral")
  *   AIFLOW_HOMELIGHT_AGENT_NAME           (default "Dave Lane")
  *   AIFLOW_HOMELIGHT_RESPONSE_MINUTES     (default 5)
- *   AIFLOW_HOMELIGHT_QT_EMAIL_TO          (default "amy@amylaidlaw.com")
+ *   AIFLOW_HOMELIGHT_QT_EMAIL_TO          (default "redacted01@example.com")
  *   AIFLOW_HOMELIGHT_QT_SUBJECT           (default "{{vars.lead_name}} QT HL CC DAVE")
  *   AIFLOW_HOMELIGHT_LEAD_EMAIL_SUBJECT   (default see below)
  *   AIFLOW_HOMELIGHT_LEAD_EMAIL_BODY      (default see below)
@@ -127,7 +127,7 @@ const DEFAULT_LEAD_EMAIL_BODY =
   "Re: Your recent inquiry online & the value of your home with HomeLight.com.\n\n" +
   "I'm an excellent negotiator and have it down to an Art Form on how I negotiate " +
   "offers and create bidding wars in this market for your home. Call me today to " +
-  "claim your FREE listing appraisal! 602-695-1142. I'd love to help you.\n\n" +
+  "claim your FREE listing appraisal! 602-555-0122. I'd love to help you.\n\n" +
   "I'm licensed since 1989. One of the top agents in Arizona. I have systems in " +
   "place to get your home listed and sold in one weekend with a bidding war getting " +
   "the price to escalate rapidly thousands above list price with the offer being " +
@@ -138,14 +138,14 @@ const DEFAULT_LEAD_EMAIL_BODY =
   "your bottom line 1st in mind!\n\n" +
   "When is a good time to discuss next steps for your free appraisal & to get your " +
   "home listed & sold?\n\n" +
-  "Amy Laidlaw\nAmy@amylaidlaw.com\nHomeSmart\n602-695-1142";
+  "Amy Laidlaw\nredacted15@example.com\nHomeSmart\n602-555-0122";
 
 // Condensed SMS version (kept well under the 1600-char cap).
 const DEFAULT_LEAD_SMS =
   "Hi {{vars.lead_first_name}}, this is Amy Laidlaw (HomeSmart) re: your HomeLight " +
   "inquiry to sell your home. I'm a top AZ agent (licensed since 1989) and create " +
   "bidding wars that push offers thousands over list. Call me for your FREE listing " +
-  "appraisal: 602-695-1142. When's a good time to talk?";
+  "appraisal: 602-555-0122. When's a good time to talk?";
 
 export function buildDefinition(opts: {
   integrationLabel: string;
@@ -538,7 +538,7 @@ async function main(): Promise<void> {
       process.env.AIFLOW_HOMELIGHT_CLAIM_BUTTON_TEXT ?? "Call me to claim referral",
     agentName: process.env.AIFLOW_HOMELIGHT_AGENT_NAME ?? "Dave Lane",
     responseMinutes,
-    qtEmailTo: process.env.AIFLOW_HOMELIGHT_QT_EMAIL_TO ?? "amy@amylaidlaw.com",
+    qtEmailTo: process.env.AIFLOW_HOMELIGHT_QT_EMAIL_TO ?? "redacted01@example.com",
     qtSubject: process.env.AIFLOW_HOMELIGHT_QT_SUBJECT ?? "{{vars.lead_name}} QT HL CC DAVE",
     leadEmailSubject:
       process.env.AIFLOW_HOMELIGHT_LEAD_EMAIL_SUBJECT ?? DEFAULT_LEAD_EMAIL_SUBJECT,

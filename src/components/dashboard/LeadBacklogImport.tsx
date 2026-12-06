@@ -35,6 +35,10 @@ type ImportSummary = {
   duplicates: number;
   unmatched: number;
   skipped: number;
+  /** Rows held for a phone mismatch (never enqueued, no flow run, no text). */
+  held?: number;
+  /** One entry per held row, for the owner to review. */
+  heldMismatches?: { row: number; email: string; establishedPhone: string; importedPhone: string }[];
   errors: { row: number; message: string }[];
   flowsEvaluated: number;
   dripQueues?: DripQueueView[];
@@ -339,7 +343,26 @@ export function LeadBacklogImport({ businessId }: Props) {
             <span className="text-signal-teal">{summary.duplicates} already imported</span>,{" "}
             {summary.unmatched} matched no flow
             {summary.skipped > 0 ? `, ${summary.skipped} empty` : ""}
+            {typeof summary.held === "number" && summary.held > 0 && (
+              <>
+                ,{" "}
+                <span className="text-amber-300">
+                  {summary.held} held for phone mismatch review
+                </span>
+              </>
+            )}
           </p>
+          {summary.heldMismatches && summary.heldMismatches.length > 0 && (
+            <ul className="mt-2 space-y-1 max-h-40 overflow-y-auto">
+              {summary.heldMismatches.map((m, i) => (
+                <li key={i} className="text-[11px] text-amber-200">
+                  Row {m.row}: {m.email} already belongs to {m.establishedPhone}; the
+                  imported number {m.importedPhone} was held for review and not sent to
+                  a flow.
+                </li>
+              ))}
+            </ul>
+          )}
           {summary.errors.length > 0 && (
             <ul className="mt-2 space-y-1 max-h-40 overflow-y-auto">
               {summary.errors.map((err, i) => (

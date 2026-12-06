@@ -12,23 +12,23 @@ import {
  * ignores). The field was silently dropped for twelve days, so the model was
  * told "read this message aloud word for word" WITH NO MESSAGE, and it
  * reconstructed one from its briefing, fabricating the callback number the
- * briefing lacks (call 5e325829, 2026-08-29, spoke 480-400-0588 instead of
- * the script's 602-695-1142).
+ * briefing lacks (call 5e325829, 2026-08-29, spoke 480-555-0114 instead of
+ * the script's 602-555-0122).
  */
 describe("toolResponsePayload", () => {
   it("forwards the voicemail script under the exact key the tool declaration promises", () => {
     const payload = toolResponsePayload({
       ok: true,
-      script: "Hi, this is the office. Call us back at 602-695-1142.",
+      script: "Hi, this is the office. Call us back at 602-555-0122.",
       detail: "read this message aloud word for word, then end the call"
     });
-    expect(payload.script).toBe("Hi, this is the office. Call us back at 602-695-1142.");
+    expect(payload.script).toBe("Hi, this is the office. Call us back at 602-555-0122.");
     expect(payload.ok).toBe(true);
     expect(payload.detail).toBe("read this message aloud word for word, then end the call");
   });
 
   it("survives the exact shape that hid the bug: script arriving via an object spread", () => {
-    const script = "Call us back at 602-695-1142.";
+    const script = "Call us back at 602-555-0122.";
     const spread: ToolResult = { ok: true, ...(script ? { script } : {}), detail: "read it" };
     expect(toolResponsePayload(spread).script).toBe(script);
   });

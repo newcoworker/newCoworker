@@ -60,21 +60,21 @@ describe("contactEventText / contactEventTriggerScope", () => {
   it("never prints an email KEY under the phone label", () => {
     // `e164` is the contact key, not always a phone. The cadence's
     // extract_text lifts lead_phone out of this exact text, so printing
-    // "phone: email:val@example.com" tells Gemini that IS the person's number.
+    // "phone: email:redacted19@example.com" tells Gemini that IS the person's number.
     // A contact with no phone gets no phone line at all.
     const text = contactEventText(
       input({
         contact: {
-          e164: "email:valm0417@gmail.com",
+          e164: "email:redacted20@example.com",
           name: "Valerie Marino",
-          email: "valm0417@gmail.com",
+          email: "redacted20@example.com",
           tags: ["Needs Follow Up"]
         }
       })
     );
     expect(text).not.toContain("phone:");
-    expect(text).not.toContain("email:valm0417@gmail.com");
-    expect(text).toContain("email: valm0417@gmail.com");
+    expect(text).not.toContain("email:redacted20@example.com");
+    expect(text).toContain("email: redacted20@example.com");
     expect(text).toContain("name: Valerie Marino");
   });
 
@@ -125,9 +125,9 @@ describe("contactEventText / contactEventTriggerScope", () => {
     // from_matches lines up from the other side, where
     // resolveRefIdentityValues lists the key alongside the address.
     const scope = contactEventTriggerScope(
-      input({ contact: { e164: "email:valm0417@gmail.com", email: "valm0417@gmail.com" } })
+      input({ contact: { e164: "email:redacted20@example.com", email: "redacted20@example.com" } })
     );
-    expect(scope.from).toBe("email:valm0417@gmail.com");
+    expect(scope.from).toBe("email:redacted20@example.com");
   });
 
   it("omits absent fields and includes the owner line for owner_assigned", () => {
@@ -359,7 +359,7 @@ describe("enqueueContactEventRuns", () => {
     // (PR #1486), gets tagged, and the tag_changed flow it starts sees an
     // honest window. This is the path that reaches the cadence's email arm,
     // and until now that window claimed their phone number was
-    // "email:valm0417@gmail.com".
+    // "email:redacted20@example.com".
     const { db, calls } = makeDb([
       {
         data: [
@@ -379,9 +379,9 @@ describe("enqueueContactEventRuns", () => {
       input({
         tag: "Needs Follow Up",
         contact: {
-          e164: "email:valm0417@gmail.com",
+          e164: "email:redacted20@example.com",
           name: "Valerie Marino",
-          email: "valm0417@gmail.com",
+          email: "redacted20@example.com",
           tags: ["Needs Follow Up"]
         }
       })
@@ -390,10 +390,10 @@ describe("enqueueContactEventRuns", () => {
 
     const insert = calls.find((c) => c.name === "insert")!.args[0] as Record<string, unknown>;
     const ctx = insert.context as { trigger: Record<string, unknown> };
-    expect(ctx.trigger.from).toBe("email:valm0417@gmail.com");
+    expect(ctx.trigger.from).toBe("email:redacted20@example.com");
     const windowText = ctx.trigger.windowText as string;
     expect(windowText).not.toContain("phone:");
-    expect(windowText).toContain("email: valm0417@gmail.com");
+    expect(windowText).toContain("email: redacted20@example.com");
     expect(windowText).toContain("tag: Needs Follow Up");
   });
 
@@ -1054,14 +1054,14 @@ describe("hydrateContactEventContact", () => {
     // Without this, a contact_created event for an email-only lead carried no
     // tags line, so a flow triggering on `tags contains ...` never fired for
     // exactly the leads the email key was added to reach.
-    const KEY = "email:valm0417@gmail.com";
+    const KEY = "email:redacted20@example.com";
     const { db, calls } = makeDb([
-      { data: { display_name: "Valerie", email: "valm0417@gmail.com", tags: ["RefEx"] }, error: null }
+      { data: { display_name: "Valerie", email: "redacted20@example.com", tags: ["RefEx"] }, error: null }
     ]);
     expect(await hydrateContactEventContact(db, BIZ, { e164: KEY })).toEqual({
       e164: KEY,
       name: "Valerie",
-      email: "valm0417@gmail.com",
+      email: "redacted20@example.com",
       tags: ["RefEx"]
     });
     expect(calls.some((c) => c.name === "or")).toBe(false);

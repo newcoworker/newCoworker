@@ -16,6 +16,7 @@ import {
   AMD_RESOLUTION_SETTINGS_KEY as EDGE_AMD_KEY,
   parseAmdResolutionConfig
 } from "../supabase/functions/_shared/voice_amd_resolution.ts";
+import { looksMachineGenerated as bridgeLooksMachineGenerated } from "../vps/voice-bridge/src/machine-phrases";
 
 /**
  * Deterministic voicemail delivery: the model's mouth is removed from the
@@ -87,7 +88,7 @@ describe("rolloutIncludes", () => {
 describe("deterministicVoicemailArmed", () => {
   const base = {
     direction: "outbound" as const,
-    voicemailScript: "Call us back at 602-695-1142.",
+    voicemailScript: "Call us back at 602-555-0122.",
     amdResolutionEnrolled: true
   };
 
@@ -166,5 +167,38 @@ describe("shouldSpeakOnBridgeBeep", () => {
 
   it("does not speak on a tone with only a provisional machine stamp", () => {
     expect(shouldSpeakOnBridgeBeep(ready)).toBe("no_verdict");
+  });
+
+  it("does not arm speak on a call screener prompt", () => {
+    // PR #2407 follow-up: a Google or iOS screen prompt is a live screen,
+    // not a mailbox. The bridge's looksMachineGenerated must not match it,
+    // so the beep decision stays no_verdict when iOS screening is not set
+    // (Google Call Screen never sets it).
+    expect(bridgeLooksMachineGenerated("Please state your name and why you're calling.")).toBe(
+      false
+    );
+    expect(
+      bridgeLooksMachineGenerated("The person you're calling is using a screening service.")
+    ).toBe(false);
+    expect(
+      shouldSpeakOnBridgeBeep({
+        ...ready,
+        heardMachinePhrase: bridgeLooksMachineGenerated(
+          "Please state your name and why you're calling."
+        )
+      })
+    ).toBe("no_verdict");
+  });
+
+  it("still arms speak on a voicemail phrase", () => {
+    // The voicemail half of the same shape: a mailbox greeting is still
+    // machine evidence, and the beep decision still speaks on it.
+    expect(bridgeLooksMachineGenerated("Please leave a message after the tone")).toBe(true);
+    expect(
+      shouldSpeakOnBridgeBeep({
+        ...ready,
+        heardMachinePhrase: bridgeLooksMachineGenerated("Please leave a message after the tone")
+      })
+    ).toBe("speak");
   });
 });

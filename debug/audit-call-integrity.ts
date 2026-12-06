@@ -35,13 +35,15 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { loadEnv } from "./_shared.ts";
 import { fetchAllPaged } from "../src/lib/supabase/paging.ts";
 import {
+  acceptedPressDigits,
   amountsFromCallBrief,
   callerAmounts,
   collectAllowedNumbers,
   detectCallIntegrity,
   spokenNumberForm,
   type CallIntegrityKind,
-  type IntegrityTurn
+  type IntegrityTurn,
+  type TelemetryPressRow
 } from "../supabase/functions/_shared/call_integrity.ts";
 
 loadEnv();
@@ -213,6 +215,7 @@ async function main(): Promise<void> {
     }
 
     let briefedAmounts = new Set<number>();
+    let acceptedPresses: string[] = [];
     if (call.call_control_id) {
       const { data: sess } = await db
         .from("voice_handoff_sessions")
@@ -222,12 +225,23 @@ async function main(): Promise<void> {
       briefedAmounts = amountsFromCallBrief(
         (sess as { context?: unknown } | null)?.context ?? null
       );
+      // DTMF press records for the gate rule, same query and same shared
+      // extractor as the daily sweep, so the two cannot drift (call
+      // c9fa14f7). A failed query leaves the list empty, which is the
+      // pre-press behaviour (flag), never a silence.
+      const { data: pressRows } = await db
+        .from("telemetry_events")
+        .select("event_type, payload")
+        .eq("payload->>call_control_id", call.call_control_id)
+        .in("event_type", ["voice_bridge_ivr_gate_pressed", "voice_bridge_ivr_gate_repressed"]);
+      acceptedPresses = acceptedPressDigits((pressRows ?? []) as TelemetryPressRow[]);
     }
 
     for (const finding of detectCallIntegrity(turns, {
       ...(allowedNumbers ? { allowedNumbers } : {}),
       allowedAmounts: callerAmounts(turns),
-      briefedAmounts
+      briefedAmounts,
+      acceptedPresses
     })) {
       findings.push({ ...base, kind: finding.kind, detail: finding.detail });
     }

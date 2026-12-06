@@ -88,12 +88,12 @@ describe("ownershipLeadPhone", () => {
    * "owner" at Friday's claim, and the next referral skipped the team race.
    */
   it("an extracted-but-empty lead phone means UNKNOWN, never the sender", () => {
-    expect(ownershipLeadPhone(true, null, "+14159157879")).toBeNull();
+    expect(ownershipLeadPhone(true, null, "+14155550106")).toBeNull();
   });
 
   it("a real extracted phone always wins", () => {
-    expect(ownershipLeadPhone(true, "+14802715202", "+14159157879")).toBe("+14802715202");
-    expect(ownershipLeadPhone(false, "+14802715202", "+14159157879")).toBe("+14802715202");
+    expect(ownershipLeadPhone(true, "+14802715202", "+14155550106")).toBe("+14802715202");
+    expect(ownershipLeadPhone(false, "+14802715202", "+14155550106")).toBe("+14802715202");
   });
 
   it("a flow that never deals in lead_phone may treat the sender as the lead", () => {
@@ -109,7 +109,7 @@ describe("ownershipLeadPhone", () => {
  * route_to_team is step 5 and the extraction that declares lead_phone is
  * step 6, so at route time the key does NOT exist and the sender fallback
  * fired anyway. Ownership bound to HomeLight's own alert line
- * (+1 415-915-7879), whose contact row a July claim had already stamped
+ * (+1 415-555-0106), whose contact row a July claim had already stamped
  * with an owner, and every referral from Aug 11 to Aug 14 was
  * owner-assigned to one teammate with no team race.
  *
@@ -216,6 +216,6 @@ describe("flowDealsInLeadPhone", () => {
     // The regression in one line. Nothing extracted yet (null), sender is
     // the partner alert line, and ownership must resolve to nothing.
     const relay = { steps: [{ id: "c", type: "browse_extract", fields: [{ name: "lead_phone" }] }] };
-    expect(ownershipLeadPhone(flowDealsInLeadPhone(relay), null, "+14159157879")).toBeNull();
+    expect(ownershipLeadPhone(flowDealsInLeadPhone(relay), null, "+14155550106")).toBeNull();
   });
 });
