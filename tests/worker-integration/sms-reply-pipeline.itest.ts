@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { NEEDS_HUMAN_TAG } from "../../supabase/functions/_shared/needs_human";
+import { CUSTOMER_ASKED_NO_REPLY_REASON } from "../../supabase/functions/_shared/sms_no_reply";
 import { formatFlowAnswerNote } from "../../supabase/functions/_shared/ai_flows/run_context";
 import { REASONING_MARKER } from "../../supabase/functions/_shared/reply_reasoning";
 import {
@@ -666,5 +667,129 @@ describe("sms-inbound-worker reply pipeline (real worker, fake Rowboat wire)", (
     const email = pages.find((n) => n.delivery_channel === "email");
     expect(email?.status).toBe("skipped");
     expect(email?.payload.reason).toBe("recent_team_notify");
+  });
+
+  /**
+   * Trailer only, no customer text. The production shape of job 77bef840
+   * ("Please don't respond", Amy Laidlaw, 2026-12-04).
+   */
+  function trailerOnlyReply(): string {
+    return `${REASONING_MARKER}{"intent":"no_reply_requested","why":"They asked not to be answered.","handoff":false}`;
+  }
+
+  it("an empty-strip draw on 'Please don't respond' completes with no send and no escalation", async () => {
+    const { biz } = await seedLeadWithContext("IT no reply requested");
+    rowboat.scriptReply(trailerOnlyReply());
+    const jobId = await enqueueSmsJob(db, biz, LEAD, "Please don't respond ");
+    const callsBefore = rowboat.calls.length;
+    await tickSmsWorker();
+
+    // The model still runs. The empty completion is what we honor, the
+    // same way a suppressed ack is honored only after its own check. We
+    // do not skip the call up front.
+    expect(rowboat.calls.length).toBe(callsBefore + 1);
+    const user = rowboat.calls[callsBefore].body.messages.find((m) => m.role === "user");
+    expect(user?.content).toContain("Please don't respond");
+
+    const job = await getSmsJob(db, jobId);
+    expect(job.status).toBe("done");
+    expect(job.last_error).toBe(CUSTOMER_ASKED_NO_REPLY_REASON);
+    expect(job.rowboat_reply_cached).toBeNull();
+    expect(job.customer_e164).toBe(LEAD);
+    // The model call advanced the thread. The continuation is saved even
+    // though nothing was sent, so the next inbound does not resume a stale id.
+    expect(job.rowboat_conversation_id).toMatch(/^fake-conv-/);
+    const { data: threadRow, error: threadErr } = await db
+      .from("sms_rowboat_threads")
+      .select("rowboat_conversation_id")
+      .eq("business_id", biz)
+      .eq("customer_e164", LEAD)
+      .maybeSingle();
+    if (threadErr) throw new Error(threadErr.message);
+    expect(threadRow?.rowboat_conversation_id).toBe(job.rowboat_conversation_id);
+
+    // Not STOP: no opt-out, no do-not-contact, no needs-human page.
+    expect(await getContactTags(db, biz, LEAD)).not.toContain(NEEDS_HUMAN_TAG);
+    const { data: contact, error: contactErr } = await db
+      .from("contacts")
+      .select("do_not_contact, total_interaction_count")
+      .eq("business_id", biz)
+      .eq("customer_e164", LEAD)
+      .single();
+    if (contactErr) throw new Error(contactErr.message);
+    expect(Boolean((contact as { do_not_contact: boolean | null }).do_not_contact)).toBe(false);
+    expect((contact as { total_interaction_count: number }).total_interaction_count).toBe(1);
+    const { data: optOuts, error: optErr } = await db
+      .from("sms_opt_outs")
+      .select("sender_e164")
+      .eq("business_id", biz)
+      .eq("sender_e164", LEAD);
+    if (optErr) throw new Error(optErr.message);
+    expect(optOuts ?? []).toHaveLength(0);
+
+    const pages = await notificationRows(biz);
+    expect(pages.some((n) => n.payload.taskType === "sms_needs_human")).toBe(false);
+    expect(pages.some((n) => String(n.payload.summary).includes("never got a reply"))).toBe(false);
+    expect(pages.some((n) => String(n.payload.summary).includes("Reply to them yourself"))).toBe(
+      false
+    );
+
+    const { data: logs, error: logErr } = await db
+      .from("system_logs")
+      .select("level, event, payload")
+      .eq("business_id", biz)
+      .eq("event", "sms_inbound_no_reply");
+    if (logErr) throw new Error(logErr.message);
+    expect(logs).toEqual([
+      expect.objectContaining({
+        level: "info",
+        event: "sms_inbound_no_reply",
+        payload: expect.objectContaining({
+          job_id: jobId,
+          reason: CUSTOMER_ASKED_NO_REPLY_REASON
+        })
+      })
+    ]);
+    const { data: failures, error: failErr } = await db
+      .from("system_logs")
+      .select("event")
+      .eq("business_id", biz)
+      .in("event", ["sms_rowboat_retry", "sms_rowboat_dead_letter"]);
+    if (failErr) throw new Error(failErr.message);
+    expect(failures ?? []).toHaveLength(0);
+    expect(await reasoningRows(biz)).toHaveLength(0);
+  });
+
+  it("an empty-strip draw on a normal question still throws and retries", async () => {
+    const { biz } = await seedLeadWithContext("IT empty strip still retries");
+    rowboat.scriptReply(trailerOnlyReply());
+    const jobId = await enqueueSmsJob(db, biz, LEAD, "What time works tomorrow?");
+    const callsBefore = rowboat.calls.length;
+    await tickSmsWorker();
+
+    expect(rowboat.calls.length).toBe(callsBefore + 1);
+    const job = await getSmsJob(db, jobId);
+    expect(job.status).toBe("pending");
+    expect(job.last_error).toContain("rowboat_empty_assistant_after_reasoning_strip");
+    expect(job.last_error).not.toBe(CUSTOMER_ASKED_NO_REPLY_REASON);
+    expect(job.rowboat_reply_cached).toBeNull();
+
+    expect(await getContactTags(db, biz, LEAD)).not.toContain(NEEDS_HUMAN_TAG);
+    const pages = await notificationRows(biz);
+    expect(pages.some((n) => n.payload.taskType === "sms_needs_human")).toBe(false);
+
+    const { data: logs, error: logErr } = await db
+      .from("system_logs")
+      .select("level, event, message")
+      .eq("business_id", biz)
+      .eq("event", "sms_rowboat_retry");
+    if (logErr) throw new Error(logErr.message);
+    expect(logs).toEqual([
+      expect.objectContaining({
+        level: "warn",
+        event: "sms_rowboat_retry",
+        message: "rowboat_empty_assistant_after_reasoning_strip"
+      })
+    ]);
   });
 });

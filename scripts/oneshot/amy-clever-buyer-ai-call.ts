@@ -213,7 +213,7 @@ export function buyerCallStep(
     voicemailTemplate:
       "Hi {{vars.lead_name.first}}, this is the Amy Laidlaw Team with HomeSmart, calling about " +
       "your home search through Clever. We would love to help you find the right place. Call us " +
-      "back at 602-695-1142.",
+      "back at 602-555-0122.",
     // Where the call summary goes. The seller rungs send it to whoever the AI
     // rang first, which is the promise the team offer makes ("Whoever the AI
     // rang first has the full call summary"), and the schema refuses a call

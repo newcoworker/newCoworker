@@ -31,6 +31,7 @@ import { systemLog } from "../_shared/system_log.ts";
 import { evaluateCustomerChannelGate } from "../_shared/customer_channel_gate.ts";
 import {
   callSmsRowboatWithStatelessFallback,
+  persistSmsRowboatContinuation,
   STATELESS_5XX_MIN_ATTEMPT,
   type StatelessFallbackResult
 } from "../_shared/sms_rowboat.ts";
@@ -49,6 +50,7 @@ import {
   formatFlowAnswerNote,
   loadFlowRunContextDetailed
 } from "../_shared/ai_flows/run_context.ts";
+import { reportAgreedCallback as reportAgreedCallbackShared } from "../_shared/ai_flows/agreed_callback_report.ts";
 import { loadContactTimeline, loadOwnerManualContext, loadOwnerOfferLines } from "../_shared/contact_context.ts";
 import {
   directHandlingTurnLine,
@@ -73,6 +75,7 @@ import { escalateToHuman } from "../_shared/needs_human.ts";
 import { sendCustomerReplyAlert } from "../_shared/customer_reply_alert.ts";
 import {
   applyDoNotContact,
+  ensureStopIsDoNotContact,
   matchesExplicitStopRequest,
   postDoNotContactReviewWithRetry,
   stopReplyText,
@@ -81,6 +84,7 @@ import {
 import {
   applyAvailabilityEvidence,
   availabilityCustomerText,
+  replyAssertsExistingBooking,
   replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
   smsGuardCustomerPhone
@@ -92,6 +96,7 @@ import {
   SMS_CONVERSATION_QUALITY_LINE,
   SMS_GROUNDED_ACTIONS_LINE,
   SMS_IDENTITY_LINE,
+  SMS_NO_PHYSICAL_PRESENCE_LINE,
   OWNER_SMS_FALLBACK_PREAMBLE,
   SMS_STAFF_CLAIM_LINE,
   SMS_STAFF_NOTIFICATION_SETTINGS_LINE,
@@ -114,7 +119,12 @@ import {
 } from "../_shared/customer_language_persist.ts";
 import { inboundSmsBody, telnyxSendSms } from "../_shared/telnyx_sms_compliance.ts";
 import { capSmsBody, gsmSafeSmsText, splitTrailingOptOut } from "../_shared/ai_flows/compliance.ts";
-import { guardLeadOutboundSms, smsBodyIncompleteReason } from "../_shared/sms_outbound_guard.ts";
+import {
+  guardLeadOutboundSms,
+  hasUpcomingBookingFromStatus,
+  smsBodyIncompleteReason,
+  smsBodyPhysicalPresenceClaim
+} from "../_shared/sms_outbound_guard.ts";
 import {
   formatTapbackAnswerNote,
   parseTapback,
@@ -127,6 +137,10 @@ import {
   isBareAcknowledgmentText,
   isEmojiOnlyText
 } from "../_shared/sms_ack.ts";
+import {
+  CUSTOMER_ASKED_NO_REPLY_REASON,
+  customerAskedNoReply
+} from "../_shared/sms_no_reply.ts";
 // Tracked short links for AI replies, the same rewrite AiFlow sends get, so
 // one customer thread never mixes raw booking URLs with /s/<code> links
 // (KYP Jul 20 2026) and AI-reply link clicks land in the same analytics.
@@ -488,8 +502,14 @@ async function guardSmsReply(args: {
   customerPhone?: string;
 }): Promise<string> {
   const mentionsBookingPage = replyMentionsBookingPage(args.reply);
+  // An asserted booking time is not an availability affirmation, so
+  // replyNeedsAvailabilityCheck stays silent on it (fix brief 1: the
+  // voice path must not change). The SMS-only trigger lives here: an
+  // asserted time still routes to the platform guard, where it is
+  // verified against live bookings instead of slots.
   const needsRoute =
     replyNeedsAvailabilityCheck(args.reply, args.customerText) ||
+    replyAssertsExistingBooking(args.reply) ||
     (mentionsBookingPage && Boolean(args.customerPhone?.trim()));
   if (!needsRoute) return args.reply;
   const base = platformBaseUrl();
@@ -544,7 +564,11 @@ async function customerTextForAvailability(
   reply: string,
   userText: string
 ): Promise<string> {
-  if (!replyNeedsAvailabilityCheck(reply, userText) && !replyMentionsBookingPage(reply)) {
+  if (
+    !replyNeedsAvailabilityCheck(reply, userText) &&
+    !replyAssertsExistingBooking(reply) &&
+    !replyMentionsBookingPage(reply)
+  ) {
     return userText;
   }
   const prior = texterLines(
@@ -578,13 +602,68 @@ async function fetchStaffMemberTimezone(
   }
 }
 
+/** First names of the active roster (owner + team), best-effort, for the
+ * send-time presence guard: a named visit claim ("Brian is heading over")
+ * only counts when the name belongs to the business. A lookup miss
+ * returns no names, leaving the guard with its generic person subjects.
+ * The solo owner is often not on the roster, so the business's own
+ * owner_name is read too (brief 4, fix 5): a named visit claim by the
+ * owner is refused when there is no booking, even when no roster row
+ * names them.
+ */
+async function fetchTeamFirstNames(
+  supabase: SupabaseClient,
+  businessId: string
+): Promise<string[]> {
+  const seen = new Set<string>();
+  const addFirst = (value: unknown): void => {
+    const first =
+      typeof value === "string" ? value.trim().split(/\s+/)[0]?.toLowerCase() : "";
+    if (first) seen.add(first);
+  };
+  try {
+    const { data, error } = await supabase
+      .from("ai_flow_team_members")
+      .select("name")
+      .eq("business_id", businessId)
+      .eq("active", true);
+    if (!error && data) {
+      for (const row of data as { name?: unknown }[]) addFirst(row?.name);
+    }
+  } catch (e) {
+    console.error("team first names lookup", e);
+  }
+  try {
+    const { data, error } = await supabase
+      .from("businesses")
+      .select("owner_name")
+      .eq("id", businessId)
+      .maybeSingle();
+    if (!error && data) {
+      addFirst((data as { owner_name?: unknown }).owner_name);
+    }
+  } catch (e) {
+    console.error("owner name lookup", e);
+  }
+  return [...seen];
+}
+
 /** One texter's booking-status preamble line, plus a per-booking reschedule URL. */
 async function fetchContactBookingLine(
   businessId: string,
   phone: string,
   timezone: string | null
-): Promise<{ line: string | null; rescheduleUrl: string | null }> {
-  const empty = { line: null, rescheduleUrl: null };
+): Promise<{ line: string | null; rescheduleUrl: string | null; status: string | null }> {
+  // "unknown" on every cannot-determine path (no base or secret, a
+  // non-ok response, a thrown fetch, a body that fails to parse, or a
+  // parsed body with no data.status): the caller maps it to
+  // hasUpcomingBooking undefined, so the presence guard fails open
+  // instead of refusing a reply on a guess (brief 3, fix 4; brief 6 for
+  // the success-shaped misses). A successful response with a null status
+  // is a miss, not a known no-booking: hasUpcomingBookingFromStatus(null)
+  // returns false, which would let the guard refuse a real in-person
+  // appointment as a phantom visit.
+  const empty = { line: null, rescheduleUrl: null, status: "unknown" };
   const base = (
     Deno.env.get("AIFLOW_PLATFORM_URL") ??
     Deno.env.get("NEXT_PUBLIC_APP_URL") ??
@@ -610,13 +689,15 @@ async function fetchContactBookingLine(
       return empty;
     }
     const payload = (await res.json().catch(() => null)) as {
-      data?: { line?: string | null; rescheduleUrl?: string | null };
+      data?: { line?: string | null; rescheduleUrl?: string | null; status?: string | null };
     } | null;
     const line = payload?.data?.line;
     const rescheduleUrl = payload?.data?.rescheduleUrl;
+    const status = payload?.data?.status;
     return {
       line: typeof line === "string" && line.trim() ? line.trim() : null,
-      rescheduleUrl: typeof rescheduleUrl === "string" && rescheduleUrl.trim() ? rescheduleUrl.trim() : null
+      rescheduleUrl: typeof rescheduleUrl === "string" && rescheduleUrl.trim() ? rescheduleUrl.trim() : null,
+      status: typeof status === "string" && status.trim() ? status.trim() : "unknown"
     };
   } catch (e) {
     console.error("contact booking context unreachable", e);
@@ -1089,6 +1170,35 @@ async function finalizeDeliveredReply(
     .eq("id", jobId);
 }
 
+/**
+ * A callback the AI agreed to in a delivered reply is a dated to-do.
+ * Staff-gated: only a lead reply can promise a callback to a lead. The
+ * shared shape check runs first so the app route is only called when an
+ * agreement is actually there; the route re-parses with the contact zone
+ * and dedupes, so a retried post is safe. Best-effort: a failure here never blocks the
+ * send that already happened, and never throws. The POST lives in the
+ * shared module so its 8 s timeout is testable from vitest; this is a
+ * thin wrapper that only resolves the deployment's base URL and token.
+ */
+async function reportAgreedCallback(args: {
+  businessId: string;
+  contactE164: string;
+  reply: string;
+  /** The lead's message this reply answers; gates "tomorrow ... works". */
+  leadText: string;
+  jobId: string;
+  isStaff: boolean;
+}): Promise<void> {
+  await reportAgreedCallbackShared(
+    {
+      fetchImpl: fetch,
+      base: platformBaseUrl(),
+      token: Deno.env.get("ROWBOAT_GATEWAY_TOKEN") ?? ""
+    },
+    args
+  );
+}
+
 serve(async (req: Request) => {
   // Stamped before auth and before claim_sms_inbound_jobs, not at the top of
   // the dispatch loop: the 150s Supabase ceiling starts when the invocation
@@ -1539,37 +1649,66 @@ serve(async (req: Request) => {
             // Safe Mode used to finish here, before the explicit-stop check,
             // so "Stop texting me." was forwarded and never opted out.
             if (!job.staff_kind && fromE164 && matchesExplicitStopRequest(userText)) {
-              const { error: optErr } = await supabase.rpc("sms_set_opt_out", {
-                p_business_id: job.business_id,
-                p_sender_e164: fromE164,
-                p_kind: "stop"
-              });
-              if (optErr) throw new Error(`explicit_stop_opt_out:${optErr.message}`);
-              const applied = await applyDoNotContact(supabase, {
-                businessId: job.business_id,
-                phoneE164: fromE164,
-                source: "sms",
-                sourceId: job.id,
-                quote: userText,
-                reason: "asked not to be contacted"
-              });
-              if (!applied.ok) throw new Error("explicit_stop_dnc_failed");
-              if (fwdFrom) {
-                const stopEventId = (() => {
-                  const data = (job.payload as { data?: { id?: unknown } } | null)?.data;
-                  return typeof data?.id === "string" ? data.id : "";
-                })();
-                const confirm = await sendOperationalSms(supabase, job.business_id, {
-                  apiKey,
-                  messagingProfileId: fwdProfile,
-                  fromE164: fwdFrom,
-                  toE164: fromE164,
-                  text: stopReplyText(true, businessDefaultLang === "es" ? "es" : "en"),
-                  idempotencyKey: stopEventId
-                    ? `${stopEventId}:compliance-stop`
-                    : `${job.id}:explicit-stop`
+              // The classifier wins over the regex hit here too (Daniel P
+              // Milton, Dec 4 audit): the text was already forwarded to the
+              // owner above, so a wants_human, not_now, no_reply, or
+              // needs_review verdict only skips the opt-out, the flag, and
+              // the stop confirmation. The review route already alerted the
+              // owner. A failed review falls back to the local apply.
+              const safePlatformBase =
+                Deno.env.get("PLATFORM_PUBLIC_BASE_URL") ??
+                Deno.env.get("AIFLOW_PLATFORM_URL") ??
+                OWNER_SMS_PLATFORM_URL ??
+                Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+                "";
+              let safeStopDnc: "remote" | "local" | "local_failed" | "not_a_stop" =
+                "local_failed";
+              try {
+                safeStopDnc = await ensureStopIsDoNotContact({
+                  client: supabase,
+                  platformBaseUrl: safePlatformBase,
+                  bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
+                  businessId: job.business_id,
+                  fromE164,
+                  sourceId: job.id,
+                  keyword: userText
                 });
-                if (!confirm.ok) throw new Error(`explicit_stop_reply:${confirm.status}`);
+              } catch (err) {
+                console.error("do_not_contact safe mode explicit stop review", err);
+              }
+              if (safeStopDnc !== "not_a_stop") {
+                const { error: optErr } = await supabase.rpc("sms_set_opt_out", {
+                  p_business_id: job.business_id,
+                  p_sender_e164: fromE164,
+                  p_kind: "stop"
+                });
+                if (optErr) throw new Error(`explicit_stop_opt_out:${optErr.message}`);
+                const applied = await applyDoNotContact(supabase, {
+                  businessId: job.business_id,
+                  phoneE164: fromE164,
+                  source: "sms",
+                  sourceId: job.id,
+                  quote: userText,
+                  reason: "asked not to be contacted"
+                });
+                if (!applied.ok) throw new Error("explicit_stop_dnc_failed");
+                if (fwdFrom) {
+                  const stopEventId = (() => {
+                    const data = (job.payload as { data?: { id?: unknown } } | null)?.data;
+                    return typeof data?.id === "string" ? data.id : "";
+                  })();
+                  const confirm = await sendOperationalSms(supabase, job.business_id, {
+                    apiKey,
+                    messagingProfileId: fwdProfile,
+                    fromE164: fwdFrom,
+                    toE164: fromE164,
+                    text: stopReplyText(true, businessDefaultLang === "es" ? "es" : "en"),
+                    idempotencyKey: stopEventId
+                      ? `${stopEventId}:compliance-stop`
+                      : `${job.id}:explicit-stop`
+                  });
+                  if (!confirm.ok) throw new Error(`explicit_stop_reply:${confirm.status}`);
+                }
               }
             }
             await supabase.rpc("complete_sms_inbound_job", {
@@ -1741,12 +1880,55 @@ serve(async (req: Request) => {
       }
     }
 
+    // A regex explicit stop still runs the classifier (Daniel P Milton,
+    // Dec 4 audit): the review route settles the intent first, and a
+    // wants_human, not_now, no_reply, or needs_review verdict means this
+    // is not a stop at all, so nothing is opted out and the text takes
+    // the normal path below. The route already alerted the owner. A
+    // failed or skipped review falls back to the local apply inside
+    // ensureStop, exactly as the webhook does. A job that reaches here
+    // is a second copy or a webhook-side failure, so this is the backstop.
+    let stopStands = explicitStop;
+    if (explicitStop) {
+      const platformBase =
+        Deno.env.get("PLATFORM_PUBLIC_BASE_URL") ??
+        Deno.env.get("AIFLOW_PLATFORM_URL") ??
+        OWNER_SMS_PLATFORM_URL ??
+        Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+        "";
+      let stopDnc: "remote" | "local" | "local_failed" | "not_a_stop" = "local_failed";
+      try {
+        stopDnc = await ensureStopIsDoNotContact({
+          client: supabase,
+          platformBaseUrl: platformBase,
+          bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
+          businessId: job.business_id,
+          fromE164,
+          sourceId: job.id,
+          keyword: userText
+        });
+      } catch (err) {
+        console.error("do_not_contact worker explicit stop review", err);
+      }
+      if (stopDnc === "not_a_stop") {
+        stopStands = false;
+        await telemetryRecord(supabase, "sms_worker_explicit_stop_not_a_stop", {
+          job_id: job.id,
+          business_id: job.business_id
+        });
+      } else if (stopDnc === "remote" || stopDnc === "local") {
+        // The flag already stands; the block below still writes the
+        // carrier opt-out before the confirmation.
+        dncReview = "flagged";
+      }
+    }
+
     // Fixed confirmation only, and only after both writes. The webhook
     // handles the same text before wait-resume; a job that reaches here is
     // a second copy or a webhook-side failure. On a write failure the job
     // stays pending for a bounded retry with no reply yet, and only out of
     // budget does it close with a neutral acknowledgment that promises nothing.
-    if (explicitStop || dncReview === "flagged") {
+    if (stopStands || dncReview === "flagged") {
       // Both records, then the reply. A review that already flagged wrote
       // the do-not-contact flag but not the carrier opt-out; the opt-out
       // still has to land before the confirmation, or later automated
@@ -1911,6 +2093,56 @@ serve(async (req: Request) => {
         job_id: job.id,
         business_id: job.business_id,
         persisted
+      });
+      processed += 1;
+      continue;
+    }
+
+    // An intent verdict pauses the AI reply for this thread (Daniel P
+    // Milton, Dec 4 audit): the review route already alerted the owner,
+    // and the model must not answer a person who asked for a human, asked
+    // to pause, asked for no reply, or could not be settled. The job
+    // closes done with no send, the same quiet close as a suppressed
+    // turn. A "failed" or "skipped" review does not pause: the text was
+    // not settled, so the normal path answers it.
+    const intentPausesReply =
+      dncReview === "wants_human" ||
+      dncReview === "not_now" ||
+      dncReview === "no_reply" ||
+      dncReview === "needs_review" ||
+      (explicitStop && !stopStands);
+    if (!job.staff_kind && intentPausesReply) {
+      await supabase.rpc("complete_sms_inbound_job", {
+        p_job_id: job.id,
+        p_status: "done",
+        p_telnyx_outbound_message_id: null,
+        p_rowboat_conversation_id: null,
+        p_last_error: "intent_paused_reply"
+      });
+      await clearJobReplyCache(supabase, job.id);
+      if (fromE164) {
+        const { error: stampErr } = await supabase
+          .from("sms_inbound_jobs")
+          .update({ customer_e164: fromE164 })
+          .eq("id", job.id)
+          .is("customer_e164", null);
+        if (stampErr) {
+          console.error("intent pause customer_e164 stamp", stampErr);
+        }
+        const { error: memErr } = await supabase.rpc("record_customer_interaction", {
+          p_business_id: job.business_id,
+          p_customer_e164: fromE164,
+          p_channel: "sms",
+          p_display_name: null
+        });
+        if (memErr) {
+          console.error("record_customer_interaction (intent pause sms)", memErr);
+        }
+      }
+      await telemetryRecord(supabase, "sms_worker_intent_paused_reply", {
+        job_id: job.id,
+        business_id: job.business_id,
+        intent: dncReview ?? "explicit_stop_not_a_stop"
       });
       processed += 1;
       continue;
@@ -2492,6 +2724,12 @@ serve(async (req: Request) => {
     // Staff texts (owner/team) get the internal-assistant persona, never the
     // customer lead-intake script, and never a customer-memory profile.
     const isStaff = Boolean(job.staff_kind);
+    // Whether this contact has an upcoming booking (booked or rescheduled)
+    // right now, for the send-time presence guard. Set in the customer
+    // branch from the booking fetch the preamble already made; a canceled
+    // booking does not count (its line is non-null). Null on staff turns
+    // and cached re-sends, where the guard fails open.
+    let hasUpcomingBooking: boolean | null = null;
 
     // Always-injected prompt lines (identity / grounded actions /
     // booking pick / quality) live in _shared/sms_prompt_lines.ts so the
@@ -2559,6 +2797,9 @@ serve(async (req: Request) => {
         "Do NOT use the customer CRM tools (customer_lookup_by_phone, customer_set_display_name, customer_append_pinned_note) on this texter.",
         identityLine,
         groundedActionsLine,
+        // Staff compose outbound customer texts, so the no-phantom-visit
+        // rule rides here too (KYP Ads / Maryam, 2026-11-26).
+        SMS_NO_PHYSICAL_PRESENCE_LINE,
         // Staff ask the assistant to compose outbound customer texts, so the
         // timezone rule applies here too (the Ayanna "3:00 PM" confirmation
         // was owner-initiated).
@@ -2646,8 +2887,13 @@ serve(async (req: Request) => {
       // turn runs there, so the preamble is never used and the platform
       // round-trip would be pure added latency.
       const booking = cachedResend
-        ? { line: null, rescheduleUrl: null }
+        ? { line: null, rescheduleUrl: null, status: null }
         : await fetchContactBookingLine(job.business_id, fromE164, knownZone);
+      if (!cachedResend) {
+        // "unknown" (the lookup failed) maps back to null, so the guard
+        // call below passes undefined and fails open (brief 3, fix 4).
+        hasUpcomingBooking = hasUpcomingBookingFromStatus(booking.status) ?? null;
+      }
       const bookingStatus = booking.line ? `Booking status: ${booking.line}` : null;
       // Knowledge document and soul win over a memory escalation line on
       // this turn, even before the next vault sync rewrites Rowboat's
@@ -2776,7 +3022,7 @@ serve(async (req: Request) => {
         `(customer_lookup_by_phone, customer_set_display_name, ` +
         `customer_append_pinned_note), pass this exact value as the phone ` +
         `argument unless the texter explicitly refers to a different number.`;
-      const dateAndPhoneLines = [identityLine, groundedActionsLine, SMS_BOOKING_PICK_LINE, conversationQualityLine, SMS_TIMEZONE_LINE, unknownTimezoneLine, SMS_TIME_HONESTY_LINE, emojiIntensityLine, NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE, dateLine, phoneLine, languageLine]
+      const dateAndPhoneLines = [identityLine, groundedActionsLine, SMS_NO_PHYSICAL_PRESENCE_LINE, SMS_BOOKING_PICK_LINE, conversationQualityLine, SMS_TIMEZONE_LINE, unknownTimezoneLine, SMS_TIME_HONESTY_LINE, emojiIntensityLine, NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE, dateLine, phoneLine, languageLine]
         .filter(Boolean)
         .join("\n\n");
       customerPreamble = [dateAndPhoneLines, salesMode, signupLine, memoryPreamble, bookingStatus, handlingLine, agentFlowsBlock, contactTimeline, ownerManualContext, flowContext, mailboxLine]
@@ -3340,9 +3586,76 @@ serve(async (req: Request) => {
         const split = splitReplyReasoning(parsed.reply);
         reply = ownerFallback && !skipRowboatCall ? coerceOwnerFallbackReply(split.reply) : split.reply;
         if (!reply.trim()) {
+          // Trailer-only completion. For any ordinary inbound this stays a
+          // failed turn: throw, retry, then dead-letter and escalate
+          // (PR #845). The one exception is an inbound burst that is itself
+          // only an explicit "do not reply" request. The empty draw is the
+          // model agreeing, so close the job the way a suppressed ack does:
+          // done, no send, no retry, no dead letter, no "reply yourself"
+          // page. Earlier turns keep their own team notifications. This is
+          // not STOP, and it does not run before the model call: a non-empty
+          // reply to the same words still goes out on the normal path.
+          if (!isStaff && !ownerFallback && customerAskedNoReply(userText)) {
+            // The model call already advanced the Rowboat thread. Persist
+            // that continuation before closing, the same write a sent reply
+            // does, or the next inbound resumes a stale or missing id.
+            const noReplyConvId = await persistSmsRowboatContinuation({
+              supabase,
+              businessId: job.business_id,
+              customerE164: fromE164,
+              keepExistingThread: turnPlan.stateless,
+              parsed,
+              existingConversationId: existingConv,
+              existingState: thread?.rowboat_state ?? null
+            });
+            await supabase.rpc("complete_sms_inbound_job", {
+              p_job_id: job.id,
+              p_status: "done",
+              p_telnyx_outbound_message_id: null,
+              p_rowboat_conversation_id: noReplyConvId ?? null,
+              p_last_error: CUSTOMER_ASKED_NO_REPLY_REASON
+            });
+            await clearJobReplyCache(supabase, job.id);
+            const { error: noReplyStampErr } = await supabase
+              .from("sms_inbound_jobs")
+              .update({ customer_e164: fromE164 })
+              .eq("id", job.id)
+              .is("customer_e164", null);
+            if (noReplyStampErr) {
+              console.error("no-reply customer_e164 stamp", noReplyStampErr);
+            }
+            const { error: noReplyMemErr } = await supabase.rpc("record_customer_interaction", {
+              p_business_id: job.business_id,
+              p_customer_e164: fromE164,
+              p_channel: "sms",
+              p_display_name: null
+            });
+            if (noReplyMemErr) {
+              console.error("record_customer_interaction (no-reply sms)", noReplyMemErr);
+            }
+            await telemetryRecord(supabase, "sms_inbound_no_reply", {
+              job_id: job.id,
+              business_id: job.business_id,
+              reason: CUSTOMER_ASKED_NO_REPLY_REASON
+            });
+            await systemLog(supabase, {
+              businessId: job.business_id,
+              source: "sms_worker",
+              level: "info",
+              event: "sms_inbound_no_reply",
+              message: `No reply sent to ${fromE164}: the customer asked not to be answered`,
+              payload: {
+                job_id: job.id,
+                reason: CUSTOMER_ASKED_NO_REPLY_REASON,
+                preview: userText.slice(0, 120)
+              }
+            });
+            processed += 1;
+            continue;
+          }
           // Degenerate turn: the model answered with ONLY the trailer. Treat
-          // it like an empty assistant reply (throw → retry/dead-letter)
-          // rather than caching/sending an empty SMS.
+          // it like an empty assistant reply (throw, retry, dead-letter)
+          // rather than caching or sending an empty SMS.
           throw new Error("rowboat_empty_assistant_after_reasoning_strip");
         }
         // Before short links, so a confirmation is judged on the model's
@@ -3544,74 +3857,18 @@ serve(async (req: Request) => {
           });
         }
 
-        if (turnPlan.stateless) {
-          // Over-cap local ($0) turn: we forced a stateless call so Rowboat
-          // would honor startAgent=CoworkerLocal. Do NOT bind the thread to the
-          // local agent, leave the stored (Gemini-bound) thread untouched so it
-          // resumes on Gemini once the period resets. The returned (local)
-          // conversationId is intentionally discarded. Keep the existing
-          // continuation on the completed job row for bookkeeping.
-          convId = existingConv ?? undefined;
-        } else {
-          // When the stateless retry fired, Rowboat treated this turn as
-          // a fresh conversation, its response carries a NEW
-          // conversationId. We must NOT preserve the stale `existingConv`
-          // here; doing so would replay the same fail-then-retry cycle
-          // on every subsequent SMS until the model evicts again.
-          // (Same-shape bug as Cursor Bugbot Low on PR #71's dashboard
-          // chat retry path.)
-          const stableConvId = parsed.retriedStateless
-            ? (parsed.conversationId ?? "").trim()
-            : (parsed.conversationId ?? existingConv ?? "").trim();
-          if (stableConvId) {
-            // On a stateless retry, drop whatever state was paired with
-            // the now-evicted continuation. Otherwise carry the existing
-            // state forward unless Rowboat returned a new value.
-            let nextState: unknown | null = parsed.retriedStateless
-              ? null
-              : thread?.rowboat_state ?? null;
-            if (parsed.hasStateKey) {
-              nextState = parsed.state ?? null;
-            }
-            const { error: threadErr } = await supabase.from("sms_rowboat_threads").upsert(
-              {
-                business_id: job.business_id,
-                customer_e164: fromE164,
-                rowboat_conversation_id: stableConvId,
-                rowboat_state: nextState,
-                updated_at: new Date().toISOString()
-              },
-              { onConflict: "business_id,customer_e164" }
-            );
-            if (threadErr) {
-              console.error("sms_rowboat_threads upsert", threadErr);
-            }
-          } else if (parsed.retriedStateless) {
-            // Stateless retry succeeded but Rowboat didn't echo a fresh
-            // conversationId. Clear the stored row anyway, the existing
-            // conversationId is known-stale (we just proved that by
-            // succeeding without it). Leaving it would re-run the
-            // fail-then-retry on the next SMS.
-            await supabase
-              .from("sms_rowboat_threads")
-              .delete()
-              .eq("business_id", job.business_id)
-              .eq("customer_e164", fromE164);
-          }
-
-          // When the stateless retry succeeded WITHOUT a fresh
-          // conversationId from Rowboat, the existing conversationId is
-          // known-stale (the retry just proved that by succeeding
-          // without it). Falling back to existingConv here would persist
-          // the stale ID via complete_sms_inbound_job_done, advertising
-          // a known-invalid continuation on the completed job record
-          // (Cursor Bugbot Low on PR #74). Leave convId undefined in
-          // that case so the job row's rowboat_conversation_id is set
-          // to NULL, matching the sms_rowboat_threads delete above.
-          convId = parsed.retriedStateless
-            ? (stableConvId || (parsed.conversationId ?? "").trim() || undefined)
-            : (stableConvId || (parsed.conversationId ?? "").trim() || existingConv || undefined);
-        }
+        // Same continuation write as a no-reply completion above. An
+        // over-cap local turn keeps the stored Gemini thread. A stateless
+        // retry that returns no fresh id clears the stale row (PR #74).
+        convId = await persistSmsRowboatContinuation({
+          supabase,
+          businessId: job.business_id,
+          customerE164: fromE164,
+          keepExistingThread: turnPlan.stateless,
+          parsed,
+          existingConversationId: existingConv,
+          existingState: thread?.rowboat_state ?? null
+        });
 
         // A later run that only paraphrases a reply already sent, or one
         // still cached on an in-flight job, must not go out. Checked on the
@@ -3912,17 +4169,55 @@ serve(async (req: Request) => {
     }
     reply = gsmSafeSmsText(reply);
     if (!isStaff) {
+      // The guard only checks for a presence claim when no booking
+      // exists, so the owner and team first names are only fetched then:
+      // a named person ("Brian is heading over") is a claim only when
+      // the name belongs to the business (brief 3, fix 1). Best-effort;
+      // a lookup miss leaves the generic person subjects.
+      const personNames =
+        hasUpcomingBooking === false
+          ? await fetchTeamFirstNames(supabase, job.business_id)
+          : undefined;
+      // The model may have booked during this turn
+      // (calendar_book_appointment), so the pre-turn booking read is
+      // stale: when the reply claims a visit and the pre-turn read said
+      // no booking, re-read once before refusing, so the confirmation
+      // of a booking made moments ago is sent (brief 4, fix 2). Gated
+      // on the claim itself, so the common no-booking turn pays no
+      // second round-trip; a re-read that fails leaves the guard off
+      // (undefined). Skipped on cached re-sends, where the guard
+      // already fails open.
+      let effectiveBooking = hasUpcomingBooking;
+      if (
+        effectiveBooking === false &&
+        !cachedResend &&
+        smsBodyPhysicalPresenceClaim(reply, { personNames })
+      ) {
+        const fresh = await fetchContactBookingLine(job.business_id, fromE164, knownZone);
+        effectiveBooking = hasUpcomingBookingFromStatus(fresh.status) ?? null;
+      }
       const guarded = await guardLeadOutboundSms(supabase, {
         businessId: job.business_id,
         toE164: fromE164,
-        body: reply
+        body: reply,
+        hasUpcomingBooking: effectiveBooking ?? undefined,
+        personNames
       });
       if (!guarded.ok) {
-        console.warn("sms reply looks cut off and was not sent", job.id, guarded.reason);
+        const isPresenceClaim = guarded.reason === "physical_presence_claim";
+        console.warn(
+          isPresenceClaim
+            ? "sms reply claimed a physical visit and was not sent"
+            : "sms reply looks cut off and was not sent",
+          job.id,
+          guarded.reason
+        );
         await clearJobReplyCache(supabase, job.id);
         await deleteShortLinks(supabase, shortenedLinks);
         const deadLetter = job.attempt_count >= MAX_ATTEMPTS;
-        const detail = `incomplete_sms:${guarded.reason}`;
+        const detail = isPresenceClaim
+          ? "physical_presence_claim"
+          : `incomplete_sms:${guarded.reason}`;
         if (deadLetter) {
           await supabase.rpc("complete_sms_inbound_job", {
             p_job_id: job.id,
@@ -3946,16 +4241,19 @@ serve(async (req: Request) => {
           businessId: job.business_id,
           source: "sms_worker",
           level: "warn",
-          event: "sms_reply_incomplete",
-          message: `Reply not sent: it looks cut off (${guarded.reason}). ${deadLetter ? "Gave up and asked the owner to answer." : "Cleared the cached reply so the next attempt writes a new one."}`,
+          event: isPresenceClaim ? "sms_reply_presence_claim" : "sms_reply_incomplete",
+          message: isPresenceClaim
+            ? `Reply not sent: it claimed someone is on the way with no upcoming booking. ${deadLetter ? "Gave up and asked the owner to answer." : "Cleared the cached reply so the next attempt writes a new one."}`
+            : `Reply not sent: it looks cut off (${guarded.reason}). ${deadLetter ? "Gave up and asked the owner to answer." : "Cleared the cached reply so the next attempt writes a new one."}`,
           payload: { job_id: job.id, attempt: job.attempt_count, reason: guarded.reason }
         });
         if (deadLetter) {
           await escalateToHuman(supabase, {
             businessId: job.business_id,
             contactE164: fromE164,
-            reason:
-              "Their text never got a reply, the AI answer was cut off and was not sent. Reply to them yourself.",
+            reason: isPresenceClaim
+              ? "Their text never got a reply, the AI answer claimed someone from the business is on the way and was not sent. Reply to them yourself."
+              : "Their text never got a reply, the AI answer was cut off and was not sent. Reply to them yourself.",
             intent: "no_reply_sent",
             inboundPreview: userText.slice(0, 300),
             notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
@@ -4218,6 +4516,14 @@ serve(async (req: Request) => {
       // Delivered: persist the durable reply for dashboard history and clear
       // the transient retry buffer in one update.
       await finalizeDeliveredReply(supabase, job.id, reply, replyChannel);
+      await reportAgreedCallback({
+        businessId: job.business_id,
+        contactE164: fromE164,
+        reply,
+        leadText: userText,
+        jobId: job.id,
+        isStaff
+      });
       await telemetryRecord(supabase, "sms_inbound_worker_sent", {
         job_id: job.id,
         business_id: job.business_id
@@ -4251,6 +4557,14 @@ serve(async (req: Request) => {
           // and persist the durable reply for dashboard history. replyChannel
           // is already correct: "rcs" only when the RCS send itself succeeded.
           await finalizeDeliveredReply(supabase, job.id, reply, replyChannel);
+          await reportAgreedCallback({
+            businessId: job.business_id,
+            contactE164: fromE164,
+            reply,
+            leadText: userText,
+            jobId: job.id,
+            isStaff
+          });
           await systemLog(supabase, {
             businessId: job.business_id,
             source: "sms_worker",

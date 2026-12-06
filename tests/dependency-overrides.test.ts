@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -32,6 +32,10 @@ function walkPackageJson(dir: string, out: string[]): void {
   for (const name of readdirSync(dir)) {
     if (SKIP_DIRS.has(name)) continue;
     const full = join(dir, name);
+    // The private-repo mount leaves dangling symlinks (.cursor/memory,
+    // docs/tenants, tests/fixtures) when the submodule is absent; statSync
+    // throws on those, and they hold no package.json, so skip them.
+    if (!existsSync(full)) continue;
     const st = statSync(full);
     if (st.isDirectory()) {
       walkPackageJson(full, out);
@@ -174,6 +178,76 @@ describe("package.json overrides vs direct dependencies", () => {
     for (const version of versions) {
       expect(versionAtLeast(version, "16.3.8"), `next@${version} is below 16.3.8`).toBe(true);
     }
+  });
+
+  it("keeps the Dec 2026 high advisory floors", () => {
+    // Published 2026-12-01 and failing the audit matrix on 2026-12-02:
+    // cross-spawn GHSA-ghv9-86vm-4v8m (>=7.0.0 <7.1.0), minimatch
+    // GHSA-cf2h-pxjq-68xw (>=11.0.0 <=11.0.6, fixed in 11.0.7; 11.0.8 also
+    // clears the two medium advisories that still include 11.0.7), ws
+    // GHSA-37g9-w4hg-h9qr (>=8.0.0 <8.23.0). Root audit omits dev, but the
+    // same copies sit in the root dev tree (eslint, happy-dom) and the
+    // floors apply there too.
+    const floors: { dir: string; name: string; floor: string }[] = [
+      { dir: ".", name: "cross-spawn", floor: "7.1.0" },
+      { dir: ".", name: "minimatch", floor: "11.0.8" },
+      { dir: ".", name: "ws", floor: "8.23.0" },
+      { dir: "zapier", name: "cross-spawn", floor: "7.1.0" },
+      { dir: "zapier", name: "minimatch", floor: "11.0.8" },
+      { dir: "cloudflare/email-worker", name: "ws", floor: "8.23.0" },
+      { dir: "vps/voice-bridge", name: "ws", floor: "8.23.0" }
+    ];
+    const behind: string[] = [];
+    for (const { dir, name, floor } of floors) {
+      const lockPath = dir === "." ? join(ROOT, "package-lock.json") : join(ROOT, dir, "package-lock.json");
+      const versions = lockedVersions(lockPath, name);
+      expect(versions.length, `${dir} lockfile has no ${name}`).toBeGreaterThan(0);
+      for (const version of versions) {
+        if (!versionAtLeast(version, floor)) behind.push(`${dir} ${name}@${version} < ${floor}`);
+      }
+    }
+    const zapier = loadPkg(join(ROOT, "zapier/package.json"));
+    const rootPkg = loadPkg(join(ROOT, "package.json"));
+    const email = loadPkg(join(ROOT, "cloudflare/email-worker/package.json"));
+    expect(zapier.overrides?.minimatch).toBe("^11.0.8");
+    expect(rootPkg.overrides?.minimatch).toBe("^11.0.8");
+    expect(email.overrides?.ws).toBe("^8.23.0");
+    expect(behind, behind.join("\n")).toEqual([]);
+  });
+
+  it("pins every tar copy at 8.0.2, the first release outside the Dec 2 advisories", () => {
+    // npm audit on 2026-12-02 reported 13 high advisories against zapier
+    // tar 7.5.21 (published that morning, before #2374 merged). Eleven
+    // are fixed in 8.0.0. GHSA-ph3c-p786-j4rp is fixed in 7.5.24, which
+    // is still inside the rest. GHSA-7c32-79xj-j3jp is fixed in 8.0.2.
+    // npm audit is still high at 8.0.0 and 8.0.1, and clean at 8.0.2.
+    // No other lockfile resolves tar. The exact pin stops a regen from
+    // floating into a later major.
+    const locks: string[] = [];
+    function walk(dir: string): void {
+      for (const name of readdirSync(dir)) {
+        if (SKIP_DIRS.has(name)) continue;
+        const full = join(dir, name);
+        // Dangling symlinks (the private-repo mount when the submodule is
+        // absent) throw on statSync; they hold no lockfile, so skip them.
+        if (!existsSync(full)) continue;
+        if (statSync(full).isDirectory()) walk(full);
+        else if (name === "package-lock.json") locks.push(full);
+      }
+    }
+    walk(ROOT);
+    const behind: string[] = [];
+    const seen: string[] = [];
+    for (const lockPath of locks) {
+      const rel = lockPath.slice(ROOT.length + 1);
+      for (const version of lockedVersions(lockPath, "tar")) {
+        seen.push(`${rel}@${version}`);
+        if (version !== "8.0.2") behind.push(`${rel} tar@${version} is not the pinned 8.0.2`);
+      }
+    }
+    expect(seen.length, `a lockfile must resolve tar, or this floor is untested (saw ${seen.join(", ")})`).toBeGreaterThan(0);
+    expect(loadPkg(join(ROOT, "zapier/package.json")).overrides?.tar).toBe("8.0.2");
+    expect(behind, behind.join("\n")).toEqual([]);
   });
 
   it("resolves the email-worker sharp copy to the librsvg patched floor", () => {

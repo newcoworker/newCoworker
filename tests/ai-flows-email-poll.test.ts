@@ -5,6 +5,7 @@ vi.mock("@/lib/workspace/proxy", () => ({ workspaceProxyForBusiness: vi.fn() }))
 vi.mock("@/lib/db/workspace-oauth-connections", () => ({
   getWorkspaceOAuthConnection: vi.fn()
 }));
+vi.mock("@/lib/db/businesses", () => ({ getBusinessTimezone: vi.fn() }));
 vi.mock("@/lib/voice-tools/connections", () => ({
   isEmailProviderConfigKey: (key: string) => ["google-mail", "gmail", "outlook"].includes(key),
   providerFromKey: (key: string) => (key === "outlook" ? "microsoft" : "google")
@@ -22,6 +23,7 @@ import {
   fetchEmailThreadHistory,
   gmailBodyText,
   gmailHeader,
+  gmailIcsText,
   isOwnOutboundSender,
   priorLogRowsAsThreadContext,
   threadsWeHaveRepliedOn,
@@ -31,6 +33,7 @@ import {
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { workspaceProxyForBusiness } from "@/lib/workspace/proxy";
 import { getWorkspaceOAuthConnection } from "@/lib/db/workspace-oauth-connections";
+import { getBusinessTimezone } from "@/lib/db/businesses";
 import { enqueueAiFlowRun } from "@/lib/ai-flows/db";
 import { recordFailure, recordSystemLog } from "@/lib/db/system-logs";
 import {
@@ -238,10 +241,33 @@ describe("gmailBodyText", () => {
   });
 });
 
+describe("gmailIcsText", () => {
+  const ics =
+    "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20261125T000000Z\r\nEND:VEVENT\r\nEND:VCALENDAR";
+  it("returns the decoded text/calendar part", () => {
+    const payload = {
+      mimeType: "multipart/mixed",
+      parts: [
+        { mimeType: "text/plain", body: { data: b64url("plain body") } },
+        { mimeType: "text/calendar", body: { data: b64url(ics) } }
+      ]
+    };
+    expect(gmailIcsText(payload)).toBe(ics);
+  });
+  it("returns empty when the message carries no ICS part", () => {
+    expect(gmailIcsText(undefined)).toBe("");
+    expect(
+      gmailIcsText({ mimeType: "text/plain", body: { data: b64url("hello") } })
+    ).toBe("");
+    expect(gmailIcsText({ mimeType: "multipart/mixed", parts: [] })).toBe("");
+  });
+});
+
 describe("pollEmailTriggers", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue(googleConn as never);
+    vi.mocked(getBusinessTimezone).mockResolvedValue(null);
     vi.mocked(enqueueAiFlowRun).mockResolvedValue({ id: "run-1" } as never);
     vi.mocked(listPriorEmailLogForThreadAndSender).mockResolvedValue([]);
     vi.mocked(findContactsByEmails).mockResolvedValue(new Map());
@@ -362,6 +388,114 @@ describe("pollEmailTriggers", () => {
     expect(trigger).toHaveProperty("thread_id", "199abc4d5e6f7890");
   });
 
+  it("carries the invite start in the business timezone into the trigger scope", async () => {
+    // Nov 20 2026: the triage text copied the invite's GMT+8 wall time.
+    // The poller extracts the ICS part and the business timezone once per
+    // mailbox group, so the scope renders the start in the owner's clock.
+    vi.mocked(getBusinessTimezone).mockResolvedValue("America/Phoenix");
+    const ics =
+      "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20261125T000000Z\r\nEND:VEVENT\r\nEND:VCALENDAR";
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce({
+        data: {
+          internalDate: "1760000000000",
+          threadId: "t-1",
+          payload: {
+            headers: [
+              { name: "From", value: "calendar@kypads.com" },
+              { name: "Subject", value: "Invitation: KYP Ads Free Strategy Call" }
+            ],
+            mimeType: "multipart/mixed",
+            parts: [
+              {
+                mimeType: "text/plain",
+                body: { data: b64url("Wed 25 Nov 2026 00:00 to 00:30 (GMT+8)") }
+              },
+              { mimeType: "text/calendar", body: { data: b64url(ics) } }
+            ]
+          }
+        }
+      } as never);
+    await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger).toMatchObject({
+      invite_start_local: "Invite: Tue Nov 24, 5:00 PM MST"
+    });
+    expect(getBusinessTimezone).toHaveBeenCalledWith(BIZ, expect.anything());
+  });
+
+  it("omits the invite start when the business timezone is unknown", async () => {
+    // Default mock is null: the var stays out of the scope rather than
+    // converting against a guessed zone.
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce({
+        data: {
+          internalDate: "1760000000000",
+          payload: {
+            headers: [
+              { name: "From", value: "calendar@kypads.com" },
+              { name: "Subject", value: "Invitation: KYP Ads Free Strategy Call" }
+            ],
+            mimeType: "text/plain",
+            body: { data: b64url("Wed 25 Nov 2026 00:00 to 00:30 (GMT+8)") }
+          }
+        }
+      } as never);
+    await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger).not.toHaveProperty(
+      "invite_start_local"
+    );
+  });
+
+  it("still enqueues when the business timezone lookup throws an Error", async () => {
+    vi.mocked(getBusinessTimezone).mockRejectedValueOnce(
+      new Error("timezone store down")
+    );
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce({
+        data: {
+          internalDate: "1760000000000",
+          payload: {
+            headers: [
+              { name: "From", value: "calendar@kypads.com" },
+              { name: "Subject", value: "Invitation: KYP Ads Free Strategy Call" }
+            ],
+            mimeType: "text/plain",
+            body: { data: b64url("Wed 25 Nov 2026 00:00 to 00:30 (GMT+8)") }
+          }
+        }
+      } as never);
+    await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger).not.toHaveProperty(
+      "invite_start_local"
+    );
+  });
+
+  it("still enqueues when the business timezone lookup rejects with a plain string", async () => {
+    vi.mocked(getBusinessTimezone).mockRejectedValueOnce("timezone store down");
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce({
+        data: {
+          internalDate: "1760000000000",
+          payload: {
+            headers: [
+              { name: "From", value: "calendar@kypads.com" },
+              { name: "Subject", value: "Invitation: KYP Ads Free Strategy Call" }
+            ],
+            mimeType: "text/plain",
+            body: { data: b64url("Wed 25 Nov 2026 00:00 to 00:30 (GMT+8)") }
+          }
+        }
+      } as never);
+    await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger).not.toHaveProperty(
+      "invite_start_local"
+    );
+  });
+
   it("puts the email_log row id in the trigger scope, and links the run back", async () => {
     /**
      * The gap that shipped a broken reply. {{trigger.email_log_id}} is what a
@@ -381,7 +515,7 @@ describe("pollEmailTriggers", () => {
           internalDate: "1760000000000",
           threadId: "t-1",
           payload: {
-            headers: [{ name: "From", value: "james@kypads.com" }],
+            headers: [{ name: "From", value: "redacted11@example.com" }],
             mimeType: "text/plain",
             body: { data: b64url("hello") }
           }
@@ -432,7 +566,7 @@ describe("pollEmailTriggers", () => {
           threadId: "199abc4d5e6f7890",
           payload: {
             headers: [
-              { name: "From", value: "james@kypads.com" },
+              { name: "From", value: "redacted11@example.com" },
               { name: "Subject", value: "Re: Introductions" },
               { name: "Message-Id", value: "<CAJ=intro@mail.gmail.com>" },
               { name: "To", value: "Brian <brian@newcoworker.com>, king@clinic.example.com" },
@@ -751,7 +885,7 @@ describe("pollEmailTriggers", () => {
           internalDate: "1760000000000",
           payload: {
             headers: [
-              { name: "From", value: "james@kypads.com" },
+              { name: "From", value: "redacted11@example.com" },
               { name: "Subject", value: "Referral for Bobby" },
               {
                 name: "To",
@@ -1824,10 +1958,21 @@ describe("isOwnOutboundSender: the flow must never answer its own mail", () => {
   it("lets real inbound mail through, which is the half that matters most", () => {
     // Over-matching here silently drops leads, which is worse than the loop.
     expect(isOwnOutboundSender("fullvanair@gmail.com", ACCOUNT, DOMAIN)).toBe(false);
-    expect(isOwnOutboundSender("james@kypads.com", ACCOUNT, DOMAIN)).toBe(false);
+    expect(isOwnOutboundSender("redacted11@example.com", ACCOUNT, DOMAIN)).toBe(false);
     // A lookalike domain is NOT ours: suffix matching would be a real bug.
     expect(isOwnOutboundSender("someone@notnewcoworker.com", ACCOUNT, DOMAIN)).toBe(false);
     expect(isOwnOutboundSender("someone@newcoworker.com.evil.test", ACCOUNT, DOMAIN)).toBe(false);
+  });
+
+  it("keeps a lookalike-domain fixture that actually looks like our domain", () => {
+    // The lookalike fixture must be adversarial: its domain contains ours as
+    // a substring but is not ours, so a regression to suffix matching is
+    // caught. An unrelated address passes the assertion for free.
+    const fixture = "someone@newcoworker.com.evil.test";
+    const domain = fixture.split("@")[1]!;
+    expect(domain).toContain(DOMAIN);
+    expect(domain).not.toBe(DOMAIN);
+    expect(isOwnOutboundSender(fixture, ACCOUNT, DOMAIN)).toBe(false);
   });
 
   it("degrades safely on junk", () => {
@@ -1836,7 +1981,7 @@ describe("isOwnOutboundSender: the flow must never answer its own mail", () => {
     expect(isOwnOutboundSender("not-an-address", ACCOUNT, DOMAIN)).toBe(false);
     // No account on the connection row still leaves the domain rule working.
     expect(isOwnOutboundSender("team@newcoworker.com", null, DOMAIN)).toBe(true);
-    expect(isOwnOutboundSender("james@kypads.com", null, DOMAIN)).toBe(false);
+    expect(isOwnOutboundSender("redacted11@example.com", null, DOMAIN)).toBe(false);
   });
 });
 

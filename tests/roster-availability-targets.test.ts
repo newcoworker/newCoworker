@@ -24,7 +24,7 @@ const CLOCK = { isoDate: "2026-10-20", weekday: "tue" as const, minutes: 10 * 60
 const DAVE = "+16025245719";
 const GABBY = "+14807202013";
 const JASON = "+14807039575";
-const AMY = "+16026951142";
+const AMY = "+16025550122";
 const EXTERNAL = "+14155550199";
 
 function row(id: string, phone: string, extra: Partial<RosterPhoneRow> = {}): RosterPhoneRow {
@@ -293,7 +293,7 @@ describe("flowAlertRecipients", () => {
 describe("filterHandoffContext", () => {
   function ctx(over: Partial<HandoffContext> = {}): HandoffContext {
     return {
-      to_e164: "+14159851909",
+      to_e164: "+14155550107",
       steps: [
         { to_e164: DAVE, ring_secs: 20 },
         { to_e164: AMY, ring_secs: 20 }

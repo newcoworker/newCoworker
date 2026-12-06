@@ -34,7 +34,7 @@ const KYP_GREETING =
 /** The real KYP Ads intake answers (white_glove_intakes 851d0a36…). */
 const KYP_ANSWERS: IntakeAnswers = {
   business_hours: "11am to 6pm",
-  team: "James - 514-518-8192",
+  team: "James - 514-555-0118",
   lead_sources: ["facebook_instagram", "website_form"],
   lead_sources_other: "",
   greeting: KYP_GREETING,
@@ -394,7 +394,7 @@ describe("vault sections", () => {
     expect(memory).toContain("- Buffer: no buffer between appointments");
     expect(memory).toContain("- Earliest booking: book at least 2 hours ahead");
     expect(memory).toContain("- Booking window: up to 1 week out");
-    expect(memory).toContain("- James - 514-518-8192");
+    expect(memory).toContain("- James - 514-555-0118");
     expect(memory).toContain("- Facebook / Instagram ads");
     expect(memory).toContain("- Website form");
     expect(memory).toContain("First nudge after 2 hours, second nudge the next day.");

@@ -70,6 +70,8 @@ import {
   UNKNOWN_ASK
 } from "@/lib/dashboard-chat/ask-classifier";
 import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
+import { describeAiFlowDraft } from "@/lib/dashboard-chat/draft-summary";
+import { ownerMessageAsksToBookOrConfirmSlot } from "@/lib/dashboard-chat/booking-ask";
 import {
   groundUncommittedClaims,
   phoneCandidates,
@@ -1372,9 +1374,25 @@ export async function runInlineChatTurn(
       }
       const parts: string[] = [];
       if (drafts.length > 0) {
-        parts.push(
-          "Done, I've prepared a draft for you. Open it from the card below to review and save."
-        );
+        // A flow draft states its trigger, each step, and the send times
+        // in the business timezone, generated from the definition itself
+        // (see describeAiFlowDraft), not from the model: the model
+        // summary came back empty and the bare line below said nothing
+        // about what the draft does or when it sends, so the owner had
+        // to ask again and that re-ask ran out of budget (BA Fitness,
+        // Nov 21 2026).
+        const flowDrafts = drafts.filter((d) => d.kind === "aiflow");
+        if (flowDrafts.length > 0) {
+          parts.push(
+            `I've prepared a draft for you. Open it from the card below to review and save.\n\n${flowDrafts
+              .map((d) => describeAiFlowDraft(d.definition))
+              .join("\n\n")}`
+          );
+        } else {
+          parts.push(
+            "Done, I've prepared a draft for you. Open it from the card below to review and save."
+          );
+        }
       }
       const fromTools = assignmentSentencesWithCoverage(toolTrace);
       if (fromTools.text) {
@@ -1433,16 +1451,52 @@ export async function runInlineChatTurn(
   // The guard also runs as the owner audience: a pasted staff schedule
   // never runs the check, and owner chat never fires the "lead accepted
   // a time" alert (JBB Healthcare, Nov 2026).
-  fallback = isOwnerAnalyticsAsk(args.userMessage)
-    ? fallback
-    : (
-        await guardOutgoingTimeConfirmation({
-          businessId: args.businessId,
-          reply: fallback,
-          customerText: args.userMessage,
-          currentTurnText: args.userMessage,
-          audience: "owner"
-        })
-      ).reply;
+  // The guard runs only when the owner's own message asks to book or
+  // confirm a slot for a specific person (see
+  // ownerMessageAsksToBookOrConfirmSlot): a clock in a draft
+  // description or a flow schedule is a send time, not a slot, and must
+  // never trigger the check (BA Fitness, Nov 21 2026: Brett asked what
+  // a draft sends and when, and got "I can't confirm that time from
+  // the calendar right now").
+  // The guard runs on the model text only, before any draft summary
+  // is appended: it reads clocks and "booked" wording in the reply as
+  // a slot claim, so a summary appended first can be replaced along
+  // with the model text. The guard's input above is the model text
+  // (or the empty-reply fallback, which already states the draft).
+  fallback =
+    isOwnerAnalyticsAsk(args.userMessage) || !ownerMessageAsksToBookOrConfirmSlot(args.userMessage)
+      ? fallback
+      : (
+          await guardOutgoingTimeConfirmation({
+            businessId: args.businessId,
+            reply: fallback,
+            customerText: args.userMessage,
+            currentTurnText: args.userMessage,
+            audience: "owner"
+          })
+        ).reply;
+  // A turn that created flow drafts must state the trigger, steps and
+  // send times in the reply itself, even when the model wrote a
+  // non-empty wrap-up: the deterministic summary used to run only in
+  // the empty-reply fallback above, so a model reply never carried it
+  // (BA Fitness, Nov 21 2026: Brett asked what a draft sends and
+  // when). The summaries are appended AFTER the guard, never before
+  // it: the summary is deterministic, so it must never be guarded or
+  // replaced. Append each draft's summary once, only when the reply
+  // does not already carry it. The empty-reply fallback above already
+  // includes it when it built the reply, so the check keeps a single
+  // copy there too, unless the guard rewrote that reply: then the
+  // summary is gone from it and the loop puts it back. Fallback is
+  // never empty here when a flow draft exists: the empty case with
+  // drafts always took the fallback branch, which states the draft,
+  // and a guard rewrite is a full sentence, so the join below never
+  // leads with a blank line.
+  const flowDrafts = drafts.filter((d) => d.kind === "aiflow");
+  for (const draft of flowDrafts) {
+    const summary = describeAiFlowDraft(draft.definition);
+    if (!fallback.includes(summary)) {
+      fallback = `${fallback}\n\n${summary}`;
+    }
+  }
   return { ok: true, content: fallback, drafts };
 }

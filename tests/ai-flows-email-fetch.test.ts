@@ -39,18 +39,18 @@ describe("pickBestMatch", () => {
     const messages = [
       msg({
         id: "old",
-        fromEmail: "platform-support@homelight.com",
+        fromEmail: "redacted22@example.com",
         bodyText: "Client Details for Javier",
         receivedAt: "2026-06-26T10:00:00Z"
       }),
       msg({
         id: "new",
-        fromEmail: "platform-support@homelight.com",
+        fromEmail: "redacted22@example.com",
         bodyText: "Client Details for Javier",
         receivedAt: "2026-06-26T11:00:00Z"
       })
     ];
-    expect(pickBestMatch(messages, "homelight.com", ["javier"])?.id).toBe("new");
+    expect(pickBestMatch(messages, "example.com", ["javier"])?.id).toBe("new");
   });
 
   it("requires ALL body terms (disambiguates same-first-name leads by city)", () => {
@@ -65,9 +65,9 @@ describe("pickBestMatch", () => {
   it("filters by sender (case-insensitive substring)", () => {
     const messages = [
       msg({ id: "a", fromEmail: "noreply@zillow.com", bodyText: "Javier" }),
-      msg({ id: "b", fromEmail: "Platform-Support@HomeLight.com", bodyText: "Javier" })
+      msg({ id: "b", fromEmail: "redacted22@example.com", bodyText: "Javier" })
     ];
-    expect(pickBestMatch(messages, "homelight.com", [])?.id).toBe("b");
+    expect(pickBestMatch(messages, "example.com", [])?.id).toBe("b");
   });
 
   it("matches each term against subject OR body and ignores blank terms", () => {
@@ -137,7 +137,7 @@ describe("findMatchingInboundEmail: Gmail", () => {
           data: {
             payload: {
               headers: [
-                { name: "From", value: "HomeLight <platform-support@homelight.com>" },
+                { name: "From", value: "HomeLight <redacted22@example.com>" },
                 { name: "Subject", value: "Client Details" }
               ],
               mimeType: "text/plain",
@@ -175,13 +175,13 @@ describe("findMatchingInboundEmail: Gmail", () => {
     }) as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "example.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
       DB
     );
     expect(r).toEqual({
       found: true,
       subject: "Client Details",
-      from: "platform-support@homelight.com",
+      from: "redacted22@example.com",
       bodyText: "Phone (917) 862-8675 for Javier",
       receivedAt: new Date(1719400000000).toISOString()
     });
@@ -203,7 +203,7 @@ describe("findMatchingInboundEmail: Gmail", () => {
     }) as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "homelight.com", lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "example.com", lookbackMinutes: 30 },
       DB
     );
     expect(r).toEqual({ found: false });
@@ -216,7 +216,7 @@ describe("findMatchingInboundEmail: Gmail", () => {
       return {
         data: {
           payload: {
-            headers: [{ name: "From", value: "platform-support@homelight.com" }],
+            headers: [{ name: "From", value: "redacted22@example.com" }],
             mimeType: "text/plain",
             body: { data: b64url("Javier details") }
           }
@@ -225,10 +225,10 @@ describe("findMatchingInboundEmail: Gmail", () => {
     }) as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "homelight.com", lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "example.com", lookbackMinutes: 30 },
       DB
     );
-    expect(r).toMatchObject({ found: true, from: "platform-support@homelight.com" });
+    expect(r).toMatchObject({ found: true, from: "redacted22@example.com" });
     expect((r as { receivedAt?: string }).receivedAt).toBeUndefined();
   });
 
@@ -264,7 +264,7 @@ describe("findMatchingInboundEmail: Gmail", () => {
       return {
         data: {
           payload: {
-            headers: [{ name: "From", value: "platform-support@homelight.com" }],
+            headers: [{ name: "From", value: "redacted22@example.com" }],
             mimeType: "text/plain",
             body: { data: b64url("Javier details") }
           },
@@ -274,12 +274,12 @@ describe("findMatchingInboundEmail: Gmail", () => {
     }) as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", lookbackMinutes: 30 },
       DB,
       { allFolders: true, providerSenderFilter: true, failOnMessageError: true }
     );
-    expect(r).toMatchObject({ found: true, from: "platform-support@homelight.com" });
-    expect(gmailQuery(listEndpoint)).toContain('from:"platform-support@homelight.com"');
+    expect(r).toMatchObject({ found: true, from: "redacted22@example.com" });
+    expect(gmailQuery(listEndpoint)).toContain('from:"redacted22@example.com"');
     expect(gmailQuery(listEndpoint)).not.toContain("in:inbox");
   });
 
@@ -324,7 +324,7 @@ describe("findMatchingInboundEmail: Gmail", () => {
       return {
         data: {
           payload: {
-            headers: [{ name: "From", value: "platform-support@homelight.com" }],
+            headers: [{ name: "From", value: "redacted22@example.com" }],
             mimeType: "text/plain",
             body: { data: b64url("Javier details") }
           },
@@ -334,10 +334,10 @@ describe("findMatchingInboundEmail: Gmail", () => {
     }) as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", lookbackMinutes: 30 },
       DB
     );
-    expect(r).toMatchObject({ found: true, from: "platform-support@homelight.com" });
+    expect(r).toMatchObject({ found: true, from: "redacted22@example.com" });
     expect(gmailQuery(listEndpoint)).toContain("in:inbox");
     expect(gmailQuery(listEndpoint)).not.toContain("from:");
   });
@@ -354,7 +354,7 @@ describe("findMatchingInboundEmail: Gmail", () => {
     }) as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "homelight.com", lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "example.com", lookbackMinutes: 30 },
       DB
     );
     expect(r).toEqual({ found: false });
@@ -380,7 +380,7 @@ describe("findMatchingInboundEmail: Gmail", () => {
     }) as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", lookbackMinutes: 30 },
       DB
     );
     expect(r).toEqual({ found: false, unknown: true });
@@ -395,7 +395,7 @@ describe("findMatchingInboundEmail: Gmail", () => {
 
     await expect(
       findMatchingInboundEmail(
-        { businessId: BIZ, connectionId: CONN, fromContains: "homelight.com", lookbackMinutes: 30 },
+        { businessId: BIZ, connectionId: CONN, fromContains: "example.com", lookbackMinutes: 30 },
         DB,
         { failOnMessageError: true }
       )
@@ -410,7 +410,7 @@ describe("findMatchingInboundEmail: Gmail", () => {
       return {
         data: {
           payload: {
-            headers: [{ name: "From", value: "platform-support@homelight.com" }],
+            headers: [{ name: "From", value: "redacted22@example.com" }],
             mimeType: "text/plain",
             body: { data: b64url("Javier details") }
           },
@@ -420,10 +420,10 @@ describe("findMatchingInboundEmail: Gmail", () => {
     }) as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "example.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
       DB
     );
-    expect(r).toMatchObject({ found: true, from: "platform-support@homelight.com" });
+    expect(r).toMatchObject({ found: true, from: "redacted22@example.com" });
   });
 });
 
@@ -439,7 +439,7 @@ describe("findMatchingInboundEmail: Microsoft", () => {
           {
             id: "g1",
             subject: "Client Details",
-            from: { emailAddress: { address: "platform-support@homelight.com" } },
+            from: { emailAddress: { address: "redacted22@example.com" } },
             body: { contentType: "HTML", content: "<p>Phone for Javier</p>" },
             receivedDateTime: "2026-06-26T11:00:00Z"
           },
@@ -457,13 +457,13 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     } as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "example.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
       DB
     );
     expect(r).toEqual({
       found: true,
       subject: "Client Details",
-      from: "platform-support@homelight.com",
+      from: "redacted22@example.com",
       bodyText: "Phone for Javier",
       receivedAt: "2026-06-26T11:00:00Z"
     });
@@ -501,7 +501,7 @@ describe("findMatchingInboundEmail: Microsoft", () => {
             {
               id: "g1",
               subject: "Re: Black Friday",
-              from: { emailAddress: { address: "platform-support@homelight.com" } },
+              from: { emailAddress: { address: "redacted22@example.com" } },
               body: { contentType: "text", content: "Javier details" },
               receivedDateTime: recent
             }
@@ -511,20 +511,20 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     }) as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
       DB,
       { allFolders: true, providerSenderFilter: true }
     );
     expect(r).toEqual({
       found: true,
       subject: "Re: Black Friday",
-      from: "platform-support@homelight.com",
+      from: "redacted22@example.com",
       bodyText: "Javier details",
       receivedAt: recent
     });
     expect(endpoint.startsWith("/v1.0/me/messages?")).toBe(true);
     expect(endpoint).not.toContain("mailFolders/inbox");
-    expect(endpoint).toContain("$search=%22from%3Aplatform-support%40homelight.com%22");
+    expect(endpoint).toContain("$search=%22from%3Aredacted22%40example.com%22");
     expect(endpoint).not.toContain("$filter=");
     expect(endpoint).not.toContain("$orderby=");
   });
@@ -537,7 +537,7 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     }) as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", lookbackMinutes: 30 },
       DB
     );
     expect(r).toEqual({ found: false });
@@ -555,7 +555,7 @@ describe("findMatchingInboundEmail: Microsoft", () => {
             {
               id: "g1",
               subject: "Re: Black Friday",
-              from: { emailAddress: { address: "platform-support@homelight.com" } },
+              from: { emailAddress: { address: "redacted22@example.com" } },
               body: { contentType: "text", content: "Javier details" },
               receivedDateTime: "2026-06-26T11:00:00Z"
             }
@@ -565,13 +565,13 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     }) as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
       DB
     );
     expect(r).toEqual({
       found: true,
       subject: "Re: Black Friday",
-      from: "platform-support@homelight.com",
+      from: "redacted22@example.com",
       bodyText: "Javier details",
       receivedAt: "2026-06-26T11:00:00Z"
     });
@@ -588,7 +588,7 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     }) as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "homelight.com", lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "example.com", lookbackMinutes: 30 },
       DB,
       { providerSenderFilter: true }
     );
@@ -609,7 +609,7 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { value } } as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", lookbackMinutes: 30 },
       DB
     );
     expect(r).toEqual({ found: false, unknown: true });
@@ -626,7 +626,7 @@ describe("findMatchingInboundEmail: Microsoft", () => {
             {
               id: "g1",
               subject: "Re: Black Friday",
-              from: { emailAddress: { address: "Platform-Support@HomeLight.com" } },
+              from: { emailAddress: { address: "redacted22@example.com" } },
               body: { contentType: "text", content: "Javier details" },
               receivedDateTime: recent
             }
@@ -636,18 +636,18 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     }) as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
       DB,
       { allFolders: true, providerSenderFilter: true }
     );
     expect(r).toEqual({
       found: true,
       subject: "Re: Black Friday",
-      from: "Platform-Support@HomeLight.com",
+      from: "redacted22@example.com",
       bodyText: "Javier details",
       receivedAt: recent
     });
-    expect(endpoint).toContain("$search=%22from%3Aplatform-support%40homelight.com%22");
+    expect(endpoint).toContain("$search=%22from%3Aredacted22%40example.com%22");
   });
 
   it("filters $search results by receivedDateTime in code, so an old reply is not a match", async () => {
@@ -659,7 +659,7 @@ describe("findMatchingInboundEmail: Microsoft", () => {
           {
             id: "g-old",
             subject: "Re: Black Friday",
-            from: { emailAddress: { address: "platform-support@homelight.com" } },
+            from: { emailAddress: { address: "redacted22@example.com" } },
             body: { contentType: "text", content: "Javier details" },
             receivedDateTime: old
           },
@@ -675,7 +675,7 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     } as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
       DB,
       { providerSenderFilter: true }
     );
@@ -691,21 +691,21 @@ describe("findMatchingInboundEmail: Microsoft", () => {
           {
             id: "g-older",
             subject: "Older reply",
-            from: { emailAddress: { address: "platform-support@homelight.com" } },
+            from: { emailAddress: { address: "redacted22@example.com" } },
             body: { contentType: "text", content: "Javier details" },
             receivedDateTime: older
           },
           {
             id: "g-newer",
             subject: "Newer reply",
-            from: { emailAddress: { address: "platform-support@homelight.com" } },
+            from: { emailAddress: { address: "redacted22@example.com" } },
             body: { contentType: "text", content: "Javier details" },
             receivedDateTime: newer
           },
           {
             id: "g-dateless",
             subject: "Dateless reply",
-            from: { emailAddress: { address: "platform-support@homelight.com" } },
+            from: { emailAddress: { address: "redacted22@example.com" } },
             body: { contentType: "text", content: "Javier details" }
           }
         ]
@@ -713,14 +713,14 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     } as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
       DB,
       { providerSenderFilter: true }
     );
     expect(r).toEqual({
       found: true,
       subject: "Newer reply",
-      from: "platform-support@homelight.com",
+      from: "redacted22@example.com",
       bodyText: "Javier details",
       receivedAt: newer
     });
@@ -733,7 +733,7 @@ describe("findMatchingInboundEmail: Microsoft", () => {
           {
             id: "g-dateless",
             subject: "Dateless reply",
-            from: { emailAddress: { address: "platform-support@homelight.com" } },
+            from: { emailAddress: { address: "redacted22@example.com" } },
             body: { contentType: "text", content: "Javier details" }
           }
         ]
@@ -741,7 +741,7 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     } as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
       DB,
       { providerSenderFilter: true }
     );
@@ -765,7 +765,7 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     } as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
       DB,
       { providerSenderFilter: true }
     );
@@ -784,7 +784,7 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { value } } as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", lookbackMinutes: 30 },
       DB,
       { providerSenderFilter: true }
     );
@@ -796,14 +796,14 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     const value = Array.from({ length: 25 }, (_, i) => ({
       id: `g${i}`,
       subject: "unrelated",
-      from: { emailAddress: { address: "platform-support@homelight.com" } },
+      from: { emailAddress: { address: "redacted22@example.com" } },
       body: { contentType: "text", content: "unrelated" },
       receivedDateTime: old
     }));
     vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { value } } as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", lookbackMinutes: 30 },
       DB,
       { providerSenderFilter: true }
     );
@@ -815,14 +815,14 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     const value = Array.from({ length: 25 }, (_, i) => ({
       id: `g${i}`,
       subject: "unrelated",
-      from: { emailAddress: { address: "platform-support@homelight.com" } },
+      from: { emailAddress: { address: "redacted22@example.com" } },
       body: { contentType: "text", content: "unrelated" },
       receivedDateTime: recent
     }));
     vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { value } } as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
       DB,
       { providerSenderFilter: true }
     );
@@ -835,13 +835,13 @@ describe("findMatchingInboundEmail: Microsoft", () => {
       {
         id: "g-dateless",
         subject: "unrelated",
-        from: { emailAddress: { address: "platform-support@homelight.com" } },
+        from: { emailAddress: { address: "redacted22@example.com" } },
         body: { contentType: "text", content: "unrelated" }
       },
       ...Array.from({ length: 24 }, (_, i) => ({
         id: `g${i}`,
         subject: "unrelated",
-        from: { emailAddress: { address: "platform-support@homelight.com" } },
+        from: { emailAddress: { address: "redacted22@example.com" } },
         body: { contentType: "text", content: "unrelated" },
         receivedDateTime: old
       }))
@@ -849,7 +849,7 @@ describe("findMatchingInboundEmail: Microsoft", () => {
     vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: { value } } as never);
 
     const r = await findMatchingInboundEmail(
-      { businessId: BIZ, connectionId: CONN, fromContains: "platform-support@homelight.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
+      { businessId: BIZ, connectionId: CONN, fromContains: "redacted22@example.com", bodyContains: ["Javier"], lookbackMinutes: 30 },
       DB,
       { providerSenderFilter: true }
     );

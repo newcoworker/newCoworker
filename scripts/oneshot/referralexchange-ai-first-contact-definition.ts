@@ -109,14 +109,14 @@ export const PERSONAS: Record<LeadType, string> = {
 export const VOICEMAILS: Record<LeadType, string> = {
   buyer:
     "Hi {{vars.lead_name.first}}, this is the Amy Laidlaw Team with HomeSmart, calling about your home search " +
-    "through {{vars.web_source}}. We would love to help you find the right place. Call us back at 602-695-1142.",
+    "through {{vars.web_source}}. We would love to help you find the right place. Call us back at 602-555-0122.",
   seller:
     "Hi {{vars.lead_name.first}}, this is the Amy Laidlaw Team with HomeSmart, calling about selling your home " +
-    "through {{vars.web_source}}. We would love to help. Call us back at 602-695-1142.",
+    "through {{vars.web_source}}. We would love to help. Call us back at 602-555-0122.",
   both:
     "Hi {{vars.lead_name.first}}, this is the Amy Laidlaw Team with HomeSmart, calling about your move, which " +
     "you inquired about through {{vars.web_source}}. We would love to help with both sides of it. " +
-    "Call us back at 602-695-1142."
+    "Call us back at 602-555-0122."
 };
 
 /**

@@ -64,7 +64,7 @@ describe("an inbound trigger email keeps what a reply needs", () => {
     await recordInboundTriggerEmail(
       {
         businessId: BIZ,
-        fromEmail: "james@kypads.com",
+        fromEmail: "redacted11@example.com",
         subject: "Introductions",
         bodyText: "Brian, King - connecting you two.",
         runId: null,
@@ -200,13 +200,13 @@ describe("a reply reaches everyone who was on the original", () => {
       thread_id: "t7",
       message_ref: null,
       provider_message_id: null,
-      to_email: "team@newcoworker.com, jobarmsteam@gmail.com",
+      to_email: "team@newcoworker.com, redacted13@example.com",
       cc_email: "watcher@example.com, ops@example.com"
     };
     return getEmailLogThreadIdentity(BIZ, "e7", fakeDb({}, row)).then((identity) => {
       expect(identity?.replyToRecipients).toEqual([
         "team@newcoworker.com",
-        "jobarmsteam@gmail.com"
+        "redacted13@example.com"
       ]);
       expect(identity?.replyCcRecipients).toEqual(["watcher@example.com", "ops@example.com"]);
     });
@@ -220,7 +220,7 @@ describe("a reply reaches everyone who was on the original", () => {
       thread_id: "t8",
       message_ref: null,
       provider_message_id: null,
-      to_email: "team@newcoworker.com, jobarmsteam@gmail.com",
+      to_email: "team@newcoworker.com, redacted13@example.com",
       cc_email: null
     };
     return getEmailLogThreadIdentity(BIZ, "e8", fakeDb({}, row)).then((identity) => {

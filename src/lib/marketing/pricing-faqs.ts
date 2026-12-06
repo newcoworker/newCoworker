@@ -43,12 +43,39 @@ export type PricingFaqTranslate = (
   values: PricingFaqVars
 ) => string;
 
+/**
+ * Renders a rich-text FAQ answer to a plain string. Tag handlers return
+ * plain text: `email` returns the address, `b` and `link` return the
+ * chunks. Backed by next-intl `t.markup` at the call site.
+ */
+export type PricingFaqRichTranslate = (
+  key: PricingFaqKey,
+  values: PricingFaqVars,
+  handlers: {
+    b: (chunks: string) => string;
+    link: (chunks: string) => string;
+    email: (chunks: string) => string;
+  }
+) => string;
+
+/** Rich tags render to their inner text for the JSON-LD plain answer. */
+const PLAIN_TEXT_HANDLERS = {
+  b: (chunks: string) => chunks,
+  link: (chunks: string) => chunks,
+  email: (chunks: string) => chunks
+};
+
 export function pricingFaqEntries(
   t: PricingFaqTranslate,
-  values: PricingFaqVars
+  values: PricingFaqVars,
+  rich: PricingFaqRichTranslate
 ): FaqJsonLdItem[] {
   return PRICING_FAQ_KEYS.map(({ q, a }) => ({
     question: t(q, values),
-    plainAnswer: stripFaqRichMarkup(t(a, values))
+    // Plain `t()` returns the raw key (and logs a FORMATTING_ERROR) for
+    // answers containing rich tags, so render every answer through the
+    // rich path with plain-text handlers, then strip as a safety net.
+    // `t.markup` output is identical to plain `t()` for tag-free answers.
+    plainAnswer: stripFaqRichMarkup(rich(a, values, PLAIN_TEXT_HANDLERS))
   }));
 }

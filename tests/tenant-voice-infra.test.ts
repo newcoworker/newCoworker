@@ -544,8 +544,8 @@ describe("ensureTenantVoiceInfra", () => {
         return {};
       }
     };
-    await ensureTenantVoiceInfra({ infra, numbers }, { ...INPUT, didE164: "+16028053377" });
-    expect(updates).toEqual([{ phoneNumberIdOrE164: "+16028053377", connectionId: "app-old" }]);
+    await ensureTenantVoiceInfra({ infra, numbers }, { ...INPUT, didE164: "+16025550123" });
+    expect(updates).toEqual([{ phoneNumberIdOrE164: "+16025550123", connectionId: "app-old" }]);
   });
 
   it("skips the DID re-point without a number or without a numbers client", async () => {
@@ -558,7 +558,7 @@ describe("ensureTenantVoiceInfra", () => {
       }
     };
     await ensureTenantVoiceInfra({ infra, numbers }, { ...INPUT, didE164: null });
-    await ensureTenantVoiceInfra({ infra }, { ...INPUT, didE164: "+16028053377" });
+    await ensureTenantVoiceInfra({ infra }, { ...INPUT, didE164: "+16025550123" });
     expect(updates).toEqual([]);
   });
 });

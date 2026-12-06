@@ -43,7 +43,7 @@ function entityRow(): MemoryEntityRow {
     kind: "person",
     canonical_name: "Amy Laidlaw",
     aliases: ["Amy"],
-    phones: ["602-695-1142"],
+    phones: ["602-555-0122"],
     emails: [],
     customer_e164: null,
     source: "owner_chat",

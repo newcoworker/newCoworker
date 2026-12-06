@@ -2,7 +2,7 @@
  * Set a contact's per-contact reply mode (contacts.sms_reply_mode).
  *
  * Built during a LIVE bot-vs-bot loop on Amy Laidlaw's account (2026-08-07):
- * HomeLight's automated feedback number (+14155491442) was saved as a customer
+ * HomeLight's automated feedback number (+14155550105) was saved as a customer
  * contact ("Aaron"), so the coworker politely replied to every robot text,
  * each reply triggered HomeLight's "this number is not monitored"
  * auto-responder, and every lap fired an owner alert at Amy. Two robots

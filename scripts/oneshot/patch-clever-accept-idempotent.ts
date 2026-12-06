@@ -117,13 +117,16 @@ function patch(def: AiFlowDefinition): { next: AiFlowDefinition; changes: string
   const step = steps[idx] as Extract<FlowStep, { type: "browse_action" }>;
 
   if (step.continueWhenText) {
-    if (step.continueWhenText.trim().toLowerCase() === ACCEPTED_MARKER.toLowerCase()) {
+    const phrases = Array.isArray(step.continueWhenText)
+      ? step.continueWhenText
+      : [step.continueWhenText];
+    if (phrases.some((p) => p.trim().toLowerCase() === ACCEPTED_MARKER.toLowerCase())) {
       return { next: def, changes };
     }
     // Someone set a DIFFERENT marker. Do not silently overwrite a deliberate
     // choice: report it and let a human decide.
     throw new Error(
-      `step "${step.id}" already has continueWhenText "${step.continueWhenText}" ` +
+      `step "${step.id}" already has continueWhenText "${phrases.join(", ")}" ` +
         `(wanted "${ACCEPTED_MARKER}"). Refusing to overwrite; set ` +
         "AIFLOW_CLEVER_ACCEPTED_MARKER to match, or edit the step deliberately."
     );

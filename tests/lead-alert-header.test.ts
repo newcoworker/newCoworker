@@ -25,10 +25,94 @@ describe("canonicalLeadType", () => {
     expect(canonicalLeadType("selling")).toBe("Seller");
     expect(canonicalLeadType("both")).toBe("Both");
     expect(canonicalLeadType("buyer and seller")).toBe("Both");
-    expect(canonicalLeadType("landlord")).toBe("Unknown");
-    expect(canonicalLeadType("none")).toBe("Unknown");
-    expect(canonicalLeadType("")).toBe("Unknown");
-    expect(canonicalLeadType(null)).toBe("Unknown");
+    // A flow's own short value is the label; an unknowable value is "".
+    expect(canonicalLeadType("landlord")).toBe("Landlord");
+    expect(canonicalLeadType("none")).toBe("");
+    expect(canonicalLeadType("")).toBe("");
+    expect(canonicalLeadType(null)).toBe("");
+  });
+
+  it("maps fitness and clinic lead types, and uses a flow's own short value as the label", () => {
+    expect(canonicalLeadType("patient")).toBe("Patient");
+    expect(canonicalLeadType("consumer")).toBe("Consumer");
+    expect(canonicalLeadType("clinic owner")).toBe("Clinic owner");
+    expect(canonicalLeadType("partnership")).toBe("Partnership");
+    expect(canonicalLeadType("renter")).toBe("Renter");
+    expect(canonicalLeadType("vendor")).toBe("Vendor");
+    // A sentence is not a type label.
+    expect(canonicalLeadType("they called about the listing and want a tour")).toBe("");
+  });
+});
+
+describe("readCanonicalLeadType", () => {
+  it("reads the flow's lead_type keys, then the clinic type", () => {
+    expect(readCanonicalLeadType({ lead_type: "seller" })).toBe("Seller");
+    expect(readCanonicalLeadType({ lead_type: "patient" })).toBe("Patient");
+    // A clinic type on the run means a clinic-owner lead.
+    expect(readCanonicalLeadType({ clinic_type: "Med spa" })).toBe("Clinic owner");
+    expect(readCanonicalLeadType({ clinic_type: "Wellness clinic" })).toBe("Clinic owner");
+    // The BA flow files an empty or "none" clinic_type exactly when the
+    // lead is a patient / consumer, so a present-but-empty clinic_type is
+    // a patient, not an unknown.
+    expect(readCanonicalLeadType({ clinic_type: "none" })).toBe("Patient");
+    expect(readCanonicalLeadType({ clinic_type: "" })).toBe("Patient");
+    // No clinic_type key at all: not a clinic flow, nothing to infer.
+    expect(readCanonicalLeadType({ lead_phone: "+14805550123" })).toBe("");
+    expect(readCanonicalLeadType({})).toBe("");
+    // The direct lead_type wins over the clinic type.
+    expect(readCanonicalLeadType({ lead_type: "buyer", clinic_type: "Med spa" })).toBe("Buyer");
+  });
+});
+
+describe("industry-aware lead types in the header", () => {
+  it("labels BA Fitness patient and clinic-owner leads, and never prints Unknown", () => {
+    const patientVars = {
+      clinic_type: "none",
+      lead_name: "Pat Example",
+      lead_phone: "+14805550100"
+    };
+    expect(
+      applyStandardLeadHeader(
+        "Closed, they declined. Name: Pat Example. Phone: +14805550100. Clinic type: none.",
+        patientVars
+      )
+    ).toBe(
+      "Lead type: Patient\nClosed, they declined. Name: Pat Example. Phone: +14805550100. Clinic type: none."
+    );
+    const ownerVars = {
+      clinic_type: "Med spa",
+      lead_name: "Pat Example",
+      lead_phone: "+14805550100"
+    };
+    expect(
+      applyStandardLeadHeader(
+        "Closed, they declined. Name: Pat Example. Phone: +14805550100. Clinic type: Med spa.",
+        ownerVars
+      )
+    ).toBe(
+      "Lead type: Clinic owner\nClosed, they declined. Name: Pat Example. Phone: +14805550100. Clinic type: Med spa."
+    );
+    // A flow that sets lead_type directly keeps its own label.
+    expect(
+      applyStandardLeadHeader("New lead", { lead_type: "patient", lead_phone: "+14805550100" })
+    ).toBe("Lead type: Patient\nNew lead");
+  });
+
+  it("omits the line when the type is truly unknowable, and keeps a real label already on the line", () => {
+    expect(applyStandardLeadHeader("New lead", { lead_phone: "+14805550123" })).toBe("New lead");
+    expect(applyStandardLeadHeader("New lead", {})).toBe("New lead");
+    expect(applyStandardLeadHeader("Lead type: Patient\nNew lead", {})).toBe(
+      "Lead type: Patient\nNew lead"
+    );
+    expect(
+      applyStandardLeadHeader("Lead type: Facebook GLP-1 patient / consumer\nNew lead", {})
+    ).toBe("Lead type: Facebook GLP-1 patient / consumer\nNew lead");
+    expect(applyStandardLeadHeader("Lead type: landlord\nNew lead", {})).toBe(
+      "Lead type: landlord\nNew lead"
+    );
+    // A sentinel or Unknown line is dropped, never kept.
+    expect(applyStandardLeadHeader("Lead type: Unknown\nWeekly update.", {})).toBe("Weekly update.");
+    expect(applyStandardLeadHeader("Lead type: none\nHello", {})).toBe("Hello");
   });
 });
 
@@ -64,28 +148,41 @@ describe("applyStandardLeadHeader", () => {
 
     expect(
       applyStandardLeadHeader(`Intro\nAddress: ${COARSE}`, { lead_address: STREET })
-    ).toBe(`Lead type: Unknown\nIntro\nAddress: ${STREET}`);
+    ).toBe(`Intro\nAddress: ${STREET}`);
 
-    expect(applyStandardLeadHeader("Address: none\n\nHello", {})).toBe("Lead type: Unknown\n\nHello");
+    expect(applyStandardLeadHeader("Address: none\n\nHello", {})).toBe("\nHello");
 
     expect(applyStandardLeadHeader("Address: n/a", { lead_address: STREET })).toBe(
-      `Lead type: Unknown\nAddress: ${STREET}`
+      `Address: ${STREET}`
     );
 
     expect(applyStandardLeadHeader(`Address: ${STREET}`, { lead_address: COARSE })).toBe(
-      `Lead type: Unknown\nAddress: ${STREET}`
+      `Address: ${STREET}`
     );
 
     expect(applyStandardLeadHeader(`Address: ${STREET}`, { lead_address: "9 Other Rd" })).toBe(
-      `Lead type: Unknown\nAddress: ${STREET}`
+      `Address: ${STREET}`
     );
+  });
+
+  it("treats a heard-on-the-call Address line as the Address line", () => {
+    // The bridge labels a captured street "Address (heard on the call): ...".
+    // The header must still see it as the Address line, so a coarse run
+    // address is not added as a second line next to it.
+    expect(
+      applyStandardLeadHeader("Address (heard on the call): 123 Main St\n\nHello", {
+        city: "Mesa",
+        state: "AZ",
+        zip: "85209"
+      })
+    ).toBe("Address (heard on the call): 123 Main St\n\nHello");
   });
 
   it("keeps a recognizable lead type already on the line when the run does not know, and rewrites it when the run does", () => {
     expect(applyStandardLeadHeader("Lead type: seller", {})).toBe("Lead type: seller");
     expect(applyStandardLeadHeader("Lead type: Buyer", {})).toBe("Lead type: Buyer");
     expect(applyStandardLeadHeader("Lead type: Both", {})).toBe("Lead type: Both");
-    expect(applyStandardLeadHeader("Lead type: landlord", {})).toBe("Lead type: Unknown");
+    expect(applyStandardLeadHeader("Lead type: landlord", {})).toBe("Lead type: landlord");
     expect(applyStandardLeadHeader("Lead type: seller", { lead_type: "buyer" })).toBe("Lead type: Buyer");
     expect(applyStandardLeadHeader("Lead type: Seller\nLead type: Buyer\nAddress: 1\nAddress: 2", {})).toBe(
       "Lead type: Seller\nAddress: 1"
@@ -104,13 +201,13 @@ describe("applyStandardLeadHeader", () => {
       { extraFields: ["source", "nope", "price", "phone", "email"] }
     );
     expect(body).toBe(
-      "Lead type: Unknown\nPrice: $1.2M\nEmail: a@b.co\nSource: HomeLight\nCallback: +14805550100"
+      "Price: $1.2M\nEmail: a@b.co\nSource: HomeLight\nCallback: +14805550100"
     );
     expect(applyStandardLeadHeader("Price: already", { lead_price: "$1" }, { extraFields: ["price"] })).toBe(
-      "Lead type: Unknown\nPrice: already"
+      "Price: already"
     );
     expect(applyStandardLeadHeader("Hello", { price: "none" }, { extraFields: ["price"] })).toBe(
-      "Lead type: Unknown\nHello"
+      "Hello"
     );
   });
 });
@@ -133,15 +230,11 @@ describe("placeholder addresses and garbled sources", () => {
       readLeadAddress({ lead_address: "the area", city: "Mesa", state: "AZ", zip: "85209" })
     ).toBe(COARSE);
     expect(hasLeadContext({ lead_address: "the area" })).toBe(false);
-    expect(applyStandardLeadHeader("Address: the area\n\nHello", {})).toBe(
-      "Lead type: Unknown\n\nHello"
-    );
+    expect(applyStandardLeadHeader("Address: the area\n\nHello", {})).toBe("\nHello");
     expect(applyStandardLeadHeader("Address: the area\n\nHello", { lead_address: STREET })).toBe(
-      `Lead type: Unknown\nAddress: ${STREET}\n\nHello`
+      `Address: ${STREET}\n\nHello`
     );
-    expect(applyStandardLeadHeader("New lead", { lead_address: "the area" })).toBe(
-      "Lead type: Unknown\nNew lead"
-    );
+    expect(applyStandardLeadHeader("New lead", { lead_address: "the area" })).toBe("New lead");
   });
 
   it("canonicalizes a garbled source on the Source extra and on an existing Source line", () => {
@@ -213,22 +306,24 @@ describe("hasLeadContext and omitUnknownLeadType", () => {
     expect(hasLeadContext({ lead_price: "$1.2M" })).toBe(true);
   });
 
-  it("omits the Unknown line only for a batch run whose template never asked for one", () => {
+  it("never prints Unknown: an unknowable type omits the line, and a literal Unknown line is dropped", () => {
     expect(
       applyStandardLeadHeader("Weekly update: 12 deals.", {}, { omitUnknownLeadType: true })
     ).toBe("Weekly update: 12 deals.");
     expect(applyStandardLeadHeader("", {}, { omitUnknownLeadType: true })).toBe("");
-    // A template that already prints a Lead type line keeps it.
+    // A template that already prints an Unknown line loses it: the header
+    // never prints "Unknown".
     expect(
       applyStandardLeadHeader("Lead type: Unknown\nWeekly update.", {}, { omitUnknownLeadType: true })
-    ).toBe("Lead type: Unknown\nWeekly update.");
-    // A real lead run with an unknown buyer/seller keeps the line.
+    ).toBe("Weekly update.");
+    // A real lead run with an unknowable type omits the line instead of
+    // stamping "Unknown" on it.
     expect(
       applyStandardLeadHeader("New lead", { lead_phone: "+14805550123" }, { omitUnknownLeadType: true })
-    ).toBe("Lead type: Unknown\nNew lead");
-    // Without the flag, the old behavior is unchanged.
+    ).toBe("New lead");
+    // Without the flag, the same: the type is unknowable, so no line.
     expect(applyStandardLeadHeader("Weekly update: 12 deals.", {})).toBe(
-      "Lead type: Unknown\nWeekly update: 12 deals."
+      "Weekly update: 12 deals."
     );
   });
 });

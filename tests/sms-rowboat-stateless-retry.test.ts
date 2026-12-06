@@ -3,8 +3,10 @@ import {
   callSmsRowboatWithStatelessFallback,
   CONVERSATION_STATE_RETRY_ERRORS,
   parseRowboatChatJson,
+  persistSmsRowboatContinuation,
   STATELESS_RETRY_ERRORS,
-  TRANSIENT_SERVER_RETRY_ERRORS
+  TRANSIENT_SERVER_RETRY_ERRORS,
+  type StatelessFallbackResult
 } from "../supabase/functions/_shared/sms_rowboat";
 
 const ROWBOAT_URL = "https://biz.example.test/api/v1/proj/chat";
@@ -707,5 +709,221 @@ describe("callSmsRowboatWithStatelessFallback, combined budget bound (P1 fix)", 
     );
     expect(result.retriedStateless).toBe(true);
     expect(fetchStub).toHaveBeenCalledTimes(2);
+  });
+});
+
+// Allowlisted: a configured env value is this word.
+const ON = true; // pragma: allowlist secret
+
+function continuation(over: Partial<StatelessFallbackResult> = {}): StatelessFallbackResult {
+  return {
+    reply: "hi",
+    conversationId: undefined,
+    state: undefined,
+    hasStateKey: false,
+    retriedStateless: false,
+    ...over
+  };
+}
+
+function threadFake(upsertError: { message: string } | null = null) {
+  const upserts: Array<Record<string, unknown>> = [];
+  const deletes: string[] = [];
+  const supabase = {
+    from(table: string) {
+      if (table !== "sms_rowboat_threads") throw new Error(table);
+      return {
+        upsert(row: Record<string, unknown>) {
+          upserts.push(row);
+          return Promise.resolve({ error: upsertError });
+        },
+        delete() {
+          return {
+            eq() {
+              return {
+                eq(_column: string, value: string) {
+                  deletes.push(value);
+                  return Promise.resolve({ error: null });
+                }
+              };
+            }
+          };
+        }
+      };
+    }
+  };
+  return { supabase, upserts, deletes };
+}
+
+describe("persistSmsRowboatContinuation", () => {
+  it("stores a fresh id and the returned state", async () => {
+    const db = threadFake();
+    const id = await persistSmsRowboatContinuation({
+      supabase: db.supabase,
+      businessId: "biz",
+      customerE164: "+14165550100",
+      keepExistingThread: false,
+      parsed: continuation({
+        conversationId: "conv-new",
+        hasStateKey: ON,
+        state: { turn: 2 }
+      }),
+      existingConversationId: "conv-old",
+      existingState: { turn: 1 }
+    });
+    expect(id).toBe("conv-new");
+    expect(db.deletes).toEqual([]);
+    expect(db.upserts).toEqual([
+      expect.objectContaining({
+        business_id: "biz",
+        customer_e164: "+14165550100",
+        rowboat_conversation_id: "conv-new",
+        rowboat_state: { turn: 2 }
+      })
+    ]);
+  });
+
+  it("keeps the previous state when the response omits one", async () => {
+    const db = threadFake();
+    const id = await persistSmsRowboatContinuation({
+      supabase: db.supabase,
+      businessId: "biz",
+      customerE164: "+14165550100",
+      keepExistingThread: false,
+      parsed: continuation({ conversationId: "  conv-new  " }),
+      existingConversationId: "conv-old",
+      existingState: { turn: 1 }
+    });
+    expect(id).toBe("conv-new");
+    expect(db.upserts[0]?.rowboat_state).toEqual({ turn: 1 });
+  });
+
+  it("carries the existing id forward when the response has none", async () => {
+    const db = threadFake();
+    const id = await persistSmsRowboatContinuation({
+      supabase: db.supabase,
+      businessId: "biz",
+      customerE164: "+14165550100",
+      keepExistingThread: false,
+      parsed: continuation(),
+      existingConversationId: "conv-old",
+      existingState: null
+    });
+    expect(id).toBe("conv-old");
+    expect(db.upserts[0]?.rowboat_state).toBeNull();
+    expect(db.deletes).toEqual([]);
+  });
+
+  it("returns undefined and writes nothing when there is no id at all", async () => {
+    const db = threadFake();
+    const id = await persistSmsRowboatContinuation({
+      supabase: db.supabase,
+      businessId: "biz",
+      customerE164: "+14165550100",
+      keepExistingThread: false,
+      parsed: continuation(),
+      existingConversationId: null,
+      existingState: null
+    });
+    expect(id).toBeUndefined();
+    expect(db.upserts).toEqual([]);
+    expect(db.deletes).toEqual([]);
+    const blank = await persistSmsRowboatContinuation({
+      supabase: db.supabase,
+      businessId: "biz",
+      customerE164: "+14165550100",
+      keepExistingThread: false,
+      parsed: continuation({ conversationId: "   " }),
+      existingConversationId: "",
+      existingState: null
+    });
+    expect(blank).toBeUndefined();
+  });
+
+  it("a stateless retry with a new id drops the old state", async () => {
+    const db = threadFake();
+    const id = await persistSmsRowboatContinuation({
+      supabase: db.supabase,
+      businessId: "biz",
+      customerE164: "+14165550100",
+      keepExistingThread: false,
+      parsed: continuation({
+        conversationId: "conv-fresh",
+        retriedStateless: ON,
+        hasStateKey: ON,
+        state: undefined
+      }),
+      existingConversationId: "conv-stale",
+      existingState: { turn: 4 }
+    });
+    expect(id).toBe("conv-fresh");
+    expect(db.upserts[0]?.rowboat_state).toBeNull();
+  });
+
+  it("a stateless retry with no fresh id deletes the stale row", async () => {
+    const db = threadFake();
+    const id = await persistSmsRowboatContinuation({
+      supabase: db.supabase,
+      businessId: "biz",
+      customerE164: "+14165550100",
+      keepExistingThread: false,
+      parsed: continuation({ retriedStateless: ON }),
+      existingConversationId: "conv-stale",
+      existingState: { turn: 4 }
+    });
+    expect(id).toBeUndefined();
+    expect(db.upserts).toEqual([]);
+    expect(db.deletes).toEqual(["+14165550100"]);
+  });
+
+  it("an over-cap local turn does not replace the stored thread", async () => {
+    const db = threadFake();
+    const kept = await persistSmsRowboatContinuation({
+      supabase: db.supabase,
+      businessId: "biz",
+      customerE164: "+14165550100",
+      keepExistingThread: ON,
+      parsed: continuation({ conversationId: "local-conv" }),
+      existingConversationId: "gemini-conv",
+      existingState: { turn: 1 }
+    });
+    expect(kept).toBe("gemini-conv");
+    expect(db.upserts).toEqual([]);
+    const missing = await persistSmsRowboatContinuation({
+      supabase: db.supabase,
+      businessId: "biz",
+      customerE164: "+14165550100",
+      keepExistingThread: ON,
+      parsed: continuation(),
+      existingConversationId: null,
+      existingState: null
+    });
+    expect(missing).toBeUndefined();
+    const blank = await persistSmsRowboatContinuation({
+      supabase: db.supabase,
+      businessId: "biz",
+      customerE164: "+14165550100",
+      keepExistingThread: ON,
+      parsed: continuation(),
+      existingConversationId: "",
+      existingState: null
+    });
+    expect(blank).toBe("");
+  });
+
+  it("logs an upsert failure and still returns the id", async () => {
+    const db = threadFake({ message: "db down" });
+    const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const id = await persistSmsRowboatContinuation({
+      supabase: db.supabase,
+      businessId: "biz",
+      customerE164: "+14165550100",
+      keepExistingThread: false,
+      parsed: continuation({ conversationId: "conv-new" }),
+      existingConversationId: null,
+      existingState: null
+    });
+    expect(id).toBe("conv-new");
+    expect(spy).toHaveBeenCalledWith("sms_rowboat_threads upsert", { message: "db down" });
   });
 });

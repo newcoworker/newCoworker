@@ -30,7 +30,7 @@ const BIZ = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 const CONFIG: ReachLadderConfig = {
   targets: [
     { name: "Dave Lane", e164: "+16025245719" },
-    { name: "Amy Laidlaw", e164: "+16026951142" }
+    { name: "Amy Laidlaw", e164: "+16025550122" }
   ],
   ringSeconds: 5,
   preSmsBody: "Seller on the line NOW. Pick up!",
@@ -135,7 +135,7 @@ describe("parseReachLadderConfig", () => {
     targets: [
       { name: "Dave Lane", e164: "+16025245719" },
       { name: "", e164: "  " },
-      { name: "Amy Laidlaw", e164: "+16026951142" }
+      { name: "Amy Laidlaw", e164: "+16025550122" }
     ],
     ring_seconds: 12,
     pre_sms_body: " ping ",
@@ -147,7 +147,7 @@ describe("parseReachLadderConfig", () => {
     expect(parseReachLadderConfig(RAW)).toEqual({
       targets: [
         { name: "Dave Lane", e164: "+16025245719" },
-        { name: "Amy Laidlaw", e164: "+16026951142" }
+        { name: "Amy Laidlaw", e164: "+16025550122" }
       ],
       ringSeconds: 12,
       preSmsBody: "ping",
@@ -249,7 +249,7 @@ describe("runReachLadder", () => {
     // late voicemail answer holds a zombie leg while the next phone rings.
     expect(calls.hangup).toEqual(["b-leg-1"]);
     expect(calls.dial).toHaveLength(2);
-    expect(calls.sms).toEqual(["+16025245719", "+16026951142"]);
+    expect(calls.sms).toEqual(["+16025245719", "+16025550122"]);
   });
 
   it("reports nobody_answered honestly when the whole ladder rings out", async () => {
@@ -375,7 +375,7 @@ describe("runReachLadder: dial-failure telemetry and honesty", () => {
         type: "voice_reach_dial_failed",
         payload: {
           attempt: 1,
-          to: "+16026951142",
+          to: "+16025550122",
           http_status: 403,
           error_snippet: "User channel limit exceeded D1"
         }
@@ -406,7 +406,7 @@ describe("runReachLadder: dial-failure telemetry and honesty", () => {
     // ringing makes "nobody answered" the truthful summary, and only the
     // teammate whose phone rang got the heads-up text.
     expect(result).toEqual({ ok: false, detail: "nobody_answered" });
-    expect(calls.sms).toEqual(["+16026951142"]);
+    expect(calls.sms).toEqual(["+16025550122"]);
   });
 
   it("sends the pre-alert only AFTER the dial goes out", async () => {

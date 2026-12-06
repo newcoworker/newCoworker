@@ -28,6 +28,13 @@ export type CallerSpeechLog = {
   turns: () => string[];
   completedTurns: () => string[];
   pendingTurn: () => string;
+  /**
+   * How many caller turns have completed, ever, on this call. Monotonic:
+   * the kept array is capped at maxTurns, so its length stalls at the cap
+   * on a long call and can never answer "did the caller speak after X".
+   * This count is the only number such a comparison may read.
+   */
+  completedCount: () => number;
 };
 
 export function createCallerSpeechLog(
@@ -36,6 +43,7 @@ export function createCallerSpeechLog(
   const maxTurns = opts.maxTurns ?? DEFAULT_MAX_TURNS;
   const completed: string[] = [];
   let buffer = "";
+  let completedTotal = 0;
 
   return {
     ingest(message) {
@@ -47,6 +55,7 @@ export function createCallerSpeechLog(
       buffer = "";
       if (!turn) return;
       completed.push(turn);
+      completedTotal += 1;
       if (completed.length > maxTurns) completed.splice(0, completed.length - maxTurns);
     },
     turns() {
@@ -64,6 +73,9 @@ export function createCallerSpeechLog(
     /** The utterance still being transcribed, or "" once the turn closes. */
     pendingTurn() {
       return buffer.trim();
+    },
+    completedCount() {
+      return completedTotal;
     }
   };
 }

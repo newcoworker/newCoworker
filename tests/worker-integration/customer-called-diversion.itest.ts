@@ -11,6 +11,7 @@ import {
   minutesAgo,
   seedBusiness,
   seedContact,
+  seedContactInFirstTouchWindow,
   serviceDb,
   tickWorker
 } from "./harness";
@@ -68,7 +69,7 @@ import { startFakeApp, type FakeApp } from "./fake-app";
  *
  * Round 5 fails closed when the lead phone is not yet known: a
  * partner line that is in neither routing table (HomeLight's
- * texting line +14159157879, the sender on the referral SMS) must
+ * texting line +14155550106, the sender on the referral SMS) must
  * not stamp runs whose lead is not yet extracted. (xii) pins that
  * shape: the partner calls, the run is untouched, and no owner
  * alert goes out. Because the pause now needs a known lead phone,
@@ -728,7 +729,7 @@ describe("customer-called diversion (real worker)", () => {
       biz,
       {
         channel: "calendar",
-        from: "owner@example.com",
+        from: "redacted16@example.com",
         guest_phone: LEAD,
         windowText: `Appointment with Gail Schuler. Phone: ${LEAD}. Tomorrow 2:00 PM.`
       },
@@ -826,7 +827,7 @@ describe("customer-called diversion (real worker)", () => {
 
   it("(x) P1-e (round 3): a webhook booking confirmation keeps running when the contact calls", async () => {
     const biz = await seedBusiness(db, "IT customer-called booking confirmation");
-    await seedContact(db, biz, LEAD);
+    await seedContactInFirstTouchWindow(db, biz, LEAD);
     await seedSmsConfig(biz);
     // KYP's webhook "Booking confirmation (SMS + email)": sends only, no
     // wait, no call. Under the round-3 P1 scope it is not lead
@@ -912,10 +913,10 @@ describe("customer-called diversion (real worker)", () => {
   it("(xi) round 3: a HomeLight-shaped flow where the routed call line calls leaves the run untouched", async () => {
     const biz = await seedBusiness(db, "IT customer-called homelight partner");
     // The lead is Salma, a HomeLight referral; the caller is HomeLight's
-    // call line +14159851909, a routed partner, not the lead. (The
-    // texting line +14159157879 is in neither routing table; the
+    // call line +14155550107, a routed partner, not the lead. (The
+    // texting line +14155550106 is in neither routing table; the
     // unrouted-texting-line case is (xii).)
-    const PARTNER = "+14159851909";
+    const PARTNER = "+14155550107";
     const SALES_LEAD = "+14805550199";
     await seedContact(db, biz, SALES_LEAD);
     await seedSmsConfig(biz);
@@ -988,14 +989,14 @@ describe("customer-called diversion (real worker)", () => {
   it("(xii) round 5: a HomeLight-shaped flow where the unrouted texting line calls leaves the run untouched when the lead phone is not yet extracted", async () => {
     const biz = await seedBusiness(db, "IT customer-called homelight texting line");
     // The lead is Salma, a HomeLight referral; the caller is
-    // HomeLight's texting line +14159157879, the sender on the
+    // HomeLight's texting line +14155550106, the sender on the
     // referral SMS. In prod it is in NEITHER routing table: the
-    // handoff chain holds the call line +14159851909 instead. The
+    // handoff chain holds the call line +14155550107 instead. The
     // lead phone is not yet extracted, so on the round 4 head the
     // trigger.from match stamps and defers this run and the owner
     // gets a "called in" alert for a lead who never called. Round 5
     // fails closed: an unknown lead phone is not the lead.
-    const PARTNER = "+14159157879";
+    const PARTNER = "+14155550106";
     const SALES_LEAD = "+14805550199";
     await seedContact(db, biz, SALES_LEAD);
     await seedSmsConfig(biz);

@@ -80,7 +80,7 @@ function nextWeekdayAt15Utc(): string {
 }
 
 const START_ISO = nextWeekdayAt15Utc();
-const VISITOR_PHONE = "+12187702372";
+const VISITOR_PHONE = "+12185550101";
 const VISITOR_EMAIL = "brett@example.com";
 
 async function seedPage(

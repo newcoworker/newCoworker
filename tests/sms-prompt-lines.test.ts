@@ -4,6 +4,7 @@ import {
   SMS_CONVERSATION_QUALITY_LINE,
   SMS_GROUNDED_ACTIONS_LINE,
   SMS_IDENTITY_LINE,
+  SMS_NO_PHYSICAL_PRESENCE_LINE,
   SMS_STAFF_CLAIM_LINE,
   SMS_TIMEZONE_LINE,
   SMS_UNKNOWN_TIMEZONE_LINE,
@@ -162,6 +163,26 @@ describe("SMS prompt lines", () => {
     expect(SMS_STAFF_CLAIM_LINE).toContain("Never say a lead is theirs");
     expect(SMS_STAFF_CLAIM_LINE).toContain("reply 1");
     expect(SMS_STAFF_CLAIM_LINE).toContain("1, the lead's first name");
+  });
+
+  it("physical presence: never claim a visit without a booked in-person appointment (Maryam, KYP Ads, 2026-11-26)", () => {
+    // Maryam accepted the Compass Rose proposal and was told "He is
+    // heading over now." for a remote agency with no booking. The line
+    // names the whole claim class and the proposal move, so the model has
+    // somewhere to go besides inventing a visit.
+    expect(SMS_NO_PHYSICAL_PRESENCE_LINE).toContain("Physical presence:");
+    expect(SMS_NO_PHYSICAL_PRESENCE_LINE).toContain("on the way, heading over, arriving, outside");
+    expect(SMS_NO_PHYSICAL_PRESENCE_LINE).toContain("will be there in person");
+    expect(SMS_NO_PHYSICAL_PRESENCE_LINE).toContain("booked in-person appointment right now");
+    expect(SMS_NO_PHYSICAL_PRESENCE_LINE).toContain("A phone or video call is not in person");
+    expect(SMS_NO_PHYSICAL_PRESENCE_LINE).toContain("a booking link is not a booking");
+    expect(SMS_NO_PHYSICAL_PRESENCE_LINE).toContain("a visit does not happen because you say one will");
+    // The proposal move: the owner emails it, nobody brings it.
+    expect(SMS_NO_PHYSICAL_PRESENCE_LINE).toContain("say the owner will email it to them");
+    expect(SMS_NO_PHYSICAL_PRESENCE_LINE).toContain("never say someone will bring it, drop it off, or come by");
+    // A visit ask is not a promise: ask what they need, hand it to the team.
+    expect(SMS_NO_PHYSICAL_PRESENCE_LINE).toContain("do not promise one");
+    expect(SMS_NO_PHYSICAL_PRESENCE_LINE).toContain("say someone from the team will follow up");
   });
 
   it("signup next step: a saved link becomes the next step, nothing when no link", () => {

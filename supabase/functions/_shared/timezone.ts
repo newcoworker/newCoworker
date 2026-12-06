@@ -9,9 +9,14 @@
  * Staff (a schedule, an offer window, a staff alert): team member, then
  * location, then business. A teammate zone is never a recipient clock.
  *
- * An explicit IANA name wins. Blank or "recipient" means resolve. An
- * explicit name Intl will not accept does not fall through: the author
- * named a clock we cannot use.
+ * A step-authored literal IANA zone is the LOCATION-level default: it sits
+ * below a known contact zone and above the location row, so a flow that
+ * hardcodes a zone (a Denver quiet-hours window) never beats the lead's own
+ * clock. An author lock (explicitLocked) is opt-in, default off, and no
+ * existing flow sets one. Blank or "recipient" means resolve. An explicit
+ * name Intl will not accept does not fall through to a different clock,
+ * unless a known contact zone exists, which beats a literal that is not
+ * a zone at all.
  */
 
 /** Step and trigger sentinel: resolve a clock instead of using a fixed zone. */
@@ -35,10 +40,19 @@ export type ResolvedTimezone = {
 export type ResolveTimezoneInput = {
   audience: TimezoneAudience;
   /**
-   * Step or trigger zone. A real IANA name wins. Blank or "recipient"
-   * resolves. Anything else that is not a zone stays unresolved.
+   * Step or trigger zone. A real IANA name is the location-level default:
+   * it beats the location row and the business, but not a known contact
+   * zone (recipient) or team member zone (staff is unchanged: the literal
+   * still wins there). Blank or "recipient" resolves. Anything else that
+   * is not a zone stays unresolved.
    */
   explicit?: string | null;
+  /**
+   * Opt-in author lock: when true, a valid literal wins over the contact
+   * zone, the old behavior. Default off, and no existing flow sets it.
+   * Only meaningful for the recipient audience.
+   */
+  explicitLocked?: boolean;
   contactTimezone?: string | null;
   teamMemberTimezone?: string | null;
   locationTimezone?: string | null;
@@ -80,8 +94,25 @@ export function resolveTimezone(input: ResolveTimezoneInput): ResolvedTimezone {
   const raw = typeof input.explicit === "string" ? input.explicit.trim() : "";
   if (raw && raw.toLowerCase() !== RECIPIENT_TIMEZONE) {
     const zone = normalizeIanaTimezone(raw);
-    if (zone) return { zone, source: "explicit" };
-    return { zone: null, source: "unresolved" };
+    if (!zone) {
+      // A named clock we cannot use never falls through to a different
+      // clock, unless a known contact zone exists: the literal is not a
+      // zone at all, so the contact is the only valid clock on the run.
+      if (input.audience === "recipient") {
+        const contact = normalizeIanaTimezone(input.contactTimezone);
+        if (contact) return { zone: contact, source: "contact" };
+      }
+      return { zone: null, source: "unresolved" };
+    }
+    // A locked literal wins, the old behavior, opt-in only.
+    if (input.explicitLocked === true) return { zone, source: "explicit" };
+    if (input.audience === "recipient") {
+      // A step literal is the location-level default: the contact beats it.
+      const contact = normalizeIanaTimezone(input.contactTimezone);
+      if (contact) return { zone: contact, source: "contact" };
+      return { zone, source: "explicit" };
+    }
+    return { zone, source: "explicit" };
   }
   if (input.audience === "staff") {
     return firstZone([

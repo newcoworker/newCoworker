@@ -729,7 +729,7 @@ describe("runMessengerGeminiTurn", () => {
 });
 
 describe("runMessengerGeminiTurn, schedule_text (WhatsApp customers only)", () => {
-  const WA = { ...CONVERSATION, platform: "whatsapp" as const, psid: "15145188192" };
+  const WA = { ...CONVERSATION, platform: "whatsapp" as const, psid: "15145550118" };
   const WA_ARGS = { ...ARGS, conversation: WA };
 
   it("declares the extra tool and teaches it when the wa_id is NANP and the toggle is on", async () => {
@@ -805,7 +805,7 @@ describe("runMessengerGeminiTurn, schedule_text (WhatsApp customers only)", () =
         conversation: {
           ...CONVERSATION,
           platform: "instagram" as const,
-          contact_phone: "+15145188192"
+          contact_phone: "+15145550118"
         }
       },
       captured
@@ -840,7 +840,7 @@ describe("runMessengerGeminiTurn, schedule_text (WhatsApp customers only)", () =
     const res = await runMessengerGeminiTurn(WA_ARGS, deps);
     expect(res.reply).toBe("Your reminder is set for 6:30 PM.");
     expect(scheduleText).toHaveBeenCalledWith(BIZ, {
-      phone: "+15145188192",
+      phone: "+15145550118",
       action: "schedule",
       sendAtIso: "2026-08-31T18:30:00-04:00",
       text: "Reminder: call at 6:30",
@@ -880,7 +880,7 @@ describe("runMessengerGeminiTurn, schedule_text (WhatsApp customers only)", () =
     });
     await runMessengerGeminiTurn(WA_ARGS, deps);
     expect(scheduleText).toHaveBeenCalledWith(BIZ, {
-      phone: "+15145188192",
+      phone: "+15145550118",
       action: "cancel",
       sendAtIso: undefined,
       text: undefined,

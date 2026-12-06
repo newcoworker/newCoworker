@@ -90,7 +90,11 @@ export default async function PricingPage() {
     mexicoSmsCap: SMS_MONTHLY_CAP_MX,
     contactEmail
   };
-  const entries = pricingFaqEntries((key, interpolations) => t(key, interpolations), faqValues);
+  const entries = pricingFaqEntries(
+    (key, interpolations) => t(key, interpolations),
+    faqValues,
+    (key, interpolations, handlers) => t.markup(key, { ...interpolations, ...handlers })
+  );
   const faq: FaqItem[] = entries.map((item, index) => {
     const answerKey = PRICING_FAQ_KEYS[index].a;
     if (answerKey === "faqExtraNumbersA") {

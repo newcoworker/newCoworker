@@ -179,6 +179,22 @@ describe("HomeLight claim confirmation", () => {
     ).toBe(false);
   });
 
+  it("matches a claim call from HomeLight's real caller id", () => {
+    // HOMELIGHT_CLAIM_FROM_E164 is a production identifier, compared to live
+    // voice_handoff_sessions.from_e164. It must stay the real HomeLight
+    // number; a redacted fake silently stops claim calls from confirming.
+    expect(HOMELIGHT_CLAIM_FROM_E164).toBe("+14159851909");
+    expect(
+      inboundClaimCallCounts({
+        fromE164: "+14159851909",
+        createdAt: "2026-10-24T16:01:00.000Z",
+        runStartedAt: "2026-10-24T16:00:00.000Z",
+        linkedRunId: "run",
+        runId: "run"
+      })
+    ).toBe(true);
+  });
+
   it("anchors the claim click at the renderer's click, not the HTTP return", () => {
     expect(
       claimClickAnchor({

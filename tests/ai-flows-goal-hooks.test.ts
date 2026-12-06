@@ -42,15 +42,15 @@ describe("fireGoalEvent", () => {
     // ABOVE the matching, so a lead with no number never had a milestone fire
     // at all. They booked and kept receiving follow-ups.
     for (const identity of [
-      "valm0417@gmail.com",
-      "  VALM0417@Gmail.com ",
-      "email:valm0417@gmail.com"
+      "redacted20@example.com",
+      "  Redacted20@Example.com ",
+      "email:redacted20@example.com"
     ]) {
       const { db, calls } = makeDb();
       vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
       await fireGoalEvent(BIZ, identity, { kind: "appointment_booked" });
       const filter = String(calls.find((c) => c.name === "or")?.args[0] ?? "");
-      expect(filter, identity).toContain("email:valm0417@gmail.com");
+      expect(filter, identity).toContain("email:redacted20@example.com");
     }
   });
 

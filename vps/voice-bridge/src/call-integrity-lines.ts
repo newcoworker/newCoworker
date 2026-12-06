@@ -99,13 +99,13 @@ export const RECORDED_SYSTEM_LINE =
  *
  * Amy Laidlaw, 2026-08-25, about her own AI: "whose phone number is this? I
  * thought they usually put the AI phone number in there." Her coworker had
- * told lead Tami Nelson to call back on 480-256-2580, which is not her line
- * (602-695-1142), not her AI line, not a teammate's, and appears in no flow,
+ * told lead Tami Nelson to call back on 480-555-0111, which is not her line
+ * (602-555-0122), not her AI line, not a teammate's, and appears in no flow,
  * config or contact row. Over the previous 45 days it invented THIRTEEN
  * distinct numbers, one per voicemail, all plausible live Phoenix numbers, so
  * strangers were fielding her leads' callbacks.
  *
- * The authored scripts were never wrong: every one carries 602-695-1142, and
+ * The authored scripts were never wrong: every one carries 602-555-0122, and
  * the rendered script was present on the session for every call checked. Two
  * things combined instead.
  *

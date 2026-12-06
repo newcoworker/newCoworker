@@ -34,7 +34,7 @@ import { startFakeApp, type FakeApp } from "./fake-app";
 const LEAD = "+14165550123";
 const CONSUMER = "+14165550199";
 const OWNER = "+16125550199";
-const ALERT_NUMBER = "+12187702372";
+const ALERT_NUMBER = "+12185550101";
 
 function flow(): Record<string, unknown> {
   const def = {

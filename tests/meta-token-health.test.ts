@@ -18,7 +18,9 @@ vi.mock("@/lib/logger", () => ({
 }));
 vi.mock("@/lib/db/meta-connections", () => ({
   setMetaTokenInvalid: vi.fn(),
-  getMetaConnection: vi.fn()
+  setMetaTokenInvalidById: vi.fn(),
+  getMetaConnection: vi.fn(),
+  getMetaConnectionById: vi.fn()
 }));
 vi.mock("@/lib/connections/reauth", () => ({
   markConnectionNeedsReauth: vi.fn()
@@ -28,14 +30,21 @@ import {
   clearMetaTokenInvalid,
   reportMetaCallFailure
 } from "@/lib/meta/token-health";
-import { getMetaConnection, setMetaTokenInvalid } from "@/lib/db/meta-connections";
+import {
+  getMetaConnection,
+  getMetaConnectionById,
+  setMetaTokenInvalid,
+  setMetaTokenInvalidById
+} from "@/lib/db/meta-connections";
 import { markConnectionNeedsReauth } from "@/lib/connections/reauth";
 import { MetaApiError, isMetaTokenDead } from "@/lib/meta/client";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const CONN = "aaaaaaaa-1111-4111-8111-111111111111";
 const setInvalid = vi.mocked(setMetaTokenInvalid);
+const setInvalidById = vi.mocked(setMetaTokenInvalidById);
 const getConn = vi.mocked(getMetaConnection);
+const getConnById = vi.mocked(getMetaConnectionById);
 const mark = vi.mocked(markConnectionNeedsReauth);
 
 /** A 190 the way graphRequest actually throws it. */
@@ -44,7 +53,9 @@ const DEAD_TOKEN = new MetaApiError("request_failed", "Session has expired", 400
 beforeEach(() => {
   vi.clearAllMocks();
   setInvalid.mockResolvedValue(true);
+  setInvalidById.mockResolvedValue(true);
   getConn.mockResolvedValue({ id: CONN, business_id: BIZ } as never);
+  getConnById.mockResolvedValue({ id: CONN, business_id: BIZ } as never);
   mark.mockResolvedValue({ flipped: true, emailed: true });
 });
 
@@ -76,6 +87,32 @@ describe("reportMetaCallFailure", () => {
     expect(await reportMetaCallFailure(BIZ, DEAD_TOKEN, { surface: "lead_fetch" })).toBe(true);
     expect(setInvalid).toHaveBeenCalledWith(BIZ, true);
     expect(mark).toHaveBeenCalledWith("meta_connections", CONN);
+  });
+
+  it("flags ONLY the named row when a connectionId is given", async () => {
+    expect(
+      await reportMetaCallFailure(BIZ, DEAD_TOKEN, {
+        surface: "lead_fetch",
+        connectionId: CONN
+      })
+    ).toBe(true);
+    expect(setInvalidById).toHaveBeenCalledWith(CONN, true);
+    expect(setInvalid).not.toHaveBeenCalled();
+    expect(getConnById).toHaveBeenCalledWith(CONN);
+    expect(getConn).not.toHaveBeenCalled();
+    expect(mark).toHaveBeenCalledWith("meta_connections", CONN);
+  });
+
+  it("does nothing when the named row is gone", async () => {
+    getConnById.mockResolvedValue(null);
+    expect(
+      await reportMetaCallFailure(BIZ, DEAD_TOKEN, {
+        surface: "lead_fetch",
+        connectionId: CONN
+      })
+    ).toBe(false);
+    expect(setInvalidById).toHaveBeenCalledWith(CONN, true);
+    expect(mark).not.toHaveBeenCalled();
   });
 
   it("does nothing when there is no Meta row to flag", async () => {
@@ -130,5 +167,14 @@ describe("clearMetaTokenInvalid", () => {
     await expect(clearMetaTokenInvalid(BIZ)).resolves.toBeUndefined();
     setInvalid.mockRejectedValue("db down, no Error");
     await expect(clearMetaTokenInvalid(BIZ)).resolves.toBeUndefined();
+  });
+
+  it("clears ONLY the named row when a connectionId is given", async () => {
+    await clearMetaTokenInvalid(BIZ, CONN);
+    expect(setInvalidById).toHaveBeenCalledWith(CONN, false);
+    expect(setInvalid).not.toHaveBeenCalled();
+
+    setInvalidById.mockRejectedValue(new Error("db down"));
+    await expect(clearMetaTokenInvalid(BIZ, CONN)).resolves.toBeUndefined();
   });
 });

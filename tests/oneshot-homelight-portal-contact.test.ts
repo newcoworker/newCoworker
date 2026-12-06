@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 import { buildDefinition } from "../scripts/oneshot/seed-homelight-lead-aiflow";
@@ -11,9 +11,13 @@ import {
   patchDefinition
 } from "../scripts/oneshot/homelight-portal-contact-definition";
 
-const live = JSON.parse(
-  readFileSync(new URL("./fixtures/homelight-referral-live-2026-10-13.json", import.meta.url), "utf8")
-);
+// The live fixture lives in newcoworker/newCoworker-private, mounted at
+// .nc-private and reached through the tests/fixtures symlink. CI checks out
+// the public repo without the private submodule, so the symlink dangles and
+// the file is absent; load conditionally and skip there, run wherever it is
+// populated.
+const LIVE_FIXTURE = new URL("./fixtures/homelight-referral-live-2026-10-13.json", import.meta.url);
+const live = existsSync(LIVE_FIXTURE) ? JSON.parse(readFileSync(LIVE_FIXTURE, "utf8")) : null;
 
 function find(def: { steps: unknown[] }, id: string): Record<string, unknown> | undefined {
   const walk = (steps: unknown[]): Record<string, unknown> | undefined => {
@@ -49,7 +53,7 @@ const seedOpts = {
   emailLookbackMinutes: 60
 };
 
-describe("HomeLight portal contact patch", () => {
+describe.skipIf(!existsSync(LIVE_FIXTURE))("HomeLight portal contact patch", () => {
   it("pings on arrival and reads Contact Details before each team offer", () => {
     const def = structuredClone(live);
     patchEmailPrimary(def);

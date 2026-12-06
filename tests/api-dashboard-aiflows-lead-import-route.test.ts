@@ -53,6 +53,8 @@ const SUMMARY = {
   skipped: 0,
   errors: [],
   flowsEvaluated: 1,
+  held: 0,
+  heldMismatches: [],
   rows: []
 };
 

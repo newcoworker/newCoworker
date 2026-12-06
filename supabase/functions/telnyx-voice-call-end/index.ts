@@ -32,7 +32,11 @@ import {
   smsDestinationCountry,
   smsDestinationMultiplier
 } from "../_shared/sms_destination_rates.ts";
-import { encodeOutboundClientState, parseOutboundClientState } from "../_shared/voice_outbound.ts";
+import {
+  encodeOutboundClientState,
+  parseOutboundClientState,
+  WRONG_NUMBER_PHRASE
+} from "../_shared/voice_outbound.ts";
 import {
   alertWarmCallFailed,
   decideWarmCallHangup,
@@ -76,8 +80,14 @@ import {
   callerSpokeOnCall,
   derivePlaceCallOutcome,
   resumeFlowRunWithCallOutcome,
+  wrongPersonOnCall,
   type FlowRunLink
 } from "../_shared/ai_flows/call_outcome.ts";
+import {
+  flagContactPhoneUnreachable,
+  isContactPhoneUnreachable,
+  wrongNumberNotification
+} from "../_shared/phone_unreachable.ts";
 import {
   buildMissedTransferMessage,
   buildOwnerMessage,
@@ -2159,6 +2169,7 @@ async function handleHandoffLifecycle(
     } | null;
     const obCtx = (obSess?.context ?? {}) as {
       transfer_initiated?: unknown;
+      transfer_failed?: unknown;
       flow_run?: FlowRunLink;
       machine_detected?: unknown;
       voicemail_spoken?: unknown;
@@ -2167,6 +2178,7 @@ async function handleHandoffLifecycle(
       voicemail_speak_ended_status?: unknown;
       voicemail_speak_restarted?: unknown;
       voicemail?: { script?: unknown };
+      silence_hangup?: unknown;
     };
     await supabase
       .from("voice_handoff_sessions")
@@ -2296,24 +2308,126 @@ async function handleHandoffLifecycle(
         answered && !machine && obCtx.transfer_initiated !== true
           ? await callerSpokeOnCall(supabase, callControlId)
           : null;
+      // A live person who says the call reached the wrong household is a
+      // wrong number, not a refusal and not a no-answer: the flag below
+      // stops every later dial and text to it, and the reason rides the
+      // answered outcome so a ladder that stops on "answered" never
+      // re-dials a stranger because the reason was missing. Only when the
+      // caller actually spoke: a no-answer can never flag a good number.
+      const wrongPerson =
+        answered && !machine && obCtx.transfer_initiated !== true && callerSpoke === true
+          ? await wrongPersonOnCall(supabase, callControlId)
+          : null;
       const outcome = derivePlaceCallOutcome({
         transferInitiated: obCtx.transfer_initiated === true,
         machine,
         answered,
         callerSpoke
       });
-      await resumeFlowRunWithCallOutcome(
-        supabase,
-        obCtx.flow_run,
-        outcome,
-        machine
+      // A transfer that failed while the lead was confirmed live (they
+      // spoke) is not a voicemail: the bridge stamped transfer_failed
+      // and the lead answered, so the summary and owner SMS must say
+      // the transfer failed, not that voicemail was reached (Amy
+      // 621a5b0d, Clever, Nov 26 2026). The reason wins over the
+      // machine/voicemail reason, because a live lead contradicts it.
+      const transferFailedLiveLead =
+        obCtx.transfer_failed === true && outcome === "answered" && callerSpoke === true;
+      // SILENCE HANGUP: the bridge hung up after 30 s with no caller speech
+      // (or 120 s after the last caller turn on a gatekeeper hold). The
+      // outcome is already no_answer via derivePlaceCallOutcome; the reason
+      // is what tells the team (and the flow's own copy) the line was silent
+      // rather than ringing out. Only when the stamp is present: a missing
+      // stamp never claims silence that did not happen.
+      const silenceHangup = obCtx.silence_hangup === true;
+      const reason = transferFailedLiveLead
+        ? CALL_REASON.TRANSFER_FAILED_LIVE_LEAD
+        : machine
           ? // Both ride no_answer; the reason is what tells the team (and the
             // flow's own copy) whether the lead has actually heard from us.
             spoken
             ? CALL_REASON.VOICEMAIL_LEFT
             : CALL_REASON.VOICEMAIL_NO_MESSAGE
-          : undefined
-      );
+          : wrongPerson === true
+            ? CALL_REASON.WRONG_NUMBER
+          : outcome === "no_answer" && silenceHangup
+            ? CALL_REASON.SILENT
+          : undefined;
+      await resumeFlowRunWithCallOutcome(supabase, obCtx.flow_run, outcome, reason);
+      if (wrongPerson === true) {
+        // The person who answered is not the contact. Flag the number
+        // through the normal contact update path so later flows skip it,
+        // and tell the owner to fix the number. The bridge's owner summary
+        // (sent when the media stream closed, before call-end runs) may
+        // still read "spoke with them": this dashboard alert is the
+        // correction. A webhook redelivery must not double-alert, so the
+        // notice is sent only when the number was not already flagged.
+        // The flag itself is idempotent, so it runs either way.
+        const callee =
+          (obSess?.from_e164 ?? "").trim() || String(payload["to"] ?? "").trim();
+        const businessId = (obSess?.business_id ?? "").trim() || outbound.businessId;
+        let alreadyFlagged = false;
+        try {
+          alreadyFlagged = await isContactPhoneUnreachable(supabase, businessId, callee);
+        } catch (e) {
+          console.error("outbound: wrong number flag check", e);
+        }
+        try {
+          await flagContactPhoneUnreachable(
+            supabase,
+            businessId,
+            callee,
+            CALL_REASON.WRONG_NUMBER
+          );
+        } catch (e) {
+          console.error("outbound: flag wrong number phone", e);
+        }
+        if (!alreadyFlagged) {
+          const runId =
+            typeof obCtx.flow_run?.run_id === "string" ? obCtx.flow_run.run_id : "";
+          let flowId = "";
+          let contactName: string | null = null;
+          if (runId) {
+            const { data: runRow } = await supabase
+              .from("ai_flow_runs")
+              .select("flow_id, context")
+              .eq("id", runId)
+              .maybeSingle();
+            const run = runRow as {
+              flow_id?: unknown;
+              context?: { vars?: Record<string, unknown> } | null;
+            } | null;
+            if (typeof run?.flow_id === "string") flowId = run.flow_id;
+            const vars = run?.context?.vars ?? {};
+            if (typeof vars.lead_name === "string" && vars.lead_name.trim()) {
+              contactName = vars.lead_name.trim();
+            }
+          }
+          const { error: noteErr } = await supabase.from("notifications").insert(
+            wrongNumberNotification({
+              businessId,
+              toE164: callee,
+              flowId,
+              id: crypto.randomUUID(),
+              contactName
+            })
+          );
+          if (noteErr) console.error("outbound: wrong number notice", noteErr);
+          await telemetryRecord(supabase, "voice_outbound_wrong_number", {
+            business_id: businessId,
+            flow_id: flowId,
+            run_id: runId || null,
+            to_e164: callee
+          });
+          await systemLog(supabase, {
+            businessId,
+            source: "voice",
+            level: "info",
+            event: "voice_outbound_wrong_number",
+            message: `${WRONG_NUMBER_PHRASE} (${callee})`,
+            payload: { to: callee, flow_id: flowId, run_id: runId || null }
+          });
+        }
+      }
     }
     if (!answered) {
       // A machine that picks up has answer_issued_at set, so it is not this
@@ -3390,7 +3504,7 @@ serve(async (req: Request) => {
 
   // LRN from the payload only. Never treat payload.to / payload.from as
   // LRN: those are the dialed identity, and guessing the NPA is how
-  // Payson +19289512316 would stay Zone 1 while Telnyx billed Zone 5.
+  // Payson +19285550132 would stay Zone 1 while Telnyx billed Zone 5.
   const metering = settlementMeteringFromHangupPayload(payload);
   if (metering.terminatingLrn) {
     settlementRow.terminating_lrn = metering.terminatingLrn;

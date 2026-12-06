@@ -42,7 +42,7 @@ function deps(overrides: OwnerSurfaceContextDeps = {}): OwnerSurfaceContextDeps 
     fetchMeta: vi.fn(async () => ({
       timezone: "America/Toronto",
       tier: "standard" as never,
-      ownerEmail: "james@kypads.com"
+      ownerEmail: "redacted11@example.com"
     })),
     buildIntegrations: vi.fn(async () => "INTEGRATIONS") as never,
     buildContextBlock: vi.fn(async () => "CONTEXT") as never,
@@ -89,7 +89,7 @@ describe("loadOwnerSurfaceContext", () => {
       fetchMeta: async () => ({
         timezone: "America/New_York",
         tier: "standard" as never,
-        ownerEmail: "james@kypads.com"
+        ownerEmail: "redacted11@example.com"
       })
     });
     const ctx = await loadOwnerSurfaceContext(BIZ, ownerTurnSurface("sms"), OWNER, d, {
@@ -103,7 +103,7 @@ describe("loadOwnerSurfaceContext", () => {
       fetchMeta: async () => ({
         timezone: "America/New_York",
         tier: "standard" as never,
-        ownerEmail: "james@kypads.com"
+        ownerEmail: "redacted11@example.com"
       })
     });
     const ctx = await loadOwnerSurfaceContext(BIZ, ownerTurnSurface("sms"), OWNER, d);
@@ -115,7 +115,7 @@ describe("loadOwnerSurfaceContext", () => {
       fetchMeta: async () => ({
         timezone: "America/New_York",
         tier: "standard" as never,
-        ownerEmail: "james@kypads.com"
+        ownerEmail: "redacted11@example.com"
       })
     });
     const ctx = await loadOwnerSurfaceContext(BIZ, ownerTurnSurface("sms"), OWNER, d, {
@@ -146,7 +146,7 @@ describe("loadOwnerSurfaceContext", () => {
     const ctx = await loadOwnerSurfaceContext(BIZ, ownerTurnSurface("whatsapp"), OWNER, d);
     expect(ctx.bridgeExtraTools).not.toBeNull();
     const call = vi.mocked(d.buildBridge!).mock.calls[0];
-    expect(call[1]).toMatchObject({ email: "james@kypads.com" });
+    expect(call[1]).toMatchObject({ email: "redacted11@example.com" });
     expect(call[3]).toBe("owner");
   });
 

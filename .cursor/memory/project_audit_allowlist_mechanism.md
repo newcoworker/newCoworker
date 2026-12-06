@@ -5,7 +5,7 @@ metadata:
   node_type: memory
   type: project
   originSessionId: b59ec4b9-01b8-4bc1-8f5c-2729fd0f5600
-  modified: 2026-10-24T01:05:00.000Z
+  modified: 2026-12-02T07:34:51.000Z
 ---
 
 Since 2026-08-07 the audit workflow runs
@@ -101,3 +101,50 @@ content-encodings, affected `>=6.23.0 <6.29.1`) and
 The zapier tree was on 6.29.0 through the `^6.28.1` override. The floor
 is now `^6.29.1`. Root is already on 8.12.2 and `cloudflare/email-worker`
 is already on 7.30.1. Keep the caret on 6.x. Do not allowlist it.
+
+**Cleared 2026-12-02:** four high+ advisories published 2026-12-01 failed
+`audit (zapier)` and `audit (cloudflare/email-worker)` (run 46777729105).
+Root `audit (.)` omits dev and stayed clean. The other audited trees did
+not report them.
+
+- `cross-spawn` GHSA-ghv9-86vm-4v8m (critical, `>=7.0.0 <7.1.0`). Parents
+  already allow 7.1 (`execa` `^7.0.6` / `^7.0.3` in zapier, `eslint`
+  `^7.0.6` at the root). `npm update cross-spawn` reaches 7.1.2. No
+  override. Do not allowlist it.
+- `minimatch` GHSA-cf2h-pxjq-68xw (high, `>=11.0.0 <=11.0.6`, fixed in
+  11.0.7). 11.0.8 also clears two medium advisories that still include
+  11.0.7 (GHSA-c859-jr93-m5j4, GHSA-hqmv-qgp3-jx75). The root and zapier
+  floors are `^11.0.8` (was `^11.0.1` / `>=11.0.1`, resolved 11.0.4).
+  Caret stays on 11.x. Do not allowlist it.
+- `ws` GHSA-37g9-w4hg-h9qr (high, `>=8.0.0 <8.23.0`). `miniflare` pins
+  `8.21.0` exactly in `cloudflare/email-worker`, so the override is
+  `^8.23.0`. Root `happy-dom` already asks for `^8.21.0`, so `npm update
+  ws` is enough there. `vps/voice-bridge` was already on `^8.23.0`. Do
+  not allowlist it.
+- `tar` GHSA-25mm-r35j-6hgm (high, `>=7.5.22 <8.0.0`) was cleared that
+  morning by the exact pin `7.5.21`. That pin does not survive the later
+  note the same day: npm audit then reported 13 high advisories that all
+  include 7.5.21. Do not restore `7.5.21`.
+
+**Cleared 2026-12-02 (tar 8.0.2):** `audit (zapier)` failed on 13 high
+advisories against tar 7.5.21. They were published 2026-12-02 00:54 to
+01:45 UTC, before #2374's commit at 06:24 UTC, and were not in the npm
+audit database when that PR's audit ran. A direct `tar` install confirms
+the floor: 7.5.21, 7.5.24, 8.0.0, and 8.0.1 still fail high+. 8.0.2,
+8.0.3, 8.0.4, and 8.0.5 are clean. 8.0.2 is the lowest clean release.
+Eleven of the thirteen are fixed in 8.0.0 (GHSA-mhqm-9wj8-w7r4,
+GHSA-jmj2-9c5q-vw73, GHSA-hqgx-p3r3-2cfg, GHSA-gvrf-jx37-rjv5,
+GHSA-4pf9-5fpx-xmr6, GHSA-3wwj-8j6r-q339, GHSA-wpwg-r92p-fjjh,
+GHSA-rgjp-p5j7-w36x, GHSA-qv2w-fc3h-pm27, GHSA-mpg7-vg3p-wc3m,
+GHSA-ffhw-4r4q-5cwv). GHSA-ph3c-p786-j4rp is fixed in 7.5.24, which
+does not clear the rest. GHSA-25mm-r35j-6hgm (`>=7.5.22 <8.0.0`) is
+also gone at 8.0.0. GHSA-7c32-79xj-j3jp (path-reservation memory) is
+fixed in 8.0.2. No other lockfile resolves
+tar. The zapier override is the exact pin `8.0.2`. Do not allowlist
+them. Do not add an unpatched-release-watch row: `npm view tar version`
+is already 8.0.5, and a row asking for that bump is not what the audit
+requires. tar 8 removes Node.js streams (`tar.x()` returns a promise).
+`pacote` 21 pipes `tar.x()`, and `node-gyp` 12 pipelines into
+`tar.extract()`. Those calls are yeoman generator install (`fly-import`)
+and node-gyp header download, not `zapier validate` or the integration
+tests. Do not drop back to 7.5.21.
