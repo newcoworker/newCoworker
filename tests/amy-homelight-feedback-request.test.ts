@@ -34,7 +34,7 @@ function conditions(def = buildDefinition()) {
 describe("trigger", () => {
   it("claims the number that has been unowned since Aug 7", () => {
     expect(conditions().find((c) => c.type === "from_matches")?.value).toBe(FEEDBACK_SENDER);
-    expect(FEEDBACK_SENDER).toBe("5555550106");
+    expect(FEEDBACK_SENDER).toBe("4155550105");
   });
 
   it("matches the real nudge", () => {

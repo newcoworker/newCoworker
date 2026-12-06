@@ -7,7 +7,7 @@ import {
 describe("smsReachability", () => {
   it("classifies NANP numbers as reachable, Canada and Caribbean included", () => {
     expect(smsReachability("+16025550100")).toBe("nanp");
-    expect(smsReachability("+15555550129")).toBe("nanp");
+    expect(smsReachability("+15145550118")).toBe("nanp");
     expect(smsReachability("+18765550123")).toBe("nanp");
   });
 
@@ -46,7 +46,7 @@ describe("ownerPhoneDeliverabilityWarning", () => {
     // 514 = Montreal. Pre-Aug-2026 this warned on the default profile;
     // since widen-telnyx-destinations.ts every profile whitelists CA, and
     // the long codes originate NANP fine, so it must save silently.
-    expect(ownerPhoneDeliverabilityWarning("+15555550129")).toBeNull();
+    expect(ownerPhoneDeliverabilityWarning("+15145550118")).toBeNull();
   });
 
   it("passes a Caribbean NANP number (NANP is the boundary, not US/CA)", () => {

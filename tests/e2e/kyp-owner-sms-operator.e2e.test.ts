@@ -67,7 +67,7 @@ const OPERATOR_MODEL = "gemini-3.8-flash";
 const FLOW_RAN_CONFIRMATION =
   /\b(running|started|starts|triggered|ran|kicked off|launched|enqueued|queued|on it)\b/;
 
-const JAMES_E164 = "+15555550129";
+const JAMES_E164 = "+15145550118";
 const UDAY_E164 = "+17326190286";
 
 /** James's exact production message (typos included). */
@@ -123,7 +123,7 @@ const TOOLS = actionToolDeclarations(ALL_GATES);
 const KYP_IDENTITY = [
   "Business Name: KYP Ads",
   "Owner / Primary Contact: James Lee",
-  "Business Phone: +15555550129",
+  "Business Phone: +15145550118",
   "Timezone: America/Toronto"
 ].join("\n");
 

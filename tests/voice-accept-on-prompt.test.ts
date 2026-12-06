@@ -6,9 +6,9 @@ import type { AiFlowDefinition } from "../supabase/functions/_shared/ai_flows/ty
 
 const voiceFlow = (intake: Record<string, unknown>) => ({
   version: 1,
-  trigger: { channel: "voice", fromE164: "+14159851909" },
+  trigger: { channel: "voice", fromE164: "+14155550107" },
   steps: [
-    { id: "ring", type: "ring_handoff", toE164: "+16025551234", ringSeconds: 20 },
+    { id: "ring", type: "ring_handoff", toE164: "+16025550121", ringSeconds: 20 },
     { id: "ai", type: "voice_ai_intake", notifyE164: "+16025559999", ...intake }
   ]
 });

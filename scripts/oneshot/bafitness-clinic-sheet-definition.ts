@@ -64,7 +64,7 @@ ${BAFITNESS_BOOKING_URL}
 To see in depth what you get during your 10 days, head over to:
 https://coachrx.net/glp1-coaching
 
-Feel free to pick a time on that link or just reply to this email with what days and times work best for you. If you don't grab a slot, my assistant Quinn will reach out by text or call to help you get scheduled. You can reach or save her number at +15555550127.
+Feel free to pick a time on that link or just reply to this email with what days and times work best for you. If you don't grab a slot, my assistant Quinn will reach out by text or call to help you get scheduled. You can reach or save her number at +14805550116.
 
 Looking forward to connecting!
 

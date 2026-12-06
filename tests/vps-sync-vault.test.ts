@@ -131,7 +131,7 @@ const GRAPH_ENTITY = {
   kind: "person",
   canonical_name: "Amy Laidlaw",
   aliases: ["Amy"],
-  phones: ["555-555-0135"],
+  phones: ["602-555-0122"],
   emails: [],
   customer_e164: null,
   source: "owner_chat",
@@ -147,7 +147,7 @@ const GRAPH_FACT = {
   subject_entity_id: GRAPH_ENTITY.id,
   predicate: "phone",
   object_entity_id: null,
-  object_value: "555-555-0135",
+  object_value: "602-555-0122",
   source_text: "- bullet",
   stated_at: "2026-07-10T00:00:00Z",
   active: true,
@@ -736,7 +736,7 @@ describe("syncVaultToVps, success path", () => {
     const tar = Buffer.from(m![1], "base64").toString("utf8");
     expect(tar).toContain("People/Amy Laidlaw.md");
     expect(tar).toContain("graph.jsonl");
-    expect(tar).toContain("555-555-0135");
+    expect(tar).toContain("602-555-0122");
   });
 
   it("ships a WIPE for off-mode tenants (an admin turn-off removes shipped projections) and for an empty graph", async () => {

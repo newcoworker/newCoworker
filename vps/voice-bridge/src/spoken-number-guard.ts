@@ -43,7 +43,7 @@
 const SPOKEN_NUMBER_PATTERN = /\b(?:\+?1[ .\-()]*)?\(?(\d{3})\)?[ .\-]*(\d{3})[ .\-]*(\d{4})\b/g;
 
 /**
- * A phone-ish value normalized to spoken 3-3-4 form ("555-555-0118"), or null
+ * A phone-ish value normalized to spoken 3-3-4 form ("480-555-0112"), or null
  * when it does not hold a North American number. Lockstep with
  * spokenNumberForm in _shared/call_integrity.ts.
  */

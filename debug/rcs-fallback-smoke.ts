@@ -13,7 +13,7 @@ import { loadEnv } from "./_shared.ts";
 loadEnv();
 
 const BUSINESS_ID = "8f3a5c21-7e94-4b6a-9d02-c4e8b1f6a37d";
-const PHONE = process.argv[2] ?? "+15555550138";
+const PHONE = process.argv[2] ?? "+16025550125";
 const MESSAGE =
   process.argv[3] ?? "RCS fallback smoke: non-tester recipient, should arrive as plain SMS.";
 

@@ -118,7 +118,7 @@ describe("staffNumberCheck", () => {
 
   it("treats a roster hit as staff, active or not", async () => {
     const db = makeDb({ ai_flow_team_members: [{ data: { id: "m1" }, error: null }] });
-    expect(await staffNumberCheck(db, BIZ, ["+16025551234"], "customer")).toEqual({
+    expect(await staffNumberCheck(db, BIZ, ["+16025550121"], "customer")).toEqual({
       staff: true,
       readFailed: false
     });
@@ -134,11 +134,11 @@ describe("staffNumberCheck", () => {
     const db = makeDb({
       ai_flow_team_members: [{ data: null, error: null }],
       business_telnyx_settings: [
-        { data: { telnyx_sms_from_e164: "+15555550137", forward_to_e164: "+15555550135" }, error: null }
+        { data: { telnyx_sms_from_e164: "+16025550123", forward_to_e164: "+16025550122" }, error: null }
       ],
       businesses: [{ data: { phone: "+16025559999" }, error: null }]
     });
-    expect(await staffNumberCheck(db, BIZ, ["+15555550135"], "customer")).toEqual({
+    expect(await staffNumberCheck(db, BIZ, ["+16025550122"], "customer")).toEqual({
       staff: true,
       readFailed: false
     });
@@ -148,7 +148,7 @@ describe("staffNumberCheck", () => {
     const db = makeDb({
       ai_flow_team_members: [{ data: null, error: null }],
       business_telnyx_settings: [
-        { data: { telnyx_sms_from_e164: "+15555550137", forward_to_e164: null }, error: null }
+        { data: { telnyx_sms_from_e164: "+16025550123", forward_to_e164: null }, error: null }
       ],
       businesses: [{ data: { phone: null }, error: null }]
     });
@@ -178,13 +178,13 @@ describe("businessSelfNumbers", () => {
   it("collects the SMS sender, the forward cell and the listed phone", async () => {
     const db = makeDb({
       business_telnyx_settings: [
-        { data: { telnyx_sms_from_e164: "+15555550137", forward_to_e164: "+15555550135" }, error: null }
+        { data: { telnyx_sms_from_e164: "+16025550123", forward_to_e164: "+16025550122" }, error: null }
       ],
       businesses: [{ data: { phone: "+16025559999" }, error: null }]
     });
     expect(await businessSelfNumbers(db, BIZ)).toEqual([
-      "+15555550137",
-      "+15555550135",
+      "+16025550123",
+      "+16025550122",
       "+16025559999"
     ]);
   });
@@ -210,7 +210,7 @@ describe("loadStaffMatcher", () => {
     makeDb({
       ai_flow_team_members: [{ data: [{ phone_e164: "+16025552222" }], error: null }],
       business_telnyx_settings: [
-        { data: { telnyx_sms_from_e164: "+15555550137", forward_to_e164: "+15555550135" }, error: null }
+        { data: { telnyx_sms_from_e164: "+16025550123", forward_to_e164: "+16025550122" }, error: null }
       ],
       businesses: [{ data: { phone: null }, error: null }]
     });
@@ -220,8 +220,8 @@ describe("loadStaffMatcher", () => {
     expect(m.readFailed).toBe(false);
     // Roster member, derived forward cell, and the DID: all ours.
     expect(m.isStaff("+16025552222", "customer")).toBe(true);
-    expect(m.isStaff("+15555550135", "customer")).toBe(true);
-    expect(m.isStaff("+15555550137", "customer")).toBe(true);
+    expect(m.isStaff("+16025550122", "customer")).toBe(true);
+    expect(m.isStaff("+16025550123", "customer")).toBe(true);
     // Stored type still counts on its own.
     expect(m.isStaff("+15053606293", "owner")).toBe(true);
     // A genuine lead.
@@ -255,14 +255,14 @@ describe("loadStaffMatcher", () => {
       makeDb({
         ai_flow_team_members: [{ data: [{ phone_e164: null }, { phone_e164: "  " }], error: null }],
         business_telnyx_settings: [
-          { data: { telnyx_sms_from_e164: null, forward_to_e164: "+15555550135" }, error: null }
+          { data: { telnyx_sms_from_e164: null, forward_to_e164: "+16025550122" }, error: null }
         ],
         businesses: [{ data: { phone: null }, error: null }]
       }),
       BIZ
     );
     expect(m.readFailed).toBe(false);
-    expect(m.isStaff("+15555550135", "customer")).toBe(true);
+    expect(m.isStaff("+16025550122", "customer")).toBe(true);
     expect(m.isStaff("+15053606293", "customer")).toBe(false);
   });
 
@@ -296,29 +296,29 @@ describe("loadStaffMatcher", () => {
 describe("ownerAlertNumbers", () => {
   it("collects the forward cell, the alert phone and the business phone", async () => {
     const db = makeDb({
-      business_telnyx_settings: [{ data: { forward_to_e164: "+15555550135" }, error: null }],
+      business_telnyx_settings: [{ data: { forward_to_e164: "+16025550122" }, error: null }],
       notification_preferences: [{ data: { phone_number: "+14805550001" }, error: null }],
       businesses: [{ data: { phone: "+16025559999" }, error: null }]
     });
     expect(await ownerAlertNumbers(db, BIZ)).toEqual({
-      numbers: ["+15555550135", "+14805550001", "+16025559999"],
+      numbers: ["+16025550122", "+14805550001", "+16025559999"],
       readFailed: false
     });
   });
 
   /**
-   * Two of the three are free-form owner-typed fields. "(555) 555-0135" and
-   * "+15555550135" are one person, and a raw string compare would say
+   * Two of the three are free-form owner-typed fields. "(602) 555-0122" and
+   * "+16025550122" are one person, and a raw string compare would say
    * otherwise, which is how an owner gets locked out of their own gate.
    */
   it("normalizes free-form numbers and de-duplicates the result", async () => {
     const db = makeDb({
-      business_telnyx_settings: [{ data: { forward_to_e164: "(555) 555-0135" }, error: null }],
-      notification_preferences: [{ data: { phone_number: "5555550135" }, error: null }],
-      businesses: [{ data: { phone: "+1 555-555-0135" }, error: null }]
+      business_telnyx_settings: [{ data: { forward_to_e164: "(602) 555-0122" }, error: null }],
+      notification_preferences: [{ data: { phone_number: "6025550122" }, error: null }],
+      businesses: [{ data: { phone: "+1 602-555-0122" }, error: null }]
     });
     expect(await ownerAlertNumbers(db, BIZ)).toEqual({
-      numbers: ["+15555550135"],
+      numbers: ["+16025550122"],
       readFailed: false
     });
   });
@@ -343,7 +343,7 @@ describe("ownerAlertNumbers", () => {
     ["businesses"]
   ])("reports a failed read of %s rather than answering no", async (table) => {
     const scripted: Record<string, Array<{ data?: unknown; error?: unknown }>> = {
-      business_telnyx_settings: [{ data: { forward_to_e164: "+15555550135" }, error: null }],
+      business_telnyx_settings: [{ data: { forward_to_e164: "+16025550122" }, error: null }],
       notification_preferences: [{ data: { phone_number: null }, error: null }],
       businesses: [{ data: { phone: null }, error: null }]
     };
@@ -358,17 +358,17 @@ describe("ownerAlertNumbers", () => {
 describe("isBusinessOwnerPhone", () => {
   const ownerDb = () =>
     makeDb({
-      business_telnyx_settings: [{ data: { forward_to_e164: "+15555550135" }, error: null }],
+      business_telnyx_settings: [{ data: { forward_to_e164: "+16025550122" }, error: null }],
       notification_preferences: [{ data: { phone_number: null }, error: null }],
-      businesses: [{ data: { phone: "+15555550135" }, error: null }]
+      businesses: [{ data: { phone: "+16025550122" }, error: null }]
     });
 
   it("recognizes the owner however their number was typed", async () => {
-    expect(await isBusinessOwnerPhone(ownerDb(), BIZ, "+15555550135")).toEqual({
+    expect(await isBusinessOwnerPhone(ownerDb(), BIZ, "+16025550122")).toEqual({
       owner: true,
       readFailed: false
     });
-    expect(await isBusinessOwnerPhone(ownerDb(), BIZ, "(555) 555-0135")).toEqual({
+    expect(await isBusinessOwnerPhone(ownerDb(), BIZ, "(602) 555-0122")).toEqual({
       owner: true,
       readFailed: false
     });
@@ -394,7 +394,7 @@ describe("isBusinessOwnerPhone", () => {
       notification_preferences: [{ data: null, error: null }],
       businesses: [{ data: null, error: null }]
     });
-    expect(await isBusinessOwnerPhone(db, BIZ, "+15555550135")).toEqual({
+    expect(await isBusinessOwnerPhone(db, BIZ, "+16025550122")).toEqual({
       owner: false,
       readFailed: true
     });

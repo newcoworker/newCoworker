@@ -65,7 +65,7 @@ const DEFAULT_BUSINESS_ID = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 const DEFAULT_OWNER_NAME = "Amy Laidlaw";
 // Amy's cell, the same number business_telnyx_settings.forward_to_e164
 // points at, so her broadcast offers land on the phone she already answers.
-const DEFAULT_OWNER_PHONE = "+15555550135";
+const DEFAULT_OWNER_PHONE = "+16025550122";
 const DEFAULT_AGENT_NAME = "Dave Lane";
 
 /** The simultaneity cue appended to the offer SMS (idempotency marker too). */

@@ -37,7 +37,7 @@ describe("ensureStopLanguage", () => {
 
 describe("gsmSafeSmsText", () => {
   it("returns plain ASCII unchanged", () => {
-    const body = "Hi Domenico. Call me at 555-555-0135!";
+    const body = "Hi Domenico. Call me at 602-555-0122!";
     expect(gsmSafeSmsText(body)).toBe(body);
   });
   it("normalizes smart punctuation to ASCII equivalents", () => {

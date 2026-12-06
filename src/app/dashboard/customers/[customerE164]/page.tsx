@@ -39,6 +39,8 @@ import { readNeverAutoFollowUp } from "@/lib/contacts/never-auto-follow-up";
 import { readDoNotContactFlag } from "../../../../../supabase/functions/_shared/do_not_contact";
 import { CustomerEmailComposer } from "@/components/dashboard/CustomerEmailComposer";
 import { CustomerMergeAction } from "@/components/dashboard/CustomerMergeAction";
+import { ImportedPhoneReview } from "@/components/dashboard/ImportedPhoneReview";
+import { mismatchPhones } from "@/lib/customer-memory/types";
 import { resolveContactNames, type ContactName } from "@/lib/db/contact-names";
 import { listTeamMembers } from "@/lib/db/employees";
 import { resolveImplicitContactOwner } from "@/lib/db/implicit-contact-owner";
@@ -388,6 +390,17 @@ export default async function CustomerDetailPage({ params }: Props) {
           businessId={business.id}
           customerE164={memory.customer_e164}
           candidates={mergeCandidates}
+        />
+      )}
+
+      {/* Imported numbers held for review: an import carried these for this
+          contact's email while the contact already had a different phone.
+          mismatchPhones() defaults a view-built row (no field) to empty. */}
+      {mismatchPhones(memory).length > 0 && (
+        <ImportedPhoneReview
+          businessId={business.id}
+          customerE164={memory.customer_e164}
+          mismatches={mismatchPhones(memory)}
         />
       )}
 

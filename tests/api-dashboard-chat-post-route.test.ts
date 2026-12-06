@@ -314,7 +314,7 @@ beforeEach(() => {
   vi.mocked(getTelnyxVoiceRouteForBusiness).mockResolvedValue(null);
   vi.mocked(getOverCapBehavior).mockResolvedValue("pause");
   vi.mocked(getAuthUser).mockResolvedValue({
-    email: "owner@example.com",
+    email: "redacted16@example.com",
     isAdmin: false
   } as never);
   vi.mocked(requireBusinessRole).mockResolvedValue(undefined as never);
@@ -450,7 +450,7 @@ describe("POST /api/dashboard/chat, enqueue-and-return contract (PR #79)", () =>
   it("accepts an extension caller without the website cookie or a second rate-limit hit", async () => {
     const caller = {
       userId: "99999999-9999-4999-8999-999999999999",
-      email: "owner@example.com",
+      email: "redacted16@example.com",
       isAdmin: false
     };
     const res = await handleDashboardChatPost(
@@ -461,7 +461,7 @@ describe("POST /api/dashboard/chat, enqueue-and-return contract (PR #79)", () =>
     expect(getAuthUser).not.toHaveBeenCalled();
     expect(requireBusinessRole).not.toHaveBeenCalled();
     expect(rateLimit).not.toHaveBeenCalled();
-    expect(getBusinessRoleForEmail).toHaveBeenCalledWith(BIZ, "owner@example.com");
+    expect(getBusinessRoleForEmail).toHaveBeenCalledWith(BIZ, "redacted16@example.com");
 
     vi.mocked(rateLimit).mockReturnValueOnce({ success: false, limit: 30, remaining: 0, reset: 0 });
     const limited = await handleDashboardChatPost(
@@ -1344,12 +1344,12 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
 
   it("passes the coworker DID into the inline turn so a test-call claim can be checked", async () => {
     vi.mocked(getTelnyxVoiceRouteForBusiness).mockResolvedValue({
-      to_e164: "+15555550127"
+      to_e164: "+14805550116"
     } as never);
     const res = await POST(jsonRequest({ businessId: BIZ, message: "how do I test Quinn" }));
     expect(res.status).toBe(200);
     const inlineArgs = vi.mocked(runInlineChatTurn).mock.calls[0][0];
-    expect(inlineArgs.coworkerDid).toBe("+15555550127");
+    expect(inlineArgs.coworkerDid).toBe("+14805550116");
   });
 
   it("still answers inline when the coworker phone lookup throws", async () => {
@@ -1468,7 +1468,7 @@ describe("POST /api/dashboard/chat, inline (central Gemini) primary path", () =>
     vi.mocked(runInlineChatTurn).mockClear();
     vi.mocked(getAuthUser).mockResolvedValueOnce({
       userId: "admin-1",
-      email: "owner@example.com",
+      email: "redacted16@example.com",
       isAdmin: true
     } as never);
     await POST(jsonRequest({ businessId: BIZ, message: "hello" }));

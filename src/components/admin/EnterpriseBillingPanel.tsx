@@ -102,7 +102,7 @@ export function EnterpriseBillingPanel({
     }
     try {
       // Entry separators only, never "every non-digit": that would shred
-      // "(602) 838-4497" into three fragments that price as nothing. Empty
+      // "(602) 555-0124" into three fragments that price as nothing. Empty
       // means "no list", which leaves the estimate exactly as it was before
       // the zone table existed.
       const destinations = parseDestinationList(voiceDestinationsText);

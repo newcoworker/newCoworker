@@ -248,8 +248,8 @@ describe("group_lead_phone seeding gate (worker executeRun)", () => {
   // lead's number appears NOWHERE in the message text, the roster is the
   // only way to identify it, which is exactly why the var exists.
   const SERVICE = "+13144708990";
-  const BIZ_DID = "+15555550137";
-  const SELLER = "+16025551234";
+  const BIZ_DID = "+16025550123";
+  const SELLER = "+16025550121";
 
   /**
    * A flow whose SMS trigger PINS the sender to the service via from_matches,
@@ -628,7 +628,7 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
   });
   const FIRST = "+14165550124";
   const OTHER = "+14165550125";
-  const BUSINESS_DID = "+15555550137";
+  const BUSINESS_DID = "+16025550123";
 
   async function seedTelnyx(biz: string): Promise<void> {
     const { error } = await db.from("business_telnyx_settings").insert({
@@ -2032,7 +2032,7 @@ describe("contact timezone refresh after a late phone (same claim)", () => {
 describe("HomeLight late details park at the last step", () => {
   const OWNER_CELL = "+16194800100";
   const TEAM_CELL = "+16194800200";
-  const BUSINESS_DID = "+15555550137";
+  const BUSINESS_DID = "+16025550123";
   const JOSEPH_EMAIL = "joseph.king@example.com";
   const JOSEPH_ADDRESS = "1234 E Main St, Mesa, AZ 85205";
 
@@ -2150,7 +2150,7 @@ describe("HomeLight late details park at the last step", () => {
 describe("HomeLight late details park after the epilogue", () => {
   const OWNER_CELL = "+16194800100";
   const TEAM_CELL = "+16194800200";
-  const BUSINESS_DID = "+15555550137";
+  const BUSINESS_DID = "+16025550123";
   const JOSEPH_EMAIL = "joseph.king@example.com";
   const JOSEPH_ADDRESS = "1234 E Main St, Mesa, AZ 85205";
 

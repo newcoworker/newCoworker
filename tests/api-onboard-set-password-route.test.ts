@@ -297,7 +297,7 @@ describe("api/onboard/set-password route", () => {
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(client);
     vi.mocked(getBusiness).mockResolvedValue({
       id: VALID_BUSINESS_ID,
-      phone: "+15555550135",
+      phone: "+16025550122",
       timezone: "America/Phoenix"
     } as never);
 

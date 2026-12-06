@@ -140,6 +140,19 @@ describe("migration Data API grants (post default-revoke convention)", () => {
     expect(files).toContain(CONVENTION_FILE);
   });
 
+  it("append_imported_phone_mismatch explicitly revokes execute from public, anon and authenticated", () => {
+    const sql = readFileSync(
+      join(MIGRATIONS_DIR, "20261203171831_append_imported_phone_mismatch.sql"),
+      "utf8"
+    );
+    const fn = "append_imported_phone_mismatch(uuid, uuid, text, integer)";
+    expect(sql).toContain(`revoke execute on function public.${fn} from public;`);
+    expect(sql).toContain(`revoke execute on function public.${fn} from anon, authenticated;`);
+    expect(sql).toContain(
+      `grant execute on function public.${fn}\n  to service_role`
+    );
+  });
+
   it("every post-convention migration grants service_role access to what it creates", () => {
     const violations: string[] = [];
     const checked = files.filter((f) => f.slice(0, 14) > CONVENTION_START);

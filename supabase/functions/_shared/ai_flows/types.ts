@@ -23,7 +23,13 @@ export type TriggerCondition =
   // sender matches when it contains ANY of the referenced person's LIVE
   // identity values (phone + aliases + email, resolved by the trigger hook
   // via resolveFromMatchesRefValues just before evaluation).
-  | { type: "from_matches"; value?: string; ref?: ContactRef; caseInsensitive?: boolean };
+  | { type: "from_matches"; value?: string; ref?: ContactRef; caseInsensitive?: boolean }
+  // Picker-only (the flow editor Page picker writes this; the generic
+  // condition dropdown never offers it). Exact equality on one of the two
+  // id fields a Meta webhook event carries as a flattened `field: value`
+  // line. Kept in sync with the zod conditionSchema in
+  // src/lib/ai-flows/schema.ts.
+  | { type: "field_equals"; field: "page_id" | "instagram_account_id"; value: string };
 
 /**
  * Inbound-SMS trigger. Conditions are evaluated against a CORRELATION WINDOW:
@@ -569,9 +575,10 @@ export type FlowStep =
        * agent already claimed shows an "already been claimed" banner instead of
        * the contact card. The run then ENDS gracefully, the step is recorded
        * "skipped" and the run finishes as done, instead of extracting empty
-       * fields and failing a downstream step.
+       * fields and failing a downstream step. Either one phrase or an array
+       * of 1 to 5 phrases; any one match counts.
        */
-      skipWhenText?: string;
+      skipWhenText?: string | string[];
       /**
        * Already-satisfied guard (mirrors browse_action.continueWhenText): the
        * page carries this marker, so there is nothing worth reading HERE, but
@@ -582,9 +589,10 @@ export type FlowStep =
        * whose details have not landed yet ("details pending") should fall
        * through to the next rung rather than end the run, which is what
        * skipWhenText would do. skipWhenText is checked FIRST and wins when both
-       * markers match.
+       * markers match. Either one phrase or an array of 1 to 5 phrases; any
+       * one match counts.
        */
-      continueWhenText?: string;
+      continueWhenText?: string | string[];
       /**
        * Page text overwrites the model's answer after extraction. Each rule
        * is a case-insensitive substring of the visible text or raw HTML; on a
@@ -1249,6 +1257,12 @@ export type FlowStep =
        */
       forEachLinkMatchVar?: string;
       /**
+       * Pre-loop actions for a `forEachLink` sweep: run once on the landing
+       * page after it settles and before the list is collected (e.g. open the
+       * tab holding the rows). Only meaningful with `forEachLink`.
+       */
+      forEachSetupActions?: BrowseActionItem[];
+      /**
        * Terminal-state guard: when a UI action fails AND the loaded page contains
        * this marker text (case-insensitive substring of the page source), the
        * automation's goal is already met (e.g. a lead another agent already
@@ -1256,8 +1270,9 @@ export type FlowStep =
        * the step is recorded "skipped" and the run finishes as done, instead of
        * dead-lettering as a failure. Use for pages whose action can be a legitimate
        * no-op (e.g. Clever's "this referral opportunity has already been claimed").
+       * Either one phrase or an array of 1 to 5 phrases; any one match counts.
        */
-      skipWhenText?: string;
+      skipWhenText?: string | string[];
       /**
        * Already-satisfied guard. Same trigger as skipWhenText (an action failed
        * and the failure page carries this marker) but the OPPOSITE verdict on
@@ -1270,8 +1285,9 @@ export type FlowStep =
        * Pointing this at a fragment of the post-action confirmation also makes
        * the step idempotent, so the flow can be safely re-run for the same lead.
        * skipWhenText is checked FIRST and wins when both markers match.
+       * Either one phrase or an array of 1 to 5 phrases; any one match counts.
        */
-      continueWhenText?: string;
+      continueWhenText?: string | string[];
       /**
        * Soft-fail: when an action fails with "no matching control on the page"
        * AFTER the appear wait, skip this step and keep the rest of the run

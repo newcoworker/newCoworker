@@ -24,7 +24,7 @@ describe("voice_brief: authoring", () => {
   it("accepts a brief built from an earlier step's var", () => {
     const def = parseAiFlowDefinition(
       briefFlow({
-        fromE164: "+14159851909",
+        fromE164: "+14155550107",
         noteTemplate: "Client notes: {{vars.lead_notes}}",
         withinMinutes: 30
       })
@@ -37,7 +37,7 @@ describe("voice_brief: authoring", () => {
     // typo'd var has to surface at save time rather than silently brief nothing.
     try {
       parseAiFlowDefinition(
-        briefFlow({ fromE164: "+14159851909", noteTemplate: "Notes: {{vars.nope}}" })
+        briefFlow({ fromE164: "+14155550107", noteTemplate: "Notes: {{vars.nope}}" })
       );
       throw new Error("expected the bad var to be rejected");
     } catch (err) {
@@ -48,10 +48,10 @@ describe("voice_brief: authoring", () => {
 
   it("requires an E.164 caller and a non-empty note", () => {
     expect(() =>
-      parseAiFlowDefinition(briefFlow({ fromE164: "4159851909", noteTemplate: "x" }))
+      parseAiFlowDefinition(briefFlow({ fromE164: "4155550107", noteTemplate: "x" }))
     ).toThrow(AiFlowValidationError);
     expect(() =>
-      parseAiFlowDefinition(briefFlow({ fromE164: "+14159851909", noteTemplate: "" }))
+      parseAiFlowDefinition(briefFlow({ fromE164: "+14155550107", noteTemplate: "" }))
     ).toThrow(AiFlowValidationError);
   });
 
@@ -60,9 +60,9 @@ describe("voice_brief: authoring", () => {
     // run a brief step; the AI-first call is briefed BY an SMS-triggered flow.
     const issues = validateDefinitionSemantics({
       version: 1,
-      trigger: { channel: "voice", fromE164: "+14159851909" },
+      trigger: { channel: "voice", fromE164: "+14155550107" },
       steps: [
-        { id: "brief", type: "voice_brief", fromE164: "+14159851909", noteTemplate: "x" }
+        { id: "brief", type: "voice_brief", fromE164: "+14155550107", noteTemplate: "x" }
       ]
     } as never);
     expect(issues.join(" ")).toContain("voice flow");
@@ -74,7 +74,7 @@ describe("voice_brief: planning", () => {
     ({
       id: "brief",
       type: "voice_brief",
-      fromE164: "+14159851909",
+      fromE164: "+14155550107",
       noteTemplate: "Client notes: {{vars.lead_notes}}",
       ...extra
     }) as FlowStep;
@@ -85,7 +85,7 @@ describe("voice_brief: planning", () => {
       ok: true,
       action: {
         kind: "voice_brief",
-        fromE164: "+14159851909",
+        fromE164: "+14155550107",
         note: "Client notes: Looking for a cash offer",
         withinMinutes: 30
       }

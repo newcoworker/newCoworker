@@ -64,7 +64,7 @@ function parseArgs(argv: readonly string[]): Args {
 
 const DEFAULT_BUSINESS_ID = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 /** Amy's cell, which is also businesses.phone and the Telnyx forward number. */
-const DEFAULT_PHONE = "+15555550135";
+const DEFAULT_PHONE = "+16025550122";
 
 /** The target state: reachable by name, never by rotation or fan-out. */
 const TARGET = {

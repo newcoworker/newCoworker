@@ -511,7 +511,7 @@ describe("guardLeadOutboundSms", () => {
  *
  * Brittnee Smith's owner alert ("New clinic lead added: Brittnee Smith -
  * Weight Loss Champion", Nov 17 2026) went to the owner's number
- * +15555550102 down the lead-facing send_sms path and came back with
+ * +12185550101 down the lead-facing send_sms path and came back with
  * "Reply STOP to opt out." because it was the first send in that thread.
  * Under the inverted rule that alert skips the footer only because the
  * owner number is positively known (owner tables / owner-facing flag),
@@ -527,7 +527,7 @@ describe("footer scope (inverted rule)", () => {
     // decision is the worker's, pinned in ai-flows-owner-alert-footer.
     const out = await guardLeadOutboundSms(db({}), {
       businessId: "biz-footer-scope",
-      toE164: "+15555550102",
+      toE164: "+12185550101",
       body: "See you tomorrow.",
       skipFooter: false
     });
@@ -542,7 +542,7 @@ describe("guardLeadOutboundSms with skipFooter", () => {
     const throwingDb = { from() { throw new Error("must not read history"); } };
     const out = await guardLeadOutboundSms(throwingDb, {
       businessId: biz,
-      toE164: "+15555550102",
+      toE164: "+12185550101",
       body: "New clinic lead added: Brittnee Smith - Weight Loss Champion",
       skipFooter: true
     });
@@ -555,7 +555,7 @@ describe("guardLeadOutboundSms with skipFooter", () => {
   it("still refuses a cut-off body for a non-lead recipient", async () => {
     const out = await guardLeadOutboundSms(db({}), {
       businessId: biz,
-      toE164: "+15555550102",
+      toE164: "+12185550101",
       body: CAMALOTT_SENT,
       skipFooter: true
     });

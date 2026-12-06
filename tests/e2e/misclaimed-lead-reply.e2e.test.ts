@@ -76,7 +76,7 @@ const ISIAH = run({
   routing: { offered: JASON, offered_name: "Jason Lane", offered_log: [JASON], step_index: 4 },
   vars: {
     lead_name: "Isiah Perez",
-    lead_phone: "+15555550139",
+    lead_phone: "+16235550126",
     price: "$425,000",
     claimed_agent: "none"
   },
@@ -124,7 +124,7 @@ describe("a teammate names a lead that was already taken", () => {
     const typed = parseClaimWithTimeframe(body)!.timeframe;
     // Jason's only live offer is Isiah. Recency alone would have handed it over.
     const live: OfferCandidate[] = [
-      { runId: ISIAH.id, leadLabel: "Isiah Perez", leadPhone: "+15555550139" }
+      { runId: ISIAH.id, leadLabel: "Isiah Perez", leadPhone: "+16235550126" }
     ];
     expect(liveLegClaims(live, typed)).toBe(false);
   });
@@ -182,7 +182,7 @@ describe("a teammate names a lead they really do hold", () => {
   const LINDA = run({
     id: "linda",
     routing: { offered_all: [GABBY], offered_log: [GABBY], step_index: 4 },
-    vars: { lead_name: "Linda Elenes", lead_phone: "+15555550145" },
+    vars: { lead_name: "Linda Elenes", lead_phone: "+19095550130" },
     minutesAgo: 1
   });
 

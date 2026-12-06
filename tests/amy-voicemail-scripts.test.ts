@@ -20,7 +20,7 @@ describe("voicemail copy", () => {
   });
 
   it.each(ALL)("%s carries the callback number", (_id, script) => {
-    expect(script).toContain("555-555-0135");
+    expect(script).toContain("602-555-0122");
   });
 
   // The account-wide rule, and it applies to spoken copy too.

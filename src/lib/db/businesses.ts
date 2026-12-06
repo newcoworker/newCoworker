@@ -143,6 +143,19 @@ export type BusinessRow = {
    */
   mcp_sms_quiet_hours_enabled?: boolean;
   /**
+   * Owner opt-in: remind the owner or assigned teammate when a lead asked
+   * for a callback and nobody called them in time. Default false. See
+   * src/lib/missed-callback/reminders.ts.
+   */
+  missed_callback_reminder_enabled?: boolean;
+  /**
+   * Hours after an unparseable callback agreement before the
+   * missed-callback reminder fires. Default 24. Only used when the
+   * agreed time could not be parsed; parsed promises use their own due
+   * time. See src/lib/missed-callback/reminders.ts.
+   */
+  missed_callback_reminder_window_hours?: number | null;
+  /**
    * Owner list: domains whose URLs are never shortened, even when
    * sms_shortening_enabled is on. An entry matches the domain, its www
    * variant, and any subdomain. Stored normalized (lowercase, no www,
@@ -1285,6 +1298,27 @@ export async function setNeedsHumanTeamFirst(
     .update({ needs_human_team_first: enabled })
     .eq("id", id);
   if (error) throw new Error(`setNeedsHumanTeamFirst: ${error.message}`);
+}
+
+/**
+ * Save the missed-callback reminder setting (Notifications page): the
+ * opt-in toggle plus the fallback window in hours. See migration
+ * 20261204203437_missed_callback_reminder.
+ */
+export async function setMissedCallbackReminder(
+  id: string,
+  settings: { enabled: boolean; windowHours: number },
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("businesses")
+    .update({
+      missed_callback_reminder_enabled: settings.enabled,
+      missed_callback_reminder_window_hours: settings.windowHours
+    })
+    .eq("id", id);
+  if (error) throw new Error(`setMissedCallbackReminder: ${error.message}`);
 }
 
 /**

@@ -46,7 +46,7 @@ describe("resolveBusinessCountry", () => {
 
   it("classifies NANP phones by NPA and never falls through to timezone", () => {
     expect(resolveBusinessCountry({ phone: "(416) 456-0696" })).toBe("CA");
-    expect(resolveBusinessCountry({ phone: "+15555550130" })).toBe("CA");
+    expect(resolveBusinessCountry({ phone: "+15195550119" })).toBe("CA");
     expect(
       resolveBusinessCountry({ phone: "(602) 555-0100", timezone: "America/Mexico_City" })
     ).toBe("US");
@@ -90,7 +90,7 @@ describe("isCanadianBusiness delegation stays behavior-identical", () => {
   // non-NANP/absent phones.
   const cases: Array<[{ phone?: string | null; timezone?: string | null }, boolean]> = [
     [{ phone: "4164560696" }, true],
-    [{ phone: "1 (555) 555-0130" }, true],
+    [{ phone: "1 (519) 555-0119" }, true],
     [{ phone: "+16025550100" }, false],
     [{ phone: "(602) 555-0100", timezone: "America/Toronto" }, false],
     [{ phone: "+447911123456", timezone: "America/Toronto" }, true],
@@ -108,7 +108,7 @@ describe("nanpNpaFromPhone", () => {
   it("extracts NPAs from the same shapes canadianNpaFromPhone always accepted", () => {
     expect(nanpNpaFromPhone("4164560696")).toBe("416");
     expect(nanpNpaFromPhone("1 (647) 449-4244")).toBe("647");
-    expect(nanpNpaFromPhone("+15555550137")).toBe("602");
+    expect(nanpNpaFromPhone("+16025550123")).toBe("602");
     expect(nanpNpaFromPhone("+525512345678")).toBeNull();
     expect(nanpNpaFromPhone("(055) 123-4567")).toBeNull();
     expect(nanpNpaFromPhone("")).toBeNull();
@@ -170,7 +170,7 @@ describe("lockstep with the edge business_country module", () => {
       "+52 05 1234 5678",
       "5255123456",
       "(416) 456-0696",
-      "+15555550137",
+      "+16025550123",
       "6025550100",
       "+447911123456",
       "12345"
