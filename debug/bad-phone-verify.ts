@@ -34,7 +34,7 @@ function argValue(flag: string, fallback: string): string {
 const HQ_BUSINESS_ID = "8f3a5c21-7e94-4b6a-9d02-c4e8b1f6a37d";
 const BIZ = argValue("--business", HQ_BUSINESS_ID);
 const TESTER = argValue("--tester", "+16026866672");
-const OWNER_EMAIL = argValue("--owner-email", "brianlane2@gmail.com");
+const OWNER_EMAIL = argValue("--owner-email", "redacted06@example.com");
 const RUN_ID = argValue("--run", "");
 const FLOW_NAME = "Bad Phone Report (TEST)";
 const LEAD_PHONE = "+16025559999";

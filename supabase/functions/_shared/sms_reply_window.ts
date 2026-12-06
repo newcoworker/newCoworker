@@ -10,7 +10,7 @@
  *
  * The only burst windows that existed were in `sms_auto_responder.ts`:
  * `NEAR_DUPLICATE_WINDOW_MS` (5s, near-identical wording) and
- * `DUPLICATE_DELIVERY_WINDOW_MS` (10s, byte-identical). They suppress a
+ * `DUPLICATE_DELIVERY_WINDOW_MS` (30s, byte-identical). They suppress a
  * duplicate copy. They do not combine different messages, and the first
  * gap was 5.890s, outside the 5s window anyway.
  *

@@ -29,23 +29,23 @@ describe("isInternationalSmsDestination", () => {
 
 describe("internationalGatewayFrom", () => {
   it("returns the configured E.164 and null when unset/blank", () => {
-    expect(internationalGatewayFrom({ TELNYX_INTL_GATEWAY_E164: "+16028384497" })).toBe(
-      "+16028384497"
+    expect(internationalGatewayFrom({ TELNYX_INTL_GATEWAY_E164: "+16025550124" })).toBe(
+      "+16025550124"
     );
     expect(internationalGatewayFrom({ TELNYX_INTL_GATEWAY_E164: "  " })).toBeNull();
     expect(internationalGatewayFrom({})).toBeNull();
   });
 
   it("edge lockstep copy agrees", () => {
-    expect(edgeGatewayFrom({ TELNYX_INTL_GATEWAY_E164: "+16028384497" })).toBe("+16028384497");
+    expect(edgeGatewayFrom({ TELNYX_INTL_GATEWAY_E164: "+16025550124" })).toBe("+16025550124");
     expect(edgeGatewayFrom({})).toBeNull();
   });
 
   it("edge copy reads Deno.env when running under Deno", () => {
     const g = globalThis as { Deno?: { env: { get: (n: string) => string | undefined } } };
-    g.Deno = { env: { get: (n) => (n === "TELNYX_INTL_GATEWAY_E164" ? "+16028384497" : undefined) } };
+    g.Deno = { env: { get: (n) => (n === "TELNYX_INTL_GATEWAY_E164" ? "+16025550124" : undefined) } };
     try {
-      expect(edgeGatewayFrom()).toBe("+16028384497");
+      expect(edgeGatewayFrom()).toBe("+16025550124");
     } finally {
       delete g.Deno;
     }
@@ -65,10 +65,10 @@ describe("partitionInternationalSmsRecipients", () => {
     const { domestic, international } = partitionInternationalSmsRecipients([
       "+16025550100",
       "+85261234567",
-      "+15145188192",
+      "+15145550118",
       "+447911123456"
     ]);
-    expect(domestic).toEqual(["+16025550100", "+15145188192"]);
+    expect(domestic).toEqual(["+16025550100", "+15145550118"]);
     expect(international).toEqual(["+85261234567", "+447911123456"]);
   });
 
@@ -154,13 +154,13 @@ describe("resolveGatewayInboundBusiness", () => {
 
 describe("resolveInternationalFrom", () => {
   it("substitutes the gateway for international, keeps tenant from domestically", () => {
-    const env = { TELNYX_INTL_GATEWAY_E164: "+16028384497" };
-    expect(resolveInternationalFrom("+85261234567", "+14388035806", env)).toBe("+16028384497");
-    expect(resolveInternationalFrom("+16025550100", "+14388035806", env)).toBe("+14388035806");
+    const env = { TELNYX_INTL_GATEWAY_E164: "+16025550124" };
+    expect(resolveInternationalFrom("+85261234567", "+14385550109", env)).toBe("+16025550124");
+    expect(resolveInternationalFrom("+16025550100", "+14385550109", env)).toBe("+14385550109");
   });
 
   it("keeps the tenant from-number when no gateway is configured", () => {
-    expect(resolveInternationalFrom("+85261234567", "+14388035806", {})).toBe("+14388035806");
+    expect(resolveInternationalFrom("+85261234567", "+14385550109", {})).toBe("+14385550109");
     expect(resolveInternationalFrom("+85261234567", null, {})).toBeNull();
     expect(resolveInternationalFrom("+16025550100", undefined, {})).toBeNull();
   });

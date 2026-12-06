@@ -9,7 +9,7 @@
  * the team surfaces composed the fields as a bare run-on:
  * "Lead: {{vars.lead_name}} ({{vars.lead_phone}}) {{vars.lead_email}}".
  * That FIRED six times between Jul 31 and Aug 14 2026: emails to
- * amy@amylaidlaw.com read "Lead: none ()  Address: Mesa" and one subject was
+ * redacted01@example.com read "Lead: none ()  Address: Mesa" and one subject was
  * "none QT HL CC DAVE".
  *
  * Fix: the label style from Amy's cadence fix (PR #1673). Team copy now says

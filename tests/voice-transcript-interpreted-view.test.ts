@@ -104,7 +104,7 @@ describe("isMutedTranscriptTurn", () => {
 
   it("leaves heard speech and the voicemail badge visible", () => {
     expect(isMutedTranscriptTurn("Hi Jon,")).toBe(false);
-    expect(isMutedTranscriptTurn("[Voicemail] Call us back at 602-695-1142.")).toBe(false);
+    expect(isMutedTranscriptTurn("[Voicemail] Call us back at 602-555-0122.")).toBe(false);
     expect(isMutedTranscriptTurn("")).toBe(false);
     expect(isMutedTranscriptTurn(null)).toBe(false);
   });

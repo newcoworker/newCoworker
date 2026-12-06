@@ -25,6 +25,10 @@ import {
   type VoiceCustomerLanguage
 } from "./customer-language-line.js";
 import { smsSegmentCount } from "./sms-text-units.js";
+import {
+  looksMachineGenerated,
+  looksMachineOrScreenerGenerated
+} from "./machine-phrases.js";
 import { resolveCallbackNumber } from "./transfer-live-lead.js";
 import { extractSpokenNumbers } from "./spoken-number-guard.js";
 import {
@@ -1030,7 +1034,7 @@ export function resolveOwnerSummaryClaimCall(input: {
  * street name, then city, state, and ZIP. The full tail is required so a
  * price, a phone number, or a bare city can never read as a street. The
  * street name must close with a street-type word (St, Ave, Rd, ...), so a
- * phone number ("602 555 1234") or listing stats ("3 bed 2 bath",
+ * phone number ("602 555 0121") or listing stats ("3 bed 2 bath",
  * "1,800 sqft") can never match. Spanish street names open with the type
  * word instead ("4821 E Calle Ventura"), so those count too. Via is also
  * an English word ("2 via Zillow"), so it only counts capitalized; the
@@ -1039,9 +1043,9 @@ export function resolveOwnerSummaryClaimCall(input: {
  * for Via while the suffix branch stays case-insensitive. Phone-number
  * runs are replaced with a space before matching, so no digit group in
  * a phone number can read as the house number, whatever separators the
- * number uses ("602 555 1234", "602-555-1234", "+1 (602) 555-1234").
+ * number uses ("602 555 0121", "602-555-0121", "+1 (602) 555-0121").
  * The street name still cannot span a digit-group boundary, so "Call
- * 602 555 1234 about 123 Main St, Phoenix, AZ 85004" still reads the
+ * 602 555 0121 about 123 Main St, Phoenix, AZ 85004" still reads the
  * street. The house number is the last digit group before the street
  * name, so a lot or unit number ahead of it ("Lot 123 4567 E Calle
  * Ventura", "Unit 205 1234 Main St") never reads as the house number.
@@ -1194,7 +1198,13 @@ function renderedCapturedFieldLines(
 
 /** One transcript turn: the speaker, its raw lines, and its joined text. */
 type IntakeTranscriptTurn = {
-  who: "AI" | "Client";
+  /**
+   * "Voicemail greeting" and "Call screener" are relabeled Client turns: a
+   * mailbox greeting or a screener prompt is not the lead's words, so the
+   * owner SMS renders them under their own label and the digest skips them
+   * (it quotes only what the lead said).
+   */
+  who: "AI" | "Client" | "Voicemail greeting" | "Call screener";
   /** Raw lines, speaker prefix included on the first line. */
   lines: string[];
   /** Content with the speaker prefix stripped and lines joined with a space. */
@@ -1209,15 +1219,33 @@ type IntakeTranscriptBlock =
 /** A dropped stretch of transcript turns, rendered as one ASCII ellipsis line. */
 const TRANSCRIPT_TRIM_MARKER = "...";
 
-const TRANSCRIPT_TURN_PREFIX = /^(AI|Client):\s?/;
+const TRANSCRIPT_TURN_PREFIX = /^(AI|Client|Voicemail greeting|Call screener):\s?/;
+
+/** The turn label a transcript prefix opens. The regex only matches these
+ * four, so the default is unreachable; it keeps the type total. */
+function intakeTurnWho(prefix: string): IntakeTranscriptTurn["who"] {
+  switch (prefix) {
+    case "AI":
+      return "AI";
+    case "Voicemail greeting":
+      return "Voicemail greeting";
+    case "Call screener":
+      return "Call screener";
+    default:
+      return "Client";
+  }
+}
 
 /**
  * Split transcript lines into turns and trim markers. A line starting with
- * "AI: " or "Client: " opens a turn; any other line continues the current
- * one (a turn can span lines); a lone "..." line is a marker left by the
- * trim. A leading line with no prefix opens a Client turn: the composer
- * always prefixes its turns, so this only fires on a hand-built transcript,
- * and a stray line is the caller's side more often than the AI's.
+ * "AI: ", "Client: ", "Voicemail greeting: ", or "Call screener: " opens a
+ * turn; any other line continues the current one (a turn can span lines);
+ * a lone "..." line is a marker left by the trim. A leading line with no
+ * prefix opens a Client turn: the composer always prefixes its turns, so
+ * this only fires on a hand-built transcript, and a stray line is the
+ * caller's side more often than the AI's. The two relabeled prefixes must
+ * open turns here, or the middle trim would glue a greeting onto the AI
+ * turn above it and drop them together.
  */
 function parseIntakeTranscriptBlocks(lines: readonly string[]): IntakeTranscriptBlock[] {
   const blocks: IntakeTranscriptBlock[] = [];
@@ -1236,7 +1264,7 @@ function parseIntakeTranscriptBlocks(lines: readonly string[]): IntakeTranscript
     if (match) {
       flush();
       current = {
-        who: match[1] === "AI" ? "AI" : "Client",
+        who: intakeTurnWho(match[1]),
         lines: [line],
         text: line.slice(match[0].length).trim()
       };
@@ -1250,6 +1278,66 @@ function parseIntakeTranscriptBlocks(lines: readonly string[]): IntakeTranscript
   }
   flush();
   return blocks;
+}
+
+/**
+ * Relabel the far-end turns of a transcript for the owner SMS. A mailbox
+ * greeting and a call screener prompt are not the lead's words, so they
+ * must never render under "Client:".
+ *
+ * When the call reached voicemail (`voicemailDetected`), every Client turn
+ * is the mailbox greeting, so every one becomes "Voicemail greeting:".
+ * Otherwise only the lines that look machine- or screener-generated are
+ * relabeled ("Voicemail greeting:" for a machine phrase, "Call screener:"
+ * for a screener-only phrase); a live person's turns stay "Client:". The
+ * AI turns (including the scripted "[Voicemail]" message) are untouched.
+ *
+ * The relabeled transcript is parsed again by the digest and the middle
+ * trim, which is why parseIntakeTranscriptBlocks recognizes the new
+ * prefixes as turn openers: the digest then skips the relabeled turns
+ * (it quotes only what the lead said) and the trim drops them as turns.
+ */
+function relabelIntakeTranscriptForOwnerSms(
+  transcript: string,
+  voicemailDetected: boolean
+): string {
+  const blocks = parseIntakeTranscriptBlocks(transcript.split("\n"));
+  const out: string[] = [];
+  for (const block of blocks) {
+    if (block.kind === "marker") {
+      out.push(TRANSCRIPT_TRIM_MARKER);
+      continue;
+    }
+    const turn = block.turn;
+    if (turn.who !== "Client") {
+      out.push(...turn.lines);
+      continue;
+    }
+    const label = voicemailDetected
+      ? "Voicemail greeting"
+      : looksMachineGenerated(turn.text)
+        ? "Voicemail greeting"
+        : looksMachineOrScreenerGenerated(turn.text)
+          ? "Call screener"
+          : "Client";
+    if (label === "Client") {
+      out.push(...turn.lines);
+      continue;
+    }
+    const first = turn.lines[0] ?? "";
+    const match = TRANSCRIPT_TURN_PREFIX.exec(first);
+    if (match) {
+      // The matched prefix consumed the space after the colon, so the
+      // relabeled line restores the standard "Label: text" spacing.
+      const rest = first.slice(match[0].length).trimStart();
+      out.push(rest ? `${label}: ${rest}` : `${label}:`);
+    } else {
+      // A leading line with no prefix opened this Client turn; add one.
+      out.push(first ? `${label}: ${first}` : `${label}:`);
+    }
+    out.push(...turn.lines.slice(1));
+  }
+  return out.join("\n");
 }
 
 /** Words in a turn, for the pleasantry test. Empty text counts zero. */
@@ -2356,7 +2444,7 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
  * opposites:
  *
  * - Inbound (`callDirection` omitted or "inbound"): the ANI is the transfer
- *   partner's line (e.g. HomeLight `+14159851909`), NOT the seller, so it is
+ *   partner's line (e.g. HomeLight `+14155550107`), NOT the seller, so it is
  *   shown only as `transferFromE164` ("Transferred via"), never as the
  *   callback. The only trustworthy callback is the phone the AI captured via
  *   `capture_lead`.
@@ -2493,6 +2581,14 @@ export function composeIntakeLeadSms(input: {
   // HomeLight live transfers on record landed in the seller's voicemail, and
   // every one of them alerted under that header with an empty capture.
   const reachedMachine = input.voicemail?.detected === true;
+  // A mailbox greeting and a screener prompt are not the lead's words, so
+  // they render under their own label in the transcript below, and the
+  // digest (built from this same text) skips them: it quotes only what
+  // the lead said.
+  const labeledTranscript = relabelIntakeTranscriptForOwnerSms(
+    input.transcript,
+    reachedMachine
+  );
   const lines: string[] = [
     claim
       ? `${input.businessName}: ${claim.partnerName} claim call for ${claim.leadLabel}. Our AI answered ${claim.partnerName}'s claim call.`
@@ -2635,8 +2731,8 @@ export function composeIntakeLeadSms(input: {
   if (!claim && input.transferFromE164 && input.transferFromE164.trim()) {
     lines.push(`Transferred via: ${input.transferFromE164.trim()}`);
   }
-  if (input.transcript.trim()) {
-    lines.push("", "Transcript:", input.transcript.trim());
+  if (labeledTranscript.trim()) {
+    lines.push("", "Transcript:", labeledTranscript.trim());
   }
   const text = lines.join("\n");
   const headed = input.runVars !== undefined ? applyStandardLeadHeader(text, input.runVars) : text;
@@ -2661,7 +2757,7 @@ export function composeIntakeLeadSms(input: {
   let withDigest = withBriefingAddress;
   const digest = reachedMachine
     ? null
-    : buildWhatWasSaidDigest({ transcript: input.transcript });
+    : buildWhatWasSaidDigest({ transcript: labeledTranscript });
   if (digest) {
     const digestLines = withBriefingAddress.split("\n");
     const transcriptIdx = digestLines.findIndex((line) => line === "Transcript:");

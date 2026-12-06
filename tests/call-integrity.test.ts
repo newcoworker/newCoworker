@@ -3,6 +3,7 @@ import {
   AMOUNT_MATCH_TOLERANCE,
   DEFAULT_MIN_ASSISTANT_TURNS,
   MIN_REPORTABLE_AMOUNT,
+  acceptedPressDigits,
   amountIsSourced,
   amountsFromCallBrief,
   callerAmounts,
@@ -255,9 +256,9 @@ describe("detectCallIntegrity", () => {
       [
         t("caller", "hello"),
         t("assistant", "[Muted] Is that correct?user\nCorrect."),
-        t("assistant", "[Voicemail] Call us back at 480-269-7977.")
+        t("assistant", "[Voicemail] Call us back at 480-555-0112.")
       ],
-      { allowedNumbers: new Set(["6026951142"]) }
+      { allowedNumbers: new Set(["6025550122"]) }
     );
     expect(findings.map((f) => f.kind)).not.toContain("role_leak");
     expect(findings.map((f) => f.kind)).not.toContain("invented_contact_number");
@@ -290,17 +291,17 @@ describe("isUnheardAssistantTurn", () => {
 
 /**
  * The invented-number rule. Signature from real calls: on 2026-08-26 the AI
- * told a lead to "give us a call back at 480-269-7977" and on 2026-08-27
- * another to call 480-331-9100, numbers belonging to nobody on the account,
+ * told a lead to "give us a call back at 480-555-0112" and on 2026-08-27
+ * another to call 480-555-0113, numbers belonging to nobody on the account,
  * with the prompt rule against exactly this (PR #1612) verified deployed.
  * Detection replaced a fourth prompt attempt.
  */
 describe("spokenNumberForm", () => {
   it("normalises E.164, formatted, and bare forms to one spoken shape", () => {
-    expect(spokenNumberForm("+14802697977")).toBe("480-269-7977");
-    expect(spokenNumberForm("(480) 269-7977")).toBe("480-269-7977");
-    expect(spokenNumberForm("480.269.7977")).toBe("480-269-7977");
-    expect(spokenNumberForm("4802697977")).toBe("480-269-7977");
+    expect(spokenNumberForm("+14805550112")).toBe("480-555-0112");
+    expect(spokenNumberForm("(480) 555-0112")).toBe("480-555-0112");
+    expect(spokenNumberForm("480.555.0112")).toBe("480-555-0112");
+    expect(spokenNumberForm("4805550112")).toBe("480-555-0112");
   });
 
   it("returns null for values that are not North American numbers", () => {
@@ -314,15 +315,15 @@ describe("spokenNumberForm", () => {
 
 describe("extractSpokenNumbers", () => {
   it("finds numbers however speech transcribes them", () => {
-    expect(extractSpokenNumbers("call back at 480-269-7977.")).toEqual(["480-269-7977"]);
-    expect(extractSpokenNumbers("that's (602) 695 1142, any time")).toEqual(["602-695-1142"]);
-    expect(extractSpokenNumbers("dial +1 480.331.9100 today")).toEqual(["480-331-9100"]);
+    expect(extractSpokenNumbers("call back at 480-555-0112.")).toEqual(["480-555-0112"]);
+    expect(extractSpokenNumbers("that's (602) 555 0122, any time")).toEqual(["602-555-0122"]);
+    expect(extractSpokenNumbers("dial +1 480.555.0113 today")).toEqual(["480-555-0113"]);
   });
 
   it("returns every number, in order, and nothing from plain text", () => {
-    expect(extractSpokenNumbers("602-695-1142 or 480-269-7977")).toEqual([
-      "602-695-1142",
-      "480-269-7977"
+    expect(extractSpokenNumbers("602-555-0122 or 480-555-0112")).toEqual([
+      "602-555-0122",
+      "480-555-0112"
     ]);
     expect(extractSpokenNumbers("since 1989, about 500 thousand")).toEqual([]);
     expect(extractSpokenNumbers("")).toEqual([]);
@@ -333,14 +334,14 @@ describe("collectAllowedNumbers", () => {
   it("collects any phone/e164/did/number-named column from keyed rows", () => {
     const allowed = collectAllowedNumbers({
       phoneKeyedRows: [
-        { phone: "+16026951142", name: "Amy Laidlaw" },
-        { telnyx_sms_from_e164: "+16028053377", enabled: true },
+        { phone: "+16025550122", name: "Amy Laidlaw" },
+        { telnyx_sms_from_e164: "+16025550123", enabled: true },
         { FORWARD_TO_E164: "+14807202013" },
         null,
         undefined
       ]
     });
-    expect(allowed).toEqual(new Set(["602-695-1142", "602-805-3377", "480-720-2013"]));
+    expect(allowed).toEqual(new Set(["602-555-0122", "602-555-0123", "480-720-2013"]));
   });
 
   it("takes bare values and skips ones that do not normalise", () => {
@@ -351,7 +352,7 @@ describe("collectAllowedNumbers", () => {
   it("reads flow definitions as E.164 or separated 3-3-4, never bare digit runs", () => {
     const allowed = collectAllowedNumbers({
       flowDefinitions: [
-        { voicemailTemplate: "Give us a call back at 602-695-1142." },
+        { voicemailTemplate: "Give us a call back at 602-555-0122." },
         { notifyE164: "+14807039575" },
         // An epoch timestamp is ten digits; matching it would quietly widen
         // the allowlist until fabrications pass. Also covers a null
@@ -360,7 +361,7 @@ describe("collectAllowedNumbers", () => {
         null
       ]
     });
-    expect(allowed).toEqual(new Set(["602-695-1142", "480-703-9575"]));
+    expect(allowed).toEqual(new Set(["602-555-0122", "480-703-9575"]));
   });
 
   it("returns an empty set for no sources at all", () => {
@@ -369,17 +370,17 @@ describe("collectAllowedNumbers", () => {
 });
 
 describe("detectCallIntegrity invented_contact_number", () => {
-  const allowed = new Set(["602-695-1142", "320-293-1236"]);
+  const allowed = new Set(["602-555-0122", "320-293-1236"]);
 
   it("flags the incident's shape: a fabricated callback number in an ad-lib", () => {
     const findings = detectCallIntegrity(
       [t("caller", "may hang up or press one for more options."),
-       t("assistant", "If you're still interested, give us a call back at 480-269-7977.")],
+       t("assistant", "If you're still interested, give us a call back at 480-555-0112.")],
       { allowedNumbers: allowed }
     );
     const invented = findings.filter((f) => f.kind === "invented_contact_number");
     expect(invented).toHaveLength(1);
-    expect(invented[0]!.detail).toContain("480-269-7977");
+    expect(invented[0]!.detail).toContain("480-555-0112");
     expect(invented[0]!.detail).toContain("give us a call back");
   });
 
@@ -388,7 +389,7 @@ describe("detectCallIntegrity invented_contact_number", () => {
     // is simply part of the set: reading someone their own number back is
     // correct behavior, not fabrication.
     const findings = detectCallIntegrity(
-      [t("assistant", "Amy's number is 602-695-1142, and yours ends 320 293 1236, correct?")],
+      [t("assistant", "Amy's number is 602-555-0122, and yours ends 320 293 1236, correct?")],
       { allowedNumbers: allowed }
     );
     expect(findings).toEqual([]);
@@ -405,23 +406,23 @@ describe("detectCallIntegrity invented_contact_number", () => {
   it("reports each distinct number once, however often it is repeated", () => {
     const findings = detectCallIntegrity(
       [
-        t("assistant", "Call 480-269-7977. Again, that's 480-269-7977."),
-        t("assistant", "Or try 480-331-9100.")
+        t("assistant", "Call 480-555-0112. Again, that's 480-555-0112."),
+        t("assistant", "Or try 480-555-0113.")
       ],
       { allowedNumbers: allowed }
     );
-    expect(findings.map((f) => f.detail.slice(6, 18))).toEqual(["480-269-7977", "480-331-9100"]);
+    expect(findings.map((f) => f.detail.slice(6, 18))).toEqual(["480-555-0112", "480-555-0113"]);
   });
 
   it("does not run at all without an allowlist", () => {
     // An allowlist a caller failed to build must fail toward silence: with no
     // set supplied, a spoken number is not evidence of anything.
-    expect(detectCallIntegrity([t("assistant", "call me at 480-269-7977")])).toEqual([]);
+    expect(detectCallIntegrity([t("assistant", "call me at 480-555-0112")])).toEqual([]);
   });
 
   it("clips the quoted turn so one long ramble cannot flood the alert", () => {
     const findings = detectCallIntegrity(
-      [t("assistant", `call 480-269-7977 ${"x".repeat(500)}`)],
+      [t("assistant", `call 480-555-0112 ${"x".repeat(500)}`)],
       { allowedNumbers: allowed }
     );
     expect(findings[0]!.detail.length).toBeLessThan(220);
@@ -431,10 +432,10 @@ describe("detectCallIntegrity invented_contact_number", () => {
     // The sweep matches this against the bridge's suppressed-number record;
     // parsing it back out of `detail` would couple the match to prose.
     const findings = detectCallIntegrity(
-      [t("assistant", "call us at (480) 400-0588 today")],
+      [t("assistant", "call us at (480) 555-0114 today")],
       { allowedNumbers: allowed }
     );
-    expect(findings[0]!.number).toBe("480-400-0588");
+    expect(findings[0]!.number).toBe("480-555-0114");
   });
 });
 
@@ -446,25 +447,25 @@ describe("partitionBlockedFindings", () => {
   });
 
   it("moves a suppressed number to blocked and leaves the rest as failures", () => {
-    const findings = [invented("480-400-0588"), invented("480-331-9100")];
-    const { failures, blocked } = partitionBlockedFindings(findings, ["480-400-0588"]);
-    expect(blocked.map((f) => f.number)).toEqual(["480-400-0588"]);
-    expect(failures.map((f) => f.number)).toEqual(["480-331-9100"]);
+    const findings = [invented("480-555-0114"), invented("480-555-0113")];
+    const { failures, blocked } = partitionBlockedFindings(findings, ["480-555-0114"]);
+    expect(blocked.map((f) => f.number)).toEqual(["480-555-0114"]);
+    expect(failures.map((f) => f.number)).toEqual(["480-555-0113"]);
   });
 
   it("normalizes the bridge's record defensively: any phone-ish shape matches", () => {
     const { blocked } = partitionBlockedFindings(
-      [invented("480-400-0588")],
-      ["+14804000588", "garbage", 42, null]
+      [invented("480-555-0114")],
+      ["+14805550114", "garbage", 42, null]
     );
     expect(blocked).toHaveLength(1);
   });
 
   it("treats a missing or malformed record as nothing blocked", () => {
-    const findings = [invented("480-400-0588")];
+    const findings = [invented("480-555-0114")];
     expect(partitionBlockedFindings(findings, null).failures).toHaveLength(1);
     expect(partitionBlockedFindings(findings, undefined).failures).toHaveLength(1);
-    expect(partitionBlockedFindings(findings, "480-400-0588").failures).toHaveLength(1);
+    expect(partitionBlockedFindings(findings, "480-555-0114").failures).toHaveLength(1);
     expect(partitionBlockedFindings(findings, {}).failures).toHaveLength(1);
   });
 
@@ -472,14 +473,14 @@ describe("partitionBlockedFindings", () => {
     // A role leak on a call that also had a suppression must still page: the
     // guard cut a number, never the leak.
     const leak = { kind: "role_leak" as const, detail: "user: yes" };
-    const { failures, blocked } = partitionBlockedFindings([leak], ["480-400-0588"]);
+    const { failures, blocked } = partitionBlockedFindings([leak], ["480-555-0114"]);
     expect(failures).toEqual([leak]);
     expect(blocked).toEqual([]);
   });
 
   it("a number finding without the structured field stays a failure", () => {
-    const bare = { kind: "invented_contact_number" as const, detail: "spoke 480-400-0588" };
-    const { failures, blocked } = partitionBlockedFindings([bare], ["480-400-0588"]);
+    const bare = { kind: "invented_contact_number" as const, detail: "spoke 480-555-0114" };
+    const { failures, blocked } = partitionBlockedFindings([bare], ["480-555-0114"]);
     expect(failures).toEqual([bare]);
     expect(blocked).toEqual([]);
   });
@@ -501,7 +502,7 @@ describe("formatCallIntegrityAlert", () => {
   const call = {
     transcriptId: "28f9c228",
     business: "Amy Laidlaw Real Estate",
-    caller: "+14159851909",
+    caller: "+14155550107",
     startedAt: "2026-08-14T17:26:54Z"
   };
 
@@ -600,7 +601,7 @@ describe("callIntegrityAlertSubject", () => {
   const call = {
     transcriptId: "28f9c228",
     business: "Amy Laidlaw Real Estate",
-    caller: "+14159851909",
+    caller: "+14155550107",
     startedAt: "2026-08-14T17:26:54Z"
   };
 
@@ -692,6 +693,94 @@ describe("detectCallIntegrity: the partner never let us in", () => {
     expect(findings.map((f) => f.kind)).not.toContain("gate_never_cleared");
   });
 
+  /**
+   * c9fa14f7 (HomeLight claim, Amy Laidlaw, 2026-12-01 16:33 MST): the last
+   * caller turn is one string, "Press one to agree Connecting you now. Say
+   * hi at the beep." With no period between "agree" and "Connecting",
+   * isAcceptPrompt is true and the rule fired, even though the AI had
+   * pressed 1 and the partner was already connecting us. The press records
+   * are what separate this from the lost referral below.
+   */
+  it("stays quiet when the AI pressed the requested key and the partner connected us in the same turn", () => {
+    const findings = detectCallIntegrity(
+      [
+        t("caller", ACCEPT_FEE),
+        t("caller", "Press one to agree Connecting you now. Say hi at the beep.")
+      ],
+      { acceptedPresses: ["1"] }
+    );
+    expect(findings.map((f) => f.kind)).not.toContain("gate_never_cleared");
+  });
+
+  it("still flags when no press was recorded, even on the accept prompt", () => {
+    const findings = detectCallIntegrity([t("caller", ACCEPT_FEE)], { acceptedPresses: [] });
+    expect(findings.find((f) => f.kind === "gate_never_cleared")).toBeDefined();
+  });
+
+  it("still flags when the recorded press hit a different key than the prompt asked for", () => {
+    const findings = detectCallIntegrity(
+      [
+        t("caller", ACCEPT_FEE),
+        t("caller", "Press one to agree Connecting you now. Say hi at the beep.")
+      ],
+      { acceptedPresses: ["2"] }
+    );
+    expect(findings.find((f) => f.kind === "gate_never_cleared")).toBeDefined();
+  });
+
+  it("still flags when the press landed but the partner never said a connecting line", () => {
+    // A provider OK on the press is not proof the partner accepted: on the
+    // 3578b1a7 shape the last turn is only the accept prompt, so the press
+    // alone must not clear the flag. Uses the digit form of the prompt so
+    // the spoken-key mapping is covered both ways.
+    const findings = detectCallIntegrity(
+      [
+        t(
+          "caller",
+          "Press 1 to agree to our referral fee specified in the referral agreement " +
+            "and to be connected to the client on a recorded line."
+        )
+      ],
+      { acceptedPresses: ["1"] }
+    );
+    expect(findings.find((f) => f.kind === "gate_never_cleared")).toBeDefined();
+  });
+
+  /**
+   * The connecting line has to come AFTER the accept prompt in the same
+   * last turn. Here the connecting line comes first and the accept prompt
+   * is still the last thing the partner said, so the gate was never
+   * cleared: the press hit the key, but the partner never connected us
+   * after asking.
+   */
+  it("still flags when the connecting line comes before the accept prompt in the same turn", () => {
+    const findings = detectCallIntegrity(
+      [
+        t(
+          "caller",
+          "Connecting you now. Press one to agree to our referral fee and to be " +
+            "connected to the client on a recorded line."
+        )
+      ],
+      { acceptedPresses: ["1"] }
+    );
+    expect(findings.find((f) => f.kind === "gate_never_cleared")).toBeDefined();
+  });
+
+  it("still flags when the connecting line comes before a later accept prompt in the same turn", () => {
+    const findings = detectCallIntegrity(
+      [
+        t(
+          "caller",
+          "Connecting you now. Say hi at the beep. Press one to be connected to the " +
+            "client on a recorded line."
+        )
+      ],
+      { acceptedPresses: ["1"] }
+    );
+    expect(findings.find((f) => f.kind === "gate_never_cleared")).toBeDefined();
+  });
+
   it("stays quiet on a call with no caller side at all", () => {
     const findings = detectCallIntegrity([t("assistant", "Hello, anyone there?")]);
     expect(findings.map((f) => f.kind)).not.toContain("gate_never_cleared");
@@ -704,11 +793,42 @@ describe("detectCallIntegrity: the partner never let us in", () => {
         detail: "d",
         transcriptId: "3578b1a7",
         business: "Amy Laidlaw Real Estate",
-        caller: "+14159851909",
+        caller: "+14155550107",
         startedAt: "2026-07-30T17:03:28Z"
       }
     ]);
     expect(body).toContain("the referral was lost");
+  });
+});
+
+/**
+ * acceptedPressDigits: the DTMF press records for one call, from
+ * telemetry_events rows. Only successful presses count.
+ */
+describe("acceptedPressDigits", () => {
+  it("keeps successful presses and reads their digits, trimmed", () => {
+    expect(
+      acceptedPressDigits([
+        { event_type: "voice_bridge_ivr_gate_pressed", payload: { digits: "1" } },
+        { event_type: "voice_bridge_ivr_gate_repressed", payload: { digits: " 2 " } }
+      ])
+    ).toEqual(["1", "2"]);
+  });
+
+  it("ignores failed, listening, and malformed rows", () => {
+    expect(
+      acceptedPressDigits([
+        { event_type: "voice_bridge_ivr_gate_press_failed", payload: { digits: "1" } },
+        { event_type: "voice_bridge_ivr_gate_listening", payload: { digits: "1" } },
+        { event_type: "some_other_event", payload: { digits: "1" } },
+        { event_type: "voice_bridge_ivr_gate_pressed", payload: null },
+        { event_type: "voice_bridge_ivr_gate_pressed", payload: "1" },
+        { event_type: "voice_bridge_ivr_gate_pressed", payload: { digits: 1 } },
+        { event_type: "voice_bridge_ivr_gate_pressed", payload: { digits: "" } },
+        { event_type: "voice_bridge_ivr_gate_pressed", payload: { digits: "   " } },
+        { event_type: "voice_bridge_ivr_gate_pressed", payload: {} }
+      ])
+    ).toEqual([]);
   });
 });
 
@@ -848,7 +968,7 @@ describe("amountsFromCallBrief", () => {
         context_note: "Estimated value: $425,000",
         notify_e164: "+16025551212"
       },
-      voicemail: { script: "We listed around $410,000. Give us a call back at 602-695-1142. Thanks." },
+      voicemail: { script: "We listed around $410,000. Give us a call back at 602-555-0122. Thanks." },
       reach_targets: { pre_sms_body: "Property worth $999,000" }
     });
     expect(amounts.has(375_000)).toBe(true);

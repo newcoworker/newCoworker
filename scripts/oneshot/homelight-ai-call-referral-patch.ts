@@ -41,7 +41,7 @@
  * Required env: NEXT_PUBLIC_SUPABASE_URL (or SUPABASE_URL), SUPABASE_SERVICE_ROLE_KEY.
  * Business id: --business-id <uuid> or AIFLOW_SEED_BUSINESS_ID (defaults to Amy's).
  * Optional: AIFLOW_HOMELIGHT_FLOW_NAME (default "HomeLight Referral")
- *           HOMELIGHT_VOICE_FROM       (default "+14159851909")
+ *           HOMELIGHT_VOICE_FROM       (default "+14155550107")
  *           AIFLOW_HOMELIGHT_CLAIM_BUTTON_TEXT (default "Call me to claim referral")
  *
  * Exit codes: 0 patched/no-op/dry-run · 1 Supabase error · 2 bad env/arg, flow
@@ -224,7 +224,7 @@ async function main(): Promise<void> {
   const businessId =
     args.businessId ?? process.env.AIFLOW_SEED_BUSINESS_ID ?? DEFAULT_BUSINESS_ID;
   const flowName = process.env.AIFLOW_HOMELIGHT_FLOW_NAME ?? "HomeLight Referral";
-  const fromE164 = process.env.HOMELIGHT_VOICE_FROM ?? "+14159851909";
+  const fromE164 = process.env.HOMELIGHT_VOICE_FROM ?? "+14155550107";
   const buttonText =
     process.env.AIFLOW_HOMELIGHT_CLAIM_BUTTON_TEXT ?? "Call me to claim referral";
 

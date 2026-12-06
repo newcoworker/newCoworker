@@ -93,13 +93,13 @@ describe("star row lockstep copies", () => {
 });
 
 describe("framed warm-transfer notices (what Amy actually receives)", () => {
-  const caller = "Homelight Live Transfer +14159851909";
+  const caller = "Homelight Live Transfer +14155550107";
   const recipient = "Dave Lane +16025245719";
 
   it("frames the owner copy that lands as her own phone starts ringing", () => {
     expect(starBlock(buildOwnerMessage("failed", recipient, caller))).toBe(
       `${STAR_ROW}\n` +
-        "Dave Lane +16025245719 missed a warm transfer for Homelight Live Transfer +14159851909.\n" +
+        "Dave Lane +16025245719 missed a warm transfer for Homelight Live Transfer +14155550107.\n" +
         STAR_ROW
     );
   });

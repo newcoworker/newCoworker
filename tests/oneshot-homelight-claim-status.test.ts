@@ -102,7 +102,7 @@ function flowFixture(over: Record<string, string> = {}): Record<string, unknown>
       {
         id: WAIT_STEP_ID,
         type: "wait_for_call",
-        fromE164: "+14159851909",
+        fromE164: "+14155550107",
         withinMinutes: 30,
         timeoutMinutes: 45,
         awaitStartMinutes: 3,
@@ -129,7 +129,7 @@ function flowFixture(over: Record<string, string> = {}): Record<string, unknown>
               {
                 id: "qt_email",
                 type: "send_email",
-                to: "owner@example.com",
+                to: "redacted16@example.com",
                 subject: "{{vars.lead_name}} QT HL CC DAVE",
                 body: over.qtEmail ?? LIVE_QT_EMAIL
               }
@@ -176,7 +176,7 @@ describe("homelight-claim-status-honesty: the wait", () => {
     const step = stepById(def, WAIT_STEP_ID);
     expect(step.timeoutMinutes).toBe(45);
     expect(step.withinMinutes).toBe(30);
-    expect(step.fromE164).toBe("+14159851909");
+    expect(step.fromE164).toBe("+14155550107");
   });
 
   it("refuses a wait longer than the ceiling", () => {

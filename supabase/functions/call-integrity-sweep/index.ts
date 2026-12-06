@@ -32,6 +32,7 @@ import { assertCronAuth } from "../_shared/cron_auth.ts";
 import { telemetryRecord } from "../_shared/telemetry.ts";
 import { systemLog } from "../_shared/system_log.ts";
 import {
+  acceptedPressDigits,
   callIntegrityAlertSubject,
   callerAmounts,
   amountsFromCallBrief,
@@ -43,7 +44,8 @@ import {
   spokenNumberForm,
   type CallIntegrityAlertItem,
   type CallIntegrityFinding,
-  type IntegrityTurn
+  type IntegrityTurn,
+  type TelemetryPressRow
 } from "../_shared/call_integrity.ts";
 import {
   resolveAdminAlertConfig,
@@ -315,10 +317,28 @@ serve(async (req: Request) => {
         .maybeSingle();
       briefContext = (sess as { context?: unknown } | null)?.context ?? null;
     }
+
+    // DTMF press records for the gate rule: the detector stays quiet when
+    // the AI pressed the requested key and the partner then connected us,
+    // even in one turn (call c9fa14f7). Only successful presses count; the
+    // shared extractor is the authority on which rows those are, so this
+    // and the audit script cannot drift. A failed query leaves the list
+    // empty, which is the pre-press behaviour (flag), never a silence.
+    let acceptedPresses: string[] = [];
+    if (call.call_control_id) {
+      const { data: pressRows } = await supabase
+        .from("telemetry_events")
+        .select("event_type, payload")
+        .eq("payload->>call_control_id", call.call_control_id)
+        .in("event_type", ["voice_bridge_ivr_gate_pressed", "voice_bridge_ivr_gate_repressed"]);
+      acceptedPresses = acceptedPressDigits((pressRows ?? []) as TelemetryPressRow[]);
+    }
+
     const allFindings: CallIntegrityFinding[] = detectCallIntegrity(turns, {
       ...(allowedNumbers ? { allowedNumbers } : {}),
       allowedAmounts: callerAmounts(turns),
-      briefedAmounts: amountsFromCallBrief(briefContext)
+      briefedAmounts: amountsFromCallBrief(briefContext),
+      acceptedPresses
     });
 
     // Bridge-blocked fabrications: the spoken-number guard cuts a fabricated

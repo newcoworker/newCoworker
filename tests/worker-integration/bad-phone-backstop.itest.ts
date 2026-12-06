@@ -24,8 +24,8 @@ import { startFakeApp, type FakeApp } from "./fake-app";
  * permanent-failure message and NO carrier call.
  */
 
-const BUSINESS_DID = "+16028053377";
-const OWNER_CELL = "+16026951142";
+const BUSINESS_DID = "+16025550123";
+const OWNER_CELL = "+16025550122";
 /** Structurally E.164, never dialable: +1 with 13 national digits. */
 const BAD_ROSTER_PHONE = "+16133439985030";
 

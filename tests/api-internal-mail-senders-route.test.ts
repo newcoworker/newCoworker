@@ -46,7 +46,7 @@ describe("api/internal/mail-senders route", () => {
     vi.mocked(verifyGatewayTokenForBusiness).mockResolvedValue(true);
     vi.mocked(listCoworkerMailSenders).mockResolvedValue([
       {
-        email: "brett@t3body.com",
+        email: "redacted05@example.com",
         provider: "google",
         providerConfigKey: "google-mail",
         connectionId: "cx-1"
@@ -55,8 +55,8 @@ describe("api/internal/mail-senders route", () => {
     const res = await POST(req({ businessId: BIZ }));
     expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body.data.addresses).toEqual(["brett@t3body.com"]);
-    expect(body.data.line).toContain("brett@t3body.com");
+    expect(body.data.addresses).toEqual(["redacted05@example.com"]);
+    expect(body.data.line).toContain("redacted05@example.com");
     expect(verifyGatewayTokenForBusiness).toHaveBeenCalledWith(expect.anything(), BIZ);
   });
 

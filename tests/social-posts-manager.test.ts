@@ -112,7 +112,18 @@ function installFetch(
 
 async function renderList(
   locale: "en" | "es" = "en",
-  props: Partial<{ timeZone: string; marketingAllowed: boolean; igConnected: boolean }> = {}
+  props: Partial<{
+    timeZone: string;
+    marketingAllowed: boolean;
+    igConnected: boolean;
+    connections: Array<{
+      id: string;
+      pageId: string;
+      pageName: string | null;
+      label: string | null;
+      instagramUsername: string | null;
+    }>;
+  }> = {}
 ) {
   if (root) await unmount(root);
   const messages = (locale === "en" ? en : es) as unknown as AbstractIntlMessages;
@@ -125,7 +136,8 @@ async function renderList(
         igConnected: props.igConnected ?? false,
         instagramUsername: null,
         marketingAllowed: props.marketingAllowed ?? true,
-        timeZone: props.timeZone ?? ZONE
+        timeZone: props.timeZone ?? ZONE,
+        connections: props.connections ?? []
       })
     )
   );
@@ -479,5 +491,102 @@ describe("marketing page timezone", () => {
     expect(page).toContain('.select("id, name, tier, timezone")');
     expect(page).toContain("timeZone={businessTimezone}");
     expect(page).toContain('rawTimezone.trim().length > 0 ? rawTimezone.trim() : "UTC"');
+  });
+});
+
+describe("SocialPostsManager Post to picker (PR 6)", () => {
+  const CONNECTIONS = [
+    {
+      id: "11111111-1111-4111-8111-111111111111",
+      pageId: "page-A",
+      pageName: "First Page",
+      label: null,
+      instagramUsername: "firstpage"
+    },
+    {
+      id: "22222222-2222-4222-8222-222222222222",
+      pageId: "page-B",
+      pageName: "Second Page",
+      label: "Downtown",
+      instagramUsername: "secondpage"
+    }
+  ];
+
+  function postToSelect(): HTMLSelectElement {
+    const select = document.getElementById("social-post-to");
+    if (!(select instanceof HTMLSelectElement)) throw new Error("Post to picker missing");
+    return select;
+  }
+
+  it("offers each Page and sends the picked connection with the post", async () => {
+    installFetch();
+    await renderList("en", { igConnected: true, connections: CONNECTIONS });
+    const select = postToSelect();
+    expect([...select.options].map((o) => o.textContent)).toEqual([
+      "First Page (@firstpage)",
+      "Downtown (@secondpage)"
+    ]);
+    // Default is the first live connection.
+    expect(select.value).toBe(CONNECTIONS[0]?.id);
+
+    const paste = [...document.querySelectorAll("button")].find((button) =>
+      button.textContent?.includes("paste an image link")
+    );
+    if (!paste) throw new Error("image link control missing");
+    await click(paste);
+    const url = document.querySelector('input[placeholder^="https://"]');
+    if (!(url instanceof HTMLInputElement)) throw new Error("image url input missing");
+    await setInputValue(url, "https://cdn.example/photo.jpg");
+    const publishNow = [...document.querySelectorAll("button")].find(
+      (candidate) => candidate.textContent?.trim() === "Publish now"
+    );
+    if (!publishNow) throw new Error("publish now missing");
+    await click(publishNow);
+
+    const postCall = fetchMock.mock.calls.find((call) => call[1]?.method === "POST");
+    expect(JSON.parse(String(postCall?.[1]?.body)).connectionId).toBe(CONNECTIONS[0]?.id);
+
+    // Pick the second Page: the next post goes there instead. A select
+    // needs its own setter: setInputValue uses the input-element setter,
+    // which happy-dom rejects on a select.
+    select.value = CONNECTIONS[1]?.id ?? "";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+
+    // The image-link input is still open from the first post; paste is a
+    // toggle, clicking it again would close it.
+    const url2 = document.querySelector('input[placeholder^="https://"]');
+    if (!(url2 instanceof HTMLInputElement)) throw new Error("image url input missing");
+    await setInputValue(url2, "https://cdn.example/photo2.jpg");
+    const publishAgain = [...document.querySelectorAll("button")].find(
+      (candidate) => candidate.textContent?.trim() === "Publish now"
+    );
+    if (!publishAgain) throw new Error("publish now missing");
+    await click(publishAgain);
+    const secondCall = fetchMock.mock.calls.filter((call) => call[1]?.method === "POST")[1];
+    expect(JSON.parse(String(secondCall?.[1]?.body)).connectionId).toBe(CONNECTIONS[1]?.id);
+  });
+
+  it("shows no picker when no Page can publish, and badges each row with its Page", async () => {
+    posts = [
+      item({
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        status: "scheduled",
+        caption: "Spring special",
+        meta_connection_id: "22222222-2222-4222-8222-222222222222"
+      }),
+      item({
+        id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        status: "draft",
+        caption: "Draft note"
+      })
+    ];
+    installFetch();
+    await renderList("en", { igConnected: true, connections: CONNECTIONS });
+    expect(row("Spring special").textContent).toContain("Downtown");
+    expect(row("Draft note").textContent).not.toContain("Downtown");
+
+    await renderList("en", { igConnected: true, connections: [] });
+    expect(document.getElementById("social-post-to")).toBeNull();
   });
 });

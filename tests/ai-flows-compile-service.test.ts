@@ -1059,7 +1059,7 @@ describe("mailbox bindings (fromConnectionId)", () => {
         business_id: BIZ,
         provider_config_key: "outlook",
         connection_id: "nango-dead",
-        metadata: { provider_account_email: "sam@kypads.com" },
+        metadata: { provider_account_email: "redacted17@example.com" },
         transport: "nango" as const,
         is_active: true,
         oauth_scope: null,
@@ -1106,7 +1106,7 @@ describe("mailbox bindings (fromConnectionId)", () => {
     expect(userText).not.toContain("old@example.com");
     // An ACTIVE nango-transport mailbox is dead and is not offered to the model.
     expect(userText).not.toContain("99999999-9999-4999-8999-999999999999");
-    expect(userText).not.toContain("sam@kypads.com");
+    expect(userText).not.toContain("redacted17@example.com");
   });
 
   it("compiles without mailboxes when the connections read fails (edit path shows the sentinel)", async () => {

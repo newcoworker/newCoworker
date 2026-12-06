@@ -6,7 +6,7 @@ import {
 } from "../supabase/functions/_shared/ai_flows/owner_fallback_ack";
 import { classifyStaleOfferReply } from "../supabase/functions/_shared/ai_flows/stale_offer";
 
-const OWNER = "+16026951142";
+const OWNER = "+16025550122";
 const DAVE = "+16025550101";
 const AT = Date.parse("2026-10-20T20:51:55Z");
 

@@ -612,14 +612,14 @@ These are mistakes already made on this account. Do not remake them.
   a phone. When adding any team-facing text that is NOT an offer, decide where
   a stray "1" should land before shipping it.
 
-- **There is no way to ask a flow "is this var blank".** `whenSchema` requires
-  a non-empty needle on `equals`/`contains`/`notEquals`, so an emptiness test
-  is unexpressible. The no-phone guards test `lead_phone contains "+"` instead:
-  every number these flows can act on is E.164. A malformed non-E.164 value
-  also trips the guard, which errs toward telling a human, the safe direction.
-  If you ever need a real emptiness test, note that `evaluateStepCondition`
-  already falls back to a presence check when none of the three is set; the
-  schema is what forbids that shape.
+- **Asking a flow "is this var blank" works now.** `whenSchema` carries
+  `blank: true`, and `evaluateStepCondition` treats it as missing,
+  non-scalar or whitespace-only (not the sentinel "none"). The Clever
+  accept gate (`amy-clever-accept-gate.ts`) uses it on `lead_name` and
+  `lead_address`. The no-phone guards still test `lead_phone contains "+"`
+  instead: every number these flows can act on is E.164. A malformed
+  non-E.164 value also trips the guard, which errs toward telling a human,
+  the safe direction.
 
 - **Inserting a step into a live flow is safe; renaming one is not.** A parked
   run stores `__resume_step_id`, not the flat index, and `resolveResumeIndex`
@@ -1099,6 +1099,31 @@ contact up with it; `from_matches` lines up from the other side instead, with
 `resolveRefIdentityValues` listing the key alongside the address.
 
 ## One-shots
+
+**`amy-clever-accept-gate.ts` (apply after merge):** gates the Clever Lead - Accept
+`qt_email` on the page actually giving us the lead: it sends only when
+`lead_name` is non-empty AND (`lead_address` is non-empty OR `price` is
+present). Dec 3 2026, Amy got "QT, Clever" reading "New Clever lead
+accepted: () Address: Price: none" because run a6462eac step 3
+browse_extract returned lead_name "", lead_address "", price "none" on the
+agents-beta.listwithclever.com invitation page and qt_email went out anyway.
+When details are missing she now gets a notify_owner alert saying the
+Clever lead details could not be read, carrying the invitation link, instead
+of the empty email. A single `when` cannot express the gate (one var, one
+operator), so the patch wraps qt_email in a `clever_details_gate` branch
+with a nested `clever_price_gate`, and the name-plus-price leaf is a CLONE
+of qt_email (id `qt_email_no_address`): any later patch to qt_email's
+to/subject/body must be applied to the clone too. The beta page itself is
+not fixed here: agents-beta.listwithclever.com appears nowhere in the
+codebase, the render login is generic (form shape, not host), and there is
+no host allowlist to add it to. Idempotent, dry-run by default,
+ledger-recorded. It does not enqueue a run and it does not text anyone.
+Merge does not apply it:
+
+```
+npx tsx scripts/oneshot/amy-clever-accept-gate.ts --business <uuid>
+npx tsx scripts/oneshot/amy-clever-accept-gate.ts --business <uuid> --apply
+```
 
 **`amy-lead-alert-type-address.ts` (apply after merge):** adds a lead-type
 line and a full-address line to the $1M+ `ownerDirectTemplate` and to every

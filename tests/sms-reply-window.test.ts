@@ -228,7 +228,7 @@ describe("loadRecentOutboundReplies", () => {
         ]
       }
     ]);
-    const replies = await loadRecentOutboundReplies(db, "biz", "+16789009901", "job-now", NOW);
+    const replies = await loadRecentOutboundReplies(db, "biz", "+16785550127", "job-now", NOW);
     expect(replies).toEqual([PRICING, SIGNUP_A]);
     expect(calls.find((c) => c.name === "gte")?.args).toEqual([
       "updated_at",

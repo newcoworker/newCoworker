@@ -78,7 +78,7 @@ describe("unsourced industry", () => {
     const step: FlowStep = {
       id: "s",
       type: "send_sms",
-      to: "+16028053377",
+      to: "+16025550123",
       body: "I help {{vars.lead_industry}} owners."
     };
     const planned = planStep(step, {

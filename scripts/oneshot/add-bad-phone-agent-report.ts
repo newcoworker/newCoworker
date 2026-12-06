@@ -64,9 +64,9 @@ function parseArgs(argv: readonly string[]): Args {
 
 const DEFAULT_BUSINESS_ID = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 
-/** Amy's connected amy@amylaidlaw.com mailbox (already used by these flows). */
+/** Amy's connected redacted01@example.com mailbox (already used by these flows). */
 export const AMY_CONNECTION_ID = "9ddd5344-14f2-46df-a89d-dddc2d50e944";
-export const AMY_EMAIL = "amy@amylaidlaw.com";
+export const AMY_EMAIL = "redacted01@example.com";
 
 type Step = Record<string, unknown> & { id?: string; type?: string };
 export type Definition = { steps?: Step[] } & Record<string, unknown>;
@@ -225,7 +225,7 @@ export const FLOW_CONFIGS: FlowConfig[] = [
           "make sure you are happy with your bottom line. I have your bottom line 1st in mind!\n\n" +
           "Reply with your best phone number and we'll set up your free appraisal & next steps " +
           "to get your home listed & sold.\n\n" +
-          "Amy Laidlaw\nAmy@amylaidlaw.com\nHomeSmart\n602-695-1142"
+          "Amy Laidlaw\nredacted15@example.com\nHomeSmart\n602-555-0122"
       }
     ]
   },
@@ -275,7 +275,7 @@ export function buildBadPhoneSteps(cfg: FlowConfig): Step[] {
     `Lead info:\n${cfg.leadInfoLines}\n` +
     `Lead source: ${cfg.sourceLabel}\n\n`;
   // Bounce check: the lead follow-up sends through Amy's connected mailbox
-  // (that's what makes it come from amy@amylaidlaw.com), so Resend never
+  // (that's what makes it come from redacted01@example.com), so Resend never
   // sees it, but a hard bounce puts a delivery-failure notice (Outlook:
   // "Undeliverable" from postmaster/Microsoft Outlook; Gmail:
   // mailer-daemon) back in HER inbox within minutes. After a 20-minute

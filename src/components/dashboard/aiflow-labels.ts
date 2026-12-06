@@ -13,11 +13,10 @@ import {
   type AiFlowDefinition,
   type BROWSE_ACTION_KINDS,
   type FLOW_STEP_TYPES,
-  type TRIGGER_CONDITION_TYPES
+  type TriggerCondition
 } from "@/lib/ai-flows/schema";
 
 type StepType = (typeof FLOW_STEP_TYPES)[number];
-type ConditionType = (typeof TRIGGER_CONDITION_TYPES)[number];
 type BrowseActionKind = (typeof BROWSE_ACTION_KINDS)[number];
 
 /** Friendly name for each step type, shown on buttons and step headers. */
@@ -215,11 +214,14 @@ export function friendlyFlowSummary(def: AiFlowDefinition): string {
 }
 
 /** Friendly name for each inbound trigger condition. */
-export const CONDITION_LABELS: Record<ConditionType, string> = {
+export const CONDITION_LABELS: Record<TriggerCondition["type"], string> = {
   contains: "Message contains text",
   regex: "Message matches a pattern (advanced)",
   has_url: "Message contains a link",
-  from_matches: "Comes from a specific sender"
+  from_matches: "Comes from a specific sender",
+  // Picker-only: the Page picker writes a field_equals, the generic
+  // condition dropdown never offers it (TRIGGER_CONDITION_TYPES).
+  field_equals: "Page is a specific Page"
 };
 
 /** Friendly name for each browse_action kind. */

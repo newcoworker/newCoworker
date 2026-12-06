@@ -24,10 +24,12 @@ import {
   getActiveMetaConnectionByPageId,
   getMetaConnection,
   getMetaConnectionById,
+  getMetaConnectionByInstagramId,
   getMetaConnectionByPageId,
   getMetaPageClaim,
   getPublicMetaConnection,
   getPublicMetaConnectionById,
+  insertPendingMetaConnection,
   listMetaConnections,
   listMetaConnectionsByMetaUserId,
   listPublicMetaConnections,
@@ -38,6 +40,8 @@ import {
   setMetaConnectionDatasetById,
   setMetaConnectionDmAutoReply,
   setMetaConnectionDmAutoReplyById,
+  setMetaConnectionLabel,
+  setMetaConnectionLabelById,
   toPublicMetaConnection,
   deleteMetaConnectionById,
   setMetaConnectionUserId,
@@ -382,6 +386,33 @@ describe("getActiveMetaConnectionByInstagramId", () => {
   });
 });
 
+describe("getMetaConnectionByInstagramId", () => {
+  it("returns the IG account's connection even when it needs reconnect", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({
+      data: { ...ACTIVE, needs_reauth: true },
+      error: null
+    });
+    const row = await getMetaConnectionByInstagramId("ig-9", makeDb(c));
+    expect(row?.pageToken).toBe("page-token");
+    expect(row?.needs_reauth).toBe(true);
+    expect(c.eq).toHaveBeenCalledTimes(1);
+    expect(c.eq).toHaveBeenCalledWith("instagram_account_id", "ig-9");
+  });
+
+  it("returns null when absent and throws on error", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: null, error: null });
+    expect(await getMetaConnectionByInstagramId("ig-9", makeDb(c))).toBeNull();
+
+    const c2 = chain();
+    c2.maybeSingle.mockResolvedValue({ data: null, error: { message: "ig down" } });
+    await expect(getMetaConnectionByInstagramId("ig-9", makeDb(c2))).rejects.toThrow(
+      /ig down/
+    );
+  });
+});
+
 describe("getMetaPageClaim", () => {
   it("returns whoever holds the page (active or paused), null when unclaimed", async () => {
     const c = chain();
@@ -544,6 +575,92 @@ describe("savePendingMetaConnection", () => {
       )
     ).rejects.toThrow(/no rows/);
     expect(c.insert).not.toHaveBeenCalled();
+  });
+});
+
+describe("insertPendingMetaConnection", () => {
+  it("inserts a fresh pending row and never touches an existing row", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({ data: PENDING, error: null });
+    const pub = await insertPendingMetaConnection(
+      {
+        businessId: BIZ,
+        userToken: " user-token ",
+        accountName: "Brian Lane",
+        metaUserId: "fb-user-1"
+      },
+      makeDb(c)
+    );
+    expect(pub.status).toBe("pending");
+    expect(c.update).not.toHaveBeenCalled();
+    expect(c.select).toHaveBeenCalledWith(expect.stringContaining("id,business_id"));
+    const inserted = c.insert.mock.calls[0][0] as Record<string, unknown>;
+    expect(inserted.business_id).toBe(BIZ);
+    expect(inserted.status).toBe("pending");
+    expect(inserted.user_token_encrypted).toBe("enc(user-token)");
+    expect(inserted.account_name).toBe("Brian Lane");
+    expect(inserted.meta_user_id).toBe("fb-user-1");
+    expect(inserted.page_token_encrypted).toBeNull();
+    expect(inserted.is_active).toBe(true);
+    expect(inserted).not.toHaveProperty("page_id");
+    expect(inserted).not.toHaveProperty("dataset_id");
+  });
+
+  it("omits meta_user_id when none is provided", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({ data: PENDING, error: null });
+    await insertPendingMetaConnection(
+      { businessId: BIZ, userToken: "tok", accountName: null },
+      makeDb(c)
+    );
+    const inserted = c.insert.mock.calls[0][0] as Record<string, unknown>;
+    expect(inserted).not.toHaveProperty("meta_user_id");
+  });
+
+  it("falls back to the service client when no client is passed", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({ data: PENDING, error: null });
+    defaultClientSpy.mockReturnValueOnce(makeDb(c));
+    const pub = await insertPendingMetaConnection({
+      businessId: BIZ,
+      userToken: "tok",
+      accountName: null
+    });
+    expect(pub.status).toBe("pending");
+    expect(c.insert).toHaveBeenCalled();
+  });
+
+  it("turns a 23505 into the clear unfinished-add message", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({
+      data: null,
+      error: { code: "23505", message: "duplicate key value violates unique constraint" }
+    });
+    await expect(
+      insertPendingMetaConnection(
+        { businessId: BIZ, userToken: "tok", accountName: null },
+        makeDb(c)
+      )
+    ).rejects.toThrow(MetaConnectionValidationError);
+    await expect(
+      insertPendingMetaConnection(
+        { businessId: BIZ, userToken: "tok", accountName: null },
+        makeDb(c)
+      )
+    ).rejects.toThrow(
+      /Another Facebook add is still unfinished for this business\. Finish picking its Page first, then add another\./
+    );
+  });
+
+  it("surfaces other insert errors with the function name", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({ data: null, error: { message: "insert fail" } });
+    await expect(
+      insertPendingMetaConnection(
+        { businessId: BIZ, userToken: "tok", accountName: null },
+        makeDb(c)
+      )
+    ).rejects.toThrow(/insertPendingMetaConnection: insert fail/);
   });
 });
 
@@ -869,6 +986,7 @@ describe("default service client", () => {
     expect(await getActiveMetaConnectionByPageId("page-9")).toBeNull();
     expect(await getMetaConnectionByPageId("page-9")).toBeNull();
     expect(await getActiveMetaConnectionByInstagramId("ig-9")).toBeNull();
+    expect(await getMetaConnectionByInstagramId("ig-9")).toBeNull();
     expect(await getMetaPageClaim("page-9")).toBeNull();
     await savePendingMetaConnection({ businessId: BIZ, userToken: "t", accountName: null });
     await activateMetaConnection({
@@ -893,7 +1011,9 @@ describe("default service client", () => {
     await setMetaConnectionDmAutoReplyById("mc-1", false);
     await setMetaConnectionActiveById("mc-1", true);
     await setMetaTokenInvalidById("mc-1", false);
-    expect(defaultClientSpy).toHaveBeenCalledTimes(24);
+    await setMetaConnectionLabel(BIZ, null);
+    await setMetaConnectionLabelById("mc-1", null);
+    expect(defaultClientSpy).toHaveBeenCalledTimes(27);
   });
 });
 

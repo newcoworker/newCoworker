@@ -16,6 +16,7 @@
 import { isThinkingLevelRejection } from "@/lib/gemini-generate-content";
 import {
   compareGeminiVersions,
+  isNamedGemini4Model,
   isUnstableGeminiId,
   parseGeminiModelId,
   type GeminiModelPin,
@@ -374,6 +375,10 @@ export function tablePriceFor(
  * the candidate. Google has shipped flagship Flash successors at the
  * previous post-intro rate (3.6 -> 3.7). Promo intro rates are never stored
  * on the pin, so inheriting that row cannot undercount the fuse.
+ *
+ * Named Gemini 4 models never inherit: they are priced on their own tier,
+ * so an inherited 3.8-flash rate would let the eval adopt on a guessed
+ * price. With no exact table or docs price their verdict is wait.
  */
 export function predecessorPriceFor(
   candidateId: string,
@@ -382,6 +387,7 @@ export function predecessorPriceFor(
 ): GeminiPrice | null {
   const candidate = parseGeminiModelId(candidateId);
   if (!candidate) return null;
+  if (isNamedGemini4Model(candidate.id)) return null;
   let best: { version: [number, number]; price: GeminiPrice } | null = null;
   for (const pin of pins) {
     if (pin.family === "live") continue;

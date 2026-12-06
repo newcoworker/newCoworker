@@ -38,7 +38,7 @@ function routeStep(id: string, extra: Step = {}): Step {
     offerTemplate: "New lead: {{vars.lead_name}} ({{vars.lead_phone}})",
     ownerFallbackTemplate: "Nobody claimed {{vars.lead_name}}. It's back to you.",
     responseMinutes: 10,
-    claimedNotifyEmail: "amy@amylaidlaw.com",
+    claimedNotifyEmail: "redacted01@example.com",
     ownerDirectWhen: { var: "price_band", equals: "over_1m" },
     ownerDirectTemplate: "HIGH-VALUE {{vars.lead_name}}",
     ...extra

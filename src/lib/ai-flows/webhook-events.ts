@@ -206,7 +206,21 @@ export async function processWebhookFlowEvent(
         console.error("webhook from_matches ref resolution", e);
         refValues = undefined;
       }
-      if (evaluateTriggerConditions(conditions, scope.windowText, scope.from, refValues)) {
+      // field_equals pins test the structured payload's own top-level
+      // page_id / instagram_account_id key, never the flattened text: a
+      // comment or lead body can itself contain a newline plus a fake
+      // `page_id: <other>` line.
+      if (
+        evaluateTriggerConditions(
+          conditions,
+          scope.windowText,
+          scope.from,
+          refValues,
+          undefined,
+          undefined,
+          event.data
+        )
+      ) {
         anyMatched = true;
         break;
       }

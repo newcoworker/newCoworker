@@ -59,7 +59,7 @@ describe("availability guard own-booking pass", () => {
         customerText: ASK,
         now: NOW,
         timezone: "America/New_York",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: findSlots as never,
@@ -72,7 +72,7 @@ describe("availability guard own-booking pass", () => {
     expect(result).toEqual({ reply: CONFIRM, rewritten: false, reason: "existing_booking" });
     expect(findSlots).not.toHaveBeenCalled();
     expect(findUpcomingBookings).toHaveBeenCalledWith(BIZ, {
-      phones: ["+17788919520"],
+      phones: ["+17785550129"],
       email: null
     });
     expect(alerts).toEqual([]);
@@ -106,7 +106,7 @@ describe("availability guard own-booking pass", () => {
         customerText: ASK,
         now: NOW,
         timezone: "America/New_York",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: vi.fn(closedSlots()) as never,
@@ -123,7 +123,7 @@ describe("availability guard own-booking pass", () => {
         customerText: ASK,
         now: NOW,
         timezone: "America/New_York",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: vi.fn(closedSlots()) as never,
@@ -205,7 +205,7 @@ describe("availability guard booking lookup failure", () => {
         customerText: ASK,
         now: NOW,
         timezone: "America/New_York",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: vi.fn(openSlots()) as never,
@@ -227,7 +227,7 @@ describe("availability guard booking lookup failure", () => {
         customerText: ASK,
         now: NOW,
         timezone: "America/New_York",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: vi.fn(closedSlots()) as never,
@@ -252,7 +252,7 @@ describe("availability guard booking lookup failure", () => {
         customerText: ASK,
         now: NOW,
         timezone: "America/New_York",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: vi.fn(openSlots()) as never,
@@ -1045,7 +1045,7 @@ describe("availability guard existing-booking claim without a clock (Tony Buzins
         customerText: TONY_HISTORY,
         now: TONY_NOW,
         timezone: "America/Chicago",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: findSlots as never,
@@ -1066,7 +1066,7 @@ describe("availability guard existing-booking claim without a clock (Tony Buzins
         customerText: "Can we meet Tuesday at 11:30 AM EST?",
         now: TONY_NOW,
         timezone: "America/Chicago",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: findSlots as never,
@@ -1091,7 +1091,7 @@ describe("availability guard existing-booking claim without a clock (Tony Buzins
         customerText: "Can we meet Tuesday at 10:30 AM CST?",
         now: TONY_NOW,
         timezone: "America/Chicago",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: findSlots as never,
@@ -1113,7 +1113,7 @@ describe("availability guard existing-booking claim without a clock (Tony Buzins
         customerText: TONY_HISTORY,
         now: TONY_NOW,
         timezone: "America/Chicago",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: findSlots as never,
@@ -1135,7 +1135,7 @@ describe("availability guard existing-booking claim without a clock (Tony Buzins
         customerText: TONY_HISTORY,
         now: TONY_NOW,
         timezone: "America/Chicago",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: findSlots as never,
@@ -1155,7 +1155,7 @@ describe("availability guard existing-booking claim without a clock (Tony Buzins
         customerText: TONY_HISTORY,
         now: TONY_NOW,
         timezone: "America/Chicago",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: vi.fn(closedSlots()) as never,
@@ -1182,7 +1182,7 @@ describe("availability guard existing-booking claim without a clock (Tony Buzins
         customerText: "Can we meet Tuesday at 10:30 AM CST?",
         now: TONY_NOW,
         timezone: "America/Chicago",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: findSlots as never,
@@ -1209,7 +1209,7 @@ describe("availability guard existing-booking claim without a clock (Tony Buzins
         customerText: "around 5pm PST",
         now: TONY_NOW,
         timezone: "America/Chicago",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: findSlots as never,
@@ -1231,7 +1231,7 @@ describe("availability guard existing-booking claim without a clock (Tony Buzins
         customerText: ASK,
         now: NOW,
         timezone: "Bogus/Zone",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: findSlots as never,
@@ -1253,7 +1253,7 @@ describe("availability guard existing-booking claim without a clock (Tony Buzins
         customerText: "i already made an appointment for 10:30 AM CST",
         now: TONY_NOW,
         timezone: "America/Chicago",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: findSlots as never,
@@ -1285,7 +1285,7 @@ describe("availability guard existing-booking claim without a clock (Tony Buzins
         customerText: "I already have your number",
         now: TONY_NOW,
         timezone: "America/Chicago",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: findSlots as never,
@@ -1330,13 +1330,13 @@ describe("availability guard existing-booking claim without a clock (Tony Buzins
         customerText: TONY_HISTORY,
         now: TONY_NOW,
         timezone: "America/Chicago",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       { findSlots: findSlots as never, notifyTeam: async () => {} }
     );
     expect(result).toEqual({ reply: TONY_REPLY, rewritten: false, reason: "existing_booking" });
     expect(findUpcomingMock).toHaveBeenCalledWith(BIZ, {
-      phones: ["+17788919520"],
+      phones: ["+17785550129"],
       email: null
     });
     expect(findSlots).not.toHaveBeenCalled();
@@ -1598,7 +1598,7 @@ describe("availability guard booking-link nudge (Duane Bull, Dougie Mckay)", () 
         customerText: ASK,
         now: NOW,
         timezone: "America/New_York",
-        customerPhone: "+17788919520"
+        customerPhone: "+17785550129"
       },
       {
         findSlots: findSlots as never,

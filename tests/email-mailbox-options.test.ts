@@ -115,14 +115,14 @@ describe("listSendFromOptions", () => {
       conn({
         id: "dead",
         provider_config_key: "outlook",
-        metadata: { provider_account_email: "sam@kypads.com" },
+        metadata: { provider_account_email: "redacted17@example.com" },
         transport: "nango"
       }),
       conn({ id: "live", provider_config_key: "gmail", metadata: { email: "live@gmail.com" } })
     ]);
     const options = await listSendFromOptions(BIZ);
     expect(options.map((o) => o.id)).toEqual(["", "live"]);
-    expect(options.some((o) => o.email === "sam@kypads.com")).toBe(false);
+    expect(options.some((o) => o.email === "redacted17@example.com")).toBe(false);
   });
 
   it("derives the coworker address from the business id when no mailbox is reserved", async () => {
