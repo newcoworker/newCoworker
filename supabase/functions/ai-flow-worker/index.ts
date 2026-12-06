@@ -397,8 +397,17 @@ import {
 } from "../_shared/follow_up_cadence.ts";
 import {
   DO_NOT_CONTACT_SKIP_REASON,
-  isContactDoNotContact
+  applyDoNotContact,
+  clipQuote,
+  insertDashboardNotice,
+  insertInboundIntentNotice,
+  isContactDoNotContact,
+  resolveInboundIntent
 } from "../_shared/do_not_contact.ts";
+import {
+  fastPathInboundIntent,
+  needsReviewOwnerAlert
+} from "../_shared/inbound_intent.ts";
 import {
   isContactPhoneUnreachable,
   PHONE_UNREACHABLE_SKIP_REASON
@@ -9726,6 +9735,159 @@ async function classifyChoiceAfterRetiredBoxGate(
 }
 
 /**
+ * Platform intent for a flow classify step (NCPO brief, Brian Dec 4 audit
+ * pt1418u): the flow's own choice is untouched, but the shared inbound
+ * intent is exposed as the __intent var so flows can branch on it, and
+ * when the platform intent is opt_out the platform opt out is written
+ * even when the flow only tags the lead "passed" (Hannah Fagerstrom:
+ * "Stop. " classified not_interested, never opted out). Read-only signal
+ * plus the opt-out write; never fails the classify step. Returns the
+ * __intent value for the step result.
+ */
+async function recordFlowPlatformIntent(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  text: string
+): Promise<string> {
+  const trimmed = text.trim();
+  if (!trimmed) return "other";
+  // SMS only: an email body saying "stop emailing me" is not an SMS
+  // opt out. A missing channel is treated as SMS for older runs that
+  // never stamped one; email and voice triggers set their own channel.
+  const channel = typeof scope.trigger.channel === "string" ? scope.trigger.channel : "";
+  if (channel !== "sms" && channel !== "") return "other";
+  try {
+    // Deterministic fast path first: a bare stop needs no model call.
+    if (fastPathInboundIntent(trimmed)?.intent === "opt_out") {
+      await writeFlowPlatformOptOut(supabase, run, scope, trimmed);
+      return "opt_out";
+    }
+    const base = (
+      Deno.env.get("AIFLOW_PLATFORM_URL") ??
+      Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+      ""
+    )
+      .trim()
+      .replace(/\/$/, "");
+    const resolved = await resolveInboundIntent({
+      platformBaseUrl: base,
+      bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
+      businessId: run.business_id,
+      text: trimmed,
+      sourceId: run.id
+    });
+    if (!resolved) return "other";
+    if (resolved.intent === "opt_out") {
+      await writeFlowPlatformOptOut(supabase, run, scope, trimmed);
+      return "opt_out";
+    }
+    if (resolved.intent === "needs_review") {
+      await insertFlowIntentNotice(supabase, run, scope, trimmed);
+      return "other";
+    }
+    return resolved.intent;
+  } catch (err) {
+    console.error("flow platform intent failed", err);
+    return "other";
+  }
+}
+
+/** The sender's phone for the platform opt-out write, or "" when unknown. */
+function flowTriggerPhone(scope: Scope): string {
+  return typeof scope.trigger.from === "string" ? scope.trigger.from.trim() : "";
+}
+
+/**
+ * Write the platform opt out for a flow-classified opt_out text: the
+ * carrier opt-out row plus the do-not-contact flag and its sweeps. Only
+ * for a phone sender; anything else has no number to opt out.
+ */
+async function writeFlowPlatformOptOut(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  text: string
+): Promise<void> {
+  const from = flowTriggerPhone(scope);
+  if (!from.startsWith("+")) return;
+  try {
+    const { error: optErr } = await supabase.rpc("sms_set_opt_out", {
+      p_business_id: run.business_id,
+      p_sender_e164: from,
+      p_kind: "stop"
+    });
+    if (optErr) {
+      console.error("flow platform intent opt-out rpc", optErr.message);
+      return;
+    }
+    const applied = await applyDoNotContact(supabase, {
+      businessId: run.business_id,
+      phoneE164: from,
+      source: "sms",
+      sourceId: run.id,
+      quote: text,
+      reason: "asked not to be contacted"
+    });
+    if (!applied.ok) {
+      console.error("flow platform intent dnc apply failed");
+      return;
+    }
+    // A flow-classified opt-out used to silence the contact with no owner
+    // alert and no dashboard row, unlike the review and webhook stop
+    // paths. Write the same dashboard notice the webhook stop path
+    // writes, only when the flag was newly applied (a repeat opt-out
+    // does not re-notify). The cross-channel SMS/email leg lives in the
+    // Next.js review route and is not reachable from this worker.
+    if (!applied.already) {
+      const who = applied.displayName?.trim() || from;
+      await insertDashboardNotice(supabase, {
+        businessId: run.business_id,
+        phoneE164: from,
+        contactName: applied.displayName,
+        quote: clipQuote(text),
+        summary: `${who} asked not to be contacted (${clipQuote(text)})`,
+        stoppedFlowNames: applied.stoppedFlowNames,
+        source: "sms"
+      });
+    }
+  } catch (err) {
+    console.error("flow platform intent opt-out failed", err);
+  }
+}
+
+/** Dashboard row when the platform intent could not be settled. */
+async function insertFlowIntentNotice(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  text: string
+): Promise<void> {
+  const from = flowTriggerPhone(scope);
+  if (!from.startsWith("+")) return;
+  try {
+    await insertInboundIntentNotice({
+      client: supabase,
+      businessId: run.business_id,
+      phoneE164: from,
+      contactName: null,
+      quote: text,
+      summary: needsReviewOwnerAlert({ name: from, quote: text }),
+      intent: "needs_review",
+      sourceId: run.id
+    });
+  } catch (err) {
+    console.error("flow platform intent notice failed", err);
+  }
+}
+
+/** The classify subject: the step's own text, else the newest inbound text. */
+function flowClassifySubjectText(scope: Scope, actionText: unknown): string {
+  if (typeof actionText === "string" && actionText.trim()) return actionText;
+  return typeof scope.trigger.newestText === "string" ? scope.trigger.newestText : "";
+}
+
+/**
  * classify step: decide which of the author's categories the message means,
  * writing the winner into vars[saveAs] so a branch can fork on it. Sentinel
  * inputs were pre-resolved by the planner (no model call); a missing API key
@@ -9741,11 +9903,19 @@ async function classifyStep(
   if (action.resolved !== undefined) {
     const gated = await classifyChoiceAfterRetiredBoxGate(supabase, scope, action, action.resolved);
     scope.vars[action.saveAs] = gated;
+    const platformIntent = await recordFlowPlatformIntent(
+      supabase,
+      run,
+      scope,
+      flowClassifySubjectText(scope, action.text)
+    );
+    scope.vars["__intent"] = platformIntent;
     return {
       kind: "ok",
       result: {
         [action.saveAs]: gated,
         pre_resolved: true,
+        __intent: platformIntent,
         ...(gated !== action.resolved ? { retired_box_gate: true } : {})
       }
     };
@@ -9788,7 +9958,14 @@ async function classifyStep(
   const parsed = text === null ? CLASSIFY_UNCLEAR : parseClassifyChoice(text, action.categories);
   const choice = choiceAfterOutreachReplyGuard(parsed, action.categories, action.text);
   scope.vars[action.saveAs] = choice;
-  return { kind: "ok", result: { [action.saveAs]: choice } };
+  const platformIntent = await recordFlowPlatformIntent(
+    supabase,
+    run,
+    scope,
+    flowClassifySubjectText(scope, action.text)
+  );
+  scope.vars["__intent"] = platformIntent;
+  return { kind: "ok", result: { [action.saveAs]: choice, __intent: platformIntent } };
 }
 
 /** Max bytes for a generate_image edit source (matches the coworker tools). */

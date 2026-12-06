@@ -87,6 +87,25 @@ export async function insertMetaLeadgenReceipt(
 }
 
 /**
+ * One receipt by leadgen_id, or null when no webhook receipt exists for
+ * it. Throws on a database error. The CAPI drain uses this to find the
+ * Page a lead came from (PR 6 per-Page dataset).
+ */
+export async function getMetaLeadgenInboxRowByLeadgenId(
+  leadgenId: string,
+  client?: SupabaseClient
+): Promise<MetaLeadgenInboxRow | null> {
+  const db = await resolveDb(client);
+  const { data, error } = await db
+    .from("meta_leadgen_inbox")
+    .select(COLUMNS)
+    .eq("leadgen_id", leadgenId)
+    .maybeSingle();
+  if (error) throw new Error(`getMetaLeadgenInboxRowByLeadgenId: ${error.message}`);
+  return (data as unknown as MetaLeadgenInboxRow | null) ?? null;
+}
+
+/**
  * Flip one due row to processing. Returns null when the row was no longer
  * pending or awaiting_reauth (another worker claimed it, or it finished).
  * Throws on a database error so the caller can leave the row for the drain.

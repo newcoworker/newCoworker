@@ -238,7 +238,7 @@ describe("resolveBrowseSelfNameRetries", () => {
   // "A Acluche" with alternate name "Sandy P Acluche", and names the
   // assigned agent "Amy Laidlaw". The first pass answered with the agent.
   const SELF = ["Amy Laidlaw"];
-  const FIRST = { lead_name: "Amy Laidlaw", lead_phone: "+19546469759" };
+  const FIRST = { lead_name: "Amy Laidlaw", lead_phone: "+19545550100" };
 
   it("corrects a retry that names the page's alternate name", () => {
     const out = resolveBrowseSelfNameRetries(
@@ -251,7 +251,7 @@ describe("resolveBrowseSelfNameRetries", () => {
     expect(out.corrected).toEqual(["lead_name"]);
     expect(out.blocked).toEqual([]);
     // Non-suspect fields pass through untouched.
-    expect(out.values.lead_phone).toBe("+19546469759");
+    expect(out.values.lead_phone).toBe("+19545550100");
   });
 
   it("corrects a retry that names the page's main name", () => {
@@ -297,14 +297,14 @@ describe("resolveBrowseSelfNameRetries", () => {
 
   it("handles mixed outcomes across fields and leaves the rest alone", () => {
     const out = resolveBrowseSelfNameRetries(
-      { lead_name: "Amy Laidlaw", seller_name: "Amy", lead_phone: "+19546469759" },
+      { lead_name: "Amy Laidlaw", seller_name: "Amy", lead_phone: "+19545550100" },
       { lead_name: "Sandy P Acluche", seller_name: "Amy Laidlaw" },
       ["lead_name", "seller_name"],
       SELF
     );
     expect(out.values.lead_name).toBe("Sandy P Acluche");
     expect(out.values.seller_name).toBe("");
-    expect(out.values.lead_phone).toBe("+19546469759");
+    expect(out.values.lead_phone).toBe("+19545550100");
     expect(out.corrected).toEqual(["lead_name"]);
     expect(out.blocked).toEqual(["seller_name"]);
   });
@@ -352,13 +352,13 @@ describe("clearBlockedPriorSelfNames", () => {
   it("clears a blocked field whose existing value is our own full name", () => {
     const vars: Record<string, unknown> = {
       lead_name: "Amy Laidlaw",
-      lead_phone: "+19546469759"
+      lead_phone: "+19545550100"
     };
     const cleared = clearBlockedPriorSelfNames(vars, ["lead_name"], SELF);
     expect(cleared).toEqual(["lead_name"]);
     expect(vars.lead_name).toBe("");
     // Other vars are untouched.
-    expect(vars.lead_phone).toBe("+19546469759");
+    expect(vars.lead_phone).toBe("+19545550100");
   });
 
   it("clears a blocked field whose existing value is our own first name", () => {
