@@ -8,6 +8,7 @@
  * sends through the normal notify_owner ladder. No new table, no migration.
  */
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   buildNoReplySummary,
   classifyNotifyOwnerForBatch,
@@ -387,13 +388,51 @@ describe("flushDueNoReplyBatches", () => {
 
   it("defers the flush while the flow time window is closed", async () => {
     // 15:00 EST is outside 09:00-10:00 America/New_York.
-    const { store } = memoryStore([entry()], {
+    const { store, claimed, released } = memoryStore([entry()], {
       timeWindow: { timezone: "America/New_York", start: "09:00", end: "10:00" }
     });
     const { sender, calls } = recordingSender();
     const res = await flushDueNoReplyBatches(store, sender, NOW);
-    expect(res.flushed).toBe(0);
+    expect(res).toEqual({ flushed: 0, deferred: 1, failed: 0 });
     expect(calls).toHaveLength(0);
+    // The window is checked before claiming: no row is claimed or
+    // released on a closed-window tick, so a closed window costs no
+    // PostgREST calls per entry per minute.
+    expect(claimed.size).toBe(0);
+    expect(released).toHaveLength(0);
+  });
+
+  it("fetches the flow definition once per business and flow per tick", async () => {
+    // Two groups share one business and flow (different steps) while the
+    // window is closed; both defer, but the definition is read once.
+    const entries = [
+      entry({ id: "a1", stepId: "l4", leadName: "Cynthia Brown" }),
+      entry({
+        id: "b1",
+        runId: "run-2",
+        stepId: "l5",
+        leadName: "Deana Scheddin",
+        message: "BLACK FRIDAY: Deana Scheddin never replied to any of the 3 texts."
+      })
+    ];
+    const { store, claimed, released } = memoryStore(entries, {
+      timeWindow: { timezone: "America/New_York", start: "09:00", end: "10:00" }
+    });
+    const definitionCalls: Array<[string, string]> = [];
+    const counting: NotifyBatchStore = {
+      ...store,
+      getFlowDefinition: async (businessId, flowId) => {
+        definitionCalls.push([businessId, flowId]);
+        return store.getFlowDefinition(businessId, flowId);
+      }
+    };
+    const { sender, calls } = recordingSender();
+    const res = await flushDueNoReplyBatches(counting, sender, NOW);
+    expect(res).toEqual({ flushed: 0, deferred: 2, failed: 0 });
+    expect(calls).toHaveLength(0);
+    expect(definitionCalls).toEqual([["biz-1", "flow-1"]]);
+    expect(claimed.size).toBe(0);
+    expect(released).toHaveLength(0);
   });
 
   it("flushes inside an open window, honoring its days of week", async () => {
@@ -529,6 +568,14 @@ class FakeBatchQuery {
     this.calls.push(["order", column, options]);
     return this;
   }
+  or(filter: string): this {
+    this.calls.push(["or", filter]);
+    return this;
+  }
+  limit(count: number): this {
+    this.calls.push(["limit", count]);
+    return this;
+  }
   range(from: number, to: number): this {
     this.calls.push(["range", from, to]);
     return this;
@@ -556,15 +603,27 @@ function stubBatchDb(opts: {
   return { db: db as unknown as NotifyBatchDb, queries };
 }
 
-/** Rows for one .range() page, generated from the requested window. */
+/**
+ * Rows for one page, generated from the requested window. Serves by
+ * keyset cursor when the query carries one, and by .range() when it
+ * carries that instead (the pre-keyset shape), so the same stub works
+ * before and after the paging change. Every row shares one created_at,
+ * so the page boundary is a created_at tie and only the (created_at,
+ * id) pair separates pages. Ids are zero-padded so lexicographic order
+ * matches numeric order.
+ */
 function pagedBatchRows(total: number) {
   return (_table: string, q: FakeBatchQuery): { data: unknown; error: { message: string } | null } => {
     const rangeCall = q.calls.find((c) => c[0] === "range");
-    const from = (rangeCall?.[1] as number) ?? 0;
-    const to = (rangeCall?.[2] as number) ?? from;
-    const count = Math.max(0, Math.min(total - from, to - from + 1));
+    const orCall = q.calls.find((c) => c[0] === "or");
+    const from = rangeCall
+      ? ((rangeCall[1] as number) ?? 0)
+      : orCall
+        ? Number(/id\.gt\.([^)]+)\)/.exec(String(orCall[1] ?? ""))?.[1]?.replace("step-", "") ?? "-1") + 1
+        : 0;
+    const count = Math.max(0, Math.min(total - from, NOTIFY_BATCH_LIST_PAGE_SIZE));
     const rows = Array.from({ length: count }, (_, i) => ({
-      id: `step-${from + i}`,
+      id: `step-${String(from + i).padStart(4, "0")}`,
       run_id: "run-1",
       business_id: "biz-1",
       step_index: 0,
@@ -594,7 +653,13 @@ describe("fetchUnflushedNotifyBatchRows", () => {
     expect(calls).toContainEqual(["eq", "result->>notified", "batched"]);
     expect(calls).toContainEqual(["is", "result->>batch_flushed_at", null]);
     expect(calls).toContainEqual(["order", "created_at", { ascending: true }]);
-    expect(calls).toContainEqual(["range", 0, NOTIFY_BATCH_LIST_PAGE_SIZE - 1]);
+    expect(calls).toContainEqual(["order", "id", { ascending: true }]);
+    expect(calls).toContainEqual(["limit", NOTIFY_BATCH_LIST_PAGE_SIZE]);
+    // The first page has no cursor yet, and offset paging is gone: a
+    // worker flushing earlier rows between pages must not shift the
+    // window, so no .range() call may appear anywhere.
+    expect(calls.some((c) => c[0] === "or")).toBe(false);
+    expect(calls.some((c) => c[0] === "range")).toBe(false);
   });
 
   it("pages through every row instead of truncating at the page size", async () => {
@@ -602,12 +667,28 @@ describe("fetchUnflushedNotifyBatchRows", () => {
     const { db, queries } = stubBatchDb({ query: pagedBatchRows(total) });
     const rows = await fetchUnflushedNotifyBatchRows(db, SINCE);
     expect(rows).toHaveLength(total);
-    const ranges = queries.flatMap((q) => q.calls).filter((c) => c[0] === "range");
-    expect(ranges).toEqual([
-      ["range", 0, NOTIFY_BATCH_LIST_PAGE_SIZE - 1],
-      ["range", NOTIFY_BATCH_LIST_PAGE_SIZE, 2 * NOTIFY_BATCH_LIST_PAGE_SIZE - 1],
-      ["range", 2 * NOTIFY_BATCH_LIST_PAGE_SIZE, 3 * NOTIFY_BATCH_LIST_PAGE_SIZE - 1]
+    // No offset paging anywhere: every page after the first resumes
+    // after the last seen (created_at, id) pair.
+    expect(queries).toHaveLength(3);
+    expect(queries.flatMap((q) => q.calls).some((c) => c[0] === "range")).toBe(false);
+    const nowIso = new Date(NOW).toISOString();
+    const secondPageOr = queries[1].calls.find((c) => c[0] === "or");
+    expect(secondPageOr).toEqual([
+      "or",
+      `created_at.gt."${nowIso}",and(created_at.eq."${nowIso}",id.gt.step-0999)`
     ]);
+    const thirdPageOr = queries[2].calls.find((c) => c[0] === "or");
+    expect(thirdPageOr).toEqual([
+      "or",
+      `created_at.gt."${nowIso}",and(created_at.eq."${nowIso}",id.gt.step-1999)`
+    ]);
+    // Every row exactly once, in (created_at, id) order, even though all
+    // rows share one created_at: ties must not skip or repeat a name.
+    const ids = rows.map((r) => String(r.id));
+    expect(new Set(ids).size).toBe(total);
+    expect(ids).toEqual(
+      Array.from({ length: total }, (_, i) => `step-${String(i).padStart(4, "0")}`)
+    );
   });
 
   it("returns an empty list when nothing matches", async () => {
@@ -720,5 +801,35 @@ describe("countStaleUnflushedNotifyBatchRows", () => {
       query: () => ({ data: null, error: { message: "boom" } })
     });
     await expect(countStaleUnflushedNotifyBatchRows(db, CUTOFF)).rejects.toThrow("boom");
+  });
+});
+
+describe("releaseEntries (worker store)", () => {
+  // The Supabase-backed store in the worker has no direct test harness,
+  // so the release behavior is pinned by source assertions, the same
+  // pattern other ai-flows tests use for worker code.
+  const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+
+  it("checks the release update result instead of ignoring it", () => {
+    expect(worker).toContain("released.error");
+    expect(worker).toContain("released.data?.length");
+  });
+
+  it("retries a missed updated_at guard on batch_flush_id", () => {
+    expect(worker).toContain('.eq("result->>batch_flush_id", flushId)');
+  });
+
+  it("logs loudly when the release still fails", () => {
+    expect(worker).toContain('"notify_batch: release failed for step"');
+    expect(worker).toContain("console.error(");
+  });
+
+  it("clears the claimed id and the cache only after a successful release", () => {
+    // claimedFlushId.delete sits inside the success branch (after the
+    // affected-rows check), never on the bare update path.
+    const release = worker.slice(worker.indexOf("releaseEntries: async"));
+    const successAt = release.indexOf("released.data?.length");
+    expect(successAt).toBeGreaterThan(-1);
+    expect(release.indexOf("claimedFlushId.delete(id)")).toBeGreaterThan(successAt);
   });
 });

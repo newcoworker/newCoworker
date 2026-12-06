@@ -13283,14 +13283,57 @@ function createNoReplyBatchStore(supabase: Supabase): NotifyBatchStore {
         delete current.batch_flushed_at;
         delete current.batch_flush_id;
         const stamp = new Date().toISOString();
-        await supabase
+        const released = await supabase
           .from("ai_flow_run_steps")
           .update({ result: current, updated_at: stamp })
           .eq("id", id)
-          .eq("updated_at", String(reread.data.updated_at ?? ""));
-        claimedFlushId.delete(id);
-        const entry = byId.get(id);
-        if (entry) byId.set(id, { ...entry, result: current, updatedAtIso: stamp });
+          .eq("updated_at", String(reread.data.updated_at ?? ""))
+          .select("id");
+        if (!released.error && (released.data?.length ?? 0) > 0) {
+          claimedFlushId.delete(id);
+          const entry = byId.get(id);
+          if (entry) byId.set(id, { ...entry, result: current, updatedAtIso: stamp });
+          continue;
+        }
+        // The updated_at guard missed: the row moved since the re-read.
+        // Re-read and retry guarded on batch_flush_id, which still
+        // identifies our claim; only clear the local state on success,
+        // so a still-claimed row is never dropped silently.
+        const fresh = await supabase
+          .from("ai_flow_run_steps")
+          .select("result, updated_at")
+          .eq("id", id)
+          .maybeSingle();
+        if (fresh.error || !fresh.data) {
+          console.error(
+            "notify_batch: release failed for step",
+            id,
+            fresh.error?.message ?? "release re-read returned no row"
+          );
+          continue;
+        }
+        const freshResult = { ...((fresh.data.result ?? {}) as Record<string, unknown>) };
+        if (freshResult.batch_flush_id !== flushId) continue;
+        delete freshResult.batch_flushed_at;
+        delete freshResult.batch_flush_id;
+        const retryStamp = new Date().toISOString();
+        const retried = await supabase
+          .from("ai_flow_run_steps")
+          .update({ result: freshResult, updated_at: retryStamp })
+          .eq("id", id)
+          .eq("result->>batch_flush_id", flushId)
+          .select("id");
+        if (!retried.error && (retried.data?.length ?? 0) > 0) {
+          claimedFlushId.delete(id);
+          const entry = byId.get(id);
+          if (entry) byId.set(id, { ...entry, result: freshResult, updatedAtIso: retryStamp });
+        } else {
+          console.error(
+            "notify_batch: release failed for step",
+            id,
+            retried.error?.message ?? "no rows matched the batch_flush_id guard"
+          );
+        }
       }
     },
     getFlowDefinition: async (businessId, flowId) => {

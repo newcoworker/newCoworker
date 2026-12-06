@@ -279,7 +279,7 @@ export async function countStaleUnflushedNotifyBatchRows(
  * Structural client: the edge functions pass a real Supabase client. The
  * query builder is `any` on purpose: the Deno client types do not model
  * this thenable as Promise<RowResult>, and the test fake only implements
- * `eq`, `gte`, `lt`, `is`, `order`, `range`, and `then`.
+ * `eq`, `gte`, `lt`, `is`, `order`, `or`, `limit`, and `then`.
  */
 export type NotifyBatchDb = {
   from(table: string): {
@@ -294,17 +294,26 @@ export type NotifyBatchDb = {
  * List the raw ai_flow_run_steps rows that may hold unflushed batched
  * notifies. Filtered server-side (notified = batched, no flush stamp) so
  * batched rows cannot fall off a page of unrelated done notifies, and
- * paged so a burst bigger than one page is never truncated. THROWS on a
- * query error so the caller logs and retries rather than silently
- * flushing nothing.
+ * paged by keyset on (created_at, id) so a burst bigger than one page is
+ * never truncated and a page boundary can neither skip nor repeat a row:
+ * offset paging ordered only by created_at shifts its window when tied
+ * timestamps share a page edge, or when another worker flushes earlier
+ * rows between pages. The ISO timestamp in the keyset filter is
+ * double-quoted: an unquoted ISO value breaks PostgREST parsing (the
+ * `:` and `.` read as syntax). THROWS on a query error so the caller
+ * logs and retries rather than silently flushing nothing.
  */
 export async function fetchUnflushedNotifyBatchRows(
   db: NotifyBatchDb,
   sinceIso: string
 ): Promise<Record<string, unknown>[]> {
   const rows: Record<string, unknown>[] = [];
-  for (let offset = 0; ; offset += NOTIFY_BATCH_LIST_PAGE_SIZE) {
-    const { data, error } = await db
+  let after: { createdAt: string; id: string } | null = null;
+  for (;;) {
+    // The query chain is built fresh each page; the keyset filter is
+    // applied in a separate statement so the listing result does not
+    // feed back into its own initializer (TS7022).
+    let query = db
       .from("ai_flow_run_steps")
       .select(
         "id, run_id, business_id, step_index, step_type, status, result, created_at, updated_at, ai_flow_runs!inner(flow_id)"
@@ -315,22 +324,35 @@ export async function fetchUnflushedNotifyBatchRows(
       .eq("result->>notified", "batched")
       .is("result->>batch_flushed_at", null)
       .order("created_at", { ascending: true })
-      .range(offset, offset + NOTIFY_BATCH_LIST_PAGE_SIZE - 1);
+      .order("id", { ascending: true });
+    if (after) {
+      query = query.or(
+        `created_at.gt."${after.createdAt}",and(created_at.eq."${after.createdAt}",id.gt.${after.id})`
+      );
+    }
+    const { data, error } = await query.limit(NOTIFY_BATCH_LIST_PAGE_SIZE);
     if (error) throw new Error(`notify_batch: listing batched steps failed: ${error.message}`);
     const page = Array.isArray(data) ? (data as Record<string, unknown>[]) : [];
     rows.push(...page);
     if (page.length < NOTIFY_BATCH_LIST_PAGE_SIZE) break;
+    const last = page[page.length - 1];
+    const lastCreatedAt = last?.created_at;
+    const lastId = last?.id;
+    /* c8 ignore next -- a full page always ends in a row with a string created_at and id; the guard is defensive only. */
+    if (typeof lastCreatedAt !== "string" || typeof lastId !== "string") break;
+    after = { createdAt: lastCreatedAt, id: lastId };
   }
   return rows;
 }
 
 /**
  * Flush every due group. A group of one sends its original message
- * unchanged; a group of two or more sends one summary. A send failure or
- * a closed flow window releases the claim, so the names are retried on a
- * later tick instead of dropped. A group still inside its hold is left
- * alone. Never throws for a single bad group: one group's failure must
- * not block the rest of the tick.
+ * unchanged; a group of two or more sends one summary. A send failure
+ * releases the claim, so the names are retried on a later tick instead
+ * of dropped; a closed flow window is checked before claiming, so the
+ * group stays queued without any row being touched. A group still
+ * inside its hold is left alone. Never throws for a single bad group:
+ * one group's failure must not block the rest of the tick.
  */
 export async function flushDueNoReplyBatches(
   store: NotifyBatchStore,
@@ -345,6 +367,18 @@ export async function flushDueNoReplyBatches(
     console.error("notify_batch: listing unflushed entries failed", err);
     return result;
   }
+  // Flow definitions are read once per business and flow per tick: many
+  // groups share one flow, and the window check below runs before any
+  // claim, so a closed window must not cost a definition read per group.
+  const flowDefs = new Map<string, NotifyBatchFlowInfo>();
+  const flowDefinitionFor = async (businessId: string, flowId: string) => {
+    const key = `${businessId}|${flowId}`;
+    const cached = flowDefs.get(key);
+    if (cached !== undefined) return cached;
+    const flow = await store.getFlowDefinition(businessId, flowId);
+    flowDefs.set(key, flow);
+    return flow;
+  };
   const groups = new Map<string, NotifyBatchEntry[]>();
   for (const entry of entries) {
     const key = noReplyBatchGroupKey(entry);
@@ -365,18 +399,11 @@ export async function flushDueNoReplyBatches(
         result.deferred += 1;
         continue;
       }
-      const flushId = `nb:${noReplyBatchGroupKey(first)}:${first.createdAtMs}`;
-      const claimedIds = await store.claimEntries(
-        group.map((e) => e.id),
-        flushId
-      );
-      if (claimedIds.length === 0) continue;
-      const claimed = group.filter((e) => claimedIds.includes(e.id));
-      const rep = claimed[0];
-      if (!rep) continue;
       // Quiet hours and the flow timeWindow still apply to the flushed
-      // send: outside the window the group waits for a later tick.
-      const flow = await store.getFlowDefinition(rep.businessId, rep.flowId);
+      // send, and the window is checked BEFORE claiming: outside the
+      // window the group stays queued for a later tick without any row
+      // being claimed and released every tick.
+      const flow = await flowDefinitionFor(first.businessId, first.flowId);
       const window = flow?.timeWindow;
       if (window && window.timezone && window.start && window.end) {
         const decision = timeWindowDecision(nowMs, {
@@ -386,11 +413,19 @@ export async function flushDueNoReplyBatches(
           ...(window.daysOfWeek ? { daysOfWeek: window.daysOfWeek } : {})
         });
         if (!decision.allowed) {
-          await store.releaseEntries(claimedIds);
           result.deferred += 1;
           continue;
         }
       }
+      const flushId = `nb:${noReplyBatchGroupKey(first)}:${first.createdAtMs}`;
+      const claimedIds = await store.claimEntries(
+        group.map((e) => e.id),
+        flushId
+      );
+      if (claimedIds.length === 0) continue;
+      const claimed = group.filter((e) => claimedIds.includes(e.id));
+      const rep = claimed[0];
+      if (!rep) continue;
       const message =
         claimed.length === 1
           ? rep.message
