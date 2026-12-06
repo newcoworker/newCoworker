@@ -34,7 +34,7 @@ import {
 
 const BUSINESS_ID = process.env.AIFLOW_UPDATE_BUSINESS_ID ?? "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 const FLOW_NAME = process.env.AIFLOW_UPDATE_FLOW_NAME ?? "ReferralExchange lead";
-const OWNER_EMAIL = process.env.AIFLOW_UPDATE_OWNER_EMAIL ?? "amy@amylaidlaw.com";
+const OWNER_EMAIL = process.env.AIFLOW_UPDATE_OWNER_EMAIL ?? "redacted01@example.com";
 
 const EMAIL_BODY =
   "New {{vars.lead_type}} lead from ReferralExchange: {{vars.lead_name}} " +

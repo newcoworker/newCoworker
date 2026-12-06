@@ -370,7 +370,7 @@ describe("listSelectedBusyConnections", () => {
         connection_id: "nango-dead",
         transport: "nango",
         is_active: true,
-        metadata: { provider_account_email: "sam@kypads.com" }
+        metadata: { provider_account_email: "redacted17@example.com" }
       })
     ] as never);
     const listed = await listBusySourceAccounts(BIZ);

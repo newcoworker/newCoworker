@@ -159,7 +159,7 @@ beforeEach(() => {
   );
   vi.mocked(listHostingerVpsCosts).mockResolvedValue([HOSTINGER_ROW]);
   vi.mocked(listTenantDids).mockResolvedValue([
-    { businessId: "biz-amy", e164: "+16028053377" }
+    { businessId: "biz-amy", e164: "+16025550123" }
   ]);
   vi.mocked(listTelnyxCostDaily).mockResolvedValue([
     telnyxRow(),
@@ -383,10 +383,10 @@ describe("loadFleetMargins", () => {
 describe("didCountByBusiness", () => {
   it("counts DISTINCT numbers, so the SMS + voice-route join can't double a rental", () => {
     const counts = didCountByBusiness([
-      { businessId: "biz-amy", e164: "+16028053377" },
-      { businessId: "biz-amy", e164: "+16028053377" }, // same number, voice route
-      { businessId: "biz-kyp", e164: "+14388035806" },
-      { businessId: "biz-kyp", e164: "+15198006401" }
+      { businessId: "biz-amy", e164: "+16025550123" },
+      { businessId: "biz-amy", e164: "+16025550123" }, // same number, voice route
+      { businessId: "biz-kyp", e164: "+14385550109" },
+      { businessId: "biz-kyp", e164: "+15195550119" }
     ]);
     expect(counts.get("biz-amy")).toBe(1);
     expect(counts.get("biz-kyp")).toBe(2);
@@ -401,7 +401,7 @@ describe("loadFleetMargins: DID rentals follow the numbers, not the boxes", () =
   it("charges a box-less tenant for the number it rents", async () => {
     // PILOT has no Hostinger box; give it a DID and it must still cost.
     vi.mocked(listTenantDids).mockResolvedValue([
-      { businessId: "biz-pilot", e164: "+15198006401" }
+      { businessId: "biz-pilot", e164: "+15195550119" }
     ]);
     const data = await loadFleetMargins(NOW);
     expect(data.byBusiness.get("biz-pilot")!.lines.find((l) => l.key === "did")?.cents).toBe(

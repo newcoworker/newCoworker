@@ -1159,32 +1159,32 @@ describe("POST /api/rowboat/tool-call dispatch", () => {
       {
         provider_config_key: "gmail",
         connection_id: "cx-quinn",
-        metadata: { provider_account_email: "bafitnessmarketing@gmail.com" }
+        metadata: { provider_account_email: "redacted03@example.com" }
       }
     ] as never);
     vi.mocked(sendFromMailboxConnection).mockResolvedValue({
       ok: true,
       messageId: "m-q",
       provider: "google",
-      fromEmail: "bafitnessmarketing@gmail.com"
+      fromEmail: "redacted03@example.com"
     } as never);
     const named = makeContent("send_email", {
       toEmail: "joe@example.com",
       subject: "Hi",
       bodyText: "Body",
-      fromAccount: "BAFitnessMarketing@gmail.com"
+      fromAccount: "Redacted03@Example.com"
     });
     vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(named));
     const res = await POST(makeRequest(named));
     expect(await res.json()).toEqual({
       ok: true,
-      data: { messageId: "m-q", provider: "google", fromEmail: "bafitnessmarketing@gmail.com" }
+      data: { messageId: "m-q", provider: "google", fromEmail: "redacted03@example.com" }
     });
     expect(sendFromOwnerMailbox).not.toHaveBeenCalled();
     expect(sendFromMailboxConnection).toHaveBeenCalledWith(
       BIZ,
       { provider: "google", providerConfigKey: "gmail", connectionId: "cx-quinn" },
-      expect.objectContaining({ fromAccount: "BAFitnessMarketing@gmail.com" })
+      expect.objectContaining({ fromAccount: "Redacted03@Example.com" })
     );
 
     vi.mocked(listMailCapableConnections).mockResolvedValueOnce([]);

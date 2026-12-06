@@ -717,7 +717,7 @@ describe("manageEmployee, international numbers", () => {
     const d = deps([]);
     const res = await manageEmployee(
       BIZ,
-      { action: "add", name: "Sandy Reyes", phone: "+15145188192" },
+      { action: "add", name: "Sandy Reyes", phone: "+15145550118" },
       d
     );
     expect(res.ok).toBe(true);

@@ -41,7 +41,7 @@ function member(overrides: Partial<TeamMemberRow> = {}): TeamMemberRow {
     id: "m-1",
     business_id: "biz-1",
     name: "Amy Laidlaw",
-    phone_e164: "+16026951142",
+    phone_e164: "+16025550122",
     email: null,
     active: true,
     last_offered_at: null,
@@ -88,7 +88,7 @@ describe("list_employees (MCP)", () => {
     expect(requireMcpBusinessRole).toHaveBeenCalledWith(AUTH, "biz-1", "manage_settings");
     expect(result.employees[0]).toEqual({
       name: "Amy Laidlaw",
-      phone: "+16026951142",
+      phone: "+16025550122",
       email: null,
       active: true,
       weekly_schedule: "mon 09:00-17:00",
@@ -211,7 +211,7 @@ describe("update_employee (MCP)", () => {
   it("is a plain update when active is untouched, and maps every field", async () => {
     const result = (await runTool(updateEmployeeTool, 
       {
-        employee: "+16026951142",
+        employee: "+16025550122",
         name: "Amy Laidlaw",
         phone: "+16026951143",
         weekly_schedule: "mon-fri 09:00-17:00",
@@ -225,7 +225,7 @@ describe("update_employee (MCP)", () => {
     )) as { updated: boolean };
     expect(manageEmployee).toHaveBeenCalledWith("biz-1", {
       action: "update",
-      employee: "+16026951142",
+      employee: "+16025550122",
       name: "Amy Laidlaw",
       phone: "+16026951143",
       scheduleText: "mon-fri 09:00-17:00",

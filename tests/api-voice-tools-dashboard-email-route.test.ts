@@ -124,7 +124,7 @@ describe("POST /api/voice/tools/dashboard-email", () => {
       {
         provider_config_key: "gmail",
         connection_id: "cx-quinn",
-        metadata: { provider_account_email: "bafitnessmarketing@gmail.com" }
+        metadata: { provider_account_email: "redacted03@example.com" }
       }
     ] as never);
     vi.mocked(sendFromMailboxConnection).mockResolvedValue({
@@ -132,17 +132,17 @@ describe("POST /api/voice/tools/dashboard-email", () => {
       provider: "google",
       messageId: "m-q",
       threadId: null,
-      fromEmail: "bafitnessmarketing@gmail.com"
+      fromEmail: "redacted03@example.com"
     });
     const res = await POST(
       makeRequest({
         businessId,
-        args: { ...validArgs, fromAccount: "BAFitnessMarketing@gmail.com" }
+        args: { ...validArgs, fromAccount: "redacted03@example.com" }
       })
     );
     expect(await res.json()).toEqual({
       ok: true,
-      data: { messageId: "m-q", provider: "google", fromEmail: "bafitnessmarketing@gmail.com" }
+      data: { messageId: "m-q", provider: "google", fromEmail: "redacted03@example.com" }
     });
     expect(sendFromOwnerMailbox).not.toHaveBeenCalled();
 

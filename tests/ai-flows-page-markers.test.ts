@@ -210,7 +210,7 @@ describe("isMissingControlError", () => {
 describe("classifyBrowseActionFailure", () => {
   const MISS = 'click_text "Call me again": no matching control on the page';
   const OVERLAY = "<p>This referral has already been claimed by another agent.</p>";
-  const CALLING = "We're calling you at (602) 805-3377";
+  const CALLING = "We're calling you at (602) 555-0123";
 
   it("returns none when the flag is off, even on a missing-control error", () => {
     expect(classifyBrowseActionFailure([OVERLAY], MISS, {})).toBe("none");

@@ -19,7 +19,7 @@ const CLOCK = { isoDate: "2026-10-20", weekday: "tue" as const, minutes: 10 * 60
 const DAVE = "+16025245719";
 const GABBY = "+14807202013";
 const JASON = "+14807039575";
-const AMY = "+16026951142";
+const AMY = "+16025550122";
 
 function row(
   id: string,

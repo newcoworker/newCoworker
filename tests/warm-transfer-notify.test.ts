@@ -400,8 +400,8 @@ describe("message builders", () => {
   });
 
   it("builds the terminal missed-transfer text with caller + business-local time", () => {
-    expect(buildMissedTransferMessage("Clever +14159851909", "6:42 PM MST")).toBe(
-      "Missed live transfer for Clever +14159851909 at 6:42 PM MST. Please call back."
+    expect(buildMissedTransferMessage("Clever +14155550107", "6:42 PM MST")).toBe(
+      "Missed live transfer for Clever +14155550107 at 6:42 PM MST. Please call back."
     );
   });
 
@@ -511,7 +511,7 @@ describe("missed-callback copy", () => {
 describe("planMissedCallbackTexts", () => {
   const A_LEG = "cc-abc";
   const TEAM = "+16025245719";
-  const TEAM2 = "+16026951142";
+  const TEAM2 = "+16025550122";
   const OWNER = "+16026866672";
 
   it("texts one teammate target, then the owner copy", () => {

@@ -219,7 +219,7 @@ export function computeBusinessMargin(
   }
   // Telnyx bills per NUMBER, not per box. Counting one DID per live box
   // dropped every number a tenant rents without one: Truly Insurance's
-  // Canadian DID (+1 519 800 6401) cost $1.10/mo that no cost line carried,
+  // Canadian DID (+1 519 555 0119) cost $1.10/mo that no cost line carried,
   // found reconciling the July 2026 invoice. A wiped tenant still drops its
   // DID: teardown releases the number, and a settings row that outlives it
   // must not keep charging a dead tenant. Fall back to the box heuristic

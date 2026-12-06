@@ -352,7 +352,7 @@ describe("followUpRunCandidatesFrom", () => {
           id: "r1",
           revision: 1,
           status: "queued",
-          context: { vars: { lead_name: "Rhonda" }, routing: { claimed_by: "+16026951142" } }
+          context: { vars: { lead_name: "Rhonda" }, routing: { claimed_by: "+16025550122" } }
         }
       ]);
       expect(out[0]!.claimState).toBe("claimed");
@@ -478,7 +478,7 @@ describe("followUpRunCandidatesFrom", () => {
 
   it("reports a request already parked on the run", () => {
     const out = followUpRunCandidatesFrom([
-      run("r1", { lead_name: "Rhonda", [FOLLOW_UP_PENDING_BY_VAR]: "+16026951142" })
+      run("r1", { lead_name: "Rhonda", [FOLLOW_UP_PENDING_BY_VAR]: "+16025550122" })
     ]);
     expect(out[0]!.alreadyPending).toBe(true);
   });
@@ -545,13 +545,13 @@ describe("withPendingFollowUp / pendingFollowUpFrom", () => {
   it("parks the request in vars without disturbing the rest of the context", () => {
     const next = withPendingFollowUp(
       { vars: { lead_name: "Rhonda J.", price: "$379K" }, routing: { claimed_by: "+1602" } },
-      { requestedBy: "+16026951142", leadName: "Rhonda J." }
+      { requestedBy: "+16025550122", leadName: "Rhonda J." }
     );
     expect(next.routing).toEqual({ claimed_by: "+1602" });
     expect((next.vars as Record<string, unknown>).price).toBe("$379K");
-    expect((next.vars as Record<string, unknown>)[FOLLOW_UP_PENDING_BY_VAR]).toBe("+16026951142");
+    expect((next.vars as Record<string, unknown>)[FOLLOW_UP_PENDING_BY_VAR]).toBe("+16025550122");
     expect(pendingFollowUpFrom(next.vars as Record<string, unknown>)).toEqual({
-      requestedBy: "+16026951142",
+      requestedBy: "+16025550122",
       leadName: "Rhonda J."
     });
   });
@@ -581,7 +581,7 @@ describe("withPendingFollowUp / pendingFollowUpFrom", () => {
    */
   it("stops reporting the request once it has been applied", () => {
     const vars = {
-      [FOLLOW_UP_PENDING_BY_VAR]: "+16026951142",
+      [FOLLOW_UP_PENDING_BY_VAR]: "+16025550122",
       [FOLLOW_UP_PENDING_NAME_VAR]: "Rhonda J.",
       [FOLLOW_UP_PENDING_DONE_VAR]: true
     };
@@ -727,7 +727,7 @@ describe("Rhonda J. (Amy Laidlaw, Aug 28 2026)", () => {
    */
   it("treats the second identical text as already noted", () => {
     const parked = withPendingFollowUp(liveRun.context, {
-      requestedBy: "+16026951142",
+      requestedBy: "+16025550122",
       leadName: "Rhonda J."
     });
     const again = followUpRunCandidatesFrom([{ ...liveRun, context: parked as typeof liveRun.context }]);

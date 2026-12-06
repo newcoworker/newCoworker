@@ -33,7 +33,7 @@
  *
  * Required env: NEXT_PUBLIC_SUPABASE_URL (or SUPABASE_URL), SUPABASE_SERVICE_ROLE_KEY.
  * Business id: --business-id <uuid> or AIFLOW_SEED_BUSINESS_ID (defaults to Amy's).
- * Caller id:   --from <e164> or HOMELIGHT_VOICE_FROM (default +14159851909).
+ * Caller id:   --from <e164> or HOMELIGHT_VOICE_FROM (default +14155550107).
  *
  * Exit codes: 0 patched/no-op/dry-run · 1 Supabase error · 2 bad env/arg, flow
  * not found, or invalid definition.
@@ -63,7 +63,7 @@ function parseArgs(argv: readonly string[]): Args {
 
 const DEFAULT_BUSINESS_ID = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 /** HomeLight's live-transfer line: the flow's trigger caller id. */
-const DEFAULT_FROM_E164 = "+14159851909";
+const DEFAULT_FROM_E164 = "+14155550107";
 
 type Definition = {
   trigger?: { channel?: string; fromE164?: string } & Record<string, unknown>;

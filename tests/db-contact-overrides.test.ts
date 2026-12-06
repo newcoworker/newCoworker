@@ -75,7 +75,7 @@ beforeEach(() => {
 
 describe("CONTACT_NUMBER_RE", () => {
   it("accepts E.164 and bare short codes, rejects everything else", () => {
-    expect(CONTACT_NUMBER_RE.test("+16026951142")).toBe(true);
+    expect(CONTACT_NUMBER_RE.test("+16025550122")).toBe(true);
     expect(CONTACT_NUMBER_RE.test("73339")).toBe(true);
     expect(CONTACT_NUMBER_RE.test("5551234567")).toBe(false); // 10-digit bare
     expect(CONTACT_NUMBER_RE.test("+0123")).toBe(false);
@@ -87,7 +87,7 @@ describe("CONTACT_NUMBER_RE", () => {
 describe("setContactOverride", () => {
   it("relabels an existing contact (update) on the contacts table, preserving its type", async () => {
     const { db, calls } = makeDb(); // default update returns a matched row
-    await setContactOverride(BIZ, "+16026951142", "  Amy Laidlaw  ", {}, db as unknown as Client);
+    await setContactOverride(BIZ, "+16025550122", "  Amy Laidlaw  ", {}, db as unknown as Client);
     const update = calls.find((c) => c.method === "update");
     expect(update?.table).toBe("contacts");
     expect(update?.args[0]).toMatchObject({ display_name: "Amy Laidlaw" });
@@ -95,7 +95,7 @@ describe("setContactOverride", () => {
     expect(update?.args[0]).not.toHaveProperty("type");
     const eqArgs = calls.filter((c) => c.method === "eq").map((c) => c.args);
     expect(eqArgs).toContainEqual(["business_id", BIZ]);
-    expect(eqArgs).toContainEqual(["customer_e164", "+16026951142"]);
+    expect(eqArgs).toContainEqual(["customer_e164", "+16025550122"]);
     // Existing row matched → no insert.
     expect(calls.some((c) => c.method === "insert")).toBe(false);
   });
@@ -173,17 +173,17 @@ describe("setContactOverride", () => {
   it("rejects blank and over-long names", async () => {
     const { db } = makeDb();
     await expect(
-      setContactOverride(BIZ, "+16026951142", "   ", {}, db as unknown as Client)
+      setContactOverride(BIZ, "+16025550122", "   ", {}, db as unknown as Client)
     ).rejects.toThrow(/1-120 characters/);
     await expect(
-      setContactOverride(BIZ, "+16026951142", "x".repeat(121), {}, db as unknown as Client)
+      setContactOverride(BIZ, "+16025550122", "x".repeat(121), {}, db as unknown as Client)
     ).rejects.toThrow(/1-120 characters/);
   });
 
   it("surfaces update errors", async () => {
     const { db } = makeDb({ update: { error: { message: "rls denied" } } });
     await expect(
-      setContactOverride(BIZ, "+16026951142", "Amy", {}, db as unknown as Client)
+      setContactOverride(BIZ, "+16025550122", "Amy", {}, db as unknown as Client)
     ).rejects.toThrow(/setContactOverride: rls denied/);
   });
 
@@ -191,7 +191,7 @@ describe("setContactOverride", () => {
     const { db, calls } = makeDb();
     await setContactOverride(
       BIZ,
-      "+16026951142",
+      "+16025550122",
       "Amy",
       { email: "  amy@acme.com " },
       db as unknown as Client
@@ -204,7 +204,7 @@ describe("setContactOverride", () => {
     const { db, calls } = makeDb();
     await setContactOverride(
       BIZ,
-      "+16026951142",
+      "+16025550122",
       "Amy",
       { email: null },
       db as unknown as Client
@@ -215,7 +215,7 @@ describe("setContactOverride", () => {
 
   it("leaves email untouched on a name-only save (no email key)", async () => {
     const { db, calls } = makeDb();
-    await setContactOverride(BIZ, "+16026951142", "Amy", {}, db as unknown as Client);
+    await setContactOverride(BIZ, "+16025550122", "Amy", {}, db as unknown as Client);
     const update = calls.find((c) => c.method === "update");
     expect(update?.args[0]).not.toHaveProperty("email");
   });
@@ -223,7 +223,7 @@ describe("setContactOverride", () => {
   it("uses the default service client when none is injected", async () => {
     const { db } = makeDb();
     defaultClientSpy.mockReturnValue(db);
-    await setContactOverride(BIZ, "+16026951142", "Amy");
+    await setContactOverride(BIZ, "+16025550122", "Amy");
     expect(createSupabaseServiceClient).toHaveBeenCalledTimes(1);
   });
 });
@@ -232,7 +232,7 @@ describe("listContactOverrides", () => {
   it("returns manual (non-customer) rows scoped by business, newest-edited first", async () => {
     const rows = [
       {
-        e164: "+16026951142",
+        e164: "+16025550122",
         name: "Amy",
         email: "amy@acme.com",
         type: "other",

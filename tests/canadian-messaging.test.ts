@@ -12,7 +12,7 @@ describe("canadianNpaFromPhone", () => {
   it("extracts the NPA from free-form NANP inputs (bare 10, 1-prefixed 11, +1)", () => {
     expect(canadianNpaFromPhone("4164560696")).toBe("416");
     expect(canadianNpaFromPhone("1 (647) 449-4244")).toBe("647");
-    expect(canadianNpaFromPhone("+15198006401")).toBe("519");
+    expect(canadianNpaFromPhone("+15195550119")).toBe("519");
   });
   it("returns null for non-NANP, malformed, or empty input", () => {
     expect(canadianNpaFromPhone("+447911123456")).toBeNull(); // UK
@@ -33,12 +33,12 @@ describe("canadianNpaFromPhone", () => {
 describe("isCanadianBusiness", () => {
   it("is true for Canadian area codes and false for US ones (phone is authoritative)", () => {
     expect(isCanadianBusiness({ phone: "4164560696" })).toBe(true); // Toronto
-    expect(isCanadianBusiness({ phone: "+15198006401" })).toBe(true); // Ontario
-    expect(isCanadianBusiness({ phone: "6025551234" })).toBe(false); // Phoenix
+    expect(isCanadianBusiness({ phone: "+15195550119" })).toBe(true); // Ontario
+    expect(isCanadianBusiness({ phone: "6025550121" })).toBe(false); // Phoenix
     // A US phone wins over a Canadian timezone, the phone drives which
     // country the coworker number is purchased in.
     expect(
-      isCanadianBusiness({ phone: "6025551234", timezone: "America/Toronto" })
+      isCanadianBusiness({ phone: "6025550121", timezone: "America/Toronto" })
     ).toBe(false);
   });
   it("falls back to the timezone only when the phone isn't NANP", () => {

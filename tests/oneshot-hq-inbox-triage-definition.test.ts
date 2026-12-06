@@ -5,10 +5,10 @@
  * Every defect this flow shipped was a silent one. On Aug 5 2026 Brian got two
  * texts minutes apart about ONE Gmail thread:
  *
- *   [AiFlow] Sales email in the team inbox from James@kypads.com: - James is
+ *   [AiFlow] Sales email in the team inbox from redacted11@example.com: - James is
  *   introducing Brian and King so Brian can discuss automation options ...
  *
- *   [AiFlow] Sales email in the team inbox from James@kypads.com:
+ *   [AiFlow] Sales email in the team inbox from redacted11@example.com:
  *   Re: Introductions - The sender is clarifying that James replied to the
  *   wrong person in the email thread.
  *
@@ -389,10 +389,11 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
     expect(cat("billing")).toMatch(/NOT hosting notices/i);
     expect(cat("automated_important")).toMatch(/NOT hosting notices/i);
 
-    // The guard must not swallow real money problems: no cron owns a declined
-    // card, a dispute or an invoice we owe, so billing still claims those.
-    expect(cat("billing")).toMatch(/declined card/i);
-    expect(cat("billing")).toMatch(/dispute\/chargeback/i);
+    // The guard must not swallow real money problems: no cron owns a failed
+    // or declined charge, a dispute or an invoice we owe, so billing still
+    // claims those.
+    expect(cat("billing")).toMatch(/failed\/declined charge/i);
+    expect(cat("billing")).toMatch(/dispute on a service we keep/i);
     expect(cat("billing")).toMatch(/invoice we owe/i);
   });
 
@@ -417,12 +418,33 @@ describe("HQ inbox triage: automated mail is split by consequence", () => {
 
     // The new carve-out must not swallow real money problems, and must not
     // drop the existing carve-outs.
-    expect(cat("billing")).toMatch(/declined card/i);
-    expect(cat("billing")).toMatch(/dispute\/chargeback/i);
+    expect(cat("billing")).toMatch(/failed\/declined charge/i);
+    expect(cat("billing")).toMatch(/dispute on a service we keep/i);
     expect(cat("billing")).toMatch(/invoice we owe/i);
     expect(cat("billing")).toMatch(/NOT paid receipts/i);
     expect(cat("billing")).toMatch(/NOT statement-available with no receipt/i);
     expect(cat("billing")).toMatch(/NOT hosting notices/i);
+
+    // The positive half: the deadline row is named as automated_important
+    // now, so stage 2 files it there and stage 3 (not billing) sorts it.
+    // The wording is compressed: the classify step caps every category
+    // description at 200 chars (schema.ts), so the full brief phrasing
+    // ("including reminders to add or update a payment method by a date
+    // when no charge has failed") does not fit alongside the action cue,
+    // the named cases, the conversation cue and the NOT item. The word
+    // "method" is load-bearing: without it the clause read as a payment
+    // deadline and filed a real invoice due in 3 days here instead of
+    // billing (live 0/3, Dec 5 2026). An invoice due is money owed;
+    // this clause is only about the card on file. The wording went
+    // through three live rounds to find one that holds every row: the
+    // verb version moved the vendor surcharge row to bulk (live 0/3),
+    // and so did the noun version with the shortened "(stage 3 sorts)"
+    // parenthetical, while the first version held the surcharge row
+    // 3/3. This version keeps "method" and the full parenthetical.
+    expect(cat("automated_important")).toMatch(
+      /add-payment-method reminders with no failed charge/i
+    );
+    expect(cat("automated_important")).toMatch(/stage 3 sorts these/i);
   });
 
   it("keeps a platform outcome that still asks us something OUT of the review tier", () => {
@@ -740,7 +762,7 @@ describe("HQ inbox triage: the text a phone actually receives", () => {
 
   const EMAIL_LOG_ID = "7c1f2ab4-3d5e-4f60-9a81-2b3c4d5e6f70";
   const TRIGGER = {
-    from: "james@kypads.com",
+    from: "redacted11@example.com",
     subject: "Introductions",
     message_id: "199abc4d5e6f7890",
     thread_id: "199abc4d5e6f7890",
@@ -759,18 +781,18 @@ describe("HQ inbox triage: the text a phone actually receives", () => {
         TRIGGER
       )
     ).toBe(
-      "[AiFlow] Sales email from james@kypads.com James (KYP Ads). Subject: Introductions. " +
+      "[AiFlow] Sales email from redacted11@example.com James (KYP Ads). Subject: Introductions. " +
         "Wants to introduce King to discuss automation for a clinic lead flow."
     );
   });
 
   it("leaves NO dangling separator when both extracted fields come back empty", () => {
     // This is the exact failure Brian saw. The old template rendered
-    // "...from James@kypads.com: - James is introducing..." because an empty
+    // "...from redacted11@example.com: - James is introducing..." because an empty
     // subject collapsed and left its separator stranded. Whatever the model
     // returns, the text must still read as a sentence.
     const out = renderAlert("s_notify_sales", { email_sender: "", email_gist: "" }, TRIGGER);
-    expect(out).toBe("[AiFlow] Sales email from james@kypads.com. Subject: Introductions.");
+    expect(out).toBe("[AiFlow] Sales email from redacted11@example.com. Subject: Introductions.");
     expect(out).not.toMatch(/[.:]\s*[-.]\s/);
     expect(out).not.toMatch(/\s{2}/);
   });
@@ -817,7 +839,7 @@ describe("HQ inbox triage: the text a phone actually receives", () => {
         { ...TRIGGER, invite_start_local: "Invite: Tue Nov 24, 9:00 AM MST" }
       )
     ).toBe(
-      "[AiFlow] Sales email from james@kypads.com James (KYP Ads). Subject: Introductions. " +
+      "[AiFlow] Sales email from redacted11@example.com James (KYP Ads). Subject: Introductions. " +
         "Wants a strategy call. Invite: Tue Nov 24, 9:00 AM MST"
     );
   });
@@ -833,7 +855,7 @@ describe("HQ inbox triage: the text a phone actually receives", () => {
     );
     expect(out).not.toContain("Invite");
     expect(out).toBe(
-      "[AiFlow] Sales email from james@kypads.com James (KYP Ads). Subject: Introductions. " +
+      "[AiFlow] Sales email from redacted11@example.com James (KYP Ads). Subject: Introductions. " +
         "Wants pricing."
     );
   });
@@ -1217,12 +1239,12 @@ describe("HQ inbox triage: stage 3 narrows automated_important to decide-now onl
       {
         value: "billing",
         description:
-          "Invoice we owe, declined card, dispute/chargeback on a service we KEEP. NOT paid receipts, NOT statement-available with no receipt, NOT hosting notices, NOT add-payment deadline with no failed charge."
+          "Invoice we owe, failed/declined charge, dispute on a service we keep. NOT paid receipts, NOT statement-available with no receipt, NOT hosting notices, NOT add-payment deadline with no failed charge."
       },
       {
         value: "automated_important",
         description:
-          "Automated mail we must act on: asks us to do, verify or respond, reports an outage, incident, security alert, suspension or breakage, OR continues a conversation we are in. NOT hosting notices"
+          "Asks us to do, verify or respond, outage, incident, security alert, continues a conversation we are in; add-payment-method reminders with no failed charge (stage 3 sorts these). NOT hosting notices"
       },
       {
         value: "billing_receipt",

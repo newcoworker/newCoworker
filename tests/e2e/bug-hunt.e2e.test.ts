@@ -471,7 +471,7 @@ const NAMELESS_FLOW = {
     {
       id: "greet",
       type: "send_sms",
-      to: "+16025551234",
+      to: "+16025550121",
       body: "Hi {{vars.lead_name}}! Thanks for reaching out."
     }
   ]
@@ -493,7 +493,7 @@ describe("BUG 8 (fixed): an empty name never produces a broken 'Hi !' greeting",
       const result = await walkFlow(steps(NAMELESS_FLOW), {
         trigger: {
           channel: "sms",
-          from: "+16025551234",
+          from: "+16025550121",
           windowText: "hey do you guys do commercial auto"
         },
         ai: AI

@@ -90,7 +90,7 @@ function fakeDb(initial: { system_logs?: Row[]; notifications?: Row[] } = {}) {
 const BIZ = "biz-owner-summary";
 const CALL = "v3:abc-123";
 const OWNER = "+16125550199";
-const OTHER = "+12187702372";
+const OTHER = "+12185550101";
 
 describe("ownerSummaryIdempotencyKey", () => {
   it("is stable per call+recipient and distinct per recipient and call", () => {

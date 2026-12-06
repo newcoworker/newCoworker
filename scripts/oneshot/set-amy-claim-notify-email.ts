@@ -1,7 +1,7 @@
 #!/usr/bin/env tsx
 /**
  * One-shot: turn on the claim-outcome EMAIL (route_to_team.claimedNotifyEmail
- * = amy@amylaidlaw.com) for Amy Laidlaw Real Estate's five lead-routing flows.
+ * = redacted01@example.com) for Amy Laidlaw Real Estate's five lead-routing flows.
  *
  * Why (Amy's Jul 2026 question): her team watches the inbox to learn which
  * teammate owns each lead, but the flows' emails are lead-detail sends that
@@ -38,7 +38,7 @@ import type { AiFlowDefinition, FlowStep } from "../../src/lib/ai-flows/schema.t
 
 const APPLY = process.argv.includes("--apply");
 const BUSINESS_ID = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3"; // Amy Laidlaw Real Estate
-const CLAIM_EMAIL = "amy@amylaidlaw.com";
+const CLAIM_EMAIL = "redacted01@example.com";
 const FLOW_NAMES = [
   "HomeLight Referral",
   "Realtor.com Lead",

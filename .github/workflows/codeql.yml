@@ -1,5 +1,16 @@
 name: CodeQL
 
+# .nc-private is a pointer into newcoworker/newCoworker-private; a bump of
+# that pointer alone changes nothing the build reads. CodeQL no longer
+# ignores it at the `on:` level: a pointer-only PR would then leave the
+# required check unreported (the ruleset has no bypass actors), so it could
+# not merge. Instead the analyze job detects a pointer-only diff first
+# (the "Detect pointer-only change" step, .github/scripts/pointer-only-check.sh)
+# and skips its heavy work step-by-step, still reporting success. A
+# job-level skip would report "skipped", which the merge policy treats as
+# blocking, so the gating is never on the job. Normal PRs that touch any
+# other path keep running the full suite; the detector fails closed (any
+# error runs the full suite).
 on:
   push:
     branches: [main]
@@ -27,18 +38,46 @@ jobs:
       matrix:
         language: ["javascript-typescript"]
 
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+      pull-requests: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      # Pointer-only short-circuit (repo-split Job A, PR #2448): when the
+      # diff touches only the .nc-private submodule pointer, the heavy
+      # steps below are skipped and the job still reports success. The
+      # detector fails closed (pointer_only=false) on any error, so a bad
+      # read runs the full suite. Never gate the job itself: a job-level
+      # skip reports "skipped", which the merge policy treats as blocking.
+      - name: Detect pointer-only change
+        id: pointer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: bash .github/scripts/pointer-only-check.sh
+
       - name: Initialize CodeQL
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         uses: github/codeql-action/init@v4.39.5
         with:
           languages: ${{ matrix.language }}
           config-file: ./.github/codeql/codeql-config.yml
 
       - name: Autobuild
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         uses: github/codeql-action/autobuild@v4.39.5
 
       - name: Perform CodeQL Analysis
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         uses: github/codeql-action/analyze@v4.39.5

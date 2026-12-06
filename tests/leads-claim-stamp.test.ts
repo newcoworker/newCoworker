@@ -315,7 +315,7 @@ describe("stampLeadClaimOnRun", () => {
 });
 
 describe("leadRunBlocksProseClaim", () => {
-  const OWNER = "+16026951142";
+  const OWNER = "+16025550122";
   const NOW = AT + 25 * 60 * 60 * 1000;
   const fallback = (claimedBy: string, name = "Amy Laidlaw") =>
     candidate(

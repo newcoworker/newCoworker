@@ -418,6 +418,17 @@ const conditionSchema = z.discriminatedUnion("type", [
     value: z.string().min(1).max(100).optional(),
     ref: contactRefSchema.optional(),
     caseInsensitive: z.boolean().optional()
+  }),
+  z.object({
+    type: z.literal("field_equals"),
+    // Picker-only: the flow editor Page picker writes this, the generic
+    // condition dropdown (TRIGGER_CONDITION_TYPES) never offers it. Only
+    // the two id fields a Meta webhook event carries as a flattened
+    // `field: value` line, so a flow can be pinned to one connected Page
+    // without typing a raw id. Evaluated as an exact line match (see
+    // evaluateTriggerConditions and the Deno twin in engine.ts).
+    field: z.enum(["page_id", "instagram_account_id"]),
+    value: z.string().min(1).max(200)
   })
 ]);
 
@@ -2044,6 +2055,11 @@ const nonBranchStepMembers = [
     // in this earlier-produced var (split on commas/newlines/semicolons). Only
     // valid alongside forEachLink (enforced in validateDefinitionSemantics).
     forEachLinkMatchVar: varName.optional(),
+    // Pre-loop actions for a forEachLink sweep: run once on the landing page,
+    // after it settles and before the list is collected (e.g. click_text
+    // "This week" to reveal the tab holding the rows). Only valid alongside
+    // forEachLink (enforced in validateDefinitionSemantics).
+    forEachSetupActions: z.array(browseActionItemSchema).min(1).max(15).optional(),
     // Terminal-state guard: when an action fails AND the page contains this
     // marker text (case-insensitive), the goal is already met (e.g. a lead
     // another agent already claimed) so the run ENDS gracefully; the step is
@@ -2728,10 +2744,20 @@ function templateStringsForStep(step: FlowStep): string[] {
       // (see planStep), so a templated target needs the same scope check as a
       // valueTemplate: a var no step produces would otherwise surface as a
       // runtime "rendered empty" failure instead of an authoring error.
-      return step.actions.flatMap((a) => [
-        a.valueTemplate ?? "",
-        a.target.includes("{{") ? a.target : ""
-      ]);
+      // forEachSetupActions get the same treatment: planStep renders them
+      // via renderBrowseActionItems, so an undefined {{vars.*}} in a setup
+      // action's target/valueTemplate must fail at author time, not at
+      // runtime when the loop's pre-loop actions run.
+      return [
+        ...step.actions.flatMap((a) => [
+          a.valueTemplate ?? "",
+          a.target.includes("{{") ? a.target : ""
+        ]),
+        ...(step.forEachSetupActions ?? []).flatMap((a) => [
+          a.valueTemplate ?? "",
+          a.target.includes("{{") ? a.target : ""
+        ])
+      ];
     case "email_extract":
       return step.matchTemplates ?? [];
     // The document source and the filing title are ordinary templates (the
@@ -3299,6 +3325,16 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       if (!vars.has(step.forEachLinkMatchVar) && !ENGINE_VARS.has(step.forEachLinkMatchVar)) {
         issues.push(
           `Step "${step.id}" filters its forEachLink by {{vars.${step.forEachLinkMatchVar}}} which no earlier step produces.`
+        );
+      }
+    }
+
+    // forEachSetupActions runs once on the landing page before the loop's list
+    // is collected. It's meaningless without forEachLink.
+    if (step.type === "browse_action" && step.forEachSetupActions) {
+      if (!step.forEachLink) {
+        issues.push(
+          `Step "${step.id}" sets forEachSetupActions but has no forEachLink to prepare.`
         );
       }
     }

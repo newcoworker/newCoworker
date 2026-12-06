@@ -34,10 +34,10 @@ function dbReturning(result: { data?: unknown; error?: unknown }) {
 describe("ownerNumbersOrThrow", () => {
   it("returns the numbers on a clean read", async () => {
     vi.mocked(businessOwnerNumbersResult).mockResolvedValue({
-      numbers: ["+15145188192"],
+      numbers: ["+15145550118"],
       readFailed: false
     });
-    await expect(ownerNumbersOrThrow(BIZ)).resolves.toEqual(["+15145188192"]);
+    await expect(ownerNumbersOrThrow(BIZ)).resolves.toEqual(["+15145550118"]);
   });
 
   it("returns an empty list when the business genuinely has no owner number", async () => {
