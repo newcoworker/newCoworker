@@ -11238,6 +11238,7 @@ async function sendSmsStep(
       timezone: action.quiet.timezone,
       noSendAfter: action.quiet.noSendAfter,
       resumeAt: action.quiet.resumeAt,
+      daysOfWeek: action.quiet.daysOfWeek,
       candidateTimezones: action.quiet.candidateTimezones
     });
     if (!decision.allowed) {
@@ -12820,6 +12821,12 @@ function bookingLinkNudgeQuiet(scope: Scope): SendSmsQuietPlan | undefined {
     timezone: resolveRecipientZone(scope, window.timezone),
     noSendAfter: window.end,
     resumeAt: window.start,
+    // The nudge goes out through sendSmsStep, outside the flow
+    // time-window gate, so the window's days carry into the quiet plan:
+    // a closed day defers the nudge to the next open day at resumeAt.
+    // (FlowTimeWindow has no windows list on this main, so there is no
+    // list to carry.)
+    ...(window.daysOfWeek ? { daysOfWeek: window.daysOfWeek } : {}),
     ...(scope.contactTimezoneCandidates?.length
       ? { candidateTimezones: scope.contactTimezoneCandidates }
       : {}),
@@ -12850,16 +12857,25 @@ async function applyBookingLinkClickToOwnerAlert<
   if (!isColdLeadOwnerAlert(action.message)) return action;
   const phone = bookingLinkLeadPhone(scope);
   if (!phone) return action;
+  // sms_links.to_e164 stores the coerced number, so the lookup must use
+  // the same coerceDialableE164 number the step does: a loose NANP
+  // lead_phone would otherwise find no clicks.
+  const e164 = coerceDialableE164(phone, { defaultCountry: scope.phoneCountry });
+  if (!e164) return action;
   const clicks = await listRecentLinkClicks(supabase, {
     businessId: run.business_id,
-    toE164: phone,
+    toE164: e164,
     days: BOOKING_LINK_CLICK_LOOKBACK_DAYS,
     now: new Date()
   });
   if (clicks.length === 0) return action;
   const zone = bookingLinkClickZone(scope);
   const recent = recentBookingClick(clicks, new Date());
-  if (opts.reroute && recent) {
+  // A flow that tags Inactive before the cold alert already sent the
+  // calendar alert from the update_contact path and set the flag; this
+  // path must not send it a second time, so it falls through to the
+  // click summary instead.
+  if (opts.reroute && recent && scope.vars[BOOKING_LINK_REROUTED_VAR] !== "1") {
     scope.vars[BOOKING_LINK_REROUTED_VAR] = "1";
     return {
       ...action,
@@ -12885,7 +12901,12 @@ async function maybeRerouteInactiveForBookingClick(
   if (scope.bookingLinkCheckApplies === false) return null;
   if (action.skipReason) return null;
   if (!action.addTags.some((tag) => tag.trim().toLowerCase() === "inactive")) return null;
-  const phone = bookingLinkLeadPhone(scope);
+  // The click lookup and the nudge must use the step's own coerced number
+  // (action.e164, the contact being updated): the step's phoneVar may be
+  // something other than lead_phone, and sms_links.to_e164 stores the
+  // coerced number, so the raw lead_phone var would find no clicks and
+  // could text the wrong number.
+  const phone = action.e164;
   if (!phone) return null;
   const clicks = await listRecentLinkClicks(supabase, {
     businessId: run.business_id,

@@ -212,6 +212,12 @@ export type SendSmsQuietPlan = {
   noSendAfter: string;
   resumeAt: string;
   /**
+   * Days sending is allowed (0=Sun..6=Sat), from the flow time window when
+   * the plan is built from it. Absent means every day. The worker's quiet
+   * check defers a closed day to the next open day at resumeAt.
+   */
+  daysOfWeek?: number[];
+  /**
    * Ambiguous candidate zones for the contact, when the worker inferred
    * more than one. The worker decides quiet hours across all of them and
    * ignores timezone (which is "" then); absent means a single zone.

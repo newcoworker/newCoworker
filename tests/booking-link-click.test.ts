@@ -432,6 +432,22 @@ describe("listRecentLinkClicks and the cold alert summary (case 4)", () => {
     ).toBe(true);
     expect(isColdLeadOwnerAlert("New lead: Kyle Weaver just came in.")).toBe(false);
   });
+
+  it("does not match a mid-sequence update", () => {
+    // A progress update mentions inactive / no reply without the lead
+    // having gone cold; replacing it with the calendar reroute text would
+    // mislead the owner about where the sequence is.
+    for (const message of [
+      "Touch 3 sent to Kyle Weaver, still no reply yet.",
+      "Lead is inactive in the CRM, following up tomorrow.",
+      "Kyle hasn't replied yet, sending another touch.",
+      "No reply from Kyle so far, touch 4 goes out Monday.",
+      "Kyle Weaver has not replied to the last 3 texts.",
+      "Kyle Weaver is without replying to the last touch."
+    ]) {
+      expect(isColdLeadOwnerAlert(message)).toBe(false);
+    }
+  });
 });
 
 describe("item A reroute copy (case 1)", () => {
@@ -523,6 +539,49 @@ describe("item C: placeholder industry (case 5)", () => {
     expect(dropPlaceholderIndustryClause(body)).toBe(body);
   });
 
+  it("keeps a real industry that starts with a placeholder word", () => {
+    // The placeholder is the whole value; "Other Services" or "Unknown
+    // trades" is a real industry, not the placeholder "Other" / "Unknown".
+    for (const body of [
+      "New lead [Website]: Chrissy Randel. Industry: Other Services. Biggest challenge: getting more excavation jobs.",
+      "Industry: None of the above",
+      "Industry: Unknown trades",
+      "Industry: your business type",
+      "Industry: Other Construction",
+      "New lead: Danielle Grey\nIndustry: Other Services\nPhone: +16025550100"
+    ]) {
+      expect(dropPlaceholderIndustryClause(body)).toBe(body);
+    }
+  });
+
+  it("still drops a placeholder followed by punctuation or end of line", () => {
+    expect(dropPlaceholderIndustryClause("Industry: Other.")).toBe("");
+    expect(dropPlaceholderIndustryClause("Industry: Other, and more")).toBe("and more");
+    expect(dropPlaceholderIndustryClause("Industry: your business.")).toBe("");
+    expect(dropPlaceholderIndustryClause("Industry: N/A.")).toBe("");
+  });
+
+  it("returns the body unchanged when nothing matched", () => {
+    // Double spaces, a blank line, and a space before a period all survive:
+    // with no placeholder there is nothing to normalize.
+    const body = "New lead:  Kyle Weaver\n\nPhone: +16025550100 .";
+    expect(dropPlaceholderIndustryClause(body)).toBe(body);
+  });
+
+  it("touches only the matched lines and keeps blank lines", () => {
+    const body =
+      "New lead:  Kyle Weaver\n\nIndustry: your business\nPhone: +16025550100";
+    expect(dropPlaceholderIndustryClause(body)).toBe(
+      "New lead:  Kyle Weaver\n\nPhone: +16025550100"
+    );
+    // A non-matched line keeps its own spacing even when a sibling matched.
+    expect(
+      dropPlaceholderIndustryClause(
+        "New lead:  Kyle Weaver\nIndustry: your business\nPhone: +16025550100"
+      )
+    ).toBe("New lead:  Kyle Weaver\nPhone: +16025550100");
+  });
+
   it("the planner drops the placeholder from owner alerts only", () => {
     const step: FlowStep = {
       id: "s_notify",
@@ -607,6 +666,64 @@ describe("worker wiring pins", () => {
   it("the flow option reaches the run scope like skipIfBooked", () => {
     expect(worker).toContain("bookingLinkCheckAppliesForRun");
     expect(worker).toContain("scope.bookingLinkCheckApplies");
+  });
+
+  it("the cold owner alert lookup coerces the lead phone like the step does", () => {
+    // sms_links.to_e164 and the step's action.e164 are coerced with
+    // coerceDialableE164; a loose NANP lead phone must be coerced the same
+    // way before the click lookup, or the lookup finds nothing.
+    const start = worker.indexOf("function applyBookingLinkClickToOwnerAlert");
+    expect(start).toBeGreaterThan(-1);
+    const end = worker.indexOf("function maybeRerouteInactiveForBookingClick", start);
+    const fn = worker.slice(start, end);
+    expect(fn).toContain("coerceDialableE164");
+    expect(fn).not.toContain("toE164: phone");
+  });
+
+  it("the Inactive guard looks up clicks for the contact being updated", () => {
+    // The step's phoneVar may be something other than lead_phone; the
+    // click lookup and the nudge must use the step's own coerced number
+    // (action.e164), not the raw lead_phone var.
+    const start = worker.indexOf("function maybeRerouteInactiveForBookingClick");
+    expect(start).toBeGreaterThan(-1);
+    const end = worker.indexOf("function bookingLinkNudgeQuiet", start);
+    const fn = worker.slice(start, end);
+    expect(fn).not.toContain("bookingLinkLeadPhone");
+    expect(fn).toContain("action.e164");
+  });
+
+  it("the cold owner alert path reads the rerouted flag before rerouting", () => {
+    // A flow that tags Inactive before the cold alert already sent the
+    // calendar alert from the update_contact path; the notify_owner path
+    // must not send it a second time.
+    const start = worker.indexOf("function applyBookingLinkClickToOwnerAlert");
+    expect(start).toBeGreaterThan(-1);
+    const end = worker.indexOf("function maybeRerouteInactiveForBookingClick", start);
+    const fn = worker.slice(start, end);
+    // A read of the flag (not the set that already follows the reroute):
+    // the notify_owner path must check it before rerouting.
+    const flagRead = fn.indexOf('BOOKING_LINK_REROUTED_VAR] !== "1"');
+    expect(flagRead).toBeGreaterThan(-1);
+    const rerouteAt = fn.indexOf("bookingClickRerouteAlert");
+    expect(rerouteAt).toBeGreaterThan(-1);
+    expect(flagRead).toBeLessThan(rerouteAt);
+  });
+
+  it("the booking nudge quiet plan carries the flow time window days", () => {
+    // The extra booking text from update_contact is outside the flow
+    // time-window gate, so its fallback quiet plan must carry daysOfWeek
+    // (the windows list does not exist on FlowTimeWindow) into the
+    // quiet-hours decision, and sendSmsStep must pass it through.
+    const start = worker.indexOf("function bookingLinkNudgeQuiet");
+    expect(start).toBeGreaterThan(-1);
+    const end = worker.indexOf("function applyBookingLinkClickToOwnerAlert", start);
+    const fn = worker.slice(start, end);
+    expect(fn).toContain("daysOfWeek");
+    const sendStart = worker.indexOf("async function sendSmsStep");
+    expect(sendStart).toBeGreaterThan(-1);
+    const sendEnd = worker.indexOf("async function sendSmsStepWithRetry", sendStart);
+    const sendFn = worker.slice(sendStart, sendEnd);
+    expect(sendFn).toContain("daysOfWeek: action.quiet.daysOfWeek");
   });
 
   it("the schema keeps the option through validation and salvage", () => {

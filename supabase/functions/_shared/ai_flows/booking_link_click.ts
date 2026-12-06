@@ -151,16 +151,18 @@ export function linkDestinationPhrase(url: string): string {
   return label === display ? label : `${label}: ${display}`;
 }
 
-/** Whether an owner alert is a cold lead / Inactive alert. */
+/**
+ * Is this owner message the cold-lead alert (the lead went cold after the
+ * full sequence), as opposed to a mid-sequence progress update? Only the
+ * cold alert gets the calendar reroute text; a mid-sequence update that
+ * merely mentions inactive / no reply keeps its own wording. The signals
+ * are the cold sequence's own completion language: the lead "went cold",
+ * a "personal touch needed" alert, or the run "went through all" touches.
+ */
 export function isColdLeadOwnerAlert(message: string): boolean {
   return (
     /went cold/i.test(message) ||
-    /inactive/i.test(message) ||
     /personal touch needed/i.test(message) ||
-    /hasn'?t replied/i.test(message) ||
-    /has not replied/i.test(message) ||
-    /without replying/i.test(message) ||
-    /no reply/i.test(message) ||
     /went through all/i.test(message)
   );
 }

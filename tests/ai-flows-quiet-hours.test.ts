@@ -357,6 +357,36 @@ describe("smsQuietDecision", () => {
   it("allows exactly at the resume boundary", () => {
     expect(smsQuietDecision(phx(8, 30), cfg)).toEqual({ allowed: true });
   });
+  it("honors daysOfWeek: a closed day defers to the next open day", () => {
+    // 2026-06-09 is a Tuesday; the phx helper is fixed to that date.
+    const day = (date: number, hour: number, minute: number): number =>
+      Date.UTC(2026, 5, date, hour + 7, minute);
+    const weekdays = { ...cfg, daysOfWeek: [1, 2, 3, 4, 5] };
+    expect(smsQuietDecision(phx(14, 0), weekdays)).toEqual({ allowed: true });
+    // Saturday June 13 at 2 PM: the next open day is Monday June 15 at 08:30.
+    expect(smsQuietDecision(day(13, 14, 0), weekdays)).toEqual({
+      allowed: false,
+      resumeAtMs: day(15, 8, 30)
+    });
+    // Sunday only: Tuesday June 9 defers to Sunday June 14 at 08:30.
+    expect(smsQuietDecision(phx(14, 0), { ...cfg, daysOfWeek: [0] })).toEqual({
+      allowed: false,
+      resumeAtMs: day(14, 8, 30)
+    });
+    // An empty list means no day restriction.
+    expect(smsQuietDecision(day(13, 14, 0), { ...cfg, daysOfWeek: [] })).toEqual({
+      allowed: true
+    });
+    // A list with no valid weekday at all fails open, like timeWindowDecision.
+    expect(smsQuietDecision(day(13, 14, 0), { ...cfg, daysOfWeek: [7] })).toEqual({
+      allowed: true
+    });
+    // An open day still defers for quiet hours: Tuesday 11 PM resumes Wednesday.
+    expect(smsQuietDecision(phx(23, 0), weekdays)).toEqual({
+      allowed: false,
+      resumeAtMs: day(10, 8, 30)
+    });
+  });
   it("fails open on a malformed clock and closed on an unresolvable zone", () => {
     expect(smsQuietDecision(phx(23, 0), { ...cfg, noSendAfter: "late" })).toEqual({
       allowed: true
@@ -415,6 +445,38 @@ describe("smsQuietDecisionMultiZone", () => {
     expect(smsQuietDecisionMultiZone(utc(7, 0), cfg)).toEqual({
       allowed: false,
       resumeAtMs: utc(14, 0),
+      resumeTimeZone: "America/Chicago"
+    });
+  });
+
+  it("honors daysOfWeek across candidates: a closed Saturday defers to Monday", () => {
+    // Saturday Nov 21 at noon ET / 11 AM CT: both zones are on a closed
+    // day, so the all-zones resume is the later open-day resume, Monday
+    // 08:00 CT (14:00 UTC); ET resumes 08:00 ET (13:00 UTC) first.
+    const weekdays = { ...cfg, daysOfWeek: [1, 2, 3, 4, 5] };
+    expect(smsQuietDecisionMultiZone(utc(17, 0) + 4 * 86_400_000, weekdays)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 23, 14, 0),
+      resumeTimeZone: "America/Chicago"
+    });
+    // A weekday at midday still sends.
+    expect(smsQuietDecisionMultiZone(utc(17, 0), weekdays)).toEqual({ allowed: true });
+  });
+
+  it("routes daysOfWeek through smsQuietDecision when candidates are present", () => {
+    // Same closed Saturday, reached through the smsQuietDecision
+    // delegation instead of the multi-zone function directly.
+    expect(
+      smsQuietDecision(utc(17, 0) + 4 * 86_400_000, {
+        timezone: "",
+        noSendAfter: "20:00",
+        resumeAt: "08:00",
+        daysOfWeek: [1, 2, 3, 4, 5],
+        candidateTimezones: zones
+      })
+    ).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 23, 14, 0),
       resumeTimeZone: "America/Chicago"
     });
   });
