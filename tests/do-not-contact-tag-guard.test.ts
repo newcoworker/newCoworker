@@ -281,13 +281,28 @@ describe("isContactEmailDoNotContact", () => {
     expect(db.calls[0]?.or).toContain(`customer_e164.eq.email:${EMAIL}`);
   });
 
-  it("falls back to the plain ilike when the address cannot be a contact key", async () => {
-    // A comma is a filter metacharacter, so emailContactKey refuses the
-    // address and the lookup reads with the ilike alone, no email: key.
-    const db = client([ok([{ do_not_contact: false, tags: ["Do Not Contact"] }])]);
-    await expect(isContactEmailDoNotContact(db, BIZ, "a,b@example.com")).resolves.toBe(true);
-    expect(db.calls[0]?.or).toContain("email.ilike.");
-    expect(db.calls[0]?.or).not.toContain("customer_e164.eq.");
+  it("fails closed when the address cannot be a contact key, without querying", async () => {
+    // A comma, asterisk, or paren is a filter metacharacter, so
+    // emailContactKey refuses the address. `*` cannot be escaped at all
+    // (PostgREST translates it to `%` before SQL sees it) and `,` `(` `)`
+    // would split an .or() filter, so the lookup fails closed: the send is
+    // suppressed and no query is issued at all.
+    for (const address of [
+      "a,b@example.com",
+      "a*b@example.com",
+      "a(b)@example.com",
+      "a)b@example.com"
+    ]) {
+      const db = client([ok([{ do_not_contact: false, tags: ["Do Not Contact"] }])]);
+      await expect(isContactEmailDoNotContact(db, BIZ, address)).resolves.toBe(true);
+      expect(db.calls).toHaveLength(0);
+      const detail = client([]);
+      await expect(checkContactEmailDoNotContact(detail, BIZ, address)).resolves.toEqual({
+        blocked: true,
+        matchedBy: null
+      });
+      expect(detail.calls).toHaveLength(0);
+    }
   });
 
   it("never matches a bare string, and never queries for one", async () => {

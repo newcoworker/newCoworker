@@ -14464,8 +14464,11 @@ async function warmCallStep(
   const bearer = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
   // The lead leg is a dial to the lead, so it runs the same guard as
   // place_ai_call: a flagged contact or a DNC tag refuses before anything
-  // is dialed, and the failure path below texts the owner. A guard lookup
-  // error throws so the run retries instead of dialing blind.
+  // is dialed. A guard lookup error throws so the run retries instead of
+  // dialing blind. A guard refusal is not a dial failure: the guard's own
+  // reason is carried through so the failure plan can skip consent blocks,
+  // defer the dial cap, and reserve the reply-1 text for a real dial
+  // failure.
   const guard = await callDialGuard(supabase, {
     businessId: run.business_id,
     toE164: action.leadE164,
@@ -14492,8 +14495,8 @@ async function warmCallStep(
     : {
         ok: false,
         retryable: false,
-        errorCode: "do_not_contact",
-        reason: "do_not_contact"
+        errorCode: guard.reason,
+        reason: guard.reason
       };
   if (!placed.ok || !placed.callControlId) {
     // last_event stays "claim" across a defer so the resume dials again
@@ -14525,6 +14528,29 @@ async function warmCallStep(
         reason: `warm call ${plan.errorCode} (retry ${plan.retriesSoFar + 1})`,
         event: "ai_flow_warm_call_capacity_retry",
         detail: { placedReason: plan.reason, errorCode: plan.errorCode }
+      };
+    }
+    if (plan?.kind === "skip") {
+      // A guard refusal is not a dial failure: the call never went out, so
+      // there is no failure text to send, no admin alert, and no re-dial
+      // to invite. Record the guard's reason and end the step; the offer
+      // is closed so a later "1" cannot re-trigger a dial the guard will
+      // refuse again.
+      const endRun = routing.late_claim === true;
+      delete scope.vars[countVar];
+      scope.vars[action.saveAs] = "failed";
+      scope.vars[warmCallContinueVar(action.saveAs)] = warmCallContinues("failed");
+      scope.vars[action.marker] = "1";
+      delete routing.last_event;
+      stampOfferEnded(routing, Date.now());
+      delete routing.step_index;
+      delete routing.offered;
+      if (endRun) delete routing.late_claim;
+      appendActionTaken(scope, `Warm call skipped (${plan.reason})`);
+      return {
+        kind: "ok",
+        result: { warm_call: "failed", reason: plan.reason, errorCode: plan.errorCode },
+        ...(endRun ? { endRun: true } : {})
       };
     }
     const stopReason = plan?.kind === "stop" ? plan.reason : placed.reason ?? "dial_failed";
