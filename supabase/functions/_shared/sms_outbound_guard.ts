@@ -390,6 +390,46 @@ export function smsBodyCallClaim(
 /** Minutes after a call record or dial during which it still backs a call claim. */
 export const CALL_CLAIM_RECENT_MINUTES = 60;
 
+/**
+ * Whether the lead's own message this turn explicitly asks the business
+ * to call them ("Can you call me at 3pm?", "Please call me", "I need a
+ * call"). A request is backing for the promise that answers it (lupe
+ * c7AYxbn, Dec 6 2026): a first-time "I'll call you at 3pm" has no
+ * agreed-callback to-do yet, because reportAgreedCallback only runs
+ * after delivery, so without this the reply is refused, retried, and
+ * dead-lettered and the lead gets no reply at all.
+ *
+ * Sentence-level, like smsBodyCallClaim. A sentence is skipped when the
+ * lead refuses calls ("Don't call me") or says they will call the
+ * business ("I'll call you at 3pm", "I will call you again when I'm
+ * ready"): the lead calling us is not a request for us to call them.
+ * A question still counts ("Will you call me?"): it asks for a call.
+ * "Call me later" counts: it asks for a future call.
+ */
+const LEAD_CALL_REQUEST_RES: RegExp[] = [
+  /\bcall me\b/,
+  /\bgive me a call\b/,
+  /\bi (need|want) (a )?call\b/,
+  /\bcall\s?back\b/,
+  /\bcallback\b/
+];
+
+const LEAD_CALL_EXCLUSION_RES: RegExp[] = [
+  /\b(don'?t|do not|never)\s+call\b/,
+  /\bstop\s+calling\b/,
+  /\b(i'?ll|i will|i can|i'?m going to)\s+call (you|them|him|her)\b/
+];
+
+export function leadAskedForCall(text: string): boolean {
+  const normalized = text.replace(/['’]/g, "'").toLowerCase();
+  const sentences = normalized.match(/[^.!?\n]+[.!?]?/g) ?? [];
+  for (const sentence of sentences) {
+    if (LEAD_CALL_EXCLUSION_RES.some((re) => re.test(sentence))) continue;
+    if (LEAD_CALL_REQUEST_RES.some((re) => re.test(sentence))) return true;
+  }
+  return false;
+}
+
 /** Statuses on voice_outbound_dial_log that mean "we rang" (see call_guards.ts). */
 const CALL_CLAIM_DIAL_STATUSES = ["placed", "failed"] as const;
 
@@ -536,16 +576,31 @@ async function hasAgreedCallbackTodo(
 
 /**
  * Whether a call claim about this contact is backed by something real:
- * an upcoming booking (supplied by the caller, no read needed), a recent
- * or in-progress call record, a just-placed outbound dial, or an open
- * agreed-callback to-do. True only on positive evidence; any failure or
- * absence is false, so the guard refuses the claim instead of passing it.
+ * an upcoming booking (supplied by the caller, no read needed), the
+ * lead's own request for a call this turn, a recent or in-progress call
+ * record, a just-placed outbound dial, or an open agreed-callback
+ * to-do. True only on positive evidence; any failure or absence is
+ * false, so the guard refuses the claim instead of passing it.
  */
 export async function hasCallClaimBacking(
   db: Db,
-  args: { businessId: string; contactE164: string; hasUpcomingBooking?: boolean }
+  args: {
+    businessId: string;
+    contactE164: string;
+    hasUpcomingBooking?: boolean;
+    /**
+     * The lead explicitly asked for a call in the message this reply
+     * answers (lupe c7AYxbn). Their request backs the promise that
+     * answers it, and reportAgreedCallback still records the to-do
+     * after delivery, so the promise stays tracked. Only an explicit
+     * true passes; false or absent falls through to the database arms,
+     * so the Joseph case (no request) stays refused.
+     */
+    leadAskedForCallThisTurn?: boolean;
+  }
 ): Promise<boolean> {
   if (args.hasUpcomingBooking === true) return true;
+  if (args.leadAskedForCallThisTurn === true) return true;
   if (await hasRecentCallRecord(db, args.businessId, args.contactE164)) return true;
   if (await hasRecentDial(db, args.businessId, args.contactE164)) return true;
   return await hasAgreedCallbackTodo(db, args.businessId, args.contactE164);
@@ -763,6 +818,14 @@ export async function guardLeadOutboundSms(
      * which knows whether the booking is in person.
      */
     hasUpcomingBooking?: boolean;
+    /**
+     * Whether the lead explicitly asked for a call in the message this
+     * reply answers. The request itself backs a call claim about them
+     * (see hasCallClaimBacking); the caller computes it from the
+     * inbound text with leadAskedForCall. Absent or false means no
+     * signal, and the database backing arms decide.
+     */
+    leadAskedForCallThisTurn?: boolean;
     /** Owner and team first names, so a named visit claim is caught. */
     personNames?: string[];
   }
@@ -796,7 +859,8 @@ export async function guardLeadOutboundSms(
         hasCallClaimBacking(db, {
           businessId: args.businessId,
           contactE164: to,
-          hasUpcomingBooking: args.hasUpcomingBooking
+          hasUpcomingBooking: args.hasUpcomingBooking,
+          leadAskedForCallThisTurn: args.leadAskedForCallThisTurn
         })
       )
     );

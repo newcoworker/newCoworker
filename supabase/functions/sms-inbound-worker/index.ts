@@ -123,6 +123,7 @@ import { capSmsBody, gsmSafeSmsText, splitTrailingOptOut } from "../_shared/ai_f
 import {
   guardLeadOutboundSms,
   hasUpcomingBookingFromStatus,
+  leadAskedForCall,
   smsBodyCallClaim,
   smsBodyIncompleteReason,
   smsBodyPhysicalPresenceClaim
@@ -4210,6 +4211,13 @@ serve(async (req: Request) => {
         toE164: fromE164,
         body: reply,
         hasUpcomingBooking: effectiveBooking ?? undefined,
+        // The lead's own request this turn backs a call claim about
+        // them (lupe c7AYxbn): a first-time "I'll call you at 3pm" has
+        // no agreed-callback to-do yet, because reportAgreedCallback
+        // only runs after delivery. userText is the inbound message
+        // this reply answers. The Joseph case ("No response?") asks
+        // for no call, so it still has no backing and stays refused.
+        leadAskedForCallThisTurn: leadAskedForCall(userText),
         personNames
       });
       if (!guarded.ok) {

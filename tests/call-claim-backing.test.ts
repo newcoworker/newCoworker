@@ -21,6 +21,7 @@ import {
   CALL_CLAIM_RECENT_MINUTES,
   guardLeadOutboundSms,
   hasCallClaimBacking,
+  leadAskedForCall,
   smsBodyCallClaim
 } from "../supabase/functions/_shared/sms_outbound_guard";
 
@@ -133,6 +134,53 @@ describe("smsBodyCallClaim", () => {
   });
 });
 
+describe("leadAskedForCall", () => {
+  it("catches explicit requests for the business to call the lead", () => {
+    expect(leadAskedForCall("Can you call me at 3pm?")).toBe(true);
+    expect(leadAskedForCall("Please call me at 3.")).toBe(true);
+    expect(leadAskedForCall("Call me back tomorrow.")).toBe(true);
+    expect(leadAskedForCall("Call me later.")).toBe(true);
+    expect(leadAskedForCall("Will you call me?")).toBe(true);
+    expect(leadAskedForCall("You can call me anytime.")).toBe(true);
+    expect(leadAskedForCall("Give me a call when you're free.")).toBe(true);
+    expect(leadAskedForCall("I need a call.")).toBe(true);
+    expect(leadAskedForCall("I want a call tomorrow.")).toBe(true);
+    expect(leadAskedForCall("Can I get a call back tomorrow?")).toBe(true);
+    expect(leadAskedForCall("Can I get a callback tomorrow?")).toBe(true);
+  });
+
+  it("finds the request in a later sentence", () => {
+    expect(leadAskedForCall("Hi, I saw your listing. Call me at 3pm please.")).toBe(true);
+    expect(leadAskedForCall("I'll call you at 3pm. Can you call me back if I miss you?")).toBe(
+      true
+    );
+  });
+
+  it("does not match the lead calling the business", () => {
+    expect(leadAskedForCall("I'll call you at 3pm.")).toBe(false);
+    expect(leadAskedForCall("I will call you again when I'm ready.")).toBe(false);
+    expect(leadAskedForCall("I can call you tomorrow.")).toBe(false);
+  });
+
+  it("does not match refusals of calls", () => {
+    expect(leadAskedForCall("Don't call me.")).toBe(false);
+    expect(leadAskedForCall("Do not call me.")).toBe(false);
+    expect(leadAskedForCall("Never call me again.")).toBe(false);
+    expect(leadAskedForCall("Stop calling me.")).toBe(false);
+  });
+
+  it("does not match non-call messages", () => {
+    expect(leadAskedForCall("No response?")).toBe(false);
+    expect(leadAskedForCall("Can you text me the details?")).toBe(false);
+    expect(leadAskedForCall("Thanks for calling.")).toBe(false);
+    expect(leadAskedForCall("")).toBe(false);
+  });
+
+  it("keeps the request when the refusal attaches to something else", () => {
+    expect(leadAskedForCall("Don't text me, call me.")).toBe(true);
+  });
+});
+
 describe("hasCallClaimBacking", () => {
   it("counts an upcoming booking as backing without touching the database", async () => {
     const client = db({});
@@ -170,6 +218,18 @@ describe("hasCallClaimBacking", () => {
       { businessId: BIZ, contactE164: LEAD }
     );
     expect(out).toBe(true);
+  });
+
+  it("counts the lead's own request this turn as backing without touching the database", async () => {
+    const client = db({});
+    expect(
+      await hasCallClaimBacking(client, {
+        businessId: BIZ,
+        contactE164: LEAD,
+        leadAskedForCallThisTurn: true
+      })
+    ).toBe(true);
+    expect(vi.mocked(edgeReadMovedRowsOrNull)).not.toHaveBeenCalled();
   });
 
   it("returns false when nothing backs the claim", async () => {
@@ -340,6 +400,40 @@ describe("guardLeadOutboundSms call-claim refusal", () => {
       businessId: BIZ,
       toE164: LEAD,
       body: JOSEPH_LINE,
+      personNames: ["Amy"]
+    });
+    expect(out).toEqual({ ok: false, reason: "call_claim" });
+  });
+
+  it("sends a first-time callback reply when the lead asked for a call this turn", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: BIZ,
+      toE164: LEAD,
+      body: "I'll call you at 3pm.",
+      leadAskedForCallThisTurn: true
+    });
+    expect(out).toEqual({ ok: true, text: `I'll call you at 3pm. ${STOP_SUFFIX}` });
+  });
+
+  it("sends the prompt-line wording when the lead asked for a call this turn", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: BIZ,
+      toE164: LEAD,
+      body: "Someone from the team will call you at 3pm.",
+      leadAskedForCallThisTurn: true
+    });
+    expect(out).toEqual({
+      ok: true,
+      text: `Someone from the team will call you at 3pm. ${STOP_SUFFIX}`
+    });
+  });
+
+  it("still refuses the Joseph line when the lead asked for no call this turn", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: BIZ,
+      toE164: LEAD,
+      body: JOSEPH_LINE,
+      leadAskedForCallThisTurn: false,
       personNames: ["Amy"]
     });
     expect(out).toEqual({ ok: false, reason: "call_claim" });
