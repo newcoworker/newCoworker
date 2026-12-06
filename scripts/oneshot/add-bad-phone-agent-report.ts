@@ -225,7 +225,7 @@ export const FLOW_CONFIGS: FlowConfig[] = [
           "make sure you are happy with your bottom line. I have your bottom line 1st in mind!\n\n" +
           "Reply with your best phone number and we'll set up your free appraisal & next steps " +
           "to get your home listed & sold.\n\n" +
-          "Amy Laidlaw\nredacted01@example.com\nHomeSmart\n555-555-0135"
+          "Amy Laidlaw\nredacted15@example.com\nHomeSmart\n602-555-0122"
       }
     ]
   },

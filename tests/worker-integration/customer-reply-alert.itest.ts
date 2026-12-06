@@ -162,7 +162,7 @@ describe("customer reply alerts (opt-in, real worker + real notifications functi
       staff_kind: "owner",
       staff_name: "James Lee",
       payload: {
-        data: { payload: { from: { phone_number: "+15555550129" }, text: "sam did tim reply?" } }
+        data: { payload: { from: { phone_number: "+15145550118" }, text: "sam did tim reply?" } }
       }
     });
     if (error) throw new Error(error.message);

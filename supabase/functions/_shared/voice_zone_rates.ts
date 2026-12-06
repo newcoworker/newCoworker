@@ -7,8 +7,8 @@
  *
  * MATCH THE LRN, NOT ALWAYS THE DIALED NPA. Telnyx Global Voice
  * Conversational termination is billed by Terminating LRN / Term Prefix.
- * Amy's Sep 2026 MDR: dialed +15555550148 (Payson AZ) is `1928` Zone 1 at
- * 0.5c, but Terminating LRN 5555550146 is `1928363` High Cost Zone 5 at 7c.
+ * Amy's Sep 2026 MDR: dialed +19285550132 (Payson AZ) is `1928` Zone 1 at
+ * 0.5c, but Terminating LRN 9283630100 is `1928363` High Cost Zone 5 at 7c.
  * Matching dialed-only is what made auto-cutover PR #1809 look like a
  * Zone 1 list-price move (0.9 to 1.03); it was closed.
  * `voiceTelnyxCentsPerMinute` stays 0.9.
@@ -167,7 +167,7 @@ function index(): ZoneIndex {
 /**
  * Reduce a phone number to NANP dialing digits, or null if it is not one.
  *
- * Accepts "+16028384497", "16028384497", "(602) 838-4497" and "6028384497".
+ * Accepts "+16025550124", "16025550124", "(602) 555-0124" and "6025550124".
  * A bare 10 digit number is assumed NANP and given its country code, which
  * matches how the rest of the codebase treats stored US numbers.
  *
@@ -259,8 +259,8 @@ export function telnyxTerminatingLrnFromFields(
  * if nothing NANP-parseable was supplied.
  *
  * Prefers LRN / term prefix over the dialed number when both are present.
- * That is what Telnyx bills: Amy Payson +15555550148 is Zone 1 on the
- * dialed NPA and Zone 5 on Terminating LRN 5555550146. A dialed-only
+ * That is what Telnyx bills: Amy Payson +19285550132 is Zone 1 on the
+ * dialed NPA and Zone 5 on Terminating LRN 9283630100. A dialed-only
  * call (contact list, quote paste) keeps the historical behavior and can
  * understate ported high-cost exposure.
  *
@@ -381,7 +381,7 @@ type BlendedVoiceRate = {
  * Pull dial-able numbers out of free text an operator pasted.
  *
  * Splitting on "every non-digit" looks right and is wrong: it shreds
- * "(602) 838-4497" into "602", "838" and "4497", none of which is an NANP
+ * "(602) 555-0124" into "602", "838" and "4497", none of which is an NANP
  * number. The blend then prices nothing, falls back to the baseline, and a
  * pasted rural list is silently quoted as lower-48 traffic. That failure is
  * invisible, which is the worst kind.
@@ -393,9 +393,9 @@ type BlendedVoiceRate = {
  * see it, instead of disappearing.
  *
  * The one ambiguous case is several numbers separated by spaces alone
- * ("+16028384497 +16055230000"): that entry is retried as whitespace-split
+ * ("+16025550124 +16055230000"): that entry is retried as whitespace-split
  * pieces, and only accepted if EVERY piece is itself a valid number, since
- * "602 838 4497" would otherwise become three bogus entries.
+ * "602 555 0124" would otherwise become three bogus entries.
  */
 export function parseDestinationList(text: string): string[] {
   const out: string[] = [];

@@ -60,7 +60,7 @@ describe("contactEventText / contactEventTriggerScope", () => {
   it("never prints an email KEY under the phone label", () => {
     // `e164` is the contact key, not always a phone. The cadence's
     // extract_text lifts lead_phone out of this exact text, so printing
-    // "phone: email:val@example.com" tells Gemini that IS the person's number.
+    // "phone: email:redacted19@example.com" tells Gemini that IS the person's number.
     // A contact with no phone gets no phone line at all.
     const text = contactEventText(
       input({

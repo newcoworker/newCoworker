@@ -41,7 +41,7 @@ function liveWeekly(): AiFlowDefinition {
       channel: "sms",
       correlationWindowMinutes: 2,
       conditions: [
-        { type: "from_matches", value: "5555550104" },
+        { type: "from_matches", value: "3145550103" },
         { type: "has_url" },
         { type: "contains", value: "awaiting update", caseInsensitive: true }
       ]

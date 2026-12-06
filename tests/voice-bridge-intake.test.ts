@@ -229,9 +229,9 @@ describe("intakeSystemInstruction", () => {
       undefined,
       true,
       false,
-      "Hi, this is the Amy Laidlaw Team. Give us a call back at (555) 555-0135. Thanks."
+      "Hi, this is the Amy Laidlaw Team. Give us a call back at (602) 555-0122. Thanks."
     );
-    expect(instr).toContain("the ONLY one you may say is 555-555-0135");
+    expect(instr).toContain("the ONLY one you may say is 602-555-0122");
   });
 
   it("adds no callback line when the script has no number, or there is no script", () => {
@@ -268,7 +268,7 @@ describe("intakeSystemInstruction", () => {
         undefined,
         true,
         false,
-        "Give us a call back at 555-555-0135.",
+        "Give us a call back at 602-555-0122.",
         deterministicMode
       );
     const deterministic = build(true);
@@ -1356,7 +1356,7 @@ describe("composeIntakeLeadSms: AI-first claim callback", () => {
   const claimArgs = {
     businessName: "Amy Laidlaw Real Estate",
     lead: { name: "Joseph K", phone: "+15551112222" },
-    transferFromE164: "+14159851909",
+    transferFromE164: "+14155550107",
     transcript:
       "Client: This is HomeLight. Press 1 to accept this referral.\nAI: [pressed 1]\nClient: Joseph K is looking to sell a home.",
     maxChars: 3000
@@ -1405,14 +1405,14 @@ describe("composeIntakeLeadSms: AI-first claim callback", () => {
     const text = composeIntakeLeadSms({
       businessName: "Amy Laidlaw Real Estate",
       lead: { name: "Joseph K", phone: "+15551112222" },
-      transferFromE164: "+14159851909",
+      transferFromE164: "+14155550107",
       transcript: "AI: Hi\nClient: I want to sell my home.",
       maxChars: 3000
     });
     expect(text).toContain(
       "New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call."
     );
-    expect(text).toContain("Transferred via: +14159851909");
+    expect(text).toContain("Transferred via: +14155550107");
     expect(text).toContain("Name: Joseph K");
   });
 
@@ -1434,7 +1434,7 @@ describe("composeIntakeLeadSms: AI-first claim callback", () => {
     const text = composeIntakeLeadSms({
       businessName: "Amy Laidlaw Real Estate",
       lead: { name: "Joseph K", phone: "+15551112222" },
-      transferFromE164: "+14159851909",
+      transferFromE164: "+14155550107",
       transcript: "AI: Hi Joseph, this is Amy's office.\nClient: I want to sell my home.",
       maxChars: 3000,
       claimCall: claimCall ?? undefined
@@ -1443,7 +1443,7 @@ describe("composeIntakeLeadSms: AI-first claim callback", () => {
       "New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call."
     );
     expect(text).toContain("Name: Joseph K");
-    expect(text).toContain("Transferred via: +14159851909");
+    expect(text).toContain("Transferred via: +14155550107");
     expect(text).not.toContain("Claim confirmed:");
   });
 });
@@ -1794,16 +1794,16 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
       "123 Main St., Phoenix, AZ 85004"
     );
     expect(streetAddressInText("Price $1,200,000, Phoenix, AZ 85018.")).toBe("");
-    expect(streetAddressInText("Call back at 555-555-0135, Phoenix, AZ 85018.")).toBe("");
+    expect(streetAddressInText("Call back at 602-555-0122, Phoenix, AZ 85018.")).toBe("");
     expect(streetAddressInText("Seller in Phoenix, AZ.")).toBe("");
     expect(streetAddressInText("")).toBe("");
     // A phone number or listing stats before the city are not a street:
     // the street name must close with a street-type word.
-    expect(streetAddressInText("Call 602 555 1234, Phoenix, AZ 85004.")).toBe("");
+    expect(streetAddressInText("Call 602 555 0121, Phoenix, AZ 85004.")).toBe("");
     // A phone-number run before a real street must not swallow it: the
     // house number cannot sit inside the run, so the street still reads.
     expect(
-      streetAddressInText("Call 602 555 1234 about 123 Main St, Phoenix, AZ 85004")
+      streetAddressInText("Call 602 555 0121 about 123 Main St, Phoenix, AZ 85004")
     ).toBe("123 Main St, Phoenix, AZ 85004");
     expect(streetAddressInText("3 bed 2 bath, Phoenix, AZ 85004.")).toBe("");
     expect(streetAddressInText("1,800 sqft, Phoenix, AZ 85004.")).toBe("");
@@ -1836,37 +1836,37 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     // The phone run is stripped before matching, so the digit groups in it
     // can never read as the house number, whatever separators it uses.
     // Suffix pattern: a real street after the phone still reads.
-    expect(streetAddressInText("Call 602 555 1234 123 Main St, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 602 555 0121 123 Main St, Phoenix, AZ 85004")).toBe(
       "123 Main St, Phoenix, AZ 85004"
     );
-    expect(streetAddressInText("Call 602-555-1234 123 Main St, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 602-555-0121 123 Main St, Phoenix, AZ 85004")).toBe(
       "123 Main St, Phoenix, AZ 85004"
     );
-    expect(streetAddressInText("Call 602.555.1234 123 Main St, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 602.555.0121 123 Main St, Phoenix, AZ 85004")).toBe(
       "123 Main St, Phoenix, AZ 85004"
     );
-    expect(streetAddressInText("Call +1 (602) 555-1234 123 Main St, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call +1 (602) 555-0121 123 Main St, Phoenix, AZ 85004")).toBe(
       "123 Main St, Phoenix, AZ 85004"
     );
     // No house number after the phone run: nothing to return, never a
     // phone digit group dressed up as a street.
-    expect(streetAddressInText("Call 602 555 1234 Main St, Phoenix, AZ 85004")).toBe("");
+    expect(streetAddressInText("Call 602 555 0121 Main St, Phoenix, AZ 85004")).toBe("");
     expect(streetAddressInText("Call 602  555 1234 Main St, Phoenix, AZ 85004")).toBe("");
     // Prefix pattern: the same phone shapes before each Spanish prefix.
-    expect(streetAddressInText("Call 602 555 1234 123 Calle Ventura, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 602 555 0121 123 Calle Ventura, Phoenix, AZ 85004")).toBe(
       "123 Calle Ventura, Phoenix, AZ 85004"
     );
     expect(
-      streetAddressInText("Call 602-555-1234 123 Avenida Ventura, Phoenix, AZ 85004")
+      streetAddressInText("Call 602-555-0121 123 Avenida Ventura, Phoenix, AZ 85004")
     ).toBe("123 Avenida Ventura, Phoenix, AZ 85004");
-    expect(streetAddressInText("Call 602 555 1234 123 Camino Ventura, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 602 555 0121 123 Camino Ventura, Phoenix, AZ 85004")).toBe(
       "123 Camino Ventura, Phoenix, AZ 85004"
     );
-    expect(streetAddressInText("Call 602 555 1234 123 Via Del Sol, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 602 555 0121 123 Via Del Sol, Phoenix, AZ 85004")).toBe(
       "123 Via Del Sol, Phoenix, AZ 85004"
     );
     expect(
-      streetAddressInText("Call +1 (602) 555-1234 123 Avenida Ventura, Phoenix, AZ 85004")
+      streetAddressInText("Call +1 (602) 555-0121 123 Avenida Ventura, Phoenix, AZ 85004")
     ).toBe("123 Avenida Ventura, Phoenix, AZ 85004");
     expect(streetAddressInText("Call 602  555 1234 Calle Ventura, Phoenix, AZ 85004")).toBe("");
   });
@@ -1898,14 +1898,14 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     expect(streetAddressInText("Call 5551234 Main St, Phoenix, AZ 85004")).toBe("");
     // A full 10-digit run still strips, whatever separators it uses,
     // including no separator and a double space.
-    expect(streetAddressInText("Call 6025551234 123 Main St, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 6025550121 123 Main St, Phoenix, AZ 85004")).toBe(
       "123 Main St, Phoenix, AZ 85004"
     );
     expect(streetAddressInText("Call 602  555 1234 123 Main St, Phoenix, AZ 85004")).toBe(
       "123 Main St, Phoenix, AZ 85004"
     );
     // Numbered street names still match after a phone run.
-    expect(streetAddressInText("Call 602 555 1234 123 7th Ave, Phoenix, AZ 85004")).toBe(
+    expect(streetAddressInText("Call 602 555 0121 123 7th Ave, Phoenix, AZ 85004")).toBe(
       "123 7th Ave, Phoenix, AZ 85004"
     );
   });
@@ -3452,8 +3452,8 @@ describe("intakeSystemInstruction: #2296 round 8 referral is the seller themself
  * Amy Laidlaw, 2026-08-25, about her own AI: "whose phone number is this? I
  * thought they usually put the AI phone number in there."
  *
- * Her coworker had told lead Tami Nelson to call back on 555-555-0116. That
- * is not her line (555-555-0135), not her AI line, not a teammate's, and
+ * Her coworker had told lead Tami Nelson to call back on 480-555-0111. That
+ * is not her line (602-555-0122), not her AI line, not a teammate's, and
  * appears in no flow, config or contact row. Across the previous 45 days it
  * invented THIRTEEN distinct numbers, one per voicemail, all plausible live
  * Phoenix numbers, so strangers were fielding her leads' callbacks. On Tami's

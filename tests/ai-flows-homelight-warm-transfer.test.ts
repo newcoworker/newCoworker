@@ -42,7 +42,7 @@ function smsDef(): Definition {
 function voiceDef(brief = "HomeLight Referral"): Definition {
   return {
     version: 1,
-    trigger: { channel: "voice", fromE164: "+14159851909" },
+    trigger: { channel: "voice", fromE164: "+14155550107" },
     steps: [
       { id: "ring1", type: "ring_handoff", toE164: "+16025245719", ringSeconds: 20 },
       {
@@ -167,7 +167,7 @@ describe("homelight-warm-transfer-trigger: the pre-call brief", () => {
   it("throws when there is no AI intake to brief", () => {
     const noIntake: Definition = {
       version: 1,
-      trigger: { channel: "voice", fromE164: "+14159851909" },
+      trigger: { channel: "voice", fromE164: "+14155550107" },
       steps: [{ id: "ring1", type: "ring_handoff", toE164: "+16025245719" }]
     };
     expect(() => briefOnBothWordings(noIntake)).toThrow(/voice_ai_intake/);

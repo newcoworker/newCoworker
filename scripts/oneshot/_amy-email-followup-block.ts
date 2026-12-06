@@ -72,7 +72,7 @@ export const FOLLOW_UPS: ReadonlyArray<{ subject: string; body: string }> = [
       "- what homes like yours have actually sold for nearby, not the online estimate\n" +
       "- what it would take to get yours ready, and what is not worth spending on\n" +
       "- a straight answer on timing in this market\n\n" +
-      "Amy Laidlaw\nLicensed since 1989 | Phoenix, AZ\n555-555-0135"
+      "Amy Laidlaw\nLicensed since 1989 | Phoenix, AZ\n602-555-0122"
   },
   {
     subject: "Still happy to help, {{vars.lead_name}}",
@@ -83,7 +83,7 @@ export const FOLLOW_UPS: ReadonlyArray<{ subject: string; body: string }> = [
       "If the timing has moved out to later this year, tell me roughly when and I will simply " +
       "check back then instead of filling your inbox.\n\n" +
       "Either answer is genuinely useful to me.\n\n" +
-      "Amy Laidlaw\n555-555-0135"
+      "Amy Laidlaw\n602-555-0122"
   },
   {
     subject: "Last note from me, {{vars.lead_name}}",
@@ -94,7 +94,7 @@ export const FOLLOW_UPS: ReadonlyArray<{ subject: string; body: string }> = [
       "and it comes straight to me. I will keep your details on file and nothing further will " +
       "be sent automatically.\n\n" +
       "Wishing you the best with it either way.\n\n" +
-      "Amy Laidlaw\nLicensed since 1989 | Phoenix, AZ\n555-555-0135"
+      "Amy Laidlaw\nLicensed since 1989 | Phoenix, AZ\n602-555-0122"
   }
 ];
 

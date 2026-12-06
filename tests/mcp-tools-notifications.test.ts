@@ -50,7 +50,7 @@ beforeEach(() => {
   vi.mocked(getNotificationPreferences).mockResolvedValue({
     ...defaultNotificationPreferencesRow("biz-1"),
     customer_reply_alerts: true,
-    phone_number: "+15555550129",
+    phone_number: "+15145550118",
     alert_email: null
   });
   vi.mocked(applyNotificationPreferenceToggles).mockResolvedValue({
@@ -102,7 +102,7 @@ describe("update_notification_preferences (MCP)", () => {
       {
         business_id: "biz-1",
         alert_email: "Amy@BlsHealing.net",
-        digest_email_weekly: ["amy@blshealing.net", "redacted01@example.com", "redacted01@example.com"]
+        digest_email_weekly: ["amy@blshealing.net", "redacted01@example.com", "Redacted01@Example.com"]
       },
       AUTH
     )) as { alert_email: string[]; digest_email_weekly: string[] };
@@ -184,7 +184,7 @@ describe("get_notification_preferences (MCP)", () => {
     expect(result.alert_phone_configured).toBe(true);
     expect(result.alert_email_configured).toBe(false);
     expect(result.unsubscribed).toBe(false);
-    expect(JSON.stringify(result)).not.toContain("+15555550129");
+    expect(JSON.stringify(result)).not.toContain("+15145550118");
   });
 
   it("returns stored email lists, including a legacy single string", async () => {

@@ -20,8 +20,17 @@ vi.mock("@/lib/logger", () => ({
 }));
 
 const getMetaConnection = vi.fn();
+const getActiveMetaConnectionByPageId = vi.fn();
 vi.mock("@/lib/db/meta-connections", () => ({
-  getMetaConnection: (...a: unknown[]) => getMetaConnection(...a)
+  getMetaConnection: (...a: unknown[]) => getMetaConnection(...a),
+  getActiveMetaConnectionByPageId: (...a: unknown[]) =>
+    getActiveMetaConnectionByPageId(...a)
+}));
+
+const getMetaLeadgenInboxRowByLeadgenId = vi.fn();
+vi.mock("@/lib/db/meta-leadgen-inbox", () => ({
+  getMetaLeadgenInboxRowByLeadgenId: (...a: unknown[]) =>
+    getMetaLeadgenInboxRowByLeadgenId(...a)
 }));
 
 const buildConversionLeadBody = vi.fn();
@@ -61,7 +70,10 @@ const READY_CONNECTION = {
   is_active: true,
   capi_enabled: true,
   dataset_id: "ds-1",
-  pageToken: "page-tok"
+  pageToken: "page-tok",
+  // A real MetaConnectionRow always carries its business: the drain
+  // scopes the Page lookup by business_id, so the fixture must too.
+  business_id: BIZ
 };
 
 function outboxRow(over: Record<string, unknown> = {}) {
@@ -165,6 +177,8 @@ beforeEach(() => {
   infoSpy.mockReset();
   warnSpy.mockReset();
   getMetaConnection.mockReset();
+  getActiveMetaConnectionByPageId.mockReset().mockResolvedValue(null);
+  getMetaLeadgenInboxRowByLeadgenId.mockReset().mockResolvedValue(null);
   buildConversionLeadBody.mockReset();
   sendConversionLeadBody.mockReset();
   systemLogSpy.mockReset();
@@ -759,6 +773,221 @@ describe("drainMetaCapiEvents", () => {
     });
     expectNextAttempt(deferred!.fields, CAPI_NOT_READY_BACKOFF_MS, before, after);
     expect(sent?.fields).toMatchObject({ status: "sent", next_attempt_at: null });
+  });
+
+  describe("per-Page dataset (PR 6)", () => {
+    const LEADGEN_ID = "1993202861289031";
+    const PAGE_B_CONNECTION = {
+      ...READY_CONNECTION,
+      dataset_id: "ds-B",
+      pageToken: "page-tok-B",
+      page_id: "page-B"
+    };
+
+    /** One row whose lead came from Page B via the leadgen inbox. */
+    function pageBQueues() {
+      return {
+        ...outboxQueues([outboxRow()]),
+        contacts: [
+          { data: { alias_e164s: ["+16025550000"], email: "jane@x.co" }, error: null }
+        ],
+        lead_submissions: [
+          { data: { leadgen_id: LEADGEN_ID, email: "jane@x.co" }, error: null }
+        ]
+      };
+    }
+
+    it("sends via the Page the lead came from, not the first connection", async () => {
+      const { db, updates } = makeDb(pageBQueues());
+      getMetaConnection.mockResolvedValue(READY_CONNECTION);
+      getMetaLeadgenInboxRowByLeadgenId.mockResolvedValue({
+        leadgen_id: LEADGEN_ID,
+        page_id: "page-B"
+      });
+      getActiveMetaConnectionByPageId.mockResolvedValue(PAGE_B_CONNECTION);
+      buildConversionLeadBody.mockReturnValue("{}");
+      sendConversionLeadBody.mockResolvedValue({ eventsReceived: 1 });
+
+      const summary = await drainMetaCapiEvents(db as never);
+      expect(summary).toMatchObject({ claimed: 1, sent: 1 });
+      expect(getActiveMetaConnectionByPageId).toHaveBeenCalledWith("page-B", expect.anything());
+      expect(sendConversionLeadBody).toHaveBeenCalledWith("ds-B", "page-tok-B", "{}");
+      expect(updates[0].fields.status).toBe("sent");
+    });
+
+    it("sends via the Page connection even when the first connection is not CAPI-ready", async () => {
+      const { db } = makeDb(pageBQueues());
+      // The claim already fired because Page B is ready; the first row
+      // (Page A) is paused, so the old first-row-only drain would defer.
+      getMetaConnection.mockResolvedValue({ ...READY_CONNECTION, is_active: false });
+      getMetaLeadgenInboxRowByLeadgenId.mockResolvedValue({
+        leadgen_id: LEADGEN_ID,
+        page_id: "page-B"
+      });
+      getActiveMetaConnectionByPageId.mockResolvedValue(PAGE_B_CONNECTION);
+      buildConversionLeadBody.mockReturnValue("{}");
+      sendConversionLeadBody.mockResolvedValue({ eventsReceived: 1 });
+
+      const summary = await drainMetaCapiEvents(db as never);
+      expect(summary).toMatchObject({ claimed: 1, sent: 1, deferred: 0 });
+      expect(sendConversionLeadBody).toHaveBeenCalledWith("ds-B", "page-tok-B", "{}");
+    });
+
+    it("falls back to the first connection when the Page connection is not CAPI-ready", async () => {
+      const { db } = makeDb(pageBQueues());
+      getMetaConnection.mockResolvedValue(READY_CONNECTION);
+      getMetaLeadgenInboxRowByLeadgenId.mockResolvedValue({
+        leadgen_id: LEADGEN_ID,
+        page_id: "page-B"
+      });
+      // Page B exists but has no dataset (CAPI off): the event still goes
+      // out, on the business's first connection.
+      getActiveMetaConnectionByPageId.mockResolvedValue({
+        ...PAGE_B_CONNECTION,
+        dataset_id: null
+      });
+      buildConversionLeadBody.mockReturnValue("{}");
+      sendConversionLeadBody.mockResolvedValue({ eventsReceived: 1 });
+
+      const summary = await drainMetaCapiEvents(db as never);
+      expect(summary).toMatchObject({ claimed: 1, sent: 1 });
+      expect(sendConversionLeadBody).toHaveBeenCalledWith("ds-1", "page-tok", "{}");
+    });
+
+    it("falls back to the first connection when the Page belongs to another business", async () => {
+      const { db } = makeDb(pageBQueues());
+      getMetaConnection.mockResolvedValue(READY_CONNECTION);
+      getMetaLeadgenInboxRowByLeadgenId.mockResolvedValue({
+        leadgen_id: LEADGEN_ID,
+        page_id: "page-B"
+      });
+      // Page B was disconnected and later connected by another business:
+      // its dataset and token belong to that business, never this one.
+      getActiveMetaConnectionByPageId.mockResolvedValue({
+        ...PAGE_B_CONNECTION,
+        business_id: OTHER_BIZ
+      });
+      buildConversionLeadBody.mockReturnValue("{}");
+      sendConversionLeadBody.mockResolvedValue({ eventsReceived: 1 });
+
+      const summary = await drainMetaCapiEvents(db as never);
+      expect(summary).toMatchObject({ claimed: 1, sent: 1 });
+      expect(sendConversionLeadBody).toHaveBeenCalledWith("ds-1", "page-tok", "{}");
+    });
+
+    it("falls back to the first connection when the lead has no leadgen id", async () => {
+      const { db } = makeDb({
+        ...outboxQueues([outboxRow()]),
+        contacts: [{ data: { alias_e164s: null, email: "jane@x.co" }, error: null }],
+        lead_submissions: [
+          { data: null, error: null },
+          { data: null, error: null }
+        ]
+      });
+      getMetaConnection.mockResolvedValue(READY_CONNECTION);
+      buildConversionLeadBody.mockReturnValue("{}");
+      sendConversionLeadBody.mockResolvedValue({ eventsReceived: 1 });
+
+      const summary = await drainMetaCapiEvents(db as never);
+      expect(summary).toMatchObject({ claimed: 1, sent: 1 });
+      expect(getMetaLeadgenInboxRowByLeadgenId).not.toHaveBeenCalled();
+      expect(sendConversionLeadBody).toHaveBeenCalledWith("ds-1", "page-tok", "{}");
+    });
+
+    it("falls back to the first connection when the inbox has no row for the leadgen id", async () => {
+      const { db } = makeDb(pageBQueues());
+      getMetaConnection.mockResolvedValue(READY_CONNECTION);
+      getMetaLeadgenInboxRowByLeadgenId.mockResolvedValue(null);
+      buildConversionLeadBody.mockReturnValue("{}");
+      sendConversionLeadBody.mockResolvedValue({ eventsReceived: 1 });
+
+      const summary = await drainMetaCapiEvents(db as never);
+      expect(summary).toMatchObject({ claimed: 1, sent: 1 });
+      expect(getActiveMetaConnectionByPageId).not.toHaveBeenCalled();
+      expect(sendConversionLeadBody).toHaveBeenCalledWith("ds-1", "page-tok", "{}");
+    });
+
+    it("defers (read backoff, attempts untouched) when the Page lookup throws", async () => {
+      const before = Date.now();
+      const { db, updates } = makeDb(pageBQueues());
+      getMetaConnection.mockResolvedValue(READY_CONNECTION);
+      getMetaLeadgenInboxRowByLeadgenId.mockRejectedValue(
+        new Error("inbox down")
+      );
+      buildConversionLeadBody.mockReturnValue("{}");
+
+      const summary = await drainMetaCapiEvents(db as never);
+      const after = Date.now();
+      expect(summary).toMatchObject({ claimed: 1, sent: 0, deferred: 1 });
+      expect(sendConversionLeadBody).not.toHaveBeenCalled();
+      expect(updates[0].fields).toMatchObject({
+        status: "pending",
+        claimed_at: null,
+        last_error: expect.stringContaining("page lookup")
+      });
+      expect(updates[0].fields).not.toHaveProperty("attempts");
+      expectNextAttempt(updates[0].fields, CAPI_READ_BACKOFF_MS, before, after);
+    });
+
+    it("defers when the Page connection lookup itself throws", async () => {
+      const before = Date.now();
+      const { db, updates } = makeDb(pageBQueues());
+      getMetaConnection.mockResolvedValue(READY_CONNECTION);
+      getMetaLeadgenInboxRowByLeadgenId.mockResolvedValue({
+        leadgen_id: LEADGEN_ID,
+        page_id: "page-B"
+      });
+      getActiveMetaConnectionByPageId.mockRejectedValue(
+        new Error("connection read down")
+      );
+      buildConversionLeadBody.mockReturnValue("{}");
+
+      const summary = await drainMetaCapiEvents(db as never);
+      const after = Date.now();
+      expect(summary).toMatchObject({ claimed: 1, sent: 0, deferred: 1 });
+      expect(sendConversionLeadBody).not.toHaveBeenCalled();
+      expect(updates[0].fields).toMatchObject({
+        status: "pending",
+        claimed_at: null,
+        last_error: expect.stringContaining("page lookup")
+      });
+      expect(updates[0].fields).not.toHaveProperty("attempts");
+      expectNextAttempt(updates[0].fields, CAPI_READ_BACKOFF_MS, before, after);
+    });
+
+    it("stringifies a non-Error Page lookup failure instead of dropping it", async () => {
+      const { db, updates } = makeDb(pageBQueues());
+      getMetaConnection.mockResolvedValue(READY_CONNECTION);
+      getMetaLeadgenInboxRowByLeadgenId.mockRejectedValue("inbox string boom");
+      buildConversionLeadBody.mockReturnValue("{}");
+
+      const summary = await drainMetaCapiEvents(db as never);
+      expect(summary).toMatchObject({ claimed: 1, sent: 0, deferred: 1 });
+      expect(sendConversionLeadBody).not.toHaveBeenCalled();
+      expect(updates[0].fields).toMatchObject({
+        status: "pending",
+        last_error: "capi drain: page lookup: inbox string boom"
+      });
+    });
+
+    it("stringifies a non-Error Page connection lookup failure", async () => {
+      const { db, updates } = makeDb(pageBQueues());
+      getMetaConnection.mockResolvedValue(READY_CONNECTION);
+      getMetaLeadgenInboxRowByLeadgenId.mockResolvedValue({
+        leadgen_id: LEADGEN_ID,
+        page_id: "page-B"
+      });
+      getActiveMetaConnectionByPageId.mockRejectedValue("connection string boom");
+      buildConversionLeadBody.mockReturnValue("{}");
+
+      const summary = await drainMetaCapiEvents(db as never);
+      expect(summary).toMatchObject({ claimed: 1, sent: 0, deferred: 1 });
+      expect(sendConversionLeadBody).not.toHaveBeenCalled();
+      expect(updates[0].fields).toMatchObject({
+        status: "pending",
+        last_error: "capi drain: page lookup: connection string boom"
+      });
+    });
   });
 
 });

@@ -21,7 +21,7 @@ function entity(overrides: Partial<MemoryEntityRow> = {}): MemoryEntityRow {
     kind: "person",
     canonical_name: "Amy Laidlaw",
     aliases: ["Amy"],
-    phones: ["555-555-0135"],
+    phones: ["602-555-0122"],
     emails: ["amy@example.com"],
     customer_e164: null,
     source: "owner_chat",
@@ -40,7 +40,7 @@ function fact(overrides: Partial<MemoryFactRow> = {}): MemoryFactRow {
     subject_entity_id: "aaaaaaaa-0000-4000-8000-000000000001",
     predicate: "phone",
     object_entity_id: null,
-    object_value: "555-555-0135",
+    object_value: "602-555-0122",
     source_text: "- bullet",
     stated_at: "2026-07-01T00:00:00Z",
     active: true,
@@ -69,7 +69,7 @@ describe("matchGraphEntities", () => {
   });
 
   it("matches the caller's phone across formatting", () => {
-    const matched = matchGraphEntities([entity(), ORG], "zzz nothing", "+15555550135");
+    const matched = matchGraphEntities([entity(), ORG], "zzz nothing", "+16025550122");
     expect(matched).toHaveLength(1);
     expect(matched[0].canonical_name).toBe("Amy Laidlaw");
   });
@@ -112,10 +112,10 @@ describe("retrieveGraphContext", () => {
     });
     expect(result.matchedEntities).toBe(1);
     expect(result.facts).toBe(2);
-    expect(result.context).toContain("- Amy Laidlaw (person), aka Amy; phone 555-555-0135; email amy@example.com");
+    expect(result.context).toContain("- Amy Laidlaw (person), aka Amy; phone 602-555-0122; email amy@example.com");
     // The org rides in through the 1-hop edge and gets an identity line.
     expect(result.context).toContain("- HomeSmart (organization)");
-    expect(result.context).toContain("- Amy Laidlaw phone: 555-555-0135");
+    expect(result.context).toContain("- Amy Laidlaw phone: 602-555-0122");
     expect(result.context).toContain("- Amy Laidlaw works_at HomeSmart");
   });
 
@@ -198,8 +198,8 @@ describe("retrieveGraphContext", () => {
       ...deps([entity()], [claim, ownerFact, anonClaim])
     });
     // Owner fact reads plain; claims carry attribution + (unverified).
-    expect(result.context).toContain("- Amy Laidlaw phone: 555-555-0135");
-    expect(result.context).not.toContain("phone: 555-555-0135, claimed");
+    expect(result.context).toContain("- Amy Laidlaw phone: 602-555-0122");
+    expect(result.context).not.toContain("phone: 602-555-0122, claimed");
     expect(result.context).toContain(
       "- Amy Laidlaw roof_status: replaced in 2019, claimed by +14805551234 (unverified)"
     );
@@ -208,7 +208,7 @@ describe("retrieveGraphContext", () => {
       "- Amy Laidlaw budget: about 500k, claimed by webchat (unverified)"
     );
     // Higher trust packs first even though the claim was listed first.
-    expect(result.context.indexOf("phone: 555-555-0135")).toBeLessThan(
+    expect(result.context.indexOf("phone: 602-555-0122")).toBeLessThan(
       result.context.indexOf("roof_status")
     );
   });

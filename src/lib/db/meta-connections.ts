@@ -345,6 +345,27 @@ export async function getActiveMetaConnectionByInstagramId(
 }
 
 /**
+ * The connection that holds this IG professional account, including ones
+ * that need reconnect, are paused, or are mid-OAuth. Comment replies must
+ * not use the active-only lookup: a paused row is exactly the case the
+ * reply route has to report as inactive, not as a missing Page.
+ */
+export async function getMetaConnectionByInstagramId(
+  instagramAccountId: string,
+  client?: SupabaseClient
+): Promise<MetaConnectionRow | null> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("meta_connections")
+    .select(ALL_COLUMNS)
+    .eq("instagram_account_id", instagramAccountId)
+    .maybeSingle();
+  if (error) throw new Error(`getMetaConnectionByInstagramId: ${error.message}`);
+  if (!data) return null;
+  return toDecryptedRow(data as unknown as StoredMetaConnectionRow);
+}
+
+/**
  * Whoever holds this Page's unique claim (`uq_meta_connections_page`),
  * ACTIVE or PAUSED. Distinct from getActiveMetaConnectionByPageId: paused
  * rows keep both the claim and the Meta subscription, so unsubscribe

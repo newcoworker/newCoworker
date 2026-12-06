@@ -2,7 +2,7 @@
  * Did the AI speak a phone number it was never given?
  *
  * Amy Laidlaw, 2026-08-25: "whose phone number is this?" Her coworker had
- * told a lead to call 555-555-0116, a number belonging to nobody on the
+ * told a lead to call 480-555-0111, a number belonging to nobody on the
  * account. Over the 45 days before the fix it invented THIRTEEN distinct
  * numbers, one per voicemail. The scripts were always right; the model
  * ad-libbed at the beep before fetching them, and the instruction asked for

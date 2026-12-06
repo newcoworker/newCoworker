@@ -1759,7 +1759,7 @@ describe("ensureEmailContact", () => {
       { data: created, error: null } // createCustomerMemory insert
     ]);
 
-    const result = await ensureEmailContact(BIZ, "  redacted20@example.com ", { displayName: "Val" }, client);
+    const result = await ensureEmailContact(BIZ, "  Redacted20@Example.com ", { displayName: "Val" }, client);
     expect(result).toEqual({ row: created, created: true });
 
     const insert = fromCalls[1]!.calls.find((c) => c.name === "insert")?.args[0] as Record<
@@ -1881,7 +1881,7 @@ describe("updateCustomerOwnerFields on an email-keyed contact", () => {
 
   it("allows a save that re-sends the SAME address, which is what the edit form posts", async () => {
     const { client, fromCalls } = makeClient({ fromTerminator: { data: null, error: null } });
-    await updateCustomerOwnerFields(BIZ, EMAIL_KEY, { email: " redacted20@example.com " }, client);
+    await updateCustomerOwnerFields(BIZ, EMAIL_KEY, { email: " Redacted20@Example.com " }, client);
     expect(fromCalls.length).toBeGreaterThan(0);
   });
 

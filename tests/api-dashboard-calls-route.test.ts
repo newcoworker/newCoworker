@@ -239,7 +239,7 @@ describe("GET /api/dashboard/calls/:callControlId", () => {
         id: 3,
         transcript_id: TRANSCRIPT_ID,
         role: "assistant",
-        content: "[Voicemail] Call us back at 555-555-0135.",
+        content: "[Voicemail] Call us back at 602-555-0122.",
         turn_index: 2,
         started_at: null,
         ended_at: null,
@@ -252,7 +252,7 @@ describe("GET /api/dashboard/calls/:callControlId", () => {
     const body = await res.json();
     expect(body.data.turns.map((t: { content: string }) => t.content)).toEqual([
       "Hi Jon,",
-      "[Voicemail] Call us back at 555-555-0135."
+      "[Voicemail] Call us back at 602-555-0122."
     ]);
   });
 
