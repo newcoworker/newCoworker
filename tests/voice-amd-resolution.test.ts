@@ -29,7 +29,7 @@ function machineContext(overrides: Record<string, unknown> = {}): Record<string,
   return {
     machine_detected: true,
     machine_stamped_at: stampedAgo(AMD_RESOLUTION_GRACE_MS),
-    voicemail: { script: "Call us back at 555-555-0135." },
+    voicemail: { script: "Call us back at 602-555-0122." },
     ...overrides
   };
 }

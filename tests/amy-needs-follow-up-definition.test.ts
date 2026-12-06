@@ -701,7 +701,7 @@ describe("fallback composition", () => {
     // number.
     for (const { where, template } of allTemplates()) {
       if (template.includes("602")) {
-        expect(template, where).toContain("555-555-0135");
+        expect(template, where).toContain("602-555-0122");
       }
     }
   });

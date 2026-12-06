@@ -1012,7 +1012,7 @@ describe("workspace attendee adapters", () => {
       end: "2026-11-03T17:00:00.000Z",
       allDay: false,
       attendees: [{ name: "Tony Buzinski", email: null }],
-      description: "Call Tony at +15555550142",
+      description: "Call Tony at +17785550129",
       location: "",
       calendar: { provider: "google" as const, label: "Google", ref: "workspace:g" }
     };
@@ -1023,7 +1023,7 @@ describe("workspace attendee adapters", () => {
     }));
     const out = await findUpcomingBookingsForAttendee(
       BIZ,
-      { phones: ["+15555550142"], email: null },
+      { phones: ["+17785550129"], email: null },
       {
         findLedgerClaim: vi.fn(async () => null),
         findLedgerClaimByPhone: vi.fn(async () => null),
@@ -1033,7 +1033,7 @@ describe("workspace attendee adapters", () => {
     );
     expect(searchReadCalendars).toHaveBeenCalledWith(
       BIZ,
-      expect.objectContaining({ phone: ["+15555550142"], days: 30 })
+      expect.objectContaining({ phone: ["+17785550129"], days: 30 })
     );
     expect(out).toEqual([
       expect.objectContaining({
@@ -1060,7 +1060,7 @@ describe("workspace attendee adapters", () => {
     }));
     await findUpcomingBookingsForAttendee(
       BIZ,
-      { phones: ["+15555550142"], email: null, name: "Tony Buzinski" },
+      { phones: ["+17785550129"], email: null, name: "Tony Buzinski" },
       {
         findLedgerClaim: vi.fn(async () => null),
         findLedgerClaimByPhone: vi.fn(async () => null),
@@ -1070,7 +1070,7 @@ describe("workspace attendee adapters", () => {
     );
     expect(searchReadCalendars).toHaveBeenCalledWith(
       BIZ,
-      expect.objectContaining({ email: null, phone: ["+15555550142"], days: 30 })
+      expect.objectContaining({ email: null, phone: ["+17785550129"], days: 30 })
     );
     const calls = searchReadCalendars.mock.calls as unknown as Array<
       [string, Record<string, unknown>]

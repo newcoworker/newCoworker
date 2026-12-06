@@ -7,7 +7,7 @@ import {
   toolTurnFact
 } from "@/lib/dashboard-chat/claim-grounding";
 
-const DID = "+15555550127";
+const DID = "+14805550116";
 
 function ground(
   content: string,
@@ -121,28 +121,28 @@ describe("groundUncommittedClaims", () => {
 
   it("corrects a false cannot-toggle claim and a test call to the wrong number", () => {
     const text = ground(
-      "I cannot toggle workflows from this chat. Call (555) 555-0102 to test Quinn."
+      "I cannot toggle workflows from this chat. Call (218) 555-0101 to test Quinn."
     );
     expect(text).toContain("can turn an automation on or off");
     expect(text).toContain(DID);
-    expect(text).toContain("(555) 555-0102");
+    expect(text).toContain("(218) 555-0101");
   });
 
   it("ignores a number that is not offered as a test call", () => {
-    expect(ground("The form reference is (555) 555-0102 on the sheet.")).not.toContain("Correction:");
+    expect(ground("The form reference is (218) 555-0101 on the sheet.")).not.toContain("Correction:");
   });
 
   it("allows the coworker DID and skips the phone check when the DID is unknown", () => {
     expect(ground(`Call ${DID} to test Quinn.`)).not.toContain("Correction:");
     expect(
-      ground("Call (555) 555-0102 to test Quinn.", { coworkerDid: null, canToggleFlows: false })
+      ground("Call (218) 555-0101 to test Quinn.", { coworkerDid: null, canToggleFlows: false })
     ).not.toContain("Correction:");
   });
 
   it("still corrects a test-call number when the coworker line on file is too short to compare", () => {
-    const text = ground("Call (555) 555-0102 to test Quinn.", { coworkerDid: "+123" });
+    const text = ground("Call (218) 555-0101 to test Quinn.", { coworkerDid: "+123" });
     expect(text).toContain("call +123");
-    expect(text).toContain("(555) 555-0102");
+    expect(text).toContain("(218) 555-0101");
   });
 
   it("does not scold a toggle the tool already made", () => {
@@ -195,10 +195,10 @@ describe("groundUncommittedClaims", () => {
     expect(text).toContain(`Correction: to test the coworker, call ${DID}.`);
     expect(text).toContain("Do not use +1 612-555-0100");
     expect(kinds).toEqual(["test_number"]);
-    expect(ground("To test Quinn, call +15555550127.")).not.toContain("Correction:");
+    expect(ground("To test Quinn, call +14805550116.")).not.toContain("Correction:");
     expect(ground("Try it out, dial +1 612-555-0100.")).toContain("Do not use +1 612-555-0100");
     expect(ground("Hear Quinn: call +1 612-555-0100.")).toContain(DID);
-    expect(ground("Ring (555) 555-0102 to test Quinn.")).not.toContain("Correction:");
+    expect(ground("Ring (218) 555-0101 to test Quinn.")).not.toContain("Correction:");
   });
 
   it("reports a kind for every correction it appends", () => {

@@ -104,6 +104,18 @@ export async function GET(request: Request) {
         slug: page.slug,
         token: page.token,
         brand_name: page.brand_name ?? null,
+        logo_url: page.logo_url ?? null,
+        logo_url_light: page.logo_url_light ?? null,
+        logo_url_wide: page.logo_url_wide ?? null,
+        logo_url_wide_light: page.logo_url_wide_light ?? null,
+        hide_powered_by: page.hide_powered_by ?? false,
+        brand_primary_color: page.brand_primary_color ?? null,
+        brand_text_color: page.brand_text_color ?? null,
+        brand_background_color: page.brand_background_color ?? null,
+        sender_display_name: page.sender_display_name ?? null,
+        reply_to_email: page.reply_to_email ?? null,
+        confirmation_text: page.confirmation_text ?? null,
+        reminder_text: page.reminder_text ?? null,
         is_primary: page.is_primary !== false
       }))
     });

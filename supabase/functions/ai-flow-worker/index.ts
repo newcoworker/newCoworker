@@ -91,10 +91,13 @@ import {
 } from "../_shared/contact_key.ts";
 import {
   acceptSelfNameRetryValue,
+  clearBlockedPriorSelfNames,
   isPersonNameField,
   isSelfNameValue,
   isSelfPhone,
+  resolveBrowseSelfNameRetries,
   scrubSelfPhones,
+  withBrowseSelfNameRetryHint,
   withSelfNameRetryHint
 } from "../_shared/ai_flows/extracted_contact.ts";
 import { resolveSoloOwner } from "../_shared/solo_owner.ts";
@@ -296,6 +299,11 @@ import {
 } from "../_shared/ai_flows/homelight_contact_retry.ts";
 import { saveLeadOnFirstSight } from "../_shared/ai_flows/lead_contact_sight.ts";
 import {
+  resolveRetiredBoxGateText,
+  shouldSilenceRetiredBoxMail,
+  type RetiredBoxLookups
+} from "../_shared/ai_flows/retired_box_gate.ts";
+import {
   flowHasFollowUpCall,
   inheritLeadAddressFromPriorRuns,
   resolveLeadIdentityForInherit,
@@ -346,6 +354,7 @@ import {
   applyForceWhenText,
   classifyBrowseActionFailure,
   classifyPageMarkers,
+  firstMatchingMarker,
   MISSING_CONTROL_VAR_VALUE
 } from "../_shared/ai_flows/page_markers.ts";
 import {
@@ -388,8 +397,17 @@ import {
 } from "../_shared/follow_up_cadence.ts";
 import {
   DO_NOT_CONTACT_SKIP_REASON,
-  isContactDoNotContact
+  applyDoNotContact,
+  clipQuote,
+  insertDashboardNotice,
+  insertInboundIntentNotice,
+  isContactDoNotContact,
+  resolveInboundIntent
 } from "../_shared/do_not_contact.ts";
+import {
+  fastPathInboundIntent,
+  needsReviewOwnerAlert
+} from "../_shared/inbound_intent.ts";
 import {
   isContactPhoneUnreachable,
   PHONE_UNREACHABLE_SKIP_REASON
@@ -945,6 +963,10 @@ serve(async (req: Request): Promise<Response> => {
     // Booking reminders (email a day out, text a couple of hours out).
     // Cheap when no appointment is inside a reminder window.
     kickTriggerPoll("/api/internal/booking-reminder-sweep"),
+    // Missed-callback reminders (owner page when a promised callback
+    // never happened). Cheap when no business opted in or no agreed
+    // callback is overdue.
+    kickTriggerPoll("/api/internal/missed-callback-sweep"),
     // Clinic Google Sheets (BA Fitness). Cheap when the key is set and the
     // three tabs have not changed. A failed read is logged by the route.
     kickTriggerPoll("/api/internal/clinic-sheet-poll")
@@ -5404,6 +5426,34 @@ async function runStep(
           console.error("self-phone scrub owner notice failed", e);
         }
       }
+      // When the self-name block touched THIS step's name var earlier in
+      // the run, the contact is about to be filed without a real name, text
+      // the owner a plain-words explanation so they can fill in the real one
+      // (the Nov 30 2026 ReferralExchange case, where the assigned agent's
+      // name was saved as the lead's). Gated on the step's own nameVar
+      // being among the blocked vars, and on the field's real final state:
+      // blank means the block left it empty, "self" means the name on file
+      // is still our own name, and a later step that backfilled a real name
+      // stays silent. Best-effort + idempotent per run; never sent for test
+      // runs (they return from the simulation path before reaching this
+      // dispatch).
+      if (step.type === "upsert_customer" && step.nameVar) {
+        const alertState = await selfNameBlockAlertState(supabase, run, scope, step.nameVar);
+        if (alertState) {
+          try {
+            await sendOwnerSms(
+              supabase,
+              run,
+              alertState === "blank"
+                ? "A lead just came in, but the name on their page matched your own name, so I left the name blank instead of saving it as the lead's name (this happens when a lead page shows your name as the agent). Check the lead and fill in their real name."
+                : "A lead just came in, but the name on file for them matched your own name, so it may not be the lead's real name (this happens when a lead page shows your name as the agent). Check the lead and fill in their real name.",
+              `aiflow-selfname:${run.id}`
+            );
+          } catch (e) {
+            console.error("self-name block owner notice failed", e);
+          }
+        }
+      }
       return upsertCustomerStep(supabase, run, scope, action);
     case "update_contact":
       return updateContactStep(supabase, run, scope, action);
@@ -7006,6 +7056,121 @@ async function retrySelfNameSuspects(
   return out;
 }
 
+/**
+ * Self-NAME guard for browse_extract (Nov 30 2026 ReferralExchange
+ * regression): the same one-hint retry as extract_text, but with the
+ * page-anchored hint and a different terminal rule. A retry that names
+ * someone else replaces the first answer; a retry that still returns our
+ * own name (or nothing) BLOCKS the field, the name is left empty and the
+ * owner is alerted at upsert time instead of saving our own name as the
+ * lead's. Unlike extract_text, a browse retry that "confirms" the self
+ * name is NOT trusted: a portal page names the agent prominently, so a
+ * model that insists twice is grabbing the agent mention. A retry error
+ * fails closed the same way (the name is cleared, the run continues):
+ * the first answer was our own name, so keeping it would save the bug.
+ */
+async function retryBrowseSelfNameSuspects(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  fields: ExtractField[],
+  text: string,
+  extracted: Record<string, string>
+): Promise<Record<string, string>> {
+  const nameFields = fields.filter((f) => isPersonNameField(f.name));
+  if (nameFields.length === 0) return extracted;
+  const selfNames = await businessSelfNames(supabase, run.business_id);
+  if (selfNames.length === 0) return extracted;
+  const suspects = nameFields.filter((f) =>
+    isSelfNameValue(extracted[f.name] ?? "", selfNames)
+  );
+  if (suspects.length === 0) return extracted;
+
+  const suspectNames = suspects.map((f) => f.name);
+  let retry: Record<string, string>;
+  try {
+    retry = await extractFields(
+      supabase,
+      run,
+      withBrowseSelfNameRetryHint(fields, suspectNames, selfNames),
+      text
+    );
+  } catch (e) {
+    console.error("browse self-name retry extraction failed", e);
+    const outcome = resolveBrowseSelfNameRetries(extracted, {}, suspectNames, selfNames);
+    appendActionTaken(
+      scope,
+      `left ${outcome.blocked.join(", ")} empty: the page answered with the business's own name and the re-check failed, so the name was not saved`
+    );
+    scope.vars[SELF_NAME_BLOCKED_VAR] = [
+      ...new Set([...selfNameBlockedVars(scope), ...outcome.blocked])
+    ].join(",");
+    // The block also applies to the existing var: a previous value that is
+    // itself our own name is cleared, so the merge below cannot keep it on
+    // a fillOnlyEmpty browse (Dec 4 2026 Bugbot thread 65_C).
+    const priorCleared = clearBlockedPriorSelfNames(scope.vars, outcome.blocked, selfNames);
+    if (priorCleared.length > 0) {
+      appendActionTaken(
+        scope,
+        `also cleared the previous value for ${priorCleared.join(", ")}: it was our own name, not the lead's`
+      );
+    }
+    await telemetryRecord(supabase, "ai_flow_self_name_retry", {
+      business_id: run.business_id,
+      run_id: run.id,
+      fields: suspectNames,
+      outcome: "retry_error",
+      corrected: [],
+      blocked: outcome.blocked
+    });
+    return outcome.values;
+  }
+
+  const outcome = resolveBrowseSelfNameRetries(extracted, retry, suspectNames, selfNames);
+  if (outcome.corrected.length > 0) {
+    appendActionTaken(
+      scope,
+      `re-checked extracted ${outcome.corrected.join(", ")}, the first answer matched the business's own name, not the lead's`
+    );
+  }
+  if (outcome.blocked.length > 0) {
+    appendActionTaken(
+      scope,
+      `left ${outcome.blocked.join(", ")} empty: the page still answered with the business's own name, not the lead's`
+    );
+    // Record WHICH vars were blocked (in persisted vars, like the
+    // wait_for_reply `__waited_*` markers) so a DOWNSTREAM upsert can tell
+    // the owner why in plain words. Merged across browse extracts.
+    scope.vars[SELF_NAME_BLOCKED_VAR] = [
+      ...new Set([...selfNameBlockedVars(scope), ...outcome.blocked])
+    ].join(",");
+    // The block also applies to the existing var: a previous value that is
+    // itself our own name is cleared, so the merge below cannot keep it on
+    // a fillOnlyEmpty browse (Dec 4 2026 Bugbot thread 65_C).
+    const priorCleared = clearBlockedPriorSelfNames(scope.vars, outcome.blocked, selfNames);
+    if (priorCleared.length > 0) {
+      appendActionTaken(
+        scope,
+        `also cleared the previous value for ${priorCleared.join(", ")}: it was our own name, not the lead's`
+      );
+    }
+  }
+  await telemetryRecord(supabase, "ai_flow_self_name_retry", {
+    business_id: run.business_id,
+    run_id: run.id,
+    fields: suspectNames,
+    outcome:
+      outcome.blocked.length > 0
+        ? outcome.corrected.length > 0
+          ? "corrected_blocked"
+          : "blocked"
+        : "corrected",
+    corrected: outcome.corrected,
+    blocked: outcome.blocked
+  });
+  return outcome.values;
+}
+
 /** Persisted-vars marker: comma-joined var names the self-scrub cleared. */
 const SELF_PHONE_SCRUBBED_VAR = "__self_phone_scrubbed";
 
@@ -7013,6 +7178,52 @@ const SELF_PHONE_SCRUBBED_VAR = "__self_phone_scrubbed";
 function selfScrubbedVars(scope: Scope): string[] {
   const raw = scope.vars[SELF_PHONE_SCRUBBED_VAR];
   return typeof raw === "string" && raw.length > 0 ? raw.split(",") : [];
+}
+
+/** Persisted-vars marker: comma-joined var names the self-name block cleared. */
+const SELF_NAME_BLOCKED_VAR = "__self_name_blocked";
+
+/** Var names this run's self-name block cleared so far (possibly empty). */
+function selfNameBlockedVars(scope: Scope): string[] {
+  const raw = scope.vars[SELF_NAME_BLOCKED_VAR];
+  return typeof raw === "string" && raw.length > 0 ? raw.split(",") : [];
+}
+
+/**
+ * True when this run's self-name block cleared the given var AND it is
+ * still empty now, so a later step that backfilled a real name stays
+ * silent. (A local binding is what narrows scope.vars, whose values are
+ * unknown, so the empty check cannot inline the index expression twice.)
+ */
+function selfNameBlockedAndEmpty(scope: Scope, nameVar: string): boolean {
+  if (!selfNameBlockedVars(scope).includes(nameVar)) return false;
+  const value = scope.vars[nameVar];
+  return !(typeof value === "string" && value.trim());
+}
+
+/**
+ * The owner-alert state for a blocked name var at upsert time: "blank"
+ * when the block left the var empty, "self" when the var still holds one of
+ * our own names, null when the var was never blocked or now holds a real
+ * name. The check must reflect the field's real final state (Dec 4 2026
+ * Bugbot thread 65_C): a blocked var that is non-empty because a real name
+ * was backfilled stays silent, but a blocked var that still holds our own
+ * name must alert, because the contact is about to be filed under our name.
+ * The self-name lookup only runs when the var was blocked, so most upserts
+ * pay nothing for it.
+ */
+async function selfNameBlockAlertState(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  nameVar: string
+): Promise<"blank" | "self" | null> {
+  if (!selfNameBlockedVars(scope).includes(nameVar)) return null;
+  if (selfNameBlockedAndEmpty(scope, nameVar)) return "blank";
+  const value = scope.vars[nameVar];
+  if (typeof value !== "string") return null;
+  const selfNames = await businessSelfNames(supabase, run.business_id);
+  return isSelfNameValue(value, selfNames) ? "self" : null;
 }
 
 async function browseStep(
@@ -7085,7 +7296,11 @@ async function browseStep(
   const browseVerdict = classifyPageMarkers([pageText, page.html], action);
   if (browseVerdict !== "none") {
     const ending = browseVerdict === "end_run";
-    const marker = (ending ? action.skipWhenText : action.continueWhenText) ?? "";
+    const marker =
+      firstMatchingMarker(
+        [pageText, page.html],
+        ending ? action.skipWhenText : action.continueWhenText
+      ) ?? "";
     // Persist the page we already fetched so the investigate view shows WHY the
     // read was skipped (best-effort; a storage failure must not fail the skip).
     const shotPath = await storeScreenshotBestEffort(supabase, run, index, page.screenshotBase64);
@@ -7142,6 +7357,22 @@ async function browseStep(
       // (the run loop records them when finalizing the failed step).
       throw new StepDiagnosticError(e instanceof Error ? e.message : String(e), diag);
     }
+  }
+
+  // Self-name guard: a person-name answer matching the owner/roster gets one
+  // hinted re-extraction over the page text (the Nov 30 2026 ReferralExchange
+  // regression, where the assigned agent's name was saved as the lead's). A
+  // retry that still returns our own name leaves the field empty and the
+  // owner is alerted at upsert time instead of saving it.
+  if (action.fields && action.fields.length > 0) {
+    extracted = await retryBrowseSelfNameSuspects(
+      supabase,
+      run,
+      scope,
+      action.fields,
+      pageText,
+      extracted
+    );
   }
 
   const raw: Record<string, string> = {};
@@ -8119,6 +8350,11 @@ async function browseActionStepAttempt(
         // Forward the name filter even when it's an EMPTY array: a requested
         // filter that resolved to no names must update NOTHING, not every row.
         ...(Array.isArray(action.forEachMatch) ? { forEachMatch: action.forEachMatch } : {}),
+        // Pre-loop setup runs once on the landing page before the list is
+        // collected (e.g. open the tab holding the rows). The planner only
+        // attaches it alongside forEachLink; an older render service ignores
+        // the unknown field and sweeps the landing page as before.
+        ...(action.forEachSetupActions ? { forEachSetupActions: action.forEachSetupActions } : {}),
         // Postcondition: the render service holds the page to this marker after
         // the actions and reports action_failed when it never appears, so the
         // marker classification below applies to expectation misses unchanged.
@@ -8250,10 +8486,11 @@ async function browseActionStepAttempt(
           const ending = actionVerdict === "end_run";
           const missing = actionVerdict === "missing_control_continue";
           const marker = ending
-            ? (action.skipWhenText ?? "")
+            ? (firstMatchingMarker([readPageSource(parsedBody)], action.skipWhenText) ?? "")
             : missing
               ? ""
-              : (action.continueWhenText ?? "");
+              : (firstMatchingMarker([readPageSource(parsedBody)], action.continueWhenText) ??
+                "");
           if (missing && action.missingControlSaveAs) {
             scope.vars[action.missingControlSaveAs] = MISSING_CONTROL_VAR_VALUE;
           }
@@ -9443,6 +9680,214 @@ async function extractFieldsOrRecover(
 }
 
 /**
+ * Live lookups for the retired-box gate, wired to the worker's service-role
+ * client. The src/lib/db helpers (getVpsInventoryByVmId,
+ * listBusinessesByHostingerVpsId) are Next.js modules and cannot be imported
+ * from Deno, so the queries are spelled out here against the same tables.
+ */
+function retiredBoxLiveLookups(supabase: Supabase): RetiredBoxLookups {
+  return {
+    getVpsInventoryByVmId: async (vmId) => {
+      const { data, error } = await supabase
+        .from("vps_inventory")
+        .select("state, never_renew")
+        .eq("vm_id", vmId)
+        .maybeSingle();
+      if (error) throw new Error(`retired_box_gate: vps_inventory lookup failed: ${error.message}`);
+      return (data as { state: string; never_renew: boolean } | null) ?? null;
+    },
+    listBusinessesByHostingerVpsId: async (vpsId) => {
+      const { data, error } = await supabase
+        .from("businesses")
+        .select("id")
+        .eq("hostinger_vps_id", vpsId);
+      if (error) throw new Error(`retired_box_gate: businesses lookup failed: ${error.message}`);
+      return (data ?? []) as unknown[];
+    }
+  };
+}
+
+/**
+ * Retired-box gate for a classify step that just decided email_kind or
+ * decide_now_kind: when every Hostinger server ID named in the triggering
+ * email's subject/body is a dead box, force the value to automated_notice
+ * so notify_owner never fires for silenced mail and the HQ/Automated
+ * organize path still runs. Returns the (possibly overwritten) choice. A
+ * choice already at automated_notice, or a saveAs other than email_kind /
+ * decide_now_kind, passes through untouched.
+ */
+async function classifyChoiceAfterRetiredBoxGate(
+  supabase: Supabase,
+  scope: Scope,
+  action: Extract<StepAction, { kind: "classify" }>,
+  choice: string
+): Promise<string> {
+  if (action.saveAs !== "email_kind" && action.saveAs !== "decide_now_kind") return choice;
+  if (choice === "automated_notice") return choice;
+  const subject = typeof scope.trigger.subject === "string" ? scope.trigger.subject : "";
+  const silenced = await shouldSilenceRetiredBoxMail(
+    subject,
+    resolveRetiredBoxGateText(scope.trigger.newestText, action.text),
+    retiredBoxLiveLookups(supabase),
+    scope.trigger.from
+  );
+  return silenced ? "automated_notice" : choice;
+}
+
+/**
+ * Platform intent for a flow classify step (NCPO brief, Brian Dec 4 audit
+ * pt1418u): the flow's own choice is untouched, but the shared inbound
+ * intent is exposed as the __intent var so flows can branch on it, and
+ * when the platform intent is opt_out the platform opt out is written
+ * even when the flow only tags the lead "passed" (Hannah Fagerstrom:
+ * "Stop. " classified not_interested, never opted out). Read-only signal
+ * plus the opt-out write; never fails the classify step. Returns the
+ * __intent value for the step result.
+ */
+async function recordFlowPlatformIntent(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  text: string
+): Promise<string> {
+  const trimmed = text.trim();
+  if (!trimmed) return "other";
+  // SMS only: an email body saying "stop emailing me" is not an SMS
+  // opt out. A missing channel is treated as SMS for older runs that
+  // never stamped one; email and voice triggers set their own channel.
+  const channel = typeof scope.trigger.channel === "string" ? scope.trigger.channel : "";
+  if (channel !== "sms" && channel !== "") return "other";
+  try {
+    // Deterministic fast path first: a bare stop needs no model call.
+    if (fastPathInboundIntent(trimmed)?.intent === "opt_out") {
+      await writeFlowPlatformOptOut(supabase, run, scope, trimmed);
+      return "opt_out";
+    }
+    const base = (
+      Deno.env.get("AIFLOW_PLATFORM_URL") ??
+      Deno.env.get("NEXT_PUBLIC_APP_URL") ??
+      ""
+    )
+      .trim()
+      .replace(/\/$/, "");
+    const resolved = await resolveInboundIntent({
+      platformBaseUrl: base,
+      bearer: Deno.env.get("INTERNAL_CRON_SECRET") ?? "",
+      businessId: run.business_id,
+      text: trimmed,
+      sourceId: run.id
+    });
+    if (!resolved) return "other";
+    if (resolved.intent === "opt_out") {
+      await writeFlowPlatformOptOut(supabase, run, scope, trimmed);
+      return "opt_out";
+    }
+    if (resolved.intent === "needs_review") {
+      await insertFlowIntentNotice(supabase, run, scope, trimmed);
+      return "other";
+    }
+    return resolved.intent;
+  } catch (err) {
+    console.error("flow platform intent failed", err);
+    return "other";
+  }
+}
+
+/** The sender's phone for the platform opt-out write, or "" when unknown. */
+function flowTriggerPhone(scope: Scope): string {
+  return typeof scope.trigger.from === "string" ? scope.trigger.from.trim() : "";
+}
+
+/**
+ * Write the platform opt out for a flow-classified opt_out text: the
+ * carrier opt-out row plus the do-not-contact flag and its sweeps. Only
+ * for a phone sender; anything else has no number to opt out.
+ */
+async function writeFlowPlatformOptOut(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  text: string
+): Promise<void> {
+  const from = flowTriggerPhone(scope);
+  if (!from.startsWith("+")) return;
+  try {
+    const { error: optErr } = await supabase.rpc("sms_set_opt_out", {
+      p_business_id: run.business_id,
+      p_sender_e164: from,
+      p_kind: "stop"
+    });
+    if (optErr) {
+      console.error("flow platform intent opt-out rpc", optErr.message);
+      return;
+    }
+    const applied = await applyDoNotContact(supabase, {
+      businessId: run.business_id,
+      phoneE164: from,
+      source: "sms",
+      sourceId: run.id,
+      quote: text,
+      reason: "asked not to be contacted"
+    });
+    if (!applied.ok) {
+      console.error("flow platform intent dnc apply failed");
+      return;
+    }
+    // A flow-classified opt-out used to silence the contact with no owner
+    // alert and no dashboard row, unlike the review and webhook stop
+    // paths. Write the same dashboard notice the webhook stop path
+    // writes, only when the flag was newly applied (a repeat opt-out
+    // does not re-notify). The cross-channel SMS/email leg lives in the
+    // Next.js review route and is not reachable from this worker.
+    if (!applied.already) {
+      const who = applied.displayName?.trim() || from;
+      await insertDashboardNotice(supabase, {
+        businessId: run.business_id,
+        phoneE164: from,
+        contactName: applied.displayName,
+        quote: clipQuote(text),
+        summary: `${who} asked not to be contacted (${clipQuote(text)})`,
+        stoppedFlowNames: applied.stoppedFlowNames,
+        source: "sms"
+      });
+    }
+  } catch (err) {
+    console.error("flow platform intent opt-out failed", err);
+  }
+}
+
+/** Dashboard row when the platform intent could not be settled. */
+async function insertFlowIntentNotice(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  text: string
+): Promise<void> {
+  const from = flowTriggerPhone(scope);
+  if (!from.startsWith("+")) return;
+  try {
+    await insertInboundIntentNotice({
+      client: supabase,
+      businessId: run.business_id,
+      phoneE164: from,
+      contactName: null,
+      quote: text,
+      summary: needsReviewOwnerAlert({ name: from, quote: text }),
+      intent: "needs_review",
+      sourceId: run.id
+    });
+  } catch (err) {
+    console.error("flow platform intent notice failed", err);
+  }
+}
+
+/** The classify subject: the step's own text, else the newest inbound text. */
+function flowClassifySubjectText(scope: Scope, actionText: unknown): string {
+  if (typeof actionText === "string" && actionText.trim()) return actionText;
+  return typeof scope.trigger.newestText === "string" ? scope.trigger.newestText : "";
+}
+
+/**
  * classify step: decide which of the author's categories the message means,
  * writing the winner into vars[saveAs] so a branch can fork on it. Sentinel
  * inputs were pre-resolved by the planner (no model call); a missing API key
@@ -9456,11 +9901,45 @@ async function classifyStep(
   action: Extract<StepAction, { kind: "classify" }>
 ): Promise<StepOutcome> {
   if (action.resolved !== undefined) {
-    scope.vars[action.saveAs] = action.resolved;
+    const gated = await classifyChoiceAfterRetiredBoxGate(supabase, scope, action, action.resolved);
+    scope.vars[action.saveAs] = gated;
+    const platformIntent = await recordFlowPlatformIntent(
+      supabase,
+      run,
+      scope,
+      flowClassifySubjectText(scope, action.text)
+    );
+    scope.vars["__intent"] = platformIntent;
     return {
       kind: "ok",
-      result: { [action.saveAs]: action.resolved, pre_resolved: true }
+      result: {
+        [action.saveAs]: gated,
+        pre_resolved: true,
+        __intent: platformIntent,
+        ...(gated !== action.resolved ? { retired_box_gate: true } : {})
+      }
     };
+  }
+  // Cheap model skip: a retired-box expiry is already decided by the
+  // deterministic gate, so never burn a classify call on it. The gate reads
+  // the same subject/body the model would, so the skip cannot change the
+  // outcome versus the post-write overwrite above.
+  if (action.saveAs === "email_kind" || action.saveAs === "decide_now_kind") {
+    const subject = typeof scope.trigger.subject === "string" ? scope.trigger.subject : "";
+    if (
+      await shouldSilenceRetiredBoxMail(
+        subject,
+        resolveRetiredBoxGateText(scope.trigger.newestText, action.text),
+        retiredBoxLiveLookups(supabase),
+        scope.trigger.from
+      )
+    ) {
+      scope.vars[action.saveAs] = "automated_notice";
+      return {
+        kind: "ok",
+        result: { [action.saveAs]: "automated_notice", retired_box_gate: true }
+      };
+    }
   }
   let text: string | null;
   try {
@@ -9479,7 +9958,14 @@ async function classifyStep(
   const parsed = text === null ? CLASSIFY_UNCLEAR : parseClassifyChoice(text, action.categories);
   const choice = choiceAfterOutreachReplyGuard(parsed, action.categories, action.text);
   scope.vars[action.saveAs] = choice;
-  return { kind: "ok", result: { [action.saveAs]: choice } };
+  const platformIntent = await recordFlowPlatformIntent(
+    supabase,
+    run,
+    scope,
+    flowClassifySubjectText(scope, action.text)
+  );
+  scope.vars["__intent"] = platformIntent;
+  return { kind: "ok", result: { [action.saveAs]: choice, __intent: platformIntent } };
 }
 
 /** Max bytes for a generate_image edit source (matches the coworker tools). */
@@ -10364,7 +10850,13 @@ async function replyToCommentStep(
         commentId: action.commentId,
         text: action.body,
         mode: action.replyMode,
-        platform: action.platform
+        platform: action.platform,
+        // The Page the comment was left on, so the endpoint routes to the
+        // connection that owns it instead of the business's first one.
+        ...(action.pageId ? { pageId: action.pageId } : {}),
+        ...(action.instagramAccountId
+          ? { instagramAccountId: action.instagramAccountId }
+          : {})
       })
     });
   } catch (err) {

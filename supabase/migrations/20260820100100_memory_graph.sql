@@ -2,7 +2,7 @@
 --
 -- Owner-memory capture historically appended flat bullet lines to
 -- business_configs.memory_md — no entity model, so "Amy Laidlaw
--- 555-555-0135" and "escalate urgent to Amy at 555 555 0135" persisted as
+-- 602-555-0122" and "escalate urgent to Amy at 602 555 0122" persisted as
 -- unrelated facts, and a changed value never superseded the old one. These
 -- two tables give captured knowledge structure:
 --

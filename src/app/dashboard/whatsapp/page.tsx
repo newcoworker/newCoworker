@@ -126,7 +126,7 @@ export default async function DashboardWhatsAppPage() {
 
       <ChannelIndexList
         businessId={business.id}
-        rows={conversations.rows.map(messengerIndexRow)}
+        rows={conversations.rows.map((conversation) => messengerIndexRow(conversation, null))}
         initialCursor={conversations.nextCursor}
         hrefBase="/dashboard/messenger"
         endpoint="messenger"

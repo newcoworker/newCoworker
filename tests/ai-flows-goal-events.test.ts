@@ -138,7 +138,7 @@ describe("applyGoalEvent", () => {
     // match would silently never fire, which is the same casing trap that bit
     // the staff guard and the duplicate-lead guard.
     const { db, calls } = makeDb([{ data: [], error: null }]);
-    await applyGoalEvent(db, BIZ, "redacted20@example.com", { kind: "appointment_booked" });
+    await applyGoalEvent(db, BIZ, "Redacted20@Example.com", { kind: "appointment_booked" });
     const filter = String(calls.find((c) => c.name === "or")?.args[0] ?? "");
     expect(filter).toContain("context->trigger->>from.eq.email:redacted20@example.com");
     expect(filter).toContain("context->vars->>lead_email.ilike.redacted20@example.com");

@@ -18,6 +18,7 @@ import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { rateLimit } from "@/lib/rate-limit";
 import { normalizeImageRef } from "@/lib/image-tools/handlers";
+import { getPublicMetaConnectionById } from "@/lib/db/meta-connections";
 import {
   insertSocialPost,
   listSocialPosts,
@@ -44,7 +45,13 @@ const createSchema = z
     /** ISO datetime; present = scheduled, absent = draft. */
     publishAt: z.string().datetime({ offset: true }).optional(),
     /** Schedule for the next sweep beat (~1 min). Excludes publishAt. */
-    publishNow: z.boolean().optional()
+    publishNow: z.boolean().optional(),
+    /**
+     * The Post to pick: the Meta connection (Facebook Page) this post
+     * publishes from. Absent = no pick, the sweep uses the business's
+     * first live connection.
+     */
+    connectionId: z.string().uuid().optional()
   })
   .refine((body) => !(body.publishAt && body.publishNow), {
     message: "Send publishAt or publishNow, not both"
@@ -113,11 +120,24 @@ export async function POST(request: Request) {
         ? new Date(body.data.publishAt).toISOString()
         : null;
 
+    // The pick must name one of THIS business's connections: a row from
+    // another tenant (or a deleted one) never reaches the insert.
+    if (body.data.connectionId) {
+      const picked = await getPublicMetaConnectionById(body.data.connectionId);
+      if (!picked || picked.business_id !== body.data.businessId) {
+        return errorResponse(
+          "VALIDATION_ERROR",
+          "That Page is not connected to this business"
+        );
+      }
+    }
+
     const post = await insertSocialPost({
       business_id: body.data.businessId,
       caption: body.data.caption ?? "",
       media_url: mediaUrl,
-      ...(publishAtIso ? { status: "scheduled" as const, publish_at: publishAtIso } : {})
+      ...(publishAtIso ? { status: "scheduled" as const, publish_at: publishAtIso } : {}),
+      ...(body.data.connectionId ? { meta_connection_id: body.data.connectionId } : {})
     });
     return successResponse({ post });
   } catch (err) {

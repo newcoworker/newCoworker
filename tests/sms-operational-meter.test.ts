@@ -146,8 +146,8 @@ describe("sendOperationalSms", () => {
   const sendParams = (fetchImpl: typeof fetch) => ({
     apiKey: "k",
     messagingProfileId: "p",
-    fromE164: "+15555550112",
-    toE164: "+15555550129",
+    fromE164: "+14385550109",
+    toE164: "+15145550118",
     text: "hello",
     fetchImpl
   });
@@ -227,8 +227,8 @@ describe("sendQuotaReservedSms", () => {
   const sendParams = (fetchImpl: typeof fetch) => ({
     apiKey: "k",
     messagingProfileId: "p",
-    fromE164: "+15555550112",
-    toE164: "+15555550129",
+    fromE164: "+14385550109",
+    toE164: "+15145550118",
     text: "hello",
     fetchImpl
   });
@@ -263,7 +263,7 @@ describe("sendQuotaReservedSms", () => {
     expect(s.rpc).toHaveBeenCalledWith("try_reserve_sms_outbound_slot", {
       p_business_id: BIZ,
       p_text_units: 1,
-      p_destination_e164: "+15555550129"
+      p_destination_e164: "+15145550118"
     });
     expect(s.rpc).not.toHaveBeenCalledWith("release_sms_outbound_slot", expect.anything());
     expect(telnyx).toHaveBeenCalledTimes(1);
@@ -534,14 +534,14 @@ describe("sendQuotaReservedSms", () => {
     const s = supa(async (fn) => (fn === "try_reserve_sms_outbound_slot" ? reserveOk() : { data: null, error: null }));
     const res = await sendQuotaReservedSms(s, BIZ, {
       ...sendParams(telnyx as unknown as typeof fetch),
-      toE164: ["+15555550129"]
+      toE164: ["+15145550118"]
     });
     expect(res.ok).toBe(true);
     expect(res.capped).toBe(false);
     expect(s.rpc).toHaveBeenCalledWith("try_reserve_sms_outbound_slot", {
       p_business_id: BIZ,
       p_text_units: 1,
-      p_destination_e164: "+15555550129"
+      p_destination_e164: "+15145550118"
     });
     expect(telnyx).toHaveBeenCalledTimes(1);
   });
@@ -762,7 +762,7 @@ describe("sendQuotaReservedSms", () => {
     expect(s.rpc).toHaveBeenCalledWith("try_reserve_sms_outbound_slot", {
       p_business_id: BIZ,
       p_text_units: 2.2,
-      p_destination_e164: "+15555550129"
+      p_destination_e164: "+15145550118"
     });
   });
 });

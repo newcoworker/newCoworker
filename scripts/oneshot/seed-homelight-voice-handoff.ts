@@ -2,14 +2,14 @@
 /**
  * One-shot: seed the HomeLight live-transfer warm-handoff chain for a tenant.
  *
- * When HomeLight's live-transfer line (+14159851909) calls the business DID,
+ * When HomeLight's live-transfer line (+14155550107) calls the business DID,
  * telnyx-voice-inbound should:
  *   1. Ring Dave (+16025245719) for ~20s. If he answers he is bridged to the
  *      live line and presses 1 himself to reach the client.
- *   2. If Dave misses, ring Amy (+15555550135) for ~20s, same behavior.
+ *   2. If Dave misses, ring Amy (+16025550122) for ~20s, same behavior.
  *   3. If neither answers, the AI worker takes the call, presses 1 (DTMF) so
  *      HomeLight connects the client, captures the lead, and texts Amy
- *      (+15555550135) a summary + the call transcript after the call ends.
+ *      (+16025550122) a summary + the call transcript after the call ends.
  *
  * Inserts/updates one row in voice_handoff_chains. Disabled by default: pass
  * --enable to flip it on (do this only after a live test confirms the Telnyx
@@ -26,9 +26,9 @@
  * Required env: NEXT_PUBLIC_SUPABASE_URL (or SUPABASE_URL), SUPABASE_SERVICE_ROLE_KEY.
  * Business id: AIFLOW_SEED_BUSINESS_ID or --business-id <uuid> (defaults to Amy's).
  * Optional overrides:
- *   HOMELIGHT_VOICE_FROM      (default "+14159851909", HomeLight live transfer)
+ *   HOMELIGHT_VOICE_FROM      (default "+14155550107", HomeLight live transfer)
  *   HOMELIGHT_VOICE_DAVE      (default "+16025245719", Dave)
- *   HOMELIGHT_VOICE_AMY       (default "+15555550135", Amy)
+ *   HOMELIGHT_VOICE_AMY       (default "+16025550122", Amy)
  *   HOMELIGHT_VOICE_RING_SECS (default 20)
  */
 import { createClient } from "@supabase/supabase-js";
@@ -73,9 +73,9 @@ async function main(): Promise<void> {
   const businessId =
     args.businessId ?? process.env.AIFLOW_SEED_BUSINESS_ID ?? DEFAULT_BUSINESS_ID;
 
-  const fromE164 = process.env.HOMELIGHT_VOICE_FROM ?? "+14159851909";
+  const fromE164 = process.env.HOMELIGHT_VOICE_FROM ?? "+14155550107";
   const daveE164 = process.env.HOMELIGHT_VOICE_DAVE ?? "+16025245719";
-  const amyE164 = process.env.HOMELIGHT_VOICE_AMY ?? "+15555550135";
+  const amyE164 = process.env.HOMELIGHT_VOICE_AMY ?? "+16025550122";
   const ringSecs = Number(process.env.HOMELIGHT_VOICE_RING_SECS ?? "20");
 
   for (const [label, val] of [

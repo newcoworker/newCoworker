@@ -66,7 +66,7 @@ export const ENTERPRISE_UNIT_COSTS = {
    * legs we had placed on 2026-08-28 put 100% of them in US Zone 1, at
    * an effective 0.5333c/min of termination against the deck's 0.5c. Sep
    * 2026 MDRs then showed dialed Zone 1 numbers billed as Zone 5 via LRN
-   * (Payson +15555550148 → LRN 5555550146). Do not raise this constant
+   * (Payson +19285550132 → LRN 9283630100). Do not raise this constant
    * to absorb that mix; that was auto-cutover PR #1809, closed. The
    * gap is priced separately as a surcharge over baseline in
    * estimateEnterpriseMonthlyCost, never folded in here, because folding
@@ -240,7 +240,7 @@ export type EnterpriseUsageAssumptions = {
    *
    * Strings are DIALED numbers. Telnyx bills Terminating LRN when it has
    * one, so a pasted contact list can understate ported high-cost rate
-   * centers (Payson +15555550148 is Zone 1 dialed, Zone 5 on LRN). Pass
+   * centers (Payson +19285550132 is Zone 1 dialed, Zone 5 on LRN). Pass
    * `{ dialed, lrn }` when an MDR is in hand. Optional on purpose: with
    * no list the estimate is byte-for-byte what it was before the zone
    * table existed, so no existing surface moves.

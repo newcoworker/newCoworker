@@ -1172,7 +1172,7 @@ describe("POST /api/rowboat/tool-call dispatch", () => {
       toEmail: "joe@example.com",
       subject: "Hi",
       bodyText: "Body",
-      fromAccount: "redacted03@example.com"
+      fromAccount: "Redacted03@Example.com"
     });
     vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(named));
     const res = await POST(makeRequest(named));
@@ -1184,7 +1184,7 @@ describe("POST /api/rowboat/tool-call dispatch", () => {
     expect(sendFromMailboxConnection).toHaveBeenCalledWith(
       BIZ,
       { provider: "google", providerConfigKey: "gmail", connectionId: "cx-quinn" },
-      expect.objectContaining({ fromAccount: "redacted03@example.com" })
+      expect.objectContaining({ fromAccount: "Redacted03@Example.com" })
     );
 
     vi.mocked(listMailCapableConnections).mockResolvedValueOnce([]);

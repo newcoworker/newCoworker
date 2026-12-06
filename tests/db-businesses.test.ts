@@ -29,6 +29,7 @@ import {
   updateEnterpriseModels,
   setAiflowStaffProtection,
   setLeadAutoAssign,
+  setMissedCallbackReminder,
   setNeedsHumanTeamFirst,
   updateBusinessVpsSize,
   updateBusinessVpsSizeOverride,
@@ -1125,6 +1126,36 @@ describe("db/businesses", () => {
     await expect(setNeedsHumanTeamFirst("uuid-biz-1", true, failing as never)).rejects.toThrow(
       "setNeedsHumanTeamFirst"
     );
+  });
+
+  it("setMissedCallbackReminder writes the toggle and window and throws on error", async () => {
+    const db = { ...mockDb(), eq: vi.fn().mockResolvedValue({ error: null }) };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    await setMissedCallbackReminder("uuid-biz-1", { enabled: true, windowHours: 48 });
+    expect(db.update).toHaveBeenCalledWith({
+      missed_callback_reminder_enabled: true,
+      missed_callback_reminder_window_hours: 48
+    });
+
+    await setMissedCallbackReminder(
+      "uuid-biz-1",
+      { enabled: false, windowHours: 24 },
+      db as never
+    );
+    expect(db.update).toHaveBeenCalledWith({
+      missed_callback_reminder_enabled: false,
+      missed_callback_reminder_window_hours: 24
+    });
+
+    const failing = { ...mockDb(), eq: vi.fn().mockResolvedValue({ error: { message: "fail" } }) };
+    await expect(
+      setMissedCallbackReminder(
+        "uuid-biz-1",
+        { enabled: true, windowHours: 24 },
+        failing as never
+      )
+    ).rejects.toThrow("setMissedCallbackReminder");
   });
 
   it("updateBusinessVpsSize writes the pin and supports clearing with null", async () => {

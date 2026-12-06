@@ -56,7 +56,7 @@ export const OWNER_MEMORY_SYSTEM_PROMPT = [
   "  - team roster & contacts: \"our agents are Gabrielle Mota 480-720-2013",
   '    and Dave Lane 602-524-5719"',
   '  - routing / escalation: "escalate urgent issues to Amy Laidlaw',
-  '    555-555-0135" (capture the NEW target; note it replaces the old one)',
+  '    602-555-0122" (capture the NEW target; note it replaces the old one)',
   "  - service area, required disclosures, pricing policy, etc.",
   "",
   "ALSO save (save=true) whenever the owner EXPLICITLY asks you to remember or",

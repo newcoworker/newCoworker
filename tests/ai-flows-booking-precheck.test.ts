@@ -139,9 +139,9 @@ describe("leadIdentifiersFromContext", () => {
   it("normalizes lead_phone and an E.164 trigger.from, lowercases the email", () => {
     const out = leadIdentifiersFromContext({
       vars: { lead_phone: "(780) 803-9935", lead_email: " Tim@Example.COM " },
-      trigger: { from: "+15555550129" }
+      trigger: { from: "+15145550118" }
     });
-    expect(out.phones).toEqual(["+17808039935", "+15555550129"]);
+    expect(out.phones).toEqual(["+17808039935", "+15145550118"]);
     expect(out.emails).toEqual(["tim@example.com"]);
     expect(out.name).toBeNull();
   });

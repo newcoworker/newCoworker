@@ -13,13 +13,27 @@ import { notFound } from "next/navigation";
 import { getTranslations } from "next-intl/server";
 import { parseBookingPageRef, parseBookingPageSlug } from "@/lib/booking-page/keys";
 import { getBookingPageContext } from "@/lib/booking-page/service";
+import { bookingPageMeta } from "@/lib/booking-page/branding";
 import { BookingSurface, BookingUnavailable } from "@/components/booking/BookingSurface";
 
 export const dynamic = "force-dynamic";
 
-export async function generateMetadata(): Promise<Metadata> {
+export async function generateMetadata({
+  params
+}: {
+  params: Promise<{ token: string; typeSlug: string }>;
+}): Promise<Metadata> {
   const t = await getTranslations("bookingPage");
-  return { title: t("metaTitle"), robots: { index: false } };
+  const { token, typeSlug } = await params;
+  const normalizedSlug = parseBookingPageSlug(typeSlug);
+  const resolved =
+    parseBookingPageRef(token) && normalizedSlug ? await getBookingPageContext(token) : null;
+  if (!resolved?.ok) return { title: t("metaTitle"), robots: { index: false } };
+  const meeting = resolved.context.meetingTypes.find(
+    (m) => m.slug === normalizedSlug && m.enabled
+  );
+  const meta = bookingPageMeta(resolved.context.displayName, meeting?.name);
+  return { title: meta.title, description: meta.description, robots: { index: false } };
 }
 
 export default async function BookMeetingTypePage({

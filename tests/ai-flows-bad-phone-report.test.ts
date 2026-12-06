@@ -105,6 +105,20 @@ describe("buildBadPhoneSteps", () => {
     expect(JSON.stringify(def)).toBe(after);
   });
 
+  it("keeps real newlines in every lead email body (no carriage-return escapes)", () => {
+    // The redaction once ate the n of \n in the HomeLight signature, leaving
+    // a \r escape, so the seeded flow's signature was a carriage return plus
+    // a garbled address. Every body here is evaluated, so a stray \r is a
+    // real broken signature, not a source artifact.
+    for (const cfg of FLOW_CONFIGS) {
+      for (const email of cfg.leadEmails) {
+        expect(email.body, `${cfg.flowName} ${email.id}`).not.toContain("\r");
+      }
+    }
+    const homeLight = FLOW_CONFIGS.find((c) => c.flowName === "HomeLight Referral")!;
+    expect(homeLight.leadEmails[0]!.body).toContain("\nredacted15@example.com\n");
+  });
+
   it("upgrades stale bp_ steps in place (replaced, never duplicated)", () => {
     const cfg = FLOW_CONFIGS[0];
     const def = fixtureFor(cfg);
