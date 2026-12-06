@@ -269,6 +269,19 @@ const SOURCE_LINE = /^(source|lead source)\s*:/i;
 const STAR_LINE = /^\*{8,}\s*$/;
 
 /**
+ * The outbound follow-up summary title, on its own line: the first thing
+ * the owner sees. GSM-7 ASCII only, no emoji, no Unicode "bold" letters
+ * (those flip the body to the 70-char UCS-2 alphabet and roughly double
+ * segments on long owner summaries). Exported so the composer and this
+ * header share one spelling instead of copying the string. The lockstep
+ * copy in vps/voice-bridge/src/lead-alert-header.ts carries the same
+ * export. A body that opens with this title keeps it on line 1: the
+ * missing Lead type and Address lines go right after it, the same way
+ * they go after the star frame.
+ */
+export const INTAKE_OUTBOUND_SUMMARY_TITLE = "AI FOLLOW-UP CALL SUMMARY";
+
+/**
  * Whether a "Lead type:" line already on the template carries a real
  * label worth keeping: anything but an empty or sentinel value.
  * "Unknown" is a sentinel, so it is dropped, never kept.
@@ -401,7 +414,13 @@ export function applyStandardLeadHeader(
     missing.push(`${spec.label}: ${display}`);
   }
 
-  const insertAt = kept.length > 0 && STAR_LINE.test(kept[0].trim()) ? 1 : 0;
+  // The outbound follow-up title stays line 1: the runVars lines go
+  // right after it, the same way they go after the star frame.
+  const insertAt =
+    kept.length > 0 &&
+    (STAR_LINE.test(kept[0].trim()) || kept[0].trim() === INTAKE_OUTBOUND_SUMMARY_TITLE)
+      ? 1
+      : 0;
   kept.splice(insertAt, 0, ...missing);
   return kept.join("\n");
 }

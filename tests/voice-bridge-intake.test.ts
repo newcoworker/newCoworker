@@ -928,7 +928,11 @@ describe("composeIntakeLeadSms", () => {
       runVars: { lead_type: "seller", lead_address: "72 Farnsworth Drive" }
     });
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
-    expect(text.startsWith("Lead type: Seller\nAddress: 72 Farnsworth Drive\n")).toBe(true);
+    expect(
+      text.startsWith(
+        "AI FOLLOW-UP CALL SUMMARY\nLead type: Seller\nAddress: 72 Farnsworth Drive\n"
+      )
+    ).toBe(true);
   });
 
   it("joins a turn that spans lines, and ignores a lone ellipsis line", () => {
@@ -1342,9 +1346,11 @@ describe("composeIntakeLeadSms", () => {
       runVars: { lead_type: "seller" }
     });
     expect(text).toContain("Address: 72 Farnsworth Drive, Mesa AZ 85209");
-    // The standard header stamps "Lead type: Seller" at the top, so the
-    // inserted address lands right after it.
-    expect(text.split("\n")[1]).toBe("Address: 72 Farnsworth Drive, Mesa AZ 85209");
+    // The standard header stamps "Lead type: Seller" right after the
+    // caps title, so the inserted address lands right after it.
+    expect(text.split("\n")[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(text.split("\n")[1]).toBe("Lead type: Seller");
+    expect(text.split("\n")[2]).toBe("Address: 72 Farnsworth Drive, Mesa AZ 85209");
   });
 });
 
@@ -1664,9 +1670,11 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     callDirection: "outbound" as const
   };
 
-  it("drops the missed-warm-handoff claim and uses the follow-up header", () => {
+  it("drops the missed-warm-handoff claim and uses the caps follow-up header", () => {
     const text = composeIntakeLeadSms(base);
-    expect(text).toContain("Amy Laidlaw Real Estate: AI follow-up call summary (AI intake).");
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Amy Laidlaw Real Estate");
     expect(text).not.toContain("missed the warm handoff");
     expect(text).not.toContain("New live-transfer lead");
   });
@@ -1935,7 +1943,10 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     expect(left).toContain("Outcome: reached voicemail, left the scripted message.");
     const silent = composeIntakeLeadSms({
       ...base,
-      voicemail: { detected: true, messageLeft: false }
+      // A beep with nothing spoken: the beep is the proof a mailbox was
+      // reached, so the silent wording stands. Without it this input is
+      // a provisional stamp, not a voicemail (see the screener describe).
+      voicemail: { detected: true, messageLeft: false, beepDetected: true }
     });
     expect(silent).toContain("Outcome: reached voicemail, no message left.");
     // The edge/sweep speak plays AFTER the media stream (and this alert) is
@@ -1983,7 +1994,9 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     );
     const silent = composeIntakeLeadSms({
       ...base,
-      voicemail: { detected: true, messageLeft: false },
+      // Beep proof: the clause rides a real voicemail line, not a
+      // provisional stamp.
+      voicemail: { detected: true, messageLeft: false, beepDetected: true },
       noAnswerSummaryNote: ", and sent text"
     });
     expect(silent).toContain("Outcome: reached voicemail, no message left, and sent text.");
@@ -2168,7 +2181,8 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
   it("distinguishes a message left from one the transfer could not leave", () => {
     const text = composeIntakeLeadSms({
       ...inboundTransfer,
-      voicemail: { detected: true, messageLeft: false }
+      // Beep proof: the transfer reached a mailbox and left nothing.
+      voicemail: { detected: true, messageLeft: false, beepDetected: true }
     });
     expect(text).toContain("Outcome: reached voicemail, no message left.");
   });
@@ -2214,6 +2228,316 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
   });
 });
 
+/**
+ * Nov 30 2026, outbound place_ai_call, 31 s (Pat Example): a phone call
+ * screener answered ("I'll see if this person is available", "Please stay
+ * on the line."), the AI held, a short reply came, the AI pitched. No
+ * beep, no greeting.ended, no voicemail spoken, no voicemail_reached.
+ * Premium AMD said "machine" at 3 s, then only not_sure. The dashboard
+ * summary was right ("asked the assistant to hold"), but the owner SMS
+ * said "Outcome: reached voicemail, no message left, and sent text."
+ * That is false: nothing reached a mailbox.
+ *
+ * Root cause: call-end stampMachine writes machine_detected true on the
+ * first, provisional detection.ended "machine", withdrawn only by an iOS
+ * screening event. This screener sent none, so the stamp stood, and the
+ * intake summary printed a voicemail Outcome on that stamp alone.
+ *
+ * The voicemail Outcome line needs proof of a voicemail, not just the
+ * provisional stamp: a message spoken, being left, claimed, cut short,
+ * or a beep / greeting.ended stamp. Without proof the summary says what
+ * actually happened: a screener answered and nobody came on the line.
+ */
+describe("composeIntakeLeadSms: a provisional machine stamp is not a voicemail", () => {
+  const base = {
+    businessName: "Amy Laidlaw Real Estate",
+    lead: {} as Record<string, string>,
+    transcript: "AI: Hi Pat, this is Amy Laidlaw's office.",
+    maxChars: 3000,
+    callDirection: "outbound" as const
+  };
+  const inboundTransfer = {
+    businessName: "Acme",
+    lead: { name: "Javier" },
+    transferFromE164: "+14155550109",
+    transcript: "AI: Hi",
+    maxChars: 3000
+  };
+
+  it("case 1: a screener that spoke gets the screener line, not a voicemail line", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      known: { name: "Pat Example" },
+      leadE164: "+16025550100",
+      voicemail: { detected: true, messageLeft: false },
+      callerTurns: 3,
+      callDurationSec: 31,
+      noAnswerSummaryNote: ", and sent text"
+    });
+    expect(text.split("\n")[1]).toBe(
+      "Outcome: a call screener answered, nobody came on the line (31 s), and sent text."
+    );
+    expect(text).not.toContain("reached voicemail");
+  });
+
+  it("case 2: a beep plus a spoken message still says the message was left", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: true, beepDetected: true }
+    });
+    expect(text).toContain("Outcome: reached voicemail, left the scripted message.");
+  });
+
+  it("case 3: a beep with nothing spoken still says no message left", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: false, beepDetected: true }
+    });
+    expect(text).toContain("Outcome: reached voicemail, no message left.");
+  });
+
+  it("case 4: a message genuinely being left still says so", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: false, messageBeingLeft: true }
+    });
+    expect(text).toContain("Outcome: reached voicemail, the scripted message is being left.");
+  });
+
+  it("case 5: no machine stamp and a lead that spoke still says so", () => {
+    const text = composeIntakeLeadSms({ ...base, callerTurns: 2, callDurationSec: 87 });
+    expect(text.split("\n")[1]).toBe("Outcome: spoke with the lead.");
+  });
+
+  it("case 6: a silent provisional machine still says nobody spoke", () => {
+    const text = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: false },
+      callerTurns: 0,
+      callDurationSec: 12,
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(text.split("\n")[1]).toBe("Outcome: answered, nobody spoke (12 s), and sent text.");
+    expect(text).not.toContain("reached voicemail");
+  });
+
+  it("case 7: an inbound alert with a provisional stamp does not claim a voicemail", () => {
+    const text = composeIntakeLeadSms({
+      ...inboundTransfer,
+      voicemail: { detected: true, messageLeft: false }
+    });
+    expect(text).toContain("New live-transfer lead (AI intake)");
+    expect(text).not.toContain("went to voicemail");
+    expect(text).not.toContain("reached voicemail");
+  });
+
+  it("a claimed speak and a cut-short read are both proof of a voicemail", () => {
+    const claimed = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: false, claimed: true }
+    });
+    expect(claimed).toContain("Outcome: reached voicemail, no message left.");
+    const cutShort = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: false, cutShort: true }
+    });
+    expect(cutShort).toContain("Outcome: reached voicemail, no message left.");
+  });
+
+  it("a beep is proof for the inbound header too", () => {
+    const text = composeIntakeLeadSms({
+      ...inboundTransfer,
+      voicemail: { detected: true, messageLeft: false, beepDetected: true }
+    });
+    expect(text).toContain("went to voicemail, so there was nobody to capture");
+    expect(text).toContain("Outcome: reached voicemail, no message left.");
+  });
+
+  it("a provisional stamp with caller turns but no duration still renders no Outcome line", () => {
+    // Older callers predate the turn/duration inputs: without them the
+    // summary keeps its old shape rather than guessing a screener line.
+    const text = composeIntakeLeadSms({
+      ...base,
+      voicemail: { detected: true, messageLeft: false },
+      callerTurns: 3
+    });
+    expect(text).not.toContain("Outcome:");
+  });
+});
+
+/**
+ * Outbound follow-up summaries open with a plain caps title, not a
+ * "BusinessName: ..." header line. Special Unicode "bold" letters are
+ * rejected: they flip the body to the 70-char UCS-2 alphabet and roughly
+ * double segments on long owner summaries. GSM-7 ASCII only, no emoji.
+ * The title is line 1, the Outcome line is line 2 with its wording
+ * unchanged, and the business name rides a later line, so the title is
+ * the first thing the owner sees. Inbound headers are untouched.
+ */
+describe("composeIntakeLeadSms: outbound follow-up caps header", () => {
+  const amyBase = {
+    businessName: "Amy Laidlaw Real Estate",
+    lead: {} as Record<string, string>,
+    transcript: "AI: Hi Pat, this is Amy Laidlaw's office.",
+    maxChars: 3000,
+    callDirection: "outbound" as const
+  };
+
+  it("opens with the exact caps title, then the Outcome line, then the business name", () => {
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      voicemail: { detected: true, messageLeft: true }
+    });
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: reached voicemail, left the scripted message.");
+    expect(lines[2]).toBe("Amy Laidlaw Real Estate");
+    expect(text).not.toContain("Amy Laidlaw Real Estate: AI follow-up call summary (AI intake).");
+  });
+
+  it("keeps the caps title first when runVars carry a lead type and address", () => {
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      voicemail: { detected: true, messageLeft: true },
+      runVars: { lead_type: "seller", lead_address: "4821 E Calle Ventura, Phoenix, AZ 85018" }
+    });
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Lead type: Seller");
+    expect(lines[2]).toBe("Address: 4821 E Calle Ventura, Phoenix, AZ 85018");
+    expect(lines[3]).toBe("Outcome: reached voicemail, left the scripted message.");
+    expect(lines[4]).toBe("Amy Laidlaw Real Estate");
+    expect(text).not.toContain("Amy Laidlaw Real Estate: AI follow-up call summary (AI intake).");
+    expect(text).not.toContain("New live-transfer lead");
+  });
+
+  it("keeps the Outcome wording on a live answer, with the business name after it", () => {
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      callerTurns: 1,
+      callDurationSec: 180
+    });
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: spoke with the lead.");
+    expect(lines[2]).toBe("Amy Laidlaw Real Estate");
+  });
+
+  it("carries the no-answer note on the Outcome line, not on the title", () => {
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: reached voicemail, left the scripted message, and sent text.");
+    expect(lines[2]).toBe("Amy Laidlaw Real Estate");
+  });
+
+  it("puts the business name right after the title when there is no Outcome line", () => {
+    const text = composeIntakeLeadSms(amyBase);
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Amy Laidlaw Real Estate");
+    expect(text).not.toContain("AI follow-up call summary (AI intake).");
+  });
+
+  it("leaves the inbound live-transfer header untouched", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: { name: "Javier", phone: "+15551112222" },
+      transferFromE164: "+14155550109",
+      transcript: "AI: Hi\nClient: I want to sell",
+      maxChars: 3000
+    });
+    expect(text.split("\n")[0]).toBe(
+      "Amy Laidlaw Real Estate: New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call."
+    );
+    expect(text).not.toContain("AI FOLLOW-UP CALL SUMMARY");
+  });
+
+  it("leaves the inbound voicemail live-transfer header untouched", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: {},
+      transferFromE164: "+14155550109",
+      transcript: "",
+      maxChars: 3000,
+      // A message was left: that is voicemail proof, so the voicemail
+      // header applies. A bare detected stamp alone is not proof (the
+      // provisional-machine rule) and would take the live-transfer header.
+      voicemail: { detected: true, messageLeft: true }
+    });
+    expect(text.split("\n")[0]).toBe(
+      "Amy Laidlaw Real Estate: Live-transfer referral (AI intake), the client's line went to voicemail, so there was nobody to capture."
+    );
+    expect(text).not.toContain("AI FOLLOW-UP CALL SUMMARY");
+  });
+
+  it("keeps the caps title while trimming an over-cap outbound body", () => {
+    // Same shape as the Karen-shaped 10-segment test: a long briefing
+    // and transcript force the trim, and the header must survive it.
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      leadE164: "+16025550100",
+      known: { name: "Pat Example" },
+      transcript: [
+        "AI: Hi Pat, this is Amy Laidlaw's office, thanks for calling about selling your home.",
+        "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family, and we would love to get the process started while the market is still strong for sellers in Mesa.",
+        "AI: I will email you the comparables for 123 Example St, Mesa tonight and call you Monday morning to talk through them."
+      ].join("\n"),
+      flowContextNote: `Seller lead via RealEstateAgents.com. ${"Briefing detail about the seller and the listing. ".repeat(40)}`,
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: reached voicemail, left the scripted message, and sent text.");
+    expect(lines).toContain("Amy Laidlaw Real Estate");
+  });
+
+  it("never grows segments on a long Amy-length body", () => {
+    // Amy-length: lead lines, briefing, a long transcript, voicemail
+    // outcome. The new header is shorter than the old one-line header,
+    // so the new body must cost no more segments than the old wording.
+    const longTranscript = [
+      "AI: Hi Pat, this is Amy Laidlaw's office calling about your home in Mesa.",
+      ...Array.from(
+        { length: 12 },
+        (_, i) =>
+          `AI: Follow-up detail ${i + 1} about the listing, the pricing, and the timing for the sale.`
+      ),
+      "Client: Thanks, that all sounds good, let us talk again on Monday morning.",
+      "AI: Perfect, I will call you Monday morning to talk through the comparables. Have a great day."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      leadE164: "+16025550100",
+      known: { name: "Pat Example", email: "patexample@example.com", leadSource: "Clever" },
+      transcript: longTranscript,
+      flowContextNote: `Pat Example inquired about selling in Mesa. ${"Briefing detail about the seller and the listing. ".repeat(20)}`,
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    // The old wording carried the same name and wording on one line.
+    const lines = text.split("\n");
+    const titleIdx = lines.indexOf("AI FOLLOW-UP CALL SUMMARY");
+    expect(titleIdx).toBeGreaterThanOrEqual(0);
+    const nameIdx = lines.indexOf("Amy Laidlaw Real Estate", titleIdx + 1);
+    expect(nameIdx).toBeGreaterThan(titleIdx);
+    const oldLines = [...lines];
+    oldLines.splice(nameIdx, 1);
+    oldLines[titleIdx] = "Amy Laidlaw Real Estate: AI follow-up call summary (AI intake).";
+    const oldBody = oldLines.join("\n");
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(smsSegmentCount(oldBody));
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // GSM-7 only: no Unicode bold, no emoji, nothing outside ASCII.
+    expect(text).not.toMatch(/[^\x00-\x7F]/);
+  });
+});
+
 describe("extractIntakeAlertContext", () => {
   it("pulls the live note and the voicemail stamps out of a session context", () => {
     const ctx = extractIntakeAlertContext({
@@ -2228,6 +2552,8 @@ describe("extractIntakeAlertContext", () => {
       voicemailSpoken: true,
       voicemailBeingLeft: false,
       voicemailCutShort: false,
+      voicemailClaimed: false,
+      voicemailBeepDetected: false,
       transferFailed: false
     });
   });
@@ -2247,6 +2573,7 @@ describe("extractIntakeAlertContext", () => {
     const ctx = extractIntakeAlertContext({ machine_detected: true, voicemail_claimed: true });
     expect(ctx.voicemailSpoken).toBe(false);
     expect(ctx.voicemailBeingLeft).toBe(true);
+    expect(ctx.voicemailClaimed).toBe(true);
     // Once delivery is stamped the in-flight marker clears: the two states
     // are exclusive so the alert copy has one truth to render.
     const done = extractIntakeAlertContext({
@@ -2256,6 +2583,27 @@ describe("extractIntakeAlertContext", () => {
     });
     expect(done.voicemailSpoken).toBe(true);
     expect(done.voicemailBeingLeft).toBe(false);
+    expect(done.voicemailClaimed).toBe(true);
+  });
+
+  it("reads a beep stamp as voicemail proof, and drops a blank one", () => {
+    // call-end stamps greeting_beep_detected_at when Telnyx delivers
+    // greeting.ended with beep_detected. A beep is its own proof of a
+    // voicemail, even when no script was configured and nothing was spoken.
+    const ctx = extractIntakeAlertContext({
+      machine_detected: true,
+      greeting_beep_detected_at: "2026-11-30T12:00:00.000Z"
+    });
+    expect(ctx.voicemailBeepDetected).toBe(true);
+    expect(extractIntakeAlertContext({ machine_detected: true }).voicemailBeepDetected).toBe(
+      false
+    );
+    expect(
+      extractIntakeAlertContext({ greeting_beep_detected_at: "" }).voicemailBeepDetected
+    ).toBe(false);
+    expect(
+      extractIntakeAlertContext({ greeting_beep_detected_at: 123 }).voicemailBeepDetected
+    ).toBe(false);
   });
 
   it("defaults safely on junk and on missing keys", () => {
@@ -2265,6 +2613,8 @@ describe("extractIntakeAlertContext", () => {
       expect(ctx.voicemailSpoken).toBe(false);
       expect(ctx.voicemailBeingLeft).toBe(false);
       expect(ctx.voicemailCutShort).toBe(false);
+      expect(ctx.voicemailClaimed).toBe(false);
+      expect(ctx.voicemailBeepDetected).toBe(false);
       expect(ctx.contextNote).toBeUndefined();
     }
   });
@@ -2283,6 +2633,7 @@ describe("extractIntakeAlertContext", () => {
     expect(ctx.voicemailSpoken).toBe(false);
     expect(ctx.voicemailBeingLeft).toBe(true);
     expect(ctx.voicemailCutShort).toBe(true);
+    expect(ctx.voicemailClaimed).toBe(true);
   });
 
   it("cut-short stamp must be literal true, never merely truthy", () => {
@@ -3643,8 +3994,10 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
 
   it("keeps the header, outcome, lead, and briefing while trimming the transcript middle", () => {
     const text = composeIntakeLeadSms(karenLike);
-    expect(text).toContain("BA Fitness: AI follow-up call summary (AI intake).");
-    expect(text).toContain("Outcome: reached voicemail, left the scripted message, and sent text.");
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: reached voicemail, left the scripted message, and sent text.");
+    expect(lines).toContain("BA Fitness");
     expect(text).toContain("Lead: Pat Example (+16025550102)");
     expect(text).toContain("Call briefing: Patient name: Pat Example.");
     expect(text).toContain("Transcript:");
@@ -3740,8 +4093,10 @@ describe("composeIntakeLeadSms: over-cap body with a transcript shrinks above th
     expect(briefingLine).toBeDefined();
     expect(briefingLine?.endsWith("...")).toBe(true);
     // The header, outcome and lead survive the trim intact.
-    expect(text).toContain("Acme: AI follow-up call summary (AI intake).");
-    expect(text).toContain("Outcome: spoke with the lead.");
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: spoke with the lead.");
+    expect(lines).toContain("Acme");
     expect(text).toContain("Lead: Pat Example (+16025550100)");
   });
 
@@ -3755,7 +4110,9 @@ describe("composeIntakeLeadSms: over-cap body with a transcript shrinks above th
       flowContextNote: `Briefing: ${"word ".repeat(600)}ENDMARKER`
     });
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
-    expect(text).toContain("Acme: AI follow-up call summary (AI intake).");
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Acme");
     // The tail slice cut the end of the briefing, which is the last line.
     expect(text).not.toContain("ENDMARKER");
     expect(text).toContain("Call briefing: Briefing: word word");
@@ -4313,7 +4670,10 @@ describe("composeIntakeLeadSms: trimming floors hold at their floors", () => {
     });
     expect(smsSegmentCount(gsm)).toBeLessThanOrEqual(10);
     expect(gsm.length).toBeGreaterThanOrEqual(160);
-    expect(gsm).toContain("Acme: AI follow-up call summary (AI intake).");
+    const lines = gsm.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: spoke with the lead.");
+    expect(lines).toContain("Acme");
     expect(gsm).not.toContain("ENDMARKER");
     const ucs2 = composeIntakeLeadSms({
       ...noTranscriptBase,
@@ -4792,10 +5152,10 @@ describe("composeIntakeLeadSms: cleanup never strips real transcript lines", () 
 });
 
 describe("voicemailMessageBeingLeft", () => {
-  const held = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: true, voicemailCutShort: false, transferFailed: false };
+  const held = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: true, voicemailCutShort: false, voicemailClaimed: true, voicemailBeepDetected: false, transferFailed: false };
   const cutShort = { ...held, voicemailCutShort: true };
-  const spoken = { machineDetected: true, voicemailSpoken: true, voicemailBeingLeft: false, voicemailCutShort: false, transferFailed: false };
-  const noClaim = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: false, voicemailCutShort: false, transferFailed: false };
+  const spoken = { machineDetected: true, voicemailSpoken: true, voicemailBeingLeft: false, voicemailCutShort: false, voicemailClaimed: true, voicemailBeepDetected: false, transferFailed: false };
+  const noClaim = { machineDetected: true, voicemailSpoken: false, voicemailBeingLeft: false, voicemailCutShort: false, voicemailClaimed: false, voicemailBeepDetected: false, transferFailed: false };
 
   it("is true only for a held claim on the deterministic path", () => {
     expect(voicemailMessageBeingLeft(held, true)).toBe(true);
@@ -4846,13 +5206,41 @@ describe("resolveVoicemailOutcome", () => {
     );
   });
 
-  it("is not_left for a cut-short read and for a bare detection", () => {
+  it("is not_left for a cut-short read", () => {
     // Sam: the model held the claim, the end_call gate refused, and
     // the close handler resolved being-left to false before composing.
+    // The cut-short stamp is itself proof a mailbox was reached, so the
+    // line stays a voicemail line.
+    expect(
+      resolveVoicemailOutcome({ detected: true, messageBeingLeft: false, cutShort: true })
+    ).toBe("voicemail_not_left");
+  });
+
+  it("is not_voicemail for a provisional stamp with no proof of a voicemail", () => {
+    // Nov 30 2026 (Pat Example): a call screener answered, Premium AMD
+    // stamped "machine" at 3 s, and no screening event ever withdrew it.
+    // The stamp alone proves nothing reached a mailbox.
+    expect(resolveVoicemailOutcome({ detected: true })).toBe("not_voicemail");
+    expect(resolveVoicemailOutcome({ detected: true, messageLeft: false })).toBe(
+      "not_voicemail"
+    );
     expect(resolveVoicemailOutcome({ detected: true, messageBeingLeft: false })).toBe(
+      "not_voicemail"
+    );
+  });
+
+  it("each proof signal keeps the voicemail outcome", () => {
+    // A message spoken, being left, claimed, cut short, or a beep all
+    // prove a mailbox was reached; only the sub-line differs.
+    expect(resolveVoicemailOutcome({ detected: true, claimed: true })).toBe(
       "voicemail_not_left"
     );
-    expect(resolveVoicemailOutcome({ detected: true })).toBe("voicemail_not_left");
+    expect(resolveVoicemailOutcome({ detected: true, cutShort: true })).toBe(
+      "voicemail_not_left"
+    );
+    expect(resolveVoicemailOutcome({ detected: true, beepDetected: true })).toBe(
+      "voicemail_not_left"
+    );
   });
 });
 
@@ -4871,7 +5259,9 @@ describe("composeIntakeLeadSms voicemail outcome line", () => {
   it("renders 'no message left' for a cut-short read (Brittnee)", () => {
     const text = composeIntakeLeadSms({
       ...base,
-      voicemail: { detected: true, messageLeft: false, messageBeingLeft: false }
+      // The cut-short stamp is itself proof a mailbox was reached: the
+      // read was cut short, not a provisional stamp that never resolved.
+      voicemail: { detected: true, messageLeft: false, messageBeingLeft: false, cutShort: true }
     });
     expect(text).toContain("Outcome: reached voicemail, no message left");
     expect(text).not.toContain("is being left");
