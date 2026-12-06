@@ -367,6 +367,16 @@ describe("listMessengerConversationPage", () => {
     expect(c2.eq).not.toHaveBeenCalledWith("platform", expect.anything());
   });
 
+  it("filters by Page when requested (PR 6 inbox filter)", async () => {
+    const c = chain({ data: [], error: null });
+    await listMessengerConversationPage(BIZ, { pageId: "p1" }, makeDb(c));
+    expect(c.eq).toHaveBeenCalledWith("page_id", "p1");
+
+    const c2 = chain({ data: [], error: null });
+    await listMessengerConversationPage(BIZ, {}, makeDb(c2));
+    expect(c2.eq).not.toHaveBeenCalledWith("page_id", expect.anything());
+  });
+
   it("honors the limit and throws on error", async () => {
     const c = chain({ data: [], error: null });
     await listMessengerConversationPage(BIZ, { limit: 5 }, makeDb(c));

@@ -109,6 +109,13 @@ export function parseGeminiModelId(raw: string): GeminiParsedModel | null {
     family = "mid";
   } else if (/(^|-)flash(-|$)/.test(lower)) {
     family = "flagship";
+  } else if (/^gemini-4(?:[-.]|$)/.test(lower)) {
+    // Named Gemini 4 models (neon, hydrogen, carbon, argon, and later
+    // gemini-4-<name> ids) are flagship text models, not "other". The
+    // image, live, pro, flash-lite, and flash checks above still win, so
+    // a future gemini-4-flash, gemini-4-flash-lite, gemini-4-live, or
+    // gemini-4-pro keeps its current family.
+    family = "flagship";
   } else {
     family = "other";
   }
@@ -131,6 +138,20 @@ export function compareGeminiVersions(
 ): number {
   if (a[0] !== b[0]) return a[0] - b[0];
   return a[1] - b[1];
+}
+
+/**
+ * True when the id is a named Gemini 4 model (neon, hydrogen, carbon,
+ * argon, and later gemini-4-<name> ids): a flagship gemini-4 id that is
+ * not flash, flash-lite, live, pro, or image. Named models are priced on
+ * their own tier, so they must never inherit a Flash predecessor price:
+ * an inherited 3.8-flash rate would undercount the fuse and let the eval
+ * adopt on a guessed price. A later gemini-4-flash still inherits.
+ */
+export function isNamedGemini4Model(raw: string): boolean {
+  const parsed = parseGeminiModelId(raw);
+  if (!parsed || parsed.family !== "flagship" || parsed.version[0] !== 4) return false;
+  return !parsed.id.includes("flash");
 }
 
 /**

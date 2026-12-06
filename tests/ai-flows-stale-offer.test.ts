@@ -234,7 +234,7 @@ describe("staleOfferAckText", () => {
   });
 
   it("tells the owner a fallback lead is already theirs, with the contact details", () => {
-    const amy = "+16026951142";
+    const amy = "+16025550122";
     const found = classifyStaleOfferReply({
       candidates: [
         row({
@@ -271,7 +271,7 @@ describe("staleOfferAckText", () => {
   });
 
   it("drops a placeholder detail and a vars bag that is not an object", () => {
-    const amy = "+16026951142";
+    const amy = "+16025550122";
     const routing = {
       tried: [amy],
       offered_log: [amy],
@@ -337,7 +337,7 @@ describe("staleOfferAckText", () => {
   });
 
   it("still tells a teammate the lead moved on after owner fallback", () => {
-    const amy = "+16026951142";
+    const amy = "+16025550122";
     const found = classifyStaleOfferReply({
       candidates: [
         row({
@@ -360,7 +360,7 @@ describe("staleOfferAckText", () => {
   });
 
   it("tells an owner who only got the fallback text the lead is already theirs", () => {
-    const amy = "+16026951142";
+    const amy = "+16025550122";
     const found = classifyStaleOfferReply({
       candidates: [
         row({
@@ -389,7 +389,7 @@ describe("staleOfferAckText", () => {
   });
 
   it("does not teach a yank for a queued post-fallback 1 from the owner", () => {
-    const amy = "+16026951142";
+    const amy = "+16025550122";
     const found = classifyStaleOfferReply({
       candidates: [
         row({
@@ -415,7 +415,7 @@ describe("staleOfferAckText", () => {
   });
 
   it("tells a non-owner offeree the lead moved on after owner fallback, not the yank", () => {
-    const amy = "+16026951142";
+    const amy = "+16025550122";
     const found = classifyStaleOfferReply({
       candidates: [
         row({
@@ -442,7 +442,7 @@ describe("staleOfferAckText", () => {
   });
 
   it("does not consume a post-fallback 2 from an owner who was never offered", () => {
-    const amy = "+16026951142";
+    const amy = "+16025550122";
     const found = classifyStaleOfferReply({
       candidates: [
         row({

@@ -614,20 +614,114 @@ These are mistakes already made on this account. Do not remake them.
   a phone. When adding any team-facing text that is NOT an offer, decide where
   a stray "1" should land before shipping it.
 
-- **There is no way to ask a flow "is this var blank".** `whenSchema` requires
-  a non-empty needle on `equals`/`contains`/`notEquals`, so an emptiness test
-  is unexpressible. The no-phone guards test `lead_phone contains "+"` instead:
-  every number these flows can act on is E.164. A malformed non-E.164 value
-  also trips the guard, which errs toward telling a human, the safe direction.
-  If you ever need a real emptiness test, note that `evaluateStepCondition`
-  already falls back to a presence check when none of the three is set; the
-  schema is what forbids that shape.
+- **Asking a flow "is this var blank" works now.** `whenSchema` carries
+  `blank: true`, and `evaluateStepCondition` treats it as missing,
+  non-scalar or whitespace-only (not the sentinel "none"). The Clever
+  accept gate (`amy-clever-accept-gate.ts`) uses it on `lead_name` and
+  `lead_address`. The no-phone guards still test `lead_phone contains "+"`
+  instead: every number these flows can act on is E.164. A malformed
+  non-E.164 value also trips the guard, which errs toward telling a human,
+  the safe direction.
 
 - **Inserting a step into a live flow is safe; renaming one is not.** A parked
   run stores `__resume_step_id`, not the flat index, and `resolveResumeIndex`
   maps the id back. The four no-phone guards were inserted mid-flow with no
   runs disturbed (none were parked at the time, and any that had been would
   resume by id).
+
+## Partner-portal status write-back (Nov 2026)
+
+The intake flows post a status to the partner portal once, then the
+nurture cadence keeps texting for weeks. Nothing updated the portal when
+the cadence moved on, so ReferralExchange kept promising "Will keep
+following up" for leads the cadence had already ended on. Jim Deluca
+(lead 7b135e58) was the one that surfaced it: the portal still said that
+days after the cadence sent "this is our last message" and ended (Nov
+16/19). In the past 90 days 80 leads got that final text from flow
+9c1dbf7f (71 seller or both) and none had the portal updated. RE scores
+referral quality from these updates, so stale promises cost referrals.
+
+How it works, platform-level (not per-flow steps):
+
+- **Link capture.** Every intake `browse_action` records the partner lead
+  page it opened into `contact_partner_links` (business, contact, partner,
+  lead URL, external id), keyed off the auth integration label. Past runs
+  are backfilled by `scripts/oneshot/portal-partner-links-backfill.ts`
+  (dry-run default, `--apply` writes, ledgered in `applied_oneshots`).
+- **Transitions.** The nurture cadence emits one transition per run and
+  state: entered (nurture), paused (reply, 5 days), ended, converted. The
+  worker enqueues one `portal_updates` row per partner link, idempotent on
+  (run, state, partner); a repeat is a duplicate, never a second row.
+- **Sweep.** `portal-update-sweep` runs every 15 minutes (pg_cron -> Edge
+  bridge -> `POST /api/internal/portal-update-sweep`), claims due rows for
+  flag-enabled businesses only, and posts through the tenant's render
+  sidecar with the same `browse_action` path intake uses. Flag-off
+  businesses queue nothing at all. Rows stuck in processing for 15
+  minutes or more are reclaimed by the next pass, and each pass has a
+  120-second budget (a render may take 90 seconds, so the pass stops
+  before the 150-second route ceiling). When several pending updates
+  exist for the same contact and partner, only the latest posts and the
+  older ones are marked superseded.
+- **Tags in the same transition.** Entering nurture adds "Nurture" and
+  removes "Needs Follow Up"; ended/converted removes "Needs Follow Up".
+  Lifecycle stage tags are platform-owned and never touched. The removal
+  fires `change: "removed"`, which never matches the cadence flow's
+  "added" trigger, and the `sourceFlowId` loop guard plus the
+  `allowReentry: false` gate both still hold, so the tag write cannot
+  retrigger the cadence.
+- **Failures.** Transient render failures retry with backoff (5 min per
+  attempt, max 5, then failed). Permanent failures (login, dead action)
+  fail immediately, store the failure screenshot in `aiflow-screenshots`
+  under `portal-updates/<businessId>/<rowId>.jpg`, and dispatch an owner
+  alert. A missing link is a logged skip, never a failure, and shows on
+  the digest page. Nothing here ever blocks or fails the cadence run.
+
+RE mapping, honest by construction. No path ever writes "will keep
+following up" after ended or nurture:
+
+| Cadence state | Reached | RE status | Note |
+| --- | --- | --- | --- |
+| active | no | No interaction yet -> I am still trying to contact | Following up by call and text. |
+| active / paused | yes | We are in contact -> is open to working with me | Following up by call and text. |
+| nurture | no | No interaction yet -> I am still trying to contact | Not reached yet. Moving to a monthly check-in; next one about <date>. |
+| nurture | yes | We are in contact -> is open to working with me | Moving to a monthly check-in; next one about <date>. |
+| ended, not interested or opted out | - | We are in contact -> does not want to work with me | The client asked us to stop following up. |
+| ended, owner-stopped (tag removed or never auto) | - | no write | Skipped as owner_stopped. |
+| ended, no channel | - | No longer working this referral | No phone or email on file, so there was no way to reach the client. |
+| ended, other reason | yes | We are in contact -> does not want to work with me | The client asked us to stop following up. |
+| ended, other reason | no | No longer working this referral | Our follow-up sequence ended without reaching the client. |
+| converted, booked | yes | We are in contact -> I have an appointment with | Booked an appointment with the client. |
+| converted, listed | - | Listing / showing properties | The client listed a property. |
+| converted, claimed | yes | We are in contact -> is open to working with me | The referral was claimed by the team and we are following up directly. |
+| converted, custom stop tag | yes | We are in contact -> is open to working with me | The lead was tagged "<tag>" and we are following up directly. |
+
+A ReferralExchange row only posts to referralexchange.com or
+realestateagents.com; any other host (for example a Clever URL saved
+under the RE label) skips as host_mismatch. Reached is a sticky flag on
+the run: any reply, any answered or transferred call, or any real reply
+in the lead's reply var sets it, and it stays set.
+
+Nurture rows also set the RE reminder to the next touch date (9:00 AM).
+HomeLight and Clever have no adapter yet; their rows plan as
+`partner_not_supported` and skip. Clever stays forward-only ("No Status
+Change" fallback) when its adapter lands.
+
+- **Flag.** `business_configs.portal_status_writeback_enabled`, off by
+  default. Enabling Amy is a manual post-merge step, not part of the PR
+  that ships this.
+- **Digest.** `/dashboard/aiflows/portal-updates` lists pending, failed,
+  skipped, superseded, and dry-run rows for the active business, with the flag state
+  and per-status counts. Dry-run rows record the planned actions without
+  submitting or tagging.
+- **Code.** `supabase/functions/_shared/portal_updates.ts` (plan, enqueue,
+  sweep, tags), the worker wiring in `followUpCadenceStep` and
+  `browseActionStepAttempt`, Edge bridge
+  `supabase/functions/portal-update-sweep`, route
+  `src/app/api/internal/portal-update-sweep`, migration
+  `20261203062032_portal_status_writeback.sql`. Tests:
+  `tests/portal-updates.test.ts`, `tests/portal-updates-sweep.test.ts`
+  (100% coverage on the shared module),
+  `tests/worker-integration/portal-updates.itest.ts` (real tables, CI-only).
 
 ## Owner notification policy (Aug 17 2026)
 
@@ -1005,6 +1099,31 @@ contact up with it; `from_matches` lines up from the other side instead, with
 `resolveRefIdentityValues` listing the key alongside the address.
 
 ## One-shots
+
+**`amy-clever-accept-gate.ts` (apply after merge):** gates the Clever Lead - Accept
+`qt_email` on the page actually giving us the lead: it sends only when
+`lead_name` is non-empty AND (`lead_address` is non-empty OR `price` is
+present). Dec 3 2026, Amy got "QT, Clever" reading "New Clever lead
+accepted: () Address: Price: none" because run a6462eac step 3
+browse_extract returned lead_name "", lead_address "", price "none" on the
+agents-beta.listwithclever.com invitation page and qt_email went out anyway.
+When details are missing she now gets a notify_owner alert saying the
+Clever lead details could not be read, carrying the invitation link, instead
+of the empty email. A single `when` cannot express the gate (one var, one
+operator), so the patch wraps qt_email in a `clever_details_gate` branch
+with a nested `clever_price_gate`, and the name-plus-price leaf is a CLONE
+of qt_email (id `qt_email_no_address`): any later patch to qt_email's
+to/subject/body must be applied to the clone too. The beta page itself is
+not fixed here: agents-beta.listwithclever.com appears nowhere in the
+codebase, the render login is generic (form shape, not host), and there is
+no host allowlist to add it to. Idempotent, dry-run by default,
+ledger-recorded. It does not enqueue a run and it does not text anyone.
+Merge does not apply it:
+
+```
+npx tsx scripts/oneshot/amy-clever-accept-gate.ts --business <uuid>
+npx tsx scripts/oneshot/amy-clever-accept-gate.ts --business <uuid> --apply
+```
 
 **`amy-lead-alert-type-address.ts` (apply after merge):** adds a lead-type
 line and a full-address line to the $1M+ `ownerDirectTemplate` and to every

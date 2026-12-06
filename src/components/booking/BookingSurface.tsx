@@ -45,7 +45,10 @@ export async function BookingSurface({
   return (
     <PublicBookingPage
       token={token}
-      businessName={context.businessName}
+      businessName={context.displayName}
+      logoUrl={context.headerLogoUrl}
+      hidePoweredBy={context.hidePoweredBy}
+      brandColors={context.brandColors}
       description={effective.description}
       // A meeting type owns its length, so the picker collapses to it.
       allowedDurations={meetingType ? [meetingType.duration_minutes] : context.allowedDurations}
@@ -65,7 +68,7 @@ export async function BookingSurface({
           : null
       }
       strings={{
-        eventTitle: effective.title ?? t("eventTitle", { business: context.businessName }),
+        eventTitle: effective.title ?? t("eventTitle", { business: context.displayName }),
         durationMinutes: t("durationMinutes"),
         videoCallNote: t("videoCallNote"),
         selectDateTime: t("selectDateTime"),
@@ -94,8 +97,8 @@ export async function BookingSurface({
         submitFailed: t("submitFailed"),
         checkDetails: t("checkDetails"),
         bookedHeading: t("bookedHeading"),
-        bookedBody: t("bookedBody", { business: context.businessName }),
-        bookedBodyNoInvite: t("bookedBodyNoInvite", { business: context.businessName }),
+        bookedBody: t("bookedBody", { business: context.displayName }),
+        bookedBodyNoInvite: t("bookedBodyNoInvite", { business: context.displayName }),
         bookedVideoNote: t("bookedVideoNote"),
         bookedVideoLinkLabel: t("bookedVideoLinkLabel"),
         bookedManageLinkLabel: t("bookedManageLinkLabel"),

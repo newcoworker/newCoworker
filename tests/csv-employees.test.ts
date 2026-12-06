@@ -66,7 +66,7 @@ function memberRow(overrides: Record<string, unknown> = {}) {
   return {
     id: "m-1",
     name: "Alex Rivera",
-    phone_e164: "+16025551234",
+    phone_e164: "+16025550121",
     email: "alex@example.com",
     active: true,
     weekly_schedule: { mon: [["09:00", "17:00"]], tue: [["09:00", "17:00"]] },
@@ -113,7 +113,7 @@ describe("exportEmployeesCsv", () => {
     expect(parsed.headers).toEqual([...EMPLOYEES_EXPORT_HEADERS]);
     expect(parsed.rows[0]).toMatchObject({
       name: "Alex Rivera",
-      phone: "+16025551234",
+      phone: "+16025550121",
       active: "true",
       weekly_schedule: "mon-tue 09:00-17:00",
       preferred_times: ""
@@ -212,7 +212,7 @@ describe("importEmployeesCsv", () => {
 
   it("requires the name and phone columns", async () => {
     const { db } = makeDb([]);
-    const missingName = await importEmployeesCsv(BIZ, "phone\n+16025551234", db);
+    const missingName = await importEmployeesCsv(BIZ, "phone\n+16025550121", db);
     expect(missingName.errors).toEqual([{ row: 1, message: 'Missing required column: "name".' }]);
     const missingPhone = await importEmployeesCsv(BIZ, "name\nAlex", db);
     expect(missingPhone.errors).toEqual([
@@ -221,7 +221,7 @@ describe("importEmployeesCsv", () => {
   });
 
   it("rejects files over the row cap", async () => {
-    const lines = ["name,phone", ...Array.from({ length: 2001 }, () => "Alex,+16025551234")];
+    const lines = ["name,phone", ...Array.from({ length: 2001 }, () => "Alex,+16025550121")];
     const { db } = makeDb([]);
     const summary = await importEmployeesCsv(BIZ, lines.join("\n"), db);
     expect(summary.errors[0].message).toMatch(/Too many rows/);
@@ -235,7 +235,7 @@ describe("importEmployeesCsv", () => {
     const summary = await importEmployeesCsv(
       BIZ,
       "name,phone,email,active,weekly_schedule,preferred_times\n" +
-        "Alex,602-555-1234,alex@example.com,yes,mon-fri 09:00-17:00,mon 09:00-12:00",
+        "Alex,602-555-0121,alex@example.com,yes,mon-fri 09:00-17:00,mon 09:00-12:00",
       db
     );
     expect(summary).toMatchObject({ totalRows: 1, created: 1, updated: 0, skipped: 0 });
@@ -243,7 +243,7 @@ describe("importEmployeesCsv", () => {
     expect(insert?.args[0]).toMatchObject({
       business_id: BIZ,
       name: "Alex",
-      phone_e164: "+16025551234",
+      phone_e164: "+16025550121",
       email: "alex@example.com",
       active: true,
       weekly_schedule: {
@@ -262,13 +262,13 @@ describe("importEmployeesCsv", () => {
       { data: null, error: null },
       { data: null, error: null }
     ]);
-    const summary = await importEmployeesCsv(BIZ, "name,phone\nAlex,+16025551234", db);
+    const summary = await importEmployeesCsv(BIZ, "name,phone\nAlex,+16025550121", db);
     expect(summary.created).toBe(1);
     const insert = log[1].calls.find((c) => c.name === "insert");
     expect(insert?.args[0]).toEqual({
       business_id: BIZ,
       name: "Alex",
-      phone_e164: "+16025551234",
+      phone_e164: "+16025550121",
       email: null,
       weekly_schedule: null,
       preferred_windows: null
@@ -283,7 +283,7 @@ describe("importEmployeesCsv", () => {
     const summary = await importEmployeesCsv(
       BIZ,
       "name,phone,lead_rotation,named_leads,named_group_offers,whole_team_offers\n" +
-        "Amy Laidlaw,+16026951142,false,true,true,",
+        "Amy Laidlaw,+16025550122,false,true,true,",
       db
     );
     expect(summary.updated).toBe(1);
@@ -300,7 +300,7 @@ describe("importEmployeesCsv", () => {
     const { db } = makeDb([]);
     const summary = await importEmployeesCsv(
       BIZ,
-      "name,phone,lead_rotation\nAmy,+16026951142,sometimes",
+      "name,phone,lead_rotation\nAmy,+16025550122,sometimes",
       db
     );
     expect(summary).toMatchObject({ created: 0, updated: 0, skipped: 1 });
@@ -314,13 +314,13 @@ describe("importEmployeesCsv", () => {
     ]);
     const summary = await importEmployeesCsv(
       BIZ,
-      "name,phone,email,active,weekly_schedule,preferred_times\nAlex Rivera,+16025551234,,false,,",
+      "name,phone,email,active,weekly_schedule,preferred_times\nAlex Rivera,+16025550121,,false,,",
       db
     );
     expect(summary.updated).toBe(1);
     expect(log[0].calls.find((c) => c.name === "eq" && c.args[0] === "phone_e164")?.args).toEqual([
       "phone_e164",
-      "+16025551234"
+      "+16025550121"
     ]);
     const patch = log[1].calls.find((c) => c.name === "update")?.args[0] as Record<string, unknown>;
     expect(patch).toEqual({ name: "Alex Rivera", active: false });
@@ -334,7 +334,7 @@ describe("importEmployeesCsv", () => {
     await importEmployeesCsv(
       BIZ,
       "name,phone,email,weekly_schedule,preferred_times\n" +
-        "Alex,+16025551234,alex@example.com,sat 10:00-14:00,sat 10:00-12:00",
+        "Alex,+16025550121,alex@example.com,sat 10:00-14:00,sat 10:00-12:00",
       db
     );
     const patch = log[1].calls.find((c) => c.name === "update")?.args[0] as Record<string, unknown>;
@@ -351,13 +351,13 @@ describe("importEmployeesCsv", () => {
       BIZ,
       [
         "name,phone,email,active,weekly_schedule,preferred_times",
-        ",+16025551234,,,,", // no name
+        ",+16025550121,,,,", // no name
         "Alex,not-a-phone,,,,", // unparseable phone
         "Alex,55555,,,,", // short code normalizes but isn't dialable E.164
-        "Alex,+16025551234,bad-email,,,", // bad email
-        "Alex,+16025551234,,maybe,,", // bad active
-        "Alex,+16025551234,,,someday,", // bad weekly schedule
-        "Alex,+16025551234,,,,25:00-26:00" // bad preferred times
+        "Alex,+16025550121,bad-email,,,", // bad email
+        "Alex,+16025550121,,maybe,,", // bad active
+        "Alex,+16025550121,,,someday,", // bad weekly schedule
+        "Alex,+16025550121,,,,25:00-26:00" // bad preferred times
       ].join("\n"),
       db
     );
@@ -401,7 +401,7 @@ describe("importEmployeesCsv", () => {
       { data: { id: "raced-m" }, error: null }, // re-lookup finds the winner
       { data: null, error: null } // update applies the row's fields
     ]);
-    const summary = await importEmployeesCsv(BIZ, "name,phone\nAlex,+16025551234", db);
+    const summary = await importEmployeesCsv(BIZ, "name,phone\nAlex,+16025550121", db);
     expect(summary).toMatchObject({ created: 0, updated: 1, skipped: 0 });
     expect(summary.errors).toEqual([]);
     const update = log[3].calls.find((c) => c.name === "update");
@@ -414,9 +414,9 @@ describe("importEmployeesCsv", () => {
       { data: null, error: { code: "23505", message: "duplicate key" } },
       { data: null, error: null } // re-lookup: gone again
     ]);
-    const summary = await importEmployeesCsv(BIZ, "name,phone\nAlex,+16025551234", db);
+    const summary = await importEmployeesCsv(BIZ, "name,phone\nAlex,+16025550121", db);
     expect(summary).toMatchObject({ created: 0, updated: 0, skipped: 1 });
-    expect(summary.errors[0].message).toMatch(/concurrent change kept \+16025551234/);
+    expect(summary.errors[0].message).toMatch(/concurrent change kept \+16025550121/);
   });
 
   it("labels a non-Error throw as unexpected", async () => {
@@ -425,7 +425,7 @@ describe("importEmployeesCsv", () => {
         throw "string failure";
       }
     ]);
-    const summary = await importEmployeesCsv(BIZ, "name,phone\nAlex,+16025551234", db);
+    const summary = await importEmployeesCsv(BIZ, "name,phone\nAlex,+16025550121", db);
     expect(summary.errors).toEqual([{ row: 2, message: "Unexpected error" }]);
   });
 
@@ -434,7 +434,7 @@ describe("importEmployeesCsv", () => {
       { data: null, error: null },
       { data: null, error: null }
     ]);
-    await importEmployeesCsv(BIZ, "name,phone,active\nAlex,+16025551234,0", db);
+    await importEmployeesCsv(BIZ, "name,phone,active\nAlex,+16025550121,0", db);
     const insert = log[1].calls.find((c) => c.name === "insert");
     expect(insert?.args[0]).toMatchObject({ active: false });
   });
@@ -445,7 +445,7 @@ describe("importEmployeesCsv", () => {
       { data: null, error: null }
     ]);
     defaultClientSpy.mockReturnValue(db);
-    const summary = await importEmployeesCsv(BIZ, "name,phone\nAlex,+16025551234");
+    const summary = await importEmployeesCsv(BIZ, "name,phone\nAlex,+16025550121");
     expect(summary.created).toBe(1);
     expect(defaultClientSpy).toHaveBeenCalledTimes(1);
   });

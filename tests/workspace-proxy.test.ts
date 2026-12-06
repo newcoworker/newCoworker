@@ -30,7 +30,7 @@ function activeNangoRow() {
     business_id: "biz",
     provider_config_key: "outlook",
     connection_id: "nango-1",
-    metadata: { provider_account_email: "sam@kypads.com" },
+    metadata: { provider_account_email: "redacted17@example.com" },
     transport: "nango",
     is_active: true,
     created_at: "2026-01-01T00:00:00Z",

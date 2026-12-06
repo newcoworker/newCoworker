@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -32,6 +32,10 @@ function walkPackageJson(dir: string, out: string[]): void {
   for (const name of readdirSync(dir)) {
     if (SKIP_DIRS.has(name)) continue;
     const full = join(dir, name);
+    // The private-repo mount leaves dangling symlinks (.cursor/memory,
+    // docs/tenants, tests/fixtures) when the submodule is absent; statSync
+    // throws on those, and they hold no package.json, so skip them.
+    if (!existsSync(full)) continue;
     const st = statSync(full);
     if (st.isDirectory()) {
       walkPackageJson(full, out);
@@ -224,6 +228,9 @@ describe("package.json overrides vs direct dependencies", () => {
       for (const name of readdirSync(dir)) {
         if (SKIP_DIRS.has(name)) continue;
         const full = join(dir, name);
+        // Dangling symlinks (the private-repo mount when the submodule is
+        // absent) throw on statSync; they hold no lockfile, so skip them.
+        if (!existsSync(full)) continue;
         if (statSync(full).isDirectory()) walk(full);
         else if (name === "package-lock.json") locks.push(full);
       }

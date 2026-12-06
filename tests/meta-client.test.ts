@@ -109,7 +109,48 @@ describe("OAuth state", () => {
 
   it("round-trips a signed businessId", () => {
     const state = createMetaOAuthState(BIZ);
-    expect(verifyMetaOAuthState(state)).toBe(BIZ);
+    expect(verifyMetaOAuthState(state)).toEqual({ businessId: BIZ });
+  });
+
+  it("round-trips a legacy state with no mode or connectionId", () => {
+    const encoded = Buffer.from(
+      JSON.stringify({ businessId: BIZ, issuedAt: Date.now() })
+    ).toString("base64url");
+    const verified = verifyMetaOAuthState(`${encoded}.${signState(encoded)}`);
+    expect(verified).toEqual({ businessId: BIZ });
+    expect(verified).not.toHaveProperty("mode");
+    expect(verified).not.toHaveProperty("connectionId");
+  });
+
+  it("round-trips mode add, a connectionId, and both together", () => {
+    const conn = "aaaaaaaa-1111-4111-8111-111111111111";
+    expect(verifyMetaOAuthState(createMetaOAuthState(BIZ, { mode: "add" }))).toEqual({
+      businessId: BIZ,
+      mode: "add"
+    });
+    expect(
+      verifyMetaOAuthState(createMetaOAuthState(BIZ, { connectionId: conn }))
+    ).toEqual({ businessId: BIZ, connectionId: conn });
+    expect(
+      verifyMetaOAuthState(createMetaOAuthState(BIZ, { mode: "add", connectionId: conn }))
+    ).toEqual({ businessId: BIZ, mode: "add", connectionId: conn });
+  });
+
+  it("rejects a mode that is not add and an empty connectionId", () => {
+    const bogusMode = Buffer.from(
+      JSON.stringify({ businessId: BIZ, issuedAt: Date.now(), mode: "bogus" })
+    ).toString("base64url");
+    expect(verifyMetaOAuthState(`${bogusMode}.${signState(bogusMode)}`)).toBeNull();
+
+    const emptyConn = Buffer.from(
+      JSON.stringify({ businessId: BIZ, issuedAt: Date.now(), connectionId: "" })
+    ).toString("base64url");
+    expect(verifyMetaOAuthState(`${emptyConn}.${signState(emptyConn)}`)).toBeNull();
+
+    const numericConn = Buffer.from(
+      JSON.stringify({ businessId: BIZ, issuedAt: Date.now(), connectionId: 42 })
+    ).toString("base64url");
+    expect(verifyMetaOAuthState(`${numericConn}.${signState(numericConn)}`)).toBeNull();
   });
 
   it("rejects malformed, empty-piece, and tampered states", () => {

@@ -11,11 +11,23 @@
  *     window; the worker either emails instead (when the flow extracted a lead
  *     email) or defers the run until the resume time via earliest_claim_at.
  *
- * All wall-clock math uses Intl time-zone formatting (no date libraries), and
- * every helper FAILS OPEN on bad config (invalid tz / malformed HH:MM): a
- * corrupt stored definition must degrade to "no quiet hours" rather than crash
- * the worker or strand a lead.
+ * All wall-clock math uses Intl time-zone formatting (no date libraries).
+ * A malformed clock (HH:MM) fails open: there is no window to enforce.
+ * An unresolvable IANA zone fails closed on the contact gates
+ * (smsQuietDecision, timeWindowDecision): defer, do not send. A corrupt
+ * zone must not text or dial someone at an unknown local time. Offer
+ * deadlines still fail open, because a bad zone must not erase the claim
+ * timer on a staff offer.
+ *
+ * A contact whose zone is known but ambiguous (a multi-zone area code, a
+ * split-state address) never resolves to one guessed zone: the multi-zone
+ * decision below allows a send only when every candidate zone is outside
+ * quiet hours, which is the intersection of the candidates' allowed
+ * windows.
  */
+
+/** How long a contact gate waits before it tries an unresolvable zone again. */
+export const UNRESOLVED_ZONE_DEFER_MS = 60 * 60 * 1000;
 
 export type OfferWindowConfig = {
   /** IANA zone the window is defined in, e.g. "America/Phoenix". */
@@ -34,6 +46,14 @@ export type SmsQuietHoursConfig = {
   noSendAfter: string;
   /** Morning local time texting resumes, 24h "HH:MM" (e.g. "08:30"). */
   resumeAt: string;
+  /**
+   * Ambiguous candidate zones for the contact (a multi-zone area code or a
+   * split-state address). Two or more decide together: the send is allowed
+   * only when every candidate zone is outside quiet hours, so a
+   * known-but-ambiguous contact never falls through to the clinic or
+   * business clock. Zero or one candidate behaves like timezone alone.
+   */
+  candidateTimezones?: string[];
 };
 
 export const DEFAULT_OFFER_GRACE_MINUTES = 10;
@@ -115,11 +135,146 @@ export function dailyWindowsOverlap(
 }
 
 /**
+ * The UTC offset of `timeZone` at `ms` (the local wall-clock instant read
+ * as UTC, minus the instant itself), or null when the zone is invalid.
+ * Built on zonedClock + zonedCalendarDate, so no second Intl call and no
+ * date library is needed.
+ */
+function zonedOffsetMs(ms: number, timeZone: string): number | null {
+  const clock = zonedClock(ms, timeZone);
+  const date = zonedCalendarDate(ms, timeZone);
+  /* c8 ignore next -- callers already validated the zone via zonedClock */
+  if (!clock || !date) return null;
+  const [year, month, day] = date.split("-").map(Number);
+  const asUtc = Date.UTC(
+    year,
+    month - 1,
+    day,
+    Math.floor(clock.minutesOfDay / 60),
+    clock.minutesOfDay % 60,
+    clock.seconds
+  );
+  return asUtc - Math.floor(ms / 1000) * 1000;
+}
+
+/**
+ * Every instant on the local calendar date (`year`-`month`-`day`) whose
+ * wall-clock time in `timeZone` is `targetMinutes` since midnight, in
+ * ascending order. Usually one instant; two across a fall-back fold (the
+ * repeated hour); none when that wall-clock time does not occur on that
+ * date (a spring-forward skipped hour). Each candidate is built from a
+ * zone offset in effect around the target and re-checked against the
+ * wall clock, so a DST jump between now and the target cannot shift it.
+ * The offsets are collected by probing either side of the target. The
+ * offset at the target-as-UTC alone only yields the later pass when
+ * the zone's offset is zero or positive, because that instant is already
+ * past the fold. The probes bracket any fold: a transition relevant to
+ * the target lies within 14h before it (the largest positive offset)
+ * and 12h after it (the largest negative offset), so probing 15h before
+ * and 13h after catches both offsets. When the two probes agree there is
+ * no transition nearby, and the single candidate costs no more than the
+ * old single-offset resolution.
+ */
+function resolveTargetsOnLocalDate(
+  year: number,
+  month: number,
+  day: number,
+  targetMinutes: number,
+  timeZone: string
+): number[] {
+  const targetAsUtc = Date.UTC(
+    year,
+    month - 1,
+    day,
+    Math.floor(targetMinutes / 60),
+    targetMinutes % 60
+  );
+  const offsetBefore = zonedOffsetMs(targetAsUtc - 15 * 3_600_000, timeZone);
+  /* c8 ignore next -- callers already validated the zone via zonedClock */
+  if (offsetBefore === null) return [];
+  const offsetAfter = zonedOffsetMs(targetAsUtc + 13 * 3_600_000, timeZone);
+  /* c8 ignore next -- callers already validated the zone via zonedClock */
+  if (offsetAfter === null) return [];
+  if (offsetBefore === offsetAfter) {
+    // No transition near the target: one candidate, as before. The wall
+    // clock always matches here, because no transition means the target
+    // occurs exactly once; the empty case below is only a guard.
+    const candidate = targetAsUtc - offsetBefore;
+    const clock = zonedClock(candidate, timeZone);
+    /* c8 ignore next -- the zone was valid above, so the candidate always reads */
+    if (!clock) return [];
+    /* c8 ignore next -- no transition nearby means the target always occurs */
+    return clock.minutesOfDay === targetMinutes ? [candidate] : [];
+  }
+  // A transition sits near the target: enumerate from each offset.
+  const found = new Set<number>();
+  for (const offset of [offsetBefore, offsetAfter]) {
+    const candidate = targetAsUtc - offset;
+    const offsetAtCandidate = zonedOffsetMs(candidate, timeZone);
+    /* c8 ignore next -- callers already validated the zone via zonedClock */
+    if (offsetAtCandidate === null) return [];
+    const resolved = offsetAtCandidate === offset ? candidate : targetAsUtc - offsetAtCandidate;
+    const clock = zonedClock(resolved, timeZone);
+    /* c8 ignore next -- the zone was valid above, so the candidate always reads */
+    if (!clock) continue;
+    if (clock.minutesOfDay === targetMinutes) found.add(resolved);
+  }
+  return [...found].sort((a, b) => a - b);
+}
+
+/**
+ * The earliest instant on the local calendar date (`year`-`month`-`day`)
+ * whose wall-clock time in `timeZone` is `targetMinutes` since midnight,
+ * or null when that wall-clock time does not occur on that date (a
+ * spring-forward skipped hour).
+ */
+function resolveTargetOnLocalDate(
+  year: number,
+  month: number,
+  day: number,
+  targetMinutes: number,
+  timeZone: string
+): number | null {
+  const occurrences = resolveTargetsOnLocalDate(year, month, day, targetMinutes, timeZone);
+  return occurrences.length > 0 ? occurrences[0] : null;
+}
+
+/**
+ * Resolve the target on the local date `dayOffset` days after
+ * (`year`, `month`, `day`).
+ */
+function resolveTargetOnDayOffset(
+  year: number,
+  month: number,
+  day: number,
+  dayOffset: number,
+  targetMinutes: number,
+  timeZone: string
+): number | null {
+  const at = new Date(Date.UTC(year, month - 1, day) + dayOffset * 86_400_000);
+  return resolveTargetOnLocalDate(
+    at.getUTCFullYear(),
+    at.getUTCMonth() + 1,
+    at.getUTCDate(),
+    targetMinutes,
+    timeZone
+  );
+}
+
+/**
  * The next instant (>= now) whose local wall-clock time in `timeZone` is
- * `targetMinutes` since midnight, with seconds zeroed. Returns null on invalid
- * zone. Minute-delta arithmetic is exact for fixed-offset zones (Phoenix has
- * no DST) and within an hour around a DST jump elsewhere, fine for a
- * quiet-hours boundary, which is a courtesy line, not a contract.
+ * `targetMinutes` since midnight, with seconds zeroed. Returns null on
+ * invalid zone. The wall-clock time is resolved in the target IANA zone
+ * (the Intl offset at the candidate instant, then a re-check that the
+ * candidate's wall clock really is the target), so the result is exact
+ * across a DST jump: a 9 AM resume computed before the spring-forward
+ * lands at 9 AM, not 10 AM, and one computed in the first pass through
+ * the fall-back's repeated hour lands at 9 AM, not 8 AM. A target inside
+ * a skipped hour never occurs that day, so it resolves to the next day's
+ * occurrence; a target inside the repeated hour takes the earliest pass
+ * still ahead (the second pass when the first has already passed, the
+ * first pass when it has not). Already sitting inside the target
+ * minute returns that minute's second-aligned start, as before.
  */
 export function nextTimeOfDayMs(
   nowMs: number,
@@ -128,8 +283,35 @@ export function nextTimeOfDayMs(
 ): number | null {
   const clock = zonedClock(nowMs, timeZone);
   if (!clock) return null;
-  const deltaMin = (targetMinutes - clock.minutesOfDay + 1440) % 1440;
-  return nowMs - clock.seconds * 1000 - (nowMs % 1000) + deltaMin * 60_000;
+  const date = zonedCalendarDate(nowMs, timeZone);
+  /* c8 ignore next -- zonedClock succeeded above, so the same zone can't fail here */
+  if (date === null) return null;
+  const [year, month, day] = date.split("-").map(Number);
+  // Already sitting inside the target minute: "that minute" is the
+  // current occurrence, so return this minute's second-aligned start,
+  // the same rule as the previous minute-delta version. This comes first:
+  // when now is inside the first pass of a repeated hour, the second pass
+  // is still ahead but is NOT the answer.
+  if (clock.minutesOfDay === targetMinutes) {
+    return nowMs - clock.seconds * 1000 - (nowMs % 1000);
+  }
+  // Every occurrence of the target on this local date, earliest first.
+  // The first one at or after now is the next occurrence. Across a
+  // fall-back fold that is the second pass when the first has passed, and
+  // the first pass when it has not. The later pass is not always one hour
+  // after the first (some folds are not 60 minutes), so the occurrences
+  // are enumerated, not computed by adding an hour.
+  const occurrences = resolveTargetsOnLocalDate(year, month, day, targetMinutes, timeZone);
+  for (const occurrence of occurrences) {
+    if (occurrence >= nowMs) return occurrence;
+  }
+  // Tomorrow's occurrence: the target already passed today, or never
+  // occurs today (a spring-forward skipped hour).
+  const tomorrow = resolveTargetOnDayOffset(year, month, day, 1, targetMinutes, timeZone);
+  // Tomorrow's target can itself be skipped (e.g. asking on Mar 7 for
+  // 02:30 when Mar 8 skips it), so resolve on the day after.
+  if (tomorrow === null) return resolveTargetOnDayOffset(year, month, day, 2, targetMinutes, timeZone);
+  return tomorrow;
 }
 
 /**
@@ -157,24 +339,93 @@ export function offerRespondByMs(
   return resume + Math.max(0, grace) * 60_000;
 }
 
-export type SmsQuietDecision = { allowed: true } | { allowed: false; resumeAtMs: number };
+export type SmsQuietDecision =
+  | { allowed: true }
+  | { allowed: false; resumeAtMs: number; resumeTimeZone?: string };
 
 /**
  * May the lead be texted right now? Inside [noSendAfter, resumeAt) the answer
  * is no, with the next resume instant for an earliest_claim_at deferral.
- * Fails open (allowed) on bad config.
+ * A malformed clock fails open (no window). An unresolvable zone fails
+ * closed: defer UNRESOLVED_ZONE_DEFER_MS and try again, rather than send.
+ * With two or more candidate zones the multi-zone decision applies instead.
  */
 export function smsQuietDecision(nowMs: number, cfg: SmsQuietHoursConfig): SmsQuietDecision {
+  const candidates = (cfg.candidateTimezones ?? [])
+    .map((zone) => (typeof zone === "string" ? zone.trim() : ""))
+    .filter((zone) => zone !== "");
+  if (candidates.length >= 2) {
+    return smsQuietDecisionMultiZone(nowMs, {
+      timezones: candidates,
+      noSendAfter: cfg.noSendAfter,
+      resumeAt: cfg.resumeAt
+    });
+  }
   const start = parseHHMM(cfg.noSendAfter);
   const end = parseHHMM(cfg.resumeAt);
   if (start === null || end === null) return { allowed: true };
   const clock = zonedClock(nowMs, cfg.timezone);
-  if (!clock) return { allowed: true };
+  if (!clock) return { allowed: false, resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS };
   if (!inDailyWindow(clock.minutesOfDay, start, end)) return { allowed: true };
   const resumeAtMs = nextTimeOfDayMs(nowMs, cfg.timezone, end);
   /* c8 ignore next -- zonedClock succeeded above, so the same zone can't fail here */
   if (resumeAtMs === null) return { allowed: true };
   return { allowed: false, resumeAtMs };
+}
+
+/**
+ * The multi-zone quiet-hours decision: allowed only when EVERY candidate
+ * zone is outside [noSendAfter, resumeAt). When any candidate is inside,
+ * the resume is the next instant allowed in ALL zones: hop to the latest
+ * resume among the blocking zones, then re-check, so a zone that was open
+ * when the check started cannot have gone quiet by the time the last
+ * blocker resumes. Bounded, like the time-window scan below. A malformed
+ * clock fails open (no window); a zone that cannot be read fails closed
+ * with the one-hour deferral, and an empty candidate list does the same.
+ * resumeTimeZone names the zone whose resume set the deferred instant,
+ * for the email-fallback note that renders it.
+ */
+export function smsQuietDecisionMultiZone(
+  nowMs: number,
+  cfg: { timezones: string[]; noSendAfter: string; resumeAt: string }
+): SmsQuietDecision {
+  const start = parseHHMM(cfg.noSendAfter);
+  const end = parseHHMM(cfg.resumeAt);
+  if (start === null || end === null) return { allowed: true };
+  const zones = [...new Set(cfg.timezones.map((zone) => zone.trim()).filter(Boolean))];
+  if (zones.length === 0) {
+    return { allowed: false, resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS };
+  }
+  for (const zone of zones) {
+    if (zonedClock(nowMs, zone) === null) {
+      return { allowed: false, resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS };
+    }
+  }
+  let atMs = nowMs;
+  let resumeZone: string | undefined;
+  for (let hop = 0; hop < 8; hop++) {
+    let blocked: { zone: string; resumeAtMs: number } | null = null;
+    for (const zone of zones) {
+      const decision = smsQuietDecision(atMs, {
+        timezone: zone,
+        noSendAfter: cfg.noSendAfter,
+        resumeAt: cfg.resumeAt
+      });
+      if (!decision.allowed && (blocked === null || decision.resumeAtMs > blocked.resumeAtMs)) {
+        blocked = { zone, resumeAtMs: decision.resumeAtMs };
+      }
+    }
+    if (blocked === null) {
+      if (hop === 0) return { allowed: true };
+      // resumeZone is always set by a prior blocking hop: reaching a later
+      // hop means an earlier hop found a blocker and recorded its zone.
+      return { allowed: false, resumeAtMs: atMs, resumeTimeZone: resumeZone };
+    }
+    atMs = blocked.resumeAtMs;
+    resumeZone = blocked.zone;
+  }
+  // Same: eight blocking hops ran, so resumeZone was set on the first one.
+  return { allowed: false, resumeAtMs: atMs, resumeTimeZone: resumeZone };
 }
 
 /**
@@ -203,7 +454,21 @@ export type FlowTimeWindowConfig = {
   daysOfWeek?: number[];
 };
 
-export type TimeWindowDecision = { allowed: true } | { allowed: false; resumeAtMs: number };
+export type TimeWindowDecision =
+  | { allowed: true }
+  | {
+      allowed: false;
+      resumeAtMs: number;
+      resumeTimeZone?: string;
+      /**
+       * True when the zone itself could not be read, so the deferral is the
+       * one-hour fail-closed retry rather than a real window close. Callers
+       * that permanently skip outside the window (place_ai_call with
+       * outside: "skip") must defer instead: skip is only for a clock that
+       * is actually outside the window.
+       */
+      unresolvedZone?: boolean;
+    };
 
 /**
  * Flow-level time window: may a communication step execute right now? Allowed
@@ -212,10 +477,10 @@ export type TimeWindowDecision = { allowed: true } | { allowed: false; resumeAtM
  * the next instant the window opens (the next occurrence of `start` on an
  * allowed day, scanning up to a week ahead in 24h hops, exact for
  * fixed-offset zones and within an hour around a DST jump, fine for a
- * business-hours line). Fails OPEN on bad config (invalid tz / malformed
- * HH:MM / zero-length window / no allowed day), matching the other helpers in
- * this module: a corrupt window must degrade to "no window", never strand a
- * run.
+ * business-hours line). A malformed clock, a zero-length window, or an empty
+ * day list fails open (no window). An unresolvable zone fails closed:
+ * defer UNRESOLVED_ZONE_DEFER_MS and try again, rather than send or dial
+ * at an unknown local time.
  */
 export function timeWindowDecision(nowMs: number, cfg: FlowTimeWindowConfig): TimeWindowDecision {
   const start = parseHHMM(cfg.start);
@@ -223,7 +488,13 @@ export function timeWindowDecision(nowMs: number, cfg: FlowTimeWindowConfig): Ti
   if (start === null || end === null || start === end) return { allowed: true };
   const clock = zonedClock(nowMs, cfg.timezone);
   const weekday = zonedWeekday(nowMs, cfg.timezone);
-  if (!clock || weekday === null) return { allowed: true };
+  if (!clock || weekday === null) {
+    return {
+      allowed: false,
+      resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS,
+      unresolvedZone: true
+    };
+  }
   const days =
     cfg.daysOfWeek && cfg.daysOfWeek.length > 0
       ? new Set(cfg.daysOfWeek.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
@@ -248,6 +519,70 @@ export function timeWindowDecision(nowMs: number, cfg: FlowTimeWindowConfig): Ti
   }
   /* c8 ignore next 2 -- unreachable: 8 daily hops always hit one of <=7 allowed weekdays */
   return { allowed: true };
+}
+
+/**
+ * The multi-zone flow-level time window: allowed only when EVERY candidate
+ * zone is inside [start, end) on an allowed day. When any candidate is
+ * outside, the resume is the next instant allowed in ALL zones: hop to the
+ * latest resume among the blocking zones, then re-check, so a zone that
+ * was open when the check started cannot have gone quiet by the time the
+ * last blocker resumes. Bounded, like the quiet-hours scan above. A
+ * malformed clock fails open (no window); a zone that cannot be read fails
+ * closed with the one-hour deferral, and an empty candidate list does the
+ * same. resumeTimeZone names the zone whose resume set the deferred
+ * instant, for the calendar-reminder hold that dates the resume.
+ */
+export function timeWindowDecisionMultiZone(
+  nowMs: number,
+  cfg: { timezones: string[]; start: string; end: string; daysOfWeek?: number[] }
+): TimeWindowDecision {
+  const start = parseHHMM(cfg.start);
+  const end = parseHHMM(cfg.end);
+  if (start === null || end === null || start === end) return { allowed: true };
+  const zones = [...new Set(cfg.timezones.map((zone) => zone.trim()).filter(Boolean))];
+  if (zones.length === 0) {
+    return {
+      allowed: false,
+      resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS,
+      unresolvedZone: true
+    };
+  }
+  for (const zone of zones) {
+    if (zonedClock(nowMs, zone) === null || zonedWeekday(nowMs, zone) === null) {
+      return {
+        allowed: false,
+        resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS,
+        unresolvedZone: true
+      };
+    }
+  }
+  let atMs = nowMs;
+  let resumeZone: string | undefined;
+  for (let hop = 0; hop < 8; hop++) {
+    let blocked: { zone: string; resumeAtMs: number } | null = null;
+    for (const zone of zones) {
+      const decision = timeWindowDecision(atMs, {
+        timezone: zone,
+        start: cfg.start,
+        end: cfg.end,
+        daysOfWeek: cfg.daysOfWeek
+      });
+      if (!decision.allowed && (blocked === null || decision.resumeAtMs > blocked.resumeAtMs)) {
+        blocked = { zone, resumeAtMs: decision.resumeAtMs };
+      }
+    }
+    if (blocked === null) {
+      if (hop === 0) return { allowed: true };
+      // resumeZone is always set by a prior blocking hop: reaching a later
+      // hop means an earlier hop found a blocker and recorded its zone.
+      return { allowed: false, resumeAtMs: atMs, resumeTimeZone: resumeZone };
+    }
+    atMs = blocked.resumeAtMs;
+    resumeZone = blocked.zone;
+  }
+  // Same: eight blocking hops ran, so resumeZone was set on the first one.
+  return { allowed: false, resumeAtMs: atMs, resumeTimeZone: resumeZone };
 }
 
 /**
@@ -540,7 +875,10 @@ export type CalendarReminderHold =
  * now if the event has not started. A body that says "today" is skipped
  * when the send would land on a different local day than the event.
  * A follow-up whose event has already started keeps its ordinary hold,
- * except that same "today" day rule.
+ * except that same "today" day rule. A missing or unreadable zone cannot
+ * prove the day (sameLocalDay is false for it), so the day rule never
+ * skips there: the reminder is deferred, not dropped, mirroring
+ * calendarReminderSendDecision.
  */
 export function calendarReminderHoldDecision(input: {
   nowMs: number;
@@ -552,19 +890,22 @@ export function calendarReminderHoldDecision(input: {
   const start = input.eventStartMs;
   if (start === null || !Number.isFinite(start)) return { action: "hold" };
   const saysToday = todayUpcoming(input.body);
+  const zone = input.timeZone.trim();
+  const dayKnown = zone !== "" && zonedCalendarDate(input.nowMs, zone) !== null;
+  const wrongDay = (ms: number) => saysToday && dayKnown && !sameLocalDay(ms, start, zone);
   if (input.nowMs >= start) {
-    if (saysToday && !sameLocalDay(input.heldSendMs, start, input.timeZone)) {
+    if (wrongDay(input.heldSendMs)) {
       return { action: "skip", reason: "today_on_another_day" };
     }
     return { action: "hold" };
   }
   if (input.heldSendMs >= start) {
-    if (saysToday && !sameLocalDay(input.nowMs, start, input.timeZone)) {
+    if (wrongDay(input.nowMs)) {
       return { action: "skip", reason: "today_on_another_day" };
     }
     return { action: "send_now" };
   }
-  if (saysToday && !sameLocalDay(input.heldSendMs, start, input.timeZone)) {
+  if (wrongDay(input.heldSendMs)) {
     return { action: "skip", reason: "today_on_another_day" };
   }
   return { action: "hold" };

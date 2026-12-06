@@ -23,12 +23,12 @@ import {
  * prices) that must NOT match.
  */
 const CORPUS = [
-  "please call us back at 480-400-0588. Thanks!",
-  "Give us a call back at 602-695-1142.",
-  "+16026951142",
-  "reach me at 4804000588 anytime",
-  "that's +1 (602) 695 1142, got it",
-  "(480) 400-0588 or 480.256.2580",
+  "please call us back at 480-555-0114. Thanks!",
+  "Give us a call back at 602-555-0122.",
+  "+16025550122",
+  "reach me at 4805550114 anytime",
+  "that's +1 (602) 555 0122, got it",
+  "(480) 555-0114 or 480.555.0111",
   "the home at 859 W Desert Seasons Dr, San Tan Valley, AZ 85143 listed at $385,000",
   "press one to be connected",
   "my number is 480 577 0534 and my zip is 85213",
@@ -39,17 +39,17 @@ const CORPUS = [
 ];
 
 const FORM_INPUTS: unknown[] = [
-  "+16026951142",
-  "16026951142",
-  "6026951142",
-  "(480) 400-0588",
+  "+16025550122",
+  "16025550122",
+  "6025550122",
+  "(480) 555-0114",
   "480.577.0534",
   "12345",
   "not a number",
   "",
   null,
   undefined,
-  4804000588
+  4805550114
 ];
 
 describe("spoken-number extraction lockstep (bridge vs sweep)", () => {

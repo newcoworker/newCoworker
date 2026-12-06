@@ -34,17 +34,17 @@ describe("withBlockingToolBehavior", () => {
 
     const many = buildVoiceToolDeclarations({
       mailFromAddresses: [
-        "brett@t3body.com",
-        "bafitnessmarketing@gmail.com",
-        "brett.douglas.fitness@gmail.com",
-        "brett@t3body.com"
+        "redacted05@example.com",
+        "redacted03@example.com",
+        "redacted04@example.com",
+        "redacted05@example.com"
       ]
     }).find((d) => d.name === "send_follow_up_email")!;
-    expect(many.description).toContain("brett@t3body.com");
-    expect(many.description).toContain("bafitnessmarketing@gmail.com");
-    expect(many.description).toContain("brett.douglas.fitness@gmail.com");
+    expect(many.description).toContain("redacted05@example.com");
+    expect(many.description).toContain("redacted03@example.com");
+    expect(many.description).toContain("redacted04@example.com");
     expect(many.description).toContain("Never say that only one mailbox is connected");
-    expect(many.description.match(/brett@t3body.com/g)).toHaveLength(1);
+    expect(many.description.match(/redacted05@example.com/g)).toHaveLength(1);
   });
 
   it("stamps inline bridge tools on the way out to Gemini Live", () => {

@@ -198,7 +198,7 @@ describe("contactsCsvTemplate", () => {
       "tags"
     ]);
     expect(parsed.rows).toHaveLength(2);
-    expect(parsed.rows[0].phone).toBe("+16025551234");
+    expect(parsed.rows[0].phone).toBe("+16025550121");
     // The email-only example: a blank phone with an address is a valid row,
     // and showing it is how an owner finds out.
     expect(parsed.rows[1].phone).toBe("");
@@ -224,7 +224,7 @@ describe("importContactsCsv", () => {
   });
 
   it("rejects files over the row cap", async () => {
-    const lines = ["phone", ...Array.from({ length: MAX_IMPORT_ROWS + 1 }, () => "+16025551234")];
+    const lines = ["phone", ...Array.from({ length: MAX_IMPORT_ROWS + 1 }, () => "+16025550121")];
     const { db } = makeDb([]);
     const summary = await importContactsCsv(BIZ, lines.join("\n"), db);
     expect(summary.errors[0].message).toMatch(/Too many rows \(2001\)/);
@@ -239,7 +239,7 @@ describe("importContactsCsv", () => {
     ]);
     const summary = await importContactsCsv(
       BIZ,
-      "phone,name,type,email,sms_reply_mode,pinned_notes\n(602) 555-1234,Jane,customer,jane@example.com,suppress,VIP",
+      "phone,name,type,email,sms_reply_mode,pinned_notes\n(602) 555-0121,Jane,customer,jane@example.com,suppress,VIP",
       db
     );
     expect(summary).toMatchObject({ totalRows: 1, created: 1, updated: 0, skipped: 0 });
@@ -250,15 +250,15 @@ describe("importContactsCsv", () => {
       BIZ,
       expect.objectContaining({
         kind: "contact_created",
-        contact: { e164: "+16025551234", name: "Jane", email: "jane@example.com" },
-        dedupeKey: expect.stringMatching(/^ce:created:\+16025551234:\d+$/)
+        contact: { e164: "+16025550121", name: "Jane", email: "jane@example.com" },
+        dedupeKey: expect.stringMatching(/^ce:created:\+16025550121:\d+$/)
       })
     );
     expect(summary.errors).toEqual([]);
     const insert = log[2].calls.find((c) => c.name === "insert");
     expect(insert?.args[0]).toMatchObject({
       business_id: BIZ,
-      customer_e164: "+16025551234",
+      customer_e164: "+16025550121",
       display_name: "Jane",
       name_source: "manual",
       email: "jane@example.com",
@@ -273,20 +273,44 @@ describe("importContactsCsv", () => {
     error: null
   };
 
-  it("folds a new number into the single existing customer sharing its email", async () => {
+  // Short-code-keyed match: the fold_merge case that still exists (a
+  // phone-keyed match with a different real phone is a phone_mismatch now,
+  // so the fold error paths below need a target with no real phone).
+  const ONE_SHORT_CODE_MATCH = {
+    data: [{ id: "match-1", customer_e164: "73339", type: "customer" }],
+    error: null
+  };
+
+  it("flags a new number sharing an email with a phone-keyed customer instead of folding it in", async () => {
     const { db, log, rpcCalls } = makeDb([
       { data: null, error: null }, // phone lookup: nothing
-      ONE_MATCH, // email scan: exactly one customer match
-      { data: null, error: null }, // bare temp-row insert ok
+      ONE_MATCH, // email scan: exactly one customer match (phone-keyed)
       { data: null, error: null }, // survivor patch ok
-      { data: null, error: null } // merge rpc ok
+      { data: null, error: null } // mismatch record ok
     ]);
     const summary = await importContactsCsv(
       BIZ,
-      "phone,name,email\n+16025551234,Jane Doe,jo_hn@example.com",
+      "phone,name,email\n+16025550121,Jane Doe,jo_hn@example.com",
       db
     );
-    expect(summary).toMatchObject({ created: 0, updated: 1, skipped: 0 });
+    // Same email, different real phone: a mismatch, not a silent fold. The
+    // row lands on the existing contact (updated) and is flagged; no second
+    // contact is created and the number is not folded in as an alias.
+    expect(summary).toMatchObject({
+      created: 0,
+      updated: 1,
+      merged: 0,
+      mismatched: 1,
+      mismatches: [
+        {
+          row: 2,
+          email: "jo_hn@example.com",
+          establishedPhone: "+16025559999",
+          importedPhone: "+16025550121"
+        }
+      ],
+      skipped: 0
+    });
     expect(summary.errors).toEqual([]);
     // The email match is a LITERAL (ILIKE metacharacters escaped) capped at 2.
     expect(log[1].calls.find((c) => c.name === "ilike")?.args).toEqual([
@@ -294,33 +318,200 @@ describe("importContactsCsv", () => {
       "jo\\_hn@example.com"
     ]);
     expect(log[1].calls.find((c) => c.name === "limit")?.args).toEqual([2]);
-    // Race-free fold: the number lands as a BARE row (PK arbitrates
-    // concurrent auto-creates; no CSV content for the merge to double-apply).
-    expect(log[2].calls.find((c) => c.name === "insert")?.args[0]).toEqual({
-      business_id: BIZ,
-      customer_e164: "+16025551234"
-    });
-    // CSV cells land on the SURVIVOR before the merge…
-    const patchUpdate = log[3].calls.find((c) => c.name === "update");
+    // No bare temp-row insert: nothing is created for the imported number.
+    expect(log.some((t) => t.calls.some((c) => c.name === "insert"))).toBe(false);
+    // CSV cells land on the SURVIVOR (same person, same email)…
+    const patchUpdate = log[2].calls.find((c) => c.name === "update");
     expect(patchUpdate?.args[0]).toMatchObject({
       display_name: "Jane Doe",
       name_source: "manual",
       email: "jo_hn@example.com"
     });
-    expect(log[3].calls.find((c) => c.name === "eq")?.args).toEqual(["id", "match-1"]);
-    // …then the merge RPC records the alias and deletes the temp row.
+    expect(log[2].calls.find((c) => c.name === "eq")?.args).toEqual(["id", "match-1"]);
+    // …the imported number is recorded for review through the atomic
+    // append RPC (never a direct update), and no merge runs.
     expect(rpcCalls).toEqual([
       {
-        fn: "merge_customer_memories",
+        fn: "append_imported_phone_mismatch",
         args: {
           p_business_id: BIZ,
-          p_from_e164: "+16025551234",
-          p_into_e164: "+16025559999"
+          p_contact_id: "match-1",
+          p_phone: "+16025550121"
         }
       }
     ]);
-    // The number was absorbed, not created: no contact_created event.
+    // No contact_created event (nothing was created) and no event is ever
+    // addressed to the imported number.
     expect(fireContactEvent).not.toHaveBeenCalled();
+  });
+
+  it("merges a phone onto an email-keyed placeholder and counts it as merged", async () => {
+    const { db } = makeDb([
+      { data: null, error: null },
+      {
+        data: [{ id: "email-1", customer_e164: "email:arcely@example.com", type: "customer" }],
+        error: null
+      },
+      {
+        data: {
+          id: "email-1",
+          customer_e164: "+17205550118",
+          email: "arcely@example.com",
+          tags: []
+        },
+        error: null
+      },
+      { error: null }
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,name,email\n+17205550118,Arcely,arcely@example.com",
+      db
+    );
+    expect(summary).toMatchObject({
+      created: 0,
+      updated: 1,
+      merged: 1,
+      mismatched: 0,
+      skipped: 0,
+      errors: []
+    });
+  });
+
+  it("creates a new contact when the email matches nobody", async () => {
+    const { db, log } = makeDb([
+      { data: null, error: null }, // lookup: no existing
+      { data: [], error: null }, // email fold scan: nobody has this email
+      { data: null, error: null } // insert ok
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,name,email\n+16025550121,Jane,jane@example.com",
+      db
+    );
+    expect(summary).toMatchObject({
+      totalRows: 1,
+      created: 1,
+      updated: 0,
+      merged: 0,
+      mismatched: 0,
+      skipped: 0,
+      errors: []
+    });
+    expect(log[2].calls.find((c) => c.name === "insert")?.args[0]).toMatchObject({
+      business_id: BIZ,
+      customer_e164: "+16025550121",
+      email: "jane@example.com"
+    });
+  });
+
+  it("reports a row that changes the email on an existing contact (same phone)", async () => {
+    const { db } = makeDb([
+      {
+        data: { id: "c1", customer_e164: "+16025550121", email: "old@example.com", tags: [] },
+        error: null
+      }, // keyed lookup: the phone already exists
+      { data: null, error: null } // update ok
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,name,email\n+16025550121,Jane,new@example.com",
+      db
+    );
+    // Same phone, different email: current behavior (the row's email wins)
+    // is kept, and the change is reported.
+    expect(summary).toMatchObject({
+      totalRows: 1,
+      created: 0,
+      updated: 1,
+      merged: 0,
+      mismatched: 0,
+      emailChanged: 1,
+      emailChanges: [{ row: 2, from: "old@example.com", to: "new@example.com" }],
+      skipped: 0,
+      errors: []
+    });
+  });
+
+  it("re-importing the same row updates instead of creating a duplicate", async () => {
+    const { db, log } = makeDb([
+      // First import: create.
+      { data: null, error: null }, // lookup misses
+      { data: [], error: null }, // email scan: nobody
+      { data: [{ id: "new-1" }], error: null }, // insert
+      // Second import: the phone now exists, so it updates.
+      {
+        data: { id: "new-1", customer_e164: "+16025550121", tags: [] },
+        error: null
+      }, // lookup finds it
+      { error: null } // update
+    ]);
+    const first = await importContactsCsv(
+      BIZ,
+      "phone,name,email\n+16025550121,Jane,jane@example.com",
+      db
+    );
+    expect(first).toMatchObject({ created: 1, updated: 0, merged: 0, mismatched: 0 });
+    const second = await importContactsCsv(
+      BIZ,
+      "phone,name,email\n+16025550121,Jane,jane@example.com",
+      db
+    );
+    expect(second).toMatchObject({
+      created: 0,
+      updated: 1,
+      merged: 0,
+      mismatched: 0,
+      skipped: 0,
+      errors: []
+    });
+    // No second insert ran.
+    expect(log.filter((t) => t.calls.some((c) => c.name === "insert"))).toHaveLength(1);
+  });
+
+  it("enrolls a mismatched row's tags on the established number, never the imported one", async () => {
+    const { db } = makeDb([
+      { data: null, error: null }, // lookup misses
+      {
+        data: [
+          {
+            id: "match-1",
+            customer_e164: "+15550009999",
+            type: "customer",
+            tags: ["VIP"],
+            imported_phone_mismatches: []
+          }
+        ],
+        error: null
+      }, // email match
+      { error: null }, // patch survivor
+      { data: ["+16025550121"], error: null }, // mismatch record via append RPC
+      { error: null } // tag merge update
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,name,email,tags\n+16025550121,Jane,jane@example.com,Member",
+      db
+    );
+    expect(summary).toMatchObject({ created: 0, updated: 1, mismatched: 1 });
+    // The tag lands on the established contact and the tag_changed event is
+    // addressed to the established number: no flow ever enrolls (or texts)
+    // the imported number.
+    expect(fireContactEvent).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({
+        kind: "tag_changed",
+        contact: expect.objectContaining({ e164: "+15550009999" }),
+        tag: "Member",
+        change: "added"
+      })
+    );
+    expect(fireContactEvent).not.toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({
+        contact: expect.objectContaining({ e164: "+16025550121" })
+      })
+    );
   });
 
   it("promotes a phone onto an email-keyed contact instead of storing it as an alias", async () => {
@@ -389,19 +580,19 @@ describe("importContactsCsv", () => {
       { data: null, error: null }, // fold scan: null page
       { data: null, error: null } // insert
     ]);
-    const summary = await importContactsCsv(BIZ, "phone,email\n+16025551234,a@b.co", db);
+    const summary = await importContactsCsv(BIZ, "phone,email\n+16025550121,a@b.co", db);
     expect(summary).toMatchObject({ created: 1, updated: 0 });
   });
 
   it("falls back to the raced-update path when the fold's insert hits a unique violation", async () => {
     const { db, log, rpcCalls } = makeDb([
       { data: null, error: null }, // phone lookup: nothing yet
-      ONE_MATCH, // email scan
+      ONE_SHORT_CODE_MATCH, // email scan
       { data: null, error: { code: "23505", message: "duplicate key" } }, // insert races
       { data: { id: "raced-row" }, error: null }, // re-lookup finds the winner
       { data: null, error: null } // update applies the row's fields
     ]);
-    const summary = await importContactsCsv(BIZ, "phone,email\n+16025551234,a@b.co", db);
+    const summary = await importContactsCsv(BIZ, "phone,email\n+16025550121,a@b.co", db);
     expect(summary).toMatchObject({ created: 0, updated: 1, skipped: 0 });
     // No merge once the number turned out to already have a primary row.
     expect(rpcCalls).toEqual([]);
@@ -411,13 +602,13 @@ describe("importContactsCsv", () => {
   it("keeps the row as a standalone create when the merge RPC fails mid-fold", async () => {
     const { db, log } = makeDb([
       { data: null, error: null },
-      ONE_MATCH,
+      ONE_SHORT_CODE_MATCH,
       { data: null, error: null }, // bare insert ok
       { data: null, error: null }, // survivor patch ok
       { data: null, error: { message: "target vanished" } }, // merge fails
       { data: null, error: null } // temp-row promotion ok
     ]);
-    const summary = await importContactsCsv(BIZ, "phone,email\n+16025551234,a@b.co", db);
+    const summary = await importContactsCsv(BIZ, "phone,email\n+16025550121,a@b.co", db);
     expect(summary).toMatchObject({ created: 1, updated: 0, skipped: 0 });
     expect(summary.errors).toEqual([]);
     // The bare temp row is promoted to a full contact with the CSV fields.
@@ -431,13 +622,13 @@ describe("importContactsCsv", () => {
   it("surfaces a promotion error after a failed merge", async () => {
     const { db } = makeDb([
       { data: null, error: null },
-      ONE_MATCH,
+      ONE_SHORT_CODE_MATCH,
       { data: null, error: null }, // bare insert ok
       { data: null, error: null }, // survivor patch ok
       { data: null, error: { message: "target vanished" } }, // merge fails
       { data: null, error: { message: "promote down" } } // promotion fails
     ]);
-    const summary = await importContactsCsv(BIZ, "phone,email\n+16025551234,a@b.co", db);
+    const summary = await importContactsCsv(BIZ, "phone,email\n+16025550121,a@b.co", db);
     expect(summary).toMatchObject({ created: 0, updated: 0, skipped: 1 });
     expect(summary.errors).toEqual([{ row: 2, message: "promote down" }]);
   });
@@ -445,10 +636,10 @@ describe("importContactsCsv", () => {
   it("surfaces a hard insert error inside the fold", async () => {
     const { db } = makeDb([
       { data: null, error: null },
-      ONE_MATCH,
+      ONE_SHORT_CODE_MATCH,
       { data: null, error: { code: "999", message: "insert down" } }
     ]);
-    const summary = await importContactsCsv(BIZ, "phone,email\n+16025551234,a@b.co", db);
+    const summary = await importContactsCsv(BIZ, "phone,email\n+16025550121,a@b.co", db);
     expect(summary).toMatchObject({ created: 0, updated: 0, skipped: 1 });
     expect(summary.errors).toEqual([{ row: 2, message: "insert down" }]);
   });
@@ -465,7 +656,7 @@ describe("importContactsCsv", () => {
       },
       { data: null, error: null } // insert
     ]);
-    const summary = await importContactsCsv(BIZ, "phone,email\n+16025551234,a@b.co", db);
+    const summary = await importContactsCsv(BIZ, "phone,email\n+16025550121,a@b.co", db);
     expect(summary).toMatchObject({ created: 1, updated: 0 });
     expect(log[2].calls.some((c) => c.name === "insert")).toBe(true);
   });
@@ -479,7 +670,7 @@ describe("importContactsCsv", () => {
       },
       { data: null, error: null }
     ]);
-    const summary = await importContactsCsv(BIZ, "phone,email\n+16025551234,a@b.co", db);
+    const summary = await importContactsCsv(BIZ, "phone,email\n+16025550121,a@b.co", db);
     expect(summary).toMatchObject({ created: 1, updated: 0 });
   });
 
@@ -490,7 +681,7 @@ describe("importContactsCsv", () => {
     ]);
     const summary = await importContactsCsv(
       BIZ,
-      "phone,type,email\n+16025551234,tester,a@b.co",
+      "phone,type,email\n+16025550121,tester,a@b.co",
       db
     );
     expect(summary).toMatchObject({ created: 1, updated: 0 });
@@ -504,7 +695,7 @@ describe("importContactsCsv", () => {
       { data: null, error: null }, // row 1 lookup
       { data: null, error: { message: "scan down" } }, // row 1 fold scan fails
       { data: null, error: null }, // row 2 lookup
-      ONE_MATCH,
+      ONE_SHORT_CODE_MATCH,
       { data: null, error: null }, // row 2 bare temp insert ok
       { data: null, error: { message: "patch down" } }, // row 2 survivor patch fails (pre-merge)
       { data: null, error: null } // row 2 temp-row undo delete ok
@@ -532,12 +723,12 @@ describe("importContactsCsv", () => {
   it("reports both failures when the temp-row undo also fails", async () => {
     const { db } = makeDb([
       { data: null, error: null },
-      ONE_MATCH,
+      ONE_SHORT_CODE_MATCH,
       { data: null, error: null }, // bare insert ok
       { data: null, error: { message: "patch down" } }, // patch fails
       { data: null, error: { message: "undo down" } } // undo fails too
     ]);
-    const summary = await importContactsCsv(BIZ, "phone,email\n+16025551234,a@b.co", db);
+    const summary = await importContactsCsv(BIZ, "phone,email\n+16025550121,a@b.co", db);
     expect(summary.errors).toEqual([
       { row: 2, message: "patch down (temp row cleanup also failed: undo down)" }
     ]);
@@ -548,12 +739,12 @@ describe("importContactsCsv", () => {
       { data: null, error: null },
       { data: null, error: null }
     ]);
-    const summary = await importContactsCsv(BIZ, "phone\n+16025551234", db);
+    const summary = await importContactsCsv(BIZ, "phone\n+16025550121", db);
     expect(summary.created).toBe(1);
     const insert = log[1].calls.find((c) => c.name === "insert");
     expect(insert?.args[0]).toEqual({
       business_id: BIZ,
-      customer_e164: "+16025551234",
+      customer_e164: "+16025550121",
       display_name: null,
       email: null,
       pinned_md: null
@@ -567,13 +758,13 @@ describe("importContactsCsv", () => {
     ]);
     const summary = await importContactsCsv(
       BIZ,
-      "phone,name,email\n+16025551234,Jane Doe,jane@example.com",
+      "phone,name,email\n+16025550121,Jane Doe,jane@example.com",
       db
     );
     expect(summary).toMatchObject({ created: 0, updated: 1, skipped: 0 });
     // Lookup matched primary OR alias.
     expect(log[0].calls.find((c) => c.name === "or")?.args[0]).toBe(
-      "customer_e164.eq.+16025551234,alias_e164s.cs.{+16025551234}"
+      "customer_e164.eq.+16025550121,alias_e164s.cs.{+16025550121}"
     );
     const update = log[1].calls.find((c) => c.name === "update");
     expect(update?.args[0]).toMatchObject({
@@ -593,7 +784,7 @@ describe("importContactsCsv", () => {
     ]);
     const summary = await importContactsCsv(
       BIZ,
-      "phone,name,type,email,sms_reply_mode,pinned_notes\n+16025551234,,,,,",
+      "phone,name,type,email,sms_reply_mode,pinned_notes\n+16025550121,,,,,",
       db
     );
     expect(summary.updated).toBe(1);
@@ -608,7 +799,7 @@ describe("importContactsCsv", () => {
     ]);
     await importContactsCsv(
       BIZ,
-      "phone,type,sms_reply_mode,pinned_notes\n+16025551234,tester,forward_owner,Note here",
+      "phone,type,sms_reply_mode,pinned_notes\n+16025550121,tester,forward_owner,Note here",
       db
     );
     const patch = log[1].calls.find((c) => c.name === "update")?.args[0] as Record<string, unknown>;
@@ -626,9 +817,9 @@ describe("importContactsCsv", () => {
       [
         "phone,name,type,email,sms_reply_mode",
         "not-a-phone,Jane,,,",
-        "+16025551234,Jane,,bad-email,",
-        "+16025551234,Jane,alien,,",
-        "+16025551234,Jane,,,shout"
+        "+16025550121,Jane,,bad-email,",
+        "+16025550121,Jane,alien,,",
+        "+16025550121,Jane,,,shout"
       ].join("\n"),
       db
     );
@@ -651,17 +842,17 @@ describe("importContactsCsv", () => {
     ]);
     const summary = await importContactsCsv(
       BIZ,
-      "phone,name,email\n,Valerie Marino,valm0417@gmail.com",
+      "phone,name,email\n,Valerie Marino,redacted20@example.com",
       db
     );
     expect(summary).toMatchObject({ totalRows: 1, created: 1, skipped: 0 });
     expect(summary.errors).toEqual([]);
     const insert = log[2].calls.find((c) => c.name === "insert");
     expect(insert?.args[0]).toMatchObject({
-      customer_e164: "email:valm0417@gmail.com",
+      customer_e164: "email:redacted20@example.com",
       display_name: "Valerie Marino",
       // Both, always: the DB constraint contacts_email_key_matches_email.
-      email: "valm0417@gmail.com"
+      email: "redacted20@example.com"
     });
   });
 
@@ -688,12 +879,12 @@ describe("importContactsCsv", () => {
       { data: { id: "row-9" }, error: null }, // key lookup hits
       { data: null, error: null } // update ok
     ]);
-    const summary = await importContactsCsv(BIZ, "phone,name,email\n,Val,val@example.com", db);
+    const summary = await importContactsCsv(BIZ, "phone,name,email\n,Val,redacted19@example.com", db);
     expect(summary).toMatchObject({ updated: 1 });
     expect(log[0].calls.some((c) => c.name === "or")).toBe(false);
     expect(log[0].calls.filter((c) => c.name === "eq").map((c) => c.args)).toContainEqual([
       "customer_e164",
-      "email:val@example.com"
+      "email:redacted19@example.com"
     ]);
   });
 
@@ -706,13 +897,13 @@ describe("importContactsCsv", () => {
     ]);
     const summary = await importContactsCsv(
       BIZ,
-      "phone,name,email\nemail:val@example.com,Val,val@example.com",
+      "phone,name,email\nemail:redacted19@example.com,Val,redacted19@example.com",
       db
     );
     expect(summary).toMatchObject({ totalRows: 1, updated: 1, skipped: 0 });
     expect(log[0].calls.filter((c) => c.name === "eq").map((c) => c.args)).toContainEqual([
       "customer_e164",
-      "email:val@example.com"
+      "email:redacted19@example.com"
     ]);
   });
 
@@ -726,7 +917,7 @@ describe("importContactsCsv", () => {
     ]);
     const summary = await importContactsCsv(
       BIZ,
-      "phone,name,email\n,Val,val@example.com",
+      "phone,name,email\n,Val,redacted19@example.com",
       db
     );
     expect(summary).toMatchObject({ totalRows: 1, created: 0, updated: 1, skipped: 0 });
@@ -746,7 +937,7 @@ describe("importContactsCsv", () => {
       ONE_MATCH,
       { data: null, error: { message: "patch blew up" } }
     ]);
-    const summary = await importContactsCsv(BIZ, "phone,name,email\n,Val,val@example.com", db);
+    const summary = await importContactsCsv(BIZ, "phone,name,email\n,Val,redacted19@example.com", db);
     expect(summary).toMatchObject({ created: 0, updated: 0, skipped: 1 });
     expect(summary.errors[0].message).toMatch(/patch blew up/);
   });
@@ -765,7 +956,7 @@ describe("importContactsCsv", () => {
       { data: { id: "raced-row" }, error: null }, // re-lookup finds the winner
       { data: null, error: null } // update applies the row's fields
     ]);
-    const summary = await importContactsCsv(BIZ, "phone,name\n+16025551234,Jane", db);
+    const summary = await importContactsCsv(BIZ, "phone,name\n+16025550121,Jane", db);
     expect(summary).toMatchObject({ created: 0, updated: 1, skipped: 0 });
     expect(summary.errors).toEqual([]);
     const update = log[3].calls.find((c) => c.name === "update");
@@ -778,9 +969,9 @@ describe("importContactsCsv", () => {
       { data: null, error: { code: "23505", message: "duplicate key" } }, // insert races
       { data: null, error: null } // re-lookup: gone again (concurrent delete/merge)
     ]);
-    const summary = await importContactsCsv(BIZ, "phone\n+16025551234", db);
+    const summary = await importContactsCsv(BIZ, "phone\n+16025550121", db);
     expect(summary).toMatchObject({ created: 0, updated: 0, skipped: 1 });
-    expect(summary.errors[0].message).toMatch(/concurrent change kept \+16025551234/);
+    expect(summary.errors[0].message).toMatch(/concurrent change kept \+16025550121/);
   });
 
   it("reports lookup, update, and insert errors per row and keeps going", async () => {
@@ -810,7 +1001,7 @@ describe("importContactsCsv", () => {
         throw "string failure";
       }
     ]);
-    const summary = await importContactsCsv(BIZ, "phone\n+16025551234", db);
+    const summary = await importContactsCsv(BIZ, "phone\n+16025550121", db);
     expect(summary.errors).toEqual([{ row: 2, message: "Unexpected error" }]);
   });
 
@@ -822,7 +1013,7 @@ describe("importContactsCsv", () => {
     ]);
     const summary = await importContactsCsv(
       BIZ,
-      "phone,name,email,tags\n+16025551234,Jane,jane@example.com,\"Member, VIP\"",
+      "phone,name,email,tags\n+16025550121,Jane,jane@example.com,\"Member, VIP\"",
       db
     );
     expect(summary).toMatchObject({ created: 1, updated: 0, skipped: 0 });
@@ -843,7 +1034,7 @@ describe("importContactsCsv", () => {
       { data: null, error: null },
       { data: null, error: null }
     ]);
-    const summary = await importContactsCsv(BIZ, "phone,tags\n+16025551234,Member", db);
+    const summary = await importContactsCsv(BIZ, "phone,tags\n+16025550121,Member", db);
     expect(summary).toMatchObject({ created: 0, updated: 1, skipped: 0 });
     const tagUpdate = log[2].calls.find((c) => c.name === "update");
     expect(tagUpdate?.args[0]).toMatchObject({ tags: ["VIP", "Member"] });
@@ -853,7 +1044,7 @@ describe("importContactsCsv", () => {
         kind: "tag_changed",
         tag: "Member",
         change: "added",
-        contact: { e164: "+16025551234", tags: ["VIP", "Member"] }
+        contact: { e164: "+16025550121", tags: ["VIP", "Member"] }
       })
     );
   });
@@ -863,7 +1054,7 @@ describe("importContactsCsv", () => {
       { data: { id: "c1", tags: ["member"] }, error: null },
       { data: null, error: null }
     ]);
-    const summary = await importContactsCsv(BIZ, "phone,tags\n+16025551234,Member", db);
+    const summary = await importContactsCsv(BIZ, "phone,tags\n+16025550121,Member", db);
     expect(summary).toMatchObject({ updated: 1, skipped: 0 });
     expect(log).toHaveLength(2);
     expect(fireContactEvent).not.toHaveBeenCalled();
@@ -874,7 +1065,7 @@ describe("importContactsCsv", () => {
       { data: { id: "c1", tags: ["VIP"] }, error: null },
       { data: null, error: null }
     ]);
-    const summary = await importContactsCsv(BIZ, "phone,name,tags\n+16025551234,Jane,", db);
+    const summary = await importContactsCsv(BIZ, "phone,name,tags\n+16025550121,Jane,", db);
     expect(summary).toMatchObject({ updated: 1, skipped: 0 });
     expect(log).toHaveLength(2);
     const update = log[1].calls.find((c) => c.name === "update");
@@ -887,7 +1078,7 @@ describe("importContactsCsv", () => {
       { data: null, error: null },
       { data: null, error: { message: "tag write failed" } }
     ]);
-    const summary = await importContactsCsv(BIZ, "phone,tags\n+16025551234,Member", db);
+    const summary = await importContactsCsv(BIZ, "phone,tags\n+16025550121,Member", db);
     expect(summary).toMatchObject({ updated: 0, skipped: 1 });
     expect(summary.errors[0].message).toMatch(/tag write failed/);
   });
@@ -918,7 +1109,7 @@ describe("importContactsCsv", () => {
       { data: null, error: null }
     ]);
     defaultClientSpy.mockReturnValue(db);
-    const summary = await importContactsCsv(BIZ, "phone\n+16025551234");
+    const summary = await importContactsCsv(BIZ, "phone\n+16025550121");
     expect(summary.created).toBe(1);
     expect(defaultClientSpy).toHaveBeenCalledTimes(1);
   });

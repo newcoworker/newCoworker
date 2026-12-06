@@ -6,14 +6,14 @@ import { setStarAlerts } from "../scripts/oneshot/set-homelight-star-alerts";
 function homelightFlow(): Record<string, unknown> {
   return {
     version: 1,
-    trigger: { channel: "voice", fromE164: "+14159851909" },
+    trigger: { channel: "voice", fromE164: "+14155550107" },
     steps: [
       { id: "ring1", type: "ring_handoff", toE164: "+16025245719", ringSeconds: 20 },
-      { id: "ring2", type: "ring_handoff", toE164: "+16026951142", ringSeconds: 20 },
+      { id: "ring2", type: "ring_handoff", toE164: "+16025550122", ringSeconds: 20 },
       {
         id: "ai3",
         type: "voice_ai_intake",
-        notifyE164: "+16026951142",
+        notifyE164: "+16025550122",
         persona: "Hi, this is the office.",
         captureFields: ["name", "phone", "address", "timeframe", "notes"]
       }

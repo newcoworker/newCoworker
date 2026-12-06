@@ -138,6 +138,23 @@ export function nurtureStopTags(cadence: LeadFollowUpCadence): string[] {
     : [...NURTURE_DEFAULT_STOP_TAGS];
 }
 
+/**
+ * The configured stop tag a contact carries, if any, in configured
+ * spelling. Null when no stop tag matches: the conversion came from a
+ * booking, a claim, or an owner change instead. The portal write-back
+ * names this tag in its note rather than calling the conversion a claim.
+ */
+export function matchedNurtureStopTag(
+  cadence: LeadFollowUpCadence,
+  tags: readonly string[] | null | undefined
+): string | null {
+  if (!tags) return null;
+  for (const tag of nurtureStopTags(cadence)) {
+    if (tagsContain(tags, tag)) return tag;
+  }
+  return null;
+}
+
 export type CadenceBuildInput = {
   preset: "first_week" | "decay_until_stop";
   brand: string;

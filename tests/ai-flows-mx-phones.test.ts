@@ -249,9 +249,9 @@ describe("businessDefaultPhoneCountry", () => {
   });
 
   it("pins any NANP-parseable phone to US, never falling through to timezone", () => {
-    expect(businessDefaultPhoneCountry({ phone: "+16028053377" })).toBe("US");
+    expect(businessDefaultPhoneCountry({ phone: "+16025550123" })).toBe("US");
     expect(
-      businessDefaultPhoneCountry({ phone: "6028053377", timezone: "America/Mexico_City" })
+      businessDefaultPhoneCountry({ phone: "6025550123", timezone: "America/Mexico_City" })
     ).toBe("US");
   });
 

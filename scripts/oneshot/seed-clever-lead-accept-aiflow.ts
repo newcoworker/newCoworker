@@ -15,7 +15,7 @@
  *   3. files/fills the customer contact from those fields (upsert_customer).
  *
  * Then it:
- *   - emails the QT to amy@amylaidlaw.com (subject "<lead> QT, Clever"), and
+ *   - emails the QT to redacted01@example.com (subject "<lead> QT, Clever"), and
  *   - hands the lead to Dave Lane via route_to_team (mirrors the
  *     ReferralExchange seller routing: 10-min offer window, owner fallback,
  *     screenshot MMS).
@@ -57,7 +57,7 @@
  *                                      accept OR re-read page shows this, end
  *                                      the run as a graceful skip instead of a
  *                                      failure)
- *   AIFLOW_CLEVER_QT_EMAIL_TO         (default "amy@amylaidlaw.com")
+ *   AIFLOW_CLEVER_QT_EMAIL_TO         (default "redacted01@example.com")
  *   AIFLOW_CLEVER_AGENT_NAME          (default "Dave Lane")
  */
 import { pathToFileURL } from "node:url";
@@ -294,7 +294,7 @@ async function main(): Promise<void> {
     matchText: process.env.AIFLOW_CLEVER_MATCH_TEXT ?? "Clever referral",
     acceptActions: parseActionsEnv("AIFLOW_CLEVER_ACCEPT_ACTIONS_JSON", DEFAULT_ACCEPT_ACTIONS),
     skipWhenText: process.env.AIFLOW_CLEVER_SKIP_WHEN_TEXT ?? "already been claimed",
-    qtEmailTo: process.env.AIFLOW_CLEVER_QT_EMAIL_TO ?? "amy@amylaidlaw.com",
+    qtEmailTo: process.env.AIFLOW_CLEVER_QT_EMAIL_TO ?? "redacted01@example.com",
     agentName: process.env.AIFLOW_CLEVER_AGENT_NAME ?? "Dave Lane"
   });
 

@@ -113,7 +113,7 @@ export function withLeadTypeNote(note: string | undefined | null, varName = "lea
 }
 
 /** Amy's line, given in every message. */
-const CALLBACK = "602-695-1142";
+const CALLBACK = "602-555-0122";
 
 /** Three days between rounds, in minutes. */
 export const ROUND_GAP_MINUTES = 3 * 24 * 60;
@@ -163,7 +163,7 @@ function promoteRouteBase(): Record<string, unknown> {
     offerWindow: OFFER_WINDOW,
     responseMinutes: 10,
     shareContactHistory: true,
-    claimedNotifyEmail: "amy@amylaidlaw.com",
+    claimedNotifyEmail: "redacted01@example.com",
     claimedNotifyTemplate:
       "{{agent.name}} claimed {{vars.lead_name}} ({{vars.lead_phone}}), the lead the AI " +
       "follow-up promoted after they said: \"{{vars.lead_reply}}\"\n" +

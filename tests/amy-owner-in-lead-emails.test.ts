@@ -18,7 +18,7 @@ const cleverish = () => ({
   trigger: { channel: "sms" as const, conditions: [{ type: "contains" as const, value: "Clever" }] },
   steps: [
     { id: "read", type: "extract_text", fields: [{ name: "lead_name" }, { name: "lead_phone" }] },
-    { id: "qt_email", type: "send_email", to: "amy@amylaidlaw.com", subject: "QT", body: "New lead {{vars.lead_name}}" },
+    { id: "qt_email", type: "send_email", to: "redacted01@example.com", subject: "QT", body: "New lead {{vars.lead_name}}" },
     { id: "call", type: "place_ai_call", toVar: "lead_phone", personaTemplate: "Hi", notifyOwner: true },
     {
       id: "route",
@@ -101,9 +101,9 @@ describe("moveEmailsAfterRoute", () => {
     const def = {
       steps: [
         { id: "browse", type: "extract_text", fields: [{ name: "lead_name" }] },
-        { id: "email_buyer", type: "send_email", to: "amy@amylaidlaw.com", subject: "s", body: "b" },
-        { id: "email_seller", type: "send_email", to: "amy@amylaidlaw.com", subject: "s", body: "b" },
-        { id: "email_both", type: "send_email", to: "amy@amylaidlaw.com", subject: "s", body: "b" },
+        { id: "email_buyer", type: "send_email", to: "redacted01@example.com", subject: "s", body: "b" },
+        { id: "email_seller", type: "send_email", to: "redacted01@example.com", subject: "s", body: "b" },
+        { id: "email_both", type: "send_email", to: "redacted01@example.com", subject: "s", body: "b" },
         { id: "route_buyer", type: "route_to_team", offerTemplate: "o", ownerFallbackTemplate: "f" },
         { id: "route_seller", type: "route_to_team", offerTemplate: "o", ownerFallbackTemplate: "f" },
         { id: "route_both", type: "route_to_team", offerTemplate: "o", ownerFallbackTemplate: "f" }

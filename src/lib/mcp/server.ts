@@ -10,6 +10,7 @@
 
 import type { AuthInfo } from "@modelcontextprotocol/server";
 import { createMcpHandler, withMcpAuth } from "mcp-handler";
+import { logger } from "@/lib/logger";
 import { verifySupabaseAccessToken } from "@/lib/mcp/auth";
 import { verifyIssuedMcpAccessToken } from "@/lib/mcp/oauth-tokens";
 import { mcpResourceMetadataPath, type McpClient } from "@/lib/mcp/routes";
@@ -25,6 +26,33 @@ import { registerMcpTools } from "@/lib/mcp/registry";
  * truth and tests/mcp-server.test.ts reads the route files to catch drift.
  */
 export const MCP_MAX_DURATION_SECONDS = 300;
+
+/**
+ * How long a POST body gets to arrive before the request is answered 408.
+ *
+ * A POST whose body never finishes is the hang behind the /api/mcp 300s
+ * timeouts: the SDK's body read awaits the stream with no timeout, and
+ * nothing logs until the body parses, so the platform kills the request at
+ * maxDuration with only the timeout line. Ten seconds is far past any real
+ * client (a JSON-RPC body arrives with the request), and far short of the
+ * 300s platform kill. Only the body-read phase is bounded; a tool call
+ * that legitimately runs long is untouched.
+ */
+export const MCP_BODY_READ_TIMEOUT_MS = 10_000;
+
+/**
+ * The largest POST body accepted, matching the SDK's
+ * DEFAULT_MAX_REQUEST_BODY_SIZE (4 MiB). A body past this is answered 413
+ * instead of being buffered without bound.
+ */
+export const MCP_MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
+
+/**
+ * A request still open after this long gets one warn, well before the
+ * platform kills it at 300s. The per-request info line fires at
+ * completion; this is the early warning for a tool that is running long.
+ */
+export const MCP_SLOW_REQUEST_WARN_MS = 60_000;
 
 /**
  * Server-level guidance ChatGPT reads on `initialize`.
@@ -103,6 +131,195 @@ export async function withMcpAuthMeta(res: Response): Promise<Response> {
 }
 
 /**
+ * The client family from a User-Agent, for the per-request log line. The
+ * raw header is never logged (it can carry version strings and client
+ * details that do not belong in a log).
+ */
+export function mcpUserAgentFamily(userAgent: string | null): string {
+  if (!userAgent) return "unknown";
+  const lower = userAgent.toLowerCase();
+  if (lower.includes("claude")) return "claude";
+  if (lower.includes("chatgpt") || lower.includes("openai")) return "chatgpt";
+  if (lower.includes("curl")) return "curl";
+  return "other";
+}
+
+/**
+ * The JSON-RPC method from a buffered request body, for the per-request log
+ * line. A batch reports its first request's method. Anything unparseable
+ * or without a string method is "unknown"; params and bodies are never
+ * logged.
+ */
+export function mcpRequestMethod(bodyText: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return "unknown";
+  }
+  const first = Array.isArray(parsed) ? parsed[0] : parsed;
+  if (first && typeof first === "object") {
+    const method = (first as { method?: unknown }).method;
+    if (typeof method === "string") return method;
+  }
+  return "unknown";
+}
+
+type McpBodyRead =
+  | { ok: true; text: string }
+  | {
+      ok: false;
+      status: 400 | 408 | 413;
+      reason: "body-unreadable" | "body-read-timeout" | "body-too-large";
+      message: string;
+    };
+
+/**
+ * Read a POST body through a clone, bounded by time and size.
+ *
+ * The clone is read so the original request still carries its body for the
+ * inner handler (the tee buffers the bytes for the original branch). A body
+ * that never finishes, or one past the size cap, is answered here instead
+ * of running to maxDuration with no log line at all.
+ */
+async function readMcpRequestBody(req: Request): Promise<McpBodyRead> {
+  const body = req.clone().body;
+  if (!body) return { ok: true, text: "" };
+  // The clone tees the body, so the original carries a body exactly when
+  // the clone does; the early return above is the only null case.
+  const originalBody = req.body as ReadableStream<Uint8Array>;
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let received = 0;
+  let text = "";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), MCP_BODY_READ_TIMEOUT_MS);
+  });
+  // Release both tee branches (the clone being read here, and the original
+  // request body) so a stalled or oversized body does not keep the incoming
+  // connection referenced after the 408/413 is sent. Cancelling only the
+  // clone branch hangs: the tee cancels the source only once both branches
+  // are cancelled, and the original branch is never read on this path.
+  // allSettled, not awaited, so a slow or failing source cancel cannot
+  // delay the error response. The pending read, if any, is rejected by the
+  // cancel; its rejection is swallowed where the read is created.
+  const releaseBody = (reason: string): void => {
+    void Promise.allSettled([reader.cancel(reason), originalBody.cancel(reason)]);
+  };
+  try {
+    for (;;) {
+      const readPromise = reader.read();
+      // The release above cancels the reader while a read may be pending;
+      // that rejects the read. Swallow it here so it never surfaces as an
+      // unhandled rejection; the race below still observes the rejection.
+      void readPromise.catch(() => undefined);
+      const read = await Promise.race([readPromise, timeout]);
+      if (read === "timeout") {
+        // Do NOT await the release: awaiting cancel on one tee branch
+        // hangs because the other branch is never read, and the release
+        // above cancels both branches without waiting. The clone is
+        // discarded and the connection is released once both branches
+        // are cancelled.
+        releaseBody("body-read-timeout");
+        return {
+          ok: false,
+          status: 408,
+          reason: "body-read-timeout",
+          message: `Request Timeout: request body did not arrive within ${MCP_BODY_READ_TIMEOUT_MS}ms`
+        };
+      }
+      const { done, value } = read;
+      if (done) break;
+      received += value.byteLength;
+      if (received > MCP_MAX_REQUEST_BODY_BYTES) {
+        releaseBody("body-too-large");
+        return {
+          ok: false,
+          status: 413,
+          reason: "body-too-large",
+          message: `Payload Too Large: Request body must not exceed ${MCP_MAX_REQUEST_BODY_BYTES} bytes`
+        };
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch {
+    // The stream errored (client disconnected mid-body). Same shape as the
+    // SDK's unreadable-body 400.
+    return {
+      ok: false,
+      status: 400,
+      reason: "body-unreadable",
+      message: "Parse error: the request body could not be read"
+    };
+  } finally {
+    // The timer is always set: the promise executor above runs
+    // synchronously when the promise is created, so there is no branch here.
+    clearTimeout(timer);
+  }
+  return { ok: true, text: text + decoder.decode() };
+}
+
+/**
+ * A JSON-RPC error response for a request answered before the inner handler
+ * ran (stalled body, oversized body, unreadable body). Same error shape
+ * the SDK uses for its own body errors.
+ */
+function mcpJsonErrorResponse(status: number, message: string): Response {
+  return Response.json(
+    { jsonrpc: "2.0", error: { code: -32000, message }, id: null },
+    { status }
+  );
+}
+
+/**
+ * Wrap a response so `onComplete` runs exactly once when the client has
+ * consumed the body, cancelled it, or it errored. The SSE stream stays
+ * open until the single reply is done, so completion here is the only
+ * accurate end of the exchange for the duration log and the slow-request
+ * warn. A body-less response completes immediately.
+ */
+export function withMcpExchangeCompletion(
+  res: Response,
+  onComplete: () => void
+): Response {
+  if (!res.body) {
+    onComplete();
+    return res;
+  }
+  const reader = res.body.getReader();
+  // onComplete runs exactly once in practice: the stream machinery calls
+  // exactly one of pull-done, pull-error, or cancel for a given exchange
+  // (a pull that is pending when the body is cancelled does not resume in
+  // Node's stream implementation, and cancel on a closed or errored
+  // stream does not invoke the source). There is no guard here because a
+  // guard's second-call branch is unreachable and would fail the 100%
+  // coverage gate.
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          onComplete();
+          controller.close();
+          return;
+        }
+        // When done is false, value is always the chunk; no guard here.
+        controller.enqueue(value);
+      } catch (error) {
+        onComplete();
+        controller.error(error);
+      }
+    },
+    cancel(reason) {
+      onComplete();
+      return reader.cancel(reason).catch(() => undefined);
+    }
+  });
+  return new Response(stream, { status: res.status, headers: res.headers });
+}
+
+/**
  * Build the GET/POST/DELETE handlers for one client's MCP endpoint.
  *
  * `instructions` is the server-level guidance a client reads on `initialize`;
@@ -167,8 +384,63 @@ export function createMcpRouteHandlers(options: {
     resourceMetadataPath: mcpResourceMetadataPath(options.client)
   });
 
-  const wrapped = async (req: Request): Promise<Response> =>
-    withMcpAuthMeta(await authHandler(req));
+  const wrapped = async (req: Request): Promise<Response> => {
+    const startedAt = Date.now();
+    const client = mcpUserAgentFamily(req.headers.get("user-agent"));
+    // A POST body that never finishes is answered here, in seconds, instead
+    // of running to the platform's 300s kill with no log line at all. Only
+    // JSON bodies are pre-read, the same condition the inner handler parses
+    // on; anything else (a GET, a DELETE, a non-JSON POST the SDK 415s)
+    // passes through untouched. A well-formed unauthenticated request still
+    // gets its fast 401 below; only a body that never arrives is answered
+    // 408 first, which is the bounded behavior this fix exists for.
+    let method: string | undefined;
+    if (
+      req.method === "POST" &&
+      (req.headers.get("content-type") || "").includes("application/json")
+    ) {
+      const read = await readMcpRequestBody(req);
+      if (!read.ok) {
+        logger.info("mcp request", {
+          method: "unknown",
+          client,
+          durationMs: Date.now() - startedAt,
+          status: read.status,
+          reason: read.reason
+        });
+        return mcpJsonErrorResponse(read.status, read.message);
+      }
+      method = mcpRequestMethod(read.text);
+    }
+
+    // One warn if the exchange is still open after a minute, well before
+    // the platform kills it. Unref'd so the timer alone can never hold a
+    // function open; it fires only while the exchange keeps the invocation
+    // alive. Cleared on completion, so it only ever fires while the
+    // exchange is still open; no guard is needed inside it. Completion is
+    // logged exactly once because the exchange wrapper calls onComplete
+    // exactly once.
+    const warnTimer = setTimeout(() => {
+      logger.warn("mcp request slow", {
+        method: method ?? "unknown",
+        client,
+        elapsedMs: Date.now() - startedAt
+      });
+    }, MCP_SLOW_REQUEST_WARN_MS);
+    warnTimer.unref?.();
+    const complete = (status: number): void => {
+      clearTimeout(warnTimer);
+      logger.info("mcp request", {
+        method: method ?? "unknown",
+        client,
+        durationMs: Date.now() - startedAt,
+        status
+      });
+    };
+
+    const res = await withMcpAuthMeta(await authHandler(req));
+    return withMcpExchangeCompletion(res, () => complete(res.status));
+  };
 
   return { GET: wrapped, POST: wrapped, DELETE: wrapped };
 }

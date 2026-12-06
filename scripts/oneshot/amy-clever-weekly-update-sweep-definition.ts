@@ -1,7 +1,7 @@
 /**
  * Pure builders for Amy's two Clever "update the portal" flows.
  *
- * THE BUG. Clever texts Amy from ONE number, +1 314-207-7635, with TWO
+ * THE BUG. Clever texts Amy from ONE number, +1 314-555-0103, with TWO
  * different messages:
  *
  *   daily   "Here's a summary of the new customers you received today:
@@ -12,8 +12,8 @@
  * Two flows exist to answer them. "Clever Update Leads (Chris)" extracts the
  * named leads and updates only those cards; "Clever Update Leads" has no name
  * filter and sweeps every card needing action, which is exactly what the weekly
- * reminder asks for. But the sweep's trigger was seeded as `3142707635` where
- * the real sender is `3142077635`: a transposed digit. So the sweep has never
+ * reminder asks for. But the sweep's trigger was seeded as `3145550130` where
+ * the real sender is `3145550103`: a transposed digit. So the sweep has never
  * run once, and the weekly reminder falls to the (Chris) flow instead, which
  * extracts no names (the weekly text names nobody), filters the list down to
  * nothing, and reports success:
@@ -81,9 +81,9 @@
 import type { AiFlowDefinition, FlowStep, FlowTrigger } from "@/lib/ai-flows/schema";
 
 /** The number Clever actually texts from, for BOTH messages. */
-export const CLEVER_SENDER = "3142077635";
+export const CLEVER_SENDER = "3145550103";
 /** The transposed number the sweep was seeded with, which never matched. */
-export const CLEVER_SENDER_TYPO = "3142707635";
+export const CLEVER_SENDER_TYPO = "3145550130";
 
 /** Smallest stable fragment unique to the daily "new customers" message. */
 export const DAILY_NEEDLE = "summary of the new customers";
