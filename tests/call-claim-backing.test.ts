@@ -73,6 +73,30 @@ function db(tables: Record<string, ReadResult | "throw" | "throw-string">) {
   };
 }
 
+/** Fake client that records every query-builder call per table. */
+function capturingDb(
+  captures: Array<{ table: string; method: string; args: unknown[] }>,
+  results: Record<string, ReadResult>
+) {
+  return {
+    from(table: string) {
+      const api: Record<string, (...args: unknown[]) => unknown> = {};
+      for (const m of ["select", "eq", "in", "gte", "is", "or", "ilike", "limit"]) {
+        api[m] = (...args: unknown[]) => {
+          captures.push({ table, method: m, args });
+          return api;
+        };
+      }
+      api["maybeSingle"] = () => Promise.resolve(results[table] ?? { data: [], error: null });
+      api["then"] = (...args: unknown[]) => {
+        const [resolve] = args as [(v: unknown) => unknown];
+        return Promise.resolve(results[table] ?? { data: [], error: null }).then(resolve);
+      };
+      return api;
+    }
+  };
+}
+
 beforeEach(() => {
   vi.mocked(edgeIsVpsReadMode).mockResolvedValue(false);
   vi.mocked(edgeReadMovedRowsOrNull).mockResolvedValue(null);
@@ -132,6 +156,34 @@ describe("smsBodyCallClaim", () => {
     expect(smsBodyCallClaim("I will text you tomorrow.")).toBeNull();
     expect(smsBodyCallClaim("")).toBeNull();
   });
+
+  it("does not match negated bare call patterns", () => {
+    // The bare patterns have no auxiliary to break on, so they need the
+    // same negation lookbehind the presence guard's bare phrase uses.
+    expect(smsBodyCallClaim("Don't expect a call from us.")).toBeNull();
+    expect(smsBodyCallClaim("I'm not stepping in to give you a call.")).toBeNull();
+    expect(smsBodyCallClaim("Never expect a call from us.")).toBeNull();
+    // Unnegated bare patterns still match.
+    expect(smsBodyCallClaim("Expect a call from Amy tomorrow.", { personNames: ["Amy"] })).toBe(
+      "call_claim"
+    );
+    expect(smsBodyCallClaim(JOSEPH_LINE, { personNames: ["Amy"] })).toBe("call_claim");
+  });
+
+  it("does not match calls addressed to someone else or conditional offers", () => {
+    expect(smsBodyCallClaim("I can call the vendor.")).toBeNull();
+    expect(smsBodyCallClaim("Amy will call the supplier.", { personNames: ["Amy"] })).toBeNull();
+    expect(smsBodyCallClaim("She is calling the supplier right now.")).toBeNull();
+    expect(smsBodyCallClaim("I am going to call the vendor.")).toBeNull();
+    expect(smsBodyCallClaim("I called the vendor.")).toBeNull();
+    expect(smsBodyCallClaim("We can call you if you'd like.")).toBeNull();
+    expect(smsBodyCallClaim("We will call you if you want.")).toBeNull();
+    // Addressed to the lead, unconditional, still match.
+    expect(smsBodyCallClaim("I will call you tomorrow.")).toBe("call_claim");
+    expect(smsBodyCallClaim("I'll call back.")).toBe("call_claim");
+    expect(smsBodyCallClaim("He is calling you right now.")).toBe("call_claim");
+    expect(smsBodyCallClaim("We will call you if you don't answer.")).toBe("call_claim");
+  });
 });
 
 describe("leadAskedForCall", () => {
@@ -178,6 +230,18 @@ describe("leadAskedForCall", () => {
 
   it("keeps the request when the refusal attaches to something else", () => {
     expect(leadAskedForCall("Don't text me, call me.")).toBe(true);
+  });
+
+  it("does not match the lead calling us back or refusing a callback", () => {
+    expect(leadAskedForCall("I'll call back.")).toBe(false);
+    expect(leadAskedForCall("I'll callback.")).toBe(false);
+    expect(leadAskedForCall("I will call back tomorrow.")).toBe(false);
+    expect(leadAskedForCall("No callback.")).toBe(false);
+    expect(leadAskedForCall("Don't callback.")).toBe(false);
+    expect(leadAskedForCall("I don't want a callback.")).toBe(false);
+    // Real requests still match.
+    expect(leadAskedForCall("Call me back tomorrow.")).toBe(true);
+    expect(leadAskedForCall("Can I get a callback tomorrow?")).toBe(true);
   });
 });
 
@@ -391,6 +455,60 @@ describe("hasCallClaimBacking", () => {
 
   it("the just-placed window is one hour", () => {
     expect(CALL_CLAIM_RECENT_MINUTES).toBe(60);
+  });
+
+  it("quotes the ISO timestamp in the transcript .or() filter", async () => {
+    const captures: Array<{ table: string; method: string; args: unknown[] }> = [];
+    const out = await hasCallClaimBacking(capturingDb(captures, {}), {
+      businessId: BIZ,
+      contactE164: LEAD
+    });
+    expect(out).toBe(false);
+    const orCall = captures.find(
+      (c) => c.table === "voice_call_transcripts" && c.method === "or"
+    );
+    expect(orCall).toBeDefined();
+    const filter = String(orCall?.args[0]);
+    expect(filter).toContain("status.eq.in_progress");
+    // The ISO timestamp carries . and : which break the PostgREST filter
+    // grammar unquoted, so it must be double-quoted (same as
+    // missedCallbackDueOrFilter in src/lib/missed-callback/reminders.ts).
+    expect(filter).toMatch(/created_at\.gte\."[^"]+"/);
+  });
+
+  it("logs a transcript query error instead of silently returning empty", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const out = await hasCallClaimBacking(
+        db({ voice_call_transcripts: { data: null, error: { message: "bad or filter" } } }),
+        { businessId: BIZ, contactE164: LEAD }
+      );
+      expect(out).toBe(false);
+      expect(err).toHaveBeenCalledWith(
+        expect.stringContaining("voice_call_transcripts"),
+        expect.stringContaining("bad or filter")
+      );
+    } finally {
+      err.mockRestore();
+    }
+  });
+
+  it("only counts an [agreed-callback] to-do, not any to-do titled Call ...", async () => {
+    const captures: Array<{ table: string; method: string; args: unknown[] }> = [];
+    const out = await hasCallClaimBacking(
+      capturingDb(captures, {
+        contacts: { data: { id: "c1" }, error: null },
+        todos: { data: [{ id: "todo1" }], error: null }
+      }),
+      { businessId: BIZ, contactE164: LEAD }
+    );
+    expect(out).toBe(true);
+    // A to-do merely titled "Call ..." must not count: the marker lives in
+    // details (see recordAgreedCallback), so the query filters details only.
+    const todoOr = captures.find((c) => c.table === "todos" && c.method === "or");
+    expect(todoOr).toBeUndefined();
+    const ilike = captures.find((c) => c.table === "todos" && c.method === "ilike");
+    expect(ilike?.args).toEqual(["details", "%[agreed-callback]%"]);
   });
 });
 

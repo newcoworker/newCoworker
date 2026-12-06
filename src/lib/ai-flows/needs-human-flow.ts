@@ -63,22 +63,17 @@ async function resolveDb(client?: SupabaseClient): Promise<SupabaseClient> {
   return client ?? (await createSupabaseServiceClient());
 }
 
-/**
- * Create the seeded flow (enabled) if the business doesn't have one, or
- * re-enable / un-soft-delete an existing one. Idempotent; throws on any DB
- * error so the toggle save fails loudly instead of silently arming a no-op.
- *
- * Soft-deleted rows with this name are restored (stamp cleared + enabled)
- * rather than inserting a duplicate, otherwise Admin restore and the
- * Employees toggle can leave two live handoff flows.
- */
-export async function ensureNeedsHumanTeamFlow(
-  businessId: string,
-  client?: SupabaseClient
-): Promise<{ flowId: string; created: boolean }> {
-  const db = await resolveDb(client);
-  // Include soft-deleted rows so we can revive them instead of inserting a
-  // second flow with the same seeded name.
+type TeamFirstFlowRow = {
+  id: string;
+  enabled: boolean;
+  deleted_at: string | null;
+};
+
+/** Look the seeded flow up by name (includes soft-deleted rows, for restore). */
+async function lookupNeedsHumanTeamFlow(
+  db: SupabaseClient,
+  businessId: string
+): Promise<TeamFirstFlowRow | null> {
   const { data, error } = await db
     .from("ai_flows")
     .select("id, enabled, deleted_at")
@@ -88,38 +83,67 @@ export async function ensureNeedsHumanTeamFlow(
     .limit(1)
     .maybeSingle();
   if (error) throw new Error(`ensureNeedsHumanTeamFlow: lookup: ${error.message}`);
-  const existing = data as {
-    id: string;
-    enabled: boolean;
-    deleted_at: string | null;
-  } | null;
+  return data as TeamFirstFlowRow | null;
+}
+
+/** Restore a soft-deleted row or re-enable a disabled one; throws on failure. */
+async function healNeedsHumanTeamFlow(
+  db: SupabaseClient,
+  businessId: string,
+  existing: TeamFirstFlowRow
+): Promise<void> {
+  if (existing.deleted_at) {
+    try {
+      await restoreContentRows(
+        businessId,
+        "ai_flows",
+        [{ column: "id", op: "eq", value: existing.id }],
+        { client: db },
+        { enabled: true }
+      );
+    } catch (err) {
+      throw new Error(
+        `ensureNeedsHumanTeamFlow: restore: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
+    return;
+  }
+  if (!existing.enabled) {
+    const { error: enableErr } = await db
+      .from("ai_flows")
+      .update({ enabled: true })
+      .eq("id", existing.id)
+      .is("deleted_at", null);
+    if (enableErr) throw new Error(`ensureNeedsHumanTeamFlow: enable: ${enableErr.message}`);
+  }
+}
+
+/**
+ * Create the seeded flow (enabled) if the business doesn't have one, or
+ * re-enable / un-soft-delete an existing one. Idempotent; throws on any DB
+ * error so the toggle save fails loudly instead of silently arming a no-op.
+ *
+ * Soft-deleted rows with this name are restored (stamp cleared + enabled)
+ * rather than inserting a duplicate, otherwise Admin restore and the
+ * Employees toggle can leave two live handoff flows.
+ *
+ * Two callers can also race the lookup-then-insert and seed two flows
+ * with the same name. The name-scoped unique index (20261206215359)
+ * turns the loser's insert into a 23505, and the re-lookup below finds
+ * the winner instead of seeding a duplicate.
+ */
+export async function ensureNeedsHumanTeamFlow(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<{ flowId: string; created: boolean }> {
+  const db = await resolveDb(client);
+  // Include soft-deleted rows so we can revive them instead of inserting a
+  // second flow with the same seeded name.
+  const existing = await lookupNeedsHumanTeamFlow(db, businessId);
   if (existing) {
-    if (existing.deleted_at) {
-      try {
-        await restoreContentRows(
-          businessId,
-          "ai_flows",
-          [{ column: "id", op: "eq", value: existing.id }],
-          { client: db },
-          { enabled: true }
-        );
-      } catch (err) {
-        throw new Error(
-          `ensureNeedsHumanTeamFlow: restore: ${
-            err instanceof Error ? err.message : String(err)
-          }`
-        );
-      }
-      return { flowId: existing.id, created: false };
-    }
-    if (!existing.enabled) {
-      const { error: enableErr } = await db
-        .from("ai_flows")
-        .update({ enabled: true })
-        .eq("id", existing.id)
-        .is("deleted_at", null);
-      if (enableErr) throw new Error(`ensureNeedsHumanTeamFlow: enable: ${enableErr.message}`);
-    }
+    await healNeedsHumanTeamFlow(db, businessId, existing);
     return { flowId: existing.id, created: false };
   }
   const { data: inserted, error: insertErr } = await db
@@ -132,8 +156,17 @@ export async function ensureNeedsHumanTeamFlow(
     })
     .select("id")
     .single();
-  if (insertErr) throw new Error(`ensureNeedsHumanTeamFlow: insert: ${insertErr.message}`);
-  return { flowId: (inserted as { id: string }).id, created: true };
+  if (!insertErr) return { flowId: (inserted as { id: string }).id, created: true };
+  if ((insertErr as { code?: string }).code !== "23505") {
+    throw new Error(`ensureNeedsHumanTeamFlow: insert: ${insertErr.message}`);
+  }
+  // Lost the race to a concurrent caller: the winner is now visible.
+  const winner = await lookupNeedsHumanTeamFlow(db, businessId);
+  if (!winner) {
+    throw new Error("ensureNeedsHumanTeamFlow: insert raced but no flow found");
+  }
+  await healNeedsHumanTeamFlow(db, businessId, winner);
+  return { flowId: winner.id, created: false };
 }
 
 /**

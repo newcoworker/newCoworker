@@ -330,16 +330,25 @@ export function smsBodyPhysicalPresenceClaim(
 type CallClaimPattern = {
   /** Regex source with {S} for the person-subject group. */
   src: string;
+  /** Bare phrase with no subject: needs the negation lookbehind. */
+  bare?: boolean;
 };
 
 const CALL_CLAIM_PATTERNS: CallClaimPattern[] = [
   // "I will call you", "Amy will call you", "Someone from the team will
-  // call you", "I'll call you back", "We can call you".
-  { src: "\\b{S}\\b(?:\\s+[a-z'-]+){0,3}?\\s*(will|'ll|can)\\s+call\\b" },
-  // "He is calling you right now."
-  { src: "\\b{S}\\b(?:\\s+[a-z'-]+){0,3}?\\s*(is|'s|are|'re|am|'m)\\s+calling\\b" },
-  // "I am going to call you."
-  { src: "\\b{S}\\b(?:\\s+[a-z'-]+){0,3}?\\s*(is|'s|are|'re|am|'m)\\s+going to call\\b" },
+  // call you", "I'll call you back", "We can call you". The object must
+  // be the lead (you/him/her/them, or call back): "I can call the
+  // vendor" and "Amy will call the supplier" are not promises to the
+  // lead (lupe c7AY61D).
+  { src: "\\b{S}\\b(?:\\s+[a-z'-]+){0,3}?\\s*(will|'ll|can)\\s+call\\s+(you|him|her|them|back)\\b" },
+  // "He is calling you right now." Same object rule.
+  {
+    src: "\\b{S}\\b(?:\\s+[a-z'-]+){0,3}?\\s*(is|'s|are|'re|am|'m)\\s+calling\\s+(you|him|her|them|back)\\b"
+  },
+  // "I am going to call you." Same object rule.
+  {
+    src: "\\b{S}\\b(?:\\s+[a-z'-]+){0,3}?\\s*(is|'s|are|'re|am|'m)\\s+going to call\\s+(you|him|her|them|back)\\b"
+  },
   // "We will give you a call tomorrow.", "Amy will give you a call."
   {
     src: "\\b{S}\\b(?:\\s+[a-z'-]+){0,3}?\\s*(will|'ll|can)\\s+give\\s+(you|him|her|them)\\s+a call\\b"
@@ -353,17 +362,29 @@ const CALL_CLAIM_PATTERNS: CallClaimPattern[] = [
     src: "\\b{S}\\b(?:\\s+[a-z'-]+){0,3}?\\s*(is|'s|are|'re|am|'m)\\s+giving\\s+(you|him|her|them)\\s+a call\\b"
   },
   // "I called you earlier today.", "We tried calling you this morning."
-  { src: "\\b{S}\\b\\s+(called|tried calling|tried to call)\\b" },
+  // Same object rule: "I called the vendor" is not a call to the lead.
+  { src: "\\b{S}\\b\\s+(called|tried calling|tried to call)\\s+(you|him|her|them|back)\\b" },
   // Bare: the Joseph line. "Amy is stepping in right now to give you a
   // call directly." No subject is needed: stepping in to give a call can
-  // only be a person about to call.
+  // only be a person about to call. A negation just before the match
+  // breaks it ("I'm not stepping in to give you a call").
   {
-    src: "\\bstepping in\\b[^.!?\\n]{0,80}\\bgive\\s+(you|him|her|them)\\s+a call\\b"
+    src: "\\bstepping in\\b[^.!?\\n]{0,80}\\bgive\\s+(you|him|her|them)\\s+a call\\b",
+    bare: true
   },
   // Bare: "Expect a call from Amy tomorrow." The "from" names the caller,
-  // so no subject is needed.
-  { src: "\\bexpect\\s+(a\\s+)?call\\s+from\\b" }
+  // so no subject is needed. A negation just before the match breaks it
+  // ("Don't expect a call from us").
+  { src: "\\bexpect\\s+(a\\s+)?call\\s+from\\b", bare: true }
 ];
+
+/**
+ * A conditional offer ("We can call you if you'd like") is not a
+ * promise: the lead has not agreed to be called. Checked per sentence,
+ * so an unconditional promise in another sentence still matches.
+ */
+const CONDITIONAL_OFFER =
+  /\bif\s+(you'?d?\s+like|you\s+would\s+like|you\s+(want|like)|that\s+works|you'?re\s+interested|it\s+works)\b/;
 
 /** Reason a body claims a call happened, is happening, or will happen, or null. */
 export function smsBodyCallClaim(
@@ -373,6 +394,7 @@ export function smsBodyCallClaim(
   const text = body.replace(/['’]/g, "'").toLowerCase();
   const subject = presenceSubjectGroup(opts?.personNames);
   const compiled = CALL_CLAIM_PATTERNS.map((pattern) => ({
+    ...pattern,
     re: new RegExp(pattern.src.replaceAll("{S}", () => subject))
   }));
   // Keep the sentence terminator: a question ("Will Amy call you?") is a
@@ -380,8 +402,18 @@ export function smsBodyCallClaim(
   const sentences = text.match(/[^.!?\n]+[.!?]?/g) ?? [];
   for (const sentence of sentences) {
     if (sentence.trimEnd().endsWith("?")) continue;
-    for (const { re } of compiled) {
-      if (re.test(sentence)) return "call_claim";
+    if (CONDITIONAL_OFFER.test(sentence)) continue;
+    for (const { re, bare } of compiled) {
+      const match = re.exec(sentence);
+      if (!match || match.index === undefined) continue;
+      if (bare) {
+        // The bare patterns have no auxiliary to break on, so they need
+        // the same negation lookbehind the presence guard's bare phrase
+        // uses ("Don't expect a call from us", "I'm not stepping in...").
+        const before = sentence.slice(Math.max(0, match.index - LOOKAROUND_CHARS), match.index);
+        if (NEGATION_BEFORE.test(before)) continue;
+      }
+      return "call_claim";
     }
   }
   return null;
@@ -402,7 +434,9 @@ export const CALL_CLAIM_RECENT_MINUTES = 60;
  * Sentence-level, like smsBodyCallClaim. A sentence is skipped when the
  * lead refuses calls ("Don't call me") or says they will call the
  * business ("I'll call you at 3pm", "I will call you again when I'm
- * ready"): the lead calling us is not a request for us to call them.
+ * ready", "I'll call back"): the lead calling us is not a request for
+ * us to call them, and neither is refusing a callback ("no callback",
+ * "don't callback", "I don't want a callback").
  * A question still counts ("Will you call me?"): it asks for a call.
  * "Call me later" counts: it asks for a future call.
  */
@@ -417,7 +451,14 @@ const LEAD_CALL_REQUEST_RES: RegExp[] = [
 const LEAD_CALL_EXCLUSION_RES: RegExp[] = [
   /\b(don'?t|do not|never)\s+call\b/,
   /\bstop\s+calling\b/,
-  /\b(i'?ll|i will|i can|i'?m going to)\s+call (you|them|him|her)\b/
+  /\b(i'?ll|i will|i can|i'?m going to)\s+call (you|them|him|her)\b/,
+  // The lead calling us back is not asking us to call them ("I'll call
+  // back", "I'll callback"), and neither is refusing a callback ("no
+  // callback", "don't callback", "I don't want a callback").
+  /\b(i'?ll|i will|i can|i'?m going to)\s+call\s+back\b/,
+  /\b(i'?ll|i will|i can|i'?m going to)\s+callback\b/,
+  /\bno\s+callback\b/,
+  /\b(don'?t|do not|never)\s+(want\s+(a\s+)?)?callback\b/
 ];
 
 export function leadAskedForCall(text: string): boolean {
@@ -480,8 +521,19 @@ async function hasRecentCallRecord(
       .eq("business_id", businessId)
       .in("caller_e164", numbers)
       .is("deleted_at", null)
-      .or(`status.eq.in_progress,created_at.gte.${sinceIso}`)
+      // The ISO timestamp is double-quoted: it carries . and : which
+      // break the PostgREST filter grammar unquoted (same as
+      // missedCallbackDueOrFilter in src/lib/missed-callback/reminders.ts).
+      .or(`status.eq.in_progress,created_at.gte."${sinceIso}"`)
       .limit(1)) as CallClaimRows;
+    if (result.error) {
+      // A failed query must be visible, not silently read as no rows.
+      console.error(
+        "call-claim backing: voice_call_transcripts query failed",
+        result.error.message
+      );
+      return false;
+    }
     return callClaimRows(result).length > 0;
   } catch (err) {
     console.error(
@@ -537,9 +589,11 @@ async function hasRecentDial(
 }
 
 /**
- * An open agreed-callback to-do for this contact (the `[agreed-callback]`
- * marker, or a to-do titled "Call ..."). contacts is a KEPT table, so the
- * contact lookup is central; todos is read the same way.
+ * An open agreed-callback to-do for this contact: a to-do carrying the
+ * `[agreed-callback]` marker in details. A to-do merely titled "Call ..."
+ * does NOT count (lupe c7AY0dn): any open "Call the vendor" task would
+ * otherwise back a claim about calling the lead. contacts is a KEPT
+ * table, so the contact lookup is central; todos is read the same way.
  */
 async function hasAgreedCallbackTodo(
   db: Db,
@@ -562,7 +616,7 @@ async function hasAgreedCallbackTodo(
       .eq("business_id", businessId)
       .eq("contact_id", contactRow.id)
       .is("completed_at", null)
-      .or("details.ilike.%[agreed-callback]%,title.ilike.Call%")
+      .ilike("details", "%[agreed-callback]%")
       .limit(1)) as CallClaimRows;
     return callClaimRows(result).length > 0;
   } catch (err) {

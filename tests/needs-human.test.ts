@@ -527,6 +527,86 @@ describe("escalateToHuman", () => {
       err.mockRestore();
     });
 
+    it("toggle ON, seeded-flow insert loses a race: re-selects the winner and offers the team", async () => {
+      // Two escalations racing the lookup-then-insert seed two flows with
+      // the same name. The name-scoped unique index turns the loser's
+      // insert into a 23505, and the re-lookup finds the winner.
+      const fetchFn = okFetch();
+      const { db, calls } = makeDb([
+        { data: contactRow() },
+        toggleOn,
+        { data: null }, // tag update (ok)
+        { data: [] }, // goal-event runs
+        { data: [] }, // flows page #1: nothing enabled matches → 0 runs
+        { data: null }, // seeded-flow lookup: no row
+        {
+          data: null,
+          error: {
+            code: "23505",
+            message: "duplicate key value violates unique constraint"
+          }
+        }, // seeded-flow insert loses the race
+        { data: { id: "flow-winner", enabled: true, deleted_at: null } }, // re-lookup finds the winner
+        { data: [handoffFlowRow] }, // flows page #2: the winner matches
+        { data: null } // run insert (ok)
+      ]);
+      expect(await escalateToHuman(db, input(fetchFn))).toBe("team_offered");
+      expect(fetchFn).not.toHaveBeenCalled();
+      // Exactly one insert attempt: the loser's 23505 did not seed a second flow.
+      expect(calls.filter((c) => c.table === "ai_flows" && c.name === "insert")).toHaveLength(1);
+      expect(calls.filter((c) => c.table === "ai_flow_runs" && c.name === "insert")).toHaveLength(
+        1
+      );
+    });
+
+    it("toggle ON, seeded-flow insert loses a race and no winner is found: falls through to the owner page", async () => {
+      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      const fetchFn = okFetch();
+      const { db } = makeDb([
+        { data: contactRow() },
+        toggleOn,
+        { data: null }, // tag update (ok)
+        { data: [] }, // goal-event runs
+        { data: [] }, // flows page: nothing enabled matches → 0 runs
+        { data: null }, // seeded-flow lookup: no row
+        {
+          data: null,
+          error: {
+            code: "23505",
+            message: "duplicate key value violates unique constraint"
+          }
+        }, // seeded-flow insert loses the race
+        { data: null } // re-lookup: still nothing
+      ]);
+      expect(await escalateToHuman(db, input(fetchFn))).toBe("escalated");
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      err.mockRestore();
+    });
+
+    it("toggle ON, seeded-flow insert loses a race and the re-lookup fails: falls through to the owner page", async () => {
+      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      const fetchFn = okFetch();
+      const { db } = makeDb([
+        { data: contactRow() },
+        toggleOn,
+        { data: null }, // tag update (ok)
+        { data: [] }, // goal-event runs
+        { data: [] }, // flows page: nothing enabled matches → 0 runs
+        { data: null }, // seeded-flow lookup: no row
+        {
+          data: null,
+          error: {
+            code: "23505",
+            message: "duplicate key value violates unique constraint"
+          }
+        }, // seeded-flow insert loses the race
+        { data: null, error: { message: "boom" } } // re-lookup fails
+      ]);
+      expect(await escalateToHuman(db, input(fetchFn))).toBe("escalated");
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      err.mockRestore();
+    });
+
     it("toggle ON, seeded-flow lookup throws: falls through to the owner page (never silent)", async () => {
       const err = vi.spyOn(console, "error").mockImplementation(() => {});
       const fetchFn = okFetch();

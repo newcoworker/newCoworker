@@ -134,6 +134,60 @@ describe("ensureNeedsHumanTeamFlow", () => {
     expect(calls.some((c) => c.name === "update" || c.name === "insert")).toBe(false);
   });
 
+  it("re-selects the winner when a concurrent insert wins the race", async () => {
+    // Two callers racing the lookup-then-insert seed two flows with the
+    // same name. The name-scoped unique index turns the loser's insert
+    // into a 23505, and the re-lookup finds the winner.
+    const { db, calls } = fakeDb([
+      { data: null }, // name lookup: absent
+      {
+        data: null,
+        error: {
+          code: "23505",
+          message: "duplicate key value violates unique constraint"
+        }
+      }, // insert loses the race
+      { data: { id: "flow-winner", enabled: true, deleted_at: null } } // re-lookup finds the winner
+    ]);
+    const res = await ensureNeedsHumanTeamFlow(BIZ, db as never);
+    expect(res).toEqual({ flowId: "flow-winner", created: false });
+    expect(calls.filter((c) => c.name === "insert")).toHaveLength(1);
+  });
+
+  it("re-enables the winner when the race winner is disabled", async () => {
+    const { db } = fakeDb([
+      { data: null }, // name lookup: absent
+      {
+        data: null,
+        error: {
+          code: "23505",
+          message: "duplicate key value violates unique constraint"
+        }
+      }, // insert loses the race
+      { data: { id: "flow-winner", enabled: false, deleted_at: null } }, // re-lookup finds the winner
+      { data: null } // enable update
+    ]);
+    const res = await ensureNeedsHumanTeamFlow(BIZ, db as never);
+    expect(res).toEqual({ flowId: "flow-winner", created: false });
+  });
+
+  it("throws when the race is lost but no flow is found", async () => {
+    const { db } = fakeDb([
+      { data: null }, // name lookup: absent
+      {
+        data: null,
+        error: {
+          code: "23505",
+          message: "duplicate key value violates unique constraint"
+        }
+      }, // insert loses the race
+      { data: null } // re-lookup: still nothing
+    ]);
+    await expect(ensureNeedsHumanTeamFlow(BIZ, db as never)).rejects.toThrow(
+      "ensureNeedsHumanTeamFlow: insert raced"
+    );
+  });
+
   it("throws on lookup/insert/enable errors (the toggle save must fail loudly)", async () => {
     const lookupFail = fakeDb([{ data: null, error: { message: "boom" } }]);
     await expect(ensureNeedsHumanTeamFlow(BIZ, lookupFail.db as never)).rejects.toThrow(

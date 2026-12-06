@@ -243,12 +243,63 @@ async function openNeedsHumanState(
   return { tagOk: true, enqueued };
 }
 
+type TeamFirstFlowRow = { id: string; enabled?: boolean; deleted_at?: string | null };
+
+/** Restore a soft-deleted row or re-enable a disabled one; true when usable. */
+async function healTeamFirstFlow(
+  supabase: AnyClient,
+  existing: TeamFirstFlowRow
+): Promise<boolean> {
+  if (existing.deleted_at) {
+    const { error: restoreErr } = await supabase
+      .from("ai_flows")
+      .update({ deleted_at: null, enabled: true })
+      .eq("id", existing.id);
+    if (restoreErr) {
+      console.error("needs_human: team-first flow restore", restoreErr);
+      return false;
+    }
+  } else if (!existing.enabled) {
+    const { error: enableErr } = await supabase
+      .from("ai_flows")
+      .update({ enabled: true })
+      .eq("id", existing.id)
+      .is("deleted_at", null);
+    if (enableErr) {
+      console.error("needs_human: team-first flow re-enable", enableErr);
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Look the seeded flow up by name (includes soft-deleted rows, for restore). */
+async function lookupTeamFirstFlow(
+  supabase: AnyClient,
+  businessId: string
+): Promise<{ data: TeamFirstFlowRow | null; error: unknown }> {
+  const { data, error } = await supabase
+    .from("ai_flows")
+    .select("id, enabled, deleted_at")
+    .eq("business_id", businessId)
+    .eq("name", NEEDS_HUMAN_TEAM_FLOW_NAME)
+    .order("created_at", { ascending: true })
+    .limit(1)
+    .maybeSingle();
+  return { data: data as TeamFirstFlowRow | null, error };
+}
+
 /**
  * Self-heal the seeded team-first flow (Deno-side mirror of
  * ensureNeedsHumanTeamFlow in src/lib/ai-flows/needs-human-flow.ts):
  * restore a soft-deleted row, re-enable a disabled one, or insert the
  * seeded definition when no row exists. Best-effort: false on any DB
  * failure, and the caller pages the owner directly instead. Never throws.
+ *
+ * Two escalations can race the lookup-then-insert and seed two flows
+ * with the same name. The name-scoped unique index
+ * (20261206215359) turns the loser's insert into a 23505, and the
+ * re-lookup below finds the winner instead of seeding a duplicate.
  *
  * This is what makes businesses.needs_human_team_first self-sufficient:
  * the setting no longer depends on a hand-built automation row surviving.
@@ -258,42 +309,12 @@ async function openNeedsHumanState(
  */
 async function ensureTeamFirstFlow(supabase: AnyClient, businessId: string): Promise<boolean> {
   try {
-    const { data, error } = await supabase
-      .from("ai_flows")
-      .select("id, enabled, deleted_at")
-      .eq("business_id", businessId)
-      .eq("name", NEEDS_HUMAN_TEAM_FLOW_NAME)
-      .order("created_at", { ascending: true })
-      .limit(1)
-      .maybeSingle();
+    const { data, error } = await lookupTeamFirstFlow(supabase, businessId);
     if (error) {
       console.error("needs_human: team-first flow lookup", error);
       return false;
     }
-    const existing = data as { id: string; enabled?: boolean; deleted_at?: string | null } | null;
-    if (existing) {
-      if (existing.deleted_at) {
-        const { error: restoreErr } = await supabase
-          .from("ai_flows")
-          .update({ deleted_at: null, enabled: true })
-          .eq("id", existing.id);
-        if (restoreErr) {
-          console.error("needs_human: team-first flow restore", restoreErr);
-          return false;
-        }
-      } else if (!existing.enabled) {
-        const { error: enableErr } = await supabase
-          .from("ai_flows")
-          .update({ enabled: true })
-          .eq("id", existing.id)
-          .is("deleted_at", null);
-        if (enableErr) {
-          console.error("needs_human: team-first flow re-enable", enableErr);
-          return false;
-        }
-      }
-      return true;
-    }
+    if (data) return healTeamFirstFlow(supabase, data);
     const { error: insertErr } = await supabase
       .from("ai_flows")
       .insert({
@@ -304,11 +325,22 @@ async function ensureTeamFirstFlow(supabase: AnyClient, businessId: string): Pro
       })
       .select("id")
       .maybeSingle();
-    if (insertErr) {
+    if (!insertErr) return true;
+    if ((insertErr as { code?: string }).code !== "23505") {
       console.error("needs_human: team-first flow create", insertErr);
       return false;
     }
-    return true;
+    // Lost the race to a concurrent escalation: the winner is now visible.
+    const { data: raced, error: racedErr } = await lookupTeamFirstFlow(supabase, businessId);
+    if (racedErr) {
+      console.error("needs_human: team-first flow re-lookup", racedErr);
+      return false;
+    }
+    if (!raced) {
+      console.error("needs_human: team-first flow create raced but no flow found");
+      return false;
+    }
+    return healTeamFirstFlow(supabase, raced);
   } catch (e) {
     console.error("needs_human: team-first flow ensure", e);
     return false;
