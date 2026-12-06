@@ -402,6 +402,7 @@ import {
   insertDashboardNotice,
   insertInboundIntentNotice,
   isContactDoNotContact,
+  isContactEmailDoNotContact,
   resolveInboundIntent
 } from "../_shared/do_not_contact.ts";
 import {
@@ -4099,6 +4100,36 @@ function isOwnerAlertStep(step: FlowStep): boolean {
  * line must not make a send to that line lead-facing. A send matching
  * ANY of the resulting numbers is lead-facing.
  */
+/**
+ * True when this email address belongs to the lead of this run: it matches
+ * a lead email var, or the trigger's contact_email / from. Extracted from
+ * isLeadFacingStep so send steps can gate lead-facing mail on the
+ * do-not-contact flag or tag without re-deriving the rule. trigger.from is
+ * the lead only when the flow does not deal in lead phones: a partner-fed
+ * flow's trigger.from is the partner's address, and a send to it is not a
+ * send to the lead. trigger.contact_email always counts.
+ */
+function isLeadEmailAddress(scope: Scope, email: string): boolean {
+  const lower = email.trim().toLowerCase();
+  const vars = scope.vars ?? {};
+  for (const key of LEAD_EMAIL_KEYS) {
+    const value = vars[key];
+    if (typeof value === "string" && value.trim().toLowerCase() === lower) return true;
+  }
+  const trigger = scope.trigger;
+  if (trigger) {
+    const keys =
+      scope.dealsInLeadPhone === true
+        ? (["contact_email"] as const)
+        : (["contact_email", "from"] as const);
+    for (const key of keys) {
+      const value = trigger[key];
+      if (typeof value === "string" && value.trim().toLowerCase() === lower) return true;
+    }
+  }
+  return false;
+}
+
 async function isLeadFacingStep(
   supabase: Supabase,
   run: RunRow,
@@ -4126,30 +4157,7 @@ async function isLeadFacingStep(
     const toE164 = normalizeE164(to);
     return toE164 !== null && leadPhones.has(toE164);
   };
-  const isLeadEmail = (to: string): boolean => {
-    const lower = to.toLowerCase();
-    const vars = scope.vars ?? {};
-    for (const key of LEAD_EMAIL_KEYS) {
-      const value = vars[key];
-      if (typeof value === "string" && value.trim().toLowerCase() === lower) return true;
-    }
-    const trigger = scope.trigger;
-    if (trigger) {
-      // trigger.from is the lead only when the flow does not deal in lead
-      // phones: a partner-fed flow's trigger.from is the partner's
-      // address, and a send to it is not a send to the lead (same rule
-      // as the phone side above). trigger.contact_email always counts.
-      const keys =
-        scope.dealsInLeadPhone === true
-          ? (["contact_email"] as const)
-          : (["contact_email", "from"] as const);
-      for (const key of keys) {
-        const value = trigger[key];
-        if (typeof value === "string" && value.trim().toLowerCase() === lower) return true;
-      }
-    }
-    return false;
-  };
+  const isLeadEmail = (to: string): boolean => isLeadEmailAddress(scope, to);
   switch (step.type) {
     case "place_ai_call":
     case "wait_for_reply":
@@ -4544,6 +4552,13 @@ async function followUpCadenceStep(
       (await isRecipientOptedOut(supabase, run.business_id, dial)) ||
       (await isContactDoNotContact(supabase, run.business_id, dial))
     ) {
+      optedOut = true;
+    }
+  }
+  // An email-only lead has no phone to check: the email channel ends the
+  // series the same way a flagged phone does.
+  if (!optedOut && email) {
+    if (await isContactEmailDoNotContact(supabase, run.business_id, email)) {
       optedOut = true;
     }
   }
@@ -10445,6 +10460,23 @@ async function shareDocumentStep(
     body = `Here is "${title}": ${url}`;
   }
 
+  // A lead-facing email share is still outbound follow-up: a flagged
+  // contact or a DNC tag skips the send and the share is revoked, like any
+  // other undelivered outcome. The SMS leg rides sendSmsStep, which already
+  // gates on the phone.
+  if (
+    action.via === "email" &&
+    isLeadEmailAddress(scope, action.to) &&
+    (await isContactEmailDoNotContact(supabase, run.business_id, action.to))
+  ) {
+    await revokeUndelivered();
+    return {
+      kind: "ok",
+      skipped: true,
+      result: { skipped: DO_NOT_CONTACT_SKIP_REASON, to: action.to }
+    };
+  }
+
   const delivered =
     action.via === "email"
       ? await deliverFlowEmail(supabase, run, index, scope, {
@@ -10687,6 +10719,17 @@ async function sendWhatsAppStep(
   if (!internalAgentSend) {
     const stale = skipStaleCalendarReminder(scope, bodyText, undefined);
     if (stale) return stale;
+  }
+
+  // Same gate as send_sms: a lead who asked not to be contacted (flag or
+  // DNC tag) is skipped, with the teammate exception. The check stands
+  // before the delivery fetch, never after it.
+  if (!internalAgentSend && (await isContactDoNotContact(supabase, run.business_id, toE164))) {
+    return {
+      kind: "ok",
+      skipped: true,
+      result: { skipped: DO_NOT_CONTACT_SKIP_REASON, to: toE164 }
+    };
   }
 
   const appUrl = (Deno.env.get("NEXT_PUBLIC_APP_URL") ?? "").trim().replace(/\/$/, "");
@@ -11237,23 +11280,33 @@ async function sendSmsStep(
           }
         }
         if (action.quiet.emailTo && !scope.vars[emailedMarker] && immediateSend) {
-          const sent = await deliverFlowEmail(supabase, run, index, scope, {
-            to: action.quiet.emailTo,
-            subject: action.quiet.emailSubject || "Following up on your inquiry",
-            body: bodyText,
-            attachScreenshot: false,
-            fromConnectionId: action.quiet.emailFromConnectionId
-          });
-          if (sent.kind !== "ok") return sent;
-          scope.vars[emailedMarker] = true;
-          appendActionTaken(
-            scope,
-            `emailed the lead at ${action.quiet.emailTo} (after-hours; text scheduled for ` +
-              `${formatInTimeZone(
-                decision.resumeAtMs,
-                decision.resumeTimeZone ?? action.quiet.timezone
-              )})`
-          );
+          // A lead-facing email is still outbound follow-up: a flagged
+          // contact or a DNC tag blocks it the same way the text is blocked
+          // below. Teammate mail is exempt, like the text check. When
+          // blocked, the text stays deferred and the email is simply never
+          // marked sent, so the defer reason stays sms_quiet_hours.
+          const emailDnc =
+            !internalAgentSend &&
+            (await isContactEmailDoNotContact(supabase, run.business_id, action.quiet.emailTo));
+          if (!emailDnc) {
+            const sent = await deliverFlowEmail(supabase, run, index, scope, {
+              to: action.quiet.emailTo,
+              subject: action.quiet.emailSubject || "Following up on your inquiry",
+              body: bodyText,
+              attachScreenshot: false,
+              fromConnectionId: action.quiet.emailFromConnectionId
+            });
+            if (sent.kind !== "ok") return sent;
+            scope.vars[emailedMarker] = true;
+            appendActionTaken(
+              scope,
+              `emailed the lead at ${action.quiet.emailTo} (after-hours; text scheduled for ` +
+                `${formatInTimeZone(
+                  decision.resumeAtMs,
+                  decision.resumeTimeZone ?? action.quiet.timezone
+                )})`
+            );
+          }
         }
         return {
           kind: "defer",
@@ -12175,6 +12228,19 @@ async function sendEmailStep(
     undefined
   );
   if (stale) return stale;
+  // Lead-facing mail only: a flagged contact or a DNC tag blocks the send,
+  // like the text gate in send_sms. Teammate and owner mail still goes out.
+  if (
+    isLeadEmailAddress(scope, action.to) &&
+    (await isContactEmailDoNotContact(supabase, run.business_id, action.to))
+  ) {
+    appendActionTaken(scope, `skipped the email to ${action.to} (do not contact)`);
+    return {
+      kind: "ok",
+      skipped: true,
+      result: { skipped: DO_NOT_CONTACT_SKIP_REASON, to: action.to }
+    };
+  }
   const sent = await deliverFlowEmail(supabase, run, index, scope, action);
   if (sent.kind === "ok") {
     appendActionTaken(scope, `emailed ${action.to}`);
@@ -14396,23 +14462,39 @@ async function warmCallStep(
   });
   const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
   const bearer = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
-  const placed = await placeOutboundCall(supabaseUrl, bearer, {
+  // The lead leg is a dial to the lead, so it runs the same guard as
+  // place_ai_call: a flagged contact or a DNC tag refuses before anything
+  // is dialed, and the failure path below texts the owner. A guard lookup
+  // error throws so the run retries instead of dialing blind.
+  const guard = await callDialGuard(supabase, {
     businessId: run.business_id,
-    flowId: run.flow_id,
-    warmCall: {
-      ownerE164,
-      leadE164: action.leadE164,
-      leadFirst: action.leadFirst,
-      ownerFirst,
-      businessName,
-      bookingUrl,
-      followUpBody,
-      runId: run.id,
-      saveAs: action.saveAs,
-      marker: action.marker,
-      stepIndex: index
-    }
+    toE164: action.leadE164,
+    nowMs: Date.now()
   });
+  const placed = guard.allowed
+    ? await placeOutboundCall(supabaseUrl, bearer, {
+        businessId: run.business_id,
+        flowId: run.flow_id,
+        warmCall: {
+          ownerE164,
+          leadE164: action.leadE164,
+          leadFirst: action.leadFirst,
+          ownerFirst,
+          businessName,
+          bookingUrl,
+          followUpBody,
+          runId: run.id,
+          saveAs: action.saveAs,
+          marker: action.marker,
+          stepIndex: index
+        }
+      })
+    : {
+        ok: false,
+        retryable: false,
+        errorCode: "do_not_contact",
+        reason: "do_not_contact"
+      };
   if (!placed.ok || !placed.callControlId) {
     // last_event stays "claim" across a defer so the resume dials again
     // instead of re-offering. It is cleared only when the dial lands, or
