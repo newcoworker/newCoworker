@@ -3,8 +3,8 @@
  * One-shot: make Amy's Clever weekly update sweep actually run, and make its
  * shortfall audible.
  *
- * THE BUG, in one line: the sweep listens to `5555550105`; Clever texts from
- * `5555550104`. A transposed digit has kept "Clever Update Leads" at zero runs
+ * THE BUG, in one line: the sweep listens to `3145550130`; Clever texts from
+ * `3145550103`. A transposed digit has kept "Clever Update Leads" at zero runs
  * since it was seeded, so the weekly reminder falls through to
  * "Clever Update Leads (Chris)" instead, which filters the card list down to the
  * leads NAMED in the message. The weekly reminder names nobody, so the filter
@@ -20,7 +20,7 @@
  *
  * WHAT THIS WRITES (all to live `ai_flows` rows for one business):
  *
- *   Clever Update Leads          from_matches -> 5555550104
+ *   Clever Update Leads          from_matches -> 3145550103
  *                                + contains "awaiting update"
  *                                note -> honest weekly wording
  *                                + backlog read, 2 math steps, capacity branch

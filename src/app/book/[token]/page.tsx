@@ -17,14 +17,25 @@ import { notFound } from "next/navigation";
 import { getTranslations } from "next-intl/server";
 import { parseBookingPageRef } from "@/lib/booking-page/keys";
 import { getBookingPageContext } from "@/lib/booking-page/service";
+import { bookingPageMeta, brandSurfaceStyle } from "@/lib/booking-page/branding";
 import { visibleMeetingTypes } from "@/lib/booking-page/meeting-types";
 import { BookingSurface, BookingUnavailable } from "@/components/booking/BookingSurface";
 
 export const dynamic = "force-dynamic";
 
-export async function generateMetadata(): Promise<Metadata> {
+export async function generateMetadata({
+  params
+}: {
+  params: Promise<{ token: string }>;
+}): Promise<Metadata> {
   const t = await getTranslations("bookingPage");
-  return { title: t("metaTitle"), robots: { index: false } };
+  const { token } = await params;
+  const resolved = parseBookingPageRef(token)
+    ? await getBookingPageContext(token)
+    : null;
+  if (!resolved?.ok) return { title: t("metaTitle"), robots: { index: false } };
+  const meta = bookingPageMeta(resolved.context.displayName);
+  return { title: meta.title, description: meta.description, robots: { index: false } };
 }
 
 export default async function BookPage({
@@ -65,12 +76,34 @@ export default async function BookPage({
     );
   }
 
+  // The menu panel carries the copy color and the --parchment override,
+  // so the parchment copy inside reads against the brand background.
+  const menuStyle = brandSurfaceStyle(context.brandColors);
+
   return shell(
-    <div className="rounded-lg border border-parchment/15 bg-ink-800/60 p-6">
-      <p className="text-xs uppercase tracking-wider text-parchment/40">
-        {context.businessName}
+    <div
+      className="rounded-lg border border-parchment/15 bg-ink-800/60 p-6"
+      style={menuStyle}
+    >
+      {context.headerLogoUrl ? (
+        <img
+          src={context.headerLogoUrl}
+          alt={context.displayName}
+          className="mb-3 block max-h-16 w-auto max-w-56 object-contain"
+        />
+      ) : null}
+      <p
+        className="text-xs uppercase tracking-wider text-parchment/40"
+        style={context.brandColors.text ? { color: context.brandColors.text } : undefined}
+      >
+        {context.displayName}
       </p>
-      <h1 className="mt-2 text-xl font-bold text-parchment">{t("pickMeetingHeading")}</h1>
+      <h1
+        className="mt-2 text-xl font-bold text-parchment"
+        style={context.brandColors.text ? { color: context.brandColors.text } : undefined}
+      >
+        {t("pickMeetingHeading")}
+      </h1>
       <p className="mt-1 text-sm text-parchment/60">{t("pickMeetingSubtitle")}</p>
       <ul className="mt-5 space-y-3">
         {visible.map((type) => (
@@ -92,7 +125,9 @@ export default async function BookPage({
           </li>
         ))}
       </ul>
-      <p className="mt-8 text-xs text-parchment/30">{t("poweredBy")}</p>
+      {context.hidePoweredBy ? null : (
+        <p className="mt-8 text-xs text-parchment/30">{t("poweredBy")}</p>
+      )}
     </div>
   );
 }

@@ -274,13 +274,13 @@ describe("resolveContactNames", () => {
   it("labels the Safe Mode forward number as the owner, beating roster and customer entries", async () => {
     const { db } = makeDb({
       ai_flow_team_members: {
-        data: [{ phone_e164: "+15555550135", name: "Amy L" }],
+        data: [{ phone_e164: "+16025550122", name: "Amy L" }],
         error: null
       },
       contacts: {
         data: [
           {
-            customer_e164: "+15555550135",
+            customer_e164: "+16025550122",
             alias_e164s: [],
             display_name: "Stale Profile",
             type: "customer"
@@ -289,42 +289,42 @@ describe("resolveContactNames", () => {
         error: null
       },
       businesses: { data: { owner_name: "Amy Laidlaw", phone: null }, error: null },
-      business_telnyx_settings: { data: { forward_to_e164: "+15555550135" }, error: null },
+      business_telnyx_settings: { data: { forward_to_e164: "+16025550122" }, error: null },
       notification_preferences: { data: null, error: null }
     });
-    const out = await resolveContactNames(BIZ, ["+15555550135"], db as unknown as Client);
-    expect(out.get("+15555550135")).toEqual({ name: "Amy Laidlaw", kind: "owner" });
+    const out = await resolveContactNames(BIZ, ["+16025550122"], db as unknown as Client);
+    expect(out.get("+16025550122")).toEqual({ name: "Amy Laidlaw", kind: "owner" });
   });
 
   it("loose-normalizes the bare 10-digit alert phone and onboarding phone to +1 E.164", async () => {
     const { db } = makeDb({
-      businesses: { data: { owner_name: "Amy Laidlaw", phone: "(555) 555-0137" }, error: null },
+      businesses: { data: { owner_name: "Amy Laidlaw", phone: "(602) 555-0123" }, error: null },
       business_telnyx_settings: { data: null, error: null },
-      notification_preferences: { data: { phone_number: "5555550135" }, error: null }
+      notification_preferences: { data: { phone_number: "6025550122" }, error: null }
     });
     const out = await resolveContactNames(
       BIZ,
-      ["+15555550135", "+15555550137"],
+      ["+16025550122", "+16025550123"],
       db as unknown as Client
     );
-    expect(out.get("+15555550135")).toEqual({ name: "Amy Laidlaw", kind: "owner" });
-    expect(out.get("+15555550137")).toEqual({ name: "Amy Laidlaw", kind: "owner" });
+    expect(out.get("+16025550122")).toEqual({ name: "Amy Laidlaw", kind: "owner" });
+    expect(out.get("+16025550123")).toEqual({ name: "Amy Laidlaw", kind: "owner" });
   });
 
   it("falls back to the label 'Owner' when owner_name is blank, and skips unparseable owner phone fields", async () => {
     const { db } = makeDb({
       businesses: { data: { owner_name: "   ", phone: "ext. 0" }, error: null },
-      business_telnyx_settings: { data: { forward_to_e164: "+15555550135" }, error: null },
+      business_telnyx_settings: { data: { forward_to_e164: "+16025550122" }, error: null },
       notification_preferences: { data: { phone_number: "n/a" }, error: null }
     });
-    const out = await resolveContactNames(BIZ, ["+15555550135"], db as unknown as Client);
-    expect(out.get("+15555550135")).toEqual({ name: "Owner", kind: "owner" });
+    const out = await resolveContactNames(BIZ, ["+16025550122"], db as unknown as Client);
+    expect(out.get("+16025550122")).toEqual({ name: "Owner", kind: "owner" });
   });
 
   it("ignores owner numbers that are not among the asked-about threads (and tolerates a missing businesses row)", async () => {
     const { db } = makeDb({
       businesses: { data: null, error: null },
-      business_telnyx_settings: { data: { forward_to_e164: "+15555550135" }, error: null },
+      business_telnyx_settings: { data: { forward_to_e164: "+16025550122" }, error: null },
       notification_preferences: { data: { phone_number: null }, error: null }
     });
     const out = await resolveContactNames(BIZ, ["+15550000099"], db as unknown as Client);
@@ -334,12 +334,12 @@ describe("resolveContactNames", () => {
   it("manual label (non-customer contact) wins over the derived owner name but keeps the derived kind", async () => {
     const { db } = makeDb({
       businesses: { data: { owner_name: "Brian Lane", phone: null }, error: null },
-      business_telnyx_settings: { data: { forward_to_e164: "+15555550135" }, error: null },
+      business_telnyx_settings: { data: { forward_to_e164: "+16025550122" }, error: null },
       notification_preferences: { data: null, error: null },
       contacts: {
         data: [
           {
-            customer_e164: "+15555550135",
+            customer_e164: "+16025550122",
             alias_e164s: [],
             display_name: "Amy Laidlaw",
             type: "other",
@@ -349,8 +349,8 @@ describe("resolveContactNames", () => {
         error: null
       }
     });
-    const out = await resolveContactNames(BIZ, ["+15555550135"], db as unknown as Client);
-    expect(out.get("+15555550135")).toEqual({
+    const out = await resolveContactNames(BIZ, ["+16025550122"], db as unknown as Client);
+    expect(out.get("+16025550122")).toEqual({
       name: "Amy Laidlaw",
       kind: "owner",
       override: true
@@ -392,12 +392,12 @@ describe("resolveContactNames", () => {
   it("a manual name on a CUSTOMER-typed owner number sticks over the derived owner name (removed legacy: no more 'set type to other' workaround)", async () => {
     const { db } = makeDb({
       businesses: { data: { owner_name: "Amy Laidlaw", phone: null }, error: null },
-      business_telnyx_settings: { data: { forward_to_e164: "+15555550135" }, error: null },
+      business_telnyx_settings: { data: { forward_to_e164: "+16025550122" }, error: null },
       notification_preferences: { data: null, error: null },
       contacts: {
         data: [
           {
-            customer_e164: "+15555550135",
+            customer_e164: "+16025550122",
             alias_e164s: [],
             display_name: "Amy (personal cell)",
             type: "customer",
@@ -407,8 +407,8 @@ describe("resolveContactNames", () => {
         error: null
       }
     });
-    const out = await resolveContactNames(BIZ, ["+15555550135"], db as unknown as Client);
-    expect(out.get("+15555550135")).toEqual({
+    const out = await resolveContactNames(BIZ, ["+16025550122"], db as unknown as Client);
+    expect(out.get("+16025550122")).toEqual({
       name: "Amy (personal cell)",
       kind: "owner",
       override: true
@@ -418,12 +418,12 @@ describe("resolveContactNames", () => {
   it("an AUTO name on a non-customer number still loses to the derived owner identity (provenance, not type, decides)", async () => {
     const { db } = makeDb({
       businesses: { data: { owner_name: "Amy Laidlaw", phone: null }, error: null },
-      business_telnyx_settings: { data: { forward_to_e164: "+15555550135" }, error: null },
+      business_telnyx_settings: { data: { forward_to_e164: "+16025550122" }, error: null },
       notification_preferences: { data: null, error: null },
       contacts: {
         data: [
           {
-            customer_e164: "+15555550135",
+            customer_e164: "+16025550122",
             alias_e164s: [],
             display_name: "Auto Captured",
             type: "service",
@@ -433,9 +433,9 @@ describe("resolveContactNames", () => {
         error: null
       }
     });
-    const out = await resolveContactNames(BIZ, ["+15555550135"], db as unknown as Client);
+    const out = await resolveContactNames(BIZ, ["+16025550122"], db as unknown as Client);
     // No `override`: the auto name did not win, the derived owner name did.
-    expect(out.get("+15555550135")).toEqual({ name: "Amy Laidlaw", kind: "owner" });
+    expect(out.get("+16025550122")).toEqual({ name: "Amy Laidlaw", kind: "owner" });
   });
 
   it("renders an auto name on a non-customer contact as kind 'contact' WITHOUT override (no identity to beat)", async () => {
@@ -477,21 +477,21 @@ describe("resolveContactNames", () => {
 describe("businessOwnerNumbers", () => {
   it("coerces all three owner-typed fields to E.164, forward number first", async () => {
     const { db } = makeDb({
-      businesses: { data: { phone: "(555) 555-0137" }, error: null },
-      business_telnyx_settings: { data: { forward_to_e164: "5555550135" }, error: null },
+      businesses: { data: { phone: "(602) 555-0123" }, error: null },
+      business_telnyx_settings: { data: { forward_to_e164: "6025550122" }, error: null },
       notification_preferences: { data: { phone_number: "+14805551234" }, error: null }
     });
     const out = await businessOwnerNumbers(BIZ, db as unknown as Client);
-    expect(out).toEqual(["+15555550135", "+14805551234", "+15555550137"]);
+    expect(out).toEqual(["+16025550122", "+14805551234", "+16025550123"]);
   });
 
   it("drops blanks and unusable values rather than emitting junk", async () => {
     const { db } = makeDb({
       businesses: { data: { phone: null }, error: null },
-      business_telnyx_settings: { data: { forward_to_e164: "+15555550135" }, error: null },
+      business_telnyx_settings: { data: { forward_to_e164: "+16025550122" }, error: null },
       notification_preferences: { data: { phone_number: "not a phone" }, error: null }
     });
-    expect(await businessOwnerNumbers(BIZ, db as unknown as Client)).toEqual(["+15555550135"]);
+    expect(await businessOwnerNumbers(BIZ, db as unknown as Client)).toEqual(["+16025550122"]);
   });
 
   it("answers an empty list for a business with none of the three set", async () => {

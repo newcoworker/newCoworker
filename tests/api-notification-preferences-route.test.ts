@@ -19,7 +19,7 @@ import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 
 const OWNER = {
   userId: "user-1",
-  email: "owner@example.com",
+  email: "redacted16@example.com",
   isAdmin: false
 };
 
@@ -164,21 +164,21 @@ describe("api/notifications/preferences route", () => {
     );
   });
 
-  it("coerces a bare 10-digit US/Canada phone to E.164 before persisting (Amy's '5555550135' failed its first urgent SMS as Telnyx 40310)", async () => {
+  it("coerces a bare 10-digit US/Canada phone to E.164 before persisting (Amy's '6025550122' failed its first urgent SMS as Telnyx 40310)", async () => {
     const response = await POST(
       new Request("http://localhost/api/notifications/preferences", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           businessId: PREFS.business_id,
-          phone_number: "555-555-0135"
+          phone_number: "602-555-0122"
         })
       })
     );
     expect(response.status).toBe(200);
     expect(updateNotificationPreferences).toHaveBeenCalledWith(
       PREFS.business_id,
-      expect.objectContaining({ phone_number: "+15555550135" })
+      expect.objectContaining({ phone_number: "+16025550122" })
     );
   });
 

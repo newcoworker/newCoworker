@@ -314,7 +314,7 @@ describe("_shared/telnyx_sms_compliance", () => {
   });
 
   it("telnyxSendSms substitutes the gateway from-number for international destinations", async () => {
-    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16028384497");
+    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16025550124");
     const fetchImpl = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
@@ -323,13 +323,13 @@ describe("_shared/telnyx_sms_compliance", () => {
     await telnyxSendSms({
       apiKey: "KEY",
       messagingProfileId: "mp",
-      fromE164: "+15555550112",
+      fromE164: "+14385550109",
       toE164: "+85261234567",
       text: "hello",
       fetchImpl: fetchImpl as unknown as typeof fetch
     });
     const [, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
-    expect(JSON.parse(init.body as string)).toMatchObject({ from: "+16028384497" });
+    expect(JSON.parse(init.body as string)).toMatchObject({ from: "+16025550124" });
     vi.unstubAllEnvs();
   });
 
@@ -337,7 +337,7 @@ describe("_shared/telnyx_sms_compliance", () => {
     // Bugbot on PR #1229: gateway + alpha env both set would have stamped
     // the P2P number over the profile's registered alpha identity. The
     // seam must drop every phone-number `from` for alpha-profile sends.
-    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16028384497");
+    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16025550124");
     vi.stubEnv("TELNYX_INTL_ALPHA_PROFILE_ID", "alpha-prof");
     const fetchImpl = vi.fn().mockResolvedValue({
       ok: true,
@@ -347,7 +347,7 @@ describe("_shared/telnyx_sms_compliance", () => {
     await telnyxSendSms({
       apiKey: "KEY",
       messagingProfileId: "alpha-prof",
-      fromE164: "+15555550112",
+      fromE164: "+14385550109",
       toE164: "+85261234567",
       text: "owner alert",
       fetchImpl: fetchImpl as unknown as typeof fetch
@@ -360,7 +360,7 @@ describe("_shared/telnyx_sms_compliance", () => {
   });
 
   it("telnyxSendSms keeps the gateway substitution for non-alpha profiles when both envs are set", async () => {
-    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16028384497");
+    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16025550124");
     vi.stubEnv("TELNYX_INTL_ALPHA_PROFILE_ID", "alpha-prof");
     const fetchImpl = vi.fn().mockResolvedValue({
       ok: true,
@@ -370,18 +370,18 @@ describe("_shared/telnyx_sms_compliance", () => {
     await telnyxSendSms({
       apiKey: "KEY",
       messagingProfileId: "mp",
-      fromE164: "+15555550112",
+      fromE164: "+14385550109",
       toE164: "+85261234567",
       text: "hello",
       fetchImpl: fetchImpl as unknown as typeof fetch
     });
     const [, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
-    expect(JSON.parse(init.body as string)).toMatchObject({ from: "+16028384497" });
+    expect(JSON.parse(init.body as string)).toMatchObject({ from: "+16025550124" });
     vi.unstubAllEnvs();
   });
 
   it("telnyxSendSms keeps the tenant from-number for domestic sends with a gateway set", async () => {
-    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16028384497");
+    vi.stubEnv("TELNYX_INTL_GATEWAY_E164", "+16025550124");
     const fetchImpl = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,

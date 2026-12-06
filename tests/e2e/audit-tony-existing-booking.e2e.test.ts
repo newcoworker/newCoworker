@@ -33,7 +33,7 @@ import { geminiChatReply, requireGeminiKey, type ChatTurn } from "./gemini";
 const TONY_NOW = new Date("2026-11-03T15:00:00.000Z");
 const TONY_BOOKING_START = "2026-11-03T16:30:00.000Z"; // 10:30 AM CST = 11:30 AM EST
 const TONY_ZOOM = "https://us06web.zoom.us/j/123456789";
-const TONY_PHONE = "+15555550142";
+const TONY_PHONE = "+17785550129";
 const BIZ = "11111111-1111-4111-8111-111111111111";
 
 const TONY_HISTORY =

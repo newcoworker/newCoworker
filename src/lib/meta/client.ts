@@ -156,23 +156,38 @@ export function getMetaAppSecret(): string {
 /* OAuth state (HMAC-signed, binds the callback to a business)         */
 /* ------------------------------------------------------------------ */
 
+export type MetaOAuthState = {
+  businessId: string;
+  /** "add" starts a fresh login for an additional Page (multi-Page, PR 3). */
+  mode?: "add";
+  /** Reconnect this row instead of the business's first one. */
+  connectionId?: string;
+};
+
 type MetaOAuthStatePayload = {
   businessId: string;
   issuedAt: number;
+  mode?: "add";
+  connectionId?: string;
 };
 
 function signStatePayload(encoded: string): string {
   return createHmac("sha256", getMetaAppSecret()).update(encoded).digest("base64url");
 }
 
-export function createMetaOAuthState(businessId: string): string {
+export function createMetaOAuthState(
+  businessId: string,
+  opts?: { mode?: "add"; connectionId?: string }
+): string {
   const payload: MetaOAuthStatePayload = { businessId, issuedAt: Date.now() };
+  if (opts?.mode) payload.mode = opts.mode;
+  if (opts?.connectionId) payload.connectionId = opts.connectionId;
   const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
   return `${encoded}.${signStatePayload(encoded)}`;
 }
 
-/** Returns the bound businessId, or null for a forged/expired state. */
-export function verifyMetaOAuthState(state: string): string | null {
+/** Returns the bound state, or null for a forged/expired state. */
+export function verifyMetaOAuthState(state: string): MetaOAuthState | null {
   const parts = state.split(".");
   if (parts.length !== 2) return null;
   const [encoded, signature] = parts;
@@ -193,7 +208,19 @@ export function verifyMetaOAuthState(state: string): string | null {
     }
     if (typeof payload.issuedAt !== "number") return null;
     if (Date.now() - payload.issuedAt > META_STATE_TTL_MS) return null;
-    return payload.businessId;
+    if (payload.mode !== undefined && payload.mode !== "add") return null;
+    if (
+      payload.connectionId !== undefined &&
+      (typeof payload.connectionId !== "string" || payload.connectionId.length === 0)
+    ) {
+      return null;
+    }
+    // Only carry the optional fields when the state actually signed them:
+    // a legacy state (businessId + issuedAt only) verifies with both absent.
+    const result: MetaOAuthState = { businessId: payload.businessId };
+    if (payload.mode !== undefined) result.mode = payload.mode;
+    if (payload.connectionId !== undefined) result.connectionId = payload.connectionId;
+    return result;
   } catch {
     return null;
   }

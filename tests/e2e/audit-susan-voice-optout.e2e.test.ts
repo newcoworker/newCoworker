@@ -31,6 +31,7 @@ import {
 } from "../../vps/voice-bridge/src/protocol-leak-firewall";
 import { extractTranscriptionFrame } from "../../vps/voice-bridge/src/voice-transcript";
 import { classifyDoNotContact } from "../../src/lib/do-not-contact/classify";
+import { classifyInboundIntent } from "../../src/lib/inbound-intent/classify";
 import { reviewDoNotContact } from "../../src/lib/do-not-contact/review";
 import {
   applyDoNotContact,
@@ -504,6 +505,15 @@ describe("audit-susan SMS/FLOW: explicit stop persists durably", () => {
               apiKey: key,
               meter: async () => {}
             }),
+          // Since #2442 the sms and sms_stop sources classify through
+          // classifyIntent, not the old classify dep: without this the
+          // review falls back to process.env.GEMINI_API_KEY, which CI
+          // does not set, and returns model_failed instead of flagging.
+          classifyIntent: (input) =>
+            classifyInboundIntent(input, {
+              apiKey: key,
+              meter: async () => {}
+            }),
           client: db as never,
           notify: async (input) => {
             notified.push({ ...input });
@@ -587,7 +597,7 @@ describe("audit-susan SMS/FLOW: explicit stop persists durably", () => {
  * fixed confirmation, never the model's words. No real contact is flagged.
  */
 const GINA_STOP = "Stop texting me.";
-const GINA_PHONE = "+15555550141";
+const GINA_PHONE = "+17195550128";
 
 describe("Gina Consul: natural-language stop records DNC before the only reply", () => {
   it(
@@ -640,6 +650,15 @@ describe("Gina Consul: natural-language stop records DNC before the only reply",
               apiKey: key,
               meter: async () => {}
             }),
+          // Same injection as the Susan test above: since #2442 the sms
+          // source classifies through classifyIntent, and without this
+          // the review falls back to process.env.GEMINI_API_KEY, which
+          // CI does not set, and returns model_failed instead of flagging.
+          classifyIntent: (input) =>
+            classifyInboundIntent(input, {
+              apiKey: key,
+              meter: async () => {}
+            }),
           client: db as never,
           notify: async (input) => {
             notified.push({ ...input });
@@ -656,6 +675,191 @@ describe("Gina Consul: natural-language stop records DNC before the only reply",
       // The quote the owner sees is her words. The text we send her is not.
       expect(String(notified[0]?.quote ?? "")).toMatch(/stop texting me/i);
       expect(String(notified[0]?.quote ?? "")).not.toMatch(/please stop messaging me/i);
+    }
+  );
+});
+
+/**
+ * The new classifier (#2442): the sms and sms_stop sources decide through
+ * classifyIntent, not the old classify dep. These rows pin the three
+ * shapes the nightly missed when the test still injected only the old
+ * dep (the review then fell back to process.env.GEMINI_API_KEY, which CI
+ * does not set, and returned model_failed):
+ *
+ *   - Daniel P Milton: "Call me as a real person or don't call me at all"
+ *     matches the regex explicit-stop list ("don't call me"), but the
+ *     classifier says wants_human, so nothing is opted out and the owner
+ *     hears he wants a real person.
+ *   - Barbara Levy: "I will call you again when I'm ready" is not_now:
+ *     pause, not an opt out.
+ *   - A bare carrier keyword ("STOP") flags on the deterministic fast
+ *     path with no model call at all.
+ */
+describe("inbound intent classifier: wants_human, not_now, and bare STOP", () => {
+  const intentDeps = (key: string) => ({
+    classify: (input: { text: string; businessId: string }) =>
+      classifyDoNotContact(input, {
+        apiKey: key,
+        meter: async () => {}
+      }),
+    classifyIntent: (input: { text: string; businessId: string }) =>
+      classifyInboundIntent(input, {
+        apiKey: key,
+        meter: async () => {}
+      })
+  });
+
+  it(
+    "\"Call me as a real person or don't call me at all\" is wants_human, never an opt-out",
+    { timeout: 180_000 },
+    async () => {
+      const key = requireGeminiKey();
+      const notified: Array<Record<string, unknown>> = [];
+      const intentNotified: Array<Record<string, unknown>> = [];
+      const db = scriptedClient([
+        ok([{ ...{ id: "c-daniel", customer_e164: "+12088695815", alias_e164s: [], display_name: "Daniel P Milton", do_not_contact: false, tags: [] } }]),
+        ok([{ id: "c-daniel" }]),
+        ok([{ id: "c-daniel" }]),
+        ok([]),
+        ok([]),
+        ok([]),
+        ok([]),
+        ok([]),
+        ok([])
+      ]);
+      const result = await reviewDoNotContact(
+        {
+          source: "sms_stop",
+          businessId: BIZ,
+          phoneE164: SUSAN_PHONE,
+          text: "Call me as a real person or don't call me at all",
+          sourceId: "job-daniel-wants-human"
+        },
+        {
+          ...intentDeps(key),
+          client: db as never,
+          notify: async (input) => {
+            notified.push({ ...input });
+          },
+          notifyIntent: async (input) => {
+            intentNotified.push({ ...(input as unknown as Record<string, unknown>) });
+          }
+        }
+      );
+      expect(result).toEqual({ flagged: false, terminal: true, reason: "wants_human" });
+      // No opt-out: the owner is never told to stop, and no flow is
+      // cancelled or tag stripped for this contact.
+      expect(notified).toHaveLength(0);
+      expect(intentNotified).toHaveLength(1);
+      expect(intentNotified[0]).toMatchObject({ intent: "wants_human" });
+      expect(String(intentNotified[0]?.quote ?? "")).toMatch(/real person/i);
+    }
+  );
+
+  it(
+    "\"I will call you again when I'm ready\" is not_now, not an opt-out",
+    { timeout: 180_000 },
+    async () => {
+      const key = requireGeminiKey();
+      const notified: Array<Record<string, unknown>> = [];
+      const intentNotified: Array<Record<string, unknown>> = [];
+      const db = scriptedClient([
+        ok([{ id: "c-barbara", customer_e164: SUSAN_PHONE, alias_e164s: [], display_name: "Barbara Levy", do_not_contact: false, tags: [] }]),
+        ok([{ id: "c-barbara" }]),
+        ok([{ id: "c-barbara" }]),
+        ok([]),
+        ok([]),
+        ok([]),
+        ok([]),
+        ok([]),
+        ok([])
+      ]);
+      const result = await reviewDoNotContact(
+        {
+          source: "sms",
+          businessId: BIZ,
+          phoneE164: SUSAN_PHONE,
+          text: "I will call you again when I'm ready",
+          sourceId: "job-barbara-not-now"
+        },
+        {
+          ...intentDeps(key),
+          client: db as never,
+          notify: async (input) => {
+            notified.push({ ...input });
+          },
+          notifyIntent: async (input) => {
+            intentNotified.push({ ...(input as unknown as Record<string, unknown>) });
+          }
+        }
+      );
+      expect(result).toEqual({ flagged: false, terminal: true, reason: "not_now" });
+      expect(notified).toHaveLength(0);
+      expect(intentNotified).toHaveLength(1);
+      expect(intentNotified[0]).toMatchObject({ intent: "not_now" });
+    }
+  );
+
+  it(
+    "bare STOP on the fast path flags with no model call",
+    { timeout: 180_000 },
+    async () => {
+      const key = requireGeminiKey();
+      const susanContact = {
+        id: "c-susan",
+        customer_e164: SUSAN_PHONE,
+        alias_e164s: [],
+        display_name: "Susan Nelson",
+        do_not_contact: false,
+        tags: ["Needs Follow Up", "Engaged"]
+      };
+      const cadenceRun = {
+        id: "run-d8fdb32a",
+        status: "awaiting_reply",
+        context: { trigger: { from: SUSAN_PHONE } },
+        revision: 3,
+        flow_id: "flow-cadence"
+      };
+      const db = scriptedClient([
+        ok([{ ...susanContact }]),
+        ok([{ id: "c-susan" }]),
+        ok([{ id: "c-susan" }]),
+        ok([cadenceRun]),
+        ok([{ id: "flow-cadence", name: "Needs Follow Up cadence" }]),
+        ok([{ id: "run-d8fdb32a" }]),
+        ok([{ id: "sched-1" }]),
+        ok([]),
+        ok([])
+      ]);
+      const notified: Array<Record<string, unknown>> = [];
+      // The classifier must never run here: a throwing dep proves the
+      // carrier-keyword fast path settles the text deterministically.
+      const result = await reviewDoNotContact(
+        {
+          source: "sms_stop",
+          businessId: BIZ,
+          phoneE164: SUSAN_PHONE,
+          text: "STOP",
+          sourceId: "job-bare-stop"
+        },
+        {
+          ...intentDeps(key),
+          classifyIntent: async () => {
+            throw new Error("classifier must not run on the bare-STOP fast path");
+          },
+          client: db as never,
+          notify: async (input) => {
+            notified.push({ ...input });
+          }
+        }
+      );
+      expect(result).toEqual({ flagged: true, terminal: true, reason: "flagged" });
+      expect(notified).toHaveLength(1);
+      expect(notified[0]).toMatchObject({
+        quote: "STOP",
+        stoppedFlowNames: ["Needs Follow Up cadence"],
+        strippedTags: ["Needs Follow Up", "Engaged"]
+      });
     }
   );
 });

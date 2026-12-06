@@ -25,7 +25,7 @@ import { EXPECT_TEXT_TIMEOUT_MS, waitForExpectedText } from "../vps/aiflow-rende
 
 const TRIGGER = {
   channel: "sms",
-  conditions: [{ type: "from_matches", value: "5555550105" }]
+  conditions: [{ type: "from_matches", value: "3145550130" }]
 } as const;
 
 describe("browse_action.expectText schema", () => {

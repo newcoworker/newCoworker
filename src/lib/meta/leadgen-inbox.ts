@@ -186,11 +186,21 @@ async function terminalFail(
   return true;
 }
 
-function flowData(row: MetaLeadgenInboxRow, lead: MetaLead): Record<string, string> {
+function flowData(
+  row: MetaLeadgenInboxRow,
+  lead: MetaLead,
+  connection: MetaConnectionRow
+): Record<string, string> {
   return {
     ...lead.fields,
     leadgen_id: lead.id,
     page_id: row.page_id,
+    // The Page the lead came from, next to its id: flows can tell Pages
+    // apart without another lookup, and {{trigger.page_name}} reads plainly.
+    // The Page id is the fallback name when the row has none, so the field
+    // is always there to filter on.
+    page_name: connection.page_name ?? row.page_id,
+    ...(connection.label ? { connection_label: connection.label } : {}),
     ...(lead.formId ? { form_id: lead.formId } : {}),
     ...(lead.adId ? { ad_id: lead.adId } : {}),
     ...(lead.createdTime ? { created_time: lead.createdTime } : {}),
@@ -304,11 +314,11 @@ async function workRow(row: MetaLeadgenInboxRow): Promise<RowWork> {
 
   try {
     const lead = await fetchLead(claimed.leadgen_id, connection.pageToken as string);
-    await clearMetaTokenInvalid(businessId);
+    await clearMetaTokenInvalid(businessId, connection.id);
     const result = await processWebhookFlowEvent(businessId, {
       source: "facebook_lead_ads",
       eventId: claimed.leadgen_id,
-      data: flowData(claimed, lead)
+      data: flowData(claimed, lead, connection)
     });
     if (result.tierBlocked) {
       const reason = "webhooks require the Standard plan";
@@ -338,7 +348,10 @@ async function workRow(row: MetaLeadgenInboxRow): Promise<RowWork> {
     });
     return { outcome: "processed", claimed: true, held: false, reason: null };
   } catch (err) {
-    await reportMetaCallFailure(businessId, err, { surface: "lead_fetch" });
+    await reportMetaCallFailure(businessId, err, {
+      surface: "lead_fetch",
+      connectionId: connection.id
+    });
     const kind = classifyMetaLeadgenError(err);
     const reason = errorText(err);
     if (kind === "reauth") {

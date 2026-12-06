@@ -16,7 +16,7 @@ import {
  * `webchat` and must survive the sweep untouched.
  */
 
-const PHONE = "+15555550102";
+const PHONE = "+12185550101";
 const BOOKED_AT = "2026-08-03T21:46:46.721Z";
 
 const contact = (over: Partial<CandidateContact> = {}): CandidateContact => ({
@@ -50,7 +50,7 @@ describe("decideRetag", () => {
   });
 
   it("accepts a contact rollup that landed BEFORE its booking row", () => {
-    // Live case +15555550101: the contact write beat the ledger row by 41
+    // Live case +12095550100: the contact write beat the ledger row by 41
     // seconds. A one-directional window rejected it even though the
     // booking-page row was sitting right there, so the window is symmetric.
     const decision = decideRetag(
@@ -105,7 +105,7 @@ describe("decideRetag", () => {
     });
 
     it("refuses once the row has been touched after creation", () => {
-      // Live case +16025551234: created 15:50:24, last touched 15:54:40,
+      // Live case +16025550121: created 15:50:24, last touched 15:54:40,
       // two interactions, no bookings. Genuinely ambiguous, stays webchat.
       const decision = decideRetag(
         untouched({

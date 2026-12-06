@@ -76,7 +76,7 @@ describe("api/internal/availability-confirmation route", () => {
         businessId: BIZ,
         reply: "You're booked for 5pm PST.",
         customerText: "yes",
-        customerPhone: "+15555550142",
+        customerPhone: "+17785550129",
         customerEmail: "lead@example.com"
       })
     );
@@ -86,7 +86,7 @@ describe("api/internal/availability-confirmation route", () => {
       reply: "You're booked for 5pm PST.",
       customerText: "yes",
       timezone: undefined,
-      customerPhone: "+15555550142",
+      customerPhone: "+17785550129",
       customerEmail: "lead@example.com"
     });
   });

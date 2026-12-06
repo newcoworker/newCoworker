@@ -231,7 +231,7 @@ export async function ownerAlertNumbers(
     (bizRes.data as { phone?: string | null } | null)?.phone
   ];
   // Normalized on the way out: two of the three are free-form owner-typed
-  // fields, so "(555) 555-0135" and "+15555550135" are the same person and a
+  // fields, so "(602) 555-0122" and "+16025550122" are the same person and a
   // raw string compare would say otherwise.
   const numbers = [...new Set(raw.map((n) => normalizeE164(n ?? "")).filter((n): n is string => Boolean(n)))];
   return { numbers, readFailed: false };

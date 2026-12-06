@@ -592,6 +592,103 @@ describe("findNewerCandidates / evaluateListedModels", () => {
   });
 });
 
+describe("Gemini 4 named models", () => {
+  it("lists gemini-4-neon as a newer candidate and drops its preview id", () => {
+    expect(
+      findNewerCandidates(
+        ["gemini-3.8-flash", "gemini-4-neon", "gemini-4-neon-preview"],
+        GEMINI_MODEL_PINS,
+        PRICES
+      )
+    ).toEqual(["gemini-4-neon"]);
+  });
+
+  it("skips gemini-4-neon on a flagship pin because it costs more, never adopts", () => {
+    const rec = recommendForPin(pinByIdRequired("voice-task"), "gemini-4-neon", {
+      probe: okProbe("gemini-4-neon"),
+      candidatePrice: { in: 3, out: 15 },
+      pinPrice: { in: 1.5, out: 7.5 }
+    });
+    expect(rec.verdict).toBe("skip");
+    expect(rec.reasons.join(" ")).toContain("Costs more");
+  });
+
+  it("keeps mid, cheap, live, and image pins on skip for gemini-4-neon", () => {
+    const ctx = {
+      probe: okProbe("gemini-4-neon"),
+      candidatePrice: { in: 3, out: 15 } as GeminiPrice,
+      pinPrice: { in: 1.5, out: 7.5 } as GeminiPrice
+    };
+    expect(recommendForPin(pinByIdRequired("sms-chat"), "gemini-4-neon", ctx).verdict).toBe(
+      "skip"
+    );
+    expect(recommendForPin(pinByIdRequired("webchat"), "gemini-4-neon", ctx).verdict).toBe(
+      "skip"
+    );
+    expect(recommendForPin(pinByIdRequired("gemini-live"), "gemini-4-neon", ctx).verdict).toBe(
+      "skip"
+    );
+    expect(recommendForPin(pinByIdRequired("images"), "gemini-4-neon", ctx).verdict).toBe("skip");
+  });
+
+  it("waits on a flagship pin for gemini-4-neon with no table row and no published price, never adopts", () => {
+    expect(predecessorPriceFor("gemini-4-neon", GEMINI_MODEL_PINS, PRICES)).toBeNull();
+    expect(resolveCandidatePrice("gemini-4-neon", GEMINI_MODEL_PINS, PRICES, {})).toEqual({
+      price: null,
+      source: "unknown"
+    });
+    const report = evaluateListedModels({
+      listedIds: ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-neon"],
+      pins: GEMINI_MODEL_PINS,
+      probes: { "gemini-4-neon": okProbe("gemini-4-neon") },
+      prices: PRICES,
+      generatedAt: "t"
+    });
+    expect(report.evaluations).toHaveLength(1);
+    expect(report.evaluations[0].price).toBeNull();
+    expect(report.evaluations[0].priceSource).toBe("unknown");
+    const flagship = report.evaluations[0].recommendations.find((r) => r.pinId === "voice-task");
+    expect(flagship?.verdict).toBe("wait");
+    expect(flagship?.reasons.join(" ")).toContain("No post-intro list price on file");
+    expect(reportHasAdopt(report)).toBe(false);
+  });
+
+  it("does not let named gemini-4 models inherit a Flash predecessor price", () => {
+    for (const name of ["neon", "hydrogen", "carbon", "argon", "xenon"]) {
+      expect(predecessorPriceFor(`gemini-4-${name}`, GEMINI_MODEL_PINS, PRICES)).toBeNull();
+    }
+  });
+
+  it("still lets a later gemini-4-flash inherit the newest older Flash pin price", () => {
+    expect(predecessorPriceFor("gemini-4-flash", GEMINI_MODEL_PINS, PRICES)).toEqual({
+      in: 1.5,
+      out: 7.5
+    });
+  });
+
+  it("shows gemini-4-neon in the report body as a newer candidate with a skip eval", () => {
+    const report = evaluateListedModels({
+      listedIds: ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-neon"],
+      pins: GEMINI_MODEL_PINS,
+      probes: { "gemini-4-neon": okProbe("gemini-4-neon") },
+      prices: PRICES,
+      published: { "gemini-4-neon": { in: 3, out: 15 } },
+      generatedAt: "t"
+    });
+    expect(report.newerThanPins).toEqual(["gemini-4-neon"]);
+    expect(report.evaluations).toHaveLength(1);
+    expect(report.evaluations[0].price).toEqual({ in: 3, out: 15 });
+    expect(report.evaluations[0].priceSource).toBe("docs");
+    const flagship = report.evaluations[0].recommendations.find((r) => r.pinId === "voice-task");
+    expect(flagship?.verdict).toBe("skip");
+    expect(flagship?.reasons.join(" ")).toContain("Costs more");
+    expect(report.evaluations[0].recommendations.some((r) => r.verdict === "adopt")).toBe(false);
+    expect(reportHasAdopt(report)).toBe(false);
+    expect(formatEvalReport(report)).toContain("## gemini-4-neon");
+    expect(formatEvalReport(report)).toContain("### skip");
+  });
+});
+
 describe("formatEvalReport", () => {
   it("renders adopt/wait/skip/already groups and an unknown price", () => {
     const report = evaluateListedModels({
