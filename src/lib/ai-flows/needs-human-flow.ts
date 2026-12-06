@@ -69,7 +69,10 @@ type TeamFirstFlowRow = {
   deleted_at: string | null;
 };
 
-/** Look the seeded flow up by name (includes soft-deleted rows, for restore). */
+/** Look the seeded flow up by name (includes soft-deleted rows, for restore).
+ * Live rows sort first: deleted_at DESC puts NULL first, so a live row is
+ * preferred over a soft-deleted one and a restore never revives an old
+ * deleted row next to a live one. */
 async function lookupNeedsHumanTeamFlow(
   db: SupabaseClient,
   businessId: string
@@ -79,6 +82,7 @@ async function lookupNeedsHumanTeamFlow(
     .select("id, enabled, deleted_at")
     .eq("business_id", businessId)
     .eq("name", NEEDS_HUMAN_TEAM_FLOW_NAME)
+    .order("deleted_at", { ascending: false })
     .order("created_at", { ascending: true })
     .limit(1)
     .maybeSingle();
@@ -130,9 +134,11 @@ async function healNeedsHumanTeamFlow(
  * Employees toggle can leave two live handoff flows.
  *
  * Two callers can also race the lookup-then-insert and seed two flows
- * with the same name. The name-scoped unique index (20261206215359)
- * turns the loser's insert into a 23505, and the re-lookup below finds
- * the winner instead of seeding a duplicate.
+ * with the same name. There is no unique index on the name (a tighter
+ * constraint on existing data needs an owner decision), so the insert
+ * is followed by an app-level convergence: re-select the live rows and,
+ * when the oldest is not the one just inserted, soft-delete the fresh
+ * insert and use the oldest, so both racers land on the same flow.
  */
 export async function ensureNeedsHumanTeamFlow(
   businessId: string,
@@ -156,17 +162,38 @@ export async function ensureNeedsHumanTeamFlow(
     })
     .select("id")
     .single();
-  if (!insertErr) return { flowId: (inserted as { id: string }).id, created: true };
-  if ((insertErr as { code?: string }).code !== "23505") {
+  if (insertErr) {
     throw new Error(`ensureNeedsHumanTeamFlow: insert: ${insertErr.message}`);
   }
-  // Lost the race to a concurrent caller: the winner is now visible.
-  const winner = await lookupNeedsHumanTeamFlow(db, businessId);
-  if (!winner) {
-    throw new Error("ensureNeedsHumanTeamFlow: insert raced but no flow found");
+  const insertedId = (inserted as { id: string }).id;
+  // Converge: a concurrent caller may have seeded the same name first.
+  // Re-select the live rows; when the oldest is not the one just
+  // inserted, this caller lost the race: soft-delete its own insert
+  // (scoped to its id) and use the oldest, so at most one live flow
+  // survives.
+  const { data: liveRows, error: liveErr } = await db
+    .from("ai_flows")
+    .select("id, enabled, deleted_at")
+    .eq("business_id", businessId)
+    .eq("name", NEEDS_HUMAN_TEAM_FLOW_NAME)
+    .is("deleted_at", null)
+    .order("created_at", { ascending: true })
+    .order("id", { ascending: true });
+  if (liveErr) throw new Error(`ensureNeedsHumanTeamFlow: converge: ${liveErr.message}`);
+  const oldest = (liveRows as TeamFirstFlowRow[] | null)?.[0];
+  if (!oldest) {
+    throw new Error("ensureNeedsHumanTeamFlow: converge: no live flow found after insert");
   }
-  await healNeedsHumanTeamFlow(db, businessId, winner);
-  return { flowId: winner.id, created: false };
+  if (oldest.id === insertedId) return { flowId: insertedId, created: true };
+  const { error: softDeleteErr } = await db
+    .from("ai_flows")
+    .update({ deleted_at: new Date().toISOString(), enabled: false })
+    .eq("id", insertedId);
+  if (softDeleteErr) {
+    throw new Error(`ensureNeedsHumanTeamFlow: converge soft-delete: ${softDeleteErr.message}`);
+  }
+  await healNeedsHumanTeamFlow(db, businessId, oldest);
+  return { flowId: oldest.id, created: false };
 }
 
 /**

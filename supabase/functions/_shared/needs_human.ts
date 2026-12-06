@@ -273,7 +273,10 @@ async function healTeamFirstFlow(
   return true;
 }
 
-/** Look the seeded flow up by name (includes soft-deleted rows, for restore). */
+/** Look the seeded flow up by name (includes soft-deleted rows, for restore).
+ * Live rows sort first: deleted_at DESC puts NULL first, so a live row is
+ * preferred over a soft-deleted one and a restore never revives an old
+ * deleted row next to a live one. */
 async function lookupTeamFirstFlow(
   supabase: AnyClient,
   businessId: string
@@ -283,6 +286,7 @@ async function lookupTeamFirstFlow(
     .select("id, enabled, deleted_at")
     .eq("business_id", businessId)
     .eq("name", NEEDS_HUMAN_TEAM_FLOW_NAME)
+    .order("deleted_at", { ascending: false })
     .order("created_at", { ascending: true })
     .limit(1)
     .maybeSingle();
@@ -297,9 +301,11 @@ async function lookupTeamFirstFlow(
  * failure, and the caller pages the owner directly instead. Never throws.
  *
  * Two escalations can race the lookup-then-insert and seed two flows
- * with the same name. The name-scoped unique index
- * (20261206215359) turns the loser's insert into a 23505, and the
- * re-lookup below finds the winner instead of seeding a duplicate.
+ * with the same name. There is no unique index on the name (a tighter
+ * constraint on existing data needs an owner decision), so the insert
+ * is followed by an app-level convergence: re-select the live rows and,
+ * when the oldest is not the one just inserted, soft-delete the fresh
+ * insert and use the oldest, so both racers land on the same flow.
  *
  * This is what makes businesses.needs_human_team_first self-sufficient:
  * the setting no longer depends on a hand-built automation row surviving.
@@ -315,7 +321,7 @@ async function ensureTeamFirstFlow(supabase: AnyClient, businessId: string): Pro
       return false;
     }
     if (data) return healTeamFirstFlow(supabase, data);
-    const { error: insertErr } = await supabase
+    const { data: inserted, error: insertErr } = await supabase
       .from("ai_flows")
       .insert({
         business_id: businessId,
@@ -325,22 +331,47 @@ async function ensureTeamFirstFlow(supabase: AnyClient, businessId: string): Pro
       })
       .select("id")
       .maybeSingle();
-    if (!insertErr) return true;
-    if ((insertErr as { code?: string }).code !== "23505") {
+    if (insertErr) {
       console.error("needs_human: team-first flow create", insertErr);
       return false;
     }
-    // Lost the race to a concurrent escalation: the winner is now visible.
-    const { data: raced, error: racedErr } = await lookupTeamFirstFlow(supabase, businessId);
-    if (racedErr) {
-      console.error("needs_human: team-first flow re-lookup", racedErr);
+    const insertedId = (inserted as { id: string } | null)?.id;
+    if (!insertedId) {
+      console.error("needs_human: team-first flow create returned no id");
       return false;
     }
-    if (!raced) {
-      console.error("needs_human: team-first flow create raced but no flow found");
+    // Converge: a concurrent escalation may have seeded the same name
+    // first. Re-select the live rows; when the oldest is not the one
+    // just inserted, this caller lost the race: soft-delete its own
+    // insert (scoped to its id) and use the oldest, so both racers
+    // land on the same flow and at most one live flow survives.
+    const { data: liveRows, error: liveErr } = await supabase
+      .from("ai_flows")
+      .select("id, enabled, deleted_at")
+      .eq("business_id", businessId)
+      .eq("name", NEEDS_HUMAN_TEAM_FLOW_NAME)
+      .is("deleted_at", null)
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true });
+    if (liveErr) {
+      console.error("needs_human: team-first flow converge", liveErr);
       return false;
     }
-    return healTeamFirstFlow(supabase, raced);
+    const oldest = (liveRows as TeamFirstFlowRow[] | null)?.[0];
+    if (!oldest) {
+      console.error("needs_human: team-first flow converge found no live rows");
+      return false;
+    }
+    if (oldest.id === insertedId) return true;
+    const { error: softDeleteErr } = await supabase
+      .from("ai_flows")
+      .update({ deleted_at: new Date().toISOString(), enabled: false })
+      .eq("id", insertedId);
+    if (softDeleteErr) {
+      console.error("needs_human: team-first flow converge soft-delete", softDeleteErr);
+      return false;
+    }
+    return healTeamFirstFlow(supabase, oldest);
   } catch (e) {
     console.error("needs_human: team-first flow ensure", e);
     return false;

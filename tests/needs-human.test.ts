@@ -391,6 +391,7 @@ describe("escalateToHuman", () => {
         { data: [] }, // flows page #1: nothing enabled matches → 0 runs
         { data: null }, // seeded-flow lookup: no row
         { data: { id: "flow-new" } }, // seeded-flow insert
+        { data: [{ id: "flow-new", enabled: true, deleted_at: null }] }, // converge: only our row
         { data: [handoffFlowRow] }, // flows page #2: the restored flow matches
         { data: null } // run insert (ok)
       ]);
@@ -398,6 +399,9 @@ describe("escalateToHuman", () => {
       expect(fetchFn).not.toHaveBeenCalled();
       // The tag was already written in the team-first attempt, no re-write.
       expect(calls.filter((c) => c.table === "contacts" && c.name === "update")).toHaveLength(1);
+      // Won the race: the converge found only our own insert, so no
+      // flow row was soft-deleted.
+      expect(calls.filter((c) => c.table === "ai_flows" && c.name === "update")).toHaveLength(0);
       // The restore created the seeded flow, enabled, under its managed name.
       const flowInsert = calls.find((c) => c.table === "ai_flows" && c.name === "insert");
       expect(flowInsert).toBeDefined();
@@ -474,6 +478,19 @@ describe("escalateToHuman", () => {
       expect(fetchFn).not.toHaveBeenCalled();
       expect(calls.filter((c) => c.table === "ai_flows" && c.name === "update")).toHaveLength(0);
       expect(calls.filter((c) => c.table === "ai_flow_runs" && c.name === "insert")).toHaveLength(1);
+      // The lookup prefers a live row over a soft-deleted one: deleted_at
+      // DESC (NULL first) sorts before created_at, so a restore never
+      // revives an old deleted row next to a live one. (The flows pages
+      // order by id only, so this order call can only be the lookup.)
+      expect(
+        calls.some(
+          (c) =>
+            c.table === "ai_flows" &&
+            c.name === "order" &&
+            c.args[0] === "deleted_at" &&
+            (c.args[1] as { ascending: boolean }).ascending === false
+        )
+      ).toBe(true);
     });
 
     it("toggle ON, seeded-flow restore update fails: falls through to the owner page (never silent)", async () => {
@@ -527,10 +544,11 @@ describe("escalateToHuman", () => {
       err.mockRestore();
     });
 
-    it("toggle ON, seeded-flow insert loses a race: re-selects the winner and offers the team", async () => {
+    it("toggle ON, seeded-flow insert loses a race: soft-deletes its own insert and offers the team", async () => {
       // Two escalations racing the lookup-then-insert seed two flows with
-      // the same name. The name-scoped unique index turns the loser's
-      // insert into a 23505, and the re-lookup finds the winner.
+      // the same name. There is no unique index on the name, so both
+      // inserts succeed; the converge re-select finds the oldest live
+      // row, the loser soft-deletes its own insert and uses the oldest.
       const fetchFn = okFetch();
       const { db, calls } = makeDb([
         { data: contactRow() },
@@ -539,27 +557,37 @@ describe("escalateToHuman", () => {
         { data: [] }, // goal-event runs
         { data: [] }, // flows page #1: nothing enabled matches → 0 runs
         { data: null }, // seeded-flow lookup: no row
+        { data: { id: "flow-loser" } }, // seeded-flow insert succeeds
         {
-          data: null,
-          error: {
-            code: "23505",
-            message: "duplicate key value violates unique constraint"
-          }
-        }, // seeded-flow insert loses the race
-        { data: { id: "flow-winner", enabled: true, deleted_at: null } }, // re-lookup finds the winner
+          data: [
+            { id: "flow-1", enabled: true, deleted_at: null },
+            { id: "flow-loser", enabled: true, deleted_at: null }
+          ]
+        }, // converge: oldest live row first
+        { data: null }, // soft-delete of our own insert
         { data: [handoffFlowRow] }, // flows page #2: the winner matches
         { data: null } // run insert (ok)
       ]);
       expect(await escalateToHuman(db, input(fetchFn))).toBe("team_offered");
       expect(fetchFn).not.toHaveBeenCalled();
-      // Exactly one insert attempt: the loser's 23505 did not seed a second flow.
+      // Exactly one insert attempt; the loser converged instead of
+      // seeding a second live flow.
       expect(calls.filter((c) => c.table === "ai_flows" && c.name === "insert")).toHaveLength(1);
+      const flowUpdates = calls.filter((c) => c.table === "ai_flows" && c.name === "update");
+      expect(flowUpdates).toHaveLength(1);
+      const softDelete = flowUpdates[0].args[0] as { deleted_at: string; enabled: boolean };
+      expect(typeof softDelete.deleted_at).toBe("string");
+      expect(softDelete.enabled).toBe(false);
+      const scopedEq = calls
+        .slice(calls.indexOf(flowUpdates[0]))
+        .find((c) => c.name === "eq");
+      expect(scopedEq?.args).toEqual(["id", "flow-loser"]);
       expect(calls.filter((c) => c.table === "ai_flow_runs" && c.name === "insert")).toHaveLength(
         1
       );
     });
 
-    it("toggle ON, seeded-flow insert loses a race and no winner is found: falls through to the owner page", async () => {
+    it("toggle ON, seeded-flow insert succeeds but the converge re-select finds no live rows: falls through to the owner page", async () => {
       const err = vi.spyOn(console, "error").mockImplementation(() => {});
       const fetchFn = okFetch();
       const { db } = makeDb([
@@ -569,21 +597,15 @@ describe("escalateToHuman", () => {
         { data: [] }, // goal-event runs
         { data: [] }, // flows page: nothing enabled matches → 0 runs
         { data: null }, // seeded-flow lookup: no row
-        {
-          data: null,
-          error: {
-            code: "23505",
-            message: "duplicate key value violates unique constraint"
-          }
-        }, // seeded-flow insert loses the race
-        { data: null } // re-lookup: still nothing
+        { data: { id: "flow-new" } }, // seeded-flow insert succeeds
+        { data: [] } // converge: no live rows (our insert should be there)
       ]);
       expect(await escalateToHuman(db, input(fetchFn))).toBe("escalated");
       expect(fetchFn).toHaveBeenCalledTimes(1);
       err.mockRestore();
     });
 
-    it("toggle ON, seeded-flow insert loses a race and the re-lookup fails: falls through to the owner page", async () => {
+    it("toggle ON, seeded-flow converge re-select fails: falls through to the owner page", async () => {
       const err = vi.spyOn(console, "error").mockImplementation(() => {});
       const fetchFn = okFetch();
       const { db } = makeDb([
@@ -593,14 +615,49 @@ describe("escalateToHuman", () => {
         { data: [] }, // goal-event runs
         { data: [] }, // flows page: nothing enabled matches → 0 runs
         { data: null }, // seeded-flow lookup: no row
+        { data: { id: "flow-new" } }, // seeded-flow insert succeeds
+        { data: null, error: { message: "boom" } } // converge re-select fails
+      ]);
+      expect(await escalateToHuman(db, input(fetchFn))).toBe("escalated");
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      err.mockRestore();
+    });
+
+    it("toggle ON, seeded-flow insert returns no id: falls through to the owner page", async () => {
+      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      const fetchFn = okFetch();
+      const { db } = makeDb([
+        { data: contactRow() },
+        toggleOn,
+        { data: null }, // tag update (ok)
+        { data: [] }, // goal-event runs
+        { data: [] }, // flows page: nothing enabled matches → 0 runs
+        { data: null }, // seeded-flow lookup: no row
+        { data: null } // seeded-flow insert returns no row and no error
+      ]);
+      expect(await escalateToHuman(db, input(fetchFn))).toBe("escalated");
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      err.mockRestore();
+    });
+
+    it("toggle ON, seeded-flow converge soft-delete fails: falls through to the owner page", async () => {
+      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      const fetchFn = okFetch();
+      const { db } = makeDb([
+        { data: contactRow() },
+        toggleOn,
+        { data: null }, // tag update (ok)
+        { data: [] }, // goal-event runs
+        { data: [] }, // flows page: nothing enabled matches → 0 runs
+        { data: null }, // seeded-flow lookup: no row
+        { data: { id: "flow-loser" } }, // seeded-flow insert succeeds
         {
-          data: null,
-          error: {
-            code: "23505",
-            message: "duplicate key value violates unique constraint"
-          }
-        }, // seeded-flow insert loses the race
-        { data: null, error: { message: "boom" } } // re-lookup fails
+          data: [
+            { id: "flow-1", enabled: true, deleted_at: null },
+            { id: "flow-loser", enabled: true, deleted_at: null }
+          ]
+        }, // converge: oldest live row first
+        { data: null, error: { message: "boom" } } // soft-delete of our own insert fails
       ]);
       expect(await escalateToHuman(db, input(fetchFn))).toBe("escalated");
       expect(fetchFn).toHaveBeenCalledTimes(1);
@@ -645,6 +702,7 @@ describe("escalateToHuman", () => {
         { data: [] }, // flows page #1: nothing enabled matches → 0 runs
         { data: null }, // seeded-flow lookup: no row
         { data: { id: "flow-new" } }, // seeded-flow insert
+        { data: [{ id: "flow-new", enabled: true, deleted_at: null }] }, // converge: only our row
         { data: [] } // flows page #2: the restored flow still does not match → 0 runs
       ]);
       expect(await escalateToHuman(db, input(fetchFn))).toBe("escalated");
