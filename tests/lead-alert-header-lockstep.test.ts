@@ -17,6 +17,12 @@ const FIXTURES: {
   { body: "", vars: {} },
   { body: "New lead", vars: { lead_type: "selling", lead_address: "72 Farnsworth Drive, Mesa AZ 85209" } },
   { body: "****************\nHello", vars: { buyer_or_seller: "both" } },
+  // An outbound follow-up summary opens with the caps title: the runVars
+  // lines go right after it, never above it (PR #2422 follow-up).
+  {
+    body: "AI FOLLOW-UP CALL SUMMARY\nOutcome: reached voicemail, left the scripted message.",
+    vars: { lead_type: "seller", lead_address: "72 Farnsworth Drive, Mesa AZ 85209" }
+  },
   {
     body: "Lead type: Seller\nAddress: 1 Main St",
     vars: { lead_address: "Mesa, AZ 85209" }
