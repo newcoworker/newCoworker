@@ -15,9 +15,9 @@
  * /api/internal/push-send, exactly as they reach Slack and WhatsApp.
  */
 
-import webpush, { WebPushError } from "web-push";
+import { sendNotification, WebPushError } from "web-push";
 import { logger } from "@/lib/logger";
-import { vapidKeysFromEnv } from "@/lib/push/keys";
+import { vapidKeysFromEnv, type VapidKeys } from "@/lib/push/keys";
 import { buildPushPayload } from "@/lib/push/payload";
 import { pushAllowedForBusiness } from "@/lib/push/tier-gate";
 import {
@@ -92,15 +92,22 @@ function isExpiredPushStatus(status: number): boolean {
 
 async function sendOne(
   row: PushSubscriptionRow,
-  payload: string
+  payload: string,
+  vapidDetails: VapidKeys
 ): Promise<SingleSendOutcome> {
   try {
-    await webpush.sendNotification(
+    // web-push 4 has no default export. sendNotification is the bound entry
+    // point. setVapidDetails is exported unbound and writes process-global
+    // key material, so the keys deliverPush resolved for this dispatch travel
+    // on the request. getVapidHeaders still checks the subject and the key
+    // lengths before anything is signed.
+    await sendNotification(
       {
         endpoint: row.endpoint,
         keys: { p256dh: row.p256dh, auth: row.auth }
       },
-      payload
+      payload,
+      { vapidDetails }
     );
     return { ok: true };
   } catch (err) {
@@ -198,7 +205,6 @@ export async function deliverPush(input: PushDeliveryInput): Promise<PushDeliver
     if (rows.length === 0) return { ok: false, reason: "not_connected" };
   }
 
-  webpush.setVapidDetails(keys.subject, keys.publicKey, keys.privateKey);
   const payload = buildPushPayload({
     title: input.title,
     body: input.body,
@@ -207,7 +213,7 @@ export async function deliverPush(input: PushDeliveryInput): Promise<PushDeliver
     tag: input.tag
   });
 
-  const outcomes = await Promise.all(rows.map((row) => sendOne(row, payload)));
+  const outcomes = await Promise.all(rows.map((row) => sendOne(row, payload, keys)));
 
   const delivered: string[] = [];
   const expired: string[] = [];
