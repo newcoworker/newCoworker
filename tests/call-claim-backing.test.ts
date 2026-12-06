@@ -158,8 +158,9 @@ describe("smsBodyCallClaim", () => {
   });
 
   it("does not match negated bare call patterns", () => {
-    // The bare patterns have no auxiliary to break on, so they need the
-    // same negation lookbehind the presence guard's bare phrase uses.
+    // The bare patterns have no auxiliary to break on, so they need a
+    // negation check that only counts a negation directly governing the
+    // phrase (see GOVERNED_NEGATION_BEFORE).
     expect(smsBodyCallClaim("Don't expect a call from us.")).toBeNull();
     expect(smsBodyCallClaim("I'm not stepping in to give you a call.")).toBeNull();
     expect(smsBodyCallClaim("Never expect a call from us.")).toBeNull();
@@ -168,6 +169,32 @@ describe("smsBodyCallClaim", () => {
       "call_claim"
     );
     expect(smsBodyCallClaim(JOSEPH_LINE, { personNames: ["Amy"] })).toBe("call_claim");
+  });
+
+  it("does not let a courtesy no suppress a bare call pattern", () => {
+    // A courtesy "no" ("no worries", "no problem", "no rush") does not
+    // govern the claim, so the bare pattern still matches.
+    expect(
+      smsBodyCallClaim("No worries, Amy is stepping in to give you a call.", {
+        personNames: ["Amy"]
+      })
+    ).toBe("call_claim");
+    expect(
+      smsBodyCallClaim("No problem, expect a call from Amy tomorrow.", {
+        personNames: ["Amy"]
+      })
+    ).toBe("call_claim");
+    expect(
+      smsBodyCallClaim("No rush, Amy is stepping in to give you a call.", {
+        personNames: ["Amy"]
+      })
+    ).toBe("call_claim");
+    // A negation that directly governs the phrase still suppresses it.
+    expect(smsBodyCallClaim("I won't expect a call from Amy.", { personNames: ["Amy"] })).toBeNull();
+    expect(
+      smsBodyCallClaim("Amy is not stepping in to give you a call.", { personNames: ["Amy"] })
+    ).toBeNull();
+    expect(smsBodyCallClaim("We will not expect a call from you.")).toBeNull();
   });
 
   it("does not match calls addressed to someone else or conditional offers", () => {
@@ -239,6 +266,12 @@ describe("leadAskedForCall", () => {
     expect(leadAskedForCall("No callback.")).toBe(false);
     expect(leadAskedForCall("Don't callback.")).toBe(false);
     expect(leadAskedForCall("I don't want a callback.")).toBe(false);
+    // The open form counts too ("no call back", "I don't want a call
+    // back"): the exclusions must use call\s?back, not callback only.
+    expect(leadAskedForCall("No call back.")).toBe(false);
+    expect(leadAskedForCall("Don't call back.")).toBe(false);
+    expect(leadAskedForCall("I don't want a call back.")).toBe(false);
+    expect(leadAskedForCall("Never call back.")).toBe(false);
     // Real requests still match.
     expect(leadAskedForCall("Call me back tomorrow.")).toBe(true);
     expect(leadAskedForCall("Can I get a callback tomorrow?")).toBe(true);

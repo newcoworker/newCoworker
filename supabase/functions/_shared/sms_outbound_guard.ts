@@ -233,6 +233,16 @@ const PHYSICAL_PRESENCE_PATTERNS: PresencePattern[] = [
 ];
 
 const NEGATION_BEFORE = /\b(not|never|no)\b|n't\b/;
+/**
+ * A negation that directly governs a bare call phrase ("I'm not stepping
+ * in", "Don't expect a call", "I won't expect"): the negation word is the
+ * last word before the phrase, with the subject and auxiliary before it.
+ * Unlike NEGATION_BEFORE, a courtesy "no" ("No worries", "No problem",
+ * "No rush") never matches, because it sits before the subject and is
+ * not the last word before the phrase. Used only by the call-claim bare
+ * patterns; the presence guard keeps NEGATION_BEFORE.
+ */
+const GOVERNED_NEGATION_BEFORE = /(?:^|\s)(?:not|never|do not|will not|cannot|\w+n't)\s*$/;
 const VIRTUAL_CONTEXT = /\b(zoom|video call|on the (phone|call)|virtually)\b/;
 /**
  * A time or place cue for "will be there" / "will be over" / "going to
@@ -408,10 +418,12 @@ export function smsBodyCallClaim(
       if (!match || match.index === undefined) continue;
       if (bare) {
         // The bare patterns have no auxiliary to break on, so they need
-        // the same negation lookbehind the presence guard's bare phrase
-        // uses ("Don't expect a call from us", "I'm not stepping in...").
+        // a negation check. Only a negation that directly governs the
+        // phrase counts ("Don't expect a call from us", "I'm not stepping
+        // in..."): a courtesy "no" ("No worries, Amy is stepping in...")
+        // must not suppress the claim.
         const before = sentence.slice(Math.max(0, match.index - LOOKAROUND_CHARS), match.index);
-        if (NEGATION_BEFORE.test(before)) continue;
+        if (GOVERNED_NEGATION_BEFORE.test(before)) continue;
       }
       return "call_claim";
     }
@@ -454,11 +466,12 @@ const LEAD_CALL_EXCLUSION_RES: RegExp[] = [
   /\b(i'?ll|i will|i can|i'?m going to)\s+call (you|them|him|her)\b/,
   // The lead calling us back is not asking us to call them ("I'll call
   // back", "I'll callback"), and neither is refusing a callback ("no
-  // callback", "don't callback", "I don't want a callback").
+  // callback", "don't callback", "I don't want a callback") in either
+  // spelling: the exclusions use call\s?back, like the request patterns.
   /\b(i'?ll|i will|i can|i'?m going to)\s+call\s+back\b/,
   /\b(i'?ll|i will|i can|i'?m going to)\s+callback\b/,
-  /\bno\s+callback\b/,
-  /\b(don'?t|do not|never)\s+(want\s+(a\s+)?)?callback\b/
+  /\bno\s+call\s?back\b/,
+  /\b(don'?t|do not|never)\s+(want\s+(a\s+)?)?call\s?back\b/
 ];
 
 export function leadAskedForCall(text: string): boolean {
