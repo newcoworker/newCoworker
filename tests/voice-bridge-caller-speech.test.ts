@@ -48,6 +48,8 @@ describe("createCallerSpeechLog", () => {
     const log = createCallerSpeechLog();
     log.ingest(callerFrame("quiero vender mi casa"));
     expect(log.turns()).toEqual(["quiero vender mi casa"]);
+    expect(log.completedTurns()).toEqual([]);
+    expect(log.pendingTurn()).toBe("quiero vender mi casa");
   });
 
   it("survives null, undefined, and junk frames", () => {
@@ -73,5 +75,27 @@ describe("createCallerSpeechLog", () => {
       log.ingest(callerFrame(word, true));
     }
     expect(log.turns()).toEqual(["three", "four", "five"]);
+  });
+
+  it("completedCount keeps counting past the cap, so a count can never stall", () => {
+    // The kept array is capped at 20 (DEFAULT_MAX_TURNS): a length-based
+    // "did the caller speak after the press" check can never fire once 20
+    // turns are stored, because the length cannot grow past the cap. The
+    // monotonic count is the only number that comparison may read.
+    const log = createCallerSpeechLog();
+    for (let i = 0; i < 25; i++) {
+      log.ingest(callerFrame(`turn ${i}`, true));
+    }
+    expect(log.completedTurns()).toHaveLength(20);
+    expect(log.completedCount()).toBe(25);
+  });
+
+  it("completedCount counts finished turns only, never the in-flight one", () => {
+    const log = createCallerSpeechLog();
+    log.ingest(callerFrame("first", true));
+    log.ingest(callerFrame("still going"));
+    expect(log.completedCount()).toBe(1);
+    log.ingest(callerFrame("", true));
+    expect(log.completedCount()).toBe(2);
   });
 });

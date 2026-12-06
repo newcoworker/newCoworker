@@ -6,6 +6,8 @@
  * shared module. tests/lead-alert-header-lockstep.test.ts compares outputs.
  */
 
+import { canonicalLeadSourceName, overridesFromVars } from "./public-lead-source.js";
+
 const SENTINELS = new Set([
   "",
   "-",
@@ -16,7 +18,22 @@ const SENTINELS = new Set([
   "not given",
   "not_given",
   "null",
-  "unknown"
+  "unknown",
+  // The model's filler when it has no street: "the area" is never an
+  // address, a city, a type, or a source, so it counts as missing
+  // everywhere a sentinel does.
+  "the area",
+  "in the area",
+  // NCPO fix brief 16 (Dec 2): more filler phrasings for the same gap,
+  // all generic location words the model uses when it has no city.
+  "nearby",
+  "around your neighborhood",
+  "your area",
+  "around here",
+  "your neighborhood",
+  "the neighborhood",
+  "this area",
+  "that area"
 ]);
 
 const LEAD_TYPE_KEYS = [
@@ -32,7 +49,21 @@ const CITY_KEYS = ["city", "lead_city", "location"];
 const STATE_KEYS = ["state", "lead_state"];
 const ZIP_KEYS = ["zip", "lead_zip", "zip_code", "postal_code"];
 
-type LeadTypeLabel = "Buyer" | "Seller" | "Both" | "Unknown";
+/**
+ * Lead contact vars the header's own type/address/extra key lists do not
+ * already cover: a name, or the buyer/seller phone a lead run files.
+ * SIGHT_PHONE_KEYS in lead_contact_sight.ts is the wider sibling list;
+ * only these three change whether an owner alert is about a lead at all.
+ */
+const LEAD_CONTACT_KEYS = ["lead_name", "seller_phone", "buyer_phone"];
+
+/**
+ * A lead-type label for the owner alert header. "" means the type is
+ * truly unknowable: the header omits the "Lead type:" line instead of
+ * printing "Unknown". Real estate keeps Buyer/Seller/Both; other
+ * industries use the flow's own short lead_type value.
+ */
+type LeadTypeLabel = string;
 type ExtraAlertField = "price" | "phone" | "email" | "source";
 
 const EXTRA_FIELDS: Record<
@@ -59,6 +90,16 @@ function isSentinel(value: string): boolean {
   return SENTINELS.has(value.trim().toLowerCase());
 }
 
+/**
+ * A captured or extracted address that means "unknown": the model's filler
+ * when it has no street ("the area"), alongside the existing sentinels.
+ * The call summary composer uses this so the Address line is left out
+ * instead of printing the placeholder.
+ */
+export function isPlaceholderAddress(value: string): boolean {
+  return isSentinel(value);
+}
+
 function isEmptyExtracted(value: string): boolean {
   const t = value.trim().toLowerCase();
   return t === "" || t === "none" || t === "n/a" || t === "na" || t === "null" || t === "unknown";
@@ -68,6 +109,9 @@ function isEmptyExtracted(value: string): boolean {
  * Lockstep with isCoarsePostalAddress in referral_identity.ts. A trailing
  * ZIP is coarse with or without a state, in either order, including a full
  * state name and a trailing USA. A street number stays.
+ *
+ * Exported for the call summary composer: a full briefing street replaces
+ * an Address line only when this says the line is coarse.
  */
 const ZIP_GROUP = String.raw`\d{5}(?:-\d{4})?`;
 const ZIP_ONLY = new RegExp(`^${ZIP_GROUP}$`);
@@ -78,7 +122,7 @@ const WORDS_THEN_ZIP = new RegExp(
 );
 const TRAILING_ZIP = new RegExp(`(?:^|[\\s,])${ZIP_GROUP}\\s*$`);
 
-function isCoarsePostalAddress(value: string): boolean {
+export function isCoarsePostalAddress(value: string): boolean {
   if (isEmptyExtracted(value)) return true;
   let text = value.trim().replace(TRAILING_COUNTRY, "");
   if (ZIP_ONLY.test(text)) return true;
@@ -99,23 +143,44 @@ function readString(vars: Record<string, unknown>, keys: readonly string[]): str
   return "";
 }
 
+/** Buyer, Seller, Both, or a flow's own industry label. "" when unknowable. */
 function canonicalLeadType(raw: string | null | undefined): LeadTypeLabel {
   const text = (raw ?? "").trim().toLowerCase();
-  if (!text || isSentinel(text)) return "Unknown";
+  if (!text || isSentinel(text)) return "";
   if (text === "both") return "Both";
   const buyer = /\bbuy/.test(text);
   const seller = /\bsell/.test(text);
   if (buyer && seller) return "Both";
   if (seller) return "Seller";
   if (buyer) return "Buyer";
-  return "Unknown";
+  // Fitness / clinic vocabulary, then any other short value the flow
+  // filed as its lead type. A sentence is not a type label.
+  if (text === "patient") return "Patient";
+  if (text === "consumer") return "Consumer";
+  if (text === "clinic owner" || text === "clinic_owner" || text === "clinicowner") {
+    return "Clinic owner";
+  }
+  if (text === "partnership") return "Partnership";
+  if (text.length > 40 || /[.!\n?]/.test(text)) return "";
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 function readCanonicalLeadType(vars: Record<string, unknown>): LeadTypeLabel {
-  return canonicalLeadType(readString(vars, LEAD_TYPE_KEYS));
+  const fromLeadType = canonicalLeadType(readString(vars, LEAD_TYPE_KEYS));
+  if (fromLeadType !== "") return fromLeadType;
+  // The BA Fitness flow files clinic_type, not lead_type: a real clinic
+  // type means a clinic-owner lead, while a present-but-empty clinic_type
+  // is exactly how the flow marks a patient / consumer lead. A run with
+  // no clinic_type key is not a clinic flow, so nothing is inferred.
+  if ("clinic_type" in vars && typeof vars.clinic_type === "string") {
+    const clinic = vars.clinic_type.trim();
+    if (!clinic || isSentinel(clinic)) return "Patient";
+    return "Clinic owner";
+  }
+  return "";
 }
 
-function readLeadAddress(vars: Record<string, unknown>): string {
+export function readLeadAddress(vars: Record<string, unknown>): string {
   const candidates: string[] = [];
   for (const key of ADDRESS_KEYS) {
     const value = vars[key];
@@ -138,28 +203,90 @@ function labelValue(line: string, label: RegExp): string {
   return line.trim().replace(label, "").trim();
 }
 
+/**
+ * Whether the run knows ANYTHING about a lead: a real type, an address, a
+ * contact (name, phone, email), a price, or a source. A weekly portal batch
+ * sweep (Clever Update Leads) has none of these. A real lead run with an
+ * unknowable type still has a phone, a name, or a source, so it has lead
+ * context, but its owner alert omits the type line instead of stamping
+ * "Unknown" on it.
+ */
+function hasLeadContext(vars: Record<string, unknown>): boolean {
+  if (readCanonicalLeadType(vars) !== "") return true;
+  if (readLeadAddress(vars) !== "") return true;
+  const keys = [
+    ...LEAD_CONTACT_KEYS,
+    ...EXTRA_ORDER.flatMap((field) => EXTRA_FIELDS[field].keys)
+  ];
+  return readString(vars, keys) !== "";
+}
+
 const LEAD_TYPE_LINE = /^lead type\s*:/i;
-const ADDRESS_LINE = /^address\s*:/i;
+// An Address line, plain or labeled as heard on the call. The labeled
+// form is a street the call captured when nothing was on file, and the
+// header must still see it as the Address line (so a coarse run address
+// is not added as a second line next to it). Lockstep with the shared
+// header in supabase/functions/_shared/ai_flows/lead_alert_header.ts.
+const ADDRESS_LINE = /^address(?:\s*\(heard on the call\))?\s*:/i;
+const SOURCE_LINE = /^(source|lead source)\s*:/i;
 const STAR_LINE = /^\*{8,}\s*$/;
 
+/**
+ * Whether a "Lead type:" line already on the template carries a real
+ * label worth keeping: anything but an empty or sentinel value.
+ * "Unknown" is a sentinel, so it is dropped, never kept.
+ */
+function isRealLeadTypeValue(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed !== "" && !isSentinel(trimmed);
+}
+
+/**
+ * Insert or rewrite the standard header. Existing real values stay. A coarse
+ * or sentinel address is replaced when the run now has a street.
+ *
+ * The "Lead type:" line is only ever a real label. When the run knows the
+ * type (a real-estate buyer/seller/both, a clinic patient/owner, or the
+ * flow's own lead_type value) the line shows that label. When the type is
+ * truly unknowable the line is omitted, never printed as "Unknown". A
+ * template that already prints a real label keeps it verbatim; a template
+ * line holding a sentinel or "Unknown" is dropped.
+ *
+ * `omitUnknownLeadType` is retained for the callers that pass it (a batch
+ * run with no lead context at all); it no longer changes anything,
+ * because "Unknown" is never printed under any flag combination.
+ */
 export function applyStandardLeadHeader(
   body: string,
   vars: Record<string, unknown>,
-  opts?: { extraFields?: readonly string[] }
+  opts?: { extraFields?: readonly string[]; omitUnknownLeadType?: boolean }
 ): string {
   const lines = body === "" ? [] : body.split("\n");
   const desiredType = readCanonicalLeadType(vars);
   const desiredAddress = readLeadAddress(vars);
   const desiredStreet = desiredAddress !== "" && !isCoarsePostalAddress(desiredAddress);
+  // A business's lead-source display names, seeded into the run vars at run
+  // start: the owner summary shows the tenant's spelling (tenant A:
+  // "Realestateagents.com"), a tenant with no setting keeps the built-in one.
+  const overrides = overridesFromVars(vars);
 
   const typeIdx = lines.findIndex((line) => LEAD_TYPE_LINE.test(line.trim()));
+  let dropTypeIdx = -1;
   if (typeIdx >= 0) {
     const current = labelValue(lines[typeIdx], LEAD_TYPE_LINE);
-    const currentType = canonicalLeadType(current);
-    const keep =
-      desiredType === "Unknown" &&
-      (currentType === "Buyer" || currentType === "Seller" || currentType === "Both");
-    if (!keep) lines[typeIdx] = `Lead type: ${desiredType}`;
+    const currentLabel = canonicalLeadType(current);
+    if (desiredType !== "") {
+      // The run knows the type: stamp the canonical label, unless the
+      // line already shows that exact label.
+      if (currentLabel !== desiredType) lines[typeIdx] = `Lead type: ${desiredType}`;
+    } else if (isRealLeadTypeValue(current)) {
+      // The run does not know, but the template already prints a real
+      // label (a flow's own industry wording): keep it verbatim.
+    } else {
+      // Neither the run nor the line knows a type: drop the line instead
+      // of stamping "Unknown" on it.
+      dropTypeIdx = typeIdx;
+    }
   }
 
   const addressIdx = lines.findIndex((line) => ADDRESS_LINE.test(line.trim()));
@@ -176,12 +303,33 @@ export function applyStandardLeadHeader(
     }
   }
 
+  // A template that already prints a Source line keeps the line, but a
+  // garbled value on it is still repaired: the extractor files
+  // "RealRealEstateAgents com" into web_source, and the template renders
+  // it verbatim. Clean values rewrite to themselves, so this is a no-op
+  // for every source that is already right.
+  const sourceIdx = lines.findIndex((line) => SOURCE_LINE.test(line.trim()));
+  if (sourceIdx >= 0) {
+    const current = labelValue(lines[sourceIdx], SOURCE_LINE);
+    const canonical = canonicalLeadSourceName(current, overrides);
+    if (canonical !== current) {
+      lines[sourceIdx] = lines[sourceIdx].replace(
+        /^(\s*(?:source|lead source)\s*:\s*).*$/i,
+        (_match, prefix: string) => `${prefix}${canonical}`
+      );
+    }
+  }
+
   const kept: string[] = [];
   let seenType = false;
   let seenAddress = false;
   for (let i = 0; i < lines.length; i++) {
     if (i === dropAddressIdx) {
       seenAddress = true;
+      continue;
+    }
+    if (i === dropTypeIdx) {
+      seenType = true;
       continue;
     }
     const line = lines[i];
@@ -197,7 +345,10 @@ export function applyStandardLeadHeader(
   }
 
   const missing: string[] = [];
-  if (!seenType) missing.push(`Lead type: ${desiredType}`);
+  // The type line is only ever added when the run knows a real label.
+  // An unknowable type omits the line instead of stamping "Unknown" on
+  // the alert, with or without omitUnknownLeadType.
+  if (!seenType && desiredType !== "") missing.push(`Lead type: ${desiredType}`);
   if (!seenAddress && desiredAddress) missing.push(`Address: ${desiredAddress}`);
 
   const requested = new Set(opts?.extraFields ?? []);
@@ -207,7 +358,10 @@ export function applyStandardLeadHeader(
     if (kept.some((line) => spec.already.test(line.trim()))) continue;
     const value = readString(vars, spec.keys);
     if (!value) continue;
-    missing.push(`${spec.label}: ${value}`);
+    // A garbled source files as "RealRealEstateAgents com"; the extra line
+    // shows the canonical site instead. Other fields pass through as-is.
+    const display = field === "source" ? canonicalLeadSourceName(value, overrides) : value;
+    missing.push(`${spec.label}: ${display}`);
   }
 
   const insertAt = kept.length > 0 && STAR_LINE.test(kept[0].trim()) ? 1 : 0;

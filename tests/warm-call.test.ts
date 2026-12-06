@@ -264,6 +264,18 @@ describe("warm call copy", () => {
     expect(acceptWarmCallLeadFollowUp("  ")).toBeNull();
     expect(acceptWarmCallLeadFollowUp(null)).toBeNull();
     expect(acceptWarmCallLeadFollowUp("Reply STOP to opt out.")).toBeNull();
+    expect(
+      acceptWarmCallLeadFollowUp("Hi Camalott, I tried reaching you earlier, but my call went")
+    ).toBeNull();
+    expect(
+      acceptWarmCallLeadFollowUp(
+        "Hi Camalott, I tried reaching you earlier, but my call went Reply STOP to opt out."
+      )
+    ).toBeNull();
+    expect(acceptWarmCallLeadFollowUp("Hi Tom, I am Brian from the team. I am")).toBeNull();
+    expect(
+      acceptWarmCallLeadFollowUp("Hi Tom, I am Brian from the team. I am Reply STOP to opt out.")
+    ).toBeNull();
     const long = `${"word ".repeat(80)}tail`;
     const capped = acceptWarmCallLeadFollowUp(long);
     expect(capped).toBeTruthy();

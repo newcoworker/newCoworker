@@ -80,7 +80,7 @@ export async function businessOwnerNumbersResult(
 
 /**
  * coerceOwnerPhoneToE164 over the three owner-typed free-text fields
- * ("6026951142", "(602) 805-3377"), the same coercion the DID-assign path
+ * ("6025550122", "(602) 555-0123"), the same coercion the DID-assign path
  * uses for the onboarding phone. Pure, so both callers share one ordering.
  */
 function ownerNumbersFrom(input: {

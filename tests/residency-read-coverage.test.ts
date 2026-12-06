@@ -60,6 +60,8 @@ type SiteKey = string;
  * convenience.
  */
 const PURGED_READ_CENTRAL_BY_DESIGN: Record<SiteKey, string> = {
+  "src/lib/db/email-log.ts::listPriorEmailLogForThreadAndSender::email_log":
+    "best-effort classify context for the email poller: recent rows on the same thread and from the same sender, newest first, capped at 50 per axis. A vps tenant whose central rows the purge already removed simply gets no context, which degrades to the context-free triage the poller had before, never a wrong classification. Routing it box-ward would add a tunnel round trip per mailbox per poll minute for a hint the run survives without",
   "src/lib/db/fleet-activity.ts::getFleetRecentActivity::email_log":
     "cross-tenant admin sweep: selects business_id as a COLUMN with no business_id filter, so there is no single tenant box to route to. Fanning out across the fleet would mean one tunnel round trip per residency tenant on an internal ops page",
   "src/lib/db/fleet-activity.ts::getFleetRecentActivity::sms_outbound_log":
@@ -72,6 +74,8 @@ const PURGED_READ_CENTRAL_BY_DESIGN: Record<SiteKey, string> = {
     "same read-after-write on the call in flight, keyed by call_control_id, to attach the intake SMS to it",
   "vps/voice-bridge/src/index.ts::sendIntakeLeadSms::voice_call_transcript_turns":
     "the turns of that same in-flight transcript, written by this process moments before and not yet replayed",
+  "vps/voice-bridge/src/owner-summary.ts::fallbackOwnerSummary::notifications":
+    "fallback notify dedupe for the notification being sent now, same shape as the worker's sendOwnerNotifyFallback entry in the engine map below. It only ever matches a row this function posted for the same call minutes earlier (a prior close event's fallback), so the row is seconds old, unread, and inside the 72h purge keep floor: central is complete by construction. The JSON-path filters (payload->>taskType/runId/stepIndex) cannot move box-ward anyway, the box validator rejects them. Worst case when it reads empty is one duplicate fallback email, and the primary duplicate guard is the system_logs check in sendIntakeLeadSms (a kept table)",
   "src/lib/email/delivery.ts::applyEmailDeliveryStatus::email_log":
     "provider-webhook lookup with NO tenant in hand: a Resend receipt carries only its own message id, and the whole point of this read is to DISCOVER which business the mail belonged to, so there is no box to route to. Fanning out across every residency tenant per receipt would be one tunnel round trip each, on the hot path of every delivered email on the account. It is also a read-after-write on a row this system wrote centrally minutes earlier (the send logs it, the receipt lands in seconds), and the journal replays the UPDATE box-ward, so the box still ends up with the receipt. A receipt arriving after the purge keep-floor finds nothing and records nothing, which loses information but never states anything false",
   "src/lib/email/delivery.ts::applyEmailDeliveryStatusByRecipient::email_log":
@@ -84,8 +88,8 @@ const PURGED_READ_CENTRAL_BY_DESIGN: Record<SiteKey, string> = {
     "idempotency read of a silent-call alert this same handler writes centrally seconds earlier, keyed by the transcript id of a call that just ended. That row is inside the 72h keep floor by construction, so central always has it and a box read would race the journal and miss it, which would page the owner twice. The match is a JSON path (payload->>transcriptId); the box data API rejects that column shape, so the read cannot move box-ward even if the race were acceptable",
   "src/lib/ai-flows/inbound-call-completed.ts::loadTranscript::voice_call_transcripts":
     "the voice bridge writes the transcript to central, then posts this handler immediately. The journal has not replayed, so a box read returns nothing and the caller never enrolls. The row is seconds old, inside the purge keep floor, so central is complete. Same read-after-write as the bridge's own transcript read",
-  "src/lib/ai-flows/inbound-call-completed.ts::loadCallerTurns::voice_call_transcript_turns":
-    "the caller turns of that same just-finished call, written centrally by the bridge moments before this handler runs. A box read races the replayer and drops the caller words, which either skips a real follow-up or pages the owner for a call that was not silent",
+  "src/lib/ai-flows/inbound-call-completed.ts::loadTranscriptTurns::voice_call_transcript_turns":
+    "the turns of that same just-finished call, written centrally by the bridge moments before this handler runs: the caller turns drive the follow-up facts and the AI turns feed the agreed-callback hook, loaded in one read so the hook costs no second query. A box read races the replayer and drops the words, which either skips a real follow-up or pages the owner for a call that was not silent",
   "src/lib/db/notifications.ts::markWhatsAppAlertUndelivered::notifications":
     "the read half of a read-modify-write whose write is CENTRAL, on a row this system wrote centrally seconds earlier. A WhatsApp delivery receipt lands about fifteen seconds after the send, and this pair exists to walk the failure back to the alert row the dispatcher had already recorded as `sent`. Two reasons central is the only correct side. The row is far inside the 72h purge keep floor by construction, so central always has it: a fifteen-second-old notification is never a purge candidate. And routing the read alone would be actively wrong rather than merely slow, exactly as with the scheduled_sms pair below: on a vps tenant it would find the box copy of a row whose central twin the UPDATE then fails to match, and the correction would be silently lost while reporting success. The journal triggers mirror the central UPDATE box-ward anyway, so the box ends up with the corrected status either way",
   "src/lib/notifications/channel-liveness-read.ts::countSendsByChannel::notifications":
@@ -140,6 +144,12 @@ const PURGED_READ_ENGINE_CENTRAL: Record<SiteKey, string> = {
     "prompt context for the current call; a hard failure here would end a live conversation",
   "supabase/functions/_shared/ai_flows/contact_said.ts::loadContactSaid::voice_call_transcript_turns":
     "turns behind the transcript above; same live-call posture",
+  "supabase/functions/_shared/ai_flows/call_outcome.ts::readTranscriptRow::voice_call_transcripts":
+    "reads back the transcript row for the call that just ended, written centrally by the bridge moments before this hangup handler runs; inside the 72h purge keep floor, so central is complete by construction. A box read races the journal replayer and usually finds nothing, and a missing row reads as unknown and keeps the pre-existing answered outcome, never a wrong no-answer",
+  "supabase/functions/_shared/ai_flows/call_outcome.ts::readCallerTurns::voice_call_transcript_turns":
+    "the caller turns of that same just-ended call; same read-after-write posture as the transcript row above",
+  "supabase/functions/_shared/ai_flows/first_touch.ts::runHasFirstTouch::sms_outbound_log":
+    "the run's own sends, made minutes ago on this run's first tick; bounded-recency read inside the 72h purge keep floor, so central is complete for it. The primary signal (ai_flow_run_steps done rows) is not a moved table at all, and a stale miss only delays a later touch to 9 AM, never sends early. Routing it box-ward is structurally impossible here: this module is a Deno edge-function shared module that must stay import-free, while @/lib/residency/read is a Node src/lib module; no _shared module routes through it",
   "supabase/functions/_shared/aiflow_failure_alert.ts::sendAiflowFailureAlert::notifications":
     "alert dedupe on a live failure; a box round trip here can only suppress or duplicate an alert",
   "supabase/functions/_shared/call_summary_sweep.ts::processCallSummarySweep::voice_call_transcripts":
@@ -156,12 +166,20 @@ const PURGED_READ_ENGINE_CENTRAL: Record<SiteKey, string> = {
     "repage dedupe over NEEDS_HUMAN_REPAGE_HOURS = 24, inside the keep-window",
   "supabase/functions/_shared/owner_notify_fallback.ts::sendOwnerNotifyFallback::notifications":
     "fallback notify dedupe for the notification being sent now",
+  "supabase/functions/_shared/owner_alert_call_summary.ts::loadCallsForOwnerAlert::voice_call_transcripts":
+    "owner-alert call summary for an inbound call inside CALL_ALERT_LOOKBACK_MS (6 hours), which is inside the 72h purge keep floor. The voice bridge and the summarize endpoint write the transcript and summary centrally. A box read races the journal and comes back empty for a call that just ended, so the owner would get the missing-summary sentence instead of what the caller said. Same read-after-write posture as inbound-call-completed loadTranscript",
+  "supabase/functions/_shared/owner_alert_call_summary.ts::loadCallsForOwnerAlert::voice_call_transcript_turns":
+    "the caller turns of those same recent calls, used when the summary sweep has not written a paragraph yet. Written centrally by the bridge as the call happens, and inside the keep floor, so a box read would drop the words the alert exists to quote",
   "supabase/functions/_shared/scheduled_sms.ts::dispatchOne::sms_outbound_log":
     "send dedupe keyed on the scheduled_sms row being dispatched now",
   "supabase/functions/_shared/sms_international_gateway.ts::resolveGatewayInboundBusiness::sms_outbound_log":
     "most recent send, ordered desc limit 1, to attribute a gateway inbound",
   "supabase/functions/ai-flow-worker/index.ts::findDuplicateLeadRun::sms_outbound_log":
     "duplicate-lead detection over recent sends",
+  "supabase/functions/ai-flow-worker/index.ts::recoverySendMayHaveHappened::email_log":
+    "the recovery run's own sends, made minutes ago on this run's first tick; bounded-recency read inside the 72h purge keep floor, so central is complete for it",
+  "supabase/functions/ai-flow-worker/index.ts::recoverySendMayHaveHappened::sms_outbound_log":
+    "the recovery run's own sends, made minutes ago on this run's first tick; bounded-recency read inside the 72h purge keep floor, so central is complete for it",
   "supabase/functions/ai-flow-worker/index.ts::threadActiveSince::sms_outbound_log":
     "thread activity recency for the run in flight",
   "supabase/functions/call-integrity-sweep/index.ts::<module>::voice_call_transcripts":
@@ -344,7 +362,9 @@ const DYNAMIC_TABLE_SITES: Record<string, string> = {
   "src/lib/ai-flows/inbound-call-completed.ts::listRows":
     "exclusion lookups only: ai_flow_team_members, telnyx_voice_routes, businesses, notification_preferences, and outreach_prospects. None of those are in RESIDENCY_MOVED_TABLES, so central is the only copy",
   "supabase/functions/_shared/owner_alert_preferences.ts::saveStandingAlertPreference":
-    "TABLE is owner_standing_preferences, the owner's own standing alert instruction. It is not a residency-moved table. The insert and the update both stay central, same as the read."
+    "TABLE is owner_standing_preferences, the owner's own standing alert instruction. It is not a residency-moved table. The insert and the update both stay central, same as the read.",
+  "supabase/functions/_shared/ai_flows/customer_called.ts::isRoutedPartnerNumber":
+    "loops over exactly two literal table names, voice_caller_transfer_rules and voice_handoff_chains, to check whether the caller is a routed-partner line rather than a lead. Neither table is in RESIDENCY_MOVED_TABLES, so central is the only copy and there is nothing to route box-ward. The read is an existence check (maybeSingle on business_id + from_e164) that fails open toward pausing on error, so a missed row can only pause a run, never silently skip one"
 };
 
 /**
@@ -382,7 +402,13 @@ const RPC_SURFACES: Record<string, string> = {
   dashboard_contact_tags:
     "reads contacts, which is KEPT central, so the tag list is the fresh copy",
   find_contact_by_lower_email:
-    "business-scoped lookup of contacts by lowercase email, granted to service_role only. contacts is KEPT central, so a central read is the fresh copy and correct today"
+    "business-scoped lookup of contacts by lowercase email, granted to service_role only. contacts is KEPT central, so a central read is the fresh copy and correct today",
+  promote_email_contact_to_phone:
+    "rekeys an email-keyed contacts row onto a phone and repoints sms_rowboat_threads (both KEPT central) plus pending scheduled_sms. scheduled_sms terminal rows are what the purge deletes; a pending row is still central, and a vps tenant's box copy is not this function's job. contacts stays the fresh copy",
+  append_imported_phone_mismatch:
+    "appends a number to contacts.imported_phone_mismatches. contacts is KEPT central, so a central append is the fresh copy and correct today. It becomes the blocker the day contacts is purged",
+  remove_imported_phone_mismatch:
+    "removes a number from contacts.imported_phone_mismatches. contacts is KEPT central, so a central remove is the fresh copy and correct today. It becomes the blocker the day contacts is purged"
 };
 
 // ── migration scan for the RPC surface ──────────────────────────────────

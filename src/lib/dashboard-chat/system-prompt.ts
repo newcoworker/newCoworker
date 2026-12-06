@@ -22,6 +22,13 @@ import { AVAILABILITY_CONFIRMATION_PROMPT_LINE } from "../../../supabase/functio
 export type DashboardChatSystemParts = {
   /** Email tool protocol for this turn (enabled or disabled). */
   emailBlock: string;
+  /**
+   * Owner persona override. Defaults to OWNER_PREAMBLE (inline path). The
+   * worker job passes OWNER_WORKER_PREAMBLE, which names the dashboard_
+   * edit tools the Rowboat fallback actually declares instead of the bare
+   * names that do not exist on its path.
+   */
+  ownerPreamble?: string | null;
   /** Bridge tool ladder. Null when no bridge tools are declared. */
   bridgePreamble?: string | null;
   integrationsLine?: string | null;
@@ -59,7 +66,7 @@ function presentBlocks(blocks: Array<string | null>): string[] {
 /** Instructions, tool text, and static business knowledge. Stable across turns. */
 export function dashboardChatStaticBlocks(parts: DashboardChatSystemParts): string[] {
   return presentBlocks([
-    OWNER_PREAMBLE,
+    parts.ownerPreamble ?? OWNER_PREAMBLE,
     AVAILABILITY_CONFIRMATION_PROMPT_LINE,
     parts.emailBlock,
     kept(parts.bridgePreamble),

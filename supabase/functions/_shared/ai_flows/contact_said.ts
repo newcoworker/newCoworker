@@ -23,6 +23,9 @@
  */
 import { inboundSmsBody } from "../telnyx_sms_compliance.ts";
 import { resolveContactNumbers } from "../contact_context.ts";
+import { normalizeIanaTimezone } from "../timezone.ts";
+import { looksMachineOrScreenerGenerated } from "../call_integrity.ts";
+import { classifyAmdResult } from "../voice_amd.ts";
 
 /** How far back the lead's own words still count as context. */
 export const SAID_LOOKBACK_HOURS = 72;
@@ -82,19 +85,25 @@ export function pickCallerHighlights(turns: readonly string[], maxTurns: number)
 }
 
 /** "Aug 7" in the business's eyes; day precision is enough for a teammate. */
-function shortDate(iso: string): string {
+function shortDate(iso: string, timeZone?: string): string {
   const ms = Date.parse(iso);
   if (Number.isNaN(ms)) return "";
+  // A 7 PM MST call is the next day in UTC, so the date must read in the
+  // business timezone (Pat Example, Nov 24 2026: the offer showed
+  // "(call, Nov 22)" for a Nov 21 call). Unknown zone, UTC as before.
+  const zone = normalizeIanaTimezone(timeZone) ?? "UTC";
   return new Date(ms).toLocaleDateString("en-US", {
     month: "short",
     day: "numeric",
-    timeZone: "UTC"
+    timeZone: zone
   });
 }
 
 export type FormatSaidOptions = {
   /** Lead's display name, for the heading. Falls back to "this lead". */
   leadLabel?: string;
+  /** IANA zone the date reads in; the business timezone. UTC when unknown. */
+  timezone?: string;
   /** Lines kept (newest). */
   maxItems: number;
   /** Per-line character cap. */
@@ -117,7 +126,7 @@ export function formatContactSaid(
   if (usable.length === 0) return null;
   const who = opts.leadLabel?.trim() || "this lead";
   const lines = usable.map((e) => {
-    const when = shortDate(e.at);
+    const when = shortDate(e.at, opts.timezone);
     const tag = when ? `${e.channel}, ${when}` : e.channel;
     return `- (${tag}) "${clipSaid(e.text, opts.maxLineChars)}"`;
   });
@@ -175,9 +184,15 @@ export async function loadContactSaid(
 
     // Their side of recent calls, read from the live turn rows rather than the
     // sweep-written summary so a call that just ended is already usable.
+    // A machine that answered is skipped whole (Amy 621a5b0d, Nov 2026): the
+    // bridge labels everything on the far end "caller", including a voicemail
+    // greeting or a call screener prompt, so without this check Joanne
+    // Patterson's offer quoted her voicemail greeting as if she said it.
+    // The AMD verdict (classifyAmdResult, the shared normalizer for both
+    // Telnyx tiers) and the voicemail flag are selected on this query.
     const calls = await supabase
       .from("voice_call_transcripts")
-      .select("id, started_at")
+      .select("id, started_at, answering_machine_result, voicemail_left")
       .eq("business_id", businessId)
       .in("caller_e164", numbers)
       .is("deleted_at", null)
@@ -187,8 +202,21 @@ export async function loadContactSaid(
     if (calls.error) {
       console.error("contact_said: calls", calls.error);
     } else {
-      const rows = (calls.data ?? []) as Array<{ id: string; started_at: string | null }>;
+      const rows = (calls.data ?? []) as Array<{
+        id: string;
+        started_at: string | null;
+        answering_machine_result: unknown;
+        voicemail_left: boolean | null;
+      }>;
       for (const call of rows) {
+        // A machine answered, or a voicemail was left: nothing on this call
+        // is the lead's own words, so skip it before its turns are read.
+        if (
+          classifyAmdResult(call.answering_machine_result) === "machine" ||
+          call.voicemail_left === true
+        ) {
+          continue;
+        }
         const turns = await supabase
           .from("voice_call_transcript_turns")
           .select("content, turn_index")
@@ -202,7 +230,13 @@ export async function loadContactSaid(
         }
         const contents = ((turns.data ?? []) as Array<{ content: string | null }>)
           .map((t) => t.content ?? "")
-          .filter((t) => t.trim().length > 0);
+          .filter((t) => t.trim().length > 0)
+          // A screener prompt on a call that later reached a person is still
+          // not the lead's own words (same Amy 621a5b0d bug). The filter uses
+          // the machine-or-screener union, never looksMachineGenerated alone:
+          // a live screen is not a recording, so the screener phrases must
+          // not live in MACHINE_PHRASES (PR #2407 follow-up).
+          .filter((t) => !looksMachineOrScreenerGenerated(t));
         const highlights = pickCallerHighlights(contents, SAID_MAX_TURNS_PER_CALL);
         if (highlights.length > 0) {
           events.push({

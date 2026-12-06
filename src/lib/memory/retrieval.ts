@@ -23,6 +23,7 @@
 import { chunkMemorySection, splitMemorySections } from "@/lib/dashboard-chat/memory-append";
 import {
   memoryForPrompt,
+  reconcileEscalationMemory,
   stripConflictingBullets,
   textConflictsWithAuthority
 } from "../../../supabase/functions/_shared/knowledge_precedence";
@@ -109,19 +110,28 @@ export function selectMemoryForQuestion(
   archiveMd: string,
   question: string,
   charBudget: number = MEMORY_CONTEXT_MAX_CHARS,
-  identityMd: string = ""
+  identityMd: string = "",
+  specificInstruction: string = ""
 ): MemorySelection {
   const empty: MemorySelection = { context: "", selected: 0, fromArchive: 0, fallback: false };
   if (charBudget <= 0) return empty;
-  const authority = identityMd.trim();
+  const priceAuthority = identityMd.trim();
+  const handlingAuthority = [identityMd, specificInstruction].filter((part) => part.trim()).join("\n\n");
   const rawBlocks = memoryBlocks(activeMd, archiveMd);
-  const blocks = authority
+  const blocks = handlingAuthority
     ? rawBlocks
-        .map((block) => ({
-          ...block,
-          text: stripConflictingBullets(block.text, authority).kept
-        }))
-        .filter((block) => block.text.trim().length > 0 && !textConflictsWithAuthority(block.text, authority))
+        .map((block) => {
+          const reconciled = reconcileEscalationMemory(block.text, handlingAuthority);
+          const priced = priceAuthority
+            ? stripConflictingBullets(reconciled, priceAuthority).kept
+            : reconciled;
+          return { ...block, text: priced };
+        })
+        .filter(
+          (block) =>
+            block.text.trim().length > 0 &&
+            !(priceAuthority && textConflictsWithAuthority(block.text, priceAuthority))
+        )
     : rawBlocks;
   if (blocks.length === 0) return empty;
 
@@ -157,10 +167,12 @@ export function selectMemoryForQuestion(
     // (the old inject-the-blob behavior never silently dropped memory
     // while some existed). The knowledge document still wins: a tail that
     // only restates a contradicted price is omitted.
-    const tailSource = authority ? memoryForPrompt(authority, activeMd) : activeMd;
+    const tailSource = handlingAuthority
+      ? memoryForPrompt(priceAuthority, activeMd, specificInstruction)
+      : activeMd;
     const tailContext = tailSource.trim().slice(-charBudget).trim();
     if (!tailContext) return { ...empty, fallback };
-    if (authority && textConflictsWithAuthority(tailContext, authority)) {
+    if (priceAuthority && textConflictsWithAuthority(tailContext, priceAuthority)) {
       return { ...empty, fallback: true };
     }
     return { context: tailContext, selected: 1, fromArchive: 0, fallback: true };

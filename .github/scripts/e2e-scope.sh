@@ -74,10 +74,11 @@ tests/e2e/preferred-name-and-lifecycle.e2e.test.ts
 tests/e2e/sms-duplicate-replies.e2e.test.ts
 tests/e2e/truly-branch-matrix.e2e.test.ts
 tests/e2e/truly-renewal-context.e2e.test.ts
+tests/e2e/audit-susan-voice-optout.e2e.test.ts
 "
 
 # SMS prompt assembly in supabase/functions/_shared (reply_reasoning,
-# sms_prompt_lines, customer_memory_preamble, contact_context,
+# sms_prompt_lines, sms_reply_window, customer_memory_preamble, contact_context,
 # sms_transcript, datetime_line) + the sms-inbound-worker that composes them.
 SMS_TESTS="
 tests/e2e/amy-act-now.e2e.test.ts
@@ -87,7 +88,10 @@ tests/e2e/kyp-owner-sms-operator.e2e.test.ts
 tests/e2e/kyp-timezone-context.e2e.test.ts
 tests/e2e/preferred-name-and-lifecycle.e2e.test.ts
 tests/e2e/reply-reasoning.e2e.test.ts
+tests/e2e/human-request-intent-support.e2e.test.ts
+tests/e2e/sms-burst-reply.e2e.test.ts
 tests/e2e/sms-call-promise.e2e.test.ts
+tests/e2e/sms-physical-presence.e2e.test.ts
 tests/e2e/sms-duplicate-replies.e2e.test.ts
 tests/e2e/truly-human-handoff.e2e.test.ts
 tests/e2e/truly-renewal-context.e2e.test.ts
@@ -96,6 +100,7 @@ tests/e2e/truly-renewal-context.e2e.test.ts
 # adds its own lines elsewhere in this file.
 tests/e2e/audit-tony-existing-booking.e2e.test.ts
 tests/e2e/audit-david-calendar-email.e2e.test.ts
+tests/e2e/audit-susan-voice-optout.e2e.test.ts
 "
 
 # Dashboard/owner-SMS operator surface: OWNER_PREAMBLE, SMS_SURFACE_BLOCK,
@@ -145,6 +150,7 @@ VOICE_TESTS="
 tests/e2e/voice-persona.e2e.test.ts
 tests/e2e/voice-tools.e2e.test.ts
 tests/e2e/translator-interpret.e2e.test.ts
+tests/e2e/audit-susan-voice-optout.e2e.test.ts
 "
 
 # The Truly Insurance production-flow fixture feeds two suites.
@@ -249,12 +255,16 @@ scope_file() {
     debug/* | scripts/*) ;;                                        # operator one-shots, not in the app bundle
     tests/*) ;;                                                    # unit tests (tests/e2e/* handled above)
     .claude/* | .cursor/* | .github/*) ;;                          # repo meta (own workflow files handled above)
+    .nc-private) ;;                                               # submodule pointer into the private repo;
+                                                                    # CI never checks it out, so a pointer bump
+                                                                    # changes nothing the app reads
 
     # --- Scoped AI surfaces (import-audited, see header rule 2) -----------
     supabase/functions/_shared/ai_flows/*) add "$FLOW_TESTS" ;;
     supabase/functions/ai-flow-worker/*) add "$FLOW_TESTS" ;;
     supabase/functions/_shared/reply_reasoning* | \
     supabase/functions/_shared/sms_prompt_lines* | \
+    supabase/functions/_shared/sms_reply_window* | \
     supabase/functions/_shared/customer_memory_preamble* | \
     supabase/functions/_shared/contact_context* | \
     supabase/functions/_shared/sms_transcript* | \
@@ -271,6 +281,14 @@ scope_file() {
       add "$SMS_TESTS"; add "$OPERATOR_TESTS"; add "$MESSENGER_TESTS" ;;
     vps/chat-worker/availability-guard*) add "$SMS_TESTS" ;;
     supabase/functions/sms-inbound-worker/*) add "$SMS_TESTS" ;;
+    # Do-not-contact shared gate + review + SMS inbound webhook + lifecycle
+    # stage tagging: the Susan audit test imports all four surfaces, and a
+    # change to any of them can change what the opt-out suite proves, so
+    # each maps to the union of the SMS and FLOW suites.
+    supabase/functions/_shared/do_not_contact* | \
+    src/lib/do-not-contact/* | \
+    supabase/functions/_shared/pipelines/* | \
+    supabase/functions/telnyx-sms-inbound/*) add "$SMS_TESTS"; add "$FLOW_TESTS" ;;
     src/lib/email-coworker/* | src/lib/agents/*) add "$EMAIL_TESTS" ;;
     src/lib/messenger/* | src/lib/webchat/*) add "$MESSENGER_TESTS" ;;
     src/lib/dashboard-chat/* | src/app/api/dashboard/chat/* | \

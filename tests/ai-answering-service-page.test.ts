@@ -121,6 +121,27 @@ describe("/ai-answering-service metadata carries answering-service intent", () =
     expect(marketingNs(en).ogTitle as string).toMatch(/\|/);
     expect(marketingNs(es).ogTitle as string).toMatch(/\|/);
   });
+
+  it("names the product in public SEO copy, never a redaction placeholder", () => {
+    // The landing was authored with a literal "[REDACTED]" where the product
+    // name belongs, and it shipped that way in the meta description and OG
+    // title, which is public SEO copy. Every sibling page names New Coworker.
+    for (const [locale, catalog] of [
+      ["en", en],
+      ["es", es]
+    ] as const) {
+      const copy = marketingNs(catalog);
+      for (const key of ["metaDescription", "ogTitle"] as const) {
+        expect(copy[key] as string, `${locale} ${key}`).not.toContain("[REDACTED]");
+      }
+    }
+    expect(marketingNs(en).ogTitle as string).toBe("AI answering service | New Coworker");
+    expect(marketingNs(en).metaDescription as string).toContain("New Coworker is the AI coworker");
+    expect(marketingNs(es).ogTitle as string).toBe(
+      "Servicio de contestación con IA | New Coworker"
+    );
+    expect(marketingNs(es).metaDescription as string).toContain("New Coworker es el coworker");
+  });
 });
 
 describe("/ai-answering-service visible copy stays coworker-voiced", () => {

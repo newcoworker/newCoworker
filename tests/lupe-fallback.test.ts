@@ -299,6 +299,11 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.workflows).toMatch(/workflow run lupe.yml/);
     expect(res.workflows).toMatch(/--ref cursor\/example-a8f4/);
     expect(res.workflows).toMatch(/pr_number=44/);
+    // -f would POST the contents lookup, and that endpoint 404s even when
+    // the file is on the branch. The ref has to ride the query string.
+    expect(res.log).toMatch(
+      /api\trepos\/owner\/repo\/contents\/\.github\/workflows\/lupe\.yml\?ref=cursor\/example-a8f4\t--jq\t\.path/
+    );
   });
 
   it("resolves the PR from the commit when the payload omitted it", () => {
@@ -478,7 +483,27 @@ describe("Loupe workflow pins", () => {
     const config = readFileSync(LUPE_CONFIG, "utf8");
     const wake = readFileSync(WAKE_WORKFLOW, "utf8");
     const wakeScript = readFileSync(WAKE, "utf8");
-    expect(workflow).toContain("--branch v0.2.2-nc.5");
+    // The pinned Action commit is the single source of truth. Parse it
+    // from the LUPE_SHA env and require every other SHA reference to name
+    // the same commit, so a bump cannot update the pin without the
+    // comment and the config. The tag is only a comment label:
+    // v0.2.2-nc.10 is a lightweight tag that can be moved, so it must
+    // never be the pin.
+    const pin = workflow.match(/LUPE_SHA: ([0-9a-f]{40})/);
+    expect(pin).not.toBeNull();
+    const pinnedSha = pin![1];
+    expect(workflow).toContain(
+      `git -C "$dest" fetch -q --depth 1 --filter=blob:none origin "$LUPE_SHA"`
+    );
+    expect(workflow).toContain(`git -C "$dest" checkout -q "$LUPE_SHA"`);
+    expect(workflow).toContain(
+      `if [ "$(git -C "$dest" rev-parse HEAD)" != "$LUPE_SHA" ]; then`
+    );
+    expect(workflow).not.toContain("--branch v");
+    expect(workflow).toContain("# v0.2.2-nc.10 also fails a single chunk");
+    for (const found of workflow.match(/v\d+\.\d+\.\d+-nc\.\d+/g) ?? []) {
+      expect(found).toBe("v0.2.2-nc.10");
+    }
     expect(workflow).toContain("https://github.com/newcoworker/lupe.git");
     expect(workflow).toContain("apps/action/dist/index.js");
     expect(workflow).not.toContain("Gigadrive/lupe");
@@ -486,7 +511,7 @@ describe("Loupe workflow pins", () => {
     expect(workflow).not.toContain("AUTHORIZATION");
     expect(workflow).toContain("INPUT_PROVIDER=anthropic");
     // pull_request falls through to chill, thorough false, and $2.
-    // workflow_dispatch uses the inputs and a $10 cap.
+    // workflow_dispatch uses the inputs. max_cost defaults to 10.
     expect(workflow).toContain(
       "LUPE_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}"
     );
@@ -494,8 +519,10 @@ describe("Loupe workflow pins", () => {
       "LUPE_THOROUGH: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}"
     );
     expect(workflow).toContain(
-      "LUPE_MAX_COST: ${{ github.event_name == 'workflow_dispatch' && '10' || '2' }}"
+      "LUPE_MAX_COST: ${{ github.event.pull_request.number == 2206 && '50' || (github.event_name == 'workflow_dispatch' && inputs.max_cost || '2') }}"
     );
+    expect(workflow).toContain('max_cost:');
+    expect(workflow).toContain('default: "10"');
     expect(workflow).toContain("default: chill");
     expect(workflow).toContain('default: "false"');
     // Dispatch resolves the target PR head. pull_request keeps the event SHA
@@ -553,6 +580,11 @@ describe("Loupe workflow pins", () => {
     expect(gate).not.toContain("Cursor Bugbot concluded SUCCESS");
     expect(gate).not.toContain("fallback-only");
     expect(gate).toContain("Bugbot SUCCESS does not skip");
+    expect(config).toContain(pinnedSha);
+    expect(config).toContain("v0.2.2-nc.10");
+    for (const found of config.match(/v\d+\.\d+\.\d+-nc\.\d+/g) ?? []) {
+      expect(found).toBe("v0.2.2-nc.10");
+    }
     expect(config).toContain("provider: anthropic");
     expect(config).not.toContain("when Cursor Bugbot does not conclude SUCCESS");
   });

@@ -70,6 +70,11 @@ import {
   type ContactOwnerTarget
 } from "../../../supabase/functions/_shared/contact_owner_target";
 import { recordUnownedLeadAlert } from "../../../supabase/functions/_shared/unowned_lead_alerts";
+import {
+  guardOwnerAlertField,
+  guardOwnerFacingAlertText
+} from "../../../supabase/functions/_shared/owner_alert_text";
+import { trimTrailingChars } from "../../../supabase/functions/_shared/text_trim";
 import { logger } from "@/lib/logger";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { resolveOwnerUiLocaleForEmail } from "@/lib/i18n/owner-locale";
@@ -79,6 +84,34 @@ import {
 } from "../../../supabase/functions/_shared/hipaa_notification_redaction";
 import { emailMessagesForLocale } from "@/lib/i18n/email-copy";
 import type { AppLocale } from "@/i18n/routing";
+
+/**
+ * Thrown by sendTelnyxSms in reserve mode when the monthly SMS cap refuses
+ * a send (see reserveSlotFailureMessage in @/lib/telnyx/messaging). A
+ * cap-refused SMS leg records "skipped", never "failed", so it does not
+ * trip alert_delivery_failed system errors.
+ */
+const MONTHLY_SMS_LIMIT_MESSAGE = "Monthly SMS limit reached";
+
+/**
+ * The only alert kinds a teammate may claim by replying "1". Both are the
+ * team-notify tools (a texter asking for a human, a caller asking for a
+ * human): the alert is about a live lead the team should pick up. Every
+ * other kind that happens to broadcast to the team when the contact is
+ * unowned (an opt-out, a bounced email) must never invite a claim: a "1"
+ * on it would claim a contact the team must not claim. Fred Wentink asked
+ * not to be contacted, and the opt-out alert about him went to the whole
+ * team ending "Reply 1 to claim". Fail closed: an unknown kind gets no
+ * claim line and no claimable-alert row.
+ */
+const CLAIMABLE_ALERT_KINDS: ReadonlySet<string> = new Set([
+  "sms_team_notify",
+  "voice_team_notify"
+]);
+
+/** Appended to a forced fallback email when the SMS leg was cap-refused. */
+const MONTHLY_SMS_LIMIT_FALLBACK_NOTE =
+  "This came by email because your monthly SMS limit has been reached. Buy an SMS pack from Billing to resume text alerts.";
 
 export type NotificationKind = "urgent_alert" | "voice_capture" | "digest" | string;
 
@@ -190,6 +223,13 @@ export type ResolvedTargets = {
    */
   phones: string[];
   smsUrgentEnabled: boolean;
+  /**
+   * Owner preference: text the owner when a contact opts out (STOP). False
+   * silences only the SMS leg of a do_not_contact alert; the email and
+   * dashboard legs still fire. Defaults to true: rows read before the
+   * 20261123221055 migration keep texting.
+   */
+  optOutSmsAlerts: boolean;
   /** WhatsApp channel toggle (delivery still requires a connected integration). */
   whatsappUrgentEnabled: boolean;
   /**
@@ -303,6 +343,7 @@ export async function resolveNotificationTargets(
   let storedAlertEmail: unknown = null;
   let prefsPhone: string | null = null;
   let smsUrgent = true;
+  let optOutSmsAlerts = true;
   let whatsappUrgent = true;
   // Reroute preference defaults OFF (fail toward delivering on both
   // channels), unlike the channel toggles above which fail toward on.
@@ -331,7 +372,7 @@ export async function resolveNotificationTargets(
     storedAlertEmail = prefs.alert_email;
     // Normalize to E.164 at READ time, not just at save time: rows written
     // before the preferences route validated (observed live: Amy's
-    // "6026951142", saved June 2026, failed its first urgent SMS with Telnyx
+    // "6025550122", saved June 2026, failed its first urgent SMS with Telnyx
     // 40310 "Invalid 'to' address" a month later) must still deliver.
     // NANP coercion only, a bare 10-digit number becomes +1XXXXXXXXXX; an
     // ambiguous value we can't safely coerce is treated as no phone (the
@@ -345,6 +386,9 @@ export async function resolveNotificationTargets(
       });
     }
     smsUrgent = prefs.sms_urgent;
+    // ?? true: rows read before the 20261123221055 migration keep texting
+    // the owner about opt-outs.
+    optOutSmsAlerts = prefs.opt_out_sms_alerts ?? true;
     // ?? true: rows read before the 20260811210000 migration keep the
     // channel on (delivery still requires a connected integration).
     whatsappUrgent = prefs.whatsapp_urgent ?? true;
@@ -474,6 +518,7 @@ export async function resolveNotificationTargets(
     phone: phones[0] ?? null,
     routing,
     smsUrgentEnabled: smsUrgent,
+    optOutSmsAlerts,
     whatsappUrgentEnabled: whatsappUrgent,
     whatsappReplacesSms,
     whatsappDeliverable,
@@ -633,7 +678,13 @@ export async function dispatchUrgentNotification(
   const dashboardUrl = phiFree
     ? `${appUrl}/dashboard`
     : `${appUrl}${input.ctaPath ?? "/dashboard"}`;
-  const summary = input.summary;
+  // Every channel below (SMS, email, push, dashboard, and the chat apps)
+  // sends this text. A flow reason code must not survive onto any of them.
+  const summary = guardOwnerFacingAlertText(input.summary);
+  const smsBody = guardOwnerAlertField(input.smsBody);
+  const emailBody = guardOwnerAlertField(input.emailBody);
+  const emailSubject = guardOwnerAlertField(input.emailSubject);
+  const emailHeading = guardOwnerAlertField(input.emailHeading);
   const kind = input.kind;
   const payload: Record<string, unknown> = {
     summary,
@@ -803,32 +854,10 @@ export async function dispatchUrgentNotification(
 
   // 2) Email channel. One send per address so a bad mailbox cannot
   // swallow the rest of the list, and each receipt stays attributable.
-  const alertRecipients = targets.emails;
-  if (alertRecipients.length === 0) {
-    results.push(
-      await recordRow(
-        input.businessId,
-        "email",
-        "skipped",
-        summary,
-        kind,
-        payload,
-        "no_email"
-      )
-    );
-  } else if (!targets.emailUrgentEnabled || targets.unsubscribed) {
-    results.push(
-      await recordRow(
-        input.businessId,
-        "email",
-        "skipped",
-        summary,
-        kind,
-        { ...payload, recipient: alertRecipients[0] },
-        targets.unsubscribed ? "unsubscribed" : "email_urgent_disabled"
-      )
-    );
-  } else {
+  // The send itself is a local leg so the SMS section below can re-run it
+  // as the forced fallback when the monthly SMS cap refuses the text for
+  // an SMS-only owner (emailUrgent off, not unsubscribed).
+  const sendEmailLeg = async (fallbackNote?: string): Promise<void> => {
     const ownerLocale = await resolveOwnerUiLocaleForEmail(alertRecipients[0]);
     const emailCopy = emailMessagesForLocale(ownerLocale);
     // Build off the app origin (not dashboardUrl, which has /dashboard appended)
@@ -847,14 +876,15 @@ export async function dispatchUrgentNotification(
     const templated = phiFree ? undefined : input.emailTemplate?.(ownerLocale);
     const subject =
       phiFreeEmail?.emailSubject ??
-      input.emailSubject ??
+      emailSubject ??
       templated?.subject ??
       emailCopy.common.urgentSubject.replace("{summary}", summary);
     const body =
-      phiFreeEmail?.emailBody ??
-      input.emailBody ??
-      templated?.body ??
-      `${emailCopy.common.urgentBody.replace("{summary}", summary)}\n\nView details: ${dashboardUrl}`;
+      (phiFreeEmail?.emailBody ??
+        emailBody ??
+        templated?.body ??
+        `${emailCopy.common.urgentBody.replace("{summary}", summary)}\n\nView details: ${dashboardUrl}`) +
+      (fallbackNote ? `\n\n${fallbackNote}` : "");
     const bodyParagraphs = body.split(/\n\n+/).filter(Boolean);
     // A template may carry its own destination, but an explicit ctaPath wins:
     // it is the one the SMS link and the fallback link already used, and a
@@ -866,7 +896,7 @@ export async function dispatchUrgentNotification(
         siteUrl: appUrl,
         documentTitle: subject,
         // Falling back to the subject keeps every existing alert byte-identical.
-        heading: phiFreeEmail?.emailHeading ?? input.emailHeading ?? templated?.heading ?? subject,
+        heading: phiFreeEmail?.emailHeading ?? emailHeading ?? templated?.heading ?? subject,
         bodyBlocks: bodyParagraphs.map((t) => ({ kind: "text" as const, text: t })),
         cta: {
           label: input.ctaLabel ?? templated?.ctaLabel ?? emailCopy.common.openDashboard,
@@ -919,6 +949,40 @@ export async function dispatchUrgentNotification(
         );
       }
     }
+  };
+  // True when the email leg above was skipped only because the owner takes
+  // urgent alerts by SMS, so a cap-refused SMS leg can force it back on.
+  let emailSkippedUrgentDisabled = false;
+  const alertRecipients = targets.emails;
+  if (alertRecipients.length === 0) {
+    results.push(
+      await recordRow(
+        input.businessId,
+        "email",
+        "skipped",
+        summary,
+        kind,
+        payload,
+        "no_email"
+      )
+    );
+  } else if (!targets.emailUrgentEnabled || targets.unsubscribed) {
+    if (!targets.emailUrgentEnabled && !targets.unsubscribed) {
+      emailSkippedUrgentDisabled = true;
+    }
+    results.push(
+      await recordRow(
+        input.businessId,
+        "email",
+        "skipped",
+        summary,
+        kind,
+        { ...payload, recipient: alertRecipients[0] },
+        targets.unsubscribed ? "unsubscribed" : "email_urgent_disabled"
+      )
+    );
+  } else {
+    await sendEmailLeg();
   }
 
   // 3) SMS channel.
@@ -936,6 +1000,22 @@ export async function dispatchUrgentNotification(
         kind,
         { ...payload, recipient: targets.phone },
         targets.unsubscribed ? "unsubscribed" : "sms_urgent_disabled"
+      )
+    );
+  } else if (kind === "do_not_contact" && targets.optOutSmsAlerts === false) {
+    // The owner turned off opt-out texts: silence only this leg, before the
+    // push and WhatsApp reroute below, so neither substitutes for the text.
+    // The email and dashboard legs above already fired, and the push,
+    // WhatsApp, Slack, Telegram and Teams legs below are untouched.
+    results.push(
+      await recordRow(
+        input.businessId,
+        "sms",
+        "skipped",
+        summary,
+        kind,
+        { ...payload, recipient: targets.phone },
+        "opt_out_sms_alerts_disabled"
       )
     );
   } else if (
@@ -1004,6 +1084,22 @@ export async function dispatchUrgentNotification(
     // tagged roster and each teammate gets their own send, their own
     // outbound log row, and their own sent/failed notification row. One
     // teammate's failed send must never suppress the rest of the team.
+    // A cap-refused send force-enables the email fallback (section 2) once
+    // per dispatch, not once per recipient: the cap is per business, so
+    // every recipient after the first refuses identically.
+    let smsCapEmailFallbackSent = false;
+    // The claim affordance goes on ONLY when a team broadcast is about to
+    // record a row for the digit to attach to. Inviting "1" on an
+    // owner-addressed alert would send it to an unrelated live offer, which
+    // is exactly the failure claimable alerts exist to remove. Callers
+    // cannot make this call: they do not know how routing will resolve.
+    // And only the team-notify kinds invite a claim at all: any other
+    // alert about an unowned contact (an opt-out, a bounced email) still
+    // broadcasts to the team, but a "1" on it would claim a contact the
+    // team must not claim. Computed once, before the send loop, so the
+    // claimable-alert record below shares the same decision.
+    const claimableAlert =
+      CLAIMABLE_ALERT_KINDS.has(kind) && targets.routing?.target === "team_broadcast";
     for (const recipientPhone of targets.phones) {
       // An international owner phone with the alpha profile configured rides
       // the platform's one-way NEWCOWORKER sender (long codes cannot
@@ -1016,15 +1112,10 @@ export async function dispatchUrgentNotification(
       // trim trailing periods so the alert never reads "dashboard.. Details:".
       const alertLine =
         phiFree?.smsBody ??
-        input.smsBody ??
-        `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`;
-      // The claim affordance goes on ONLY when a team broadcast is about to
-      // record a row for the digit to attach to. Inviting "1" on an
-      // owner-addressed alert would send it to an unrelated live offer, which
-      // is exactly the failure claimable alerts exist to remove. Callers
-      // cannot make this call: they do not know how routing will resolve.
+        smsBody ??
+        `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`;
       const claimable =
-        targets.routing?.target === "team_broadcast"
+        claimableAlert
           ? `${alertLine}\nReply 1 to claim, or claim them in the dashboard.`
           : alertLine;
       const text = alphaProfile ? withAlphaNoReplyLine(claimable) : claimable;
@@ -1038,16 +1129,18 @@ export async function dispatchUrgentNotification(
             { ...tenantConfig, messagingProfileId: alphaProfile, fromE164: undefined, rcsAgentId: null }
           : tenantConfig;
         // Owner alerts are METERED like everything else (nothing is exempt,
-        // Jul 14 2026 policy) but never REFUSED: "operational" mode counts
-        // the send (plan/bonus/overage) without the hard stop, so the cap
-        // alert itself can outrun the cap it reports.
-        const { id: telnyxMessageId, channel: sentChannel } = await sendTelnyxSms(
+        // Jul 14 2026 policy) and, since the Nov 6 2026 hard-stop, REFUSED
+        // at the monthly cap: reserve mode (the default) holds a slot via
+        // try_reserve_sms_outbound_slot, retries once after auto-reload,
+        // fires the once-per-window cap alert, and throws "Monthly SMS
+        // limit reached". The catch below records that as skipped and
+        // force-enables the email fallback for SMS-only owners.
+        const { id: telnyxMessageId, channel: sentChannel, chargeId } = await sendTelnyxSms(
           config,
           recipientPhone,
           text,
           {
-            meterBusinessId: input.businessId,
-            meterMode: "operational"
+            meterBusinessId: input.businessId
           }
         );
         // Best-effort durable log so the alert renders in the owner's dashboard
@@ -1065,7 +1158,8 @@ export async function dispatchUrgentNotification(
             run_id: null,
             flow_id: null,
             telnyx_message_id: telnyxMessageId,
-            channel: sentChannel
+            channel: sentChannel,
+            ...(chargeId ? { meter_charge_id: chargeId } : {})
           });
           if (logErr) {
             logger.warn("notifications.dispatch: owner_alert outbound log insert failed", {
@@ -1090,26 +1184,50 @@ export async function dispatchUrgentNotification(
           businessId: input.businessId,
           error: err instanceof Error ? err.message : String(err)
         });
-        results.push(
-          await recordRow(
-            input.businessId,
-            "sms",
-            "failed",
-            summary,
-            kind,
-            { ...payload, recipient: recipientPhone },
-            err instanceof Error ? err.message : "send_failed"
-          )
-        );
+        if (err instanceof Error && err.message === MONTHLY_SMS_LIMIT_MESSAGE) {
+          // A refused SMS leg is a decision, not a fault: "skipped" so it
+          // never trips alert_delivery_failed system errors. The other
+          // channels still deliver, and an SMS-only owner gets this alert
+          // by email (once per dispatch) with the cap explanation.
+          results.push(
+            await recordRow(
+              input.businessId,
+              "sms",
+              "skipped",
+              summary,
+              kind,
+              { ...payload, recipient: recipientPhone },
+              "monthly_sms_limit"
+            )
+          );
+          if (emailSkippedUrgentDisabled && !smsCapEmailFallbackSent) {
+            smsCapEmailFallbackSent = true;
+            await sendEmailLeg(MONTHLY_SMS_LIMIT_FALLBACK_NOTE);
+          }
+        } else {
+          results.push(
+            await recordRow(
+              input.businessId,
+              "sms",
+              "failed",
+              summary,
+              kind,
+              { ...payload, recipient: recipientPhone },
+              err instanceof Error ? err.message : "send_failed"
+            )
+          );
+        }
       }
     }
     // Make the broadcast claimable by text. Teammates reply "1" to team texts
     // out of habit (every other one ends in "Reply 1 to claim"), and without
     // a record that digit resolves against some unrelated older offer. Only
-    // a real team broadcast gets one: an owner-addressed alert has nobody to
-    // race. Never throws, so a bookkeeping failure cannot cost the alert that
-    // already went out.
-    if (targets.routing?.target === "team_broadcast") {
+    // a real team broadcast of a claimable kind gets one: an owner-addressed
+    // alert has nobody to race, and a non-team-notify broadcast (an opt-out,
+    // a bounced email) names a contact the team must not claim. Never
+    // throws, so a bookkeeping failure cannot cost the alert that already
+    // went out.
+    if (claimableAlert) {
       try {
         const db = await createSupabaseServiceClient();
         await recordUnownedLeadAlert(db, {
@@ -1171,8 +1289,8 @@ export async function dispatchUrgentNotification(
     // trim trailing periods so the alert never reads "dashboard.. Details:".
     const text =
       phiFree?.smsBody ??
-      input.smsBody ??
-      `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`;
+      smsBody ??
+      `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`;
     try {
       // Owner alerts follow the owner's saved UI language, keyed to the
       // OWNER login email (a custom alert_email may be someone else's).
@@ -1257,8 +1375,8 @@ export async function dispatchUrgentNotification(
   } else {
     const text =
       phiFree?.smsBody ??
-      input.smsBody ??
-      `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`;
+      smsBody ??
+      `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`;
     try {
       const delivered = await deliverSlackAlert({
         businessId: input.businessId,
@@ -1334,7 +1452,7 @@ export async function dispatchUrgentNotification(
       const delivered = await deliverTelegramAlert({
         businessId: input.businessId,
         summary: phiFree?.summary ?? summary,
-        details: phiFree ? null : (input.smsBody ?? null),
+        details: phiFree ? null : (smsBody ?? null),
         detailsUrl: dashboardUrl
       });
       if (delivered.ok) {
@@ -1403,7 +1521,7 @@ export async function dispatchUrgentNotification(
       const delivered = await deliverTeamsAlert({
         businessId: input.businessId,
         summary: phiFree?.summary ?? summary,
-        details: phiFree ? null : (input.smsBody ?? null),
+        details: phiFree ? null : (smsBody ?? null),
         detailsUrl: dashboardUrl
       });
       if (delivered.ok) {
@@ -1480,7 +1598,7 @@ export async function dispatchUrgentNotification(
       const delivered = await deliverGoogleChatAlert({
         businessId: input.businessId,
         summary: phiFree?.summary ?? summary,
-        details: phiFree ? null : (input.smsBody ?? null),
+        details: phiFree ? null : (smsBody ?? null),
         detailsUrl: dashboardUrl
       });
       if (delivered.ok) {
@@ -1570,7 +1688,7 @@ export async function dispatchUrgentNotification(
       const delivered = await deliverPush({
         scope: { businessId: input.businessId },
         title: "New Coworker",
-        body: phiFree?.summary ?? summary.replace(/\.+$/, ""),
+        body: phiFree?.summary ?? trimTrailingChars(summary, "."),
         /**
          * Where the tap lands. An explicit ctaPath wins, but only 5 of the 12
          * callers pass one, and the rest were dropping the owner on the

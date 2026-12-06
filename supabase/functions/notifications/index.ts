@@ -35,9 +35,12 @@ import {
 } from "../_shared/notification_email_list.ts";
 import { oneLineSubject } from "../_shared/email_subject.ts";
 import { resendApiBase } from "../_shared/resend_api_base.ts";
+import { telnyxApiBase } from "../_shared/telnyx_sms_compliance.ts";
 import { normalizeE164 } from "../_shared/normalize_e164.ts";
 import { truncateAtWord } from "../_shared/text_truncate.ts";
+import { trimTrailingChars } from "../_shared/text_trim.ts";
 import { aiflowFailureSummary } from "../_shared/ai_flows/owner_failure_text.ts";
+import { guardOwnerFacingAlertText } from "../_shared/owner_alert_text.ts";
 import {
   CONTACT_SCOPED_TASK_TYPES,
   resolveContactOwnerTarget,
@@ -47,13 +50,27 @@ import {
   meterOperationalSms,
   releaseOperationalSms
 } from "../_shared/sms_operational_meter.ts";
+import {
+  claimSmsCapAlertDelivery,
+  sendCapAlertOnce,
+  smsCapAlertIdempotencyKey,
+  smsCapPeriodKey,
+  unclaimSmsCapAlertDelivery
+} from "../_shared/cap_alerts.ts";
+import {
+  retrySmsReserveAfterAutoReload,
+  type SmsReserve
+} from "../_shared/sms_cap_recovery.ts";
 import { smsTextUnits } from "../_shared/sms_text_units.ts";
 import {
   notificationMustBePhiFree,
   phiFreeNotificationCopy
 } from "../_shared/hipaa_notification_redaction.ts";
 import { resolveInternationalFrom } from "../_shared/sms_international_gateway.ts";
-import { smsDestinationCountry } from "../_shared/sms_destination_rates.ts";
+import {
+  smsDestinationCountry,
+  smsDestinationMultiplier
+} from "../_shared/sms_destination_rates.ts";
 import { alphaOwnerAlertProfile, withAlphaNoReplyLine } from "../_shared/alpha_sender.ts";
 import { systemLog } from "../_shared/system_log.ts";
 
@@ -212,7 +229,7 @@ async function resolveTargets(
     storedAlertEmail = prefs.alert_email;
     // Read-time E.164 normalization, mirroring resolveNotificationTargets in
     // src/lib/notifications/dispatch.ts: pre-validation rows (e.g. a bare
-    // "6026951142") must still deliver instead of failing at Telnyx with
+    // "6025550122") must still deliver instead of failing at Telnyx with
     // 40310. An uncoercible value degrades to null → honest `no_phone` skip.
     prefsPhone = normalizeE164(((prefs.phone_number as string | null) ?? "").trim());
     smsUrgent = Boolean(prefs.sms_urgent);
@@ -451,6 +468,26 @@ async function logOwnerAlertSms(
   }
 }
 
+/**
+ * Owner copy for a chat_spend_cap_reached alert, branched on the tenant's
+ * over-cap choice (log_payload.over_cap_behavior, stamped by the detector
+ * that fired the alert).
+ *
+ * Pause: replies stop entirely until the owner buys more usage, and the
+ * copy names where the choice lives (dashboard, below Your Phone) so the
+ * owner can flip it without hunting.
+ *
+ * Local (or an older alert with no behavior stamped, which fired when
+ * local was the only behavior): keep the current local-assuming text and
+ * append the same setting location, so the owner knows the choice exists.
+ */
+function chatSpendCapSummary(overCapBehavior: string): string {
+  if (overCapBehavior === "pause") {
+    return "AI chat budget reached; AI replies are paused until you buy more usage. Change this choice below Your Phone on your dashboard, or buy a Gemini pack from Billing to restore replies.";
+  }
+  return "AI chat budget reached; replies switched to the slower local model. Buy a Gemini pack from Billing to restore. You can change this choice below Your Phone on your dashboard.";
+}
+
 serve(async (req: Request) => {
   if (req.method !== "POST") {
     return new Response("Method not allowed", { status: 405 });
@@ -494,9 +531,10 @@ serve(async (req: Request) => {
   // summary template below appends its own, which used to yield
   // "follow-up.. Reply from Messages". Trim trailing periods here (and on
   // aiflowReason, same interpolation shape).
-  const needsHumanReason = String(record.log_payload?.reason ?? "")
-    .trim()
-    .replace(/\.+$/, "");
+  const needsHumanReason = trimTrailingChars(
+    String(record.log_payload?.reason ?? "").trim(),
+    "."
+  );
   // Quote what the contact actually wrote (needs_human.ts always records the
   // preview): a label like "Clever Group Intro" alone tells the owner nothing
   // about WHO needs them when the contact is a shared vendor line or group
@@ -527,12 +565,19 @@ serve(async (req: Request) => {
       ? "This came by email because texts cannot reach your phone number: our texting lines only deliver to +1 (US and Canada) numbers. Update your forwarding number, or connect WhatsApp, to get alerts on your phone."
       : fallbackReason === "no_phone"
         ? "This came by email because no forwarding phone number is set. Add one on your dashboard to get alerts by text."
-        : "This came by email because we could not deliver it to your phone by text.";
-  const summary =
+        : fallbackReason === "monthly_sms_limit"
+          ? "This came by email because your monthly SMS limit has been reached. Buy an SMS pack from Billing to resume text alerts."
+          : "This came by email because we could not deliver it to your phone by text.";
+  // The same explanation, for alerts whose own SMS leg was refused at the
+  // monthly cap (not an owner_notify_fallback record): the email leg below
+  // force-enables for SMS-only owners and appends this note.
+  const monthlySmsLimitNote =
+    "This came by email because your monthly SMS limit has been reached. Buy an SMS pack from Billing to resume text alerts.";
+  const summary = guardOwnerFacingAlertText(
     record.task_type === "sms_cap_reached"
-      ? "Monthly SMS limit reached; outbound texting is paused. Buy an SMS pack from Billing to resume."
+      ? "Monthly SMS limit reached; all outbound SMS is paused, including owner and team text alerts (falling back to email and dashboard), until the monthly reset or an SMS pack purchase from Billing."
       : record.task_type === "chat_spend_cap_reached"
-        ? "AI chat budget reached; replies switched to the slower local model. Buy a Gemini pack from Billing to restore."
+        ? chatSpendCapSummary(String(record.log_payload?.over_cap_behavior ?? ""))
         : record.task_type === "chat_spend_cap_warning"
           ? "You've used 80% of your AI chat budget this period. Buy a Gemini pack from Billing to avoid slower replies."
           : record.task_type === "missed_call_spike"
@@ -545,7 +590,8 @@ serve(async (req: Request) => {
                   ? truncateAtWord(`${replyLabel} texted back${replyPreview ? `: "${replyPreview}"` : ""}. Reply from Messages on your dashboard.`, 320)
                   : record.task_type === "owner_notify_fallback"
                     ? truncateAtWord(fallbackMessage || "Your AI coworker has an update for you.", 320)
-                    : `URGENT ${record.task_type}`;
+                    : `URGENT ${record.task_type}`
+  );
   const kind = "urgent_alert";
   // Strip trailing slash so dashboardUrl never ends up as
   // `https://example.com//dashboard` if the env var was set with one.
@@ -812,6 +858,32 @@ serve(async (req: Request) => {
   }
 
   const telnyxKey = Deno.env.get("TELNYX_API_KEY");
+  // Set when this alert's SMS leg is refused at the monthly cap: the email
+  // leg below force-enables for SMS-only owners and appends the cap note.
+  // Declared here (before the SMS chain) so the email leg can read it.
+  let smsCappedForceEmail = false;
+  // The one allowed cap SMS is claimed atomically (PO review, PR #2206):
+  // sendCapAlertOnce claims the once-per-window guard (usage_cap_alerts)
+  // BEFORE posting, and this receiver claims the DELIVERY before sending,
+  // so a record with no guard row is a spoof and a replayed or concurrent
+  // delivery is a duplicate, and neither spends a text. A plain SELECT
+  // here used to let both through. At most one sms_cap_reached record
+  // exists per window (the mark guard), so claiming before the channel
+  // skips below is safe: a record that cannot send by SMS in this window
+  // has no second delivery coming. The claim is released below when the
+  // Telnyx send itself fails, so a redelivery can still alert the owner.
+  let smsCapAlertPeriodKey = "";
+  let smsCapAlertClaim: "claimed" | "already_delivered" | "claim_failed" | null = null;
+  if (record.task_type === "sms_cap_reached") {
+    smsCapAlertPeriodKey =
+      String(record.log_payload?.period_key ?? "").trim() || smsCapPeriodKey();
+    smsCapAlertClaim = await claimSmsCapAlertDelivery(supa, {
+      businessId: record.business_id,
+      kind: "sms_monthly",
+      periodKey: smsCapAlertPeriodKey,
+      recordId: record.id
+    });
+  }
   if (record.task_type === "owner_notify_fallback") {
     // The SMS path is exactly what failed (or cannot work) for this
     // record; attempting it again here would re-fail, or worse, double
@@ -900,6 +972,23 @@ serve(async (req: Request) => {
       { ...basePayload, recipient: targets.phone },
       "whatsapp_preferred"
     );
+  } else if (record.task_type === "sms_cap_reached" && smsCapAlertClaim !== "claimed") {
+    // No delivery claim for this cap alert: a replay or a concurrent
+    // duplicate (the claim is already held) or a spoofed post (no guard
+    // row, the claim RPC refuses) must not spend a text. The dashboard
+    // row still lands below, so the owner is not left silent.
+    await recordRow(
+      ctx,
+      record.business_id,
+      "sms",
+      "skipped",
+      summary,
+      kind,
+      { ...basePayload, recipient: targets.phone },
+      smsCapAlertClaim === "already_delivered"
+        ? "cap_alert_already_delivered"
+        : "cap_alert_claim_failed"
+    );
   } else if (telnyxKey && telnyxProfile) {
     // An international owner phone with the alpha profile configured rides
     // the platform's one-way NEWCOWORKER sender (long codes cannot
@@ -912,20 +1001,106 @@ serve(async (req: Request) => {
     // "dashboard.. Details:" (mirrors dispatch.ts). Built before the meter
     // so the counted units match the exact body sent.
     const alertLine =
-      phiFree?.smsBody ?? `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`;
+      phiFree?.smsBody ?? `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`;
     const smsText = alphaProfile ? withAlphaNoReplyLine(alertLine) : alertLine;
     // Owner alerts are METERED against the tenant's monthly pool like all
-    // traffic (Jul 14 2026 policy: nothing is exempt) but never REFUSED,
-    // the "you hit your SMS cap" alert must outrun the cap it reports.
+    // traffic (Jul 14 2026 policy: nothing is exempt). Since the Nov 6 2026
+    // hard-stop the SMS leg RESERVES a slot and is REFUSED at the monthly
+    // cap, except the single once-per-window `sms_cap_reached` delivery
+    // (verified above), which still counts via the operational meter so
+    // the "you hit your SMS cap" alert can outrun the cap it reports.
     // Declared OUTSIDE the try so the catch can release the counted slot
     // when the fetch itself throws (network error, nothing left Telnyx).
-    const smsMeter = await meterOperationalSms(supa, record.business_id, smsTextUnits(smsText));
+    let smsMeter: Awaited<ReturnType<typeof meterOperationalSms>>;
+    let smsQuotaRefused: string | null = null;
+    if (record.task_type === "sms_cap_reached") {
+      smsMeter = await meterOperationalSms(supa, record.business_id, smsTextUnits(smsText));
+    } else {
+      const units =
+        smsTextUnits(smsText) *
+        smsDestinationMultiplier(smsDestinationCountry(targets.phone));
+      let reserve: SmsReserve | null = null;
+      try {
+        const { data, error } = await supa.rpc("try_reserve_sms_outbound_slot", {
+          p_business_id: record.business_id,
+          p_text_units: units,
+          p_destination_e164: targets.phone
+        });
+        if (error) {
+          console.error(`notifications: sms reserve failed: ${error.message}`);
+        } else {
+          // Named type, not `as typeof reserve`: the typeof query reads
+          // the narrowed (still null) type at the assignment and collapses
+          // the variable to never below.
+          reserve = (data ?? null) as SmsReserve | null;
+        }
+      } catch (err) {
+        console.error(
+          `notifications: sms reserve threw: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      if (!reserve?.ok && reserve?.reason === "monthly_sms_limit") {
+        const recovered = await retrySmsReserveAfterAutoReload({
+          businessId: record.business_id,
+          textUnits: units,
+          destinationE164: targets.phone,
+          rpc: (fn, args) => supa.rpc(fn, args),
+          appUrl,
+          bearer: cronSecret
+        });
+        if (recovered?.ok) reserve = recovered;
+      }
+      if (reserve?.ok) {
+        const chargeId = typeof reserve.charge_id === "string" ? reserve.charge_id : "";
+        smsMeter = {
+          counted: true,
+          detail: reserve.source ?? "plan",
+          textUnits: units,
+          ...(chargeId ? { chargeId } : {})
+        };
+      } else {
+        smsMeter = {
+          counted: false,
+          detail: reserve?.reason ?? "sms_reserve_failed",
+          textUnits: units
+        };
+        smsQuotaRefused = reserve?.reason ?? "sms_reserve_failed";
+        if (reserve?.reason === "monthly_sms_limit") {
+          // One urgent owner alert per window when the cap first blocks a
+          // send, so the owner learns texting is paused.
+          await sendCapAlertOnce(supa, {
+            businessId: record.business_id,
+            kind: "sms_monthly",
+            periodKey: smsCapPeriodKey(reserve?.window_start),
+            notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
+            bearer: serviceKey,
+            payload: { surface: "notifications_sms_leg" }
+          });
+          smsCappedForceEmail = true;
+        }
+      }
+    }
     // Slot lifecycle guard: set once the counted slot is SETTLED, either
     // kept (Telnyx accepted the alert) or already released (Telnyx
     // rejected it). A later throw in the same try (recordRow, error-body
     // read) re-enters the catch, which must neither refund a delivered
     // alert nor release the same slot twice.
     let smsMeterSettled = false;
+    if (smsQuotaRefused) {
+      // A refused SMS leg is a decision, not a fault: "skipped" so it never
+      // trips alert_delivery_failed system errors, and the other channels
+      // (plus the force-enabled email leg below) still deliver.
+      await recordRow(
+        ctx,
+        record.business_id,
+        "sms",
+        "skipped",
+        summary,
+        kind,
+        { ...basePayload, recipient: targets.phone },
+        smsQuotaRefused
+      );
+    } else {
     try {
       const body: Record<string, string> = {
         to: targets.phone,
@@ -940,17 +1115,43 @@ serve(async (req: Request) => {
         ? null
         : resolveInternationalFrom(targets.phone, telnyxFrom || null);
       if (alertFrom) body.from = alertFrom;
-      const smsRes = await fetch("https://api.telnyx.com/v2/messages", {
+      // The Telnyx base is overridable so the worker-integration suite can
+      // point this send at its local fake (TELNYX_API_BASE); production
+      // leaves it unset and always hits the real host. A hardcoded host
+      // here sent the once-per-window cap alert at real Telnyx with the
+      // suite's fake key, so it recorded `failed` while every other
+      // operational send (via telnyxSendSms) reached the fake and passed.
+      // The cap alert replays with a stable Telnyx idempotency key
+      // (business + period): a redelivery after a timeout dedupes at
+      // Telnyx even though the claim below is released on the ambiguous
+      // failure, so the owner is never charged twice for one alert.
+      const smsHeaders: Record<string, string> = {
+        Authorization: `Bearer ${telnyxKey}`,
+        "Content-Type": "application/json"
+      };
+      if (record.task_type === "sms_cap_reached") {
+        smsHeaders["Idempotency-Key"] = smsCapAlertIdempotencyKey(
+          record.business_id,
+          smsCapAlertPeriodKey
+        );
+      }
+      const smsRes = await fetch(`${telnyxApiBase()}/v2/messages`, {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${telnyxKey}`,
-          "Content-Type": "application/json"
-        },
+        headers: smsHeaders,
         body: JSON.stringify(body)
       });
       if (!smsRes.ok) {
-        // The alert never left Telnyx, give the counted slot back.
+        // The alert never left Telnyx, give the counted slot back, and
+        // release the delivery claim so a redelivery can still alert the
+        // owner for this window.
         await releaseOperationalSms(supa, record.business_id, smsMeter);
+        if (record.task_type === "sms_cap_reached") {
+          await unclaimSmsCapAlertDelivery(supa, {
+            businessId: record.business_id,
+            kind: "sms_monthly",
+            periodKey: smsCapAlertPeriodKey
+          });
+        }
       }
       smsMeterSettled = true;
       if (smsRes.ok) {
@@ -996,9 +1197,19 @@ serve(async (req: Request) => {
     } catch (e) {
       // Release ONLY when the slot is still unsettled (the fetch itself
       // threw, nothing left Telnyx). A delivered alert stays counted, and
-      // an already-released slot is never released twice.
+      // an already-released slot is never released twice. The delivery
+      // claim goes with the slot: the throw is ambiguous (a timeout may
+      // have delivered), and the stable idempotency key above is what
+      // keeps the redelivery from double-sending at Telnyx.
       if (!smsMeterSettled) {
         await releaseOperationalSms(supa, record.business_id, smsMeter);
+        if (record.task_type === "sms_cap_reached") {
+          await unclaimSmsCapAlertDelivery(supa, {
+            businessId: record.business_id,
+            kind: "sms_monthly",
+            periodKey: smsCapAlertPeriodKey
+          });
+        }
       }
       const msg = e instanceof Error ? e.message : String(e);
       errors.push(`SMS error: ${msg}`);
@@ -1012,6 +1223,7 @@ serve(async (req: Request) => {
         { ...basePayload, recipient: targets.phone },
         msg
       );
+    }
     }
   } else {
     await recordRow(
@@ -1028,6 +1240,12 @@ serve(async (req: Request) => {
 
   // 3) Email channel via Resend. One send per address so a bad mailbox
   // cannot swallow the rest of the list.
+  // A cap-refused SMS leg (or a monthly_sms_limit owner-notify fallback)
+  // force-enables email for an SMS-only owner who is not unsubscribed, so
+  // they never miss an urgent alert they would otherwise have gotten by text.
+  const forceEmailForSmsCap =
+    smsCappedForceEmail ||
+    (record.task_type === "owner_notify_fallback" && fallbackReason === "monthly_sms_limit");
   const resendKey = Deno.env.get("RESEND_API_KEY");
   const alertRecipients = targets.emails;
   if (alertRecipients.length === 0) {
@@ -1041,7 +1259,7 @@ serve(async (req: Request) => {
       basePayload,
       "no_email"
     );
-  } else if (!targets.emailUrgent || targets.unsubscribed) {
+  } else if ((!targets.emailUrgent && !forceEmailForSmsCap) || targets.unsubscribed) {
     await recordRow(
       ctx,
       record.business_id,
@@ -1082,11 +1300,16 @@ serve(async (req: Request) => {
     // knows why this arrived by email and (only when it is their number
     // that cannot work) what to change.
     const noteSuffix =
-      record.task_type === "owner_notify_fallback" ? `\n\n${fallbackNote}` : "";
-    const baseText =
-      phiFree?.emailBody ??
-      `Your AI Coworker flagged an urgent event.\n\nSummary: ${summary}\nBusiness ID: ${record.business_id}${noteSuffix}\n\nView details: ${dashboardUrl}`;
-    const textBody = `${baseText}\n\n---\nDon't want these alerts? Unsubscribe: ${unsubscribeUrl}`;
+      record.task_type === "owner_notify_fallback"
+        ? `\n\n${fallbackNote}`
+        : forceEmailForSmsCap
+          ? `\n\n${monthlySmsLimitNote}`
+          : "";
+    const plainBody = phiFree
+      ? `${phiFree.emailBody}${noteSuffix}`
+      : `Your AI Coworker flagged an urgent event.\n\nSummary: ${summary}\nBusiness ID: ${record.business_id}${noteSuffix}\n\nView details: ${dashboardUrl}`;
+    const textBody = `${plainBody}\n\n---\nDon't want these alerts? Unsubscribe: ${unsubscribeUrl}`;
+    const phiNote = noteSuffix.trim();
     for (const recipient of alertRecipients) {
       try {
         const html = buildBrandedEmailHtml({
@@ -1094,14 +1317,19 @@ serve(async (req: Request) => {
           documentTitle: subject,
           heading: phiFree?.emailHeading ?? subject,
           bodyBlocks: phiFree
-            ? [{ kind: "text" as const, text: phiFree.emailBody }]
+            ? [
+                { kind: "text" as const, text: phiFree.emailBody },
+                ...(phiNote ? [{ kind: "text" as const, text: phiNote }] : [])
+              ]
             : [
                 { kind: "text", text: "Your AI Coworker flagged an urgent event." },
                 { kind: "text", text: `Summary: ${summary}` },
                 { kind: "text", text: `Business ID: ${record.business_id}` },
                 ...(record.task_type === "owner_notify_fallback"
                   ? [{ kind: "text" as const, text: fallbackNote }]
-                  : [])
+                  : forceEmailForSmsCap
+                    ? [{ kind: "text" as const, text: monthlySmsLimitNote }]
+                    : [])
               ],
           cta: { label: "Open dashboard", href: dashboardUrl },
           unsubscribeUrl,
@@ -1235,7 +1463,7 @@ serve(async (req: Request) => {
           to: targets.phone,
           text:
             phiFree?.smsBody ??
-            `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`,
+            `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`,
           audience: "owner"
         })
       });
@@ -1376,7 +1604,7 @@ serve(async (req: Request) => {
           businessId: record.business_id,
           text:
             phiFree?.smsBody ??
-            `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`,
+            `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`,
           // Same compact card buildSlackAlertBlocks renders on the Node
           // path, kept in lockstep so both pipelines look identical.
           blocks: [
@@ -1893,7 +2121,7 @@ serve(async (req: Request) => {
           title: "New Coworker",
           // The banner sits on a lock screen, so it takes the phiFree copy on
           // the same terms as every other leg here.
-          body: phiFree?.summary ?? summary.replace(/\.+$/, ""),
+          body: phiFree?.summary ?? trimTrailingChars(summary, "."),
           // No ctaPath in this pipeline, so send the two inputs and let the
           // bridge resolve the destination with notificationLink, the same
           // function the Node dispatcher and the dashboard's notification

@@ -33,3 +33,9 @@ Two residency invariants were documented in the runbook and enforced by nothing 
 **Why:** fails CLOSED including when the check itself errors. Wrongly allowing builds a journal found late and by hand; wrongly blocking stops a rare maintenance action with a message naming the runbook step. Turning residency OFF stays unconditional, matching the tier gate, so a tenant can never be wedged forward.
 
 **How to apply:** a new typed error thrown from a `src/lib/db/*` writer must also be special-cased in the calling route, or `handleRouteError` turns it into a bare 500 and the actionable message is lost. Bugbot caught exactly that here. See [[project_residency_read_seam_gaps]].
+
+## project_residency_unknown_column_does_not_wedge
+
+`residency_journal_row()` stores `to_jsonb(NEW)`. A null column is still a key. The data-api used to put every payload key in the INSERT. A box that has not been redeployed answers Postgres 42703, the route returns `{ ok: false, error: "internal" }`, and `replay.ts` stops that business's drain on the row. Later rows for that business wait behind it.
+
+Writes now drop columns the box catalog does not have, after one catalog reload, and `console.warn` the column names. A conflict key the box lacks is refused, not dropped. Reads stay strict. This is live only after a data-api redeploy. Do not redeploy a fleet without Brian's OK. Verified 2026-11-15: every business is `data_residency_mode = supabase` (13 rows), `residency_replay_cron_active()` is false, and the pending journal is empty, so a central column add does not journal anything until a tenant is flipped to `dual` or `vps`.

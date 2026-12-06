@@ -65,6 +65,111 @@ export function smsCapPeriodKey(
 export type CapAlertResult = "sent" | "already_alerted" | "mark_failed" | "post_failed";
 
 /**
+ * Extra fields carried in the alert record's log_payload (alongside
+ * period_key). `surface` names the surface that detected the cap
+ * ("sms", "dashboard_chat", ...). `over_cap_behavior` is the tenant's
+ * over-cap choice at detection time; the notifications receiver branches
+ * its copy on it (paused vs local-model replies). The index signature
+ * keeps older callers' arbitrary fields working.
+ */
+export type CapAlertPayload = {
+  surface?: string;
+  over_cap_behavior?: "local" | "pause";
+  [key: string]: unknown;
+};
+
+/**
+ * Stable Telnyx idempotency key for one window's cap-alert SMS, derived
+ * from the same (business, period) the delivery claim keys on. A redelivery
+ * after a timeout replays with this key, so Telnyx dedupes it even if the
+ * first send actually went through and the claim was released on the
+ * ambiguous failure. Never put a random UUID here: the key must be
+ * identical across retries of the same delivery.
+ */
+export function smsCapAlertIdempotencyKey(businessId: string, periodKey: string): string {
+  return `ncw-cap-alert-sms-${businessId}-${periodKey}`;
+}
+
+export type ClaimSmsCapAlertDeliveryResult =
+  | "claimed"
+  | "already_delivered"
+  | "claim_failed";
+
+/**
+ * Atomically claim this window's cap-alert delivery in the notifications
+ * receiver (PO review, PR #2206). The old receiver only SELECTed the
+ * usage_cap_alerts guard row, so a replayed webhook or two concurrent
+ * deliveries both sent the alert text.
+ *
+ * The `claim_sms_cap_alert_delivery` RPC inserts the delivery row only
+ * when the once-per-window guard row exists (spoof protection, same check
+ * the SELECT used to do) and returns true exactly once per
+ * (business, kind, period). The caller sends only on "claimed", skips the
+ * SMS on "already_delivered", and skips (fail closed, never spends a text
+ * on a ledger outage) on "claim_failed". Never throws.
+ */
+export async function claimSmsCapAlertDelivery(
+  supabase: CapAlertSupabase,
+  opts: {
+    businessId: string;
+    kind: CapAlertKind;
+    periodKey: string;
+    recordId?: string;
+  }
+): Promise<ClaimSmsCapAlertDeliveryResult> {
+  try {
+    const { data, error } = await supabase.rpc("claim_sms_cap_alert_delivery", {
+      p_business_id: opts.businessId,
+      p_cap_kind: opts.kind,
+      p_period_key: opts.periodKey,
+      p_notification_record_id: opts.recordId ?? null
+    });
+    if (error) {
+      console.error("cap_alert claim failed", opts.kind, error.message);
+      return "claim_failed";
+    }
+    return data === true ? "claimed" : "already_delivered";
+  } catch (err) {
+    console.error(
+      "cap_alert claim failed",
+      opts.kind,
+      err instanceof Error ? err.message : String(err)
+    );
+    return "claim_failed";
+  }
+}
+
+/**
+ * Release a delivery claim after the Telnyx send failed (rejection or
+ * transport error), so a later redelivery of the same alert can claim and
+ * send instead of the owner staying silent for the window. A successful
+ * send never calls this. Never throws; a failed release only logs.
+ */
+export async function unclaimSmsCapAlertDelivery(
+  supabase: CapAlertSupabase,
+  opts: {
+    businessId: string;
+    kind: CapAlertKind;
+    periodKey: string;
+  }
+): Promise<void> {
+  try {
+    const { error } = await supabase.rpc("unclaim_sms_cap_alert_delivery", {
+      p_business_id: opts.businessId,
+      p_cap_kind: opts.kind,
+      p_period_key: opts.periodKey
+    });
+    if (error) console.error("cap_alert unclaim failed", opts.kind, error.message);
+  } catch (err) {
+    console.error(
+      "cap_alert unclaim failed",
+      opts.kind,
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+/**
  * Send the urgent cap alert if this is the FIRST hit for (business, kind,
  * period). Never throws, alerting must never fail the send/turn that
  * discovered the cap.
@@ -83,7 +188,7 @@ export async function sendCapAlertOnce(
     /** `${SUPABASE_URL}/functions/v1/notifications` */
     notifyUrl: string;
     bearer: string;
-    payload?: Record<string, unknown>;
+    payload?: CapAlertPayload;
     fetchFn?: typeof fetch;
   }
 ): Promise<CapAlertResult> {

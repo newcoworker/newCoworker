@@ -12,6 +12,9 @@
   "SMS_HELP_REPLY": "New Coworker: Para ayuda, use el panel de su negocio o contacte soporte. Pueden aplicarse tarifas de msg&datos. Responda STOP para cancelar.",
   "SMS_START_REPLY": "Está suscrito a SMS de New Coworker para este número. Responda STOP para cancelar. Pueden aplicarse tarifas de msg&datos.",
   "SMS_STOP_REPLY": "Ha cancelado los SMS de marketing de New Coworker para este número. Aún puede recibir mensajes transaccionales.",
+  "SMS_NATURAL_STOP_REPLY": "Entendido, no volverá a saber de nosotros.",
+  "SMS_NATURAL_STOP_NEUTRAL": "Gracias por avisarnos. He pasado su solicitud al equipo.",
   "SMS_STOP_SUFFIX": "Responda STOP para cancelar.",
-  "MESSENGER_OVER_CAP": "Lo sentimos, nuestro asistente de chat no está disponible temporalmente. Inténtelo más tarde o contáctenos directamente."
+  "MESSENGER_OVER_CAP": "Lo sentimos, nuestro asistente de chat no está disponible temporalmente. Inténtelo más tarde o contáctenos directamente.",
+  "MESSENGER_LOCAL_HANDOFF": "Voy a pedirle a alguien que te responda."
 }

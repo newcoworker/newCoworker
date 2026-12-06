@@ -57,7 +57,7 @@ function baseBody(extra: Record<string, unknown> = {}): Record<string, unknown> 
     businessId: BIZ,
     name: "Acme Realty",
     tier: "starter",
-    ownerEmail: "owner@example.com",
+    ownerEmail: "redacted16@example.com",
     ...extra
   };
 }
@@ -96,14 +96,14 @@ describe("/api/business/create, anonymous Stripe-first flow", () => {
   });
 
   it("coerces a free-form owner phone to E.164 before persisting (KYP Ads: junk phone silently degraded DID search + forward default)", async () => {
-    const res = await POST(jsonRequest(baseBody({ phone: "(602) 695-1142" })));
+    const res = await POST(jsonRequest(baseBody({ phone: "(602) 555-0122" })));
     expect(res.status).toBe(200);
     expect(createBusiness).toHaveBeenCalledWith(
-      expect.objectContaining({ phone: "+16026951142" })
+      expect.objectContaining({ phone: "+16025550122" })
     );
     expect(ensureHqSignedUpTag).toHaveBeenCalledWith({
-      email: "owner@example.com",
-      phone: "+16026951142"
+      email: "redacted16@example.com",
+      phone: "+16025550122"
     });
   });
 
@@ -141,7 +141,7 @@ describe("/api/business/create, anonymous Stripe-first flow", () => {
       expect.objectContaining({ tier: "enterprise", phone: "+16025550100" })
     );
     expect(ensureHqSignedUpTag).toHaveBeenCalledWith({
-      email: "owner@example.com",
+      email: "redacted16@example.com",
       phone: "+16025550100"
     });
   });
@@ -166,7 +166,7 @@ describe("/api/business/create, anonymous Stripe-first flow", () => {
   });
 
   it("leaves default_customer_language unset for US signups (column default 'en' governs)", async () => {
-    const res = await POST(jsonRequest(baseBody({ phone: "(602) 695-1142" })));
+    const res = await POST(jsonRequest(baseBody({ phone: "(602) 555-0122" })));
     expect(res.status).toBe(200);
     const call = vi.mocked(createBusiness).mock.calls.at(-1)?.[0];
     expect(call?.defaultCustomerLanguage).toBeUndefined();
@@ -206,7 +206,7 @@ describe("/api/business/create, anonymous Stripe-first flow", () => {
       expect.objectContaining({ businessId: BIZ, phone: null })
     );
     expect(ensureHqSignedUpTag).toHaveBeenCalledWith({
-      email: "owner@example.com",
+      email: "redacted16@example.com",
       phone: null
     });
   });
@@ -268,11 +268,11 @@ describe("/api/business/create, anonymous Stripe-first flow", () => {
 
 describe("/api/business/create, authenticated path", () => {
   it("uses the session email and skips onboardingToken minting", async () => {
-    vi.mocked(getAuthUser).mockResolvedValue({ email: "owner@example.com" } as never);
+    vi.mocked(getAuthUser).mockResolvedValue({ email: "redacted16@example.com" } as never);
     vi.mocked(createBusiness).mockResolvedValue({
       id: BIZ,
       name: "Acme Realty",
-      owner_email: "owner@example.com",
+      owner_email: "redacted16@example.com",
       tier: "starter",
       status: "offline",
       hostinger_vps_id: null,
@@ -286,20 +286,20 @@ describe("/api/business/create, authenticated path", () => {
     expect(body.data).toEqual({ businessId: BIZ, onboardingToken: null });
     expect(createOnboardingToken).not.toHaveBeenCalled();
     expect(createBusiness).toHaveBeenCalledWith(
-      expect.objectContaining({ ownerEmail: "owner@example.com" })
+      expect.objectContaining({ ownerEmail: "redacted16@example.com" })
     );
     expect(ensureHqSignedUpTag).toHaveBeenCalledWith({
-      email: "owner@example.com",
+      email: "redacted16@example.com",
       phone: null
     });
   });
 
   it("is idempotent for the authenticated path when the existing row's owner matches the session email", async () => {
-    vi.mocked(getAuthUser).mockResolvedValue({ email: "owner@example.com" } as never);
+    vi.mocked(getAuthUser).mockResolvedValue({ email: "redacted16@example.com" } as never);
     vi.mocked(getBusiness).mockResolvedValue({
       id: BIZ,
       name: "Acme Realty",
-      owner_email: "owner@example.com",
+      owner_email: "redacted16@example.com",
       tier: "starter",
       status: "offline",
       hostinger_vps_id: null,
@@ -337,7 +337,7 @@ describe("/api/business/create, legacy signupUserId path", () => {
         businessId: BIZ,
         name: "Acme Realty",
         tier: "starter",
-        ownerEmail: "owner@example.com",
+        ownerEmail: "redacted16@example.com",
         signupUserId: "22222222-2222-4222-8222-222222222222"
       })
     );
@@ -351,7 +351,7 @@ describe("/api/business/create, legacy signupUserId path", () => {
     vi.mocked(createBusiness).mockResolvedValue({
       id: BIZ,
       name: "Acme Realty",
-      owner_email: "owner@example.com",
+      owner_email: "redacted16@example.com",
       tier: "starter",
       status: "offline",
       hostinger_vps_id: null,
@@ -363,7 +363,7 @@ describe("/api/business/create, legacy signupUserId path", () => {
         businessId: BIZ,
         name: "Acme Realty",
         tier: "starter",
-        ownerEmail: "owner@example.com",
+        ownerEmail: "redacted16@example.com",
         signupUserId: "22222222-2222-4222-8222-222222222222"
       })
     );
@@ -372,7 +372,7 @@ describe("/api/business/create, legacy signupUserId path", () => {
     expect(res.status).toBe(200);
     expect(body.data.onboardingToken).toBeNull();
     expect(createBusiness).toHaveBeenCalledWith(
-      expect.objectContaining({ ownerEmail: "owner@example.com" })
+      expect.objectContaining({ ownerEmail: "redacted16@example.com" })
     );
   });
 });

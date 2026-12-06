@@ -9,10 +9,13 @@
  * and sent two Calendly links without an availability read. 5pm Pacific that
  * day was not an open slot.
  *
- * Pure: Intl and Date only. The voice bridge keeps a byte-identical copy
+ * Pure: Intl and Date only. The voice bridge keeps a copy
  * (vps/voice-bridge/src/availability-confirmation.ts) because that package
- * cannot import this module.
+ * cannot import this module. The copies match except the timezone import
+ * specifier: Deno uses .ts, the bridge's NodeNext compiler uses .js.
  */
+
+import { isValidIanaTimezone } from "./timezone.js";
 
 export const UNVERIFIED_TIME_REPLY =
   "I can't confirm that time from the calendar right now. The booking page only shows times that are actually open, so please pick a time there that works for you.";
@@ -68,14 +71,25 @@ const BOOKING_URL_RE =
 const DENIAL_RE =
   /\b(?:can(?:not|'t)|could(?:n't| not)|is(?:n't| not)|are(?:n't| not)|not available|not an open|not open|not bookable|won'?t work|will not work|does(?:n't| not) work|can(?:not|'t) confirm|unable to confirm|i(?:'ll| will) confirm|we(?:'ll| will) confirm|let me check|i(?:'ll| will) (?:check|ask))\b/i;
 const HEDGE_RE = /\b(?:around|about|roughly|approximately|sometime)\b|\bish\b/i;
+/**
+ * A time the sentence itself identifies: "the/that/this/your time". A bare
+ * "a time" ("pick a time that works for you") names no specific time, so an
+ * invitation to choose one is not a confirmation of one.
+ */
+const DEFINITE_TIME_RE = /\b(?:the|that|this|your) time\b/i;
+/**
+ * Invitation wording: asking the lead to pick a time names no specific
+ * time, even when the definite article makes DEFINITE_TIME_RE match
+ * ("pick the time that works for you"). The verbs cover the handover
+ * phrasings, and the bare phrase covers an ask with no invitation verb
+ * ("let me know the time that works for you").
+ * (cursor/bugbot invitation-copy-still-counts-as-confirmation)
+ */
+const INVITATION_RE =
+  /\b(?:pick|choose|select|grab)\b[^.?!]{0,40}\btime\b|\bthe time that works for you\b/i;
 
 export function isValidTimeZone(tz: string): boolean {
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: tz });
-    return true;
-  } catch {
-    return false;
-  }
+  return isValidIanaTimezone(tz);
 }
 
 function pad(n: number): string {
@@ -309,9 +323,13 @@ function sentenceAffirms(sentence: string, namedClock: boolean): boolean {
   const trimmed = sentence.trim();
   if (trimmed.endsWith("?")) return false;
   if (/\bif\b/i.test(trimmed) && /\bworks\b/i.test(trimmed)) return false;
+  // Invitation wording is never a confirmation, even when it names
+  // "the time": "pick the time that works for you" invites the lead to
+  // choose, it confirms no specific time.
+  if (INVITATION_RE.test(trimmed)) return false;
   if (/\b(?:that|this) time works\b/i.test(trimmed)) return true;
   if (/\bthat works\b/i.test(trimmed) && namedClock) return true;
-  if (/\bworks for\b/i.test(trimmed) && (namedClock || /\btime\b/i.test(trimmed))) return true;
+  if (/\bworks for\b/i.test(trimmed) && (namedClock || DEFINITE_TIME_RE.test(trimmed))) return true;
   if (/\byou(?:'re| are) (?:all )?set\b/i.test(trimmed) && namedClock) return true;
   if (/\bsee you (?:then|at)\b/i.test(trimmed) && namedClock) return true;
   if (
@@ -324,7 +342,7 @@ function sentenceAffirms(sentence: string, namedClock: boolean): boolean {
   if (/\b(?:locked in|you(?:'re| are) booked)\b/i.test(trimmed) && namedClock) return true;
   if (
     /\b(?:is|it's|it is) (?:open|free|available)\b/i.test(trimmed) &&
-    (namedClock || /\btime\b/i.test(trimmed))
+    (namedClock || DEFINITE_TIME_RE.test(trimmed))
   ) {
     return true;
   }
@@ -359,13 +377,71 @@ export function currentCustomerTurn(customerText: string): string {
 
 const CALENDAR_EMAIL_REQUEST_RE =
   /\bemail\b[^.?!]{0,80}\bcalendar\b|\bcalendar\b[^.?!]{0,80}\bemail\b|\bsend\b[^.?!]{0,80}\bcalendar\b/i;
-const EXISTING_BOOKING_CLAIM_RE =
-  /\bi already (booked|scheduled)\b|\bi already (made|have|got)\b[^.?!]{0,40}\b(?:appointment|booking|reservation|slot|session|meeting|visit|spot)\b|\bi already (made|have|got)\s+(?:a|an|the|my|this|that)\s+(?:[a-z0-9]+(?:-[a-z0-9]+)*\s+)?call\b|\balready (made|booked|have) (an? )?appointment\b|\bi (already )?have an appointment\b/i;
+
+/**
+ * isn't / aren't and the sibling negations, written with a straight
+ * apostrophe, a curly or modifier apostrophe, or no apostrophe at all.
+ * "isnt", "isn’t", "isn‘t", and "isn't" all become "isn't" before the
+ * claim lookbehinds and the link-failure pattern run, so neither pattern
+ * lists every mark. Marks: straight, curly (U+2019 and U+2018),
+ * reversed-9 (U+201B), modifier (U+02BC and U+02BB), acute, prime, and
+ * fullwidth. won't is "wo" and can't is "ca". Longer stems are listed
+ * before shorter ones ("does" before "do", "have" before "has").
+ */
+const BOOKING_NEGATION_CONTRACTION_RE =
+  /\b(were|was|does|did|have|has|are|is|do|ca|wo)n['\u2018\u2019\u201B\u02BB\u02BC\u00B4\u2032\uFF07]?t\b/gi;
+
+function normalizeBookingNegationSpellings(text: string): string {
+  return text.replace(BOOKING_NEGATION_CONTRACTION_RE, "$1n't");
+}
+
+/** Prefixes that negate the word "booking" once spellings are folded.
+ * "not " also covers the uncontracted forms ("is not", "are not",
+ * "was not", "cannot"), because each of those ends in "not ". */
+const BOOKING_CLAIM_NEGATION_LOOKBEHIND = [
+  "isn't",
+  "aren't",
+  "wasn't",
+  "weren't",
+  "don't",
+  "doesn't",
+  "didn't",
+  "can't",
+  "won't",
+  "haven't",
+  "hasn't",
+  "not",
+]
+  .map((prefix) => `(?<!${prefix} )`)
+  .join("");
+
+const EXISTING_BOOKING_CLAIM_RE = new RegExp(
+  "\\bi already (booked|scheduled)\\b" +
+    "|\\bi already (made|have|got)\\b[^.?!]{0,40}\\b(?:appointment|" +
+    BOOKING_CLAIM_NEGATION_LOOKBEHIND +
+    "booking|reservation|slot|session|meeting|visit|spot)\\b" +
+    "|\\bi already (made|have|got)\\s+(?:a|an|the|my|this|that)\\s+(?:[a-z0-9]+(?:-[a-z0-9]+)*\\s+)?call\\b" +
+    "|\\balready (made|booked|have) (an? )?appointment\\b" +
+    "|\\bi (already )?have an appointment\\b",
+  "i"
+);
 const SOFT_BOOKING_ACK_RE = /\bbeen busy\b|\bi['\u2019\u02BC]?ll book\b|\bi will book\b/i;
 
 /** True when this turn asks for the calendar by email, not for a slot. */
 export function customerTurnRequestsCalendarEmail(text: string): boolean {
   return CALENDAR_EMAIL_REQUEST_RE.test(text);
+}
+
+/**
+ * True when this turn asks to move an existing booking to a new time
+ * ("I will reschedule", "move my appointment", "change my booking").
+ * Moving a booking is not naming a time: the lead still has to pick the
+ * new one, so a history clock must not name the slot for this turn.
+ */
+const RESCHEDULE_RE =
+  /\breschedule\b|\bre-?book\b|\bmove\s+(?:my|the|our)\s+(?:appointment|booking|meeting|call|session|visit)\b|\bchange\s+(?:my|the)\s+(?:appointment|booking|meeting|time)\b/i;
+export function customerTurnRequestsReschedule(text: string): boolean {
+  return RESCHEDULE_RE.test(text);
 }
 
 /** True when this turn says the customer already holds a booking. A bare
@@ -376,9 +452,19 @@ export function customerTurnRequestsCalendarEmail(text: string): boolean {
  * object only as the noun phrase right after the claim verb ("I already
  * have a call", "a follow-up call"): a later callback ask ("can your
  * team call me") is not a booking (cursor/bugbot
- * call-claim-pattern-still-misfires). */
+ * call-claim-pattern-still-misfires). A negated "booking" verb is not
+ * the object either: "I already got the link, it isn't booking" reports
+ * a link failure, it does not claim a booking. The "booking" alternative
+ * carries negative lookbehinds for isn't / aren't and the sibling
+ * negations (wasn't, weren't, don't, doesn't, didn't, can't, won't,
+ * haven't, hasn't, not). Spellings are folded first, so a missing
+ * apostrophe ("isnt", "arent") and a curly or modifier apostrophe
+ * hit the same lookbehind (cursor/bugbot
+ * lookbehinds-omit-apostrophe-less-isnt). Without the lookbehinds the
+ * claim regex swallowed the failure phrase and the reply-level guard
+ * check never fired (product-owner isnt-booking-gap). */
 export function customerTurnClaimsExistingBooking(text: string): boolean {
-  return EXISTING_BOOKING_CLAIM_RE.test(text);
+  return EXISTING_BOOKING_CLAIM_RE.test(normalizeBookingNegationSpellings(text));
 }
 
 /** True when this turn is a soft "I will book later" acknowledgement. */
@@ -398,15 +484,15 @@ export function customerTurnSoftBookingAck(text: string): boolean {
  * an explicit phrase in which the negation immediately governs a
  * link/book verb ("will not book", "cannot open", "hasn't loaded") or
  * a standalone failure word ("failed", "broken"): a bare contraction
- * is not a problem ("can't wait" — cursor/bugbot
+ * is not a problem ("can't wait", cursor/bugbot
  * link-failure-regex-matches-casual-contractions), and neither is a
  * negation up to 30 characters away from a verb ("can't wait to book",
- * "can't do Tuesday but I can book Thursday" — cursor/bugbot
+ * "can't do Tuesday but I can book Thursday", cursor/bugbot
  * link-failure-regex-over-matches-acknowledgements), so there is no
  * distance window at all. Contractions accept the iOS curly apostrophe
  * too (cursor/bugbot link-failure-regex-misses-ios-apostrophes), and
  * the list covers the uncontracted and past-tense forms ("cannot",
- * "did not load", "hasn't/haven't loaded", "never loaded" —
+ * "did not load", "hasn't/haven't loaded", "never loaded",
  * cursor/bugbot link-failure-regex-misses-real-failures). "doesn't
  * book" and "isn't loading/opening/loaded" are failures too
  * (cursor/bugbot link-failure-regex-skips-real-reports): those
@@ -415,12 +501,21 @@ export function customerTurnSoftBookingAck(text: string): boolean {
  * reading. "didn't book" counts as well, erring fail-safe: "it
  * didn't book" is a failure report, and "I didn't book yet" keeping
  * the clock is an accepted over-check in the safe direction.
+ * "isn't booking" / "is not booking" and the plural "aren't" /
+ * "are not" forms are failures too (product-owner isnt-booking-gap):
+ * "booking" joins the isn't/not verb lists and "aren't" joins the
+ * contraction branches, since "they aren't booking" is the same
+ * failure report with a plural subject. The sibling negations of
+ * "booking" (wasn't, weren't, don't, doesn't, didn't, can't, won't,
+ * haven't, hasn't, cannot) count after the same spelling fold, so
+ * "it wasnt booking" is a failure report and not a link ack.
  */
 const ALREADY_HAS_LINK_RE = /\balready (have|got|received|seen)\b[^.?!]{0,20}\blink\b/i;
 const LINK_FAILURE_RE =
-  /\bwill not (?:book|work|load|open)\b|\bwon['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcannot (?:book|work|load|open)\b|\bcan not (?:book|work|load|open)\b|\bcould not (?:book|work|load|open)\b|\bcan['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcouldn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoesn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoes not (?:book|work|load|open)\b|\bdidn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdid not (?:book|work|load|open)\b|\bhasn['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhaven['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhas not (?:loaded|worked|opened)\b|\bhave not (?:loaded|worked|opened)\b|\bnever (?:loaded|worked|opened)\b|\bisn['\u2019\u02BC]?t (?:working|loading|opening|loaded)\b|\bnot (?:working|loaded|loading|opening)\b|\bfailed\b|\bbroken\b/i;
+  /\bwill not (?:book|work|load|open)\b|\bwon['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcannot (?:book|work|load|open)\b|\bcan not (?:book|work|load|open)\b|\bcould not (?:book|work|load|open)\b|\bcan['\u2019\u02BC]?t (?:book|work|load|open)\b|\bcouldn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoesn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdoes not (?:book|work|load|open)\b|\bdidn['\u2019\u02BC]?t (?:book|work|load|open)\b|\bdid not (?:book|work|load|open)\b|\bhasn['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhaven['\u2019\u02BC]?t (?:loaded|worked|opened)\b|\bhas not (?:loaded|worked|opened)\b|\bhave not (?:loaded|worked|opened)\b|\bnever (?:loaded|worked|opened)\b|\bisn['\u2019\u02BC]?t (?:booking|working|loading|opening|loaded)\b|\baren['\u2019\u02BC]?t (?:booking|working|loading|opening|loaded)\b|\b(?:was|were|do|does|did|ca|wo|have|has)n't booking\b|\bcannot booking\b|\bnot (?:booking|working|loaded|loading|opening)\b|\bfailed\b|\bbroken\b/i;
 export function customerTurnAlreadyHasLink(text: string): boolean {
-  return ALREADY_HAS_LINK_RE.test(text) && !LINK_FAILURE_RE.test(text);
+  const normalized = normalizeBookingNegationSpellings(text);
+  return ALREADY_HAS_LINK_RE.test(normalized) && !LINK_FAILURE_RE.test(normalized);
 }
 
 /**
@@ -430,6 +525,150 @@ export function customerTurnAlreadyHasLink(text: string): boolean {
  * new topic that merely happens to follow it.
  */
 const BOOKING_FOLLOW_UP_RE = /\blink\b|\bbook\b/i;
+
+/**
+ * True when the reply asserts a call or meeting time as already existing
+ * ("see you tomorrow at 11:30", "your call is at 11:30", "your appointment
+ * is scheduled for tomorrow at 11:30"). These are not availability
+ * affirmations ("that time works"), so replyNeedsAvailabilityCheck never
+ * fires on them: the SMS path checks them against live bookings through
+ * this separate predicate instead, and the voice path leaves them alone
+ * (Connor, KYP Ads Nov 26; fix brief 1). A question, a denial ("your call
+ * is not at 11:30"), an invitation to pick a time, or a proposal ("let's
+ * talk tomorrow at 11:30") is not an assertion. A clock is required:
+ * "see you then" names no time.
+ */
+const ASSERTED_BOOKING_RES = [
+  /\bsee you\b[^.?!]{0,30}\bat\b/i,
+  /\btalk to you\b[^.?!]{0,20}\bat\b/i,
+  /\byour (?:call|appointment|meeting|session|visit)\b[^.?!]{0,40}\b(?:is|was)\b[^.?!]{0,30}\b(?:at|scheduled for)\b/i
+];
+
+/**
+ * "Can't wait" / "cannot wait" is excitement about the booked time, not
+ * a denial of it (fix brief 2): "I can't wait to see you tomorrow at
+ * 11:30 AM!" must still run through the booking check, or an unbacked
+ * time passes. The strip runs only for the denial test inside the
+ * asserted-booking predicate; DENIAL_RE itself is untouched, so the
+ * voice path (replyNeedsAvailabilityCheck) stays exactly as on main.
+ * The curly and modifier apostrophes match the spelling fold used
+ * elsewhere in this module.
+ */
+const CANT_WAIT_RE = /\bcan(?:not|['\u2019\u02BC]?t)\s+wait\b/gi;
+
+function isAssertedBookingSentence(sentence: string): boolean {
+  const trimmed = sentence.trim();
+  if (trimmed.endsWith("?")) return false;
+  if (DENIAL_RE.test(trimmed.replace(CANT_WAIT_RE, ""))) return false;
+  if (INVITATION_RE.test(trimmed)) return false;
+  if (!hasClock(trimmed)) return false;
+  return ASSERTED_BOOKING_RES.some((re) => re.test(trimmed));
+}
+
+export function replyAssertsExistingBooking(reply: string): boolean {
+  return sentences(reply).some(isAssertedBookingSentence);
+}
+
+/**
+ * Clocks that belong to a business-hours phrase, not the booking: a
+ * closing time ("we close at 5 PM", "the office closes at 5 PM"), an
+ * opening time ("we open at 9 AM", "the office opens at 9 AM"), an
+ * open-until time, an open-hours range ("open 9 AM to 5 PM"), an
+ * arrive-by time, or an around time. These are blanked out of the
+ * asserted sentence (same length, so day and zone positions do not
+ * move) instead of counting as asserted times: without this, a match
+ * on the hours clock alone could back a wrong asserted time ("We open
+ * at 9 AM, see you tomorrow at 2 PM." passing on a 9 AM booking, fix
+ * brief 4). The range alternative comes first: "open 9 AM to 5 PM"
+ * starts with "open" plus a clock, so the plain "open at" arm would
+ * otherwise blank only "open 9 AM" and leave the 5 PM clock behind.
+ * The range arm covers an optional "at" or "from" and an optional
+ * weekday or day range ("Mon", "Mon-Fri") between "open(s)" and the
+ * first clock, and accepts "to", a hyphen, or a dash between the two
+ * clocks (the dash forms are written as unicode escapes so the
+ * source carries no literal dash glyph). It only matches an open
+ * phrase: an appointment range with no "open" ("see you at 9 AM to
+ * 10 AM") still counts as the booking.
+ * The range arm keeps its separators to single optional whitespace
+ * matches: a `\s*` before the optional meridiem followed by `\s+to`
+ * lets the two runs split a long run of spaces many ways, which
+ * CodeQL flags as a polynomial regular expression on uncontrolled
+ * input (the sentence is model output). A single optional `\s?`
+ * before each meridiem and around the separator cannot split a long
+ * run, so the range match stays linear, and compact clocks ("9am to
+ * 5pm") are blanked just like spaced ones ("9 AM to 5 PM").
+ */
+const HOURS_CLOCK_RE =
+  /\bopens?\s+(?:(?:at|from)\s?)?(?:(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:\s?-\s?(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Mon|Tue|Wed|Thu|Fri|Sat|Sun))?\s?)?\d{1,2}(?::[0-5]\d)?(?:\s?(?:a\.m\.|p\.m\.|am|pm))?\s?(?:to|-|\u2013|\u2014)\s?\d{1,2}(?::[0-5]\d)?(?:\s?(?:a\.m\.|p\.m\.|am|pm))?\b|\b(?:open\s+until|opens?\s+at|closes?\s+at|arrive\s+by|around)\s+\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)?\b/gi;
+
+/** One asserted sentence's clocks after the hours phrases are blanked out, in sentence order. */
+export interface AssertedBookingGroups {
+  ambiguous: boolean;
+  groups: number[][];
+  zone: string | null;
+}
+
+/**
+ * Instants of the asserted sentence(s), grouped by sentence: the day
+ * cue still comes from the whole reply, so "Tomorrow works. See you
+ * at 11:30 AM." still resolves the day; only the clocks are scoped to
+ * the asserted sentences. The zone is not carried: a zone named in
+ * another sentence must not override the business zone for the
+ * asserted clock, the way the whole-reply parse's proximity window
+ * already keeps it from doing. Clocks named by a hours phrase in the
+ * same sentence are blanked out before parsing, so they never count
+ * as asserted times. A group can be empty when a sentence's only
+ * clocks were hours clocks; the guard skips those, and the flat
+ * instants are empty in that case. The guard decides per sentence
+ * (fix brief 4): within one sentence, one clock matching a booking
+ * is enough once the hours clocks are gone, but every asserted
+ * sentence must pass, so an unbacked second sentence cannot ride
+ * along on the first one's match.
+ */
+export function assertedBookingInstantsBySentence(
+  reply: string,
+  businessTimezone: string | null,
+  now: Date
+): AssertedBookingGroups {
+  const asserted = sentences(reply).filter(isAssertedBookingSentence);
+  const cues: InstantCues = { day: latestDay(reply) };
+  let ambiguous = false;
+  const groups: number[][] = [];
+  let zone: string | null = null;
+  for (const sentence of asserted) {
+    const cleaned = sentence.replace(HOURS_CLOCK_RE, (match) => " ".repeat(match.length));
+    const parsed = parseRequestedInstants(cleaned, businessTimezone, now, cues);
+    if (parsed.ambiguous) ambiguous = true;
+    groups.push(parsed.instants);
+    zone = zone ?? parsed.zone;
+  }
+  return { ambiguous, groups, zone };
+}
+
+/**
+ * Instants of the asserted sentence(s) only: a second clock in another
+ * sentence ("We close at 5 PM.") must not block a real booking (fix
+ * brief 2). The day cue still comes from the whole reply, so "Tomorrow
+ * works. See you at 11:30 AM." still resolves the day; only the clocks
+ * are scoped to the asserted sentences. The zone is not carried: a zone
+ * named in another sentence must not override the business zone for the
+ * asserted clock, the way the whole-reply parse's proximity window
+ * already keeps it from doing. Clocks named by a hours phrase in the
+ * same sentence (fix brief 3, extended in fix brief 4) are blanked out
+ * before parsing, so they never count as asserted times.
+ */
+export function assertedBookingInstants(
+  reply: string,
+  businessTimezone: string | null,
+  now: Date
+): ParsedRequest {
+  const { ambiguous, groups, zone } = assertedBookingInstantsBySentence(
+    reply,
+    businessTimezone,
+    now
+  );
+  return { ambiguous, instants: [...new Set(groups.flat())], zone };
+}
 
 /**
  * True when this reply agrees that a specific time is fine.
@@ -443,6 +682,13 @@ const BOOKING_FOLLOW_UP_RE = /\blink\b|\bbook\b/i;
  * reply) still triggers: the exemption is about history clocks, not about
  * letting a real confirmation through unchecked. A booking link is not
  * evidence, and it is not an affirmation on its own either.
+ *
+ * An asserted booking time ("see you tomorrow at 11:30") does NOT
+ * trigger this function: it is not an availability affirmation, and
+ * the voice path (confirmationViolates) must stay exactly as on main,
+ * since the voice path has no live booking lookup to pass it (fix
+ * brief 1). The SMS path checks asserted times against live bookings
+ * through the separate replyAssertsExistingBooking predicate instead.
  */
 export function replyNeedsAvailabilityCheck(reply: string, customerText: string): boolean {
   const current = currentCustomerTurn(customerText);
@@ -455,10 +701,14 @@ export function replyNeedsAvailabilityCheck(reply: string, customerText: string)
   // has the link with no problem reported ("I already got the link"):
   // a history clock must not name the slot for them
   // (lupe/correctness/follow-up-regex-defeats-ack-exemption,
-  // cursor/bugbot link-ack-retriggers-history-clock-guard).
+  // cursor/bugbot link-ack-retriggers-history-clock-guard). A reschedule
+  // intent is not a follow-up either: the lead is abandoning the earlier
+  // ask for a new time, so the old clock must not name the slot (Duane,
+  // "I will reschedule", Nov 2026).
   const followUp =
     BOOKING_FOLLOW_UP_RE.test(current) &&
     !customerTurnRequestsCalendarEmail(current) &&
+    !customerTurnRequestsReschedule(current) &&
     !customerTurnSoftBookingAck(current) &&
     !customerTurnClaimsExistingBooking(current) &&
     !customerTurnAlreadyHasLink(current);
@@ -470,9 +720,10 @@ export function replyNeedsAvailabilityCheck(reply: string, customerText: string)
   // The reply affirms only because a history clock named the slot, and
   // this turn is still pursuing that booking (a link that will not book,
   // a booking that failed). A history clock never names the slot for a
-  // calendar-email request, an existing-booking claim, or a soft "I will
-  // book later" ack: historyNamed is false for those turns, so the
-  // !affirms(historyNamed) check above already returned false.
+  // calendar-email request, a reschedule intent, an existing-booking
+  // claim, or a soft "I will book later" ack: historyNamed is false for
+  // those turns, so the !affirms(historyNamed) check above already
+  // returned false.
   return followUp;
 }
 
@@ -505,13 +756,17 @@ function cuesFromEarlier(lines: string[], index: number): InstantCues {
  * time ambiguous. The carried zone is applied to the clock itself, so a long
  * follow-up does not fall back to the business timezone.
  */
-const OFFER_LINE_RE = /^(?:owner|staff)\s*:\s*(.*)$/i;
+const OFFER_LINE_PREFIX_RE = /^(?:owner|staff)\s*:/i;
 const UNAVAILABLE_RE =
   /\b(?:not available|not an open|not open|not bookable|won'?t work|will not work|does(?:n't| not) work|is(?:n't| not) (?:open|free|available))\b/i;
 
-function offerBody(line: string): string | null {
-  const match = line.trim().match(OFFER_LINE_RE);
-  return match ? match[1].trim() : null;
+export function offerBody(line: string): string | null {
+  const trimmed = line.trim();
+  const match = OFFER_LINE_PREFIX_RE.exec(trimmed);
+  if (!match) return null;
+  const rest = trimmed.slice(match[0].length).replace(/^\s+/, "");
+  if (/[\n\r\u2028\u2029]/.test(rest)) return null;
+  return rest.trim();
 }
 
 /**
@@ -600,6 +855,23 @@ export function replyMentionsBookingPage(reply: string): boolean {
   return BOOKING_URL_RE.test(reply);
 }
 
+/**
+ * The phone the booking-link guard may look bookings up against on an
+ * SMS turn. Only a lead turn has a lead to look up: on a staff turn or
+ * the owner-fallback turn, fromE164 is the staff member's or owner's
+ * own number, and guarding against it would strip a link they asked
+ * for whenever their own number matches a future booking (NCPO review,
+ * Nov 20 2026, PR #2294).
+ */
+export function smsGuardCustomerPhone(args: {
+  isStaff: boolean;
+  ownerFallback: boolean;
+  fromE164: string;
+}): string | undefined {
+  if (args.isStaff || args.ownerFallback) return undefined;
+  return args.fromE164;
+}
+
 function httpsUrl(url?: string): string | undefined {
   if (!url || !/^https:\/\/\S+$/i.test(url)) return undefined;
   return url;
@@ -637,7 +909,19 @@ export function applyAvailabilityEvidence(args: {
   businessTimezone: string | null;
   now: Date;
 }): { reply: string; rewritten: boolean; reason: string } {
-  if (!replyNeedsAvailabilityCheck(args.reply, args.customerText)) {
+  // An asserted booking time is not an availability affirmation, so
+  // replyNeedsAvailabilityCheck stays silent on it, but the SMS path
+  // still checks it: this function is the sms-inbound-worker fallback
+  // (unverified evidence) and the guard's slot path, both SMS-only.
+  // The voice path never calls this function (it uses
+  // confirmationViolates), so voice behavior is untouched. An asserted
+  // reply never reaches the slot check below through the guard: the
+  // guard's asserted branch returns first, and this fallback only ever
+  // sees unverified evidence, so it rewrites.
+  if (
+    !replyNeedsAvailabilityCheck(args.reply, args.customerText) &&
+    !replyAssertsExistingBooking(args.reply)
+  ) {
     return { reply: args.reply, rewritten: false, reason: "not_a_confirmation" };
   }
   const parsed = confirmedInstants(args.reply, args.customerText, args.businessTimezone, args.now);

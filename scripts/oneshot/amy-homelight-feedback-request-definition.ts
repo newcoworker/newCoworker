@@ -1,7 +1,7 @@
 /**
  * Pure builder: the "HomeLight Update Request" flow.
  *
- * THE HOLE THIS CLOSES. HomeLight texts Amy from +1 415-549-1442 asking for
+ * THE HOLE THIS CLOSES. HomeLight texts Amy from +1 415-555-0105 asking for
  * referral feedback:
  *
  *   "Great job connecting with Nicole! You have 2 referrals that are pending
@@ -38,7 +38,7 @@
 import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
 
 /** The number HomeLight sends feedback requests from. */
-export const FEEDBACK_SENDER = "4155491442";
+export const FEEDBACK_SENDER = "4155550105";
 
 /**
  * Smallest stable fragment of the nudge.

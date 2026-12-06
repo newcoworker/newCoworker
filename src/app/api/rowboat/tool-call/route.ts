@@ -5,6 +5,7 @@ import { NextResponse } from "next/server";
 import { resolveRowboatWebhookClaims } from "@/lib/rowboat/webhook-jwt";
 import { resolveBusinessIdForRowboatProject } from "@/lib/db/vps-gateway-tokens";
 import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
+import { checkInFlightChatJobEditGate } from "@/lib/db/dashboard-chat-jobs";
 import {
   createSignupPaymentLink,
   findUnpaidSignupByContact
@@ -73,12 +74,20 @@ import {
 } from "@/lib/documents/tool-handlers";
 import { captureWebchatLead } from "@/lib/webchat/lead-capture";
 import { findCalendarSlots, bookCalendarAppointment } from "@/lib/calendar-tools/handlers";
+import {
+  rememberSmsOfferedSlots,
+  smsSlotEventsForBooking,
+  smsSlotStoreFromClient
+} from "@/lib/calendar-tools/booking-slot-sms";
 import { searchCalendarEventsTool } from "@/lib/calendar-tools/event-search-all";
 import {
   listAiFlowsTool,
   runAiFlowTool,
   runAiflowToolArgsSchema
 } from "@/lib/ai-flows/manual-run-tool";
+import { editAiFlowTool, editAiflowToolArgsSchema } from "@/lib/ai-flows/edit-flow-tool";
+import { DASHBOARD_CHAT_ACTOR } from "@/lib/ai-flows/actor-display";
+import { undoAiFlowEditTool, undoAiflowToolArgsSchema } from "@/lib/ai-flows/undo-flow-tool";
 import {
   startAiFlowForContactTool,
   startAiflowForContactArgsSchema
@@ -113,7 +122,11 @@ import { logger } from "@/lib/logger";
  * dashboard coworker (`OwnerCoworker`/`OwnerCoworkerLocal`) calls a tool,
  * Rowboat's agents runtime POSTs `{ requestId, content }` here with an
  * HS256 `x-signature-jwt` (see src/lib/rowboat/webhook-jwt.ts), and the
- * JSON we return is fed back to the model as the tool result.
+ * JSON we return is fed back to the model as the tool result. The
+ * rowboat fork additionally sends the in-flight dashboard chat job id
+ * as `jobId` in the body and in the JWT claims, only when the turn has
+ * one, so the flow-edit gate can resolve against that job instead of
+ * the business (see the gate call in POST).
  *
  * Before this endpoint existed those tools were Rowboat "placeholder"
  * tools, the model received LLM-mocked results and nothing actually
@@ -143,7 +156,16 @@ export const maxDuration = 60;
 
 const bodySchema = z.object({
   requestId: z.string().min(1),
-  content: z.string().min(1)
+  content: z.string().min(1),
+  /**
+   * In-flight dashboard chat job id, sent by the rowboat fork only
+   * when the turn has one (field name is the shared contract with
+   * the fork PR). A bare string here: the value is trusted only when
+   * it matches the JWT claim of the same name (see POST), so a
+   * malformed or unverified value is ignored and the request behaves
+   * exactly as a request without one, never a 400.
+   */
+  jobId: z.string().min(1).max(64).optional()
 });
 
 const contentSchema = z.object({
@@ -250,7 +272,10 @@ const bookAppointmentArgsSchema = z.object({
   // Explicit escape hatch for the attendee duplicate guard: the customer has
   // confirmed they want an ADDITIONAL appointment on top of an existing one.
   allowAdditional: z.boolean().optional(),
-  meetingTypeId: z.string().uuid().optional()
+  meetingTypeId: z.string().uuid().optional(),
+  // Id stamped on a calendar_find_slots slot. Optional: an exact start that
+  // matches the confirmed slot still books.
+  slotId: z.string().min(1).max(40).optional()
 });
 const rescheduleAppointmentArgsSchema = z.object({
   newStartIso: z.string().datetime({ offset: true }),
@@ -515,6 +540,40 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
       }
       return await runAiFlowTool(businessId, parsed.data);
     }
+    // Edit-automations tools (dashboard_ names only, see TOOL_GATES): the
+    // SAME cores as the inline dashboard path, so the Rowboat fallback path
+    // stages, confirms, applies, versions, and undoes edits byte-identically.
+    // editSource "ai_edit_dashboard" is the dashboard-chat surface, which
+    // also selects the step-patch compile mode in the shared core; the
+    // worker IS the dashboard chat fallback, so it edits as that surface.
+    // Actor is the dashboard_chat system label, not null: the Rowboat
+    // webhook carries no caller identity, and updateAiFlow fails closed on
+    // a stamped source with a null actor. History renders the label as
+    // "dashboard chat" (see actor-display). surfaceKind stays the "rich"
+    // default: the owner reads the reply in dashboard chat, where they can
+    // see the automation, so a wording change and a behavior change are
+    // both approvable here, unlike the text surfaces.
+    case "edit_aiflow": {
+      const parsed = editAiflowToolArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
+      }
+      return await editAiFlowTool(businessId, parsed.data, {
+        toolName: "dashboard_edit_aiflow",
+        editSource: "ai_edit_dashboard",
+        editActor: DASHBOARD_CHAT_ACTOR
+      });
+    }
+    case "undo_aiflow_edit": {
+      const parsed = undoAiflowToolArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
+      }
+      return await undoAiFlowEditTool(businessId, parsed.data, {
+        editSource: "ai_edit_dashboard",
+        editActor: DASHBOARD_CHAT_ACTOR
+      });
+    }
     // Custom tables (dashboard_ names only, see TOOL_GATES). Same cores as
     // the inline dashboard path, so the fallback resolves tables, refuses,
     // and steers the model byte-identically.
@@ -716,7 +775,10 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
       if (!parsed.success) {
         return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
       }
-      return findCalendarSlots(businessId, parsed.data);
+      const found = await findCalendarSlots(businessId, parsed.data);
+      if (toolSurface(name) !== "sms") return found;
+      const store = smsSlotStoreFromClient(await createSupabaseServiceClient());
+      return rememberSmsOfferedSlots(store, businessId, found);
     }
     case "calendar_search_events": {
       const parsed = searchEventsArgsSchema.safeParse(args);
@@ -742,12 +804,34 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
       // surfaces (texting/webchat twins), a dashboard_ booking is the
       // owner's own action.
       const bookSurface = toolSurface(name);
-      const booked = await bookCalendarAppointment(
+      const { slotId, ...bookArgs } = parsed.data;
+      let slotEvents = null;
+      let smsStore: ReturnType<typeof smsSlotStoreFromClient> | null = null;
+      if (bookSurface === "sms") {
+        smsStore = smsSlotStoreFromClient(await createSupabaseServiceClient());
+        slotEvents = await smsSlotEventsForBooking(smsStore, {
+          businessId,
+          attendeePhone: bookArgs.attendeePhone
+        });
+      }
+      let booked = await bookCalendarAppointment(
         businessId,
-        parsed.data,
+        bookArgs,
         null,
-        bookSurface === "dashboard" ? {} : { alertSurface: bookSurface }
+        bookSurface === "dashboard"
+          ? {}
+          : {
+              alertSurface: bookSurface,
+              ...(slotEvents ? { slotGuard: { events: slotEvents, slotId } } : {})
+            }
       );
+      // A failed book that returns other open times is a new offer. Without
+      // this, the texter can pick one of those times and the guard still
+      // only knows the earlier menu. Pass the attendee phone so the offer
+      // lands on this texter's log even while another conversation is
+      // processing at the same time.
+      if (smsStore)
+        booked = await rememberSmsOfferedSlots(smsStore, businessId, booked, new Date(), bookArgs.attendeePhone);
       if (
         !booked.ok &&
         (booked.detail === "calendar_book_failed" || booked.detail === "calendar_not_connected")
@@ -1058,6 +1142,51 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
   }
 }
 
+/**
+ * What the model is told when an edit/undo tool is disabled. The generic
+ * tool_disabled line says "tell them plainly", but an edit refusal needs
+ * the two facts in the reply itself: the edit did not go through and was
+ * not applied, and the next step (the dashboard editor, or the toggle).
+ * Never a "platform limitation": the toggle is the owner's own setting.
+ */
+const EDIT_TOOL_DISABLED_MESSAGE =
+  "The edit did not go through and was not applied: the owner turned off " +
+  "Settings → Coworker tools → Edit automations. Tell the owner plainly, " +
+  "and that they can make the change directly at /dashboard/aiflows or turn " +
+  "the toggle back on.";
+
+/**
+ * What the model is told when the edit/undo tool is enabled but the
+ * turn's initiator may not use it. Same honest shape as the toggle-off
+ * refusal (the edit did not go through, was not applied, next step),
+ * with the real reason instead: the inline path offers these tools only
+ * when editAiflowEnabled && canManageAiflows, and the dashboard chat
+ * job for this turn was started by a teammate without the
+ * manage_aiflows role. Never a "platform limitation": the role bar is
+ * the same one /api/aiflows/[id] enforces.
+ */
+const EDIT_TOOL_ROLE_MESSAGE =
+  "The edit did not go through and was not applied: editing automations " +
+  "from dashboard chat needs a manager or owner role, and this chat was " +
+  "started by a teammate without that access. Tell the owner plainly, " +
+  "and that they can make the change directly at /dashboard/aiflows or " +
+  "ask a manager or the owner to make it.";
+
+/**
+ * What the model is told when the edit/undo tool is enabled but the
+ * in-flight job lookup could not confirm the turn may use it: no job, a
+ * NULL bit, several jobs in flight, a stale claim, or a read error.
+ * Same honest shape as the role refusal (the edit did not go through,
+ * was not applied, next step), but it claims no missing role: none of
+ * these reasons says anything about who started the chat, so the next
+ * step is to try again, not to find a manager.
+ */
+const EDIT_TOOL_UNCONFIRMED_MESSAGE =
+  "The edit did not go through and was not applied: I couldn't confirm " +
+  "permission for this chat, so I can't tell whether editing automations " +
+  "is allowed from here. Please try again, and if it keeps happening, " +
+  "make the change directly at /dashboard/aiflows.";
+
 export async function POST(request: Request) {
   const jwt = request.headers.get("x-signature-jwt") ?? "";
   const claims = await resolveRowboatWebhookClaims(jwt);
@@ -1121,8 +1250,61 @@ export async function POST(request: Request) {
       ok: false,
       detail: "tool_disabled",
       message:
-        "The owner turned this tool off under Settings → Coworker tools. Tell them plainly instead of pretending it worked."
+        name === "dashboard_edit_aiflow" || name === "dashboard_undo_aiflow_edit"
+          ? EDIT_TOOL_DISABLED_MESSAGE
+          : "The owner turned this tool off under Settings → Coworker tools. Tell them plainly instead of pretending it worked."
     });
+  }
+
+  // Role bar for the two dashboard edit tools (PR #2302 rework round 1,
+  // reason split round 4): the toggle above is only half the inline gate.
+  // Inline offers edit_aiflow / undo_aiflow_edit only when
+  // editAiflowEnabled && canManageAiflows, so the worker path must refuse
+  // a turn whose initiating caller lacks manage_aiflows, even with the
+  // toggle on. The bit lives on the in-flight dashboard chat job
+  // (snapshotted at enqueue from callerRole).
+  //
+  // Job-scoped lookup: the rowboat fork sends the in-flight job id as
+  // `jobId` in the POST body and in the JWT claims, only when the turn
+  // has one. The body value is trusted only when it matches the signed
+  // claim (bodyHash covers the content string, not jobId, so the claim
+  // is the authentic copy); a missing, mismatched, or unverified id
+  // is ignored and the gate falls back to the business-level lookup,
+  // so the request behaves exactly as before the fork shipped. When
+  // the verified id names a fresh processing job for this business,
+  // the gate resolves against that one row, so two overlapping worker
+  // chats in one business no longer collapse into multiple_jobs.
+  // Toggle-off still refuses above, before this check runs.
+  // Only a false bit gets the role copy: the other refusals say nothing
+  // about who started the chat, so they get honest fail-closed copy
+  // ("couldn't confirm permission, please try again") instead.
+  if (name === "dashboard_edit_aiflow" || name === "dashboard_undo_aiflow_edit") {
+    const verifiedJobId =
+      body.data.jobId && claims.jobId && body.data.jobId === claims.jobId
+        ? body.data.jobId
+        : undefined;
+    if (body.data.jobId && !verifiedJobId) {
+      logger.warn("rowboat/tool-call: unverified jobId ignored, using business-level gate", {
+        businessId,
+        tool: name
+      });
+    }
+    const gate = verifiedJobId
+      ? await checkInFlightChatJobEditGate(businessId, undefined, { jobId: verifiedJobId })
+      : await checkInFlightChatJobEditGate(businessId);
+    if (!gate.allowed) {
+      logger.info("rowboat/tool-call: edit tool refused", {
+        businessId,
+        tool: name,
+        reason: gate.reason
+      });
+      return NextResponse.json({
+        ok: false,
+        detail: "tool_disabled",
+        message:
+          gate.reason === "role" ? EDIT_TOOL_ROLE_MESSAGE : EDIT_TOOL_UNCONFIRMED_MESSAGE
+      });
+    }
   }
 
   try {

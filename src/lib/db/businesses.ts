@@ -1,4 +1,5 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { parseOverCapBehavior, type OverCapBehavior } from "@/lib/dashboard-chat/local-gate";
 import type { Business } from "@/lib/db/schema";
 import type { EnterpriseLimitsOverride } from "@/lib/plans/enterprise-limits";
 import type { Branding } from "@/lib/plans/branding";
@@ -24,6 +25,7 @@ import { normalizePersistedCrm } from "@/lib/onboarding/intakeOptions";
 import { attachProspectWhiteGloveOffersToBusiness } from "@/lib/db/white-glove-offers";
 import type { SignupAttribution } from "@/lib/marketing/signup-attribution";
 import { normalizeNeverShortenDomains } from "../../../supabase/functions/_shared/sms_short_links";
+import { isValidIanaTimezone as sharedIsValidIanaTimezone } from "../../../supabase/functions/_shared/timezone";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -57,6 +59,13 @@ export type BusinessRow = {
    * fully online.
    */
   customer_channels_enabled?: boolean;
+  /**
+   * What happens when the AI budget is used up. 'local' keeps replying on
+   * the free local model (default); 'pause' stops AI-generated replies
+   * until the owner buys more usage. Null on rows written before the
+   * column existed; parse via getOverCapBehavior, never read raw.
+   */
+  over_cap_behavior?: "local" | "pause" | string | null;
   /** Enterprise tier only: partial TierLimits JSON; merged with defaults in app + Edge. */
   enterprise_limits?: Record<string, unknown> | null;
   /** Lifetime abuse-tracking profile, null for pre-lifecycle businesses. */
@@ -124,6 +133,28 @@ export type BusinessRow = {
    * links. Default true. Off sends every URL untouched.
    */
   sms_shortening_enabled?: boolean;
+  /**
+   * Owner switch: hold MCP-sent texts in quiet hours. Default false. Off
+   * leaves MCP send_sms exactly as today. On, an MCP text outside 9:00 AM
+   * to 8:00 PM lead local time is queued to 9:00 AM lead local, and an MCP
+   * text duplicating a confirmation or reminder an active reminder flow
+   * will send for the same booking is skipped. Migration
+   * 20261202093654; needs Brian's OK before merge.
+   */
+  mcp_sms_quiet_hours_enabled?: boolean;
+  /**
+   * Owner opt-in: remind the owner or assigned teammate when a lead asked
+   * for a callback and nobody called them in time. Default false. See
+   * src/lib/missed-callback/reminders.ts.
+   */
+  missed_callback_reminder_enabled?: boolean;
+  /**
+   * Hours after an unparseable callback agreement before the
+   * missed-callback reminder fires. Default 24. Only used when the
+   * agreed time could not be parsed; parsed promises use their own due
+   * time. See src/lib/missed-callback/reminders.ts.
+   */
+  missed_callback_reminder_window_hours?: number | null;
   /**
    * Owner list: domains whose URLs are never shortened, even when
    * sms_shortening_enabled is on. An entry matches the domain, its www
@@ -222,15 +253,11 @@ export type BusinessRow = {
 /**
  * True when `tz` is an IANA timezone name the runtime can actually format
  * with, the only validation that matters, since `Intl.DateTimeFormat` is
- * exactly what consumes the value downstream.
+ * exactly what consumes the value downstream. The check itself lives in
+ * `_shared/timezone.ts` so the edge workers and the voice bridge use it too.
  */
 export function isValidIanaTimezone(tz: string): boolean {
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: tz });
-    return true;
-  } catch {
-    return false;
-  }
+  return sharedIsValidIanaTimezone(tz);
 }
 
 export async function createBusiness(
@@ -446,6 +473,49 @@ export async function updateInstagramPublishEnabled(
     .update({ instagram_publish_enabled: enabled })
     .eq("id", id);
   if (error) throw new Error(`updateInstagramPublishEnabled: ${error.message}`);
+}
+
+/**
+ * Whether this business holds MCP-sent texts in quiet hours.
+ *
+ * Fails CLOSED to OFF: an unreadable row, a thrown read, or a missing
+ * column (a preview running before migration 20261202093654) answers
+ * false, so a DB hiccup never holds or skips a text the owner expects to
+ * go out. The column itself defaults to false. A missing row is not a
+ * business, so that also answers false. Callers that already hold the
+ * business row should read `mcp_sms_quiet_hours_enabled` on it instead
+ * of calling this.
+ */
+export async function isMcpTextQuietEnabled(
+  id: string,
+  client?: SupabaseClient
+): Promise<boolean> {
+  try {
+    const db = client ?? (await createSupabaseServiceClient());
+    const { data, error } = await db
+      .from("businesses")
+      .select("mcp_sms_quiet_hours_enabled")
+      .eq("id", id)
+      .maybeSingle();
+    if (error || !data) return false;
+    return (data as { mcp_sms_quiet_hours_enabled?: unknown })
+      .mcp_sms_quiet_hours_enabled === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function updateMcpTextQuietEnabled(
+  id: string,
+  enabled: boolean,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("businesses")
+    .update({ mcp_sms_quiet_hours_enabled: enabled })
+    .eq("id", id);
+  if (error) throw new Error(`updateMcpTextQuietEnabled: ${error.message}`);
 }
 
 export type SmsShorteningSettingsRow = {
@@ -689,6 +759,42 @@ export async function setCustomerChannelsEnabled(
     .update({ customer_channels_enabled: enabled })
     .eq("id", id);
   if (error) throw new Error(`setCustomerChannelsEnabled: ${error.message}`);
+}
+
+/**
+ * The owner's over-cap choice for this business. Null (pre-migration row),
+ * undefined, or 'local' all mean 'local'; any other stored value falls
+ * back to 'local' too (see parseOverCapBehavior). Throws on a read error;
+ * callers that must keep serving turns catch and default to 'local'
+ * (Brian's default).
+ */
+export async function getOverCapBehavior(
+  id: string,
+  client?: SupabaseClient
+): Promise<OverCapBehavior> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("businesses")
+    .select("over_cap_behavior")
+    .eq("id", id)
+    .maybeSingle();
+  if (error) throw new Error(`getOverCapBehavior: ${error.message}`);
+  return parseOverCapBehavior(
+    (data as { over_cap_behavior?: string | null } | null)?.over_cap_behavior
+  );
+}
+
+export async function setOverCapBehavior(
+  id: string,
+  behavior: OverCapBehavior,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("businesses")
+    .update({ over_cap_behavior: behavior })
+    .eq("id", id);
+  if (error) throw new Error(`setOverCapBehavior: ${error.message}`);
 }
 
 /**
@@ -1192,6 +1298,27 @@ export async function setNeedsHumanTeamFirst(
     .update({ needs_human_team_first: enabled })
     .eq("id", id);
   if (error) throw new Error(`setNeedsHumanTeamFirst: ${error.message}`);
+}
+
+/**
+ * Save the missed-callback reminder setting (Notifications page): the
+ * opt-in toggle plus the fallback window in hours. See migration
+ * 20261204203437_missed_callback_reminder.
+ */
+export async function setMissedCallbackReminder(
+  id: string,
+  settings: { enabled: boolean; windowHours: number },
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("businesses")
+    .update({
+      missed_callback_reminder_enabled: settings.enabled,
+      missed_callback_reminder_window_hours: settings.windowHours
+    })
+    .eq("id", id);
+  if (error) throw new Error(`setMissedCallbackReminder: ${error.message}`);
 }
 
 /**

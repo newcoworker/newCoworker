@@ -3,6 +3,7 @@ import {
   PENDING_EDIT_TTL_MINUTES,
   consumePendingEdit,
   peekPendingEdit,
+  restorePendingEdit,
   stagePendingEdit
 } from "@/lib/ai-flows/pending-edits";
 import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
@@ -228,5 +229,40 @@ describe("peekPendingEdit", () => {
        
       peekPendingEdit(BIZ, "tok-1", { client: db as any })
     ).rejects.toThrow("peekPendingEdit: boom");
+  });
+});
+
+describe("restorePendingEdit", () => {
+  it("releases a consumed token so the same confirmation can retry", async () => {
+    // A failed apply must not burn the token on a change that never landed.
+    const { db, calls } = makeDb([
+      { data: [row({ consumed_at: "2026-08-18T00:05:00Z" })] }
+    ]);
+     
+    const released = await restorePendingEdit(BIZ, "tok-1", { client: db as any });
+    expect(released).toBe(true);
+    expect(calls[0].update).toEqual([{ consumed_at: null }]);
+    // eq is called twice (business, then token); the mock keeps the last.
+    expect(calls[0].eq).toEqual(["token", "tok-1"]);
+  });
+
+  it("reports false when no consumed row matches the token", async () => {
+    const { db } = makeDb([{ data: [] }]);
+     
+    expect(await restorePendingEdit(BIZ, "tok-1", { client: db as any })).toBe(false);
+  });
+
+  it("treats a null release result as no row released", async () => {
+    const { db } = makeDb([{ data: null }]);
+     
+    expect(await restorePendingEdit(BIZ, "tok-1", { client: db as any })).toBe(false);
+  });
+
+  it("throws on a release error", async () => {
+    const { db } = makeDb([{ error: { message: "boom" } }]);
+    await expect(
+       
+      restorePendingEdit(BIZ, "tok-1", { client: db as any })
+    ).rejects.toThrow("restorePendingEdit: boom");
   });
 });

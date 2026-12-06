@@ -90,7 +90,7 @@ export function VoiceBonusPacks({ packs, usdPerMinute, canPurchase, disabledReas
       </div>
       <p className="mt-1 text-xs text-parchment/50">
         Packs add to your bonus balance on top of your plan&apos;s included minutes. Bonus minutes
-        expire at the later of your current billing period end or 30 days after purchase.
+        do not expire. Only the monthly plan allowance resets.
       </p>
 
       {!canPurchase && disabledReason && (

@@ -24,7 +24,13 @@ export const voiceToolEnvelopeSchema = z.object({
   businessId: z.string().uuid(),
   callControlId: z.string().optional(),
   callerE164: z.string().optional(),
-  args: z.record(z.string(), z.unknown()).default({})
+  args: z.record(z.string(), z.unknown()).default({}),
+  /**
+   * Voice-bridge call log for the booking guard. Absent on an older bridge,
+   * which books the way it always has. Present (even with an empty event
+   * list) means this call is enforcing offered-and-confirmed slots.
+   */
+  slotChoice: z.unknown().optional()
 });
 
 export type VoiceToolEnvelope = z.infer<typeof voiceToolEnvelopeSchema>;

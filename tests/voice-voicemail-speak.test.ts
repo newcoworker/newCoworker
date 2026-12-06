@@ -58,7 +58,7 @@ describe("speakVoicemailDeterministic", () => {
     const outcome = await speakVoicemailDeterministic(
       deps,
       "v3:leg",
-      "Call us back at 602-695-1142",
+      "Call us back at 602-555-0122",
       { trigger: "beep" }
     );
     expect(outcome).toBe("speaking");
@@ -69,7 +69,7 @@ describe("speakVoicemailDeterministic", () => {
     const merge = rpcCalls.find((c) => c.fn === "voice_session_context_merge");
     expect(merge?.args?.p_patch).toEqual({
       voicemail_speak_started_at: "2026-08-27T15:35:34.000Z",
-      voicemail_speak_script_chars: "Call us back at 602-695-1142".length,
+      voicemail_speak_script_chars: "Call us back at 602-555-0122".length,
       voicemail_speak_trigger: "beep"
     });
     // The honest stamp is NOT written here: acceptance is not delivery.

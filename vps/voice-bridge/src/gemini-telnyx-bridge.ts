@@ -16,12 +16,14 @@ import {
 import { decodeTelnyxMediaPayload } from "./rtp-frame.js";
 import { type VaultSnapshot } from "./vault-loader.js";
 import {
+  coordinatorGreetingCue,
+  coordinatorPostAcceptCue,
   DEFAULT_INTAKE_CAPTURE_FIELDS,
   intakeOpener,
   intakeSystemInstruction,
   type CapturedLead
 } from "./intake.js";
-import { midCallLeadBrief } from "./public-lead-source.js";
+import { midCallLeadBrief, type PublicLeadSourceOverrides } from "./public-lead-source.js";
 import {
   createTranscriptRecorder,
   extractTranscriptionFrame,
@@ -36,6 +38,12 @@ import {
   type SpokenNumberGuard,
   type SpokenNumberViolation
 } from "./spoken-number-guard.js";
+import {
+  createProtocolLeakFirewall,
+  PROTOCOL_LEAK_SUPPRESSED_CUE,
+  type ProtocolLeakFirewall,
+  type ProtocolLeakViolation
+} from "./protocol-leak-firewall.js";
 import {
   AVAILABILITY_SUPPRESSED_CUE,
   confirmationViolates,
@@ -56,14 +64,27 @@ import { readLiveUsage, type GeminiLiveUsage } from "./live-usage.js";
 import { buildVoiceToolDeclarations, withBlockingToolBehavior } from "./tool-declarations.js";
 import { resolveVoiceName } from "./voice-name.js";
 import { voicemailPlausiblyDelivered } from "./voicemail-timing.js";
-import { inputAudioTranscriptionConfig } from "./asr-language-hints.js";
+import { liveTranscriptionConfig } from "./asr-language-hints.js";
+import { createBookingSlotLog } from "./booking-slot-log.js";
 import {
   decideIvrPress,
+  partnerContinuedAfterPress,
+  turnsAtPressAfterAccept,
   IVR_REFALLBACK_MS,
   type IvrPressSource
 } from "./ivr-gate-press.js";
 import { decideTransferStart } from "./transfer-gate.js";
+import {
+  callerIsLive,
+  VOICEMAIL_REFUSAL_AFTER_FAILED_TRANSFER
+} from "./transfer-live-lead.js";
 import { createChunkHold, parseGoAwayTimeLeftMs } from "./early-session.js";
+import {
+  createSilenceHangupTracker,
+  SILENCE_HANGUP_AFTER_SPEECH_MS,
+  SILENCE_HANGUP_MS,
+  type SilenceHangupTracker
+} from "./silence-hangup.js";
 
 export { readLiveUsage, type GeminiLiveUsage };
 
@@ -286,6 +307,22 @@ export type VoicemailCapability = {
    */
   confirmSpoken?: () => Promise<void>;
   /**
+   * Record that the script read was cut short: the model was handed a
+   * script but the end_call plausibility gate refused to confirm delivery
+   * (the handover happened too close to hangup). Called in the refusal
+   * branch below. It is NOT what flips the owner summary's line on the
+   * model path: `voicemailMessageBeingLeft` already returns false there,
+   * because its `deterministicVoicemail` term is false whenever the model
+   * (rather than the platform) held the read. The stamp is kept for two
+   * reasons: it is the durable, session-level record of the gate's FINAL
+   * refusal verdict (a held claim with no verdict is exactly the ambiguity
+   * that misread Brittnee Smith, Nov 17 2026, as "being left"), and it is
+   * the backstop term in that helper's conjunction for any call where
+   * deterministic delivery is armed and a refusal also lands.
+   * Best-effort like confirmSpoken.
+   */
+  markCutShort?: () => Promise<void>;
+  /**
    * DETERMINISTIC MODE ONLY: what the platform currently believes about this
    * leg's machine verdict (see VoicemailResolutionState). Polled while the
    * mute-and-hold is pending, because the verdict can be WITHDRAWN: Apple
@@ -462,8 +499,18 @@ export type GeminiBridgeOptions = {
   /** Second, firmer coordinator prompt this many ms before `sessionMaxMs`. */
   finalNudgeBeforeMs: number;
   businessName: string;
-  /** Business IANA timezone for the date/time prompt line; undefined/null = UTC. */
+  /** Business IANA timezone for the availability guard; undefined/null = UTC. */
   businessTimezone?: string | null;
+  /**
+   * Resolved clock for this call's datetime line (contact, then location,
+   * then business for a recipient; team member, then location, then
+   * business for staff), resolved once per call in index.ts. Null keeps
+   * the UTC wording. Falls back to businessTimezone for a caller that
+   * predates the resolved clock. The availability guard above keeps
+   * reading businessTimezone until its own follow-up wires it to this
+   * clock, so the two must stay separate options.
+   */
+  callTimezone?: string | null;
   /** When set, registers a `transfer_to_owner` function tool on the Live session. */
   transfer?: TransferCapability;
   /** When set, registers an `end_call` tool so the assistant can hang up when done. */
@@ -501,6 +548,12 @@ export type GeminiBridgeOptions = {
    * is off, so the system instruction stays byte-identical.
    */
   salesModeNote?: string;
+  /**
+   * The business's lead-source display names (tenant A: ReferralExchange
+   * shows as "Realestateagents.com"). Read once per call in index.ts. Null
+   * when the business sets none, which keeps the built-in spelling.
+   */
+  leadSourceDisplayNames?: PublicLeadSourceOverrides | null;
   /**
    * When set, the session runs the HomeLight lead-intake persona instead of the
    * normal receptionist/staff personas (the live client was connected after both
@@ -646,6 +699,30 @@ export type GeminiBridgeOptions = {
    */
   onBeepDetected?: (info: { detectedAtMs: number; speak: boolean }) => Promise<void> | void;
   /**
+   * SILENCE HANGUP (outbound AI calls only). When no caller speech is
+   * detected for `silenceHangupMs` (default 30 s), end the call cleanly.
+   * Once the caller has spoken, the cap becomes `silenceHangupAfterSpeechMs`
+   * (default 120 s): a gatekeeper who offered to fetch the lead is a live
+   * person, so a hold waits the longer cap. `onSilenceHangup` fires first so
+   * the host can stamp the outcome (the call-end webhook reads the stamp and
+   * records no-answer, silent); the leg is then hung up with reason
+   * "silence". Only armed when `direction` is "outbound".
+   */
+  silenceHangupMs?: number;
+  silenceHangupAfterSpeechMs?: number;
+  onSilenceHangup?: (info: { atMs: number }) => Promise<void> | void;
+  /**
+   * Fired the moment a transfer fails while the caller is live on the
+   * line (the `transferFailedLiveLead` flag is armed). The host stamps
+   * the failure so call-end logs `transfer_failed_live_lead` instead of
+   * a normal answered call. Fires from the one place the flag is armed,
+   * so a throw inside `transfer.execute` (converted to ok:false by the
+   * catch) stamps exactly like an ok:false return; `caller_gone` and
+   * machine-greeting calls never arm the flag, so they never fire this.
+   * Errors are caught and logged by the bridge.
+   */
+  onTransferFailedLive?: () => Promise<void> | void;
+  /**
    * Wall clock when the phone call started (dial or call.initiated). Used for
    * the setupComplete timing log. Defaults to now.
    */
@@ -776,7 +853,8 @@ async function callVoiceTool(
   cfg: VoiceToolsConfig,
   businessId: string,
   toolName: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  slotChoice?: unknown
 ): Promise<ToolResult> {
   const path = voiceToolPath(toolName);
   if (!path) return { ok: false, detail: "unknown tool" };
@@ -798,7 +876,8 @@ async function callVoiceTool(
         businessId,
         callControlId: cfg.callControlId,
         callerE164: cfg.callerE164 ?? "",
-        args
+        args,
+        ...(slotChoice !== undefined ? { slotChoice } : {})
       })
     });
     const text = await response.text();
@@ -864,12 +943,22 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    * index.ts to meter the spend into the shared AI budget.
    */
   getUsage: () => GeminiLiveUsage | null;
+  /**
+   * IVR gate outcome for the owner summary: whether a gate was armed,
+   * whether a digit press went through, and whether the partner kept
+   * talking after the press (the only observable sign it accepted).
+   */
+  getIvrGateOutcome: () => { armed: boolean; pressed: boolean; partnerContinued: boolean };
 }> {
   // Version is pinned in gemini-client.ts. Live.connect copies it into the
   // websocket service name, so a later SDK default (3.0.0 uses v1) cannot
   // move this socket off v1beta.
   const ai = new GoogleGenAI(geminiDeveloperClientOptions(opts.apiKey));
   let ended = false;
+  // Set once teardown runs. The silence timer's late-fire guard keys off
+  // this, not `ended`: a Live drop sets `ended` while the Telnyx leg is
+  // still up, and the timer must still hang it up (see armSilenceTimer).
+  let tornDown = false;
   // Latest cumulative usage frame seen from Gemini Live (running session
   // totals). Kept by max totalTokens so a trailing zero/partial frame can't
   // clobber the real count; metered once at session end.
@@ -887,6 +976,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   let voicemailScriptGiven = false;
   let voicemailScriptGivenAtMs = 0;
   let voicemailScriptChars = 0;
+  // LOST-CLAIM VOICEMAIL: set when voicemail_reached reports the OTHER path
+  // (the edge's own drop) already holds the speak claim and is playing the
+  // message into this recording. The leg is in voicemail mode until that
+  // side ends the call, so the silence clock pauses like any machine window
+  // (see syncSilencePause).
+  let voicemailAlreadyBeingLeft = false;
   // DETERMINISTIC VOICEMAIL: set the moment `voicemail_reached` is accepted in
   // deterministic mode. From then on the model's audio never reaches the wire
   // (modelAudioMuted) and its `end_call` is refused for
@@ -919,6 +1014,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   let transferInFlight = false;
   let transferAttemptCount = 0;
   let transferLastExhaustedAtMs: number | null = null;
+  // Set the moment a transfer fails while the caller is live on the line
+  // (the caller has spoken). From then on `voicemail_reached` refuses:
+  // a live lead must never be read the voicemail script (Amy 621a5b0d,
+  // Clever, Nov 26 2026). The model apologizes and offers a callback time
+  // instead.
+  let transferFailedLiveLead = false;
   const transferAbort = new AbortController();
   const abortTransfer = () => {
     if (!transferAbort.signal.aborted) transferAbort.abort();
@@ -944,6 +1045,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   let translatorEntry: "transfer" | "staff_request" | null = null;
   /** Handle for the interpreted-stretch ceiling, so an exit can cancel it. */
   let translatorCeilingTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Silence-hangup tracker, created when the session clock arms (outbound only). */
+  let silenceTracker: SilenceHangupTracker | null = null;
+  /** Standalone silence timer (not in `timers`, like end_call's hangup timer). */
+  let silenceTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * True once the one-shot `sessionMaxMs` teardown has come and gone while
    * interpreting. That timer returns early rather than firing, so leaving
@@ -1004,6 +1109,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     // numbers means the mute did the work; a spike is a model that kept
     // talking to a mailbox.
     mutedChunks: 0,
+    // Leaked tool-protocol phrases the protocol firewall suppressed this
+    // call (call e0592c64: the model read a tool-format error aloud).
+    protocolLeaksSuppressed: 0,
     // Tracks peak |sample| seen since the last heartbeat. Pure silence
     // stays <100; real speech routinely peaks >5000. Reset every heartbeat
     // tick so the next window reports its own peak rather than the running
@@ -1147,6 +1255,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    * decision is live and synchronous, and must not wait on a DB write.
    */
   const callerSpeech = createCallerSpeechLog();
+  const bookingSlots = createBookingSlotLog();
 
   // SPOKEN-NUMBER FIREWALL. Seeded here with everything known before the
   // session opens; every later injection toward the model (coordinator cues
@@ -1155,6 +1264,15 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // exactly "what the model was legitimately given", the same contract as
   // NO_INVENTED_CONTACT_LINE.
   const numberGuard: SpokenNumberGuard | null = opts.numberGuard ? createSpokenNumberGuard() : null;
+  /**
+   * PROTOCOL-ERROR SPEECH FIREWALL. Always on, unlike the number guard:
+   * no tenant configures it, and a leaked "invalid format: tool response
+   * must be a single tool call JSON" is never legitimate speech on any
+   * call. Stateful per call (one violation per distinct phrase), with the
+   * turn buffer reset at turn end, exactly like the number guard.
+   */
+  const protocolFirewall: ProtocolLeakFirewall = createProtocolLeakFirewall();
+  let protocolCuesSent = 0;
   /** Starts calendar_find_slots or a successful book actually returned. */
   const verifiedAvailability: string[] = [];
   let availabilityCuesSent = 0;
@@ -1238,6 +1356,48 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   };
 
   /**
+   * The model read a tool-protocol error aloud (call e0592c64: "invalid
+   * format: tool response must be a single tool call JSON, not wrapped in
+   * any other text"). Same order as the number and availability firewalls:
+   * clear queued audio first, then suppress the rest of the turn, then
+   * correct the model. The call stays alive: only this turn's audio is
+   * dropped, and the cue tells the model to carry on without mentioning
+   * the error. Runs BEFORE the audio loop on same-message leaks, and on
+   * late transcription (audio already sent) the clear still wipes the
+   * unplayed queue and the suppression drops the remainder of the turn.
+   */
+  const handleProtocolLeak = (violations: ProtocolLeakViolation[]): void => {
+    suppressTurnAudio = true;
+    try {
+      const clearSock = openMediaSocket();
+      if (clearSock) clearSock.send(telnyxClearMessage());
+    } catch (err) {
+      console.error("gemini-bridge: telnyx clear failed", err);
+    }
+    for (const v of violations) {
+      diag.protocolLeaksSuppressed += 1;
+      console.error("gemini-bridge: suppressed leaked protocol speech", {
+        callControlId: opts.callControlId,
+        phrase: v.phrase,
+        muted: modelAudioMuted
+      });
+      emitDiag("voice_bridge_protocol_leak_suppressed", {
+        phrase: v.phrase,
+        turn_chars: v.turnText.length,
+        muted: modelAudioMuted
+      });
+    }
+    if (!modelAudioMuted && protocolCuesSent < GUARD_MAX_CUES) {
+      protocolCuesSent++;
+      try {
+        session.sendRealtimeInput({ text: PROTOCOL_LEAK_SUPPRESSED_CUE });
+      } catch (err) {
+        console.error("gemini-bridge: protocol-leak cue failed", err);
+      }
+    }
+  };
+
+  /**
    * The deterministic hold's LIFT. While the mute-and-hold is pending, poll
    * the platform's view of the verdict: Apple call screening WITHDRAWS the
    * machine stamp edge-side and the resolution sweep then deliberately never
@@ -1275,6 +1435,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           modelAudioMuted = false;
           iosScreening = true;
           voicemailReachedAccepted = false;
+          // SILENCE HANGUP: the verdict was withdrawn, a live person may be
+          // on the line; resume with a fresh clock and re-arm the timer.
+          syncSilencePause();
           emitDiag("voice_bridge_voicemail_mute_lifted", {});
           try {
             session.sendRealtimeInput({ text: VOICEMAIL_MUTE_LIFTED_CUE });
@@ -1419,13 +1582,25 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // the authored digit would send the WRONG key into the menu.
   let lastOkAcceptDigits: string | null = null;
   let ivrRefallbackArmed = false;
+  // Monotonic completed caller turns at the FIRST successful accept press,
+  // plus one when a turn was still being transcribed at press time. The
+  // partner accepting the claim is observable only as caller speech AFTER
+  // the press: the announcement asks for the digit and then stops, so a
+  // turn that completes past this count means the partner proceeded. The
+  // pending turn counts as pre-press speech (the model usually presses
+  // while the claim prompt is still being transcribed), and the count is
+  // monotonic because the kept array caps at 20 turns and its length would
+  // stall there. Later presses (the blind refallback re-press) must not
+  // move it: see turnsAtPressAfterAccept.
+  let callerTurnsAtLastPress = 0;
 
   /** The opening line, shared so no cue can quote a different one. */
   const intakeOpenerText = (): string =>
     intakeOpener(
       opts.businessName,
       opts.intake?.persona,
-      opts.intake?.allowTransfer || opts.direction === "outbound" ? "outbound" : "inbound"
+      opts.intake?.allowTransfer || opts.direction === "outbound" ? "outbound" : "inbound",
+      opts.leadSourceDisplayNames
     );
 
   /**
@@ -1461,10 +1636,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     diag.greetingTriggered = true;
     try {
       session.sendRealtimeInput({
-        text:
-          "[Coordinator, do NOT speak yet] The referral is accepted. Stay completely silent while the line connects. " +
-          `The moment you hear a real person speak, say your opening line ONCE ("${intakeOpenerText()}"), never repeat it, ` +
-          "and then begin the intake. If the automated recording is still asking you to press a key, call press_digits again."
+        text: coordinatorPostAcceptCue(intakeOpenerText())
       });
       emitDiag("voice_bridge_ivr_gate_accepted");
     } catch (err) {
@@ -1511,6 +1683,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     acceptPressInFlight = true;
     acceptAttemptCount += 1;
     if (!decision.repress) acceptPressed = true;
+    // SILENCE HANGUP: the IVR gate cleared, a live person may be on the
+    // line; resume with a fresh clock and re-arm the timer.
+    syncSilencePause();
     try {
       const result = await opts.dtmf.execute(digits).catch((err) => ({
         ok: false,
@@ -1522,6 +1697,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         // rate-limits a failing retry loop the same as a successful one; the
         // attempt cap above bounds it outright.
         if (!decision.repress) acceptPressed = false;
+        // SILENCE HANGUP: the press failed, the IVR gate is still active;
+        // pause the clock again so the retry wait never trips the 30 s hangup.
+        syncSilencePause();
         lastAcceptPressAtMs = Date.now();
         console.error("gemini-bridge: accept digit failed", { source, detail: result.detail });
         emitDiag("voice_bridge_ivr_gate_press_failed", {
@@ -1531,6 +1709,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         });
         return false;
       }
+      // Snapshot on the FIRST accepted press only (acceptPressCount is
+      // still the count before this press here): the blind 9 s refallback
+      // re-press must not move it, or confirmation speech between the
+      // first press and the re-press reads as pre-press and the summary
+      // says "Claim confirmed: unclear" instead of yes.
+      callerTurnsAtLastPress = turnsAtPressAfterAccept({
+        priorAcceptPressCount: acceptPressCount,
+        completedCount: callerSpeech.completedCount(),
+        pendingTurn: callerSpeech.pendingTurn(),
+        previousTurnsAtLastPress: callerTurnsAtLastPress
+      });
       acceptPressCount += 1;
       lastAcceptPressAtMs = Date.now();
       lastOkAcceptDigits = digits;
@@ -1573,24 +1762,25 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       const greetIsStaff = greetIdentity != null && greetIdentity.kind !== "customer";
       let greetingText: string;
       if (intake) {
-        const outboundIntake = intake.allowTransfer || opts.direction === "outbound";
         // Shared with intakeSystemInstruction so the cue can never quote a
-        // different opening line than the system prompt scripted.
-        const opener = intakeOpener(
-          opts.businessName,
-          intake.persona,
-          outboundIntake ? "outbound" : "inbound"
-        );
+        // different opening line than the system prompt scripted. Goes
+        // through intakeOpenerText (the one shared helper) so the greeting
+        // cue, the post-accept cue, and the system prompt all read the same
+        // line, including the tenant display-name map.
+        const opener = intakeOpenerText();
         // "Only once / never restart" mirrors the system instruction's
         // barge-in guard on every variant. A transfer-enabled session
         // follows its call script; a plain outbound call runs its capture
         // checklist WITHOUT the callback-number ask (we just dialed their
         // number); the inbound seller intake keeps the full checklist.
+        // The transfer and outbound variants can reach a gatekeeper, so
+        // they carry the gatekeeper handoff exception; the inbound
+        // variant cannot (the lead is connected directly), so it does not.
         greetingText = intake.allowTransfer
-          ? `[Coordinator, speak aloud now] The person has just answered the phone. Say your opening line ONCE ("${opener}"), then stop and listen, never repeat the opener, even if they talk over it, and follow your call script.`
+          ? coordinatorGreetingCue(opener, "transfer")
           : opts.direction === "outbound"
-            ? `[Coordinator, speak aloud now] The person has just answered the phone. Say your opening line ONCE ("${opener}"), then stop and listen, never repeat the opener, even if they talk over it, and continue per your instructions, calling capture_lead as you learn details. Never ask for their phone number.`
-            : `[Coordinator, speak aloud now] A seller lead has just been connected. Greet them warmly with your opening line ("${opener}"), say it only once, never restart it, and begin the short intake, get their name, callback number, property address, and timeframe, calling capture_lead as you go.`;
+            ? coordinatorGreetingCue(opener, "outbound")
+            : coordinatorGreetingCue(opener, "inbound");
       } else if (greetIsStaff) {
         // Owner vs team wording, and handle staff WITHOUT a stored name
         // (otherwise they'd get the customer receptionist greeting that
@@ -1622,6 +1812,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   };
 
   const teardown = async () => {
+    // Set on every teardown path, including the one where `ended` is
+    // already true (Live dropped first): the silence timer is not cleared
+    // on that path, so this flag is what makes a late fire a no-op.
+    tornDown = true;
     // Two-part teardown:
     //   (1) Always log the session totals. Previously this was gated on
     //       `!ended`, which silently swallowed the totals when Gemini hung
@@ -1660,6 +1854,13 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     if (!ended) {
       ended = true;
       clearTimers();
+      // SILENCE HANGUP: the standalone timer is not in `timers`, so clear it
+      // explicitly; a late fire after teardown is a no-op via the `tornDown`
+      // guard, but no timer should be pending once the leg is torn down.
+      if (silenceTimer) {
+        clearTimeout(silenceTimer);
+        silenceTimer = null;
+      }
       try {
         session.sendRealtimeInput({ audioStreamEnd: true });
       } catch {
@@ -1700,6 +1901,18 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       ? outboundCaptureFields
       : ["notes"]
     : configuredCaptureFields;
+  // A failed live transfer leaves the AI on the line with a live caller
+  // who was never connected: the model asks for the best callback number
+  // and records it here, so the owner SMS can carry it. The field exists
+  // ONLY when the session has a transfer capability (opts.transfer plus
+  // intake.allowTransfer): on any other session the model has no field to
+  // record a number with, so it cannot ask for one outside a failed
+  // transfer. The outbound "phone" filter above still applies, and the
+  // push is safe: with allowTransfer set, this list is always the fresh
+  // filtered copy above, never the shared configured fields.
+  if (opts.transfer && intake?.allowTransfer) {
+    intakeCaptureFields.push("callback_phone");
+  }
   // Lead fields accumulated from `capture_lead` calls; surfaced via getLead()
   // so index.ts can text the owner a structured summary after the call.
   const leadData: CapturedLead = {};
@@ -1716,9 +1929,15 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       // Outbound sessions never carry a "phone" field (filtered above), so
       // this callback wording can only surface on inbound intake.
       phone: "Best callback phone number.",
+      // Only on a session with a transfer capability (added to
+      // intakeCaptureFields above): ask for it only after a failed live
+      // transfer, read it back digit by digit, and record exactly what
+      // the caller confirms. "This number" means the line they are on.
+      callback_phone:
+        "Best callback number, only after a failed live transfer. Ask for it, read it back digit by digit to confirm, and record exactly what the caller confirms. If the caller says to use this number or the number they are calling from, record the number already on the line.",
       address: "Property address they're selling.",
       timeframe: "Roughly when they want to sell (e.g. 'ASAP', '3 months', '6-12 months').",
-      notes: "Anything else useful, price expectations, motivation, condition, constraints."
+      notes: "Anything else useful, price expectations, motivation, condition, constraints. A home-value or comps request goes here too, with the address, so the team can follow up with real comps."
     };
     const captureProperties: Record<string, { type: Type; description: string }> = {};
     for (const field of intakeCaptureFields) {
@@ -1903,15 +2122,14 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // config on. Only the RECORDING stays gated on transcriptAdapter. Read the
   // adapter flag, not the recorder instance: a pre-opened session defers the
   // recorder (and its DB row) until the media socket attaches.
-  const transcriptionConfig = opts.transcriptAdapter || numberGuard
-    ? {
-        inputAudioTranscription: inputAudioTranscriptionConfig({
-          established: opts.languagePrefs?.established,
-          defaultLang: opts.languagePrefs?.defaultLang
-        }),
-        outputAudioTranscription: {}
-      }
-    : {};
+  const transcriptionConfig = liveTranscriptionConfig({
+    hearCaller: voiceToolsReady,
+    recordOrNumberGuard: Boolean(opts.transcriptAdapter || numberGuard),
+    prefs: {
+      established: opts.languagePrefs?.established,
+      defaultLang: opts.languagePrefs?.defaultLang
+    }
+  });
 
   // Voice: the tenant's own choice (read per call from
   // business_telnyx_settings.voice_name), else the box's VOICE_NAME env, else the
@@ -1931,13 +2149,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // voicemail script's callback number) before the model can speak one.
   if (opts.listenOnly) declarations.length = 0;
 
+  // The datetime line speaks on the call's resolved clock. A caller that
+  // predates it still gets the business zone, the historical behaviour.
+  const callTimezone = opts.callTimezone ?? opts.businessTimezone ?? null;
+
   const systemInstructionText = opts.listenOnly
     ? WARM_CALL_LISTEN_INSTRUCTION
     : intake
     ? intakeSystemInstruction(
         opts.businessName,
         intake.persona,
-        opts.businessTimezone,
+        callTimezone,
         intakeCaptureFields,
         hasEndCall,
         intake.allowTransfer ? { agentName: intake.transferAgentName } : undefined,
@@ -1948,7 +2170,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         Boolean(ivrGate),
         intake.voicemailScript,
         Boolean(opts.deterministicVoicemail),
-        opts.salesModeNote
+        opts.salesModeNote,
+        opts.leadSourceDisplayNames
       )
     : systemInstructionForBusiness(
         opts.businessName,
@@ -1956,7 +2179,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         voiceToolsReady,
         opts.vault,
         opts.customerMemorySummary,
-        opts.businessTimezone,
+        callTimezone,
         opts.callerIdentity,
         hasEndCall,
         opts.flowContextNote,
@@ -1965,7 +2188,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         opts.languagePrefs,
         // Only teach the tool when it was actually declared above.
         declarations.some((d) => d.name === "start_translator_mode"),
-        opts.salesModeNote
+        opts.salesModeNote,
+        opts.leadSourceDisplayNames
       );
   numberGuard?.allowText(systemInstructionText);
 
@@ -2080,6 +2304,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         // reads those words. Ingesting afterwards would judge the language on a
         // transcript missing the sentence that prompted the transfer.
         callerSpeech.ingest(message);
+        // Stamp the finished turn now, before a tool in this same message
+        // can record a new offer. Waiting until the book call would put
+        // every earlier sentence after the latest menu, so "the first one"
+        // would confirm a slot from a later search.
+        bookingSlots.noteCompleted(callerSpeech.completedTurns());
+        const bookingFrame = extractTranscriptionFrame(message);
+        if (bookingFrame.assistantText) bookingSlots.noteAssistantChunk(bookingFrame.assistantText);
+        // SILENCE HANGUP: caller speech resets the silence clock. Model
+        // speech does not (the greeting is one turn, then the model waits).
+        if (bookingFrame.callerText) noteCallerSpeechForSilence(Date.now());
+        if (bookingFrame.turnComplete) bookingSlots.flushAssistant();
         handleModelToolCalls(message);
         const transcriptFrame = extractTranscriptionFrame(message);
         if (transcriptFrame.callerText) {
@@ -2105,6 +2340,20 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           }
           if (frame.turnComplete) numberGuard.endAssistantTurn();
         }
+        // PROTOCOL-ERROR SPEECH FIREWALL, and it must run BEFORE the audio
+        // loop below, for the same reason as the number firewall: when the
+        // transcription revealing the leak rides the same server message as
+        // audio frames, those frames must never be sent at all. When the
+        // transcription arrives AFTER the audio (a later message), the clear
+        // inside handleProtocolLeak still flushes the unplayed queue and the
+        // suppression drops the rest of the turn, so the leak never reaches
+        // caller media in full. The transcript recorder above already kept
+        // the leak for the audit trail.
+        if (transcriptFrame.assistantText) {
+          const leaks = protocolFirewall.noteAssistantText(transcriptFrame.assistantText);
+          if (leaks.length > 0) handleProtocolLeak(leaks);
+        }
+        if (transcriptFrame.turnComplete) protocolFirewall.endAssistantTurn();
         if (transcriptFrame.assistantText) {
           const callerText = callerSpeech.turns().join(" ");
           if (
@@ -2578,6 +2827,40 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           }
           transferInFlight = false;
           if (!result.ok) transferLastExhaustedAtMs = Date.now();
+          // A transfer that fails while the caller is live on the line
+          // (they have spoken) arms the voicemail refusal: from here on
+          // `voicemail_reached` refuses instead of handing the model the
+          // script to read to a live lead. `caller_gone` is not armed:
+          // the caller has hung up, so there is no live lead to protect.
+          // A machine greeting is speech on the leg but not a live lead:
+          // once machine detection has fired (a machine phrase was heard
+          // or a voicemail verdict was accepted), the turns do not count
+          // and the refusal stays disarmed, so the model can still read
+          // the voicemail script to the recording. The transfer gate
+          // itself does not stop a transfer on a machine (it only tracks
+          // in-flight, cooldown and attempts), so this check is what
+          // keeps a machine greeting from looking live.
+          if (
+            !result.ok &&
+            result.detail !== "caller_gone" &&
+            callerIsLive(
+              callerSpeech.turns(),
+              heardMachinePhrase || voicemailReachedAccepted
+            )
+          ) {
+            transferFailedLiveLead = true;
+            // Stamp from the one place the flag is armed: the execute
+            // paths used to stamp on their ok:false returns, but a throw
+            // skips them (the catch above converts it to ok:false here),
+            // so call-end read no transfer_failed and logged a normal
+            // answered call. The RPC merge makes a second stamp harmless,
+            // so this is the only stamp site now.
+            try {
+              await opts.onTransferFailedLive?.();
+            } catch (err) {
+              console.error("gemini-bridge: onTransferFailedLive threw", err);
+            }
+          }
           sendToolResponse(call.id, name, {
             ok: result.ok,
             detail: result.detail ?? (result.ok ? "transfer initiated" : "transfer failed")
@@ -2742,6 +3025,19 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           emitDiag("voice_bridge_voicemail_after_end_call", {});
           continue;
         }
+        // A transfer that failed while the caller was live on the line means
+        // there is no voicemail to leave: the caller is on the line. Refuse
+        // outright so the model can never be handed the script to read to a
+        // live lead (Amy 621a5b0d, Clever, Nov 26 2026). The model apologizes
+        // and offers a callback time instead.
+        if (transferFailedLiveLead) {
+          sendToolResponse(call.id, name, {
+            ok: false,
+            detail: VOICEMAIL_REFUSAL_AFTER_FAILED_TRANSFER
+          });
+          emitDiag("voice_bridge_voicemail_after_failed_transfer", {});
+          continue;
+        }
         // A gated session is ANSWERED INTO a recording by design: the partner's
         // own menu ("press one to agree to our referral fee", "connecting you
         // now") plays before the person we want is dialled in at all. Every
@@ -2794,6 +3090,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           if (firstDeterministicReport) {
             voicemailDeterministicPendingAtMs = Date.now();
           }
+          // SILENCE HANGUP: pause SYNCHRONOUSLY the moment the verdict is
+          // accepted, before the voicemail record RPC below. The pause used
+          // to land only after execute() resolved, so an armed timer could
+          // fire during that call and cut the leg before any script played.
+          voicemailReachedAccepted = true;
+          syncSilencePause();
           modelAudioMuted = true;
           try {
             const vmClear = openMediaSocket();
@@ -2813,7 +3115,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               // The stamp never landed, so no resolver is coming for this
               // leg: lift the end_call hold and tell the model to end it.
               // The mute stays, model audio into a mailbox is never useful.
+              // SILENCE HANGUP: the record failed, so no voicemail is being
+              // left: lift the pause the acceptance set above, with a fresh
+              // clock, or the leg would sit paused with nothing to leave.
               voicemailDeterministicPendingAtMs = 0;
+              voicemailReachedAccepted = false;
+              syncSilencePause();
               sendToolResponse(call.id, name, {
                 ok: false,
                 detail: "voicemail record failed: say nothing and call end_call now"
@@ -2825,8 +3132,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               // lands would see the key absent and misread a fresh no-AMD
               // leg as a withdrawn verdict (Bugbot, PR #1742). The
               // capability's own read is belt to this ordering's braces.
+              // The silence pause already landed synchronously at acceptance
+              // above; the leg stays in voicemail mode until the verdict is
+              // withdrawn (see startVoicemailResolutionPoll).
               if (firstDeterministicReport) startVoicemailResolutionPoll();
-              voicemailReachedAccepted = true;
               sendToolResponse(call.id, name, {
                 ok: true,
                 detail: VOICEMAIL_DETERMINISTIC_TOOL_REPLY
@@ -2842,6 +3151,14 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         // Answered on its own task so the model's turn completes promptly: it
         // is waiting on this response to know whether to read a message, and
         // the mailbox is recording silence while it waits.
+        // SILENCE HANGUP: pause SYNCHRONOUSLY the moment voicemail_reached
+        // is accepted, before the record RPC below. The pause used to land
+        // only after execute() resolved, so an armed timer could fire during
+        // that call and cut the leg before any script played. The flag only
+        // feeds the pause sync on this path (the beep detector is null
+        // without deterministicVoicemail), so setting it here is safe.
+        voicemailReachedAccepted = true;
+        syncSilencePause();
         void (async () => {
           // Derived from the capability rather than re-declared, so a field
           // added there (alreadyBeingLeft, and whatever comes next) can never
@@ -2867,6 +3184,25 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             voicemailScriptGiven = true;
             voicemailScriptGivenAtMs = Date.now();
             voicemailScriptChars = script.length;
+            // SILENCE HANGUP: the model is about to read the script aloud
+            // into the mailbox; pause the clock now so the read never trips
+            // the 30 s hangup. The leg stays in voicemail mode until the
+            // call ends, so the pause is never lifted mid-read.
+            syncSilencePause();
+          } else if (result.alreadyBeingLeft) {
+            // SILENCE HANGUP: the other path holds the claim and is already
+            // speaking into this recording; pause the clock until that side
+            // ends the call, or a hangup now would cut the message off.
+            voicemailAlreadyBeingLeft = true;
+            syncSilencePause();
+          } else {
+            // SILENCE HANGUP: no script and no other side leaving one, so
+            // no voicemail is being left: lift the pause the acceptance set
+            // above, with a fresh clock, or the leg would sit paused with
+            // nothing to leave and the model's end_call would race a stale
+            // timer.
+            voicemailReachedAccepted = false;
+            syncSilencePause();
           }
           sendToolResponse(call.id, name, {
             ok: result.ok,
@@ -2952,6 +3288,16 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               grace_ms: graceMs,
               script_chars: voicemailScriptChars
             });
+            // Stamp the refusal on the session as the durable record of
+            // this final verdict: a held claim with no verdict is the
+            // ambiguity that misread Brittnee Smith (Nov 17 2026) as
+            // "being left". The alert line itself on the model path is
+            // already decided by the deterministicVoicemail term in
+            // voicemailMessageBeingLeft (false there); the stamp is the
+            // verdict record and the backstop term in that helper.
+            void opts.voicemail?.markCutShort?.().catch((err) => {
+              console.error("gemini-bridge: voicemail markCutShort threw", err);
+            });
           }
         }
         if (!endCallRequested) {
@@ -2991,15 +3337,24 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       const toolsReady = voiceToolsReady && opts.voiceTools;
       if (toolsReady && voiceToolPath(name)) {
         const args = (call.args ?? {}) as Record<string, unknown>;
+        const slotChoice =
+          name === "calendar_book_appointment"
+            ? bookingSlots.payload(callerSpeech.completedTurns(), callerSpeech.pendingTurn())
+            : undefined;
         void (async () => {
           const result = await callVoiceTool(
             opts.voiceTools!,
             opts.businessId,
             name,
-            args
+            args,
+            slotChoice
           );
+          const shown =
+            name === "calendar_find_slots" || name === "calendar_book_appointment"
+              ? bookingSlots.noteOffer(result)
+              : result;
           recordVerifiedSlots(name, args, result, verifiedAvailability);
-          sendToolResponse(call.id, name, result);
+          sendToolResponse(call.id, name, shown);
         })();
         continue;
       }
@@ -3057,10 +3412,129 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     }, delayMs);
   }
 
+  /**
+   * SILENCE HANGUP RECHECK (NCPO fix brief, PR #2388). After the silence
+   * timer fires, the callback awaits onSilenceHangup (a Supabase RPC) before
+   * hanging up; caller speech or a machine-window pause may land during
+   * that await. Abort the hangup when teardown already ran, the tracker
+   * is paused, the caller spoke since the timer fired, or the clock is no
+   * longer due (a resume restarted it fresh). A dropped Live session is
+   * NOT an abort: the timer exists to hang up the leg in exactly that case.
+   */
+  function silenceHangupAborted(atMs: number): boolean {
+    if (!silenceTracker || tornDown) return true;
+    if (silenceTracker.isPaused()) return true;
+    const lastSpeechAtMs = silenceTracker.lastCallerSpeechAtMs();
+    if (lastSpeechAtMs !== null && lastSpeechAtMs > atMs) return true;
+    return silenceTracker.msUntilHangup(Date.now()) > 0;
+  }
+
+  /**
+   * SILENCE HANGUP. Arms (or re-arms) the standalone silence timer from the
+   * tracker's remaining time. Standalone, not in `timers`, like end_call's
+   * hangup timer: the leg must be hung up even if the Live session drops
+   * mid-wait, and the `tornDown` guard makes a late fire after teardown a
+   * no-op. Never arms while the tracker is paused (voicemail mode, IVR
+   * gate): the machine window does not burn the silence budget.
+   */
+  function armSilenceTimer(): void {
+    if (!silenceTracker || ended || silenceTracker.isPaused()) return;
+    if (silenceTimer) clearTimeout(silenceTimer);
+    const delayMs = Math.max(0, silenceTracker.msUntilHangup(Date.now()));
+    silenceTimer = setTimeout(() => {
+      void (async () => {
+        if (tornDown) return;
+        const atMs = Date.now();
+        console.log("gemini-bridge: silence hangup, no caller speech", {
+          callControlId: opts.callControlId,
+          atMs
+        });
+        emitDiag("voice_bridge_silence_hangup", { at_ms: atMs });
+        try {
+          await opts.onSilenceHangup?.({ atMs });
+        } catch (err) {
+          console.error("gemini-bridge: onSilenceHangup threw", err);
+        }
+        // SILENCE HANGUP RECHECK: speech or a machine-window pause may have
+        // landed while onSilenceHangup was awaited; hanging up now would cut
+        // off a live caller or a voicemail leave. Abort without teardown:
+        // the speech path already re-armed the timer, the pause path cleared
+        // it, so the call continues with the clock in the right state.
+        if (silenceHangupAborted(atMs)) return;
+        if (!opts.hangup) {
+          await teardown();
+          return;
+        }
+        // Recheck immediately before the hangup lands.
+        if (silenceHangupAborted(atMs)) return;
+        try {
+          const result = await opts.hangup.execute({ reason: "silence" });
+          if (!result.ok) {
+            console.error("gemini-bridge: silence hangup failed", result.detail);
+          }
+        } catch (err) {
+          console.error("gemini-bridge: silence hangup execute threw", err);
+        } finally {
+          await teardown();
+        }
+      })();
+    }, delayMs);
+  }
+
+  /** Caller speech resets the silence clock (and re-arms the timer). */
+  function noteCallerSpeechForSilence(nowMs: number): void {
+    if (!silenceTracker || ended || silenceTracker.isPaused()) return;
+    silenceTracker.noteCallerSpeech(nowMs);
+    armSilenceTimer();
+  }
+
+  /**
+   * SILENCE HANGUP PAUSE. Reconciles the tracker with the machine windows:
+   * voicemail mode (the model called voicemail_reached and the platform is
+   * leaving the script) or an IVR gate (the model is pressing digits to
+   * accept a referral). A machine window pauses the clock and clears the
+   * timer, so a voicemail leave or a long IVR announcement never trips the
+   * 30 s hangup; when the window closes the clock restarts fresh and the
+   * timer re-arms (a live person who picks up after screening gets a full
+   * 30 s). Machine/IVR audio is not caller speech, so it neither resets
+   * the clock nor keeps the call alive.
+   */
+  function syncSilencePause(): void {
+    if (!silenceTracker || ended) return;
+    const machineWindow =
+      voicemailReachedAccepted ||
+      voicemailScriptGiven ||
+      voicemailAlreadyBeingLeft ||
+      (ivrGate != null && !acceptPressed);
+    if (machineWindow && !silenceTracker.isPaused()) {
+      silenceTracker.pause();
+      if (silenceTimer) {
+        clearTimeout(silenceTimer);
+        silenceTimer = null;
+      }
+    } else if (!machineWindow && silenceTracker.isPaused()) {
+      silenceTracker.resume(Date.now());
+      armSilenceTimer();
+    }
+  }
+
   let sessionClockArmed = false;
   const armSessionClock = (): void => {
     if (sessionClockArmed || ended) return;
     sessionClockArmed = true;
+    // SILENCE HANGUP (outbound only): arm the tracker when the session clock
+    // arms, so ringing never burns the 30 s. A gatekeeper hold waits the
+    // longer post-speech cap; see silence-hangup.ts.
+    if (opts.direction === "outbound" && !silenceTracker) {
+      silenceTracker = createSilenceHangupTracker({
+        silenceMs: opts.silenceHangupMs ?? SILENCE_HANGUP_MS,
+        afterSpeechMs: opts.silenceHangupAfterSpeechMs ?? SILENCE_HANGUP_AFTER_SPEECH_MS,
+        startedAtMs: Date.now()
+      });
+      // An IVR gate already active pauses the tracker before the timer arms.
+      syncSilencePause();
+      armSilenceTimer();
+    }
     // A ring must not consume the call cap or press IVR digits before answer.
     if (opts.deferSessionClockUntilMedia) sessionClockStartedAtMs = Date.now();
     // Diagnostic heartbeat so production logs show the audio pipeline is still
@@ -3136,7 +3610,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             briefedNote = next;
             if (!delta) return;
             session.sendRealtimeInput({
-              text: midCallLeadBrief(delta)
+              text: midCallLeadBrief(delta, opts.leadSourceDisplayNames)
             });
             console.log("gemini-bridge: mid-call brief delivered", {
               callControlId: opts.callControlId,
@@ -3387,6 +3861,20 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     teardown,
     attachTelnyxSocket,
     getLead: () => ({ ...leadData }),
-    getUsage: () => latestUsage
+    getUsage: () => latestUsage,
+    /**
+     * IVR gate outcome for the owner summary: whether a gate was armed,
+     * whether a digit press went through, and whether the partner kept
+     * talking after the press (the only observable sign it accepted).
+     */
+    getIvrGateOutcome: () => ({
+      armed: Boolean(ivrGate),
+      pressed: acceptPressCount > 0,
+      partnerContinued: partnerContinuedAfterPress({
+        acceptPressCount,
+        completedCount: callerSpeech.completedCount(),
+        turnsAtLastPress: callerTurnsAtLastPress
+      })
+    })
   };
 }

@@ -133,6 +133,7 @@ import {
   googleChatConnectedState
 } from "@/lib/google-chat/deliver";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { reviewDoNotContact } from "@/lib/do-not-contact/review";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 
@@ -148,7 +149,7 @@ const PREFS_ON = {
   updated_at: "2026-01-01T00:00:00Z"
 };
 
-const BUSINESS = { id: BIZ, owner_email: "owner@example.com" };
+const BUSINESS = { id: BIZ, owner_email: "redacted16@example.com" };
 
 /** Dave Lane, the roster member who claimed the lead. */
 const DAVE_PHONE = "+16025245719";
@@ -292,7 +293,7 @@ describe("notifications/dispatch", () => {
   it("delivers an urgent alert to every address on the alert list", async () => {
     vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
       ...PREFS_ON,
-      alert_email: ["amy@blshealing.net", "Amy@BlsHealing.net", "amy@amylaidlaw.com"]
+      alert_email: ["amy@blshealing.net", "Amy@BlsHealing.net", "redacted01@example.com"]
     } as never);
     vi.mocked(sendOwnerEmail).mockResolvedValue("email_id" as never);
     await dispatchUrgentNotification({
@@ -301,7 +302,7 @@ describe("notifications/dispatch", () => {
       kind: "urgent_alert"
     });
     const recipients = vi.mocked(sendOwnerEmail).mock.calls.map((call) => call[1]);
-    expect(recipients).toEqual(["amy@blshealing.net", "amy@amylaidlaw.com"]);
+    expect(recipients).toEqual(["amy@blshealing.net", "redacted01@example.com"]);
   });
 
   it("keeps email and the dashboard when the alert is email-and-dashboard only", async () => {
@@ -321,13 +322,13 @@ describe("notifications/dispatch", () => {
     );
   });
 
-  it("resolveNotificationTargets coerces a stored bare 10-digit phone to E.164 at read time (pre-validation rows must still deliver, Amy's '6026951142', July 2026)", async () => {
+  it("resolveNotificationTargets coerces a stored bare 10-digit phone to E.164 at read time (pre-validation rows must still deliver, Amy's '6025550122', July 2026)", async () => {
     vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
       ...PREFS_ON,
-      phone_number: "6026951142"
+      phone_number: "6025550122"
     } as never);
     const t = await resolveNotificationTargets(BIZ);
-    expect(t.phone).toBe("+16026951142");
+    expect(t.phone).toBe("+16025550122");
   });
 
   it("resolveNotificationTargets treats an uncoercible stored phone as no phone (falls back to the operator env number instead of failing at Telnyx)", async () => {
@@ -341,7 +342,7 @@ describe("notifications/dispatch", () => {
 
   it("resolveNotificationTargets falls back to owner_email when prefs.alert_email is null", async () => {
     const t = await resolveNotificationTargets(BIZ);
-    expect(t.email).toBe("owner@example.com");
+    expect(t.email).toBe("redacted16@example.com");
     expect(t.phone).toBe("+15555550100"); // env fallback for phone
   });
 
@@ -454,7 +455,7 @@ describe("notifications/dispatch", () => {
     expect(recordNotificationEmail).toHaveBeenCalledWith(
       expect.objectContaining({
         businessId: BIZ,
-        toEmail: "owner@example.com",
+        toEmail: "redacted16@example.com",
         providerMessageId: "re_abc",
         fromEmail: null
       })
@@ -630,6 +631,100 @@ describe("notifications/dispatch", () => {
     expect(smsRow?.status).toBe("failed");
   });
 
+  describe("monthly SMS cap (Nov 6 2026 hard-stop)", () => {
+    const capRows = (channel: string) =>
+      vi
+        .mocked(insertNotification)
+        .mock.calls.map((c) => c[0] as Record<string, unknown>)
+        .filter((r) => r.delivery_channel === channel);
+
+    it("records skipped:monthly_sms_limit (not failed) when the cap refuses the SMS leg", async () => {
+      // Pin the email mock: the previous test rejects it, and clearAllMocks
+      // keeps implementations, so without this the email leg fails here.
+      vi.mocked(sendOwnerEmail).mockResolvedValue("email_id" as never);
+      vi.mocked(sendTelnyxSms).mockRejectedValue(new Error("Monthly SMS limit reached"));
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "URGENT",
+        kind: "urgent_alert"
+      });
+      const smsRows = capRows("sms");
+      expect(smsRows).toHaveLength(1);
+      expect(smsRows[0]?.status).toBe("skipped");
+      expect((smsRows[0]?.payload as Record<string, unknown>).reason).toBe("monthly_sms_limit");
+      // A skipped channel is a decision, not a fault: no System Errors card.
+      expect(recordSystemLog).not.toHaveBeenCalled();
+      // The SMS leg reserves a slot (no meterMode override) and the other
+      // channels still deliver.
+      expect(vi.mocked(sendTelnyxSms).mock.calls[0][3]).not.toHaveProperty("meterMode");
+      expect(capRows("email")[0]?.status).toBe("sent");
+      expect(capRows("dashboard")[0]?.status).toBe("sent");
+    });
+
+    it("force-enables the email fallback once for an SMS-only owner, with the cap note", async () => {
+      vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+        ...PREFS_ON,
+        email_urgent: false
+      } as never);
+      vi.mocked(sendOwnerEmail).mockResolvedValue("email_id" as never);
+      vi.mocked(sendTelnyxSms).mockRejectedValue(new Error("Monthly SMS limit reached"));
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "URGENT",
+        kind: "urgent_alert"
+      });
+      const smsRows = capRows("sms");
+      expect(smsRows[0]?.status).toBe("skipped");
+      expect((smsRows[0]?.payload as Record<string, unknown>).reason).toBe("monthly_sms_limit");
+      expect(sendOwnerEmail).toHaveBeenCalledTimes(1);
+      const opts = vi.mocked(sendOwnerEmail).mock.calls[0][3] as { text?: string; html?: string };
+      expect(opts.text).toContain(
+        "This came by email because your monthly SMS limit has been reached. Buy an SMS pack from Billing to resume text alerts."
+      );
+      expect(opts.html).toContain("monthly SMS limit has been reached");
+      expect(capRows("email").some((r) => r.status === "sent")).toBe(true);
+    });
+
+    it("does not force-enable email when the owner is unsubscribed", async () => {
+      vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+        ...PREFS_ON,
+        email_urgent: false,
+        unsubscribed_at: "2026-05-01T00:00:00Z"
+      } as never);
+      vi.mocked(sendTelnyxSms).mockRejectedValue(new Error("Monthly SMS limit reached"));
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "URGENT",
+        kind: "urgent_alert"
+      });
+      expect(sendOwnerEmail).not.toHaveBeenCalled();
+      expect(capRows("sms")[0]?.status).toBe("skipped");
+    });
+
+    it("sends the fallback email once for a team broadcast capped on every phone", async () => {
+      resolveContactOwnerTarget.mockResolvedValue(TO_TEAM);
+      vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+        ...PREFS_ON,
+        email_urgent: false
+      } as never);
+      vi.mocked(sendOwnerEmail).mockResolvedValue("email_id" as never);
+      vi.mocked(sendTelnyxSms).mockRejectedValue(new Error("Monthly SMS limit reached"));
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "Follow up with Richard",
+        kind: "sms_team_notify",
+        contactE164: LEAD_PHONE
+      });
+      const smsRows = capRows("sms");
+      expect(smsRows).toHaveLength(2);
+      expect(smsRows.every((r) => r.status === "skipped")).toBe(true);
+      expect(
+        smsRows.every((r) => (r.payload as Record<string, unknown>).reason === "monthly_sms_limit")
+      ).toBe(true);
+      expect(sendOwnerEmail).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("records skipped:no_email when no email recipient resolvable", async () => {
     delete process.env.ADMIN_EMAIL;
     vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
@@ -719,16 +814,16 @@ describe("notifications/dispatch", () => {
         businessId: BIZ,
         summary: "URGENT",
         kind: "urgent_alert",
-        ctaPath: "/dashboard/customers/%2B12187702372",
+        ctaPath: "/dashboard/customers/%2B12185550101",
         ctaLabel: "Assign this contact"
       });
       const opts = vi.mocked(sendOwnerEmail).mock.calls[0][3] as { html?: string };
-      expect(opts.html).toContain("https://app.example.com/dashboard/customers/%2B12187702372");
+      expect(opts.html).toContain("https://app.example.com/dashboard/customers/%2B12185550101");
       expect(opts.html).toContain("Assign this contact");
       // A button pointing one place and a text link pointing another is the
       // bug this guards: all three must agree.
       const smsBody = vi.mocked(sendTelnyxSms).mock.calls[0][2] as string;
-      expect(smsBody).toContain("https://app.example.com/dashboard/customers/%2B12187702372");
+      expect(smsBody).toContain("https://app.example.com/dashboard/customers/%2B12185550101");
     });
 
     it("defaults stay the bare dashboard and the localized Open dashboard label", async () => {
@@ -789,7 +884,7 @@ describe("notifications/dispatch", () => {
           const copy = buildBookingOwnerAlert({
             state: "unowned",
             attendeeName: "Brett Douglas",
-            attendeePhone: "+12187702372",
+            attendeePhone: "+12185550101",
             startLocal: "viernes, 14 de agosto de 2026",
             summary: "Discovery Call",
             surface: "booking_page",
@@ -930,12 +1025,49 @@ describe("notifications/dispatch", () => {
         telnyx_message_id: "tx-123",
         channel: "sms"
       });
+      vi.mocked(sendTelnyxSms).mockResolvedValue({
+        id: "tx-charged",
+        channel: "sms",
+        chargeId: "chg-dispatch"
+      } as never);
+      outboundLogInsert.mockClear();
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "Take over with +15555550123",
+        kind: "urgent_alert"
+      });
+      expect(outboundLogInsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          meter_charge_id: "chg-dispatch",
+          telnyx_message_id: "tx-charged"
+        })
+      );
       // The sent history row is unaffected by the log write.
       const smsRow = vi
         .mocked(insertNotification)
         .mock.calls.map((c) => c[0] as Record<string, unknown>)
         .find((r) => r.delivery_channel === "sms");
       expect(smsRow?.status).toBe("sent");
+    });
+
+    it("copies the meter charge id onto the owner_alert outbound log", async () => {
+      vi.mocked(sendTelnyxSms).mockResolvedValue({
+        id: "tx-charge",
+        channel: "sms",
+        chargeId: "ch-alert"
+      } as never);
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "URGENT",
+        kind: "urgent_alert"
+      });
+      expect(outboundLogInsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          source: "owner_alert",
+          telnyx_message_id: "tx-charge",
+          meter_charge_id: "ch-alert"
+        })
+      );
     });
 
     it("logs from_e164 null when the resolved config has no from number", async () => {
@@ -1123,6 +1255,31 @@ describe("notifications/dispatch", () => {
     });
     expect(sendOwnerEmail).not.toHaveBeenCalled();
     const rows = vi.mocked(insertNotification).mock.calls.map((c) => c[0] as Record<string, unknown>);
+    expect(
+      rows.every(
+        (r) => (r.payload as Record<string, unknown>).reason === "category_system_disabled"
+      )
+    ).toBe(true);
+  });
+
+  it("gates a missed SMS trigger alert on category_system", async () => {
+    // Bugbot (Nov 23 2026): aiflow_sms_trigger_missed was not mapped in
+    // resolveNotificationCategory, so it fell through to the ungated
+    // "general" category and owners with category_system off still got
+    // paged. It must map to "system" like its siblings.
+    vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+      ...PREFS_ON,
+      category_system: false
+    } as never);
+    await dispatchUrgentNotification({
+      businessId: BIZ,
+      summary: "1 incoming text matched an automation in the last 24 hours, but it never started.",
+      kind: "aiflow_sms_trigger_missed"
+    });
+    expect(sendOwnerEmail).not.toHaveBeenCalled();
+    expect(sendTelnyxSms).not.toHaveBeenCalled();
+    const rows = vi.mocked(insertNotification).mock.calls.map((c) => c[0] as Record<string, unknown>);
+    expect(rows.length).toBeGreaterThan(0);
     expect(
       rows.every(
         (r) => (r.payload as Record<string, unknown>).reason === "category_system_disabled"
@@ -2458,7 +2615,7 @@ describe("notifications/dispatch", () => {
         kind: "sms_team_notify",
         contactE164: LEAD_PHONE
       });
-      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("owner@example.com");
+      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("redacted16@example.com");
       expect(rowsFor("email")[0]).toMatchObject({ status: "sent" });
     });
 
@@ -2601,7 +2758,7 @@ describe("notifications/dispatch", () => {
         kind: "sms_team_notify",
         contactE164: LEAD_PHONE
       });
-      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("owner@example.com");
+      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("redacted16@example.com");
     });
 
     it("one teammate's failed send does not suppress the rest of the team", async () => {
@@ -2704,6 +2861,48 @@ describe("notifications/dispatch", () => {
       expect(alertInsert).not.toHaveBeenCalled();
     });
 
+    it("never invites a claim on an opt-out alert, even broadcast to the team", async () => {
+      // Fred Wentink, Nov 18 2026: the opt-out alert about an unowned
+      // contact broadcast to the whole team ending "Reply 1 to claim". A
+      // teammate replying "1" would have claimed a contact who just asked
+      // not to be contacted. The broadcast still goes out, it just carries
+      // no claim invite and records no claimable-alert row.
+      resolveContactOwnerTarget.mockResolvedValue(TO_TEAM);
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "Fred Wentink asked not to be contacted",
+        kind: "do_not_contact",
+        contactE164: LEAD_PHONE,
+        smsBody: "Fred Wentink asked not to be contacted"
+      });
+      expect(vi.mocked(sendTelnyxSms).mock.calls.map((c) => c[1])).toEqual([
+        DAVE_PHONE,
+        GABBY_PHONE
+      ]);
+      for (const call of vi.mocked(sendTelnyxSms).mock.calls) {
+        expect(call[2]).not.toContain("Reply 1 to claim");
+      }
+      expect(alertInsert).not.toHaveBeenCalled();
+    });
+
+    it("never invites a claim on a bounced-email alert, even broadcast to the team", async () => {
+      // Same hole as the opt-out alert: a bounced email about an unowned
+      // contact broadcasts to the team, and a "1" on it would claim that
+      // contact. Only the team-notify kinds are claimable.
+      resolveContactOwnerTarget.mockResolvedValue(TO_TEAM);
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "Email to Richard bounced",
+        kind: "contact_email_bounce",
+        contactE164: LEAD_PHONE,
+        smsBody: "Email to Richard bounced"
+      });
+      for (const call of vi.mocked(sendTelnyxSms).mock.calls) {
+        expect(call[2]).not.toContain("Reply 1 to claim");
+      }
+      expect(alertInsert).not.toHaveBeenCalled();
+    });
+
     it("still delivers the broadcast when the claim record cannot be written", async () => {
       // The texts already went out; losing claim-by-reply is strictly better
       // than failing the alert.
@@ -2768,7 +2967,7 @@ describe("notifications/dispatch", () => {
         contactE164: LEAD_PHONE
       });
       expect(vi.mocked(sendTelnyxSms).mock.calls[0][1]).toBe("+15555550100");
-      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("owner@example.com");
+      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("redacted16@example.com");
     });
 
     it("still delivers to the business owner when the lookup blows up", async () => {
@@ -2782,7 +2981,7 @@ describe("notifications/dispatch", () => {
         contactE164: LEAD_PHONE
       });
       expect(vi.mocked(sendTelnyxSms).mock.calls[0][1]).toBe("+15555550100");
-      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("owner@example.com");
+      expect(vi.mocked(sendOwnerEmail).mock.calls[0][1]).toBe("redacted16@example.com");
 
       // ...and again when the failure is not an Error instance.
       vi.mocked(sendTelnyxSms).mockClear();
@@ -3252,6 +3451,137 @@ describe("notifications/dispatch", () => {
       const t2 = await resolveNotificationTargets(BIZ);
       expect(t2.whatsappReplacesSms).toBe(true);
     });
+
+    it("resolveNotificationTargets defaults optOutSmsAlerts to true and reads a stored false", async () => {
+      const t1 = await resolveNotificationTargets(BIZ);
+      expect(t1.optOutSmsAlerts).toBe(true);
+      vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+        ...PREFS_ON,
+        opt_out_sms_alerts: false
+      } as never);
+      const t2 = await resolveNotificationTargets(BIZ);
+      expect(t2.optOutSmsAlerts).toBe(false);
+    });
+  });
+
+  describe("opt-out SMS alert toggle (opt_out_sms_alerts)", () => {
+    const rowsByChannel = (channel: string) =>
+      vi
+        .mocked(insertNotification)
+        .mock.calls.map((c) => c[0] as Record<string, unknown>)
+        .filter((r) => r.delivery_channel === channel);
+
+    const optOutOff = () =>
+      vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+        ...PREFS_ON,
+        opt_out_sms_alerts: false
+      } as never);
+
+    const optOutDispatch = () =>
+      dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "Test Person (+15551234567) texted STOP",
+        kind: "do_not_contact",
+        contactE164: "+15551234567"
+      });
+
+    it("(a) setting off plus do_not_contact: no Telnyx send, sms skipped opt_out_sms_alerts_disabled, email and dashboard still sent", async () => {
+      optOutOff();
+      await optOutDispatch();
+      expect(sendTelnyxSms).not.toHaveBeenCalled();
+      const sms = rowsByChannel("sms");
+      expect(sms).toHaveLength(1);
+      expect(sms[0].status).toBe("skipped");
+      expect((sms[0].payload as Record<string, unknown>).reason).toBe(
+        "opt_out_sms_alerts_disabled"
+      );
+      expect(rowsByChannel("email")[0].status).toBe("sent");
+      expect(rowsByChannel("dashboard")[0].status).toBe("sent");
+    });
+
+    it("(b) setting off plus another kind: still texts", async () => {
+      optOutOff();
+      await dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "URGENT",
+        kind: "urgent_alert"
+      });
+      expect(sendTelnyxSms).toHaveBeenCalledTimes(1);
+    });
+
+    it("(c) setting undefined: still texts", async () => {
+      // PREFS_ON carries no opt_out_sms_alerts: rows read before the
+      // migration keep texting, matching the column default of true.
+      await optOutDispatch();
+      expect(sendTelnyxSms).toHaveBeenCalledTimes(1);
+    });
+
+    it("(d) setting off with push_replaces_sms or whatsapp_replaces_sms: no substitute message", async () => {
+      // The opt-out check sits BEFORE the push/WhatsApp reroute branches, so
+      // the SMS leg records the opt-out skip instead of handing the message
+      // off as push_preferred / whatsapp_preferred. The push and WhatsApp
+      // legs themselves are untouched per the brief: they fire per their own
+      // toggles, and this test asserts only that the SMS leg does not
+      // substitute through them.
+      vi.mocked(pushTargetState).mockResolvedValue({ connected: true, deliverable: true });
+      vi.mocked(deliverPush).mockResolvedValue({ ok: true, sent: 1, revoked: 0 });
+      vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+        ...PREFS_ON,
+        opt_out_sms_alerts: false,
+        push_replaces_sms: true,
+        whatsapp_replaces_sms: true
+      } as never);
+      await optOutDispatch();
+      expect(sendTelnyxSms).not.toHaveBeenCalled();
+      const sms = rowsByChannel("sms");
+      expect(sms).toHaveLength(1);
+      expect(sms[0].status).toBe("skipped");
+      expect((sms[0].payload as Record<string, unknown>).reason).toBe(
+        "opt_out_sms_alerts_disabled"
+      );
+    });
+
+    it("(e) end to end through reviewDoNotContact (sms_stop) with the setting off: no SMS", async () => {
+      // The real review path (STOP keyword) into the real dispatcher: the
+      // flag still lands and the owner still hears by email and dashboard,
+      // but no text goes out.
+      optOutOff();
+      const apply = vi.fn(async () => ({
+        ok: true as const,
+        already: false,
+        phoneE164: "+15551234567",
+        displayName: "Test Person",
+        contactId: "c1",
+        canceledRuns: 1,
+        stoppedFlowNames: ["Follow up"],
+        runsSweepComplete: true,
+        canceledScheduled: 0,
+        scheduledSweepComplete: true,
+        unsubscribedProspects: 0,
+        prospectsSweepComplete: true,
+        strippedTags: [],
+        tagsSweepComplete: true
+      }));
+      const result = await reviewDoNotContact(
+        {
+          source: "sms_stop",
+          businessId: BIZ,
+          phoneE164: "+15551234567",
+          text: "STOP",
+          sourceId: "sms-1"
+        },
+        { client: {} as never, apply: apply as never }
+      );
+      expect(result).toEqual({ flagged: true, terminal: true, reason: "flagged" });
+      expect(sendTelnyxSms).not.toHaveBeenCalled();
+      const sms = rowsByChannel("sms");
+      expect(sms).toHaveLength(1);
+      expect((sms[0].payload as Record<string, unknown>).reason).toBe(
+        "opt_out_sms_alerts_disabled"
+      );
+      expect(rowsByChannel("email")[0].status).toBe("sent");
+      expect(rowsByChannel("dashboard")[0].status).toBe("sent");
+    });
   });
 });
 
@@ -3294,7 +3624,7 @@ describe("alertSummarySimilarity", () => {
 const REACHABLE_PREFS = {
   ...PREFS_ON,
   phone_number: "+15555550100",
-  alert_email: "owner@example.com"
+  alert_email: "redacted16@example.com"
 };
 
 describe("failed alert delivery reaches the admin System Errors card", () => {

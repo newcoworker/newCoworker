@@ -31,7 +31,10 @@ import {
   resolveFromMatchesRefValues,
   type ContactRefSupabase
 } from "../../../supabase/functions/_shared/ai_flows/contact_ref";
-import { stopRunsOnEmailResponse } from "../../../supabase/functions/_shared/ai_flows/response_stop";
+import {
+  pauseRunsOnEmailResponse,
+  stopRunsOnEmailResponse
+} from "../../../supabase/functions/_shared/ai_flows/response_stop";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -141,25 +144,11 @@ export async function processInboundTenantEmail(
   }
 
   const fromEmail = bareEmail(payload.from);
-  // A person who emails back stops a parked follow-up the same way a text
-  // does. Best-effort: a lookup failure must not drop the inbound mail.
-  await stopRunsOnEmailResponse(db, businessId, fromEmail);
-  // First image attachment → {{trigger.image}} (an `email-attachments:<path>`
-  // ref the AiFlow worker can resolve as a generate_image edit source).
-  const firstImage = ownAttachments.find((a) =>
-    ["image/jpeg", "image/png", "image/webp"].includes(a.mimeType.trim().toLowerCase())
-  );
-  // First DOCUMENT attachment (pdf/docx/text) → {{trigger.document}}, the
-  // doc_extract step's default source. Gated on the STORED PATH's extension
-  // (which the email worker derives from the filename), because that suffix
-  // is exactly what docExtract classifies the type from, a MIME-only match
-  // whose path lacks the extension would hand the step a ref it can only
-  // fail on. Covers octet-stream PDFs (extension present) by construction;
-  // an extensionless attachment simply leaves the trigger document-less and
-  // the step skips gracefully.
-  const firstDocument = ownAttachments.find((a) => /\.(pdf|docx|txt|md|csv)$/i.test(a.path));
-
-  // Record the inbound mail on the Emails page BEFORE enqueueing any run:
+  // Record the inbound mail on the Emails page BEFORE any stop/pause or
+  // enqueue, so the pause call below can pass this row's id as the pause
+  // trigger: the backstop excludes exactly that message, and a row written
+  // after the pause would otherwise look like a new reply on wake and
+  // extend the pause a second time. It also stays before any enqueue:
   // doc_extract's tenant-ownership gate reads this row's attachment paths,
   // so a worker that claims a freshly-enqueued run must already find the
   // row (previously the log write came after the enqueue loop, a run
@@ -187,6 +176,35 @@ export async function processInboundTenantEmail(
     },
     db
   );
+  // A person who emails back stops a parked follow-up the same way a text
+  // does. Best-effort: a lookup failure must not drop the inbound mail.
+  await stopRunsOnEmailResponse(db, businessId, fromEmail);
+  // ... and pauses a pause-on-response follow-up for its pause days. The
+  // email_log row id rides along as the pause trigger, so the backstop
+  // never counts this message as a new reply even if its row landed after
+  // the pause stamp (null when the log write failed; the pause still lands
+  // and the existing trigger is kept).
+  await pauseRunsOnEmailResponse(
+    db,
+    businessId,
+    fromEmail,
+    Date.now(),
+    emailLogId ?? undefined
+  );
+  // First image attachment → {{trigger.image}} (an `email-attachments:<path>`
+  // ref the AiFlow worker can resolve as a generate_image edit source).
+  const firstImage = ownAttachments.find((a) =>
+    ["image/jpeg", "image/png", "image/webp"].includes(a.mimeType.trim().toLowerCase())
+  );
+  // First DOCUMENT attachment (pdf/docx/text) → {{trigger.document}}, the
+  // doc_extract step's default source. Gated on the STORED PATH's extension
+  // (which the email worker derives from the filename), because that suffix
+  // is exactly what docExtract classifies the type from, a MIME-only match
+  // whose path lacks the extension would hand the step a ref it can only
+  // fail on. Covers octet-stream PDFs (extension present) by construction;
+  // an extensionless attachment simply leaves the trigger document-less and
+  // the step skips gracefully.
+  const firstDocument = ownAttachments.find((a) => /\.(pdf|docx|txt|md|csv)$/i.test(a.path));
 
   const scope = tenantEmailTriggerScope({
     id: payload.messageId,

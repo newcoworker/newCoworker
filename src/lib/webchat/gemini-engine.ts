@@ -15,9 +15,12 @@
  *     src/lib/webchat/engine-tools.ts against the same cores and the same
  *     per-tool owner Settings gates as /api/rowboat/tool-call.
  *   * BUDGET: the shared AI spend fuse is checked BEFORE calling Google
- *     (over-cap → the chat-worker's honest visitor-facing refusal; there
- *     is no local model centrally, so refusing mirrors the kvm1 worker
- *     semantics), and every billed token meters into
+ *     (over-cap → the owner's over_cap_behavior choice, read via
+ *     getOverCapBehavior with a 'local' fallback on any read error: pause
+ *     ends the job with no message, local sends the short handoff line
+ *     once per session per cap period and then nothing; there is no local
+ *     model centrally, so every over-cap local turn gets the handoff
+ *     instead of a local reply), and every billed token meters into
  *     owner_chat_model_spend via meterGeminiSpendForBusiness, the fuse,
  *     credit grants, and the spend-velocity watchdog all see one number.
  *
@@ -49,6 +52,11 @@ import {
   type BusinessCustomerLanguages
 } from "@/lib/db/business-language";
 import { getBusinessConfig, type ConfigRow } from "@/lib/db/configs";
+import { getOverCapBehavior } from "@/lib/db/businesses";
+import { LOCAL_HANDOFF_LINE, type OverCapBehavior } from "@/lib/dashboard-chat/local-gate";
+import { sendCapAlertOnce } from "../../../supabase/functions/_shared/cap_alerts";
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { notificationsWebhookBearer } from "@/lib/notifications/webhook-bearer";
 import { getChatSpendSnapshotForBusiness, type ChatSpendSnapshot } from "@/lib/db/chat-usage";
 import { listBusinessDocuments, type BusinessDocumentRow } from "@/lib/documents/db";
 import { buildDocumentsDigestMd } from "@/lib/documents/core";
@@ -61,14 +69,13 @@ import type { GeminiUsage } from "@/lib/gemini-generate-content";
 import {
   executeWebchatEngineTool,
   WEBCHAT_TOOL_DECLARATIONS,
+  type WebchatToolExecutorDeps,
   type WebchatToolResult
 } from "@/lib/webchat/engine-tools";
+import { appendSpokenTurn, appendToolOffer } from "@/lib/calendar-tools/booking-slot-conversation";
+import type { SlotReplayEvent } from "@/lib/calendar-tools/booking-slot-choice";
 import type { PlanTier } from "@/lib/plans/tier";
 import { logger } from "@/lib/logger";
-
-/** Same visitor-facing copy as the chat-worker's WEBCHAT_OVER_CAP_REFUSAL. */
-export const WEBCHAT_ENGINE_OVER_CAP_REFUSAL =
-  "Sorry, our chat assistant is temporarily unavailable. Please try again a bit later, or contact us directly and we'll be happy to help.";
 
 /**
  * Default model matches the box path: WebchatCoworker is seeded with
@@ -129,6 +136,8 @@ export type RunWebchatGeminiTurnArgs = {
    */
   inputMessages: WebchatJobInputMessage[];
   tier: PlanTier | null;
+  /** Widget session. Offered slots are stored against this so the next turn still has them. */
+  sessionId?: string | null;
 };
 
 export type WebchatGeminiTurnDeps = {
@@ -142,18 +151,55 @@ export type WebchatGeminiTurnDeps = {
   executeTool?: (
     businessId: string,
     name: string,
-    args: unknown
+    args: unknown,
+    deps?: Pick<WebchatToolExecutorDeps, "slotGuard">
   ) => Promise<WebchatToolResult>;
+  loadSlotEvents?: (businessId: string, sessionId: string) => Promise<SlotReplayEvent[]>;
+  saveSlotEvents?: (
+    businessId: string,
+    sessionId: string,
+    events: SlotReplayEvent[]
+  ) => Promise<boolean>;
   meter?: typeof meterGeminiSpendForBusiness;
   env?: Record<string, string | undefined>;
   now?: () => Date;
   getCustomerLanguages?: (businessId: string) => Promise<BusinessCustomerLanguages>;
+  /** Injectable over-cap choice read (tests). Defaults to the real read. */
+  getOverCapBehavior?: (businessId: string) => Promise<OverCapBehavior>;
+  /**
+   * Injectable cap-reached alert (tests). Defaults to the real
+   * sendCapAlertOnce call (kind chat_spend, once per period).
+   */
+  fireCapAlert?: (alert: {
+    businessId: string;
+    periodStart: string;
+    overCapBehavior: OverCapBehavior;
+    spendMicros: number;
+  }) => Promise<void>;
+  /**
+   * Injectable once-per-session-per-period handoff check (tests).
+   * Defaults to the real webchat_messages lookup: a handoff line
+   * already delivered to this session in this cap period. Never
+   * throws: a lookup blip sends the line again rather than silencing
+   * the visitor.
+   */
+  hasSentLocalHandoff?: (check: {
+    businessId: string;
+    sessionId: string;
+    periodStart: string;
+  }) => Promise<boolean>;
 };
 
 export type WebchatGeminiTurnResult = {
   reply: string;
   /** True when the shared AI budget refused the turn (no Gemini call). */
   refusedOverCap: boolean;
+  /**
+   * True when the turn was suppressed entirely: the caller must send no
+   * outbound message and persist no reply. Only ever set alongside
+   * refusedOverCap.
+   */
+  suppressedOverCap: boolean;
   /** Tool rounds actually executed (telemetry). */
   toolRounds: number;
   /** Model that answered (or would have answered) the turn. */
@@ -199,6 +245,82 @@ export async function runWebchatGeminiTurn(
   const env = deps.env ?? process.env;
   const now = deps.now ?? (() => new Date());
   const getCustomerLanguages = deps.getCustomerLanguages ?? getBusinessCustomerLanguages;
+  const loadSlotEvents = deps.loadSlotEvents ?? (async () => [] as SlotReplayEvent[]);
+  const saveSlotEvents = deps.saveSlotEvents ?? (async () => false);
+  // The raw behavior read; the use site below catches a failure and falls
+  // back to 'local', Brian's default (same as the dashboard route, the SMS
+  // worker, and the chat worker).
+  const readOverCapBehavior = deps.getOverCapBehavior ?? getOverCapBehavior;
+  // The cap-reached alert, fired at over-cap detection in either mode.
+  // Never throws: a failed alert must not fail the turn.
+  const fireCapAlert =
+    deps.fireCapAlert ??
+    (async (alert: {
+      businessId: string;
+      periodStart: string;
+      overCapBehavior: OverCapBehavior;
+      spendMicros: number;
+    }) => {
+      try {
+        const db = await createSupabaseServiceClient();
+        await sendCapAlertOnce(db, {
+          businessId: alert.businessId,
+          kind: "chat_spend",
+          periodKey: alert.periodStart,
+          notifyUrl: `${process.env.NEXT_PUBLIC_SUPABASE_URL ?? ""}/functions/v1/notifications`,
+          bearer: notificationsWebhookBearer(),
+          payload: {
+            surface: "webchat",
+            over_cap_behavior: alert.overCapBehavior,
+            spend_micros: alert.spendMicros
+          }
+        });
+      } catch (err) {
+        logger.warn("webchat gemini-engine: cap-reached alert failed", {
+          businessId: alert.businessId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    });
+  // The handoff dedupe: a handoff line already delivered to this session
+  // in this cap period. Webchat has no stored thread language (anonymous
+  // visitors), so the line is the English LOCAL_HANDOFF_LINE, the same
+  // copy the box chat-worker sends on this surface, and the dedupe keys
+  // on that exact copy. Fail open: a lookup blip sends the line again
+  // rather than silencing the visitor.
+  const hasSentLocalHandoff =
+    deps.hasSentLocalHandoff ??
+    (async (check: { businessId: string; sessionId: string; periodStart: string }) => {
+      if (!check.sessionId) return false;
+      try {
+        const db = await createSupabaseServiceClient();
+        const { data, error } = await db
+          .from("webchat_messages")
+          .select("id")
+          .eq("business_id", check.businessId)
+          .eq("session_id", check.sessionId)
+          .eq("role", "assistant")
+          .eq("content", LOCAL_HANDOFF_LINE)
+          .gte("created_at", check.periodStart)
+          .limit(1);
+        if (error) {
+          logger.warn("webchat gemini-engine: handoff lookup failed; sending the line", {
+            businessId: check.businessId,
+            sessionId: check.sessionId,
+            error: error.message
+          });
+          return false;
+        }
+        return Array.isArray(data) && data.length > 0;
+      } catch (err) {
+        logger.warn("webchat gemini-engine: handoff lookup failed; sending the line", {
+          businessId: check.businessId,
+          sessionId: check.sessionId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+        return false;
+      }
+    });
   /* c8 ignore stop */
 
   const apiKey = env.GOOGLE_API_KEY ?? env.GEMINI_API_KEY ?? "";
@@ -213,12 +335,69 @@ export async function runWebchatGeminiTurn(
 
   // Shared AI budget fuse FIRST, an over-cap tenant's anonymous traffic
   // must not bill Gemini at all. Central has no local model to degrade to,
-  // so refuse with the worker's honest copy (kvm1 parity).
+  // so the owner's over_cap_behavior decides: pause ends the job with no
+  // message, local sends the short handoff line once per session per cap
+  // period (same copy the box chat-worker sends on this surface), then
+  // nothing. The cap alert fires at detection, in either mode.
   const snapshot = await getSpendSnapshot(args.businessId, args.tier);
   if (snapshot.spendMicros >= snapshot.effectiveCapMicros) {
+    const overCapBehavior = await readOverCapBehavior(args.businessId).catch(
+      () => "local" as OverCapBehavior
+    );
+    await fireCapAlert({
+      businessId: args.businessId,
+      periodStart: snapshot.periodStart,
+      overCapBehavior,
+      spendMicros: snapshot.spendMicros
+    });
+    if (overCapBehavior === "pause") {
+      // Pause: no AI-generated reply on any channel, not even the
+      // visitor-facing refusal. The caller ends the job with no outbound
+      // message when suppressedOverCap is set.
+      logger.warn("webchat gemini-engine: over-cap turn suppressed in pause mode; no reply sent", {
+        businessId: args.businessId
+      });
+      return {
+        reply: "",
+        refusedOverCap: true,
+        suppressedOverCap: true,
+        toolRounds: 0,
+        model,
+        usage: null,
+        costMicros: 0
+      };
+    }
+    // Local mode has no local model on this surface, so every over-cap
+    // turn is one the free model cannot answer: the first turn in a
+    // session per cap period gets the short handoff line, later turns
+    // get nothing (suppressed, same shape as pause, so the caller ends
+    // the job with no outbound message). The cap alert already fired
+    // above, in either mode.
+    if (
+      await hasSentLocalHandoff({
+        businessId: args.businessId,
+        sessionId: args.sessionId ?? "",
+        periodStart: snapshot.periodStart
+      })
+    ) {
+      logger.warn(
+        "webchat gemini-engine: over-cap local turn suppressed; handoff already sent this period",
+        { businessId: args.businessId }
+      );
+      return {
+        reply: "",
+        refusedOverCap: true,
+        suppressedOverCap: true,
+        toolRounds: 0,
+        model,
+        usage: null,
+        costMicros: 0
+      };
+    }
     return {
-      reply: WEBCHAT_ENGINE_OVER_CAP_REFUSAL,
+      reply: LOCAL_HANDOFF_LINE,
       refusedOverCap: true,
+      suppressedOverCap: false,
       toolRounds: 0,
       model,
       usage: null,
@@ -273,6 +452,31 @@ export async function runWebchatGeminiTurn(
   const contents: GeminiChatContent[] = [
     { role: "user", parts: [{ text: userTurn }] }
   ];
+
+  let slotEvents: SlotReplayEvent[] = [];
+  const persistSlots = async (events: SlotReplayEvent[]) => {
+    if (!args.sessionId) return;
+    try {
+      await saveSlotEvents(args.businessId, args.sessionId, events);
+    } catch (err) {
+      logger.warn("webchat gemini-engine: slot log save failed", {
+        businessId: args.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  };
+  if (args.sessionId) {
+    try {
+      slotEvents = await loadSlotEvents(args.businessId, args.sessionId);
+    } catch (err) {
+      logger.warn("webchat gemini-engine: slot log load failed", {
+        businessId: args.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+    slotEvents = appendSpokenTurn(slotEvents, "caller", userTurn, now());
+    await persistSlots(slotEvents);
+  }
 
   const abort = new AbortController();
   const deadline = setTimeout(() => abort.abort(), WEBCHAT_ENGINE_TURN_TIMEOUT_MS);
@@ -329,7 +533,12 @@ export async function runWebchatGeminiTurn(
         for (const call of step.functionCalls) {
           let result: WebchatToolResult;
           try {
-            result = await executeTool(args.businessId, call.name, call.args);
+            const booking = call.name.endsWith("calendar_book_appointment");
+            result = booking
+              ? await executeTool(args.businessId, call.name, call.args, {
+                  slotGuard: { events: slotEvents }
+                })
+              : await executeTool(args.businessId, call.name, call.args);
           } catch (err) {
             // One broken tool must not kill the turn, the model gets a
             // structured failure to explain, same as the webhook path.
@@ -340,6 +549,11 @@ export async function runWebchatGeminiTurn(
             });
             result = { ok: false, detail: "internal_error" };
           }
+          const nextSlots = appendToolOffer(slotEvents, call.name, result, now());
+          if (nextSlots !== slotEvents) {
+            slotEvents = nextSlots;
+            await persistSlots(slotEvents);
+          }
           results.push({ name: call.name, response: result });
         }
         contents.push(step.modelContent);
@@ -348,6 +562,8 @@ export async function runWebchatGeminiTurn(
       }
 
       if (step.text && step.text.trim().length > 0) {
+        slotEvents = appendSpokenTurn(slotEvents, "assistant", step.text.trim(), now());
+        await persistSlots(slotEvents);
         const guarded = await guardOutgoingTimeConfirmation({
           businessId: args.businessId,
           reply: step.text.trim(),
@@ -359,6 +575,7 @@ export async function runWebchatGeminiTurn(
         return {
           reply: guarded.reply,
           refusedOverCap: false,
+          suppressedOverCap: false,
           toolRounds,
           model,
           usage: sawUsage ? { ...usageTotal } : null,

@@ -18,6 +18,7 @@ import { describe, expect, it } from "vitest";
 import {
   EMAIL_CONTACT_KEY_PREFIX,
   emailIlikePattern,
+  isEmptyPhoneValue,
   isFilterSafeEmail,
   classifyContactKey,
   contactAliasOrFilter,
@@ -28,9 +29,9 @@ import {
   isEmailContactKey
 } from "../supabase/functions/_shared/contact_key";
 
-const PHONE = "+16025551234";
+const PHONE = "+16025550121";
 const SHORT_CODE = "73339";
-const ADDRESS = "valm0417@gmail.com";
+const ADDRESS = "redacted20@example.com";
 const EMAIL_KEY = `${EMAIL_CONTACT_KEY_PREFIX}${ADDRESS}`;
 
 describe("emailContactKey", () => {
@@ -39,7 +40,7 @@ describe("emailContactKey", () => {
   });
 
   it("lowercases and trims, so one person is one contact whatever they typed", () => {
-    expect(emailContactKey("  VaLM0417@Gmail.COM  ")).toBe(EMAIL_KEY);
+    expect(emailContactKey("  Redacted20@Example.com  ")).toBe(EMAIL_KEY);
   });
 
   it("refuses empty, null and undefined", () => {
@@ -114,8 +115,8 @@ describe("isEmailContactKey", () => {
 describe("contactKeyEmail", () => {
   it("returns the address behind an email key", () => {
     expect(contactKeyEmail(EMAIL_KEY)).toBe(ADDRESS);
-    expect(contactKeyEmail(`${EMAIL_CONTACT_KEY_PREFIX} VAL@Example.com `)).toBe(
-      "val@example.com"
+    expect(contactKeyEmail(`${EMAIL_CONTACT_KEY_PREFIX} Redacted19@Example.com `)).toBe(
+      "redacted19@example.com"
     );
   });
 
@@ -167,6 +168,45 @@ describe("isDialableContactKey", () => {
     expect(isDialableContactKey(SHORT_CODE)).toBe(false);
     expect(isDialableContactKey(EMAIL_KEY)).toBe(false);
     expect(isDialableContactKey(null)).toBe(false);
+  });
+});
+
+describe("isEmptyPhoneValue", () => {
+  it("folds every extractor no-value spelling to empty", () => {
+    // #2262 r5 item 1: phoneKeyValue used to drop only "none", so "n/a"
+    // and "unknown" counted as a phone key, looked up no contact row, and
+    // cleared a zone already loaded from trigger.from or a toRef contact.
+    for (const v of [
+      "",
+      "   ",
+      "none",
+      "None",
+      "N/A",
+      "n/a",
+      "na",
+      "NA",
+      "null",
+      "NULL",
+      "unknown",
+      "Unknown",
+      "  none  "
+    ]) {
+      expect(isEmptyPhoneValue(v)).toBe(true);
+    }
+  });
+
+  it("keeps real keys and junk alike as non-empty", () => {
+    expect(isEmptyPhoneValue(PHONE)).toBe(false);
+    expect(isEmptyPhoneValue(SHORT_CODE)).toBe(false);
+    expect(isEmptyPhoneValue(EMAIL_KEY)).toBe(false);
+    expect(isEmptyPhoneValue("5551234567")).toBe(false);
+    expect(isEmptyPhoneValue("call me maybe")).toBe(false);
+  });
+
+  it("treats a non-string as empty", () => {
+    expect(isEmptyPhoneValue(null)).toBe(true);
+    expect(isEmptyPhoneValue(undefined)).toBe(true);
+    expect(isEmptyPhoneValue(0)).toBe(true);
   });
 });
 

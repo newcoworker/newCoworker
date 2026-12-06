@@ -189,6 +189,33 @@ describe("selectMemoryForQuestion", () => {
     expect(sel.fallback).toBe(true);
   });
 
+  it("drops a reschedule escalation that only soul states", () => {
+    const dropped = selectMemoryForQuestion(
+      "- Escalate reschedules to the owner.",
+      "",
+      "reschedule the booking",
+      6000,
+      "",
+      "Reschedules are handled directly."
+    );
+    expect(dropped.context).not.toMatch(/escalate reschedules/i);
+    expect(dropped.selected).toBe(0);
+  });
+
+  it("drops a block that only escalates a situation the knowledge document handles", () => {
+    const identity =
+      "When someone says they need to reschedule, cancel the existing booking straight away. You handle scheduling. Answer it yourself.";
+    const dropped = selectMemoryForQuestion(
+      "- Escalate reschedules to the owner.",
+      "",
+      "reschedule the booking",
+      6000,
+      identity
+    );
+    expect(dropped.context).not.toMatch(/escalate reschedules/i);
+    expect(dropped.selected).toBe(0);
+  });
+
   it("drops a block whose price contradicts the knowledge document", () => {
     const contradicted = "- Offer: $200 a week for new leads";
     const identity = "Management is $100 a week. Meta has no minimum.";

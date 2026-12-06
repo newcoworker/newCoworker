@@ -85,6 +85,13 @@ export type GeminiGenerateTextResult = {
   text: string;
   /** Null when the response carried no parseable usageMetadata. */
   usage: GeminiUsage | null;
+  /**
+   * Candidate finishReason. "MAX_TOKENS" means the visible text was cut
+   * because thinking or the answer used the whole maxOutputTokens budget.
+   * Null when the response did not include one. Optional so existing callers
+   * that only read `text` and `usage` keep compiling.
+   */
+  finishReason?: string | null;
 };
 
 /**
@@ -121,6 +128,17 @@ export class GeminiEmptyError extends Error {
     this.name = "GeminiEmptyError";
     this.usage = usage;
   }
+}
+
+function extractFinishReason(json: unknown): string | null {
+  const candidates = (json as { candidates?: unknown }).candidates;
+  if (!Array.isArray(candidates)) return null;
+  if (candidates.length === 0) return null;
+  const first = candidates[0] as { finishReason?: unknown } | null | undefined;
+  if (!first || typeof first !== "object") return null;
+  const reason = first.finishReason;
+  if (typeof reason !== "string" || reason.length === 0) return null;
+  return reason;
 }
 
 function extractGeminiCandidateText(json: unknown): string | null {
@@ -333,9 +351,10 @@ export async function geminiGenerateTextDetailed(
     throw new Error("gemini_http_parse");
   }
 
+  const finishReason = extractFinishReason(json);
   const out = extractGeminiCandidateText(json);
   if (!out) throw new GeminiEmptyError(extractGeminiUsage(json));
-  return { text: out, usage: extractGeminiUsage(json) };
+  return { text: out, usage: extractGeminiUsage(json), finishReason };
 }
 
 /** Text-only convenience wrapper around {@link geminiGenerateTextDetailed}. */

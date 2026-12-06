@@ -15,6 +15,7 @@
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { logger } from "@/lib/logger";
 import type { DashboardChatRole } from "@/lib/db/dashboard-chat";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
@@ -53,16 +54,26 @@ export type DashboardChatJobRow = {
   assistant_message_id: number | null;
   input_messages: DashboardChatJobInputMessage[] | null;
   /**
-   * Stateless-retry fallback input. Non-null only when the first-attempt
-   * input was a continuation call (Rowboat's server-side state expected
-   * to fill in the conversation tail). On a STATELESS_RETRY_ERRORS-class
-   * failure the worker re-invokes Rowboat with THIS variant, which
-   * already includes the tail as a system message, and WITHOUT a
-   * conversationId, so the call succeeds entirely off our local prompt.
-   * Null on fresh-thread jobs where the first-attempt input is already
-   * stateless (no fallback escalation makes sense).
+   * Full-thread input variant. Always built by the route (not only on
+   * continuation threads): the worker prefers it whenever present, and it
+   * carries the whole thread history at the wider worker transcript
+   * budget, so the stateless worker turn never contradicts an earlier turn
+   * the bounded primary tail dropped (Nov 18 thread a07561cc). The worker
+   * runs every owner turn stateless with an explicit startAgent, so this
+   * is effectively the turn's input; `input_messages` is the fallback when
+   * this is null (only for rows written before this shape existed).
    */
   stateless_input_messages: DashboardChatJobInputMessage[] | null;
+  /**
+   * Fail-closed snapshot of the initiating caller's manage_aiflows role
+   * bar, computed at enqueue from callerRole (PR #2302 rework round 1).
+   * /api/rowboat/tool-call allows dashboard_edit_aiflow and
+   * dashboard_undo_aiflow_edit only when the in-flight job for the
+   * business carries true. NULL (rows written before the migration, or
+   * an insert that omits it) means not permitted. Deliberately NOT
+   * exposed to the browser in serializeChatJobStatus.
+   */
+  can_manage_aiflows: boolean | null;
   rowboat_conversation_id: string | null;
   /**
    * Rowboat client-carried state for the first attempt. Null on fresh
@@ -112,10 +123,11 @@ export async function insertChatJob(
     userMessageId: number;
     inputMessages: DashboardChatJobInputMessage[];
     /**
-     * Stateless-retry fallback input. Pass null when the first-attempt
-     * input is ALREADY stateless (fresh thread, no continuation), the
-     * worker treats null as "no fallback path" and any error from the
-     * single attempt is final.
+     * Full-thread input variant. The route always builds it (never null
+     * for new rows): the worker prefers it whenever present. Pass null
+     * only for rows written before this shape existed, the worker then
+     * falls back to `inputMessages` and any error from the single
+     * attempt is final.
      */
     statelessInputMessages: DashboardChatJobInputMessage[] | null;
     rowboatConversationId: string | null;
@@ -137,6 +149,15 @@ export async function insertChatJob(
      * holds a lease. The column is left out of the insert otherwise.
      */
     turnLeaseToken?: string | null;
+    /**
+     * Fail-closed snapshot of the initiating caller's manage_aiflows
+     * role bar, computed at enqueue from callerRole. Omitted from the
+     * insert unless the caller passes it, so a database that does not
+     * have the column yet still accepts the row (same pattern as
+     * turnLeaseToken). A row without it reads NULL, which the
+     * /api/rowboat/tool-call gate treats as not permitted.
+     */
+    canManageAiflows?: boolean;
   },
   client?: SupabaseClient
 ): Promise<DashboardChatJobRow> {
@@ -163,7 +184,12 @@ export async function insertChatJob(
         : {}),
       // Only when the caller holds a lease. Sending the column before that
       // migration is applied makes the insert fail.
-      ...(args.turnLeaseToken ? { turn_lease_token: args.turnLeaseToken } : {})
+      ...(args.turnLeaseToken ? { turn_lease_token: args.turnLeaseToken } : {}),
+      // Only when the caller computed the role bar. Sending the column
+      // before that migration is applied makes the insert fail.
+      ...(args.canManageAiflows !== undefined
+        ? { can_manage_aiflows: args.canManageAiflows }
+        : {})
     })
     .select("*")
     .single();
@@ -231,6 +257,204 @@ export async function getInFlightChatJobForThread(
     .maybeSingle();
   if (error) throw new Error(`getInFlightChatJobForThread: ${error.message}`);
   return (data as DashboardChatJobRow | null) ?? null;
+}
+
+/**
+ * Why the refusal reason is a value, not a boolean: the Rowboat tool
+ * webhook must tell the model WHY the edit did not go through. Only a
+ * false bit means the turn's initiator lacks the role; every other
+ * refusal (no job, a NULL bit, several jobs in flight, a stale claim,
+ * a read error) fails closed for a reason that has nothing to do with
+ * the initiator's role, so the route answers those with honest
+ * fail-closed copy instead of claiming a missing role.
+ *
+ * Kept module-private: the only production consumer (the route) reads
+ * the reason off the result object and compares literals, so exporting
+ * it would trip the dead-export ratchet (an export only tests call).
+ */
+type InFlightChatJobEditGateReason =
+  | "allowed"
+  | "role"
+  | "no_job"
+  | "null_bit"
+  | "multiple_jobs"
+  | "stale_claim"
+  | "read_error";
+
+export type InFlightChatJobEditGateResult = {
+  allowed: boolean;
+  reason: InFlightChatJobEditGateReason;
+};
+
+/**
+ * Fail-closed role gate for the Rowboat worker path (PR #2302 rework
+ * round 1; reason split round 4). The Rowboat tool webhook carries no
+ * caller identity and no job id, so the only way /api/rowboat/tool-call
+ * can know who started the turn is the in-flight job row: the worker
+ * claims it (status processing, claimed_at = now) before it calls
+ * Rowboat, and the tool call lands while that claim is live.
+ *
+ * Returns allowed true ONLY when exactly one fresh processing job for
+ * the business exists and it carries can_manage_aiflows = true.
+ * Everything else fails closed, with the reason:
+ *   - no_job (no processing worker job at all: a tool call with no
+ *     turn behind it),
+ *   - null_bit (pre-migration row, or an insert that omitted it),
+ *   - role (a false bit: staff-initiated turn),
+ *   - multiple_jobs (more than one worker-claimed job: the caller
+ *     cannot be attributed to one of them),
+ *   - stale_claim (a processing job exists but its claim is stale:
+ *     the worker is gone; a live turn re-claims),
+ *   - read_error (a DB blip must not open the gate).
+ *
+ * Platform-held inline jobs (claimed_by "vercel-inline") never produce
+ * a webhook tool call, the inline path edits through the core directly,
+ * so they are excluded from the count instead of making a worker turn
+ * ambiguous.
+ *
+ * Job-scoped lookup (options.jobId): the rowboat fork sends the
+ * in-flight job id on the webhook (POST body, JWT-verified; see
+ * /api/rowboat/tool-call). When it names a fresh processing job for
+ * THIS business, the gate resolves against that one row only, so two
+ * overlapping worker chats in one business no longer collapse into
+ * multiple_jobs: each chat's permission resolves against its own job.
+ * When the id names no such row (unknown id, another business's job,
+ * a queued/done/error job, an inline-held job, or a stale claim) the
+ * gate falls back to the business-level lookup below, so a request
+ * without a valid jobId behaves exactly as it did before the fork
+ * shipped. A DB error on the scoped lookup fails closed as
+ * read_error, it does not fall back.
+ */
+export async function checkInFlightChatJobEditGate(
+  businessId: string,
+  client?: SupabaseClient,
+  options?: { jobId?: string }
+): Promise<InFlightChatJobEditGateResult> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const freshSince = new Date(Date.now() - IN_FLIGHT_CHAT_JOB_MAX_AGE_MS).toISOString();
+  if (options?.jobId) {
+    const scoped = await checkScopedChatJobEditGate(db, businessId, options.jobId, freshSince);
+    // A definitive scoped verdict (allowed / role / null_bit) or a DB
+    // blip (read_error) is the answer. Null means the id did not name
+    // a fresh processing job for this business, fall through to the
+    // business-level lookup so the request behaves exactly as before.
+    if (scoped) return scoped;
+  }
+  return checkBusinessChatJobEditGate(db, businessId, freshSince);
+}
+
+/**
+ * Job-scoped half of the edit gate. Returns a verdict only when the id
+ * names a fresh processing worker job for this business; null otherwise
+ * (caller falls back to the business-level lookup). A DB error returns
+ * read_error instead of null, a blip must not open the gate and must
+ * not silently downgrade to the ambiguous business lookup either.
+ */
+async function checkScopedChatJobEditGate(
+  db: SupabaseClient,
+  businessId: string,
+  jobId: string,
+  freshSince: string
+): Promise<InFlightChatJobEditGateResult | null> {
+  let row: {
+    can_manage_aiflows: boolean | null;
+    status: DashboardChatJobStatus;
+    claimed_by: string | null;
+    claimed_at: string | null;
+  } | null;
+  try {
+    const { data, error } = await db
+      .from("dashboard_chat_jobs")
+      .select("can_manage_aiflows, status, claimed_by, claimed_at")
+      .eq("id", jobId)
+      .eq("business_id", businessId)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    row = (data as typeof row | null) ?? null;
+  } catch (err) {
+    logger.warn("dashboard chat: flow-edit gate job lookup failed, refusing (fail closed)", {
+      businessId,
+      jobId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return { allowed: false, reason: "read_error" };
+  }
+  if (!row) return null;
+  if (row.status !== "processing") return null;
+  if (row.claimed_by === INLINE_PLATFORM_JOB_CLAIMED_BY) return null;
+  if (!row.claimed_at || Date.parse(row.claimed_at) < Date.parse(freshSince)) return null;
+  if (row.can_manage_aiflows === true) return { allowed: true, reason: "allowed" };
+  if (row.can_manage_aiflows === false) return { allowed: false, reason: "role" };
+  return { allowed: false, reason: "null_bit" };
+}
+
+/** Business-level half of the edit gate: the pre-fork lookup, unchanged. */
+async function checkBusinessChatJobEditGate(
+  db: SupabaseClient,
+  businessId: string,
+  freshSince: string
+): Promise<InFlightChatJobEditGateResult> {
+  let rows: Array<{ can_manage_aiflows: boolean | null }> | null;
+  try {
+    const { data, error } = await db
+      .from("dashboard_chat_jobs")
+      .select("can_manage_aiflows")
+      .eq("business_id", businessId)
+      .eq("status", "processing")
+      // Platform-held inline jobs never produce a webhook tool call, so
+      // they are excluded here rather than in code: with the limit(2)
+      // below, an inline row must not crowd out a second worker row and
+      // hide the ambiguity. Processing rows always carry a claimed_by
+      // (claim_chat_job sets it, the inline hold sets it), so the neq
+      // drops no worker row.
+      .neq("claimed_by", INLINE_PLATFORM_JOB_CLAIMED_BY)
+      .gte("claimed_at", freshSince)
+      .order("claimed_at", { ascending: false })
+      .limit(2);
+    if (error) throw new Error(error.message);
+    rows = (data as Array<{ can_manage_aiflows: boolean | null }> | null) ?? null;
+  } catch (err) {
+    logger.warn("dashboard chat: flow-edit gate lookup failed, refusing (fail closed)", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return { allowed: false, reason: "read_error" };
+  }
+  const workerJobs = rows ?? [];
+  if (workerJobs.length > 1) return { allowed: false, reason: "multiple_jobs" };
+  if (workerJobs.length === 1) {
+    const bit = workerJobs[0].can_manage_aiflows;
+    if (bit === true) return { allowed: true, reason: "allowed" };
+    if (bit === false) return { allowed: false, reason: "role" };
+    return { allowed: false, reason: "null_bit" };
+  }
+  // No fresh worker claim. A processing job with a stale claim is a
+  // different failure from no job at all, so a second lookup (same
+  // filters, no freshness floor) tells them apart: a row here means
+  // the turn existed but its worker is gone. Any row this lookup finds
+  // is stale by construction: a fresh one would have matched the
+  // first query.
+  let staleRows: Array<{ id: string }> | null;
+  try {
+    const { data, error } = await db
+      .from("dashboard_chat_jobs")
+      .select("id")
+      .eq("business_id", businessId)
+      .eq("status", "processing")
+      .neq("claimed_by", INLINE_PLATFORM_JOB_CLAIMED_BY)
+      .order("claimed_at", { ascending: false })
+      .limit(1);
+    if (error) throw new Error(error.message);
+    staleRows = (data as Array<{ id: string }> | null) ?? null;
+  } catch (err) {
+    logger.warn("dashboard chat: flow-edit gate stale-claim lookup failed, refusing (fail closed)", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return { allowed: false, reason: "read_error" };
+  }
+  if ((staleRows ?? []).length > 0) return { allowed: false, reason: "stale_claim" };
+  return { allowed: false, reason: "no_job" };
 }
 
 /**

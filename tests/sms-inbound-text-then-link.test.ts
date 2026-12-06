@@ -40,11 +40,19 @@ describe("persist inbound before AiFlow trigger eval", () => {
     expect(pendingBlock).not.toMatch(/if \(persistErr\) \{\s*console\.error\("sms queue insert"/);
   });
 
-  it("skips appending the current inbound when the just-persisted job already has the same text", () => {
-    expect(webhook).toContain("lastFromSender.text !== current.text");
+  it("stamps the just-persisted row at the eval instant instead of appending a duplicate", () => {
+    expect(webhook).toContain(
+      'from "../_shared/ai_flows/correlation_window.ts"'
+    );
+    expect(webhook).toContain("buildCorrelationMessages({");
+    expect(webhook).toContain("messages: correlated");
     expect(webhook).toContain(
       "The webhook persists the job BEFORE evaluation so a sibling"
     );
+    // A 0-minute window drops a row stamped with its created_at, so the
+    // stamp (not a re-append) is what keeps the current text in the window.
+    expect(webhook).toContain("0-minute correlation");
+    expect(webhook).not.toContain("lastFromSender");
   });
 
   it("skips enqueue when an active run already carries this trigger URL", () => {
@@ -61,6 +69,34 @@ describe("persist inbound before AiFlow trigger eval", () => {
     expect(smReturn).toBeGreaterThan(smEval);
   });
 
+  it("Safe Mode persists the inbound job BEFORE stop/pause on response", () => {
+    // The pause call passes the persisted row's id as the pause trigger,
+    // so the backstop can exclude exactly that message on wake. A
+    // sms_inbound_jobs row written AFTER the pause stamp would have no id
+    // to pass, and the opening reply would then look new on wake and the
+    // backstop would add a second window, one reply becomes a 10-day
+    // pause. The insert must land before the ai_flow_runs pause update, and
+    // the stop/pause must still happen before the enqueue below.
+    // Slice the Safe Mode block: from its forwarded telemetry (which precedes
+    // both the insert and the stop/pause in either order) to its forwarded
+    // return, and order the writes inside that slice.
+    const smStart = webhook.indexOf('"sms_inbound_safe_mode_forwarded"');
+    expect(smStart).toBeGreaterThan(-1);
+    const smEnd = webhook.indexOf('skip: "safe_mode_forwarded"', smStart);
+    expect(smEnd).toBeGreaterThan(smStart);
+    const block = webhook.slice(smStart, smEnd);
+    const smPersist = block.indexOf('status: "done"');
+    const smStopCall = block.indexOf("await stopRunsOnResponse");
+    const smPauseCall = block.indexOf("await pauseRunsOnResponse");
+    const smEval = block.indexOf("await evaluateAndEnqueueAiFlows");
+    expect(smPersist).toBeGreaterThan(-1);
+    expect(smStopCall).toBeGreaterThan(-1);
+    expect(smPauseCall).toBeGreaterThan(smStopCall);
+    expect(smPersist).toBeLessThan(smStopCall);
+    expect(smPersist).toBeLessThan(smPauseCall);
+    expect(smEval).toBeGreaterThan(smPauseCall);
+  });
+
   it("inserts pending jobs with suppress_reply true, then un-suppresses only when no flow owns the turn", () => {
     const persistComment = webhook.indexOf(
       "Persist the inbound job BEFORE wait-resume / trigger evaluation"
@@ -71,6 +107,7 @@ describe("persist inbound before AiFlow trigger eval", () => {
     );
     expect(pendingBlock).toContain("suppress_reply: true");
     expect(webhook).toContain("if (!(suppressingRunQueued || waitOwnsCoworker))");
+    expect(webhook).toContain("unsuppress_and_slide_sms_reply");
     expect(webhook).toContain(".update({ suppress_reply: false })");
     expect(webhook).toContain('.eq("status", "pending")');
   });

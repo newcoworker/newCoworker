@@ -349,7 +349,7 @@ describe("applyMembershipPackAddonsFromInvoice", () => {
     expect(loggerErrorMock).toHaveBeenCalled();
   });
 
-  it("expires at period end when later than purchased_at+30d", async () => {
+  it("stores no expiry on a membership SMS pack", async () => {
     await applyMembershipPackAddonsFromInvoice({
       invoice: makeInvoice(),
       stripeSubscription: {
@@ -360,10 +360,10 @@ describe("applyMembershipPackAddonsFromInvoice", () => {
       eventId: "evt_1"
     });
     const call = rpcMock.mock.calls.find((c) => c[0] === "apply_sms_bonus_grant_from_checkout");
-    expect(call?.[1].p_expires_at).toBe(new Date(1_703_000_000_000).toISOString());
+    expect(call?.[1].p_expires_at).toBeNull();
   });
 
-  it("expires at purchased_at+30d when later than period end", async () => {
+  it("stores no expiry when the billing period end is soon", async () => {
     await applyMembershipPackAddonsFromInvoice({
       invoice: makeInvoice(),
       stripeSubscription: {
@@ -374,7 +374,7 @@ describe("applyMembershipPackAddonsFromInvoice", () => {
       eventId: "evt_1"
     });
     const call = rpcMock.mock.calls.find((c) => c[0] === "apply_sms_bonus_grant_from_checkout");
-    expect(call?.[1].p_expires_at).toBe(new Date(1_702_592_000_000).toISOString());
+    expect(call?.[1].p_expires_at).toBeNull();
   });
 
   it("blocks when period end is missing", async () => {

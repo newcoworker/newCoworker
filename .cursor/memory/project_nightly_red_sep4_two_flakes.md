@@ -50,3 +50,8 @@ two captured replies so the old regex cannot silently return); convert
 the reminder-covered block to one `{ retry: 1 }` test that dumps reply,
 calls (confirmed, sendAtIso), and judge verdict on failure. No prompt
 edit. See [[feedback_score_prompt_changes_against_outcomes]].
+
+As of Nov 15 2026 a night whose two passes fail different tests is a flake
+warning, not a red job ([[project_nightly_e2e_verdict]]). The Sep 4
+diagnosis (two unrelated low-rate flakes, not one drift event) is the case
+that rule is for.

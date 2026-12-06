@@ -10,6 +10,7 @@ import {
   OWNER_OPERATOR_INFLIGHT_MARKER,
   OWNER_OPERATOR_OVER_CAP_MARKER,
   OWNER_SMS_DEFERRED_ALERT_KIND,
+  OWNER_SMS_OVER_CAP_MESSAGE,
   ownerFallbackClaimsAWrite,
   abortedOwnerTurnShouldStandDown,
   ownerOperatorRetryDisposition,
@@ -114,6 +115,11 @@ describe("ownerOperatorRetryDisposition", () => {
   it("keeps a spend-cap refusal on the local model", () => {
     expect(ownerOperatorRetryDisposition(OWNER_OPERATOR_OVER_CAP_MARKER)).toBe("over_cap");
   });
+
+  it("does not re-enter the engine when the previous reply was cut off", () => {
+    expect(ownerOperatorRetryDisposition("incomplete_sms:dangling_word")).toBe("fallback");
+    expect(ownerOperatorRetryDisposition("incomplete_sms:dangling_punctuation")).toBe("fallback");
+  });
 });
 
 describe("platformOwnsOwnerTurn", () => {
@@ -196,6 +202,12 @@ describe("shouldQueueOwnerFallback", () => {
     expect(shouldQueueOwnerFallback("over_cap")).toBe(false);
     expect(shouldQueueOwnerFallback("disabled")).toBe(false);
     expect(shouldQueueOwnerFallback("not_configured")).toBe(false);
+  });
+});
+
+describe("OWNER_SMS_OVER_CAP_MESSAGE", () => {
+  it("is Brian's exact words for the flat over-budget reply", () => {
+    expect(OWNER_SMS_OVER_CAP_MESSAGE).toBe("Usage reached, please buy more in billing.");
   });
 });
 

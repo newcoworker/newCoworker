@@ -76,7 +76,7 @@ describe("api/internal/availability-confirmation route", () => {
         businessId: BIZ,
         reply: "You're booked for 5pm PST.",
         customerText: "yes",
-        customerPhone: "+17788919520",
+        customerPhone: "+17785550129",
         customerEmail: "lead@example.com"
       })
     );
@@ -86,8 +86,34 @@ describe("api/internal/availability-confirmation route", () => {
       reply: "You're booked for 5pm PST.",
       customerText: "yes",
       timezone: undefined,
-      customerPhone: "+17788919520",
+      customerPhone: "+17785550129",
       customerEmail: "lead@example.com"
+    });
+  });
+
+  it("forwards the current turn for the paste detector", async () => {
+    vi.mocked(guardOutgoingTimeConfirmation).mockResolvedValue({
+      reply: "You're booked for 5pm PST.",
+      rewritten: false,
+      reason: "verified_open"
+    });
+    const res = await POST(
+      req({
+        businessId: BIZ,
+        reply: "That time works for Dave, you are booked for 5pm PST.",
+        customerText: "Here are the staff schedules:\nMon: Ana 9am-5pm\nTell Dave that 5pm works for him",
+        currentTurnText: "Tell Dave that 5pm works for him",
+        audience: "owner"
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(guardOutgoingTimeConfirmation).toHaveBeenCalledWith({
+      businessId: BIZ,
+      reply: "That time works for Dave, you are booked for 5pm PST.",
+      customerText: "Here are the staff schedules:\nMon: Ana 9am-5pm\nTell Dave that 5pm works for him",
+      timezone: undefined,
+      currentTurnText: "Tell Dave that 5pm works for him",
+      audience: "owner"
     });
   });
 
@@ -136,5 +162,36 @@ describe("api/internal/availability-confirmation route", () => {
       customerText: "yes",
       timezone: "America/Los_Angeles"
     });
+  });
+
+  it("forwards the owner audience so owner chat never alerts, and rejects an unknown audience", async () => {
+    vi.mocked(guardOutgoingTimeConfirmation).mockResolvedValue({
+      reply: "Yes, that time works for the team.",
+      rewritten: false,
+      reason: "not_a_confirmation"
+    });
+    const res = await POST(
+      req({
+        businessId: BIZ,
+        reply: "Yes, that time works for the team.",
+        customerText: "Mon: Ana 9am-5pm",
+        audience: "owner"
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(guardOutgoingTimeConfirmation).toHaveBeenCalledWith({
+      businessId: BIZ,
+      reply: "Yes, that time works for the team.",
+      customerText: "Mon: Ana 9am-5pm",
+      timezone: undefined,
+      audience: "owner"
+    });
+    expect(guardOutgoingTimeConfirmation).not.toHaveBeenCalledWith(
+      expect.objectContaining({ audience: "boss" })
+    );
+    expect(
+      (await POST(req({ businessId: BIZ, reply: "hi", customerText: "hi", audience: "boss" })))
+        .status
+    ).toBe(400);
   });
 });

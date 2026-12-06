@@ -12,15 +12,18 @@ import {
   failHeldChatJob,
   getChatJobById,
   getInFlightChatJobForThread,
+  checkInFlightChatJobEditGate,
   IN_FLIGHT_CHAT_JOB_MAX_AGE_MS,
   serializeChatJobStatus,
-  type DashboardChatJobRow
+  type DashboardChatJobRow,
+  type DashboardChatJobStatus
 } from "@/lib/db/dashboard-chat-jobs";
 
 type Chain = {
   select: ReturnType<typeof vi.fn>;
   insert: ReturnType<typeof vi.fn>;
   eq: ReturnType<typeof vi.fn>;
+  neq: ReturnType<typeof vi.fn>;
   in: ReturnType<typeof vi.fn>;
   gte: ReturnType<typeof vi.fn>;
   order: ReturnType<typeof vi.fn>;
@@ -36,6 +39,7 @@ function chain(): Chain {
     insert: vi.fn(() => c),
     update: vi.fn(() => c),
     eq: vi.fn(() => c),
+    neq: vi.fn(() => c),
     in: vi.fn(() => c),
     gte: vi.fn(() => c),
     order: vi.fn(() => c),
@@ -80,6 +84,7 @@ const ROW_FIXTURE: DashboardChatJobRow = {
   assistant_message_id: null,
   input_messages: FAKE_INPUT,
   stateless_input_messages: FAKE_STATELESS,
+  can_manage_aiflows: null,
   rowboat_conversation_id: "rb-conv",
   rowboat_state: FAKE_STATE,
   turn_lease_token: null,
@@ -239,6 +244,65 @@ describe("insertChatJob", () => {
 
     expect(c.insert.mock.calls[0][0].turn_lease_token).toBe(token);
   });
+
+  it("stores the fail-closed manage_aiflows snapshot when the caller computed it", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({
+      data: { ...ROW_FIXTURE, can_manage_aiflows: true },
+      error: null
+    });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+
+    await insertChatJob({
+      businessId: BIZ,
+      threadId: THREAD,
+      userMessageId: USER_MSG_ID,
+      inputMessages: FAKE_INPUT,
+      statelessInputMessages: null,
+      rowboatConversationId: null,
+      rowboatState: null,
+      canManageAiflows: true
+    });
+
+    expect(c.insert.mock.calls[0][0].can_manage_aiflows).toBe(true);
+  });
+
+  it("stores a false snapshot for a staff-initiated turn, and omits the column when the caller passes nothing", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({
+      data: { ...ROW_FIXTURE, can_manage_aiflows: false },
+      error: null
+    });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+
+    await insertChatJob({
+      businessId: BIZ,
+      threadId: THREAD,
+      userMessageId: USER_MSG_ID,
+      inputMessages: FAKE_INPUT,
+      statelessInputMessages: null,
+      rowboatConversationId: null,
+      rowboatState: null,
+      canManageAiflows: false
+    });
+    expect(c.insert.mock.calls[0][0].can_manage_aiflows).toBe(false);
+
+    vi.mocked(c.single).mockClear();
+    c.single.mockResolvedValue({ data: ROW_FIXTURE, error: null });
+    await insertChatJob({
+      businessId: BIZ,
+      threadId: THREAD,
+      userMessageId: USER_MSG_ID,
+      inputMessages: FAKE_INPUT,
+      statelessInputMessages: null,
+      rowboatConversationId: null,
+      rowboatState: null
+    });
+    // Omitted, so a database without the column yet still accepts the row
+    // (same pattern as turn_lease_token); the row reads NULL and the gate
+    // treats that as not permitted.
+    expect(c.insert.mock.calls[1][0]).not.toHaveProperty("can_manage_aiflows");
+  });
 });
 
 describe("held platform jobs", () => {
@@ -390,6 +454,284 @@ describe("getInFlightChatJobForThread", () => {
   });
 });
 
+describe("checkInFlightChatJobEditGate", () => {
+  function gateDb(rows: Array<{ can_manage_aiflows: boolean | null }>) {
+    const c = chain();
+    c.limit.mockResolvedValue({ data: rows, error: null });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    return c;
+  }
+
+  it("allows with reason allowed when exactly one fresh worker-claimed job carries a true bit", async () => {
+    const c = gateDb([{ can_manage_aiflows: true }]);
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: true,
+      reason: "allowed"
+    });
+    expect(c.eq).toHaveBeenCalledWith("business_id", BIZ);
+    expect(c.eq).toHaveBeenCalledWith("status", "processing");
+    expect(c.neq).toHaveBeenCalledWith("claimed_by", "vercel-inline");
+    expect(c.limit).toHaveBeenCalledWith(2);
+    // The freshness floor is "now minus the max-age window".
+    const gteArg = c.gte.mock.calls[0];
+    expect(gteArg[0]).toBe("claimed_at");
+    const floorMs = Date.parse(gteArg[1] as string);
+    expect(Date.now() - floorMs).toBeGreaterThanOrEqual(IN_FLIGHT_CHAT_JOB_MAX_AGE_MS - 5000);
+    expect(Date.now() - floorMs).toBeLessThanOrEqual(IN_FLIGHT_CHAT_JOB_MAX_AGE_MS + 5000);
+  });
+
+  it("reports role when the bit is false (staff-initiated turn), even with the toggle on", async () => {
+    gateDb([{ can_manage_aiflows: false }]);
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "role"
+    });
+  });
+
+  it("reports null_bit when the bit is NULL (pre-migration row, or an insert that omitted it)", async () => {
+    gateDb([{ can_manage_aiflows: null }]);
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "null_bit"
+    });
+  });
+
+  it("reports no_job when no processing job exists at all (a tool call with no turn behind it)", async () => {
+    gateDb([]);
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "no_job"
+    });
+  });
+
+  it("reports multiple_jobs when two worker jobs are in flight (the caller cannot be attributed to one)", async () => {
+    gateDb([{ can_manage_aiflows: true }, { can_manage_aiflows: true }]);
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "multiple_jobs"
+    });
+  });
+
+  it("reports stale_claim when a processing job exists but no fresh claim does (the worker is gone)", async () => {
+    const c = chain();
+    c.limit
+      .mockResolvedValueOnce({ data: [], error: null })
+      .mockResolvedValueOnce({ data: [{ id: JOB_ID }], error: null });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "stale_claim"
+    });
+  });
+
+  it("reports read_error when the first lookup fails (a DB blip must not open the gate)", async () => {
+    const c = chain();
+    c.limit.mockResolvedValue({ data: null, error: { message: "boom" } });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "read_error"
+    });
+  });
+
+  it("reports read_error when the stale-claim lookup fails", async () => {
+    const c = chain();
+    c.limit
+      .mockResolvedValueOnce({ data: [], error: null })
+      .mockResolvedValueOnce({ data: null, error: { message: "boom" } });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "read_error"
+    });
+  });
+
+  it("reports no_job when the query returns no rows object (data null, no error)", async () => {
+    const c = chain();
+    c.limit.mockResolvedValue({ data: null, error: null });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "no_job"
+    });
+  });
+
+  it("reports no_job when the stale-claim lookup returns no rows object (data null, no error)", async () => {
+    const c = chain();
+    c.limit
+      .mockResolvedValueOnce({ data: [], error: null })
+      .mockResolvedValueOnce({ data: null, error: null });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "no_job"
+    });
+  });
+
+  it("reports read_error when the stale-claim lookup throws a non-Error value", async () => {
+    const c = chain();
+    c.limit
+      .mockResolvedValueOnce({ data: [], error: null })
+      .mockRejectedValueOnce("boom");
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "read_error"
+    });
+  });
+
+  it("reports read_error when the read throws a non-Error value (a DB blip must not open the gate)", async () => {
+    const c = chain();
+    c.limit.mockRejectedValue("boom");
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(checkInFlightChatJobEditGate(BIZ)).resolves.toEqual({
+      allowed: false,
+      reason: "read_error"
+    });
+  });
+
+  it("uses the explicit client when one is passed (no default service client created)", async () => {
+    const c = chain();
+    c.limit.mockResolvedValue({ data: [{ can_manage_aiflows: true }], error: null });
+    await expect(checkInFlightChatJobEditGate(BIZ, makeDb(c) as never)).resolves.toEqual({
+      allowed: true,
+      reason: "allowed"
+    });
+    expect(defaultClientSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("checkInFlightChatJobEditGate with a jobId", () => {
+  const JOB_A = "66666666-6666-4666-8666-666666666666";
+  const JOB_B = "77777777-7777-4777-8777-777777777777";
+  const WORKER = "worker-1";
+  const NOW = new Date().toISOString();
+  const STALE = "2020-01-01T00:00:00.000Z";
+
+  type ScopedRow = {
+    can_manage_aiflows: boolean | null;
+    status: DashboardChatJobStatus;
+    claimed_by: string | null;
+    claimed_at: string | null;
+  };
+
+  function scopedRow(overrides: Partial<ScopedRow> = {}): ScopedRow {
+    return {
+      can_manage_aiflows: true,
+      status: "processing",
+      claimed_by: WORKER,
+      claimed_at: NOW,
+      ...overrides
+    };
+  }
+
+  // The business-level rows the fallback lookup would see: two fresh
+  // worker jobs, so any fall-through answers multiple_jobs and any
+  // scoped verdict proves the gate resolved against the named job.
+  const TWO_BUSINESS_JOBS = [{ can_manage_aiflows: true }, { can_manage_aiflows: false }];
+
+  function scopedDb(
+    row: ScopedRow | null,
+    businessRows: Array<{ can_manage_aiflows: boolean | null }> = TWO_BUSINESS_JOBS
+  ) {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: row, error: null });
+    c.limit.mockResolvedValue({ data: businessRows, error: null });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    return c;
+  }
+
+  it("resolves an owner turn against its own job when two worker chats overlap (allowed, not multiple_jobs)", async () => {
+    const c = scopedDb(scopedRow({ can_manage_aiflows: true }));
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: true, reason: "allowed" });
+    expect(c.eq).toHaveBeenCalledWith("id", JOB_A);
+    expect(c.eq).toHaveBeenCalledWith("business_id", BIZ);
+    // The business-level lookup never ran: no multiple_jobs ambiguity.
+    expect(c.limit).not.toHaveBeenCalled();
+  });
+
+  it("resolves a staff turn against its own job when two worker chats overlap (role, not multiple_jobs)", async () => {
+    const c = scopedDb(scopedRow({ can_manage_aiflows: false }));
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_B })
+    ).resolves.toEqual({ allowed: false, reason: "role" });
+    expect(c.eq).toHaveBeenCalledWith("id", JOB_B);
+    expect(c.limit).not.toHaveBeenCalled();
+  });
+
+  it("reports null_bit when the named job carries a NULL bit, even with another fresh job in flight", async () => {
+    const c = scopedDb(scopedRow({ can_manage_aiflows: null }));
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: false, reason: "null_bit" });
+    expect(c.limit).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the business-level lookup when the job id names no row (behaves exactly as today)", async () => {
+    const c = scopedDb(null, [{ can_manage_aiflows: true }]);
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: true, reason: "allowed" });
+    expect(c.limit).toHaveBeenCalledWith(2);
+  });
+
+  it("falls back when the named job is not processing (a done job is not the in-flight turn)", async () => {
+    const c = scopedDb(scopedRow({ status: "done" }), [{ can_manage_aiflows: true }]);
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: true, reason: "allowed" });
+    expect(c.limit).toHaveBeenCalledWith(2);
+  });
+
+  it("falls back when the named job is held by the platform inline path (it never produces a webhook call)", async () => {
+    const c = scopedDb(scopedRow({ claimed_by: "vercel-inline" }), [
+      { can_manage_aiflows: true }
+    ]);
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: true, reason: "allowed" });
+    expect(c.limit).toHaveBeenCalledWith(2);
+  });
+
+  it("falls back when the named job's claim is stale (its worker is gone)", async () => {
+    const c = scopedDb(scopedRow({ claimed_at: STALE }), [{ can_manage_aiflows: true }]);
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: true, reason: "allowed" });
+    expect(c.limit).toHaveBeenCalledWith(2);
+  });
+
+  it("reports read_error when the scoped lookup fails, without falling back to the ambiguous business lookup", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: null, error: { message: "boom" } });
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: false, reason: "read_error" });
+    expect(c.limit).not.toHaveBeenCalled();
+  });
+
+  it("reports read_error when the scoped lookup throws", async () => {
+    const c = chain();
+    c.maybeSingle.mockRejectedValue("boom");
+    defaultClientSpy.mockReturnValue(makeDb(c));
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, undefined, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: false, reason: "read_error" });
+  });
+
+  it("uses the explicit client when one is passed (no default service client created)", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: scopedRow(), error: null });
+    await expect(
+      checkInFlightChatJobEditGate(BIZ, makeDb(c) as never, { jobId: JOB_A })
+    ).resolves.toEqual({ allowed: true, reason: "allowed" });
+    expect(defaultClientSpy).not.toHaveBeenCalled();
+  });
+});
+
 describe("serializeChatJobStatus", () => {
   it("drops worker-internal fields the browser MUST NOT see", async () => {
     const out = serializeChatJobStatus(ROW_FIXTURE);
@@ -405,6 +747,7 @@ describe("serializeChatJobStatus", () => {
     expect(out).not.toHaveProperty("rowboat_conversation_id");
     expect(out).not.toHaveProperty("rowboat_state");
     expect(out).not.toHaveProperty("turn_lease_token");
+    expect(out).not.toHaveProperty("can_manage_aiflows");
     expect(out).not.toHaveProperty("business_id");
   });
 

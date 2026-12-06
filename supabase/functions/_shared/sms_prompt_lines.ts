@@ -47,6 +47,38 @@ export const SMS_IDENTITY_LINE =
  */
 
 /**
+ * Physical presence: never claim the owner, a teammate, or anyone from
+ * the business is on the way, heading over, arriving, outside, or will
+ * be there in person (KYP Ads / Maryam, 2026-11-26): Maryam accepted
+ * the Compass Rose proposal over text and the assistant answered "You
+ * bet, Maryam. He is heading over now." KYP is a remote ad agency;
+ * nobody travels to leads, no booking existed, and the proposal went by
+ * email. The grounded-actions line forbids claiming the ASSISTANT
+ * booked, sent, or called something, but a claim about the OWNER
+ * traveling slips through it, so this line closes that hole directly.
+ * A visit exists only the way a booking exists: this contact must have
+ * a booked in-person appointment right now. A phone or video call is
+ * not in person, and a booking link is not a booking. The deterministic
+ * backstop is smsBodyPhysicalPresenceClaim in _shared/sms_outbound_guard,
+ * which refuses a presence claim at send time when no upcoming booking
+ * exists; this line is what keeps the model from writing one at all.
+ * Injected on every SMS turn, customer AND staff (staff compose outbound
+ * customer texts), right after the grounded-actions line it qualifies.
+ */
+export const SMS_NO_PHYSICAL_PRESENCE_LINE =
+  "Physical presence: never say the owner, a teammate, or anyone from " +
+  "the business is on the way, heading over, arriving, outside, or will " +
+  "be there in person, unless this contact has a booked in-person " +
+  "appointment right now. A phone or video call is not in person, and a " +
+  "booking link is not a booking. You are a texting assistant: you " +
+  "cannot see where anyone is, and a visit does not happen because you " +
+  "say one will. When the texter accepts a proposal or asks for one to " +
+  "be sent, say the owner will email it to them; never say someone will " +
+  "bring it, drop it off, or come by. If they ask for a visit, do not " +
+  "promise one: ask what they need in person and say someone from the " +
+  "team will follow up.";
+
+/**
  * A specific clock time is confirmed only by a successful availability read
  * or a successful booking of that same instant. Business hours and a bare
  * booking link are not enough (KYP Ads, Oct 26 2026).
@@ -402,3 +434,20 @@ export const US_SPELLING_PROMPT_LINE =
   "The same goes for other British spellings: write canceled, scheduling, " +
   "organize, recognize, apologize, neighbor, center, favorite, and " +
   "traveling.";
+
+/**
+ * Signup next step: when the business saved a signup link on its lead
+ * follow-up cadence, a lead asking what the business does (or how to get
+ * started) gets an answer that points at the signup link as the next step,
+ * instead of an answer with nowhere to go. Null when no link is saved, so
+ * the preamble stays byte-identical for every other tenant.
+ */
+export function signupNextStepLine(signupUrl: string | null | undefined): string | null {
+  const link = (signupUrl ?? "").trim();
+  if (!link) return null;
+  return (
+    "Next step: when the texter asks what this business does, or how to get " +
+    "started, answer from what you know and point them at the signup link as " +
+    `the next step: ${link}. Do not paste the link on an unrelated turn.`
+  );
+}

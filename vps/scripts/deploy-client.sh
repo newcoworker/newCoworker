@@ -66,6 +66,16 @@
 #                               deploy keeps whatever is in the box's existing
 #                               /opt/voice-bridge/.env; blank means the
 #                               bridge's in-code default (14 minutes).
+#   VOICE_BRIDGE_SMS_RELOAD_SECRET, optional bearer the bridge sends to
+#                               POST /api/internal/usage-pack-auto-reload-now
+#                               and to no other route. Not INTERNAL_CRON_SECRET.
+#                               The app env of the same name must be the same
+#                               string. When unset or blank the deploy keeps
+#                               whatever is already in /opt/voice-bridge/.env.
+#                               A non-blank value overwrites it (rotation).
+#                               Blank on a brand-new box skips the one
+#                               auto-reload retry; the monthly cap refusal
+#                               still stands.
 #   VOICE_BRIDGE_SRC, optional; path on VPS to copy bridge source from
 #                               (default: /opt/newcoworker-repo/vps/voice-bridge).
 #                               Operator is responsible for syncing the repo to
@@ -709,8 +719,8 @@ ROWBOAT_INSTRUCTIONS=${ROWBOAT_INSTRUCTIONS:-"You are a professional AI coworker
 # line, kept byte-equal with KNOWLEDGE_WINS_LINE. A full client redeploy
 # should be followed by a vault sync when memory was edited, so the filtered
 # bullets land in the instructions.
-KNOWLEDGE_WINS_LINE="When the knowledge document (identity) and memory disagree, the knowledge document wins, especially on pricing and policy. Do not quote a price, a minimum, or a banned phrase from memory that the knowledge document contradicts."
-if [[ -n "${IDENTITY_MD}" && -n "${MEMORY_MD}" ]]; then
+KNOWLEDGE_WINS_LINE="When the knowledge document (identity) or a specific instruction says how to handle a situation, the knowledge document wins over a generic or conflicting escalation line in memory. Do not escalate a situation the knowledge document tells you to handle yourself, including a reschedule or a cancellation when it says those are handled directly. Still escalate disputes, pricing questions, and an upset or confused client when the knowledge document or a specific instruction says to. Do not quote a price, a minimum, or a banned phrase from memory that the knowledge document contradicts."
+if [[ -n "${IDENTITY_MD}${SOUL_MD}" && -n "${MEMORY_MD}" ]]; then
   ROWBOAT_INSTRUCTIONS="${ROWBOAT_INSTRUCTIONS}"$'\n\n'"${KNOWLEDGE_WINS_LINE}"
 fi
 
@@ -872,6 +882,8 @@ WORKFLOW_JSON=$(jq -nc \
         "dashboard_document_request_signature",
         "dashboard_list_aiflows",
         "dashboard_run_aiflow",
+        "dashboard_edit_aiflow",
+        "dashboard_undo_aiflow_edit",
         "dashboard_custom_table_list",
         "dashboard_custom_table_find_rows",
         "dashboard_custom_table_history",
@@ -888,13 +900,15 @@ WORKFLOW_JSON=$(jq -nc \
     {
       name: "OwnerCoworkerLocal",
       type: "conversation",
-      # Spend-cap fallback twin of OwnerCoworker. Identical tool surface and
-      # instructions, but pinned to the LOCAL Ollama model ($0 marginal cost).
-      # The owner-chat enqueue route flips a job to startAgent=OwnerCoworkerLocal
-      # once a business crosses its per-period owner-chat spend cap; the worker
-      # honors the per-job startAgent. Slower (CPU prefill) but free, so a
-      # runaway loop degrades to local instead of billing unbounded Gemini.
-      description: "Owner dashboard chat spend-cap fallback: identical to OwnerCoworker but on the local model.",
+      # Spend-cap fallback twin of OwnerCoworker. Same tool surface MINUS
+      # owner_append_business_memory (local over-cap turns must never write
+      # memory), same instructions, but pinned to the LOCAL Ollama model
+      # ($0 marginal cost). The chat-worker routes over-cap simple turns
+      # to startAgent=OwnerCoworkerLocal when a tenant sets over_cap_behavior
+      # to local; pause tenants never reach this agent. Slower (CPU
+      # prefill) but free, so a runaway loop degrades to local instead of
+      # billing unbounded Gemini.
+      description: "Owner dashboard chat spend-cap fallback: OwnerCoworker minus owner_append_business_memory, on the local model.",
       disabled: $localAgentsDisabled,
       instructions: $instructions,
       outputVisibility: "user_facing",
@@ -906,7 +920,6 @@ WORKFLOW_JSON=$(jq -nc \
         "dashboard_customer_lookup_by_phone",
         "dashboard_customer_set_display_name",
         "dashboard_customer_append_pinned_note",
-        "owner_append_business_memory",
         "send_sms",
         "send_whatsapp",
         "dashboard_schedule_text",
@@ -925,6 +938,8 @@ WORKFLOW_JSON=$(jq -nc \
         "dashboard_document_request_signature",
         "dashboard_list_aiflows",
         "dashboard_run_aiflow",
+        "dashboard_edit_aiflow",
+        "dashboard_undo_aiflow_edit",
         "dashboard_custom_table_list",
         "dashboard_custom_table_find_rows",
         "dashboard_custom_table_history",
@@ -1804,7 +1819,10 @@ WORKFLOW_JSON=$(jq -nc \
     # Run-automations tools (dashboard surface only, customers must never
     # enumerate or start the owner automations). Same dispatcher cores as the
     # inline dashboard path; both names share the single run_aiflow Settings
-    # toggle.
+    # toggle. The edit pair below is the same pattern on the edit_aiflow
+    # toggle: the worker fallback stages and applies edits through the same
+    # edit-flow-tool.ts core, so it can no longer tell the owner it cannot
+    # edit flows.
     {
       name: "dashboard_list_aiflows",
       description: "List this business AiFlow automations (id, name, enabled, what starts them). Use it to check whether an automation already exists for what the owner is asking, when one matches, OFFER it as an option alongside doing the action directly, and let the owner choose.",
@@ -1829,6 +1847,48 @@ WORKFLOW_JSON=$(jq -nc \
           input: {
             type: "string",
             description: "Context text passed to the flow as its manual-run input, at most 4000 characters."
+          }
+        },
+        required: ["flow"]
+      }
+    },
+    {
+      name: "dashboard_edit_aiflow",
+      description: "Change one EXISTING AiFlow automation for this business: wording, timing, recipients, or larger restructuring, keeping its id, run history and enabled state. THIS TAKES TWO CALLS. Call it FIRST without confirmationToken: nothing is changed, and you get back a plain-English summary of exactly what the edit would do plus a confirmationToken. Read that summary back to the owner in your own words and wait for a clear yes. ONLY then call it again with the same flow and instructions plus that confirmationToken, which applies it. If the owner says no or anything ambiguous, do not call it again. flow is the flow id or its exact-enough name; instructions is the complete, specific change including any exact wording the owner gave. The platform validates the edit and refuses anything unsafe; when it refuses, the flow is unchanged, so relay the reason honestly and never claim a change was applied.",
+      isWebhook: $toolsAreReal,
+      parameters: {
+        type: "object",
+        properties: {
+          flow: {
+            type: "string",
+            description: "Flow id (uuid) or name (case-insensitive match)."
+          },
+          instructions: {
+            type: "string",
+            description: "The complete requested change, plain English (what to change and the exact new wording/values)."
+          },
+          newName: {
+            type: "string",
+            description: "A new name for the automation, ONLY when the owner asked to rename it."
+          },
+          confirmationToken: {
+            type: "string",
+            description: "ONLY on the second call, after the owner said yes: the token the first call returned. Never invent one."
+          }
+        },
+        required: ["flow", "instructions"]
+      }
+    },
+    {
+      name: "dashboard_undo_aiflow_edit",
+      description: "Undo the LAST change made to an existing AiFlow automation, putting the exact previous version back. Use this when the owner says a recent edit was wrong, not what they asked for, or should be reverted (put that back, undo what you just changed, that broke it). Do NOT try to reverse an edit by calling dashboard_edit_aiflow with the opposite instruction: that generates a THIRD version rather than restoring the original. Takes effect immediately, and is itself reversible (the undo is recorded too). flow is the flow id or its exact-enough name. Restores the definition and the name; it deliberately does NOT switch the automation on or off.",
+      isWebhook: $toolsAreReal,
+      parameters: {
+        type: "object",
+        properties: {
+          flow: {
+            type: "string",
+            description: "Flow id (uuid) or name (case-insensitive match)."
           }
         },
         required: ["flow"]
@@ -2434,6 +2494,21 @@ if [[ -f "${VOICE_BRIDGE_DEST}/docker-compose.yml" ]]; then
     fi
     effective_gemini_live_session_max_ms="${GEMINI_LIVE_SESSION_MAX_MS:-${prev_gemini_live_session_max_ms:-}}"
 
+    # Bridge-only SMS auto-reload bearer. Same preserve ladder as the session
+    # cap: a blank deploy env (watchdog resume, or a runner that has not been
+    # given the secret yet) must not wipe a value already on the box. A
+    # non-blank value is the rotation.
+    prev_sms_reload_secret=""
+    if [[ -f "${VOICE_BRIDGE_DEST}/.env" ]]; then
+      prev_sms_reload_secret=$(
+        grep -E '^VOICE_BRIDGE_SMS_RELOAD_SECRET=' "${VOICE_BRIDGE_DEST}/.env" 2>/dev/null \
+          | tail -n 1 \
+          | cut -d= -f2- \
+          | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+      ) || true
+    fi
+    effective_sms_reload_secret="${VOICE_BRIDGE_SMS_RELOAD_SECRET:-${prev_sms_reload_secret:-}}"
+
     cat > .env <<VBENV_EOF
 STREAM_URL_SIGNING_SECRET=${STREAM_URL_SIGNING_SECRET:-}
 SUPABASE_URL=${SUPABASE_URL:-}
@@ -2482,6 +2557,10 @@ ROWBOAT_GATEWAY_TOKEN=${ROWBOAT_GATEWAY_TOKEN:-}
 # from the gateway token does not leave the bridge presenting a stale bearer
 # and silently degrading every caller's history to empty.
 DATA_API_TOKENS=${DATA_API_TOKENS:-}
+# Bearer for POST /api/internal/usage-pack-auto-reload-now only. Not the
+# cron secret. Blank skips the one auto-reload retry. Preserved across
+# deploys that do not pass a new value (see the ladder above).
+VOICE_BRIDGE_SMS_RELOAD_SECRET=${effective_sms_reload_secret}
 VBENV_EOF
     chmod 600 .env
 

@@ -5,6 +5,8 @@ import {
   dayWindowMinutes
 } from "@/lib/business-profile/hours-window";
 import { localClock } from "../../../supabase/functions/_shared/ai_flows/engine";
+import { isValidIanaTimezone as isValidTimeZone } from "../../../supabase/functions/_shared/timezone";
+import { enforceBookingSlot, type BookingSlotGuardInput } from "@/lib/calendar-tools/booking-slot-guard";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import {
   workspaceProxyForBusiness,
@@ -177,16 +179,6 @@ export type BookAppointmentArgs = {
 };
 
 type Slot = { startIso: string; endIso: string };
-
-/** True when Intl accepts the string as an IANA timezone. */
-function isValidTimeZone(tz: string): boolean {
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: tz });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /**
  * Timezone the event/slot payloads should use: the model's explicit choice
@@ -1025,6 +1017,11 @@ export type BookAppointmentOptions = {
    * unaffected.
    */
   trustProvidedName?: boolean;
+  /**
+   * Offered slots and what the customer said. Every customer channel passes
+   * this. A mismatch is log-only unless this tenant is enrolled to enforce.
+   */
+  slotGuard?: Omit<BookingSlotGuardInput, "startIso" | "endIso">;
 };
 
 export async function bookCalendarAppointment(
@@ -1033,6 +1030,20 @@ export async function bookCalendarAppointment(
   fallbackPhone?: string | null,
   opts: BookAppointmentOptions = {}
 ): Promise<CalendarToolResult> {
+  let startIso = rawArgs.startIso;
+  let endIso = rawArgs.endIso;
+  if (opts.slotGuard) {
+    const gated = await enforceBookingSlot(businessId, {
+      ...opts.slotGuard,
+      startIso,
+      endIso
+    });
+    if (!gated.book) return gated.result;
+    startIso = gated.startIso;
+    endIso = gated.endIso;
+  }
+  rawArgs = { ...rawArgs, startIso, endIso };
+
   if (new Date(rawArgs.endIso).getTime() <= new Date(rawArgs.startIso).getTime()) {
     return { ok: false, detail: "invalid_window" };
   }

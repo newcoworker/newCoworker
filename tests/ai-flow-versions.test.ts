@@ -125,6 +125,40 @@ describe("restoreFlowVersion", () => {
     );
   });
 
+  it("a Rowboat undo passes the fail-closed actor check", async () => {
+    // updateAiFlow refuses a stamped source with a null actor. The Rowboat
+    // webhook carries no caller identity, so its undos stamp the
+    // dashboard_chat system label instead of null.
+    const failClosedPersist = vi.fn(async (input: Record<string, unknown>) => {
+      if (
+        input.editSource !== undefined &&
+        String(input.editSource).trim().length > 0 &&
+        (input.editActor === undefined ||
+          input.editActor === null ||
+          String(input.editActor).trim().length === 0)
+      ) {
+        throw new Error(
+          `updateAiFlow: editSource "${input.editSource}" requires an editActor`
+        );
+      }
+      return { id: "flow-1", name: "Lead follow-up" };
+    });
+    const result = await restoreFlowVersion("biz-1", "flow-1", {
+      fetchVersions: async () => [makeVersion()],
+       
+      persistUpdate: failClosedPersist as any,
+      editSource: "ai_edit_dashboard",
+      editActor: "dashboard_chat"
+    });
+    expect(result).toMatchObject({ ok: true, versionId: 7 });
+    expect(failClosedPersist).toHaveBeenCalledWith(
+      expect.objectContaining({
+        editSource: "ai_edit_dashboard",
+        editActor: "dashboard_chat"
+      })
+    );
+  });
+
   it("never restores `enabled`: an undo must not switch an automation back on", async () => {
     const persistUpdate = vi.fn(async (_input: Record<string, unknown>) => ({
       id: "flow-1",

@@ -5,12 +5,13 @@ import {
   encodeHandoffClientState,
   parseHandoffClientState,
   planHandoffAdvance,
+  shouldSendPerStepMiss,
   type HandoffStep
 } from "../supabase/functions/_shared/voice_handoff";
 
 const STEPS: HandoffStep[] = [
   { to_e164: "+16025245719", ring_secs: 20 },
-  { to_e164: "+16026951142", ring_secs: 20 }
+  { to_e164: "+16025550122", ring_secs: 20 }
 ];
 
 describe("voice_handoff client_state", () => {
@@ -43,7 +44,7 @@ describe("planHandoffAdvance", () => {
   it("rings the next human step when one remains", () => {
     expect(
       planHandoffAdvance({ steps: STEPS, failedStep: 0, hasAiTakeover: true })
-    ).toEqual({ kind: "transfer", step: 1, toE164: "+16026951142", ringSecs: 20 });
+    ).toEqual({ kind: "transfer", step: 1, toE164: "+16025550122", ringSecs: 20 });
   });
 
   it("hands to AI takeover after the last human step when configured", () => {
@@ -79,18 +80,18 @@ describe("buildHandoffContext", () => {
       steps: [
         { to_e164: "+16025245719", ring_secs: 20 }, // kept as-is
         null, // null element -> {} -> dropped
-        { to_e164: "+16026951142" }, // ring_secs defaulted to 20
+        { to_e164: "+16025550122" }, // ring_secs defaulted to 20
         { ring_secs: 30 } // no to_e164 -> dropped
       ],
-      aiTakeover: { notify_e164: "+16026951142", persona: "Hi", capture_fields: ["name", 5] }
+      aiTakeover: { notify_e164: "+16025550122", persona: "Hi", capture_fields: ["name", 5] }
     });
     expect(ctx.to_e164).toBe("+14805551212");
     expect(ctx.steps).toEqual([
       { to_e164: "+16025245719", ring_secs: 20 },
-      { to_e164: "+16026951142", ring_secs: 20 }
+      { to_e164: "+16025550122", ring_secs: 20 }
     ]);
     expect(ctx.ai_takeover).toEqual({
-      notify_e164: "+16026951142",
+      notify_e164: "+16025550122",
       persona: "Hi",
       capture_fields: ["name"] // non-string entries filtered out
     });
@@ -149,14 +150,48 @@ describe("buildHandoffContext", () => {
       toE164: "+1a",
       steps: [
         { to_e164: "+16025245719", ring_secs: "45" },
-        { to_e164: "+16026951142", ring_secs: 30 }
+        { to_e164: "+16025550122", ring_secs: 30 }
       ],
       aiTakeover: null
     });
     expect(ctx.steps).toEqual([
       { to_e164: "+16025245719", ring_secs: 45 },
-      { to_e164: "+16026951142", ring_secs: 30 }
+      { to_e164: "+16025550122", ring_secs: 30 }
     ]);
+  });
+
+  it("carries a transfer ladder's whisper and missed-callback flag onto the context", () => {
+    // A voice_transfer flow compiles to this same chain; the whisper is spoken
+    // after answering and the flag arms the terminal missed-callback path.
+    const ctx = buildHandoffContext({
+      toE164: "+1a",
+      steps: [{ to_e164: "+16025245719", ring_secs: 20 }],
+      aiTakeover: null,
+      transferWhisper: "Connecting you now.",
+      missedCallback: true
+    });
+    expect(ctx.transfer_whisper).toBe("Connecting you now.");
+    expect(ctx.missed_callback).toBe(true);
+  });
+
+  it("omits transfer_whisper and missed_callback when the ladder is not a transfer", () => {
+    // Legacy chains and ring_handoff flows never pass them, so their persisted
+    // context stays byte-identical to the pre-transfer shape.
+    for (const extra of [
+      {},
+      { transferWhisper: "" },
+      { transferWhisper: "   " },
+      { missedCallback: false }
+    ]) {
+      const ctx = buildHandoffContext({
+        toE164: "+1a",
+        steps: [{ to_e164: "+16025245719", ring_secs: 20 }],
+        aiTakeover: null,
+        ...extra
+      });
+      expect(Object.keys(ctx)).not.toContain("transfer_whisper");
+      expect(Object.keys(ctx)).not.toContain("missed_callback");
+    }
   });
 });
 
@@ -178,5 +213,18 @@ describe("coerceRingSecs", () => {
     expect(coerceRingSecs(null)).toBe(20);
     expect(coerceRingSecs(undefined)).toBe(20);
     expect(coerceRingSecs({})).toBe(20);
+  });
+});
+
+describe("shouldSendPerStepMiss", () => {
+  it("skips the per-step failed notice on a missed-callback ladder", () => {
+    // The terminal broadcast texts every target once; a per-step notice on
+    // top of it would double-text the ladder for one missed call.
+    expect(shouldSendPerStepMiss({ missed_callback: true })).toBe(false);
+  });
+
+  it("keeps the per-step failed notice on every other chain", () => {
+    expect(shouldSendPerStepMiss({ missed_callback: false })).toBe(true);
+    expect(shouldSendPerStepMiss({})).toBe(true);
   });
 });

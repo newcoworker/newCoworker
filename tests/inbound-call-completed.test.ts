@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/customer-memory/capture-contact", () => ({
-  ensureCapturedContact: vi.fn(async () => ({ created: false }))
+  ensureCapturedContact: vi.fn(async () => ({ created: false, emailInvalid: false }))
 }));
 
 vi.mock("@/lib/notifications/dispatch", () => ({
@@ -46,7 +46,8 @@ function makeDb(results: Result[]) {
       "order",
       "limit",
       "in",
-      "filter"
+      "filter",
+      "ilike"
     ]) {
       builder[m] = () => builder;
     }
@@ -71,6 +72,7 @@ function makeDb(results: Result[]) {
       return builder;
     };
     builder.maybeSingle = async () => next();
+    builder.single = async () => next();
     builder.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
       Promise.resolve(next()).then(resolve, reject);
     return builder;
@@ -181,7 +183,7 @@ function prior(flowId: string, daysAgo: number, trigger: Record<string, unknown>
 beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(console, "error").mockImplementation(() => {});
-  vi.mocked(ensureCapturedContact).mockResolvedValue({ created: false });
+  vi.mocked(ensureCapturedContact).mockResolvedValue({ created: false, emailInvalid: false });
   vi.mocked(dispatchUrgentNotification).mockResolvedValue({ ok: true } as never);
 });
 
@@ -219,6 +221,154 @@ describe("handleInboundCallCompleted", () => {
     expect(script.gte).toEqual([`created_at=${new Date(NOW - 60 * 86400000).toISOString()}`]);
     expect(script.calls[0]).toBe("voice_call_transcripts");
     expect(script.calls[1]).toBe("voice_call_transcript_turns");
+  });
+
+  it("loads the AI turns alongside the caller turns without extra queries", async () => {
+    const script = makeDb([
+      transcript(),
+      {
+        data: [
+          { content: "hello", role: "caller" },
+          { content: "Sure, I can help with that.", role: "assistant" }
+        ],
+        error: null
+      },
+      ...exclusions({ contact: contact({ display_name: "Ada", email: "ada@example.com" }) }),
+      contact({ display_name: "Ada", email: "ada@example.com", tags: [] }),
+      ok,
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result).toEqual({ action: "enrolled", reason: "enrolled", enqueued: 1 });
+    // The AI turn carries no callback agreement, so the agreed-callback
+    // hook costs no query: the combined turns read is still the only
+    // transcript-turns query and the script count is unchanged.
+    expect(script.calls[1]).toBe("voice_call_transcript_turns");
+    expect(script.taken()).toBe(17);
+  });
+
+  it("does not turn a showing agreement into a callback to-do", async () => {
+    // An earlier caller turn mentioned a call, but the turn right
+    // before the AI reply is about the showing: the bare "works" line
+    // is a showing agreement, not a callback, so the hook costs no
+    // query and creates no to-do.
+    const script = makeDb([
+      transcript(),
+      {
+        data: [
+          { content: "thanks for the call earlier", role: "caller", turn_index: 0 },
+          { content: "can we do the showing?", role: "caller", turn_index: 1 },
+          {
+            content: "Tomorrow morning works for the showing.",
+            role: "assistant",
+            turn_index: 2
+          }
+        ],
+        error: null
+      },
+      ...exclusions({ contact: contact({ display_name: "Ada", email: "ada@example.com" }) }),
+      contact({ display_name: "Ada", email: "ada@example.com", tags: [] }),
+      ok,
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result).toEqual({ action: "enrolled", reason: "enrolled", enqueued: 1 });
+    expect(vi.mocked(dispatchUrgentNotification)).not.toHaveBeenCalled();
+    expect(script.taken()).toBe(17);
+  });
+
+  it("gates a bare 'works' line on nothing when the AI spoke first", async () => {
+    // The first AI turn has no preceding caller turn, so its lead text
+    // is empty and the bare "works" line is not a callback, even though
+    // a later caller turn mentions a call.
+    const script = makeDb([
+      transcript(),
+      {
+        data: [
+          { content: "Tomorrow morning works.", role: "assistant", turn_index: 0 },
+          { content: "yes call me", role: "caller", turn_index: 1 },
+          { content: "I will call you then.", role: "assistant", turn_index: 2 }
+        ],
+        error: null
+      },
+      ...exclusions({ contact: contact({ display_name: "Ada", email: "ada@example.com" }) }),
+      contact({ display_name: "Ada", email: "ada@example.com", tags: [] }),
+      ok,
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result).toEqual({ action: "enrolled", reason: "enrolled", enqueued: 1 });
+    expect(vi.mocked(dispatchUrgentNotification)).not.toHaveBeenCalled();
+    expect(script.taken()).toBe(17);
+  });
+
+  it("creates a callback to-do when the preceding turn asked for a call", async () => {
+    const script = makeDb([
+      transcript(),
+      {
+        data: [
+          { content: "yes call me", role: "caller", turn_index: 0 },
+          { content: "Tomorrow morning works", role: "assistant", turn_index: 1 }
+        ],
+        error: null
+      },
+      ...exclusions({ contact: contact({ display_name: "Ada", email: "ada@example.com" }) }),
+      contact({ display_name: "Ada", email: "ada@example.com", tags: [] }),
+      ok,
+      { data: { timezone: "America/Phoenix" }, error: null },
+      { data: { owner_employee_id: null, timezone: null }, error: null },
+      { data: [], error: null },
+      { data: { id: "c1" }, error: null },
+      {
+        data: {
+          id: "todo-1",
+          business_id: BIZ,
+          contact_id: "c1",
+          deal_id: null,
+          title: "Call Ada back",
+          details: "[agreed-callback] Tomorrow morning works. (via call)",
+          assignee_employee_id: null,
+          due_at: "2026-10-26T16:00:00.000Z",
+          completed_at: null,
+          completed_by: null,
+          created_at: "2026-10-26T00:00:00.000Z",
+          updated_at: "2026-10-26T00:00:00.000Z"
+        },
+        error: null
+      },
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result).toEqual({ action: "enrolled", reason: "enrolled", enqueued: 1 });
+    expect(vi.mocked(dispatchUrgentNotification)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(dispatchUrgentNotification).mock.calls[0][0].kind).toBe(
+      "agreed_callback"
+    );
+    expect(script.taken()).toBe(22);
   });
 
   it("reads the transcript from central when the caller number is already on file", async () => {

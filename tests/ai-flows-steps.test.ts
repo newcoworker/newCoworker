@@ -5,9 +5,13 @@ import {
   computeMath,
   emailExtractTransportOutcome,
   planStep,
+  resolveOfferWindow,
+  resolveRecipientZone,
+  resolveStaffZone,
   type StepScope
 } from "../supabase/functions/_shared/ai_flows/steps";
 import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
+import { smsQuietDecision } from "../supabase/functions/_shared/ai_flows/quiet_hours";
 
 describe("planStep: send_whatsapp", () => {
   const base = { id: "w", type: "send_whatsapp", body: "Hi {{vars.name}}" };
@@ -257,10 +261,10 @@ describe("planStep: doc_extract", () => {
     } as FlowStep;
     const plan = planStep(step, {
       ...scopeWithDoc,
-      vars: { lead_phone: " +16025551234 " }
+      vars: { lead_phone: " +16025550121 " }
     });
     expect(plan.ok && plan.action.kind === "doc_extract" ? plan.action : null).toMatchObject({
-      fileContactPhone: "+16025551234",
+      fileContactPhone: "+16025550121",
       fileRecordFields: true,
       fileRenewalField: "renewal_date"
     });
@@ -613,12 +617,12 @@ describe("planStep: wait_for_reply", () => {
   it("defaults the timeout to 24h and caps it at 30 days", () => {
     const noTimeout = planStep(
       { id: "w2", type: "wait_for_reply", phoneVar: "p" } as FlowStep,
-      { vars: { p: "+16025551234" } }
+      { vars: { p: "+16025550121" } }
     );
     expect(noTimeout.ok && noTimeout.action.kind === "wait_for_reply" && noTimeout.action.timeoutMinutes).toBe(1440);
     const capped = planStep(
       { id: "w3", type: "wait_for_reply", phoneVar: "p", timeoutMinutes: 999999 } as FlowStep,
-      { vars: { p: "+16025551234" } }
+      { vars: { p: "+16025550121" } }
     );
     expect(capped.ok && capped.action.kind === "wait_for_reply" && capped.action.timeoutMinutes).toBe(43200);
   });
@@ -632,7 +636,7 @@ describe("planStep: wait_for_reply", () => {
           timeoutMinutes: 60,
           timeoutMinutesTemplate: "{{vars.report_wait_minutes}}"
         } as FlowStep,
-        { vars: { p: "+16025551234", ...vars } }
+        { vars: { p: "+16025550121", ...vars } }
       );
       return plan.ok && plan.action.kind === "wait_for_reply" && plan.action.timeoutMinutes;
     };
@@ -750,13 +754,13 @@ describe("planStep: update_contact", () => {
     // closed to a lead who only ever gave us an address.
     const withEmail = { ...step, emailVar: "lead_email" } as FlowStep;
     const plan = planStep(withEmail, {
-      vars: { lead_phone: "none", lead_email: " VALM0417@Gmail.com " }
+      vars: { lead_phone: "none", lead_email: " redacted20@example.com " }
     });
     expect(plan).toEqual({
       ok: true,
       action: {
         kind: "update_contact",
-        e164: "email:valm0417@gmail.com",
+        e164: "email:redacted20@example.com",
         addTags: ["Contacted"],
         removeTags: ["New Lead"]
       }
@@ -766,7 +770,7 @@ describe("planStep: update_contact", () => {
   it("prefers the phone whenever there is one, even with an email var set", () => {
     const withEmail = { ...step, emailVar: "lead_email" } as FlowStep;
     const plan = planStep(withEmail, {
-      vars: { lead_phone: "+16474494244", lead_email: "val@example.com" }
+      vars: { lead_phone: "+16474494244", lead_email: "redacted19@example.com" }
     });
     expect(plan.ok && plan.action.kind === "update_contact" && plan.action.e164).toBe(
       "+16474494244"
@@ -790,13 +794,13 @@ describe("planStep: update_contact", () => {
         addTags: ["Needs Follow Up"],
         noteTemplate: "auto_first_contact: already called {{vars.lead_name}}"
       } as FlowStep,
-      { vars: { p: "+16025551234", lead_name: "Jessica" } }
+      { vars: { p: "+16025550121", lead_name: "Jessica" } }
     );
     expect(withNote).toEqual({
       ok: true,
       action: {
         kind: "update_contact",
-        e164: "+16025551234",
+        e164: "+16025550121",
         addTags: ["Needs Follow Up"],
         removeTags: [],
         note: "auto_first_contact: already called Jessica"
@@ -812,30 +816,30 @@ describe("planStep: update_contact", () => {
         addTags: ["VIP"],
         noteTemplate: "{{vars.missing_var}}"
       } as FlowStep,
-      { vars: { p: "+16025551234" } }
+      { vars: { p: "+16025550121" } }
     );
     expect(blankNote).toEqual({
       ok: true,
-      action: { kind: "update_contact", e164: "+16025551234", addTags: ["VIP"], removeTags: [] }
+      action: { kind: "update_contact", e164: "+16025550121", addTags: ["VIP"], removeTags: [] }
     });
   });
 
   it("defaults absent tag lists to empty arrays", () => {
     const addOnly = planStep(
       { id: "u2", type: "update_contact", phoneVar: "p", addTags: ["VIP"] } as FlowStep,
-      { vars: { p: "+16025551234" } }
+      { vars: { p: "+16025550121" } }
     );
     expect(addOnly).toEqual({
       ok: true,
-      action: { kind: "update_contact", e164: "+16025551234", addTags: ["VIP"], removeTags: [] }
+      action: { kind: "update_contact", e164: "+16025550121", addTags: ["VIP"], removeTags: [] }
     });
     const removeOnly = planStep(
       { id: "u3", type: "update_contact", phoneVar: "p", removeTags: ["Lost"] } as FlowStep,
-      { vars: { p: "+16025551234" } }
+      { vars: { p: "+16025550121" } }
     );
     expect(removeOnly).toEqual({
       ok: true,
-      action: { kind: "update_contact", e164: "+16025551234", addTags: [], removeTags: ["Lost"] }
+      action: { kind: "update_contact", e164: "+16025550121", addTags: [], removeTags: ["Lost"] }
     });
   });
 
@@ -873,9 +877,9 @@ describe("planStep: unknown step types", () => {
 describe("planStep: voice steps are rejected by the async worker", () => {
   it.each<FlowStep>([
     { id: "r", type: "ring_handoff", toE164: "+16025245719" },
-    { id: "a", type: "voice_ai_intake", notifyE164: "+16026951142" },
-    { id: "t", type: "voice_transfer", toE164: "+16026951142" },
-    { id: "o", type: "outbound_call", notifyE164: "+16026951142" }
+    { id: "a", type: "voice_ai_intake", notifyE164: "+16025550122" },
+    { id: "t", type: "voice_transfer", toE164: "+16025550122" },
+    { id: "o", type: "outbound_call", notifyE164: "+16025550122" }
   ])("fails for %s (runs on the call path, not the worker)", (step) => {
     const r = planStep(step, { trigger: {} });
     expect(r.ok).toBe(false);
@@ -952,6 +956,31 @@ describe("planStep: browse_extract", () => {
     expect(r.ok && r.action.kind === "browse" && r.action.skipWhenText).toBe(
       "already been claimed"
     );
+  });
+  it("carries a skipWhenText array into the browse action, trimmed, shape kept", () => {
+    const withSkip: FlowStep = {
+      id: "b",
+      type: "browse_extract",
+      urlVar: "lead_url",
+      fields: [{ name: "seller_phone" }],
+      skipWhenText: ["  already been claimed  ", "no longer available"]
+    };
+    const r = planStep(withSkip, { vars: { lead_url: "https://rfrl.to/x" } });
+    expect(r.ok && r.action.kind === "browse" && r.action.skipWhenText).toEqual([
+      "already been claimed",
+      "no longer available"
+    ]);
+  });
+  it("omits a skipWhenText array that is blank after trim", () => {
+    const blank: FlowStep = {
+      id: "b",
+      type: "browse_extract",
+      urlVar: "lead_url",
+      fields: [{ name: "seller_phone" }],
+      skipWhenText: ["", "   "]
+    };
+    const r = planStep(blank, { vars: { lead_url: "https://rfrl.to/x" } });
+    expect(r.ok && r.action.kind === "browse" && "skipWhenText" in r.action).toBe(false);
   });
   it("omits skipWhenText when unset", () => {
     const r = planStep(step, { vars: { lead_url: "https://rfrl.to/x" } });
@@ -1197,6 +1226,73 @@ describe("planStep: send_sms", () => {
     expect(
       skipped.ok && skipped.action.kind === "send_sms" && "attachScreenshot" in skipped.action
     ).toBe(false);
+  });
+  it("carries ownerFacing only on a real send, and never by default", () => {
+    // Footer scope, inverted: the worker skips the footer only for a
+    // recipient positively known to be internal. The planner passes the
+    // step's explicit owner-facing flag through; an ordinary lead text
+    // carries no flag, so the footer stays.
+    const flagged = planStep(
+      { ...step, ownerFacing: true },
+      { vars: { seller_phone: "+15555550123" }, trigger: { from: "+15551112222" } }
+    );
+    expect(flagged.ok && flagged.action.kind === "send_sms" && flagged.action.ownerFacing).toBe(
+      true
+    );
+    const plain = planStep(step, {
+      vars: { seller_phone: "+15555550123" },
+      trigger: { from: "+15551112222" }
+    });
+    expect(plain.ok && plain.action.kind === "send_sms" && "ownerFacing" in plain.action).toBe(
+      false
+    );
+    const skipped = planStep({ ...step, ownerFacing: true }, { vars: {}, trigger: { from: "+1" } });
+    expect(skipped.ok && skipped.action.kind === "send_sms" && "ownerFacing" in skipped.action).toBe(
+      false
+    );
+  });
+
+  it("carries ownerFacing through the toAgentName / toAgentNameVar / toRef / replyToGroup paths", () => {
+    // Every real-send arm threads the flag: each is its own branch in
+    // planStep, and the 100% coverage gate needs the true side of each.
+    const scope: StepScope = {
+      vars: { claimed_agent: "Dave Lane" },
+      trigger: { to: "+15550000000", participants: ["+15550000000", "+16025550121"] }
+    };
+    const agent = planStep(
+      { id: "a", type: "send_sms", toAgentName: "Dave", body: "heads up", ownerFacing: true },
+      scope
+    );
+    expect(agent.ok && agent.action.kind === "send_sms" && agent.action.ownerFacing).toBe(true);
+    const handOff = planStep(
+      {
+        id: "h",
+        type: "send_sms",
+        toAgentNameVar: "claimed_agent",
+        body: "heads up",
+        ownerFacing: true
+      },
+      scope
+    );
+    expect(handOff.ok && handOff.action.kind === "send_sms" && handOff.action.ownerFacing).toBe(
+      true
+    );
+    const ref = planStep(
+      {
+        id: "r",
+        type: "send_sms",
+        toRef: { source: "employee", id: "11111111-1111-1111-1111-111111111111", label: "Dave" },
+        body: "heads up",
+        ownerFacing: true
+      },
+      scope
+    );
+    expect(ref.ok && ref.action.kind === "send_sms" && ref.action.ownerFacing).toBe(true);
+    const group = planStep(
+      { id: "g", type: "send_sms", replyToGroup: true, body: "heads up", ownerFacing: true },
+      scope
+    );
+    expect(group.ok && group.action.kind === "send_sms" && group.action.ownerFacing).toBe(true);
   });
   it("plans a SKIP for 'none'-class templated recipients (extraction answered 'none')", () => {
     for (const none of ["none", "N/A", "unknown", "null", "na"]) {
@@ -1528,7 +1624,7 @@ describe("planStep: send_email", () => {
   const step: FlowStep = {
     id: "e",
     type: "send_email",
-    to: "amy@amylaidlaw.com",
+    to: "redacted01@example.com",
     subject: "{{vars.lead_name}} BS RX",
     body: "New buyer lead {{vars.lead_name}}."
   };
@@ -1537,12 +1633,46 @@ describe("planStep: send_email", () => {
       ok: true,
       action: {
         kind: "send_email",
-        to: "amy@amylaidlaw.com",
+        to: "redacted01@example.com",
         subject: "Jane Doe BS RX",
         body: "New buyer lead Jane Doe.",
         attachScreenshot: false
       }
     });
+  });
+  it("rewrites the lead source to the tenant display name when the run vars carry it", () => {
+    const seeded = {
+      __lead_source_display_names: JSON.stringify({ ReferralExchange: "Realestateagents.com" })
+    };
+    const r = planStep(
+      {
+        ...step,
+        subject: "New lead via ReferralExchange",
+        body: "Lead came through RealEstateAgents.com."
+      },
+      { vars: { lead_name: "Jane", ...seeded } }
+    );
+    expect(r.ok && r.action.kind === "send_email" && r.action.subject).toBe(
+      "New lead via Realestateagents.com"
+    );
+    expect(r.ok && r.action.kind === "send_email" && r.action.body).toBe(
+      "Lead came through Realestateagents.com."
+    );
+    // No seeded var: an owner email keeps the internal name (the #2292 rule).
+    const plain = planStep(
+      {
+        ...step,
+        subject: "New lead via ReferralExchange",
+        body: "Lead came through RealEstateAgents.com."
+      },
+      { vars: { lead_name: "Jane" } }
+    );
+    expect(plain.ok && plain.action.kind === "send_email" && plain.action.subject).toBe(
+      "New lead via ReferralExchange"
+    );
+    expect(plain.ok && plain.action.kind === "send_email" && plain.action.body).toBe(
+      "Lead came through RealEstateAgents.com."
+    );
   });
   it("carries attachScreenshot through", () => {
     const r = planStep({ ...step, attachScreenshot: true }, { vars: { lead_name: "Jane" } });
@@ -1747,7 +1877,7 @@ describe("planStep: notify_owner", () => {
     const step: FlowStep = { id: "n", type: "notify_owner", message: "New lead {{vars.seller_phone}}" };
     expect(planStep(step, { vars: { seller_phone: "+16026866672" } })).toEqual({
       ok: true,
-      action: { kind: "notify_owner", message: "Lead type: Unknown\nNew lead +16026866672" } // pragma: allowlist secret
+      action: { kind: "notify_owner", message: "New lead +16026866672" } // pragma: allowlist secret
     });
   });
   it("fails when every placeholder is empty and the message is not a lead alert", () => {
@@ -1766,7 +1896,9 @@ describe("planStep: notify_owner", () => {
     };
     expect(planStep(step, { vars: { summary: "" }, trigger: { scheduled_for: "Tuesday" } })).toEqual({
       ok: true,
-      action: { kind: "notify_owner", message: "Lead type: Unknown\nWeekly update:. Review the dashboard." }
+      // No lead context at all (a weekly batch alert), so no "Lead type:
+      // Unknown" line is prepended.
+      action: { kind: "notify_owner", message: "Weekly update:. Review the dashboard." }
     });
   });
 
@@ -1805,7 +1937,7 @@ describe("planStep: notify_owner", () => {
       ok: true,
       action: {
         kind: "notify_owner",
-        message: "Lead type: Unknown\nSales email",
+        message: "Sales email",
         cooldown: { stepId: "s_notify_sales", key: "199abc", minutes: 720 }
       }
     });
@@ -1822,15 +1954,23 @@ describe("planStep: notify_owner", () => {
     };
     expect(planStep(step, { vars: {}, trigger: {} })).toEqual({
       ok: true,
-      action: { kind: "notify_owner", message: "Lead type: Unknown\nSales email" }
+      action: { kind: "notify_owner", message: "Sales email" }
     });
   });
 
-  it("prints Lead type when the run has no vars object", () => {
+  it("prints no Lead type line when the run has no vars object", () => {
     const step: FlowStep = { id: "n", type: "notify_owner", message: "Hello" };
     expect(planStep(step, {})).toEqual({
       ok: true,
-      action: { kind: "notify_owner", message: "Lead type: Unknown\nHello" }
+      action: { kind: "notify_owner", message: "Hello" }
+    });
+  });
+
+  it("omits the Lead type line for a lead run whose buyer/seller is unknown", () => {
+    const step: FlowStep = { id: "n", type: "notify_owner", message: "New lead {{vars.lead_name}}" };
+    expect(planStep(step, { vars: { lead_name: "Ravi" } })).toEqual({
+      ok: true,
+      action: { kind: "notify_owner", message: "New lead Ravi" }
     });
   });
 });
@@ -1857,7 +1997,7 @@ describe("planStep: notify_lead_owner", () => {
       action: {
         kind: "notify_lead_owner",
         message:
-          "Lead type: Unknown\nReply from Jennifer Phillips: I have a few questions before we would like to tour the property",
+          "Reply from Jennifer Phillips: I have a few questions before we would like to tour the property",
         phone: "480-274-0963",
         name: "Jennifer Phillips"
       }
@@ -1874,7 +2014,8 @@ describe("planStep: notify_lead_owner", () => {
     const r = planStep(step, { vars: { lead_phone: "   " } });
     expect(r).toEqual({
       ok: true,
-      action: { kind: "notify_lead_owner", message: "Lead type: Unknown\nhello" }
+      // A blank phone is no lead context, so no "Lead type: Unknown" line.
+      action: { kind: "notify_lead_owner", message: "hello" }
     });
   });
 
@@ -1891,7 +2032,7 @@ describe("planStep: notify_lead_owner", () => {
       ok: true,
       action: {
         kind: "notify_lead_owner",
-        message: "Lead type: Unknown\nPhone: +14805550123",
+        message: "Phone: +14805550123",
         phone: "+14805550123",
         unownedFallback: "team",
         attachScreenshot: true
@@ -1924,11 +2065,11 @@ describe("planStep: notify_lead_owner", () => {
     });
   });
 
-  it("prints Lead type when the run has no vars object", () => {
+  it("prints no Lead type line when the run has no vars object", () => {
     const step: FlowStep = { id: "f", type: "notify_lead_owner", message: "Hello" };
     expect(planStep(step, {})).toEqual({
       ok: true,
-      action: { kind: "notify_lead_owner", message: "Lead type: Unknown\nHello" }
+      action: { kind: "notify_lead_owner", message: "Hello" }
     });
   });
 });
@@ -2616,6 +2757,48 @@ describe("planStep: browse_action rememberUrlKeyedByVar", () => {
     const r = planStep(loop, { vars: { lead_url: "https://x", lead_names: "Jane" } });
     expect(r.ok && r.action.kind === "browse_action" && "forEachMatch" in r.action).toBe(false);
   });
+  it("forwards forEachSetupActions with templates rendered", () => {
+    const loop = {
+      id: "loop",
+      type: "browse_action",
+      urlVar: "lead_url",
+      forEachLink: ".todo-row",
+      forEachSetupActions: [
+        { kind: "click_text", target: "This week" },
+        { kind: "click_text", target: "{{vars.tab_label}}" }
+      ],
+      actions: [{ kind: "click_text", target: "We Spoke" }]
+    } as FlowStep;
+    const r = planStep(loop, { vars: { lead_url: "https://x", tab_label: "This week" } });
+    expect(r.ok && r.action.kind === "browse_action" && r.action.forEachSetupActions).toEqual([
+      { kind: "click_text", target: "This week", value: "" },
+      { kind: "click_text", target: "This week", value: "" }
+    ]);
+  });
+  it("fails when a forEachSetupActions target renders empty", () => {
+    const loop = {
+      id: "loop",
+      type: "browse_action",
+      urlVar: "lead_url",
+      forEachLink: ".todo-row",
+      forEachSetupActions: [{ kind: "click_text", target: "{{vars.missing_tab}}" }],
+      actions: [{ kind: "click_text", target: "We Spoke" }]
+    } as FlowStep;
+    const r = planStep(loop, { vars: { lead_url: "https://x" } });
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.error).toContain("setup action");
+  });
+  it("omits forEachSetupActions when unset", () => {
+    const loop: FlowStep = {
+      id: "loop",
+      type: "browse_action",
+      urlVar: "lead_url",
+      forEachLink: "a.needs-action",
+      actions: [{ kind: "click_text", target: "Provide Update" }]
+    };
+    const r = planStep(loop, { vars: { lead_url: "https://x" } });
+    expect(r.ok && r.action.kind === "browse_action" && "forEachSetupActions" in r.action).toBe(false);
+  });
   it("renders click_role / select_option values", () => {
     const step: FlowStep = {
       id: "a",
@@ -2647,6 +2830,17 @@ describe("planStep: browse_action skipWhenText", () => {
     expect(r.ok && r.action.kind === "browse_action" && r.action.skipWhenText).toBe(
       "already been claimed"
     );
+  });
+  it("carries a skipWhenText array through to the action, trimmed, shape kept", () => {
+    const step: FlowStep = {
+      ...base,
+      skipWhenText: ["  already been claimed  ", "no longer available"]
+    };
+    const r = planStep(step, { vars: { lead_url: "https://x" } });
+    expect(r.ok && r.action.kind === "browse_action" && r.action.skipWhenText).toEqual([
+      "already been claimed",
+      "no longer available"
+    ]);
   });
   it("omits skipWhenText when unset", () => {
     const r = planStep(base, { vars: { lead_url: "https://x" } });
@@ -2915,15 +3109,15 @@ describe("planStep: upsert_customer", () => {
     // address and no number got NO contact row at all: invisible in Contacts,
     // untaggable, unownable, unreachable by any tag-triggered cadence.
     const r = planStep(base, {
-      vars: { lead_phone: "none", lead_name: "Valerie Marino", lead_email: "valm0417@gmail.com" }
+      vars: { lead_phone: "none", lead_name: "Valerie Marino", lead_email: "redacted20@example.com" }
     });
     expect(r).toEqual({
       ok: true,
       action: {
         kind: "upsert_customer",
-        e164: "email:valm0417@gmail.com",
+        e164: "email:redacted20@example.com",
         name: "Valerie Marino",
-        email: "valm0417@gmail.com",
+        email: "redacted20@example.com",
         // Carried only on the email-keyed path: the duplicate-lead guard has no
         // lead_phone to match on, so it matches this var instead.
         emailVar: "lead_email"
@@ -2933,7 +3127,7 @@ describe("planStep: upsert_customer", () => {
 
   it("prefers a real phone over the email, and carries no emailVar then", () => {
     const r = planStep(base, {
-      vars: { lead_phone: "+14804929641", lead_email: "valm0417@gmail.com" }
+      vars: { lead_phone: "+14804929641", lead_email: "redacted20@example.com" }
     });
     expect(r).toEqual({
       ok: true,
@@ -2941,7 +3135,7 @@ describe("planStep: upsert_customer", () => {
         kind: "upsert_customer",
         e164: "+14804929641",
         name: "",
-        email: "valm0417@gmail.com"
+        email: "redacted20@example.com"
       }
     });
   });
@@ -3055,7 +3249,7 @@ describe("planStep: send_sms mediaUrlVar (MMS attach)", () => {
       {
         id: "s1",
         type: "send_sms",
-        to: "+16025551234",
+        to: "+16025550121",
         body: "See the flyer!",
         mediaUrlVar: "flyer_url"
       } as FlowStep,
@@ -3065,7 +3259,7 @@ describe("planStep: send_sms mediaUrlVar (MMS attach)", () => {
       ok: true,
       action: {
         kind: "send_sms",
-        to: "+16025551234",
+        to: "+16025550121",
         body: "See the flyer!",
         mediaUrl: "https://signed.example/p.png"
       }
@@ -3083,7 +3277,7 @@ describe("planStep: send_sms mediaUrlVar (MMS attach)", () => {
         {
           id: "s1",
           type: "send_sms",
-          to: "+16025551234",
+          to: "+16025550121",
           body: "hi",
           mediaUrlVar: "flyer_url"
         } as FlowStep,
@@ -3096,7 +3290,7 @@ describe("planStep: send_sms mediaUrlVar (MMS attach)", () => {
   it("carries the media URL through the toAgentName / toRef / replyToGroup paths", () => {
     const scope: StepScope = {
       vars: { flyer_url: "https://signed.example/p.png" },
-      trigger: { to: "+15550000000", participants: ["+15550000000", "+16025551234"] }
+      trigger: { to: "+15550000000", participants: ["+15550000000", "+16025550121"] }
     };
     const agent = planStep(
       {
@@ -3156,7 +3350,21 @@ describe("planStep: reply_to_comment", () => {
       from: "instagram_comment",
       comment_id: "c-1",
       username: "buyer",
-      event_id: "c-1"
+      event_id: "c-1",
+      instagram_account_id: "ig-1"
+    }
+  };
+
+  /** The scope a facebook_comment webhook run actually carries. */
+  const fbCommentScope: StepScope = {
+    vars: {},
+    trigger: {
+      channel: "webhook",
+      from: "facebook_comment",
+      comment_id: "fb-c-1",
+      username: "buyer",
+      event_id: "fb-c-1",
+      page_id: "p1"
     }
   };
 
@@ -3168,9 +3376,48 @@ describe("planStep: reply_to_comment", () => {
         replyMode: "public",
         platform: "instagram",
         commentId: "c-1",
+        instagramAccountId: "ig-1",
         body: "Thanks buyer!"
       }
     });
+  });
+
+  it("carries the triggering Facebook Page so the reply goes out from it", () => {
+    expect(planStep(base as FlowStep, fbCommentScope)).toEqual({
+      ok: true,
+      action: {
+        kind: "reply_to_comment",
+        replyMode: "public",
+        platform: "facebook",
+        commentId: "fb-c-1",
+        pageId: "p1",
+        body: "Thanks buyer!"
+      }
+    });
+  });
+
+  it("omits the Page when the trigger carries no Page or account id", () => {
+    const plan = planStep(base as FlowStep, {
+      vars: {},
+      trigger: { channel: "webhook", from: "instagram_comment", comment_id: "c-1", event_id: "c-1" }
+    });
+    const action = (plan as { action: Record<string, unknown> }).action;
+    expect(action).not.toHaveProperty("pageId");
+    expect(action).not.toHaveProperty("instagramAccountId");
+  });
+
+  it("does NOT carry the trigger Page for an explicitly named comment", () => {
+    // A named comment may live on another Page; routing it by the trigger's
+    // Page would post from the wrong one, so the worker falls back to the
+    // legacy first-connection lookup for that path.
+    const plan = planStep(
+      { ...base, commentId: "{{vars.found_comment}}" } as FlowStep,
+      { vars: { found_comment: "c-other" }, trigger: fbCommentScope.trigger }
+    );
+    const action = (plan as { action: Record<string, unknown> }).action;
+    expect(action.commentId).toBe("c-other");
+    expect(action).not.toHaveProperty("pageId");
+    expect(action).not.toHaveProperty("instagramAccountId");
   });
 
   it("carries the private mode through", () => {
@@ -3288,6 +3535,40 @@ describe("reply_to_comment: owner-facing copy names the right network", () => {
       if (line.includes("no Facebook Page is linked to the Instagram account")) continue;
       expect(line).not.toMatch(/\bInstagram\b/);
     }
+  });
+});
+
+describe("reply_to_comment: the worker sends the Page with the reply", () => {
+  async function replyStepSource(): Promise<string> {
+    const fs = await import("node:fs/promises");
+    const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = src.indexOf("async function replyToCommentStep(");
+    expect(start).toBeGreaterThan(-1);
+    return src.slice(start, src.indexOf("\nasync function ", start + 10));
+  }
+
+  it("posts the trigger Page (Facebook) or IG account (Instagram) to the endpoint", async () => {
+    // The endpoint can only route to the matching Page when the worker tells
+    // it which one the comment was left on. Without these fields every reply
+    // goes out from the business's first connection.
+    const body = await replyStepSource();
+    expect(body).toContain("pageId: action.pageId");
+    expect(body).toContain("instagramAccountId: action.instagramAccountId");
+  });
+
+  it("reports a missing Page as a skip, never as a retryable failure", async () => {
+    // A Page with no connection will not gain one on retry, and retrying
+    // would only burn the budget. The outcome is the existing not_connected:
+    // there is no separate reason for a missing Page row.
+    const body = await replyStepSource();
+    expect(body).not.toContain("no_connection_for_page");
+    const branch = body.slice(
+      body.indexOf('reason === "not_connected"'),
+      body.indexOf('reason === "connection_inactive"')
+    );
+    expect(branch.length).toBeGreaterThan(0);
+    expect(branch).toContain("skipped: true");
+    expect(branch).toContain("is not connected");
   });
 });
 
@@ -3529,5 +3810,567 @@ describe("planStep: public lead source name on lead-facing copy", () => {
     expect(plan.ok && plan.action.kind === "share_document" && plan.action.message).toContain(
       "{{share_url}}"
     );
+  });
+});
+
+describe("followUpCadenceStep: a nurture pause uses the nurture default for the reply cutoff", () => {
+  it("computes pauseDays from the nurture default when the flow sets none", async () => {
+    // #2299's responsePauseStartedAtMs subtracts only the flow's own pause
+    // days. A nurture flow with no pauseOnResponse still pauses 5 days on
+    // a reply, so the cutoff must use the pause length the nurture pause
+    // actually applies: with the flow-only days (null) the cutoff is 0,
+    // the reply that opened the pause counts again at the pause-end wake,
+    // and the series re-pauses forever instead of resuming. The default
+    // now lives in nurturePauseDays (flow, then cadence, then 5 days),
+    // which the worker calls here; the helper's own tests pin the
+    // fallback.
+    const fs = await import("node:fs/promises");
+    const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = src.indexOf("async function followUpCadenceStep(");
+    const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
+    expect(body).toContain("nurturePauseDays(cadence, pauseOnResponseDays(");
+    expect(body).toContain("responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays)");
+  });
+});
+
+describe("followUpCadenceStep: a nurture reply pauses for the cadence's own pauseDays", () => {
+  it("honors cadence.nurture.pauseDays when the flow sets no pauseOnResponse", async () => {
+    // #2300 round 5: the worker paused 5 days on every nurture reply
+    // even when the cadence set its own pauseDays, because it read only
+    // the flow's pauseOnResponse (or the 5-day default). The decision
+    // layer already fell back to cadence.nurture.pauseDays, so the two
+    // disagreed: the worker stamped a 5-day pause while the decision
+    // deferred for the cadence's own length. The flow-only expression
+    // must be gone, not just supplemented.
+    const fs = await import("node:fs/promises");
+    const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = src.indexOf("async function followUpCadenceStep(");
+    const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
+    expect(body).toContain("nurturePauseDays(cadence, pauseOnResponseDays(");
+    expect(body).not.toContain("pauseOnResponseDays(scope.definition?.options) ?? NURTURE_DEFAULT_PAUSE_DAYS");
+  });
+});
+
+describe("followUpCadenceStep: the reply cutoff is the pause start, not the pause end", () => {
+  it("passes the pause start to followUpHumanReplied", async () => {
+    // Bugbot: the backstop used the pause end as the reply cutoff, so a
+    // reply that arrived during the pause was invisible when the inbound
+    // extension missed, and the next touch went out at the wake.
+    const fs = await import("node:fs/promises");
+    const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = src.indexOf("async function followUpCadenceStep(");
+    const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
+    expect(body).toContain("responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays)");
+    expect(body).toContain("Math.max(prior.anchorMs, pauseStartedAtMs)");
+    expect(body).not.toContain("Math.max(prior.anchorMs, recordedPauseUntilMs)");
+  });
+});
+
+describe("followUpCadenceStep: the backstop stamps nurture pauses from the reply and finite pauses from the wake", () => {
+  it("measures the nurture pause from the reply and a finite pause from the wake", async () => {
+    // Round 20, item b (o6i3/o5mi): the round 18 reply-anchored stamp
+    // now applies to non-nurture flows too, so on a finite
+    // pauseOnResponse flow a late wake saw an expired pause and ended
+    // the series as human_replied. Nurture keeps the reply-anchored
+    // stamp (a late wake must not stretch it); a finite flow stamps
+    // from the wake, matching the inbound pause write, so a late wake
+    // still defers for the full pause.
+    const fs = await import("node:fs/promises");
+    const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const start = src.indexOf("async function followUpCadenceStep(");
+    const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
+    expect(body).toContain(
+      "responsePauseStampFromMs(nurture, replyTrigger.createdAtMs, nowMs)"
+    );
+    expect(body).not.toContain(
+      "responsePauseUntilMs(replyTrigger.createdAtMs > 0 ? replyTrigger.createdAtMs : nowMs, pauseDays)"
+    );
+  });
+});
+
+describe("planStep: send_sms quietHours resolve the recipient zone", () => {
+  const base: FlowStep = {
+    id: "x",
+    type: "send_sms",
+    to: "+16025550100",
+    body: "hi",
+    quietHours: { timezone: "recipient", noSendAfter: "22:00", resumeAt: "08:30" }
+  };
+  const quietZone = (r: ReturnType<typeof planStep>): string | undefined =>
+    r.ok && r.action.kind === "send_sms" ? r.action.quiet?.timezone : undefined;
+
+  it("resolves the sentinel to the contact zone first", () => {
+    const r = planStep(base, {
+      vars: {},
+      contactTimezone: "America/Chicago",
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(quietZone(r)).toBe("America/Chicago");
+  });
+
+  it("falls through to the location zone when the contact has none", () => {
+    const r = planStep(base, {
+      vars: {},
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(quietZone(r)).toBe("America/Los_Angeles");
+  });
+
+  it("falls through to the business zone when neither contact nor location has one", () => {
+    const r = planStep(base, { vars: {}, businessTimezone: "America/New_York" });
+    expect(quietZone(r)).toBe("America/New_York");
+  });
+
+  it("lets a known contact zone beat an explicit IANA zone (the literal is the location default)", () => {
+    const explicit: FlowStep = {
+      ...base,
+      quietHours: { timezone: "America/Denver", noSendAfter: "22:00", resumeAt: "08:30" }
+    };
+    const r = planStep(explicit, {
+      vars: {},
+      contactTimezone: "America/Chicago",
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(quietZone(r)).toBe("America/Chicago");
+  });
+
+  it("lets an opt-in author lock restore the literal-wins order", () => {
+    const locked: FlowStep = {
+      ...base,
+      quietHours: {
+        timezone: "America/Denver",
+        lockTimezone: true,
+        noSendAfter: "22:00",
+        resumeAt: "08:30"
+      }
+    };
+    const r = planStep(locked, { vars: {}, contactTimezone: "America/Chicago" });
+    expect(quietZone(r)).toBe("America/Denver");
+  });
+
+  it("lets a locked literal beat ambiguous candidate zones", () => {
+    // A 701 lead with a locked Denver window: the ambiguous-candidates
+    // branch must not run first and drag the Chicago/Denver intersection
+    // in front of the lock.
+    const locked: FlowStep = {
+      ...base,
+      quietHours: {
+        timezone: "America/Denver",
+        lockTimezone: true,
+        noSendAfter: "22:00",
+        resumeAt: "08:30"
+      }
+    };
+    const r = planStep(locked, {
+      vars: {},
+      contactTimezoneCandidates: ["America/Chicago", "America/Denver"],
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(quietZone(r)).toBe("America/Denver");
+    expect(
+      r.ok && r.action.kind === "send_sms" ? r.action.quiet?.candidateTimezones : undefined
+    ).toBeUndefined();
+  });
+
+  it("carries the author lock on the quiet plan so the worker can honor it downstream", () => {
+    // The stale-reminder check runs in the worker, after planning, so the
+    // plan must carry the lock: a locked Denver step dates the "today"
+    // check in Denver even when the contact is on the Chicago clock.
+    const locked: FlowStep = {
+      ...base,
+      quietHours: {
+        timezone: "America/Denver",
+        lockTimezone: true,
+        noSendAfter: "22:00",
+        resumeAt: "08:30"
+      }
+    };
+    const r = planStep(locked, { vars: {}, contactTimezone: "America/Chicago" });
+    expect(
+      r.ok && r.action.kind === "send_sms" ? r.action.quiet?.lockTimezone : undefined
+    ).toBe(true);
+    // Pin: an unlocked plan carries no lock flag.
+    const unlocked = planStep(base, { vars: {}, contactTimezone: "America/Chicago" });
+    expect(
+      unlocked.ok && unlocked.action.kind === "send_sms"
+        ? unlocked.action.quiet?.lockTimezone
+        : undefined
+    ).toBeUndefined();
+  });
+
+  it("carries ambiguous candidate zones and leaves the single zone empty", () => {
+    const r = planStep(base, {
+      vars: {},
+      contactTimezoneCandidates: ["America/New_York", "America/Chicago"],
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(quietZone(r)).toBe("");
+    expect(
+      r.ok && r.action.kind === "send_sms" ? r.action.quiet?.candidateTimezones : undefined
+    ).toEqual(["America/New_York", "America/Chicago"]);
+  });
+
+  it("prefers a known unique contact zone over ambiguous candidates", () => {
+    const r = planStep(base, {
+      vars: {},
+      contactTimezone: "America/Chicago",
+      contactTimezoneCandidates: ["America/New_York", "America/Chicago"]
+    });
+    expect(quietZone(r)).toBe("America/Chicago");
+    expect(
+      r.ok && r.action.kind === "send_sms" ? r.action.quiet?.candidateTimezones : undefined
+    ).toBeUndefined();
+  });
+
+  it("keeps a literal zone unchanged when the scope carries no zones", () => {
+    const literal: FlowStep = {
+      ...base,
+      quietHours: { timezone: "America/Phoenix", noSendAfter: "22:00", resumeAt: "08:30" }
+    };
+    const r = planStep(literal, { vars: {} });
+    expect(quietZone(r)).toBe("America/Phoenix");
+  });
+
+  it("resolves to empty when nothing resolves (the quiet helpers defer an hour on an empty zone)", () => {
+    const r = planStep(base, { vars: {} });
+    expect(quietZone(r)).toBe("");
+  });
+});
+
+describe("planStep + smsQuietDecision: a 701 lead on the Chicago clock", () => {
+  // BA Fitness run cee8911b: the mountain steps hardcode quietHours.timezone
+  // America/Denver, the WLC location is America/Denver, the business is
+  // America/New_York, and the lead is in Fargo, on the Chicago clock. The
+  // 701 area code alone is multi-zone (Chicago plus Denver, southwestern ND
+  // is Mountain), so it never infers a single zone; this case carries the
+  // known Chicago zone on the scope, and planStep resolves the
+  // Denver-authored window onto the Chicago clock.
+  const step: FlowStep = {
+    id: "x",
+    type: "send_sms",
+    to: "+17015550100",
+    body: "hi",
+    quietHours: { timezone: "America/Denver", noSendAfter: "21:00", resumeAt: "09:00" }
+  };
+  const scope: StepScope = {
+    vars: {},
+    contactTimezone: "America/Chicago",
+    locationTimezone: "America/Denver",
+    businessTimezone: "America/New_York"
+  };
+  const quietZone = (r: ReturnType<typeof planStep>): string | undefined =>
+    r.ok && r.action.kind === "send_sms" ? r.action.quiet?.timezone : undefined;
+  // Nov 17 2026: Denver is MST (UTC-7), Chicago is CST (UTC-6).
+  // 8:53 PM MST is 9:53 PM CST; 9 AM CST the next morning is 15:00 UTC.
+  const atMst = (hour: number, minute: number): number =>
+    Date.UTC(2026, 10, 17, hour + 7, minute);
+  const resume9amChicago = Date.UTC(2026, 10, 18, 15, 0);
+
+  it("resolves the Denver-authored window onto the Chicago clock", () => {
+    expect(quietZone(planStep(step, scope))).toBe("America/Chicago");
+  });
+
+  it("defers the Nov 17 8:53 PM MST send to 9 AM Chicago", () => {
+    const zone = quietZone(planStep(step, scope)) ?? "";
+    expect(
+      smsQuietDecision(atMst(20, 53), { timezone: zone, noSendAfter: "21:00", resumeAt: "09:00" })
+    ).toEqual({ allowed: false, resumeAtMs: resume9amChicago });
+  });
+
+  it("defers at 8:30 PM MST and sends at 7:30 PM MST", () => {
+    const zone = quietZone(planStep(step, scope)) ?? "";
+    expect(
+      smsQuietDecision(atMst(20, 30), { timezone: zone, noSendAfter: "21:00", resumeAt: "09:00" })
+    ).toEqual({ allowed: false, resumeAtMs: resume9amChicago });
+    expect(
+      smsQuietDecision(atMst(19, 30), { timezone: zone, noSendAfter: "21:00", resumeAt: "09:00" })
+    ).toEqual({ allowed: true });
+  });
+});
+
+describe("planStep + smsQuietDecision: a 701 lead on the multi-zone intersection", () => {
+  // 701 / North Dakota spans Chicago and Denver (southwestern ND is
+  // Mountain), so the area code alone never infers one zone: the worker
+  // sets scope.contactTimezoneCandidates to both, planStep leaves the
+  // single quiet zone empty, and the decision defers when ANY candidate
+  // zone is inside quiet hours. Gail's case still defers: at 8:53 PM MST
+  // the Chicago clock reads 9:53 PM, inside the 21:00-09:00 window, even
+  // though Denver is still open. The all-zones resume is 9 AM Denver
+  // (10 AM Chicago), the later of the two morning resumes.
+  const step: FlowStep = {
+    id: "x",
+    type: "send_sms",
+    to: "+17015550100",
+    body: "hi",
+    quietHours: { timezone: "America/Denver", noSendAfter: "21:00", resumeAt: "09:00" }
+  };
+  const scope: StepScope = {
+    vars: {},
+    contactTimezoneCandidates: ["America/Chicago", "America/Denver"],
+    locationTimezone: "America/Denver",
+    businessTimezone: "America/New_York"
+  };
+  const quiet = (r: ReturnType<typeof planStep>) =>
+    r.ok && r.action.kind === "send_sms" ? r.action.quiet : undefined;
+  // Nov 17 2026: Denver is MST (UTC-7), Chicago is CST (UTC-6).
+  // 8:53 PM MST is 9:53 PM CST; 9 AM MST the next morning is 16:00 UTC.
+  const atMst = (hour: number, minute: number): number =>
+    Date.UTC(2026, 10, 17, hour + 7, minute);
+  const resume9amDenver = Date.UTC(2026, 10, 18, 16, 0);
+
+  it("carries both candidate zones and leaves the single zone empty", () => {
+    const q = quiet(planStep(step, scope));
+    expect(q?.timezone).toBe("");
+    expect(q?.candidateTimezones).toEqual(["America/Chicago", "America/Denver"]);
+  });
+
+  it("defers the Nov 17 8:53 PM MST send to 9 AM Denver", () => {
+    const q = quiet(planStep(step, scope));
+    expect(q).toBeDefined();
+    expect(
+      smsQuietDecision(atMst(20, 53), {
+        timezone: q?.timezone ?? "",
+        noSendAfter: q?.noSendAfter ?? "",
+        resumeAt: q?.resumeAt ?? "",
+        candidateTimezones: q?.candidateTimezones
+      })
+    ).toEqual({
+      allowed: false,
+      resumeAtMs: resume9amDenver,
+      resumeTimeZone: "America/Denver"
+    });
+  });
+
+  it("defers at 8:30 PM MST and sends at 7:30 PM MST", () => {
+    const q = quiet(planStep(step, scope));
+    expect(q).toBeDefined();
+    const cfg = {
+      timezone: q?.timezone ?? "",
+      noSendAfter: q?.noSendAfter ?? "",
+      resumeAt: q?.resumeAt ?? "",
+      candidateTimezones: q?.candidateTimezones
+    };
+    expect(smsQuietDecision(atMst(20, 30), cfg)).toEqual({
+      allowed: false,
+      resumeAtMs: resume9amDenver,
+      resumeTimeZone: "America/Denver"
+    });
+    expect(smsQuietDecision(atMst(19, 30), cfg)).toEqual({ allowed: true });
+  });
+});
+
+describe("resolveRecipientZone", () => {
+  it("resolves contact, then location, then business when no explicit zone is passed", () => {
+    expect(
+      resolveRecipientZone({
+        vars: {},
+        contactTimezone: "America/Chicago",
+        locationTimezone: "America/Los_Angeles",
+        businessTimezone: "America/New_York"
+      })
+    ).toBe("America/Chicago");
+    expect(
+      resolveRecipientZone({
+        vars: {},
+        locationTimezone: "America/Los_Angeles",
+        businessTimezone: "America/New_York"
+      })
+    ).toBe("America/Los_Angeles");
+    expect(resolveRecipientZone({ vars: {}, businessTimezone: "America/New_York" })).toBe(
+      "America/New_York"
+    );
+  });
+
+  it("resolves to empty when nothing resolves (the quiet helpers defer an hour on an empty zone)", () => {
+    expect(resolveRecipientZone({ vars: {} })).toBe("");
+  });
+
+  it("lets an opt-in author lock restore the literal-wins order", () => {
+    const scope: StepScope = {
+      vars: {},
+      contactTimezone: "America/Chicago",
+      businessTimezone: "America/New_York"
+    };
+    expect(resolveRecipientZone(scope, "America/Denver", true)).toBe("America/Denver");
+    expect(resolveRecipientZone(scope, "America/Denver", false)).toBe("America/Chicago");
+    expect(resolveRecipientZone(scope, "America/Denver")).toBe("America/Chicago");
+  });
+});
+
+describe("resolveStaffZone", () => {
+  it("lets an explicit IANA zone win over the team member zone", () => {
+    expect(
+      resolveStaffZone(
+        { vars: {}, locationTimezone: "America/Los_Angeles", businessTimezone: "America/New_York" },
+        "America/Denver",
+        "America/Phoenix"
+      )
+    ).toBe("America/Denver");
+  });
+
+  it("prefers the team member, then the location, then the business", () => {
+    const scope = { vars: {}, locationTimezone: "America/Los_Angeles", businessTimezone: "America/New_York" };
+    expect(resolveStaffZone(scope, "recipient", "America/Phoenix")).toBe("America/Phoenix");
+    expect(resolveStaffZone(scope, "recipient")).toBe("America/Los_Angeles");
+    expect(resolveStaffZone({ vars: {}, businessTimezone: "America/New_York" }, "recipient")).toBe(
+      "America/New_York"
+    );
+  });
+
+  it("resolves the scope clock when no explicit zone is passed", () => {
+    expect(
+      resolveStaffZone(
+        { vars: {}, locationTimezone: "America/Los_Angeles", businessTimezone: "America/New_York" },
+        undefined,
+        "America/Phoenix"
+      )
+    ).toBe("America/Phoenix");
+    expect(resolveStaffZone({ vars: {}, businessTimezone: "America/New_York" })).toBe(
+      "America/New_York"
+    );
+  });
+
+  it("resolves to empty when nothing resolves (the quiet helpers defer an hour on an empty zone)", () => {
+    expect(resolveStaffZone({ vars: {} }, "recipient")).toBe("");
+  });
+});
+
+describe("planStep: place_ai_call callWindow resolves the recipient zone", () => {
+  const base = {
+    id: "call",
+    type: "place_ai_call",
+    toVar: "lead_phone",
+    personaTemplate: "Hi",
+    callWindow: { timezone: "recipient", start: "09:00", end: "17:00" }
+  } as FlowStep;
+  const windowZone = (r: ReturnType<typeof planStep>): string | undefined =>
+    r.ok && r.action.kind === "place_ai_call" ? r.action.callWindow?.timezone : undefined;
+
+  it("resolves the sentinel to the contact zone first", () => {
+    const r = planStep(base, {
+      vars: { lead_phone: "+16025550100" },
+      contactTimezone: "America/Chicago",
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(windowZone(r)).toBe("America/Chicago");
+  });
+
+  it("falls through to the location, then the business zone", () => {
+    const r = planStep(base, {
+      vars: { lead_phone: "+16025550100" },
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(windowZone(r)).toBe("America/Los_Angeles");
+    const biz = planStep(base, {
+      vars: { lead_phone: "+16025550100" },
+      businessTimezone: "America/New_York"
+    });
+    expect(windowZone(biz)).toBe("America/New_York");
+  });
+
+  it("lets the contact zone win over a typed zone (Nov 23 rule: callWindow follows the contact's own clock)", () => {
+    const explicit = {
+      ...base,
+      callWindow: { timezone: "America/Denver", start: "09:00", end: "17:00" }
+    } as FlowStep;
+    const r = planStep(explicit, {
+      vars: { lead_phone: "+16025550100" },
+      contactTimezone: "America/Chicago"
+    });
+    expect(windowZone(r)).toBe("America/Chicago");
+  });
+
+  it("keeps a typed zone when the contact has none", () => {
+    const explicit = {
+      ...base,
+      callWindow: { timezone: "America/Denver", start: "09:00", end: "17:00" }
+    } as FlowStep;
+    const r = planStep(explicit, {
+      vars: { lead_phone: "+16025550100" },
+      businessTimezone: "America/New_York"
+    });
+    expect(windowZone(r)).toBe("America/Denver");
+  });
+
+  it("resolves to empty when nothing resolves (fail-open on main; #2261 flips this to defer)", () => {
+    const r = planStep(base, { vars: { lead_phone: "+16025550100" } });
+    expect(windowZone(r)).toBe("");
+  });
+});
+
+describe("planStep: sleep untilTime resolves the recipient zone", () => {
+  const base = { id: "z2", type: "sleep", untilTime: "08:30", timezone: "recipient" } as FlowStep;
+  const sleepZone = (r: ReturnType<typeof planStep>): string | undefined =>
+    r.ok && r.action.kind === "sleep" ? r.action.timezone : undefined;
+
+  it("resolves the sentinel to the contact zone first", () => {
+    const r = planStep(base, {
+      vars: {},
+      contactTimezone: "America/Chicago",
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(sleepZone(r)).toBe("America/Chicago");
+  });
+
+  it("keeps a literal zone unchanged when the scope carries no zones", () => {
+    const literal = { id: "z2", type: "sleep", untilTime: "08:30", timezone: "America/Phoenix" } as FlowStep;
+    const r = planStep(literal, { vars: {} });
+    expect(sleepZone(r)).toBe("America/Phoenix");
+  });
+
+  it("keeps a typed zone even when the contact has one (Nov 23 rule: sleep keeps the zone typed into the step)", () => {
+    const literal = { id: "z2", type: "sleep", untilTime: "08:30", timezone: "America/Phoenix" } as FlowStep;
+    const r = planStep(literal, {
+      vars: {},
+      contactTimezone: "America/Chicago",
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    expect(sleepZone(r)).toBe("America/Phoenix");
+  });
+
+  it("resolves to empty when nothing resolves (fail-open on main; #2261 flips this to defer)", () => {
+    const r = planStep(base, { vars: {} });
+    expect(sleepZone(r)).toBe("");
+  });
+});
+
+describe("resolveOfferWindow", () => {
+  const window = { timezone: "recipient", quietStart: "21:00", quietEnd: "08:30" };
+
+  it("prefers the team member, then the location, then the business", () => {
+    const scope = { vars: {}, locationTimezone: "America/Los_Angeles", businessTimezone: "America/New_York" };
+    expect(resolveOfferWindow(scope, window, "America/Phoenix")?.timezone).toBe("America/Phoenix");
+    expect(resolveOfferWindow(scope, window)?.timezone).toBe("America/Los_Angeles");
+    expect(
+      resolveOfferWindow({ vars: {}, businessTimezone: "America/New_York" }, window)?.timezone
+    ).toBe("America/New_York");
+  });
+
+  it("lets an explicit IANA zone win over the team member zone", () => {
+    const explicit = { timezone: "America/Denver", quietStart: "21:00", quietEnd: "08:30" };
+    expect(
+      resolveOfferWindow(
+        { vars: {}, businessTimezone: "America/New_York" },
+        explicit,
+        "America/Phoenix"
+      )?.timezone
+    ).toBe("America/Denver");
+  });
+
+  it("passes an absent window through as undefined", () => {
+    expect(resolveOfferWindow({ vars: {} }, undefined)).toBeUndefined();
+  });
+
+  it("resolves to empty when nothing resolves (offer deadlines stay fail-open per #2261)", () => {
+    expect(resolveOfferWindow({ vars: {} }, window)?.timezone).toBe("");
   });
 });

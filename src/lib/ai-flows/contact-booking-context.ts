@@ -17,7 +17,23 @@
  *                  active future booking replaced it (`rescheduled` on the
  *                  canceled invitee distinguishes "moved it" from "dropped
  *                  it");
- *   - none:        nothing found / not a Calendly tenant / lookup refused.
+ *   - none:        a supported provider ran and found nothing;
+ *   - unsupported: the tenant's calendar provider (Google, Microsoft,
+ *                  CalDAV) has no lookup here, so no booking state is
+ *                  known at all. Callers that refuse on "no booking"
+ *                  must treat this as unknown, not as none (brief 4,
+ *                  fix 1): the lookup never ran, so "none" would be a
+ *                  guess. The line is null, like none, so the preamble
+ *                  is unaffected.
+ *   - unknown:     the lookup could not determine the state at all
+ *                  (a thrown error, a refused / not-ok lookup, no
+ *                  calendar connection, or no identifiers to match on).
+ *                  Callers that refuse on "no booking" must treat this
+ *                  as unknown, not as none (brief 5): a real in-person
+ *                  appointment on Cal, Vagaro or Acuity during a
+ *                  transient failure would otherwise be refused, retried
+ *                  and dead-lettered as a phantom visit. The line is
+ *                  null, like none, so the preamble is unaffected.
  *
  * The ACTIVE-booking lookup is the shared attendee-bookings adapter
  * (`lookupProviderBookingsForAttendee`, detail mode, one listing,
@@ -36,7 +52,7 @@
  * `old_invitee` equivalent, and Acuity moves an appointment in place under
  * the same id), so a moved appointment reads as `booked` at its new time.
  * Acuity's canceled state comes from its canceled-only listing. Everything
- * here FAILS OPEN to `none`: a provider hiccup must never delay or block a
+ * here FAILS OPEN to `unknown`: a provider hiccup must never delay or block a
  * reply. Consumed by POST /api/internal/contact-booking-context
  * (cron-bearer), which the sms-inbound-worker calls best-effort per
  * customer turn.
@@ -88,12 +104,20 @@ export const BOOKING_CONTEXT_BACK_DAYS = 7;
 /** How far ahead an upcoming booking may start and still be reported. */
 export const BOOKING_CONTEXT_HORIZON_DAYS = ATTENDEE_BOOKING_HORIZON_DAYS;
 
-export type ContactBookingStatus = "booked" | "rescheduled" | "canceled" | "none";
+export type ContactBookingStatus =
+  | "booked"
+  | "rescheduled"
+  | "canceled"
+  | "none"
+  | "unsupported"
+  | "unknown";
 
 export type ContactBookingContext = {
   status: ContactBookingStatus;
   /** One model-facing line for the reply preamble; null when status is none. */
   line: string | null;
+  /** This booking's Calendly reschedule URL, when the invitee has one. */
+  rescheduleUrl?: string;
 };
 
 export type ContactBookingContextDeps = AttendeeBookingDeps & {
@@ -106,6 +130,9 @@ export type ContactBookingContextDeps = AttendeeBookingDeps & {
 };
 
 const NONE: ContactBookingContext = { status: "none", line: null };
+
+/** A lookup that could not determine the state at all (brief 5). */
+const UNKNOWN: ContactBookingContext = { status: "unknown", line: null };
 
 type ListedEvent = { uri: string; name: string; start_time: string };
 
@@ -223,20 +250,25 @@ function formatBookingStartLocal(startIso: string, timezone: string | null | und
   }
 }
 
-/** The preamble line for each non-none status (exported for the route tests). */
+/** The preamble line for each status that carries one (exported for the route tests). */
 export function bookingContextLine(
-  status: Exclude<ContactBookingStatus, "none">,
+  status: Exclude<ContactBookingStatus, "none" | "unsupported" | "unknown">,
   event: { name: string; startIso: string },
-  opts: { rescheduledAway?: boolean; timezone?: string | null } = {}
+  opts: { rescheduledAway?: boolean; timezone?: string | null; rescheduleUrl?: string | null } = {}
 ): string {
   const what = `"${event.name}" starting ${formatBookingStartLocal(event.startIso, opts.timezone)}`;
+  const link = (opts.rescheduleUrl ?? "").trim();
+  const withLink = (sentence: string): string =>
+    link && (status === "booked" || status === "rescheduled")
+      ? `${sentence} Reschedule link for this booking: ${link}`
+      : sentence;
   if (status === "booked") {
-    return `This contact has an upcoming booking: ${what}.`;
+    return withLink(`This contact has an upcoming booking: ${what}.`);
   }
   if (status === "rescheduled") {
-    return (
+    return withLink(
       `This contact has an upcoming booking: ${what}, they RESCHEDULED it from an ` +
-      `earlier time, so if they mention having moved or proposed a new time, this is it.`
+        `earlier time, so if they mention having moved or proposed a new time, this is it.`
     );
   }
   return opts.rescheduledAway
@@ -333,7 +365,9 @@ export async function vagaroBookingContextForContact(
     deps,
     { mode: "detail" }
   );
-  if (!upcoming.ok) return NONE;
+  // A refused upcoming lookup cannot determine the state (brief 5): the
+  // contact may hold a real in-person appointment the lookup never saw.
+  if (!upcoming.ok) return UNKNOWN;
   const active: UpcomingAttendeeBooking | undefined = upcoming.bookings[0];
   if (active) {
     return {
@@ -349,7 +383,7 @@ export async function vagaroBookingContextForContact(
   const vagaroConn = await getVagaroConnection(businessId);
   /* c8 ignore next 3 -- the adapter above already answered not_connected for
      a missing row; this re-read only guards a row deleted mid-lookup. */
-  if (!vagaroConn) return NONE;
+  if (!vagaroConn) return UNKNOWN;
 
   const nowMs = Date.now();
   const dayMs = 24 * 60 * 60_000;
@@ -408,7 +442,9 @@ export async function acuityBookingContextForContact(
     deps,
     { mode: "detail" }
   );
-  if (!upcoming.ok) return NONE;
+  // A refused upcoming lookup cannot determine the state (brief 5): the
+  // contact may hold a real in-person appointment the lookup never saw.
+  if (!upcoming.ok) return UNKNOWN;
   const active: UpcomingAttendeeBooking | undefined = upcoming.bookings[0];
   if (active) {
     return {
@@ -425,7 +461,7 @@ export async function acuityBookingContextForContact(
   // (the adapter's seam is listAcuityUpcoming, not this connection getter),
   // so it also guards a row deleted mid-lookup without a coverage carve-out.
   const acuityConn = await getAcuityConnection(businessId);
-  if (!acuityConn) return NONE;
+  if (!acuityConn) return UNKNOWN;
 
   const nowMs = Date.now();
   const dayMs = 24 * 60 * 60_000;
@@ -465,7 +501,7 @@ export async function acuityBookingContextForContact(
 /**
  * The texter's booking state on the connected provider (Calendly, Vagaro or
  * Acuity), as one preamble-ready line. Never throws; every failure mode
- * answers `none`.
+ * answers `unknown`.
  */
 export async function contactBookingContextForPhone(
   businessId: string,
@@ -483,10 +519,12 @@ export async function contactBookingContextForPhone(
 
   try {
     const conn = await resolveConnection(businessId);
-    if (!conn || !hasAttendeeBookingAdapter(conn.provider)) return NONE;
+    // No calendar connection at all: nothing can be determined (brief 5).
+    if (!conn || !hasAttendeeBookingAdapter(conn.provider)) return UNKNOWN;
     const db = client ?? (await createSupabaseServiceClient());
     const ids = await contactIdentifiers(db, businessId, phoneE164);
-    if (ids.phoneDigits.length === 0 && !ids.email) return NONE;
+    // No identifiers to match on: the lookup cannot run (brief 5).
+    if (ids.phoneDigits.length === 0 && !ids.email) return UNKNOWN;
 
     if (conn.provider === "vagaro") {
       return await vagaroBookingContextForContact(businessId, conn, ids, deps, timezone ?? null);
@@ -502,7 +540,8 @@ export async function contactBookingContextForPhone(
         deps,
         { mode: "detail" }
       );
-      if (!upcoming.ok) return NONE;
+      // A refused Cal lookup cannot determine the state (brief 5).
+      if (!upcoming.ok) return UNKNOWN;
       const active = upcoming.bookings[0];
       if (!active) return NONE;
       return {
@@ -514,10 +553,26 @@ export async function contactBookingContextForPhone(
         )
       };
     }
+    // Workspace providers (Google, Microsoft, CalDAV) have no lookup in
+    // this module: their bookings are platform-created and already
+    // reachable through the calendar tools, so this scan never runs for
+    // them. Answer "unsupported", not "none": the lookup never ran, so
+    // no booking state is known, and a caller that refuses on "no
+    // booking" must fail open instead of refusing on a guess (brief 4,
+    // fix 1). The line stays null, like none, so the preamble is
+    // unaffected.
+    if (
+      conn.provider === "google" ||
+      conn.provider === "microsoft" ||
+      conn.provider === "caldav"
+    ) {
+      return { status: "unsupported", line: null };
+    }
     // conn.provider is exactly "calendly" past this point: the predicate
     // gate narrowed to the adapter providers and the two listing-based ones
-    // returned above. A future adapter provider fails typecheck in the
-    // precheck's REFUSED_REASON map before it can silently land here.
+    // returned above, and the workspace providers returned above. A future
+    // adapter provider fails typecheck in the precheck's REFUSED_REASON map
+    // before it can silently land here.
     //
     // A business can link SEVERAL Calendly accounts; the texter's booking
     // may live on any of them. Each account is scanned with the shared
@@ -526,12 +581,21 @@ export async function contactBookingContextForPhone(
     // booking (booked beats canceled across accounts).
     const conns = await listConnections(businessId);
     // Never fall back to `[conn]`: that primary may already be flagged
-    // needs_reauth. Empty list → no Calendly scan this turn.
-    if (conns.length === 0) return NONE;
+    // needs_reauth. Empty list → no Calendly scan this turn, so nothing
+    // is known (brief 5).
+    if (conns.length === 0) return UNKNOWN;
 
     const nowMs = Date.now();
     const budget = { remaining: BOOKING_CONTEXT_INVITEE_FETCH_CAP };
     let canceledAnswer: ContactBookingContext | null = null;
+    // Whether any account's bookings could not be determined: a refused
+    // active listing, or an account whose user URI never resolved so its
+    // scan never ran. A canceled match only wins when every active listing
+    // was determined; when any account is undetermined the whole answer
+    // is unknown, not a known no-booking (brief 6): the upcoming bookings
+    // were never listed, so a canceled match cannot prove there is no
+    // upcoming visit.
+    let sawUnknown = false;
     for (const scanConn of conns) {
     const userUri = await resolveCalendlyUserUri(
       businessId,
@@ -540,7 +604,10 @@ export async function contactBookingContextForPhone(
       getCachedUserUri,
       persistUserUri
     );
-    if (!userUri) continue;
+    if (!userUri) {
+      sawUnknown = true;
+      continue;
+    }
 
     // Upcoming active booking first, the strongest, most actionable state.
     // The shared adapter's detail mode is this module's original scan: ONE
@@ -556,16 +623,21 @@ export async function contactBookingContextForPhone(
       deps,
       { mode: "detail", budget, calendlyUserUri: userUri }
     );
-    // A refused active listing reads as "no active found" (the canceled
-    // scan below still runs), the pre-extraction scan behaved the same.
+    // A refused active listing reads as "no active found" for this
+    // account (the canceled scan below still runs), the pre-extraction
+    // scan behaved the same; but the account's bookings are undetermined,
+    // so a clean scan on every account is what earns "none" (brief 5).
+    if (!activeRes.ok) sawUnknown = true;
     const active = activeRes.ok ? activeRes.bookings[0] : undefined;
     if (active && Date.parse(active.startIso) > nowMs) {
       // `rescheduled` (Calendly `old_invitee`) marks this booking as the
       // REPLACEMENT slot of a reschedule, exactly the state the agent kept
       // denying.
       const status = active.rescheduled ? "rescheduled" : "booked";
+      const rescheduleUrl = active.rescheduleUrl?.trim() || "";
       return {
         status,
+        ...(rescheduleUrl ? { rescheduleUrl } : {}),
         line: bookingContextLine(
           status,
           {
@@ -574,7 +646,7 @@ export async function contactBookingContextForPhone(
             name: active.name ?? "Appointment",
             startIso: active.startIso
           },
-          { timezone }
+          { timezone, rescheduleUrl }
         )
       };
     }
@@ -604,12 +676,12 @@ export async function contactBookingContextForPhone(
       }
     }
     }
-    return canceledAnswer ?? NONE;
+    return sawUnknown ? UNKNOWN : (canceledAnswer ?? NONE);
   } catch (err) {
-    logger.warn("contact booking context: lookup failed (answering none)", {
+    logger.warn("contact booking context: lookup failed (answering unknown)", {
       businessId,
       error: err instanceof Error ? err.message : String(err)
     });
-    return NONE;
+    return UNKNOWN;
   }
 }

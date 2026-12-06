@@ -117,7 +117,47 @@ function fakeContacts(seed: Row[] = []) {
         Promise.resolve(finish()).then(resolve, reject);
       return builder;
     },
-    rpc(name: string, args: { p_business_id?: string; p_email?: string }) {
+    rpc(
+      name: string,
+      args: { p_business_id?: string; p_email?: string; p_email_key?: string; p_phone?: string }
+    ) {
+      if (name === "promote_email_contact_to_phone") {
+        remember(args.p_business_id);
+        const emailKey = String(args.p_email_key ?? "");
+        const phone = String(args.p_phone ?? "");
+        const emailRow = rows.find(
+          (item) => item.business_id === args.p_business_id && item.customer_e164 === emailKey
+        );
+        if (!emailRow) {
+          return Promise.resolve({
+            data: null,
+            error: {
+              message: `promote_email_contact_to_phone: email-keyed contact ${emailKey} not found`
+            }
+          });
+        }
+        const phoneRow = rows.find(
+          (item) =>
+            item.business_id === args.p_business_id &&
+            item.customer_e164 === phone &&
+            item.id !== emailRow.id
+        );
+        if (phoneRow) {
+          if (!(phoneRow.email ?? "").trim() && emailRow.email) phoneRow.email = emailRow.email;
+          const tags = [...(phoneRow.tags ?? [])];
+          for (const tag of emailRow.tags ?? []) {
+            if (typeof tag === "string" && tag && !tags.some((have) => have.toLowerCase() === tag.toLowerCase())) {
+              tags.push(tag);
+            }
+          }
+          phoneRow.tags = tags;
+          const index = rows.indexOf(emailRow);
+          if (index >= 0) rows.splice(index, 1);
+          return Promise.resolve({ data: phoneRow, error: null });
+        }
+        emailRow.customer_e164 = phone;
+        return Promise.resolve({ data: emailRow, error: null });
+      }
       if (name !== "find_contact_by_lower_email") {
         return Promise.resolve({ data: null, error: { message: name } });
       }
@@ -235,7 +275,7 @@ describe("saveLeadOnFirstSight", () => {
     const db = fakeContacts();
     const vars: Record<string, unknown> = {
       lead_name: "Amy Laidlaw",
-      lead_phone: "+16026951142"
+      lead_phone: "+16025550122"
     };
     const skipped = await saveLeadOnFirstSight(db.api, {
       businessId: BIZ_A,
@@ -287,7 +327,7 @@ describe("saveLeadOnFirstSight", () => {
     const staffPhone = fakeContacts();
     const skipped = await saveLeadOnFirstSight(staffPhone.api, {
       businessId: BIZ_A,
-      vars: { lead_name: "Amy Laidlaw", claimed_agent_phone: "+16026951142" },
+      vars: { lead_name: "Amy Laidlaw", claimed_agent_phone: "+16025550122" },
       isStaff: notStaff
     });
     expect(skipped.kind).toBe("waiting");
@@ -383,7 +423,7 @@ describe("saveLeadOnFirstSight", () => {
       {
         id: "owner-row",
         business_id: BIZ_A,
-        customer_e164: "+16026951142",
+        customer_e164: "+16025550122",
         display_name: "Amy Laidlaw",
         email: null,
         tags: null,
@@ -391,7 +431,7 @@ describe("saveLeadOnFirstSight", () => {
         name_source: "auto"
       }
     ]);
-    const vars: Record<string, unknown> = { lead_name: "Amy Laidlaw", lead_phone: "+16026951142" };
+    const vars: Record<string, unknown> = { lead_name: "Amy Laidlaw", lead_phone: "+16025550122" };
     let staffChecks = 0;
     const isStaff = async () => {
       staffChecks += 1;
@@ -402,7 +442,7 @@ describe("saveLeadOnFirstSight", () => {
     expect(first).toEqual({ kind: "skipped", reason: "staff" });
     expect(second).toEqual({ kind: "skipped", reason: "staff" });
     expect(staffChecks).toBe(1);
-    expect(vars.__lead_contact_staff_phone).toBe("+16026951142");
+    expect(vars.__lead_contact_staff_phone).toBe("+16025550122");
     expect(db.rows).toHaveLength(1);
   });
 
@@ -411,7 +451,7 @@ describe("saveLeadOnFirstSight", () => {
       {
         id: "emp-row",
         business_id: BIZ_A,
-        customer_e164: "+16026951142",
+        customer_e164: "+16025550122",
         display_name: "Amy Laidlaw",
         email: "amy@example.com",
         tags: [],
@@ -516,7 +556,7 @@ describe("saveLeadOnFirstSight", () => {
       {
         id: "phone-keyed",
         business_id: BIZ_A,
-        customer_e164: "+16025551234",
+        customer_e164: "+16025550121",
         display_name: "Patrick Dobbs",
         email: "dobbs.3@hotmail.com",
         tags: [],
@@ -556,7 +596,7 @@ describe("saveLeadOnFirstSight", () => {
       isStaff: notStaff
     });
     expect(phoneAgain).toMatchObject({ kind: "already", contactId: "phone-keyed" });
-    expect(db.rows.find((row) => row.id === "phone-keyed")?.customer_e164).toBe("+16025551234");
+    expect(db.rows.find((row) => row.id === "phone-keyed")?.customer_e164).toBe("+16025550121");
     const codeVars: Record<string, unknown> = {
       __lead_contact_id: "short-code",
       lead_name: "Short Code Lead",
@@ -572,7 +612,7 @@ describe("saveLeadOnFirstSight", () => {
     expect(db.rows.find((row) => row.id === "short-code")?.customer_e164).toBe("73339");
   });
 
-  it("keeps the email key when the learned phone already belongs to another contact", async () => {
+  it("merges an email-keyed contact into the contact that already holds the phone", async () => {
     const db = fakeContacts([
       {
         id: "email-keyed",
@@ -580,7 +620,7 @@ describe("saveLeadOnFirstSight", () => {
         customer_e164: "email:dobbs.3@hotmail.com",
         display_name: "Patrick Dobbs",
         email: "dobbs.3@hotmail.com",
-        tags: [],
+        tags: ["FromEmail"],
         type: "customer",
         name_source: "auto"
       },
@@ -590,7 +630,7 @@ describe("saveLeadOnFirstSight", () => {
         customer_e164: "+19709855973",
         display_name: "Someone Else",
         email: "else@example.com",
-        tags: [],
+        tags: ["FromPhone"],
         type: "customer",
         name_source: "auto"
       }
@@ -602,11 +642,14 @@ describe("saveLeadOnFirstSight", () => {
       lead_email: "dobbs.3@hotmail.com"
     };
     const again = await saveLeadOnFirstSight(db.api, { businessId: BIZ_A, vars, isStaff: notStaff });
-    expect(again).toMatchObject({ kind: "already", contactId: "email-keyed" });
-    expect(db.rows.find((row) => row.id === "email-keyed")?.customer_e164).toBe(
-      "email:dobbs.3@hotmail.com"
-    );
-    expect(db.rows.find((row) => row.id === "other-phone")?.customer_e164).toBe("+19709855973");
+    expect(again).toMatchObject({ kind: "already", contactId: "other-phone" });
+    expect(vars.__lead_contact_id).toBe("other-phone");
+    expect(db.rows.find((row) => row.id === "email-keyed")).toBeUndefined();
+    expect(db.rows.find((row) => row.id === "other-phone")).toMatchObject({
+      customer_e164: "+19709855973",
+      email: "else@example.com",
+      tags: ["FromPhone", "FromEmail"]
+    });
   });
 
   it("does not backfill a phone onto a contact from another business", async () => {
@@ -650,7 +693,7 @@ describe("saveLeadOnFirstSight", () => {
     const vars: Record<string, unknown> = {
       __lead_contact_id: "email-keyed",
       lead_name: "Patrick Dobbs",
-      lead_phone: "+16026951142",
+      lead_phone: "+16025550122",
       lead_email: "dobbs.3@hotmail.com"
     };
     const again = await saveLeadOnFirstSight(db.api, {
@@ -660,7 +703,7 @@ describe("saveLeadOnFirstSight", () => {
     });
     expect(again).toMatchObject({ kind: "already", contactId: "email-keyed" });
     expect(db.rows[0]?.customer_e164).toBe("email:dobbs.3@hotmail.com");
-    expect(vars.__lead_contact_staff_phone).toBe("+16026951142");
+    expect(vars.__lead_contact_staff_phone).toBe("+16025550122");
   });
 });
 
@@ -860,7 +903,7 @@ describe("saveLeadOnFirstSight failures", () => {
       ]),
       {
         businessId: BIZ_A,
-        vars: { lead_name: "Amy Laidlaw", lead_phone: "+16026951142" },
+        vars: { lead_name: "Amy Laidlaw", lead_phone: "+16025550122" },
         isStaff: notStaff
       }
     );
@@ -1010,7 +1053,7 @@ describe("saveLeadOnFirstSight phone backfill coverage", () => {
     name_source: "auto"
   };
 
-  it("reports a non-duplicate phone fill error from the main flow", async () => {
+  it("reports a promote failure from the main flow", async () => {
     const failed = await saveLeadOnFirstSight(
       scripted([
         { data: null, error: null },
@@ -1030,12 +1073,182 @@ describe("saveLeadOnFirstSight phone backfill coverage", () => {
     expect(failed).toEqual({ kind: "error", message: "phone fill down" });
   });
 
+  it("reports a promote failure that is not an Error object", async () => {
+    const failed = await saveLeadOnFirstSight(
+      scripted([
+        { data: null, error: null },
+        { data: { ...emailKeyedRow, name_source: "manual" }, error: null },
+        { data: null, error: { message: "rpc down" } }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: {
+          lead_name: "Patrick Dobbs",
+          lead_phone: "+19709855973",
+          lead_email: "dobbs.3@hotmail.com"
+        },
+        isStaff: notStaff
+      }
+    );
+    expect(failed).toEqual({ kind: "error", message: "rpc down" });
+  });
+
+  it("reports an empty promote result", async () => {
+    const failed = await saveLeadOnFirstSight(
+      scripted([
+        { data: null, error: null },
+        { data: emailKeyedRow, error: null },
+        { data: null, error: null }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: {
+          lead_name: "Patrick Dobbs",
+          lead_phone: "+19709855973",
+          lead_email: "dobbs.3@hotmail.com"
+        },
+        isStaff: notStaff
+      }
+    );
+    expect(failed).toEqual({
+      kind: "error",
+      message: "promote_email_contact_to_phone returned no contact"
+    });
+  });
+
+  it("accepts a promote result returned as a one-element list", async () => {
+    const saved = await saveLeadOnFirstSight(
+      scripted([
+        { data: null, error: null },
+        { data: emailKeyedRow, error: null },
+        { data: [{ id: "surv", customer_e164: "+19709855973" }], error: null }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: {
+          lead_name: "Patrick Dobbs",
+          lead_phone: "+19709855973",
+          lead_email: "dobbs.3@hotmail.com"
+        },
+        isStaff: notStaff
+      }
+    );
+    expect(saved).toMatchObject({ kind: "saved", contactId: "surv", phone: "+19709855973" });
+  });
+
+  it("uses the dialed phone when the promote row omits customer_e164", async () => {
+    const saved = await saveLeadOnFirstSight(
+      scripted([
+        { data: null, error: null },
+        { data: emailKeyedRow, error: null },
+        { data: { id: "surv", customer_e164: "  " }, error: null }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: {
+          lead_name: "Patrick Dobbs",
+          lead_phone: "+19709855973",
+          lead_email: "dobbs.3@hotmail.com"
+        },
+        isStaff: notStaff
+      }
+    );
+    expect(saved).toMatchObject({ kind: "saved", contactId: "surv", phone: "+19709855973" });
+  });
+
+  it("uses the dialed phone when the promote row has no customer_e164 field", async () => {
+    const saved = await saveLeadOnFirstSight(
+      scripted([
+        { data: null, error: null },
+        { data: emailKeyedRow, error: null },
+        { data: { id: "surv" }, error: null }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: {
+          lead_name: "Patrick Dobbs",
+          lead_phone: "+19709855973",
+          lead_email: "dobbs.3@hotmail.com"
+        },
+        isStaff: notStaff
+      }
+    );
+    expect(saved).toMatchObject({ kind: "saved", contactId: "surv", phone: "+19709855973" });
+  });
+
+  it("reports a promote failure that carries no message", async () => {
+    const failed = await saveLeadOnFirstSight(
+      scripted([
+        { data: null, error: null },
+        { data: emailKeyedRow, error: null },
+        { data: null, error: {} }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: {
+          lead_name: "Patrick Dobbs",
+          lead_phone: "+19709855973",
+          lead_email: "dobbs.3@hotmail.com"
+        },
+        isStaff: notStaff
+      }
+    );
+    expect(failed).toEqual({
+      kind: "error",
+      message: "promote_email_contact_to_phone failed"
+    });
+  });
+
+  it("reports a keyless phone fill error and leaves a taken number alone", async () => {
+    const failed = await saveLeadOnFirstSight(
+      scripted([
+        { data: null, error: null },
+        { data: { ...emailKeyedRow, customer_e164: null }, error: null },
+        { data: null, error: Object.assign(new Error("phone fill down"), { code: "42P01" }) }
+      ]),
+      {
+        businessId: BIZ_A,
+        vars: {
+          lead_name: "Patrick Dobbs",
+          lead_phone: "+19709855973",
+          lead_email: "dobbs.3@hotmail.com"
+        },
+        isStaff: notStaff
+      }
+    );
+    expect(failed).toEqual({ kind: "error", message: "phone fill down" });
+
+    const db = fakeContacts([
+      { ...emailKeyedRow, customer_e164: null as unknown as string },
+      {
+        id: "other-phone",
+        business_id: BIZ_A,
+        customer_e164: "+19709855973",
+        display_name: "Someone Else",
+        email: "else@example.com",
+        tags: [],
+        type: "customer",
+        name_source: "auto"
+      }
+    ]);
+    const vars: Record<string, unknown> = {
+      __lead_contact_id: "email-keyed",
+      lead_name: "Patrick Dobbs",
+      lead_phone: "+19709855973",
+      lead_email: "dobbs.3@hotmail.com"
+    };
+    const again = await saveLeadOnFirstSight(db.api, { businessId: BIZ_A, vars, isStaff: notStaff });
+    expect(again).toMatchObject({ kind: "already", contactId: "email-keyed" });
+    expect(db.rows.find((row) => row.id === "email-keyed")?.customer_e164).toBeNull();
+    expect(db.rows.find((row) => row.id === "other-phone")?.customer_e164).toBe("+19709855973");
+  });
+
   it("keeps a dialable phone key found by email in the main flow", async () => {
     const saved = await saveLeadOnFirstSight(
       scripted([
         { data: null, error: null },
         {
-          data: { ...emailKeyedRow, name_source: "manual", customer_e164: "+16025551234" },
+          data: { ...emailKeyedRow, name_source: "manual", customer_e164: "+16025550121" },
           error: null
         }
       ]),
@@ -1049,7 +1262,7 @@ describe("saveLeadOnFirstSight phone backfill coverage", () => {
         isStaff: notStaff
       }
     );
-    expect(saved).toMatchObject({ kind: "saved", contactId: "email-keyed", phone: "+16025551234" });
+    expect(saved).toMatchObject({ kind: "saved", contactId: "email-keyed", phone: "+16025550121" });
   });
 
   it("skips the backfill when the filed contact has no phone yet", async () => {

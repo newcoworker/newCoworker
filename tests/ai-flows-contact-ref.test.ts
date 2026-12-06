@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import {
+  branchChoiceVar,
+  flattenSteps
+} from "../supabase/functions/_shared/ai_flows/branching";
 import {
   contactRefKey,
+  findActiveContactRefStep,
   matchVoiceFlowByCaller,
   resolveContactRef,
   resolveFromMatchesRefValues,
@@ -11,6 +17,7 @@ import {
 import type {
   AiFlowDefinition,
   ContactRef,
+  FlowStep,
   TriggerCondition
 } from "../supabase/functions/_shared/ai_flows/types";
 
@@ -49,10 +56,10 @@ function stubDb(results: Record<string, TableResult>) {
 describe("resolveContactRef", () => {
   it("resolves an active employee to their live name + phone", async () => {
     const { db, calls } = stubDb({
-      ai_flow_team_members: { data: { name: " Dave ", phone_e164: " +16025551234 " }, error: null }
+      ai_flow_team_members: { data: { name: " Dave ", phone_e164: " +16025550121 " }, error: null }
     });
     const hit = await resolveContactRef(db, "biz", { source: "employee", id: EMP_ID });
-    expect(hit).toEqual({ name: "Dave", phone: "+16025551234" });
+    expect(hit).toEqual({ name: "Dave", phone: "+16025550121" });
     expect(calls).toEqual([
       {
         table: "ai_flow_team_members",
@@ -63,10 +70,10 @@ describe("resolveContactRef", () => {
 
   it("falls back to a generic employee name when the row has none", async () => {
     const { db } = stubDb({
-      ai_flow_team_members: { data: { phone_e164: "+16025551234" }, error: null }
+      ai_flow_team_members: { data: { phone_e164: "+16025550121" }, error: null }
     });
     const hit = await resolveContactRef(db, "biz", { source: "employee", id: EMP_ID });
-    expect(hit).toEqual({ name: "teammate", phone: "+16025551234" });
+    expect(hit).toEqual({ name: "teammate", phone: "+16025550121" });
   });
 
   it("returns null for a missing / inactive / phoneless employee", async () => {
@@ -125,7 +132,7 @@ describe("resolveContactRef", () => {
     // sender a "number" that is an address.
     const emailKeyed = stubDb({
       contacts: {
-        data: { display_name: "Valerie", customer_e164: "email:valm0417@gmail.com" },
+        data: { display_name: "Valerie", customer_e164: "email:redacted20@example.com" },
         error: null
       }
     });
@@ -176,8 +183,8 @@ describe("resolveVoiceContactRefs", () => {
   it("returns the SAME definition when no step carries a ref", async () => {
     const { db, calls } = stubDb({});
     const def = voiceDef([
-      { id: "r", type: "ring_handoff", toE164: "+16025551234" },
-      { id: "ai", type: "voice_ai_intake", notifyE164: "+16025551234" }
+      { id: "r", type: "ring_handoff", toE164: "+16025550121" },
+      { id: "ai", type: "voice_ai_intake", notifyE164: "+16025550121" }
     ]);
     expect(await resolveVoiceContactRefs(db, "biz", def)).toBe(def);
     expect(calls).toEqual([]);
@@ -185,7 +192,7 @@ describe("resolveVoiceContactRefs", () => {
 
   it("resolves ring_handoff / voice_transfer toRef into toE164 (input not mutated)", async () => {
     const { db } = stubDb({
-      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025551234" }, error: null }
+      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025550121" }, error: null }
     });
     const def = voiceDef([
       { id: "r", type: "ring_handoff", toRef: empRef, ringSeconds: 25 },
@@ -198,22 +205,80 @@ describe("resolveVoiceContactRefs", () => {
       type: "ring_handoff",
       toRef: empRef,
       ringSeconds: 25,
-      toE164: "+16025551234"
+      toE164: "+16025550121"
     });
     expect(out.steps[1]).toEqual({
       id: "t",
       type: "voice_transfer",
       toRef: empRef,
       whisper: "hi",
-      toE164: "+16025551234"
+      toE164: "+16025550121"
     });
     // Original untouched (raw JSONB reads are often shared/cached).
     expect((def.steps[0] as { toE164?: string }).toE164).toBeUndefined();
   });
 
+  it("resolves toRef inside voice_transfer targets, in order", async () => {
+    const { db } = stubDb({
+      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025550121" }, error: null },
+      contacts: { data: { display_name: "Pat", customer_e164: "+16025550000" }, error: null }
+    });
+    const def = voiceDef([
+      {
+        id: "t",
+        type: "voice_transfer",
+        targets: [
+          { toRef: empRef, ringSeconds: 25 },
+          { toE164: "+16025559999" },
+          { toRef: conRef }
+        ]
+      }
+    ]);
+    const out = await resolveVoiceContactRefs(db, "biz", def);
+    expect(out).not.toBe(def);
+    expect(out.steps[0]).toEqual({
+      id: "t",
+      type: "voice_transfer",
+      targets: [
+        { toRef: empRef, ringSeconds: 25, toE164: "+16025550121" },
+        { toE164: "+16025559999" },
+        { toRef: conRef, toE164: "+16025550000" }
+      ]
+    });
+    // An unresolvable target keeps its ref so compile drops it, like a
+    // single-target step whose ref went stale.
+    expect((def.steps[0] as { targets?: Array<{ toE164?: string }> }).targets?.[0]?.toE164).toBeUndefined();
+  });
+
+  it("keeps an unresolvable target's ref, and leaves a fully-numbered ladder untouched", async () => {
+    // The employee row is gone, so that target keeps its ref (compile drops
+    // it) while the contact target still resolves.
+    const { db } = stubDb({
+      ai_flow_team_members: { data: null, error: null },
+      contacts: { data: { display_name: "Pat", customer_e164: "+16025550000" }, error: null }
+    });
+    const def = voiceDef([
+      { id: "t", type: "voice_transfer", targets: [{ toRef: empRef }, { toRef: conRef }] }
+    ]);
+    const out = await resolveVoiceContactRefs(db, "biz", def);
+    expect(out).not.toBe(def);
+    expect(out.steps[0]).toEqual({
+      id: "t",
+      type: "voice_transfer",
+      targets: [{ toRef: empRef }, { toRef: conRef, toE164: "+16025550000" }]
+    });
+
+    // Fully numbered: nothing to resolve, so the definition passes through
+    // untouched (same identity, no new object).
+    const numbered = voiceDef([
+      { id: "t", type: "voice_transfer", targets: [{ toE164: "+16025550121" }] }
+    ]);
+    expect(await resolveVoiceContactRefs(db, "biz", numbered)).toBe(numbered);
+  });
+
   it("memoizes repeated refs to one query", async () => {
     const { db, calls } = stubDb({
-      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025551234" }, error: null }
+      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025550121" }, error: null }
     });
     const def = voiceDef([
       { id: "r1", type: "ring_handoff", toRef: empRef },
@@ -228,7 +293,7 @@ describe("resolveVoiceContactRefs", () => {
       contacts: { data: { display_name: "Pat", customer_e164: "+16025550000" }, error: null }
     });
     const def = voiceDef([
-      { id: "r", type: "ring_handoff", toE164: "+16025551234" },
+      { id: "r", type: "ring_handoff", toE164: "+16025550121" },
       { id: "ai", type: "voice_ai_intake", notifyRef: conRef }
     ]);
     const out = await resolveVoiceContactRefs(db, "biz", def);
@@ -239,16 +304,16 @@ describe("resolveVoiceContactRefs", () => {
     // The owner-copy recipient is late-bound like every other voice target, so a
     // saved teammate keeps working after their number changes.
     const { db } = stubDb({
-      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025551234" }, error: null },
+      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025550121" }, error: null },
       contacts: { data: { display_name: "Pat", customer_e164: "+16025550000" }, error: null }
     });
     const def = voiceDef([
-      { id: "r", type: "ring_handoff", toE164: "+16025551234" },
+      { id: "r", type: "ring_handoff", toE164: "+16025550121" },
       { id: "ai", type: "voice_ai_intake", notifyRef: empRef, alsoNotifyRef: conRef }
     ]);
     const out = await resolveVoiceContactRefs(db, "biz", def);
     expect(out.steps[1]).toMatchObject({
-      notifyE164: "+16025551234",
+      notifyE164: "+16025550121",
       alsoNotifyE164: "+16025550000"
     });
   });
@@ -256,12 +321,12 @@ describe("resolveVoiceContactRefs", () => {
   it("leaves alsoNotifyE164 alone when it is hardcoded or its ref misses", async () => {
     const { db, calls } = stubDb({ contacts: { data: null, error: null } });
     const pinned = voiceDef([
-      { id: "r", type: "ring_handoff", toE164: "+16025551234" },
+      { id: "r", type: "ring_handoff", toE164: "+16025550121" },
       {
         id: "ai",
         type: "voice_ai_intake",
-        notifyE164: "+16025551234",
-        alsoNotifyE164: "+16026951142",
+        notifyE164: "+16025550121",
+        alsoNotifyE164: "+16025550122",
         alsoNotifyRef: conRef
       }
     ]);
@@ -269,8 +334,8 @@ describe("resolveVoiceContactRefs", () => {
     expect(await resolveVoiceContactRefs(db, "biz", pinned)).toBe(pinned);
     expect(calls).toEqual([]);
     const unresolvable = voiceDef([
-      { id: "r", type: "ring_handoff", toE164: "+16025551234" },
-      { id: "ai", type: "voice_ai_intake", notifyE164: "+16025551234", alsoNotifyRef: conRef }
+      { id: "r", type: "ring_handoff", toE164: "+16025550121" },
+      { id: "ai", type: "voice_ai_intake", notifyE164: "+16025550121", alsoNotifyRef: conRef }
     ]);
     const out = await resolveVoiceContactRefs(db, "biz", unresolvable);
     expect((out.steps[1] as { alsoNotifyE164?: string }).alsoNotifyE164).toBeUndefined();
@@ -278,7 +343,7 @@ describe("resolveVoiceContactRefs", () => {
 
   it("resolves outbound_call toRef AND notifyRef independently", async () => {
     const { db } = stubDb({
-      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025551234" }, error: null },
+      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025550121" }, error: null },
       contacts: { data: { display_name: "Pat", customer_e164: "+16025550000" }, error: null }
     });
     const def = {
@@ -287,7 +352,7 @@ describe("resolveVoiceContactRefs", () => {
       steps: [{ id: "c", type: "outbound_call", toRef: conRef, notifyRef: empRef }]
     } as AiFlowDefinition;
     const out = await resolveVoiceContactRefs(db, "biz", def);
-    expect(out.steps[0]).toMatchObject({ toE164: "+16025550000", notifyE164: "+16025551234" });
+    expect(out.steps[0]).toMatchObject({ toE164: "+16025550000", notifyE164: "+16025550121" });
   });
 
   it("leaves outbound_call E164s unset when its refs do not resolve", async () => {
@@ -325,7 +390,7 @@ describe("resolveVoiceContactRefs", () => {
     const { db, calls } = stubDb({});
     const def = voiceDef([
       // toE164 wins, the ref must NOT be queried.
-      { id: "r", type: "ring_handoff", toE164: "+16025551234", toRef: empRef },
+      { id: "r", type: "ring_handoff", toE164: "+16025550121", toRef: empRef },
       // Malformed refs (wrong source / missing id / non-object) are ignored.
       { id: "t", type: "voice_transfer", toRef: { source: "owner", id: "x" } },
       { id: "ai", type: "voice_ai_intake", notifyRef: "not-an-object" },
@@ -350,10 +415,10 @@ describe("resolveVoiceContactRefs", () => {
 describe("resolveRefIdentityValues", () => {
   it("returns an employee's phone + email (trimmed, blanks dropped)", async () => {
     const { db, calls } = stubDb({
-      ai_flow_team_members: { data: { phone_e164: " +16025551234 ", email: "dave@x.com" }, error: null }
+      ai_flow_team_members: { data: { phone_e164: " +16025550121 ", email: "dave@x.com" }, error: null }
     });
     expect(await resolveRefIdentityValues(db, "biz", { source: "employee", id: EMP_ID })).toEqual([
-      "+16025551234",
+      "+16025550121",
       "dave@x.com"
     ]);
     expect(calls[0]).toEqual({
@@ -361,10 +426,10 @@ describe("resolveRefIdentityValues", () => {
       filters: { business_id: "biz", id: EMP_ID, active: true }
     });
     const noEmail = stubDb({
-      ai_flow_team_members: { data: { phone_e164: "+16025551234", email: null }, error: null }
+      ai_flow_team_members: { data: { phone_e164: "+16025550121", email: null }, error: null }
     });
     expect(await resolveRefIdentityValues(noEmail.db, "biz", { source: "employee", id: EMP_ID })).toEqual([
-      "+16025551234"
+      "+16025550121"
     ]);
   });
 
@@ -412,16 +477,16 @@ describe("resolveRefIdentityValues", () => {
     const { db } = stubDb({
       contacts: {
         data: {
-          customer_e164: "email:valm0417@gmail.com",
+          customer_e164: "email:redacted20@example.com",
           alias_e164s: null,
-          email: "valm0417@gmail.com"
+          email: "redacted20@example.com"
         },
         error: null
       }
     });
     expect(await resolveRefIdentityValues(db, "biz", { source: "contact", id: CON_ID })).toEqual([
-      "email:valm0417@gmail.com",
-      "valm0417@gmail.com"
+      "email:redacted20@example.com",
+      "redacted20@example.com"
     ]);
   });
 
@@ -440,7 +505,7 @@ describe("resolveFromMatchesRefValues", () => {
 
   it("resolves each distinct from_matches ref once, keyed by contactRefKey", async () => {
     const { db, calls } = stubDb({
-      ai_flow_team_members: { data: { phone_e164: "+16025551234", email: null }, error: null }
+      ai_flow_team_members: { data: { phone_e164: "+16025550121", email: null }, error: null }
     });
     const conditions: TriggerCondition[] = [
       { type: "contains", value: "lead" },
@@ -449,7 +514,7 @@ describe("resolveFromMatchesRefValues", () => {
       { type: "from_matches", value: "+1602" }
     ];
     const map = await resolveFromMatchesRefValues(db, "biz", conditions);
-    expect(map.get(contactRefKey(empRef))).toEqual(["+16025551234"]);
+    expect(map.get(contactRefKey(empRef))).toEqual(["+16025550121"]);
     expect(map.size).toBe(1);
     expect(calls).toHaveLength(1);
   });
@@ -537,5 +602,212 @@ describe("matchVoiceFlowByCaller", () => {
     ];
     const hit = await matchVoiceFlowByCaller(db, "biz", flows, CALLER);
     expect(hit?.id).toBe("contact-flow");
+  });
+});
+
+describe("resolveContactRef timezone", () => {
+  it("carries the contact's stored zone", async () => {
+    const { db } = stubDb({
+      contacts: {
+        data: {
+          display_name: "Pat Lee",
+          customer_e164: "+16025550000",
+          timezone: "America/Chicago",
+          timezone_source: "contact_said"
+        },
+        error: null
+      }
+    });
+    const hit = await resolveContactRef(db, "biz", { source: "contact", id: CON_ID });
+    expect(hit).toEqual({
+      name: "Pat Lee",
+      phone: "+16025550000",
+      timezone: "America/Chicago",
+      timezoneSource: "contact_said"
+    });
+  });
+
+  it("carries the teammate's stored zone", async () => {
+    const { db } = stubDb({
+      ai_flow_team_members: {
+        data: { name: "Dave", phone_e164: "+16025550121", timezone: "America/Phoenix" },
+        error: null
+      }
+    });
+    const hit = await resolveContactRef(db, "biz", { source: "employee", id: EMP_ID });
+    expect(hit).toEqual({ name: "Dave", phone: "+16025550121", timezone: "America/Phoenix" });
+  });
+
+  it("omits the zone when the row has none", async () => {
+    const { db } = stubDb({
+      contacts: { data: { display_name: "Pat Lee", customer_e164: "+16025550000" }, error: null }
+    });
+    const hit = await resolveContactRef(db, "biz", { source: "contact", id: CON_ID });
+    expect(hit).toEqual({ name: "Pat Lee", phone: "+16025550000" });
+  });
+});
+
+// Synthetic contact ids for the fallback-selection fixtures. The zones are
+// hand-written expectations: the Chicago contact lives only in the untaken
+// arm, the New York contact only on the taken path.
+const CHICAGO_CONTACT_ID = "33333333-3333-4333-8333-333333333333";
+const NY_CONTACT_ID = "44444444-4444-4444-8444-444444444444";
+
+/**
+ * A flow whose branch step forks on is_vip. The "vip" arm holds a send_sms
+ * to the Chicago contact; the "std" arm holds the step the caller passes in.
+ * Flat order: greet, br, vip-sms, std-sms, done.
+ */
+function branchFlow(stdArmSms: FlowStep): FlowStep[] {
+  return [
+    { id: "greet", type: "send_sms", to: "+16025550100", body: "hi" },
+    {
+      id: "br",
+      type: "branch",
+      question: "VIP?",
+      branches: [
+        {
+          id: "vip",
+          label: "VIP",
+          condition: { var: "is_vip", equals: "yes" },
+          steps: [
+            {
+              id: "vip-sms",
+              type: "send_sms",
+              toRef: { source: "contact", id: CHICAGO_CONTACT_ID },
+              body: "vip"
+            }
+          ]
+        },
+        {
+          id: "std",
+          label: "Standard",
+          condition: { var: "is_vip", equals: "no" },
+          steps: [stdArmSms]
+        }
+      ],
+      else: []
+    },
+    { id: "done", type: "notify_owner", message: "Done" }
+  ] as unknown as FlowStep[];
+}
+
+describe("findActiveContactRefStep", () => {
+  it("ignores a contact ref in an untaken branch arm", () => {
+    // The run took the "std" arm; the only contact ref sits in the untaken
+    // "vip" arm, so there is no ref on the active path after resume and the
+    // recipient clock must stay unset, not America/Chicago.
+    const flat = flattenSteps(
+      branchFlow({ id: "std-sms", type: "send_sms", to: "+16025550101", body: "std" })
+    );
+    const vars = { [branchChoiceVar("br")]: "std" };
+    const resolvedIndex = flat.findIndex((e) => e.step.id === "br");
+    expect(findActiveContactRefStep(flat, resolvedIndex, vars)).toBeUndefined();
+  });
+
+  it("returns the active-path contact ref, never the untaken arm's", () => {
+    // Same setup, but the taken "std" arm points at the New York contact:
+    // the fallback must return that ref, not the Chicago one in the
+    // untaken arm.
+    const flat = flattenSteps(
+      branchFlow({
+        id: "std-sms",
+        type: "send_sms",
+        toRef: { source: "contact", id: NY_CONTACT_ID },
+        body: "std"
+      })
+    );
+    const vars = { [branchChoiceVar("br")]: "std" };
+    const resolvedIndex = flat.findIndex((e) => e.step.id === "br");
+    expect(findActiveContactRefStep(flat, resolvedIndex, vars)).toEqual({
+      source: "contact",
+      id: NY_CONTACT_ID
+    });
+  });
+
+  it("skips a contact ref before the resume index", () => {
+    // The greeting already sent to the Chicago contact; the run resumes at
+    // the branch step, so that earlier ref cannot name the recipient of the
+    // sends still to come.
+    const steps: FlowStep[] = [
+      {
+        id: "greet",
+        type: "send_sms",
+        toRef: { source: "contact", id: CHICAGO_CONTACT_ID },
+        body: "hi"
+      },
+      { id: "done", type: "notify_owner", message: "Done" }
+    ];
+    const flat = flattenSteps(steps);
+    const resolvedIndex = flat.findIndex((e) => e.step.id === "done");
+    expect(findActiveContactRefStep(flat, resolvedIndex, {})).toBeUndefined();
+  });
+
+  it("returns a trunk contact ref at or after the resume index", () => {
+    const steps: FlowStep[] = [
+      {
+        id: "greet",
+        type: "send_sms",
+        toRef: { source: "contact", id: NY_CONTACT_ID },
+        body: "hi"
+      },
+      { id: "done", type: "notify_owner", message: "Done" }
+    ];
+    const flat = flattenSteps(steps);
+    expect(findActiveContactRefStep(flat, 0, {})).toEqual({
+      source: "contact",
+      id: NY_CONTACT_ID
+    });
+  });
+
+  it("skips employee refs and non-sms steps", () => {
+    const steps: FlowStep[] = [
+      {
+        id: "to-emp",
+        type: "send_sms",
+        toRef: { source: "employee", id: EMP_ID },
+        body: "hi"
+      },
+      {
+        id: "ring",
+        type: "ring_handoff",
+        toRef: { source: "contact", id: NY_CONTACT_ID }
+      }
+    ] as unknown as FlowStep[];
+    const flat = flattenSteps(steps);
+    // The fallback is contact-only and send_sms-only: neither step qualifies.
+    expect(findActiveContactRefStep(flat, 0, {})).toBeUndefined();
+  });
+});
+
+describe("executeRun contact-ref fallback: only the resume-gated lookup remains", () => {
+  // The worker is Deno-side and outside the vitest coverage gate, so these
+  // pins are the CI guard for the structural claim Bugbot reviewed: the
+  // early scan (before resolveResumeIndex, over every flattened step
+  // including untaken arms) is gone, and the only contact-ref timezone
+  // fallback left is the resume-gated one.
+  const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+
+  it("has no contact-ref scan before the resume index is resolved", () => {
+    const flatAt = worker.indexOf("const flat = flattenSteps(def.steps);");
+    const resumeAt = worker.indexOf("const resolvedIndex = resolveResumeIndex(");
+    expect(flatAt).toBeGreaterThan(-1);
+    expect(resumeAt).toBeGreaterThan(flatAt);
+    const before = worker.slice(flatAt, resumeAt);
+    expect(before).not.toContain("resolveContactRef");
+    expect(before).not.toContain("flat.find");
+  });
+
+  it("the only contact-ref timezone fallback runs through findActiveContactRefStep", () => {
+    const resumeAt = worker.indexOf("const resolvedIndex = resolveResumeIndex(");
+    const loopAt = worker.indexOf("let index = resolvedIndex;");
+    expect(resumeAt).toBeGreaterThan(-1);
+    expect(loopAt).toBeGreaterThan(resumeAt);
+    const setup = worker.slice(resumeAt, loopAt);
+    expect(setup).toContain("findActiveContactRefStep(flat, resolvedIndex, scope.vars)");
+    // Exactly one resolveContactRef call in the setup region: the
+    // fallback's own, after the resume index is known.
+    const calls = setup.match(/resolveContactRef\(/g) ?? [];
+    expect(calls).toHaveLength(1);
   });
 });

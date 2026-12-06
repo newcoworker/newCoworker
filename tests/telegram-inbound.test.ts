@@ -88,7 +88,7 @@ const LINKED = {
   external_user_id: "4242",
   employee_id: null,
   is_owner: true,
-  verified_phone_e164: "+15145188192",
+  verified_phone_e164: "+15145550118",
   verified_email: null,
   linked_via: "shared_contact" as const
 };
@@ -170,7 +170,7 @@ describe("enrolling by sharing a contact card", () => {
     const out = await handleTelegramMessage(
       {
         connection: CONNECTION,
-        update: contactUpdate({ phone_number: "+15145188192", user_id: 9999 })
+        update: contactUpdate({ phone_number: "+15145550118", user_id: 9999 })
       },
       d
     );
@@ -181,7 +181,7 @@ describe("enrolling by sharing a contact card", () => {
   it("refuses a contact card carrying no user id at all", async () => {
     const d = deps();
     const out = await handleTelegramMessage(
-      { connection: CONNECTION, update: contactUpdate({ phone_number: "+15145188192" }) },
+      { connection: CONNECTION, update: contactUpdate({ phone_number: "+15145550118" }) },
       d
     );
     expect(out).toEqual({ enqueued: false, reason: "contact_not_own" });
@@ -196,7 +196,7 @@ describe("enrolling by sharing a contact card", () => {
     const out = await handleTelegramMessage(
       {
         connection: CONNECTION,
-        update: contactUpdate({ phone_number: "+15145188192", user_id: 4242 })
+        update: contactUpdate({ phone_number: "+15145550118", user_id: 4242 })
       },
       d
     );
@@ -211,7 +211,7 @@ describe("enrolling by sharing a contact card", () => {
     const out = await handleTelegramMessage(
       {
         connection: CONNECTION,
-        update: contactUpdate({ phone_number: "+1 (514) 518-8192", user_id: 4242 })
+        update: contactUpdate({ phone_number: "+1 (514) 555-0118", user_id: 4242 })
       },
       d
     );
@@ -226,7 +226,7 @@ describe("enrolling by sharing a contact card", () => {
         // the roster is consulted fresh on every turn and a roster edit
         // takes effect immediately.
         employeeId: null,
-        verifiedPhoneE164: "+15145188192",
+        verifiedPhoneE164: "+15145550118",
         linkedVia: "shared_contact"
       })
     );
@@ -243,7 +243,7 @@ describe("enrolling by sharing a contact card", () => {
     await handleTelegramMessage(
       {
         connection: CONNECTION,
-        update: contactUpdate({ phone_number: "+15145188192", user_id: 4242 })
+        update: contactUpdate({ phone_number: "+15145550118", user_id: 4242 })
       },
       d
     );
@@ -389,7 +389,7 @@ describe("a connected account gets a turn", () => {
     await handleTelegramMessage({ connection: CONNECTION, update: update() }, d);
     expect(d.updateIdentity).toHaveBeenCalledWith(
       "conv-1",
-      expect.objectContaining({ phoneE164: "+15145188192" })
+      expect.objectContaining({ phoneE164: "+15145550118" })
     );
   });
 
@@ -406,7 +406,7 @@ describe("a connected account gets a turn", () => {
     await handleTelegramMessage({ connection: CONNECTION, update: update() }, d);
     expect(d.updateIdentity).toHaveBeenCalledWith(
       "conv-1",
-      expect.objectContaining({ phoneE164: "+15145188192" })
+      expect.objectContaining({ phoneE164: "+15145550118" })
     );
   });
 
@@ -453,7 +453,7 @@ describe("a connected account gets a turn", () => {
         id: "conv-1",
         user_display_name: "Dana Ruiz",
         user_email: null,
-        user_phone_e164: "+15145188192"
+        user_phone_e164: "+15145550118"
       }) as never)
     });
     await handleTelegramMessage({ connection: CONNECTION, update: update() }, d);
@@ -470,7 +470,7 @@ describe("a connected account gets a turn", () => {
         id: "conv-1",
         user_display_name: "Dana Ruiz",
         user_email: null,
-        user_phone_e164: "+15145188192"
+        user_phone_e164: "+15145550118"
       }) as never)
     });
     await handleTelegramMessage({ connection: CONNECTION, update: update() }, d);
@@ -502,17 +502,17 @@ describe("failures that must not become webhook errors", () => {
       ["not linked", update(), deps({ send })],
       [
         "contact not own",
-        update({ text: undefined, contact: { phone_number: "+15145188192", user_id: 1 } }),
+        update({ text: undefined, contact: { phone_number: "+15145550118", user_id: 1 } }),
         deps({ send })
       ],
       [
         "contact not staff",
-        update({ text: undefined, contact: { phone_number: "+15145188192", user_id: 4242 } }),
+        update({ text: undefined, contact: { phone_number: "+15145550118", user_id: 4242 } }),
         deps({ send })
       ],
       [
         "contact accepted",
-        update({ text: undefined, contact: { phone_number: "+15145188192", user_id: 4242 } }),
+        update({ text: undefined, contact: { phone_number: "+15145550118", user_id: 4242 } }),
         deps({
           send,
           resolveSpeaker: vi.fn(async () => ({
@@ -563,7 +563,7 @@ describe("failures that must not become webhook errors", () => {
     );
     expect(d.updateIdentity).toHaveBeenCalledWith(
       "conv-1",
-      expect.objectContaining({ displayName: "Dana Ruiz", phoneE164: "+15145188192" })
+      expect.objectContaining({ displayName: "Dana Ruiz", phoneE164: "+15145550118" })
     );
   });
 });
@@ -588,8 +588,8 @@ describe("normalising a shared phone number", () => {
   };
 
   it.each([
-    ["+1 (514) 518-8192", "+15145188192"],
-    ["15145188192", "+15145188192"],
+    ["+1 (514) 555-0118", "+15145550118"],
+    ["15145550118", "+15145550118"],
     ["+852 9123 4567", "+85291234567"]
   ])("normalises %s to %s before matching it against the roster", async (raw, expected) => {
     const { d } = await share(raw);

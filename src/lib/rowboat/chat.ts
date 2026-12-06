@@ -1,3 +1,5 @@
+import { rowboatProjectLabel, tenantHostLabel } from "@/lib/tenant-host";
+
 /**
  * Node-side Rowboat chat client used by /api/dashboard/chat.
  *
@@ -38,12 +40,28 @@ export const DEFAULT_ROWBOAT_CHAT_URL_TEMPLATE =
 
 export const DEFAULT_ROWBOAT_CHAT_TIMEOUT_MS = 30_000;
 
-export function buildRowboatChatUrl(businessId: string, projectId: string): string {
+/**
+ * The tenant's Rowboat /chat URL, or null when either id is not usable in
+ * a URL: the business id must be a UUID and the project id must not be
+ * empty or contain / ? # @ or whitespace. tenantHostLabel and
+ * rowboatProjectLabel are the request-forgery barriers here, so a bad id
+ * never reaches the host or the path and callers take their invalid-id
+ * path instead.
+ */
+export function buildRowboatChatUrl(businessId: string, projectId: string): string | null {
+  let label: string;
+  let project: string;
+  try {
+    label = tenantHostLabel(businessId);
+    project = rowboatProjectLabel(projectId);
+  } catch {
+    return null;
+  }
   const template =
     process.env.ROWBOAT_CHAT_URL_TEMPLATE ?? DEFAULT_ROWBOAT_CHAT_URL_TEMPLATE;
   return template
-    .replace(/\{businessId\}/g, businessId)
-    .replace(/\{projectId\}/g, projectId);
+    .replace(/\{businessId\}/g, label)
+    .replace(/\{projectId\}/g, project);
 }
 
 export function assistantFromRowboat(json: unknown): string {
@@ -86,6 +104,7 @@ export type CallRowboatChatOutput = ParsedRowboatChat;
 /**
  * Throws with one of these Error messages so callers can map to friendly
  * copy without string sniffing on arbitrary network errors:
+ *   - `rowboat_invalid_id`
  *   - `rowboat_timeout`
  *   - `rowboat_http_<status>`
  *   - `rowboat_empty_assistant`
@@ -105,6 +124,7 @@ export async function callRowboatChat(
   } = input;
 
   const url = buildRowboatChatUrl(businessId, projectId);
+  if (!url) throw new Error("rowboat_invalid_id");
 
   const body: Record<string, unknown> = {
     messages,
@@ -503,6 +523,11 @@ export async function* callRowboatChatStream(
   const idleMs = idleTimeoutMs ?? DEFAULT_ROWBOAT_STREAM_IDLE_MS;
 
   const url = buildRowboatChatUrl(businessId, projectId);
+  if (!url) {
+    // Invalid business or project id: no fetch, no timers to clean up yet.
+    yield { type: "error", message: "rowboat_invalid_id" };
+    return;
+  }
   const body: Record<string, unknown> = {
     messages,
     stream: true

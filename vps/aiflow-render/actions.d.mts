@@ -34,6 +34,7 @@ export interface RenderAction {
 }
 
 export const NAV_TIMEOUT_MS: number;
+export const NAV_WAIT_UNTIL: string;
 export const ACTION_TIMEOUT_MS: number;
 export const MAX_ACTIONS: number;
 export const MAX_WHILE_PRESENT_CLICKS: number;
@@ -51,6 +52,13 @@ export function capForEachList(hrefs: string[]): {
   capNote: string | null;
 };
 export const CLICK_TEXT_APPEAR_MS: number;
+export const FOREACH_LINK_APPEAR_MS: number;
+export const FOREACH_LINK_STEADY_MS: number;
+export const FOREACH_LINK_STEADY_POLL_MS: number;
+/** Early-return slack for the first-row wait deadline classification. */
+export const FOREACH_LIST_WAIT_SLACK_MS: number;
+/** Redeploy marker: merging vps/aiflow-render does not ship the sidecar. */
+export const FOREACH_LIST_WAIT_REDEPLOY_NOTE: string;
 export const CHECK_TOTAL_APPEAR_MS: number;
 export const CLICK_TEXT_APPEAR_POLL_MS: number;
 export const EXPECT_TEXT_TIMEOUT_MS: number;
@@ -211,6 +219,58 @@ export function waitForExpectedText(
   text: unknown,
   timeoutMs?: number
 ): Promise<boolean>;
+export function waitForForEachLinks(
+  page: RenderPage,
+  selector: string,
+  timeoutMs?: number
+): Promise<boolean>;
+export interface ForEachListWaitOutcome {
+  appeared: boolean;
+  rows: number;
+  stable: boolean;
+  timedOut: boolean;
+  waitedMs: number;
+  /** True when the full budget passed with 0 rows: a confirmed-empty list. */
+  empty?: boolean;
+}
+export function waitForForEachListSettled(
+  page: RenderPage,
+  selector: string,
+  timeoutMs?: number,
+  opts?: { steadyMs?: number; pollMs?: number }
+): Promise<ForEachListWaitOutcome>;
+export function formatForEachWaitNote(
+  listWait: ForEachListWaitOutcome | null | undefined,
+  selector: string
+): string;
+/** Best-effort SPA settle: network quiet, load, visible text, short delay. */
+export function settlePage(page: RenderPage): Promise<void>;
+
+/** Loop-over-list outcome: the shape the worker reads as `forEach`. */
+export interface ForEachLoopResult {
+  items: number;
+  succeeded: number;
+  failed: number;
+  remaining: number;
+  actionsCompleted: number;
+  listWait: ForEachListWaitOutcome;
+  notes: string[];
+  errors: string[];
+}
+/**
+ * Loop `actions` over every row matching `forEachLink`. Rows with a usable
+ * href are visited; rows without one are acted on in place (drawer). When
+ * `opts.setupActions` is set, those actions run once on the landing page
+ * before the list wait and snapshot.
+ */
+export function performForEach(
+  page: RenderPage,
+  forEachLink: string,
+  actions: readonly RenderAction[],
+  matchNames: readonly string[] | null,
+  listWait?: ForEachListWaitOutcome | null,
+  opts?: { setupActions?: readonly RenderAction[] | null }
+): Promise<ForEachLoopResult>;
 
 /**
  * One action's dry-run verdict. `options` is present only on

@@ -110,6 +110,7 @@ function makeDeps(
     runTurn: vi.fn(async () => ({
       reply: "Happy to help!",
       refusedOverCap: false,
+      suppressedOverCap: false,
       toolRounds: 0
     })),
     send: vi.fn(async () => ({ messageId: "mid-out" })),
@@ -218,6 +219,97 @@ describe("processMessengerJobs", () => {
     });
     await processMessengerJobs({}, deps3);
     expect(deps3.updateContact).not.toHaveBeenCalled();
+  });
+
+  it("sends the handoff line in local mode when the engine refuses over cap without suppressing", async () => {
+    const deps = makeDeps({
+      runTurn: vi.fn(async () => ({
+        reply: "Let me have someone get back to you.",
+        refusedOverCap: true,
+        suppressedOverCap: false,
+        toolRounds: 0
+      }))
+    });
+    const summary = await processMessengerJobs({}, deps);
+    expect(summary).toEqual({ requeued: 0, claimed: 1, replied: 1, failed: 0 });
+    expect(deps.send).toHaveBeenCalledWith(
+      "messenger",
+      "p1",
+      "page-tok",
+      "psid-1",
+      "Let me have someone get back to you."
+    );
+    expect(deps.complete).toHaveBeenCalledWith(
+      "job-1",
+      "Let me have someone get back to you.",
+      9
+    );
+    expect(deps.fail).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing in pause mode when the engine suppresses the over-cap turn", async () => {
+    const deps = makeDeps({
+      runTurn: vi.fn(async () => ({
+        reply: "",
+        refusedOverCap: true,
+        suppressedOverCap: true,
+        suppressReason: "pause" as const,
+        toolRounds: 0
+      }))
+    });
+    const summary = await processMessengerJobs({}, deps);
+    expect(summary).toEqual({ requeued: 0, claimed: 1, replied: 0, failed: 1 });
+    expect(deps.send).not.toHaveBeenCalled();
+    expect(deps.complete).not.toHaveBeenCalled();
+    expect(deps.fail).toHaveBeenCalledWith(
+      "job-1",
+      "suppressed_over_ai_budget_paused",
+      "over_cap_behavior_pause",
+      "2026-07-15T20:05:00Z"
+    );
+  });
+
+  it("sends nothing and records the local reason when the engine suppresses after the handoff already went out", async () => {
+    const deps = makeDeps({
+      runTurn: vi.fn(async () => ({
+        reply: "",
+        refusedOverCap: true,
+        suppressedOverCap: true,
+        suppressReason: "local_handoff_sent" as const,
+        toolRounds: 0
+      }))
+    });
+    const summary = await processMessengerJobs({}, deps);
+    expect(summary).toEqual({ requeued: 0, claimed: 1, replied: 0, failed: 1 });
+    expect(deps.send).not.toHaveBeenCalled();
+    expect(deps.complete).not.toHaveBeenCalled();
+    expect(deps.fail).toHaveBeenCalledWith(
+      "job-1",
+      "suppressed_over_ai_budget_local_handoff_sent",
+      "over_cap_behavior_local_handoff_sent",
+      "2026-07-15T20:05:00Z"
+    );
+  });
+
+  it("defaults to the pause reason when the engine suppresses without naming a reason", async () => {
+    const deps = makeDeps({
+      runTurn: vi.fn(async () => ({
+        reply: "",
+        refusedOverCap: true,
+        suppressedOverCap: true,
+        toolRounds: 0
+      }))
+    });
+    const summary = await processMessengerJobs({}, deps);
+    expect(summary).toEqual({ requeued: 0, claimed: 1, replied: 0, failed: 1 });
+    expect(deps.send).not.toHaveBeenCalled();
+    expect(deps.complete).not.toHaveBeenCalled();
+    expect(deps.fail).toHaveBeenCalledWith(
+      "job-1",
+      "suppressed_over_ai_budget_paused",
+      "over_cap_behavior_pause",
+      "2026-07-15T20:05:00Z"
+    );
   });
 
   it("does not generate or send a reply when Messenger auto-reply is off", async () => {
@@ -542,6 +634,30 @@ describe("a dead Meta token during a send", () => {
       );
       expect(deps.requeue).not.toHaveBeenCalled();
     }
+  });
+
+  it("passes the matched row's id when reporting a dead token", async () => {
+    // The worker resolves the send account from the conversation's Page,
+    // so it knows exactly which row died: flag that row, not the
+    // business's first one.
+    const { reportMetaCallFailure } = await import("@/lib/meta/token-health");
+    vi.mocked(reportMetaCallFailure).mockClear();
+    const deps = makeDeps({
+      claimJob: vi.fn().mockResolvedValueOnce(job({ attempts: 0 })).mockResolvedValue(null),
+      resolveSendAccount: vi.fn(async () => ({
+        token: "page-tok",
+        connectionId: "mc-9"
+      })),
+      send: vi.fn(async () => {
+        throw deadToken();
+      })
+    });
+    await processMessengerJobs({}, deps);
+    expect(vi.mocked(reportMetaCallFailure)).toHaveBeenCalledWith(
+      BIZ,
+      expect.any(Error),
+      { surface: "messenger_send", connectionId: "mc-9" }
+    );
   });
 
   it("does NOT flag the Facebook connection when WHATSAPP's credential dies", async () => {

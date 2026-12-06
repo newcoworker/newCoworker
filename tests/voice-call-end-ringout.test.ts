@@ -7,6 +7,10 @@ import {
   sendRingoutOwnerSms,
   type RingoutOwnerSmsDb
 } from "../supabase/functions/_shared/voice_ringout_owner_sms";
+import {
+  callerSpokeOnCall,
+  derivePlaceCallOutcome
+} from "../supabase/functions/_shared/ai_flows/call_outcome";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const callEndSrc = readFileSync(
@@ -16,23 +20,25 @@ const callEndSrc = readFileSync(
 
 const BIZ = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 const CALL = "v3:ringout-test";
-const OWNER = "+16025245719";
+const OWNER = "+16025550101";
+const COPY = "+16025550102";
 const LEAD = "+14805551212";
 const FROM = "+16025550999";
 const PROFILE = "40000000-0000-4000-8000-000000000001";
 
-const WITH_NOTE = `AI follow-up call to Thuy Le (${LEAD}): rang out, no answer, and sent text.`;
-const NO_NOTE = `AI follow-up call to Thuy Le (${LEAD}): rang out, no answer.`;
+const WITH_NOTE = `AI follow-up call to Pat Example (${LEAD}): rang out, no answer, and sent text.`;
+const NO_NOTE = `AI follow-up call to Pat Example (${LEAD}): rang out, no answer.`;
 
 type QueryResult = { data: unknown; error: { message: string } | null };
 
-function sessionContext(note?: string) {
+function sessionContext(note?: string, copyE164?: string) {
   return outboundSessionContext({
     toE164: LEAD,
     notifyE164: OWNER,
     persona: null,
     captureFields: null,
-    ...(note ? { noAnswerSummaryNote: note } : {})
+    ...(note ? { noAnswerSummaryNote: note } : {}),
+    ...(copyE164 ? { copyNotifyE164: copyE164 } : {})
   });
 }
 
@@ -46,17 +52,28 @@ function harness(over: {
   fetchStatus?: number;
   fetchBody?: string;
   fetchThrow?: boolean;
+  /** Throw from the nth Telnyx send attempt (1-based), instead of the first. */
+  fetchThrowOn?: number;
+  /** Return the error status from the nth Telnyx send attempt (1-based). */
+  fetchStatusOn?: number;
+  /** Monthly cap: the reserve refuses instead of granting a slot. */
+  reserve?: "capped";
+  /** Cap the nth try_reserve_sms_outbound_slot call (1-based), instead of all. */
+  reserveCappedOn?: number;
 } = {}) {
   const inserts: Record<string, unknown>[] = [];
   const contactFilters: string[] = [];
   const rpcs: string[] = [];
   let claimed = over.alreadyClaimed === true;
   let fetchAttempts = 0;
+  let reserveAttempts = 0;
   const fetchImpl = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
     fetchAttempts += 1;
-    const first = fetchAttempts === 1;
-    if (over.fetchThrow && first) throw new Error("network down");
-    if (first && over.fetchStatus && over.fetchStatus >= 400) {
+    if (over.fetchThrowOn === fetchAttempts || (over.fetchThrow && fetchAttempts === 1)) {
+      throw new Error("network down");
+    }
+    const errorAttempt = over.fetchStatusOn ?? 1;
+    if (fetchAttempts === errorAttempt && over.fetchStatus && over.fetchStatus >= 400) {
       return new Response(over.fetchBody ?? "nope", { status: over.fetchStatus });
     }
     return new Response(over.fetchBody ?? JSON.stringify({ data: { id: "msg_1" } }), {
@@ -79,8 +96,18 @@ function harness(over: {
         claimed = false;
         return { data: null, error: null };
       }
-      if (fn === "meter_sms_operational_send") {
-        return { data: { counted: true, source: "plan" }, error: null };
+      if (fn === "try_reserve_sms_outbound_slot") {
+        reserveAttempts += 1;
+        if (over.reserve === "capped" || over.reserveCappedOn === reserveAttempts) {
+          return {
+            data: { ok: false, reason: "monthly_sms_limit", window_start: "2026-11-01T00:00:00Z" },
+            error: null
+          };
+        }
+        return {
+          data: { ok: true, source: "plan", window_start: "2026-11-01T00:00:00Z" },
+          error: null
+        };
       }
       if (fn === "release_sms_outbound_slot") {
         return { data: null, error: null };
@@ -101,7 +128,7 @@ function harness(over: {
         },
         async limit(): Promise<QueryResult> {
           if (over.contact === "throw") throw new Error("contacts down");
-          return over.contact ?? { data: [{ display_name: "Thuy Le" }], error: null };
+          return over.contact ?? { data: [{ display_name: "Pat Example" }], error: null };
         },
         async maybeSingle(): Promise<QueryResult> {
           if (over.settings === "throw") throw new Error("settings down");
@@ -148,7 +175,11 @@ async function send(h: ReturnType<typeof harness>, a = args()) {
 }
 
 function sentText(h: ReturnType<typeof harness>): string {
-  const init = h.fetchImpl.mock.calls[0]?.[1] as RequestInit | undefined;
+  return sentTextAt(h, 0);
+}
+
+function sentTextAt(h: ReturnType<typeof harness>, index: number): string {
+  const init = h.fetchImpl.mock.calls[index]?.[1] as RequestInit | undefined;
   const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
   return body.text ?? "";
 }
@@ -184,7 +215,95 @@ describe("sendRingoutOwnerSms", () => {
     ]);
     expect(h.rpcs.filter((fn) => fn === "voice_claim_ringout_owner_sms")).toHaveLength(2);
     expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
-    expect(h.rpcs).toContain("meter_sms_operational_send");
+    expect(h.rpcs).toContain("try_reserve_sms_outbound_slot");
+  });
+
+  it("texts the assigned-agent copy too, with its own idempotency key and log row", async () => {
+    const h = harness();
+    const result = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(result).toEqual({ sent: true, reason: "sent" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(sentTextAt(h, 0)).toBe(WITH_NOTE);
+    expect(sentTextAt(h, 1)).toBe(WITH_NOTE);
+    const copyInit = h.fetchImpl.mock.calls[1][1] as RequestInit;
+    expect((copyInit.headers as Record<string, string>)["Idempotency-Key"]).toBe(
+      "ringout-copy-v3-ringout-test"
+    );
+    expect(h.inserts).toEqual([
+      {
+        business_id: BIZ,
+        to_e164: OWNER,
+        from_e164: FROM,
+        body: WITH_NOTE,
+        source: "voice_owner_summary",
+        run_id: null,
+        flow_id: null,
+        telnyx_message_id: "msg_1",
+        channel: "sms"
+      },
+      {
+        business_id: BIZ,
+        to_e164: COPY,
+        from_e164: FROM,
+        body: WITH_NOTE,
+        source: "voice_owner_summary",
+        run_id: null,
+        flow_id: null,
+        telnyx_message_id: "msg_1",
+        channel: "sms"
+      }
+    ]);
+    expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
+  });
+
+  it("does not double-text when the copy number equals the owner number", async () => {
+    const h = harness();
+    const result = await send(h, args({ context: sessionContext("and sent text", OWNER) }));
+    expect(result).toEqual({ sent: true, reason: "sent" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(h.inserts).toHaveLength(1);
+  });
+
+  it("keeps the claim when the copy send throws, so a redelivery cannot re-text the owner", async () => {
+    const h = harness({ fetchThrowOn: 2 });
+    const first = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(first).toEqual({ sent: true, reason: "sent_copy_failed" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(h.inserts).toHaveLength(1);
+    expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
+  });
+
+  it("a redelivery after a copy failure does not text the owner again", async () => {
+    const h = harness({ fetchThrowOn: 2 });
+    const first = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(first).toEqual({ sent: true, reason: "sent_copy_failed" });
+    expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
+    const retry = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(retry).toEqual({ sent: false, reason: "duplicate" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(h.inserts).toHaveLength(1);
+  });
+
+  it("reports sent_copy_failed and keeps the claim when the cap refuses the copy send", async () => {
+    const h = harness({ reserveCappedOn: 2 });
+    const result = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(result).toEqual({ sent: true, reason: "sent_copy_failed" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(h.inserts).toHaveLength(1);
+    expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
+  });
+
+  it("keeps the claim when Telnyx rejects the copy send, so a later event is a duplicate", async () => {
+    const h = harness({ fetchStatusOn: 2, fetchStatus: 500, fetchBody: "nope" });
+    const result = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(result).toEqual({ sent: true, reason: "sent_copy_failed" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(h.inserts).toHaveLength(1);
+    expect(h.rpcs).not.toContain("voice_release_ringout_owner_sms");
+    const retry = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(retry).toEqual({ sent: false, reason: "duplicate" });
+    expect(h.fetchImpl).toHaveBeenCalledTimes(2);
+    expect(h.inserts).toHaveLength(1);
   });
 
   it("texts once without the trailing clause when the session has no note", async () => {
@@ -286,7 +405,7 @@ describe("sendRingoutOwnerSms", () => {
     const cases: Array<QueryResult | "throw"> = [
       "throw",
       { data: null, error: { message: "contacts db" } },
-      { data: { display_name: "Thuy Le" }, error: null },
+      { data: { display_name: "Pat Example" }, error: null },
       { data: [], error: null },
       { data: [{ display_name: 12 }], error: null },
       { data: [{ display_name: "   " }], error: null }
@@ -307,7 +426,7 @@ describe("sendRingoutOwnerSms", () => {
   });
 
   it("keeps a spaced display name, trimmed", async () => {
-    const h = harness({ contact: { data: [{ display_name: "  Thuy Le  " }], error: null } });
+    const h = harness({ contact: { data: [{ display_name: "  Pat Example  " }], error: null } });
     expect(await send(h, args({ context: sessionContext() }))).toEqual({ sent: true, reason: "sent" });
     expect(sentText(h)).toBe(NO_NOTE);
   });
@@ -325,8 +444,16 @@ describe("sendRingoutOwnerSms", () => {
     }
   });
 
-  it("releases the claim when Telnyx rejects or the send throws, so a later event can retry", async () => {
-    const rejected = harness({ fetchStatus: 500, fetchBody: "nope" });
+  it("reports monthly_sms_limit and releases the claim when the cap refuses the send", async () => {
+    const h = harness({ reserve: "capped" });
+    const result = await send(h);
+    expect(result).toEqual({ sent: false, reason: "monthly_sms_limit" });
+    expect(h.fetchImpl).not.toHaveBeenCalled();
+    expect(h.inserts).toEqual([]);
+    expect(h.rpcs).toContain("voice_release_ringout_owner_sms");
+  });
+
+  it("releases the claim when Telnyx rejects or the send throws, so a later event can retry", async () => {    const rejected = harness({ fetchStatus: 500, fetchBody: "nope" });
     expect(await send(rejected)).toEqual({ sent: false, reason: "send_failed" });
     expect(rejected.rpcs).toContain("voice_release_ringout_owner_sms");
     expect(rejected.inserts).toEqual([]);
@@ -369,5 +496,361 @@ describe("telnyx-voice-call-end unanswered hangup", () => {
     expect(branch).toContain("voice_release_reservation_on_answer_fail");
     expect(callEndSrc.slice(end)).not.toContain("sendRingoutOwnerSms");
     expect(callEndSrc.match(/sendRingoutOwnerSms/g)).toHaveLength(2);
+  });
+});
+
+describe("derivePlaceCallOutcome", () => {
+  it("scores a silent connected call as no_answer for the cadence", () => {
+    // Pat Example, Nov 25 8:31 AM MST: 15 s, AI greeting only, zero
+    // caller turns, no machine verdict. The no-answer text must fire.
+    expect(
+      derivePlaceCallOutcome({
+        transferInitiated: false,
+        machine: false,
+        answered: true,
+        callerSpoke: false
+      })
+    ).toBe("no_answer");
+  });
+
+  it("keeps answered when the caller spoke at least once", () => {
+    expect(
+      derivePlaceCallOutcome({
+        transferInitiated: false,
+        machine: false,
+        answered: true,
+        callerSpoke: true
+      })
+    ).toBe("answered");
+  });
+
+  it("keeps answered when caller speech is unknown (missing transcript row)", () => {
+    // A missing row means the hangup raced the bridge finalize. Unknown is
+    // not silence: never downgrade on missing data.
+    expect(
+      derivePlaceCallOutcome({
+        transferInitiated: false,
+        machine: false,
+        answered: true,
+        callerSpoke: null
+      })
+    ).toBe("answered");
+  });
+
+  it("a machine verdict still rides no_answer even when the caller spoke", () => {
+    // The machine greeting itself is recorded as a caller turn, so caller
+    // speech must not override the AMD stamp.
+    expect(
+      derivePlaceCallOutcome({
+        transferInitiated: false,
+        machine: true,
+        answered: true,
+        callerSpoke: true
+      })
+    ).toBe("no_answer");
+  });
+
+  it("a transfer still wins over silence and a machine verdict", () => {
+    expect(
+      derivePlaceCallOutcome({
+        transferInitiated: true,
+        machine: true,
+        answered: true,
+        callerSpoke: false
+      })
+    ).toBe("transferred");
+  });
+
+  it("an unanswered leg stays no_answer", () => {
+    expect(
+      derivePlaceCallOutcome({
+        transferInitiated: false,
+        machine: false,
+        answered: false,
+        callerSpoke: null
+      })
+    ).toBe("no_answer");
+  });
+});
+
+type ScriptedResult = { data?: unknown; error?: { message: string } | null };
+
+/** Chainable fake supabase for the transcript reads: one scripted result per terminal await. */
+function transcriptDb(results: ScriptedResult[], over: { throwOnFrom?: boolean } = {}) {
+  let idx = 0;
+  const calls: Array<{ table: string; name: string; args: unknown[] }> = [];
+  const next = (): ScriptedResult => results[idx++] ?? { data: null, error: null };
+  const from = (table: string) => {
+    if (over.throwOnFrom) throw new Error("db down");
+    const builder: Record<string, unknown> = {};
+    for (const m of ["select", "eq"]) {
+      builder[m] = (...args: unknown[]) => {
+        calls.push({ table, name: m, args });
+        return builder;
+      };
+    }
+    builder["maybeSingle"] = async () => {
+      calls.push({ table, name: "maybeSingle", args: [] });
+      return next();
+    };
+    builder["limit"] = async (...args: unknown[]) => {
+      calls.push({ table, name: "limit", args });
+      return next();
+    };
+    return builder;
+  };
+  return { db: { from }, calls };
+}
+
+async function muted<T>(fn: () => Promise<T>): Promise<T> {
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    return await fn();
+  } finally {
+    err.mockRestore();
+  }
+}
+
+describe("callerSpokeOnCall", () => {
+  const TRANSCRIPT = { id: "tr-1", status: "completed" };
+
+  /** Instant sleep that records every pause, so settle timing stays a pin. */
+  function instantSleep() {
+    const sleeps: number[] = [];
+    return {
+      sleeps,
+      sleep: async (ms: number) => {
+        sleeps.push(ms);
+      }
+    };
+  }
+
+  it("returns true when at least one caller turn has non-empty content", async () => {
+    const { db, calls } = transcriptDb([
+      { data: TRANSCRIPT, error: null },
+      {
+        data: [{ content: "   " }, { content: null }, { content: "Hello?" }],
+        error: null
+      }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBe(true);
+    expect(calls).toContainEqual({
+      table: "voice_call_transcripts",
+      name: "eq",
+      args: ["call_control_id", CALL]
+    });
+    expect(calls).toContainEqual({
+      table: "voice_call_transcript_turns",
+      name: "eq",
+      args: ["transcript_id", "tr-1"]
+    });
+    expect(calls).toContainEqual({
+      table: "voice_call_transcript_turns",
+      name: "eq",
+      args: ["role", "caller"]
+    });
+    expect(calls).toContainEqual({
+      table: "voice_call_transcript_turns",
+      name: "limit",
+      args: [1000]
+    });
+  });
+
+  it("returns false for the silent call: transcript present, zero non-empty caller turns", async () => {
+    const { db } = transcriptDb([
+      { data: TRANSCRIPT, error: null },
+      { data: [{ content: "   " }, { content: "" }, { content: null }], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBe(false);
+  });
+
+  it("returns false when the transcript has no caller turns at all", async () => {
+    const empty = transcriptDb([
+      { data: TRANSCRIPT, error: null },
+      { data: [], error: null }
+    ]);
+    expect(await callerSpokeOnCall(empty.db, CALL)).toBe(false);
+    const nullData = transcriptDb([
+      { data: TRANSCRIPT, error: null },
+      { data: null, error: null }
+    ]);
+    expect(await callerSpokeOnCall(nullData.db, CALL)).toBe(false);
+  });
+
+  it("returns null when the transcript row is missing (hangup raced the finalize)", async () => {
+    const { db, calls } = transcriptDb([{ data: null, error: null }]);
+    expect(await callerSpokeOnCall(db, CALL)).toBeNull();
+    expect(calls.filter((c) => c.table === "voice_call_transcript_turns")).toEqual([]);
+    const noId = transcriptDb([{ data: {}, error: null }]);
+    expect(await callerSpokeOnCall(noId.db, CALL)).toBeNull();
+  });
+
+  it("returns null on a transcript lookup error, without reading turns", async () => {
+    const { db, calls } = transcriptDb([{ data: null, error: { message: "transcripts db" } }]);
+    expect(await muted(() => callerSpokeOnCall(db, CALL))).toBeNull();
+    expect(calls.filter((c) => c.table === "voice_call_transcript_turns")).toEqual([]);
+  });
+
+  it("returns null on a turns lookup error", async () => {
+    const { db } = transcriptDb([
+      { data: TRANSCRIPT, error: null },
+      { data: null, error: { message: "turns db" } }
+    ]);
+    expect(await muted(() => callerSpokeOnCall(db, CALL))).toBeNull();
+  });
+
+  it("returns null when the client throws", async () => {
+    const { db } = transcriptDb([], { throwOnFrom: true });
+    expect(await muted(() => callerSpokeOnCall(db, CALL))).toBeNull();
+  });
+
+  it("selects the transcript status along with the id", async () => {
+    const { db, calls } = transcriptDb([
+      { data: { id: "tr-1", status: "completed" }, error: null },
+      { data: [], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBe(false);
+    expect(calls).toContainEqual({
+      table: "voice_call_transcripts",
+      name: "select",
+      args: ["id, status"]
+    });
+  });
+
+  it("returns false for a completed row with zero non-empty caller turns", async () => {
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "completed" }, error: null },
+      { data: [{ content: "   " }, { content: null }], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBe(false);
+  });
+
+  it("returns null while the row stays in_progress, and the call stays answered", async () => {
+    // The hangup webhook raced the bridge finalize: the caller's only words
+    // may not be saved yet, so unknown must never score as silence.
+    const { sleeps, sleep } = instantSleep();
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: { id: "tr-1", status: "in_progress" }, error: null }
+    ]);
+    const spoke = await callerSpokeOnCall(db, CALL, { sleep });
+    expect(spoke).toBeNull();
+    expect(sleeps).toEqual([1000, 1000, 1000]);
+    expect(
+      derivePlaceCallOutcome({
+        transferInitiated: false,
+        machine: false,
+        answered: true,
+        callerSpoke: spoke
+      })
+    ).toBe("answered");
+  });
+
+  it("returns false when the row completes on the second read with zero caller turns", async () => {
+    const { sleeps, sleep } = instantSleep();
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: { id: "tr-1", status: "completed" }, error: null },
+      { data: [], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL, { sleep })).toBe(false);
+    expect(sleeps).toEqual([1000]);
+  });
+
+  it("returns true right away when an in_progress row already has a caller turn", async () => {
+    const { sleeps, sleep } = instantSleep();
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [{ content: "Hello?" }], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL, { sleep })).toBe(true);
+    expect(sleeps).toEqual([]);
+  });
+
+  it("returns null for an errored row", async () => {
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "errored" }, error: null },
+      { data: [], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBeNull();
+  });
+
+  it("returns null for a row with no status: unknown, never silence", async () => {
+    // A status-less row takes the unknown path, not the completed path.
+    const { db } = transcriptDb([
+      { data: { id: "tr-1" }, error: null },
+      { data: [], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBeNull();
+  });
+
+  it("returns null when the row is gone on the settle re-read", async () => {
+    const { sleeps, sleep } = instantSleep();
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: null, error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL, { sleep })).toBeNull();
+    expect(sleeps).toEqual([1000]);
+  });
+
+  it("returns null when the settle turns read errors", async () => {
+    const { sleeps, sleep } = instantSleep();
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: { id: "tr-1", status: "completed" }, error: null },
+      { data: null, error: { message: "turns db" } }
+    ]);
+    expect(await muted(() => callerSpokeOnCall(db, CALL, { sleep }))).toBeNull();
+    expect(sleeps).toEqual([1000]);
+  });
+
+  it("returns null when the row errors on the settle re-read", async () => {
+    const { sleeps, sleep } = instantSleep();
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: { id: "tr-1", status: "errored" }, error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL, { sleep })).toBeNull();
+    expect(sleeps).toEqual([1000]);
+  });
+
+  it("uses the real 1 s pause per settle read when no sleep is injected", async () => {
+    // Production path: no opts, so the default setTimeout sleep runs. One
+    // real second; the row completes on the second read.
+    const { db } = transcriptDb([
+      { data: { id: "tr-1", status: "in_progress" }, error: null },
+      { data: [], error: null },
+      { data: { id: "tr-1", status: "completed" }, error: null },
+      { data: [], error: null }
+    ]);
+    expect(await callerSpokeOnCall(db, CALL)).toBe(false);
+  });
+});
+
+describe("telnyx-voice-call-end silent connected call", () => {
+  it("derives the cadence outcome from caller turns in the flow_run branch only", () => {
+    const start = callEndSrc.indexOf("} else if (obCtx.flow_run) {");
+    const end = callEndSrc.indexOf("if (!answered) {", start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const branch = callEndSrc.slice(start, end);
+    expect(branch).toContain("callerSpokeOnCall");
+    expect(branch).toContain("derivePlaceCallOutcome");
+    expect(branch).toContain("resumeFlowRunWithCallOutcome");
+    // The warm-call path decides on its own flags and never consults turns.
+    const warmStart = callEndSrc.indexOf("if (warmHangup) {");
+    const warmEnd = callEndSrc.indexOf("} else if (obCtx.flow_run) {", warmStart);
+    expect(warmStart).toBeGreaterThan(0);
+    expect(warmEnd).toBeGreaterThan(warmStart);
+    expect(callEndSrc.slice(warmStart, warmEnd)).not.toContain("callerSpokeOnCall");
+    expect(callEndSrc.slice(warmStart, warmEnd)).not.toContain("derivePlaceCallOutcome");
   });
 });

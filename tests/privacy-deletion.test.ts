@@ -197,6 +197,51 @@ describe("deleteEndUserData, central-only tenants", () => {
     });
     await deleteEndUserData(BIZ, { e164: E164 }, { client: db as never });
     expect(db.from.mock.calls.some((c) => c[0] === "sms_outbound_connector_clients")).toBe(false);
+    expect(db.from.mock.calls.some((c) => c[0] === "usage_meter_charges")).toBe(false);
+  });
+
+  it("deletes refunded allowance charges linked from the erased texts and leaves settled rows", async () => {
+    const db = makeCentralDb({
+      sms_outbound_log: {
+        data: [
+          null,
+          4,
+          { id: "log-1", meter_charge_id: "" },
+          { id: "log-2", meter_charge_id: 9 },
+          { id: "log-3", meter_charge_id: "charge-1" },
+          { id: "log-4", meter_charge_id: "charge-1" },
+          { id: "log-5", meter_charge_id: "charge-2" }
+        ],
+        error: null
+      },
+      usage_meter_charges: { data: [{ id: "charge-1" }, { id: "charge-2" }], error: null }
+    });
+    const res = await deleteEndUserData(BIZ, { e164: E164 }, { client: db as never });
+    const idx = db.from.mock.calls.findIndex((c) => c[0] === "usage_meter_charges");
+    expect(idx).toBeGreaterThan(-1);
+    const chain = db.from.mock.results[idx]?.value as {
+      in: ReturnType<typeof vi.fn>;
+      eq: ReturnType<typeof vi.fn>;
+    };
+    expect(chain.in).toHaveBeenCalledWith("id", ["charge-1", "charge-2"]);
+    expect(chain.eq).toHaveBeenCalledWith("status", "refunded");
+    expect(chain.eq).toHaveBeenCalledWith("business_id", BIZ);
+    const byTable = Object.fromEntries(res.tables.map((t) => [t.table, t]));
+    expect(byTable.usage_meter_charges).toEqual({
+      table: "usage_meter_charges",
+      central: 2,
+      box: null
+    });
+  });
+
+  it("fails loudly when the refunded allowance-charge delete errors", async () => {
+    const db = makeCentralDb({
+      sms_outbound_log: { data: [{ id: "log-1", meter_charge_id: "charge-1" }], error: null },
+      usage_meter_charges: { data: null, error: { message: "ledger down" } }
+    });
+    await expect(deleteEndUserData(BIZ, { e164: E164 }, { client: db as never })).rejects.toThrow(
+      /usage_meter_charges: ledger down/
+    );
   });
 
   it("fails loudly when the connector label delete errors", async () => {
@@ -222,10 +267,12 @@ describe("deleteEndUserData, central-only tenants", () => {
       "sms_rowboat_threads",
       "sms_outbound_log",
       "unowned_lead_alerts",
+      "portal_updates",
       "scheduled_sms",
       "sms_owner_reply_prompts",
       "voice_call_transcripts",
       "email_log",
+      "portal_updates",
       "business_document_shares",
       "document_signature_requests",
       "ai_reply_reasoning",
@@ -233,6 +280,7 @@ describe("deleteEndUserData, central-only tenants", () => {
       "ai_flow_notify_cooldowns",
       "kg_retrieval_events",
       "sms_inbound_jobs",
+      "booking_slot_choice",
       "missed_call_autotexts",
       "meta_capi_events",
       "voice_handoff_sessions",
@@ -420,6 +468,8 @@ describe("deleteEndUserData, central-only tenants", () => {
     ["sms_rowboat_threads", /sms_rowboat_threads: boom/, { e164: E164 }],
     ["sms_outbound_log", /sms_outbound_log: boom/, { e164: E164 }],
     ["unowned_lead_alerts", /unowned_lead_alerts: boom/, { e164: E164 }],
+    ["portal_updates", /portal_updates: boom/, { e164: E164 }],
+    ["portal_updates#2", /portal_updates \(email\): boom/, { e164: E164, email: EMAIL }],
     ["scheduled_sms", /scheduled_sms: boom/, { e164: E164 }],
     ["ai_reply_reasoning", /ai_reply_reasoning: boom/, { e164: E164 }],
     ["business_document_shares", /business_document_shares: boom/, { e164: E164 }],
@@ -949,6 +999,7 @@ describe("deleteEndUserData, expanded coverage stores", () => {
     const db = makeCentralDb({
       "sms_inbound_jobs#1": { data: [{ id: "j1" }], error: null },
       "sms_inbound_jobs#2": { data: [{ id: "j2" }], error: null },
+      booking_slot_choice: { data: [{ contact_key: E164 }], error: null },
       missed_call_autotexts: { data: [{ id: "a1" }], error: null },
       meta_capi_events: { data: [{ id: "c1" }], error: null },
       "voice_handoff_sessions#1": { data: [{ call_control_id: "v1" }], error: null },
@@ -959,6 +1010,7 @@ describe("deleteEndUserData, expanded coverage stores", () => {
     const res = await deleteEndUserData(BIZ, { e164: E164 }, { client: db as never });
     const byTable = Object.fromEntries(res.tables.map((t) => [t.table, t]));
     expect(byTable.sms_inbound_jobs.central).toBe(2);
+    expect(byTable.booking_slot_choice.central).toBe(1);
     expect(byTable.missed_call_autotexts.central).toBe(1);
     expect(byTable.meta_capi_events.central).toBe(1);
     expect(byTable.voice_handoff_sessions.central).toBe(2);
@@ -985,10 +1037,42 @@ describe("deleteEndUserData, expanded coverage stores", () => {
     expect(byTable.booking_waitlist.central).toBe(1);
     expect(byTable.setmore_busy_blocks.central).toBe(0);
     expect(byTable.sms_inbound_jobs).toBeUndefined();
+    expect(byTable.booking_slot_choice).toBeUndefined();
     expect(byTable.missed_call_autotexts).toBeUndefined();
     expect(byTable.meta_capi_events).toBeUndefined();
     expect(byTable.voice_handoff_sessions).toBeUndefined();
     expect(byTable.messenger_conversations).toBeUndefined();
+  });
+
+  it("deletes the SMS offer log by the texter's number", async () => {
+    const db = makeCentralDb({
+      booking_slot_choice: { data: [{ contact_key: E164 }], error: null }
+    });
+    const res = await deleteEndUserData(BIZ, { e164: E164 }, { client: db as never });
+    const idx = db.from.mock.calls.findIndex((c) => c[0] === "booking_slot_choice");
+    expect(idx).toBeGreaterThan(-1);
+    const chain = db.from.mock.results[idx]?.value as {
+      eq: ReturnType<typeof vi.fn>;
+      in: ReturnType<typeof vi.fn>;
+    };
+    expect(chain.eq).toHaveBeenCalledWith("business_id", BIZ);
+    expect(chain.eq).toHaveBeenCalledWith("channel", "sms");
+    expect(chain.in).toHaveBeenCalledWith("contact_key", [E164]);
+    const byTable = Object.fromEntries(res.tables.map((t) => [t.table, t]));
+    expect(byTable.booking_slot_choice).toEqual({
+      table: "booking_slot_choice",
+      central: 1,
+      box: null
+    });
+  });
+
+  it("fails loudly when the SMS offer log delete errors", async () => {
+    const db = makeCentralDb({
+      booking_slot_choice: { data: null, error: { message: "log down" } }
+    });
+    await expect(deleteEndUserData(BIZ, { e164: E164 }, { client: db as never })).rejects.toThrow(
+      /booking_slot_choice: log down/
+    );
   });
 
   it("deletes Setmore busy rows by raw phone digits and by email", async () => {
@@ -1197,6 +1281,7 @@ describe("deleteEndUserData, phone-keyed section spans every linked number", () 
   function recordingDb(perCall: Partial<Record<string, TableResult>> = {}) {
     const seen = new Map<string, number>();
     const ins: Array<{ table: string; column: string; values: unknown }> = [];
+    const ors: Array<{ table: string; expr: string }> = [];
     const from = vi.fn((table: string) => {
       const n = (seen.get(table) ?? 0) + 1;
       seen.set(table, n);
@@ -1204,10 +1289,14 @@ describe("deleteEndUserData, phone-keyed section spans every linked number", () 
       const chain: Record<string, unknown> = {};
       for (const m of [
         "delete", "update", "select", "eq", "lt", "not", "neq",
-        "contains", "ilike", "or", "order", "range"
+        "contains", "ilike", "order", "range"
       ]) {
         chain[m] = vi.fn().mockReturnValue(chain);
       }
+      chain.or = vi.fn((expr: string) => {
+        ors.push({ table, expr });
+        return chain;
+      });
       chain.in = vi.fn((column: string, values: unknown) => {
         ins.push({ table, column, values });
         return chain;
@@ -1216,7 +1305,7 @@ describe("deleteEndUserData, phone-keyed section spans every linked number", () 
         Promise.resolve(result).then(resolve, reject);
       return chain;
     });
-    return { db: { from, storage: { from: vi.fn(() => ({ remove: vi.fn() })) } }, ins };
+    return { db: { from, storage: { from: vi.fn(() => ({ remove: vi.fn() })) } }, ins, ors };
   }
 
   it("an email-only request erases the SMS and voice history of the number on their contact row", async () => {
@@ -1262,6 +1351,64 @@ describe("deleteEndUserData, phone-keyed section spans every linked number", () 
         expect.arrayContaining([E164, ALIAS])
       );
     }
+  });
+
+  it("erases portal_updates rows keyed by the lead phone", async () => {
+    const { db, ins } = recordingDb({
+      "contacts#1": {
+        data: [{ customer_e164: E164, alias_e164s: [ALIAS], email: null }],
+        error: null
+      },
+      portal_updates: { data: [{ id: "pu-1" }], error: null }
+    });
+    const res = await deleteEndUserData(BIZ, { e164: E164 }, { client: db as never });
+    const byTable = Object.fromEntries(res.tables.map((t) => [t.table, t]));
+    expect(byTable.portal_updates.central).toBe(1);
+    const call = ins.find((i) => i.table === "portal_updates");
+    expect(call?.column, "portal_updates must filter on lead_phone").toBe("lead_phone");
+    expect(call?.values, "portal_updates must span the alias").toEqual(
+      expect.arrayContaining([E164, ALIAS])
+    );
+  });
+
+  it("erases portal_updates rows keyed by email on an email-only request", async () => {
+    // The contact row carries a phone, so the phone section runs too; the
+    // email section is the second portal_updates entry, and fromEntries
+    // keeps the last one.
+    const { db } = recordingDb({
+      "contacts#1": {
+        data: [{ customer_e164: E164, alias_e164s: [], email: EMAIL }],
+        error: null
+      },
+      portal_updates: { data: [{ id: "pu-2" }], error: null }
+    });
+    const res = await deleteEndUserData(BIZ, { email: EMAIL }, { client: db as never });
+    const entries = res.tables.filter((t) => t.table === "portal_updates");
+    expect(entries).toHaveLength(2);
+    expect(entries[1].central).toBe(1);
+  });
+
+  it("email erasure only deletes email-only portal_updates rows, never another lead's queued rows", async () => {
+    // Lead A (+15551111111 / shared@x.com) and Lead B (+15552222222 /
+    // shared@x.com) share an email. Erasing A takes A's rows on the phone
+    // pass; the email pass must only take rows with no phone, or B's queued
+    // updates go with them. The unit mock cannot see the rows, so this pins
+    // the predicate the email pass issues: lead_phone null or empty.
+    const { db, ors } = recordingDb({
+      "contacts#1": {
+        data: [{ customer_e164: "+15551111111", alias_e164s: [], email: "shared@x.com" }],
+        error: null
+      },
+      portal_updates: { data: [{ id: "pu-a" }], error: null }
+    });
+    await deleteEndUserData(
+      BIZ,
+      { e164: "+15551111111", email: "shared@x.com" },
+      { client: db as never }
+    );
+    const emailOr = ors.filter((o) => o.table === "portal_updates");
+    expect(emailOr).toHaveLength(1);
+    expect(emailOr[0].expr).toBe("lead_phone.is.null,lead_phone.eq.");
   });
 
   it("still skips the section when no number is linked at all", async () => {

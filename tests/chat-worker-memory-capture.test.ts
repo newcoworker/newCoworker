@@ -30,6 +30,7 @@ describe("extractLatestOwnerMessage", () => {
   it("strips [SMS] and [Call] markers too", () => {
     expect(extractLatestOwnerMessage([{ role: "user", content: "[SMS] hi" }])).toBe("hi");
     expect(extractLatestOwnerMessage([{ role: "user", content: "[Call] yo" }])).toBe("yo");
+    expect(extractLatestOwnerMessage([{ role: "user", content: "[Webchat] hi" }])).toBe("hi");
   });
 
   it("picks the LAST user message when several are present", () => {

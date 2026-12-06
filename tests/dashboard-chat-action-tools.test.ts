@@ -38,7 +38,13 @@ vi.mock("@/lib/ai-flows/pending-edits", () => ({
     const row = stagedTokens.rows.get(token);
     return row ? { ok: true as const, row } : { ok: false as const, message: "not staged any more" };
   }),
-  peekPendingEdit: vi.fn(async (_biz: string, token: string) => stagedTokens.rows.get(token) ?? null)
+  peekPendingEdit: vi.fn(async (_biz: string, token: string) => stagedTokens.rows.get(token) ?? null),
+  restorePendingEdit: vi.fn(async (_biz: string, token: string) => {
+    const row = stagedTokens.rows.get(token);
+    if (!row) return false;
+    row.consumed_at = null;
+    return true;
+  })
 }));
 vi.mock("@/lib/ai-flows/db", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ai-flows/db")>();
@@ -269,7 +275,7 @@ describe("schedule_text", () => {
       {
         name: "schedule_text",
         args: {
-          phone: "(514) 518-8192",
+          phone: "(514) 555-0118",
           sendAtIso: "2026-08-31T18:30:00-04:00",
           text: "Reminder: call at 6:30",
           contactName: "Uday Nandam"
@@ -279,7 +285,7 @@ describe("schedule_text", () => {
     );
     expect(res).toEqual(OK);
     expect(scheduleText).toHaveBeenCalledWith(BIZ, {
-      phone: "+15145188192",
+      phone: "+15145550118",
       action: "schedule",
       sendAtIso: "2026-08-31T18:30:00-04:00",
       text: "Reminder: call at 6:30",
@@ -288,7 +294,7 @@ describe("schedule_text", () => {
     // The KYP/Ayanna rule: an outbound-first recipient exists as a contact.
     expect(deps.recordContactInteraction).toHaveBeenCalledWith(
       BIZ,
-      "+15145188192",
+      "+15145550118",
       "sms",
       { displayName: "Uday Nandam" },
       expect.anything()
@@ -300,12 +306,12 @@ describe("schedule_text", () => {
     const deps = happyDeps({ scheduleText: scheduleText as never });
     const res = await executeActionTool(
       BIZ,
-      { name: "schedule_text", args: { phone: "+15145188192", action: "cancel" } },
+      { name: "schedule_text", args: { phone: "+15145550118", action: "cancel" } },
       deps
     );
     expect(res).toMatchObject({ ok: true });
     expect(scheduleText).toHaveBeenCalledWith(BIZ, {
-      phone: "+15145188192",
+      phone: "+15145550118",
       action: "cancel",
       sendAtIso: undefined,
       text: undefined,
@@ -325,7 +331,7 @@ describe("schedule_text", () => {
       BIZ,
       {
         name: "schedule_text",
-        args: { phone: "+15145188192", sendAtIso: "2026-08-31T18:30:00-04:00", text: "x" }
+        args: { phone: "+15145550118", sendAtIso: "2026-08-31T18:30:00-04:00", text: "x" }
       },
       happyDeps({ scheduleText: scheduleText as never })
     );
@@ -336,7 +342,7 @@ describe("schedule_text", () => {
     const scheduleText = vi.fn();
     const res = await executeActionTool(
       BIZ,
-      { name: "schedule_text", args: { phone: "+15145188192", action: "postpone" } },
+      { name: "schedule_text", args: { phone: "+15145550118", action: "postpone" } },
       happyDeps({ scheduleText: scheduleText as never })
     );
     expect(res).toMatchObject({ ok: false });
@@ -644,7 +650,7 @@ describe("manage_employee", () => {
       employee: {
         id: "m-1",
         name: "Amy Laidlaw",
-        phoneE164: "+16026951142",
+        phoneE164: "+16025550122",
         email: null,
         active: true,
         leadRotation: false,
@@ -687,25 +693,25 @@ describe("manage_employee", () => {
 });
 
 describe("send_sms", () => {
-  const ARGS = { toE164: "+15145188192", body: "This is a test message." };
+  const ARGS = { toE164: "+15145550118", body: "This is a test message." };
 
   it("normalizes, checks the STOP list, sends metered, and logs the outbound row", async () => {
     const deps = happyDeps();
     const res = await executeActionTool(
       BIZ,
-      { name: "send_sms", args: { toE164: "(514) 518-8192", body: ARGS.body } },
+      { name: "send_sms", args: { toE164: "(514) 555-0118", body: ARGS.body } },
       deps
     );
     expect(res).toMatchObject({
       ok: true,
       messageId: "msg-1",
-      toE164: "+15145188192",
+      toE164: "+15145550118",
       sentBody: ARGS.body
     });
-    expect(deps.checkOptOut).toHaveBeenCalledWith(BIZ, "+15145188192");
+    expect(deps.checkOptOut).toHaveBeenCalledWith(BIZ, "+15145550118");
     expect(deps.sendSms).toHaveBeenCalledWith(
       expect.objectContaining({ fromE164: "+15550001111" }),
-      "+15145188192",
+      "+15145550118",
       ARGS.body,
       { meterBusinessId: BIZ }
     );
@@ -721,7 +727,7 @@ describe("send_sms", () => {
     expect(insert).toHaveBeenCalledWith(
       expect.objectContaining({
         business_id: BIZ,
-        to_e164: "+15145188192",
+        to_e164: "+15145550118",
         from_e164: "+15550001111",
         body: ARGS.body,
         source: "dashboard_chat",
@@ -762,7 +768,7 @@ describe("send_sms", () => {
     const deps = happyDeps();
     const res = await executeActionTool(
       BIZ,
-      { name: "send_sms", args: { toE164: "+15145188192" } },
+      { name: "send_sms", args: { toE164: "+15145550118" } },
       deps
     );
     expect(res).toMatchObject({ ok: false, message: expect.stringContaining("invalid_args") });
@@ -867,7 +873,7 @@ describe("send_sms", () => {
     await executeActionTool(BIZ, { name: "send_sms", args: ARGS }, deps);
     expect(deps.recordContactInteraction).toHaveBeenCalledWith(
       BIZ,
-      "+15145188192",
+      "+15145550118",
       "sms",
       { displayName: null },
       expect.anything()
@@ -883,7 +889,7 @@ describe("send_sms", () => {
     );
     expect(deps.recordContactInteraction).toHaveBeenCalledWith(
       BIZ,
-      "+15145188192",
+      "+15145550118",
       "sms",
       { displayName: "Ayanna" },
       expect.anything()
@@ -1057,7 +1063,7 @@ describe("calendar_reschedule_appointment", () => {
   const RES_ARGS = {
     newStartIso: "2026-07-21T15:00:00-04:00",
     newEndIso: "2026-07-21T15:30:00-04:00",
-    attendeePhone: "+15145188192"
+    attendeePhone: "+15145550118"
   };
 
   it("returns a plain success unchanged", async () => {
@@ -1132,7 +1138,7 @@ describe("calendar_cancel_appointment", () => {
     const deps = happyDeps();
     const res = await executeActionTool(
       BIZ,
-      { name: "calendar_cancel_appointment", args: { attendeePhone: "+15145188192" } },
+      { name: "calendar_cancel_appointment", args: { attendeePhone: "+15145550118" } },
       deps
     );
     expect(res).toEqual({ ok: true, data: { canceled: true } });
@@ -1495,7 +1501,7 @@ describe("edit_aiflow", () => {
       listFlows: vi.fn(async () => [FLOW]) as never,
       persistFlowUpdate: persistFlowUpdate as never,
       flowEditSource: "ai_edit_dashboard",
-      flowEditActor: "owner@example.com"
+      flowEditActor: "redacted16@example.com"
     });
     const applied = await executeActionTool(
       BIZ,
@@ -1516,7 +1522,7 @@ describe("edit_aiflow", () => {
         id: FLOW.id,
         definition: EDITED,
         editSource: "ai_edit_dashboard",
-        editActor: "owner@example.com"
+        editActor: "redacted16@example.com"
       })
     );
   });

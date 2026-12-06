@@ -35,6 +35,10 @@ import {
   type RunMessengerGeminiTurnArgs
 } from "@/lib/messenger/engine";
 import {
+  loadChannelSlotEvents,
+  saveChannelSlotEvents
+} from "@/lib/calendar-tools/booking-slot-conversation";
+import {
   runMessengerStaffTurn,
   type MessengerStaffTurnArgs,
   type MessengerStaffTurnOutcome
@@ -71,6 +75,12 @@ export type ResolvedSendAccount = {
    * the column default. WhatsApp leaves it unset; the gate ignores it.
    */
   dmAutoReplyEnabled?: boolean | null;
+  /**
+   * The meta_connections row the token came from, so a dead token flags
+   * that row and not the business's first one. WhatsApp leaves it unset;
+   * the worker already excludes WhatsApp from 190 flagging.
+   */
+  connectionId?: string;
 };
 
 /* c8 ignore start -- thin resolution over tested db modules; covered via injected deps */
@@ -84,7 +94,11 @@ async function resolveSendAccountDefault(
   }
   const connection = await getActiveMetaConnectionByPageId(accountKey);
   return connection?.pageToken
-    ? { token: connection.pageToken, dmAutoReplyEnabled: connection.dm_auto_reply_enabled }
+    ? {
+        token: connection.pageToken,
+        dmAutoReplyEnabled: connection.dm_auto_reply_enabled,
+        connectionId: connection.id
+      }
     : null;
 }
 
@@ -173,7 +187,15 @@ export async function processMessengerJobs(
   const fetchTier = deps.fetchTier ?? fetchBusinessTier;
   const fetchProfileName = deps.fetchProfileName ?? getMessengerProfile;
   const updateContact = deps.updateContact ?? updateMessengerConversationContact;
-  const runTurn = deps.runTurn ?? runMessengerGeminiTurn;
+  const runTurn =
+    deps.runTurn ??
+    ((turnArgs: RunMessengerGeminiTurnArgs) =>
+      runMessengerGeminiTurn(turnArgs, {
+        loadSlotEvents: (businessId, conversationId) =>
+          loadChannelSlotEvents(businessId, "messenger", conversationId),
+        saveSlotEvents: (businessId, conversationId, events) =>
+          saveChannelSlotEvents(businessId, "messenger", conversationId, events)
+      }));
   const runStaffTurn = deps.runStaffTurn ?? runMessengerStaffTurn;
   const send = deps.send ?? sendDefault;
   const complete = deps.complete ?? completeMessengerJob;
@@ -229,6 +251,9 @@ export async function processMessengerJobs(
     // a WhatsApp one: they use different credentials and only one of them
     // lives in meta_connections.
     let jobPlatform: MessengerConversationRow["platform"] | null = null;
+    // Hoisted for the same reason: the catch flags the row this job's token
+    // came from, and the account resolved inside the try is out of scope.
+    let sendAccount: ResolvedSendAccount | null = null;
     try {
       const conversation = await getConversation(job.conversation_id);
       if (!conversation) {
@@ -245,6 +270,7 @@ export async function processMessengerJobs(
       }
 
       const account = await resolveSendAccount(conversation.platform, conversation.page_id);
+      sendAccount = account;
       if (!account) {
         await failJob("not_connected", conversation.page_id);
         continue;
@@ -328,17 +354,41 @@ export async function processMessengerJobs(
         throw new Error(staff.detail);
       }
 
-      const reply =
-        staff.kind === "reply"
-          ? staff.reply
-          : (
-              await runTurn({
-                businessId: job.business_id,
-                conversation: conversationForTurn,
-                history,
-                tier
-              })
-            ).reply;
+      let reply: string;
+      if (staff.kind === "reply") {
+        reply = staff.reply;
+      } else {
+        const turn = await runTurn({
+          businessId: job.business_id,
+          conversation: conversationForTurn,
+          history,
+          tier
+        });
+        if (turn.suppressedOverCap) {
+          // Suppressed over-cap turn: no outbound message at all. Terminal
+          // and quiet, same pattern as the staff-mode-off path above: the
+          // job ends, the lead's message stays unanswered in the transcript,
+          // and the owner already got the once-per-period cap alert from the
+          // engine, so nothing here may send or retry. The fail reason
+          // names the actual cause: pause, or the local handoff already
+          // went out this period.
+          const localSuppressed = turn.suppressReason === "local_handoff_sent";
+          logger.warn("messenger worker: over-cap turn suppressed; no reply sent", {
+            jobId: job.id,
+            conversationId: conversation.id,
+            businessId: job.business_id,
+            suppressReason: turn.suppressReason ?? "pause"
+          });
+          await failJob(
+            localSuppressed
+              ? "suppressed_over_ai_budget_local_handoff_sent"
+              : "suppressed_over_ai_budget_paused",
+            localSuppressed ? "over_cap_behavior_local_handoff_sent" : "over_cap_behavior_pause"
+          );
+          continue;
+        }
+        reply = turn.reply;
+      }
 
       await send(
         conversation.platform,
@@ -384,7 +434,10 @@ export async function processMessengerJobs(
       // whatsapp_connections. Flagging meta_connections for it would tell
       // the owner their FACEBOOK connection died when it had not.
       if (jobPlatform !== "whatsapp" && isMetaTokenDead(err)) {
-        await reportMetaCallFailure(job.business_id, err, { surface: "messenger_send" });
+        await reportMetaCallFailure(job.business_id, err, {
+          surface: "messenger_send",
+          connectionId: sendAccount?.connectionId
+        });
         await failJob("meta_token_expired", detail);
         continue;
       }

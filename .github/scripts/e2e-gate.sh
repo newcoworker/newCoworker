@@ -9,12 +9,18 @@
 # check-runs API, the commit-status API, and the reviewThreads GraphQL until
 # all of them pass, mirroring the repo merge policy:
 #
-#   - every check run must complete with conclusion "success". NEUTRAL is
-#     NOT a pass: Cursor Bugbot reports neutral ("skipping") when it has
+#   - every check run must have conclusion "success". A check whose
+#     GitHub-side status is still "in_progress" is green once its
+#     conclusion reads "success": the conclusion is the verdict and the
+#     status flip can lag behind it (Dependency Audit did exactly this on
+#     PR #2298, stuck at in_progress with conclusion success, and the gate
+#     burned its whole timeout waiting on a check that had already passed).
+#     A check still in_progress with an empty conclusion keeps polling.
+#     NEUTRAL is NOT a pass: Cursor Bugbot reports neutral ("skipping")
 #     open review conversations, and also when a spend cap pauses it.
 #     A non-success Bugbot stays a blocker until threads are resolved AND
 #     either Bugbot flips to SUCCESS or the lupe check (job name "lupe")
-#     has completed SUCCESS. Loupe reviews every PR: Bugbot SUCCESS does
+#     has SUCCESS. Loupe reviews every PR: Bugbot SUCCESS does
 #     not skip that review. A Loupe success does not waive unresolved
 #     threads.
 #   - every commit status context must be "success" (GitGuardian/Vercel
@@ -68,22 +74,30 @@ while true; do
   check_runs=$(gh api "repos/${REPO}/commits/${SHA}/check-runs" --paginate -q '
     .check_runs[] | {name, status, conclusion}' | jq -s '.')
   # lupe SUCCESS covers a non-success Bugbot for this deploy gate. Once it
-  # has completed success, a non-success Cursor Bugbot (NEUTRAL spend cap,
+  # has success, a non-success Cursor Bugbot (NEUTRAL spend cap,
   # missing is already absent, failure, cancelled, skipped) is not a deploy
   # blocker. Unresolved threads are still a hard stop further down. Until
   # lupe succeeds, Bugbot stays in not_green so this gate keeps polling
-  # instead of opening early.
+  # instead of opening early. The conclusion is the verdict: a lupe run
+  # still reading in_progress with conclusion success covers Bugbot, the
+  # same as any other check.
   lupe_ok=$(jq -r --arg n "$LUPE_CHECK" '
-    map(select(.name == $n and .status == "completed" and .conclusion == "success")) | length
+    map(select(.name == $n and .conclusion == "success")) | length
   ' <<<"$check_runs")
+  # A check is green when its conclusion is "success", even if its status
+  # still reads in_progress: GitHub can report the conclusion before the
+  # status flips. A check in_progress with an empty conclusion is still a
+  # blocker and keeps polling.
   not_green=$(jq -r --argjson excluded "$EXCLUDED_CHECKS" --arg bugbot "$BUGBOT_CHECK" --argjson lupeOk "$lupe_ok" '
     map(select(.name as $n | $excluded | index($n) | not))
     | map(select((.name == $bugbot and $lupeOk > 0) | not))
-    | map(select(.status != "completed" or .conclusion != "success"))
+    | map(select(.conclusion != "success"))
     | .[] | "\(.name): \(.status)/\(.conclusion // "-")"' <<<"$check_runs")
   # Terminal non-success conclusions fail the gate immediately, including
   # "skipped", which never flips on its own (per the merge policy a skipped
   # check is NOT passing; waiting on it would just burn the timeout).
+  # This keys on the conclusion alone, so a failure verdict hard-fails
+  # even while the status still reads in_progress.
   # Cursor Bugbot is the exception: failure / cancelled / skipped / neutral
   # are polled, not failed, so Loupe can finish and cover that Bugbot.
   # A failed lupe check is still a hard failure (no successful AI review).
@@ -134,7 +148,11 @@ while true; do
     }' -q '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not)] | length' \
     | jq -s 'add // 0')
   if [ "$unresolved" -gt 0 ]; then
-    echo "::error::e2e gate: ${unresolved} unresolved review thread(s), fix/resolve them, then re-run this job (threads cannot self-resolve, so polling would not help)."
+    # The marker is the signal the auto-merge gate reads back: a failed
+    # Vercel Deploy / E2E check whose annotations carry
+    # e2e-gate-thread-block failed only because threads were open, so once
+    # they resolve the gate may re-request the job once per head SHA.
+    echo "::error::e2e-gate-thread-block: ${unresolved} unresolved review thread(s), fix/resolve them, then re-run this job (threads cannot self-resolve, so polling would not help)."
     exit 1
   fi
 

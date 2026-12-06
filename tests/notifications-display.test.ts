@@ -18,9 +18,9 @@ describe("notifications/display", () => {
       // the email's own button.
       for (const kind of ["unassigned_booking", "assigned_booking"]) {
         expect(
-          notificationLink({ kind, payload: { contactE164: "+12187702372" } })
+          notificationLink({ kind, payload: { contactE164: "+12185550101" } })
         ).toEqual({
-          href: "/dashboard/customers/%2B12187702372",
+          href: "/dashboard/customers/%2B12185550101",
           label: "Open contact"
         });
       }
@@ -88,7 +88,7 @@ describe("notifications/display", () => {
 
     it("drops a malformed phone rather than linking somewhere broken", () => {
       expect(
-        notificationLink({ kind: "sms_team_notify", payload: { customerPhone: "602-695-1142" } })
+        notificationLink({ kind: "sms_team_notify", payload: { customerPhone: "602-555-0122" } })
       ).toEqual({ href: "/dashboard/activity", label: "Open Activity" });
       expect(
         notificationLink({ kind: "sms_team_notify", payload: { customerPhone: 42 } })
@@ -244,7 +244,7 @@ describe("notifications/display", () => {
       expect(
         notificationLink({
           kind: "zoom_attendance_scope",
-          payload: { contactE164: "+12187702372" }
+          payload: { contactE164: "+12185550101" }
         })
       ).toEqual({
         href: "/dashboard/integrations/zoom",
@@ -471,6 +471,24 @@ describe("notifications/display", () => {
         { label: "Detail", value: "Monthly SMS limit reached" },
         { label: "Event", value: "sms cap reached" },
         { label: "Period", value: "2026-06" }
+      ]);
+    });
+
+    it("rewrites a flow reason code before the owner reads the detail", () => {
+      expect(
+        notificationDetailFields({
+          kind: "urgent_alert",
+          payload: {
+            message: 'They said: "customer_called"',
+            activitySummary: "no_reply"
+          }
+        })
+      ).toEqual([
+        { label: "Activity", value: "they did not reply" },
+        {
+          label: "Detail",
+          value: 'They said: "They called. A summary of what they said is not available yet."'
+        }
       ]);
     });
 

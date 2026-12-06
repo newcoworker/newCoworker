@@ -1,6 +1,8 @@
 /**
  * Shared core for the owner coworker's `edit_aiflow` tool, used by the
- * dashboard-chat INLINE path (src/lib/dashboard-chat/action-tools.ts) and the
+ * dashboard-chat INLINE path (src/lib/dashboard-chat/action-tools.ts), the
+ * Rowboat worker fallback path (src/app/api/rowboat/tool-call/route.ts,
+ * where the tool is named `dashboard_edit_aiflow`), and the
  * owner-over-SMS surface (both run the same inline engine).
  *
  * TWO CALLS, not one. The first call compiles the edit, diffs it against the
@@ -33,6 +35,7 @@ import { classifyEditRisk, diffFlowDefinitions } from "@/lib/ai-flows/edit-diff"
 import {
   consumePendingEdit,
   peekPendingEdit,
+  restorePendingEdit,
   stagePendingEdit
 } from "@/lib/ai-flows/pending-edits";
 import { announceFlowChange } from "@/lib/ai-flows/change-notice";
@@ -63,9 +66,21 @@ export type EditFlowToolDeps = {
   stageEdit?: typeof stagePendingEdit;
   consumeEdit?: typeof consumePendingEdit;
   peekEdit?: typeof peekPendingEdit;
+  /** Releases a claim when the write it guarded failed, so the same token
+   * can be retried. Defaults to the real release; tests inject a stub. */
+  restoreEdit?: typeof restorePendingEdit;
   announce?: typeof announceFlowChange;
   /** Defaults to "rich"; the SMS and email surfaces pass "text". */
   surfaceKind?: EditSurfaceKind;
+  /**
+   * The name the model calls on this path, used in the notes the core
+   * hands back. Defaults to "edit_aiflow" (inline dashboard chat, SMS,
+   * email). The Rowboat worker path passes "dashboard_edit_aiflow": its
+   * model has no bare `edit_aiflow` tool, so a note naming the bare name
+   * would send it to a tool that does not exist there and the edit
+   * would never apply.
+   */
+  toolName?: "edit_aiflow" | "dashboard_edit_aiflow";
   editSource?: string;
   editActor?: string | null;
 };
@@ -127,8 +142,10 @@ export async function editAiFlowTool(
   const stageEdit = deps.stageEdit ?? stagePendingEdit;
   const consumeEdit = deps.consumeEdit ?? consumePendingEdit;
   const peekEdit = deps.peekEdit ?? peekPendingEdit;
+  const restoreEdit = deps.restoreEdit ?? restorePendingEdit;
   const announce = deps.announce ?? announceFlowChange;
   const surfaceKind = deps.surfaceKind ?? "rich";
+  const toolName = deps.toolName ?? "edit_aiflow";
   /* c8 ignore stop */
 
   const flows = await listFlows(businessId);
@@ -140,8 +157,10 @@ export async function editAiFlowTool(
     return await applyStagedEdit(businessId, flow, args.confirmationToken, {
       consumeEdit,
       peekEdit,
+      restoreEdit,
       persistUpdate,
       announce,
+      toolName,
       ...(deps.editSource !== undefined ? { editSource: deps.editSource } : {}),
       ...(deps.editActor !== undefined ? { editActor: deps.editActor } : {})
     });
@@ -174,7 +193,7 @@ export async function editAiFlowTool(
       questions,
       flowId: flow.id,
       flowName: flow.name,
-      note: `NOTHING HAS CHANGED, and nothing is staged. Working out this change meant guessing about the points listed in questions. Ask the owner those questions in your own words, in one short message, and when they answer, call edit_aiflow again with their answers folded into the instructions. Do not guess on their behalf, and do not ask for confirmation of a change you have not described yet.`
+      note: `NOTHING HAS CHANGED, and nothing is staged. Working out this change meant guessing about the points listed in questions. Ask the owner those questions in your own words, in one short message, and when they answer, call ${toolName} again with their answers folded into the instructions. Do not guess on their behalf, and do not ask for confirmation of a change you have not described yet.`
     };
   }
 
@@ -243,7 +262,7 @@ export async function editAiFlowTool(
     risk,
     summary: diff.summary,
     note:
-      `NOTHING HAS CHANGED YET. Read the summary above back to the owner in your own plain words, including any exact new wording, and ask them to confirm. Only if they clearly say yes, call edit_aiflow again with the SAME flow and instructions plus confirmationToken "${staged.token}". If they say no, or say anything ambiguous, do not call it again and tell them nothing was changed. The staged change expires on its own; never claim it was applied.`
+      `NOTHING HAS CHANGED YET. Read the summary above back to the owner in your own plain words, including any exact new wording, and ask them to confirm. Only if they clearly say yes, call ${toolName} again with the SAME flow and instructions plus confirmationToken "${staged.token}". If they say no, or say anything ambiguous, do not call it again and tell them nothing was changed. The staged change expires on its own; never claim it was applied.`
   };
 }
 
@@ -276,8 +295,10 @@ async function applyStagedEdit(
   deps: {
     consumeEdit: typeof consumePendingEdit;
     peekEdit: typeof peekPendingEdit;
+    restoreEdit: typeof restorePendingEdit;
     persistUpdate: typeof updateAiFlow;
     announce: typeof announceFlowChange;
+    toolName: "edit_aiflow" | "dashboard_edit_aiflow";
     editSource?: string;
     editActor?: string | null;
   }
@@ -343,14 +364,30 @@ async function applyStagedEdit(
       flowId: flow.id,
       error: err instanceof Error ? err.message : String(err)
     });
-    // The confirmation is spent even though nothing was written. Say so
-    // rather than inviting a retry that would come back "already applied":
-    // releasing the claim instead would race a concurrent confirm that has
-    // already been told the change landed.
+    // The confirmation was claimed before the write, so a failed write
+    // would otherwise burn a single-use token on a change that never
+    // landed, and the owner would have to describe the whole edit again
+    // to get a fresh summary. Release the claim so the same token can be
+    // retried: the claim is held for the whole write, so two confirms of
+    // the same token still cannot both apply it, and a retry goes through
+    // the same consume, so an expired token still reports expired. If
+    // the release itself fails, say the confirmation is used up rather
+    // than inviting a retry that would come back "already applied".
+    let restored = false;
+    try {
+      restored = await deps.restoreEdit(businessId, token);
+    } catch (restoreErr) {
+      logger.warn("edit_aiflow: restoring the confirmation failed", {
+        businessId,
+        flowId: flow.id,
+        error: restoreErr instanceof Error ? restoreErr.message : String(restoreErr)
+      });
+    }
     return {
       ok: false,
-      message:
-        "The confirmed automation could not be saved, so the flow was NOT changed, and that confirmation is now used up. Tell the owner it did not go through and describe the change again to get a fresh summary to approve."
+      message: restored
+        ? `The confirmed automation could not be saved, so the flow was NOT changed. That confirmation is still valid, so call ${deps.toolName} again with the SAME flow and instructions plus confirmationToken "${token}" to try again, or describe the change again for a fresh summary.`
+        : "The confirmed automation could not be saved, so the flow was NOT changed, and that confirmation is now used up. Tell the owner it did not go through and describe the change again to get a fresh summary to approve."
     };
   }
 

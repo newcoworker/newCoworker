@@ -1,5 +1,18 @@
 name: CI
 
+# .nc-private is a pointer into newcoworker/newCoworker-private; a bump of
+# that pointer alone changes nothing the build reads. The workflow no
+# longer ignores it at the `on:` level: a pointer-only PR would then leave
+# the required checks unreported (the ruleset has no bypass actors), so it
+# could not merge. Instead each job detects a pointer-only diff first
+# (the "Detect pointer-only change" step, .github/scripts/pointer-only-check.sh)
+# and skips its heavy work step-by-step, still reporting success. A
+# job-level skip would report "skipped", which the merge policy treats as
+# blocking, so the gating is never on the job. Normal PRs that touch any
+# other path keep running the full suite; the detector fails closed (any
+# error runs the full suite). The e2e job needs no detector: its scope
+# script (.github/scripts/e2e-scope.sh) already treats .nc-private as a
+# safe path and skips the paid calls.
 on:
   pull_request:
   push:
@@ -37,20 +50,46 @@ jobs:
       NEXT_PUBLIC_SUPABASE_URL: https://mock.supabase.co
       NEXT_PUBLIC_SUPABASE_ANON_KEY: mock_anon_key
       NEXT_PUBLIC_APP_URL: http://localhost:3000
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Pointer-only short-circuit (repo-split Job A, PR #2448): when the
+      # diff touches only the .nc-private submodule pointer, the heavy
+      # steps below are skipped and the job still reports success. The
+      # detector fails closed (pointer_only=false) on any error, so a bad
+      # read runs the full suite. Never gate the job itself: a job-level
+      # skip reports "skipped", which the merge policy treats as blocking.
+      - name: Detect pointer-only change
+        id: pointer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: bash .github/scripts/pointer-only-check.sh
+
       - name: Setup Node.js
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
       - name: Install dependencies
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: npm ci
 
       - name: Lint
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: npm run lint
 
       # Dependency hygiene: fails on packages that are declared but never
@@ -61,6 +100,8 @@ jobs:
       # ignores live in knip.json; sub-trees (vps/, cloudflare/, zapier/,
       # supabase Deno functions) are out of scope.
       - name: Dependency hygiene (knip)
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: npm run knip
 
       # Dead-export ratchet: knip again in --production mode, where an export
@@ -71,9 +112,13 @@ jobs:
       # self-destructs when too many entries go stale. Details in
       # scripts/knip-exports-ratchet.mjs.
       - name: Dead-export ratchet (knip --production)
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: npm run knip:exports
 
       - name: Build
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: npm run build
 
   typecheck:
@@ -87,23 +132,51 @@ jobs:
       NEXT_PUBLIC_SUPABASE_URL: https://mock.supabase.co
       NEXT_PUBLIC_SUPABASE_ANON_KEY: mock_anon_key
       NEXT_PUBLIC_APP_URL: http://localhost:3000
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Pointer-only short-circuit (repo-split Job A, PR #2448): when the
+      # diff touches only the .nc-private submodule pointer, the heavy
+      # steps below are skipped and the job still reports success. The
+      # detector fails closed (pointer_only=false) on any error, so a bad
+      # read runs the full suite. Never gate the job itself: a job-level
+      # skip reports "skipped", which the merge policy treats as blocking.
+      - name: Detect pointer-only change
+        id: pointer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: bash .github/scripts/pointer-only-check.sh
+
       - name: Setup Node.js
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
       - name: Install dependencies
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: npm ci
 
       - name: Generate Next.js route types
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: npx next typegen
 
       - name: Typecheck
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: npx tsc --noEmit
 
       # The repo-root tsconfig EXCLUDES vps/voice-bridge (it is its own package
@@ -115,6 +188,8 @@ jobs:
       # the fix not live. The bridge is the only vps package with its own tsc,
       # so this one step closes the gap.
       - name: Typecheck voice-bridge (the compiler its Docker build runs)
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         working-directory: vps/voice-bridge
         run: |
           npm ci --ignore-scripts
@@ -127,24 +202,49 @@ jobs:
     permissions:
       contents: read
       actions: write
+      pull-requests: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Pointer-only short-circuit (repo-split Job A, PR #2448): when the
+      # diff touches only the .nc-private submodule pointer, the heavy
+      # steps below are skipped and the job still reports success. The
+      # detector fails closed (pointer_only=false) on any error, so a bad
+      # read runs the full suite. Never gate the job itself: a job-level
+      # skip reports "skipped", which the merge policy treats as blocking.
+      - name: Detect pointer-only change
+        id: pointer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: bash .github/scripts/pointer-only-check.sh
+
       - name: Setup Node.js
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
       - name: Install dependencies
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: npm ci
 
       - name: Run tests with coverage
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: npm run test
 
       - name: Upload coverage artifact
-        if: always()
+        if: always() && steps.pointer.outputs.pointer_only != 'true'
+
         uses: actions/upload-artifact@v7
         with:
           name: coverage-report
@@ -155,11 +255,33 @@ jobs:
     name: Edge Functions Typecheck (Deno)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Pointer-only short-circuit (repo-split Job A, PR #2448): when the
+      # diff touches only the .nc-private submodule pointer, the heavy
+      # steps below are skipped and the job still reports success. The
+      # detector fails closed (pointer_only=false) on any error, so a bad
+      # read runs the full suite. Never gate the job itself: a job-level
+      # skip reports "skipped", which the merge policy treats as blocking.
+      - name: Detect pointer-only change
+        id: pointer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: bash .github/scripts/pointer-only-check.sh
+
       - name: Setup Deno
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.8.3
@@ -178,6 +300,8 @@ jobs:
       # "none" resolves npm: from Deno's global cache, matching the deploy
       # container (which sees no package.json at all).
       - name: Type-check Supabase Edge functions
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: deno check --node-modules-dir=none supabase/functions/*/index.ts
 
   security:
@@ -185,20 +309,46 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Pointer-only short-circuit (repo-split Job A, PR #2448): when the
+      # diff touches only the .nc-private submodule pointer, the heavy
+      # steps below are skipped and the job still reports success. The
+      # detector fails closed (pointer_only=false) on any error, so a bad
+      # read runs the full suite. Never gate the job itself: a job-level
+      # skip reports "skipped", which the merge policy treats as blocking.
+      - name: Detect pointer-only change
+        id: pointer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: bash .github/scripts/pointer-only-check.sh
+
       - name: Setup Node.js
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
       - name: Install dependencies
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: npm ci
 
       - name: npm audit (prod deps, high+, allowlist-aware)
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         # Same allowlist-aware wrapper as audit.yml; see scripts/audit-with-allowlist.mjs.
         run: node scripts/audit-with-allowlist.mjs --omit=dev
 
@@ -214,17 +364,41 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     needs: [quality, typecheck, test, deno-check, security]
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Pointer-only short-circuit (repo-split Job A, PR #2448): when the
+      # diff touches only the .nc-private submodule pointer, the heavy
+      # steps below are skipped and the job still reports success. The
+      # detector fails closed (pointer_only=false) on any error, so a bad
+      # read runs the full suite. Never gate the job itself: a job-level
+      # skip reports "skipped", which the merge policy treats as blocking.
+      - name: Detect pointer-only change
+        id: pointer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: bash .github/scripts/pointer-only-check.sh
+
       - name: Setup Node.js
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
       - name: Install dependencies
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: npm ci
 
       # Pinned: `latest` (2.109.x) changed the `supabase status` output keys
@@ -240,14 +414,20 @@ jobs:
       # preflight names the failure. So this pin is about `supabase status`
       # output only, and bumping it is now a small, checkable change.
       - name: Setup Supabase CLI
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         uses: supabase/setup-cli@v3
         with:
           version: 2.78.1
 
       - name: Start local Supabase (applies all migrations)
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: bash .github/scripts/supabase-start-retry.sh -x studio,imgproxy,mailpit,realtime,storage-api
 
       - name: Serve edge functions
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: |
           # The sms-reply-pipeline suite runs a fake Rowboat (port 8977) on
           # THIS host; the edge-runtime container reaches it via the supabase
@@ -304,6 +484,8 @@ jobs:
           echo "::error::edge functions never came up"; cat /tmp/functions-serve.log; exit 1
 
       - name: Run worker integration suite
+        if: steps.pointer.outputs.pointer_only != 'true'
+
         run: |
           KEY=$(supabase status --output json | jq -r '.SERVICE_ROLE_KEY // .SECRET_KEY // empty')
           if [ -z "$KEY" ] || [ "$KEY" = "null" ]; then
@@ -330,7 +512,8 @@ jobs:
           npm run test:worker-integration
 
       - name: Dump serve log on failure
-        if: failure()
+        if: failure() && steps.pointer.outputs.pointer_only != 'true'
+
         run: tail -200 /tmp/functions-serve.log || true
 
   # Catches Supabase migration problems at REVIEW time instead of at deploy
@@ -349,6 +532,9 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout
         if: github.event.pull_request.user.login != 'dependabot[bot]'
@@ -360,19 +546,40 @@ jobs:
       # turns that into a red PR check instead of a broken main (PRs #600/#601,
       # #932/#934). Runs before the CLI setup because it needs neither the CLI
       # nor the repo secrets, so a collision reports in seconds.
-      - name: Guard against duplicate migration version stamps
+      # Pointer-only short-circuit (repo-split Job A, PR #2448): when the
+      # diff touches only the .nc-private submodule pointer, the heavy
+      # steps below are skipped and the job still reports success. The
+      # detector fails closed (pointer_only=false) on any error, so a bad
+      # read runs the full suite. Never gate the job itself: a job-level
+      # skip reports "skipped", which the merge policy treats as blocking.
+      - name: Detect pointer-only change
+        id: pointer
         if: github.event.pull_request.user.login != 'dependabot[bot]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: bash .github/scripts/pointer-only-check.sh
+
+      - name: Guard against duplicate migration version stamps
+        if: github.event.pull_request.user.login != 'dependabot[bot]' && steps.pointer.outputs.pointer_only != 'true'
+
         run: bash .github/scripts/migration-stamp-guard.sh "${{ github.base_ref }}"
 
       # Same pin as worker-integration: bump deliberately, not implicitly.
       - name: Setup Supabase CLI
-        if: github.event.pull_request.user.login != 'dependabot[bot]'
+        if: github.event.pull_request.user.login != 'dependabot[bot]' && steps.pointer.outputs.pointer_only != 'true'
+
         uses: supabase/setup-cli@v3
         with:
           version: 2.78.1
 
       - name: Drift check (dry-run push against prod ledger)
-        if: github.event.pull_request.user.login != 'dependabot[bot]'
+        if: github.event.pull_request.user.login != 'dependabot[bot]' && steps.pointer.outputs.pointer_only != 'true'
+
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
@@ -439,10 +646,29 @@ jobs:
 
       # Push events (post-merge main) skip the PR-shaped gate: Bugbot and
       # review threads exist on the PR, which already enforced this pre-merge.
+      # Pointer-only short-circuit (repo-split Job A, PR #2448): when the
+      # diff touches only the .nc-private submodule pointer, the heavy
+      # steps below are skipped and the job still reports success. The
+      # detector fails closed (pointer_only=false) on any error, so a bad
+      # read runs the full suite. Never gate the job itself: a job-level
+      # skip reports "skipped", which the merge policy treats as blocking.
+      - name: Detect pointer-only change
+        id: pointer
+        if: github.event.pull_request.user.login != 'dependabot[bot]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: bash .github/scripts/pointer-only-check.sh
+
       - name: Wait for every other check to pass and all threads to resolve
         if: >-
           github.event_name == 'pull_request' &&
-          github.event.pull_request.user.login != 'dependabot[bot]'
+          github.event.pull_request.user.login != 'dependabot[bot]' && steps.pointer.outputs.pointer_only != 'true'
+
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -451,7 +677,8 @@ jobs:
         run: bash .github/scripts/e2e-gate.sh
 
       - name: Setup Supabase CLI
-        if: env.MAIN_DEPLOY == 'true'
+        if: env.MAIN_DEPLOY == 'true' && steps.pointer.outputs.pointer_only != 'true'
+
         uses: supabase/setup-cli@v3
         with:
           version: 2.78.1
@@ -463,7 +690,8 @@ jobs:
       # post-approval merge window), committing the rename to main; that is
       # what the job's contents: write is for.
       - name: Apply migrations + deploy edge functions
-        if: env.MAIN_DEPLOY == 'true'
+        if: env.MAIN_DEPLOY == 'true' && steps.pointer.outputs.pointer_only != 'true'
+
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
@@ -477,7 +705,7 @@ jobs:
 
       - name: Deploy to Vercel
         id: deploy
-        if: github.event.pull_request.user.login != 'dependabot[bot]'
+        if: steps.pointer.outputs.pointer_only != 'true' && github.event.pull_request.user.login != 'dependabot[bot]'
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
         run: |
@@ -492,18 +720,69 @@ jobs:
             TARGET_FLAG=""
             echo "target=preview" >> "$GITHUB_OUTPUT"
           fi
-          URL=$(npx --yes vercel@latest deploy $TARGET_FLAG --yes --token "$VERCEL_TOKEN" | tail -1)
-          echo "url=$URL" >> "$GITHUB_OUTPUT"
-          echo "Deployed: $URL"
-          echo "### Vercel deployment" >> "$GITHUB_STEP_SUMMARY"
-          echo "$URL" >> "$GITHUB_STEP_SUMMARY"
+          # Capture stdout and stderr separately. Piping straight to tail
+          # masks the CLI exit code, and a blocked deployment (Vercel
+          # "commit author doesn't have access") prints an error and no URL
+          # while the step still reports success, so validate the URL.
+          # Capture the exit code with || RC=$? instead of letting bash -e
+          # abort the step: a failed deploy must still reach the summary,
+          # the stdout/stderr dump, and the URL validation below.
+          npx --yes vercel@latest deploy $TARGET_FLAG --yes --token "$VERCEL_TOKEN" > /tmp/vercel-deploy-stdout.txt 2> /tmp/vercel-deploy-stderr.txt || RC=$?
+          URL=$(tail -1 /tmp/vercel-deploy-stdout.txt)
+          echo "Deployed: $URL (exit ${RC:-0})"
+          # Report a failed deploy ($1 names the failure): dump the CLI
+          # output to the summary, then fail the step for production or
+          # warn for preview. It never writes the url output, so the
+          # comment step is skipped instead of posting a bad preview link.
+          report_failed_deploy() {
+            {
+              echo "### Vercel deployment failed"
+              echo "Deploy exit code: ${RC:-0}"
+              echo "$1"
+              echo "CLI stdout:"
+              echo '```'
+              cat /tmp/vercel-deploy-stdout.txt
+              echo '```'
+              echo "CLI stderr:"
+              echo '```'
+              cat /tmp/vercel-deploy-stderr.txt
+              echo '```'
+              echo "Known cause: Vercel blocking the build with \"the commit author doesn't have access to this team\". See https://vercel.com/docs/deployments/troubleshoot-project-collaboration#team-configuration."
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "${{ env.MAIN_DEPLOY }}" = "true" ]; then
+              echo "::error::Vercel production deploy failed; see the step summary for the CLI output."
+              exit 1
+            fi
+            echo "::warning::Vercel preview deploy failed; skipping the preview comment."
+          }
+          case "$URL" in
+            https://*)
+              # Success needs BOTH a zero exit and a validated https URL:
+              # a failed build can still print its deployment URL before
+              # erroring, so the exit code must agree with the last line.
+              if [ "${RC:-0}" -ne 0 ]; then
+                report_failed_deploy "The deploy failed after printing a URL."
+              else
+                # Only a validated https URL is ever posted as the preview
+                # URL: on the failure branch no url output is written, so the
+                # comment step is skipped instead of posting an error line.
+                echo "url=$URL" >> "$GITHUB_OUTPUT"
+                echo "### Vercel deployment" >> "$GITHUB_STEP_SUMMARY"
+                echo "$URL" >> "$GITHUB_STEP_SUMMARY"
+              fi
+              ;;
+            *)
+              report_failed_deploy "The deploy produced no URL."
+              ;;
+          esac
 
       # The git integration's bot comment is gone with auto-deploys; keep the
       # preview URL discoverable with one sticky (edited-in-place) PR comment.
       - name: Comment preview URL on the PR
         if: >-
           github.event_name == 'pull_request' &&
-          github.event.pull_request.user.login != 'dependabot[bot]'
+          github.event.pull_request.user.login != 'dependabot[bot]' &&
+          steps.deploy.outputs.url != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -563,7 +842,8 @@ jobs:
   # Admin cost toggle (Admin → Gemini → "CI live e2e"): when the stored
   # mode is "nightly-only", the scope script skips the paid calls on EVERY
   # per-change run, the nightly cron becomes the only live coverage and
-  # emails the admin on failure. Read live from
+  # emails the admin when the same test fails both passes, or a pass is
+  # infra. A one-pass flake does not send mail. Read live from
   # /api/public/ci-e2e-mode with fail-open to per-change.
   e2e:
     name: E2E (live AI + AiFlows)
@@ -700,20 +980,41 @@ jobs:
     needs: [vercel-deploy]
     permissions:
       contents: read
+      pull-requests: read
     steps:
       - name: Checkout
         if: env.MAIN_DEPLOY == 'true'
         uses: actions/checkout@v7
 
-      - name: Setup Node
+      # Pointer-only short-circuit (repo-split Job A, PR #2448): when the
+      # diff touches only the .nc-private submodule pointer, the heavy
+      # steps below are skipped and the job still reports success. The
+      # detector fails closed (pointer_only=false) on any error, so a bad
+      # read runs the full suite. Never gate the job itself: a job-level
+      # skip reports "skipped", which the merge policy treats as blocking.
+      - name: Detect pointer-only change
+        id: pointer
         if: env.MAIN_DEPLOY == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: bash .github/scripts/pointer-only-check.sh
+
+      - name: Setup Node
+        if: env.MAIN_DEPLOY == 'true' && steps.pointer.outputs.pointer_only != 'true'
+
         uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
       - name: Install dependencies
-        if: env.MAIN_DEPLOY == 'true'
+        if: env.MAIN_DEPLOY == 'true' && steps.pointer.outputs.pointer_only != 'true'
+
         run: npm ci
 
       # The compare API rather than a git diff: the checkout is shallow, and
@@ -729,7 +1030,7 @@ jobs:
       # cap below, where a false gate reading is likelier than a true one.
       - name: Announce changed public pages
         # Production deploys only: a preview must never announce production URLs.
-        if: env.MAIN_DEPLOY == 'true'
+        if: steps.pointer.outputs.pointer_only != 'true' && env.MAIN_DEPLOY == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}

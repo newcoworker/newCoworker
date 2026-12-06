@@ -167,6 +167,10 @@ const EXEMPT: Record<string, string> = {
   webchat_jobs: "FK cascade from webchat_sessions (covered)",
   messenger_jobs: "FK cascade from messenger_conversations (covered)",
   ai_flow_run_steps: "FK cascade from ai_flow_runs (covered)",
+  aiflow_sms_trigger_watermarks:
+    "FK cascade from ai_flows (covered) and businesses (covered): per-flow SMS trigger watermark (business_id, flow_id, not_before_ms), no person columns, rows die with the flow/business",
+  contact_partner_links:
+    "FK cascade from contacts (covered): the partner lead page for a contact dies with the contact row the erasure sweep already deletes",
   sms_link_clicks: "FK cascade from sms_links (covered); rows carry no person columns",
   notification_link_clicks:
     "FK cascade from sms_links (covered), same footing as sms_link_clicks above: an owner/teammate tap on an UNTRACKED alert link, carrying link_id + channel + source + a prefetch flag and deliberately no recipient column, so it opens no erasure surface of its own",
@@ -214,6 +218,10 @@ const EXEMPT: Record<string, string> = {
   business_agents: "owner agent definitions",
   business_channel_settings: "channel configuration",
   business_configs: "tenant configuration",
+  business_locations:
+    "a place the business operates: its own name, address, hours, and timezone. Not an end-customer record. Rows cascade with the business",
+  clinic_sheet_targets:
+    "which Google Sheets the clinic reader polls and which location each tab belongs to: spreadsheet id, tab gid, clinic name, and the 10-Day flag. Tenant configuration, not an end-customer record: no patient names or phones live here. Rows cascade with the business and with the location",
   business_services: "service catalog",
   business_telnyx_settings: "telephony configuration",
   business_voice_quota_lock: "advisory lock row",
@@ -324,6 +332,7 @@ const EXEMPT: Record<string, string> = {
   promotion_invoice_discounts:
     "billing: one row per Stripe invoice a signup promo discounted (invoice id, promotion id, business id, cents). No end-customer identifiers. Cascades with the business.",
   sms_bonus_grants: "billing",
+  sms_cap_alert_deliveries: "alert delivery dedupe state",
   sms_outbound_rate: "rate limiting state",
   subscriptions: "billing",
   telnyx_cost_daily: "cost aggregates",
@@ -360,6 +369,7 @@ const EXEMPT: Record<string, string> = {
   voice_transfer_notifications: "dedupe key + outcome only",
   vps_gateway_tokens: "infrastructure",
   vps_migration_locks: "infrastructure",
+  hostinger_purchase_locks: "infrastructure",
   vps_posture_reports: "infrastructure",
   vps_box_events:
     "Redacted per-box telemetry: metrics, journals, docker, and Hostinger actions. Not person content. Cascades with the business. Service-role only. Kept 30 days.",

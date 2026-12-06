@@ -90,7 +90,15 @@ function historyReader() {
 
 function bridgeClient(onInsert: (values: Record<string, unknown>) => { error: { message: string } | null } | never) {
   return {
-    rpc: async () => ({ data: null, error: null }),
+    rpc: async (fn: string) => {
+      // deliverBridgeOperationalSms reserves before sending (PR #2206 hard
+      // stop); the shared mock answers the reserve the way the real RPC
+      // does for a tenant with quota left.
+      if (fn === "try_reserve_sms_outbound_slot") {
+        return { data: { ok: true, source: "plan" }, error: null };
+      }
+      return { data: null, error: null };
+    },
     from: () => ({
       insert: async (values: Record<string, unknown>) => onInsert(values)
     })
@@ -310,5 +318,9 @@ describe("platform SMS the owner and the caller receive land in dashboard histor
     expect(src).toContain('source: "voice_owner_summary"');
     expect(src).toContain('source: "voice_transfer_alert"');
     expect(src).toContain('source: "voice_missed_live"');
+    expect(src.match(/reloadAppUrl: SMS_RELOAD_APP_URL/g)).toHaveLength(3);
+    expect(src.match(/reloadBearer: SMS_RELOAD_BEARER/g)).toHaveLength(3);
+    expect(src).toContain("VOICE_BRIDGE_SMS_RELOAD_SECRET");
+    expect(src).not.toContain("INTERNAL_CRON_SECRET");
   });
 });

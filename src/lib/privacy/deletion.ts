@@ -31,6 +31,7 @@ import { residencyModeFor } from "@/lib/residency/read";
 import { syncVaultToVps, type VaultSyncResult } from "@/lib/vps/sync-vault";
 import { logger } from "@/lib/logger";
 import { connectorLogIds } from "@/lib/privacy/connector-log-ids";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -104,7 +105,7 @@ export function normalizeEndUserIdentifier(ident: EndUserIdentifier): {
   if (e164 && !E164_RE.test(e164)) {
     throw new EndUserDeletionError(`Not a valid E.164 number: ${e164}`, "input");
   }
-  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+  if (email && !isPlausibleEmail(email)) {
     throw new EndUserDeletionError("Not a valid email address", "input");
   }
   return { e164, email };
@@ -115,6 +116,22 @@ export function fingerprintIdentifier(e164: string | null, email: string | null)
   return createHash("sha256")
     .update(`${e164 ?? ""}|${email ?? ""}`)
     .digest("hex");
+}
+
+/**
+ * Charge ids copied onto the outbound log. Blank and non-string values are
+ * skipped. Duplicates collapse so one refunded ledger row is deleted once.
+ */
+function outboundMeterChargeIds(data: unknown): string[] {
+  if (!Array.isArray(data)) return [];
+  const ids = new Set<string>();
+  for (const row of data) {
+    if (!row || typeof row !== "object") continue;
+    const id = (row as { meter_charge_id?: unknown }).meter_charge_id;
+    if (typeof id !== "string" || id.length === 0) continue;
+    ids.add(id);
+  }
+  return [...ids];
 }
 
 /**
@@ -348,7 +365,7 @@ export async function deleteEndUserData(
         .delete()
         .eq("business_id", businessId)
         .in("to_e164", phoneKeys)
-        .select("id");
+        .select("id, meter_charge_id");
       if (error) throw new EndUserDeletionError(`sms_outbound_log: ${error.message}`);
       // The label row names the MCP client, not the person, but it exists
       // only because we texted them. Delete it with their sends. Central
@@ -375,6 +392,33 @@ export async function deleteEndUserData(
           ? await boxDelete("sms_outbound_log", [{ column: "to_e164", op: "in", value: phoneKeys }])
           : null
       });
+
+      // usage_meter_charges is the allowance split for a send: plan units,
+      // pack units, overage, and grant ids. It has no phone or email. Settled
+      // rows are what the live snapshot and chat overflow paydown still read,
+      // so deleting them would restate this tenant's allowance. Refunded rows
+      // are not read (every total filters status = settled). Drop the refunded
+      // ones this person's sends pointed at. The text that named the person
+      // is already gone with sms_outbound_log. Central only: the ledger is
+      // not copied to the box.
+      const chargeIds = outboundMeterChargeIds(data);
+      if (chargeIds.length > 0) {
+        const { data: removed, error: chargeError } = await db
+          .from("usage_meter_charges")
+          .delete()
+          .eq("business_id", businessId)
+          .in("id", chargeIds)
+          .eq("status", "refunded")
+          .select("id");
+        if (chargeError) {
+          throw new EndUserDeletionError(`usage_meter_charges: ${chargeError.message}`);
+        }
+        results.push({
+          table: "usage_meter_charges",
+          central: count(removed),
+          box: null
+        });
+      }
     }
 
     // unowned_lead_alerts (a claimable team alert ABOUT this person: the row
@@ -392,6 +436,21 @@ export async function deleteEndUserData(
       // the dispatcher and read by the SMS-inbound Edge function, neither of
       // which goes through a tenant box. Nothing to delete out there.
       results.push({ table: "unowned_lead_alerts", central: count(data), box: null });
+    }
+
+    // portal_updates (partner-portal write-back queue: the row holds the
+    // lead's first name, phone, email, and lead URL, so erasure has to take
+    // it even though the contact link is not an FK. Central-only engine
+    // state: the sweep reads the central table, never a tenant box.
+    {
+      const { data, error } = await db
+        .from("portal_updates")
+        .delete()
+        .eq("business_id", businessId)
+        .in("lead_phone", phoneKeys)
+        .select("id");
+      if (error) throw new EndUserDeletionError(`portal_updates: ${error.message}`);
+      results.push({ table: "portal_updates", central: count(data), box: null });
     }
 
     // scheduled_sms (queued + historical sends to the person)
@@ -531,6 +590,30 @@ export async function deleteEndUserData(
       }
     }
     results.push({ table: "email_log", central, box });
+
+    // portal_updates rows keyed by email only (a lead with no phone on file
+    // enqueues with an empty lead_phone, so the phone section above never
+    // sees them). Same central-only engine state as the phone block. The
+    // lead_phone filter is what keeps this pass email-only: a shared email
+    // is real (the backfill treats it as such), so a row with a phone
+    // belongs to the lead who owns that phone and was already handled by
+    // the phone pass above; deleting it here would erase another lead's
+    // queued updates.
+    {
+      let emailCentral = 0;
+      for (const em of linkedEmails) {
+        const { data, error } = await db
+          .from("portal_updates")
+          .delete()
+          .eq("business_id", businessId)
+          .ilike("lead_email", escapeLikeLiteral(em))
+          .or("lead_phone.is.null,lead_phone.eq.")
+          .select("id");
+        if (error) throw new EndUserDeletionError(`portal_updates (email): ${error.message}`);
+        emailCentral += count(data);
+      }
+      results.push({ table: "portal_updates", central: emailCentral, box: null });
+    }
 
     if (paths.length > 0) {
       const { error: removeError } = await db.storage.from("email-attachments").remove(paths);
@@ -820,6 +903,26 @@ export async function deleteEndUserData(
       central += count(data);
     }
     results.push({ table: "sms_inbound_jobs", central, box: null });
+  }
+
+  // ── booking_slot_choice (SMS offer log keyed by the texter's number) ────
+  // The offer log is operational state with a 7-day sweep prune, but a
+  // privacy request must not wait for the sweep: the SMS rows are keyed by
+  // the texter's E.164, so they erase with the rest of the person's SMS
+  // history. Webchat and Messenger rows are keyed by session and
+  // conversation ids, not by a person identifier, so a phone or email
+  // request cannot reach them; they expire with the 7-day sweep. Central
+  // only: the table is not a residency-moved customer record.
+  if (linkedNumbers.size > 0) {
+    const { data, error } = await db
+      .from("booking_slot_choice")
+      .delete()
+      .eq("business_id", businessId)
+      .eq("channel", "sms")
+      .in("contact_key", [...linkedNumbers])
+      .select("contact_key");
+    if (error) throw new EndUserDeletionError(`booking_slot_choice: ${error.message}`);
+    results.push({ table: "booking_slot_choice", central: count(data), box: null });
   }
 
   // ── missed_call_autotexts (auto-text ledger keyed by caller) ────────────

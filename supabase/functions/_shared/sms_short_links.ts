@@ -15,6 +15,7 @@
  * 100% coverage gate, and imported by BOTH the Deno ai-flow-worker and the
  * Node voice-tools route (same pattern as cap_alerts.ts).
  */
+import { trimTrailingChars } from "./text_trim.ts";
 
 export const SHORT_CODE_LENGTH = 8;
 
@@ -62,7 +63,7 @@ export function generateShortCode(randomBytes: RandomBytes = defaultRandomBytes)
 }
 
 function trimBase(baseUrl: string): string {
-  return baseUrl.replace(/\/+$/, "");
+  return trimTrailingChars(baseUrl, "/");
 }
 
 export function shortLinkUrl(baseUrl: string, code: string): string {
@@ -116,7 +117,7 @@ export function normalizeNeverShortenDomain(value: unknown): string | null {
   if (atAt >= 0) host = host.slice(atAt + 1);
   const colonAt = host.indexOf(":");
   if (colonAt >= 0) host = host.slice(0, colonAt);
-  host = host.replace(/^www\./, "").replace(/\.+$/, "");
+  host = trimTrailingChars(host.replace(/^www\./, ""), ".");
   if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(host)) {
     return null;
   }
@@ -187,6 +188,19 @@ export function trimTrailingUrlPunctuation(raw: string): string {
     }
     return url;
   }
+}
+
+/**
+ * Whether a URL is hosted on the app's own origin (the short-link base
+ * host, www-insensitive, subdomains included). A portal link such as
+ * agents.listwithclever.com is NOT our host, even though it arrives in an
+ * owner alert the same way a dashboard link does.
+ */
+export function isOwnHostUrl(url: string, baseUrl: string): boolean {
+  const baseHost = urlHostname(baseUrl);
+  if (!baseHost) return false;
+  const host = urlHostname(url);
+  return host === baseHost || host.endsWith(`.${baseHost}`);
 }
 
 /**
@@ -335,6 +349,14 @@ export type ShortenSmsBodyOptions = {
    * subdomain; see isNeverShortenUrl.
    */
   neverShortenDomains?: readonly unknown[];
+  /**
+   * False keeps third-party URLs untouched and shortens only URLs hosted on
+   * the app's own origin. Owner alerts carry portal links
+   * (agents.listwithclever.com) whose real destination iMessage should
+   * unfurl; wrapping one in /s/<code> hides it behind "newcoworker.com".
+   * Defaults to true, so every existing caller is unchanged.
+   */
+  shortenExternalUrls?: boolean;
   randomBytes?: RandomBytes;
 };
 
@@ -429,9 +451,16 @@ export async function shortenSmsBodyUrls(
     return { text: opts.text, links: [] };
   }
   const urls = extractShortenableUrls(opts.text, baseUrl, opts.neverShortenDomains ?? []);
+  // Owner alerts (shortenExternalUrls: false) keep third-party portal links
+  // full so the owner sees and taps the real destination; only our own
+  // dashboard links still shrink to /s/<code>.
+  const shortenable =
+    opts.shortenExternalUrls === false
+      ? urls.filter((url) => isOwnHostUrl(url, baseUrl))
+      : urls;
   let text = opts.text;
   const links: ShortenedLink[] = [];
-  for (const originalUrl of urls) {
+  for (const originalUrl of shortenable) {
     const code = await insertShortLink(db, opts, originalUrl);
     if (!code) continue;
     text = text.split(originalUrl).join(shortLinkUrl(baseUrl, code));

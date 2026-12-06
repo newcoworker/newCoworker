@@ -48,7 +48,7 @@ export const OWNER_MEMORY_SYSTEM_PROMPT = [
   "  - team roster & contacts: \"our agents are Gabrielle Mota 480-720-2013",
   '    and Dave Lane 602-524-5719"',
   '  - routing / escalation: "escalate urgent issues to Amy Laidlaw',
-  '    602-695-1142" (capture the NEW target; note it replaces the old one)',
+  '    602-555-0122" (capture the NEW target; note it replaces the old one)',
   "  - service area, required disclosures, pricing policy, etc.",
   "",
   "ALSO save (save=true) whenever the owner EXPLICITLY asks you to remember or",
@@ -100,9 +100,11 @@ export const MEMORY_EXTRACTION_FORMAT = {
   required: ["save", "bullets"]
 };
 
-// Channel markers the dashboard route prepends to the user turn
-// (src/app/api/dashboard/chat/route.ts builds "[Dashboard] <message>").
-const CHANNEL_MARKER_RE = /^\[(?:Dashboard|SMS|Call)\]\s+/;
+// Channel markers the routes prepend to the user turn
+// (src/app/api/dashboard/chat/route.ts builds "[Dashboard] <message>";
+// the widget builds "[Webchat] <message>"). The webchat local gate
+// reuses this extractor, so Webchat is stripped here too.
+const CHANNEL_MARKER_RE = /^\[(?:Dashboard|SMS|Call|Webchat)\]\s+/;
 
 const MAX_BULLETS = 10;
 const MAX_BULLET_LEN = 280;

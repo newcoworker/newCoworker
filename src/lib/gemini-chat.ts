@@ -220,6 +220,60 @@ export async function geminiChatStep(params: GeminiChatStepParams): Promise<Gemi
   };
 }
 
+/**
+ * Strip JSON-Schema `$ref` pointers from a tool result before it is echoed
+ * back to Gemini in a `functionResponse`.
+ *
+ * Root cause of the Nov 18 inline-turn 400s (Amy Laidlaw, 12:14 / 12:15 /
+ * 12:34 / 12:37 PM MST): `get_flow_schema` returns `json_schema` from
+ * `z.toJSONSchema(aiFlowDefinitionSchema)`, which emits `$defs: { __schema0 }`
+ * plus `$ref: "#/$defs/__schema0"` nodes. Echoed verbatim into
+ * `function_response.response`, Gemini 400s: "The referenced name
+ * `#/$defs/__schema0` in function_response.response does not match to a
+ * display_name in the function_response.parts". The `$ref` is in the tool
+ * RESULT, not the declaration, so omitting `parameters` on zero-arg tools
+ * cannot fix it.
+ *
+ * A `$ref` is a schema pointer, never business data the model needs, so the
+ * key is dropped wherever it appears, at any depth. `$defs` blocks are left
+ * in place: inert without a `$ref` pointing at them, and still useful
+ * context for the model. The input is never mutated; a cyclic input degrades
+ * to a dropped node instead of recursing forever.
+ */
+function stripFunctionResponseRefs(value: unknown): unknown {
+  return stripRefs(value, new Set<object>());
+}
+
+function stripRefs(value: unknown, ancestors: Set<object>): unknown {
+  if (Array.isArray(value)) {
+    if (ancestors.has(value)) return undefined;
+    ancestors.add(value);
+    try {
+      return value.map((item) => stripRefs(item, ancestors));
+    } finally {
+      ancestors.delete(value);
+    }
+  }
+  if (value !== null && typeof value === "object") {
+    if (ancestors.has(value)) return undefined;
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return value;
+    ancestors.add(value);
+    try {
+      const out: Record<string, unknown> = {};
+      for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+        if (key === "$ref") continue;
+        const stripped = stripRefs(child, ancestors);
+        if (stripped !== undefined) out[key] = stripped;
+      }
+      return out;
+    } finally {
+      ancestors.delete(value);
+    }
+  }
+  return value;
+}
+
 /** Build the `functionResponse` user turn answering one model step's calls. */
 export function buildFunctionResponseContent(
   results: Array<{ name: string; response: unknown }>
@@ -227,7 +281,7 @@ export function buildFunctionResponseContent(
   return {
     role: "user",
     parts: results.map((r) => ({
-      functionResponse: { name: r.name, response: { result: r.response } }
+      functionResponse: { name: r.name, response: { result: stripFunctionResponseRefs(r.response) } }
     }))
   };
 }

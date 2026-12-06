@@ -59,12 +59,34 @@ describe("email worker bundle", () => {
     expect(emailWorkerDir("/tmp/app")).toBe(join("/tmp/app", "cloudflare", "email-worker"));
   });
 
-  it("pins postal-mime to the version the email worker lock ships", () => {
-    const root = JSON.parse(readFileSyncPkg("package.json")) as { dependencies: Record<string, string> };
-    const lock = JSON.parse(readFileSyncPkg("cloudflare/email-worker/package-lock.json")) as {
+  it("ships the same postal-mime in the root and email worker lockfiles", () => {
+    // The root admin code parses with the postal-mime its lock ships and the
+    // worker parses with the one its lock ships, so the two locked versions
+    // must agree. Comparing the two lockfiles, not the root manifest against
+    // the worker lock: the root manifest used to pin postal-mime exactly
+    // ("4.2.0") while the worker manifest carried a caret range, so a
+    // worker-only Dependabot bump (4.2.0 -> 4.2.1 in #2276) desynced the
+    // pair and the old manifest-vs-lock comparison went red for a version
+    // neither side had chosen. The root manifest now carries the same caret
+    // range ("^4.2.1") as the worker manifest, but the lockfile comparison
+    // stays the guard: a range alone never proves what each tree resolved.
+    // .github/dependabot.yml groups postal-mime across both
+    // directories so one bump moves both locks together; this test is the
+    // guard that they stayed in step.
+    const rootLock = JSON.parse(readFileSyncPkg("package-lock.json")) as {
       packages: Record<string, { version: string }>;
     };
-    expect(root.dependencies["postal-mime"]).toBe(lock.packages["node_modules/postal-mime"].version);
+    const workerLock = JSON.parse(readFileSyncPkg("cloudflare/email-worker/package-lock.json")) as {
+      packages: Record<string, { version: string }>;
+    };
+    const rootVersion = rootLock.packages["node_modules/postal-mime"]?.version;
+    const workerVersion = workerLock.packages["node_modules/postal-mime"]?.version;
+    expect(rootVersion, "package-lock.json is missing node_modules/postal-mime").toBeDefined();
+    expect(workerVersion, "cloudflare/email-worker/package-lock.json is missing node_modules/postal-mime").toBeDefined();
+    expect(
+      workerVersion,
+      `postal-mime drifted: root lock ships ${rootVersion}, email worker lock ships ${workerVersion}. Bump both together (see the postal-mime group in .github/dependabot.yml).`
+    ).toBe(rootVersion);
   });
 
   it("wraps a missing entry and every failure shape", async () => {

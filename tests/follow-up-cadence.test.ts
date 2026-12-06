@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { SALES_MODE_BRAND } from "@/lib/sales-mode/brand";
 import { siteUrl } from "@/lib/marketing/site-url";
 import { HQ_BUSINESS_ID } from "@/lib/vps/shared-hardware";
@@ -14,6 +14,7 @@ import { FLOW_TIMEZONE_LAST_RESORT } from "../supabase/functions/_shared/flow_ti
 import {
   DECAY_DELAYS,
   FIRST_WEEK_DELAYS,
+  RESPONSE_PAUSE_TRIGGER_VAR,
   buildLeadFollowUpCadence,
   cadenceGreetingName,
   cadenceIdempotencySuffix,
@@ -22,10 +23,21 @@ import {
   decideFollowUp,
   defaultFirstWeekCadence,
   emptyCadenceState,
+  followUpHumanReplied,
+  followUpLatestReplyNotInterested,
+  NURTURE_DEFAULT_PAUSE_DAYS,
+  pauseOnResponseDays,
   readCadenceState,
+  readResponsePauseMs,
+  readResponsePauseTrigger,
+  responsePauseStampFromMs,
+  responsePauseStartedAtMs,
+  responsePauseUntilMs,
   usableEmail,
   usablePhone,
   writeCadenceState,
+  writeResponsePauseMs,
+  writeResponsePauseTrigger,
   type CadenceFacts,
   type CadenceRuntimeState,
   type LeadFollowUpCadence
@@ -52,6 +64,7 @@ function facts(over: Partial<CadenceFacts> = {}): CadenceFacts {
     connected: false,
     humanReplied: false,
     optedOut: false,
+    pausedUntilMs: 0,
     leadName: "Sam",
     ...over
   };
@@ -86,7 +99,7 @@ describe("HQ decay schedule", () => {
     expect(first.delayMinutes).toBe(180);
     expect(first.channel).toBe("sms");
     expect(first.smsBody).toContain(SIGNUP);
-    expect(first.smsBody).toContain("Reply STOP to opt out.");
+    expect(first.smsBody).not.toContain("Reply STOP to opt out.");
     expect(first.smsBody).toContain("Brian");
     expect(first.smsBody).toContain(SALES_MODE_BRAND);
     expect(first.smsBody).toContain("{{vars.lead_first_name}}");
@@ -111,7 +124,7 @@ describe("builders", () => {
     expect(cadence.touches.map((t) => t.delayMinutes)).toEqual([...FIRST_WEEK_DELAYS]);
     expect(cadence.touches[0].smsBody).toContain("Northwind");
     expect(cadence.touches[0].smsBody).not.toMatch(/https?:/);
-    expect(cadence.touches[0].smsBody).toContain("Reply STOP to opt out.");
+    expect(cadence.touches[0].smsBody).not.toContain("Reply STOP to opt out.");
     expect(cadence.quietHours.timezone).toBe("America/Chicago");
     expect(cadenceProblems(cadence)).toEqual([]);
   });
@@ -299,8 +312,8 @@ describe("cadenceProblems", () => {
     phone.touches[0].smsBody = `${base.touches[0].smsBody} 555-123-4567`;
     expect(cadenceProblems(phone).join(" ")).toMatch(/phone number/);
     const noStop = withTouches([180], ["sms"]);
-    noStop.touches[0].smsBody = "Hello there";
-    expect(cadenceProblems(noStop).join(" ")).toMatch(/STOP/);
+    noStop.touches[0].smsBody = "Hello there.";
+    expect(cadenceProblems(noStop)).toEqual([]);
     const noSay = withTouches([180], ["email"]);
     noSay.touches[0].emailBody = "Hello there";
     expect(cadenceProblems(noSay).join(" ")).toMatch(/say stop/);
@@ -540,6 +553,1098 @@ describe("decideFollowUp", () => {
   });
 });
 
+describe("pause on response", () => {
+  const cadence = hqDecayCadence();
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  // One touch already sent, the next (an email) is pending.
+  const sentOne = () =>
+    state({ anchorMs: anchor, index: 1, smsCount: 1, lastSmsMs: anchor + 180 * 60_000 });
+
+  it("defers while the pause runs, without advancing or resending", () => {
+    const pausedUntil = anchor + 5 * 24 * 60 * 60_000;
+    const decision = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({ nowMs: anchor + 24 * 60 * 60_000, pausedUntilMs: pausedUntil })
+    });
+    expect(decision).toMatchObject({
+      action: "defer",
+      reason: "paused",
+      resumeAtMs: pausedUntil
+    });
+    if (decision.action !== "defer") return;
+    expect(decision.state.index).toBe(1);
+    expect(decision.state.smsCount).toBe(1);
+  });
+
+  it("a live pause beats the reply check: the reply defers, it does not end the series", () => {
+    const decision = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({
+        nowMs: anchor + 24 * 60 * 60_000,
+        humanReplied: true,
+        pausedUntilMs: anchor + 5 * 24 * 60 * 60_000
+      })
+    });
+    expect(decision).toMatchObject({ action: "defer", reason: "paused" });
+  });
+
+  it("an opt-out during a live pause finishes as opted_out, it does not defer", () => {
+    // The opt-out check runs before the pause check: a STOP that lands
+    // mid-pause ends the series instead of parking it until the pause end.
+    // The worker builds these facts from the live opt-out list plus the
+    // recorded pause var (see followUpCadenceStep).
+    const decision = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({
+        nowMs: anchor + 24 * 60 * 60_000,
+        optedOut: true,
+        pausedUntilMs: anchor + 5 * 24 * 60 * 60_000
+      })
+    });
+    expect(decision).toMatchObject({ action: "done", reason: "opted_out" });
+  });
+
+  it("pushes a pause that ends in quiet hours to the morning resume", () => {
+    const decision = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({
+        nowMs: Date.parse("2026-06-16T04:00:00.000Z"),
+        pausedUntilMs: Date.parse("2026-06-16T05:00:00.000Z")
+      })
+    });
+    expect(decision).toMatchObject({
+      action: "defer",
+      reason: "paused",
+      resumeAtMs: Date.parse("2026-06-16T15:00:00.000Z")
+    });
+    if (decision.action !== "defer") return;
+    expect(decision.state.index).toBe(1);
+  });
+
+  it("resumes at the next pending step once the pause ends, with the same idempotency key", () => {
+    const pausedUntil = anchor + 5 * 24 * 60 * 60_000;
+    const resumed = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({ nowMs: pausedUntil + 60 * 60_000, pausedUntilMs: pausedUntil })
+    });
+    expect(resumed.action).toBe("send_email");
+    if (resumed.action !== "send_email") return;
+    expect(resumed.body).toContain(SIGNUP);
+    expect(resumed.state.index).toBe(2);
+    // The resumed touch keeps the key it would have had with no pause, so
+    // a retry after the resume cannot send it twice.
+    expect(cadenceIdempotencySuffix(sentOne(), resumed)).toBe("t1");
+  });
+
+  it("an expired pause with no reply since is the same as no pause", () => {
+    const pausedUntil = anchor + 5 * 24 * 60 * 60_000;
+    const decision = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({ nowMs: pausedUntil + 60 * 60_000, pausedUntilMs: pausedUntil })
+    });
+    expect(decision.action).toBe("send_email");
+  });
+
+  it("a reply during the pause is seen at the pause end: it defers and extends from the wake, it does not send", () => {
+    // The opening reply pauses the series for 5 days; a second reply lands
+    // mid-pause, but the inbound extension misses, so the recorded pause
+    // var still ends at the original pause end. The worker wakes there.
+    const dayMs = 24 * 60 * 60_000;
+    const openingReplyAt = anchor + 3 * 60 * 60_000;
+    const recordedPauseUntilMs = openingReplyAt + 5 * dayMs;
+    const midPauseReplyAt = openingReplyAt + 2 * dayMs;
+    const wakeMs = recordedPauseUntilMs;
+    // followUpCadenceStep reads replies after the pause start, not the
+    // pause end: the mid-pause reply is after the start, so it counts.
+    const replySinceMs = Math.max(
+      anchor,
+      responsePauseStartedAtMs(recordedPauseUntilMs, 5)
+    );
+    expect(replySinceMs).toBe(openingReplyAt);
+    const humanReplied = midPauseReplyAt > replySinceMs;
+    expect(humanReplied).toBe(true);
+    // The old cutoff hid the reply: it falls before the pause end.
+    expect(midPauseReplyAt > Math.max(anchor, recordedPauseUntilMs)).toBe(false);
+    // The step extends the pause from this wake, and the decision defers
+    // on it instead of sending the next touch.
+    const pausedUntilMs = Math.max(recordedPauseUntilMs, responsePauseUntilMs(wakeMs, 5));
+    expect(pausedUntilMs).toBe(wakeMs + 5 * dayMs);
+    const decision = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({ nowMs: wakeMs, humanReplied, pausedUntilMs })
+    });
+    expect(decision).toMatchObject({
+      action: "defer",
+      reason: "paused",
+      resumeAtMs: wakeMs + 5 * dayMs
+    });
+    if (decision.action !== "defer") return;
+    expect(decision.state.index).toBe(1);
+  });
+
+  it("only the reply that opened the pause exists: it resumes and sends the next touch, with no infinite pause", () => {
+    // The opening reply was inserted just before the inbound write stamped
+    // the pause end, so it falls before the pause start and stays excluded.
+    const dayMs = 24 * 60 * 60_000;
+    const openingReplyAt = anchor + 3 * 60 * 60_000;
+    const recordedPauseUntilMs = openingReplyAt + 60_000 + 5 * dayMs;
+    const replySinceMs = Math.max(
+      anchor,
+      responsePauseStartedAtMs(recordedPauseUntilMs, 5)
+    );
+    expect(replySinceMs).toBe(openingReplyAt + 60_000);
+    expect(openingReplyAt > replySinceMs).toBe(false);
+    const wakeMs = recordedPauseUntilMs + 60 * 60_000;
+    const resumed = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({ nowMs: wakeMs, humanReplied: false, pausedUntilMs: recordedPauseUntilMs })
+    });
+    expect(resumed.action).toBe("send_email");
+    if (resumed.action !== "send_email") return;
+    expect(resumed.body).toContain(SIGNUP);
+    expect(resumed.state.index).toBe(2);
+    expect(cadenceIdempotencySuffix(sentOne(), resumed)).toBe("t1");
+    // The next wake reads the same recorded pause var, and the opening
+    // reply is still before the pause start, so the series never re-pauses
+    // on it.
+    const again = decideFollowUp({
+      cadence,
+      state: resumed.state,
+      facts: facts({
+        nowMs: wakeMs + 60 * 60_000,
+        humanReplied: false,
+        pausedUntilMs: recordedPauseUntilMs
+      })
+    });
+    expect(again).not.toMatchObject({ action: "defer", reason: "paused" });
+  });
+
+  it("derives the pause start from the pause end and the days", () => {
+    const dayMs = 24 * 60 * 60_000;
+    expect(responsePauseStartedAtMs(anchor + 5 * dayMs, 5)).toBe(anchor);
+    expect(responsePauseStartedAtMs(anchor + 5 * dayMs, null)).toBe(0);
+    expect(responsePauseStartedAtMs(0, 5)).toBe(0);
+  });
+
+  it("round-trips the pause var and validates the days", () => {
+    const vars: Record<string, unknown> = {};
+    expect(readResponsePauseMs(vars)).toBe(0);
+    writeResponsePauseMs(vars, anchor + 5 * 24 * 60 * 60_000);
+    expect(readResponsePauseMs(vars)).toBe(anchor + 5 * 24 * 60 * 60_000);
+    expect(responsePauseUntilMs(anchor, 5)).toBe(anchor + 5 * 24 * 60 * 60_000);
+    expect(pauseOnResponseDays({ pauseOnResponse: { days: 5 } })).toBe(5);
+    expect(pauseOnResponseDays({ pauseOnResponse: { days: 0 } })).toBeNull();
+    expect(pauseOnResponseDays({ pauseOnResponse: { days: 31 } })).toBeNull();
+    expect(pauseOnResponseDays({ pauseOnResponse: { days: "5" } })).toBeNull();
+    expect(pauseOnResponseDays({ pauseOnResponse: "5" })).toBeNull();
+    expect(pauseOnResponseDays({ pauseOnResponse: null })).toBeNull();
+    expect(pauseOnResponseDays({ stopOnResponse: true })).toBeNull();
+    expect(pauseOnResponseDays(undefined)).toBeNull();
+  });
+});
+
+type FakeReplyRow = Record<string, unknown>;
+
+/**
+ * In-memory PostgREST stand-in with real filter semantics for the shapes
+ * followUpHumanReplied uses: eq / ilike / gt / neq, limit, maybeSingle.
+ * ilike is an exact case-insensitive match here: emailIlikePattern adds no
+ * % wildcards, it only escapes %, _ and backslash, so the pattern unescapes
+ * to the address itself. The businesses row answers the residency lookup
+ * (supabase mode) so the email path reads the central table, as in prod for
+ * a non-vps tenant. `overrides` forces one table's terminal result (an
+ * error, or a null page) so the lookup's throw and fallback paths are
+ * reachable. `is` / `not` / `order` exist only for the gateway-token
+ * lookup the vps path runs (revoked_at null, deployed_at set, newest first).
+ */
+function makeReplyDb(
+  tables: Record<string, FakeReplyRow[]>,
+  overrides: Record<string, { data?: unknown; error?: unknown }> = {}
+) {
+  type Filter = {
+    op: "eq" | "neq" | "gt" | "ilike" | "is" | "not";
+    column: string;
+    value: unknown;
+  };
+  const calls: Array<{ table: string; name: string; args: unknown[] }> = [];
+  const from = (table: string) => {
+    const filters: Filter[] = [];
+    let limit: number | null = null;
+    let order: { column: string; ascending: boolean } | null = null;
+    const override = overrides[table];
+    const run = () => {
+      let rows = [...(tables[table] ?? [])];
+      for (const f of filters) {
+        rows = rows.filter((row) => {
+          const v = row[f.column];
+          if (f.op === "eq") return v === f.value;
+          if (f.op === "neq") return v !== f.value;
+          if (f.op === "is") return v === f.value;
+          if (f.op === "not") return v !== f.value;
+          if (f.op === "gt") {
+            return typeof v === "string" && typeof f.value === "string" && v > f.value;
+          }
+          if (f.op === "ilike") {
+            const pattern = String(f.value).replace(/\\([%_\\])/g, "$1");
+            return typeof v === "string" && v.toLowerCase() === pattern.toLowerCase();
+          }
+          return true;
+        });
+      }
+      if (order) {
+        const { column, ascending } = order;
+        rows = [...rows].sort((a, b) => {
+          const av = String(a[column] ?? "");
+          const bv = String(b[column] ?? "");
+          return ascending ? (av < bv ? -1 : av > bv ? 1 : 0) : av > bv ? -1 : av < bv ? 1 : 0;
+        });
+      }
+      if (limit !== null) rows = rows.slice(0, limit);
+      return rows;
+    };
+    const builder: Record<string, unknown> = {};
+    builder["select"] = (...args: unknown[]) => {
+      calls.push({ table, name: "select", args });
+      return builder;
+    };
+    builder["eq"] = (column: string, value: unknown) => {
+      calls.push({ table, name: "eq", args: [column, value] });
+      filters.push({ op: "eq", column, value });
+      return builder;
+    };
+    builder["neq"] = (column: string, value: unknown) => {
+      calls.push({ table, name: "neq", args: [column, value] });
+      filters.push({ op: "neq", column, value });
+      return builder;
+    };
+    builder["gt"] = (column: string, value: unknown) => {
+      calls.push({ table, name: "gt", args: [column, value] });
+      filters.push({ op: "gt", column, value });
+      return builder;
+    };
+    builder["ilike"] = (column: string, value: unknown) => {
+      calls.push({ table, name: "ilike", args: [column, value] });
+      filters.push({ op: "ilike", column, value });
+      return builder;
+    };
+    builder["is"] = (column: string, value: unknown) => {
+      calls.push({ table, name: "is", args: [column, value] });
+      filters.push({ op: "is", column, value });
+      return builder;
+    };
+    builder["not"] = (column: string, _op: string, value: unknown) => {
+      calls.push({ table, name: "not", args: [column, _op, value] });
+      filters.push({ op: "not", column, value });
+      return builder;
+    };
+    builder["order"] = (column: string, opts: { ascending: boolean }) => {
+      calls.push({ table, name: "order", args: [column, opts] });
+      order = { column, ascending: opts.ascending };
+      return builder;
+    };
+    builder["limit"] = (n: number) => {
+      calls.push({ table, name: "limit", args: [n] });
+      limit = n;
+      return builder;
+    };
+    builder["maybeSingle"] = async () => {
+      if (override) return { data: override.data ?? null, error: override.error ?? null };
+      return { data: run()[0] ?? null, error: null };
+    };
+    builder["then"] = (resolve: (v: unknown) => unknown) => {
+      if (override) {
+        return Promise.resolve({
+          data: override.data ?? null,
+          error: override.error ?? null
+        }).then(resolve);
+      }
+      return Promise.resolve({ data: run(), error: null }).then(resolve);
+    };
+    return builder;
+  };
+  return { db: { from }, calls };
+}
+
+const REPLY_BIZ = "11111111-1111-4111-8111-111111111111";
+const REPLY_PHONE = "+16025550111";
+const REPLY_EMAIL = "sam@example.com";
+
+function smsRow(id: string, createdAtMs: number) {
+  return {
+    id,
+    business_id: REPLY_BIZ,
+    customer_e164: REPLY_PHONE,
+    created_at: new Date(createdAtMs).toISOString()
+  };
+}
+
+function emailRow(id: string, createdAtMs: number, from = REPLY_EMAIL) {
+  return {
+    id,
+    business_id: REPLY_BIZ,
+    direction: "inbound",
+    from_email: from,
+    created_at: new Date(createdAtMs).toISOString()
+  };
+}
+
+/** An SMS row carrying a Telnyx webhook envelope for the reply text. */
+function smsPayloadRow(id: string, createdAtMs: number, text: string) {
+  return {
+    id,
+    business_id: REPLY_BIZ,
+    customer_e164: REPLY_PHONE,
+    created_at: new Date(createdAtMs).toISOString(),
+    payload: { data: { payload: { text } } }
+  };
+}
+
+/** An email row carrying the body preview the classifier reads. */
+function emailPreviewRow(id: string, createdAtMs: number, bodyPreview: string | null) {
+  return { ...emailRow(id, createdAtMs), body_preview: bodyPreview };
+}
+
+function replyDb(
+  sms: FakeReplyRow[] = [],
+  email: FakeReplyRow[] = [],
+  overrides: Record<string, { data?: unknown; error?: unknown }> = {}
+) {
+  return makeReplyDb(
+    {
+      businesses: [{ id: REPLY_BIZ, data_residency_mode: "supabase" }],
+      sms_inbound_jobs: sms,
+      email_log: email
+    },
+    overrides
+  );
+}
+
+// A vps tenant: the email path reads from their box through the gateway,
+// never the central table. A separate business id keeps the residency mode
+// cache (30s, per business) from handing this test the supabase mode an
+// earlier test cached for REPLY_BIZ.
+const REPLY_BIZ_VPS = "22222222-2222-4222-8222-222222222222";
+
+function vpsReplyDb() {
+  return makeReplyDb({
+    businesses: [{ id: REPLY_BIZ_VPS, data_residency_mode: "vps" }],
+    vps_gateway_tokens: [
+      {
+        business_id: REPLY_BIZ_VPS,
+        token: "tok-1",
+        revoked_at: null,
+        deployed_at: "2026-06-01T00:00:00.000Z",
+        created_at: "2026-06-01T00:00:00.000Z"
+      }
+    ],
+    sms_inbound_jobs: [],
+    email_log: []
+  });
+}
+
+/** Stand in for the tenant's box: answers the gateway select with `rows`. */
+function stubGateway(rows: Array<Record<string, unknown>>) {
+  const calls: Array<{ url: string; body: unknown }> = [];
+  const fetchMock = vi.fn(async (url: string, init: { body?: string }) => {
+    calls.push({ url, body: init.body ? (JSON.parse(init.body) as unknown) : null });
+    return { ok: true, json: async () => ({ ok: true, rows }) };
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return { fetchMock, calls };
+}
+
+describe("pause trigger: the opening reply is excluded by its row id", () => {
+  const dayMs = 24 * 60 * 60_000;
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  // One touch already sent, the next (an email) is pending.
+  const sentOne = () =>
+    state({ anchorMs: anchor, index: 1, smsCount: 1, lastSmsMs: anchor + 180 * 60_000 });
+  // The opening reply arrives 3h after the anchor; the pause is stamped 60s
+  // later, so the pause starts at the stamp. The opening row itself is
+  // inserted AFTER the stamp (the old write order): its created_at is past
+  // the pause start, so only the recorded trigger id can exclude it.
+  const openingReplyAt = anchor + 3 * 60 * 60_000;
+  const pauseWriteAt = openingReplyAt + 60_000;
+  const recordedPauseUntilMs = pauseWriteAt + 5 * dayMs;
+  const cutoffMs = Math.max(anchor, responsePauseStartedAtMs(recordedPauseUntilMs, 5));
+  const wakeMs = recordedPauseUntilMs + 60 * 60_000;
+
+  it("the pause start is the stamp, and the late opening row falls after it", () => {
+    expect(cutoffMs).toBe(pauseWriteAt);
+    expect(pauseWriteAt + 30_000 > cutoffMs).toBe(true);
+  });
+
+  it("a late-inserted opening SMS reply is excluded by its trigger id", async () => {
+    const { db, calls } = replyDb([smsRow("sms-opening", pauseWriteAt + 30_000)]);
+    const found = await followUpHumanReplied(
+      db,
+      REPLY_BIZ,
+      REPLY_PHONE,
+      REPLY_EMAIL,
+      cutoffMs,
+      { sms: "sms-opening" }
+    );
+    expect(found).toBeNull();
+    expect(
+      calls.some(
+        (c) =>
+          c.table === "sms_inbound_jobs" &&
+          c.name === "neq" &&
+          c.args[0] === "id" &&
+          c.args[1] === "sms-opening"
+      )
+    ).toBe(true);
+  });
+
+  it("the same late SMS insert counts without a trigger (the pre-trigger behavior)", async () => {
+    const { db } = replyDb([smsRow("sms-opening", pauseWriteAt + 30_000)]);
+    expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs)).toEqual({
+      channel: "sms",
+      id: "sms-opening",
+      createdAtMs: pauseWriteAt + 30_000
+    });
+  });
+
+  it("a late-inserted opening email reply is excluded by its trigger id", async () => {
+    const { db, calls } = replyDb([], [emailRow("email-opening", pauseWriteAt + 30_000)]);
+    const found = await followUpHumanReplied(
+      db,
+      REPLY_BIZ,
+      null,
+      REPLY_EMAIL,
+      cutoffMs,
+      { email: "email-opening" }
+    );
+    expect(found).toBeNull();
+    expect(
+      calls.some(
+        (c) =>
+          c.table === "email_log" &&
+          c.name === "neq" &&
+          c.args[0] === "id" &&
+          c.args[1] === "email-opening"
+      )
+    ).toBe(true);
+  });
+
+  it("the same late email insert counts without a trigger", async () => {
+    const { db } = replyDb([], [emailRow("email-opening", pauseWriteAt + 30_000)]);
+    expect(await followUpHumanReplied(db, REPLY_BIZ, null, REPLY_EMAIL, cutoffMs)).toEqual({
+      channel: "email",
+      id: "email-opening",
+      createdAtMs: pauseWriteAt + 30_000
+    });
+  });
+
+  it("a genuinely new reply mid-pause still counts, trigger or not", async () => {
+    const { db } = replyDb([
+      smsRow("sms-opening", pauseWriteAt + 30_000),
+      smsRow("sms-second", openingReplyAt + 2 * dayMs)
+    ]);
+    expect(
+      await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs, {
+        sms: "sms-opening"
+      })
+    ).toEqual({ channel: "sms", id: "sms-second", createdAtMs: openingReplyAt + 2 * dayMs });
+  });
+
+  it("a reply from before the pause never counts", async () => {
+    const { db } = replyDb([smsRow("sms-old", anchor - 60 * 60_000)]);
+    expect(
+      await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs, {})
+    ).toBeNull();
+    expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs)).toBeNull();
+  });
+
+  it("trigger helpers round-trip, merge across channels, and ignore junk", () => {
+    const vars: Record<string, unknown> = {};
+    expect(readResponsePauseTrigger(vars)).toEqual({});
+    writeResponsePauseTrigger(vars, "sms", "sms-opening");
+    expect(readResponsePauseTrigger(vars)).toEqual({ sms: "sms-opening" });
+    expect(vars[RESPONSE_PAUSE_TRIGGER_VAR]).toBe(JSON.stringify({ sms: "sms-opening" }));
+    writeResponsePauseTrigger(vars, "email", "email-opening");
+    expect(readResponsePauseTrigger(vars)).toEqual({
+      sms: "sms-opening",
+      email: "email-opening"
+    });
+    // An empty id records nothing; a later id on the same channel replaces.
+    writeResponsePauseTrigger(vars, "sms", "");
+    expect(readResponsePauseTrigger(vars)).toEqual({
+      sms: "sms-opening",
+      email: "email-opening"
+    });
+    writeResponsePauseTrigger(vars, "sms", "sms-second");
+    expect(readResponsePauseTrigger(vars)).toEqual({
+      sms: "sms-second",
+      email: "email-opening"
+    });
+    vars[RESPONSE_PAUSE_TRIGGER_VAR] = "not json";
+    expect(readResponsePauseTrigger(vars)).toEqual({});
+    vars[RESPONSE_PAUSE_TRIGGER_VAR] = "null";
+    expect(readResponsePauseTrigger(vars)).toEqual({});
+    vars[RESPONSE_PAUSE_TRIGGER_VAR] = "5";
+    expect(readResponsePauseTrigger(vars)).toEqual({});
+    vars[RESPONSE_PAUSE_TRIGGER_VAR] = JSON.stringify({ sms: 42, email: null, other: "x" });
+    expect(readResponsePauseTrigger(vars)).toEqual({});
+    vars[RESPONSE_PAUSE_TRIGGER_VAR] = JSON.stringify({ sms: "sms-only" });
+    expect(readResponsePauseTrigger(vars)).toEqual({ sms: "sms-only" });
+  });
+
+  it("wake at the original pause end sends the next touch: one reply, one 5-day pause", async () => {
+    const cadence = hqDecayCadence();
+    const vars: Record<string, unknown> = {};
+    writeResponsePauseMs(vars, recordedPauseUntilMs);
+    writeResponsePauseTrigger(vars, "sms", "sms-opening");
+    const { db } = replyDb([smsRow("sms-opening", pauseWriteAt + 30_000)]);
+    // The step's backstop lookup, with the trigger the inbound write recorded.
+    const found = await followUpHumanReplied(
+      db,
+      REPLY_BIZ,
+      REPLY_PHONE,
+      REPLY_EMAIL,
+      cutoffMs,
+      readResponsePauseTrigger(vars)
+    );
+    expect(found).toBeNull();
+    // Nothing found, so the step stamps nothing new: the pause still ends
+    // at the original end, and the decision sends the next touch.
+    const resumed = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({
+        nowMs: wakeMs,
+        humanReplied: found !== null,
+        pausedUntilMs: recordedPauseUntilMs
+      })
+    });
+    expect(resumed.action).toBe("send_email");
+    if (resumed.action !== "send_email") return;
+    expect(resumed.body).toContain(SIGNUP);
+    expect(resumed.state.index).toBe(2);
+    expect(cadenceIdempotencySuffix(sentOne(), resumed)).toBe("t1");
+  });
+
+  it("without the trigger the same wake re-pauses: the 10-day bug, reproduced", async () => {
+    const cadence = hqDecayCadence();
+    const vars: Record<string, unknown> = {};
+    writeResponsePauseMs(vars, recordedPauseUntilMs);
+    const { db } = replyDb([smsRow("sms-opening", pauseWriteAt + 30_000)]);
+    const found = await followUpHumanReplied(
+      db,
+      REPLY_BIZ,
+      REPLY_PHONE,
+      REPLY_EMAIL,
+      cutoffMs,
+      readResponsePauseTrigger(vars)
+    );
+    expect(found).toEqual({
+      channel: "sms",
+      id: "sms-opening",
+      createdAtMs: pauseWriteAt + 30_000
+    });
+    // The step extends the pause from the reply's created_at, not this
+    // wake, so the decision defers on the new pause instead of sending
+    // the next touch. The new pause ends ~30s past the recorded end, so
+    // the wake here is just before the recorded end, still inside it.
+    if (!found) throw new Error("expected the opening reply");
+    const pausedUntilMs = Math.max(
+      recordedPauseUntilMs,
+      responsePauseUntilMs(found.createdAtMs, 5)
+    );
+    expect(pausedUntilMs).toBe(recordedPauseUntilMs + 30_000);
+    const earlyWakeMs = recordedPauseUntilMs - 60_000;
+    const deferred = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({ nowMs: earlyWakeMs, humanReplied: found !== null, pausedUntilMs })
+    });
+    expect(deferred).toMatchObject({
+      action: "defer",
+      reason: "paused",
+      resumeAtMs: recordedPauseUntilMs + 30_000
+    });
+    if (deferred.action !== "defer") return;
+    expect(deferred.state.index).toBe(1);
+  });
+
+  it("a wake days after the reply pauses from the reply, not the wake", async () => {
+    // Round 18, item 7: the backstop pause starts at the reply's
+    // created_at, so a run that wakes days late does not stretch the
+    // pause by those days.
+    const lateWakeMs = recordedPauseUntilMs + 3 * dayMs;
+    const { db } = replyDb([smsRow("sms-opening", pauseWriteAt + 30_000)]);
+    const found = await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs, {});
+    expect(found).toEqual({ channel: "sms", id: "sms-opening", createdAtMs: pauseWriteAt + 30_000 });
+    if (!found) throw new Error("expected the opening reply");
+    // The pause runs 5 days from the reply, not from the late wake: it
+    // ends ~30s past the recorded end, not 3 days past it.
+    const pausedUntilMs = Math.max(
+      recordedPauseUntilMs,
+      responsePauseUntilMs(found.createdAtMs, 5)
+    );
+    expect(pausedUntilMs).toBe(recordedPauseUntilMs + 30_000);
+    expect(pausedUntilMs).toBeLessThan(lateWakeMs);
+  });
+
+  it("a reply row with no usable created_at reads as 0", async () => {
+    // Round 18, item 7: createdAtMs is 0 when the row carries none or
+    // junk, so the backstop falls back to the wake for that reply.
+    const { db } = replyDb([
+      {
+        id: "sms-junk",
+        business_id: REPLY_BIZ,
+        customer_e164: REPLY_PHONE,
+        created_at: "not a date"
+      }
+    ]);
+    expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs, {})).toEqual(
+      { channel: "sms", id: "sms-junk", createdAtMs: 0 }
+    );
+    const vps = vpsReplyDb();
+    try {
+      const noDate = stubGateway([{ id: "email-vps-nodate" }]);
+      expect(
+        await followUpHumanReplied(vps.db, REPLY_BIZ_VPS, null, REPLY_EMAIL, cutoffMs, {})
+      ).toEqual({ channel: "email", id: "email-vps-nodate", createdAtMs: 0 });
+      expect(noDate.fetchMock).toHaveBeenCalledTimes(1);
+      const emptyDate = stubGateway([{ id: "email-vps-empty", created_at: "" }]);
+      expect(
+        await followUpHumanReplied(vps.db, REPLY_BIZ_VPS, null, REPLY_EMAIL, cutoffMs, {})
+      ).toEqual({ channel: "email", id: "email-vps-empty", createdAtMs: 0 });
+      expect(emptyDate.fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("wake at the original pause end sends the next touch on the email path too", async () => {
+    const cadence = hqDecayCadence();
+    const vars: Record<string, unknown> = {};
+    writeResponsePauseMs(vars, recordedPauseUntilMs);
+    writeResponsePauseTrigger(vars, "email", "email-opening");
+    const { db } = replyDb([], [emailRow("email-opening", pauseWriteAt + 30_000)]);
+    const found = await followUpHumanReplied(
+      db,
+      REPLY_BIZ,
+      null,
+      REPLY_EMAIL,
+      cutoffMs,
+      readResponsePauseTrigger(vars)
+    );
+    expect(found).toBeNull();
+    const resumed = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({
+        nowMs: wakeMs,
+        humanReplied: found !== null,
+        pausedUntilMs: recordedPauseUntilMs
+      })
+    });
+    expect(resumed.action).toBe("send_email");
+    if (resumed.action !== "send_email") return;
+    expect(resumed.state.index).toBe(2);
+  });
+
+  it("a lookup error throws so the run retries instead of texting", async () => {
+    const smsDown = replyDb([], [], { sms_inbound_jobs: { error: { message: "sms down" } } });
+    await expect(
+      followUpHumanReplied(smsDown.db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs)
+    ).rejects.toThrow("follow-up reply lookup: sms down");
+    const emailDown = replyDb([], [], { email_log: { error: { message: "email down" } } });
+    await expect(
+      followUpHumanReplied(emailDown.db, REPLY_BIZ, null, REPLY_EMAIL, cutoffMs)
+    ).rejects.toThrow("follow-up email reply lookup: email down");
+  });
+
+  it("a null page reads as no reply", async () => {
+    const smsNull = replyDb([], [], { sms_inbound_jobs: { data: null } });
+    expect(
+      await followUpHumanReplied(smsNull.db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs)
+    ).toBeNull();
+    const emailNull = replyDb([], [], { email_log: { data: null } });
+    expect(
+      await followUpHumanReplied(emailNull.db, REPLY_BIZ, null, REPLY_EMAIL, cutoffMs)
+    ).toBeNull();
+  });
+
+  it("no email on file skips the email lookup", async () => {
+    const { db } = replyDb([]);
+    expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, "", cutoffMs)).toBeNull();
+  });
+
+  it("a vps tenant reads the reply from their box, not the central table", async () => {
+    const { db } = vpsReplyDb();
+    const gateway = stubGateway([
+      { id: "email-vps", created_at: new Date(pauseWriteAt + 30_000).toISOString() }
+    ]);
+    try {
+      const found = await followUpHumanReplied(
+        db,
+        REPLY_BIZ_VPS,
+        null,
+        REPLY_EMAIL,
+        cutoffMs,
+        {}
+      );
+      expect(found).toEqual({
+        channel: "email",
+        id: "email-vps",
+        createdAtMs: pauseWriteAt + 30_000
+      });
+      expect(gateway.fetchMock).toHaveBeenCalledTimes(1);
+      expect(gateway.calls[0]?.url).toContain("/v1/select");
+      const sent = gateway.calls[0]?.body as { table?: string; filters?: unknown[] };
+      expect(sent.table).toBe("email_log");
+      expect(
+        (sent.filters ?? []).some(
+          (f) => (f as { column?: string }).column === "id"
+        )
+      ).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("a vps tenant excludes the trigger row by id in the gateway request", async () => {
+    const { db } = vpsReplyDb();
+    // The gateway applies the filters: with the trigger excluded it returns
+    // no rows, so the opening reply does not count as a new reply.
+    const gateway = stubGateway([]);
+    try {
+      const found = await followUpHumanReplied(
+        db,
+        REPLY_BIZ_VPS,
+        null,
+        REPLY_EMAIL,
+        cutoffMs,
+        { email: "email-opening" }
+      );
+      expect(found).toBeNull();
+      const sent = gateway.calls[0]?.body as { filters?: Array<Record<string, unknown>> };
+      expect(sent.filters).toContainEqual({ column: "id", op: "neq", value: "email-opening" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("o6i7: followUpHumanReplied returns the newest reply across channels", () => {
+  const dayMs = 24 * 60 * 60_000;
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  const oldAt = anchor + 60 * 60_000;
+  const freshAt = anchor + 2 * dayMs;
+
+  it("an old and a fresh SMS: the newest wins even when the mock returns the old one first", async () => {
+    // The lookup used limit(1) with no ordering, so the row the store
+    // returned first won: an old reply could stand in for a fresh one
+    // and nurture could send right after the lead answered.
+    const { db, calls } = replyDb([smsRow("sms-old", oldAt), smsRow("sms-fresh", freshAt)]);
+    expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, anchor)).toEqual({
+      channel: "sms",
+      id: "sms-fresh",
+      createdAtMs: freshAt
+    });
+    expect(
+      calls.some(
+        (c) =>
+          c.table === "sms_inbound_jobs" &&
+          c.name === "order" &&
+          c.args[0] === "created_at" &&
+          (c.args[1] as { ascending: boolean }).ascending === false
+      )
+    ).toBe(true);
+  });
+
+  it("an older SMS with a newer email: the email wins", async () => {
+    // SMS was checked first and returned at once, so a newer email
+    // reply never counted.
+    const { db } = replyDb([smsRow("sms-old", oldAt)], [emailRow("email-new", freshAt)]);
+    expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, anchor)).toEqual({
+      channel: "email",
+      id: "email-new",
+      createdAtMs: freshAt
+    });
+  });
+
+  it("a same-instant SMS and email tie goes to the SMS", async () => {
+    // Same tie-break as the not-interested classifier: the SMS wins.
+    const { db } = replyDb([smsRow("sms-tie", freshAt)], [emailRow("email-tie", freshAt)]);
+    expect(await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, anchor)).toEqual({
+      channel: "sms",
+      id: "sms-tie",
+      createdAtMs: freshAt
+    });
+  });
+
+  it("a vps tenant orders the box read newest-first too", async () => {
+    const { db } = vpsReplyDb();
+    const gateway = stubGateway([
+      { id: "email-vps", created_at: new Date(freshAt).toISOString() }
+    ]);
+    try {
+      expect(
+        await followUpHumanReplied(db, REPLY_BIZ_VPS, null, REPLY_EMAIL, anchor, {})
+      ).toEqual({ channel: "email", id: "email-vps", createdAtMs: freshAt });
+      const sent = gateway.calls[0]?.body as { order?: Array<Record<string, unknown>> };
+      expect(sent.order).toEqual([{ column: "created_at", ascending: false }]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("o6i3/o5mi: the backstop stamps a finite pause from the wake", () => {
+  const dayMs = 24 * 60 * 60_000;
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  const replyAt = anchor + 2 * 60 * 60_000;
+  const pauseDays = 5;
+  // A finite pauseOnResponse cadence, one touch already sent.
+  const sentOne = () =>
+    state({ anchorMs: anchor, index: 1, smsCount: 1, lastSmsMs: anchor + 180 * 60_000 });
+
+  it("the stamp helper measures nurture from the reply and a finite flow from the wake", () => {
+    expect(responsePauseStampFromMs(true, replyAt, replyAt + 10 * dayMs)).toBe(replyAt);
+    expect(responsePauseStampFromMs(true, 0, replyAt + 10 * dayMs)).toBe(replyAt + 10 * dayMs);
+    expect(responsePauseStampFromMs(false, replyAt, replyAt + 10 * dayMs)).toBe(
+      replyAt + 10 * dayMs
+    );
+    expect(responsePauseStampFromMs(false, 0, replyAt + 10 * dayMs)).toBe(replyAt + 10 * dayMs);
+  });
+
+  it("a late wake on a finite pauseOnResponse flow defers as paused, on the decision itself", async () => {
+    // The reply is 10 days old, older than the 5-day pause, and no
+    // pause was ever stamped. A reply-anchored stamp would already be
+    // expired at this wake, so the series would end as human_replied.
+    // The wake-anchored stamp still defers for the full pause.
+    const cadence = hqDecayCadence();
+    const wakeMs = replyAt + 10 * dayMs;
+    const { db } = replyDb([smsRow("sms-old", replyAt)]);
+    const found = await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, anchor, {});
+    expect(found).toEqual({ channel: "sms", id: "sms-old", createdAtMs: replyAt });
+    if (!found) throw new Error("expected the old reply");
+    const pausedUntilMs = Math.max(
+      0,
+      responsePauseUntilMs(responsePauseStampFromMs(false, found.createdAtMs, wakeMs), pauseDays)
+    );
+    expect(pausedUntilMs).toBe(wakeMs + pauseDays * dayMs);
+    const deferred = decideFollowUp({
+      cadence,
+      state: sentOne(),
+      facts: facts({
+        nowMs: wakeMs,
+        humanReplied: found !== null,
+        humanReplyAtMs: found.createdAtMs,
+        pausedUntilMs,
+        pauseDays
+      })
+    });
+    expect(deferred).toMatchObject({ action: "defer", reason: "paused" });
+    if (deferred.action !== "defer") return;
+    expect(deferred.resumeAtMs).toBe(pausedUntilMs);
+    expect(deferred.state.index).toBe(1);
+    // The contrast: stamped from the reply, the pause already ended,
+    // so the same wake ends the series as human_replied instead.
+    const replyAnchoredMs = responsePauseUntilMs(found.createdAtMs, pauseDays);
+    expect(replyAnchoredMs).toBeLessThan(wakeMs);
+    expect(
+      decideFollowUp({
+        cadence,
+        state: sentOne(),
+        facts: facts({
+          nowMs: wakeMs,
+          humanReplied: true,
+          humanReplyAtMs: found.createdAtMs,
+          pausedUntilMs: replyAnchoredMs,
+          pauseDays
+        })
+      })
+    ).toMatchObject({ action: "done", reason: "human_replied" });
+  });
+});
+
+describe("nurture pause: the opening reply does not count again after the pause", () => {
+  const dayMs = 24 * 60 * 60_000;
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  // A nurture flow sets no pauseOnResponse, so the backstop stamps the
+  // pause with the 5-day nurture default. The opening reply arrives 2h
+  // after the anchor; the pause is stamped at the next wake, 1h later.
+  // No trigger is recorded (a pause stamped before triggers were kept),
+  // so the time cutoff is the only guard: it must be the pause start.
+  const openingReplyAt = anchor + 2 * 60 * 60_000;
+  const pauseWriteAt = openingReplyAt + 60 * 60_000;
+  const recordedPauseUntilMs = pauseWriteAt + 5 * dayMs;
+
+  it("the effective nurture days put the pause start at the stamp", () => {
+    expect(responsePauseStartedAtMs(recordedPauseUntilMs, NURTURE_DEFAULT_PAUSE_DAYS)).toBe(
+      pauseWriteAt
+    );
+    expect(responsePauseStartedAtMs(recordedPauseUntilMs, null)).toBe(0);
+  });
+
+  it("the opening reply is not found at the pause-end wake", async () => {
+    const { db } = replyDb([smsRow("sms-opening", openingReplyAt)]);
+    const cutoffMs = Math.max(
+      anchor,
+      responsePauseStartedAtMs(recordedPauseUntilMs, NURTURE_DEFAULT_PAUSE_DAYS)
+    );
+    expect(
+      await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs, {})
+    ).toBeNull();
+  });
+
+  it("the same reply counts again when the cutoff uses the flow-only days", async () => {
+    // The bug mode, pinned so the contrast is explicit: with the flow-only
+    // days (null, no pauseOnResponse) the cutoff is 0, the opener counts
+    // again, and the series re-pauses forever instead of resuming.
+    const { db } = replyDb([smsRow("sms-opening", openingReplyAt)]);
+    const cutoffMs = Math.max(anchor, responsePauseStartedAtMs(recordedPauseUntilMs, null));
+    expect(
+      await followUpHumanReplied(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, cutoffMs, {})
+    ).toEqual({ channel: "sms", id: "sms-opening", createdAtMs: openingReplyAt });
+  });
+});
+
+describe("latest reply classification: only the newer reply counts", () => {
+  const anchor = Date.parse("2026-06-15T22:00:00.000Z");
+  const hour = 60 * 60_000;
+  const check = (db: unknown, dial: string | null = REPLY_PHONE, email = REPLY_EMAIL) =>
+    followUpLatestReplyNotInterested(
+      db as never,
+      REPLY_BIZ,
+      dial,
+      email,
+      anchor
+    );
+
+  it("a refusal by text followed by re-engaging by email is not a refusal", async () => {
+    // Round 18, item 5: only the newer reply classifies. The older text
+    // refusal must not end the series once the lead re-engages by email.
+    const { db } = replyDb(
+      [smsPayloadRow("sms-refusal", anchor + hour, "Stop texting me, I am not interested")],
+      [emailPreviewRow("email-warm", anchor + 2 * hour, "Sounds great, let's talk Tuesday.")]
+    );
+    expect(await check(db)).toBe(false);
+  });
+
+  it("a re-engagement by text followed by a refusal by email is a refusal", async () => {
+    const { db } = replyDb(
+      [smsPayloadRow("sms-warm", anchor + hour, "Sounds great, let's talk Tuesday.")],
+      [emailPreviewRow("email-refusal", anchor + 2 * hour, "Please unsubscribe me.")]
+    );
+    expect(await check(db)).toBe(true);
+  });
+
+  it("a refusal by text alone is a refusal", async () => {
+    const { db } = replyDb([
+      smsPayloadRow("sms-refusal", anchor + hour, "Stop texting me, I am not interested")
+    ]);
+    expect(await check(db)).toBe(true);
+  });
+
+  it("a refusal by email alone is a refusal", async () => {
+    const { db } = replyDb(
+      [],
+      [emailPreviewRow("email-refusal", anchor + hour, "Please unsubscribe me.")]
+    );
+    expect(await check(db)).toBe(true);
+  });
+
+  it("a warm reply alone is not a refusal", async () => {
+    const { db } = replyDb(
+      [smsPayloadRow("sms-warm", anchor + hour, "Sounds great, let's talk Tuesday.")],
+      [emailPreviewRow("email-warm", anchor + 2 * hour, "Yes, Tuesday works for me.")]
+    );
+    expect(await check(db)).toBe(false);
+  });
+
+  it("no replies is not a refusal", async () => {
+    const { db } = replyDb([]);
+    expect(await check(db)).toBe(false);
+  });
+
+  it("on a tie the SMS wins", async () => {
+    const refusalSms = replyDb(
+      [smsPayloadRow("sms-refusal", anchor + hour, "Stop texting me, I am not interested")],
+      [emailPreviewRow("email-warm", anchor + hour, "Sounds great, let's talk Tuesday.")]
+    );
+    expect(await check(refusalSms.db)).toBe(true);
+    const refusalEmail = replyDb(
+      [smsPayloadRow("sms-warm", anchor + hour, "Sounds great, let's talk Tuesday.")],
+      [emailPreviewRow("email-refusal", anchor + hour, "Please unsubscribe me.")]
+    );
+    expect(await check(refusalEmail.db)).toBe(false);
+  });
+
+  it("skips the SMS lookup with no dial, and the email lookup with no email", async () => {
+    const { db } = replyDb(
+      [smsPayloadRow("sms-refusal", anchor + hour, "Stop texting me, I am not interested")],
+      [emailPreviewRow("email-refusal", anchor + 2 * hour, "Please unsubscribe me.")]
+    );
+    expect(await check(db, null)).toBe(true);
+    expect(await check(db, REPLY_PHONE, "")).toBe(true);
+  });
+
+  it("a reply row with no payload does not count", async () => {
+    const { db } = replyDb(
+      [smsRow("sms-nopayload", anchor + hour)],
+      [emailPreviewRow("email-warm", anchor + 2 * hour, "Sounds great, let's talk Tuesday.")]
+    );
+    expect(await check(db)).toBe(false);
+  });
+
+  it("an email preview of null reads as no reply", async () => {
+    const { db } = replyDb([], [emailPreviewRow("email-null", anchor + hour, null)]);
+    expect(await check(db)).toBe(false);
+  });
+
+  it("a null page reads as no reply", async () => {
+    const smsNull = replyDb([], [], { sms_inbound_jobs: { data: null } });
+    expect(await check(smsNull.db)).toBe(false);
+    const emailNull = replyDb([], [], { email_log: { data: null } });
+    expect(await check(emailNull.db)).toBe(false);
+  });
+
+  it("a lookup error throws so the run retries instead of texting", async () => {
+    const smsDown = replyDb([], [], { sms_inbound_jobs: { error: { message: "sms down" } } });
+    await expect(check(smsDown.db)).rejects.toThrow("follow-up reply text lookup: sms down");
+    const emailDown = replyDb([], [], { email_log: { error: { message: "email down" } } });
+    await expect(check(emailDown.db)).rejects.toThrow("follow-up email reply lookup: email down");
+  });
+
+  it("a vps tenant reads the latest email from their box, not the central table", async () => {
+    const { db } = vpsReplyDb();
+    try {
+      const refusal = stubGateway([
+        {
+          id: "email-vps-refusal",
+          created_at: new Date(anchor + hour).toISOString(),
+          body_preview: "Please unsubscribe me."
+        }
+      ]);
+      expect(
+        await followUpLatestReplyNotInterested(db, REPLY_BIZ_VPS, null, REPLY_EMAIL, anchor)
+      ).toBe(true);
+      expect(refusal.fetchMock).toHaveBeenCalledTimes(1);
+      const empty = stubGateway([]);
+      expect(
+        await followUpLatestReplyNotInterested(db, REPLY_BIZ_VPS, null, REPLY_EMAIL, anchor)
+      ).toBe(false);
+      expect(empty.fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("runtime state and contact checks", () => {
   it("round-trips the counters and ignores junk", () => {
     const vars: Record<string, string> = {};
@@ -549,7 +1654,11 @@ describe("runtime state and contact checks", () => {
       openingEmailSent: true,
       smsCount: 2,
       lastSmsMs: 40,
-      lastEmailMs: null
+      lastEmailMs: null,
+      rotation: 0,
+      nurtureOwner: null,
+      nurtureTagPresent: null,
+      lastNurtureMessage: null
     });
     expect(readCadenceState(vars, "s_cadence")).toMatchObject({
       index: 3,
@@ -670,6 +1779,7 @@ describe("continueAfterCadenceSend", () => {
     connected: false,
     humanReplied: false,
     optedOut: false,
+    pausedUntilMs: 0,
     leadName: "Ada"
   };
 

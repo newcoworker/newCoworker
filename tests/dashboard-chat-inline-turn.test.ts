@@ -41,6 +41,8 @@ import {
   runInlineChatTurn,
   type InlineTurnAttachment
 } from "@/lib/dashboard-chat/inline-turn";
+import { ownerMessageAsksToBookOrConfirmSlot } from "@/lib/dashboard-chat/booking-ask";
+import { describeAiFlowDraft } from "@/lib/dashboard-chat/draft-summary";
 import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 
@@ -147,7 +149,7 @@ describe("runInlineChatTurn, plain turns", () => {
       textStep("I updated the automation wording.")
     );
     const res = await runInlineChatTurn(
-      baseArgs({ coworkerDid: "+14808061313" }),
+      baseArgs({ coworkerDid: "+14805550116" }),
       { chatStep }
     );
     expect(res.ok).toBe(true);
@@ -175,7 +177,7 @@ describe("runInlineChatTurn, plain turns", () => {
       .mockResolvedValueOnce(textStep("To test the coworker, call +19709480263."));
     const res = await runInlineChatTurn(
       baseArgs({
-        coworkerDid: "+14808061313",
+        coworkerDid: "+14805550116",
         actionToolGates: {
           send_sms: true,
           send_whatsapp: false,
@@ -221,10 +223,10 @@ describe("runInlineChatTurn, plain turns", () => {
     const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
       textStep("To test the coworker, call +16125550100.")
     );
-    const res = await runInlineChatTurn(baseArgs({ coworkerDid: "+14808061313" }), { chatStep });
+    const res = await runInlineChatTurn(baseArgs({ coworkerDid: "+14805550116" }), { chatStep });
     expect(res.ok).toBe(true);
     if (!res.ok) return;
-    expect(res.content).toContain("call +14808061313");
+    expect(res.content).toContain("call +14805550116");
     expect(res.content).toContain("Do not use +16125550100");
     expect(resolveKnownClaimPhones).toHaveBeenCalledWith(BIZ, ["+16125550100"]);
     expect(recordSystemLog).toHaveBeenCalledWith(
@@ -240,7 +242,7 @@ describe("runInlineChatTurn, plain turns", () => {
       textStep("To test the coworker, call +16125550100.")
     );
     const resolveKnownPhones = vi.fn(async () => ["+16125550100"]);
-    const res = await runInlineChatTurn(baseArgs({ coworkerDid: "+14808061313" }), {
+    const res = await runInlineChatTurn(baseArgs({ coworkerDid: "+14805550116" }), {
       chatStep,
       resolveKnownPhones
     });
@@ -255,7 +257,7 @@ describe("runInlineChatTurn, plain turns", () => {
     const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
       textStep("To test the coworker, call +16125550100.")
     );
-    const res = await runInlineChatTurn(baseArgs({ coworkerDid: "+14808061313" }), {
+    const res = await runInlineChatTurn(baseArgs({ coworkerDid: "+14805550116" }), {
       chatStep,
       resolveKnownPhones: async () => {
         throw new Error("contacts down");
@@ -274,7 +276,7 @@ describe("runInlineChatTurn, plain turns", () => {
     const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
       textStep("To test the coworker, call +16125550100.")
     );
-    const res = await runInlineChatTurn(baseArgs({ coworkerDid: "+14808061313" }), {
+    const res = await runInlineChatTurn(baseArgs({ coworkerDid: "+14805550116" }), {
       chatStep,
       resolveKnownPhones: async () => {
         throw "contacts down";
@@ -488,7 +490,8 @@ describe("runInlineChatTurn, creation tools", () => {
     const res = await runInlineChatTurn(baseArgs(), { chatStep, compileFlow });
     expect(res).toEqual({
       ok: true,
-      content: "Drafted! Open it in the builder.",
+      content:
+        "Drafted! Open it in the builder.\n\nTrigger: Manual only (Run now button).\nSteps:\n1. Notify the owner: \"hi\"",
       drafts: [{ kind: "aiflow", definition: VALID_DEFINITION, warnings: ["check step 2"] }]
     });
     expect(compileFlow).toHaveBeenCalledWith({ businessId: BIZ, description: "text every new lead" });
@@ -498,6 +501,43 @@ describe("runInlineChatTurn, creation tools", () => {
     expect(secondContents[2].parts[0]).toMatchObject({
       functionResponse: { name: "create_aiflow" }
     });
+  });
+
+  it("create_aiflow: appends the draft summary once when the model wrap-up is non-empty", async () => {
+    const compileFlow = vi.fn(async () => ({
+      ok: true as const,
+      definition: VALID_DEFINITION,
+      warnings: [] as string[]
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("create_aiflow", { description: "text every new lead" }))
+      .mockResolvedValueOnce(textStep("Drafted! Open it in the builder."));
+    const res = await runInlineChatTurn(baseArgs(), { chatStep, compileFlow });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toContain("Drafted! Open it in the builder.");
+    expect(res.content).toContain("Trigger: Manual only (Run now button).");
+    expect(res.content).toContain('1. Notify the owner: "hi"');
+    expect(res.content.match(/Trigger: Manual only/g)).toHaveLength(1);
+  });
+
+  it("create_aiflow: does not repeat the summary when the model already stated it", async () => {
+    const compileFlow = vi.fn(async () => ({
+      ok: true as const,
+      definition: VALID_DEFINITION,
+      warnings: [] as string[]
+    }));
+    const summary = describeAiFlowDraft(VALID_DEFINITION);
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("create_aiflow", { description: "text every new lead" }))
+      .mockResolvedValueOnce(textStep(`Drafted! Here it is:\n\n${summary}`));
+    const res = await runInlineChatTurn(baseArgs(), { chatStep, compileFlow });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(`Drafted! Here it is:\n\n${summary}`);
+    expect(res.content.match(/Trigger: Manual only/g)).toHaveLength(1);
   });
 
   it("create_aiflow: surfaces a compile failure into the tool response", async () => {
@@ -977,7 +1017,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     const chatStep = vi
       .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
       .mockResolvedValueOnce(
-        toolStep("send_sms", { toE164: "+15145188192", body: "This is a test message." })
+        toolStep("send_sms", { toE164: "+15145550118", body: "This is a test message." })
       )
       .mockResolvedValueOnce(textStep("Sent: \"This is a test message.\""));
     const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON }), {
@@ -989,7 +1029,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       BIZ,
       {
         name: "send_sms",
-        args: { toE164: "+15145188192", body: "This is a test message." }
+        args: { toE164: "+15145550118", body: "This is a test message." }
       },
       // Flow-edit provenance rides the deps on EVERY call, so an edit made
       // in a turn is attributable without the model being asked who it is.
@@ -1014,12 +1054,12 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     const runActionTool = vi.fn(async () => ({
       ok: true,
       messageId: "msg-1",
-      toE164: "+15145188192",
+      toE164: "+15145550118",
       sentBody: "This is a test message."
     }));
     const chatStep = vi
       .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
-      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145188192", body: "hi" }))
+      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145550118", body: "hi" }))
       .mockRejectedValueOnce(new Error("gemini_http_500:wrap-up died"))
       .mockRejectedValueOnce(new Error("retry died"));
     const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON }), {
@@ -1031,7 +1071,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       // The wrap-up failed, the text-only retry failed, and the reply is
       // built from the tool result. The old hiccup line is gone.
       expect(res.content).not.toContain("hiccup");
-      expect(res.content).toContain('Text sent to +15145188192, "This is a test message."');
+      expect(res.content).toContain('Text sent to +15145550118, "This is a test message."');
     }
     const retry = chatStep.mock.calls[2]?.[0];
     expect(retry?.tools).toEqual([]);
@@ -1052,7 +1092,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     const chatStep = vi
       .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
       .mockResolvedValueOnce(
-        toolStep("calendar_cancel_appointment", { attendeePhone: "+15145188192" })
+        toolStep("calendar_cancel_appointment", { attendeePhone: "+15145550118" })
       )
       .mockResolvedValueOnce({
         text: null,
@@ -1155,12 +1195,12 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
   it("records a non-Error summary retry failure", async () => {
     const chatStep = vi
       .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
-      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145188192", body: "hi" }))
+      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145550118", body: "hi" }))
       .mockResolvedValueOnce({ text: null, functionCalls: [], modelContent: null, usage: null })
       .mockRejectedValueOnce("retry down");
     const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON }), {
       chatStep,
-      runActionTool: async () => ({ ok: true, toE164: "+15145188192", sentBody: "hi" })
+      runActionTool: async () => ({ ok: true, toE164: "+15145550118", sentBody: "hi" })
     });
     expect(res.ok).toBe(true);
     if (res.ok) expect(res.content).toContain("Text sent");
@@ -1216,7 +1256,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     const runActionTool = vi.fn(async () => ({ ok: true, messageId: "m" }));
     const chatStep = vi
       .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
-      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145188192", body: "hi" }))
+      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145550118", body: "hi" }))
       .mockResolvedValueOnce({ text: null, functionCalls: [], modelContent: null, usage: null })
       .mockResolvedValueOnce({
         text: "I should text again",
@@ -1226,7 +1266,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       });
     const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON }), {
       chatStep,
-      runActionTool: async () => ({ ok: true, toE164: "+15145188192", sentBody: "hi" })
+      runActionTool: async () => ({ ok: true, toE164: "+15145550118", sentBody: "hi" })
     });
     expect(res.ok).toBe(true);
     if (res.ok) expect(res.content).toContain("Text sent to");
@@ -1490,7 +1530,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     // had also been sent in the same turn.
     const runActionTool = vi.fn(async () => ({
       ok: true,
-      toE164: "+15145188192",
+      toE164: "+15145550118",
       sentBody: "hi"
     }));
     const chatStep = vi
@@ -1499,7 +1539,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
         text: null,
         functionCalls: [
           { name: "create_agent", args: { name: "A", instructions: "B" } },
-          { name: "send_sms", args: { toE164: "+15145188192", body: "hi" } }
+          { name: "send_sms", args: { toE164: "+15145550118", body: "hi" } }
         ],
         modelContent: { role: "model", parts: [{ text: "" }] },
         usage: null
@@ -1513,7 +1553,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     if (res.ok) {
       expect(res.drafts).toHaveLength(1);
       expect(res.content).toContain("prepared a draft");
-      expect(res.content).toContain('Text sent to +15145188192, "hi"');
+      expect(res.content).toContain('Text sent to +15145550118, "hi"');
     }
   });
 
@@ -1531,7 +1571,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
           previousOwnerName: null
         };
       }
-      return { ok: true, toE164: "+15145188192", sentBody: "hi" };
+      return { ok: true, toE164: "+15145550118", sentBody: "hi" };
     });
     const chatStep = vi
       .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
@@ -1539,7 +1579,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
         text: null,
         functionCalls: [
           { name: "claim_lead", args: { lead: "Prerana", teammateName: "Dave Lane" } },
-          { name: "send_sms", args: { toE164: "+15145188192", body: "hi" } }
+          { name: "send_sms", args: { toE164: "+15145550118", body: "hi" } }
         ],
         modelContent: { role: "model", parts: [{ text: "" }] },
         usage: null
@@ -1554,7 +1594,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
       expect(res.content).toContain(
         "Assigned Prerana Mirchandani to Dave Lane. Prerana Mirchandani was unassigned before."
       );
-      expect(res.content).toContain('Text sent to +15145188192, "hi"');
+      expect(res.content).toContain('Text sent to +15145550118, "hi"');
       expect(res.content).not.toContain("Prerana Mirchandani is now assigned to Dave Lane.");
     }
   });
@@ -1759,12 +1799,12 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
   it("carries the WhatsApp side-effect note (recipient + body) through a degraded wrap-up", async () => {
     const runActionTool = vi.fn(async () => ({
       ok: true,
-      toE164: "+15145188192",
+      toE164: "+15145550118",
       sentBody: "hola"
     }));
     const chatStep = vi
       .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
-      .mockResolvedValueOnce(toolStep("send_whatsapp", { toE164: "+15145188192", body: "hola" }))
+      .mockResolvedValueOnce(toolStep("send_whatsapp", { toE164: "+15145550118", body: "hola" }))
       .mockRejectedValueOnce(new Error("gemini_http_500:wrap-up died"));
     const res = await runInlineChatTurn(
       baseArgs({ actionToolGates: { ...ALL_ON, send_whatsapp: true } }),
@@ -1772,7 +1812,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     );
     expect(res.ok).toBe(true);
     if (res.ok) {
-      expect(res.content).toContain('WhatsApp message sent to +15145188192, "hola"');
+      expect(res.content).toContain('WhatsApp message sent to +15145550118, "hola"');
     }
   });
 
@@ -2266,27 +2306,27 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
   it("budget exhaustion AFTER a committed side effect degrades to the honest ok:true line", async () => {
     const runActionTool = vi.fn(async () => {
       await new Promise((r) => setTimeout(r, 40));
-      return { ok: true, messageId: "m1", toE164: "+15145188192" };
+      return { ok: true, messageId: "m1", toE164: "+15145550118" };
     });
     const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
-      toolStep("send_sms", { toE164: "+15145188192", body: "hi" })
+      toolStep("send_sms", { toE164: "+15145550118", body: "hi" })
     );
     const res = await runInlineChatTurn(
       baseArgs({ actionToolGates: ALL_ON, budgetMs: 25 }),
       { chatStep, runActionTool }
     );
     expect(res.ok).toBe(true);
-    if (res.ok) expect(res.content).toContain("Text sent to +15145188192");
+    if (res.ok) expect(res.content).toContain("Text sent to +15145550118");
     // The budget was gone before a summary retry, so the note is the reply.
     expect(chatStep).toHaveBeenCalledTimes(1);
     expect(runActionTool).toHaveBeenCalledTimes(1);
   });
 
   it("still retries the summary when the turn has time left", async () => {
-    const runActionTool = vi.fn(async () => ({ ok: true, messageId: "m1", toE164: "+15145188192" }));
+    const runActionTool = vi.fn(async () => ({ ok: true, messageId: "m1", toE164: "+15145550118" }));
     const chatStep = vi
       .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
-      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145188192", body: "hi" }))
+      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145550118", body: "hi" }))
       .mockResolvedValueOnce({ text: null, functionCalls: [], modelContent: null, usage: null })
       .mockResolvedValueOnce({
         text: "I texted them.",
@@ -2333,13 +2373,13 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
   it("does not start a later tool after a committed side effect once the budget is spent", async () => {
     const runActionTool = vi.fn(async () => {
       await new Promise((r) => setTimeout(r, 40));
-      return { ok: true, messageId: "m1", toE164: "+15145188192" };
+      return { ok: true, messageId: "m1", toE164: "+15145550118" };
     });
     const chatStep = vi.fn(async (_p: GeminiChatStepParams) => ({
       text: null,
       functionCalls: [
-        { name: "send_sms", args: { toE164: "+15145188192", body: "one" } },
-        { name: "send_sms", args: { toE164: "+15145188192", body: "two" } }
+        { name: "send_sms", args: { toE164: "+15145550118", body: "one" } },
+        { name: "send_sms", args: { toE164: "+15145550118", body: "two" } }
       ],
       modelContent: { role: "model" as const, parts: [{ text: "" }] },
       usage: { promptTokens: 10, outputTokens: 10 }
@@ -2350,7 +2390,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     );
     expect(runActionTool).toHaveBeenCalledTimes(1);
     expect(res.ok).toBe(true);
-    if (res.ok) expect(res.content).toContain("Text sent to +15145188192");
+    if (res.ok) expect(res.content).toContain("Text sent to +15145550118");
     expect(chatStep).toHaveBeenCalledTimes(1);
   });
 
@@ -2374,7 +2414,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     const runActionTool = vi.fn(async () => ({ ok: false, message: "recipient_opted_out" }));
     const chatStep = vi
       .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
-      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145188192", body: "hi" }))
+      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145550118", body: "hi" }))
       .mockRejectedValueOnce(new Error("gemini_http_500:wrap-up died"));
     const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON }), {
       chatStep,
@@ -2391,7 +2431,7 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     const runActionTool = vi.fn();
     const chatStep = vi
       .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
-      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145188192", body: "hi" }))
+      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145550118", body: "hi" }))
       .mockResolvedValueOnce(textStep("I can't send texts right now."));
     // Gates present but send_sms OFF, a hallucinated call must not execute.
     const res = await runInlineChatTurn(
@@ -2732,6 +2772,202 @@ describe("owner analytics asks skip the customer availability guard (audit stack
     expect(res.ok).toBe(true);
     if (!res.ok) return;
     expect(res.content).not.toContain("That time works for Dave");
+    expect(res.content).toContain("booking page");
+  });
+});
+
+describe("owner schedule pastes skip the customer availability guard", () => {
+  const REPORT =
+    "Here is who is on this week:\n" +
+    "Ana is on Mon 9am-5pm and Tue 9am-5pm, Ben is on Mon 10am-6pm.\n" +
+    "Book here: https://calendly.com/jbb/intro";
+
+  it("preserves a staff-schedule answer verbatim, with its times and link", async () => {
+    // JBB Healthcare, Nov 2026: pasting staff schedules ran the slot
+    // check on shift bounds and fired a false lead-accepted alert.
+    // A paste is not a lead naming a time.
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep(REPORT));
+    const res = await runInlineChatTurn(
+      baseArgs({
+        userMessage:
+          "[Dashboard] Here are the staff schedules:\nMon: Ana 9am-5pm, Ben 10am-6pm\nTue: Ana 9am-5pm\nCan you confirm the team is covered?"
+      }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(REPORT);
+  });
+});
+
+describe("owner booking-check gate: only booking asks run the availability guard (BA Fitness, Nov 21)", () => {
+  const DRAFT_REPLY =
+    "The flow is confirmed: it sends a text to the lead at 9:00 AM and an email at 5:00 PM. " +
+    "The trigger is a new lead, then it waits 2 hours.";
+
+  it("Brett's draft-explanation turn passes through unguarded", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep(DRAFT_REPLY));
+    const res = await runInlineChatTurn(
+      baseArgs({
+        userMessage:
+          "[Dashboard] I have no idea what the draft says or when it sends, just tell me the flow of it"
+      }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toBe(DRAFT_REPLY);
+  });
+
+  it("a real 'book Pat at 3 PM' still runs the guard", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
+      textStep("Pat is booked for 3pm.")
+    );
+    const res = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] book Pat at 3 PM" }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).not.toContain("Pat is booked for 3pm");
+    expect(res.content).toContain("booking page");
+  });
+
+  it("a draft fallback reply lists the trigger, each step, and the send times", async () => {
+    const definition = parseAiFlowDefinition({
+      version: 1,
+      trigger: {
+        channel: "schedule",
+        time: "09:00",
+        timezone: "America/Phoenix",
+        daysOfWeek: [1, 2, 3, 4, 5]
+      },
+      steps: [
+        { id: "s1", type: "send_sms", to: "+14805551234", body: "Hi, this is BA Fitness." },
+        { id: "s2", type: "sleep", minutes: 120 },
+        {
+          id: "s3",
+          type: "send_email",
+          to: "lead@example.com",
+          subject: "Your intro",
+          body: "Come in for a tour."
+        }
+      ]
+    });
+    const compileFlow = vi.fn(async () => ({
+      ok: true as const,
+      definition,
+      warnings: [] as string[]
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("create_aiflow", { description: "text every new lead at 9am" }))
+      .mockResolvedValueOnce(textStep(""))
+      .mockResolvedValueOnce(textStep(""));
+    const res = await runInlineChatTurn(
+      baseArgs({
+        userMessage: "[Dashboard] Create a flow that texts every new lead at 9am and emails them later"
+      }),
+      { chatStep, compileFlow }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toContain("9:00 AM");
+    expect(res.content).toContain("America/Phoenix");
+    expect(res.content).toContain("Send a text");
+    expect(res.content).toContain("Wait 120 minutes");
+    expect(res.content).toContain("Send an email");
+    expect(res.content).not.toContain(
+      "Done, I've prepared a draft for you. Open it from the card below to review and save."
+    );
+  });
+});
+
+describe("ownerMessageAsksToBookOrConfirmSlot", () => {
+  it.each([
+    ["book Pat at 3 PM", true],
+    ["schedule her for tomorrow at 10am", true],
+    ["confirm the appointment with the client at noon", true],
+    ["is 2pm free for him", true],
+    ["that works, book them at 4:30", true],
+    ["3pm works for the lead", true],
+    ["reschedule Dr. Smith to 11:00", true],
+    ["is the customer available at midnight", true],
+    ["book at 3 PM", false],
+    ["book Pat", false],
+    ["what time does the flow send", false],
+    ["I have no idea what the draft says or when it sends", false],
+    ["book Monday at 3 PM", false],
+    ["schedule January at 3 PM", false]
+  ])("%s -> %s", (message, expected) => {
+    expect(ownerMessageAsksToBookOrConfirmSlot(message)).toBe(expected);
+  });
+});
+
+describe("runInlineChatTurn, flow draft summaries survive the availability guard (brief 21)", () => {
+  // The summary carries a 9:00 AM send time (schedule trigger) and a
+  // "booked" goal line, exactly the clocks and wording the guard reads
+  // as a slot claim when they sit in the reply it guards.
+  const SUMMARY_DEFINITION = parseAiFlowDefinition({
+    version: 1,
+    trigger: {
+      channel: "schedule",
+      time: "09:00",
+      timezone: "America/Phoenix",
+      daysOfWeek: [1, 2, 3, 4, 5]
+    },
+    steps: [{ id: "s1", type: "goal", label: "Booked", events: [{ kind: "appointment_booked" }] }]
+  });
+
+  function draftTurn(wrapUp: string) {
+    const compileFlow = vi.fn(async () => ({
+      ok: true as const,
+      definition: SUMMARY_DEFINITION,
+      warnings: [] as string[]
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(toolStep("create_aiflow", { description: "follow up after booking" }))
+      .mockResolvedValueOnce(textStep(wrapUp));
+    return runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] book Sam at 2pm and set up a follow-up flow" }),
+      { chatStep, compileFlow }
+    );
+  }
+
+  it("keeps the full draft summary when the guard rewrites the model text", async () => {
+    const summary = describeAiFlowDraft(SUMMARY_DEFINITION);
+    expect(summary).toContain("9:00 AM");
+    expect(summary).toContain("booked");
+    const res = await draftTurn("Sam is booked for 2pm.");
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    // The guard rewrote the model text (the slot claim is unverified).
+    expect(res.content).not.toContain("Sam is booked for 2pm");
+    expect(res.content).toContain("booking page");
+    // The deterministic summary survives the rewrite, in full.
+    expect(res.content).toContain(summary);
+  });
+
+  it("a guard rewrite yields guard text plus the summary, once", async () => {
+    const summary = describeAiFlowDraft(SUMMARY_DEFINITION);
+    const res = await draftTurn("Sam is booked for 2pm.");
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).toContain("booking page");
+    expect(res.content).toContain(summary);
+    expect(res.content.split(summary).length - 1).toBe(1);
+  });
+
+  it("no draft: a guard rewrite behaves exactly as before", async () => {
+    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => textStep("Sam is booked for 2pm."));
+    const res = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] book Sam at 2pm" }),
+      { chatStep }
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.content).not.toContain("Sam is booked for 2pm");
     expect(res.content).toContain("booking page");
   });
 });

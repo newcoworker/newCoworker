@@ -34,6 +34,7 @@ function harness(over: {
 } = {}) {
   const inserts: Array<{ table: string; values: Record<string, unknown> }> = [];
   const rpcs: string[] = [];
+  const rpcCalls: Array<{ name: string; args: unknown }> = [];
   const tables: Record<string, Spec> = {
     business_telnyx_settings: {
       data: { telnyx_messaging_profile_id: "prof", telnyx_sms_from_e164: "+15550001111" },
@@ -117,14 +118,15 @@ function harness(over: {
       };
       return api;
     },
-    rpc(name: string) {
+    rpc(name: string, args?: unknown) {
       rpcs.push(name);
+      rpcCalls.push({ name, args });
       const spec = rpcMap[name];
       if (spec === "throw") return Promise.reject(new Error(`${name} down`));
       return Promise.resolve(spec ?? { data: null, error: null });
     }
   };
-  return { db, inserts, rpcs };
+  return { db, inserts, rpcs, rpcCalls };
 }
 
 function args(over: Partial<WarmLeadFollowUpArgs> = {}): WarmLeadFollowUpArgs {
@@ -281,6 +283,34 @@ describe("sendWarmCallLeadFollowUp", () => {
       channel: "sms",
       from_e164: "+15550001111"
     });
+  });
+
+  it("does not repeat the footer, and does not send Camalott's cut-off rewrite", async () => {
+    const { db } = harness({
+      tables: {
+        sms_outbound_log: {
+          data: [{ body: "Hi Camalott, this is Brian from North. Reply STOP to opt out." }],
+          error: null
+        }
+      }
+    });
+    const fetchImpl = vi.fn(okFetch());
+    const result = await sendWarmCallLeadFollowUp(
+      db,
+      args({
+        leadFirst: "Camalott",
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+        summary:
+          "The call went to a voicemail system indicating the number was not available, and no business was discussed.",
+        rewrite: async () => "Hi Camalott, I tried reaching you earlier, but my call went"
+      })
+    );
+    expect(result).toEqual({ status: "sent" });
+    const body = JSON.parse((fetchImpl.mock.calls[0][1] as RequestInit).body as string).text as string;
+    expect(body).toContain("just tried you");
+    expect(body).not.toContain("my call went");
+    expect(body).not.toContain("Reply STOP");
+    expect(body).not.toContain("http");
   });
 
   it("sends from the profile or a stored name when the roster does not", async () => {
@@ -484,6 +514,26 @@ describe("sendWarmCallLeadFollowUp", () => {
     ).toBe("telnyx_400");
     expect(rejected.rpcs).toContain("release_sms_outbound_slot");
     expect(rejected.rpcs).toContain("voice_release_warm_lead_followup");
+    const charged = harness({
+      rpc: {
+        try_reserve_sms_outbound_slot: {
+          data: { ok: true, source: "plan", charge_id: "chg-warm" },
+          error: null
+        }
+      }
+    });
+    expect(
+      (await sendWarmCallLeadFollowUp(charged.db, args({ fetchImpl }))).reason
+    ).toBe("telnyx_400");
+    expect(charged.rpcCalls).toContainEqual({
+      name: "release_sms_outbound_slot",
+      args: {
+        p_business_id: "biz-1",
+        p_refund_bonus: false,
+        p_text_units: expect.any(Number),
+        p_charge_id: "chg-warm"
+      }
+    });
     const boom = harness({
       rpc: {
         try_reserve_sms_outbound_slot: { data: { ok: true, source: "plan" }, error: null },

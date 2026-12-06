@@ -4,13 +4,15 @@
  * The Apps Script on Brett's spreadsheets posts the row here. This path
  * does not call the Google Sheets API. The minute poll stays as the backup
  * for an edit this push misses, and for the first baseline of a tab.
+ * A spreadsheet id and tab gid outside clinic_sheet_targets is rejected
+ * with a 404 and logged, and nothing is enqueued.
  */
 import { z } from "zod";
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import {
-  CLINIC_SHEET_TARGETS,
   CLINIC_SHEETS_BUSINESS_ID,
   CLINIC_SHEETS_SOURCE,
+  loadClinicSheetTargets,
   type ClinicSheetTarget
 } from "@/lib/clinic-sheets/config";
 import { phoneAlreadySeen, rememberPhone } from "@/lib/clinic-sheets/poll";
@@ -38,7 +40,6 @@ type ClinicSheetPushResult =
         | {
             skipped: true;
             reason:
-              | "wrong_tab"
               | "columns_unmatched"
               | "not_a_patient"
               | "baseline_pending"
@@ -56,6 +57,8 @@ type PushDeps = {
   db?: Db;
   enqueue?: typeof processWebhookFlowEvent;
   log?: typeof recordSystemLog;
+  /** Injected targets are the test seam. Otherwise the table is read. */
+  targets?: readonly ClinicSheetTarget[];
 };
 
 /**
@@ -139,30 +142,67 @@ export async function ingestClinicSheetPush(
     };
   }
 
-  const knownFile = CLINIC_SHEET_TARGETS.some(
+  // Targets come from the clinic_sheet_targets table, each carrying its
+  // location id and timezone. Injected targets are the test seam only.
+  // The client is created here only when the table has to be read; an
+  // injected target list never touches the database.
+  let targets: readonly ClinicSheetTarget[];
+  let db: Db | undefined;
+  if (deps.targets) {
+    targets = deps.targets;
+  } else {
+    db = deps.db ?? (await createSupabaseServiceClient());
+    const loaded = await loadClinicSheetTargets(db);
+    if (!loaded.ok) {
+      await note(
+        log,
+        "error",
+        "clinic_sheet_targets_failed",
+        "Clinic sheet webhook could not read its targets",
+        {
+          spreadsheet_id: parsed.data.spreadsheetId,
+          sheet_gid: parsed.data.sheetGid,
+          sheet_row: parsed.data.sheetRow
+        },
+        db
+      );
+      return {
+        ok: false,
+        code: "INTERNAL_SERVER_ERROR",
+        message: "Could not read the clinic sheet targets"
+      };
+    }
+    targets = loaded.targets;
+  }
+
+  const knownFile = targets.some(
     (target) => target.spreadsheetId === parsed.data.spreadsheetId
   );
-  const target = CLINIC_SHEET_TARGETS.find(
+  const target = targets.find(
     (candidate) =>
       candidate.spreadsheetId === parsed.data.spreadsheetId &&
       candidate.sheetGid === parsed.data.sheetGid
   );
   if (!target) {
-    if (knownFile) {
-      return { ok: true, data: { skipped: true, reason: "wrong_tab" } };
-    }
     await note(
       log,
       "warn",
       "clinic_sheet_webhook_unknown_sheet",
-      "Clinic sheet webhook rejected an unknown spreadsheet",
+      knownFile
+        ? "Clinic sheet webhook rejected an unknown tab on a known spreadsheet"
+        : "Clinic sheet webhook rejected an unknown spreadsheet",
       {
         spreadsheet_id: parsed.data.spreadsheetId,
         sheet_gid: parsed.data.sheetGid,
         sheet_row: parsed.data.sheetRow
-      }
+      },
+      db
     );
-    return { ok: false, code: "NOT_FOUND", message: "Unknown spreadsheet" };
+    return {
+      ok: false,
+      code: "NOT_FOUND",
+      message: knownFile ? "Unknown spreadsheet tab" : "Unknown spreadsheet"
+    };
   }
 
   const title = (parsed.data.sheetTitle ?? "").trim();
@@ -190,7 +230,8 @@ export async function ingestClinicSheetPush(
     return { ok: true, data: { skipped: true, reason: "not_a_patient" } };
   }
 
-  const db = deps.db ?? (await createSupabaseServiceClient());
+  // Reuses the client that read the targets, when one was created.
+  db = db ?? deps.db ?? (await createSupabaseServiceClient());
   const patient = rows.patients[0];
   const ready = await baselineReady(db, target.spreadsheetId, target.sheetGid);
   if (ready === "error") {
@@ -248,6 +289,8 @@ export async function ingestClinicSheetPush(
           lead_phone: patient.phoneE164,
           lead_email: patient.email,
           clinic_name: target.clinicName,
+          clinic_location_id: target.locationId,
+          clinic_timezone: target.timezone,
           first_name: patient.firstName,
           last_name: patient.lastName,
           sheet_spreadsheet_id: target.spreadsheetId,

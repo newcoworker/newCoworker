@@ -12,9 +12,7 @@ import {
   MESSENGER_ENGINE_DEFAULT_MODEL,
   MESSENGER_ENGINE_HISTORY_LIMIT,
   MESSENGER_ENGINE_MAX_TOOL_ROUNDS,
-  MESSENGER_ENGINE_OVER_CAP_REFUSAL,
   MESSENGER_ENGINE_TURN_TIMEOUT_MS,
-  messengerOverCapRefusal,
   runMessengerGeminiTurn,
   type MessengerGeminiTurnDeps
 } from "@/lib/messenger/engine";
@@ -116,6 +114,9 @@ function makeDeps(overrides: Partial<MessengerGeminiTurnDeps> = {}): Required<
     | "getCustomerLanguages"
     | "persistConversationLanguage"
     | "fetchContactLanguage"
+    | "getOverCapBehavior"
+    | "fireCapAlert"
+    | "hasSentLocalHandoff"
   >
 > {
   return {
@@ -136,6 +137,9 @@ function makeDeps(overrides: Partial<MessengerGeminiTurnDeps> = {}): Required<
       preferred_language: null,
       language_source: null
     })),
+    getOverCapBehavior: vi.fn(async () => "local" as const),
+    fireCapAlert: vi.fn(async () => undefined),
+    hasSentLocalHandoff: vi.fn(async () => false),
     ...overrides
   };
 }
@@ -266,7 +270,7 @@ describe("runMessengerGeminiTurn", () => {
     expect(deps.chatStep).not.toHaveBeenCalled();
   });
 
-  it("refuses over-cap turns without calling Google or metering", async () => {
+  it("sends the handoff line on the first over-cap local turn, without calling Google or metering, and fires the cap alert", async () => {
     const deps = makeDeps({
       getSpendSnapshot: vi.fn(async () => ({
         ...SNAPSHOT_UNDER,
@@ -275,16 +279,99 @@ describe("runMessengerGeminiTurn", () => {
     });
     const res = await runMessengerGeminiTurn(ARGS, deps);
     expect(res).toEqual({
-      reply: MESSENGER_ENGINE_OVER_CAP_REFUSAL,
+      reply: "Let me have someone get back to you.",
       refusedOverCap: true,
+      suppressedOverCap: false,
       toolRounds: 0
     });
     expect(deps.chatStep).not.toHaveBeenCalled();
     expect(deps.meter).not.toHaveBeenCalled();
     expect(deps.getSpendSnapshot).toHaveBeenCalledWith(BIZ, "standard");
+    expect(deps.hasSentLocalHandoff).toHaveBeenCalledWith({
+      businessId: BIZ,
+      conversationId: CONV_ID,
+      periodStart: SNAPSHOT_UNDER.periodStart
+    });
+    expect(deps.fireCapAlert).toHaveBeenCalledWith({
+      businessId: BIZ,
+      periodStart: SNAPSHOT_UNDER.periodStart,
+      overCapBehavior: "local",
+      spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+    });
   });
 
-  it("speaks the over-cap refusal in the thread's stored language", async () => {
+  it("sends nothing on the second over-cap local turn in the same conversation and period, alert still fires", async () => {
+    const deps = makeDeps({
+      getSpendSnapshot: vi.fn(async () => ({
+        ...SNAPSHOT_UNDER,
+        spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+      })),
+      hasSentLocalHandoff: vi.fn(async () => true)
+    });
+    const res = await runMessengerGeminiTurn(ARGS, deps);
+    expect(res).toEqual({
+      reply: "",
+      refusedOverCap: true,
+      suppressedOverCap: true,
+      suppressReason: "local_handoff_sent",
+      toolRounds: 0
+    });
+    expect(deps.chatStep).not.toHaveBeenCalled();
+    expect(deps.meter).not.toHaveBeenCalled();
+    expect(deps.fireCapAlert).toHaveBeenCalledWith({
+      businessId: BIZ,
+      periodStart: SNAPSHOT_UNDER.periodStart,
+      overCapBehavior: "local",
+      spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+    });
+  });
+
+  it("suppresses over-cap turns in pause mode: no reply at all, alert still fires", async () => {
+    const deps = makeDeps({
+      getSpendSnapshot: vi.fn(async () => ({
+        ...SNAPSHOT_UNDER,
+        spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+      })),
+      getOverCapBehavior: vi.fn(async () => "pause" as const)
+    });
+    const res = await runMessengerGeminiTurn(ARGS, deps);
+    expect(res).toEqual({
+      reply: "",
+      refusedOverCap: true,
+      suppressedOverCap: true,
+      suppressReason: "pause",
+      toolRounds: 0
+    });
+    expect(deps.chatStep).not.toHaveBeenCalled();
+    expect(deps.meter).not.toHaveBeenCalled();
+    expect(deps.fireCapAlert).toHaveBeenCalledWith({
+      businessId: BIZ,
+      periodStart: SNAPSHOT_UNDER.periodStart,
+      overCapBehavior: "pause",
+      spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+    });
+  });
+
+  it("a failed over-cap behavior read falls back to local, Brian's default", async () => {
+    const deps = makeDeps({
+      getSpendSnapshot: vi.fn(async () => ({
+        ...SNAPSHOT_UNDER,
+        spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+      })),
+      getOverCapBehavior: vi.fn(async () => {
+        throw new Error("db down");
+      })
+    });
+    const res = await runMessengerGeminiTurn(ARGS, deps);
+    expect(res.refusedOverCap).toBe(true);
+    expect(res.suppressedOverCap).toBe(false);
+    expect(res.reply).toBe("Let me have someone get back to you.");
+    expect(deps.fireCapAlert).toHaveBeenCalledWith(
+      expect.objectContaining({ overCapBehavior: "local" })
+    );
+  });
+
+  it("speaks the over-cap handoff line in the thread's stored language", async () => {
     const deps = makeDeps({
       getSpendSnapshot: vi.fn(async () => ({
         ...SNAPSHOT_UNDER,
@@ -296,8 +383,7 @@ describe("runMessengerGeminiTurn", () => {
       deps
     );
     expect(res.refusedOverCap).toBe(true);
-    expect(res.reply).toBe(messengerOverCapRefusal("es"));
-    expect(res.reply).toContain("asistente de chat");
+    expect(res.reply).toBe("Voy a pedirle a alguien que te responda.");
   });
 
   it("grounds the system instruction with the vault instructions then the preamble", async () => {
@@ -306,6 +392,7 @@ describe("runMessengerGeminiTurn", () => {
     expect(res).toEqual({
       reply: "Standard is $99/mo on a 24-month plan.",
       refusedOverCap: false,
+      suppressedOverCap: false,
       toolRounds: 0
     });
 
@@ -482,7 +569,7 @@ describe("runMessengerGeminiTurn", () => {
         )
     });
     const res = await runMessengerGeminiTurn(ARGS, deps);
-    expect(res).toEqual({ reply: "It is $99/mo.", refusedOverCap: false, toolRounds: 1 });
+    expect(res).toEqual({ reply: "It is $99/mo.", refusedOverCap: false, suppressedOverCap: false, toolRounds: 1 });
 
     expect(deps.executeTool).toHaveBeenCalledWith(BIZ, "webchat_business_knowledge_lookup", {
       question: "price?"
@@ -642,7 +729,7 @@ describe("runMessengerGeminiTurn", () => {
 });
 
 describe("runMessengerGeminiTurn, schedule_text (WhatsApp customers only)", () => {
-  const WA = { ...CONVERSATION, platform: "whatsapp" as const, psid: "15145188192" };
+  const WA = { ...CONVERSATION, platform: "whatsapp" as const, psid: "15145550118" };
   const WA_ARGS = { ...ARGS, conversation: WA };
 
   it("declares the extra tool and teaches it when the wa_id is NANP and the toggle is on", async () => {
@@ -718,7 +805,7 @@ describe("runMessengerGeminiTurn, schedule_text (WhatsApp customers only)", () =
         conversation: {
           ...CONVERSATION,
           platform: "instagram" as const,
-          contact_phone: "+15145188192"
+          contact_phone: "+15145550118"
         }
       },
       captured
@@ -753,7 +840,7 @@ describe("runMessengerGeminiTurn, schedule_text (WhatsApp customers only)", () =
     const res = await runMessengerGeminiTurn(WA_ARGS, deps);
     expect(res.reply).toBe("Your reminder is set for 6:30 PM.");
     expect(scheduleText).toHaveBeenCalledWith(BIZ, {
-      phone: "+15145188192",
+      phone: "+15145550118",
       action: "schedule",
       sendAtIso: "2026-08-31T18:30:00-04:00",
       text: "Reminder: call at 6:30",
@@ -793,7 +880,7 @@ describe("runMessengerGeminiTurn, schedule_text (WhatsApp customers only)", () =
     });
     await runMessengerGeminiTurn(WA_ARGS, deps);
     expect(scheduleText).toHaveBeenCalledWith(BIZ, {
-      phone: "+15145188192",
+      phone: "+15145550118",
       action: "cancel",
       sendAtIso: undefined,
       text: undefined,
@@ -856,5 +943,70 @@ describe("runMessengerGeminiTurn, schedule_text (WhatsApp customers only)", () =
         }
       ]
     });
+  });
+
+  it("saves a new offer and books with the thread plus that offer", async () => {
+    const saved: unknown[] = [];
+    const deps = makeDeps({
+      loadSlotEvents: vi.fn(async () => []),
+      saveSlotEvents: vi.fn(async (_businessId, _conversationId, events) => {
+        saved.push(events);
+        return true;
+      }),
+      chatStep: vi
+        .fn()
+        .mockResolvedValueOnce(toolStep("webchat_calendar_find_slots", {}))
+        .mockResolvedValueOnce(toolStep("webchat_calendar_book_appointment", { startIso: "2026-07-16T17:00:00.000Z" }))
+        .mockResolvedValueOnce(textStep("Booked.")),
+      executeTool: vi.fn(async (_businessId, name: string) =>
+        String(name).endsWith("calendar_find_slots")
+          ? {
+              ok: true,
+              data: { slots: [{ startIso: "2026-07-16T17:00:00.000Z", endIso: "2026-07-16T17:30:00.000Z" }] }
+            }
+          : { ok: true, data: { eventId: "e" } }
+      )
+    });
+    const res = await runMessengerGeminiTurn(ARGS, deps);
+    expect(res.reply).toBe("Booked.");
+    const book = vi.mocked(deps.executeTool).mock.calls.find((call) =>
+      String(call[1]).endsWith("calendar_book_appointment")
+    );
+    const guard = book?.[3] as { slotGuard: { events: Array<{ kind: string; text?: string }> } };
+    expect(guard.slotGuard.events.some((event) => event.kind === "offer")).toBe(true);
+    expect(guard.slotGuard.events.some((event) => event.kind === "caller" && event.text?.includes("Standard"))).toBe(true);
+    expect(saved.length).toBeGreaterThan(0);
+
+    const flaky = makeDeps({
+      loadSlotEvents: vi.fn(async () => { throw "missing"; }),
+      saveSlotEvents: vi.fn(async () => { throw new Error("full"); }),
+      chatStep: vi
+        .fn()
+        .mockResolvedValueOnce(
+          toolStep("webchat_calendar_find_slots", {})
+        )
+        .mockResolvedValueOnce(textStep("Still here.")),
+      executeTool: vi.fn(async () => ({
+        ok: false,
+        detail: "slot_unavailable",
+        data: { slots: [{ startIso: "2026-07-16T18:00:00.000Z", endIso: "2026-07-16T18:30:00.000Z" }] }
+      }))
+    });
+    const res2 = await runMessengerGeminiTurn(ARGS, flaky);
+    expect(res2.reply).toBe("Still here.");
+    const other = makeDeps({
+      loadSlotEvents: vi.fn(async () => { throw new Error("missing"); }),
+      saveSlotEvents: vi.fn(async () => { throw "full"; }),
+      chatStep: vi
+        .fn()
+        .mockResolvedValueOnce(toolStep("webchat_calendar_find_slots", {}))
+        .mockResolvedValueOnce(textStep("Still here.")),
+      executeTool: vi.fn(async () => ({
+        ok: false,
+        detail: "slot_unavailable",
+        data: { slots: [{ startIso: "2026-07-16T19:00:00.000Z", endIso: "2026-07-16T19:30:00.000Z" }] }
+      }))
+    });
+    expect((await runMessengerGeminiTurn(ARGS, other)).reply).toBe("Still here.");
   });
 });

@@ -26,7 +26,7 @@ function makeSupabase(overrides: {
   updateResult?: DbResult;
   updateThrows?: unknown;
   insertResult?: DbResult;
-  contacts?: DbResult;
+  contacts?: DbResult | Array<DbResult | Error | string>;
   contactsThrows?: unknown;
 }) {
   const updateEq =
@@ -53,6 +53,11 @@ function makeSupabase(overrides: {
           limit: vi.fn(async () => {
             if (table === "contacts") {
               if (overrides.contactsThrows !== undefined) throw overrides.contactsThrows;
+              if (Array.isArray(overrides.contacts)) {
+                const next = overrides.contacts.shift();
+                if (next instanceof Error || typeof next === "string") throw next;
+                return next ?? { data: [], error: null };
+              }
               return overrides.contacts ?? { data: [], error: null };
             }
             return { data: [], error: null };
@@ -115,12 +120,23 @@ describe("scheduled SMS dispatch", () => {
     vi.clearAllMocks();
   });
 
-  it("scheduledSmsTierAllowed gates on standard/enterprise", () => {
+  it("scheduledSmsTierAllowed gates on standard/enterprise, except a held MCP text on Starter", () => {
     expect(scheduledSmsTierAllowed("standard")).toBe(true);
     expect(scheduledSmsTierAllowed("enterprise")).toBe(true);
     expect(scheduledSmsTierAllowed("starter")).toBe(false);
     expect(scheduledSmsTierAllowed(null)).toBe(false);
     expect(scheduledSmsTierAllowed(undefined)).toBe(false);
+    // A held MCP text is a deferral of a send the owner already asked for,
+    // not the Standard queue-for-later perk, so it still dispatches on Starter.
+    expect(scheduledSmsTierAllowed("starter", "mcp")).toBe(true);
+    expect(scheduledSmsTierAllowed("standard", "mcp")).toBe(true);
+    expect(scheduledSmsTierAllowed("enterprise", "mcp")).toBe(true);
+    expect(scheduledSmsTierAllowed(null, "mcp")).toBe(false);
+    expect(scheduledSmsTierAllowed(undefined, "mcp")).toBe(false);
+    // Every other creator still fails on Starter.
+    expect(scheduledSmsTierAllowed("starter", "owner")).toBe(false);
+    expect(scheduledSmsTierAllowed("starter", "sms_coworker")).toBe(false);
+    expect(scheduledSmsTierAllowed("starter", "warm_call_followup")).toBe(false);
   });
 
   it("throws when the claim RPC errors", async () => {
@@ -165,6 +181,13 @@ describe("scheduled SMS dispatch", () => {
       expect(out).not.toContain("\u202F");
     });
 
+    it("normalizes a held MCP text the same way, its body is model-written too", () => {
+      const out = dispatchBody({ ...ROW, body: TIMED, created_by: "mcp" });
+      expect(out).toContain("6:30 PM");
+      expect(out).not.toContain("\u202F");
+      expect(/[^\x00-\x7F]/.test(out)).toBe(false);
+    });
+
     it("leaves a body the owner typed exactly as written", () => {
       // Their composer already warns them about encoding as they type; quietly
       // rewriting someone's own words is a different decision.
@@ -183,10 +206,11 @@ describe("scheduled SMS dispatch", () => {
 
       await processDueScheduledSms(supabase, { ...baseOpts, fetchFn });
 
-      const clean = TIMED.replace(/\u202F/g, " ");
+      const clean = `${TIMED.replace(/\u202F/g, " ").trim()} Reply STOP to opt out.`;
       // 3 segments, not the 6 the identical-looking text costs as UCS-2, and
       // the meter, the wire, and the log all have to see the same string or
-      // the tenant is billed for bytes that were never sent.
+      // the tenant is billed for bytes that were never sent. The STOP line
+      // is appended because this number has no earlier opt-out footer.
       expect(rpc).toHaveBeenCalledWith("try_reserve_sms_outbound_slot", {
         p_business_id: "biz-1",
         p_text_units: 3,
@@ -195,6 +219,45 @@ describe("scheduled SMS dispatch", () => {
       const [, init] = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[0];
       expect(JSON.parse((init as { body: string }).body).text).toBe(clean);
       expect(insert).toHaveBeenCalledWith(expect.objectContaining({ body: clean }));
+    });
+
+    it("does not send a cut-off coworker text", async () => {
+      const { supabase, update } = makeSupabase({
+        claim: {
+          data: [{ ...ROW, body: "Hi Pat, I am", created_by: "sms_coworker" }],
+          error: null
+        }
+      });
+      const fetchFn = okFetch();
+      const result = await processDueScheduledSms(supabase, { ...baseOpts, fetchFn });
+      expect(result.outcomes).toEqual([
+        { id: "sched-1", status: "failed", detail: "incomplete_sms:dangling_word" }
+      ]);
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(update).toHaveBeenCalledWith(
+        expect.objectContaining({ status: "failed", error: "incomplete_sms:dangling_word" })
+      );
+    });
+
+    it("appends the footer on a warm-call follow-up that is the first text", async () => {
+      const { supabase } = makeSupabase({
+        claim: {
+          data: [
+            {
+              ...ROW,
+              body: "Hi Doug, Brian from North here, just tried you. Call or text me back anytime.",
+              created_by: "warm_call_followup"
+            }
+          ],
+          error: null
+        }
+      });
+      const fetchFn = okFetch("msg_warm");
+      await processDueScheduledSms(supabase, { ...baseOpts, fetchFn });
+      const [, init] = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(JSON.parse((init as { body: string }).body).text).toBe(
+        "Hi Doug, Brian from North here, just tried you. Call or text me back anytime. Reply STOP to opt out."
+      );
     });
 
     it("meters and sends an owner row verbatim, at its real UCS-2 cost", async () => {
@@ -259,6 +322,40 @@ describe("scheduled SMS dispatch", () => {
       expect.objectContaining({ status: "sent", telnyx_message_id: "msg_42", error: null })
     );
     expect(updateEq).toHaveBeenCalledWith("id", "sched-1");
+  });
+
+  it("a held MCP text logs source mcp, not owner_scheduled", async () => {
+    // TQYI: a Starter tenant's held MCP text dispatches at 9:00 AM, but the
+    // outbound log said "owner_scheduled" ("You · scheduled") while an
+    // immediate MCP send logs "mcp_chatgpt" ("ChatGPT"). The dispatch must
+    // log the same source family as the immediate path.
+    const mcpRow = {
+      ...ROW,
+      to_e164: "+15550001111",
+      body: "Good morning!",
+      created_by: "mcp"
+    };
+    const { supabase, insert } = makeSupabase({
+      claim: { data: [mcpRow], error: null },
+      business: { data: { tier: "starter" }, error: null }
+    });
+    const fetchFn = okFetch("msg_mcp");
+
+    const result = await processDueScheduledSms(supabase, { ...baseOpts, fetchFn });
+
+    expect(result).toEqual({ claimed: 1, outcomes: [{ id: "sched-1", status: "sent" }] });
+    expect(insert).toHaveBeenCalledWith({
+      business_id: "biz-1",
+      to_e164: "+15550001111",
+      from_e164: "+15550001111",
+      body: "Good morning!",
+      source: "mcp",
+      run_id: null,
+      flow_id: null,
+      telnyx_message_id: "msg_mcp",
+      channel: "sms",
+      scheduled_sms_id: "sched-1"
+    });
   });
 
   it("short-circuits a reclaimed row whose send already reached Telnyx", async () => {
@@ -415,6 +512,30 @@ describe("scheduled SMS dispatch", () => {
     });
   });
 
+  it("dispatches a held MCP text on Starter, and still fails other creators there", async () => {
+    // The hold is a deferral of a send the owner already asked for, not the
+    // Standard queue-for-later perk, so a created_by='mcp' row still goes
+    // out on Starter even though the tier gate would stop an owner row.
+    const mcp = makeSupabase({
+      business: { data: { tier: "starter" }, error: null },
+      claim: { data: [{ ...ROW, created_by: "mcp" }], error: null }
+    });
+    const fetchFn = okFetch("msg_mcp");
+    const result = await processDueScheduledSms(mcp.supabase, { ...baseOpts, fetchFn });
+    expect(result.outcomes).toEqual([{ id: "sched-1", status: "sent" }]);
+    expect(fetchFn).toHaveBeenCalled();
+
+    const coworker = makeSupabase({
+      business: { data: { tier: "starter" }, error: null },
+      claim: { data: [{ ...ROW, created_by: "sms_coworker" }], error: null }
+    });
+    expect((await processDueScheduledSms(coworker.supabase, baseOpts)).outcomes[0]).toEqual({
+      id: "sched-1",
+      status: "failed",
+      detail: "tier_not_allowed"
+    });
+  });
+
   it("cancels the row for an opted-out recipient and fails on opt-out lookup errors", async () => {
     const optedOut = makeSupabase({
       rpc: (fn) =>
@@ -471,6 +592,57 @@ describe("scheduled SMS dispatch", () => {
       id: "sched-1",
       status: "failed",
       detail: "do_not_contact_lookup:nope"
+    });
+  });
+
+  it("cancels a row to a number flagged unreachable after a wrong-person call", async () => {
+    const flagged = makeSupabase({
+      contacts: { data: [{ phone_unreachable_at: "2026-11-20T00:00:00.000Z" }], error: null }
+    });
+    expect((await processDueScheduledSms(flagged.supabase, baseOpts)).outcomes[0]).toEqual({
+      id: "sched-1",
+      status: "canceled",
+      detail: "phone_unreachable"
+    });
+    expect(flagged.update).toHaveBeenCalledWith({
+      status: "canceled",
+      error: "phone_unreachable"
+    });
+  });
+
+  it("fails closed when the unreachable lookup breaks", async () => {
+    // The contacts mock answers queries in order: the do-not-contact lookup
+    // first, then the unreachable lookup. The first entry lets the row past
+    // do-not-contact; the second breaks the unreachable lookup.
+    const lookupFail = makeSupabase({
+      contacts: [
+        { data: [], error: null },
+        { data: null, error: { message: "db down" } }
+      ]
+    });
+    expect((await processDueScheduledSms(lookupFail.supabase, baseOpts)).outcomes[0]).toEqual({
+      id: "sched-1",
+      status: "failed",
+      detail: "phone_unreachable_lookup:phone_unreachable lookup: db down"
+    });
+
+    const threw = makeSupabase({
+      contacts: [{ data: [], error: null }, new Error("nope")]
+    });
+    expect((await processDueScheduledSms(threw.supabase, baseOpts)).outcomes[0]).toEqual({
+      id: "sched-1",
+      status: "failed",
+      detail: "phone_unreachable_lookup:nope"
+    });
+
+    // A non-Error throw takes the String(err) side of the catch.
+    const threwString = makeSupabase({
+      contacts: [{ data: [], error: null }, "boom"]
+    });
+    expect((await processDueScheduledSms(threwString.supabase, baseOpts)).outcomes[0]).toEqual({
+      id: "sched-1",
+      status: "failed",
+      detail: "phone_unreachable_lookup:boom"
     });
   });
 
@@ -677,6 +849,66 @@ describe("scheduled SMS dispatch", () => {
       (await processDueScheduledSms(supabase, { ...baseOpts, fetchFn })).outcomes[0]
     ).toEqual({ id: "sched-1", status: "failed", detail: "telnyx_422" });
     expect(releaseCalls).toEqual([{ p_business_id: "biz-1", p_refund_bonus: true, p_text_units: 1 }]);
+
+    const charged: Array<Record<string, unknown>> = [];
+    const { supabase: chargedDb } = makeSupabase({
+      rpc: (fn, args) => {
+        if (fn === "sms_is_opted_out") return { data: false, error: null };
+        if (fn === "try_reserve_sms_outbound_slot") {
+          return { data: { ok: true, source: "plan", charge_id: "chg-sched" }, error: null };
+        }
+        if (fn === "release_sms_outbound_slot") {
+          charged.push(args);
+          return { data: null, error: null };
+        }
+        return { data: null, error: null };
+      }
+    });
+    expect(
+      (await processDueScheduledSms(chargedDb, { ...baseOpts, fetchFn })).outcomes[0]
+    ).toEqual({ id: "sched-1", status: "failed", detail: "telnyx_422" });
+    expect(charged).toEqual([
+      {
+        p_business_id: "biz-1",
+        p_refund_bonus: false,
+        p_text_units: 1,
+        p_charge_id: "chg-sched"
+      }
+    ]);
+  });
+
+  it("refunds the reserve charge id when Telnyx rejects a scheduled send", async () => {
+    const releaseCalls: Array<Record<string, unknown>> = [];
+    const { supabase } = makeSupabase({
+      rpc: (fn, args) => {
+        if (fn === "sms_is_opted_out") return { data: false, error: null };
+        if (fn === "try_reserve_sms_outbound_slot") {
+          return { data: { ok: true, source: "split", charge_id: "ch-sched" }, error: null };
+        }
+        if (fn === "release_sms_outbound_slot") {
+          releaseCalls.push(args);
+          return { data: null, error: null };
+        }
+        return { data: null, error: null };
+      }
+    });
+    const fetchFn = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 422,
+      text: vi.fn().mockResolvedValue("nope")
+    }) as unknown as typeof fetch;
+
+    expect(
+      (await processDueScheduledSms(supabase, { ...baseOpts, fetchFn })).outcomes[0]
+    ).toEqual({ id: "sched-1", status: "failed", detail: "telnyx_422" });
+    expect(releaseCalls).toEqual([
+      {
+        p_business_id: "biz-1",
+        p_refund_bonus: true,
+        p_text_units: 1,
+        p_charge_id: "ch-sched"
+      }
+    ]);
   });
 
   it("releases the slot when fetch itself throws and logs release failures", async () => {

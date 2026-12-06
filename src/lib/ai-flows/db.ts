@@ -415,6 +415,14 @@ export type UpdateAiFlowInput = {
    * 20260822182135), so the columns are a write-only carrier, never readable
    * state. Best effort: the snapshot happens either way, an unstamped edit
    * just lands in the history with a null source.
+   *
+   * Fail closed on authenticated paths: when a caller stamps an editSource
+   * (dashboard, MCP, an agent surface, white-glove), the actor must come
+   * with it. A stamped source with a missing actor refuses the write
+   * instead of recording another unattributed version, which is how the
+   * Oct 14 dashboard edit landed with actor null. Unstamped writes (debug
+   * scripts, one-shots, direct SQL) still land with a null source: the
+   * snapshot is never at the writer's discretion, only the attribution is.
    */
   editSource?: string;
   editActor?: string | null;
@@ -438,6 +446,22 @@ export async function updateAiFlow(
   }
   if (Object.keys(patch).length === 0) {
     throw new Error("updateAiFlow: nothing to update");
+  }
+  // Fail closed: a stamped source with no actor is an authenticated path
+  // that forgot who made the edit, and the version row it writes would
+  // record another unattributed change. Refuse before touching the row.
+  // The emptiness check above runs first on purpose: provenance alone is
+  // never a change, so a stamp-only call still reports "nothing to update".
+  if (
+    input.editSource !== undefined &&
+    input.editSource.trim().length > 0 &&
+    (input.editActor === undefined ||
+      input.editActor === null ||
+      input.editActor.trim().length === 0)
+  ) {
+    throw new Error(
+      `updateAiFlow: editSource "${input.editSource}" requires an editActor; refusing to write an unattributed flow version`
+    );
   }
   // Stamped alongside the change, never counted as a change itself: an
   // update carrying ONLY provenance would rewrite the attribution of an edit

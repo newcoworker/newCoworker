@@ -2047,8 +2047,8 @@ type UsagePackGrantSpec = {
 /**
  * Shared grant path for the SMS / chat-credit usage packs. Mirrors the voice
  * bonus entitlement chain: DB subscription must be active, the live Stripe
- * subscription must be active/trialing, and expiry is
- * `max(period_end, purchased_at + 30d)`. The RPC is idempotent on the
+ * subscription must be active/trialing. Additional packs do not expire, so
+ * the grant stores a null expires_at. The RPC is idempotent on the
  * checkout session id, so webhook retries can't double-grant.
  */
 async function applyUsagePackGrantFromCheckout(
@@ -2107,22 +2107,14 @@ async function applyUsagePackGrantFromCheckout(
     return;
   }
 
-  const periodEnd = new Date(endIso);
-  const createdSec =
-    typeof session.created === "number" && Number.isFinite(session.created)
-      ? session.created
-      : Math.floor(Date.now() / 1000);
-  const purchasedAt = new Date(createdSec * 1000);
-  const plus30Ms = purchasedAt.getTime() + 30 * 24 * 60 * 60 * 1000;
-  const expiresAt = periodEnd.getTime() >= plus30Ms ? periodEnd : new Date(plus30Ms);
-
   const { createSupabaseServiceClient } = await import("@/lib/supabase/server");
   const db = await createSupabaseServiceClient();
   const { data, error } = await db.rpc(spec.rpcName, {
     p_business_id: businessId,
     p_checkout_session_id: session.id,
     [spec.rpcAmountParam]: spec.amount,
-    p_expires_at: expiresAt.toISOString()
+    // Additional packs do not expire. The argument is kept for the RPC signature.
+    p_expires_at: null
   });
 
   if (error) {
@@ -2785,22 +2777,13 @@ async function applyVoiceBonusGrantFromCheckout(session: Stripe.Checkout.Session
     return;
   }
 
-  const periodEnd = new Date(endIso);
-  const createdSec =
-    typeof session.created === "number" && Number.isFinite(session.created)
-      ? session.created
-      : Math.floor(Date.now() / 1000);
-  const purchasedAt = new Date(createdSec * 1000);
-  const plus30Ms = purchasedAt.getTime() + 30 * 24 * 60 * 60 * 1000;
-  const expiresAt = periodEnd.getTime() >= plus30Ms ? periodEnd : new Date(plus30Ms);
-
   const { createSupabaseServiceClient } = await import("@/lib/supabase/server");
   const db = await createSupabaseServiceClient();
   const { data, error } = await db.rpc("apply_voice_bonus_grant_from_checkout", {
     p_business_id: businessId,
     p_checkout_session_id: session.id,
     p_seconds_purchased: seconds,
-    p_expires_at: expiresAt.toISOString()
+    p_expires_at: null
   });
 
   if (error) {
@@ -3165,12 +3148,11 @@ async function applyAutoReloadGrantFromPaymentIntent(
 
   const { createSupabaseServiceClient } = await import("@/lib/supabase/server");
   const db = await createSupabaseServiceClient();
-  const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
   const { data, error } = await db.rpc(rpcName, {
     p_business_id: businessId,
     p_checkout_session_id: `pi_${intent.id}`,
     [amountParam]: units,
-    p_expires_at: expiresAt
+    p_expires_at: null
   });
   if (error) {
     logger.error("auto_reload backstop grant failed", {

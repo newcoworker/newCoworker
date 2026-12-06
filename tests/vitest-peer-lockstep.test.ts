@@ -35,8 +35,12 @@ function pinned(spec: string, name: string): string {
 }
 
 function rootNpmBlock(yml: string): string {
+  // The root npm entry shares one block with /cloudflare/email-worker
+  // (directories: ["/", "/cloudflare/email-worker"]) so postal-mime can
+  // group across both trees; accept either the old `directory: "/"` or
+  // the merged `directories:` list headed by "/".
   const match =
-    /package-ecosystem:\s*npm\n\s*directory:\s*"\/"\n[\s\S]*?(?=\n  - package-ecosystem:|\n*$)/.exec(
+    /package-ecosystem:\s*npm\n\s*(?:directory:\s*"\/"|directories:\n\s*- "\/")\n[\s\S]*?(?=\n  - package-ecosystem:|\n*$)/.exec(
       yml
     );
   expect(

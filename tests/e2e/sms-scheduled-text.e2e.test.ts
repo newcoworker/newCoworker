@@ -378,8 +378,9 @@ describe("scheduled reminder texts (R V replay, verbatim production lines)", () 
      * model, the next red will say which because we now dump reply,
      * calls, and verdict), not a prompt regression, and not a question
      * rewrite. One in-test retry, same as translator-interpret #1720.
-     * The workflow already retries the suite once, so a real regression
-     * still has to survive four attempts.
+     * The nightly job reruns the suite once and is red only when the same
+     * test fails both passes, so a genuine drift still fails the job. A
+     * single-pass miss is a flake warning.
      *
      * One retried test instead of beforeAll + two tests: vitest retry
      * cannot re-run a beforeAll.

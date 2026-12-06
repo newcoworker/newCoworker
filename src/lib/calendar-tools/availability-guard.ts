@@ -14,17 +14,23 @@ import { getBusinessTimezone } from "@/lib/db/businesses";
 import { logger } from "@/lib/logger";
 import {
   applyAvailabilityEvidence,
+  assertedBookingInstantsBySentence,
   currentCustomerTurn,
   customerTurnClaimsExistingBooking,
   parseCustomerTurn,
   parseRequestedInstants,
+  replyAssertsExistingBooking,
+  replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
+  UNVERIFIED_TIME_REPLY,
   zonedWallToUtc,
   slotsFromUnknown,
+  type AssertedBookingGroups,
   type AvailabilityEvidence,
   type ParsedRequest,
   type SlotInstant
 } from "../../../supabase/functions/_shared/availability_confirmation";
+import { inboundAsksToChangeBooking } from "../../../supabase/functions/_shared/knowledge_precedence";
 import { notifyAvailabilityHandoff } from "./availability-handoff";
 import { findCalendarSlots, type CalendarToolResult, type FindSlotsArgs } from "./handlers";
 
@@ -56,6 +62,57 @@ type AvailabilityGuardDeps = {
 
 /** Alert reason when the lead's own booking lookup fails outright. */
 const BOOKING_LOOKUP_FAILED_REASON = "attendee_booking_lookup_failed";
+
+/** A clock with a meridiem marker ("9am", "10:30 PM"). */
+const CLOCK_WITH_MERIDIAN_RE = /\b\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\b/gi;
+/** A shift range with a meridiem on at least one side ("9am-5pm", "9-5pm"). */
+const SHIFT_RANGE_RE =
+  /\b\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\s*[-\u2013\u2014]\s*\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)?\b|\b\d{1,2}(?::[0-5]\d)?\s*[-\u2013\u2014]\s*\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)\b/i;
+/** Global twin of SHIFT_RANGE_RE, for counting ranges in a turn. */
+const SHIFT_RANGE_RE_G = new RegExp(SHIFT_RANGE_RE.source, "gi");
+/** A weekday label ("Mon", "Tuesday"): a schedule listing names days. */
+const DAY_LABEL_RE =
+  /\b(?:Mon|Monday|Tue|Tues|Tuesday|Wed|Wednesday|Thu|Thur|Thurs|Thursday|Fri|Friday|Sat|Saturday|Sun|Sunday)\b/i;
+/** Global twin of DAY_LABEL_RE, for counting day labels in a turn. */
+const DAY_LABEL_RE_G = new RegExp(DAY_LABEL_RE.source, "gi");
+
+/**
+ * True when an owner turn pastes staff schedules instead of naming one
+ * slot: two or more shift ranges, one range plus other clock times, a
+ * range in a multi-line message or next to more than one day label, or
+ * two or more distinct clocks with no range at all. A single window on
+ * one line ("2-3pm works for Dave") is one specific time, not a paste,
+ * so it still runs through the check. A bare day label or a multi-line
+ * message naming one specific time ("Monday 5pm works for Dave") is
+ * likewise still checked, and so is a single range next to one day
+ * label ("Monday 2-3pm works for Dave"): the day and line signals only
+ * gate the single-range case, they never skip a check on their own (JBB
+ * Healthcare, Nov 2026). A bare "9-5" with no meridiem is not counted:
+ * it also reads as a date range, and the multi-clock rule covers the
+ * usual pasted form.
+ */
+function ownerTurnPastesSchedule(text: string): boolean {
+  const ranges = [...text.matchAll(SHIFT_RANGE_RE_G)];
+  if (ranges.length >= 2) return true;
+  if (ranges.length === 1) {
+    const [range] = ranges;
+    const rangeText = range[0];
+    /* c8 ignore next -- matchAll always sets index on a match, so the fallback never runs */
+    const rangeIndex = range.index ?? 0;
+    const withoutRange =
+      text.slice(0, rangeIndex) + " " + text.slice(rangeIndex + rangeText.length);
+    if ((withoutRange.match(CLOCK_WITH_MERIDIAN_RE) ?? []).length > 0) return true;
+    if ((text.match(DAY_LABEL_RE_G) ?? []).length > 1) return true;
+    if (text.split("\n").filter((line) => line.trim().length > 0).length > 1) return true;
+    return false;
+  }
+  const clocks = new Set(
+    (text.match(CLOCK_WITH_MERIDIAN_RE) ?? []).map((clock) =>
+      clock.toLowerCase().replace(/\s+/g, "")
+    )
+  );
+  return clocks.size > 1;
+}
 
 type AvailabilityGuardResult = { reply: string; rewritten: boolean; reason: string };
 
@@ -232,6 +289,244 @@ function attendeeIdentifiers(args: {
 }
 
 /**
+ * The booked start rendered business-local with a named zone, so the model
+ * never silently mis-converts it. No zone on file degrades to honest UTC
+ * labeling; an unrecognized zone string falls back to the raw ISO rather
+ * than throwing.
+ */
+function formatBookingStart(startIso: string, timeZone: string | null): string {
+  const zone = (timeZone ?? "").trim() || "UTC";
+  try {
+    return new Intl.DateTimeFormat("en-US", {
+      timeZone: zone,
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short"
+    }).format(new Date(startIso));
+  } catch {
+    return startIso;
+  }
+}
+
+/**
+ * The replacement for a booking-link nudge sent to a lead who already
+ * holds a future booking: acknowledge or confirm the booked time, and
+ * nothing else. No booking link, no nudge to grab a spot.
+ */
+function alreadyBookedLinkReply(
+  booking: UpcomingAttendeeBooking,
+  timeZone: string | null
+): string {
+  const name = (booking.name ?? "").trim();
+  const startMs = Date.parse(booking.startIso);
+  if (Number.isFinite(startMs)) {
+    const when = formatBookingStart(booking.startIso, timeZone);
+    const what = name ? `${name} on ${when}` : `on ${when}`;
+    return (
+      `Looks like you already have a booking: ${what}. ` +
+      "You're all set, let me know if you need to move it."
+    );
+  }
+  const what = name ? ` (${name})` : "";
+  return (
+    `Looks like you already have a booking${what}. ` +
+    "You're all set, let me know if you need to move it."
+  );
+}
+
+/**
+ * True when this turn asks to move or drop a booking, in the words the
+ * lead uses. inboundAsksToChangeBooking covers reschedule and cancel;
+ * "change my appointment" is the same ask in plainer words, and it is
+ * not covered there, so the change pattern joins it here. The rest are
+ * the reschedule phrasings leads actually use: push or bump the booking,
+ * move it back, a different time or day, another day or time, not being
+ * able to do a named day, and "something came up" (NCPO review, Nov 20
+ * 2026). "Another day" is a different day for the same booking, not a
+ * second booking: the additional-booking check only fires on another
+ * appointment, session, or booking word, so the two never collide.
+ */
+const CHANGE_BOOKING_RE =
+  /\bchange\s+(?:my|the|our|this|a|an)\s+(?:(?:booked|scheduled|existing|upcoming|current|confirmed)\s+)?(?:appointment|booking|meeting|time|call|session|visit)\b|\bpush\s+(?:it\b|(?:my|the|our|this|a|an)\s+(?:appointment|booking|call|meeting|session|visit)\b)|\bbump\s+(?:it\b|(?:my|the|our|this|a|an)\s+(?:appointment|booking|call|meeting|session|visit)\b)|\bmove\s+(?:it\s+back\b|back\s+(?:my|the|our|this|a|an)\s+(?:appointment|booking|call|meeting|session|visit)\b)|\bdifferent\s+(?:time|day)(?!\s+zone)\b|\banother\s+(?:day|time)\b|\bcan(?:'t|not| not)\s+do\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today)\b|\bsomething\s+came\s+up\b/i;
+
+function customerTurnRequestsReschedule(text: string): boolean {
+  return inboundAsksToChangeBooking(text) || CHANGE_BOOKING_RE.test(text);
+}
+
+/**
+ * True when this turn asks for one more booking on top of the one the
+ * lead already holds: "another appointment", "a second session", or a
+ * booking for someone else ("book one for my wife"). A bare "another
+ * day" is not an additional booking, it is a different day for the same
+ * one, and "for my wife" with no booking word is not a booking ask.
+ */
+const ADDITIONAL_BOOKING_RE =
+  /\b(?:another|second|one more|an additional|a second)\b[^.?!]{0,40}\b(?:appointment|booking|meeting|call|session|visit|slot|time|one)\b/i;
+const BOOK_FOR_PERSON_RE =
+  /\bfor my (?:wife|husband|kid|kids|son|daughter|partner|mom|mother|dad|father|friend|brother|sister)\b/i;
+const BOOKING_WORD_RE = /\b(?:book|schedule|reserve|appointment|booking|session|meeting)\b/i;
+
+function customerTurnRequestsAdditionalBooking(text: string): boolean {
+  if (ADDITIONAL_BOOKING_RE.test(text)) return true;
+  return BOOK_FOR_PERSON_RE.test(text) && BOOKING_WORD_RE.test(text);
+}
+
+/**
+ * True when this URL opens one specific booking to change it, rather
+ * than the general page for starting a new booking. Calendly mints
+ * per-booking reschedule and cancel URLs; Cal.com points at the
+ * booking's manage page; Acuity points at the appointment's own
+ * confirmation page, marked by action=appt with an appointment id.
+ * The general pages (a Calendly event link, a Cal.com event link, an
+ * Acuity scheduling page with only an owner id) are not per-booking.
+ */
+function isPerBookingChangeLink(url: string): boolean {
+  const lower = url.toLowerCase();
+  if (/calendly\.com\/(?:reschedulings|cancellations)\//.test(lower)) return true;
+  if (/cal\.com\/booking\//.test(lower)) return true;
+  // Acuity: the appointment's own confirmation page, schedule.php with
+  // an appointment action. The host and path are checked first, then the
+  // query params on their own: no wildcard spans the query, so the
+  // match stays linear on uncontrolled input (CodeQL polynomial regex,
+  // Nov 20 2026).
+  if (!/(?:acuityscheduling\.com|\.as\.me)\/schedule\.php\?/.test(lower)) return false;
+  return (
+    /(?:^|[?&])action=appt(?:[&#]|$)/.test(lower) || /(?:^|[?&])apptId=/i.test(lower)
+  );
+}
+
+/** True when every booking link in the reply is a per-booking change link. */
+function replyHasOnlyPerBookingChangeLinks(reply: string): boolean {
+  const urls = [...reply.matchAll(/https?:\/\/[^\s)]+/gi)].map((match) => match[0]);
+  const bookingUrls = urls.filter((url) => replyMentionsBookingPage(url));
+  if (bookingUrls.length === 0) return false;
+  return bookingUrls.every(isPerBookingChangeLink);
+}
+
+/**
+ * True when the booking-link guard must not fire for this turn. A
+ * reschedule, cancel, or change needs its link to move the booking the
+ * lead already holds; an additional booking needs the link to start the
+ * second one; and a reply whose only link is a per-booking change link
+ * is already pointing at the booking it may change, not pitching a new
+ * one. The knowledge document tells the AI to send the scheduling link
+ * for a reschedule when no per-booking link exists, so the turn-level
+ * skips come first: the link shape alone cannot tell that case apart
+ * from a nudge.
+ */
+function bookingLinkGuardSkipped(reply: string, customerText: string): boolean {
+  const currentTurn = currentCustomerTurn(customerText);
+  if (customerTurnRequestsReschedule(currentTurn)) return true;
+  if (customerTurnRequestsAdditionalBooking(currentTurn)) return true;
+  if (replyHasOnlyPerBookingChangeLinks(reply)) return true;
+  return false;
+}
+
+/**
+ * True when this sentence pitches a new booking: it names a booking
+ * page that is not a per-booking change link. A reschedule-link
+ * sentence names a booking page too, but it points at the booking the
+ * lead already holds, so it is kept.
+ */
+function sentenceHasGeneralBookingLink(sentence: string): boolean {
+  const urls = [...sentence.matchAll(/https?:\/\/[^\s)]+/gi)].map((match) => match[0]);
+  return urls
+    .filter((url) => replyMentionsBookingPage(url))
+    .some((url) => !isPerBookingChangeLink(url));
+}
+
+/**
+ * The reply with only its booking-nudge sentences removed, the rest
+ * kept verbatim. Sentences split the same way the shared confirmation
+ * module splits them, on sentence-ending punctuation followed by space,
+ * and the separator between two kept sentences is preserved, so a line
+ * break in the original reply survives the strip instead of collapsing
+ * to a space.
+ */
+function stripBookingNudgeSentences(reply: string): string {
+  const parts = reply.split(/(?<=[.!?])(\s+)/);
+  const kept: string[] = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    // No empty-sentence guard: a segment can only be empty when the whole
+    // reply is empty or whitespace, and the caller only strips replies
+    // that mention a booking page, so every segment here is non-empty.
+    const sentence = parts[i].trim();
+    if (sentenceHasGeneralBookingLink(sentence)) continue;
+    kept.push(sentence + (parts[i + 1] ?? ""));
+  }
+  return kept.join("").trim();
+}
+
+type BookingLinkGuardCheck = {
+  /** The rewritten reply, or null when the reply passes through untouched. */
+  result: AvailabilityGuardResult | null;
+  /** True when the lead holds at least one future booking. */
+  hasUpcoming: boolean;
+};
+
+/**
+ * The booking-link guard shared by the link-nudge block and the
+ * existing-booking claim branch: when the lead already holds a future
+ * booking, a booking link in the reply is a nudge they do not need.
+ * Only the nudge sentences are stripped, so the rest of the reply
+ * still goes out, and the booked-time acknowledgement is appended
+ * after whatever text is left, so a stripped reply never goes out as
+ * a fragment (NCPO review, Nov 20 2026). When the reply was nothing
+ * but the nudge, the acknowledgement is the whole reply. Skips
+ * (reschedule, cancel, change, additional booking, per-booking-only
+ * link) pass the reply through untouched. A lookup that found no
+ * future booking passes through too, so the caller can tell that case
+ * apart from a skip.
+ */
+async function checkBookingLinkNudge(
+  args: {
+    businessId: string;
+    reply: string;
+    customerText: string;
+    timezone?: string | null;
+  },
+  bookings: UpcomingAttendeeBooking[],
+  nowMs: number,
+  deps?: AvailabilityGuardDeps
+): Promise<BookingLinkGuardCheck> {
+  const upcoming = bookings.filter((booking) => {
+    const ms = Date.parse(booking.startIso);
+    return !Number.isFinite(ms) || ms > nowMs;
+  });
+  if (upcoming.length === 0) return { result: null, hasUpcoming: false };
+  // The skips run before the link gate: a reschedule turn passes through
+  // whether or not the reply carries a link, and the only-link check
+  // also runs on link-less replies from the claim branch.
+  if (bookingLinkGuardSkipped(args.reply, args.customerText)) {
+    return { result: null, hasUpcoming: true };
+  }
+  if (!replyMentionsBookingPage(args.reply)) return { result: null, hasUpcoming: true };
+  const stripped = stripBookingNudgeSentences(args.reply);
+  let zone = args.timezone ?? null;
+  if (args.timezone === undefined) {
+    try {
+      const load = deps?.businessTimezone ?? getBusinessTimezone;
+      zone = await load(args.businessId);
+    } catch {
+      zone = null;
+    }
+  }
+  const timed = upcoming
+    .filter((booking) => Number.isFinite(Date.parse(booking.startIso)))
+    .sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
+  const first = timed[0] ?? upcoming[0]!;
+  const bookedLine = alreadyBookedLinkReply(first, zone);
+  const reply = stripped.length > 0 ? `${stripped} ${bookedLine}` : bookedLine;
+  return {
+    result: { reply, rewritten: true, reason: "already_booked_link_removed" },
+    hasUpcoming: true
+  };
+}
+
+/**
  * True when every confirmed instant is the start of one of the lead's own
  * upcoming bookings. A booking with no start cannot prove a time, and a
  * partial match does not pass: confirming two times when only one is
@@ -286,26 +581,164 @@ function naiveWallMs(startIso: string, zone: string): number | null {
   return date ? date.getTime() : null;
 }
 
+/** True when one instant is the start of one of the lead's own upcoming bookings. */
+function bookingMatchesInstant(
+  bookings: UpcomingAttendeeBooking[],
+  instant: number,
+  zone?: string | null
+): boolean {
+  return bookings.some((booking) => {
+    const ms = Date.parse(booking.startIso);
+    if (Number.isFinite(ms) && Math.abs(ms - instant) <= MATCH_MS) return true;
+    /* c8 ignore next -- a wall-clock match with a UTC mismatch only happens in a DST fold: the same wall minute in one zone is the same instant otherwise, and the UTC check above already covers sub-two-minute differences */
+    if (zone && sameWallClock(booking.startIso, instant, zone)) return true;
+    /* c8 ignore next -- the parser only yields instants with a zone, so zone is never null here */
+    if (zone) {
+      const wallMs = naiveWallMs(booking.startIso, zone);
+      if (wallMs !== null && Math.abs(wallMs - instant) <= MATCH_MS) return true;
+    }
+    return false;
+  });
+}
+
 function existingBookingMatches(
   bookings: UpcomingAttendeeBooking[],
   instants: number[],
   zone?: string | null
 ): boolean {
   if (instants.length === 0) return bookings.length > 0;
-  return instants.every((instant) =>
-    bookings.some((booking) => {
-      const ms = Date.parse(booking.startIso);
-      if (Number.isFinite(ms) && Math.abs(ms - instant) <= MATCH_MS) return true;
-      /* c8 ignore next -- a wall-clock match with a UTC mismatch only happens in a DST fold: the same wall minute in one zone is the same instant otherwise, and the UTC check above already covers sub-two-minute differences */
-      if (zone && sameWallClock(booking.startIso, instant, zone)) return true;
-      /* c8 ignore next -- the parser only yields instants with a zone, so zone is never null here */
-      if (zone) {
-        const wallMs = naiveWallMs(booking.startIso, zone);
-        if (wallMs !== null && Math.abs(wallMs - instant) <= MATCH_MS) return true;
-      }
-      return false;
-    })
+  return instants.every((instant) => bookingMatchesInstant(bookings, instant, zone));
+}
+
+/**
+ * True when at least one instant in one asserted sentence is the start
+ * of one of the lead's own upcoming bookings. The sentence's hours
+ * clocks are already blanked out before parsing, so one match passes
+ * the sentence and only no match at all rewrites it (fix brief 3,
+ * per-sentence in fix brief 4). The other callers keep the
+ * every-instant rule: confirming two times when only one is booked
+ * still needs the slot check for the other.
+ */
+function existingBookingMatchesAny(
+  bookings: UpcomingAttendeeBooking[],
+  instants: number[],
+  zone?: string | null
+): boolean {
+  // No empty guard: [].some() is false, which is the fail-closed answer
+  // for no instants, and the caller already rewrites on empty instants.
+  return instants.some((instant) => bookingMatchesInstant(bookings, instant, zone));
+}
+
+/**
+ * An asserted booking time ("see you tomorrow at 11:30") claims the lead
+ * already holds a booking at that time. An open slot does not prove a
+ * booking exists, so this never falls through to the slot check: the
+ * booking lookup decides. No matching booking rewrites the reply to the
+ * booking-page handover with reason "no_upcoming_booking", and a lookup
+ * error fails closed the same way with reason "booking_lookup_failed"
+ * (Connor, KYP Ads Nov 26). An asserted time that does not parse also
+ * fails closed: nothing can prove the booking. Two cases pass through
+ * instead (fix brief 2): owner chat is never rewritten by this check,
+ * and web chat with no identity cannot be proven or disproven, so it
+ * passes the reply through with reason "no_identity_to_check" rather
+ * than handing the visitor the booking-page reply. Lead SMS with a
+ * phone or email keeps the fail-closed behavior. A matching booking
+ * passes the reply untouched with reason "existing_booking", and no
+ * slot lookup runs in any of these cases. The decision is per
+ * asserted sentence (fix brief 4): within one sentence, one clock
+ * matching is enough once the hours clocks are gone ("See you
+ * tomorrow at 2 PM (we close at 5 PM)" still passes on a 2 PM
+ * booking), but every asserted sentence must pass, so an unbacked
+ * second sentence cannot ride along on the first one's match.
+ */
+async function checkAssertedBooking(
+  args: {
+    businessId: string;
+    reply: string;
+    customerPhone?: string | null;
+    customerEmail?: string | null;
+    audience?: "lead" | "owner";
+  },
+  replyParsed: AssertedBookingGroups,
+  deps?: AvailabilityGuardDeps
+): Promise<{ result: AvailabilityGuardResult; bookingLookup: string }> {
+  const rewrite = (reason: string): AvailabilityGuardResult => ({
+    reply: UNVERIFIED_TIME_REPLY,
+    rewritten: true,
+    reason
+  });
+  const alert = async (reason: string): Promise<void> => {
+    // No owner check here: owner audience returns before any rewrite
+    // above, so this alert only ever fires for a lead-facing rewrite.
+    // The slot path's finish() keeps its own owner check.
+    const notify = deps?.notifyTeam ?? notifyAvailabilityHandoff;
+    try {
+      await notify(args.businessId, reason);
+    } catch (err) {
+      logger.warn("availability handoff notify failed", {
+        businessId: args.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  };
+  // Owner chat is never rewritten by this check: the reply is
+  // owner-facing, and the owner is stating their own booking.
+  if (args.audience === "owner") {
+    return {
+      result: { reply: args.reply, rewritten: false, reason: "owner_audience" },
+      bookingLookup: "skipped"
+    };
+  }
+  const identifiers = attendeeIdentifiers(args);
+  // No identity to look up: web chat cannot be proven or disproven, so
+  // the reply passes through instead of failing closed.
+  if (!identifiers) {
+    return {
+      result: { reply: args.reply, rewritten: false, reason: "no_identity_to_check" },
+      bookingLookup: "skipped"
+    };
+  }
+  // A sentence whose only clocks were hours clocks asserts no time:
+  // it is skipped, and when no sentence has a clock left the reply
+  // asserts nothing checkable, so it rewrites like an unparsed time.
+  const sentenceGroups = replyParsed.groups.filter((group) => group.length > 0);
+  if (replyParsed.ambiguous || sentenceGroups.length === 0) {
+    const result = rewrite("no_upcoming_booking");
+    await alert(result.reason);
+    return { result, bookingLookup: "none" };
+  }
+  const lookup = deps?.findUpcomingBookings ?? findUpcomingBookingsForAttendee;
+  let bookings: UpcomingAttendeeBooking[] = [];
+  try {
+    bookings = await lookup(args.businessId, identifiers);
+  } catch (err) {
+    logger.warn("availability guard attendee booking lookup failed", {
+      businessId: args.businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    const result = rewrite("booking_lookup_failed");
+    await alert(result.reason);
+    return { result, bookingLookup: "failed" };
+  }
+  // Every asserted sentence must pass (fix brief 4): within one
+  // sentence, one clock matching is enough once the hours clocks are
+  // gone, but an unbacked sentence rewrites the reply even when
+  // another sentence matched.
+  const everySentenceBacked = sentenceGroups.every((group) =>
+    existingBookingMatchesAny(bookings, group, replyParsed.zone)
   );
+  if (everySentenceBacked) {
+    logger.info("availability confirmation passed on existing booking", {
+      businessId: args.businessId
+    });
+    return {
+      result: { reply: args.reply, rewritten: false, reason: "existing_booking" },
+      bookingLookup: "matched"
+    };
+  }
+  const result = rewrite("no_upcoming_booking");
+  await alert(result.reason);
+  return { result, bookingLookup: "none" };
 }
 
 export async function guardOutgoingTimeConfirmation(
@@ -317,12 +750,35 @@ export async function guardOutgoingTimeConfirmation(
     timezone?: string | null;
     customerPhone?: string | null;
     customerEmail?: string | null;
+    /**
+     * The current turn on its own, when the caller knows it. The box
+     * chat worker builds customerText from the whole history, so it
+     * passes the owner's current turn separately: the paste detector
+     * runs on this, never on an earlier turn's pasted schedule. When
+     * absent, the whole customerText is the turn, which is what the
+     * inline owner chat already passes.
+     */
+    currentTurnText?: string | null;
+    /**
+     * Who the reply goes to. "owner" is dashboard owner chat: the reply
+     * is owner-facing, so a rewrite never fires the "lead accepted a
+     * time" alert, and a pasted staff schedule never runs the check.
+     * Every other caller is lead-facing and defaults to "lead".
+     */
+    audience?: "lead" | "owner";
   },
   deps?: AvailabilityGuardDeps
 ): Promise<AvailabilityGuardResult> {
   const currentTurn = currentCustomerTurn(args.customerText);
   const claimsExistingBooking = customerTurnClaimsExistingBooking(currentTurn);
-  const needsCheck = replyNeedsAvailabilityCheck(args.reply, args.customerText);
+  // An asserted booking time is not an availability affirmation, so
+  // replyNeedsAvailabilityCheck stays silent on it (fix brief 1: the
+  // voice path must not change). The SMS-only trigger lives here: an
+  // asserted time still enters the guard, where checkAssertedBooking
+  // below verifies it against live bookings instead of slots.
+  const needsCheck =
+    replyNeedsAvailabilityCheck(args.reply, args.customerText) ||
+    replyAssertsExistingBooking(args.reply);
   const intent = !needsCheck
     ? "not_a_confirmation"
     : claimsExistingBooking
@@ -368,6 +824,17 @@ export async function guardOutgoingTimeConfirmation(
             logger.info("availability confirmation passed on existing booking", {
               businessId: args.businessId
             });
+            // The claim pass no longer lets a booking link through
+            // unguarded: "I already booked" plus a link nudge still
+            // sends the nudge. The link check runs on the bookings
+            // already fetched, and a reschedule or additional booking
+            // still passes through untouched.
+            const nowMs = (args.now ?? new Date()).getTime();
+            const linkCheck = await checkBookingLinkNudge(args, bookings, nowMs, deps);
+            if (linkCheck.result) {
+              logDecision(linkCheck.result, bookingLookup);
+              return linkCheck.result;
+            }
             const result = { reply: args.reply, rewritten: false, reason: "existing_booking" };
             logDecision(result, bookingLookup);
             return result;
@@ -382,7 +849,60 @@ export async function guardOutgoingTimeConfirmation(
         }
       }
     }
+    // A reply that only nudges toward the booking page names no time, so
+    // the slot check below never runs, yet it is still a booking pitch: a
+    // lead who already holds a future booking must not get it (KYP / Duane
+    // Bull, Nov 15 2026: booked, then the SMS coworker sent "grab a quick
+    // spot on James's calendar"). The lookup matches on the texter's phone
+    // (E.164) as well as the email, so a booking under a different email
+    // still counts (Dougie Mckay). A failed lookup fails open to the reply,
+    // exactly like the preamble: an outage must not silence booking links
+    // for every other lead. A hit strips only the nudge sentences and
+    // keeps the rest of the reply, then appends the booked-time
+    // acknowledgement, so the reply never goes out as a fragment; when
+    // the reply was nothing but the nudge, the acknowledgement is the
+    // whole reply, with no link and no team alert: the guard worked,
+    // nobody needs to follow up. A reschedule, cancel, change, or
+    // additional booking skips the guard: the link is how the lead moves
+    // the booking they hold, or starts the second one.
+    if (replyMentionsBookingPage(args.reply)) {
+      const linkIdentifiers = attendeeIdentifiers(args);
+      if (linkIdentifiers) {
+        const lookup = deps?.findUpcomingBookings ?? findUpcomingBookingsForAttendee;
+        try {
+          const bookings = await lookup(args.businessId, linkIdentifiers);
+          const nowMs = (args.now ?? new Date()).getTime();
+          const linkCheck = await checkBookingLinkNudge(args, bookings, nowMs, deps);
+          if (linkCheck.result) {
+            logDecision(linkCheck.result, "matched");
+            return linkCheck.result;
+          }
+          bookingLookup = linkCheck.hasUpcoming ? "skipped" : "none";
+        } catch (err) {
+          bookingLookupFailed = true;
+          bookingLookup = "failed";
+          logger.warn("availability guard attendee booking lookup failed", {
+            businessId: args.businessId,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
+    }
     const result = { reply: args.reply, rewritten: false, reason: "not_a_confirmation" };
+    logDecision(result, bookingLookup);
+    return result;
+  }
+  // Owner chat is not a lead turn: a pasted staff schedule names many
+  // times, never one specific slot, so the check never runs on it (JBB
+  // Healthcare, Nov 2026). The detector reads the current owner turn
+  // only: the worker builds customerText from the whole history, so a
+  // paste from an earlier turn must not suppress the check on this
+  // turn ("tell Dave 5pm works"). A genuine single-clock operational
+  // ask ("Tell Dave that 5pm works for him") still runs through the
+  // check.
+  const pasteSource = args.currentTurnText ?? args.customerText;
+  if (args.audience === "owner" && ownerTurnPastesSchedule(pasteSource)) {
+    const result = { reply: args.reply, rewritten: false, reason: "owner_schedule_paste" };
     logDecision(result, bookingLookup);
     return result;
   }
@@ -399,6 +919,21 @@ export async function guardOutgoingTimeConfirmation(
   const replyParsed = parseRequestedInstants(args.reply, businessTimezone, now);
   const customerParsed = parseCustomerTurn(args.customerText, businessTimezone, now);
   const effective = replyParsed.instants.length > 0 || replyParsed.ambiguous ? replyParsed : customerParsed;
+  // An asserted booking time is not a slot confirmation: the reply claims
+  // the lead already holds a booking at that time. An open slot does not
+  // prove a booking exists, so this never falls through to the slot check.
+  // The booking lookup decides, and a lookup error fails closed
+  // (Connor, KYP Ads Nov 26). Only the asserted sentence's clocks are
+  // checked: a second clock in another sentence ("We close at 5 PM.")
+  // must not block a real booking (fix brief 2), and the decision is
+  // per asserted sentence, so an unbacked sentence cannot ride along
+  // on another sentence's match (fix brief 4).
+  if (replyAssertsExistingBooking(args.reply)) {
+    const assertedParsed = assertedBookingInstantsBySentence(args.reply, businessTimezone, now);
+    const asserted = await checkAssertedBooking(args, assertedParsed, deps);
+    logDecision(asserted.result, asserted.bookingLookup);
+    return asserted.result;
+  }
   // The lead's own booking passes before the slot lookup runs, so a time
   // the business already confirmed is never denied by a slot read that
   // cannot see it (a Zoom add-on booking, a calendar that needs a
@@ -456,7 +991,12 @@ export async function guardOutgoingTimeConfirmation(
 }
 
 async function finish(
-  args: { businessId: string; reply: string; customerText: string },
+  args: {
+    businessId: string;
+    reply: string;
+    customerText: string;
+    audience?: "lead" | "owner";
+  },
   now: Date,
   businessTimezone: string | null,
   evidence: AvailabilityEvidence,
@@ -481,12 +1021,15 @@ async function finish(
   // happened to name), and a booking lookup failure alerts even when the
   // slot check still passes, so a broken booking read never goes quiet.
   // When both happen, the rewrite reason wins and the failure is logged.
+  // Owner chat never alerts: the "lead accepted a time" alert is about a
+  // lead, and no lead accepted anything in an owner turn (JBB Healthcare,
+  // Nov 2026). The rewrite itself still happens there.
   const alertReason = result.rewritten
     ? result.reason
     : bookingLookupFailed
       ? BOOKING_LOOKUP_FAILED_REASON
       : null;
-  if (alertReason) {
+  if (alertReason && args.audience !== "owner") {
     const notify = deps?.notifyTeam ?? notifyAvailabilityHandoff;
     try {
       await notify(args.businessId, alertReason);

@@ -80,10 +80,21 @@ export function dripIntervalMs(intervalMinutes: unknown): number | null {
 /**
  * The earliest instant a new first send may use: now when the flow window
  * is open (or there is no window), otherwise the next time it opens.
- * A bad window fails open inside timeWindowDecision, same as the worker.
+ * A genuinely unresolvable zone fails closed inside timeWindowDecision,
+ * same as the worker, so the floor is an hour out and the run retries.
+ * A "recipient" (or blank) window is not unresolvable: it resolves at run
+ * time against the recipient clock, so the floor is now and the worker's
+ * own window check enforces the window when the run is claimed.
  */
 export function dripFloorMs(nowMs: number, window?: DripWindow | null): number {
   if (!window) return nowMs;
+  // A "recipient" (or blank) window resolves at run time against the
+  // recipient clock, so there is no zone to read at floor time. Do not
+  // push the floor an hour out for it: the worker's own window check
+  // enforces the window when the run is claimed. A genuinely unreadable
+  // zone still fails closed below.
+  const zone = window.timezone.trim();
+  if (!zone || zone.toLowerCase() === "recipient") return nowMs;
   const decision = timeWindowDecision(nowMs, window);
   return decision.allowed ? nowMs : decision.resumeAtMs;
 }
@@ -176,6 +187,9 @@ export function planDripEnrollment(args: {
  */
 function snapSendToWindow(ms: number, window?: DripWindow | null): number {
   if (!window) return ms;
+  // No local clock to snap into. The worker defers the send. The queue
+  // estimate keeps interval spacing, which is what the one-step walk checks.
+  if (zonedClock(0, window.timezone) === null) return ms;
   const decision = timeWindowDecision(ms, window);
   if (decision.allowed) return ms;
   // A 24h hop across the autumn clock change can land an hour before the
@@ -338,6 +352,11 @@ function sendsInStretch(pos: number, close: number, intervalMs: number): number 
   return Math.floor((close - 1 - pos) / intervalMs) + 1;
 }
 
+/* c8 ignore next -- exact nextTimeOfDayMs always lands the close on the
+   real window boundary, so the minute before the close is always inside the
+   window and this binary search never runs. It stays as the safety net for
+   a future inexact close, the way the stretchCloseMs advance loop below
+   used to pull an hour-off close back onto the real boundary. */
 function firstBlockedMs(allowedMs: number, blockedMs: number, window: DripWindow): number {
   let lo = allowedMs;
   let hi = blockedMs;
@@ -353,8 +372,9 @@ function firstBlockedMs(allowedMs: number, blockedMs: number, window: DripWindow
  * First instant at which a send is outside the open stretch that contains
  * `pos`. Same-day windows end at `end`. A window that crosses midnight ends
  * at the next local midnight when that weekday is closed, otherwise at `end`.
- * A daylight-saving jump can put the minute-delta guess an hour off; the
- * check against `timeWindowDecision` pulls it back onto the real boundary.
+ * nextTimeOfDayMs resolves the end exactly across a DST jump; the check
+ * against `timeWindowDecision` still pulls the close back onto the real
+ * boundary when the window closes on a closed weekday.
  */
 function stretchCloseMs(pos: number, shape: WindowShape, window: DripWindow): number {
   /* c8 ignore next -- windowShape already rejected a zone nextTimeOfDayMs cannot format */
@@ -371,14 +391,22 @@ function stretchCloseMs(pos: number, shape: WindowShape, window: DripWindow): nu
   /* c8 ignore next -- a send inside the window is strictly before the next end */
   if (close <= pos) return pos;
   for (let attempt = 0; attempt < 3; attempt++) {
+    /* c8 ignore next -- exact nextTimeOfDayMs always lands the close on the
+       real boundary, so the close is never still inside the window and this
+       advance never runs. */
     if (!timeWindowDecision(close, window).allowed) break;
+    /* c8 ignore next -- same: the advance below only ran on an hour-off close. */
     const next = nextTimeOfDayMs(close + 60_000, shape.timezone, shape.endMin);
     /* c8 ignore next -- the zone formatted pos, so the end clock resolves and moves forward */
     if (next === null || next <= close) break;
+    /* c8 ignore next -- same: the advance below only ran on an hour-off close. */
     close = next;
   }
   const earlier = close - 60_000;
+  /* c8 ignore next -- the minute before an exact close is always inside the
+     window, so this fall-through to firstBlockedMs never runs. */
   if (earlier <= pos || timeWindowDecision(earlier, window).allowed) return close;
+  /* c8 ignore next -- same: the pull-back below only ran on an hour-off close. */
   return firstBlockedMs(pos, close, window);
 }
 

@@ -147,7 +147,7 @@ export function BusinessProfileForm({
           />
         )}
 
-        <div>
+        <div id="business-hours">
           <span className="block text-xs font-medium text-parchment/60 mb-2">Business hours</span>
           <div className="space-y-2">
             {BUSINESS_HOURS_DAYS.map((day) => {

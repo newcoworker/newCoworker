@@ -10,6 +10,14 @@
 export const OWNER_OPERATOR_FALLBACK_MARKER = "owner_operator_fallback";
 export const OWNER_OPERATOR_OVER_CAP_MARKER = "owner_operator_over_cap";
 /**
+ * The flat reply for an owner SMS turn refused on the shared AI budget.
+ * Brian's exact words. Kept in lockstep with the same string in
+ * src/lib/dashboard-chat/routing.ts (AI_BUDGET_EXHAUSTED_MESSAGE) and
+ * vps/chat-worker/worker.mjs (OWNER_CHAT_OVER_CAP_MESSAGE): the three
+ * runtimes cannot import each other, so the copies must match verbatim.
+ */
+export const OWNER_SMS_OVER_CAP_MESSAGE = "Usage reached, please buy more in billing.";
+/**
  * Set the moment a slow turn is accepted and will finish after the HTTP
  * response. While the job is still processing, this means the platform owns
  * it: the worker must not also answer with Rowboat. If the platform dies,
@@ -97,6 +105,13 @@ export function ownerOperatorRetryDisposition(
     return "fallback";
   }
   if (lastError === OWNER_OPERATOR_OVER_CAP_MARKER) return "over_cap";
+  // A cut-off owner reply is not a reason to run the operator again. The
+  // first turn may already have committed tools. The worker dead-letters
+  // that job; if one is still pending with this marker, stay on the
+  // fallback persona.
+  if (typeof lastError === "string" && lastError.startsWith("incomplete_sms:")) {
+    return "fallback";
+  }
   return "run";
 }
 

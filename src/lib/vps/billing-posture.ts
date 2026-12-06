@@ -39,6 +39,11 @@
  * Not auto-disabled, an adopt could have claimed the box between our
  * inventory read and the write, and turning renewal off under a
  * just-adopted tenant is the exact failure this module exists to prevent.
+ * When a pooled box's note names a live tenant whose own box also renews,
+ * that is flagged separately as `tenant_two_auto_renewing_subscriptions`,
+ * naming both subscription ids, so ops disables the pooled one and never
+ * touches the live one (KYP, Nov 27 2026: a cutover pooled the old box
+ * without disabling its renewal).
  *
  * Direction 2b (stale inventory, REAPED): a pooled box whose paid period has
  * already ended is dead hardware still advertised as `available`, and nothing
@@ -93,6 +98,14 @@ export type BillingPostureFinding = {
     | "stripeless_tenant_auto_renew_off"
     | "never_renew_tenant_migration_needed"
     | "pool_box_auto_renew_on"
+    /**
+     * KYP, Nov 27 2026: one live tenant with TWO auto-renewing Hostinger
+     * subscriptions: the live box (correct) and a pooled old box whose
+     * renewal was never disabled at cutover. Keyed off a pooled inventory
+     * row whose note names the business; the detail names both subscription
+     * ids so ops disables the pooled one and never touches the live one.
+     */
+    | "tenant_two_auto_renewing_subscriptions"
     /**
      * A pooled box whose paid period has ended and whose hardware is gone.
      * Its inventory row was retired by this run so the pool stops counting
@@ -152,7 +165,11 @@ export const ADVISORY_FINDING_KINDS: ReadonlySet<BillingPostureFinding["kind"]> 
   // whatever its last owner left, and the fix is pool-or-retire the ROW.
   // Framing it as lapse risk would tell ops to flip renewal ON for
   // hardware nobody is using.
-  "stale_assigned_row"
+  "stale_assigned_row",
+  // A double-charge, not a lapse race: nothing is about to be deleted, and
+  // the lapse framing ("flip the renewal toggle") would risk ops disabling
+  // renewal on the tenant's LIVE box instead of the pooled old one.
+  "tenant_two_auto_renewing_subscriptions"
 ]);
 
 /**
@@ -405,6 +422,21 @@ function isNotRenewing(sub: BillingSubscription): boolean {
 }
 
 /**
+ * The business a pooled inventory row came from, read off its note.
+ * releaseVpsToPool clears assigned_business_id, so the note is the only
+ * linkage a pooled row keeps: migration/upgrade/cancel notes read
+ * "... of business <uuid>; ...", the orphan reconciler reads
+ * "orphaned purchase reconciled for <uuid>".
+ */
+const POOLED_ROW_BUSINESS_RE =
+  /(?:of business|reconciled for) ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+
+function businessIdFromPoolNote(notes: string | null): string | null {
+  if (!notes) return null;
+  return notes.match(POOLED_ROW_BUSINESS_RE)?.[1] ?? null;
+}
+
+/**
  * True when a pooled row describes hardware that is already gone: its paid
  * period ended, its VM is suspended (Hostinger's lapse state) or absent from
  * the account entirely, and its billing subscription is cancelled or absent.
@@ -487,6 +519,11 @@ export async function checkVpsBillingPosture(
   );
   const tenants = candidates.filter((entry) => isLiveTenant(liveBusinessIds, entry.business.id));
 
+  // Live tenants whose own box is auto-renewing, by business id. Direction 2
+  // compares this against pooled rows naming a business: when both the live
+  // box and a pooled old box renew, the tenant is paying twice (KYP).
+  const renewingTenantSubByBusiness = new Map<string, string>();
+
   for (const { business, vmId } of tenants) {
     const stripeBacked = liveBusinessIds.stripeBacked.has(business.id);
     let vm: VirtualMachine;
@@ -555,7 +592,14 @@ export async function checkVpsBillingPosture(
       });
       continue;
     }
-    if (!isNotRenewing(sub)) continue;
+    if (!isNotRenewing(sub)) {
+      // The live box renews (the healthy state): remember it for the
+      // two-subscriptions check in direction 2, then move on. The
+      // never_renew branch above already continued, so a never_renew tenant
+      // never lands here and is never double-reported.
+      renewingTenantSubByBusiness.set(business.id, sub.id);
+      continue;
+    }
 
     // Report-only for Stripe-less live rows: nobody is paying, so the check
     // must never spend platform money on their behalf. The ops email
@@ -644,6 +688,7 @@ export async function checkVpsBillingPosture(
   // be the fresher of the pair. A box adopted between the two reads comes
   // back `assigned` and every pass below skips it.
   const inventory = await deps.listInventory();
+  const businessById = new Map(businesses.map((b) => [b.id, b]));
   const availableBoxes = inventory.filter((row) => row.state === "available");
   const nowMs = Date.now();
   for (const row of availableBoxes) {
@@ -709,6 +754,41 @@ export async function checkVpsBillingPosture(
       continue;
     }
 
+    // KYP, Nov 27 2026: a cutover that pooled the old box without disabling
+    // its billing auto-renew leaves the tenant paying for two boxes. The
+    // pooled row names the business in its note; when that tenant's live box
+    // is also renewing, name both subscriptions so ops disables the pooled
+    // one and never touches the live one. This fires alongside the plain
+    // pool_box_auto_renew_on finding below, which does not know the tenant.
+    const pooledForBusinessId = businessIdFromPoolNote(row.notes);
+    if (pooledForBusinessId !== null) {
+      const liveSubId = renewingTenantSubByBusiness.get(pooledForBusinessId);
+      if (liveSubId !== undefined && sub !== null && !isNotRenewing(sub)) {
+        // The owner is always present here: renewingTenantSubByBusiness only
+        // holds businesses from the same list businessById is built from.
+        const owner = businessById.get(pooledForBusinessId)!;
+        findings.push({
+          kind: "tenant_two_auto_renewing_subscriptions",
+          vmId: row.vm_id,
+          businessId: pooledForBusinessId,
+          businessName: owner.name,
+          hostingerBillingSubscriptionId: sub.id,
+          expiresAt: sub.expires_at ?? sub.next_billing_at ?? null,
+          autoHealed: false,
+          detail:
+            `tenant ${owner.name} has two auto-renewing Hostinger subscriptions: ` +
+            `live box subscription ${liveSubId} and pooled old box srv${row.vm_id} subscription ${sub.id}; ` +
+            `disable renewal on ${sub.id} in hPanel (the pooled box serves nobody), do NOT touch ${liveSubId}`
+        });
+        logger.warn("vps billing posture: tenant has two auto-renewing subscriptions", {
+          businessId: pooledForBusinessId,
+          vmId: row.vm_id,
+          liveSubscriptionId: liveSubId,
+          pooledSubscriptionId: sub.id
+        });
+      }
+    }
+
     if (!sub || isNotRenewing(sub)) continue;
     findings.push({
       kind: "pool_box_auto_renew_on",
@@ -750,7 +830,7 @@ export async function checkVpsBillingPosture(
   // it. Never auto-healed here, because the same shape appears TRANSIENTLY
   // mid-migration (new box assigned, business row repointed a step later),
   // and pooling a box mid-cutover would hand it to a signup.
-  const businessById = new Map(businesses.map((b) => [b.id, b]));
+  // (businessById is built above direction 2 and reused here.)
   for (const row of inventory) {
     if (row.state !== "assigned" || !row.assigned_business_id) continue;
     const owner = businessById.get(row.assigned_business_id) ?? null;

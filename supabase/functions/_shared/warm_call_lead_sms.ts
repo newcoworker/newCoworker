@@ -21,6 +21,7 @@ import {
   prepareSmsBody,
   isRecipientOptedOut
 } from "./ai_flows/compliance.ts";
+import { guardLeadOutboundSms } from "./sms_outbound_guard.ts";
 import {
   acceptWarmCallLeadFollowUp,
   resolveWarmCallOwnerFirst,
@@ -105,13 +106,15 @@ async function releaseSlot(
   db: Db,
   businessId: string,
   units: number,
-  bonus: boolean
+  bonus: boolean,
+  chargeId?: string | null
 ): Promise<void> {
   try {
     const { error } = await db.rpc("release_sms_outbound_slot", {
       p_business_id: businessId,
       p_refund_bonus: bonus,
-      p_text_units: units
+      p_text_units: units,
+      ...(chargeId ? { p_charge_id: chargeId } : {})
     });
     if (error) console.error("warm lead follow-up: release slot failed", error.message);
   } catch (err) {
@@ -192,7 +195,10 @@ async function composeBody(args: WarmLeadFollowUpArgs, ownerFirst: string, busin
         businessName
       })
     );
-    return acceptWarmCallLeadFollowUp(raw) ?? generic;
+    const accepted = acceptWarmCallLeadFollowUp(raw);
+    if (accepted) return accepted;
+    console.warn("warm lead follow-up: rewrite rejected, using the generic note");
+    return generic;
   } catch (err) {
     console.error("warm lead follow-up: rewrite failed", err);
     return generic;
@@ -319,7 +325,22 @@ export async function sendWarmCallLeadFollowUp(
   const personal = stripWarmCallLeadUrls(
     await composeBody(args, identity.ownerFirst, identity.businessName)
   );
-  const text = prepareSmsBody(personal, { requireStop: true });
+  const guarded = await guardLeadOutboundSms(db, {
+    businessId,
+    toE164: leadE164,
+    body: personal
+  });
+  // composeBody already swaps a cut-off rewrite for the generic note, so this
+  // refusal is a backstop for a body that check cannot see.
+  /* c8 ignore start */
+  if (!guarded.ok) {
+    console.warn("warm lead follow-up: text looks cut off and was not sent", guarded.reason);
+    await releaseClaim(db, callControlId);
+    return { status: "skipped", reason: `incomplete_sms:${guarded.reason}` };
+  }
+  /* c8 ignore stop */
+  // The footer decision already happened. prepareSmsBody must not append it again.
+  const text = prepareSmsBody(guarded.text);
 
   const nowMs = args.nowMs ?? Date.now();
   const quiet = await quietHoursForRun(db, args.runId, nowMs);
@@ -364,7 +385,7 @@ export async function sendWarmCallLeadFollowUp(
   // A link that shortening minted does not belong in this note. Drop the
   // rows and the URL. An empty list is a no-op.
   await deleteShortLinks(db, shortened.links);
-  const outboundBody = prepareSmsBody(stripWarmCallLeadUrls(shortened.text), { requireStop: true });
+  const outboundBody = prepareSmsBody(stripWarmCallLeadUrls(shortened.text));
 
   const units =
     smsTextUnits(outboundBody) * smsDestinationMultiplier(smsDestinationCountry(leadE164));
@@ -385,7 +406,12 @@ export async function sendWarmCallLeadFollowUp(
     await releaseClaim(db, callControlId);
     return { status: "failed", reason: "sms_reserve_failed" };
   }
-  const slot = reserve.data as { ok?: boolean; reason?: string; source?: string } | null;
+  const slot = reserve.data as {
+    ok?: boolean;
+    reason?: string;
+    source?: string;
+    charge_id?: string | null;
+  } | null;
   if (!slot?.ok) {
     return { status: "skipped", reason: `sms_cap:${slot?.reason ?? "monthly_sms_limit"}` };
   }
@@ -411,14 +437,14 @@ export async function sendWarmCallLeadFollowUp(
     });
   } catch (err) {
     console.error("warm lead follow-up: telnyx threw", err);
-    await releaseSlot(db, businessId, units, slot.source === "bonus");
+    await releaseSlot(db, businessId, units, slot.source === "bonus" || slot.source === "split", slot.charge_id);
     await releaseClaim(db, callControlId);
     await deleteShortLinks(db, shortened.links);
     return { status: "failed", reason: "telnyx_error" };
   }
   if (!warmFollowUpLanded(sent)) {
     console.error("warm lead follow-up: telnyx rejected", sent.status);
-    await releaseSlot(db, businessId, units, slot.source === "bonus");
+    await releaseSlot(db, businessId, units, slot.source === "bonus" || slot.source === "split", slot.charge_id);
     await releaseClaim(db, callControlId);
     await deleteShortLinks(db, shortened.links);
     return { status: "failed", reason: `telnyx_${sent.status}` };

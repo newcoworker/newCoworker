@@ -108,6 +108,9 @@ function buildDeployEnvPrefix(
     ["OWNER_CHAT_MODEL", modelOverrides?.ownerChatModel ?? process.env.OWNER_CHAT_MODEL ?? ""],
     ["SMS_CHAT_MODEL", modelOverrides?.smsChatModel ?? process.env.SMS_CHAT_MODEL ?? ""],
     ["APP_BASE_URL", process.env.APP_BASE_URL ?? process.env.NEXT_PUBLIC_APP_URL ?? ""],
+    // Same bridge-only auto-reload bearer as runOrchestrator. Not the cron
+    // secret. Blank keeps whatever deploy-client.sh already wrote on the box.
+    ["VOICE_BRIDGE_SMS_RELOAD_SECRET", process.env.VOICE_BRIDGE_SMS_RELOAD_SECRET ?? ""],
     ["VOICE_BRIDGE_SRC", process.env.VOICE_BRIDGE_SRC ?? ""],
     ["AIFLOW_RENDER_TOKEN", process.env.AIFLOW_RENDER_TOKEN ?? ""],
     // Mirror the orchestrator's residency gate: deploy-client.sh tears the

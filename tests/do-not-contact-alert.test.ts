@@ -45,4 +45,36 @@ describe("buildDoNotContactAlert", () => {
     expect(copy.ctaLabel).toBe("Abrir contacto");
     expect(copy.body).toContain("Cadencia");
   });
+
+  it("opens with the New Coworker header, never a literal redaction", () => {
+    // Nov 18 2026: the opt-out alert about Fred Wentink reached the team
+    // starting "[REDACTED] Alert:". The brand placeholder from the
+    // marketing copy leaked into the alert header; the header names the
+    // product like every sibling alert.
+    const withFlows = buildDoNotContactAlert({
+      contactName: "Fred Wentink",
+      phone: "+15637262216",
+      quote: "STOP",
+      stoppedFlowNames: ["Needs Follow Up (AI cadence)"]
+    });
+    expect(withFlows.smsBody).toMatch(/^New Coworker Alert: Fred Wentink/);
+    expect(withFlows.smsBody).not.toContain("[REDACTED]");
+    const plain = buildDoNotContactAlert({
+      contactName: "Fred Wentink",
+      phone: "+15637262216",
+      quote: "STOP",
+      stoppedFlowNames: []
+    });
+    expect(plain.smsBody).toMatch(/^New Coworker Alert: Fred Wentink/);
+    expect(plain.smsBody).not.toContain("[REDACTED]");
+    const spanish = buildDoNotContactAlert({
+      contactName: "Fred Wentink",
+      phone: "+15637262216",
+      quote: "STOP",
+      stoppedFlowNames: ["Cadencia"],
+      locale: "es"
+    });
+    expect(spanish.smsBody).toMatch(/^Alerta de New Coworker: Fred Wentink/);
+    expect(spanish.smsBody).not.toContain("[REDACTED]");
+  });
 });

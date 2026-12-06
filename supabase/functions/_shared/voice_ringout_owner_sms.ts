@@ -16,7 +16,7 @@
  * Telnyx Idempotency-Key is the backstop for a send that Telnyx accepted
  * and our HTTP client still reported as failed.
  */
-import { sendOperationalSms } from "./sms_operational_meter.ts";
+import { sendQuotaReservedSms } from "./sms_operational_meter.ts";
 import {
   composeRingoutOwnerSms,
   readRingoutOwnerContext,
@@ -207,9 +207,9 @@ export async function sendRingoutOwnerSms(
     noAnswerSummaryNote: read.noAnswerSummaryNote
   });
 
-  let send: { ok: boolean; body: string };
+  let send: { ok: boolean; body: string; capped: boolean };
   try {
-    send = await sendOperationalSms(supabase, args.businessId, {
+    send = await sendQuotaReservedSms(supabase, args.businessId, {
       apiKey: deps.apiKey,
       messagingProfileId: profile,
       fromE164,
@@ -217,11 +217,18 @@ export async function sendRingoutOwnerSms(
       text,
       idempotencyKey: `ringout-owner:${args.callControlId}`,
       fetchImpl: deps.fetchImpl
-    });
+    }, { surface: "ringout_owner_sms" });
   } catch (err) {
     console.error("ring-out owner SMS: send threw", err);
     await releaseClaim(supabase, args.callControlId);
     return { sent: false, reason: "send_failed" };
+  }
+  if (send.capped) {
+    // The monthly cap refused the ring-out notice: release the claim so a
+    // later window can retry, and report the cap (the once-per-window cap
+    // alert already went out from the helper).
+    await releaseClaim(supabase, args.callControlId);
+    return { sent: false, reason: "monthly_sms_limit" };
   }
   if (!send.ok) {
     console.error("ring-out owner SMS: send failed", send.body.slice(0, 200));
@@ -235,6 +242,47 @@ export async function sendRingoutOwnerSms(
     fromE164,
     body: text,
     telnyxMessageId: telnyxMessageId(send.body)
+  });
+
+  // The assigned-agent copy: a ring-out never opens the media stream, so
+  // the bridge's copy never runs either. Same text, its own idempotency
+  // key, its own history row. The copy is best-effort: a copy failure
+  // keeps the owner claim held, so a redelivery is a duplicate and never
+  // re-texts the owner, writes a second owner history row, or reserves
+  // quota again. A copy that needs a retry wants its own claim; that
+  // retry is not built here.
+  if (!read.copyE164) return { sent: true, reason: "sent" };
+  let copySend: { ok: boolean; body: string; capped: boolean };
+  try {
+    copySend = await sendQuotaReservedSms(
+      supabase,
+      args.businessId,
+      {
+        apiKey: deps.apiKey,
+        messagingProfileId: profile,
+        fromE164,
+        toE164: read.copyE164,
+        text,
+        idempotencyKey: `ringout-copy:${args.callControlId}`,
+        fetchImpl: deps.fetchImpl
+      },
+      { surface: "ringout_owner_sms" }
+    );
+  } catch (err) {
+    console.error("ring-out owner SMS: copy send threw", err);
+    return { sent: true, reason: "sent_copy_failed" };
+  }
+  if (copySend.capped || !copySend.ok) {
+    console.error("ring-out owner SMS: copy send failed", copySend.body.slice(0, 200));
+    return { sent: true, reason: "sent_copy_failed" };
+  }
+
+  await recordRingoutOwnerSms(supabase, {
+    businessId: args.businessId,
+    toE164: read.copyE164,
+    fromE164,
+    body: text,
+    telnyxMessageId: telnyxMessageId(copySend.body)
   });
   return { sent: true, reason: "sent" };
 }

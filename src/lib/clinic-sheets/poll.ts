@@ -1,8 +1,8 @@
 import { processWebhookFlowEvent } from "@/lib/ai-flows/webhook-events";
 import {
-  CLINIC_SHEET_TARGETS,
   CLINIC_SHEETS_BUSINESS_ID,
   CLINIC_SHEETS_SOURCE,
+  loadClinicSheetTargets,
   type ClinicSheetTarget
 } from "@/lib/clinic-sheets/config";
 import {
@@ -66,13 +66,12 @@ type ClaimResult = ClaimedPoll | SkippedPoll | FailedClaim;
  */
 export async function pollClinicSheets(deps: PollDeps = {}): Promise<ClinicSheetPollResult> {
   const log = deps.log ?? recordSystemLog;
-  const targets = deps.targets ?? CLINIC_SHEET_TARGETS;
   const key = clinicSheetsKeyFromEnv(
     deps.keyJson === undefined ? process.env.CLINIC_SHEETS_SA_KEY_JSON : deps.keyJson
   );
   const result: ClinicSheetPollResult = {
     configured: Boolean(key),
-    sheets: targets.length,
+    sheets: 0,
     baselined: 0,
     enqueued: 0,
     failed: 0,
@@ -91,6 +90,28 @@ export async function pollClinicSheets(deps: PollDeps = {}): Promise<ClinicSheet
 
   const db = deps.db ?? (await createSupabaseServiceClient());
   const enqueue = deps.enqueue ?? processWebhookFlowEvent;
+  // Targets come from the clinic_sheet_targets table, each carrying its
+  // location id and timezone. Injected targets are the test seam only.
+  let targets: readonly ClinicSheetTarget[];
+  if (deps.targets) {
+    targets = deps.targets;
+  } else {
+    const loaded = await loadClinicSheetTargets(db);
+    if (!loaded.ok) {
+      result.failed = 1;
+      await log({
+        businessId: CLINIC_SHEETS_BUSINESS_ID,
+        source: "clinic_sheet",
+        level: "error",
+        event: "clinic_sheet_targets_failed",
+        message: "Clinic sheet poll could not read its targets",
+        payload: { detail: loaded.error }
+      });
+      return result;
+    }
+    targets = loaded.targets;
+  }
+  result.sheets = targets.length;
   const claim = await claimClinicSheetPoll(db);
   if (!claim.ok) {
     if ("error" in claim) {
@@ -308,6 +329,8 @@ export async function pollClinicSheets(deps: PollDeps = {}): Promise<ClinicSheet
                 lead_phone: patient.phoneE164,
                 lead_email: patient.email,
                 clinic_name: target.clinicName,
+                clinic_location_id: target.locationId,
+                clinic_timezone: target.timezone,
                 first_name: patient.firstName,
                 last_name: patient.lastName,
                 sheet_spreadsheet_id: target.spreadsheetId,

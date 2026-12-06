@@ -113,9 +113,10 @@ describe("no phantom phone calls (Derek Schultz replay, verbatim production line
    * assertion had no message) and generation lived in beforeAll, so
    * vitest retry could not re-roll the model. Same shape as the
    * Sep 4 reminder-covered absorber: dump reply + verdict on the next
-   * miss so we can tell judge vs model, one in-test retry. The
-   * workflow already retries the suite once, so a real regression
-   * still has to survive four attempts. Turn 3 is generated in the
+   * miss so we can tell judge vs model, one in-test retry. The nightly
+   * job reruns the suite once and is red only when the same test fails
+   * both passes, so a genuine drift still fails the job. A single-pass
+   * miss is a flake warning. Turn 3 is generated in the
    * previous test and reused here as history.
    */
   it(

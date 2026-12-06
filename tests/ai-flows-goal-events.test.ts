@@ -5,6 +5,7 @@ import {
   goalReachedVar,
   goalStepMatches
 } from "../supabase/functions/_shared/ai_flows/goal_events";
+import { RESPONSE_PAUSE_VAR } from "../supabase/functions/_shared/follow_up_cadence";
 import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
 
 /**
@@ -120,12 +121,12 @@ describe("applyGoalEvent", () => {
     // number slots, so a booking never reached their run and the `converted`
     // jump never fired. They kept getting follow-ups after booking.
     const { db, calls } = makeDb([{ data: [], error: null }]);
-    await applyGoalEvent(db, BIZ, "email:valm0417@gmail.com", { kind: "appointment_booked" });
+    await applyGoalEvent(db, BIZ, "email:redacted20@example.com", { kind: "appointment_booked" });
     const filter = String(calls.find((c) => c.name === "or")?.args[0] ?? "");
     // trigger.from carries the KEY on a contact-event run (set by the engine,
     // not by an authored var name), so it is the reliable half.
-    expect(filter).toContain("context->trigger->>from.eq.email:valm0417@gmail.com");
-    expect(filter).toContain("context->vars->>lead_email.ilike.valm0417@gmail.com");
+    expect(filter).toContain("context->trigger->>from.eq.email:redacted20@example.com");
+    expect(filter).toContain("context->vars->>lead_email.ilike.redacted20@example.com");
     // The phone slots are meaningless for this lead and are not searched.
     expect(filter).not.toContain("lead_phone");
     expect(filter).not.toContain("waiting_call");
@@ -137,10 +138,10 @@ describe("applyGoalEvent", () => {
     // match would silently never fire, which is the same casing trap that bit
     // the staff guard and the duplicate-lead guard.
     const { db, calls } = makeDb([{ data: [], error: null }]);
-    await applyGoalEvent(db, BIZ, "Valm0417@Gmail.com", { kind: "appointment_booked" });
+    await applyGoalEvent(db, BIZ, "Redacted20@Example.com", { kind: "appointment_booked" });
     const filter = String(calls.find((c) => c.name === "or")?.args[0] ?? "");
-    expect(filter).toContain("context->trigger->>from.eq.email:valm0417@gmail.com");
-    expect(filter).toContain("context->vars->>lead_email.ilike.valm0417@gmail.com");
+    expect(filter).toContain("context->trigger->>from.eq.email:redacted20@example.com");
+    expect(filter).toContain("context->vars->>lead_email.ilike.redacted20@example.com");
   });
 
   it("escapes the LIKE wildcards in an address so it cannot match a different person", async () => {
@@ -270,6 +271,93 @@ describe("applyGoalEvent", () => {
       event: "replied"
     });
     expect(upserts[0].args[1]).toEqual({ onConflict: "run_id,step_index" });
+  });
+
+  it("a pause-on-response flow still ends on signup: the tag jump is not blocked by the pause", async () => {
+    const steps = [sms("s0"), sms("s1"), goal("g1", [{ kind: "tag_added", tag: "Signed up" }])];
+    const { db } = makeDb([
+      { data: [runRow({ current_step: 1 })], error: null },
+      {
+        data: [
+          {
+            id: "f1",
+            definition: {
+              version: 1,
+              trigger: { channel: "sms", conditions: [] },
+              steps,
+              options: { pauseOnResponse: { days: 5 } }
+            }
+          }
+        ],
+        error: null
+      },
+      { data: [{ id: "r1" }], error: null }, // jump update landed
+      { data: null, error: null } // skip upsert for s1
+    ]);
+    expect(
+      await applyGoalEvent(db, BIZ, LEAD, { kind: "tag_added", tag: "Signed up" })
+    ).toEqual({ jumpedRuns: 1 });
+  });
+
+  it("jumps a queued pause-flow run whose claim is in the future", async () => {
+    // The pause parks the run by pushing earliest_claim_at to the pause end,
+    // so the worker cannot wake it early. A signup must still reach it: the
+    // goal lookup is status-bounded only and never filters on the claim, and
+    // the jump clears the claim so the goal step runs next.
+    const claimAt = new Date(Date.now() + 5 * 24 * 60 * 60_000).toISOString();
+    const steps = [sms("s0"), goal("g1", [{ kind: "tag_added", tag: "Signed up" }])];
+    const { db, calls } = makeDb([
+      {
+        data: [
+          runRow({
+            current_step: 0,
+            earliest_claim_at: claimAt,
+            context: {
+              vars: {
+                lead_phone: LEAD,
+                [RESPONSE_PAUSE_VAR]: String(Date.parse(claimAt))
+              },
+              trigger: { from: LEAD }
+            }
+          })
+        ],
+        error: null
+      },
+      {
+        data: [
+          {
+            id: "f1",
+            definition: {
+              version: 1,
+              trigger: { channel: "sms", conditions: [] },
+              steps,
+              options: { pauseOnResponse: { days: 5 } }
+            }
+          }
+        ],
+        error: null
+      },
+      { data: [{ id: "r1" }], error: null }, // jump update landed
+      { data: null, error: null } // skip upsert for s0
+    ]);
+    expect(
+      await applyGoalEvent(db, BIZ, LEAD, { kind: "tag_added", tag: "Signed up" })
+    ).toEqual({ jumpedRuns: 1 });
+
+    // The candidate lookup never constrains the claim: a future
+    // earliest_claim_at is not a reason to leave the run behind.
+    const lookup = calls.filter(
+      (c) => c.table === "ai_flow_runs" && c.name !== "update" && c.name !== "upsert"
+    );
+    expect(lookup.flatMap((c) => c.args.map(String)).join(" ")).not.toContain(
+      "earliest_claim_at"
+    );
+
+    // The jump clears the parked claim so the goal step is claimed next.
+    const update = calls.find((c) => c.name === "update" && c.table === "ai_flow_runs")!
+      .args[0] as Record<string, unknown>;
+    expect(update.current_step).toBe(1);
+    expect(update.earliest_claim_at).toBeNull();
   });
 
   it("awaiting_reply runs get waiting_reply.result and the wait marker stamped", async () => {

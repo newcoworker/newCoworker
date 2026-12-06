@@ -13,6 +13,7 @@ import {
   isAdvisorFleetCandidate,
   nextSizeUp,
   signalCategory,
+  smsBreakdownFromBillingWindow,
   smsTextUnitsFromBillingWindow,
   weeklyPeriodKey,
   type AdvisorHostMetrics,
@@ -507,6 +508,71 @@ describe("evaluateEscalationSignals", () => {
       evaluateInput({ billingPeriodSmsUnits: 80, smsBonusUnits: 500 })
     );
     expect(advice).toBeNull();
+  });
+
+  it("counts pack units already used this window, and names each pack", () => {
+    // 80 of a 100 cap looks full if the 40 units a pack already paid are
+    // left out of the ceiling. With them included, 80 of 140 does not fire.
+    const quiet = evaluateEscalationSignals(
+      evaluateInput({
+        billingPeriodSmsUnits: 80,
+        smsPlanCap: 100,
+        smsPackUsed: 40,
+        smsPacks: [{ purchased: 50, remaining: 10, expiresAt: "2026-12-08T00:00:00.000Z" }]
+      })
+    );
+    expect(quiet).toBeNull();
+
+    const advice = evaluateEscalationSignals(
+      evaluateInput({
+        billingPeriodSmsUnits: 130,
+        smsPlanCap: 100,
+        smsPackUsed: 20,
+        smsOverage: 10,
+        smsPacks: [
+          { purchased: 50, remaining: 10, expiresAt: "2026-12-08T00:00:00.000Z" },
+          { purchased: 5, remaining: 0, expiresAt: null }
+        ]
+      })
+    );
+    expect(advice!.usageSignals[0]).toMatchObject({
+      kind: "sms_volume",
+      packUsedUnits: 20,
+      overageUnits: 10
+    });
+    const { text } = buildEscalationAdviceEmail([advice!], "https://example.com");
+    expect(text).toContain("10 over the allowance");
+    expect(text).toContain("10 of 50 left, 2026-12-08");
+    expect(text).toContain("0 of 5 left, does not expire");
+  });
+
+  it("reads the shared window payload, including a pack that does not expire", () => {
+    expect(
+      smsBreakdownFromBillingWindow({
+        sms_text_units: "6353",
+        plan_used: 5000,
+        plan_cap: "5000",
+        pack_used: 1332,
+        overage_units: 21,
+        packs: [
+          { purchased: 2500, remaining: 1168, expires_at: "2026-12-08T00:00:00.000Z" },
+          { purchased: 1, remaining: 1, expires_at: "" },
+          null,
+          "nope"
+        ]
+      })
+    ).toEqual({
+      sent: 6353,
+      planUsed: 5000,
+      planCap: 5000,
+      packUsed: 1332,
+      overage: 21,
+      packs: [
+        { purchased: 2500, remaining: 1168, expiresAt: "2026-12-08T00:00:00.000Z" },
+        { purchased: 1, remaining: 1, expiresAt: null }
+      ]
+    });
+    expect(smsBreakdownFromBillingWindow({ sms_text_units: 0, packs: "nope", plan_cap: 0 }).planCap).toBeNull();
   });
 
   it("suppresses sms_volume for an armed SMS auto-reload", () => {

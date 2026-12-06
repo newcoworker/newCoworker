@@ -6,11 +6,25 @@
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { HostingerClient, DEFAULT_HOSTINGER_BASE_URL } from "@/lib/hostinger/client";
+import {
+  REDEPLOY_DRAIN_TIMEOUT_SECS_DEFAULT,
+  REDEPLOY_DRAIN_TIMEOUT_SECS_MAX
+} from "./redeploy-live-calls";
 
 export type TenantVpsRedeployArgs = {
   ref: string;
   businessId: string | null;
   json: boolean;
+  /**
+   * Skip the live-call drain and redeploy even while calls are in progress.
+   * The redeploy hangs up on anyone mid-call. Off by default.
+   */
+  force: boolean;
+  /**
+   * Bounded wait per box for live calls to end, in seconds. Default 600
+   * (10 minutes). Zero checks once and never waits.
+   */
+  drainTimeoutSecs: number;
 };
 
 export type TenantVpsTarget = {
@@ -34,6 +48,10 @@ export type TenantVpsRedeployResult = TenantVpsTarget & {
   exitCode?: number;
   detail?: string;
   stdoutTail?: string;
+  /** Ms spent waiting for live calls to drain before this box's deploy. */
+  drainWaitedMs?: number;
+  /** Live calls seen on the first drain check, before any waiting. */
+  liveCallsAtStart?: number;
 };
 
 /**
@@ -49,13 +67,29 @@ export function assertSafeGitRef(ref: string): void {
 }
 
 export function parseTenantVpsRedeployArgs(argv: string[], usageLine: string): TenantVpsRedeployArgs {
-  const out: TenantVpsRedeployArgs = { ref: "main", businessId: null, json: false };
+  const out: TenantVpsRedeployArgs = {
+    ref: "main",
+    businessId: null,
+    json: false,
+    force: false,
+    drainTimeoutSecs: REDEPLOY_DRAIN_TIMEOUT_SECS_DEFAULT
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--ref") out.ref = argv[++i] ?? "main";
     else if (a === "--business") out.businessId = argv[++i] ?? null;
     else if (a === "--json") out.json = true;
-    else if (a === "--help" || a === "-h") {
+    else if (a === "--force") out.force = true;
+    else if (a === "--drain-timeout-secs") {
+      const raw = argv[++i];
+      const parsed = raw === undefined ? Number.NaN : Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > REDEPLOY_DRAIN_TIMEOUT_SECS_MAX) {
+        throw new Error(
+          `--drain-timeout-secs must be a whole number of seconds from 0 to ${REDEPLOY_DRAIN_TIMEOUT_SECS_MAX}, got ${JSON.stringify(raw)}`
+        );
+      }
+      out.drainTimeoutSecs = parsed;
+    } else if (a === "--help" || a === "-h") {
       process.stdout.write(usageLine);
       process.exit(0);
     }

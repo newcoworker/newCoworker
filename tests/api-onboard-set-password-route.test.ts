@@ -297,7 +297,7 @@ describe("api/onboard/set-password route", () => {
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(client);
     vi.mocked(getBusiness).mockResolvedValue({
       id: VALID_BUSINESS_ID,
-      phone: "+16026951142",
+      phone: "+16025550122",
       timezone: "America/Phoenix"
     } as never);
 
@@ -403,7 +403,7 @@ describe("api/onboard/set-password route", () => {
   });
 
   it("returns 400 VALIDATION_ERROR when Auth rejects a known-weak password (BA Fitness 422)", async () => {
-    // Production log, 2026-09-18, BA Fitness LLC / info@bafitness.net:
+    // Production log, 2026-09-18, BA Fitness LLC / redacted10@example.com:
     // POST /auth/v1/admin/users → 422
     // "Password is known to be weak and easy to guess, please choose a different one."
     // The JS SDK wraps that as AuthWeakPasswordError with code "weak_password".

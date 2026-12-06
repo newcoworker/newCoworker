@@ -291,16 +291,16 @@ describe("decideGuestAttendance", () => {
   it("does not treat a real .ai or role-word address as a recorder", () => {
     expect(
       decideGuestAttendance(
-        [host, person({ name: "Jane", email: "jane@acme.ai", durationSeconds: 600 })],
+        [host, person({ name: "Jane", email: "redacted12@example.com", durationSeconds: 600 })],
         "host-1",
-        { email: "jane@acme.ai", name: "Jane" }
+        { email: "redacted12@example.com", name: "Jane" }
       )
     ).toBe("attended");
     expect(
       decideGuestAttendance(
-        [host, person({ name: "Pat", email: "assistant@firm.com", durationSeconds: 600 })],
+        [host, person({ name: "Pat", email: "redacted02@example.com", durationSeconds: 600 })],
         "host-1",
-        { email: "assistant@firm.com", name: "Pat" }
+        { email: "redacted02@example.com", name: "Pat" }
       )
     ).toBe("attended");
     expect(

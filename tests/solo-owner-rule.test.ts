@@ -33,7 +33,7 @@ import { pickImplicitContactOwner } from "@/lib/contacts/owner-attribution";
 import { businessOwnerNumbers } from "@/lib/db/contact-names";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
-const OWNER_PHONE = "+16026951142";
+const OWNER_PHONE = "+16025550122";
 const OTHER_PHONE = "+15555550102";
 
 const owner = (over: Partial<SoloRosterRow> = {}): SoloRosterRow => ({
@@ -70,7 +70,7 @@ function makeDb(perTable: Record<string, Result>) {
 
 const ownerNumberTables = (over: Record<string, Result> = {}): Record<string, Result> => ({
   business_telnyx_settings: { data: { forward_to_e164: OWNER_PHONE }, error: null },
-  notification_preferences: { data: { phone_number: "+16028053377" }, error: null },
+  notification_preferences: { data: { phone_number: "+16025550123" }, error: null },
   businesses: { data: { phone: "(480) 703-9575" }, error: null },
   ...over
 });
@@ -208,19 +208,19 @@ describe("soloOwnerNumbers is lockstep with businessOwnerNumbers", () => {
 
   it("returns the three sources in order: forward cell, alert phone, business phone", async () => {
     const { deno, node } = await bothSides(ownerNumberTables());
-    expect(deno).toEqual([OWNER_PHONE, "+16028053377", "+14807039575"]);
+    expect(deno).toEqual([OWNER_PHONE, "+16025550123", "+14807039575"]);
     expect(node).toEqual(deno);
   });
 
   it("coerces free-text and bare-digit forms the same way on both sides", async () => {
     const { deno, node } = await bothSides(
       ownerNumberTables({
-        business_telnyx_settings: { data: { forward_to_e164: "6026951142" }, error: null },
-        notification_preferences: { data: { phone_number: "1 (602) 805-3377" }, error: null },
+        business_telnyx_settings: { data: { forward_to_e164: "6025550122" }, error: null },
+        notification_preferences: { data: { phone_number: "1 (602) 555-0123" }, error: null },
         businesses: { data: { phone: "+525512345678" }, error: null }
       })
     );
-    expect(deno).toEqual(["+16026951142", "+16028053377", "+525512345678"]);
+    expect(deno).toEqual(["+16025550122", "+16025550123", "+525512345678"]);
     expect(node).toEqual(deno);
   });
 
@@ -241,7 +241,7 @@ describe("soloOwnerNumbers is lockstep with businessOwnerNumbers", () => {
         business_telnyx_settings: { data: null, error: { message: "boom" } }
       })
     );
-    expect(deno).toEqual(["+16028053377", "+14807039575"]);
+    expect(deno).toEqual(["+16025550123", "+14807039575"]);
     expect(node).toEqual(deno);
   });
 

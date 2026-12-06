@@ -423,3 +423,48 @@ export function multiOfferHeadsUpLine(totalPending: number, leadShortName: strin
   }
   return `${count} Reply "1, ${leadShortName.trim()}" for this one.`;
 }
+
+/**
+ * Who a claim finalizes as, from the routing stamps alone. Used by the
+ * worker's route_to_team claim block, which only runs when last_event is
+ * "claim".
+ *
+ * Priority is the claim record first, the park fields last:
+ * - `reply_from` first: an SMS claim stamps it, and it agrees with
+ *   `claimed_by` whenever both are set (the webhook never stamps
+ *   `claimed_by`, and the late-claim matcher never re-opens a run
+ *   another teammate holds, so the two can never disagree here).
+ * - `claimed_by` second: the authoritative holder of the lead (this
+ *   contract). A dashboard claim stamps it, and only it; a dashboard
+ *   claim on a still-live single offer leaves the original offeree
+ *   parked in `offered` / `offered_name`, so consulting those first
+ *   would finalize the claim as the offeree instead of the teammate
+ *   who claimed.
+ * - `offered` last: the park field, only correct when the claimer IS
+ *   the offeree (an SMS single-offer claim, where `reply_from` already
+ *   named them).
+ *
+ * Names follow the same rule, keyed by the resolved claimer: the
+ * dashboard-stamped `claimed_name` first, then the broadcast fan-out
+ * map for that phone, then `offered_name` last, because it is the only
+ * source that can name the wrong person (the parked offeree).
+ */
+export function resolveClaimAttribution(routing: OfferRouting): {
+  claimedBy: string;
+  claimedName: string;
+} {
+  const claimedBy =
+    typeof routing.reply_from === "string" && routing.reply_from
+      ? routing.reply_from
+      : typeof routing.claimed_by === "string" && routing.claimed_by
+        ? routing.claimed_by
+        : typeof routing.offered === "string"
+          ? routing.offered
+          : "";
+  const claimedName =
+    (typeof routing.claimed_name === "string" && routing.claimed_name) ||
+    routing.offered_names?.[claimedBy] ||
+    (typeof routing.offered_name === "string" && routing.offered_name) ||
+    "";
+  return { claimedBy, claimedName };
+}

@@ -180,7 +180,9 @@ export async function resolveContactNumbers(
  *
  * @param excludeInboundJobId the job being processed right now, when called
  *   from the SMS worker, its inbound line is already the current user
- *   message and must not appear twice.
+ *   message and must not appear twice. Siblings already joined into that
+ *   job (`last_error = coalesced_into:<id>`) are the same turn and are
+ *   excluded with it.
  */
 export async function loadContactTimeline(
   supabase: AnyClient,
@@ -216,7 +218,11 @@ export async function loadContactTimeline(
       .order("created_at", { ascending: false })
       .limit(TIMELINE_MAX_EVENTS);
     if (opts.excludeInboundJobId) {
-      inboundQuery = inboundQuery.neq("id", opts.excludeInboundJobId);
+      inboundQuery = inboundQuery
+        .neq("id", opts.excludeInboundJobId)
+        .or(
+          `last_error.is.null,last_error.not.eq.coalesced_into:${opts.excludeInboundJobId}`
+        );
     }
     const inbound = await inboundQuery;
     if (inbound.error) {

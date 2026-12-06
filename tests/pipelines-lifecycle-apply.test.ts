@@ -227,6 +227,39 @@ describe("applyLifecycleStage: a teammate is never a lead", () => {
   });
 });
 
+describe("applyLifecycleStage: do-not-contact stays stripped", () => {
+  it("refuses to re-add Engaged to a contact who asked to stop", async () => {
+    const { db, calls } = makeDb([
+      ON,
+      STAGES,
+      contact({ do_not_contact: true, tags: ["Clever", "New Lead"] }),
+      ...NOT_ROSTER
+    ]);
+    expect(await applyLifecycleStage(db, BIZ, LEAD, "replied", opts)).toBe("do_not_contact");
+    expect(calls.filter((c) => c.name === "update")).toHaveLength(0);
+    expect(applyGoalEvent).not.toHaveBeenCalled();
+    expect(enqueueContactEventRuns).not.toHaveBeenCalled();
+  });
+
+  it("still advances a contact whose flag is off", async () => {
+    const { db, calls } = makeDb([
+      ON,
+      STAGES,
+      contact({ do_not_contact: false }),
+      ...NOT_ROSTER,
+      { data: null }
+    ]);
+    expect(await applyLifecycleStage(db, BIZ, LEAD, "replied", opts)).toBe("written");
+    const update = calls.find((c) => c.table === "contacts" && c.name === "update");
+    expect(update?.args[0]).toMatchObject({ tags: ["Clever", "Engaged"] });
+  });
+
+  it("treats a missing flag column as not flagged", async () => {
+    const { db } = makeDb([ON, STAGES, contact(), ...NOT_ROSTER, { data: null }]);
+    expect(await applyLifecycleStage(db, BIZ, LEAD, "replied", opts)).toBe("written");
+  });
+});
+
 describe("applyLifecycleStage: the write and its hooks", () => {
   it("advances the contact and fires both hook families", async () => {
     // The Donna Robinson case: Dave claimed her, so she becomes Contacted.

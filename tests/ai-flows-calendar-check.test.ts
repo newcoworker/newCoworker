@@ -205,6 +205,27 @@ describe("applyCalendarCheckResult", () => {
     expect(blanks.lead_phone).toBe("+15555550123");
     expect(blanks.lead_name).toBe("Ada");
   });
+
+  it("treats the extractors' no-value spellings as blank, not as a phone", () => {
+    // #2262 r5 item 1: blank() used to drop only "none", so a lead_phone
+    // of "n/a" blocked a real phone from the calendar check.
+    const vars: Record<string, unknown> = {
+      lead_email: "n/a",
+      lead_phone: "unknown",
+      lead_name: "null"
+    };
+    applyCalendarCheckResult(vars, {
+      saveAs: "already_scheduled",
+      scheduled: false,
+      email: "ada@example.com",
+      phone: "+15555550123",
+      name: "Ada",
+      nowIso: "2026-10-17T12:00:00.000Z"
+    });
+    expect(vars.lead_email).toBe("ada@example.com");
+    expect(vars.lead_phone).toBe("+15555550123");
+    expect(vars.lead_name).toBe("Ada");
+  });
 });
 
 describe("planStep check_calendar", () => {

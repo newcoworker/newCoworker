@@ -202,6 +202,8 @@ export type SendTelnyxSmsResult = {
    * us re-send plain). Persist this on message logs so threads can badge it.
    */
   channel: "sms" | "rcs";
+  /** Set when this send reserved a usage_meter_charges row. */
+  chargeId?: string;
 };
 
 type ReserveSlotResult = {
@@ -210,6 +212,8 @@ type ReserveSlotResult = {
   source?: string;
   /** Quota window the RPC decided in; keys the once-per-window cap alert. */
   window_start?: string | null;
+  /** usage_meter_charges id. Release refunds this row, not a guessed pack. */
+  charge_id?: string | null;
 };
 
 const DEFAULT_THROTTLE_MAX_PER_SECOND = 10;
@@ -253,6 +257,7 @@ export async function sendTelnyxSms(
   let meterClient: Awaited<ReturnType<typeof createSupabaseServiceClient>> | undefined;
   let reservedSlot = false;
   let reservedFromBonus = false;
+  let reservedChargeId: string | null = null;
   // Set the moment Telnyx ACCEPTS a request (2xx). From then on a charge
   // may exist, so the units are never refunded (refund policy: only
   // provable non-charges are released).
@@ -322,10 +327,11 @@ export async function sendTelnyxSms(
     if (error) {
       console.warn("sendTelnyxSms: operational meter failed (send continues)", error.message);
     } else {
-      const counted = res as { counted?: boolean; source?: string } | null;
+      const counted = res as { counted?: boolean; source?: string; charge_id?: unknown } | null;
       if (counted?.counted === true) {
         reservedSlot = true;
-        reservedFromBonus = counted.source === "bonus";
+        reservedFromBonus = counted.source === "bonus" || counted.source === "split";
+        reservedChargeId = typeof counted.charge_id === "string" ? counted.charge_id : null;
       }
     }
   } else if (businessId) {
@@ -398,7 +404,8 @@ export async function sendTelnyxSms(
       throw new Error(reserveSlotFailureMessage(gate));
     }
     reservedSlot = true;
-    reservedFromBonus = gate.source === "bonus";
+    reservedFromBonus = gate.source === "bonus" || gate.source === "split";
+    reservedChargeId = typeof gate.charge_id === "string" ? gate.charge_id : null;
   }
 
   const releaseIfNeeded = async (): Promise<void> => {
@@ -416,7 +423,8 @@ export async function sendTelnyxSms(
       // Bonus-sourced reserves consumed purchased texts; refund them to the grant.
       p_refund_bonus: reservedFromBonus,
       // Refund exactly what the reserve charged (same computed units).
-      p_text_units: textUnits
+      p_text_units: textUnits,
+      ...(reservedChargeId ? { p_charge_id: reservedChargeId } : {})
     });
     if (relErr) {
       // Leave reservedSlot=true so any retry on this path (or an upstream wrapper calling
@@ -471,7 +479,7 @@ export async function sendTelnyxSms(
         const json = (await rcsRes.json()) as TelnyxMessageResponse;
         const id = json.data?.id;
         if (id) {
-          return { id, channel: "rcs" };
+          return reservedChargeId ? { id, channel: "rcs", chargeId: reservedChargeId } : { id, channel: "rcs" };
         }
         // 2xx without a message id: Telnyx did not durably create the message
         // (nothing to track or reconcile). Treat it like a rejection and
@@ -529,7 +537,7 @@ export async function sendTelnyxSms(
       throw new Error("Telnyx SMS: missing message id in response");
     }
 
-    return { id, channel: "sms" };
+    return reservedChargeId ? { id, channel: "sms", chargeId: reservedChargeId } : { id, channel: "sms" };
   } catch (err) {
     await releaseIfNeeded();
     throw err;

@@ -30,6 +30,12 @@
  *   3. A hard bound of three forward moves per contact per pipeline.
  *   4. The stage-must-exist gate: the tenant created that column.
  *   5. `businesses.auto_lifecycle_stages`, read fail-safe OFF.
+ *   6. Do-not-contact outranks stage advancement: a contact who asked to
+ *      stop is never re-tagged "Engaged" (or "Needs Follow Up" by the
+ *      board) by a later reply, meeting, or booking event. applyDoNotContact
+ *      strips those tags, and this guard is what keeps them stripped: the
+ *      inbound SMS webhook calls applyLifecycleStage("replied") for every
+ *      lead text, including the very text that asked to stop.
  *
  * Best-effort throughout and never throws: a stage tag must never break the
  * lead-filing, claim, reply or booking path that discovered it.
@@ -68,7 +74,9 @@ export type LifecycleStageOutcome =
   /** auto_lifecycle_stages is off, or could not be read. */
   | "disabled"
   /** The 25-tag cap blocked the move. */
-  | "dropped_at_cap";
+  | "dropped_at_cap"
+  /** The contact asked not to be contacted; stage tags stay stripped. */
+  | "do_not_contact";
 
 export type ApplyLifecycleStageOptions = {
   /** Loop guard: the flow whose own step caused this, when a flow did. */
@@ -159,6 +167,7 @@ type ContactRow = {
   alias_e164s: string[] | null;
   tags: string[] | null;
   type: string | null;
+  do_not_contact: boolean | null;
 };
 
 /**
@@ -220,7 +229,7 @@ async function loadContact(
   try {
     const base = supabase
       .from("contacts")
-      .select("id, customer_e164, alias_e164s, tags, type")
+      .select("id, customer_e164, alias_e164s, tags, type, do_not_contact")
       .eq("business_id", businessId);
     const filter = contactAliasOrFilter(contactKey);
     const { data, error } = await (filter
@@ -278,6 +287,13 @@ export async function applyLifecycleStage(
     )
   ];
   if (await isStaffContact(supabase, businessId, contact, contactKeys)) return "staff";
+
+  // Do-not-contact outranks stage advancement. Without this, the inbound
+  // webhook's own "replied" call re-adds "Engaged" to a contact whose stop
+  // text applyDoNotContact just stripped, and a later booking or meeting
+  // event would do the same. A null/missing column reads as not flagged,
+  // matching the pre-migration rows the flag check treats the same way.
+  if (contact.do_not_contact === true) return "do_not_contact";
 
   const currentTags = (Array.isArray(contact.tags) ? contact.tags : []).filter(
     (t): t is string => typeof t === "string" && t.trim().length > 0

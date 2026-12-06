@@ -11,6 +11,9 @@
   /* Navy (deep-ink) stands in for teal on the light theme. Dark mode restores #2ec4b6. */
   --signal-teal: #0d2235;
   --parchment: #2a4154;
+  /* The theme's own parchment, never overridden by brand colors: dark
+     surfaces inside a branded panel reset --parchment to this value. */
+  --parchment-theme: #2a4154;
   --spark-orange: #ff6b35;
   --soft-stone: #e8e3d8;
   color-scheme: light;
@@ -21,6 +24,9 @@
   --signal-teal: #2ec4b6;
   --deep-ink: #0d2235;
   --parchment: #f5f0e8;
+  /* The theme's own parchment, never overridden by brand colors: dark
+     surfaces inside a branded panel reset --parchment to this value. */
+  --parchment-theme: #f5f0e8;
   color-scheme: dark;
 }
 

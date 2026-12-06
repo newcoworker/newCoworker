@@ -105,6 +105,20 @@ describe("buildBadPhoneSteps", () => {
     expect(JSON.stringify(def)).toBe(after);
   });
 
+  it("keeps real newlines in every lead email body (no carriage-return escapes)", () => {
+    // The redaction once ate the n of \n in the HomeLight signature, leaving
+    // a \r escape, so the seeded flow's signature was a carriage return plus
+    // a garbled address. Every body here is evaluated, so a stray \r is a
+    // real broken signature, not a source artifact.
+    for (const cfg of FLOW_CONFIGS) {
+      for (const email of cfg.leadEmails) {
+        expect(email.body, `${cfg.flowName} ${email.id}`).not.toContain("\r");
+      }
+    }
+    const homeLight = FLOW_CONFIGS.find((c) => c.flowName === "HomeLight Referral")!;
+    expect(homeLight.leadEmails[0]!.body).toContain("\nredacted15@example.com\n");
+  });
+
   it("upgrades stale bp_ steps in place (replaced, never duplicated)", () => {
     const cfg = FLOW_CONFIGS[0];
     const def = fixtureFor(cfg);
@@ -191,7 +205,7 @@ describe("buildBadPhoneSteps", () => {
       // a later mailbox-read failure can never block it) → sleep → bounce
       // check → additive EMAIL BOUNCED alert.
       const [sent, wait, check, bounced] = armSteps.slice(leadEmails.length);
-      expect(sent).toMatchObject({ type: "send_email", to: "amy@amylaidlaw.com" });
+      expect(sent).toMatchObject({ type: "send_email", to: "redacted01@example.com" });
       expect(sent.when).toBeUndefined(); // unconditional, never blocked
       expect(sent.body).toContain("{{vars.agent_report}}");
       expect(sent.body).toContain("{{vars.claimed_agent}}");
@@ -221,7 +235,7 @@ describe("buildBadPhoneSteps", () => {
       expect(check.fields[0].name).toBe("lead_email_bounced");
       expect(bounced).toMatchObject({
         type: "send_email",
-        to: "amy@amylaidlaw.com",
+        to: "redacted01@example.com",
         when: { var: "lead_email_bounced", equals: "bounced" }
       });
       expect(bounced.subject).toContain("EMAIL BOUNCED");
@@ -244,7 +258,7 @@ describe("buildBadPhoneSteps", () => {
       const noEmailArm = emailBranchOf(cfg).else as Array<Record<string, any>>;
       expect(noEmailArm).toHaveLength(1);
       const report = noEmailArm[0];
-      expect(report).toMatchObject({ type: "send_email", to: "amy@amylaidlaw.com" });
+      expect(report).toMatchObject({ type: "send_email", to: "redacted01@example.com" });
       expect(report.subject).toContain("NO EMAIL");
       expect(report.body).toContain("NO follow-up email was sent");
       expect(report.body).toContain("{{vars.agent_report}}");

@@ -140,6 +140,25 @@ export const TOOL_GATES: Record<string, { agentKey: AgentKey; toolKey: string }>
   // fail closed.
   dashboard_list_aiflows: { agentKey: "dashboard", toolKey: "run_aiflow" },
   dashboard_run_aiflow: { agentKey: "dashboard", toolKey: "run_aiflow" },
+  // Edit-automations parity with the inline dashboard path (both names share
+  // the single `edit_aiflow` Settings toggle, same pattern as the run pair
+  // above). The dispatcher fulfils them through the SAME edit-flow-tool.ts
+  // core the inline path uses (pending edits, versioned save, undo), so the
+  // worker fallback can no longer tell the owner it cannot edit flows.
+  // Dashboard-only by design, same as the run pair: no bare names, no
+  // webchat twins. NOTE the worker path gates on the toggle AND the
+  // can_manage_aiflows bit persisted on the in-flight dashboard chat job
+  // at enqueue (computed from the initiating user's role). The Rowboat
+  // webhook carries no caller identity, so the role cannot be checked at
+  // call time; the job bit is how the role bar reaches the worker path,
+  // and a missing, NULL, or ambiguous bit fails closed (the run pair is
+  // not role-barred on either path, for the same reason). The rowboat
+  // fork sends the in-flight job id as `jobId` (POST body, JWT-verified)
+  // so the gate can resolve against that one job when two worker chats
+  // overlap in one business; without a verified jobId the gate falls
+  // back to the business-level lookup (see checkInFlightChatJobEditGate).
+  dashboard_edit_aiflow: { agentKey: "dashboard", toolKey: "edit_aiflow" },
+  dashboard_undo_aiflow_edit: { agentKey: "dashboard", toolKey: "edit_aiflow" },
   // Custom tables (the owner's own Tables). Dashboard-only by design: a
   // customer texting the business line must never be able to read a table
   // called "Vendor pricing" or "Staff wages", and the texting coworker

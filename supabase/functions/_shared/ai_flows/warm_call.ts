@@ -25,6 +25,7 @@ import {
 } from "../admin_alert_email.ts";
 import { greetingFirstName } from "../greeting_name.ts";
 import { NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE } from "../sms_prompt_lines.ts";
+import { smsBodyIncompleteReason, stripTrailingOptOutFooter } from "../sms_outbound_guard.ts";
 import { truncateAtWord } from "../text_truncate.ts";
 import { capacityRetryPlan } from "./capacity_retry.ts";
 import { stampOfferEnded } from "./late_claim.ts";
@@ -247,6 +248,15 @@ export function warmCallSummaryHasSubstance(summary: string | null | undefined):
 /** Cap for the rewritten lead text, before the opt-out line is added. */
 export const WARM_CALL_LEAD_TEXT_MAX = 300;
 
+/**
+ * Output budget for the lead rewrite. Gemini 3 counts hidden thinking
+ * against maxOutputTokens. On 2026-11-08 and 2026-11-11 a "low" level with
+ * a 400 cap billed 396 output tokens and cut the SMS mid-sentence. Minimal
+ * thinking leaves the budget for the two sentences this prompt asks for.
+ */
+export const WARM_CALL_LEAD_REWRITE_MAX_OUTPUT_TOKENS = 1024;
+export const WARM_CALL_LEAD_REWRITE_THINKING_LEVEL = "minimal" as const;
+
 const LEAD_TEXT_URL = /https?:\/\/|www\.|\b[a-z0-9.-]+\.[a-z]{2,}\/\S+/i;
 const LEAD_TEXT_THIRD_PERSON = /\b(he|him|his|she|her|they|them|himself|herself)\b/i;
 // "Brian explained" is someone else narrating the owner. A capital name
@@ -296,7 +306,7 @@ export function warmCallLeadFollowUpPrompt(args: {
  * exactly one. Over-long text is cut on a word boundary.
  */
 export function acceptWarmCallLeadFollowUp(raw: string | null | undefined): string | null {
-  let text = (raw ?? "").replace(/\s*Reply STOP to opt out\.?\s*$/i, "").trim();
+  let text = stripTrailingOptOutFooter(raw ?? "");
   if (!text) return null;
   if (LEAD_TEXT_URL.test(text)) return null;
   if (LEAD_TEXT_THIRD_PERSON.test(text)) return null;
@@ -304,6 +314,8 @@ export function acceptWarmCallLeadFollowUp(raw: string | null | undefined): stri
   if (text.length > WARM_CALL_LEAD_TEXT_MAX) {
     text = truncateAtWord(text, WARM_CALL_LEAD_TEXT_MAX).trim();
   }
+  // A cut-off sentence is not a text. The sender falls back to the generic note.
+  if (smsBodyIncompleteReason(text)) return null;
   return text;
 }
 

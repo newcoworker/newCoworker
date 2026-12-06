@@ -37,8 +37,9 @@ pull request. Bugbot SUCCESS does not skip it and is not a substitute for
 the cursor-automerge gate. Loupe still runs when Bugbot is missing, NEUTRAL
 (including a spend-cap pause), failure, cancelled, timed_out, skipped, or
 action_required. `.github/workflows/lupe.yml` is that review (profile chill,
-max cost 2 USD). The Action pin is `newcoworker/lupe/apps/action@v0.2.2-nc.2`, which // pragma: allowlist secret
-enables Sonnet 5.5. Review, verify, and deep use
+max cost 2 USD). The Action pin is `newcoworker/lupe/apps/action@v0.2.2-nc.6`, which // pragma: allowlist secret
+enables Sonnet 5.5. The tag points at commit
+d65dd99036de5739cba651c61a10f48691e31ca3. Review, verify, and deep use
 `claude-sonnet-5-5`. Triage stays `claude-haiku-4-5`. Provider stays
 `anthropic`. A late Bugbot non-success dispatches from `lupe-bugbot-wake.yml`
 only when this head has no in-progress `lupe` check and no `loupe-reviewed`
@@ -53,6 +54,23 @@ success. `cursor-automerge.sh` requires lupe SUCCESS plus zero unresolved
 review threads. Bugbot SUCCESS is not a substitute. It ignores a non-success
 Bugbot once lupe is SUCCESS. Still do not merge when Loupe did not conclude
 SUCCESS, and still do not treat "the other checks are green" as the review.
+The wake's file check must be a GET. `gh api -f ref=` switches the contents
+call to POST, and that endpoint then returns 404 even when
+`.github/workflows/lupe.yml` is on the branch. Pass `ref` in the query string.
+`check_run` loads `lupe-bugbot-wake.sh` from the default branch, so a fix on
+a pull request head does not change the wake until that fix is on main.
+`workflow_dispatch` takes `max_cost` (default 10). A two-chunk review can
+project over that default after the first chunk is billed. `pull_request`
+stays at 2. The projection is the first chunk's cost times the chunk count,
+so a cap under that projection stops the run before the remaining chunks.
+v0.2.2-nc.6 also compares a single chunk's actual cost to that same cap and
+fails the run when the chunk is over it. That check uses the existing caps.
+It does not raise them.
+Do not start a second lupe run to raise the cap. `lupe.yml` cancels the
+in-progress run, and `cursor-automerge.sh` treats that cancelled check as a
+non-success even when the later run succeeded. PR 2206 is the one exception
+in the workflow: its pull_request cap is 50 so the single run can finish.
+Remove that clause after 2206 merges.
 
 ## label-dependabot-check-skips
 
@@ -143,20 +161,24 @@ checks are pending on at least two consecutive polls spaced ~30s apart, and
 confirm `mergeStateStatus` is `CLEAN`. `label-dependabot` always shows
 `skipping` on human PRs and is not a blocker, see
 [[project_label_dependabot_check_skips]]. `cursor-auto-merge` is the same
-kind of plumbing skip on non-`cursor/` PRs (and `auto-merge` on
-non-Dependabot PRs); neither is a blocker. For the separate trap on the
+kind of plumbing skip on Dependabot PRs and `auto-merge` is the same on
+non-Dependabot PRs; neither is a blocker. For the separate trap on the
 post-merge side, see [[project_main_run_watch_trap]].
 
 ## cursor-cloud-agent-automerge
 
 Cloud Agent PRs are authored as the human who started the run, on a
-`cursor/` branch. Dependabot auto-merge cannot see them (it keys on the
-bot author and the `dependabot-automerge` label).
+head branch in this same repo (any branch name; the same-repo gate in
+`.github/scripts/cursor-automerge.sh`). Dependabot
+auto-merge cannot see them (it keys on the bot author and the
+`dependabot-automerge` label).
 `.github/workflows/cursor-automerge.yml` squash-merges those PRs when the
 repo merge policy is satisfied, including the two extras the GitHub
 ruleset does not require: lupe SUCCESS (Bugbot SUCCESS is not a
 substitute), and `mergeStateStatus` CLEAN on two consecutive reads.
-Forks and drafts are skipped. Convert
+Forks and drafts are skipped. A pull request whose base is not the
+default branch is skipped until that base merges and GitHub retargets
+the PR (or the branch is rebased) onto the default branch. Convert
 back to draft to stop a merge. The workflow file always loads from the
 default branch; do not add a `pull_request` trigger that would run the
 copy from the PR under evaluation.

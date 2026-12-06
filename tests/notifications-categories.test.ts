@@ -9,6 +9,12 @@ describe("resolveNotificationCategory", () => {
     expect(resolveNotificationCategory("voice_capture")).toBe("leads");
     expect(resolveNotificationCategory("silent_inbound_call")).toBe("leads");
     expect(resolveNotificationCategory("link_click")).toBe("leads");
+    // An agreed callback is a lead event: an owner who muted "leads"
+    // must not be paged for the owner alert (the to-do is still created).
+    expect(resolveNotificationCategory("agreed_callback")).toBe("leads");
+    // The missed-callback reminder is the same kind of lead event: an
+    // owner who muted "leads" must not be paged for it either.
+    expect(resolveNotificationCategory("missed_callback_reminder")).toBe("leads");
   });
 
   it("maps team-notify kinds to team", () => {
@@ -27,9 +33,33 @@ describe("resolveNotificationCategory", () => {
     expect(resolveNotificationCategory("contact_email_bounce")).toBe("system");
     expect(resolveNotificationCategory("do_not_contact")).toBe("system");
     expect(resolveNotificationCategory("number_not_reachable")).toBe("system");
+    // A wrong number is the same kind of delivery fault: the owner has to
+    // fix the contact's number, and muting leads must not hide it.
+    expect(resolveNotificationCategory("wrong_number")).toBe("system");
     expect(resolveNotificationCategory("zoom_attendance_scope")).toBe("system");
     expect(resolveNotificationCategory("aiflow_queue_stuck")).toBe("system");
     expect(resolveNotificationCategory("aiflow_calendar_precheck_burst")).toBe("system");
+    expect(resolveNotificationCategory("aiflow_sms_trigger_missed")).toBe("system");
+  });
+
+  it("aiflow health and ops alert kinds never fall through to the ungated general category", () => {
+    // Parity: every notification kind the aiflow health and ops sweep code
+    // emits must map to "system", so an owner who muted system alerts is
+    // not paged for them. The kinds are emitted by
+    // src/lib/ai-flows/queue-health.ts (aiflow_queue_stuck,
+    // aiflow_calendar_precheck_burst) and
+    // src/lib/ai-flows/sms-trigger-health.ts (aiflow_sms_trigger_missed).
+    // When a new aiflow health or ops alert kind is added, add it here;
+    // a kind that falls through to "general" is ungated by design, so this
+    // test is the only thing that stops the next new kind from paging
+    // owners who turned system alerts off.
+    for (const kind of [
+      "aiflow_queue_stuck",
+      "aiflow_calendar_precheck_burst",
+      "aiflow_sms_trigger_missed"
+    ]) {
+      expect(resolveNotificationCategory(kind)).toBe("system");
+    }
   });
 
   it("defaults unknown/future kinds to the ungated general category", () => {

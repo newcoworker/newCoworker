@@ -77,3 +77,24 @@ export function inputAudioTranscriptionConfig(
 ): { languageHints: { languageCodes: string[] } } {
   return { languageHints: { languageCodes: asrLanguageHintCodes(prefs) } };
 }
+
+/**
+ * Live session transcription fields.
+ *
+ * Recording and the spoken-number guard turn on both sides, which is what
+ * the session used to do. A call with booking tools turns on both sides
+ * even when those are off: the booking guard has to hear which offered
+ * time the person confirmed, including a bare "yes" after the coworker
+ * reads one time back, and it cannot do that from audio alone.
+ */
+export function liveTranscriptionConfig(args: {
+  hearCaller: boolean;
+  recordOrNumberGuard: boolean;
+  prefs?: AsrLanguagePrefs;
+}): Record<string, unknown> {
+  if (!args.hearCaller && !args.recordOrNumberGuard) return {};
+  return {
+    inputAudioTranscription: inputAudioTranscriptionConfig(args.prefs),
+    ...((args.recordOrNumberGuard || args.hearCaller) ? { outputAudioTranscription: {} } : {})
+  };
+}

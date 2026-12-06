@@ -21,6 +21,7 @@ import { errorResponse, handleRouteError, successResponse } from "@/lib/api-resp
 import { getAiFlow } from "@/lib/ai-flows/db";
 import { listFlowVersions, restoreFlowVersion } from "@/lib/ai-flows/versions";
 import { buildFlowHistory } from "@/lib/ai-flows/version-history";
+import { resolveActorDisplayLabels } from "@/lib/ai-flows/actor-display";
 
 const idSchema = z.string().uuid();
 
@@ -51,8 +52,19 @@ export async function GET(request: Request, { params }: Ctx) {
     if (!flow) return errorResponse("NOT_FOUND", "AiFlow not found");
 
     const versions = await listFlowVersions(businessId, id);
+    // The writers stamp the auth user id; resolve it to the member's email
+    // (or "a team member") before display, so the panel never shows a raw
+    // uuid. Phones and labels pass through untouched.
+    const actorLabels = await resolveActorDisplayLabels(
+      businessId,
+      versions.map((v) => v.actor)
+    );
     return successResponse({
-      entries: buildFlowHistory(versions, { name: flow.name, definition: flow.definition })
+      entries: buildFlowHistory(
+        versions,
+        { name: flow.name, definition: flow.definition },
+        { actorLabels }
+      )
     });
   } catch (err) {
     return handleRouteError(err);
@@ -71,7 +83,7 @@ export async function POST(request: Request, { params }: Ctx) {
     const result = await restoreFlowVersion(body.businessId, id, {
       ...(body.versionId !== undefined ? { versionId: body.versionId } : {}),
       editSource: "dashboard_restore",
-      editActor: user.email
+      editActor: user.userId
     });
     // restoreFlowVersion reports a refusal in its own words (no history, an
     // id that is not in this flow's history, a definition the validator now

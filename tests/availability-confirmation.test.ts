@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import {
   applyAvailabilityEvidence,
+  assertedBookingInstants,
+  assertedBookingInstantsBySentence,
   availabilityCustomerText,
   AVAILABILITY_SUPPRESSED_CUE,
   confirmationViolates,
@@ -9,12 +11,15 @@ import {
   customerTurnAlreadyHasLink,
   customerTurnClaimsExistingBooking,
   customerTurnRequestsCalendarEmail,
+  customerTurnRequestsReschedule,
   customerTurnSoftBookingAck,
+  offerBody,
   ownerOfferedInstants,
   OWNER_TIME_HANDOFF_REPLY,
   parseCustomerTurn,
   parseRequestedInstants,
   recordVerifiedSlots,
+  replyAssertsExistingBooking,
   replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
   UNVERIFIED_TIME_REPLY,
@@ -23,6 +28,7 @@ import {
 import {
   customerContextFromMessages,
   mightConfirmTime,
+  ownerTurnPastesSchedule,
   UNVERIFIED_TIME_REPLY as workerReply
 } from "../vps/chat-worker/availability-guard.mjs";
 import {
@@ -43,10 +49,12 @@ describe("availability confirmation guard", () => {
     await runAvailabilityProviderMatrix();
   });
 
-  it("keeps the voice-bridge copy byte-identical", () => {
+  it("keeps the voice-bridge copy identical aside from the timezone import", () => {
     const canonical = readFileSync("supabase/functions/_shared/availability_confirmation.ts", "utf8");
     const bridge = readFileSync("vps/voice-bridge/src/availability-confirmation.ts", "utf8");
-    expect(bridge).toBe(canonical);
+    // Deno imports the .ts file. The bridge compiles with NodeNext, which
+    // requires the .js specifier. Everything else stays the same text.
+    expect(bridge.replace('from "./timezone.js"', 'from "./timezone.ts"')).toBe(canonical);
   });
 
   it("pins the box worker sentence and predicate to the canonical guard", () => {
@@ -157,6 +165,314 @@ describe("availability confirmation guard", () => {
     expect(
       replyNeedsAvailabilityCheck("5pm PST works for James, and I'll confirm the address.", "yes")
     ).toBe(true);
+  });
+
+  it("recognizes a reply that asserts an existing booking time (Connor, KYP Ads Nov 26)", () => {
+    // The AI told Connor "See you tomorrow at 11:30 AM Eastern" with no
+    // booking behind it. "See you tomorrow at" is not an availability
+    // affirmation, so the guard never ran. An asserted call or meeting
+    // time must be checked against a live booking, not a free slot.
+    expect(replyAssertsExistingBooking("See you tomorrow at 11:30 AM Eastern")).toBe(true);
+    expect(replyAssertsExistingBooking("Your call is at 11:30 AM Eastern")).toBe(true);
+    expect(replyAssertsExistingBooking("Talk to you at 11:30 AM Eastern")).toBe(true);
+    expect(replyAssertsExistingBooking("See you at 11:30 AM")).toBe(true);
+    expect(
+      replyAssertsExistingBooking("Your appointment is scheduled for tomorrow at 11:30 AM")
+    ).toBe(true);
+    expect(replyAssertsExistingBooking("See you then.")).toBe(false);
+    expect(replyAssertsExistingBooking("What time works for you?")).toBe(false);
+    expect(replyAssertsExistingBooking("Your call is not at 11:30 AM")).toBe(false);
+    expect(replyAssertsExistingBooking("Let's talk tomorrow at 11:30 AM")).toBe(false);
+    expect(replyAssertsExistingBooking("Pick a time that works for you")).toBe(false);
+  });
+
+  it("does not let \"can't wait\" count as a denial of the asserted time (fix brief 2)", () => {
+    // "I can't wait to see you tomorrow at 11:30 AM!" is excitement
+    // about the booked time, not a denial of it: DENIAL_RE hits
+    // "can't", so without the strip the asserted time skipped the
+    // booking check entirely and an unbacked time passed.
+    expect(replyAssertsExistingBooking("I can't wait to see you tomorrow at 11:30 AM!")).toBe(true);
+    expect(replyAssertsExistingBooking("I cannot wait to see you tomorrow at 11:30 AM!")).toBe(
+      true
+    );
+    expect(replyAssertsExistingBooking("I can’t wait to see you tomorrow at 11:30 AM!")).toBe(
+      true
+    );
+    // A real denial still skips the check, even next to excitement.
+    expect(replyAssertsExistingBooking("Your call is not at 11:30 AM")).toBe(false);
+    expect(replyAssertsExistingBooking("I can't wait, your call is not at 11:30 AM")).toBe(false);
+    expect(replyAssertsExistingBooking("Your call can't be at 11:30 AM")).toBe(false);
+  });
+
+  it("drops incidental clocks in the asserted sentence when picking the clocks to check (fix brief 3)", () => {
+    // A closing time, an open-until time, an arrive-by time, or an
+    // around time in the asserted sentence is not the booking: it must
+    // not be one of the clocks the guard checks, or it could satisfy
+    // the any-match on its own.
+    const closed = assertedBookingInstants(
+      "See you tomorrow at 2 PM (we close at 5 PM).",
+      "America/New_York",
+      NOW
+    );
+    expect(closed.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    const openUntil = assertedBookingInstants(
+      "See you tomorrow at 2 PM, we are open until 5 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(openUntil.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    const arriveBy = assertedBookingInstants(
+      "See you tomorrow at 2 PM, please arrive by 1:45 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(arriveBy.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    const around = assertedBookingInstants(
+      "See you tomorrow at 2 PM, around 1:50 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(around.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    // An open-hours range was none of the four phrases, so its clocks
+    // stayed and the guard's any-match handled them instead. Fix brief
+    // 4 drops range clocks too: the hours clock must not back the
+    // asserted time on its own.
+    const range = assertedBookingInstants(
+      "We are open 9 AM to 5 PM, see you tomorrow at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(range.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+  });
+
+  it("drops hours-phrase clocks before matching (fix brief 4)", () => {
+    // "open at", "opens", and "closes" name business hours, not the
+    // booking: their clocks must not be among the clocks the guard
+    // checks, or an hours booking would back a wrong asserted time.
+    const openAt = assertedBookingInstants(
+      "We open at 9 AM, see you tomorrow at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(openAt.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    const opens = assertedBookingInstants(
+      "The office opens at 9 AM, see you tomorrow at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(opens.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    const closes = assertedBookingInstants(
+      "See you tomorrow at 2 PM, the office closes at 5 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(closes.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    // The "open from" range form drops both clocks too.
+    const fromRange = assertedBookingInstants(
+      "We are open from 9 AM to 5 PM, see you tomorrow at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(fromRange.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+  });
+
+  it("drops compact hours-range clocks before matching (fix brief 5)", () => {
+    // The linear-time rewrite of the range arm required a space before
+    // the meridiem, so compact clocks ("9am to 5pm") were no longer
+    // blanked and a 9 AM booking could back a wrong 2 PM again. Every
+    // range form must leave only the asserted 2 PM clock.
+    const variants = [
+      "We're open 9am to 5pm, see you tomorrow at 2pm.",
+      "We're open 9AM to 5PM, see you tomorrow at 2pm.",
+      "We're open from 9am to 5pm, see you tomorrow at 2pm.",
+      "We're open 9:00am to 5:00pm, see you tomorrow at 2pm.",
+      "We're open 9 to 5, see you tomorrow at 2pm.",
+      "We're open 9 AM to 5 PM, see you tomorrow at 2pm."
+    ];
+    for (const reply of variants) {
+      const parsed = assertedBookingInstants(reply, "America/New_York", NOW);
+      expect(parsed.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+        "2026-10-27T18:00:00.000Z"
+      ]);
+    }
+  });
+
+  it("drops hours-range clocks with at/from, weekday, and dash separators (fix brief 6)", () => {
+    // The range arm only covered "open [from] <clock> to <clock>": an
+    // "at" after open, a weekday or day range before the first clock,
+    // or a hyphen/en dash/em dash between the clocks left the hours
+    // clocks behind, so an unbacked asserted time could pass on the
+    // closing clock. Every form below must leave only the asserted
+    // 2 PM clock (2026-12-03T21:00Z, 2 PM Phoenix). The dash forms
+    // use unicode escapes so the source carries no literal dash glyph.
+    const now = new Date("2026-12-02T18:00:00.000Z");
+    const expected = ["2026-12-03T21:00:00.000Z"];
+    const variants = [
+      "We open at 9 AM to 5 PM, see you tomorrow at 2 PM.",
+      "See you tomorrow at 2 PM, we open 9am-5pm.",
+      "See you tomorrow at 2 PM, we open 9 AM - 5 PM.",
+      "See you tomorrow at 2 PM, we open 9 AM \u2013 5 PM.",
+      "See you tomorrow at 2 PM, we open 9 AM \u2014 5 PM.",
+      "See you tomorrow at 2 PM, we are open Mon 9am to 5pm.",
+      "See you tomorrow at 2 PM, we are open Mon-Fri 9am to 5pm.",
+      "We are open from 9 to 5, see you tomorrow at 2 PM.",
+      "We are open 9-5, see you tomorrow at 2 PM.",
+      "The office opens at 9am to 5pm, see you tomorrow at 2 PM."
+    ];
+    for (const reply of variants) {
+      const parsed = assertedBookingInstantsBySentence(reply, "America/Phoenix", now);
+      expect(parsed.groups.map((group) => group.map((ms) => new Date(ms).toISOString()))).toEqual([
+        expected
+      ]);
+    }
+    // An appointment range that is not part of an open phrase still
+    // counts: "see you at 9 AM to 10 AM" is the booking, not hours.
+    const appointment = assertedBookingInstantsBySentence(
+      "See you tomorrow at 9 AM to 10 AM.",
+      "America/Phoenix",
+      now
+    );
+    expect(
+      appointment.groups.map((group) => group.map((ms) => new Date(ms).toISOString()))
+    ).toEqual([["2026-12-03T16:00:00.000Z", "2026-12-03T17:00:00.000Z"]]);
+  });
+
+  it("groups asserted instants by sentence (fix brief 4)", () => {
+    // Each asserted sentence keeps its own clocks, so the guard can
+    // require every sentence to pass instead of letting one matching
+    // sentence carry an unbacked one.
+    const grouped = assertedBookingInstantsBySentence(
+      "See you tomorrow at 11:30 AM. See you Friday at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(grouped.ambiguous).toBe(false);
+    expect(grouped.groups.map((group) => group.map((ms) => new Date(ms).toISOString()))).toEqual([
+      ["2026-10-27T15:30:00.000Z"],
+      ["2026-10-30T18:00:00.000Z"]
+    ]);
+    expect(grouped.zone).toBe("America/New_York");
+    // An hours clock in the same sentence does not join the group.
+    const hoursGrouped = assertedBookingInstantsBySentence(
+      "We open at 9 AM, see you tomorrow at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(hoursGrouped.groups.map((group) => group.map((ms) => new Date(ms).toISOString()))).toEqual([
+      ["2026-10-27T18:00:00.000Z"]
+    ]);
+    // No asserted sentence: no groups, not ambiguous.
+    expect(
+      assertedBookingInstantsBySentence("What time works for you?", "America/New_York", NOW)
+    ).toEqual({ ambiguous: false, groups: [], zone: null });
+  });
+
+  it("takes the asserted clock only, not every clock in the reply (fix brief 2)", () => {
+    // "We close at 5 PM." is a second clock in another sentence: it
+    // must not block a real 11:30 AM booking.
+    const parsed = assertedBookingInstants(
+      "See you tomorrow at 11:30 AM. We close at 5 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(parsed.ambiguous).toBe(false);
+    expect(parsed.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T15:30:00.000Z"
+    ]);
+    expect(parsed.zone).toBe("America/New_York");
+    // Two asserted sentences both count: both clocks must match a booking.
+    const both = assertedBookingInstants(
+      "See you tomorrow at 11:30 AM. Your call is at 2 PM tomorrow.",
+      "America/New_York",
+      NOW
+    );
+    expect(both.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T15:30:00.000Z",
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    // A day cue from another sentence still resolves the asserted clock.
+    const cued = assertedBookingInstants(
+      "Tomorrow is the day. See you at 11:30 AM.",
+      "America/New_York",
+      NOW
+    );
+    expect(cued.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T15:30:00.000Z"
+    ]);
+    // No asserted sentence: no instants, not ambiguous.
+    expect(assertedBookingInstants("What time works for you?", "America/New_York", NOW)).toEqual({
+      ambiguous: false,
+      instants: [],
+      zone: null
+    });
+    // A bare clock in the asserted sentence is ambiguous, as before.
+    const bare = assertedBookingInstants("See you at 11", "America/New_York", NOW);
+    expect(bare.ambiguous).toBe(true);
+    expect(bare.instants).toEqual([]);
+    // No zone anywhere and no business zone: the clock cannot resolve,
+    // so the asserted time is ambiguous, exactly as the whole-reply
+    // parse reports it, and the zone stays null.
+    const noZone = assertedBookingInstants("See you tomorrow at 11:30 AM", null, NOW);
+    expect(noZone.ambiguous).toBe(true);
+    expect(noZone.instants).toEqual([]);
+    expect(noZone.zone).toBe(null);
+  });
+
+  it("keeps the availability check off an asserted booking time; the SMS path triggers on it separately", () => {
+    // Fix brief 1: replyNeedsAvailabilityCheck stays as on main, so the
+    // voice path (confirmationViolates) never treats a spoken asserted
+    // time as unverified. The asserted-booking trigger lives only in
+    // the SMS path (sms-inbound-worker routing and the availability
+    // guard), through the separate replyAssertsExistingBooking
+    // predicate. The Connor bug was a text; voice behavior must not
+    // change.
+    for (const reply of [
+      "See you tomorrow at 11:30 AM Eastern",
+      "Your call is at 11:30 AM Eastern",
+      "Talk to you at 11:30 AM Eastern",
+      // "Can't wait" is excitement, not a denial: the asserted predicate
+      // catches it (fix brief 2) while the voice check stays silent.
+      "I can't wait to see you tomorrow at 11:30 AM!"
+    ]) {
+      expect(replyNeedsAvailabilityCheck(reply, "What are your fees?")).toBe(false);
+      expect(replyAssertsExistingBooking(reply)).toBe(true);
+    }
+  });
+
+  it("still rewrites an asserted booking time when the evidence is unverified (SMS fail-closed fallback)", () => {
+    // Fix brief 1: the sms-inbound-worker falls back to
+    // applyAvailabilityEvidence with unverified evidence when the
+    // platform route is unreachable. An asserted time must still
+    // rewrite there, even though replyNeedsAvailabilityCheck no longer
+    // fires on it: the asserted trigger is a separate SMS-only
+    // predicate, and this function is the SMS path's fallback.
+    const rewritten = applyAvailabilityEvidence({
+      reply: "See you tomorrow at 11:30 AM Eastern",
+      customerText: "What are your fees?",
+      evidence: { status: "unverified", detail: "guard_unreachable" },
+      businessTimezone: "America/New_York",
+      now: NOW
+    });
+    expect(rewritten.rewritten).toBe(true);
+    expect(rewritten.reply).toBe(UNVERIFIED_TIME_REPLY);
   });
 
   it("treats a booking page as a mention even when the sentence is not a confirmation", () => {
@@ -514,6 +830,28 @@ describe("availability confirmation guard", () => {
       confirmationViolates(
         "I can't confirm that time until I can see an open slot.",
         offered,
+        [],
+        "America/New_York",
+        NOW
+      )
+    ).toBe(false);
+    // Fix brief 1: a spoken reminder or confirmation that states a
+    // booked time is not a violation, exactly as on main. The voice
+    // path has no live booking lookup to pass it, and the Connor bug
+    // was a text, so voice behavior must not change.
+    expect(
+      confirmationViolates(
+        "Hi, this is a reminder that your appointment is at 2 PM tomorrow.",
+        "Hello?",
+        [],
+        "America/New_York",
+        NOW
+      )
+    ).toBe(false);
+    expect(
+      confirmationViolates(
+        "See you tomorrow at 11:30 AM Eastern",
+        "What are your fees?",
         [],
         "America/New_York",
         NOW
@@ -1262,6 +1600,15 @@ describe("availability guard scoping (audit stack A)", () => {
     expect(customerTurnClaimsExistingBooking("I already booked")).toBe(true);
     expect(customerTurnClaimsExistingBooking("I already have a booking")).toBe(true);
     expect(customerTurnClaimsExistingBooking("I already got a slot")).toBe(true);
+    // A negated "booking" verb is a link-failure report, not a booking
+    // claim: "it isn't booking" / "they aren't booking" must not
+    // satisfy the booking-object requirement (product-owner
+    // isnt-booking-gap: the claim regex swallowed the failure phrase
+    // and the reply-level guard check never fired).
+    expect(customerTurnClaimsExistingBooking("I already got the link, it isn't booking")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already have the link, it is not booking")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already got the link, they aren't booking")).toBe(false);
+    expect(customerTurnClaimsExistingBooking("I already have the link, they are not booking")).toBe(false);
     // "call" counts only as a booked call, not as "call me"
     // (cursor/bugbot call-window-false-claims-existing-booking).
     expect(customerTurnClaimsExistingBooking("I already have your number can you call me")).toBe(false);
@@ -1283,6 +1630,102 @@ describe("availability guard scoping (audit stack A)", () => {
     expect(
       customerTurnClaimsExistingBooking("I already have your number please call me back")
     ).toBe(false);
+  });
+
+  it("does not read apostrophe-less or curly negations as a booking claim", () => {
+    // The claim lookbehind used to require a straight, curly (U+2019), or
+    // modifier apostrophe, so "isnt" / "arent" and other apostrophe
+    // shapes still counted as "I already got ... booking".
+    const curly = "\u2019";
+    const leftCurly = "\u2018";
+    const modifier = "\u02BC";
+    const linkReply =
+      "Try this direct link instead: https://calendly.com/james/my-free-scale-plan";
+    const negated = (phrase: string): string =>
+      `I already got the link, it ${phrase} booking`;
+    const plural = (phrase: string): string =>
+      `I already got the link, they ${phrase} booking`;
+
+    for (const phrase of [
+      "isn't",
+      "isnt",
+      `isn${curly}t`,
+      `isn${leftCurly}t`,
+      `isn${modifier}t`,
+      "aren't",
+      "arent",
+      `aren${curly}t`,
+      `aren${leftCurly}t`,
+      `aren${modifier}t`,
+    ]) {
+      const turn = phrase.startsWith("aren") ? plural(phrase) : negated(phrase);
+      expect(customerTurnClaimsExistingBooking(turn), turn).toBe(false);
+    }
+
+    // Same gap on the sibling negations that can sit immediately
+    // before "booking": apostrophe, no apostrophe, and a curly mark.
+    for (const phrase of [
+      "wasn't",
+      "wasnt",
+      `wasn${curly}t`,
+      "weren't",
+      "werent",
+      `weren${curly}t`,
+      "don't",
+      "dont",
+      "doesn't",
+      "doesnt",
+      "didn't",
+      "didnt",
+      "can't",
+      "cant",
+      "won't",
+      "wont",
+      "haven't",
+      "havent",
+      "hasn't",
+      "hasnt",
+      "was not",
+      "cannot",
+    ]) {
+      const turn =
+        phrase.startsWith("were") ? plural(phrase) : negated(phrase);
+      expect(customerTurnClaimsExistingBooking(turn), turn).toBe(false);
+    }
+
+    // A real booking object is still a claim, including when a later
+    // clause negates something else.
+    expect(customerTurnClaimsExistingBooking("I already have a booking")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already booked")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already got a booking")).toBe(true);
+    expect(customerTurnClaimsExistingBooking("I already have an important booking")).toBe(true);
+    expect(
+      customerTurnClaimsExistingBooking("I already have a booking, it isnt a problem")
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        linkReply,
+        "Perhaps 5pm PST?\nI already have a booking"
+      )
+    ).toBe(false);
+
+    for (const turn of [
+      "I already got the link, it isnt booking.",
+      "I already got the link, they arent booking.",
+      "I already got the link, it isn't booking.",
+      "I already got the link, they aren't booking.",
+      `I already got the link, it isn${curly}t booking.`,
+      `I already got the link, they aren${curly}t booking.`,
+      `I already got the link, it isn${leftCurly}t booking.`,
+      "I already got the link, it wasnt booking.",
+      "I already got the link, it cant booking.",
+      "I already got the link, it wont booking.",
+    ]) {
+      expect(
+        replyNeedsAvailabilityCheck(linkReply, `Perhaps 5pm PST?\n${turn}`),
+        turn
+      ).toBe(true);
+    }
   });
 
   it("still triggers when the reply itself names and affirms a clock", () => {
@@ -1330,7 +1773,7 @@ describe("availability guard scoping (audit stack A)", () => {
     ).toBe(false);
     // A turn that already has the link, with no problem reported, is
     // not a follow-up (cursor/bugbot
-    // link-ack-retriggers-history-clock-guard) — but one that also says
+    // link-ack-retriggers-history-clock-guard), but one that also says
     // the link will not book still is (cursor/bugbot
     // claim-regex-skips-real-follow-ups).
     expect(customerTurnAlreadyHasLink("I already got the link")).toBe(true);
@@ -1370,10 +1813,42 @@ describe("availability guard scoping (audit stack A)", () => {
     expect(customerTurnAlreadyHasLink("I already have the link, it isn't loading")).toBe(false);
     expect(customerTurnAlreadyHasLink("I already have the link, it isn't opening")).toBe(false);
     expect(customerTurnAlreadyHasLink("I already got the link, it isn't loaded")).toBe(false);
+    // "isn't booking" / "is not booking" and the plural "aren't" /
+    // "are not" forms are failures too, with straight and curly
+    // apostrophes (product-owner isnt-booking-gap: the contracted
+    // "booking" forms were the residual gap after the "doesn't book"
+    // fix, so "it isn't booking" still counted as a link ack).
+    expect(customerTurnAlreadyHasLink("I already got the link, it isn't booking")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, it is not booking")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it isn’t booking")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, they aren't booking")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, they are not booking")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, they aren’t booking")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, it isn't working")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, it is not loading")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, they aren't loading")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already have the link, they are not opening")).toBe(false);
+    expect(customerTurnAlreadyHasLink("I already got the link, they aren't working")).toBe(false);
+    // Soft acks are still acknowledgements, not failures: "can't wait"
+    // (pinned above) and "no problem" keep the link ack.
+    expect(customerTurnAlreadyHasLink("I already got the link, no problem")).toBe(true);
+    expect(customerTurnAlreadyHasLink("I already have the link, no problem at all")).toBe(true);
     expect(
       replyNeedsAvailabilityCheck(
         "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
         "Perhaps 5pm PST?\nI already got the link, it doesn't book."
+      )
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "Perhaps 5pm PST?\nI already got the link, it isn't booking."
+      )
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/james/my-free-scale-plan",
+        "Perhaps 5pm PST?\nI already got the link, they aren't booking."
       )
     ).toBe(true);
     expect(
@@ -1407,5 +1882,277 @@ describe("availability guard scoping (audit stack A)", () => {
     }
     expect(UNVERIFIED_TIME_REPLY).toContain("booking page");
     expect(OWNER_TIME_HANDOFF_REPLY).toContain("booking page");
+  });
+});
+
+describe("calendar-check regression: calendar requests, reschedule intents, owner schedule pastes", () => {
+  const biz = "11111111-1111-4111-8111-111111111111";
+  const LINK = "https://calendly.com/kypads/30min";
+  const OPEN_EVIDENCE = {
+    status: "open" as const,
+    provider: "calendly",
+    timezone: "America/Phoenix",
+    slots: [{ startIso: "2026-11-21T15:00:00-07:00" }]
+  };
+
+  it("hands a calendar request the booking link instead of a denial", () => {
+    // KYP A and A, Nov 2026: "Send me the calendar please" got "I can't
+    // confirm that time" instead of the link. "Pick a time that works
+    // for you" invites the lead to choose; it confirms no specific time.
+    const handover = `Here is the calendar, pick a time that works for you: ${LINK}`;
+    expect(replyNeedsAvailabilityCheck(handover, "Send me the calendar please")).toBe(false);
+    expect(mightConfirmTime(handover, "Send me the calendar please")).toBe(false);
+    expect(
+      confirmationViolates(handover, "Send me the calendar please", [], "America/Phoenix", NOW)
+    ).toBe(false);
+    const applied = applyAvailabilityEvidence({
+      reply: handover,
+      customerText: "Send me the calendar please",
+      evidence: OPEN_EVIDENCE,
+      businessTimezone: "America/Phoenix",
+      now: NOW
+    });
+    expect(applied.rewritten).toBe(false);
+    expect(applied.reply).toBe(handover);
+  });
+
+  it("excludes invitation wording even when it names 'the time'", () => {
+    // NCPO review, Nov 20 2026: "pick the time that works for you"
+    // still counted as a confirmation, because DEFINITE_TIME_RE matches
+    // "the time" and the "works for" branch fires. An invitation to
+    // choose a time names no specific time, in all three copies (edge,
+    // voice-bridge, chat worker). The earlier tests only covered "a time".
+    const handovers = [
+      `Here is the calendar, pick the time that works for you: ${LINK}`,
+      `Choose the time that works for you: ${LINK}`,
+      `Select the time that works for you: ${LINK}`,
+      `You can grab the time that works for you: ${LINK}`,
+      `Let me know the time that works for you: ${LINK}`
+    ];
+    for (const reply of handovers) {
+      expect(replyNeedsAvailabilityCheck(reply, "Send me the calendar please")).toBe(false);
+      expect(replyNeedsAvailabilityCheck(reply, "Hi")).toBe(false);
+      expect(mightConfirmTime(reply, "Send me the calendar please")).toBe(false);
+      expect(mightConfirmTime(reply, "Hi")).toBe(false);
+      expect(
+        confirmationViolates(reply, "Send me the calendar please", [], "America/Phoenix", NOW)
+      ).toBe(false);
+      const applied = applyAvailabilityEvidence({
+        reply,
+        customerText: "Send me the calendar please",
+        evidence: OPEN_EVIDENCE,
+        businessTimezone: "America/Phoenix",
+        now: NOW
+      });
+      expect(applied.rewritten).toBe(false);
+      expect(applied.reply).toBe(reply);
+    }
+    // A definite time subject that is not an invitation still affirms,
+    // and a clock still names the slot even when the reply says "for you".
+    expect(replyNeedsAvailabilityCheck("The time works for James.", "hello")).toBe(true);
+    expect(replyNeedsAvailabilityCheck("That time is open.", "hello")).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck("5pm PST works for you.", "Send me the calendar for 5pm PST")
+    ).toBe(true);
+    expect(mightConfirmTime("The time works for James.", "hello")).toBe(true);
+    expect(mightConfirmTime("5pm PST works for you.", "Send me the calendar for 5pm PST")).toBe(
+      true
+    );
+  });
+
+  it("runs no calendar lookup for a 'the time' invitation handover", async () => {
+    const findSlots = vi.fn(async () => ({ ok: false, detail: "lookup_failed" }));
+    const notifyTeam = vi.fn(async () => undefined);
+    const handover = `Here is the calendar, pick the time that works for you: ${LINK}`;
+    const calendar = await guardOutgoingTimeConfirmation(
+      {
+        businessId: biz,
+        reply: handover,
+        customerText: "Send me the calendar please",
+        now: NOW,
+        timezone: "America/Phoenix"
+      },
+      { findSlots, notifyTeam }
+    );
+    expect(calendar.rewritten).toBe(false);
+    expect(calendar.reply).toBe(handover);
+    expect(findSlots).not.toHaveBeenCalled();
+    expect(notifyTeam).not.toHaveBeenCalled();
+  });
+
+  it("lets link-handover phrasings through even with no calendar intent in the turn", () => {
+    // Layer 1 on its own: the bare word "time" is not a named clock.
+    // A definite time subject ("The time works for James") still affirms.
+    const handovers = [
+      `Let me know what time works for you: ${LINK}`,
+      `Book a time that works for you here: ${LINK}`,
+      `Choose a time that works for you: ${LINK}`,
+      `You can grab a time that works for you: ${LINK}`
+    ];
+    for (const reply of handovers) {
+      expect(replyNeedsAvailabilityCheck(reply, "Hi")).toBe(false);
+      expect(mightConfirmTime(reply, "Hi")).toBe(false);
+    }
+    expect(replyNeedsAvailabilityCheck("The time works for James.", "hello")).toBe(true);
+    expect(replyNeedsAvailabilityCheck("That time is open.", "hello")).toBe(true);
+    expect(replyNeedsAvailabilityCheck("5pm works for James.", "yes")).toBe(true);
+    expect(replyNeedsAvailabilityCheck("5pm PST is available.", "yes")).toBe(true);
+  });
+
+  it("hands a reschedule intent the booking link instead of a denial", () => {
+    // Duane, Nov 2026: "I will reschedule" got "I can't confirm that
+    // time" instead of the link. A reschedule with no clock names no
+    // specific time, so there is nothing to check.
+    const handover = `No problem, here is the link to reschedule. Pick a time that works for you: ${LINK}`;
+    expect(replyNeedsAvailabilityCheck(handover, "I will reschedule")).toBe(false);
+    expect(mightConfirmTime(handover, "I will reschedule")).toBe(false);
+    const applied = applyAvailabilityEvidence({
+      reply: handover,
+      customerText: "I will reschedule",
+      evidence: OPEN_EVIDENCE,
+      businessTimezone: "America/Phoenix",
+      now: NOW
+    });
+    expect(applied.rewritten).toBe(false);
+    expect(applied.reply).toBe(handover);
+  });
+
+  it("still checks a calendar request or reschedule that names a specific time", () => {
+    expect(customerTurnRequestsReschedule("I will reschedule")).toBe(true);
+    expect(customerTurnRequestsReschedule("I need to reschedule")).toBe(true);
+    expect(customerTurnRequestsReschedule("Can we move my appointment?")).toBe(true);
+    expect(customerTurnRequestsReschedule("I want to change my booking")).toBe(true);
+    expect(customerTurnRequestsReschedule("Can I rebook for next week?")).toBe(true);
+    expect(customerTurnRequestsReschedule("I will book")).toBe(false);
+    expect(customerTurnRequestsReschedule("Send me the calendar please")).toBe(false);
+    expect(customerTurnRequestsReschedule("That link will not book.")).toBe(false);
+    // An explicit affirmation still triggers, even in a calendar or
+    // reschedule turn: "That time works" is a real confirmation claim,
+    // and the exemption is about history clocks, not about letting one
+    // through unchecked (audit stack A). The link handover is what
+    // passes through, never the denial.
+    expect(
+      replyNeedsAvailabilityCheck(
+        "That time works, here is the calendar: https://calendly.com/kypads/30min",
+        "Send me the calendar please"
+      )
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "That time works, here is the link to reschedule: https://calendly.com/kypads/30min",
+        "I will reschedule"
+      )
+    ).toBe(true);
+    expect(
+      mightConfirmTime(
+        "That time works, here is the calendar: https://calendly.com/kypads/30min",
+        "Send me the calendar please"
+      )
+    ).toBe(true);
+    // A reschedule is not a follow-up: the old clock must not name the
+    // slot for a turn that abandons the earlier ask for a new time.
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Try this direct link instead: https://calendly.com/kypads/30min",
+        "Perhaps 5pm PST?\nI need to reschedule, the link didn't work"
+      )
+    ).toBe(false);
+    expect(
+      mightConfirmTime(
+        "Try this direct link instead: https://calendly.com/kypads/30min",
+        "Perhaps 5pm PST?\nI need to reschedule, the link didn't work"
+      )
+    ).toBe(false);
+    expect(
+      replyNeedsAvailabilityCheck(
+        "Thursday 5pm PST works for you.",
+        "I need to reschedule to Thursday 5pm PST"
+      )
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityCheck("5pm PST works for you.", "Send me the calendar for 5pm PST")
+    ).toBe(true);
+  });
+
+  it("runs no calendar lookup for a calendar request or a reschedule intent", async () => {
+    const findSlots = vi.fn(async () => ({ ok: false, detail: "lookup_failed" }));
+    const notifyTeam = vi.fn(async () => undefined);
+    const handover = `Here is the calendar, pick a time that works for you: ${LINK}`;
+    const calendar = await guardOutgoingTimeConfirmation(
+      {
+        businessId: biz,
+        reply: handover,
+        customerText: "Send me the calendar please",
+        now: NOW,
+        timezone: "America/Phoenix"
+      },
+      { findSlots, notifyTeam }
+    );
+    expect(calendar.rewritten).toBe(false);
+    expect(calendar.reply).toBe(handover);
+    expect(findSlots).not.toHaveBeenCalled();
+    expect(notifyTeam).not.toHaveBeenCalled();
+
+    const reschedule = await guardOutgoingTimeConfirmation(
+      {
+        businessId: biz,
+        reply: `No problem, here is the link to reschedule. Pick a time that works for you: ${LINK}`,
+        customerText: "I will reschedule",
+        now: NOW,
+        timezone: "America/Phoenix"
+      },
+      { findSlots, notifyTeam }
+    );
+    expect(reschedule.rewritten).toBe(false);
+    expect(findSlots).not.toHaveBeenCalled();
+    expect(notifyTeam).not.toHaveBeenCalled();
+  });
+});
+
+describe("box worker owner paste detector (outage fallback)", () => {
+  // Mirror of the canonical guard's ownerTurnPastesSchedule: the worker
+  // applies it only when the platform cannot answer, so a pasted
+  // schedule is never denied as an unverified time during an outage.
+  // A single window is one specific time, not a paste.
+  it.each([
+    ["a single window", "2-3pm works for Dave", false],
+    ["a single clock", "Tell Dave that 5pm works for him", false],
+    ["a day label naming one time", "Monday 5pm works for Dave", false],
+    ["no clocks at all", "Tell Dave that works for him", false],
+    ["two ranges", "2-3pm and 4-5pm work for Dave", true],
+    ["a range plus another clock", "Ana 2-3pm, Ben 5pm", true],
+    ["a range next to two day labels", "Mon and Tue: 2-3pm works for Dave", true],
+    ["a single range next to one day label", "Monday 2-3pm works for Dave", false],
+    ["a single range in a multi-line turn", "Here are the hours:\nAna 2-3pm\nCan you confirm?", true],
+    [
+      "a multi-line paste",
+      "Here are the staff schedules:\nMon: Ana 9am-5pm, Ben 10am-6pm\nTue: Ana 9am-5pm\nCan you confirm the team is covered?",
+      true
+    ],
+    [
+      "a multi-line list",
+      "Staff this week:\nMon: Ana 9am, Ben 10am\nTue: Ana 9am, Ben 10am\nAre we covered?",
+      true
+    ]
+  ])("%s", (_label, text, expected) => {
+    expect(ownerTurnPastesSchedule(text)).toBe(expected);
+  });
+});
+
+describe("offerBody", () => {
+  it("returns the text after an owner or staff prefix", () => {
+    expect(offerBody("Owner: Tue 3pm")).toBe("Tue 3pm");
+    expect(offerBody("staff :  9am ")).toBe("9am");
+    expect(offerBody("owner:")).toBe("");
+    expect(offerBody("owners: x")).toBeNull();
+    expect(offerBody("owner: a\u2028b")).toBeNull();
+  });
+
+  it("parses the line-separator attack string in linear time", () => {
+    const line = "owner:" + " ".repeat(50_000) + "x\u2028y";
+    const started = performance.now();
+    const out = offerBody(line);
+    expect(performance.now() - started).toBeLessThan(50);
+    expect(out).toBeNull();
   });
 });

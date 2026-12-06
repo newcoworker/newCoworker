@@ -39,8 +39,8 @@ import { startFakeApp, type FakeApp } from "./fake-app";
  */
 
 const ROSTER_MEMBER = "+16025245719";
-const OWNER_CELL = "+16026951142";
-const BUSINESS_DID = "+16028053377";
+const OWNER_CELL = "+16025550122";
+const BUSINESS_DID = "+16025550123";
 const LEAD = "+14805550143";
 /** The lead's name, as an extraction would have produced it. */
 const LEAD_NAME = "Salma A.";

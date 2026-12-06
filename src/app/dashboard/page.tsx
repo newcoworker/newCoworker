@@ -20,6 +20,9 @@ import {
 import { staffModeEnabled } from "@/lib/owner-surfaces/staff-mode";
 import { CoworkerProvisioningProgress } from "@/components/dashboard/CoworkerProvisioningProgress";
 import { PhoneNumberCard } from "@/components/dashboard/PhoneNumberCard";
+import { OverCapBehaviorCard } from "@/components/dashboard/OverCapBehaviorCard";
+import { isChatOverCap } from "@/lib/plans/over-cap";
+import { parseOverCapBehavior } from "@/lib/dashboard-chat/local-gate";
 import { UnverifiedEmailBanner } from "@/components/dashboard/UnverifiedEmailBanner";
 import { getCustomerProfileByEmail } from "@/lib/db/customer-profiles";
 import { Card } from "@/components/ui/Card";
@@ -31,17 +34,16 @@ import { StaffSmsToggle } from "@/components/dashboard/StaffSmsToggle";
 import { LocalDateTime } from "@/components/dashboard/LocalDateTime";
 import type { PlanTier } from "@/lib/plans/tier";
 import { smsMonthlyLine, voiceMinutesLine } from "@/lib/plans/usage-copy";
-import { getChatSpendSnapshotForBusiness, getSmsBonusGrantTotals } from "@/lib/db/chat-usage";
 import { getVoiceBillingSnapshotForBusiness } from "@/lib/db/voice-usage";
-import { getBillingWindowUsageTotals } from "@/lib/db/usage";
 import { effectiveSmsMonthlyCap } from "@/lib/plans/limits";
-import { translatorAllowedForTier } from "@/lib/plans/translator";
 import {
-  aiBudgetPlanMeter,
-  planMeterMinutes,
-  smsPlanMeterFromGrants,
-  voicePlanMeter
-} from "@/lib/plans/usage-meters";
+  fetchAllowanceSnapshot,
+  formatAllowanceDate,
+  formatAllowanceUnits,
+  type AllowanceSnapshot
+} from "@/lib/plans/allowance-snapshot";
+import { translatorAllowedForTier } from "@/lib/plans/translator";
+import { planMeterMinutes, voicePlanMeter } from "@/lib/plans/usage-meters";
 
 export const dynamic = "force-dynamic";
 
@@ -61,7 +63,7 @@ export default async function DashboardPage() {
   const { data: businesses } = await db
     .from("businesses")
     .select(
-      "id, name, owner_email, status, tier, enterprise_limits, is_paused, customer_channels_enabled, created_at, phone, timezone"
+      "id, name, owner_email, status, tier, enterprise_limits, is_paused, customer_channels_enabled, over_cap_behavior, created_at, phone, timezone"
     )
     .in("id", activeBusinessId ? [activeBusinessId] : [])
     .order("created_at", { ascending: false });
@@ -75,20 +77,9 @@ export default async function DashboardPage() {
   // Voice / SMS / AI usage shown on the Plan card, mirroring the Billing page
   // sources so the caps and consumption match. All non-fatal: a lookup blip
   // falls back to the static plan copy rather than blanking the dashboard.
-  let chatSpend: Awaited<ReturnType<typeof getChatSpendSnapshotForBusiness>> | null = null;
   let voiceSnapshot: Awaited<ReturnType<typeof getVoiceBillingSnapshotForBusiness>> | null = null;
-  let smsWindow: { used: number; windowStart: string } | null = null;
-  let smsBonusTotals = {
-    textsPurchased: 0,
-    textsRemaining: 0,
-    textsConsumed: 0,
-    grants: [] as {
-      purchased: number;
-      remaining: number;
-      purchasedAt: string | null;
-      expiresAt: string | null;
-    }[]
-  };
+  let smsAllowance: AllowanceSnapshot | null = null;
+  let chatAllowance: AllowanceSnapshot | null = null;
   // Per-surface staff mode for SMS. Defaults to enabled on its own if the
   // read fails, so this never blanks the card.
   let staffSmsReplyEnabled = true;
@@ -98,37 +89,19 @@ export default async function DashboardPage() {
       latestProvisioning,
       telnyxRoute,
       telnyxSettings,
-      chatSpend,
       voiceSnapshot,
-      smsWindow,
-      staffSmsReplyEnabled,
-      smsBonusTotals
+      smsAllowance,
+      chatAllowance,
+      staffSmsReplyEnabled
     ] = await Promise.all([
       getRecentActivity(business.id, 10, undefined, business.tier),
       getLatestProvisioningStatus(business.id),
       getTelnyxVoiceRouteForBusiness(business.id),
       getBusinessTelnyxSettings(business.id),
-      getChatSpendSnapshotForBusiness(
-        business.id,
-        db,
-        (business.tier ?? null) as PlanTier | null
-      ).catch(() => null),
       getVoiceBillingSnapshotForBusiness(business.id).catch(() => null),
-      getBillingWindowUsageTotals(business.id, db)
-        // Cap surface: show text UNITS (the number the reserve RPC enforces),
-        // ceiled so the displayed remainder is never more than Postgres allows.
-        .then((t) => ({
-          used: Math.ceil(t.sms_text_units),
-          windowStart: t.windowStart
-        }))
-        .catch(() => null),
-      staffModeEnabled(business.id, "sms"),
-      getSmsBonusGrantTotals(business.id, db).catch(() => ({
-        textsPurchased: 0,
-        textsRemaining: 0,
-        textsConsumed: 0,
-        grants: []
-      }))
+      fetchAllowanceSnapshot(db, business.id, "sms"),
+      fetchAllowanceSnapshot(db, business.id, "chat"),
+      staffModeEnabled(business.id, "sms")
     ]);
   }
 
@@ -158,22 +131,7 @@ export default async function DashboardPage() {
         })
       )
     : null;
-  const smsMeter =
-    smsWindow !== null && smsCap !== null && Number.isFinite(smsCap)
-      ? smsPlanMeterFromGrants({
-          usedThisPeriod: smsWindow.used,
-          includedCap: smsCap,
-          grants: smsBonusTotals.grants,
-          windowStart: smsWindow.windowStart
-        })
-      : null;
-  const aiMeter = chatSpend
-    ? aiBudgetPlanMeter({
-        spendMicros: chatSpend.spendMicros,
-        baseCapMicros: chatSpend.baseCapMicros,
-        unexpiredCreditMicros: chatSpend.creditMicros
-      })
-    : null;
+  const money = (micros: number) => `$${(micros / 1_000_000).toFixed(2)}`;
 
   // Verification status. The auth user's `email_confirmed_at` is
   // authoritative, a signed-in owner whose auth email is confirmed is
@@ -257,6 +215,12 @@ export default async function DashboardPage() {
             />
           </Card>
 
+          <OverCapBehaviorCard
+            businessId={business.id}
+            initialBehavior={parseOverCapBehavior(business.over_cap_behavior)}
+            isOverCap={isChatOverCap(chatAllowance)}
+          />
+
           {/* Status Card */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <Card>
@@ -301,26 +265,76 @@ export default async function DashboardPage() {
                       locale
                     )}
                 <br />
-                {smsMeter
-                  ? t("textsUsage", {
-                      used: smsMeter.used.toLocaleString(),
-                      cap: smsMeter.cap.toLocaleString()
-                    })
+                {smsAllowance
+                  ? t("textsSentPeriod", { sent: formatAllowanceUnits(smsAllowance.sentUnits) })
                   : smsMonthlyLine(
                       business.tier as PlanTier,
                       business.tier === "enterprise" ? business.enterprise_limits : undefined,
                       locale,
                       smsCap ?? undefined
                     )}
-                {aiMeter && (
+                {smsAllowance?.planCap != null && (
                   <>
                     <br />
-                    {t("aiBudgetUsage", {
-                      spent: `$${(aiMeter.used / 1_000_000).toFixed(2)}`,
-                      cap: `$${(aiMeter.cap / 1_000_000).toFixed(2)}`
+                    {t("textsPlanLine", {
+                      used: formatAllowanceUnits(smsAllowance.planUsed),
+                      cap: formatAllowanceUnits(smsAllowance.planCap)
                     })}
                   </>
                 )}
+                {smsAllowance != null && smsAllowance.overageUnits > 0 && (
+                  <>
+                    <br />
+                    {t("textsOverageLine", {
+                      overage: formatAllowanceUnits(smsAllowance.overageUnits)
+                    })}
+                  </>
+                )}
+                {smsAllowance?.packs.map((pack) => (
+                  <span key={pack.id}>
+                    <br />
+                    {pack.expiresAt
+                      ? t("textsPackLine", {
+                          remaining: formatAllowanceUnits(pack.remaining),
+                          purchased: formatAllowanceUnits(pack.purchased),
+                          date: formatAllowanceDate(pack.expiresAt)
+                        })
+                      : t("textsPackOpenLine", {
+                          remaining: formatAllowanceUnits(pack.remaining),
+                          purchased: formatAllowanceUnits(pack.purchased)
+                        })}
+                  </span>
+                ))}
+                {chatAllowance?.planCap != null && (
+                  <>
+                    <br />
+                    {t("aiPlanLine", {
+                      spent: money(chatAllowance.planUsed),
+                      cap: money(chatAllowance.planCap)
+                    })}
+                  </>
+                )}
+                {chatAllowance != null && chatAllowance.overageUnits > 0 && (
+                  <>
+                    <br />
+                    {t("aiOverageLine", { overage: money(chatAllowance.overageUnits) })}
+                  </>
+                )}
+                {chatAllowance?.packs.map((pack) => (
+                  <span key={pack.id}>
+                    <br />
+                    {pack.expiresAt
+                      ? t("aiPackLine", {
+                          remaining: money(pack.remaining),
+                          purchased: money(pack.purchased),
+                          date: formatAllowanceDate(pack.expiresAt)
+                        })
+                      : t("aiPackOpenLine", {
+                          remaining: money(pack.remaining),
+                          purchased: money(pack.purchased)
+                        })}
+                  </span>
+                ))}
               </p>
             </Card>
             <Card>

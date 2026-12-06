@@ -6,10 +6,13 @@
  * backstop; this is the same claim and charge, for the business that is
  * blocked right now.
  *
- * Bearer: `Authorization: Bearer <INTERNAL_CRON_SECRET>`.
+ * Bearers: `Authorization: Bearer <INTERNAL_CRON_SECRET>` for Edge and app
+ * senders, or `Authorization: Bearer <VOICE_BRIDGE_SMS_RELOAD_SECRET>` for
+ * the voice bridge. The bridge secret is accepted only by this route.
  */
 
 import { assertCronAuth } from "@/lib/cron-auth";
+import { assertVoiceBridgeSmsReloadAuth } from "@/lib/voice-bridge-sms-reload-auth";
 import { errorResponse, successResponse } from "@/lib/api-response";
 import { reloadUsagePackNow } from "@/lib/billing/auto-reload-sweep";
 
@@ -20,7 +23,7 @@ const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function POST(request: Request): Promise<Response> {
-  if (!assertCronAuth(request)) {
+  if (!assertCronAuth(request) && !assertVoiceBridgeSmsReloadAuth(request)) {
     return errorResponse("FORBIDDEN", "Invalid cron bearer", 403);
   }
 

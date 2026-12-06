@@ -105,7 +105,10 @@ fi
 # pull_request runs are the primary path. This wake only matters once the
 # branch actually contains lupe.yml; dispatching a ref that lacks the file
 # 404s and would not create a lupe check.
-if ! gh api "repos/$REPO/contents/.github/workflows/lupe.yml" -f ref="$HEAD_BRANCH" --jq .path >/dev/null; then
+# gh api treats -f as a POST body. The contents endpoint then returns 404
+# even when the file is on the branch. Pass ref in the query string so this
+# stays a GET.
+if ! gh api "repos/$REPO/contents/.github/workflows/lupe.yml?ref=${HEAD_BRANCH}" --jq .path >/dev/null; then
   log "lupe.yml is not on $HEAD_BRANCH; cannot dispatch a lupe check onto that head."
   exit 1
 fi

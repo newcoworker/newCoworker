@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/cron-auth", () => ({
   assertCronAuth: vi.fn()
@@ -12,11 +12,12 @@ import { assertCronAuth } from "@/lib/cron-auth";
 import { reloadUsagePackNow } from "@/lib/billing/auto-reload-sweep";
 
 const BIZ = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
+const ORIGINAL_RELOAD = process.env.VOICE_BRIDGE_SMS_RELOAD_SECRET;
 
-function request(body: unknown): Request {
+function request(body: unknown, bearer = "secret"): Request {
   return new Request("http://localhost/api/internal/usage-pack-auto-reload-now", {
     method: "POST",
-    headers: { Authorization: "Bearer secret", "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
     body: typeof body === "string" ? body : JSON.stringify(body)
   });
 }
@@ -24,8 +25,14 @@ function request(body: unknown): Request {
 describe("api/internal/usage-pack-auto-reload-now", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    delete process.env.VOICE_BRIDGE_SMS_RELOAD_SECRET;
     vi.mocked(assertCronAuth).mockReturnValue(true);
     vi.mocked(reloadUsagePackNow).mockResolvedValue({ outcome: "granted" });
+  });
+
+  afterEach(() => {
+    if (ORIGINAL_RELOAD === undefined) delete process.env.VOICE_BRIDGE_SMS_RELOAD_SECRET;
+    else process.env.VOICE_BRIDGE_SMS_RELOAD_SECRET = ORIGINAL_RELOAD;
   });
 
   it("rejects a bad cron bearer", async () => {
@@ -33,6 +40,20 @@ describe("api/internal/usage-pack-auto-reload-now", () => {
     const res = await POST(request({ businessId: BIZ }));
     expect(res.status).toBe(403);
     expect(reloadUsagePackNow).not.toHaveBeenCalled();
+  });
+
+  it("accepts the voice-bridge reload token when the cron bearer does not match", async () => {
+    vi.mocked(assertCronAuth).mockReturnValue(false);
+    process.env.VOICE_BRIDGE_SMS_RELOAD_SECRET = "bridge-only-token";
+    const ok = await POST(request({ businessId: BIZ, category: "sms" }, "bridge-only-token"));
+    expect(ok.status).toBe(200);
+    expect(reloadUsagePackNow).toHaveBeenCalledWith(BIZ);
+
+    const wrong = await POST(request({ businessId: BIZ }, "other-token"));
+    expect(wrong.status).toBe(403);
+    const voice = await POST(request({ businessId: BIZ, category: "voice" }, "bridge-only-token"));
+    expect(voice.status).toBe(400);
+    expect(reloadUsagePackNow).toHaveBeenCalledTimes(1);
   });
 
   it("rejects a body that is not JSON or has no business id", async () => {

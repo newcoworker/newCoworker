@@ -27,12 +27,12 @@ import {
   renewalPriceAfterPromo
 } from "@/lib/pricing";
 import {
-  MembershipPackAddOns,
-  membershipPackAddOnsDueTodayCents
+  MembershipPackAddOns
 } from "@/components/billing/MembershipPackAddOns";
-import type {
-  MembershipPackAddonOption,
-  MembershipPackAddonSelection
+import {
+  membershipPackAddOnsDueTodayCents,
+  type MembershipPackAddonOption,
+  type MembershipPackAddonSelection
 } from "@/lib/billing/membership-pack-addons";
 
 type OrderSummaryCardProps = {

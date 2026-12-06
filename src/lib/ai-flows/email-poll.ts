@@ -34,18 +34,28 @@ import { workspaceProxyForBusiness } from "@/lib/workspace/proxy";
 import { connectionEmail } from "@/lib/email/mailbox-options";
 import { tenantEmailDomain } from "@/lib/email/tenant-mailbox";
 import { getWorkspaceOAuthConnection } from "@/lib/db/workspace-oauth-connections";
+import { getBusinessTimezone } from "@/lib/db/businesses";
 import { isEmailProviderConfigKey, providerFromKey } from "@/lib/voice-tools/connections";
 import { enqueueAiFlowRun } from "@/lib/ai-flows/db";
 import {
+  buildEmailThreadContext,
   emailTriggerScope,
   evaluateTriggerConditions,
+  formatRelationshipHint,
   htmlToText,
   looksLikeStrippedTemplate,
+  EMAIL_THREAD_PRIOR_MAX,
+  type EmailThreadPriorMessage,
   type InboundEmailMessage
 } from "@/lib/ai-flows/trigger-eval";
 import { recordFailure, recordSystemLog } from "@/lib/db/system-logs";
 import { providerFailureDetail } from "@/lib/workspace/failure-detail";
-import { recordInboundTriggerEmail } from "@/lib/db/email-log";
+import {
+  listPriorEmailLogForThreadAndSender,
+  recordInboundTriggerEmail,
+  type PriorEmailLogRow
+} from "@/lib/db/email-log";
+import { findContactsByEmails } from "@/lib/db/contact-emails";
 import { findOutreachReply, internetHeader, type OutreachReplyMatch } from "@/lib/outreach/inbound-reply";
 import { noteProspectReply } from "@/lib/outreach/reply";
 import type { TriggerCondition } from "@/lib/ai-flows/schema";
@@ -161,6 +171,24 @@ export function gmailBodyText(payload: GmailPart | undefined): string {
   return plainText;
 }
 
+/**
+ * The raw text/calendar (ICS) part of a Gmail message, when one is attached.
+ * A calendar invite's DTSTART is the machine-readable start time; the body
+ * prose is the fallback. Empty when the message carries no ICS part, so the
+ * invite helper falls back to the body text.
+ */
+export function gmailIcsText(payload: GmailPart | undefined): string {
+  if (!payload) return "";
+  const flat: GmailPart[] = [];
+  const walk = (p: GmailPart) => {
+    flat.push(p);
+    for (const child of p.parts ?? []) walk(child);
+  };
+  walk(payload);
+  const ics = flat.find((p) => p.mimeType === "text/calendar" && p.body?.data);
+  return ics ? b64UrlDecode(ics.body!.data!) : "";
+}
+
 type GmailHeader = { name?: string; value?: string };
 
 /** Case-insensitive Gmail header lookup. */
@@ -241,11 +269,15 @@ async function fetchGmailMessages(
     // internalDate is epoch-ms-as-string; a malformed value must degrade to
     // "no timestamp", not throw and abort the whole mailbox poll.
     const internalMs = Number(msg.internalDate);
+    const icsText = gmailIcsText(msg.payload);
     out.push({
       id,
       fromEmail: parseFromAddress(gmailHeader(headers, "From")),
       subject: gmailHeader(headers, "Subject"),
       bodyText: gmailBodyText(msg.payload),
+      // The ICS part, when the message carries one: its DTSTART is the
+      // machine-readable invite start. Omitted when absent, like threadId.
+      ...(icsText ? { icsText } : {}),
       // Gmail groups a conversation under one threadId, which every reply
       // shares. Carried through to {{trigger.thread_id}} so a notify step can
       // cool down per CONVERSATION instead of texting once per reply.
@@ -322,6 +354,7 @@ type GraphMessage = {
   from?: { emailAddress?: { address?: string } };
   body?: { contentType?: string; content?: string };
   receivedDateTime?: string;
+  isDraft?: boolean;
 };
 
 async function fetchMicrosoftMessages(
@@ -530,6 +563,191 @@ export async function threadsWeHaveRepliedOn(
 /** Page size for the flow listing, paged so no flow is silently skipped. */
 export const EMAIL_POLL_FLOW_PAGE = 100;
 
+/**
+ * Max distinct threads whose provider history is fetched per mailbox per
+ * poll. One provider call per thread, so a burst cannot turn the poll into a
+ * fan-out; threads past the cap keep the email_log signal only.
+ */
+const EMAIL_THREAD_HISTORY_MAX_THREADS = 25;
+
+/** Prior-thread history for one conversation, as the poller assembles it. */
+export type EmailThreadHistory = {
+  /** Prior messages on the thread, oldest first, current messages excluded. */
+  prior: EmailThreadPriorMessage[];
+  /** True when a message on the thread was sent from the connected mailbox. */
+  hasOurSentReply: boolean;
+};
+
+/**
+ * Read one conversation back from the provider: the prior messages for the
+ * classify context, and whether WE have sent on it.
+ *
+ * The email_log signal behind threadsWeHaveRepliedOn only knows about
+ * PLATFORM sends. A reply sent from the connected mailbox itself (Brian
+ * answering from Gmail, or from Outlook) leaves no platform row, so the
+ * thread read as brand new: live, Nov 20 2026, Luis Casas's 29-run thread
+ * ("Re: [Contact form] Quick idea") classified sales_lead 13 times because
+ * every Gmail reply from Brian was invisible to the poller. The provider
+ * thread is the only place that reply exists.
+ *
+ * Gmail: threads.get returns every message in the conversation, sent ones
+ * included (labelIds SENT, or a From on our account / tenant domain).
+ * Microsoft: /me/messages spans Sent too, so a conversationId filter over it
+ * sees our replies the same way. Either way the current message(s) are
+ * excluded from the prior lines: they are the payload, not the context.
+ *
+ * Best-effort by design, like threadsWeHaveRepliedOn: a failure returns an
+ * empty history, which degrades to the email_log signal alone.
+ */
+export async function fetchEmailThreadHistory(
+  businessId: string,
+  link: { connectionId: string; providerConfigKey: string },
+  threadId: string,
+  currentMessageIds: ReadonlySet<string>,
+  accountEmail: string | null | undefined,
+  tenantDomain: string,
+  isGoogleMailbox: boolean
+): Promise<EmailThreadHistory> {
+  const empty: EmailThreadHistory = { prior: [], hasOurSentReply: false };
+  if (!threadId.trim()) return empty;
+  try {
+    if (isGoogleMailbox) {
+      const res = await workspaceProxyForBusiness(businessId, link, {
+        endpoint: `/gmail/v1/users/me/threads/${encodeURIComponent(threadId.trim())}?format=full`,
+        method: "GET"
+      });
+      if (!res) throw new Error("email_not_connected");
+      const d = res.data as {
+        messages?: Array<{
+          id?: string;
+          labelIds?: string[];
+          internalDate?: string;
+          payload?: GmailPart & { headers?: GmailHeader[] };
+        }>;
+      };
+      const prior: EmailThreadPriorMessage[] = [];
+      let hasOurSentReply = false;
+      for (const m of d?.messages ?? []) {
+        const id = typeof m.id === "string" ? m.id : "";
+        // A draft is unsent: it is not a turn in the thread, and it must
+        // not set hasOurSentReply or appear in prior as "us".
+        if ((m.labelIds ?? []).includes("DRAFT")) continue;
+        const from = parseFromAddress(gmailHeader(m.payload?.headers, "From"));
+        // SENT is the provider's own word for "from this mailbox", which
+        // catches a send-as alias on an unrelated domain that no address
+        // list of ours could name; the address check is the backstop.
+        const ours =
+          (m.labelIds ?? []).includes("SENT") ||
+          isOwnOutboundSender(from, accountEmail, tenantDomain);
+        if (ours) hasOurSentReply = true;
+        if (!id || currentMessageIds.has(id)) continue;
+        const snippet = gmailBodyText(m.payload)
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 200);
+        if (!snippet) continue;
+        const ms = Number(m.internalDate);
+        prior.push({
+          from: from || "(unknown)",
+          ...(Number.isFinite(ms) ? { date: new Date(ms).toISOString() } : {}),
+          snippet,
+          ...(ours ? { ours: true } : {})
+        });
+      }
+      // Gmail returns the thread oldest first; keep the newest prior lines.
+      return { prior: prior.slice(-EMAIL_THREAD_PRIOR_MAX), hasOurSentReply };
+    }
+    // Graph requires every $orderby property to also appear in $filter,
+    // so a conversationId-only filter cannot order by receivedDateTime:
+    // the request would 400 with InefficientFilter and the catch below
+    // would return an empty history, silently dropping sent-reply
+    // detection and thread context for Outlook tenants. Leading the
+    // filter with a receivedDateTime range makes $orderby=receivedDateTime
+    // desc legal (the same query the inbox poller uses), so the newest 50
+    // come back first instead of an unordered oldest 50 on long threads.
+    // The in-code sort below stays as a backstop.
+    const conv = threadId.trim().replace(/'/g, "''");
+    const params =
+      `$filter=${encodeURIComponent(`receivedDateTime ge 1970-01-01T00:00:00Z and conversationId eq '${conv}'`)}` +
+      `&$orderby=${encodeURIComponent("receivedDateTime desc")}` +
+      `&$top=50` +
+      `&$select=id,subject,from,body,receivedDateTime,isDraft`;
+    const res = await workspaceProxyForBusiness(businessId, link, {
+      endpoint: `/v1.0/me/messages?${params}`,
+      method: "GET"
+    });
+    if (!res) throw new Error("email_not_connected");
+    const d = res.data as { value?: GraphMessage[] };
+    const prior: EmailThreadPriorMessage[] = [];
+    let hasOurSentReply = false;
+    for (const r of d?.value ?? []) {
+      const id = typeof r.id === "string" ? r.id : "";
+      // A draft is unsent: it is not a turn in the thread, and it must
+      // not set hasOurSentReply or appear in prior as "us".
+      if (r.isDraft) continue;
+      const from = r.from?.emailAddress?.address ?? "";
+      const ours = isOwnOutboundSender(from, accountEmail, tenantDomain);
+      if (ours) hasOurSentReply = true;
+      if (!id || currentMessageIds.has(id)) continue;
+      const raw =
+        r.body?.contentType?.toLowerCase() === "html"
+          ? htmlToText(r.body?.content ?? "")
+          : (r.body?.content ?? "");
+      const snippet = raw.replace(/\s+/g, " ").trim().slice(0, 200);
+      if (!snippet) continue;
+      prior.push({
+        from: from || "(unknown)",
+        ...(r.receivedDateTime ? { date: r.receivedDateTime } : {}),
+        snippet,
+        ...(ours ? { ours: true } : {})
+      });
+    }
+    // The provider returns newest first; sort oldest first by
+    // receivedDateTime as a backstop, so the newest prior turns survive
+    // the slice below. Messages with no date sort first; they are still
+    // context.
+    prior.sort((a, b) => (Date.parse(a.date ?? "") || 0) - (Date.parse(b.date ?? "") || 0));
+    return { prior: prior.slice(-EMAIL_THREAD_PRIOR_MAX), hasOurSentReply };
+  } catch (e) {
+    console.error("fetchEmailThreadHistory", e instanceof Error ? e.message : String(e));
+    return empty;
+  }
+}
+
+/**
+ * Prior email_log rows for one message, as thread-context lines.
+ *
+ * The provider thread is the primary source; these rows fill in only when it
+ * came back empty (a provider failure, or a thread the provider cannot see).
+ * Same-thread rows only: a sender's mail on OTHER threads is relationship
+ * evidence, not thread context, and feeds the hint line instead. The current
+ * message's own row (logged by an earlier tick that re-read it) is excluded.
+ */
+export function priorLogRowsAsThreadContext(
+  rows: PriorEmailLogRow[],
+  threadId: string | undefined,
+  currentMessageId: string
+): EmailThreadPriorMessage[] {
+  if (!threadId) return [];
+  return rows
+    .filter((r) => r.thread_id === threadId && r.provider_message_id !== currentMessageId)
+    .slice(0, EMAIL_THREAD_PRIOR_MAX)
+    .reverse()
+    .map((r) => {
+      const snippet = `${r.subject ?? ""} ${r.body_preview ?? ""}`
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 200);
+      return {
+        from: (r.from_email ?? "").trim() || "(unknown)",
+        ...(r.created_at ? { date: r.created_at } : {}),
+        snippet,
+        ...(r.direction === "outbound" ? { ours: true } : {})
+      };
+    })
+    .filter((p) => p.snippet.length > 0);
+}
+
 export type EmailPollDeps = {
   findOutreachReply?: typeof findOutreachReply;
   noteProspectReply?: typeof noteProspectReply;
@@ -594,6 +812,19 @@ export async function pollEmailTriggers(
         connectionId: conn.connection_id,
         providerConfigKey: conn.provider_config_key
       };
+      // The business timezone, once per mailbox group: a calendar invite's
+      // start renders in it (Nov 20 2026: the triage text copied the
+      // invite's GMT+8 wall time). Best-effort: a failed lookup leaves the
+      // invite var out of the scope rather than failing the tick.
+      let businessTimezone: string | null = null;
+      try {
+        businessTimezone = await getBusinessTimezone(businessId, db);
+      } catch (e) {
+        console.error(
+          "business timezone lookup",
+          e instanceof Error ? e.message : String(e)
+        );
+      }
       // A message counts as handled once EVERY flow on this mailbox has an
       // evaluation marker for it (markers are written for matches and
       // non-matches alike, below). This is what lets a >cap burst drain
@@ -729,6 +960,57 @@ export async function pollEmailTriggers(
         inbound.map((m) => m.threadId).filter((t): t is string => Boolean(t)),
         db
       );
+      // Prior-thread context for classify, and mailbox-sent replies. Same
+      // once-per-poll batching as repliedThreads: one provider call per
+      // distinct thread (capped), one email_log read for thread + sender
+      // history, one contacts scan for the relationship hint. Every leg is
+      // best-effort, so a failure here degrades to the context-free scope
+      // the poller built before, never a thrown poll. The context is for
+      // classify only: trigger conditions test the newest message
+      // (scope.newestText), never this block, so a keyword in an older
+      // message, or in the relationship hint, cannot fire a flow the new
+      // mail does not match.
+      const threadIds = [
+        ...new Set(inbound.map((m) => m.threadId).filter((t): t is string => Boolean(t)))
+      ];
+      const currentIdsByThread = new Map<string, Set<string>>();
+      for (const m of inbound) {
+        if (!m.threadId) continue;
+        const ids = currentIdsByThread.get(m.threadId) ?? new Set<string>();
+        ids.add(m.id);
+        currentIdsByThread.set(m.threadId, ids);
+      }
+      const histories = new Map<string, EmailThreadHistory>();
+      for (const tid of threadIds.slice(0, EMAIL_THREAD_HISTORY_MAX_THREADS)) {
+        histories.set(
+          tid,
+          await fetchEmailThreadHistory(
+            businessId,
+            link,
+            tid,
+            // Every tid comes from an inbound message, and the map holds an
+            // entry for every inbound message with a thread id, so get()
+            // cannot miss here; no fallback to cover.
+            currentIdsByThread.get(tid)!, 
+            accountEmail,
+            tenantDomain,
+            isGoogleMailbox
+          )
+        );
+      }
+      const senderEmails = [...new Set(inbound.map((m) => m.fromEmail).filter(Boolean))];
+      const priorLogRows = await listPriorEmailLogForThreadAndSender(
+        businessId,
+        threadIds,
+        senderEmails,
+        db
+      );
+      let contactLinks = new Map<string, { customerE164: string; displayName: string | null }>();
+      try {
+        contactLinks = await findContactsByEmails(businessId, senderEmails, db);
+      } catch (e) {
+        console.error("email thread contact lookup", e instanceof Error ? e.message : String(e));
+      }
       const findReply = deps?.findOutreachReply ?? findOutreachReply;
       const noteReply = deps?.noteProspectReply ?? noteProspectReply;
       for (const msg of inbound) {
@@ -756,17 +1038,49 @@ export async function pollEmailTriggers(
         } catch (e) {
           console.error("outreach reply record", e instanceof Error ? e.message : String(e));
         }
+        const history = msg.threadId ? histories.get(msg.threadId) : undefined;
+        // A reply sent from the connected mailbox counts exactly like a
+        // platform send: the Luis thread read as brand new for 29 runs
+        // because Brian's Gmail replies left no platform row.
+        const mailboxSentReply = Boolean(history?.hasOurSentReply);
+        const senderKey = msg.fromEmail.trim().toLowerCase();
+        const senderLogRows = priorLogRows.filter(
+          (r) =>
+            (r.from_email ?? "").trim().toLowerCase() === senderKey &&
+            r.provider_message_id !== msg.id
+        );
+        const providerPrior = history?.prior ?? [];
+        const prior =
+          providerPrior.length > 0
+            ? providerPrior
+            : priorLogRowsAsThreadContext(priorLogRows, msg.threadId, msg.id);
+        const contact = contactLinks.get(senderKey);
+        const relationship = formatRelationshipHint({
+          senderEmail: msg.fromEmail,
+          contactName: contact?.displayName ?? null,
+          hasContact: Boolean(contact),
+          priorCount: senderLogRows.length,
+          lastDate: senderLogRows[0]?.created_at ?? null
+        });
+        const threadContext = buildEmailThreadContext(prior, relationship);
         const scope = emailTriggerScope(
           {
             ...msg,
             weRepliedOnThread: Boolean(
-              (msg.threadId && repliedThreads.has(msg.threadId)) || outreachReply
+              (msg.threadId && repliedThreads.has(msg.threadId)) ||
+                outreachReply ||
+                mailboxSentReply
             ),
-            outreachReply
+            outreachReply,
+            ...(threadContext ? { threadContext } : {})
           },
           // accountEmail so the connected mailbox drops out of others_*: the
           // prospect is whoever is left after us and the sender.
-          { connectionId, ...(accountEmail ? { selfEmail: accountEmail } : {}) }
+          {
+            connectionId,
+            ...(accountEmail ? { selfEmail: accountEmail } : {}),
+            businessTimezone
+          }
         );
         for (const flow of group) {
           seenRows.push({ flow_id: flow.id, message_id: msg.id });
@@ -776,7 +1090,13 @@ export async function pollEmailTriggers(
                 conditions,
                 scope.windowText,
                 scope.from,
-                refValuesByFlow.get(flow.id)
+                refValuesByFlow.get(flow.id),
+                undefined,
+                // Newest message only: windowText carries the prior-thread
+                // context block and the reply markers for the classifier,
+                // and a keyword in either must not satisfy a condition the
+                // new mail does not. Same newest-only rule as scope.url.
+                scope.newestText
               )
             )
           )

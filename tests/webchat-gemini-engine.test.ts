@@ -5,11 +5,11 @@ import {
   webchatEngineModel,
   WEBCHAT_ENGINE_DEFAULT_MODEL,
   WEBCHAT_ENGINE_MAX_TOOL_ROUNDS,
-  WEBCHAT_ENGINE_OVER_CAP_REFUSAL,
   WEBCHAT_ENGINE_TURN_TIMEOUT_MS,
   type WebchatGeminiTurnDeps,
   type WebchatJobInputMessage
 } from "@/lib/webchat/gemini-engine";
+import { LOCAL_HANDOFF_LINE } from "@/lib/dashboard-chat/local-gate";
 import { buildAgentInstructions } from "@/lib/vps/sync-vault";
 import { customerLanguageLine } from "@/lib/i18n/customer-language";
 import {
@@ -73,6 +73,9 @@ function makeDeps(overrides: Partial<WebchatGeminiTurnDeps> = {}): Required<
     | "env"
     | "now"
     | "getCustomerLanguages"
+    | "getOverCapBehavior"
+    | "fireCapAlert"
+    | "hasSentLocalHandoff"
   >
 > {
   return {
@@ -88,6 +91,9 @@ function makeDeps(overrides: Partial<WebchatGeminiTurnDeps> = {}): Required<
       defaultLanguage: "en" as const,
       supported: ["en" as const, "es" as const]
     })),
+    getOverCapBehavior: vi.fn(async () => "local" as const),
+    fireCapAlert: vi.fn(async () => undefined),
+    hasSentLocalHandoff: vi.fn(async () => false),
     ...overrides
   };
 }
@@ -161,17 +167,18 @@ describe("runWebchatGeminiTurn", () => {
     expect(deps.chatStep).not.toHaveBeenCalled();
   });
 
-  it("refuses over-cap turns with the worker's copy, without calling Google or metering", async () => {
+  it("sends the handoff line on the first over-cap local turn, without calling Google or metering, and fires the cap alert", async () => {
     const deps = makeDeps({
       getSpendSnapshot: vi.fn(async () => ({
         ...SNAPSHOT_UNDER,
         spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
       }))
     });
-    const res = await runWebchatGeminiTurn(ARGS, deps);
+    const res = await runWebchatGeminiTurn({ ...ARGS, sessionId: "sess-1" }, deps);
     expect(res).toEqual({
-      reply: WEBCHAT_ENGINE_OVER_CAP_REFUSAL,
+      reply: LOCAL_HANDOFF_LINE,
       refusedOverCap: true,
+      suppressedOverCap: false,
       toolRounds: 0,
       model: WEBCHAT_ENGINE_DEFAULT_MODEL,
       usage: null,
@@ -180,6 +187,114 @@ describe("runWebchatGeminiTurn", () => {
     expect(deps.chatStep).not.toHaveBeenCalled();
     expect(deps.meter).not.toHaveBeenCalled();
     expect(deps.getSpendSnapshot).toHaveBeenCalledWith(BIZ, "enterprise");
+    expect(deps.hasSentLocalHandoff).toHaveBeenCalledWith({
+      businessId: BIZ,
+      sessionId: "sess-1",
+      periodStart: SNAPSHOT_UNDER.periodStart
+    });
+    expect(deps.fireCapAlert).toHaveBeenCalledWith({
+      businessId: BIZ,
+      periodStart: SNAPSHOT_UNDER.periodStart,
+      overCapBehavior: "local",
+      spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+    });
+  });
+
+  it("sends the handoff line on an over-cap local turn with no session: fail open, no dedupe possible", async () => {
+    const deps = makeDeps({
+      getSpendSnapshot: vi.fn(async () => ({
+        ...SNAPSHOT_UNDER,
+        spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+      }))
+    });
+    const res = await runWebchatGeminiTurn(ARGS, deps);
+    expect(res.reply).toBe(LOCAL_HANDOFF_LINE);
+    expect(res.refusedOverCap).toBe(true);
+    expect(res.suppressedOverCap).toBe(false);
+    expect(deps.hasSentLocalHandoff).toHaveBeenCalledWith({
+      businessId: BIZ,
+      sessionId: "",
+      periodStart: SNAPSHOT_UNDER.periodStart
+    });
+    expect(deps.fireCapAlert).toHaveBeenCalledWith(
+      expect.objectContaining({ overCapBehavior: "local" })
+    );
+  });
+
+  it("sends nothing on the second over-cap local turn in the same session and period, alert still fires", async () => {
+    const deps = makeDeps({
+      getSpendSnapshot: vi.fn(async () => ({
+        ...SNAPSHOT_UNDER,
+        spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+      })),
+      hasSentLocalHandoff: vi.fn(async () => true)
+    });
+    const res = await runWebchatGeminiTurn({ ...ARGS, sessionId: "sess-1" }, deps);
+    expect(res).toEqual({
+      reply: "",
+      refusedOverCap: true,
+      suppressedOverCap: true,
+      toolRounds: 0,
+      model: WEBCHAT_ENGINE_DEFAULT_MODEL,
+      usage: null,
+      costMicros: 0
+    });
+    expect(deps.chatStep).not.toHaveBeenCalled();
+    expect(deps.meter).not.toHaveBeenCalled();
+    expect(deps.fireCapAlert).toHaveBeenCalledWith({
+      businessId: BIZ,
+      periodStart: SNAPSHOT_UNDER.periodStart,
+      overCapBehavior: "local",
+      spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+    });
+  });
+
+  it("suppresses over-cap turns in pause mode: no reply at all, alert still fires", async () => {
+    const deps = makeDeps({
+      getSpendSnapshot: vi.fn(async () => ({
+        ...SNAPSHOT_UNDER,
+        spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+      })),
+      getOverCapBehavior: vi.fn(async () => "pause" as const)
+    });
+    const res = await runWebchatGeminiTurn({ ...ARGS, sessionId: "sess-1" }, deps);
+    expect(res).toEqual({
+      reply: "",
+      refusedOverCap: true,
+      suppressedOverCap: true,
+      toolRounds: 0,
+      model: WEBCHAT_ENGINE_DEFAULT_MODEL,
+      usage: null,
+      costMicros: 0
+    });
+    expect(deps.chatStep).not.toHaveBeenCalled();
+    expect(deps.meter).not.toHaveBeenCalled();
+    expect(deps.hasSentLocalHandoff).not.toHaveBeenCalled();
+    expect(deps.fireCapAlert).toHaveBeenCalledWith({
+      businessId: BIZ,
+      periodStart: SNAPSHOT_UNDER.periodStart,
+      overCapBehavior: "pause",
+      spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+    });
+  });
+
+  it("a failed over-cap behavior read falls back to local, Brian's default", async () => {
+    const deps = makeDeps({
+      getSpendSnapshot: vi.fn(async () => ({
+        ...SNAPSHOT_UNDER,
+        spendMicros: SNAPSHOT_UNDER.effectiveCapMicros
+      })),
+      getOverCapBehavior: vi.fn(async () => {
+        throw new Error("db down");
+      })
+    });
+    const res = await runWebchatGeminiTurn({ ...ARGS, sessionId: "sess-1" }, deps);
+    expect(res.refusedOverCap).toBe(true);
+    expect(res.suppressedOverCap).toBe(false);
+    expect(res.reply).toBe(LOCAL_HANDOFF_LINE);
+    expect(deps.fireCapAlert).toHaveBeenCalledWith(
+      expect.objectContaining({ overCapBehavior: "local" })
+    );
   });
 
   it("grounds the system instruction with the vault instructions then the job's system blocks", async () => {
@@ -188,6 +303,7 @@ describe("runWebchatGeminiTurn", () => {
     expect(res).toEqual({
       reply: "The Standard plan is $99/mo on a 24-month contract.",
       refusedOverCap: false,
+      suppressedOverCap: false,
       toolRounds: 0,
       model: WEBCHAT_ENGINE_DEFAULT_MODEL,
       usage: { promptTokens: 100, outputTokens: 20 },
@@ -285,6 +401,7 @@ describe("runWebchatGeminiTurn", () => {
     expect(res).toEqual({
       reply: "It is $99/mo.",
       refusedOverCap: false,
+      suppressedOverCap: false,
       toolRounds: 1,
       model: WEBCHAT_ENGINE_DEFAULT_MODEL,
       usage: { promptTokens: 250, outputTokens: 40 },
@@ -478,7 +595,74 @@ describe("runWebchatGeminiTurn", () => {
     expect(deps.meter).not.toHaveBeenCalled();
   });
 
-  it("exports the worker-parity visitor copy", () => {
-    expect(WEBCHAT_ENGINE_OVER_CAP_REFUSAL).toContain("temporarily unavailable");
+  it("keeps offered slots on the session and sends that log with the booking", async () => {
+    const prior = [
+      {
+        kind: "offer" as const,
+        order: 1,
+        at: "2026-07-14T15:00:00.000Z",
+        slots: [
+          {
+            id: "s9",
+            startIso: "2026-07-15T17:00:00.000Z",
+            endIso: "2026-07-15T17:30:00.000Z"
+          }
+        ]
+      }
+    ];
+    const saved: unknown[] = [];
+    const deps = makeDeps({
+      loadSlotEvents: vi.fn(async () => prior),
+      saveSlotEvents: vi.fn(async (_businessId, _sessionId, events) => {
+        saved.push(events);
+        return true;
+      }),
+      chatStep: vi
+        .fn()
+        .mockResolvedValueOnce(toolStep("webchat_calendar_find_slots", {}))
+        .mockResolvedValueOnce(
+          toolStep("webchat_calendar_book_appointment", {
+            startIso: "2026-07-15T18:00:00.000Z"
+          })
+        )
+        .mockResolvedValueOnce(textStep("You are booked."))
+        ,
+      executeTool: vi.fn(async (_businessId, name: string) =>
+        name.endsWith("calendar_find_slots")
+          ? {
+              ok: true,
+              data: {
+                slots: [
+                  { startIso: "2026-07-15T18:00:00.000Z", endIso: "2026-07-15T18:30:00.000Z" }
+                ]
+              }
+            }
+          : { ok: true, data: { eventId: "e" } }
+      )
+    });
+    const res = await runWebchatGeminiTurn({ ...ARGS, sessionId: "sess-1" }, deps);
+    expect(res.reply).toBe("You are booked.");
+    const book = vi.mocked(deps.executeTool).mock.calls.find((call) =>
+      String(call[1]).endsWith("calendar_book_appointment")
+    );
+    const guard = book?.[3] as { slotGuard: { events: Array<{ kind: string; text?: string; slots?: Array<{ id: string }> }> } };
+    expect(guard.slotGuard.events.some((event) => event.kind === "caller")).toBe(true);
+    expect(guard.slotGuard.events.some((event) => event.kind === "offer" && event.slots?.[0]?.id === "s10")).toBe(true);
+    const last = saved[saved.length - 1] as Array<{ kind: string; text?: string }>;
+    expect(last.some((event) => event.kind === "assistant" && event.text === "You are booked.")).toBe(true);
+
+    const flaky = makeDeps({
+      loadSlotEvents: vi.fn(async () => { throw "missing"; }),
+      saveSlotEvents: vi.fn(async () => { throw new Error("full"); }),
+      chatStep: vi.fn(async () => textStep("Still here."))
+    });
+    const res2 = await runWebchatGeminiTurn({ ...ARGS, sessionId: "sess-1" }, flaky);
+    expect(res2.reply).toBe("Still here.");
+    const other = makeDeps({
+      loadSlotEvents: vi.fn(async () => { throw new Error("missing"); }),
+      saveSlotEvents: vi.fn(async () => { throw "full"; }),
+      chatStep: vi.fn(async () => textStep("Still here."))
+    });
+    expect((await runWebchatGeminiTurn({ ...ARGS, sessionId: "sess-2" }, other)).reply).toBe("Still here.");
   });
 });

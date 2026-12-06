@@ -24,8 +24,7 @@ import {
   listMailCapableConnections,
   providerFromKey
 } from "@/lib/voice-tools/connections";
-
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 
 export type CoworkerMailSender = {
   email: string;
@@ -47,7 +46,7 @@ function mailboxEmailFromMetadata(
   const raw = connectionEmail(metadata ?? {});
   if (!raw) return null;
   const email = raw.trim().toLowerCase();
-  return EMAIL_RE.test(email) ? email : null;
+  return isPlausibleEmail(email) ? email : null;
 }
 
 /** De-duplicated mailbox emails, first occurrence wins, non-emails dropped. */
@@ -56,7 +55,7 @@ function uniqueMailboxEmails(addresses: readonly string[]): string[] {
   const out: string[] = [];
   for (const raw of addresses) {
     const email = raw.trim().toLowerCase();
-    if (!EMAIL_RE.test(email) || seen.has(email)) continue;
+    if (!isPlausibleEmail(email) || seen.has(email)) continue;
     seen.add(email);
     out.push(email);
   }

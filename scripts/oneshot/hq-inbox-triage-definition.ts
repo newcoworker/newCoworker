@@ -151,79 +151,135 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           {
             name: "email_importance",
             description:
-              "How much this needs Brian, 1-10, digits only. 1-2 bulk or ads, never a human reply to outreach we sent; 3-4 routine notices; 5-6 a result we waited on, or a cost or policy change; 7-8 a customer or prospect awaiting a reply; 9-10 an outage, security problem, or failed payment."
+              "How much this needs Brian, 1-10 only. 1-2 bulk; 3-4 routine notices, sign-in FYIs, OTPs, host expired or renew-now; 5-6 awaited result or cost change; 7-8 customer awaiting reply; 9-10 only a live outage, security alert, suspension we still run, or failed payment."
           },
           {
             name: "email_gist",
             description:
-              "Max 18 words: what this sender wants DONE. Start with the ask ('Wants a demo of...', 'Needs pricing for...'), never with 'The sender' or 'They are'. Keep names, amounts, dates. Return an empty string if the message has no new ask (thanks, a thread correction, small talk)."
+              "Max 18 words: what this sender wants DONE. Start with the ask ('Wants a demo...', 'Needs pricing...'), never with 'The sender' or 'They are'. Keep names, amounts, dates. Empty string if no new ask. For invites, do not copy its wall-clock date or time; rendered separately in the owner's time zone."
           }
         ]
       },
       {
         id: "s_classify",
         /**
-         * Hosting renewal and expiry notices are deliberately ROUTINE, not
-         * billing and not important.
+         * TWO STAGES, because one model call cannot hold the sales/vendor
+         * split AND the seven-way routine split in one question without the
+         * tiers bleeding into each other (classify was capped at 8
+         * categories, and the live flow keeps the split even after the cap
+         * rose to 12).
          *
-         * `src/lib/vps/billing-posture.ts` is the system of record for fleet
-         * renewals: it runs on cron, resolves every VM's billing subscription,
-         * auto-heals auto-renew for boxes a paying tenant depends on, reports
-         * pool boxes that are leaking money, and honours an explicit
-         * `never_renew` flag for boxes that MUST lapse at period end by design.
+         * Stage 1 answers only "is this a NEW sales lead, a vendor or
+         * partner, or anything else". Stage 2 (s_classify_detail) runs only
+         * on other_mail and re-sorts it into the original seven tiers, so
+         * the branch arms below keep reading email_kind unchanged.
          *
-         * This classifier can see none of that. It cannot tell a box we are
-         * about to lose from one we chose to let go, so every such alert is a
-         * coin flip and the wrong half is pure noise. Live example, Aug 6 2026:
-         * Hostinger mailed that the KVM 2 plan on srv1800985 had expired and
-         * the flow texted Brian about it. That was the retired residency-pilot
-         * box (scripts/oneshot/retire-residency-pilot.ts): lapsing was the plan.
+         * The question carries the Nov 20 2026 Luis Casas fix: his thread
+         * ("Re: [Contact form] Quick idea") ran 29 times and classified
+         * sales_lead 13 times, because a [Contact form] subject read as a
+         * sales signal and the classifier never saw the thread. A contact
+         * form subject alone is not a sales signal, and quoted thread text
+         * or a [thread] marker showing a vendor, partner, or existing
+         * relationship is vendor_partner, not sales_lead. The thread context
+         * the poller now attaches (prior messages plus a relationship hint)
+         * is what lets the model see that; the question is the instruction
+         * that tells it what to do with it.
          *
-         * A real payment problem (a declined card, a dispute, an invoice we
-         * owe) is still `billing`, because no cron owns those.
-         *
-         * IT HAPPENED AGAIN, Aug 20 2026, 2:02pm, and the one-line exclusion
-         * on `billing` was not enough. Hostinger mailed "Your KVM 8
-         * srv1632631.hstgr.cloud has been canceled as we have not received
-         * payment for the renewal", and the flow texted a billing alert.
-         * srv1632631 is the KVM 8 pooled under the kvm2 label, flagged
-         * `never_renew` in July precisely so it would lapse: at $73.99/mo it
-         * costs more to renew than any tenant on it pays, and it had already
-         * been retired in vps_inventory. Restoring it would have been the
-         * wrong move, not the right one.
-         *
-         * That wording beat the guard because it matches the OTHER two
-         * paging tiers on their own terms, and both had to be closed:
-         *
-         *   * `billing` names "a failed or declined payment", and "we have
-         *     not received payment" is exactly that sentence. It is now
-         *     scoped to a service we intend to KEEP, and names this case.
-         *   * `automated_notice` opened with "asks nothing of us", which this
-         *     mail violates twice ("View restore options", "please reply to
-         *     this email"), disqualifying the very tier it belonged in. That
-         *     clause is gone: what makes these routine is who owns the
-         *     decision, not whether the sender wants a reply, so the tier now
-         *     claims them "even expired, canceled, or asking us to restore".
-         *   * `automated_important` names "suspension" and "asks us to
-         *     respond" and would simply have caught the same mail on the
-         *     rebound, since it texts too. Excluded there as well.
-         *
-         * Fixing only the tier that happened to win last time just moves the
-         * false alarm to its neighbour, which is what the Aug 6 fix did.
-         *
-         * Note for the next edit: the authoring validator caps a category
-         * description at 200 characters and all three of these sit within a
-         * character or two of it. Room for a new clause has to be bought by
-         * removing words, not appending them.
+         * The last sentence is the Nov 23 2026 correction to that fix: the
+         * relationship hint says WHO the sender is, not WHAT this mail is.
+         * A bulk promo, newsletter, price change, or vendor notice from a
+         * sender we already know is other_mail, not vendor_partner. Without
+         * the carve-out the marker rule promoted every vendor promo and
+         * every vendor service notice to the partner tier, which pages the
+         * owner for mail that belongs in stage 2. The first carve-out
+         * wording still let a surcharge notice through as vendor_partner
+         * on both passes of live run 45293101319, so it now names price
+         * changes explicitly, and the vendor_partner description below
+         * disclaims bulk and vendor notices outright. The relationship
+         * signal decides only the sales_lead vs vendor_partner split;
+         * content signals decide the detail tier even when the sender has
+         * history.
          */
         type: "classify",
-        question: "What kind of email did the business just receive?",
+        question:
+          "What kind of email is this? A [Contact form] subject is not by itself a sales signal. If quoted thread text or a [thread] marker shows a vendor or partner relationship, pick vendor_partner, not sales_lead. A bulk promo, newsletter, price change, or vendor notice is other_mail, not vendor_partner.",
         categories: [
           {
             value: "sales_lead",
             description:
-              "A prospect making a NEW, actionable ask about New Coworker: pricing, features, a demo, setup, buying interest. A thank-you or thread-correction note is NOT this, even inside a sales thread"
+              "A NEW prospect's first actionable ask about buying or trying New Coworker. Not a vendor, partner, or anyone we already work with. A [Contact form] subject or a thank-you is not enough."
           },
+          {
+            value: "vendor_partner",
+            description:
+              "A vendor, partner, or existing working relationship. Follow-ups, playbooks, status updates, or collaboration asks from people we correspond with. Not a new sales lead. Not bulk or vendor notices."
+          },
+          {
+            value: "other_mail",
+            description:
+              "Everything else: support, billing, receipts, bulk, platform reviews, and routine or important automated notices."
+          }
+        ],
+        saveAs: "email_kind"
+      },
+      {
+        id: "s_classify_detail",
+        /**
+         * Stage 2 of the Nov 20 2026 split: runs only when stage 1 said
+         * other_mail, and overwrites email_kind with the fine tier, so every
+         * branch arm and organize step below reads the same var as before.
+         *
+         * The November rewrite made the descriptions shorter and more
+         * operational, each tier saying what it IS in the sender's
+         * vocabulary ("host plan-expired, KVM ended") rather than what it
+         * is NOT. That rewrite dropped the general action cue ("asks us to
+         * do, verify or respond"), the named cases (outage, incident,
+         * security alert, breakage), and the conversation cue from
+         * automated_important, and gave its neighbours money-urgent
+         * vocabulary ("pay hygiene" in notice, "failed payment we keep"
+         * in important). The Nov 23 nightly caught all six pinned rows
+         * moving at once: verification requests, the OAuth ack, and the
+         * app-review rejection lost their tier, the security alert fell
+         * to notice, the bland notice on a live thread went routine, and
+         * a real bill was claimed by both neighbours. The important and
+         * notice descriptions are therefore restored to the August
+         * wording, which scored 12/12 on every pinned case including
+         * both hosting neighbours. The hosting carve-outs survive the
+         * move: billing-posture.ts owns fleet renewals, so a hosting
+         * notice is never billing and never important, whatever it asks
+         * for (Aug 6 and Aug 20 2026 both paged Brian about boxes
+         * flagged never_renew precisely so they would lapse).
+         *
+         * automated_review is still here, and still silent: a platform
+         * outcome that is DONE and needs no reply. An outcome that still
+         * wants something from us belongs in automated_important, which is
+         * the tier that texts.
+         *
+         * Dec 5 2026: the classify step caps every category description
+         * at 200 chars (schema.ts), so both descriptions below are
+         * compressed to fit: billing keeps all three money cases and
+         * every NOT item, automated_important keeps the action cue, the
+         * named cases, the conversation cue and the NOT item, and names
+         * the add-payment deadline case positively. The fuller phrasing
+         * ("a charge that failed or was declined", "including reminders
+         * to add or update a payment method by a date when no charge has
+         * failed") does not fit the cap, so it lives in the unit test
+         * comments instead. The word "method" is load-bearing in the
+         * compressed clause: without it the model read an invoice due in
+         * 3 days as a payment deadline, so that pinned row went 0/3
+         * live. An invoice due is money owed; this clause is only about
+         * the card on file. The wording went through three live rounds:
+         * the verb version moved the vendor surcharge row to bulk
+         * (0/3), and so did the noun version with the shortened
+         * "(stage 3 sorts)" parenthetical; the first version held the
+         * surcharge row 3/3. This version keeps "method" and the full
+         * parenthetical.
+         */
+        type: "classify",
+        when: { var: "email_kind", equals: "other_mail" },
+        question:
+          "This is not a new sales lead and not a vendor or partner email. Which of these fits?",
+        categories: [
           {
             value: "support",
             description:
@@ -232,90 +288,23 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           {
             value: "billing",
             description:
-              "Billing on a service we KEEP: an invoice we owe, a declined card, a dispute or chargeback. NOT receipts for charges that succeeded, and NOT any hosting or server notice, even canceled for non-payment"
+              "Invoice we owe, failed/declined charge, dispute on a service we keep. NOT paid receipts, NOT statement-available with no receipt, NOT hosting notices, NOT add-payment deadline with no failed charge."
           },
           {
             value: "automated_important",
-            /**
-             * "or incident" earns its two words. Nightly 2026-08-28:
-             * "Incident: elevated API error rates / We are investigating ...
-             * Updates to follow" classified `automated_notice`, and repeated
-             * sampling put the case at 31/44 (about 70%) rather than a
-             * one-off wobble. The tier BELOW opens with "asks nothing of us",
-             * and an incident notice asks nothing, so both tiers had a fair
-             * claim and the model split. Naming the case here settles it
-             * without touching the neighbour, which stayed 12/12 throughout.
-             *
-             * Category descriptions are capped at 200 characters by the
-             * schema, and this one was already 192, so "incident" had to be
-             * PAID FOR. It cost the words "broken integration", which become
-             * "breakage".
-             *
-             * The obvious cheaper trade, dropping "we are in" from the
-             * conversation clause, scored identically on all seven cases and
-             * is still WRONG: "teaches every tier that an ongoing
-             * conversation is not routine" pins that phrase deliberately
-             * across all three automated tiers, as the wording-independent
-             * half of the Aug 17 OAuth fix. The test caught it. A measured
-             * tie is not permission to break a property nothing measured.
-             *
-             * "breakage" costs nothing that could be measured: the broken
-             * integration case below scores 12/12 with the shorter word.
-             *
-             * 12 samples per case, before -> after:
-             *   incident/outage      11/12 -> 12/12
-             *   security alert       12/12 -> 12/12
-             *   broken integration   12/12 -> 12/12
-             *   hosting renewal      12/12 -> 12/12  (neighbour, must hold)
-             *   hosting EXPIRED      12/12 -> 12/12  (neighbour, the Aug 6
-             *                                         Hostinger regression)
-             *   Slack digest         12/12 -> 12/12  (neighbour, must hold)
-             *
-             * See [[project_new_classify_tier_needs_both_neighbours]]: both
-             * neighbours were scored before and after, in both directions.
-             */
             description:
-              "Automated mail we must act on: asks us to do, verify or respond, reports an outage, incident, security alert, suspension or breakage, OR continues a conversation we are in. NOT hosting notices"
+              "Asks us to do, verify or respond, outage, incident, security alert, continues a conversation we are in; add-payment-method reminders with no failed charge (stage 3 sorts these). NOT hosting notices"
           },
           {
             value: "billing_receipt",
             description:
-              "A receipt, invoice or payment confirmation for a charge that already went through, from a vendor we pay: nothing is owed and nothing is broken, it is a record worth keeping"
+              "Paid receipt/invoice PDF or charge confirmation IN the email or attachment. Statement-available / log-in-to-view with NO receipt is NOT this."
           },
           {
             value: "automated_bulk",
             description:
-              "Bulk mail we are not already corresponding on, never a reply to outreach we sent: marketing, newsletters, promotions, announcements, vendor drip"
+              "Bulk mail nobody ever needs to read again and that we are not already corresponding on: marketing, newsletters, product announcements, promotions, event invitations, vendor drip campaigns"
           },
-          /**
-           * The middle rung, added Aug 17 2026 after the Zoom miss.
-           *
-           * "New Coworker OAuth has been updated and published" classified
-           * `automated_notice` and was treated identically to a Slack "Find and
-           * join channels" digest: labelled, silent, indistinguishable. Both
-           * calls were defensible one at a time, which is the tell that the
-           * tier itself was missing rather than the classifier being wrong.
-           *
-           * The signal built for exactly this case could not fire. Mail that
-           * "continues a conversation we are in" is never routine, but
-           * `thread_has_our_reply` only knows about EMAIL, and that update was
-           * submitted through the Zoom Marketplace portal, so the thread had no
-           * history at all. This description carries the knowledge that signal
-           * could not: name the platforms, and the classifier can match on
-           * sender and content without needing a thread.
-           *
-           * "DONE and needs no reply" is load-bearing, added Aug 18 2026 after
-           * the nightly caught the other side of the same boundary. The first
-           * wording named the platforms and stopped there, so it read as "any
-           * mail about a review", and "Your app submission needs changes /
-           * Respond with an updated build to continue" classified here: a
-           * REJECTION that asks us to act, routed to the silent tier. The
-           * previous rewrite guarded the neighbour below (hosting renewals
-           * must stay routine) and not the neighbour above. An outcome that
-           * still wants something from us belongs in `automated_important`,
-           * which is the tier that texts; this one is only for the ones that
-           * are finished.
-           */
           {
             value: "automated_review",
             description:
@@ -328,6 +317,152 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
           }
         ],
         saveAs: "email_kind"
+      },
+      {
+        id: "s_classify_decide_now",
+        /**
+         * Stage 3 of the Dec 2 2026 narrowing: runs only when stage 2 said
+         * automated_important, and saves the fine tier into decide_now_kind,
+         * NOT into email_kind. A branch step below (s_route_decide_now)
+         * routes on that var: still-important (or unclear) texts and
+         * labels, demoted labels only.
+         *
+         * It must not save into email_kind. classifyStep always writes
+         * parseClassifyChoice into vars[saveAs], and an unparseable or
+         * missing model response becomes the reserved fallback "unclear".
+         * When stage 3 saved into email_kind, that fallback overwrote the
+         * successful stage 2 automated_important, and the mail then matched
+         * no branch arm, no notify, and no organize step: it neither texted
+         * nor got an HQ/Automated label. There is no authorable set_vars
+         * step in the schema, so the demotion is expressed as a branch on
+         * the new var instead: prefer an explicit branch to an LLM classify
+         * step when the rule is knowable.
+         *
+         * Brian's decision: the automated_important owner-notify text fires
+         * ONLY when he must decide right now. Password reminders, OTP codes,
+         * Meta billing hygiene, add-payment deadlines with no failed charge,
+         * and routine expected sign-in mail all reached stage 2's important
+         * tier and texted him, because stage 2's wording was written when
+         * the tier was the only one that could page.
+         *
+         * Follow-up, Brian's call Dec 2 11:13 PM: OAuth verification
+         * acknowledgements, "verify your domain" style requests, and
+         * app-review rejections asking for an updated build are label only
+         * too, even though stage 2 still files them as automated_important.
+         * Only the four decide-now cases keep texting, plus a reply that
+         * continues a conversation we are in (the part 1 hard constraint
+         * that the conversation-we-are-in rows keep their tier still
+         * stands; the follow-up changed only the three platform-ask rows).
+         *
+         * Stage 1 and stage 2 text stays byte for byte identical: the Nov
+         * 2026 history says reworded tier wording is how the nightly
+         * regressed (#2298 tried "decide now" wording in stage 2 and the
+         * Nov 23 nightly moved six pinned rows at once; #2321 restored the
+         * August wording). Demoting rows here keeps the #2321 rows safe by
+         * construction, gives the demotion its own full character budget,
+         * and costs one cheap extra model call only on mail that was already
+         * going to text.
+         *
+         * Uncertainty lands in automated_notice ONLY for the demoted
+         * classes. A real outage or unrecognized-login mail must never fall
+         * to notice, so the important side is worded to win ties on those
+         * four cases: it leads with them, and the notice side names only
+         * the demoted classes, never the decide-now ones. A parse failure
+         * is different from a tie: it lands in the reserved "unclear", and
+         * the branch below treats unclear as still important, so a model
+         * failure on decide-now mail texts once rather than dropping the
+         * mail silently.
+         */
+        type: "classify",
+        when: { var: "email_kind", equals: "automated_important" },
+        question:
+          "This mail already counts as important. Does Brian have to decide or act on it right now?",
+        categories: [
+          {
+            value: "automated_important",
+            description:
+              "Must act NOW: live outage or incident, suspension, failed payment, unrecognized login or possible unauthorized access. Or a reply in a conversation we are in."
+          },
+          {
+            value: "automated_notice",
+            description:
+              "Everything else: password reminders, one-time codes, Meta billing hygiene, add-payment deadlines with no failed charge, expected sign-in mail, OAuth or domain verification, app-review rejections."
+          }
+        ],
+        saveAs: "decide_now_kind"
+      },
+      /**
+       * Decide-now routing for mail stage 2 already marked
+       * automated_important.
+       *
+       * Stage 3 saves its fine tier into decide_now_kind (see above), so
+       * this branch is the step that acts on it. It is gated on email_kind
+       * itself, which is exactly the condition stage 3 ran under, so
+       * decide_now_kind is always set inside: the notEquals arm below is
+       * safe, because a missing var would pass notEquals and a branch with
+       * no gate would text for mail stage 3 never saw.
+       *
+       * - b_still_important: stage 3 said automated_important, or it could
+       *   not pick a category (unclear). The mail still texts once and
+       *   still gets HQ/Automated. A rare model failure on a demoted class
+       *   stays important and texts once; that is the accepted cost, and
+       *   it is strictly better than a decide-now mail falling silent.
+       * - b_demoted: stage 3 said automated_notice. Label only, never a
+       *   text. The label comes from the organize step in this arm, not
+       *   from s_org_automated below: email_kind is still
+       *   automated_important here, so that step's when does not match.
+       */
+      {
+        id: "s_route_decide_now",
+        type: "branch",
+        when: { var: "email_kind", equals: "automated_important" },
+        question: "Did stage 3 keep this mail important, or demote it to label only?",
+        branches: [
+          {
+            id: "b_still_important",
+            label: "Still important: text and label",
+            condition: { var: "decide_now_kind", notEquals: "automated_notice" },
+            steps: [
+              /**
+               * The automated mail that DOES matter: an outage, a security alert, a
+               * lapsing plan, a broken integration. One text, and the mail is left
+               * in the inbox on purpose, so the owner's own inbox still shows the
+               * thing needing action. Labelled but never archived.
+               */
+              {
+                id: "s_notify_automated",
+                type: "notify_owner",
+                when: { var: "email_kind", equals: "automated_important" },
+                cooldown: THREAD_COOLDOWN,
+                message: `Automated alert from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
+              },
+              {
+                id: "s_org_automated_important",
+                type: "email_organize",
+                connectionId: GMAIL_CONNECTION_ROW_ID,
+                importanceTemplate: "{{vars.email_importance}}",
+                when: { var: "email_kind", equals: "automated_important" },
+                addLabels: ["HQ/Automated"]
+              }
+            ]
+          },
+          {
+            id: "b_demoted",
+            label: "Demoted: label only, never text",
+            condition: { var: "decide_now_kind", equals: "automated_notice" },
+            steps: [
+              {
+                id: "s_org_automated_demoted",
+                type: "email_organize",
+                connectionId: GMAIL_CONNECTION_ROW_ID,
+                importanceTemplate: "{{vars.email_importance}}",
+                when: { var: "email_kind", equals: "automated_important" },
+                addLabels: ["HQ/Automated"]
+              }
+            ]
+          }
+        ],
+        else: []
       },
       /**
        * Sales leads get answered, not just announced.
@@ -464,7 +599,26 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
                 type: "notify_owner",
                 when: { var: "email_draft_intro", equals: NO_REPLY_SENTINEL },
                 cooldown: THREAD_COOLDOWN,
-                message: `Sales email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}}`
+                message: `Sales email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
+              }
+            ]
+          },
+          {
+            id: "b_vendor",
+            label: "Vendor/partner: alert only",
+            condition: { var: "email_kind", equals: "vendor_partner" },
+            steps: [
+              {
+                // NOTIFY ONLY, deliberately. A vendor or partner follow-up is
+                // never answered by the flow: no drafter, no gate, no send.
+                // The Nov 20 2026 Luis Casas thread is why this arm exists:
+                // his follow-ups were classified sales_lead and drafted
+                // replies as if he were a new prospect. He gets a text and a
+                // HQ/Partner label, and Brian answers him himself.
+                id: "s_notify_partner",
+                type: "notify_owner",
+                cooldown: THREAD_COOLDOWN,
+                message: `Partner or vendor email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
               }
             ]
           },
@@ -477,7 +631,7 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
                 id: "s_notify_support",
                 type: "notify_owner",
                 cooldown: THREAD_COOLDOWN,
-                message: `Support email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}}`
+                message: `Support email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
               }
             ]
           },
@@ -490,13 +644,15 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
                 id: "s_notify_billing",
                 type: "notify_owner",
                 cooldown: THREAD_COOLDOWN,
-                message: `Billing email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}}`
+                message: `Billing email from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}} {{trigger.invite_start_local}}`
               }
             ]
           }
         ],
-        // automated_notice and the reserved "unclear" land here: filed by the
-        // organize steps below, and silent.
+        // automated_notice lands here: filed by s_org_automated below, and
+        // silent. Stage 3's "unclear" never reaches this branch as a value:
+        // stage 3 saves into decide_now_kind, and s_route_decide_now keeps
+        // unclear mail important, so it texts and labels before s_route.
         else: []
       },
       /**
@@ -513,6 +669,14 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
         importanceTemplate: "{{vars.email_importance}}",
         when: { var: "email_kind", equals: "sales_lead" },
         addLabels: ["HQ/Sales"]
+      },
+      {
+        id: "s_org_partner",
+        type: "email_organize",
+        connectionId: GMAIL_CONNECTION_ROW_ID,
+        importanceTemplate: "{{vars.email_importance}}",
+        when: { var: "email_kind", equals: "vendor_partner" },
+        addLabels: ["HQ/Partner"]
       },
       {
         id: "s_org_support",
@@ -616,27 +780,6 @@ export function buildHqInboxTriageDefinition(replyDrafterAgentId: string) {
         connectionId: GMAIL_CONNECTION_ROW_ID,
         importanceTemplate: "{{vars.email_importance}}",
         when: { var: "email_kind", equals: "automated_bulk" },
-        addLabels: ["HQ/Automated"]
-      },
-      /**
-       * The automated mail that DOES matter: an outage, a security alert, a
-       * lapsing plan, a broken integration. One text, and the mail is left
-       * in the inbox on purpose, so the owner's own inbox still shows the
-       * thing needing action. Labelled but never archived.
-       */
-      {
-        id: "s_notify_automated",
-        type: "notify_owner",
-        when: { var: "email_kind", equals: "automated_important" },
-        cooldown: THREAD_COOLDOWN,
-        message: `Automated alert from {{trigger.from}} {{vars.email_sender}}. Subject: {{trigger.subject}}. {{vars.email_gist}}`
-      },
-      {
-        id: "s_org_automated_important",
-        type: "email_organize",
-        connectionId: GMAIL_CONNECTION_ROW_ID,
-        importanceTemplate: "{{vars.email_importance}}",
-        when: { var: "email_kind", equals: "automated_important" },
         addLabels: ["HQ/Automated"]
       }
     ]

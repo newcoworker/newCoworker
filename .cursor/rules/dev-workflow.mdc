@@ -36,20 +36,24 @@ The full flow, for every code change, however small:
 5. **Merge, then watch the push-to-main run to green.** That run applies
    migrations and deploys. A failure there means production did not update.
 
-   Cloud Agent PRs (branch starts with `cursor/`, not a draft) are
-   squash-merged by `.github/workflows/cursor-automerge.yml` once the merge
-   policy is satisfied: lupe SUCCESS (Bugbot SUCCESS is not a substitute),
+   Cloud Agent PRs on a head branch in this same repo (any branch name;
+   the same-repo gate in `.github/scripts/cursor-automerge.sh`), and
+   that are not drafts, are squash-merged by
+   `.github/workflows/cursor-automerge.yml` once the merge policy is
+   satisfied: lupe SUCCESS (Bugbot SUCCESS is not a substitute),
    `mergeStateStatus` CLEAN on two reads, every other check green, zero
-   unresolved threads.
+   unresolved threads. A pull request whose base is not
+   the default branch is skipped until that base merges and GitHub
+   retargets the PR (or the branch is rebased) onto the default branch.
+   The same gates then apply. Forks and Dependabot PRs are skipped.
    You do not `gh pr merge`. Mark the PR ready and keep working. Draft is
    the hold: convert back to draft to stop a merge. Do not stop the
    session at "the PR is open, waiting for a human to merge." The Action
    is the merge. Continue: fix Bugbot findings, then watch main, then the
    post-merge steps below.
 
-   Human-authored PRs that are not on a `cursor/` branch still squash-merge
-   by hand, same policy. Dependabot PRs go through
-   `dependabot-automerge.yml`.
+   Human-authored PRs in this repo auto-merge the same way once ready.
+   Dependabot PRs go through `dependabot-automerge.yml`.
 6. **Post-merge, still manual when the change calls for it:** a VPS redeploy
    if `vps/` changed, and running any new `scripts/oneshot/` script. The
    redeploy scripts are **not interchangeable**: each one ships a single
@@ -83,12 +87,15 @@ The full flow, for every code change, however small:
 8. **Leave the main checkout clean. Mandatory when the session ends.**
    `git status` in `/Users/brianlane/newCoworker` must show a clean working
    tree: no modified files, no untracked files, no session debris. Cursor's
-   workspace is the main checkout, so memories under `.cursor/memory/` and
-   other session files land there even when the code lived in a worktree.
-   Those files belong in the worktree so they ship with the PR. Copy them
-   there before you open the PR, or before you remove the worktree. Never
-   commit them on main. If the session did not produce a PR, discard the
-   leftovers or put them in one.
+   workspace is the main checkout, so session files land there even when the
+   code lived in a worktree. Memories under `.cursor/memory/` and tenant docs
+   under `docs/tenants/` live in the private repo
+   (`newcoworker/newCoworker-private`, mounted at `.nc-private`): commit and
+   push those straight to private main from inside `.nc-private`, never in a
+   public PR. Other session files belong in the worktree so they ship with
+   the PR; copy them there before you open the PR, or before you remove the
+   worktree. Never commit them on main. If the session did not produce a PR,
+   discard the leftovers or put them in one.
 
 Continue through all of it without stopping to ask permission between steps.
 
@@ -121,7 +128,8 @@ is a clean working tree. If you are in plan mode, the plan should say so.
 - **i18n:** user-facing strings live in `messages/en.json` AND
   `messages/es.json`, and a parity test fails when they drift.
 - **Tenant changes** (flows, seeds, one-shots) must update the matching
-  dossier in `docs/tenants/`, which CI enforces.
+  dossier in `docs/tenants/` (private repo; enforced by
+  `tests/tenant-dossiers.test.ts` wherever the submodule is populated).
 - **New coworker tools** must satisfy the parity contract, and **new content
   surfaces** must register in the KG source registry. Both are CI-guarded.
 - **Data-residency reads:** the 15 `RESIDENCY_MOVED_TABLES` split in two, and

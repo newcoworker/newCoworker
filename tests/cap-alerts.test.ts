@@ -3,8 +3,11 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   capAlertTaskType,
+  claimSmsCapAlertDelivery,
   sendCapAlertOnce,
+  smsCapAlertIdempotencyKey,
   smsCapPeriodKey,
+  unclaimSmsCapAlertDelivery,
   type CapAlertSupabase
 } from "../supabase/functions/_shared/cap_alerts";
 
@@ -69,6 +72,205 @@ describe("smsCapPeriodKey", () => {
 
   it("defaults to now", () => {
     expect(smsCapPeriodKey()).toMatch(/^\d{4}-\d{2}-01$/);
+  });
+});
+
+describe("smsCapAlertIdempotencyKey", () => {
+  it("is stable for one business and window, and distinct across both", () => {
+    const key = smsCapAlertIdempotencyKey("biz-1", "2026-11-01");
+    expect(smsCapAlertIdempotencyKey("biz-1", "2026-11-01")).toBe(key);
+    expect(smsCapAlertIdempotencyKey("biz-1", "2026-12-01")).not.toBe(key);
+    expect(smsCapAlertIdempotencyKey("biz-2", "2026-11-01")).not.toBe(key);
+    expect(key).toContain("biz-1");
+    expect(key).toContain("2026-11-01");
+  });
+});
+
+describe("claimSmsCapAlertDelivery", () => {
+  const claimOpts = {
+    businessId: "biz-1",
+    kind: "sms_monthly" as const,
+    periodKey: "2026-11-01",
+    recordId: "record-1"
+  };
+
+  it("claims the delivery on first receipt and passes the record id for audit", async () => {
+    const rpc = vi.fn(async () => ({ data: true, error: null }));
+    const supabase = { rpc } as unknown as CapAlertSupabase;
+
+    await expect(claimSmsCapAlertDelivery(supabase, claimOpts)).resolves.toBe("claimed");
+    expect(rpc).toHaveBeenCalledWith("claim_sms_cap_alert_delivery", {
+      p_business_id: "biz-1",
+      p_cap_kind: "sms_monthly",
+      p_period_key: "2026-11-01",
+      p_notification_record_id: "record-1"
+    });
+  });
+
+  it("reports already_delivered on a replay, so the receiver sends nothing", async () => {
+    const rpc = vi.fn(async () => ({ data: false, error: null }));
+    const supabase = { rpc } as unknown as CapAlertSupabase;
+
+    await expect(claimSmsCapAlertDelivery(supabase, claimOpts)).resolves.toBe(
+      "already_delivered"
+    );
+  });
+
+  it("reports claim_failed (never throws) when the RPC errors", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const rpc = vi.fn(async () => ({ data: null, error: { message: "boom" } }));
+      const supabase = { rpc } as unknown as CapAlertSupabase;
+
+      await expect(claimSmsCapAlertDelivery(supabase, claimOpts)).resolves.toBe("claim_failed");
+      expect(errSpy).toHaveBeenCalled();
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it("claims without a record id, passing null for the audit column", async () => {
+    const rpc = vi.fn(async () => ({ data: true, error: null }));
+    const supabase = { rpc } as unknown as CapAlertSupabase;
+
+    await expect(
+      claimSmsCapAlertDelivery(supabase, {
+        businessId: "biz-1",
+        kind: "sms_monthly",
+        periodKey: "2026-11-01"
+      })
+    ).resolves.toBe("claimed");
+    expect(rpc).toHaveBeenCalledWith("claim_sms_cap_alert_delivery", {
+      p_business_id: "biz-1",
+      p_cap_kind: "sms_monthly",
+      p_period_key: "2026-11-01",
+      p_notification_record_id: null
+    });
+  });
+
+  it("reports claim_failed (never throws) when the RPC rejects", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const rpc = vi.fn(async () => {
+        throw new Error("db down");
+      });
+      const supabase = { rpc } as unknown as CapAlertSupabase;
+
+      await expect(claimSmsCapAlertDelivery(supabase, claimOpts)).resolves.toBe("claim_failed");
+      expect(errSpy).toHaveBeenCalledWith(
+        "cap_alert claim failed",
+        "sms_monthly",
+        "db down"
+      );
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it("reports claim_failed for a non-Error RPC rejection", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const rpc = vi.fn(async () => {
+        throw "string failure";
+      });
+      const supabase = { rpc } as unknown as CapAlertSupabase;
+
+      await expect(claimSmsCapAlertDelivery(supabase, claimOpts)).resolves.toBe("claim_failed");
+      expect(errSpy).toHaveBeenCalledWith(
+        "cap_alert claim failed",
+        "sms_monthly",
+        "string failure"
+      );
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it("lets exactly one of two concurrent claims win", async () => {
+    // The atomicity lives in Postgres (insert on conflict do nothing); the
+    // caller must honor the loser's false instead of treating it as an
+    // error and sending anyway. A stateful mock stands in for the RPC.
+    let claimed = false;
+    const rpc = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      if (claimed) return { data: false, error: null };
+      claimed = true;
+      return { data: true, error: null };
+    });
+    const supabase = { rpc } as unknown as CapAlertSupabase;
+
+    const results = await Promise.all([
+      claimSmsCapAlertDelivery(supabase, claimOpts),
+      claimSmsCapAlertDelivery(supabase, claimOpts)
+    ]);
+    expect(results.sort()).toEqual(["already_delivered", "claimed"]);
+  });
+});
+
+describe("unclaimSmsCapAlertDelivery", () => {
+  const unclaimOpts = {
+    businessId: "biz-1",
+    kind: "sms_monthly" as const,
+    periodKey: "2026-11-01"
+  };
+
+  it("releases the claim so a redelivery after a Telnyx failure can send", async () => {
+    const rpc = vi.fn(async () => ({ data: null, error: null }));
+    const supabase = { rpc } as unknown as CapAlertSupabase;
+
+    await expect(unclaimSmsCapAlertDelivery(supabase, unclaimOpts)).resolves.toBeUndefined();
+    expect(rpc).toHaveBeenCalledWith("unclaim_sms_cap_alert_delivery", {
+      p_business_id: "biz-1",
+      p_cap_kind: "sms_monthly",
+      p_period_key: "2026-11-01"
+    });
+  });
+
+  it("never throws when the release RPC errors or rejects", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const errorRpc = vi.fn(async () => ({ data: null, error: { message: "boom" } }));
+      await expect(
+        unclaimSmsCapAlertDelivery({ rpc: errorRpc } as unknown as CapAlertSupabase, unclaimOpts)
+      ).resolves.toBeUndefined();
+      expect(errSpy).toHaveBeenCalledWith(
+        "cap_alert unclaim failed",
+        "sms_monthly",
+        "boom"
+      );
+
+      const throwingRpc = vi.fn(async () => {
+        throw "string failure";
+      });
+      await expect(
+        unclaimSmsCapAlertDelivery(
+          { rpc: throwingRpc } as unknown as CapAlertSupabase,
+          unclaimOpts
+        )
+      ).resolves.toBeUndefined();
+      expect(errSpy).toHaveBeenCalledWith(
+        "cap_alert unclaim failed",
+        "sms_monthly",
+        "string failure"
+      );
+
+      const throwingErrorRpc = vi.fn(async () => {
+        throw new Error("db down");
+      });
+      await expect(
+        unclaimSmsCapAlertDelivery(
+          { rpc: throwingErrorRpc } as unknown as CapAlertSupabase,
+          unclaimOpts
+        )
+      ).resolves.toBeUndefined();
+      expect(errSpy).toHaveBeenCalledWith(
+        "cap_alert unclaim failed",
+        "sms_monthly",
+        "db down"
+      );
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });
 

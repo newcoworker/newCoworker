@@ -36,6 +36,7 @@ const patchSchema = z.object({
   aiflow_failure_alerts: z.boolean().optional(),
   customer_reply_alerts: z.boolean().optional(),
   unassigned_booking_alerts: z.boolean().optional(),
+  opt_out_sms_alerts: z.boolean().optional(),
   booking_alert_audience: z.enum(["owner", "employees", "both"]).optional(),
   /** Null (or an empty array) means every active member. */
   booking_alert_member_ids: z.array(z.string().uuid()).nullable().optional(),
@@ -109,7 +110,7 @@ export async function POST(request: Request) {
           ? null
           : undefined;
     // Normalize the alert phone to E.164 BEFORE it persists. This field is
-    // handed verbatim to Telnyx as the SMS `to`, a raw "6026951142" saved
+    // handed verbatim to Telnyx as the SMS `to`, a raw "6025550122" saved
     // here sat dormant for a month and then failed the tenant's first urgent
     // alert with Telnyx 40310 "Invalid 'to' address" (Amy, July 2026). NANP
     // coercion (bare 10-digit → +1) keeps the common US/Canada input working;

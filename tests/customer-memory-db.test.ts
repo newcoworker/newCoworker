@@ -92,6 +92,7 @@ function memory(overrides: Partial<CustomerMemoryRow> = {}): CustomerMemoryRow {
     last_summarized_at: null,
     last_channel: null,
     alias_e164s: [],
+    imported_phone_mismatches: [],
     tags: [],
     owner_employee_id: null,
     birthday: null,
@@ -246,6 +247,32 @@ describe("linkCustomerEmail", () => {
     expect(fromCalls).toHaveLength(0);
   });
 
+  it("refuses a dotless domain without touching the DB", async () => {
+    // Carol Libby, Nov 17 2026: the model heard "carollibby49@ioud". The
+    // worker's filing path already gates on this shape; the intake link is
+    // the choke point that must refuse it too, instead of saving it.
+    const { client, fromCalls } = makeSeqClient([]);
+    const out = await linkCustomerEmail(BIZ, CUSTOMER, "carollibby49@ioud", client);
+    expect(out).toEqual({ linked: false, invalidEmail: true });
+    expect(fromCalls).toHaveLength(0);
+  });
+
+  it("refuses an address carrying filter metacharacters", async () => {
+    const { client, fromCalls } = makeSeqClient([]);
+    const out = await linkCustomerEmail(BIZ, CUSTOMER, "joe,smith@acme.com", client);
+    expect(out).toEqual({ linked: false, invalidEmail: true });
+    expect(fromCalls).toHaveLength(0);
+  });
+
+  it("reports linked:true when it fills an empty email", async () => {
+    const { client } = makeSeqClient([
+      { data: { id: "row-1", email: null }, error: null },
+      { data: null, error: null }
+    ]);
+    const out = await linkCustomerEmail(BIZ, CUSTOMER, "joe@acme.com", client);
+    expect(out).toEqual({ linked: true, invalidEmail: false });
+  });
+
   it("resolves the contact alias-aware (e164 OR alias) before writing", async () => {
     const { client, fromCalls } = makeSeqClient([
       { data: { id: "row-1", email: null }, error: null },
@@ -303,7 +330,10 @@ describe("linkCustomerEmail", () => {
       { data: null, error: { code: "23505", message: "duplicate key" } }, // INSERT loses the race
       { data: null, error: null } // recovery UPDATE
     ]);
-    await expect(linkCustomerEmail(BIZ, CUSTOMER, "joe@acme.com", client)).resolves.toBeUndefined();
+    await expect(linkCustomerEmail(BIZ, CUSTOMER, "joe@acme.com", client)).resolves.toEqual({
+      linked: true,
+      invalidEmail: false
+    });
     expect(fromCalls).toHaveLength(3);
     const recover = fromCalls[2]!;
     expect(recover.calls.find((c) => c.name === "update")?.args[0]).toMatchObject({
@@ -693,6 +723,29 @@ describe("mergeCustomerMemories", () => {
       p_business_id: BIZ,
       p_from_e164: FROM,
       p_into_e164: CUSTOMER
+    });
+  });
+
+  it("passes the carried payload and re-point flag through to the RPC when options are given (lupe data-loss round)", async () => {
+    const merged = memory({ alias_e164s: [FROM] });
+    const { client, rpcCalls } = makeClient({ rpcResult: { data: merged, error: null } });
+    const carried = {
+      tags: ["vip"],
+      do_not_contact: true,
+      imported_phone_mismatches: ["+15555550999"]
+    };
+    const result = await mergeCustomerMemories(BIZ, FROM, CUSTOMER, client, {
+      carried,
+      repointLinked: true
+    });
+    expect(result).toEqual(merged);
+    expect(rpcCalls[0]?.name).toBe("merge_customer_memories");
+    expect(rpcCalls[0]?.args).toEqual({
+      p_business_id: BIZ,
+      p_from_e164: FROM,
+      p_into_e164: CUSTOMER,
+      p_carried: carried,
+      p_repoint_linked: true
     });
   });
 
@@ -1671,7 +1724,7 @@ function makeSequencedClient(terminators: Array<{ data?: unknown; error?: unknow
   return { client, fromCalls };
 }
 
-const ADDRESS = "valm0417@gmail.com";
+const ADDRESS = "redacted20@example.com";
 const EMAIL_KEY = `email:${ADDRESS}`;
 
 describe("ensureEmailContact", () => {
@@ -1706,7 +1759,7 @@ describe("ensureEmailContact", () => {
       { data: created, error: null } // createCustomerMemory insert
     ]);
 
-    const result = await ensureEmailContact(BIZ, "  VALM0417@Gmail.com ", { displayName: "Val" }, client);
+    const result = await ensureEmailContact(BIZ, "  Redacted20@Example.com ", { displayName: "Val" }, client);
     expect(result).toEqual({ row: created, created: true });
 
     const insert = fromCalls[1]!.calls.find((c) => c.name === "insert")?.args[0] as Record<
@@ -1828,7 +1881,7 @@ describe("updateCustomerOwnerFields on an email-keyed contact", () => {
 
   it("allows a save that re-sends the SAME address, which is what the edit form posts", async () => {
     const { client, fromCalls } = makeClient({ fromTerminator: { data: null, error: null } });
-    await updateCustomerOwnerFields(BIZ, EMAIL_KEY, { email: " VALM0417@Gmail.com " }, client);
+    await updateCustomerOwnerFields(BIZ, EMAIL_KEY, { email: " Redacted20@Example.com " }, client);
     expect(fromCalls.length).toBeGreaterThan(0);
   });
 

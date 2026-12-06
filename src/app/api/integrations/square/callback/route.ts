@@ -11,6 +11,11 @@ import { logger } from "@/lib/logger";
 import { loadSquareAccount } from "@/lib/square/api";
 import { SquareOAuthError } from "@/lib/square/errors";
 import { exchangeSquareAuthCode, verifySquareOAuthState } from "@/lib/square/oauth";
+import {
+  logSquareOAuthFailure,
+  squareOAuthFailureMessage,
+  type SquareOAuthFailureStep
+} from "@/lib/square/oauth-failures";
 
 function dashboardRedirect(request: Request, params: Record<string, string>) {
   const url = new URL("/dashboard/integrations/square", request.url);
@@ -24,7 +29,25 @@ export async function GET(request: Request) {
   const state = url.searchParams.get("state");
   const denied = url.searchParams.get("error");
 
-  if (!code || !state || denied) {
+  if (denied) {
+    // Square sends the owner back with ?error=access_denied (or another
+    // authorize error) when they decline or Square cannot authorize. The
+    // log row is written only when the state verifies, which names the
+    // business for the row; without a verified business there is no row.
+    const verifiedForLog = state ? verifySquareOAuthState(state) : null;
+    if (verifiedForLog?.businessId) {
+      await logSquareOAuthFailure({
+        businessId: verifiedForLog.businessId,
+        step: "authorize",
+        authorizeError: denied
+      });
+    }
+    return dashboardRedirect(request, {
+      error: squareOAuthFailureMessage({ authorizeError: denied })
+    });
+  }
+
+  if (!code || !state) {
     return dashboardRedirect(request, { error: "Square connection was cancelled" });
   }
 
@@ -41,12 +64,14 @@ export async function GET(request: Request) {
     );
   }
 
+  let step: SquareOAuthFailureStep = "token_exchange";
   try {
     if (!user.isAdmin) {
       await requireBusinessRole(verified.businessId, "manage_settings");
     }
 
     const tokens = await exchangeSquareAuthCode(code, verified.environment);
+    step = "load_account";
     const account = await loadSquareAccount(
       tokens.accessToken,
       verified.environment,
@@ -66,19 +91,14 @@ export async function GET(request: Request) {
     });
     return dashboardRedirect(request, { workspace: "connected" });
   } catch (err) {
+    await logSquareOAuthFailure({ businessId: verified.businessId, step, error: err });
     if (err instanceof SquareOAuthError) {
       logger.warn("square oauth callback failed", {
         businessId: verified.businessId,
         code: err.code,
         error: err.message
       });
-      const message =
-        err.code === "no_location"
-          ? "Square has no active location to take payments"
-          : err.code === "invalid_grant"
-            ? "Square rejected the authorization - please try connecting again"
-            : "Square connection failed - please try again";
-      return dashboardRedirect(request, { error: message });
+      return dashboardRedirect(request, { error: squareOAuthFailureMessage({ error: err }) });
     }
     logger.error("square oauth callback error", { error: (err as Error).message });
     return dashboardRedirect(request, { error: "Square connection failed" });

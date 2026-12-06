@@ -80,6 +80,35 @@ describe("extractEmailSendRequests", () => {
     ]);
   });
 
+  it("refuses a 321-char address on the worker path (320 cap, lockstep with isPlausibleEmail)", () => {
+    const long = `a@${"b".repeat(317)}.c`;
+    expect(long.length).toBe(321);
+    const out = extractEmailSendRequests(
+      block(`{"to": "${long}", "subject": "S", "body": "B"}`)
+    );
+    expect(out.requests).toEqual([]);
+    expect(out.invalidCount).toBe(1);
+  });
+
+  it("accepts a 320-char address at the cap on the worker path", () => {
+    const atCap = `a@${"b".repeat(316)}.c`;
+    expect(atCap.length).toBe(320);
+    const out = extractEmailSendRequests(
+      block(`{"to": "${atCap}", "subject": "S", "body": "B"}`)
+    );
+    expect(out.requests).toHaveLength(1);
+    expect(out.requests[0].to).toBe(atCap);
+  });
+
+  it("drops a 321-char cc entry on the worker path", () => {
+    const long = `a@${"b".repeat(317)}.c`;
+    const out = extractEmailSendRequests(
+      block(`{"to": "a@b.co", "subject": "S", "body": "B", "cc": ["${long}", "ok@x.com"]}`)
+    );
+    expect(out.requests).toHaveLength(1);
+    expect(out.requests[0].cc).toEqual(["ok@x.com"]);
+  });
+
   it("counts malformed JSON as invalid without surfacing it", () => {
     const content = `Before\n${block("{not json")}\nAfter`;
     const out = extractEmailSendRequests(content);

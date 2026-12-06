@@ -46,18 +46,44 @@ export class TelegramApiError extends Error {
   }
 }
 
+/** BotFather bot keys: `<bot id>:<secret>`, as BotFather issues them. */
+export const TELEGRAM_BOT_TOKEN_PATTERN = /^([0-9]{5,16}):([A-Za-z0-9_-]{30,64})$/;
+
+/** The literal Bot API method names this channel uses. */
+type TelegramMethod = "getMe" | "setWebhook" | "deleteWebhook" | "sendMessage";
+
+/**
+ * Split a BotFather key into its id and secret halves, or null when it is
+ * not shaped like one. The key travels in the URL path, so a pasted value
+ * with a slash or query in it would redirect the call at a different
+ * Telegram endpoint. The caller throws the typed error: the key itself must
+ * never appear in any error message, log line, or API response.
+ */
+function splitTelegramBotToken(token: string): { idPart: string; restPart: string } | null {
+  const match = TELEGRAM_BOT_TOKEN_PATTERN.exec(token);
+  if (!match) return null;
+  return { idPart: match[1], restPart: match[2] };
+}
+
 async function telegramCall<T>(
   token: string,
-  method: string,
+  method: TelegramMethod,
   body: Record<string, unknown>
 ): Promise<T> {
   // A bot token IS the credential and it travels in the URL, so nothing
   // below ever logs `token` or the built URL. `method` is safe to log
   // because all four call sites pass a literal.
+  const parts = splitTelegramBotToken(token);
+  if (!parts) {
+    throw new TelegramApiError(method, "invalid bot token format", null);
+  }
+  const url =
+    `${TELEGRAM_API_BASE_URL}/bot${encodeURIComponent(parts.idPart)}` +
+    `:${encodeURIComponent(parts.restPart)}/${method}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TELEGRAM_REQUEST_TIMEOUT_MS);
   try {
-    const res = await fetch(`${TELEGRAM_API_BASE_URL}/bot${token}/${method}`, {
+    const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),

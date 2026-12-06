@@ -179,7 +179,7 @@ const BUYER_INTRO_BODY =
   "I'm an excellent negotiator and have it down to an Art Form on how I negotiate offers in this market.\n\n" +
   "I'm licensed since 1989. One of the top agents in Arizona. I am extremely experienced. " +
   "I'll keep you calm, well-informed while holding your hand and guiding you every step of the way. " +
-  "Please call or text me when you're available to speak briefly on 602-695-1142. " +
+  "Please call or text me when you're available to speak briefly on 602-555-0122. " +
   "Looking forward to Exceeding your Expectations. We're here for you. " +
   "We are willing to do video tours of homes for you to save you time. " +
   "Let us know if you need anything at all or have any questions or concerns. " +
@@ -197,7 +197,7 @@ const SELLER_INTRO_BODY =
   "I'm an excellent negotiator and have created an Art Form for bidding wars in this market for your home.\n\n" +
   "I'm licensed since 1989. I have an appraiser as part of my team to help price your listing with precision " +
   "from the start as well as keeping buyers from lowballing you. " +
-  "Please text/call me back today on 602-695-1142 to claim your FREE APPRAISAL!\n\n" +
+  "Please text/call me back today on 602-555-0122 to claim your FREE APPRAISAL!\n\n" +
   "I have a low flexible commission. My goal is to make sure you're happy with your bottom line. " +
   "I have your bottom line 1st in mind!\n\n" +
   "Thanks, Amy Laidlaw ~ HomeSmart \u{1F60A}";
@@ -218,7 +218,7 @@ const BOTH_INTRO_BODY =
   "You will be the first to know when your favorite home hits the market!\n" +
   "Your Preferences: To help me search, how many bedrooms, bathrooms, and garage spaces do you need? " +
   "Do you prefer a single-story, a pool, an updated home, and which cities do you like?\n\n" +
-  "Let me know a good time for a brief call, or feel free to call or text me anytime at 602-695-1142. " +
+  "Let me know a good time for a brief call, or feel free to call or text me anytime at 602-555-0122. " +
   "I look forward to exceeding your expectations!\n\n" +
   "Thanks, Amy Laidlaw ~ HomeSmart \u{1F60A}";
 
@@ -241,7 +241,7 @@ const SPANISH_INTRO_BODY =
   "buscando comprar, le puedo enviar las casas disponibles en las zonas que le " +
   "interesen.\n\n" +
   "Cuando es un buen momento para hablar unos minutos? Puede llamarme o escribirme al " +
-  "602-695-1142.\n\n" +
+  "602-555-0122.\n\n" +
   "Gracias, Amy Laidlaw ~ HomeSmart \u{1F60A}";
 
 /**
@@ -546,7 +546,7 @@ export function buildDefinition(opts?: {
             name: "lead_phone",
             description:
               "The NEW lead's phone number in E.164 (+1...). This is the number included in the " +
-              "message for the lead, never the business's own number and never 602-695-1142. " +
+              "message for the lead, never the business's own number and never 602-555-0122. " +
               "If no phone number is given, answer exactly: none"
           },
           {

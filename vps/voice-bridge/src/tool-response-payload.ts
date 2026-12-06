@@ -15,7 +15,7 @@
  * Its own tool declaration promises "It returns `script` when there is a
  * message to leave", so the model, holding an instruction to read a script it
  * was never given, reconstructed one from its call briefing, and the briefing
- * never contains a callback number, so it fabricated 480-400-0588. The
+ * never contains a callback number, so it fabricated 480-555-0114. The
  * telemetry row for that call shows the empty payload plainly:
  * `data_type: "none", data_keys: null`.
  *

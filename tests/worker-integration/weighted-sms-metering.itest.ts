@@ -14,8 +14,8 @@ import { seedBusiness, serviceDb } from "./harness";
  * 3. The cap refuses on UNITS, not messages: a tenant whose 150-unit starter
  *    budget is spent by 50 long messages is refused on message 51.
  * 4. Fractional MMS units (2.2) survive the numeric column round-trip.
- * 5. Bonus spill past the cap consumes round(units) purchased texts, and the
- *    bonus-refund release restores them.
+ * 5. Bonus spill past the cap consumes the exact units (not a rounded text
+ *    count), and the release restores the grant that charge debited.
  */
 
 describe("weighted sms metering (SQL)", () => {
@@ -128,7 +128,7 @@ describe("weighted sms metering (SQL)", () => {
     expect(await totals(db, id)).toEqual({ sms_sent: 2, sms_text_units: 4.4 });
   });
 
-  it("spills round(units) into bonus texts past the cap, and refunds them on release", async () => {
+  it("spills the exact units into bonus texts past the cap, and refunds that grant", async () => {
     const id = await makeStarter("Weighted Bonus Tenant");
     const today = new Date().toISOString().slice(0, 10);
     await db.from("daily_usage").upsert(

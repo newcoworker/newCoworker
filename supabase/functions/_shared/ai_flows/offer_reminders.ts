@@ -18,6 +18,8 @@
  * Pure and dependency-free so vitest can pin the exact wording.
  */
 
+import type { OfferRouting } from "./routing.ts";
+
 /** Amy's ask: three nudges, then the owner. */
 export const DEFAULT_REMINDER_ROUNDS = 3;
 /** Amy's ask: twenty minutes apart. */
@@ -139,4 +141,52 @@ export function nextReminderRound(
   if (config.rounds <= 0) return null;
   const next = completedRounds + 1;
   return next <= config.rounds ? next : null;
+}
+
+/**
+ * Did a claim (or unclaim) land on the run AFTER the worker leased its
+ * snapshot? The reminder ladder composes from the leased snapshot and does
+ * several awaits before sending (owner name, roster names, per-recipient
+ * live-offer counts), so a teammate's "1" can land mid-composition: the
+ * reminder then goes out calling the lead "still unclaimed" in the same
+ * minute the claimer took it, and the park write that follows overwrites
+ * the webhook's claim stamp (updateRun is not revision-gated). Gabrielle
+ * Mota, Nov 5 2026: the final reminder for Aaron Wiksten went out 49
+ * seconds before her "1" landed.
+ *
+ * A fresh `last_event` of "claim"/"unclaim" is the direct signal. A fresh
+ * `claimed_by` the snapshot lacks is the fallback: the webhook stamps both
+ * together, but another execution may already have consumed the event.
+ */
+export function freshOfferEvent(
+  snapshotRouting: OfferRouting,
+  freshRouting: OfferRouting | null
+): "claim" | "unclaim" | null {
+  if (!freshRouting) return null;
+  if (freshRouting.last_event === "claim" || freshRouting.last_event === "unclaim") {
+    return freshRouting.last_event;
+  }
+  if (
+    typeof freshRouting.claimed_by === "string" &&
+    freshRouting.claimed_by.length > 0 &&
+    freshRouting.claimed_by !== snapshotRouting.claimed_by
+  ) {
+    return "claim";
+  }
+  return null;
+}
+
+/**
+ * Fold the fresh routing over the leased snapshot when a claim/unclaim
+ * landed mid-reminder. The fresh row is the truth for every field the
+ * webhook stamped (last_event, reply_from, offered, claimed_by, ...); the
+ * snapshot keeps only what the fresh row never had (tried, reminder
+ * bookkeeping). The next tick's routeToTeamStep claim/unclaim block then
+ * finalizes from the merged state instead of the reminder park clobbering it.
+ */
+export function mergeFreshOfferRouting(
+  snapshotRouting: OfferRouting,
+  freshRouting: OfferRouting
+): void {
+  Object.assign(snapshotRouting, freshRouting);
 }

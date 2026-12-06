@@ -1,8 +1,8 @@
 #!/usr/bin/env tsx
 /**
- * One-shot: make every lead email to amy@amylaidlaw.com say who owns the lead.
+ * One-shot: make every lead email to redacted01@example.com say who owns the lead.
  *
- * Amy, 2026-08-12: "update the email to amy@amylaidlaw.com for any aiflow that
+ * Amy, 2026-08-12: "update the email to redacted01@example.com for any aiflow that
  * doesn't include who claimed the lead to now show who owns the lead in the
  * email. This may mean the aiflow needs to be reordered to allow for this."
  *

@@ -56,6 +56,14 @@ export type BrandedEmailHtmlInput = {
    * From header. Defaults to true (platform-sent mail).
    */
   platformSignature?: boolean;
+  /**
+   * A tenant page's own logo, shown in the header instead of the platform
+   * logo. The platform signature below keeps the platform logo either way:
+   * the signature is the platform's sign-off, the header is the page's.
+   */
+  logoUrl?: string | null;
+  /** Alt text for the page logo; defaults to "New Coworker". */
+  logoAlt?: string;
 };
 
 /**
@@ -138,6 +146,10 @@ function renderBodyBlocks(blocks: BrandedBodyBlock[]): string {
 export function buildBrandedEmailHtml(input: BrandedEmailHtmlInput): string {
   const siteUrl = input.siteUrl.replace(/\/$/, "");
   const logoSrc = `${siteUrl}/logo.png`;
+  const headerLogoSrc = input.logoUrl?.trim() ? input.logoUrl.trim() : logoSrc;
+  const headerLogoAlt = input.logoUrl?.trim()
+    ? (input.logoAlt?.trim() ?? "New Coworker")
+    : "New Coworker";
   const year = new Date().getFullYear();
 
   const fallbackTarget = input.fallbackHref ?? (input.cta ? input.cta.href : "");
@@ -217,7 +229,7 @@ export function buildBrandedEmailHtml(input: BrandedEmailHtmlInput): string {
 <table role="presentation" cellpadding="0" cellspacing="0" width="600" style="max-width:600px;width:100%;background-color:#142d44;border-radius:12px;overflow:hidden;">
 
 <tr><td align="center" style="padding:40px 40px 24px;">
-  <img src="${escapeAttr(logoSrc)}" alt="New Coworker" width="160" style="display:block;max-width:160px;height:auto;">
+  <img src="${escapeAttr(headerLogoSrc)}" alt="${escapeAttr(headerLogoAlt)}" width="160" style="display:block;max-width:160px;height:auto;">
 </td></tr>
 
 <tr><td align="center" style="padding:0 40px 16px;">

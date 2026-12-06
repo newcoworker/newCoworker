@@ -255,7 +255,9 @@ export function MetaLeadsGuide({
             </Link>
             , connect your Facebook Page to your coworker in two clicks: log into Facebook, pick your Page, done. Leads arrive
             the moment they&apos;re submitted, with no Make.com or Zapier account and no
-            field mapping. Your flow from step 1 works unchanged. Once connected,
+            field mapping. Your flow from step 1 works unchanged. On Enterprise you
+            can connect more than one Page, and a lead or comment flow can be
+            pinned to one Page by name or label in the flow editor. Once connected,
             jump straight to step 7 to send a test lead.
           </p>
           <p className="mt-2 text-xs text-parchment/55">

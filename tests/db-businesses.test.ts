@@ -14,6 +14,8 @@ import {
   setBusinessAdminPinned,
   setBusinessPaused,
   setCustomerChannelsEnabled,
+  getOverCapBehavior,
+  setOverCapBehavior,
   updateBusinessName,
   updateBusinessOwnerEmail,
   updateBusinessOwnerEmailIfPending,
@@ -27,6 +29,7 @@ import {
   updateEnterpriseModels,
   setAiflowStaffProtection,
   setLeadAutoAssign,
+  setMissedCallbackReminder,
   setNeedsHumanTeamFirst,
   updateBusinessVpsSize,
   updateBusinessVpsSizeOverride,
@@ -532,6 +535,56 @@ describe("db/businesses", () => {
     await expect(setCustomerChannelsEnabled("uuid-biz-1", true)).rejects.toThrow(
       "setCustomerChannelsEnabled"
     );
+  });
+
+  it("getOverCapBehavior returns the stored choice, defaulting null to local", async () => {
+    const db = {
+      ...mockDb(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: { over_cap_behavior: "pause" }, error: null })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    await expect(getOverCapBehavior("uuid-biz-1")).resolves.toBe("pause");
+    expect(db.select).toHaveBeenCalledWith("over_cap_behavior");
+    expect(db.eq).toHaveBeenCalledWith("id", "uuid-biz-1");
+
+    const nullRow = {
+      ...mockDb(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: { over_cap_behavior: null }, error: null })
+    };
+    await expect(getOverCapBehavior("uuid-biz-1", nullRow as never)).resolves.toBe("local");
+    expect(createSupabaseServiceClient).toHaveBeenCalledTimes(1);
+  });
+
+  it("getOverCapBehavior falls back to local on unknown stored values", async () => {
+    const db = {
+      ...mockDb(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: { over_cap_behavior: "mystery" }, error: null })
+    };
+    await expect(getOverCapBehavior("uuid-biz-1", db as never)).resolves.toBe("local");
+  });
+
+  it("getOverCapBehavior throws on error", async () => {
+    const db = {
+      ...mockDb(),
+      maybeSingle: vi.fn().mockResolvedValue({ data: null, error: { message: "boom" } })
+    };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    await expect(getOverCapBehavior("uuid-biz-1")).rejects.toThrow("getOverCapBehavior");
+  });
+
+  it("setOverCapBehavior writes the choice", async () => {
+    const db = { ...mockDb(), eq: vi.fn().mockResolvedValue({ error: null }) };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    await setOverCapBehavior("uuid-biz-1", "pause");
+    expect(db.from).toHaveBeenCalledWith("businesses");
+    expect(db.update).toHaveBeenCalledWith({ over_cap_behavior: "pause" });
+    expect(db.eq).toHaveBeenCalledWith("id", "uuid-biz-1");
+  });
+
+  it("setOverCapBehavior throws on error", async () => {
+    const db = { ...mockDb(), eq: vi.fn().mockResolvedValue({ error: { message: "boom" } }) };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    await expect(setOverCapBehavior("uuid-biz-1", "local")).rejects.toThrow("setOverCapBehavior");
   });
 
   it("updateEnterpriseLimits writes enterprise_limits json", async () => {
@@ -1073,6 +1126,36 @@ describe("db/businesses", () => {
     await expect(setNeedsHumanTeamFirst("uuid-biz-1", true, failing as never)).rejects.toThrow(
       "setNeedsHumanTeamFirst"
     );
+  });
+
+  it("setMissedCallbackReminder writes the toggle and window and throws on error", async () => {
+    const db = { ...mockDb(), eq: vi.fn().mockResolvedValue({ error: null }) };
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+
+    await setMissedCallbackReminder("uuid-biz-1", { enabled: true, windowHours: 48 });
+    expect(db.update).toHaveBeenCalledWith({
+      missed_callback_reminder_enabled: true,
+      missed_callback_reminder_window_hours: 48
+    });
+
+    await setMissedCallbackReminder(
+      "uuid-biz-1",
+      { enabled: false, windowHours: 24 },
+      db as never
+    );
+    expect(db.update).toHaveBeenCalledWith({
+      missed_callback_reminder_enabled: false,
+      missed_callback_reminder_window_hours: 24
+    });
+
+    const failing = { ...mockDb(), eq: vi.fn().mockResolvedValue({ error: { message: "fail" } }) };
+    await expect(
+      setMissedCallbackReminder(
+        "uuid-biz-1",
+        { enabled: true, windowHours: 24 },
+        failing as never
+      )
+    ).rejects.toThrow("setMissedCallbackReminder");
   });
 
   it("updateBusinessVpsSize writes the pin and supports clearing with null", async () => {
