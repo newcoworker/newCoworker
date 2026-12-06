@@ -24,6 +24,7 @@ import { branchChoiceVar, chooseBranchArm } from "./branching.ts";
 import { goalReachedVar } from "./goal_events.ts";
 import { resolveNotificationMessage } from "./extract_recovery.ts";
 import { applyStandardLeadHeader } from "./lead_alert_header.ts";
+import { classifyNotifyOwnerForBatch } from "./notify_batch.ts";
 import { withUntextableSmsNote } from "./untextable_sms.ts";
 import { emailContactKey } from "../contact_key.ts";
 import { isPlausibleEmail } from "../email_shape.ts";
@@ -718,6 +719,12 @@ export type StepAction =
       kind: "notify_owner";
       message: string;
       cooldown?: { stepId: string; key: string; minutes: number };
+      /**
+       * Set only for a batchable no-reply result (see notify_batch.ts):
+       * the worker queues it into the burst summary instead of sending
+       * one text per contact. Absent for every other owner alert.
+       */
+      notifyBatch?: { stepId: string; leadName: string; prefix: string; rest: string };
     }
   // Text whoever the lead belongs to: the contact's owning employee when one
   // is on record, else the business owner. phone/name are the RESOLVED var
@@ -2092,11 +2099,29 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       const cooldownKey = step.cooldown
         ? renderTemplate(step.cooldown.key, scope, { collapseEmpty: true }).trim()
         : "";
+      // A no-reply result joins the burst summary instead of texting the
+      // owner once per contact. Per-person alerts (interested, a question)
+      // never classify, so they keep today's immediate send.
+      const batch = classifyNotifyOwnerForBatch({
+        step: { id: step.id, when: step.when },
+        message,
+        vars: scope.vars ?? {}
+      });
       return {
         ok: true,
         action: {
           kind: "notify_owner",
           message,
+          ...(batch.batchable
+            ? {
+                notifyBatch: {
+                  stepId: batch.stepId,
+                  leadName: batch.leadName,
+                  prefix: batch.prefix,
+                  rest: batch.rest
+                }
+              }
+            : {}),
           ...(step.cooldown && cooldownKey
             ? {
                 cooldown: {
