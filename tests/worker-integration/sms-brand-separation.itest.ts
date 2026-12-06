@@ -199,7 +199,10 @@ describe("sms brand separation (real worker, fake Rowboat wire)", () => {
     const { error: threadErr } = await db.from("sms_rowboat_threads").insert({
       business_id: biz,
       customer_e164: LEAD,
-      rowboat_conversation_id: null,
+      // rowboat_conversation_id is NOT NULL: seed a real id, not null.
+      // The value is opaque to the worker (the fake Rowboat returns its
+      // own conversation id); only the stored brand is under test here.
+      rowboat_conversation_id: "itest-rowboat-conversation",
       rowboat_state: null,
       brand: "fillrate"
     });
