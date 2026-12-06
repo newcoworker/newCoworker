@@ -157,13 +157,18 @@ export function linkDestinationPhrase(url: string): string {
  * cold alert gets the calendar reroute text; a mid-sequence update that
  * merely mentions inactive / no reply keeps its own wording. The signals
  * are the cold sequence's own completion language: the lead "went cold",
- * a "personal touch needed" alert, or the run "went through all" touches.
+ * a "personal touch needed" alert, the run "went through all" touches,
+ * or the "marked ... Inactive" completion form. The completion form is
+ * narrow on purpose: it needs the word "marked" right before the
+ * pronoun and "Inactive", so a bare "inactive" or "no reply" in a
+ * mid-sequence update still does not match.
  */
 export function isColdLeadOwnerAlert(message: string): boolean {
   return (
     /went cold/i.test(message) ||
     /personal touch needed/i.test(message) ||
-    /went through all/i.test(message)
+    /went through all/i.test(message) ||
+    /marked\s+(?:(?:them|him|her)\s+)?inactive/i.test(message)
   );
 }
 

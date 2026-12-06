@@ -448,6 +448,30 @@ describe("listRecentLinkClicks and the cold alert summary (case 4)", () => {
       expect(isColdLeadOwnerAlert(message)).toBe(false);
     }
   });
+
+  it("matches the marked-Inactive completion form, narrowly", () => {
+    // KYP's two live cold alerts, plus the bare completion form other
+    // tenants may send on its own: the "marked ... Inactive" wording is
+    // itself a completion signal, not a mid-sequence mention.
+    for (const message of [
+      "Personal touch needed: Kyle Weaver went through all 5 touches over 8 days without replying. I've marked them Inactive.",
+      "Website lead went cold: Kyle Weaver never replied. Four touches, no reply. Marked Inactive, not deleted.",
+      "Kyle Weaver was marked Inactive after the sequence ended.",
+      "I've marked him Inactive.",
+      "Marked her Inactive, not deleted."
+    ]) {
+      expect(isColdLeadOwnerAlert(message)).toBe(true);
+    }
+    // A bare "inactive" or "no reply" without the completion form is
+    // still a mid-sequence update, not a cold alert.
+    for (const message of [
+      "Touch 3 sent to Kyle Weaver, still no reply yet.",
+      "Lead is inactive in the CRM, following up tomorrow.",
+      "Kyle Weaver is inactive for now, will retry next week."
+    ]) {
+      expect(isColdLeadOwnerAlert(message)).toBe(false);
+    }
+  });
 });
 
 describe("item A reroute copy (case 1)", () => {
@@ -707,6 +731,32 @@ describe("worker wiring pins", () => {
     const rerouteAt = fn.indexOf("bookingClickRerouteAlert");
     expect(rerouteAt).toBeGreaterThan(-1);
     expect(flagRead).toBeLessThan(rerouteAt);
+  });
+
+  it("the cold owner alert path skips with a recorded reason when already rerouted", () => {
+    // update_contact already sent the calendar alert and set the flag;
+    // the owner already has the calendar alert with the click info, so
+    // sending the cold text again would restate "marked Inactive" after
+    // the reroute said otherwise. The alert is skipped, not appended to.
+    const start = worker.indexOf("function applyBookingLinkClickToOwnerAlert");
+    expect(start).toBeGreaterThan(-1);
+    const end = worker.indexOf("function maybeRerouteInactiveForBookingClick", start);
+    const fn = worker.slice(start, end);
+    const flagSet = fn.indexOf('BOOKING_LINK_REROUTED_VAR] === "1"');
+    expect(flagSet).toBeGreaterThan(-1);
+    const nullAt = fn.indexOf("return null", flagSet);
+    expect(nullAt).toBeGreaterThan(-1);
+    const summaryAt = fn.indexOf("formatLinkClickSummary", nullAt);
+    expect(summaryAt).toBeGreaterThan(-1);
+    // The skip is recorded: the notify_owner case returns a skipped
+    // outcome carrying the reason, mirroring the skipHomeLightDetailsNotify
+    // branch above it.
+    const caseStart = worker.indexOf('case "notify_owner":');
+    expect(caseStart).toBeGreaterThan(-1);
+    const caseEnd = worker.indexOf('case "notify_lead_owner":', caseStart);
+    const notifyCase = worker.slice(caseStart, caseEnd);
+    expect(notifyCase).toContain("booking_link_click_rerouted");
+    expect(notifyCase).toContain("skipped: true");
   });
 
   it("the booking nudge quiet plan carries the flow time window days", () => {

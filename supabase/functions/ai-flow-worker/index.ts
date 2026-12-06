@@ -5402,6 +5402,16 @@ async function runStep(
         action,
         { reroute: true }
       );
+      if (!alertAction) {
+        // Already rerouted for this run (update_contact sent the calendar
+        // alert): the owner already has the click info, so the cold text
+        // is skipped with a recorded reason instead of sent again.
+        return {
+          kind: "ok",
+          skipped: true,
+          result: { skipped: "booking_link_click_rerouted" }
+        };
+      }
       return notifyOwnerStep(supabase, run, index, alertAction);
     }
     case "notify_lead_owner": {
@@ -5419,6 +5429,16 @@ async function runStep(
         action,
         { reroute: false }
       );
+      if (!alertAction) {
+        // Unreachable today (the lead-owner path never reroutes), but the
+        // shared helper returns null when a run was already rerouted, so
+        // the skip is recorded the same way rather than assumed away.
+        return {
+          kind: "ok",
+          skipped: true,
+          result: { skipped: "booking_link_click_rerouted" }
+        };
+      }
       return notifyLeadOwnerStep(supabase, run, index, scope, alertAction);
     }
     case "arm_voice_transfer":
@@ -12840,7 +12860,12 @@ function bookingLinkNudgeQuiet(scope: Scope): SendSmsQuietPlan | undefined {
  * the lead tapped a booking link in the last 3 days the alert is
  * rerouted to the "opened the calendar but didn't book" text instead.
  * Non-cold alerts are untouched, and an alert with no clicks reads
- * exactly as today.
+ * exactly as today. When the run was already rerouted (update_contact
+ * sent the calendar alert and set the flag), the notify_owner alert is
+ * skipped instead: null, so the caller records a skipped step with the
+ * reason rather than sending the cold text again. The lead-owner path
+ * never reroutes and its recipient never got the calendar alert, so it
+ * keeps the click summary append.
  */
 async function applyBookingLinkClickToOwnerAlert<
   A extends
@@ -12852,7 +12877,7 @@ async function applyBookingLinkClickToOwnerAlert<
   scope: Scope,
   action: A,
   opts: { reroute: boolean }
-): Promise<A> {
+): Promise<A | null> {
   if (scope.bookingLinkCheckApplies === false) return action;
   if (!isColdLeadOwnerAlert(action.message)) return action;
   const phone = bookingLinkLeadPhone(scope);
@@ -12873,14 +12898,20 @@ async function applyBookingLinkClickToOwnerAlert<
   const recent = recentBookingClick(clicks, new Date());
   // A flow that tags Inactive before the cold alert already sent the
   // calendar alert from the update_contact path and set the flag; this
-  // path must not send it a second time, so it falls through to the
-  // click summary instead.
+  // path must not send it a second time. When the flag is unset it
+  // reroutes; when it is already set the owner already has the calendar
+  // alert with the click info, so the cold text (which says the lead was
+  // marked Inactive) would contradict the reroute and the alert is
+  // skipped instead, with null so the caller records the skip reason.
   if (opts.reroute && recent && scope.vars[BOOKING_LINK_REROUTED_VAR] !== "1") {
     scope.vars[BOOKING_LINK_REROUTED_VAR] = "1";
     return {
       ...action,
       message: bookingClickRerouteAlert(bookingLinkLeadName(scope), recent, zone, clicks)
     };
+  }
+  if (opts.reroute && recent && scope.vars[BOOKING_LINK_REROUTED_VAR] === "1") {
+    return null;
   }
   return { ...action, message: `${action.message}\n${formatLinkClickSummary(clicks, zone)}` };
 }
