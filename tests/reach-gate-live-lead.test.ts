@@ -2,8 +2,10 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   assessALegLiveState,
+  awaitReachAmdClearance,
   LEAD_NOT_LIVE_DETAIL,
   LEAD_VOICEMAIL_DETAIL,
+  pollReachOutcome,
   REACH_CORRECTION_SMS_BODY,
   readALegSessionContext,
   readALegTransferGate,
@@ -136,6 +138,9 @@ function gateDeps(overrides: Partial<ReachTelnyxDeps> = {}): {
     },
     sendCorrectionSms: async (to, body) => {
       calls.correctionSms.push({ to, body });
+      // A confirmed send: the ladder stamps reach_voicemail_correction_sent
+      // only when this resolves true (Bugbot c7AYyI9).
+      return true;
     },
     ...overrides
   };
@@ -614,5 +619,211 @@ describe("index.ts wires the gate into both transfer executes", () => {
     expect(before).not.toContain("telnyxTransferCall");
     const after = flowExec.slice(gateAt);
     expect(after).toContain("LEAD_NOT_LIVE_DETAIL");
+  });
+});
+
+describe("voicemail proof is read before honoring the abort (Bugbot c7AYyI5)", () => {
+  const proofCtx = { voicemail_speak_started_at: "2026-11-30T22:00:00.000Z" };
+
+  it("pollReachOutcome returns lead_voicemail when proof is present even though the signal is aborted", async () => {
+    const supa = gateSession([proofCtx]);
+    const controller = new AbortController();
+    controller.abort();
+    const result = await pollReachOutcome(supa, A_LEG, 0, 5, {
+      ...FAST_POLL,
+      signal: controller.signal
+    });
+    expect(result.status).toBe("lead_voicemail");
+  });
+
+  it("pollReachOutcome still returns aborted when the signal is aborted and there is no proof", async () => {
+    const supa = gateSession([{}]);
+    const controller = new AbortController();
+    controller.abort();
+    const result = await pollReachOutcome(supa, A_LEG, 0, 5, {
+      ...FAST_POLL,
+      signal: controller.signal
+    });
+    expect(result.status).toBe("aborted");
+  });
+
+  it("awaitReachAmdClearance returns lead_voicemail when proof is present even though the signal is aborted", async () => {
+    const supa = gateSession([proofCtx]);
+    const controller = new AbortController();
+    controller.abort();
+    const result = await awaitReachAmdClearance(supa, A_LEG, 0, {
+      ...FAST_POLL,
+      signal: controller.signal
+    });
+    expect(result).toBe("lead_voicemail");
+  });
+
+  it("awaitReachAmdClearance still returns aborted when the signal is aborted and there is no proof", async () => {
+    const supa = gateSession([{}]);
+    const controller = new AbortController();
+    controller.abort();
+    const result = await awaitReachAmdClearance(supa, A_LEG, 0, {
+      ...FAST_POLL,
+      signal: controller.signal
+    });
+    expect(result).toBe("aborted");
+  });
+});
+
+describe("case 5c: teardown aborting mid-poll still corrects when the beep has landed", () => {
+  it("the correction goes out even though the A leg dropped right after the beep", async () => {
+    const { telnyx, calls } = gateDeps();
+    const controller = new AbortController();
+    // Gate read: no verdict yet. Outcome poll read 1: no proof yet; the
+    // sleep aborts the signal (teardown). Outcome poll read 2: the beep
+    // has landed. The proof must win over the abort, or the teammate
+    // keeps a ringing phone for a recording and never gets corrected.
+    const beepCtx = {
+      machine_detected: true,
+      greeting_beep_detected_at: "2026-11-30T15:31:01Z"
+    };
+    const supa = gateSession([{}, {}, beepCtx]);
+    const result = await runReachLadder(supa, telnyx, {
+      businessId: BIZ,
+      aLegCallControlId: A_LEG,
+      config: CONFIG,
+      poll: {
+        pollMs: 1,
+        sleep: async () => {
+          controller.abort();
+        },
+        graceMs: 0
+      },
+      gate: realGate,
+      signal: controller.signal
+    });
+    expect(result).toEqual({ ok: false, detail: "lead_voicemail" });
+    expect(calls.correctionSms).toEqual([{ to: SAM, body: REACH_CORRECTION_SMS_BODY }]);
+    expect(calls.hangup).toEqual(["b-leg-1"]);
+    expect(calls.bridge).toEqual([]);
+  });
+});
+
+describe("a correction that never sent is not stamped (Bugbot c7AYyI9)", () => {
+  const proofCtx = { voicemail_speak_started_at: "2026-11-30T22:00:00.000Z" };
+
+  function stampMerges(supa: ReturnType<typeof gateSession>) {
+    return supa.rpcCalls.filter(
+      (c) => (c.args.p_patch as Record<string, unknown>).reach_voicemail_correction_sent
+    );
+  }
+
+  it("sendCorrectionSms resolving false writes no stamp, but the abort still proceeds", async () => {
+    const { telnyx, calls } = gateDeps({
+      sendCorrectionSms: async (to, body) => {
+        calls.correctionSms.push({ to, body });
+        // The SMS was refused (cap, reserve, Telnyx failure): not a
+        // confirmed send, so nothing may be recorded as sent.
+        return false;
+      }
+    });
+    const supa = gateSession([{}, proofCtx, proofCtx]);
+    const result = await runReachLadder(supa, telnyx, {
+      businessId: BIZ,
+      aLegCallControlId: A_LEG,
+      config: CONFIG,
+      poll: FAST_POLL,
+      gate: realGate
+    });
+    expect(result).toEqual({ ok: false, detail: "lead_voicemail" });
+    expect(calls.correctionSms).toEqual([{ to: SAM, body: REACH_CORRECTION_SMS_BODY }]);
+    expect(stampMerges(supa)).toHaveLength(0);
+  });
+
+  it("sendCorrectionSms throwing writes no stamp either", async () => {
+    const { telnyx, calls } = gateDeps({
+      sendCorrectionSms: async () => {
+        throw new Error("telnyx down");
+      }
+    });
+    const supa = gateSession([{}, proofCtx, proofCtx]);
+    const result = await runReachLadder(supa, telnyx, {
+      businessId: BIZ,
+      aLegCallControlId: A_LEG,
+      config: CONFIG,
+      poll: FAST_POLL,
+      gate: realGate
+    });
+    expect(result).toEqual({ ok: false, detail: "lead_voicemail" });
+    expect(calls.correctionSms).toEqual([]);
+    expect(stampMerges(supa)).toHaveLength(0);
+  });
+
+  it("a second ladder retries the correction after the first attempt was not confirmed", async () => {
+    let attempts = 0;
+    const { telnyx, calls } = gateDeps({
+      sendCorrectionSms: async (to, body) => {
+        calls.correctionSms.push({ to, body });
+        attempts += 1;
+        // First attempt refused; second attempt confirmed.
+        return attempts > 1;
+      }
+    });
+    // Reads, in order: run 1 gate ({}), run 1 outcome poll (proof), run 1
+    // correction check (proof, no stamp yet), run 2 outcome poll (proof),
+    // run 2 correction check (proof, still no stamp).
+    const supa = gateSession([{}, proofCtx, proofCtx, proofCtx, proofCtx]);
+    const run1 = await runReachLadder(supa, telnyx, {
+      businessId: BIZ,
+      aLegCallControlId: A_LEG,
+      config: CONFIG,
+      poll: FAST_POLL,
+      gate: realGate
+    });
+    expect(run1).toEqual({ ok: false, detail: "lead_voicemail" });
+    expect(stampMerges(supa)).toHaveLength(0);
+    // Run 2: the abort is redelivered as a fresh ladder. The gate is
+    // bypassed here on purpose (same as case 6), so the run reaches the
+    // correction path again; the absent stamp is what must let it retry.
+    const run2 = await runReachLadder(supa, telnyx, {
+      businessId: BIZ,
+      aLegCallControlId: A_LEG,
+      config: CONFIG,
+      poll: FAST_POLL,
+      gate: async () => "proceed" as ALegTransferGate
+    });
+    expect(run2).toEqual({ ok: false, detail: "lead_voicemail" });
+    expect(calls.correctionSms).toEqual([
+      { to: SAM, body: REACH_CORRECTION_SMS_BODY },
+      { to: SAM, body: REACH_CORRECTION_SMS_BODY }
+    ]);
+    // The stamp merge was written exactly once, by run 2.
+    expect(stampMerges(supa)).toHaveLength(1);
+  });
+});
+
+describe("index.ts marks gate refusals to skip the live-lead path (Bugbot c7AYyIz)", () => {
+  const src = readFileSync("vps/voice-bridge/src/index.ts", "utf8");
+  const flowStart = src.indexOf("if (intake && intakeTransferConfig)");
+  const reachStart = src.indexOf("if (intake && intakeReachConfig)");
+  const packStart = src.indexOf("const pack = (ready: boolean)");
+  const flowExec = src.slice(flowStart, reachStart);
+  const reachExec = src.slice(reachStart, packStart);
+
+  it("the reach execute marks the mid-ladder voicemail return to skip the live-lead path", () => {
+    expect(reachExec).toContain("detail: LEAD_VOICEMAIL_DETAIL");
+    expect(reachExec).toContain("skipLiveLead: true");
+  });
+
+  it("the reach execute marks the gate-refusal return to skip the live-lead path", () => {
+    expect(reachExec).toContain("detail: LEAD_NOT_LIVE_DETAIL");
+    expect(reachExec).toContain("skipLiveLead: true");
+  });
+
+  it("the single flow transfer marks its gate refusal to skip the live-lead path", () => {
+    expect(flowExec).toContain("detail: LEAD_NOT_LIVE_DETAIL");
+    expect(flowExec).toContain("skipLiveLead: true");
+  });
+
+  it("a genuine failure still arms the live-lead path: nobody_answered and dials_refused carry no skip", () => {
+    expect(reachExec).toContain('detail: transferFailedDetail("nobody_answered")');
+    expect(reachExec).toContain('detail: transferFailedDetail("dials_refused")');
+    // The skip flag appears only on the gate-refusal and voicemail returns.
+    expect(reachExec.split("skipLiveLead: true").length - 1).toBe(2);
   });
 });

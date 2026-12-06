@@ -123,9 +123,13 @@ export type ReachTelnyxDeps = {
   /**
    * Best-effort correction SMS, sent when a pre-SMS went out and the ladder
    * then ended with the lead's line proven a voicemail. Same best-effort
-   * contract as sendPreSms; a failure must never block the abort.
+   * contract as sendPreSms; a failure must never block the abort. Resolves
+   * true ONLY when the correction was confirmed sent: the ladder stamps
+   * reach_voicemail_correction_sent on a true resolution, so a false
+   * (refused, capped, Telnyx failure) leaves the stamp unset and a later
+   * ladder can retry (Bugbot c7AYyI9).
    */
-  sendCorrectionSms?: (toE164: string, body: string) => Promise<void>;
+  sendCorrectionSms?: (toE164: string, body: string) => Promise<boolean>;
 };
 
 /**
@@ -267,10 +271,15 @@ async function sendLeadVoicemailCorrections(
   const newly: Record<string, boolean> = {};
   for (const r of toCorrect) {
     try {
-      await telnyx.sendCorrectionSms(r.e164, REACH_CORRECTION_SMS_BODY);
-      correctionSent.add(r.attempt);
-      corrected.push(r.e164);
-      newly[String(r.attempt)] = true;
+      // Stamp only on a confirmed send: sendCorrectionSms resolves false
+      // when the SMS was refused (cap, reserve, Telnyx failure), and a
+      // correction that never sent must not be recorded as sent, or no
+      // later ladder would ever retry it (Bugbot c7AYyI9).
+      if (await telnyx.sendCorrectionSms(r.e164, REACH_CORRECTION_SMS_BODY)) {
+        correctionSent.add(r.attempt);
+        corrected.push(r.e164);
+        newly[String(r.attempt)] = true;
+      }
     } catch {
       // Best-effort: a failed correction must not block the abort.
     }
@@ -642,9 +651,12 @@ export async function awaitReachAmdClearance(
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const deadline = Date.now() + (opts.capMs ?? REACH_AMD_CLEAR_MS);
   for (;;) {
-    if (reachAborted(opts.signal)) return "aborted";
+    // Voicemail proof is read BEFORE the abort is honored: teardown aborts
+    // when the A leg drops right after the beep, and the correction text
+    // still has to go out to the teammate (Bugbot c7AYyI5).
     const ctx = await readALegSessionContext(supabase, aLegCallControlId);
     if (assessALegLiveState(ctx).voicemailProven) return "lead_voicemail";
+    if (reachAborted(opts.signal)) return "aborted";
     const verdict = readReachAmdFromContext(ctx, attempt, opts.expectedBLeg);
     if (verdict) return verdict;
     if (Date.now() >= deadline) return "timeout";
@@ -721,20 +733,23 @@ export async function pollReachOutcome(
   // window); this deadline is only the lost-webhook backstop.
   const deadline = Date.now() + ringSeconds * 1000 + graceMs;
   while (Date.now() < deadline) {
-    if (reachAborted(opts.signal)) return { status: "aborted", bLeg: "" };
+    // Voicemail proof is read BEFORE the abort is honored: teardown aborts
+    // when the A leg drops right after the beep, and the correction text
+    // still has to go out to the teammate (Bugbot c7AYyI5).
     const ctx = await readALegSessionContext(supabase, aLegCallControlId);
     if (assessALegLiveState(ctx).voicemailProven) {
       return { status: "lead_voicemail", bLeg: "" };
     }
+    if (reachAborted(opts.signal)) return { status: "aborted", bLeg: "" };
     const outcome = readReachOutcomeFromContext(ctx, attempt, opts.expectedBLeg);
     if (outcome) return outcome;
     await sleep(pollMs);
   }
-  if (reachAborted(opts.signal)) return { status: "aborted", bLeg: "" };
   const lastCtx = await readALegSessionContext(supabase, aLegCallControlId);
   if (assessALegLiveState(lastCtx).voicemailProven) {
     return { status: "lead_voicemail", bLeg: "" };
   }
+  if (reachAborted(opts.signal)) return { status: "aborted", bLeg: "" };
   const last = readReachOutcomeFromContext(lastCtx, attempt, opts.expectedBLeg);
   if (last) return last;
   return { status: "no_answer", bLeg: "" };
