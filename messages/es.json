@@ -3120,8 +3120,6 @@
         "saveError": "No se pudo guardar esa opción. Inténtalo de nuevo."
       },
       "knowledgeConflict": {
-        "title": "Tu coworker encontró datos contradictorios",
-        "subtitle": "Tu IA ha visto valores distintos para el mismo dato. Elige el actual y corregirá cada lugar que diga lo contrario.",
         "alsoSeenAs": "También visto como {values}",
         "foundIn": "Encontrado en {places}",
         "otherValue": "O escribe el valor actual",
@@ -3129,6 +3127,10 @@
         "confirming": "Confirmando...",
         "undo": "Deshacer",
         "undoing": "Deshaciendo..."
+      },
+      "knowledgeConflictHeading": {
+        "title": "Tu coworker encontró datos contradictorios",
+        "subtitle": "Tu IA ha visto valores distintos para el mismo dato. Elige el actual y corregirá cada lugar que diga lo contrario."
       }
     },
     "activityFilters": {

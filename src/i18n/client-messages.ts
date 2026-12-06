@@ -93,6 +93,11 @@ export const SECTION_CLIENT_MESSAGES = {
       "dashboard.employeeAvailability",
       "dashboard.fubImport",
       "dashboard.home.knowledgeConflict",
+      // The section heading strings (title, subtitle) live in the
+      // server-only dashboard.home.knowledgeConflictHeading namespace:
+      // the server section renders them via getTranslations, so shipping
+      // them to every dashboard page would only bloat the shared subset
+      // (it pushed the dashboard subset over the one-third catalog cap).
       "dashboard.home.overCap",
       "dashboard.humanHandoff",
       "dashboard.integrationsCalendly",

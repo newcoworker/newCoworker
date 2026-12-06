@@ -3120,8 +3120,6 @@
         "saveError": "Could not save that choice. Try again."
       },
       "knowledgeConflict": {
-        "title": "Your coworker found conflicting facts",
-        "subtitle": "Your AI has seen different values for the same fact. Pick the current one and it will fix every place that says otherwise.",
         "alsoSeenAs": "Also seen as {values}",
         "foundIn": "Found in {places}",
         "otherValue": "Or type the current value",
@@ -3129,6 +3127,10 @@
         "confirming": "Confirming...",
         "undo": "Undo",
         "undoing": "Undoing..."
+      },
+      "knowledgeConflictHeading": {
+        "title": "Your coworker found conflicting facts",
+        "subtitle": "Your AI has seen different values for the same fact. Pick the current one and it will fix every place that says otherwise."
       }
     },
     "activityFilters": {

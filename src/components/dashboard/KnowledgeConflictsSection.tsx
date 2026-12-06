@@ -31,7 +31,7 @@ export async function KnowledgeConflictsSection({
   isOwner: boolean;
 }) {
   if (!isOwner) return null;
-  const t = await getTranslations("dashboard.home.knowledgeConflict");
+  const t = await getTranslations("dashboard.home.knowledgeConflictHeading");
   let rows: Awaited<ReturnType<typeof listOpenConflicts>> = [];
   try {
     rows = await listOpenConflicts(businessId);
