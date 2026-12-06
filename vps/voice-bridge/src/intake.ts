@@ -7,6 +7,7 @@
 import { currentDateTimeLine } from "./datetime-line.js";
 import {
   applyStandardLeadHeader,
+  INTAKE_OUTBOUND_SUMMARY_TITLE,
   isCoarsePostalAddress,
   isPlaceholderAddress,
   readLeadAddress
@@ -1641,22 +1642,27 @@ const INTAKE_STRUCTURAL_LINE_LABELS = [
 
 /**
  * The known business-header wordings, after "BusinessName: ". The composer
- * writes exactly one of these three, so the header line is recognizable
- * by what it says, wherever the runVars lines stamped it.
+ * writes exactly one of these two on an inbound alert, so the header line
+ * is recognizable by what it says, wherever the runVars lines stamped it.
+ * The outbound follow-up title (INTAKE_OUTBOUND_SUMMARY_TITLE, imported
+ * from ./lead-alert-header.js) is a line of its own and is recognized by
+ * exact match below.
  */
 const INTAKE_BUSINESS_HEADER_WORDINGS = [
-  "AI follow-up call summary (AI intake).",
   "New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call.",
   "Live-transfer referral (AI intake), the client's line went to voicemail, so there was nobody to capture."
 ] as const;
 
 /**
  * Whether a line is the business header: the business name plus one of
- * the known header wordings. The name itself can be anything (it can
- * even contain ": "), so the wording at the end is the identity, not
- * the line's position.
+ * the known header wordings, or the outbound follow-up title on its own
+ * line. The name itself can be anything (it can even contain ": "), so
+ * the wording at the end is the identity, not the line's position; the
+ * title carries no business name at all, so it is recognized by exact
+ * match instead.
  */
 function isIntakeBusinessHeaderLine(line: string): boolean {
+  if (line === INTAKE_OUTBOUND_SUMMARY_TITLE) return true;
   return (
     line.includes(": ") &&
     INTAKE_BUSINESS_HEADER_WORDINGS.some((wording) => line.endsWith(wording))
@@ -2640,7 +2646,7 @@ export function composeIntakeLeadSms(input: {
     claim
       ? `${input.businessName}: ${claim.partnerName} claim call for ${claim.leadLabel}. Our AI answered ${claim.partnerName}'s claim call.`
       : outbound
-        ? `${input.businessName}: AI follow-up call summary (AI intake).`
+        ? INTAKE_OUTBOUND_SUMMARY_TITLE
         : reachedMachine
           ? `${input.businessName}: Live-transfer referral (AI intake), the client's line went to voicemail, so there was nobody to capture.`
           : `${input.businessName}: New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call.`
@@ -2696,6 +2702,14 @@ export function composeIntakeLeadSms(input: {
               outbound
             )
     );
+  }
+  // Outbound follow-up only: the business name rides its own line after
+  // the Outcome line (or right after the title when there is no Outcome
+  // line), so the caps title is the first thing the owner sees. A blank
+  // name stays out: it would read as a stray blank line, and the old
+  // header carried no name for it either.
+  if (outbound && input.businessName.trim()) {
+    lines.push(input.businessName);
   }
   // What the platform already knew, before anything the conversation added.
   // Labels are distinct from the captured-field labels below on purpose, so a
