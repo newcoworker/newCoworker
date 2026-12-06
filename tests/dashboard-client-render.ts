@@ -72,3 +72,24 @@ export async function submitForm(form: HTMLFormElement): Promise<void> {
   });
   await settle();
 }
+
+/** Focus an input the way a real user does, so onFocus handlers run. */
+export async function focusInput(input: HTMLInputElement): Promise<void> {
+  await act(async () => {
+    input.focus();
+  });
+  await settle();
+}
+
+/**
+ * Blur an input the way a real user does when they click elsewhere (for
+ * example the Save button): in a real browser the mousedown moves focus and
+ * the input's onBlur fires before the click handler. happy-dom's click does
+ * not move focus, so tests that type and then save must blur explicitly.
+ */
+export async function blurInput(input: HTMLInputElement): Promise<void> {
+  await act(async () => {
+    input.blur();
+  });
+  await settle();
+}

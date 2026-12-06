@@ -1011,9 +1011,9 @@ describe("pauseLeadAutomationOnCall", () => {
   });
 
   it("a routed-partner caller in voice_handoff_chains pauses nothing (round 3: HomeLight)", async () => {
-    // HomeLight's call line +14159851909 rings Dave, then Amy, then
+    // HomeLight's call line +14155550107 rings Dave, then Amy, then
     // AI; it is a partner line even though it has no transfer rule.
-    // (The texting line +15555550107 is in neither table; see the
+    // (The texting line +14155550106 is in neither table; see the
     // round 5 fail-closed tests for what happens when it calls.)
     const { db, calls } = makeDb([
       { data: [], error: null }, // no transfer rule for this caller
@@ -1676,7 +1676,7 @@ describe("flowIsLeadFollowUp", () => {
           {
             id: "alert",
             type: "send_sms",
-            to: "+15555550102",
+            to: "+12185550101",
             body: "A lead called in.",
             ownerFacing: true
           }

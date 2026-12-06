@@ -28,8 +28,8 @@ import { listTeamMembers } from "@/lib/db/employees";
 import { logger } from "@/lib/logger";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
-const OWNER_EMAIL = "owner@example.com";
-const OWNER_PHONE = "+15555550135";
+const OWNER_EMAIL = "redacted16@example.com";
+const OWNER_PHONE = "+16025550122";
 
 type TableResults = {
   business_members?: { employee_id: string | null } | null;
@@ -113,9 +113,9 @@ describe("resolveCallerEmployeeId", () => {
     // Signup can keep a mixed-case owner_email while auth emails are
     // lowercased; the check that ADMITS the caller to the page compares
     // normalized, so this one must too or the owner reads as unlinked.
-    const client = stubClient({ businesses: { owner_email: "Owner@Example.COM " } });
+    const client = stubClient({ businesses: { owner_email: "redacted16@example.com " } });
     await expect(
-      resolveCallerEmployeeId(BIZ, "owner@example.com", client)
+      resolveCallerEmployeeId(BIZ, "redacted16@example.com", client)
     ).resolves.toBe("mem-owner");
   });
 

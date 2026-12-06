@@ -182,6 +182,71 @@ export type RowboatChatCallResult = {
   hasStateKey: boolean;
 };
 
+/**
+ * Write the continuation this turn just produced, and return the id to
+ * store on the completed job.
+ *
+ * The SMS worker calls this on every turn the model actually answered,
+ * including a trailer-only "do not reply" completion that sends nothing.
+ * Skipping it leaves sms_rowboat_threads on the previous id (or empty)
+ * while Rowboat has already moved on, so the next inbound replays a dead
+ * conversation or starts over. An over-cap local turn passes
+ * keepExistingThread: the local conversation id must not replace the
+ * stored Gemini thread. A stateless retry that returns no fresh id
+ * deletes the stale row and returns undefined, so the job does not
+ * advertise a continuation we just proved was dead (PR #74).
+ */
+export async function persistSmsRowboatContinuation(args: {
+  // The worker's service client. Typed loosely so the Deno client and the
+  // unit-test fake both satisfy it.
+  // deno-lint-ignore no-explicit-any
+  supabase: any;
+  businessId: string;
+  customerE164: string;
+  keepExistingThread: boolean;
+  parsed: StatelessFallbackResult;
+  existingConversationId: string | null;
+  existingState: unknown;
+}): Promise<string | undefined> {
+  if (args.keepExistingThread) {
+    return args.existingConversationId ?? undefined;
+  }
+  const returnedTrimmed = (args.parsed.conversationId ?? "").trim();
+  const stableConvId = args.parsed.retriedStateless
+    ? returnedTrimmed
+    : (args.parsed.conversationId ?? args.existingConversationId ?? "").trim();
+  if (stableConvId) {
+    let nextState: unknown | null = args.parsed.retriedStateless
+      ? null
+      : (args.existingState ?? null);
+    if (args.parsed.hasStateKey) {
+      nextState = args.parsed.state ?? null;
+    }
+    const { error } = await args.supabase.from("sms_rowboat_threads").upsert(
+      {
+        business_id: args.businessId,
+        customer_e164: args.customerE164,
+        rowboat_conversation_id: stableConvId,
+        rowboat_state: nextState,
+        updated_at: new Date().toISOString()
+      },
+      { onConflict: "business_id,customer_e164" }
+    );
+    if (error) console.error("sms_rowboat_threads upsert", error);
+  } else if (args.parsed.retriedStateless) {
+    await args.supabase
+      .from("sms_rowboat_threads")
+      .delete()
+      .eq("business_id", args.businessId)
+      .eq("customer_e164", args.customerE164);
+  }
+  if (args.parsed.retriedStateless) {
+    return stableConvId || undefined;
+  }
+  if (stableConvId) return stableConvId;
+  return args.existingConversationId || undefined;
+}
+
 export type StatelessFallbackResult = RowboatChatCallResult & {
   /**
    * True iff the first call failed with a STATELESS_RETRY_ERRORS code

@@ -98,10 +98,13 @@ import {
   condenseError,
   MAX_ACTIONS,
   NAV_TIMEOUT_MS,
+  NAV_WAIT_UNTIL,
   parseActions,
   failedActionResult,
   performActions,
+  performForEach,
   referralIdFromRequest,
+  settlePage,
   waitForExpectedText,
   waitForForEachListSettled,
   formatForEachWaitNote,
@@ -130,25 +133,6 @@ import {
 import { randomUUID } from "node:crypto";
 
 const PORT = Number(process.env.PORT ?? 8080);
-/**
- * What `page.goto` waits for before returning.
- *
- * NOT "networkidle", which is what it used to be, because on a page that polls
- * (websockets, analytics beacons, an SPA that long-polls) the network never
- * goes quiet for 500ms and goto THROWS at NAV_TIMEOUT_MS. That is a hard
- * `render_failed` for a page that was perfectly readable: HomeLight's portal
- * timed out this way repeatedly on lead reads, retried, and the runs then
- * completed fine.
- *
- * Raising the timeout cannot fix it (a page that never idles never idles, and
- * three navigations x 30s already sits against a 120s worker abort and a ~100s
- * Cloudflare 524 ceiling). Instead the network-quiet wait moved into
- * settlePage() as a best-effort, non-throwing step, so a page that DOES idle
- * behaves exactly as before and one that never does proceeds with whatever
- * rendered. settlePage runs immediately after every navigation below, and its
- * innerText poll was always the real "is this SPA painted" signal anyway.
- */
-const NAV_WAIT_UNTIL = "domcontentloaded";
 const RENDER_TOKEN = process.env.AIFLOW_RENDER_TOKEN ?? "";
 const PLATFORM_URL = (process.env.AIFLOW_PLATFORM_URL ?? "").replace(/\/+$/, "");
 const GATEWAY_TOKEN = process.env.AIFLOW_GATEWAY_TOKEN ?? "";
@@ -615,48 +599,6 @@ const SCREENSHOT_QUALITY = Number(process.env.AIFLOW_SCREENSHOT_QUALITY ?? 60);
 const SOURCE_MAX_CHARS = Number(process.env.AIFLOW_SOURCE_MAX_CHARS ?? 4_000_000);
 
 
-// How long settlePage waits for a JS-rendered (SPA) page to actually paint
-// content before we screenshot / read / act on it. networkidle alone fires on
-// the empty app shell, which is why early captures came back blank-white and
-// extraction returned empty fields.
-const SETTLE_TIMEOUT_MS = Number(process.env.AIFLOW_SETTLE_TIMEOUT_MS ?? 8000);
-const SETTLE_MIN_TEXT = Number(process.env.AIFLOW_SETTLE_MIN_TEXT ?? 40);
-const SETTLE_POST_DELAY_MS = Number(process.env.AIFLOW_SETTLE_POST_DELAY_MS ?? 600);
-// The network-quiet wait, moved OFF page.goto and in here. Same signal, but
-// best-effort: see the note on NAV_WAIT_UNTIL. Its own (smaller) budget so
-// three navigations plus three settles still fit inside the caller's ceiling.
-const SETTLE_IDLE_TIMEOUT_MS = Number(process.env.AIFLOW_SETTLE_IDLE_TIMEOUT_MS ?? 6000);
-
-/**
- * Wait for an SPA to finish painting before we capture/read/act. Best-effort
- * and bounded: a page that never fills in still proceeds after the timeout so
- * a slow render degrades to "maybe blank" rather than a hang. Steps:
- *   0) wait for the network to go quiet (what page.goto used to require), then
- *   1) wait for the `load` event (subresources), then
- *   2) poll until the body has real visible text (> SETTLE_MIN_TEXT chars), then
- *   3) a short fixed delay so late layout/fonts settle before the shot.
- * Never throws.
- */
-async function settlePage(page) {
-  try {
-    await page
-      .waitForLoadState("networkidle", { timeout: SETTLE_IDLE_TIMEOUT_MS })
-      .catch(() => {});
-    await page.waitForLoadState("load", { timeout: SETTLE_TIMEOUT_MS }).catch(() => {});
-    await page
-      .waitForFunction(
-        (min) => (document.body?.innerText?.trim().length ?? 0) > min,
-        SETTLE_MIN_TEXT,
-        { timeout: SETTLE_TIMEOUT_MS }
-      )
-      .catch(() => {});
-    if (SETTLE_POST_DELAY_MS > 0) await page.waitForTimeout(SETTLE_POST_DELAY_MS);
-  } catch {
-    // A settle failure must never break the browse, proceed with whatever
-    // rendered so text/screenshots still flow.
-  }
-}
-
 /**
  * Read the page's visible text for extraction, with image ALT text inlined at
  * each image's position. Some lead pages render a key value ONLY as a logo
@@ -742,120 +684,6 @@ async function capturePageSource(page) {
 }
 
 /**
- * Loop-over-list: collect every `forEachLink` row's href up front (the list
- * page is replaced as we navigate into each), then visit each href and run the
- * SAME action sequence. Per-item failures are recorded but DON'T abort the loop,
- * a weekly bulk update shouldn't stop because one lead's page changed.
- */
-async function performForEach(page, forEachLink, actions, matchNames, listWait = null) {
-  // The snapshot below is a single synchronous querySelectorAll: on a
-  // hydrating SPA it runs before the rows exist and reports 0 items on a page
-  // that is about to show 25 (Amy's Clever sweep, 2026-11-18). The
-  // forEachLink branch in respondWithActions already waited at the top of the
-  // branch, before its first snapshot/count, and passes the outcome in; this
-  // wait is the fallback for any other entry into performForEach, so the
-  // snapshot is never taken on an un-waited page. Best effort either way, so
-  // a genuinely empty list still snapshots to 0 exactly as before.
-  listWait = listWait ?? (await waitForForEachListSettled(page, forEachLink));
-  let hrefs = [];
-  try {
-    hrefs = await page.evaluate(
-      ({ sel, names }) => {
-        // `names` is an ARRAY when the caller requested a name filter (act only
-        // on rows naming one of them) or NULL when no filter was requested (act
-        // on every row). A filter that's present but empty therefore matches
-        // NOTHING, we never silently fall back to acting on every row.
-        const filtering = Array.isArray(names);
-        const wanted = filtering
-          ? names.map((n) => String(n).toLowerCase()).filter(Boolean)
-          : [];
-        const out = [];
-        const seen = new Set();
-        for (const el of document.querySelectorAll(sel)) {
-          const a = el.matches("a[href]") ? el : el.closest("a[href]");
-          const href = a && a.href ? a.href : null;
-          if (!href || seen.has(href)) continue;
-          if (filtering) {
-            // Match against the row's text (the anchor when available, else the
-            // matched element) so we only act on rows naming a requested lead.
-            const text = ((a || el).textContent || "").toLowerCase();
-            if (!wanted.some((n) => text.includes(n))) continue;
-          }
-          seen.add(href);
-          out.push(href);
-        }
-        return out;
-      },
-      { sel: forEachLink, names: matchNames }
-    );
-  } catch (e) {
-    return {
-      items: 0,
-      succeeded: 0,
-      failed: 0,
-      remaining: 0,
-      actionsCompleted: 0,
-      listWait,
-      notes: [],
-      errors: [`forEachLink "${forEachLink}": ${String(e?.message ?? e)}`.slice(0, 200)]
-    };
-  }
-  // Report the TRUE match count and surface any overflow as failures so the
-  // worker never logs a misleading "updated N of N" while silently skipping
-  // leads past the cap. (`items` stays the pre-slice total; the skipped tail
-  // is counted inside `failed` with an explicit error for older workers, AND
-  // reported separately as `remaining`, which is what tells a chaining-aware
-  // worker to defer and come back for the next slice.)
-  const totalMatched = hrefs.length;
-  const cap = capForEachList(hrefs);
-  hrefs = cap.kept;
-  let succeeded = 0;
-  let failed = cap.remaining;
-  let actionsCompleted = 0;
-  const errors = [];
-  if (cap.capNote) errors.push(cap.capNote);
-  // Record the wait outcome so a 0-card result is distinguishable from a
-  // wait timeout in later debugging: a timed-out wait, or a snapshot that
-  // found nothing at all, always leaves a note; a clean stable sweep stays
-  // quiet. The note goes in `notes`, never in `errors`: an empty list, or a
-  // filter matching 0 rows, must finish as list_drained, not fail_collect
-  // (Bugbot discussion_r4649856064). The structured outcome rides along as
-  // `listWait` in the return (and the response) either way.
-  const notes = [];
-  if (listWait.timedOut || totalMatched === 0) {
-    notes.push(formatForEachWaitNote(listWait, forEachLink));
-  }
-  for (const href of hrefs) {
-    try {
-      await page.goto(href, { waitUntil: NAV_WAIT_UNTIL, timeout: NAV_TIMEOUT_MS });
-      await settlePage(page);
-    } catch (e) {
-      failed++;
-      errors.push(`goto ${href}: ${String(e?.message ?? e)}`.slice(0, 200));
-      continue;
-    }
-    const acted = await performActions(page, actions);
-    actionsCompleted += acted.completed;
-    if (acted.error) {
-      failed++;
-      errors.push(`${href}: ${acted.error}`.slice(0, 200));
-    } else {
-      succeeded++;
-    }
-  }
-  return {
-    items: totalMatched,
-    succeeded,
-    failed,
-    remaining: cap.remaining,
-    actionsCompleted,
-    listWait,
-    notes,
-    errors: errors.slice(0, 20)
-  };
-}
-
-/**
  * DRY RUN responder: report whether each action would find something to act
  * on, and change nothing.
  *
@@ -891,6 +719,7 @@ async function respondWithActions(
   forEachLink,
   wantDebug,
   forEachMatch,
+  forEachSetupActions,
   expectText,
   referralId
 ) {
@@ -903,7 +732,13 @@ async function respondWithActions(
     // recorded on the run (see performForEach) so a 0-card result carries
     // its wait outcome (confirmed-empty vs timed-out) in notes and listWait.
     // Best effort: a genuinely empty list still reports 0 items.
-    const listWait = await waitForForEachListSettled(page, forEachLink);
+    // With setup actions the wait must run AFTER setup (a tab click changes
+    // which rows exist), so pass null and let performForEach wait once setup
+    // has run. The before-shot below then shows the landing page, not the
+    // post-setup list; the post-setup wait outcome still rides in listWait.
+    const listWait = forEachSetupActions
+      ? null
+      : await waitForForEachListSettled(page, forEachLink);
     // A Clever announcement modal (e.g. AgentProfileAnnouncementModal) can
     // sit over the list page: enumeration reads the DOM, so the rows are
     // still found, but the debug screenshot would show the modal instead of
@@ -926,7 +761,9 @@ async function respondWithActions(
     const wantListDebug = wantDebug || wantScreenshot;
     const beforeBase64 = wantListDebug ? await captureScreenshot(page) : null;
     const beforeSource = wantListDebug ? await capturePageSource(page) : null;
-    const fe = await performForEach(page, forEachLink, actions, forEachMatch, listWait);
+    const fe = await performForEach(page, forEachLink, actions, forEachMatch, listWait, {
+      setupActions: forEachSetupActions
+    });
     // An empty or partially failed loop returns the list-page evidence
     // instead of empty strings, just like single-page respondWithActions
     // returns the stuck page on action_failed: the owner (and the worker,
@@ -1147,6 +984,20 @@ const renderHandler = async (req, res) => {
   if (forEachMatch && !forEachLink) {
     return res.status(400).json({ error: "invalid_for_each_match" });
   }
+  // Optional pre-loop actions for a forEachLink sweep: run once on the landing
+  // page after it settles and before the list is collected (e.g. click the
+  // tab holding the rows). Only valid alongside forEachLink; a malformed value
+  // is rejected, not dropped, so a mistyped setup cannot silently sweep the
+  // wrong tab. An ABSENT list (undefined) means no setup, same as before.
+  const forEachSetupRaw = req.body?.forEachSetupActions;
+  const forEachSetupActions =
+    forEachSetupRaw === undefined ? null : parseActions(forEachSetupRaw);
+  if (forEachSetupRaw !== undefined && !forEachSetupActions) {
+    return res.status(400).json({ error: "invalid_for_each_setup_actions" });
+  }
+  if (forEachSetupActions && !forEachLink) {
+    return res.status(400).json({ error: "invalid_for_each_setup_actions" });
+  }
   // Post-action expectation (browse_action.expectText): after every action
   // completed, the page's VISIBLE text must contain this marker within
   // EXPECT_TEXT_TIMEOUT_MS or the step reports action_failed with the standard
@@ -1195,6 +1046,7 @@ const renderHandler = async (req, res) => {
               forEachLink,
               wantDebug,
               forEachMatch,
+              forEachSetupActions,
               expectText,
               referralId
             );
@@ -1296,6 +1148,7 @@ const renderHandler = async (req, res) => {
             forEachLink,
             wantDebug,
             forEachMatch,
+            forEachSetupActions,
             expectText,
             referralId
           );

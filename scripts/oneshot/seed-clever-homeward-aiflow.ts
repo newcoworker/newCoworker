@@ -3,13 +3,13 @@
  * One-shot: seed the "Clever Homeward Offers" AiFlow for a single tenant.
  *
  * Clever's Homeward cash-offer texts arrive on a dedicated number
- * (555-555-0113). We do NOT auto-reply to them; instead we forward the offer to
+ * (470-555-0110). We do NOT auto-reply to them; instead we forward the offer to
  * the pinned agent (Dave) with a fixed coaching preamble, so the agent has the
  * numbers AND the reminder of how to position them. The agent's phone is
  * resolved from the roster at run time (send_sms toAgentName), so it stays
  * correct as the roster changes, and {{agent.name}} renders the salutation.
  *
- *   inbound (555-555-0113)  ->  suppress default reply
+ *   inbound (470-555-0110)  ->  suppress default reply
  *                           ->  text Dave: <preamble> + <verbatim offer text>
  *
  * Validated through the SAME parseAiFlowDefinition the dashboard + CRUD API use.
@@ -26,7 +26,7 @@
  * Required env: NEXT_PUBLIC_SUPABASE_URL (or SUPABASE_URL), SUPABASE_SERVICE_ROLE_KEY.
  * Business id: AIFLOW_SEED_BUSINESS_ID or --business-id <uuid> (defaults to Amy's).
  * Optional overrides:
- *   AIFLOW_CLEVER_HOMEWARD_FROM    (default "5555550113")
+ *   AIFLOW_CLEVER_HOMEWARD_FROM    (default "4705550110")
  *   AIFLOW_CLEVER_AGENT_NAME       (default "Dave Lane", must match a roster name)
  *   AIFLOW_CLEVER_HOMEWARD_PREAMBLE (default below)
  */
@@ -108,7 +108,7 @@ async function main(): Promise<void> {
   const name = process.env.AIFLOW_SEED_NAME ?? "Clever Homeward Offers";
   const agentName = process.env.AIFLOW_CLEVER_AGENT_NAME ?? "Dave Lane";
   const definitionInput = buildDefinition({
-    from: process.env.AIFLOW_CLEVER_HOMEWARD_FROM ?? "5555550113",
+    from: process.env.AIFLOW_CLEVER_HOMEWARD_FROM ?? "4705550110",
     agentName,
     preamble: process.env.AIFLOW_CLEVER_HOMEWARD_PREAMBLE ?? DEFAULT_PREAMBLE
   });

@@ -398,7 +398,7 @@ describe("fulfillOwnerEmailBlocks", () => {
     const named = await fulfillOwnerEmailBlocks({
       businessId: BIZ,
       content: block(
-        '{"to": "a@b.co", "subject": "s", "body": "b", "from": "redacted03@example.com"}'
+        '{"to": "a@b.co", "subject": "s", "body": "b", "from": "Redacted03@Example.com"}'
       ),
       source: "dashboard_chat"
     });

@@ -85,7 +85,7 @@ describe("reach client_state", () => {
 
 describe("nextReachDecision", () => {
   const dave: ReachTarget = { toE164: "+16025245719", name: "Dave Lane" };
-  const amy: ReachTarget = { toE164: "+15555550135", name: "Amy Laidlaw" };
+  const amy: ReachTarget = { toE164: "+16025550122", name: "Amy Laidlaw" };
   const ladder = [dave, amy];
 
   it("dials the first target before anything has been tried", () => {

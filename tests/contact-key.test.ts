@@ -29,7 +29,7 @@ import {
   isEmailContactKey
 } from "../supabase/functions/_shared/contact_key";
 
-const PHONE = "+16025551234";
+const PHONE = "+16025550121";
 const SHORT_CODE = "73339";
 const ADDRESS = "redacted20@example.com";
 const EMAIL_KEY = `${EMAIL_CONTACT_KEY_PREFIX}${ADDRESS}`;
@@ -40,7 +40,7 @@ describe("emailContactKey", () => {
   });
 
   it("lowercases and trims, so one person is one contact whatever they typed", () => {
-    expect(emailContactKey("  redacted20@example.com  ")).toBe(EMAIL_KEY);
+    expect(emailContactKey("  Redacted20@Example.com  ")).toBe(EMAIL_KEY);
   });
 
   it("refuses empty, null and undefined", () => {
@@ -115,8 +115,8 @@ describe("isEmailContactKey", () => {
 describe("contactKeyEmail", () => {
   it("returns the address behind an email key", () => {
     expect(contactKeyEmail(EMAIL_KEY)).toBe(ADDRESS);
-    expect(contactKeyEmail(`${EMAIL_CONTACT_KEY_PREFIX} VAL@Example.com `)).toBe(
-      "val@example.com"
+    expect(contactKeyEmail(`${EMAIL_CONTACT_KEY_PREFIX} Redacted19@Example.com `)).toBe(
+      "redacted19@example.com"
     );
   });
 

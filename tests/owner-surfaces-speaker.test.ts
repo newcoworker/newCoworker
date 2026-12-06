@@ -44,10 +44,10 @@ function member(overrides: Partial<TeamMemberRow> = {}): TeamMemberRow {
   };
 }
 
-/** Owner cell +15555550129, one active teammate on +15145550100. */
+/** Owner cell +15145550118, one active teammate on +15145550100. */
 function deps(overrides: ResolveSpeakerDeps = {}): ResolveSpeakerDeps {
   return {
-    fetchOwnerNumbers: vi.fn(async () => ["+15555550129"]),
+    fetchOwnerNumbers: vi.fn(async () => ["+15145550118"]),
     fetchRoster: vi.fn(async () => [member()]),
     fetchBusiness: vi.fn(async () => ({
       owner_name: "James Fung",
@@ -61,7 +61,7 @@ describe("resolveSurfaceSpeaker, by phone", () => {
   it("calls an owner number the owner, named from the business", async () => {
     const speaker = await resolveSurfaceSpeaker(
       BIZ,
-      { phoneE164: "+15555550129" },
+      { phoneE164: "+15145550118" },
       deps()
     );
     expect(speaker).toEqual({ kind: "owner", name: "James Fung", readFailed: false });
@@ -70,7 +70,7 @@ describe("resolveSurfaceSpeaker, by phone", () => {
   it("normalizes both sides, so a loose NANP form still matches", async () => {
     const speaker = await resolveSurfaceSpeaker(
       BIZ,
-      { phoneE164: "(555) 555-0129" },
+      { phoneE164: "(514) 555-0118" },
       deps()
     );
     expect(speaker.kind).toBe("owner");
@@ -91,8 +91,8 @@ describe("resolveSurfaceSpeaker, by phone", () => {
     // which tools get declared, so owner has to win it.
     const speaker = await resolveSurfaceSpeaker(
       BIZ,
-      { phoneE164: "+15555550129" },
-      deps({ fetchRoster: async () => [member({ phone_e164: "+15555550129", name: "James F." })] })
+      { phoneE164: "+15145550118" },
+      deps({ fetchRoster: async () => [member({ phone_e164: "+15145550118", name: "James F." })] })
     );
     expect(speaker).toEqual({ kind: "owner", name: "James F.", readFailed: false });
   });
@@ -155,7 +155,7 @@ describe("resolveSurfaceSpeaker, fail-closed", () => {
   it("resolves to customer, flagged, when the owner-number read throws", async () => {
     const speaker = await resolveSurfaceSpeaker(
       BIZ,
-      { phoneE164: "+15555550129" },
+      { phoneE164: "+15145550118" },
       deps({
         fetchOwnerNumbers: async () => {
           throw new Error("db down");
@@ -181,7 +181,7 @@ describe("resolveSurfaceSpeaker, fail-closed", () => {
   it("survives a rejection that is not an Error", async () => {
     const speaker = await resolveSurfaceSpeaker(
       BIZ,
-      { phoneE164: "+15555550129" },
+      { phoneE164: "+15145550118" },
       deps({ fetchRoster: async () => Promise.reject("roster exploded") })
     );
     expect(speaker).toEqual({ kind: "customer", name: null, readFailed: true });
@@ -193,7 +193,7 @@ describe("resolveSurfaceSpeaker, fail-closed", () => {
   });
 
   it("does no lookups at all when there is no identity", async () => {
-    const fetchOwnerNumbers = vi.fn(async () => ["+15555550129"]);
+    const fetchOwnerNumbers = vi.fn(async () => ["+15145550118"]);
     await resolveSurfaceSpeaker(BIZ, { phoneE164: "  ", email: null }, deps({ fetchOwnerNumbers }));
     expect(fetchOwnerNumbers).not.toHaveBeenCalled();
   });
@@ -205,7 +205,7 @@ describe("resolveSurfaceSpeaker, names it cannot find", () => {
     // costs us the label, and inventing one would be worse than none.
     const speaker = await resolveSurfaceSpeaker(
       BIZ,
-      { phoneE164: "+15555550129" },
+      { phoneE164: "+15145550118" },
       deps({ fetchBusiness: async () => null })
     );
     expect(speaker).toEqual({ kind: "owner", name: null, readFailed: false });
@@ -214,9 +214,9 @@ describe("resolveSurfaceSpeaker, names it cannot find", () => {
   it("returns a null name rather than a blank one for the owner", async () => {
     const speaker = await resolveSurfaceSpeaker(
       BIZ,
-      { phoneE164: "+15555550129" },
+      { phoneE164: "+15145550118" },
       deps({
-        fetchRoster: async () => [member({ phone_e164: "+15555550129", name: "   " })],
+        fetchRoster: async () => [member({ phone_e164: "+15145550118", name: "   " })],
         fetchBusiness: async () => ({ owner_name: "  ", owner_email: null })
       })
     );
@@ -363,11 +363,11 @@ describe("an account identified only by a channel binding", () => {
     // roster name is more specific than businesses.owner_name.
     const speaker = await resolveSurfaceSpeaker(
       BIZ,
-      { phoneE164: "+15555550129", externalRef: REF },
+      { phoneE164: "+15145550118", externalRef: REF },
       {
-        fetchOwnerNumbers: async () => ["+15555550129"],
+        fetchOwnerNumbers: async () => ["+15145550118"],
         fetchRoster: async () => [
-          { id: "emp-1", name: "Amy Laidlaw", active: true, phone_e164: "+15555550129", email: null } as never
+          { id: "emp-1", name: "Amy Laidlaw", active: true, phone_e164: "+15145550118", email: null } as never
         ],
         fetchBusiness: async () => ({ owner_name: "Amy", owner_email: "amy@x.co" }),
         fetchChannelIdentity: async () => bound({ is_owner: true, employee_id: "emp-1" })

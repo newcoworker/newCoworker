@@ -12,6 +12,9 @@ describe("resolveNotificationCategory", () => {
     // An agreed callback is a lead event: an owner who muted "leads"
     // must not be paged for the owner alert (the to-do is still created).
     expect(resolveNotificationCategory("agreed_callback")).toBe("leads");
+    // The missed-callback reminder is the same kind of lead event: an
+    // owner who muted "leads" must not be paged for it either.
+    expect(resolveNotificationCategory("missed_callback_reminder")).toBe("leads");
   });
 
   it("maps team-notify kinds to team", () => {

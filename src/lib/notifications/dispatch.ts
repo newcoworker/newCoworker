@@ -372,7 +372,7 @@ export async function resolveNotificationTargets(
     storedAlertEmail = prefs.alert_email;
     // Normalize to E.164 at READ time, not just at save time: rows written
     // before the preferences route validated (observed live: Amy's
-    // "5555550135", saved June 2026, failed its first urgent SMS with Telnyx
+    // "6025550122", saved June 2026, failed its first urgent SMS with Telnyx
     // 40310 "Invalid 'to' address" a month later) must still deliver.
     // NANP coercion only, a bare 10-digit number becomes +1XXXXXXXXXX; an
     // ambiguous value we can't safely coerce is treated as no phone (the

@@ -41,26 +41,26 @@ describe("composeGraphExtractionInput", () => {
           kind: "person",
           name: "Amy Laidlaw",
           aliases: ["amy"],
-          phones: ["555-555-0135"],
+          phones: ["602-555-0122"],
           emails: []
         }
       ]
     );
     expect(input).toContain("KNOWN ENTITIES");
     expect(input).toContain('"Amy Laidlaw"');
-    expect(input).toContain("555-555-0135");
+    expect(input).toContain("602-555-0122");
   });
 });
 
 describe("parseGraphExtraction", () => {
   const good = JSON.stringify({
     entities: [
-      { ref: "e1", kind: "person", name: "Amy Laidlaw", aliases: ["Amy"], phones: ["555-555-0135"], emails: [] },
+      { ref: "e1", kind: "person", name: "Amy Laidlaw", aliases: ["Amy"], phones: ["602-555-0122"], emails: [] },
       { ref: "e2", kind: "organization", name: "HomeSmart", aliases: [], phones: [], emails: [] }
     ],
     facts: [
       { subject_ref: "e1", predicate: "works_at", object_ref: "e2", source_index: 0 },
-      { subject_ref: "e1", predicate: "Phone Number!", object_value: "555-555-0135", source_index: 1 }
+      { subject_ref: "e1", predicate: "Phone Number!", object_value: "602-555-0122", source_index: 1 }
     ]
   });
 
@@ -78,7 +78,7 @@ describe("parseGraphExtraction", () => {
     expect(parsed.facts[1]).toEqual({
       subjectRef: "e1",
       predicate: "phone_number",
-      objectValue: "555-555-0135",
+      objectValue: "602-555-0122",
       sourceIndex: 1
     });
   });

@@ -184,7 +184,7 @@ function main(): void {
   // Canada prices its service codes as "1XXX310" etc, X = any digit. Compiled
   // literally that is "any three digits", so it wins at length 7 against
   // every NANP number with a 310/211/311/411/511/711 exchange, INCLUDING US
-  // ones: +1 555 555 0132 in Phoenix priced as Canadian N11 at 75c/min
+  // ones: +1 602 555 0120 in Phoenix priced as Canadian N11 at 75c/min
   // instead of 0.5c, 150x too expensive, and a single such contact drags a
   // whole deal blend with it. The wildcard means "any CANADIAN area code",
   // so it is expanded here against the area codes the deck gives that ISO

@@ -89,7 +89,7 @@ describe("POST /api/admin/telnyx/assign-did, platform-defaults assertion guard",
 
   it("PERMITS associate=false even when platform defaults are unset, manual reroute path must stay open for recovery", async () => {
     // The May 2026 outage was recovered by an admin manually re-binding
-    // (555) 555-0137 directly via the Telnyx API + updating DB rows.
+    // (602) 555-0123 directly via the Telnyx API + updating DB rows.
     // Forcing `associate=false` admin actions to also have
     // TELNYX_CONNECTION_ID would block exactly the recovery
     // workflow that exists to fix that scenario.

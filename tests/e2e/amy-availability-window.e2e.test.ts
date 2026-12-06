@@ -73,7 +73,7 @@ const REFEX_MESSAGE =
   "I'm licensed since 1989. One of the top agents in Arizona. I am extremely " +
   "experienced. I'll keep you calm, well-informed while holding your hand and " +
   "guiding you every step of the way. Please call or text me when you're " +
-  "available to speak briefly on 555-555-0135. Looking forward to Exceeding " +
+  "available to speak briefly on 602-555-0122. Looking forward to Exceeding " +
   "your Expectations. We're here for you.\n\n" +
   "Thanks, Amy Laidlaw ~ HomeSmart :-)";
 

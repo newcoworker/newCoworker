@@ -58,7 +58,7 @@ function conversation(
     business_id: BIZ,
     platform: "whatsapp",
     page_id: "phone-number-id",
-    psid: "15555550129",
+    psid: "15145550118",
     display_name: "James",
     contact_phone: null,
     last_user_message_at: "2026-08-25T12:00:00Z",
@@ -194,7 +194,7 @@ describe("only WhatsApp can identify staff", () => {
       const out = await runMessengerStaffTurn(
         {
           businessId: BIZ,
-          conversation: conversation({ platform, contact_phone: "+15555550129" }),
+          conversation: conversation({ platform, contact_phone: "+15145550118" }),
           history: history()
         },
         d

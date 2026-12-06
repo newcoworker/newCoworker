@@ -19,6 +19,7 @@ import {
   renderTemplate,
   type PhoneCountry
 } from "./engine.ts";
+import { normalizeMarkerValue } from "./page_markers.ts";
 import { branchChoiceVar, chooseBranchArm } from "./branching.ts";
 import { goalReachedVar } from "./goal_events.ts";
 import { resolveNotificationMessage } from "./extract_recovery.ts";
@@ -38,6 +39,7 @@ import {
   warmCallOfferBody
 } from "./warm_call.ts";
 import type {
+  BrowseActionItem,
   BrowseAuth,
   CallWindow,
   ContactRef,
@@ -411,14 +413,14 @@ export type StepAction =
        * "skipped", run "done") instead of extracting from a page that has
        * nothing to read, see FlowStep (browse_extract).skipWhenText.
        */
-      skipWhenText?: string;
+      skipWhenText?: string | string[];
       /**
        * Already-satisfied marker: same trigger, but the worker records the step
        * "skipped" and CARRIES ON with the rest of the run instead of ending it,
        * see FlowStep (browse_extract).continueWhenText. skipWhenText wins when
        * both match.
        */
-      continueWhenText?: string;
+      continueWhenText?: string | string[];
       /**
        * Page phrases that overwrite extracted vars after the model answers.
        * See FlowStep (browse_extract).forceWhenText.
@@ -586,6 +588,20 @@ export type StepAction =
       platform: "instagram" | "facebook";
       commentId: string;
       body: string;
+      /**
+       * The Page the triggering comment was left on (facebook_comment
+       * runs), read from the trigger so the worker can route the reply to
+       * the connection that owns that Page instead of the business's first
+       * one. Absent when the trigger carries no page id (or the step names
+       * a different comment outright, whose Page is unknown).
+       */
+      pageId?: string;
+      /**
+       * The IG professional account the triggering comment was left on
+       * (instagram_comment runs). Same routing job as pageId, on the other
+       * surface: the reply goes out through the Page linked to this account.
+       */
+      instagramAccountId?: string;
       /** Nothing to answer (no comment id in scope) → skip, not fail. */
       skipReason?: string;
     }
@@ -884,17 +900,24 @@ export type StepAction =
        */
       forEachMatch?: string[];
       /**
+       * Pre-loop actions for a forEachLink sweep, rendered like `actions`
+       * (targets and fill values may template on run vars). Only present when
+       * forEachLink is set; the render service runs them once on the landing
+       * page before collecting the list.
+       */
+      forEachSetupActions?: BrowseActionPlanned[];
+      /**
        * Terminal-state marker: when an action fails and the page contains this
        * (case-insensitive) text, the worker ends the run gracefully (step
        * "skipped", run "done") instead of failing, see FlowStep.skipWhenText.
        */
-      skipWhenText?: string;
+      skipWhenText?: string | string[];
       /**
        * Already-satisfied marker: same trigger, but the worker records the step
        * "skipped" and CARRIES ON with the rest of the run instead of ending it,
        * see FlowStep.continueWhenText. skipWhenText wins when both match.
        */
-      continueWhenText?: string;
+      continueWhenText?: string | string[];
       /**
        * Soft-fail: skip this step and keep the run going when the action error
        * is "no matching control on the page" after the appear wait. See
@@ -1205,6 +1228,62 @@ export function emailExtractTransportOutcome(
 }
 
 /**
+ * Render one browse_action action list against run vars. Shared by the step's
+ * main `actions` and its forEachLink `forEachSetupActions`.
+ *
+ * A target may itself be a template: `click_text "{{vars.lead_name}}"` is
+ * how a flow opens ONE lead's row on a portal list whose rows carry no
+ * hrefs (HomeLight's referral dashboard), where forEachLink cannot reach
+ * and a search-box fill races the list re-render. Rendered only when the
+ * braces are present, so every existing literal target stays
+ * byte-identical. An empty render fails the step here, at plan time: the
+ * sidecar would otherwise wait the full click timeout on "" and blame
+ * the page for a value the run never had.
+ *
+ * `label` names the list in the error ("setup" for the setup list, "" for
+ * the main list, keeping its existing message byte-identical).
+ */
+function renderBrowseActionItems(
+  items: BrowseActionItem[],
+  scope: StepScope,
+  label: string
+): { ok: true; actions: BrowseActionPlanned[] } | { ok: false; error: string } {
+  const what = label ? `${label} action` : "action";
+  const actions: BrowseActionPlanned[] = [];
+  for (const a of items) {
+    const target = a.target.includes("{{")
+      ? renderTemplate(a.target, scope).trim()
+      : a.target;
+    if (!target) {
+      return {
+        ok: false,
+        error: `browse_action: ${what} target "${a.target}" rendered empty`
+      };
+    }
+    const alternates = (a.alternateTargets ?? [])
+      .map((item) => (item.includes("{{") ? renderTemplate(item, scope).trim() : item.trim()))
+      .filter((item) => item.length > 0);
+    // Playwright `:has-text("")` matches every element. A blank name
+    // renders the referrals-row selector that way and would open the
+    // wrong lead. Fail here, the same as an empty target.
+    if (emptyHasTextSelector(target) || alternates.some(emptyHasTextSelector)) {
+      return {
+        ok: false,
+        error: `browse_action: ${what} target "${a.target}" rendered an empty :has-text(), which matches every row`
+      };
+    }
+    actions.push({
+      kind: a.kind,
+      target,
+      value: a.valueTemplate ? renderTemplate(a.valueTemplate, scope).trim() : "",
+      ...(a.optional === true ? { optional: true } : {}),
+      ...(alternates.length > 0 ? { alternateTargets: alternates } : {})
+    });
+  }
+  return { ok: true, actions };
+}
+
+/**
  * Plan the one side effect for a step. Pure: never performs IO, only decides
  * WHAT the worker should do and validates that the inputs the step needs are
  * present in scope. Returns `{ ok: false }` for a recoverable "missing input"
@@ -1225,6 +1304,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       if (typeof url !== "string" || !url) {
         return { ok: false, error: `browse_extract: urlVar "${step.urlVar}" is not set` };
       }
+      const skipMarker = normalizeMarkerValue(step.skipWhenText);
+      const continueMarker = normalizeMarkerValue(step.continueWhenText);
       return {
         ok: true,
         action: {
@@ -1237,12 +1318,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           auth: step.auth,
           screenshot: step.screenshot,
           ...(step.fillOnlyEmpty === true ? { fillOnlyEmpty: true } : {}),
-          ...(step.skipWhenText && step.skipWhenText.trim()
-            ? { skipWhenText: step.skipWhenText.trim() }
-            : {}),
-          ...(step.continueWhenText && step.continueWhenText.trim()
-            ? { continueWhenText: step.continueWhenText.trim() }
-            : {}),
+          ...(skipMarker !== undefined ? { skipWhenText: skipMarker } : {}),
+          ...(continueMarker !== undefined ? { continueWhenText: continueMarker } : {}),
           ...(step.forceWhenText && step.forceWhenText.length > 0
             ? {
                 forceWhenText: step.forceWhenText
@@ -1607,6 +1684,16 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           }
         };
       }
+      // The Page the comment was left on, so the worker routes the reply to
+      // the connection that owns it. Only for the triggering comment: a step
+      // naming a different comment outright has no known Page, and routing
+      // it by the trigger's Page would post from the wrong one.
+      const pageId = step.commentId
+        ? ""
+        : renderTemplate("{{trigger.page_id}}", scope).trim();
+      const instagramAccountId = step.commentId
+        ? ""
+        : renderTemplate("{{trigger.instagram_account_id}}", scope).trim();
       return {
         ok: true,
         action: {
@@ -1614,7 +1701,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           replyMode: step.replyMode,
           platform: replyPlatform,
           commentId,
-          body: replyBody
+          body: replyBody,
+          ...(pageId ? { pageId } : {}),
+          ...(instagramAccountId ? { instagramAccountId } : {})
         }
       };
     }
@@ -2180,44 +2269,23 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       if (step.actions.length === 0) {
         return { ok: false, error: "browse_action: no actions configured" };
       }
-      // A target may itself be a template: `click_text "{{vars.lead_name}}"` is
-      // how a flow opens ONE lead's row on a portal list whose rows carry no
-      // hrefs (HomeLight's referral dashboard), where forEachLink cannot reach
-      // and a search-box fill races the list re-render. Rendered only when the
-      // braces are present, so every existing literal target stays
-      // byte-identical. An empty render fails the step here, at plan time: the
-      // sidecar would otherwise wait the full click timeout on "" and blame
-      // the page for a value the run never had.
-      const actions: BrowseActionPlanned[] = [];
-      for (const a of step.actions) {
-        const target = a.target.includes("{{")
-          ? renderTemplate(a.target, scope).trim()
-          : a.target;
-        if (!target) {
-          return {
-            ok: false,
-            error: `browse_action: action target "${a.target}" rendered empty`
-          };
-        }
-        const alternates = (a.alternateTargets ?? [])
-          .map((item) => (item.includes("{{") ? renderTemplate(item, scope).trim() : item.trim()))
-          .filter((item) => item.length > 0);
-        // Playwright `:has-text("")` matches every element. A blank name
-        // renders the referrals-row selector that way and would open the
-        // wrong lead. Fail here, the same as an empty target.
-        if (emptyHasTextSelector(target) || alternates.some(emptyHasTextSelector)) {
-          return {
-            ok: false,
-            error: `browse_action: action target "${a.target}" rendered an empty :has-text(), which matches every row`
-          };
-        }
-        actions.push({
-          kind: a.kind,
-          target,
-          value: a.valueTemplate ? renderTemplate(a.valueTemplate, scope).trim() : "",
-          ...(a.optional === true ? { optional: true } : {}),
-          ...(alternates.length > 0 ? { alternateTargets: alternates } : {})
-        });
+      // A target may itself be a template (see renderBrowseActionItems):
+      // `click_text "{{vars.lead_name}}"` is how a flow opens ONE lead's row
+      // on a portal list whose rows carry no hrefs (HomeLight's referral
+      // dashboard), where forEachLink cannot reach and a search-box fill
+      // races the list re-render.
+      const renderedActions = renderBrowseActionItems(step.actions, scope, "");
+      if (!renderedActions.ok) return renderedActions;
+      const actions = renderedActions.actions;
+      // Pre-loop setup for a forEachLink sweep: same rendering as the main
+      // actions, planned only when the step actually loops. A setup without
+      // a loop is rejected at author time; dropping a stale value here keeps
+      // it from ever reaching the render service.
+      let forEachSetupActions: BrowseActionPlanned[] | undefined;
+      if (step.forEachLink && step.forEachSetupActions && step.forEachSetupActions.length > 0) {
+        const renderedSetup = renderBrowseActionItems(step.forEachSetupActions, scope, "setup");
+        if (!renderedSetup.ok) return renderedSetup;
+        forEachSetupActions = renderedSetup.actions;
       }
       // Resolve the forEachLink name filter: split the var's value on
       // commas/newlines/semicolons, trim, drop empties, dedupe. When the author
@@ -2245,6 +2313,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       // Pass the remember-key VAR NAME (not a resolved value): the worker reads
       // and normalizes it AFTER any same-pass extraction, so a phone this step
       // itself extracts can serve as the key.
+      const skipMarker = normalizeMarkerValue(step.skipWhenText);
+      const continueMarker = normalizeMarkerValue(step.continueWhenText);
       return {
         ok: true,
         action: {
@@ -2257,12 +2327,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           ...(step.rememberUrlKeyedByVar ? { rememberKeyVar: step.rememberUrlKeyedByVar } : {}),
           ...(step.forEachLink ? { forEachLink: step.forEachLink } : {}),
           ...(forEachMatch !== undefined ? { forEachMatch } : {}),
-          ...(step.skipWhenText && step.skipWhenText.trim()
-            ? { skipWhenText: step.skipWhenText.trim() }
-            : {}),
-          ...(step.continueWhenText && step.continueWhenText.trim()
-            ? { continueWhenText: step.continueWhenText.trim() }
-            : {}),
+          ...(forEachSetupActions ? { forEachSetupActions } : {}),
+          ...(skipMarker !== undefined ? { skipWhenText: skipMarker } : {}),
+          ...(continueMarker !== undefined ? { continueWhenText: continueMarker } : {}),
           ...(step.continueWhenMissingControl === true
             ? { continueWhenMissingControl: true }
             : {}),
