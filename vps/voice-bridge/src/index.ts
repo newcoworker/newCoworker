@@ -40,7 +40,10 @@ import {
   releaseOwnerSummary
 } from "./owner-summary.js";
 import {
+  LEAD_NOT_LIVE_DETAIL,
+  LEAD_VOICEMAIL_DETAIL,
   parseReachLadderConfig,
+  readALegTransferGate,
   runReachLadder,
   type ReachLadderConfig
 } from "./reach-teammate.js";
@@ -1152,7 +1155,10 @@ async function sendIntakeLeadSms(params: {
  * incoming, pick up!") right before the warm transfer rings them. Same
  * bridge-side send path as the intake summary SMS; a successful send is
  * counted against the tenant's operational SMS pool. Best-effort: an SMS
- * hiccup must never block the actual transfer.
+ * hiccup must never block the actual transfer. Returns true ONLY when
+ * Telnyx accepted the SMS: callers that record a send (the reach
+ * voicemail correction stamp) must not treat a refused, capped, or thrown
+ * send as sent (Bugbot c7AYyI9).
  */
 async function sendTransferPreAlertSms(params: {
   supabase: SupabaseClient;
@@ -1161,12 +1167,12 @@ async function sendTransferPreAlertSms(params: {
   toE164: string;
   body: string;
   callControlId: string;
-}): Promise<void> {
+}): Promise<boolean> {
   const { supabase, businessId, settings, toE164, body, callControlId } = params;
   const apiKey = process.env.TELNYX_API_KEY ?? "";
   if (!apiKey || !settings.smsFromE164) {
     console.warn("voice-bridge: transfer pre-alert skipped (missing api key / from number)");
-    return;
+    return false;
   }
   try {
     const res = await deliverBridgeOperationalSms({
@@ -1185,13 +1191,17 @@ async function sendTransferPreAlertSms(params: {
     });
     if (res.capped) {
       console.warn("voice-bridge: transfer pre-alert SMS refused at monthly cap", res.body);
-    } else if (!res.ok) {
-      console.error("voice-bridge: transfer pre-alert SMS failed", res.status, res.body);
-    } else {
-      console.log("voice-bridge: transfer pre-alert SMS sent", { callControlId, to: toE164 });
+      return false;
     }
+    if (!res.ok) {
+      console.error("voice-bridge: transfer pre-alert SMS failed", res.status, res.body);
+      return false;
+    }
+    console.log("voice-bridge: transfer pre-alert SMS sent", { callControlId, to: toE164 });
+    return true;
   } catch (err) {
     console.error("voice-bridge: transfer pre-alert SMS threw", err);
+    return false;
   }
 }
 
@@ -2133,6 +2143,21 @@ async function bootGeminiCall(args: {
           console.warn("voice-bridge: flow transfer requested but TELNYX_API_KEY missing");
           return { ok: false, detail: "transfer not configured" };
         }
+        // The reach gate: never dial or text on a line that is not
+        // confirmed live. A provisional machine stamp (a phone call
+        // screener) or a proven voicemail refuses here, BEFORE the
+        // pre-alert SMS goes out, so no teammate gets a false pickup
+        // alert for a recording.
+        const gate = await readALegTransferGate(supabase, callControlId);
+        if (gate !== "proceed") {
+          console.log("voice-bridge: flow transfer refused, lead line not confirmed live", {
+            callControlId,
+            gate
+          });
+          // Not a live-lead failure: the line was never confirmed live, so
+          // the bridge must not arm transferFailedLiveLead (Bugbot c7AYyIz).
+          return { ok: false, detail: LEAD_NOT_LIVE_DETAIL, skipLiveLead: true };
+        }
         if (flowTransfer.preSmsBody) {
           await sendTransferPreAlertSms({
             supabase,
@@ -2240,6 +2265,24 @@ async function bootGeminiCall(args: {
                 body,
                 callControlId
               });
+            },
+            // The correction for a pre-SMS that went out and whose ladder
+            // then ended with the lead's line proven a voicemail. Same
+            // sender and source as the alert (voice_transfer_alert: the
+            // correction needs no new source value, and the body already
+            // says it is a correction).
+            sendCorrectionSms: async (toE164, body) => {
+              // Return the confirmed-send flag: the ladder stamps the
+              // correction as sent only on a true resolution (Bugbot
+              // c7AYyI9).
+              return sendTransferPreAlertSms({
+                supabase,
+                businessId,
+                settings: tenantSettings,
+                toE164,
+                body,
+                callControlId
+              });
             }
           },
           {
@@ -2251,7 +2294,11 @@ async function bootGeminiCall(args: {
             // instead of stdout-only lines (a Telnyx capacity 403 on
             // every rung used to read as "nobody answered").
             telemetry: recordDiag,
-            signal
+            signal,
+            // The reach gate: refuse before the first dial when the A leg
+            // is not confirmed live (an unwithdrawn machine stamp, a
+            // proven voicemail). Zero dials, zero SMS on a refusal.
+            gate: (s, id) => readALegTransferGate(s, id)
           }
         );
         if (!result.ok) {
@@ -2262,6 +2309,22 @@ async function bootGeminiCall(args: {
           });
           if (result.detail === "caller_gone") {
             return { ok: false, detail: "caller_gone" };
+          }
+          if (result.detail === "lead_voicemail") {
+            // The lead's line went to voicemail mid-ladder: the team was
+            // told not to pick up, so the model closes out instead of
+            // retrying the tool on this call. Not a live-lead failure, so
+            // the bridge must not arm transferFailedLiveLead (Bugbot
+            // c7AYyIz).
+            return { ok: false, detail: LEAD_VOICEMAIL_DETAIL, skipLiveLead: true };
+          }
+          if (result.detail === "lead_not_live") {
+            // The gate refused before any dial: the line is not confirmed
+            // live, so the model keeps identifying itself and waits; it
+            // may retry when a person answers. Not a live-lead failure,
+            // so the bridge must not arm transferFailedLiveLead (Bugbot
+            // c7AYyIz).
+            return { ok: false, detail: LEAD_NOT_LIVE_DETAIL, skipLiveLead: true };
           }
           // A genuine failure with the lead still on the line: the bridge
           // stamps it via onTransferFailedLive when it arms the live-lead
