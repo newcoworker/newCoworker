@@ -91,7 +91,7 @@ describe("findUnpaidSignupByContact", () => {
   // address.
   it("never returns a business whose owner has claimed it", async () => {
     createSupabaseServiceClient.mockResolvedValue(
-      makeDb({ businesses: { data: [biz({ owner_email: "amy@amylaidlaw.com" })] } })
+      makeDb({ businesses: { data: [biz({ owner_email: "redacted01@example.com" })] } })
     );
     expect(await findUnpaidSignupByContact({ phone: "+17807076365" })).toBeNull();
   });

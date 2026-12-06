@@ -1033,7 +1033,7 @@ export function resolveOwnerSummaryClaimCall(input: {
  * street name, then city, state, and ZIP. The full tail is required so a
  * price, a phone number, or a bare city can never read as a street. The
  * street name must close with a street-type word (St, Ave, Rd, ...), so a
- * phone number ("602 555 1234") or listing stats ("3 bed 2 bath",
+ * phone number ("602 555 0121") or listing stats ("3 bed 2 bath",
  * "1,800 sqft") can never match. Spanish street names open with the type
  * word instead ("4821 E Calle Ventura"), so those count too. Via is also
  * an English word ("2 via Zillow"), so it only counts capitalized; the
@@ -1042,9 +1042,9 @@ export function resolveOwnerSummaryClaimCall(input: {
  * for Via while the suffix branch stays case-insensitive. Phone-number
  * runs are replaced with a space before matching, so no digit group in
  * a phone number can read as the house number, whatever separators the
- * number uses ("602 555 1234", "602-555-1234", "+1 (602) 555-1234").
+ * number uses ("602 555 0121", "602-555-0121", "+1 (602) 555-0121").
  * The street name still cannot span a digit-group boundary, so "Call
- * 602 555 1234 about 123 Main St, Phoenix, AZ 85004" still reads the
+ * 602 555 0121 about 123 Main St, Phoenix, AZ 85004" still reads the
  * street. The house number is the last digit group before the street
  * name, so a lot or unit number ahead of it ("Lot 123 4567 E Calle
  * Ventura", "Unit 205 1234 Main St") never reads as the house number.
@@ -2438,7 +2438,7 @@ function trimIntakeTranscriptMiddle(body: string, frame: (text: string) => strin
  * opposites:
  *
  * - Inbound (`callDirection` omitted or "inbound"): the ANI is the transfer
- *   partner's line (e.g. HomeLight `+14159851909`), NOT the seller, so it is
+ *   partner's line (e.g. HomeLight `+14155550107`), NOT the seller, so it is
  *   shown only as `transferFromE164` ("Transferred via"), never as the
  *   callback. The only trustworthy callback is the phone the AI captured via
  *   `capture_lead`.

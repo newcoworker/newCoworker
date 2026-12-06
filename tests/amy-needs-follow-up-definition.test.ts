@@ -385,7 +385,7 @@ describe("who hears about a reply", () => {
         // The second email Amy asked for: she hears when a promoted lead
         // gets claimed, through the same claimedNotifyEmail mechanism every
         // route on this account uses.
-        expect(r.claimedNotifyEmail).toBe("amy@amylaidlaw.com");
+        expect(r.claimedNotifyEmail).toBe("redacted01@example.com");
       }
     }
   });
@@ -701,7 +701,7 @@ describe("fallback composition", () => {
     // number.
     for (const { where, template } of allTemplates()) {
       if (template.includes("602")) {
-        expect(template, where).toContain("602-695-1142");
+        expect(template, where).toContain("602-555-0122");
       }
     }
   });

@@ -6,7 +6,7 @@
 -- Weight = (zone termination cents/min) / Zone 1 baseline (0.5c), from
 -- LRN / Telnyx term prefix via the zone table. Cap 20 so Zone 6 (36.2x)
 -- and Canada N11 (150x) cannot wipe a Starter 25-minute pool from one
--- misdial. Payson +19289512316 with LRN 928363... is Zone 5 at 7c, 14x.
+-- misdial. Payson +19285550132 with LRN 928363... is Zone 5 at 7c, 14x.
 --
 -- Missing LRN bills 1x (today's behavior). We never guess from the dialed
 -- NPA. Hangup webhooks usually omit LRN; the Edge stamps terminating_lrn

@@ -39,9 +39,9 @@
  * Required env: NEXT_PUBLIC_SUPABASE_URL (or SUPABASE_URL), SUPABASE_SERVICE_ROLE_KEY.
  * Business id: --business-id <uuid> or AIFLOW_SEED_BUSINESS_ID (defaults to Amy's).
  * Optional overrides:
- *   HOMELIGHT_VOICE_FROM   (default "+14159851909" HomeLight's live-transfer line)
+ *   HOMELIGHT_VOICE_FROM   (default "+14155550107" HomeLight's live-transfer line)
  *   HOMELIGHT_VOICE_DAVE   (default "+16025245719")
- *   HOMELIGHT_VOICE_AMY    (default "+16026951142")
+ *   HOMELIGHT_VOICE_AMY    (default "+16025550122")
  *
  * Exit codes: 0 seeded/no-op/dry-run · 1 Supabase error · 2 bad env/arg or invalid definition.
  */
@@ -181,9 +181,9 @@ async function main(): Promise<void> {
   const serviceKey = requireEnv("SUPABASE_SERVICE_ROLE_KEY");
   const businessId =
     args.businessId ?? process.env.AIFLOW_SEED_BUSINESS_ID ?? DEFAULT_BUSINESS_ID;
-  const fromE164 = process.env.HOMELIGHT_VOICE_FROM ?? "+14159851909";
+  const fromE164 = process.env.HOMELIGHT_VOICE_FROM ?? "+14155550107";
   const daveE164 = process.env.HOMELIGHT_VOICE_DAVE ?? "+16025245719";
-  const amyE164 = process.env.HOMELIGHT_VOICE_AMY ?? "+16026951142";
+  const amyE164 = process.env.HOMELIGHT_VOICE_AMY ?? "+16025550122";
 
   let definition;
   try {

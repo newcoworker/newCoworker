@@ -6,8 +6,10 @@ alwaysApply: true
 # Agent loader contract
 
 Working-agreement bodies live in `.cursor/rules/` and `.cursor/skills/`.
-Project memories live in `.cursor/memory/`. Claude Code loads those same
-files through `@` imports in `CLAUDE.md` (and skill directory symlinks).
+Project memories live in the private repo `newcoworker/newCoworker-private`
+(branch `main`), mounted at `.nc-private` and reached through the
+`.cursor/memory` symlink. Claude Code loads those same files through `@`
+imports in `CLAUDE.md` (and skill directory symlinks).
 
 Do not:
 

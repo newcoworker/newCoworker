@@ -17,6 +17,7 @@ import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { logger } from "@/lib/logger";
 import { classifyDoNotContact } from "@/lib/do-not-contact/classify";
+import { classifyInboundIntent } from "@/lib/inbound-intent/classify";
 import { reviewDoNotContact } from "@/lib/do-not-contact/review";
 import { applyDoNotContact } from "../supabase/functions/_shared/do_not_contact";
 
@@ -117,11 +118,16 @@ describe("reviewDoNotContact", () => {
       )
     ).resolves.toEqual({ flagged: false, terminal: false, reason: "model_failed" });
 
-    classify.mockResolvedValueOnce({ ok: false, reason: "model_failed" });
+    // The sms branch runs the intent classifier, not the DNC classifier,
+    // so a model failure there is driven by the classifyIntent mock.
+    const classifyIntent = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: false as const,
+      reason: "model_failed" as const
+    }));
     await expect(
       reviewDoNotContact(
         { source: "sms", businessId: BIZ, phoneE164: PHONE, text: "hello", sourceId: "j1" },
-        { classify }
+        { classify, classifyIntent }
       )
     ).resolves.toEqual({ flagged: false, terminal: false, reason: "model_failed" });
 
@@ -169,9 +175,16 @@ describe("reviewDoNotContact", () => {
       ok: true as const,
       decision: { doNotContact: true as const, quote: "stop" }
     }));
+    // The sms branch runs the intent classifier: the mock settles it as
+    // opt_out, the apply reports the contact already flagged, and no
+    // owner alert goes out.
+    const classifyIntent = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: true as const,
+      decision: { intent: "opt_out" as const, confidence: 0.9, quote: "stop" }
+    }));
     const result = await reviewDoNotContact(
       { source: "sms", businessId: BIZ, phoneE164: PHONE, text: "stop calling", sourceId: "j1" },
-      { classify, client: freshContact("Jaki", true) }
+      { classify, classifyIntent, client: freshContact("Jaki", true) }
     );
     expect(result.reason).toBe("already_flagged");
     expect(dispatchUrgentNotification).not.toHaveBeenCalled();
@@ -182,9 +195,15 @@ describe("reviewDoNotContact", () => {
       ok: true as const,
       decision: { doNotContact: true as const, quote: "remove me" }
     }));
+    // The sms branch runs the intent classifier: the mock settles it as
+    // opt_out with the contact's own words as the quote.
+    const classifyIntent = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: true as const,
+      decision: { intent: "opt_out" as const, confidence: 0.9, quote: "remove me" }
+    }));
     await reviewDoNotContact(
       { source: "sms", businessId: BIZ, phoneE164: PHONE, text: "remove me", sourceId: "j" },
-      { classify, client: freshContact(null) }
+      { classify, classifyIntent, client: freshContact(null) }
     );
     expect(dispatchUrgentNotification).toHaveBeenCalledWith(
       expect.objectContaining({ leadLabel: null, summary: expect.stringContaining(PHONE) })
@@ -192,7 +211,7 @@ describe("reviewDoNotContact", () => {
     vi.mocked(dispatchUrgentNotification).mockClear();
     await reviewDoNotContact(
       { source: "sms", businessId: BIZ, phoneE164: PHONE, text: "remove me", sourceId: "j" },
-      { classify, client: freshContact("   ") }
+      { classify, classifyIntent, client: freshContact("   ") }
     );
     expect(dispatchUrgentNotification).toHaveBeenCalledWith(
       expect.objectContaining({ leadLabel: null })
@@ -315,5 +334,228 @@ describe("reviewDoNotContact", () => {
     expect(result.reason).toBe("flagged");
     expect(createSupabaseServiceClient).toHaveBeenCalled();
     expect(dispatchUrgentNotification).toHaveBeenCalled();
+  });
+
+  it("alerts the owner through the real intent notifier on a wants_human text (sms)", async () => {
+    // No notifyIntent mock: the default notifier runs, so the dispatch
+    // carries the wants-human copy with the phone as the name.
+    const classifyIntent = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: true as const,
+      decision: {
+        intent: "wants_human" as const,
+        confidence: 0.9,
+        quote: "Call me as a real person or don't call me at all."
+      }
+    }));
+    const result = await reviewDoNotContact(
+      {
+        source: "sms",
+        businessId: BIZ,
+        phoneE164: PHONE,
+        text: "Call me as a real person or don't call me at all.",
+        sourceId: "j1"
+      },
+      { classifyIntent, client: freshContact("Jaki") }
+    );
+    expect(result).toEqual({ flagged: false, terminal: true, reason: "wants_human" });
+    expect(dispatchUrgentNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "inbound_intent_review",
+        summary: expect.stringContaining("wants to talk to a real person"),
+        leadLabel: null
+      })
+    );
+  });
+
+  it("alerts the owner through the real intent notifier on a pause (sms)", async () => {
+    const classifyIntent = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: true as const,
+      decision: {
+        intent: "not_now" as const,
+        confidence: 0.9,
+        quote: "I will call you again when I'm ready"
+      }
+    }));
+    const result = await reviewDoNotContact(
+      {
+        source: "sms",
+        businessId: BIZ,
+        phoneE164: PHONE,
+        text: "Please no messages, I will call you again when I'm ready.",
+        sourceId: "j1"
+      },
+      { classifyIntent, client: freshContact("Jaki") }
+    );
+    expect(result).toEqual({ flagged: false, terminal: true, reason: "not_now" });
+    expect(dispatchUrgentNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "inbound_intent_review",
+        summary: expect.stringContaining("asked to pause contact for now")
+      })
+    );
+  });
+
+  it("still settles the verdict when the intent alert throws", async () => {
+    const classifyIntent = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: true as const,
+      decision: {
+        intent: "wants_human" as const,
+        confidence: 0.9,
+        quote: "Call me as a real person or don't call me at all."
+      }
+    }));
+    const notifyIntent = vi.fn(async () => {
+      throw new Error("pager down");
+    });
+    const result = await reviewDoNotContact(
+      {
+        source: "sms",
+        businessId: BIZ,
+        phoneE164: PHONE,
+        text: "Call me as a real person or don't call me at all.",
+        sourceId: "j1"
+      },
+      { classifyIntent, notifyIntent, client: freshContact("Jaki") }
+    );
+    expect(result).toEqual({ flagged: false, terminal: true, reason: "wants_human" });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "inbound intent notify failed",
+      expect.objectContaining({ businessId: BIZ })
+    );
+  });
+
+  it("retries a model failure on a regex explicit stop with no human preference", async () => {
+    const classifyIntent = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: false as const,
+      reason: "model_failed" as const
+    }));
+    const result = await reviewDoNotContact(
+      {
+        source: "sms_stop",
+        businessId: BIZ,
+        phoneE164: PHONE,
+        text: "stop texting me",
+        sourceId: "evt"
+      },
+      { classifyIntent, client: freshContact("Jaki") }
+    );
+    expect(result).toEqual({ flagged: false, terminal: false, reason: "model_failed" });
+  });
+
+  it("flags a regex explicit stop when the classifier says opt_out", async () => {
+    const classifyIntent = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: true as const,
+      decision: { intent: "opt_out" as const, confidence: 0.9, quote: "stop texting me" }
+    }));
+    const result = await reviewDoNotContact(
+      {
+        source: "sms_stop",
+        businessId: BIZ,
+        phoneE164: PHONE,
+        text: "stop texting me",
+        sourceId: "evt"
+      },
+      { classifyIntent, client: freshContact("Jaki") }
+    );
+    expect(result).toEqual({ flagged: true, terminal: true, reason: "flagged" });
+    expect(dispatchUrgentNotification).toHaveBeenCalledWith(
+      expect.objectContaining({ payload: expect.objectContaining({ quote: "stop texting me" }) })
+    );
+  });
+
+  it("quiet-closes a no-reply text without a model call (sms)", async () => {
+    const classifyIntent = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: true as const,
+      decision: { intent: "other" as const, confidence: 0.9, quote: null }
+    }));
+    const result = await reviewDoNotContact(
+      {
+        source: "sms",
+        businessId: BIZ,
+        phoneE164: PHONE,
+        text: "Please don't respond.",
+        sourceId: "j1"
+      },
+      { classifyIntent, client: freshContact("Jaki") }
+    );
+    expect(result).toEqual({ flagged: false, terminal: true, reason: "no_reply" });
+    expect(classifyIntent).not.toHaveBeenCalled();
+  });
+
+  it("does not flag a regex explicit stop that needs review (sms_stop, AARJG)", async () => {
+    // decideInboundIntent now returns needs_review for an explicit stop
+    // that mentions a person with an unsure verdict (an unparseable reply
+    // or a low-confidence wants_human). The sms_stop branch must not flag
+    // that: the owner is alerted and nothing is opted out.
+    const daniel = "Call me as a real person or don't call me at all.";
+    const apply = vi.fn<typeof applyDoNotContact>(async () => ({
+      ok: true,
+      already: false,
+      phoneE164: PHONE,
+      displayName: "Jaki",
+      contactId: "c1",
+      canceledRuns: 0,
+      stoppedFlowNames: [],
+      runsSweepComplete: true,
+      canceledScheduled: 0,
+      scheduledSweepComplete: true,
+      unsubscribedProspects: 0,
+      prospectsSweepComplete: true,
+      strippedTags: [],
+      tagsSweepComplete: true
+    }));
+    const unparseable = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: true as const,
+      decision: { intent: "other" as const, confidence: 0, quote: null }
+    }));
+    await expect(
+      reviewDoNotContact(
+        { source: "sms_stop", businessId: BIZ, phoneE164: PHONE, text: daniel, sourceId: "evt" },
+        { classifyIntent: unparseable, apply, client: freshContact("Jaki") }
+      )
+    ).resolves.toEqual({ flagged: false, terminal: false, reason: "needs_review" });
+    expect(apply).not.toHaveBeenCalled();
+    expect(dispatchUrgentNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "inbound_intent_review",
+        summary: expect.stringContaining("please check:")
+      })
+    );
+
+    const lowConfidence = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: true as const,
+      decision: { intent: "wants_human" as const, confidence: 0.5, quote: daniel }
+    }));
+    await expect(
+      reviewDoNotContact(
+        { source: "sms_stop", businessId: BIZ, phoneE164: PHONE, text: daniel, sourceId: "evt" },
+        { classifyIntent: lowConfidence, apply, client: freshContact("Jaki") }
+      )
+    ).resolves.toEqual({ flagged: false, terminal: false, reason: "needs_review" });
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it("settles classifier no_reply and other verdicts on plain inbound sms", async () => {
+    const noReply = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: true as const,
+      decision: { intent: "no_reply" as const, confidence: 0.9, quote: "Don't reply." }
+    }));
+    await expect(
+      reviewDoNotContact(
+        { source: "sms", businessId: BIZ, phoneE164: PHONE, text: "hello", sourceId: "j1" },
+        { classifyIntent: noReply, client: freshContact("Jaki") }
+      )
+    ).resolves.toEqual({ flagged: false, terminal: true, reason: "no_reply" });
+
+    const other = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: true as const,
+      decision: { intent: "other" as const, confidence: 0.9, quote: null }
+    }));
+    await expect(
+      reviewDoNotContact(
+        { source: "sms", businessId: BIZ, phoneE164: PHONE, text: "hello", sourceId: "j1" },
+        { classifyIntent: other, client: freshContact("Jaki") }
+      )
+    ).resolves.toEqual({ flagged: false, terminal: true, reason: "not_a_match" });
   });
 });

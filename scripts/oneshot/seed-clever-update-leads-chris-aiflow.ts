@@ -2,7 +2,7 @@
 /**
  * One-shot: seed the "Clever Update Leads (Chris)" AiFlow for a single tenant.
  *
- * Chris texts a daily summary from 314-207-7635 (NOT the weekly reminder number
+ * Chris texts a daily summary from 314-555-0103 (NOT the weekly reminder number
  * the original "Clever Update Leads" flow listens on) with a Clever portal link
  * and the NAMES of the leads that need an update (today's new customers plus any
  * "yet to receive an update"). Unlike the weekly flow, which updates EVERY lead
@@ -33,7 +33,7 @@
  * Required env: NEXT_PUBLIC_SUPABASE_URL (or SUPABASE_URL), SUPABASE_SERVICE_ROLE_KEY.
  * Business id: AIFLOW_SEED_BUSINESS_ID or --business-id <uuid> (defaults to Amy's).
  * Optional overrides:
- *   AIFLOW_CLEVER_CHRIS_FROM             (default "3142077635")
+ *   AIFLOW_CLEVER_CHRIS_FROM             (default "3145550103")
  *   AIFLOW_CLEVER_INTEGRATION_LABEL      (default "Clever")
  *   AIFLOW_CLEVER_NEEDS_ACTION_SELECTOR  (default scopes to the first/"Needs
  *                                         Action" InfiniteList section's cards)

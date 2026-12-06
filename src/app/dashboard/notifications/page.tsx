@@ -20,6 +20,8 @@ import {
 } from "@/lib/notifications/display";
 import { Card } from "@/components/ui/Card";
 import { NotificationPreferences } from "@/components/dashboard/NotificationPreferences";
+import { MissedCallbackReminderSettings } from "@/components/dashboard/MissedCallbackReminderSettings";
+import { MISSED_CALLBACK_DEFAULT_WINDOW_HOURS } from "@/lib/missed-callback/constants";
 import { NotificationList } from "@/components/dashboard/NotificationList";
 import { PushSetupCard } from "@/components/push/PushSetupCard";
 import { tenantPushEnrollmentAllowed } from "@/lib/push/eligibility";
@@ -49,7 +51,9 @@ export default async function NotificationsPage(props: {
   const activeBusinessId = await resolveActiveBusinessId(user);
   const { data: businesses } = await db
     .from("businesses")
-    .select("id, owner_email, phone")
+    .select(
+      "id, owner_email, phone, missed_callback_reminder_enabled, missed_callback_reminder_window_hours"
+    )
     .in("id", activeBusinessId ? [activeBusinessId] : [])
     .limit(1);
 
@@ -193,6 +197,22 @@ export default async function NotificationsPage(props: {
               whatsappConnected={whatsappConnected}
             />
           </Card>
+
+          {businessRow && (
+            <Card>
+              <h2 className="text-sm font-semibold text-parchment mb-4">
+                Missed-callback reminders
+              </h2>
+              <MissedCallbackReminderSettings
+                businessId={businessId}
+                initialEnabled={businessRow.missed_callback_reminder_enabled === true}
+                initialWindowHours={
+                  businessRow.missed_callback_reminder_window_hours ??
+                  MISSED_CALLBACK_DEFAULT_WINDOW_HOURS
+                }
+              />
+            </Card>
+          )}
 
           {enrollPush && (
             <Card>

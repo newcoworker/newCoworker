@@ -161,7 +161,7 @@ export function contactsCsvTemplate(): string {
   return serializeCsv([
     ["phone", "name", "type", "email", "sms_reply_mode", "pinned_notes", "tags"],
     [
-      "+16025551234",
+      "+16025550121",
       "Jane Doe",
       "customer",
       "jane@example.com",

@@ -977,7 +977,7 @@ describe("provisioning/orchestrate", () => {
     const { sendTelnyxSms } = await import("@/lib/telnyx/messaging");
     vi.mocked(sendTelnyxSms).mockClear();
     await orchestrateProvisioning(
-      { businessId: "biz-own-did", tier: "starter", ownerPhone: "+15145188192" },
+      { businessId: "biz-own-did", tier: "starter", ownerPhone: "+15145550118" },
       {
         vpsProvisioner: vi.fn().mockResolvedValue(makeVpsStub("42")),
         remoteExec: vi.fn().mockResolvedValue(okExec())
@@ -985,7 +985,7 @@ describe("provisioning/orchestrate", () => {
     );
     expect(sendTelnyxSms).toHaveBeenCalledWith(
       expect.objectContaining({ fromE164: "+15559990000" }),
-      "+15145188192",
+      "+15145550118",
       expect.stringContaining("Your New Coworker is live!"),
       // Quota-reserved (Nov 6 2026 hard-stop): counted against the pool
       // and refused at the monthly cap.
@@ -997,7 +997,7 @@ describe("provisioning/orchestrate", () => {
     expect(outboundLogInsert).toHaveBeenCalledWith(
       expect.objectContaining({
         business_id: "biz-own-did",
-        to_e164: "+15145188192",
+        to_e164: "+15145550118",
         from_e164: "+15559990000",
         source: "owner_notify",
         telnyx_message_id: "telnyx-msg-mock",
@@ -1016,8 +1016,8 @@ describe("provisioning/orchestrate", () => {
       {
         businessId: "biz-suppress-notify",
         tier: "starter",
-        ownerPhone: "+15145188192",
-        ownerEmail: "owner@example.com",
+        ownerPhone: "+15145550118",
+        ownerEmail: "redacted16@example.com",
         suppressOwnerNotify: true
       },
       {
@@ -1045,8 +1045,8 @@ describe("provisioning/orchestrate", () => {
       {
         businessId: "biz-deploy-failed",
         tier: "starter",
-        ownerPhone: "+15145188192",
-        ownerEmail: "owner@example.com"
+        ownerPhone: "+15145550118",
+        ownerEmail: "redacted16@example.com"
       },
       {
         vpsProvisioner: vi.fn().mockResolvedValue(makeVpsStub("42")),
@@ -1084,8 +1084,8 @@ describe("provisioning/orchestrate", () => {
       {
         businessId: "biz-deploy-failed-ops",
         tier: "starter",
-        ownerPhone: "+15145188192",
-        ownerEmail: "owner@example.com",
+        ownerPhone: "+15145550118",
+        ownerEmail: "redacted16@example.com",
         notifyOpsNewSignup: true
       },
       {
@@ -1150,7 +1150,7 @@ describe("provisioning/orchestrate", () => {
     vi.mocked(sendTelnyxSms).mockClear();
     outboundLogInsert.mockResolvedValueOnce({ error: { message: "insert down" } });
     const result = await orchestrateProvisioning(
-      { businessId: "biz-log-fail", tier: "starter", ownerPhone: "+15145188192" },
+      { businessId: "biz-log-fail", tier: "starter", ownerPhone: "+15145550118" },
       {
         vpsProvisioner: vi.fn().mockResolvedValue(makeVpsStub("42")),
         remoteExec: vi.fn().mockResolvedValue(okExec())
@@ -1165,7 +1165,7 @@ describe("provisioning/orchestrate", () => {
     vi.mocked(sendTelnyxSms).mockClear();
     outboundLogInsert.mockRejectedValueOnce("string boom");
     const result = await orchestrateProvisioning(
-      { businessId: "biz-log-throw", tier: "starter", ownerPhone: "+15145188192" },
+      { businessId: "biz-log-throw", tier: "starter", ownerPhone: "+15145550118" },
       {
         vpsProvisioner: vi.fn().mockResolvedValue(makeVpsStub("42")),
         remoteExec: vi.fn().mockResolvedValue(okExec())
@@ -1183,7 +1183,7 @@ describe("provisioning/orchestrate", () => {
     vi.mocked(sendTelnyxSms).mockClear();
     vi.mocked(getBusinessTelnyxSettings).mockResolvedValueOnce(null as never);
     const result = await orchestrateProvisioning(
-      { businessId: "biz-no-did", tier: "starter", ownerPhone: "+15145188192" },
+      { businessId: "biz-no-did", tier: "starter", ownerPhone: "+15145550118" },
       {
         vpsProvisioner: vi.fn().mockResolvedValue(makeVpsStub("42")),
         remoteExec: vi.fn().mockResolvedValue(okExec())
@@ -1195,14 +1195,14 @@ describe("provisioning/orchestrate", () => {
 
   it("falls back to the coerced onboarding phone for the SMS recipient", async () => {
     // KYP Ads (Jul 14 2026): checkout provisions pass no ownerPhone, and the
-    // owner's onboarding phone is free-form ("514-518-8192"). The recipient
+    // owner's onboarding phone is free-form ("514-555-0118"). The recipient
     // must resolve to the OWNER's number, not the platform ops phone.
     delete process.env.TELNYX_OWNER_PHONE;
     const { sendTelnyxSms } = await import("@/lib/telnyx/messaging");
     vi.mocked(sendTelnyxSms).mockClear();
     vi.mocked(getBusiness).mockResolvedValue({
       business_type: "real_estate",
-      phone: "514-518-8192"
+      phone: "514-555-0118"
     } as never);
     try {
       await orchestrateProvisioning(
@@ -1214,7 +1214,7 @@ describe("provisioning/orchestrate", () => {
       );
       expect(sendTelnyxSms).toHaveBeenCalledWith(
         expect.anything(),
-        "+15145188192",
+        "+15145550118",
         expect.stringContaining("Your New Coworker is live!"),
         expect.objectContaining({ meterBusinessId: "biz-onboard-phone" })
       );
@@ -2714,7 +2714,7 @@ describe("provisioning/orchestrate", () => {
       process.env.TELNYX_MESSAGING_PROFILE_ID_CA = "mock_prof_ca";
       process.env.TELNYX_DEFAULT_AREA_CODE = "212";
       process.env.TELNYX_DEFAULT_STATE = "NY";
-      const biz = { business_type: "insurance", phone: "(519) 800-6401" } as never;
+      const biz = { business_type: "insurance", phone: "(519) 555-0119" } as never;
       vi.mocked(getBusiness).mockResolvedValueOnce(biz);
       const { OrderAndAssignError } = await import("@/lib/telnyx/assign-did");
       const didProvisioner = vi
@@ -2900,7 +2900,7 @@ describe("provisioning/orchestrate", () => {
         preferred_area_code: "519"
       } as never;
       vi.mocked(getBusiness).mockResolvedValueOnce(biz);
-      const didProvisioner = vi.fn().mockResolvedValue({ toE164: "+15198006401" });
+      const didProvisioner = vi.fn().mockResolvedValue({ toE164: "+15195550119" });
       vi.mocked(getTelnyxVoiceRouteForBusiness).mockResolvedValueOnce(null);
       await orchestrateProvisioning(
         { businessId: "biz-did-requested", tier: "starter" },
@@ -7164,7 +7164,7 @@ describe("provisioning/orchestrate", () => {
 
   describe("failure recording", () => {
     /**
-     * Regression for the production failure where `brianlanefanmail@gmail.com`
+     * Regression for the production failure where `redacted07@example.com`
      * sat at "Provisioning started 5%" forever after the Hostinger API
      * returned 403 on `POST /api/vps/v1/post-install-scripts` (token missing
      * the post-install-scripts scope). The orchestrator's vpsProvisioner

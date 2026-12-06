@@ -16,6 +16,29 @@
 // Per-navigation timeout. Also the ceiling on the post-action network-quiet wait.
 export const NAV_TIMEOUT_MS = Number(process.env.AIFLOW_RENDER_TIMEOUT_MS ?? 30000);
 
+/**
+ * What `page.goto` waits for before returning.
+ *
+ * NOT "networkidle", which is what it used to be, because on a page that polls
+ * (websockets, analytics beacons, an SPA that long-polls) the network never
+ * goes quiet for 500ms and goto THROWS at NAV_TIMEOUT_MS. That is a hard
+ * `render_failed` for a page that was perfectly readable: HomeLight's portal
+ * timed out this way repeatedly on lead reads, retried, and the runs then
+ * completed fine.
+ *
+ * Raising the timeout cannot fix it (a page that never idles never idles, and
+ * three navigations x 30s already sits against a 120s worker abort and a ~100s
+ * Cloudflare 524 ceiling). Instead the network-quiet wait moved into
+ * settlePage() as a best-effort, non-throwing step, so a page that DOES idle
+ * behaves exactly as before and one that never does proceeds with whatever
+ * rendered. settlePage runs immediately after every navigation below, and its
+ * innerText poll was always the real "is this SPA painted" signal anyway.
+ *
+ * Moved here from server.mjs with performForEach, which navigates into each
+ * href row; server.mjs imports it back.
+ */
+export const NAV_WAIT_UNTIL = "domcontentloaded";
+
 // ACTION mode: per-action click/fill timeout and a hard cap on sequence length
 // (mirrors the worker-side schema cap so a hand-crafted request can't loop).
 export const ACTION_TIMEOUT_MS = Number(process.env.AIFLOW_ACTION_TIMEOUT_MS ?? 10_000);
@@ -390,6 +413,362 @@ export function formatForEachWaitNote(listWait, selector) {
   }
   return `forEachLink "${selector}": waited ${waited}, ${rows} row(s), count stable`;
 }
+
+// How long settlePage waits for a JS-rendered (SPA) page to actually paint
+// content before we screenshot / read / act on it. networkidle alone fires on
+// the empty app shell, which is why early captures came back blank-white and
+// extraction returned empty fields.
+const SETTLE_TIMEOUT_MS = Number(process.env.AIFLOW_SETTLE_TIMEOUT_MS ?? 8000);
+const SETTLE_MIN_TEXT = Number(process.env.AIFLOW_SETTLE_MIN_TEXT ?? 40);
+const SETTLE_POST_DELAY_MS = Number(process.env.AIFLOW_SETTLE_POST_DELAY_MS ?? 600);
+// The network-quiet wait, moved OFF page.goto and in here. Same signal, but
+// best-effort: see the note on NAV_WAIT_UNTIL. Its own (smaller) budget so
+// three navigations plus three settles still fit inside the caller's ceiling.
+const SETTLE_IDLE_TIMEOUT_MS = Number(process.env.AIFLOW_SETTLE_IDLE_TIMEOUT_MS ?? 6000);
+
+/**
+ * Wait for an SPA to finish painting before we capture/read/act. Best-effort
+ * and bounded: a page that never fills in still proceeds after the timeout so
+ * a slow render degrades to "maybe blank" rather than a hang. Steps:
+ *   0) wait for the network to go quiet (what page.goto used to require), then
+ *   1) wait for the `load` event (subresources), then
+ *   2) poll until the body has real visible text (> SETTLE_MIN_TEXT chars), then
+ *   3) a short fixed delay so late layout/fonts settle before the shot.
+ * Never throws.
+ *
+ * Moved here from server.mjs with performForEach (below) so the loop is
+ * importable and unit-testable: server.mjs calls app.listen at import time
+ * and exports nothing. No behavior change in the move.
+ */
+export async function settlePage(page) {
+  try {
+    await page
+      .waitForLoadState("networkidle", { timeout: SETTLE_IDLE_TIMEOUT_MS })
+      .catch(() => {});
+    await page.waitForLoadState("load", { timeout: SETTLE_TIMEOUT_MS }).catch(() => {});
+    await page
+      .waitForFunction(
+        (min) => (document.body?.innerText?.trim().length ?? 0) > min,
+        SETTLE_MIN_TEXT,
+        { timeout: SETTLE_TIMEOUT_MS }
+      )
+      .catch(() => {});
+    if (SETTLE_POST_DELAY_MS > 0) await page.waitForTimeout(SETTLE_POST_DELAY_MS);
+  } catch {
+    // A settle failure must never break the browse, proceed with whatever
+    // rendered so text/screenshots still flow.
+  }
+}
+
+/**
+ * How long an in-place row waits for its update drawer to open after the row
+ * (or its "Log update" control) is clicked, and to close after the step's
+ * actions run. The drawer is a client-side mount, not a navigation, so these
+ * are short; a drawer that never opens fails THAT row, not the loop.
+ */
+const FOREACH_DRAWER_MS = Number(process.env.AIFLOW_FOREACH_DRAWER_MS ?? 5000);
+const FOREACH_DRAWER_CLOSE_MS = Number(
+  process.env.AIFLOW_FOREACH_DRAWER_CLOSE_MS ?? 3000
+);
+
+/** Whether the update drawer is open on the page right now. Never throws. */
+async function forEachDrawerOpen(page) {
+  try {
+    return await page.evaluate(() => {
+      const visible = (el) => !!el && el.getClientRects().length > 0;
+      // The beta drawer is a dialog; the fallback is its submit control, so a
+      // drawer without dialog semantics still counts once "Save update" is up.
+      // Check EVERY matching dialog, not just the first: a hidden or closed
+      // dialog earlier in the DOM would otherwise hide the open drawer (the
+      // first match is not visible, the fallback only knows "Save update",
+      // and a drawer submitting with another label never counts as open).
+      if ([...document.querySelectorAll('[role="dialog"], [aria-modal="true"]')].some(visible)) return true;
+      return [...document.querySelectorAll("button")].some(
+        (b) => /save update/i.test(b.textContent || "") && visible(b)
+      );
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Poll for the drawer to reach the wanted state. Polling evaluate (instead of
+ * waitForFunction) keeps this working on any page object with evaluate, and a
+ * slow drawer mount still resolves within the budget instead of failing the
+ * row on the first check.
+ */
+async function waitForForEachDrawer(page, wantOpen, timeoutMs) {
+  const startedAt = Date.now();
+  for (;;) {
+    if ((await forEachDrawerOpen(page)) === wantOpen) return true;
+    if (Date.now() - startedAt >= timeoutMs) return false;
+    try {
+      await page.waitForTimeout(200);
+    } catch {
+      return false;
+    }
+  }
+}
+
+/**
+ * Act on one forEachLink row that has no usable href: click the row (or its
+ * "Log update" control) to open the update drawer in place, run the step's
+ * actions against the drawer, then return to the list for the next row.
+ * Per-item failures are recorded but DON'T abort the loop, same as the
+ * href path: a weekly bulk update shouldn't stop because one lead's drawer
+ * changed.
+ */
+async function performForEachRowInPlace(page, forEachLink, row, actions) {
+  // Find, mark, and click the row in ONE synchronous evaluate: a list that
+  // re-renders between a find and a click could hand the click to a different
+  // row, and the mark is what keeps a re-rendered list from handing the same
+  // row back twice. The mark is page-local (data-nc-for-each-done) and the
+  // row is re-found by its normalized-text key, so a row that leaves the list
+  // after saving is never re-matched. A plain .click() (not a Playwright
+  // actionability click) is deliberate: rows on a hidden tab are still real
+  // to-dos, and a JS click fires their React handler whether or not the tab
+  // showing them is the active one.
+  let opened = false;
+  try {
+    opened = await page.evaluate(
+      ({ sel, key }) => {
+        const norm = (s) => (s || "").trim().toLowerCase().replace(/\s+/g, " ");
+        const rows = [...document.querySelectorAll(sel)];
+        const rowEl = rows.find(
+          (el) => !el.dataset.ncForEachDone && norm(el.textContent).includes(key)
+        );
+        if (!rowEl) return false;
+        rowEl.dataset.ncForEachDone = "1";
+        const controls = [...rowEl.querySelectorAll("button, a, [role=button]")];
+        const log = controls.find((b) => /log update/i.test(b.textContent || ""));
+        (log || rowEl).click();
+        return true;
+      },
+      { sel: forEachLink, key: row.key }
+    );
+  } catch (e) {
+    return {
+      completed: 0,
+      error: `forEachLink "${forEachLink}": could not open row "${row.text.slice(0, 80)}": ${String(e?.message ?? e)}`
+    };
+  }
+  if (!opened) {
+    return {
+      completed: 0,
+      error: `forEachLink "${forEachLink}": row "${row.text.slice(0, 80)}" is no longer listed`
+    };
+  }
+  // The drawer is a client-side mount: confirm it opened before running the
+  // step's actions, or "We Spoke" would run against the list page behind it.
+  if (!(await waitForForEachDrawer(page, true, FOREACH_DRAWER_MS))) {
+    return {
+      completed: 0,
+      error: `forEachLink "${forEachLink}": update drawer did not open for "${row.text.slice(0, 80)}"`
+    };
+  }
+  const acted = await performActions(page, actions);
+  // Return to the list for the next row: the drawer normally closes on "Save
+  // update". If it lingers (an action sequence that never saved), dismiss it
+  // so the next row's click does not land behind an open drawer. A stuck
+  // drawer must not fail a row whose actions already completed.
+  if (!(await waitForForEachDrawer(page, false, FOREACH_DRAWER_CLOSE_MS))) {
+    try {
+      if (page.keyboard) await page.keyboard.press("Escape");
+    } catch {
+      // Best effort only; the row already succeeded or failed on its actions.
+    }
+    try {
+      await page.waitForTimeout(500);
+    } catch {
+      // Best effort only.
+    }
+  }
+  return acted.error
+    ? { completed: acted.completed, error: `${row.text.slice(0, 80)}: ${acted.error}` }
+    : { completed: acted.completed, error: null };
+}
+
+/**
+ * Loop-over-list: collect every `forEachLink` row up front (the list page is
+ * replaced as we navigate into each href row), then run the SAME action
+ * sequence on each. Rows WITH a usable href are visited like before; rows
+ * WITHOUT one (a to-do card that opens a drawer in place, Clever beta
+ * /today) are acted on in place instead of being reported as "found no
+ * matching list items". Per-item failures are recorded but DON'T abort the
+ * loop, a weekly bulk update shouldn't stop because one lead's page changed.
+ *
+ * opts.setupActions (optional): actions run ONCE on the landing page, after
+ * it settles and BEFORE the list wait and snapshot. A tab click belongs here:
+ * it changes which rows exist, so a wait taken first would count the wrong
+ * tab. A setup failure fails the loop outright (items 0 WITH an error, which
+ * the worker reads as fail_collect): reporting an empty list would close the
+ * sweep as done while the tab never opened.
+ *
+ * Moved here from server.mjs so the loop is importable and unit-testable
+ * (server.mjs calls app.listen at import time and exports nothing).
+ */
+export async function performForEach(page, forEachLink, actions, matchNames, listWait = null, opts = {}) {
+  const setupActions = Array.isArray(opts.setupActions) ? opts.setupActions : null;
+  let setupCompleted = 0;
+  if (setupActions && setupActions.length > 0) {
+    const setup = await performActions(page, setupActions);
+    setupCompleted = setup.completed;
+    if (setup.error) {
+      return {
+        items: 0,
+        succeeded: 0,
+        failed: 0,
+        remaining: 0,
+        actionsCompleted: setupCompleted,
+        listWait: listWait ?? {
+          appeared: false,
+          rows: 0,
+          stable: false,
+          timedOut: false,
+          waitedMs: 0,
+          empty: false
+        },
+        notes: [],
+        errors: [`forEach setup actions failed: ${setup.error}`.slice(0, 200)]
+      };
+    }
+  }
+  // The snapshot below is a single synchronous querySelectorAll: on a
+  // hydrating SPA it runs before the rows exist and reports 0 items on a page
+  // that is about to show 25 (Amy's Clever sweep, 2026-11-18). The
+  // forEachLink branch in respondWithActions already waited at the top of the
+  // branch, before its first snapshot/count, and passes the outcome in; this
+  // wait is the fallback for any other entry into performForEach, so the
+  // snapshot is never taken on an un-waited page. Best effort either way, so
+  // a genuinely empty list still snapshots to 0 exactly as before.
+  // With setup actions the branch passes null here on purpose: the wait must
+  // run AFTER setup changed the list, not before.
+  listWait = listWait ?? (await waitForForEachListSettled(page, forEachLink));
+  let rows = [];
+  try {
+    rows = await page.evaluate(
+      ({ sel, names }) => {
+        // `names` is an ARRAY when the caller requested a name filter (act only
+        // on rows naming one of them) or NULL when no filter was requested (act
+        // on every row). A filter that's present but empty therefore matches
+        // NOTHING, we never silently fall back to acting on every row.
+        const filtering = Array.isArray(names);
+        const wanted = filtering
+          ? names.map((n) => String(n).toLowerCase()).filter(Boolean)
+          : [];
+        const norm = (s) => (s || "").trim().toLowerCase().replace(/\s+/g, " ");
+        const out = [];
+        const seenHref = new Set();
+        const seenKey = new Set();
+        for (const el of document.querySelectorAll(sel)) {
+          const a = el.matches("a[href]") ? el : el.closest("a[href]");
+          const href = a && a.href ? a.href : null;
+          // A tel:, mailto: or sms: link is a contact action on the card, never
+          // a list row: the beta pulse rows carry all three and must not be
+          // collected as rows (or navigated to) on their account.
+          if (href && /^(tel|mailto|sms):/i.test(href)) continue;
+          // Match against the row's text (the anchor when available, else the
+          // matched element) so we only act on rows naming a requested lead.
+          const text = (a || el).textContent || "";
+          if (filtering && !wanted.some((n) => text.toLowerCase().includes(n))) continue;
+          if (href) {
+            if (seenHref.has(href)) continue;
+            seenHref.add(href);
+            out.push({ text: text.trim(), href, key: norm(text).slice(0, 120) });
+          } else {
+            // No usable href: a drawer row, acted on in place. Dedupe by the
+            // same normalized key the in-place loop re-finds the row by, so a
+            // re-rendered list cannot double-count one row as two. Rows with
+            // no text at all cannot be re-found, so they are not rows.
+            const key = norm(text).slice(0, 120);
+            if (!key || seenKey.has(key)) continue;
+            seenKey.add(key);
+            out.push({ text: text.trim(), href: null, key });
+          }
+        }
+        return out;
+      },
+      { sel: forEachLink, names: matchNames }
+    );
+  } catch (e) {
+    return {
+      items: 0,
+      succeeded: 0,
+      failed: 0,
+      remaining: 0,
+      actionsCompleted: setupCompleted,
+      listWait,
+      notes: [],
+      errors: [`forEachLink "${forEachLink}": ${String(e?.message ?? e)}`.slice(0, 200)]
+    };
+  }
+  // Report the TRUE match count and surface any overflow as failures so the
+  // worker never logs a misleading "updated N of N" while silently skipping
+  // leads past the cap. (`items` stays the pre-slice total; the skipped tail
+  // is counted inside `failed` with an explicit error for older workers, AND
+  // reported separately as `remaining`, which is what tells a chaining-aware
+  // worker to defer and come back for the next slice.)
+  const totalMatched = rows.length;
+  const cap = capForEachList(rows);
+  rows = cap.kept;
+  let succeeded = 0;
+  let failed = cap.remaining;
+  let actionsCompleted = setupCompleted;
+  const errors = [];
+  if (cap.capNote) errors.push(cap.capNote);
+  // Record the wait outcome so a 0-card result is distinguishable from a
+  // wait timeout in later debugging: a timed-out wait, or a snapshot that
+  // found nothing at all, always leaves a note; a clean stable sweep stays
+  // quiet. The note goes in `notes`, never in `errors`: an empty list, or a
+  // filter matching 0 rows, must finish as list_drained, not fail_collect
+  // (Bugbot discussion_r4649856064). The structured outcome rides along as
+  // `listWait` in the return (and the response) either way.
+  const notes = [];
+  if (listWait.timedOut || totalMatched === 0) {
+    notes.push(formatForEachWaitNote(listWait, forEachLink));
+  }
+  for (const row of rows) {
+    if (row.href) {
+      try {
+        await page.goto(row.href, { waitUntil: NAV_WAIT_UNTIL, timeout: NAV_TIMEOUT_MS });
+        await settlePage(page);
+      } catch (e) {
+        failed++;
+        errors.push(`goto ${row.href}: ${String(e?.message ?? e)}`.slice(0, 200));
+        continue;
+      }
+      const acted = await performActions(page, actions);
+      actionsCompleted += acted.completed;
+      if (acted.error) {
+        failed++;
+        errors.push(`${row.href}: ${acted.error}`.slice(0, 200));
+      } else {
+        succeeded++;
+      }
+      continue;
+    }
+    const inPlace = await performForEachRowInPlace(page, forEachLink, row, actions);
+    actionsCompleted += inPlace.completed;
+    if (inPlace.error) {
+      failed++;
+      errors.push(inPlace.error.slice(0, 200));
+    } else {
+      succeeded++;
+    }
+  }
+  return {
+    items: totalMatched,
+    succeeded,
+    failed,
+    remaining: cap.remaining,
+    actionsCompleted,
+    listWait,
+    notes,
+    errors: errors.slice(0, 20)
+  };
+}
+
 export const ACTION_KINDS = new Set([
   "click_text",
   "click_selector",

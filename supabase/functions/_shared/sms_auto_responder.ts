@@ -95,12 +95,12 @@ export const REPEAT_SUPPRESS_THRESHOLD = 2;
  * reply). Measured between job insert times, the one clock both copies
  * share.
  */
-export const DUPLICATE_DELIVERY_WINDOW_MS = 10_000;
+export const DUPLICATE_DELIVERY_WINDOW_MS = 30_000;
 
 /**
  * Near-duplicate window. Two texts a couple of seconds apart ("9 ok" and
  * "9 ok!") are one turn. Five seconds covers that burst without swallowing
- * a later rephrase. Exact duplicates still use the 10 second window.
+ * a later rephrase. Exact duplicates still use the 30 second window.
  */
 export const NEAR_DUPLICATE_WINDOW_MS = 5_000;
 
@@ -134,6 +134,9 @@ function priorIsEarlier(prior: TimedInboundText, incoming: TimedInboundText): bo
 /**
  * True when `incoming` is a transport-duplicate of `prior`: same fingerprint,
  * `prior` earlier by `(atMs, id)`, and within `DUPLICATE_DELIVERY_WINDOW_MS`.
+ * The 30s window covers the full explicit-stop pre-check plus settle time,
+ * so a different-event redelivery during a slow classifier call cannot
+ * double-settle (PR #2442 round 6).
  *
  * Unlike `countIdenticalRecent`, URLs are NOT stripped before comparing: two
  * lead notices seconds apart that differ only by their per-lead link are two
@@ -182,7 +185,7 @@ export function firstAnsweredInbound(
   );
 }
 
-/** Exact duplicate inside 10s, or a near-duplicate inside a few seconds. */
+/** Exact duplicate inside 30s, or a near-duplicate inside a few seconds. */
 export function inboundAlreadyAnswered(
   priors: readonly TimedInboundText[],
   incoming: TimedInboundText

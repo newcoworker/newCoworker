@@ -37,7 +37,7 @@ const def = () => ({
       when: { var: "claimed_agent", notEquals: "none" }
     },
     { id: "to_agent", type: "send_sms", to: "{{vars.claimed_agent_phone}}", body: "yours" },
-    { id: "qt_email", type: "send_email", to: "amy@amylaidlaw.com", subject: "QT", body: "claimed" },
+    { id: "qt_email", type: "send_email", to: "redacted01@example.com", subject: "QT", body: "claimed" },
     {
       id: "late_read",
       type: "email_extract",

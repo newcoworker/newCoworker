@@ -30,7 +30,7 @@ function entityRow(overrides: Partial<MemoryEntityRow> = {}): MemoryEntityRow {
     kind: "person",
     canonical_name: "Amy Laidlaw",
     aliases: ["Amy"],
-    phones: ["602-695-1142"],
+    phones: ["602-555-0122"],
     emails: ["amy@example.com"],
     customer_e164: null,
     source: "owner_chat",
@@ -49,7 +49,7 @@ function factRow(overrides: Partial<MemoryFactRow> = {}): MemoryFactRow {
     subject_entity_id: "aaaaaaaa-0000-4000-8000-000000000001",
     predicate: "phone",
     object_entity_id: null,
-    object_value: "602-695-1142",
+    object_value: "602-555-0122",
     source_text: "- old bullet",
     stated_at: "2026-07-01T00:00:00Z",
     active: true,
@@ -64,8 +64,8 @@ function factRow(overrides: Partial<MemoryFactRow> = {}): MemoryFactRow {
 
 describe("normalizePhone / normalizeEmail", () => {
   it("normalizes phones to last-10 digits and rejects short fragments", () => {
-    expect(normalizePhone("+1 (602) 695-1142")).toBe("6026951142");
-    expect(normalizePhone("602 695 1142")).toBe("6026951142");
+    expect(normalizePhone("+1 (602) 555-0122")).toBe("6025550122");
+    expect(normalizePhone("602 555 0122")).toBe("6025550122");
     expect(normalizePhone("123")).toBeNull();
   });
 
@@ -104,7 +104,7 @@ describe("resolveEntity", () => {
       kind: "organization" as const,
       name: "Laidlaw Realty",
       aliases: [],
-      phones: ["602-695-1142"],
+      phones: ["602-555-0122"],
       emails: ["amy@example.com"]
     };
     // The person row shares both the phone and the email, still no match.
@@ -117,7 +117,7 @@ describe("resolveEntity", () => {
       kind: "person" as const,
       name: "Amy L.",
       aliases: [],
-      phones: ["(602) 695 1142"],
+      phones: ["(602) 555 0122"],
       emails: []
     };
     expect(resolveEntity(extracted, index)?.id).toBe(index[0].id);
@@ -156,7 +156,7 @@ describe("resolveEntity", () => {
 
   it("skips malformed phones/emails/aliases stored on existing rows", () => {
     const messyRow = entityRow({
-      phones: ["123", "602-695-1142"],
+      phones: ["123", "602-555-0122"],
       emails: ["not-an-email", "amy@example.com"],
       aliases: ["  ", "Amy"]
     });
@@ -165,7 +165,7 @@ describe("resolveEntity", () => {
       kind: "person" as const,
       name: "X",
       aliases: [],
-      phones: ["6026951142"],
+      phones: ["6025550122"],
       emails: []
     };
     expect(resolveEntity(byPhone, [messyRow])?.id).toBe(messyRow.id);
@@ -218,14 +218,14 @@ describe("mergePatch", () => {
         kind: "person",
         name: "Amy",
         aliases: ["Amy Laidlaw", "Ames"],
-        phones: ["6026951142", "480-111-2222"],
+        phones: ["6025550122", "480-111-2222"],
         emails: ["amy@example.com", "new@example.com"]
       },
       entityRow()
     );
     // "Amy" and "Amy Laidlaw" are already known names; only "Ames" is new.
     expect(patch.aliases).toEqual(["Amy", "Ames"]);
-    expect(patch.phones).toEqual(["602-695-1142", "480-111-2222"]);
+    expect(patch.phones).toEqual(["602-555-0122", "480-111-2222"]);
     expect(patch.emails).toEqual(["amy@example.com", "new@example.com"]);
   });
 
@@ -236,7 +236,7 @@ describe("mergePatch", () => {
         kind: "person",
         name: "Amy",
         aliases: [],
-        phones: ["602-695-1142"],
+        phones: ["602-555-0122"],
         emails: ["amy@example.com"]
       },
       entityRow()
@@ -328,7 +328,7 @@ describe("applyGraphExtraction", () => {
             kind: "person",
             name: "Amy",
             aliases: ["Ames"],
-            phones: ["602-695-1142"],
+            phones: ["602-555-0122"],
             emails: []
           }
         ],
@@ -395,7 +395,7 @@ describe("applyGraphExtraction", () => {
       object_entity_id: "aaaaaaaa-0000-4000-8000-00000000000f",
       object_value: null
     });
-    const existing = factRow({ subject_entity_id: index[0].id, object_value: "602-695-1142" });
+    const existing = factRow({ subject_entity_id: index[0].id, object_value: "602-555-0122" });
     const deps = makeDeps(index, [edge, existing]);
     const result = await applyGraphExtraction(
       BIZ,
@@ -403,7 +403,7 @@ describe("applyGraphExtraction", () => {
         entities: [
           { ref: "e1", kind: "person", name: "Amy", aliases: [], phones: [], emails: [] }
         ],
-        facts: [{ subjectRef: "e1", predicate: "phone", objectValue: "602-695-1142", sourceIndex: 0 }]
+        facts: [{ subjectRef: "e1", predicate: "phone", objectValue: "602-555-0122", sourceIndex: 0 }]
       },
       ["bullet"],
       deps
@@ -477,7 +477,7 @@ describe("applyGraphExtraction", () => {
       ["bullet"],
       deps
     );
-    expect(index[0].phones).toEqual(["602-695-1142", "480-111-2222"]);
+    expect(index[0].phones).toEqual(["602-555-0122", "480-111-2222"]);
     expect(index[0].emails).toEqual(["amy@example.com", "second@example.com"]);
   });
 
@@ -999,11 +999,11 @@ describe("replaceActiveLiteralFact", () => {
 describe("factRemovedLine", () => {
   it("prefers the stored source text, else predicate and value, else predicate alone", () => {
     expect(
-      factRemovedLine({ predicate: "phone", object_value: "602-695-1142", source_text: "- Amy" })
+      factRemovedLine({ predicate: "phone", object_value: "602-555-0122", source_text: "- Amy" })
     ).toBe("- Amy");
     expect(
-      factRemovedLine({ predicate: "phone", object_value: "602-695-1142", source_text: "   " })
-    ).toBe("phone: 602-695-1142");
+      factRemovedLine({ predicate: "phone", object_value: "602-555-0122", source_text: "   " })
+    ).toBe("phone: 602-555-0122");
     expect(factRemovedLine({ predicate: "phone", object_value: null, source_text: "" })).toBe(
       "phone:"
     );

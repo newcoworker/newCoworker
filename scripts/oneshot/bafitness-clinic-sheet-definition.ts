@@ -8,7 +8,7 @@
  * flow with source `clinic_google_sheet`. Facebook lead ads use a different
  * source, so this flow does not run on them.
  *
- * On a new row: Brett's welcome email from coachbrett@bafitness.net when the
+ * On a new row: Brett's welcome email from redacted08@example.com when the
  * sheet has an email, a text to Brett's alert phone, then the call 7 minutes
  * later. Follow-up texts continue until they book, clearly decline, or the
  * three-touch sequence ends. An appointment_booked goal stops the rest.
@@ -64,7 +64,7 @@ ${BAFITNESS_BOOKING_URL}
 To see in depth what you get during your 10 days, head over to:
 https://coachrx.net/glp1-coaching
 
-Feel free to pick a time on that link or just reply to this email with what days and times work best for you. If you don't grab a slot, my assistant Quinn will reach out by text or call to help you get scheduled. You can reach or save her number at +14808061313.
+Feel free to pick a time on that link or just reply to this email with what days and times work best for you. If you don't grab a slot, my assistant Quinn will reach out by text or call to help you get scheduled. You can reach or save her number at +14805550116.
 
 Looking forward to connecting!
 

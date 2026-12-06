@@ -54,11 +54,11 @@ afterEach(() => {
 
 describe("didSuffix", () => {
   it("returns the last 10 digits of an E.164 number", () => {
-    expect(didSuffix("+16025551234")).toBe("6025551234");
+    expect(didSuffix("+16025550121")).toBe("6025550121");
   });
 
   it("strips formatting characters before slicing", () => {
-    expect(didSuffix("(602) 555-1234")).toBe("6025551234");
+    expect(didSuffix("(602) 555-0121")).toBe("6025550121");
   });
 
   it("returns null for numbers shorter than 10 digits", () => {
@@ -250,7 +250,7 @@ describe("fetchTelnyxDetailRecords", () => {
 });
 
 describe("aggregateTelnyxRecords", () => {
-  const didToBusiness = new Map([["6025551234", "biz-1"]]);
+  const didToBusiness = new Map([["6025550121", "biz-1"]]);
 
   it("attributes records to a tenant via cli or cld suffix and buckets by day/direction", () => {
     const rows = aggregateTelnyxRecords({
@@ -258,7 +258,7 @@ describe("aggregateTelnyxRecords", () => {
         {
           sent_at: "2026-07-10T01:00:00Z",
           direction: "outbound",
-          cli: "+16025551234",
+          cli: "+16025550121",
           cld: "+14805550000",
           cost: "0.0159",
           carrier_fee: "0.003",
@@ -268,7 +268,7 @@ describe("aggregateTelnyxRecords", () => {
           sent_at: "2026-07-10T02:00:00Z",
           direction: "outbound",
           cli: "+14805550000",
-          cld: "+16025551234",
+          cld: "+16025550121",
           cost: "0.0159",
           carrier_fee: "0.003",
           count: 2
@@ -366,7 +366,7 @@ describe("aggregateTelnyxRecords", () => {
         {
           sent_at: "2026-07-10T01:00:00Z",
           direction: "outbound",
-          cli: "+16025551234",
+          cli: "+16025550121",
           cld: "+14805550000",
           cost: "0.004"
         },
@@ -374,15 +374,15 @@ describe("aggregateTelnyxRecords", () => {
         {
           sent_at: "2026-07-10T02:00:00Z",
           direction: "outbound",
-          cli: "+16028384497",
-          cld: "+16029226392",
+          cli: "+16025550124",
+          cld: "+16025550125",
           cost: "0.004"
         },
         // Same sender, second record: one bucket, summed.
         {
           sent_at: "2026-07-10T03:00:00Z",
           direction: "outbound",
-          cli: "+16028384497",
+          cli: "+16025550124",
           cld: "+16026866672",
           cost: "0.0281"
         },
@@ -402,7 +402,7 @@ describe("aggregateTelnyxRecords", () => {
     });
     const bySender = new Map(rows.map((r) => [r.sender, r]));
     expect(bySender.get(null)).toMatchObject({ business_id: "biz-1" });
-    expect(bySender.get("+16028384497")).toMatchObject({
+    expect(bySender.get("+16025550124")).toMatchObject({
       business_id: null,
       record_count: 2,
       cost_micros: 32_100
@@ -422,7 +422,7 @@ describe("aggregateTelnyxRecords", () => {
           sent_at: "2026-07-10T01:00:00Z",
           direction: "outbound",
           cli: "  ",
-          cld: "+16029226392",
+          cld: "+16025550125",
           cost: "0.004"
         },
         { sent_at: "2026-07-10T02:00:00Z", direction: "outbound", cost: "0.004" }
@@ -431,7 +431,7 @@ describe("aggregateTelnyxRecords", () => {
       didToBusiness,
       windowStartDay: "2026-07-05"
     });
-    expect(rows.map((r) => r.sender)).toEqual(["+16029226392", null]);
+    expect(rows.map((r) => r.sender)).toEqual(["+16025550125", null]);
   });
 
   it("falls back through started_at/created_at for voice legs and sums billed seconds", () => {
@@ -440,21 +440,21 @@ describe("aggregateTelnyxRecords", () => {
         {
           started_at: "2026-07-11T00:00:00Z",
           direction: "inbound",
-          cli: "+16025551234",
+          cli: "+16025550121",
           cost: "0.0035",
           billed_sec: 60
         },
         {
           created_at: "2026-07-11T01:00:00Z",
           direction: "inbound",
-          cli: "+16025551234",
+          cli: "+16025550121",
           cost: 0.0035,
           billsec: "30"
         },
         {
           created_at: "2026-07-11T02:00:00Z",
           direction: "inbound",
-          cli: "+16025551234",
+          cli: "+16025550121",
           cost: "0.0035",
           billed_seconds: 15
         }
@@ -780,7 +780,7 @@ describe("runPlatformCostSync", () => {
             {
               sent_at: "2026-07-10T01:00:00Z",
               direction: "outbound",
-              cli: "+16025551234",
+              cli: "+16025550121",
               cost: "0.0159",
               count: 1
             }
@@ -792,7 +792,7 @@ describe("runPlatformCostSync", () => {
           {
             started_at: "2026-07-10T02:00:00Z",
             direction: "inbound",
-            cld: "+16025551234",
+            cld: "+16025550121",
             cost: "0.0035",
             billed_sec: 60
           }
@@ -802,7 +802,7 @@ describe("runPlatformCostSync", () => {
     const deps = baseDeps({
       fetchImpl: fetchImpl as unknown as typeof fetch,
       listTenantDids: vi.fn(async () => [
-        { businessId: "biz-1", e164: "+16025551234" },
+        { businessId: "biz-1", e164: "+16025550121" },
         { businessId: "biz-1", e164: "+1" } // unusable suffix, skipped
       ])
     });
@@ -829,9 +829,9 @@ describe("runPlatformCostSync", () => {
           {
             started_at: "2026-07-10T02:00:00Z",
             direction: "outbound",
-            cli: "+16025551234",
-            cld: "+19289512316",
-            terminating_lrn: "9283630020",
+            cli: "+16025550121",
+            cld: "+19285550132",
+            terminating_lrn: "9283630100",
             call_control_id: "cc-payson",
             billed_sec: 60
           }
@@ -843,7 +843,7 @@ describe("runPlatformCostSync", () => {
     });
     const deps = baseDeps({
       fetchImpl: fetchImpl as unknown as typeof fetch,
-      listTenantDids: vi.fn(async () => [{ businessId: "biz-1", e164: "+16025551234" }]),
+      listTenantDids: vi.fn(async () => [{ businessId: "biz-1", e164: "+16025550121" }]),
       applyVoiceSettlementLrns
     });
     const status = await runPlatformCostSync(deps);
@@ -851,7 +851,7 @@ describe("runPlatformCostSync", () => {
     expect(applyVoiceSettlementLrns).toHaveBeenCalledWith([
       expect.objectContaining({
         callControlId: "cc-payson",
-        terminatingLrn: "9283630020",
+        terminatingLrn: "9283630100",
         zoneWeight: 14
       })
     ]);
@@ -868,7 +868,7 @@ describe("runPlatformCostSync", () => {
           {
             started_at: "2026-07-10T02:00:00Z",
             direction: "outbound",
-            cli: "+16025551234",
+            cli: "+16025550121",
             terminating_lrn: "1308286",
             call_control_id: "cc-z6",
             billed_sec: 120
@@ -876,7 +876,7 @@ describe("runPlatformCostSync", () => {
           {
             started_at: "2026-07-10T03:00:00Z",
             direction: "outbound",
-            cli: "+16025551234",
+            cli: "+16025550121",
             terminating_lrn: "4163110000",
             call_control_id: "cc-n11",
             billed_sec: 33
@@ -887,7 +887,7 @@ describe("runPlatformCostSync", () => {
     const applyVoiceSettlementLrns = vi.fn(async () => ({ applied: 2, skipped: 0 }));
     const deps = baseDeps({
       fetchImpl: fetchImpl as unknown as typeof fetch,
-      listTenantDids: vi.fn(async () => [{ businessId: "biz-1", e164: "+16025551234" }]),
+      listTenantDids: vi.fn(async () => [{ businessId: "biz-1", e164: "+16025550121" }]),
       applyVoiceSettlementLrns
     });
     const status = await runPlatformCostSync(deps);
@@ -916,8 +916,8 @@ describe("runPlatformCostSync", () => {
       }
       return jsonResponse({
         data: [
-          { cld: "+19289512316", from: "+1602", billed_sec: 60 },
-          { terminating_lrn: "9283630020", billed_sec: 60 },
+          { cld: "+19285550132", from: "+1602", billed_sec: 60 },
+          { terminating_lrn: "9283630100", billed_sec: 60 },
           {
             call_leg_id: "leg-1",
             terminating_lrn: "5044010000",
@@ -1126,7 +1126,7 @@ describe("runPlatformCostSync", () => {
 
 describe("senderLabel", () => {
   it("takes the first non-blank leg and trims it", () => {
-    expect(senderLabel(["  +16028384497 ", "+16029226392"])).toBe("+16028384497");
+    expect(senderLabel(["  +16025550124 ", "+16025550125"])).toBe("+16025550124");
     expect(senderLabel(["", "  ", "agent_id"])).toBe("agent_id");
   });
 

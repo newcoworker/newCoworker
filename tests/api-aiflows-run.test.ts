@@ -14,7 +14,7 @@ import { POST } from "@/app/api/aiflows/[id]/run/route";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import { enqueueAiFlowRun, getAiFlow } from "@/lib/ai-flows/db";
 
-const OWNER = { userId: "u-1", email: "owner@example.com", isAdmin: false };
+const OWNER = { userId: "u-1", email: "redacted16@example.com", isAdmin: false };
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const FLOW = "22222222-2222-4222-8222-222222222222";
 
@@ -114,7 +114,7 @@ describe("api/aiflows/[id]/run route", () => {
     vi.mocked(getAiFlow).mockResolvedValue({
       id: FLOW,
       enabled: true,
-      definition: { version: 1, trigger: { channel: "voice", fromE164: "+14159851909" }, steps: [] }
+      definition: { version: 1, trigger: { channel: "voice", fromE164: "+14155550107" }, steps: [] }
     } as never);
     const res = await POST(req({ businessId: BIZ }), ctx());
     expect(res.status).toBe(400);

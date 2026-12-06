@@ -88,7 +88,7 @@ describe("rolloutIncludes", () => {
 describe("deterministicVoicemailArmed", () => {
   const base = {
     direction: "outbound" as const,
-    voicemailScript: "Call us back at 602-695-1142.",
+    voicemailScript: "Call us back at 602-555-0122.",
     amdResolutionEnrolled: true
   };
 

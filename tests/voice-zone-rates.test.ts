@@ -90,7 +90,7 @@ describe("the generated deck itself", () => {
 describe("number normalization, through the public lookup", () => {
   it("accepts the shapes a stored number actually arrives in", () => {
     // All four are the same Phoenix number; all four must price identically.
-    for (const form of ["+16028384497", "16028384497", "(602) 838-4497", "6028384497"]) {
+    for (const form of ["+16025550124", "16025550124", "(602) 555-0124", "6025550124"]) {
       expect(voiceZoneFor(form)?.centsPerMinute).toBe(0.5);
     }
   });
@@ -151,9 +151,9 @@ describe("voiceZoneFor", () => {
   it("does not price a US number as Canadian N11", () => {
     // THE REGRESSION. Compiled as "any three digits", the deck's 1XXX310 row
     // won at length 7 against every NANP number with a 310 or N11 exchange.
-    // +1 602 310 0000 is Phoenix and priced at 75c/min instead of 0.5c, 150x
+    // +1 602 555 0120 is Phoenix and priced at 75c/min instead of 0.5c, 150x
     // too expensive, and one such contact drags a whole deal blend with it.
-    for (const usNumber of ["+16023100000", "+16023110000", "+12133105555"]) {
+    for (const usNumber of ["+16025550120", "+16023110000", "+12133105555"]) {
       const zone = voiceZoneFor(usNumber);
       expect(zone?.iso).toBe("US");
       expect(zone?.label).not.toBe("N11");
@@ -172,8 +172,8 @@ describe("voiceZoneFor", () => {
   });
 
   it("memoises the index across calls", () => {
-    const first = voiceZoneFor("+16028384497");
-    const second = voiceZoneFor("+16028384497");
+    const first = voiceZoneFor("+16025550124");
+    const second = voiceZoneFor("+16025550124");
     expect(first).toEqual(second);
     expect(first?.matchedOn).toBe("dialed");
   });
@@ -181,18 +181,18 @@ describe("voiceZoneFor", () => {
 
 describe("LRN-preferred matching", () => {
   it("charges Zone 5 when dialed is Zone 1 but LRN is Payson high-cost", () => {
-    // Amy Sep 2026 MDR: dialed +19289512316 (Payson AZ) is `1928` Zone 1
-    // @ 0.5c. Telnyx billed Terminating LRN 9283630020 as `1928363` High
+    // Amy Sep 2026 MDR: dialed +19285550132 (Payson AZ) is `1928` Zone 1
+    // @ 0.5c. Telnyx billed Terminating LRN 9283630100 as `1928363` High
     // Cost Zone 5 @ 7c. Matching dialed-only is what made auto-cutover
     // PR #1809 look like a Zone 1 list-price change; it was closed.
-    const dialed = voiceZoneFor("+19289512316");
+    const dialed = voiceZoneFor("+19285550132");
     expect(dialed).toMatchObject({
       label: "United States 48 (Zone 1)",
       centsPerMinute: 0.5,
       matchedPrefix: "1928",
       matchedOn: "dialed"
     });
-    const billed = voiceZoneFor("+19289512316", { lrn: "9283630020" });
+    const billed = voiceZoneFor("+19285550132", { lrn: "9283630100" });
     expect(billed).toMatchObject({
       iso: "US",
       label: "High Cost (Zone 5)",
@@ -200,39 +200,39 @@ describe("LRN-preferred matching", () => {
       matchedPrefix: "1928363",
       matchedOn: "lrn"
     });
-    expect(voiceZoneFor({ dialed: "+19289512316", lrn: "+19283630020" })).toEqual(
+    expect(voiceZoneFor({ dialed: "+19285550132", lrn: "+19283630100" })).toEqual(
       billed
     );
   });
 
   it("accepts a Telnyx term prefix when that is all the MDR gives", () => {
-    const billed = voiceZoneFor("+19289512316", { lrn: "1928363" });
+    const billed = voiceZoneFor("+19285550132", { lrn: "1928363" });
     expect(billed?.label).toBe("High Cost (Zone 5)");
     expect(billed?.matchedPrefix).toBe("1928363");
     expect(billed?.matchedOn).toBe("lrn");
   });
 
   it("keeps dialed Zone 1 when no LRN is available", () => {
-    expect(voiceZoneFor("+19289512316")?.centsPerMinute).toBe(0.5);
-    expect(voiceZoneFor("+19289512316", { lrn: null })?.matchedOn).toBe("dialed");
-    expect(voiceZoneFor("+19289512316", { lrn: "" })?.matchedOn).toBe("dialed");
-    expect(voiceZoneFor("+19289512316", { lrn: "not-a-number" })?.matchedOn).toBe(
+    expect(voiceZoneFor("+19285550132")?.centsPerMinute).toBe(0.5);
+    expect(voiceZoneFor("+19285550132", { lrn: null })?.matchedOn).toBe("dialed");
+    expect(voiceZoneFor("+19285550132", { lrn: "" })?.matchedOn).toBe("dialed");
+    expect(voiceZoneFor("+19285550132", { lrn: "not-a-number" })?.matchedOn).toBe(
       "dialed"
     );
-    expect(voiceZoneFor({ dialed: "+19289512316" })?.matchedOn).toBe("dialed");
+    expect(voiceZoneFor({ dialed: "+19285550132" })?.matchedOn).toBe("dialed");
     expect(voiceZoneFor()).toBeNull();
   });
 
   it("prices the 504 dialed-Zone-1 / LRN-Zone-4 pattern", () => {
-    // Same MDR pattern as Payson: +15044628344 is NPA 504 Zone 1 on the
+    // Same MDR pattern as Payson: +15045550117 is NPA 504 Zone 1 on the
     // dialed number; a 504-401 LRN is High Cost Zone 4 @ 1c.
-    expect(voiceZoneFor("+15044628344")).toMatchObject({
+    expect(voiceZoneFor("+15045550117")).toMatchObject({
       label: "United States 48 (Zone 1)",
       centsPerMinute: 0.5,
       matchedPrefix: "1504",
       matchedOn: "dialed"
     });
-    expect(voiceZoneFor("+15044628344", { lrn: "5044010000" })).toMatchObject({
+    expect(voiceZoneFor("+15045550117", { lrn: "5044010000" })).toMatchObject({
       label: "High Cost (Zone 4)",
       centsPerMinute: 1,
       matchedPrefix: "1504401",
@@ -258,12 +258,12 @@ describe("LRN-preferred matching", () => {
   });
 
   it("prices LRN alone when no dialed number is supplied", () => {
-    expect(voiceZoneFor(null, { lrn: "9283630020" })?.label).toBe("High Cost (Zone 5)");
+    expect(voiceZoneFor(null, { lrn: "9283630100" })?.label).toBe("High Cost (Zone 5)");
     expect(voiceZoneFor({ lrn: "1928363" })?.centsPerMinute).toBe(7);
   });
 
   it("does not let a non-NANP LRN override a good dialed number", () => {
-    const zone = voiceZoneFor("+19289512316", { lrn: "+447700900123" });
+    const zone = voiceZoneFor("+19285550132", { lrn: "+447700900123" });
     expect(zone?.matchedOn).toBe("dialed");
     expect(zone?.centsPerMinute).toBe(0.5);
   });
@@ -274,25 +274,25 @@ describe("telnyxTerminatingLrnFromFields", () => {
     expect(telnyxTerminatingLrnFromFields(null)).toBeNull();
     expect(telnyxTerminatingLrnFromFields({})).toBeNull();
     expect(
-      telnyxTerminatingLrnFromFields({ "Terminating LRN": "9283630020" })
-    ).toBe("9283630020");
-    expect(telnyxTerminatingLrnFromFields({ terminating_lrn: "9283630020" })).toBe(
-      "9283630020"
+      telnyxTerminatingLrnFromFields({ "Terminating LRN": "9283630100" })
+    ).toBe("9283630100");
+    expect(telnyxTerminatingLrnFromFields({ terminating_lrn: "9283630100" })).toBe(
+      "9283630100"
     );
     expect(telnyxTerminatingLrnFromFields({ "Term Prefix": "1928363" })).toBe(
       "1928363"
     );
     expect(
       telnyxTerminatingLrnFromFields({
-        terminating_lrn: "9283630020",
+        terminating_lrn: "9283630100",
         "Term Prefix": "1928"
       })
-    ).toBe("9283630020");
+    ).toBe("9283630100");
     expect(
       telnyxTerminatingLrnFromFields({ terminating_lrn: "  ", lrn: "5044010000" })
     ).toBe("5044010000");
-    expect(telnyxTerminatingLrnFromFields({ terminating_lrn: 9283630020 })).toBe(
-      "9283630020"
+    expect(telnyxTerminatingLrnFromFields({ terminating_lrn: 9283630100 })).toBe(
+      "9283630100"
     );
     expect(telnyxTerminatingLrnFromFields({ lrn: "+447700900123" })).toBeNull();
     expect(telnyxTerminatingLrnFromFields({ lrn: Number.POSITIVE_INFINITY })).toBeNull();
@@ -349,14 +349,14 @@ describe("blendedVoiceTerminationRate", () => {
 
   it("prefers LRN on mixed destinations and keeps dialed-only strings cheap", () => {
     const withLrn = blendedVoiceTerminationRate([
-      { dialed: "+19289512316", lrn: "9283630020" },
+      { dialed: "+19285550132", lrn: "9283630100" },
       "+14805551234"
     ]);
     expect(withLrn.priced).toBe(2);
     expect(withLrn.centsPerMinute).toBe(3.75);
     expect(withLrn.priciestZone?.label).toBe("High Cost (Zone 5)");
 
-    const dialedOnly = blendedVoiceTerminationRate(["+19289512316", "+14805551234"]);
+    const dialedOnly = blendedVoiceTerminationRate(["+19285550132", "+14805551234"]);
     expect(dialedOnly.centsPerMinute).toBe(0.5);
     expect(dialedOnly.priciestZone?.label).toBe("United States 48 (Zone 1)");
   });
@@ -389,12 +389,12 @@ describe("a deck with no catch-all", () => {
     // rebuilt from the mock without needing a reset seam in production code.
     const mod = await import("../supabase/functions/_shared/voice_zone_rates");
 
-    expect(mod.voiceZoneFor("+16025551234")?.matchedPrefix).toBe("1602");
-    expect(mod.voiceZoneFor("+16025551234")?.matchedOn).toBe("dialed");
+    expect(mod.voiceZoneFor("+16025550121")?.matchedPrefix).toBe("1602");
+    expect(mod.voiceZoneFor("+16025550121")?.matchedOn).toBe("dialed");
     // 480 is absent and there is no catch-all behind it.
     expect(mod.voiceZoneFor("+14805551234")).toBeNull();
     // A parseable LRN that misses the table must not fall back to dialed.
-    expect(mod.voiceZoneFor("+16025551234", { lrn: "14805551234" })).toBeNull();
+    expect(mod.voiceZoneFor("+16025550121", { lrn: "14805551234" })).toBeNull();
     expect(mod.voiceZoneFor("+14805551234", { lrn: "16025550000" })?.matchedOn).toBe(
       "lrn"
     );
@@ -405,53 +405,53 @@ describe("a deck with no catch-all", () => {
 
 describe("parseDestinationList", () => {
   it("keeps a formatted number whole instead of shredding it", () => {
-    // THE REGRESSION. Splitting on every non-digit turned "(602) 838-4497"
+    // THE REGRESSION. Splitting on every non-digit turned "(602) 555-0124"
     // into "602", "838", "4497", none of which is an NANP number, so the
     // blend priced nothing, fell back to baseline, and a pasted rural list
     // was silently quoted as lower-48 traffic.
-    expect(parseDestinationList("(602) 838-4497")).toEqual(["(602) 838-4497"]);
-    expect(voiceZoneFor(parseDestinationList("(602) 838-4497")[0])).not.toBeNull();
+    expect(parseDestinationList("(602) 555-0124")).toEqual(["(602) 555-0124"]);
+    expect(voiceZoneFor(parseDestinationList("(602) 555-0124")[0])).not.toBeNull();
   });
 
   it("splits the separators between entries", () => {
-    expect(parseDestinationList("+16028384497\n+16055235555")).toEqual([
-      "+16028384497",
+    expect(parseDestinationList("+16025550124\n+16055235555")).toEqual([
+      "+16025550124",
       "+16055235555"
     ]);
-    expect(parseDestinationList("(602) 838-4497, +1 605 523 5555")).toEqual([
-      "(602) 838-4497",
+    expect(parseDestinationList("(602) 555-0124, +1 605 523 5555")).toEqual([
+      "(602) 555-0124",
       "+1 605 523 5555"
     ]);
-    expect(parseDestinationList("+16028384497;\t+16055235555")).toEqual([
-      "+16028384497",
+    expect(parseDestinationList("+16025550124;\t+16055235555")).toEqual([
+      "+16025550124",
       "+16055235555"
     ]);
   });
 
   it("splits space-separated numbers only when every piece is valid", () => {
-    expect(parseDestinationList("+16028384497 +16055235555")).toEqual([
-      "+16028384497",
+    expect(parseDestinationList("+16025550124 +16055235555")).toEqual([
+      "+16025550124",
       "+16055235555"
     ]);
-    // "602 838 4497" is ONE number written with spaces, not three numbers.
-    expect(parseDestinationList("602 838 4497")).toEqual(["602 838 4497"]);
+    // "602 555 0124" is ONE number written with spaces, not three numbers.
+    expect(parseDestinationList("602 555 0124")).toEqual(["602 555 0124"]);
   });
 
   it("passes an unparseable entry through so it shows as unpriced", () => {
     // Dropping it would hide the problem; counting it makes it visible.
-    const parsed = parseDestinationList("not a phone number\n+16028384497");
+    const parsed = parseDestinationList("not a phone number\n+16025550124");
     expect(parsed).toContain("not a phone number");
     expect(blendedVoiceTerminationRate(parsed).unpriced).toBe(1);
   });
 
   it("ignores blank entries and surrounding whitespace", () => {
-    expect(parseDestinationList("\n\n  +16028384497  ,,\n")).toEqual(["+16028384497"]);
+    expect(parseDestinationList("\n\n  +16025550124  ,,\n")).toEqual(["+16025550124"]);
     expect(parseDestinationList("")).toEqual([]);
   });
 
   it("prices a pasted rural list as rural, end to end", () => {
     const blend = blendedVoiceTerminationRate(
-      parseDestinationList("(605) 523-5555, (602) 838-4497")
+      parseDestinationList("(605) 523-5555, (602) 555-0124")
     );
     expect(blend.priced).toBe(2);
     expect(blend.centsPerMinute).toBe(3.75);
@@ -461,12 +461,12 @@ describe("parseDestinationList", () => {
 
 describe("voiceAllowanceWeight", () => {
   it("is 1x for Zone 1 LRN, missing LRN, and dialed-only", () => {
-    expect(voiceAllowanceWeight(null, { lrn: "6028384497" })).toBe(1);
-    expect(voiceAllowanceWeight("+19289512316")).toBe(1);
-    expect(voiceAllowanceWeight("+19289512316", { lrn: null })).toBe(1);
-    expect(voiceAllowanceWeight("+19289512316", { lrn: "" })).toBe(1);
+    expect(voiceAllowanceWeight(null, { lrn: "6025550124" })).toBe(1);
+    expect(voiceAllowanceWeight("+19285550132")).toBe(1);
+    expect(voiceAllowanceWeight("+19285550132", { lrn: null })).toBe(1);
+    expect(voiceAllowanceWeight("+19285550132", { lrn: "" })).toBe(1);
     expect(voiceAllowanceWeight(null)).toBe(1);
-    expect(voiceAllowanceWeight("+19289512316", { lrn: "+447700900123" })).toBe(1);
+    expect(voiceAllowanceWeight("+19285550132", { lrn: "+447700900123" })).toBe(1);
     expect(
       voiceAllowanceWeight(null, { billableSeconds: 120 })
     ).toBe(1);
@@ -474,7 +474,7 @@ describe("voiceAllowanceWeight", () => {
   });
 
   it("is 14x for Payson Zone 5 LRN and 2x for Zone 4", () => {
-    expect(voiceAllowanceWeight("+19289512316", { lrn: "9283630020" })).toBe(14);
+    expect(voiceAllowanceWeight("+19285550132", { lrn: "9283630100" })).toBe(14);
     expect(voiceAllowanceWeight({ lrn: "1928363" })).toBe(14);
     expect(voiceAllowanceWeight(null, { lrn: "5044010000" })).toBe(2);
   });
@@ -482,7 +482,7 @@ describe("voiceAllowanceWeight", () => {
   it("does not stack a second ceil on the already-billed minute", () => {
     // Settlement ceils 33s to 60 first. Weight multiplies that 60.
     // ceil(33 * 14) = 462 would be the double-ceil bug.
-    const weight = voiceAllowanceWeight(null, { lrn: "9283630020" });
+    const weight = voiceAllowanceWeight(null, { lrn: "9283630100" });
     expect(Math.round(60 * weight)).toBe(840);
     expect(Math.ceil(33 * weight)).toBe(462);
   });
@@ -560,13 +560,13 @@ describe("edge lockstep copy", () => {
     const src = await import("@/lib/plans/voice-zone-rates");
     const edge = await import("../supabase/functions/_shared/voice_zone_rates");
     const cases: Array<{ dialed?: string; lrn?: string | null }> = [
-      { dialed: "+19289512316" },
-      { dialed: "+19289512316", lrn: "9283630020" },
+      { dialed: "+19285550132" },
+      { dialed: "+19285550132", lrn: "9283630100" },
       { lrn: "1928363" },
-      { dialed: "+15044628344", lrn: "5044010000" },
+      { dialed: "+15045550117", lrn: "5044010000" },
       { lrn: "4163110000" },
       { lrn: null },
-      { dialed: "+16028384497", lrn: "+447700900123" }
+      { dialed: "+16025550124", lrn: "+447700900123" }
     ];
     for (const c of cases) {
       expect(src.voiceAllowanceRawWeight(c.dialed, { lrn: c.lrn })).toBe(

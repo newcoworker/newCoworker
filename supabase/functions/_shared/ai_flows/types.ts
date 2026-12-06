@@ -23,7 +23,13 @@ export type TriggerCondition =
   // sender matches when it contains ANY of the referenced person's LIVE
   // identity values (phone + aliases + email, resolved by the trigger hook
   // via resolveFromMatchesRefValues just before evaluation).
-  | { type: "from_matches"; value?: string; ref?: ContactRef; caseInsensitive?: boolean };
+  | { type: "from_matches"; value?: string; ref?: ContactRef; caseInsensitive?: boolean }
+  // Picker-only (the flow editor Page picker writes this; the generic
+  // condition dropdown never offers it). Exact equality on one of the two
+  // id fields a Meta webhook event carries as a flattened `field: value`
+  // line. Kept in sync with the zod conditionSchema in
+  // src/lib/ai-flows/schema.ts.
+  | { type: "field_equals"; field: "page_id" | "instagram_account_id"; value: string };
 
 /**
  * Inbound-SMS trigger. Conditions are evaluated against a CORRELATION WINDOW:
@@ -1250,6 +1256,12 @@ export type FlowStep =
        * acted on only when its text contains one of those names (case-insensitive).
        */
       forEachLinkMatchVar?: string;
+      /**
+       * Pre-loop actions for a `forEachLink` sweep: run once on the landing
+       * page after it settles and before the list is collected (e.g. open the
+       * tab holding the rows). Only meaningful with `forEachLink`.
+       */
+      forEachSetupActions?: BrowseActionItem[];
       /**
        * Terminal-state guard: when a UI action fails AND the loaded page contains
        * this marker text (case-insensitive substring of the page source), the

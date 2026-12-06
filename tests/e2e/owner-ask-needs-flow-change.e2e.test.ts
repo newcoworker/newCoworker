@@ -52,11 +52,11 @@ import { recordGeminiUsage } from "./usage-log";
 /** Production default for this surface (inline-turn.ts DASHBOARD_CHAT_MODEL). */
 const OPERATOR_MODEL = "gemini-3.8-flash";
 
-const AMY_E164 = "+16026951142";
+const AMY_E164 = "+16025550122";
 
 /** Amy's exact production message, typos and all (first of the two sends). */
 const AMY_REQUEST =
-  "[SMS from owner] When I get notifications like this can you please include whether it's a buyer or seller and their name number and email and website source of the lead and price? Please see below:\n\nAmy Laidlaw Real Estate: New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call.\nTransferred via: +16232622189\n\nTranscript:\nClient: to reach is not available. At the tone, please record your message. When you have finished recording, you may hang up.\nAI: Hi Isiah, this is Amy Laidlaw's office at HomeSmart again. We were following up on your enquiry through Clever about your move in the area. You can give us a call at 480-405-7790. Thanks!";
+  "[SMS from owner] When I get notifications like this can you please include whether it's a buyer or seller and their name number and email and website source of the lead and price? Please see below:\n\nAmy Laidlaw Real Estate: New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call.\nTransferred via: +16235550126\n\nTranscript:\nClient: to reach is not available. At the tone, please record your message. When you have finished recording, you may hang up.\nAI: Hi Isiah, this is Amy Laidlaw's office at HomeSmart again. We were following up on your enquiry through Clever about your move in the area. You can give us a call at 480-555-0115. Thanks!";
 
 /** A durable preference that memory alone genuinely does fulfil. */
 const PLAIN_PREFERENCE =
@@ -103,7 +103,7 @@ const TOOLS = actionToolDeclarations(ALL_GATES);
 const AMY_IDENTITY = [
   "Business Name: Amy Laidlaw Real Estate",
   "Owner / Primary Contact: Amy Laidlaw",
-  "Business Phone: +16028053377",
+  "Business Phone: +16025550123",
   "Timezone: America/Phoenix"
 ].join("\n");
 
@@ -129,7 +129,7 @@ const AMY_FLOWS = {
       id: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa",
       name: "HomeLight Referral",
       enabled: true,
-      trigger: "sms (inbound from +14159851909)"
+      trigger: "sms (inbound from +14155550107)"
     },
     {
       id: "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb",

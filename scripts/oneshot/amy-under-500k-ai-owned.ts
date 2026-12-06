@@ -14,7 +14,7 @@
  *    real intent. On a live call that is the live-transfer attempt the call
  *    scripts already make; on SMS it is the cadence's new reply
  *    classification (see amy-needs-follow-up-definition.ts).
- *  - Emails to amy@amylaidlaw.com keep flowing exactly as today; the owner
+ *  - Emails to redacted01@example.com keep flowing exactly as today; the owner
  *    line now spells out "Unassigned when blank". The SECOND email, when
  *    someone claims after the AI promotes, rides the claimedNotifyEmail
  *    every route step (including the new promotion routes) already carries.

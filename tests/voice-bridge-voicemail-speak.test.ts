@@ -47,7 +47,7 @@ describe("bridge speakVoicemailDeterministic", () => {
       rpcResults: { voice_claim_voicemail_speak: [{ data: true, error: null }] }
     });
     expect(
-      await speakVoicemailDeterministic(deps, "v3:leg", "Call us back at 602-695-1142", {
+      await speakVoicemailDeterministic(deps, "v3:leg", "Call us back at 602-555-0122", {
         trigger: "bridge_beep"
       })
     ).toBe("speaking");
@@ -55,7 +55,7 @@ describe("bridge speakVoicemailDeterministic", () => {
     expect(JSON.parse(String(httpCalls[1]!.body)).voice).toBe(VOICEMAIL_SPEAK_VOICE);
     expect(rpcCalls.find((c) => c.fn === "voice_session_context_merge")?.args?.p_patch).toEqual({
       voicemail_speak_started_at: "2026-09-01T16:17:34.000Z",
-      voicemail_speak_script_chars: "Call us back at 602-695-1142".length,
+      voicemail_speak_script_chars: "Call us back at 602-555-0122".length,
       voicemail_speak_trigger: "bridge_beep"
     });
   });
