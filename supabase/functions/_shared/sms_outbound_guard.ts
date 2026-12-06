@@ -232,15 +232,15 @@ const PHYSICAL_PRESENCE_PATTERNS: PresencePattern[] = [
   }
 ];
 
-const NEGATION_BEFORE = /\b(not|never|no)\b|n't\b/;
 /**
- * A negation that directly governs a bare call phrase ("I'm not stepping
- * in", "Don't expect a call", "I won't expect"): the negation word is the
- * last word before the phrase, with the subject and auxiliary before it.
- * Unlike NEGATION_BEFORE, a courtesy "no" ("No worries", "No problem",
- * "No rush") never matches, because it sits before the subject and is
- * not the last word before the phrase. Used only by the call-claim bare
- * patterns; the presence guard keeps NEGATION_BEFORE.
+ * A negation that directly governs a bare phrase ("I'm not stepping in",
+ * "Don't expect a call", "I won't expect", "Amy is not waiting
+ * outside"): the negation word is the last word before the phrase, with
+ * the subject and auxiliary before it. A courtesy "no" ("No worries",
+ * "No problem", "No rush") never matches, because it sits before the
+ * subject and is not the last word before the phrase. Used by the
+ * call-claim bare patterns and by the presence guard's bare
+ * "waiting outside" pattern.
  */
 const GOVERNED_NEGATION_BEFORE = /(?:^|\s)(?:not|never|do not|will not|cannot|\w+n't)\s*$/;
 const VIRTUAL_CONTEXT = /\b(zoom|video call|on the (phone|call)|virtually)\b/;
@@ -288,7 +288,7 @@ export function smsBodyPhysicalPresenceClaim(
       const after = sentence.slice(match.index + match[0].length);
       if (bare) {
         const before = sentence.slice(Math.max(0, match.index - LOOKAROUND_CHARS), match.index);
-        if (NEGATION_BEFORE.test(before)) continue;
+        if (GOVERNED_NEGATION_BEFORE.test(before)) continue;
       }
       if (virtualAmbiguous) {
         const around = sentence.slice(

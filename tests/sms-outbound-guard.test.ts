@@ -587,6 +587,10 @@ describe("smsBodyPhysicalPresenceClaim", () => {
     "I'm on my way!",
     // The one bare phrase: nothing but a person waits outside.
     "I'm waiting outside, come to the door.",
+    // A courtesy "no" before the subject is not a negation: the bare
+    // "waiting outside" pattern uses the same governed check as the
+    // call-claim bare patterns (NCPO follow-up, Dec 6).
+    "No worries, Amy is waiting outside.",
     // Generic person subjects, no name list needed (brief 3, fix 1).
     "Someone from our team is heading over now.",
     "Our technician is on the way!",
@@ -654,6 +658,8 @@ describe("smsBodyPhysicalPresenceClaim", () => {
     "We fell head over heels for the new design.",
     // A negation before the bare phrase breaks it, like the anchored ones.
     "I'm not waiting outside, James will email the proposal.",
+    // A negation that directly governs the bare phrase breaks it too.
+    "Amy is not waiting outside.",
     "Someone from the team will follow up shortly.",
     // Will-be-there with no time or place cue is not a visit claim
     // (brief 3, fix 3).
