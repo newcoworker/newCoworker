@@ -1,5 +1,11 @@
 name: lupe
 
+# A dispatched run is stored under the default-branch SHA, so the wake
+# script cannot match it by the PR head SHA. Carry the PR number in the
+# run name instead: lupe-bugbot-wake.sh matches in-flight dispatched runs
+# by display title. pull_request_target keeps the PR title.
+run-name: "${{ github.event_name == 'workflow_dispatch' && format('lupe review for PR #{0}', inputs.pr_number) || github.event.pull_request.title }}"
+
 # Anthropic review for every pull request. Cursor Bugbot SUCCESS does not
 # skip this job and does not short-circuit the model call. Bugbot passing
 # is not a substitute for this review.

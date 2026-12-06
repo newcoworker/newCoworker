@@ -82,16 +82,22 @@ if [ -n "$raw" ]; then
   fi
 fi
 
-# A queued workflow run may not have published its check yet. Only an
+# A queued dispatched run may not have published its check yet. Only an
 # in-flight run blocks here. A completed run is not coverage, even when its
 # model step succeeded: that step list is missed when the run is
 # recorded against the merge commit.
-runs=$(gh api "repos/$REPO/actions/workflows/lupe.yml/runs?head_sha=${HEAD_SHA}&per_page=10" \
-  --jq '.workflow_runs[] | {id, status, conclusion}')
+#
+# The run cannot be matched by head_sha: dispatch runs on the default
+# branch, so the run is stored under the default-branch SHA, not the PR
+# head. lupe.yml names a dispatched run "lupe review for PR #N", so match
+# the display title instead. The number is anchored at the end, so a run
+# for PR #471 does not block a wake for PR #47.
+runs=$(gh api "repos/$REPO/actions/workflows/lupe.yml/runs?per_page=30" \
+  --jq '.workflow_runs[] | {id, status, display_title}')
 if [ -n "$runs" ]; then
-  run_flight=$(printf '%s\n' "$runs" | jq -s '[.[] | select(.status != "completed")] | length')
+  run_flight=$(printf '%s\n' "$runs" | jq -s --arg pr "$PR_NUMBER" '[.[] | select(.status != "completed" and ((.display_title // "") | test("PR #" + $pr + "$")))] | length')
   if [ "$run_flight" -gt 0 ]; then
-    log "Loupe is already running for $HEAD_SHA; not dispatching."
+    log "Loupe is already running for PR #$PR_NUMBER; not dispatching."
     exit 0
   fi
 fi

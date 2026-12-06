@@ -411,10 +411,12 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.workflows).toMatch(/pr_number=54/);
   });
 
-  it("does not dispatch when Loupe is already running for this head", () => {
+  it("does not dispatch when a dispatched lupe run for this PR is already running", () => {
     const sb = makeSandbox();
     writeJson(sb.dir, "workflow-runs-api.json", {
-      workflow_runs: [{ id: 9, status: "in_progress", conclusion: null }]
+      workflow_runs: [
+        { id: 9, status: "in_progress", conclusion: null, display_title: "lupe review for PR #47" }
+      ]
     });
     const res = runScript(WAKE, sb.dir, sb.bin, {
       HEAD_SHA: SHA,
@@ -424,6 +426,54 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.status).toBe(0);
     expect(res.stderr).toMatch(/already running/);
     expect(res.workflows).toBe("");
+  });
+
+  it("dispatches when the only in-flight run is for another PR", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "workflow-runs-api.json", {
+      workflow_runs: [
+        { id: 9, status: "in_progress", conclusion: null, display_title: "lupe review for PR #48" }
+      ]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "47",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.workflows).toMatch(/pr_number=47/);
+  });
+
+  it("does not match a longer PR number sharing the prefix", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "workflow-runs-api.json", {
+      workflow_runs: [
+        { id: 9, status: "in_progress", conclusion: null, display_title: "lupe review for PR #471" }
+      ]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "47",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.workflows).toMatch(/pr_number=47/);
+  });
+
+  it("dispatches when the run for this PR already completed", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "workflow-runs-api.json", {
+      workflow_runs: [
+        { id: 9, status: "completed", conclusion: "success", display_title: "lupe review for PR #47" }
+      ]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "47",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.workflows).toMatch(/pr_number=47/);
   });
 
   it("dispatches when a succeeded lupe check only skipped the review step", () => {
@@ -644,6 +694,12 @@ describe("Loupe workflow pins", () => {
     // default branch SHA, not the PR head.
     expect(workflow).toContain('sha="$PR_HEAD"');
     expect(workflow).toContain('gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha');
+    // A dispatched run is stored under the default-branch SHA, so the wake
+    // script matches it by run name. The run name carries the PR number
+    // for a dispatch and keeps the PR title for pull_request_target.
+    expect(workflow).toContain("run-name:");
+    expect(workflow).toContain("format('lupe review for PR #{0}', inputs.pr_number)");
+    expect(workflow).toContain("github.event.pull_request.title");
     expect(workflow).toContain("SHA: ${{ steps.target.outputs.sha }}");
     expect(workflow).not.toContain("checks out the target PR head");
     expect(workflow).toContain("never checks that head out");
