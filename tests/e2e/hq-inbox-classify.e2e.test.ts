@@ -254,6 +254,42 @@ describe("HQ inbox classify: a real money problem still pages", () => {
     }
   );
 
+  /**
+   * Dec 5 2026: the stage 2 wording now names the add-payment deadline
+   * case positively under automated_important, so these two pin the
+   * billing side of that boundary: a real invoice due and a charge that
+   * actually failed are still billing, even though both ask us to act.
+   * The deadline case differs by the one fact that matters: no charge
+   * has failed.
+   */
+  it(
+    "a real invoice due now is still billing",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classify(
+        email(
+          "Invoice 8812 is now due",
+          "Invoice 8812 for 1,240.00 USD is due today. Please pay now to avoid late fees."
+        )
+      );
+      expect(kind).toBe("billing");
+    }
+  );
+
+  it(
+    "a declined card with an update-payment ask is still billing",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classify(
+        email(
+          "Your card was declined",
+          "We tried to charge your Visa ending 7781 for 99.00 USD and the charge was declined. Please update your payment method or use a different card."
+        )
+      );
+      expect(kind).toBe("billing");
+    }
+  );
+
   it(
     "a receipt for a successful charge stays routine",
     { retry: 1, timeout: 120_000 },
@@ -843,6 +879,56 @@ describe("HQ inbox classify: the decide-now stage demotes routine mail to notice
         email(
           "Add a payment method by Dec 15",
           "Please add a payment method to your account by Dec 15 to keep your service running. No charge has failed."
+        )
+      );
+      expect(kind).toBe("automated_notice");
+    }
+  );
+
+  /**
+   * Dec 5 2026: three phrasing variants of the Dec 15 row above. Each
+   * names a payment-method deadline with no failed charge, so stage 2
+   * must file it automated_important (the Dec 5 wording names this case
+   * positively) and stage 3 demotes it to automated_notice. A variant
+   * that stage 2 still files as billing sticks as billing here, since
+   * stage 3 never runs on billing.
+   */
+  it(
+    "an update-payment deadline with a successful last payment becomes notice",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "Update your payment method by January 20",
+          "Please update your payment method by January 20 to avoid any interruption to your service. Your last payment went through successfully."
+        )
+      );
+      expect(kind).toBe("automated_notice");
+    }
+  );
+
+  it(
+    "an add-payment deadline with nothing past due becomes notice",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "Action needed: add a payment method before Feb 1",
+          "To keep your account active, add a payment method by Feb 1. No charge has failed and nothing is past due."
+        )
+      );
+      expect(kind).toBe("automated_notice");
+    }
+  );
+
+  it(
+    "an expiring card with a deadline to add a new one becomes notice",
+    { retry: 1, timeout: 120_000 },
+    async () => {
+      const kind = await classifyWithDecideNow(
+        email(
+          "Your payment method expires soon",
+          "The card on file expires at the end of the month. Please add a new payment method by Mar 5 to keep your service running. No payment has failed."
         )
       );
       expect(kind).toBe("automated_notice");

@@ -14,6 +14,7 @@
  */
 
 import { buildBrandedEmailHtml } from "@/lib/email/branded-html";
+import { renderBookingCopy, type BookingCopyVars } from "@/lib/booking-page/branding";
 import type { AppLocale } from "@/i18n/routing";
 import { defaultLocale } from "@/i18n/routing";
 import { emailMessagesForLocale, fmtEmail } from "@/lib/i18n/email-copy";
@@ -42,6 +43,17 @@ export type BookingConfirmationInput = {
   /** App origin without a trailing slash. */
   siteUrl: string;
   locale?: AppLocale;
+  /** The booking page's own logo, shown in the HTML header. */
+  brandLogoUrl?: string | null;
+  /** Hide the platform signature (and footer) when the page has its own brand. */
+  hidePlatformSignature?: boolean;
+  /**
+   * Owner-written body with {date} {time} {timezone} {relativeTime}
+   * {meetingLink} {rescheduleLink}. Blank reads as the hardcoded copy.
+   */
+  customBody?: string | null;
+  /** Placeholder values for customBody. */
+  copyVars?: BookingCopyVars;
 };
 
 export type BookingConfirmationEmail = { subject: string; text: string; html: string };
@@ -86,17 +98,26 @@ export function buildBookingConfirmationEmail(
     { business: input.businessName }
   );
 
-  const lines: string[] = [
-    fmtEmail(input.kind === "reminder" ? copy.reminderIntro : copy.confirmationIntro, {
-      business: input.businessName
-    }),
-    visitorLine
-      ? fmtEmail(copy.whenBothZones, { yourTime: visitorLine, businessTime: businessLine })
-      : fmtEmail(copy.when, { time: businessLine }),
-    fmtEmail(copy.duration, { minutes: String(input.durationMinutes) })
-  ];
-  if (input.joinUrl) lines.push(fmtEmail(copy.joinLine, { url: input.joinUrl }));
-  if (input.manageUrl) lines.push(fmtEmail(copy.manageLine, { url: input.manageUrl }));
+  // Owner-written copy replaces the hardcoded lines wholesale: the
+  // placeholders carry the date, time, and links, so the owner decides
+  // what the visitor reads. Blank reads as the hardcoded copy.
+  const customBody = input.customBody?.trim();
+  const lines: string[] =
+    customBody && input.copyVars
+      ? [renderBookingCopy(customBody, input.copyVars)]
+      : [
+          fmtEmail(input.kind === "reminder" ? copy.reminderIntro : copy.confirmationIntro, {
+            business: input.businessName
+          }),
+          visitorLine
+            ? fmtEmail(copy.whenBothZones, { yourTime: visitorLine, businessTime: businessLine })
+            : fmtEmail(copy.when, { time: businessLine }),
+          fmtEmail(copy.duration, { minutes: String(input.durationMinutes) })
+        ];
+  if (!customBody) {
+    if (input.joinUrl) lines.push(fmtEmail(copy.joinLine, { url: input.joinUrl }));
+    if (input.manageUrl) lines.push(fmtEmail(copy.manageLine, { url: input.manageUrl }));
+  }
 
   const normalizedSite = input.siteUrl.replace(/\/$/, "");
   // The most useful button differs by what the booking has: joining beats
@@ -110,7 +131,9 @@ export function buildBookingConfirmationEmail(
 
   return {
     subject,
-    text: [...lines, copy.signoff].join("\n\n"),
+    // Owner-written copy IS the whole text body: the platform sign-off
+    // belongs to the platform signature, not to a message the page wrote.
+    text: customBody ? lines.join("\n\n") : [...lines, copy.signoff].join("\n\n"),
     html: buildBrandedEmailHtml({
       siteUrl: normalizedSite,
       documentTitle: subject,
@@ -118,7 +141,9 @@ export function buildBookingConfirmationEmail(
       bodyBlocks: lines.map((text) => ({ kind: "text" as const, text })),
       ...(cta ? { cta } : {}),
       includeFallbackLink: cta !== undefined,
-      recipientEmail: input.recipientEmail
+      recipientEmail: input.recipientEmail,
+      ...(input.brandLogoUrl ? { logoUrl: input.brandLogoUrl, logoAlt: input.businessName } : {}),
+      ...(input.hidePlatformSignature ? { platformSignature: false } : {})
     })
   };
 }
