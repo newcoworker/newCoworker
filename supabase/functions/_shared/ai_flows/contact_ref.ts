@@ -15,6 +15,8 @@
  *     stay dependency-free and unit-testable).
  */
 import type { AiFlowDefinition, ContactRef, FlowStep, TriggerCondition } from "./types.ts";
+import { isOnActivePath } from "./branching.ts";
+import type { FlatStepEntry } from "./branching.ts";
 import { isDialableContactKey } from "../contact_key.ts";
 
 // Minimal structural client type so this module works with the esm.sh
@@ -33,6 +35,8 @@ export type ResolvedContact = {
   phone: string;
   /** Stored IANA zone from the row, when set; absent means unknown. */
   timezone?: string;
+  /** Provenance of the stored zone, when the row names one. */
+  timezoneSource?: string;
 };
 
 /**
@@ -68,12 +72,17 @@ export async function resolveContactRef(
   }
   const { data, error } = await db
     .from("contacts")
-    .select("display_name, customer_e164, timezone")
+    .select("display_name, customer_e164, timezone, timezone_source")
     .eq("business_id", businessId)
     .eq("id", ref.id)
     .maybeSingle();
   if (error) throw new Error(`contact ref: contact query failed: ${error.message}`);
-  const row = data as { display_name?: string; customer_e164?: string; timezone?: string | null } | null;
+  const row = data as {
+    display_name?: string;
+    customer_e164?: string;
+    timezone?: string | null;
+    timezone_source?: string | null;
+  } | null;
   const phone = row?.customer_e164?.trim();
   // A contact key is not necessarily dialable: it may be a lead-source short
   // code, or an `email:` key for someone we only know by address. Returning it
@@ -81,16 +90,46 @@ export async function resolveContactRef(
   // No usable phone is exactly the null this function already documents.
   if (!row || !phone || !isDialableContactKey(phone)) return null;
   const zone = row.timezone?.trim();
+  const zoneSource = row.timezone_source?.trim();
   return {
     name: (row.display_name ?? "").trim() || "contact",
     phone,
-    ...(zone ? { timezone: zone } : {})
+    ...(zone ? { timezone: zone } : {}),
+    ...(zoneSource ? { timezoneSource: zoneSource } : {})
   };
 }
 
 /** Stable memo/map key for a ref. */
 export function contactRefKey(ref: Pick<ContactRef, "source" | "id">): string {
   return `${ref.source}:${ref.id}`;
+}
+
+/**
+ * Pick the send_sms step whose saved contact names the recipient of the
+ * sends still to come: the first contact ref at or after the resume index,
+ * on the active branch path. Never an earlier step, and never a step in an
+ * untaken branch arm, which cannot name the recipient of a send that has
+ * not happened yet. Returns the ref, or undefined when no such step exists
+ * (the caller leaves the zone unset and the location, then the business
+ * clock decides). Employee refs are not picked up here: the fallback is
+ * contact-only, a teammate ref never identifies the lead.
+ *
+ * This is the worker's only contact-ref timezone fallback: executeRun calls
+ * it once, after resolveResumeIndex, when no phone key names the contact.
+ */
+export function findActiveContactRefStep(
+  flat: FlatStepEntry[],
+  resolvedIndex: number,
+  vars: Record<string, unknown>
+): ContactRef | undefined {
+  const entry = flat.find(
+    (e, i) =>
+      i >= resolvedIndex &&
+      e.step.type === "send_sms" &&
+      e.step.toRef?.source === "contact" &&
+      isOnActivePath(e.branchPath, vars)
+  );
+  return entry?.step.type === "send_sms" ? entry.step.toRef : undefined;
 }
 
 /**
@@ -251,6 +290,24 @@ export async function resolveVoiceContactRefs(
   const steps: FlowStep[] = [];
   let changed = false;
   for (const step of def.steps) {
+    if (step.type === "voice_transfer" && Array.isArray(step.targets)) {
+      // A ladder target's ref resolves the same way as the single-target
+      // form; an unresolvable target keeps its ref so compile drops it.
+      let nextTargets = step.targets;
+      let targetsChanged = false;
+      for (const target of step.targets) {
+        if (!target.toE164 && isRef(target.toRef)) {
+          const hit = await resolve(target.toRef);
+          nextTargets = nextTargets.map((t) =>
+            t === target ? (hit ? { ...t, toE164: hit.phone } : t) : t
+          );
+          targetsChanged = true;
+        }
+      }
+      steps.push(targetsChanged ? { ...step, targets: nextTargets } : step);
+      if (targetsChanged) changed = true;
+      continue;
+    }
     if (
       (step.type === "ring_handoff" || step.type === "voice_transfer") &&
       !step.toE164 &&

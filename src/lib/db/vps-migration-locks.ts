@@ -5,9 +5,11 @@
  * `release_vps_migration_lock` RPCs (migration 20260731000100). The route
  * claims before dispatching the background migration and refuses with 409
  * when a lease is already held; the background job releases the lease in
- * its terminal path. Leases self-expire (default 30 min, double the
- * route's 300s `maxDuration` budget with slack) so a crashed job can never
- * wedge a business permanently.
+ * its terminal path. Leases self-expire (default 60 min, raised Aug 22 2026
+ * by migration 20260822012847_raise_vps_migration_lease, double the
+ * 1800s sweep `maxDuration` budget with slack) so a crashed job can never
+ * wedge a business permanently. The resumable migration renews the lease
+ * before each phase, so a multi-tick migration never outruns its lease.
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";

@@ -9,6 +9,8 @@
  * decide what to do and to transform fetched page text.
  */
 import { greetingFirstName, isNonPersonContactName } from "../greeting_name.ts";
+import { resolveTimezone } from "../timezone.ts";
+import { trimTrailingChars } from "../text_trim.ts";
 import {
   NO_EM_DASH_PROMPT_LINE,
   US_SPELLING_PROMPT_LINE_EXTRACTION
@@ -20,6 +22,7 @@ import {
   reminderScopeForTemplate
 } from "./reminder_clock.ts";
 import { reconcileNoPhoneClaim } from "./referral_identity.ts";
+import { cityForSentinelCityVar, isSentinel } from "./lead_alert_header.ts";
 import type {
   AiFlowDefinition,
   CorrelationMessage,
@@ -66,7 +69,7 @@ export function lastUrlInText(text: string): string | null {
 
 /** Strip common trailing punctuation that gets glued onto URLs in prose. */
 function trimUrlPunctuation(url: string): string {
-  return url.replace(/[.,;:!?]+$/, "");
+  return trimTrailingChars(url, ".,;:!?");
 }
 
 /** Case-control substring test. */
@@ -97,12 +100,35 @@ export function messagesInWindow(ctx: TriggerContext, windowMinutes: number): Co
   return ctx.messages.filter((m) => m.atMs >= cutoff);
 }
 
+/**
+ * field_equals against structured event data: the actual top-level value of
+ * the pinned field on the webhook payload. Only strings match exactly
+ * (case-sensitive, Page ids are identifiers); numbers and booleans compare
+ * by their string form, the way the flattened text renders them. Anything
+ * else (a missing key, null, an object or array, or no payload at all)
+ * fails closed: a body that itself contains a newline plus a
+ * `page_id: <other>` line must never become a fake field line. Twin of the
+ * Node helper in trigger-eval.ts, keep in sync.
+ */
+function fieldEqualsOnPayload(
+  field: string,
+  value: string,
+  eventData?: Record<string, unknown>
+): boolean {
+  if (!eventData) return false;
+  const raw = eventData[field];
+  if (typeof raw === "string") return raw === value;
+  if (typeof raw === "number" || typeof raw === "boolean") return String(raw) === value;
+  return false;
+}
+
 /** Evaluate one condition against the combined window text + latest sender. */
 function evaluateCondition(
   cond: TriggerCondition,
   windowText: string,
   latestFrom: string,
-  refValues?: ReadonlyMap<string, string[]>
+  refValues?: ReadonlyMap<string, string[]>,
+  eventData?: Record<string, unknown>
 ): boolean {
   switch (cond.type) {
     case "contains":
@@ -123,6 +149,14 @@ function evaluateCondition(
         ? textContains(latestFrom, cond.value, cond.caseInsensitive)
         : false;
     }
+    case "field_equals": {
+      // Twin of the Node arm in trigger-eval.ts: the pin tests the
+      // structured event payload's own top-level key, never the window
+      // text. SMS and contact-event windows carry no payload, so a Page
+      // pin can never fire there; a body that itself contains a newline
+      // plus a `page_id: <other>` line must never become a fake field line.
+      return fieldEqualsOnPayload(cond.field, cond.value, eventData);
+    }
     /* c8 ignore next 2 -- exhaustive switch; unreachable for valid conditions */
     default:
       return false;
@@ -136,6 +170,11 @@ function evaluateCondition(
  * values for any `from_matches` contact refs (see resolveFromMatchesRefValues);
  * evaluation itself stays pure.
  *
+ * `eventData` is the original event payload, for `field_equals` only: when
+ * the caller has one, the pin tests the payload's own top-level page_id /
+ * instagram_account_id key. SMS, birthday and contact-event callers pass
+ * none, so a Page pin fails closed there.
+ *
  * The URL is the LAST distinct http(s) link in the window, not the first.
  * HomeLight (and other "text then link" vendors) send many leads from one
  * sender; the oldest URL in a 15-minute window is a previous referral.
@@ -143,7 +182,8 @@ function evaluateCondition(
 export function evaluateSmsTrigger(
   trigger: SmsTrigger,
   ctx: TriggerContext,
-  refValues?: ReadonlyMap<string, string[]>
+  refValues?: ReadonlyMap<string, string[]>,
+  eventData?: Record<string, unknown>
 ): TriggerResult {
   const windowMinutes = trigger.correlationWindowMinutes ?? DEFAULT_CORRELATION_WINDOW_MINUTES;
   const inWindow = messagesInWindow(ctx, windowMinutes);
@@ -151,7 +191,7 @@ export function evaluateSmsTrigger(
   const latestFrom = inWindow.length > 0 ? inWindow[inWindow.length - 1].from : "";
   const url = lastUrlInText(windowText);
   const matched = trigger.conditions.every((c) =>
-    evaluateCondition(c, windowText, latestFrom, refValues)
+    evaluateCondition(c, windowText, latestFrom, refValues, eventData)
   );
   return { matched, windowText, url };
 }
@@ -160,9 +200,12 @@ export function evaluateSmsTrigger(
 
 const PLACEHOLDER_RE = /\{\{\s*([\w.]+)\s*\}\}/g;
 // collapseEmpty variant: also captures any whitespace immediately BEFORE the
-// placeholder, so an emptied placeholder can take that whitespace with it
-// instead of leaving a gap ("Hi  <empty>!" → "Hi!").
-const PLACEHOLDER_WITH_WS_RE = /(\s*)\{\{\s*([\w.]+)\s*\}\}/g;
+// placeholder, plus an optional location preposition ("in", "at", ...), so an
+// emptied placeholder can take that whitespace and preposition with it
+// instead of leaving a gap ("Hi  <empty>!" → "Hi!"; "your move in
+// <empty>" → "your move").
+const PLACEHOLDER_WITH_WS_RE =
+  /(\s*)((?:\b(?:in|at|near|from|to|around)\b\s+)?)\{\{\s*([\w.]+)\s*\}\}/g;
 
 /** Resolve a dotted path (e.g. "vars.seller_phone") against a scope object. */
 export function resolvePath(scope: Record<string, unknown>, path: string): unknown {
@@ -255,9 +298,22 @@ export function renderTemplate(
   const source = reconcileNoPhoneClaim(template, vars);
   const rendered = !opts?.collapseEmpty
     ? source.replace(PLACEHOLDER_RE, (_full, path: string) => placeholderValue(active, path))
-    : source.replace(PLACEHOLDER_WITH_WS_RE, (_full, ws: string, path: string) => {
+    : source.replace(PLACEHOLDER_WITH_WS_RE, (_full, ws: string, prep: string, path: string) => {
         const value = placeholderValue(active, path);
-        return value === "" ? "" : ws + value;
+        if (value === "") return "";
+        // A sentinel location ("the area", "unknown", ...) drops the whole
+        // prepositional phrase ("your move in {{vars.lead_city}}" reads
+        // "your move"), but a bare sentinel with no preposition ("Details:
+        // none") still renders literally.
+        if (prep !== "" && isSentinel(value)) {
+          // A sentinel CITY with a real address on the run renders the
+          // city from that address ("in Mesa") instead of dropping the
+          // phrase; with no usable address the phrase still drops.
+          const city = cityForSentinelCityVar(vars ?? {}, path);
+          if (city) return ws + prep + city;
+          return "";
+        }
+        return ws + prep + value;
       });
   return clock ? applyCoupleOfHours(rendered, clock.phrase) : rendered;
 }
@@ -836,7 +892,7 @@ export type LeadIdentity = { name: string | null; email: string | null };
  * placeholder became the AI's durable belief about that person.
  *
  * The email half of the same filing path was already immune: enrichCustomerProfile
- * gates it on LEAD_EMAIL_RE, which is why `lead_email: "none"` was discarded on
+ * gates it on isPlausibleEmail, which is why `lead_email: "none"` was discarded on
  * that same run while the name landed. This is the missing symmetric guard, and
  * it belongs HERE rather than in one flow's wording: prompts are per-flow and
  * owner-editable, so a fix in a field description protects one tenant while a
@@ -1148,7 +1204,7 @@ export function parseClassifyChoice(
   return match ? match.value : CLASSIFY_UNCLEAR;
 }
 
-export type RoutedAgent = { name: string; phone: string };
+export type RoutedAgent = { name: string; phone: string; timezone?: string };
 
 /** True for a syntactically valid E.164 number (+ then 7-15 digits, no leading 0). */
 export function isE164(value: string): boolean {
@@ -1177,7 +1233,7 @@ export function parseRoutedAgent(raw: string): RoutedAgent | null {
 }
 
 /** A persisted `ai_flow_team_members` roster row, as the worker selects from it. */
-export type RosterMember = { name: string; phone: string };
+export type RosterMember = { name: string; phone: string; timezone?: string };
 
 /**
  * Deterministic `route_to_team` selection from a persisted roster. `members`
@@ -1204,7 +1260,10 @@ export function pickRosterAgent(
     if (!phone) continue;
     if (tried.includes(phone)) continue;
     if (leadPhone && phone === leadPhone) continue;
-    return { index: i, agent: { name: m.name, phone } };
+    // The member's own zone rides along for the offer window: the worker
+    // resolves the claim deadline on the offered teammate's clock.
+    const zone = typeof m.timezone === "string" ? m.timezone.trim() : "";
+    return { index: i, agent: { name: m.name, phone, ...(zone ? { timezone: zone } : {}) } };
   }
   return null;
 }
@@ -1212,9 +1271,10 @@ export function pickRosterAgent(
 // --- Employee availability (route_to_team working-info rules) -----------------
 //
 // Pure evaluation of `ai_flow_team_members.weekly_schedule` /
-// `.preferred_windows` and `employee_time_off` against a business-local
-// clock. The worker fetches the rows; everything date/time lives here so it
-// is unit-testable and identical across Deno/Node.
+// `.preferred_windows` and `employee_time_off` against each member's own
+// local clock (team member zone, then business). The worker fetches the
+// rows; everything date/time lives here so it is unit-testable and identical
+// across Deno/Node.
 
 export const WEEKDAY_KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
 export type Weekday = (typeof WEEKDAY_KEYS)[number];
@@ -1464,6 +1524,13 @@ export type AvailabilityInput = {
   weekly_schedule?: unknown;
   preferred_windows?: unknown;
   /**
+   * This member's own local clock, resolved in their zone (team member,
+   * then business) by `attachMemberClocks`. When absent the caller-passed
+   * clock applies, so rows from a caller that never selected a member
+   * timezone keep the old business-local behavior.
+   */
+  clock?: LocalClock;
+  /**
    * Per-mode opt-outs. Absent/null reads as available, so a caller that did
    * not select these columns (and a pre-migration row) behaves as before.
    */
@@ -1506,15 +1573,82 @@ export function filterRosterByAvailability<T extends AvailabilityInput>(
   const available = roster.filter((m) => {
     if (!allowsMode(m, mode)) return false;
     if (offIds.has(m.id)) return false;
+    // A member's own clock when the caller attached one: their schedule is
+    // written in their zone, not the business's. The shared clock is the
+    // fallback for rows without one.
+    const memberClock = m.clock ?? clock;
     const schedule = parseWeeklyWindows(m.weekly_schedule);
-    if (schedule && !isWithinWeeklyWindows(schedule, clock)) return false;
+    if (schedule && !isWithinWeeklyWindows(schedule, memberClock)) return false;
     return true;
   });
   const preferredNow = (m: T): boolean => {
     const preferred = parseWeeklyWindows(m.preferred_windows);
-    return preferred !== null && isWithinWeeklyWindows(preferred, clock);
+    return preferred !== null && isWithinWeeklyWindows(preferred, m.clock ?? clock);
   };
   return [...available.filter(preferredNow), ...available.filter((m) => !preferredNow(m))];
+}
+
+/** A roster row carrying the member's stored zone, for `attachMemberClocks`. */
+export type MemberTimezoneRow = AvailabilityInput & { timezone?: string | null };
+
+/**
+ * Attach each member's own local clock: their weekly schedule and preferred
+ * windows are evaluated in their zone (team member, then business), never
+ * in another member's zone. An unusable member zone falls back to the
+ * business zone; an unusable business zone falls back to UTC, the same
+ * forgiving posture as `localClock`.
+ */
+export function attachMemberClocks<T extends MemberTimezoneRow>(
+  roster: readonly T[],
+  now: Date,
+  businessTimezone?: string | null
+): (T & { clock: LocalClock })[] {
+  return roster.map((m) => {
+    const resolved = resolveTimezone({
+      audience: "staff",
+      teamMemberTimezone: m.timezone ?? null,
+      businessTimezone: businessTimezone ?? null
+    });
+    return { ...m, clock: localClock(now, resolved.zone) };
+  });
+}
+
+/** One `employee_time_off` row, as the worker selects it. */
+export type TimeOffRow = {
+  member_id?: unknown;
+  starts_on?: unknown;
+  ends_on?: unknown;
+};
+
+function timeOffText(value: unknown): string {
+  return [value].join("").trim();
+}
+
+/**
+ * Member ids whose time off covers their own local today. A member whose
+ * zone sits a day ahead of or behind the business is off only when the
+ * absence covers the date where they are, not the date where the business
+ * is. Rows for ids not on the roster are ignored: they cannot ring either
+ * way, and `offIds` is only ever consulted for roster members.
+ */
+export function memberOffIds(
+  timeOff: readonly TimeOffRow[],
+  roster: readonly { id: string; clock?: LocalClock }[],
+  fallbackClock: LocalClock
+): Set<string> {
+  const off = new Set<string>();
+  const clocks = new Map(roster.map((m) => [m.id, m.clock ?? fallbackClock]));
+  for (const row of timeOff) {
+    if (!row) continue;
+    const memberId = timeOffText(row.member_id);
+    if (!memberId) continue;
+    const clock = clocks.get(memberId);
+    if (!clock) continue;
+    const starts = timeOffText(row.starts_on);
+    const ends = timeOffText(row.ends_on);
+    if (starts <= clock.isoDate && ends >= clock.isoDate) off.add(memberId);
+  }
+  return off;
 }
 
 /** Every balanced JSON object in `raw`. A slice that does not parse is skipped. */

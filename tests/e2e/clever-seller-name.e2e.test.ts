@@ -37,7 +37,7 @@ const CLEVER_INTRO =
   "In this group text, I'd like to introduce you to Amy Laidlaw,\r\n\r\n" +
   "They will provide you with the instant cash offer you requested, as well " +
   "as explain our 7 Day Sold program, to help sell your home quickly.\r\n\r\n" +
-  "You can reach Amy at: ☎️: +15555550137 📧: redacted01@example.com Amy, when " +
+  "You can reach Amy at: ☎️: +16025550123 📧: redacted01@example.com Amy, when " +
   "is the earliest you'll be able to give Pamela a call?";
 
 /**
@@ -51,7 +51,7 @@ const CLEVER_INTRO =
 const CLEVER_INTRO_V2 =
   "Hi Donna, meet your top-rated local Clever agent!\r\n\r\n" +
   "👤 Amy Laidlaw – Homesmart\r\n" +
-  "📞 +15555550137\r\n" +
+  "📞 +16025550123\r\n" +
   "📧 redacted01@example.com\r\n" +
   "⭐ Top agent rated 4.8 / 5 stars\r\n\r\n" +
   "Amy, when is the soonest you can give Donna a quick call?";
@@ -132,6 +132,9 @@ describe("Clever second intro template: Donna 2026-07-31", () => {
   it(
     "the self-name retry hint yields the seller on the new template",
     async () => {
+      // The hint must name the opening greeting. On this template the last
+      // line addresses Amy, and the old "only if the text clearly shows"
+      // hedge came back "" (the worker then keeps the first answer, "Amy").
       const [hinted] = withSelfNameRetryHint(
         [ORIGINAL_FIELD],
         ["seller_first_name"],

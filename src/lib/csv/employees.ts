@@ -18,6 +18,7 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { normalizeContactNumber } from "@/lib/telnyx/format";
 import type { TeamMemberRow } from "@/lib/db/employees";
 import { formatScheduleText, parseScheduleText } from "@/lib/employees/schedule-text";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 import { PG_UNIQUE_VIOLATION } from "@/lib/customer-memory/db";
 import { parseCsv, serializeCsv } from "./csv";
 import { MAX_IMPORT_ROWS, type CsvImportSummary } from "./contacts";
@@ -118,8 +119,6 @@ export function employeesCsvTemplate(): string {
   ]);
 }
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
 function parseBooleanCell(raw: string): boolean | null {
   const v = raw.trim().toLowerCase();
   if (["true", "yes", "y", "1", "t"].includes(v)) return true;
@@ -152,7 +151,13 @@ export async function importEmployeesCsv(
     created: 0,
     updated: 0,
     skipped: 0,
-    errors: []
+    errors: [],
+    // Employees import never merges by email, so these stay zero.
+    merged: 0,
+    mismatched: 0,
+    mismatches: [],
+    emailChanged: 0,
+    emailChanges: []
   };
   const parsed = parseCsv(csvText);
   if (!parsed.ok) {
@@ -200,7 +205,7 @@ export async function importEmployeesCsv(
     const phone = normalized.value;
 
     const email = (row.email ?? "").trim();
-    if (email && !EMAIL_RE.test(email)) {
+    if (email && !isPlausibleEmail(email)) {
       summary.errors.push({ row: fileRow, message: `email: "${email}" is not a valid address.` });
       summary.skipped += 1;
       continue;

@@ -107,6 +107,24 @@ describe("insert / patch / delete", () => {
       deleteSocialPost(BIZ, POST, makeDb(chain({ data: null, error: { message: "d" } })))
     ).rejects.toThrow(/d/);
   });
+
+  it("inserts and patches the picked Page connection (PR 6)", async () => {
+    const picked = "44444444-4444-4444-8444-444444444444";
+    const c = chain();
+    c.single.mockResolvedValue({ data: { id: POST, ...row, meta_connection_id: picked }, error: null });
+    expect(
+      await insertSocialPost({ ...row, meta_connection_id: picked }, makeDb(c))
+    ).toMatchObject({ id: POST, meta_connection_id: picked });
+    expect(c.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ meta_connection_id: picked })
+    );
+
+    const p = chain({ error: null });
+    await patchSocialPost(BIZ, POST, { meta_connection_id: picked }, makeDb(p));
+    expect(p.update).toHaveBeenCalledWith(
+      expect.objectContaining({ meta_connection_id: picked })
+    );
+  });
 });
 
 describe("transitionSocialPost", () => {

@@ -283,7 +283,7 @@ describe("the binding", () => {
         externalUserId: "4242",
         employeeId: null,
         isOwner: true,
-        verifiedPhoneE164: "+15555550129",
+        verifiedPhoneE164: "+15145550118",
         linkedVia: "shared_contact"
       },
       client
@@ -291,7 +291,7 @@ describe("the binding", () => {
     expect(seen.inserted).toMatchObject({
       external_user_id: "4242",
       is_owner: true,
-      verified_phone_e164: "+15555550129",
+      verified_phone_e164: "+15145550118",
       // Recorded because the two methods are not equally strong: a shared
       // contact is the PROVIDER asserting a number it verified.
       linked_via: "shared_contact"

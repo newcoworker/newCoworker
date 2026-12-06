@@ -13,7 +13,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/cron-auth", () => ({ assertCronAuth: vi.fn() }));
-vi.mock("@/lib/db/meta-connections", () => ({ getMetaConnection: vi.fn() }));
+vi.mock("@/lib/db/meta-connections", () => ({
+  getMetaConnection: vi.fn(),
+  getMetaConnectionByPageId: vi.fn(),
+  getMetaConnectionByInstagramId: vi.fn()
+}));
 vi.mock("@/lib/meta/token-health", () => ({
   reportMetaCallFailure: vi.fn(async () => false),
   clearMetaTokenInvalid: vi.fn(async () => undefined)
@@ -33,7 +37,11 @@ vi.mock("@/lib/meta/client", async () => {
 
 import { POST } from "@/app/api/internal/comment-reply/route";
 import { assertCronAuth } from "@/lib/cron-auth";
-import { getMetaConnection } from "@/lib/db/meta-connections";
+import {
+  getMetaConnection,
+  getMetaConnectionByInstagramId,
+  getMetaConnectionByPageId
+} from "@/lib/db/meta-connections";
 import {
   MetaApiError,
   replyToFacebookComment,
@@ -69,12 +77,14 @@ function metaError(metaCode?: number, status = 400): MetaApiError {
   return new MetaApiError("request_failed", "Meta said no", status, metaCode);
 }
 
-const body = { businessId: BIZ, commentId: "c-9", text: "Thanks!", mode: "public" };
+const body = { businessId: BIZ, commentId: "17841400000000000_12345678901234567", text: "Thanks!", mode: "public" };
 
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(assertCronAuth).mockReturnValue(true);
   vi.mocked(getMetaConnection).mockResolvedValue(connection());
+  vi.mocked(getMetaConnectionByPageId).mockResolvedValue(null);
+  vi.mocked(getMetaConnectionByInstagramId).mockResolvedValue(null);
   publicReply.mockResolvedValue({ commentId: "reply-1" });
   fbReply.mockResolvedValue({ commentId: "fb-reply-1" });
   privateReply.mockResolvedValue({ messageId: "m-1" });
@@ -99,7 +109,7 @@ describe("POST /api/internal/comment-reply", () => {
     const res = await POST(req(body));
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ data: { ok: true, mode: "public", id: "reply-1" } });
-    expect(publicReply).toHaveBeenCalledWith("c-9", "page-tok", "Thanks!");
+    expect(publicReply).toHaveBeenCalledWith("17841400000000000_12345678901234567", "page-tok", "Thanks!");
     expect(privateReply).not.toHaveBeenCalled();
   });
 
@@ -108,8 +118,97 @@ describe("POST /api/internal/comment-reply", () => {
     // /{comment_id}/replies and Facebook's on /{comment_id}/comments.
     const res = await POST(req({ ...body, platform: "facebook" }));
     expect(await res.json()).toMatchObject({ data: { ok: true, id: "fb-reply-1" } });
-    expect(fbReply).toHaveBeenCalledWith("c-9", "page-tok", "Thanks!");
+    expect(fbReply).toHaveBeenCalledWith("17841400000000000_12345678901234567", "page-tok", "Thanks!");
     expect(publicReply).not.toHaveBeenCalled();
+  });
+
+  it("routes a Facebook reply to the connection that owns the Page, not the first connection", async () => {
+    // Two Pages, two tokens: the first connection's token would post the
+    // reply from the wrong Page. The worker sends the trigger's page id,
+    // and this route must use the connection that owns it.
+    vi.mocked(getMetaConnectionByPageId).mockResolvedValue(
+      connection({ id: "conn-2", page_id: "page-9", pageToken: "page-9-tok" })
+    );
+    const res = await POST(req({ ...body, platform: "facebook", pageId: "page-9" }));
+    expect(await res.json()).toMatchObject({ data: { ok: true, id: "fb-reply-1" } });
+    expect(vi.mocked(getMetaConnectionByPageId)).toHaveBeenCalledWith("page-9");
+    expect(fbReply).toHaveBeenCalledWith(
+      "17841400000000000_12345678901234567",
+      "page-9-tok",
+      "Thanks!"
+    );
+    expect(vi.mocked(getMetaConnection)).not.toHaveBeenCalled();
+  });
+
+  it("routes a private reply through the matching Page's node", async () => {
+    vi.mocked(getMetaConnectionByPageId).mockResolvedValue(
+      connection({ id: "conn-2", page_id: "page-9", pageToken: "page-9-tok" })
+    );
+    const res = await POST(
+      req({ ...body, mode: "private", platform: "facebook", pageId: "page-9" })
+    );
+    expect(await res.json()).toMatchObject({ data: { ok: true, mode: "private", id: "m-1" } });
+    expect(privateReply).toHaveBeenCalledWith(
+      "page-9",
+      "page-9-tok",
+      "17841400000000000_12345678901234567",
+      "Thanks!"
+    );
+  });
+
+  it("routes an Instagram reply by the linked IG account, not the first connection", async () => {
+    vi.mocked(getMetaConnectionByInstagramId).mockResolvedValue(
+      connection({ id: "conn-2", page_id: "page-9", pageToken: "ig-page-tok" })
+    );
+    const res = await POST(req({ ...body, instagramAccountId: "ig-9" }));
+    expect(await res.json()).toMatchObject({ data: { ok: true, id: "reply-1" } });
+    expect(vi.mocked(getMetaConnectionByInstagramId)).toHaveBeenCalledWith("ig-9");
+    expect(publicReply).toHaveBeenCalledWith(
+      "17841400000000000_12345678901234567",
+      "ig-page-tok",
+      "Thanks!"
+    );
+    expect(vi.mocked(getMetaConnection)).not.toHaveBeenCalled();
+  });
+
+  it("fails loudly when no connection owns the Page, and never replies from another Page", async () => {
+    const payload = (await (
+      await POST(req({ ...body, platform: "facebook", pageId: "page-gone" }))
+    ).json()) as { data: { ok: boolean; reason: string } };
+    expect(payload.data).toEqual({ ok: false, reason: "not_connected" });
+    expect(fbReply).not.toHaveBeenCalled();
+    expect(vi.mocked(getMetaConnection)).not.toHaveBeenCalled();
+
+    const igPayload = (await (
+      await POST(req({ ...body, instagramAccountId: "ig-gone" }))
+    ).json()) as { data: { ok: boolean; reason: string } };
+    expect(igPayload.data).toEqual({ ok: false, reason: "not_connected" });
+    expect(publicReply).not.toHaveBeenCalled();
+  });
+
+  it("reports a paused matching connection as inactive, never replies from another Page", async () => {
+    vi.mocked(getMetaConnectionByPageId).mockResolvedValue(
+      connection({ id: "conn-2", page_id: "page-9", pageToken: "page-9-tok", is_active: false })
+    );
+    const payload = (await (
+      await POST(req({ ...body, platform: "facebook", pageId: "page-9" }))
+    ).json()) as { data: { ok: boolean; reason: string } };
+    expect(payload.data).toEqual({ ok: false, reason: "connection_inactive" });
+    expect(fbReply).not.toHaveBeenCalled();
+  });
+
+  it("keeps the first-connection fallback when an older worker sends no Page", async () => {
+    // The worker deploys separately from Next.js, so a request predating
+    // the page fields must still work the way it always did.
+    await POST(req(body));
+    expect(vi.mocked(getMetaConnection)).toHaveBeenCalledWith(BIZ);
+    expect(vi.mocked(getMetaConnectionByPageId)).not.toHaveBeenCalled();
+    expect(vi.mocked(getMetaConnectionByInstagramId)).not.toHaveBeenCalled();
+    expect(publicReply).toHaveBeenCalledWith(
+      "17841400000000000_12345678901234567",
+      "page-tok",
+      "Thanks!"
+    );
   });
 
   it("defaults to Instagram when an older worker sends no platform", async () => {
@@ -123,13 +222,13 @@ describe("POST /api/internal/comment-reply", () => {
   it("uses the SAME private-reply call on both surfaces", async () => {
     // Private replies are the Messenger Send API on the Page node either way.
     await POST(req({ ...body, mode: "private", platform: "facebook" }));
-    expect(privateReply).toHaveBeenCalledWith("page-7", "page-tok", "c-9", "Thanks!");
+    expect(privateReply).toHaveBeenCalledWith("page-7", "page-tok", "17841400000000000_12345678901234567", "Thanks!");
   });
 
   it("routes a private reply through the PAGE node", async () => {
     const res = await POST(req({ ...body, mode: "private" }));
     expect(await res.json()).toMatchObject({ data: { ok: true, mode: "private", id: "m-1" } });
-    expect(privateReply).toHaveBeenCalledWith("page-7", "page-tok", "c-9", "Thanks!");
+    expect(privateReply).toHaveBeenCalledWith("page-7", "page-tok", "17841400000000000_12345678901234567", "Thanks!");
     expect(publicReply).not.toHaveBeenCalled();
   });
 

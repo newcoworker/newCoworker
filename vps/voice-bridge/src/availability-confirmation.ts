@@ -527,6 +527,150 @@ export function customerTurnAlreadyHasLink(text: string): boolean {
 const BOOKING_FOLLOW_UP_RE = /\blink\b|\bbook\b/i;
 
 /**
+ * True when the reply asserts a call or meeting time as already existing
+ * ("see you tomorrow at 11:30", "your call is at 11:30", "your appointment
+ * is scheduled for tomorrow at 11:30"). These are not availability
+ * affirmations ("that time works"), so replyNeedsAvailabilityCheck never
+ * fires on them: the SMS path checks them against live bookings through
+ * this separate predicate instead, and the voice path leaves them alone
+ * (Connor, KYP Ads Nov 26; fix brief 1). A question, a denial ("your call
+ * is not at 11:30"), an invitation to pick a time, or a proposal ("let's
+ * talk tomorrow at 11:30") is not an assertion. A clock is required:
+ * "see you then" names no time.
+ */
+const ASSERTED_BOOKING_RES = [
+  /\bsee you\b[^.?!]{0,30}\bat\b/i,
+  /\btalk to you\b[^.?!]{0,20}\bat\b/i,
+  /\byour (?:call|appointment|meeting|session|visit)\b[^.?!]{0,40}\b(?:is|was)\b[^.?!]{0,30}\b(?:at|scheduled for)\b/i
+];
+
+/**
+ * "Can't wait" / "cannot wait" is excitement about the booked time, not
+ * a denial of it (fix brief 2): "I can't wait to see you tomorrow at
+ * 11:30 AM!" must still run through the booking check, or an unbacked
+ * time passes. The strip runs only for the denial test inside the
+ * asserted-booking predicate; DENIAL_RE itself is untouched, so the
+ * voice path (replyNeedsAvailabilityCheck) stays exactly as on main.
+ * The curly and modifier apostrophes match the spelling fold used
+ * elsewhere in this module.
+ */
+const CANT_WAIT_RE = /\bcan(?:not|['\u2019\u02BC]?t)\s+wait\b/gi;
+
+function isAssertedBookingSentence(sentence: string): boolean {
+  const trimmed = sentence.trim();
+  if (trimmed.endsWith("?")) return false;
+  if (DENIAL_RE.test(trimmed.replace(CANT_WAIT_RE, ""))) return false;
+  if (INVITATION_RE.test(trimmed)) return false;
+  if (!hasClock(trimmed)) return false;
+  return ASSERTED_BOOKING_RES.some((re) => re.test(trimmed));
+}
+
+export function replyAssertsExistingBooking(reply: string): boolean {
+  return sentences(reply).some(isAssertedBookingSentence);
+}
+
+/**
+ * Clocks that belong to a business-hours phrase, not the booking: a
+ * closing time ("we close at 5 PM", "the office closes at 5 PM"), an
+ * opening time ("we open at 9 AM", "the office opens at 9 AM"), an
+ * open-until time, an open-hours range ("open 9 AM to 5 PM"), an
+ * arrive-by time, or an around time. These are blanked out of the
+ * asserted sentence (same length, so day and zone positions do not
+ * move) instead of counting as asserted times: without this, a match
+ * on the hours clock alone could back a wrong asserted time ("We open
+ * at 9 AM, see you tomorrow at 2 PM." passing on a 9 AM booking, fix
+ * brief 4). The range alternative comes first: "open 9 AM to 5 PM"
+ * starts with "open" plus a clock, so the plain "open at" arm would
+ * otherwise blank only "open 9 AM" and leave the 5 PM clock behind.
+ * The range arm covers an optional "at" or "from" and an optional
+ * weekday or day range ("Mon", "Mon-Fri") between "open(s)" and the
+ * first clock, and accepts "to", a hyphen, or a dash between the two
+ * clocks (the dash forms are written as unicode escapes so the
+ * source carries no literal dash glyph). It only matches an open
+ * phrase: an appointment range with no "open" ("see you at 9 AM to
+ * 10 AM") still counts as the booking.
+ * The range arm keeps its separators to single optional whitespace
+ * matches: a `\s*` before the optional meridiem followed by `\s+to`
+ * lets the two runs split a long run of spaces many ways, which
+ * CodeQL flags as a polynomial regular expression on uncontrolled
+ * input (the sentence is model output). A single optional `\s?`
+ * before each meridiem and around the separator cannot split a long
+ * run, so the range match stays linear, and compact clocks ("9am to
+ * 5pm") are blanked just like spaced ones ("9 AM to 5 PM").
+ */
+const HOURS_CLOCK_RE =
+  /\bopens?\s+(?:(?:at|from)\s?)?(?:(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:\s?-\s?(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Mon|Tue|Wed|Thu|Fri|Sat|Sun))?\s?)?\d{1,2}(?::[0-5]\d)?(?:\s?(?:a\.m\.|p\.m\.|am|pm))?\s?(?:to|-|\u2013|\u2014)\s?\d{1,2}(?::[0-5]\d)?(?:\s?(?:a\.m\.|p\.m\.|am|pm))?\b|\b(?:open\s+until|opens?\s+at|closes?\s+at|arrive\s+by|around)\s+\d{1,2}(?::[0-5]\d)?\s*(?:a\.m\.|p\.m\.|am|pm)?\b/gi;
+
+/** One asserted sentence's clocks after the hours phrases are blanked out, in sentence order. */
+export interface AssertedBookingGroups {
+  ambiguous: boolean;
+  groups: number[][];
+  zone: string | null;
+}
+
+/**
+ * Instants of the asserted sentence(s), grouped by sentence: the day
+ * cue still comes from the whole reply, so "Tomorrow works. See you
+ * at 11:30 AM." still resolves the day; only the clocks are scoped to
+ * the asserted sentences. The zone is not carried: a zone named in
+ * another sentence must not override the business zone for the
+ * asserted clock, the way the whole-reply parse's proximity window
+ * already keeps it from doing. Clocks named by a hours phrase in the
+ * same sentence are blanked out before parsing, so they never count
+ * as asserted times. A group can be empty when a sentence's only
+ * clocks were hours clocks; the guard skips those, and the flat
+ * instants are empty in that case. The guard decides per sentence
+ * (fix brief 4): within one sentence, one clock matching a booking
+ * is enough once the hours clocks are gone, but every asserted
+ * sentence must pass, so an unbacked second sentence cannot ride
+ * along on the first one's match.
+ */
+export function assertedBookingInstantsBySentence(
+  reply: string,
+  businessTimezone: string | null,
+  now: Date
+): AssertedBookingGroups {
+  const asserted = sentences(reply).filter(isAssertedBookingSentence);
+  const cues: InstantCues = { day: latestDay(reply) };
+  let ambiguous = false;
+  const groups: number[][] = [];
+  let zone: string | null = null;
+  for (const sentence of asserted) {
+    const cleaned = sentence.replace(HOURS_CLOCK_RE, (match) => " ".repeat(match.length));
+    const parsed = parseRequestedInstants(cleaned, businessTimezone, now, cues);
+    if (parsed.ambiguous) ambiguous = true;
+    groups.push(parsed.instants);
+    zone = zone ?? parsed.zone;
+  }
+  return { ambiguous, groups, zone };
+}
+
+/**
+ * Instants of the asserted sentence(s) only: a second clock in another
+ * sentence ("We close at 5 PM.") must not block a real booking (fix
+ * brief 2). The day cue still comes from the whole reply, so "Tomorrow
+ * works. See you at 11:30 AM." still resolves the day; only the clocks
+ * are scoped to the asserted sentences. The zone is not carried: a zone
+ * named in another sentence must not override the business zone for the
+ * asserted clock, the way the whole-reply parse's proximity window
+ * already keeps it from doing. Clocks named by a hours phrase in the
+ * same sentence (fix brief 3, extended in fix brief 4) are blanked out
+ * before parsing, so they never count as asserted times.
+ */
+export function assertedBookingInstants(
+  reply: string,
+  businessTimezone: string | null,
+  now: Date
+): ParsedRequest {
+  const { ambiguous, groups, zone } = assertedBookingInstantsBySentence(
+    reply,
+    businessTimezone,
+    now
+  );
+  return { ambiguous, instants: [...new Set(groups.flat())], zone };
+}
+
+/**
  * True when this reply agrees that a specific time is fine.
  *
  * Scoped to the CURRENT customer turn: a clock from an earlier line counts
@@ -538,6 +682,13 @@ const BOOKING_FOLLOW_UP_RE = /\blink\b|\bbook\b/i;
  * reply) still triggers: the exemption is about history clocks, not about
  * letting a real confirmation through unchecked. A booking link is not
  * evidence, and it is not an affirmation on its own either.
+ *
+ * An asserted booking time ("see you tomorrow at 11:30") does NOT
+ * trigger this function: it is not an availability affirmation, and
+ * the voice path (confirmationViolates) must stay exactly as on main,
+ * since the voice path has no live booking lookup to pass it (fix
+ * brief 1). The SMS path checks asserted times against live bookings
+ * through the separate replyAssertsExistingBooking predicate instead.
  */
 export function replyNeedsAvailabilityCheck(reply: string, customerText: string): boolean {
   const current = currentCustomerTurn(customerText);
@@ -605,13 +756,17 @@ function cuesFromEarlier(lines: string[], index: number): InstantCues {
  * time ambiguous. The carried zone is applied to the clock itself, so a long
  * follow-up does not fall back to the business timezone.
  */
-const OFFER_LINE_RE = /^(?:owner|staff)\s*:\s*(.*)$/i;
+const OFFER_LINE_PREFIX_RE = /^(?:owner|staff)\s*:/i;
 const UNAVAILABLE_RE =
   /\b(?:not available|not an open|not open|not bookable|won'?t work|will not work|does(?:n't| not) work|is(?:n't| not) (?:open|free|available))\b/i;
 
-function offerBody(line: string): string | null {
-  const match = line.trim().match(OFFER_LINE_RE);
-  return match ? match[1].trim() : null;
+export function offerBody(line: string): string | null {
+  const trimmed = line.trim();
+  const match = OFFER_LINE_PREFIX_RE.exec(trimmed);
+  if (!match) return null;
+  const rest = trimmed.slice(match[0].length).replace(/^\s+/, "");
+  if (/[\n\r\u2028\u2029]/.test(rest)) return null;
+  return rest.trim();
 }
 
 /**
@@ -754,7 +909,19 @@ export function applyAvailabilityEvidence(args: {
   businessTimezone: string | null;
   now: Date;
 }): { reply: string; rewritten: boolean; reason: string } {
-  if (!replyNeedsAvailabilityCheck(args.reply, args.customerText)) {
+  // An asserted booking time is not an availability affirmation, so
+  // replyNeedsAvailabilityCheck stays silent on it, but the SMS path
+  // still checks it: this function is the sms-inbound-worker fallback
+  // (unverified evidence) and the guard's slot path, both SMS-only.
+  // The voice path never calls this function (it uses
+  // confirmationViolates), so voice behavior is untouched. An asserted
+  // reply never reaches the slot check below through the guard: the
+  // guard's asserted branch returns first, and this fallback only ever
+  // sees unverified evidence, so it rewrites.
+  if (
+    !replyNeedsAvailabilityCheck(args.reply, args.customerText) &&
+    !replyAssertsExistingBooking(args.reply)
+  ) {
     return { reply: args.reply, rewritten: false, reason: "not_a_confirmation" };
   }
   const parsed = confirmedInstants(args.reply, args.customerText, args.businessTimezone, args.now);

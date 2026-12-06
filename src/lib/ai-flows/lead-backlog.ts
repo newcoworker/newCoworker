@@ -33,6 +33,15 @@ import { processWebhookFlowEvent, webhookEventKey } from "@/lib/ai-flows/webhook
 import { webhookTriggerScope } from "@/lib/ai-flows/trigger-eval";
 import { enqueueAiFlowRun } from "@/lib/ai-flows/db";
 import { recordSystemLog } from "@/lib/db/system-logs";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
+import type { PhoneMismatchDetail } from "@/lib/contacts/identity";
+import { recordImportedPhoneMismatch, upsertContactIdentity } from "@/lib/contacts/identity";
+import {
+  emailIlikePattern,
+  isDialableContactKey,
+  isEmailContactKey
+} from "../../../supabase/functions/_shared/contact_key";
+import { normalizeE164 } from "../../../supabase/functions/_shared/normalize_e164";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -169,7 +178,6 @@ function tokensOf(identifier: string): Set<string> {
 }
 
 const PHONE_VALUE_RE = /^\+?\d{7,15}$/;
-const EMAIL_VALUE_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /** How many sample rows the value-shape fallback scans. */
 const FIT_SAMPLE_ROWS = 20;
@@ -197,7 +205,7 @@ export function missingSheetFields(
       Object.values(row).some((v) => PHONE_VALUE_RE.test(v.replace(/[\s()-]/g, "")))
     );
   const anyEmailValue = (): boolean =>
-    sample.some((row) => Object.values(row).some((v) => EMAIL_VALUE_RE.test(v.trim())));
+    sample.some((row) => Object.values(row).some((v) => isPlausibleEmail(v.trim())));
 
   return expectedFields.filter((field) => {
     const fieldTokens = [...tokensOf(field)].filter((t) => !GENERIC_FIELD_TOKENS.has(t));
@@ -221,11 +229,127 @@ export type LeadBacklogRowOutcome = {
    * no_match, no enabled webhook flow's conditions matched the row.
    * skipped, the row had no non-empty cells to send.
    * error, this row's enqueue failed (see `errors`); other rows still apply.
+   * held, the row's email matched a customer with a different real phone:
+   *        it was not enqueued, so no flow run and no text went to either
+   *        number (see `heldMismatches`); the owner reviews it.
    */
-  status: "enqueued" | "duplicate" | "no_match" | "skipped" | "error";
+  status: "enqueued" | "duplicate" | "no_match" | "skipped" | "error" | "held";
   /** When the row's runs become claimable (absent = immediately). */
   earliestClaimAt?: string;
 };
+
+/**
+ * Known phone/email column names for the mismatch hold. Only these are
+ * read: a blocking decision must never rest on a guessed column (a value
+ * scan would false-positive on a name or notes cell).
+ */
+const HOLD_PHONE_COLUMNS = [
+  "phone",
+  "lead_phone",
+  "customer_phone",
+  "contact_phone",
+  "mobile",
+  "cell",
+  "tel",
+  "telephone",
+  "phone_number"
+] as const;
+const HOLD_EMAIL_COLUMNS = [
+  "email",
+  "lead_email",
+  "customer_email",
+  "contact_email",
+  "email_address"
+] as const;
+
+/**
+ * Phone-mismatch hold: a row whose email matches exactly one customer with
+ * a DIFFERENT real phone is held, not enqueued. The flow would create a
+ * duplicate contact at runtime (record_customer_interaction has no email
+ * merge), and the imported number must never be texted. Fail-open: any
+ * lookup failure enqueues the row exactly as it did before the hold
+ * existed, so a broken lookup can never block a backlog.
+ */
+async function findPhoneMismatch(
+  db: SupabaseClient,
+  businessId: string,
+  row: Record<string, string>,
+  fileRow: number
+): Promise<PhoneMismatchDetail | null> {
+  try {
+    const phoneCell = HOLD_PHONE_COLUMNS.map((c) => row[c] ?? "").find((v) => v.trim() !== "");
+    const emailCell = HOLD_EMAIL_COLUMNS.map((c) => row[c] ?? "").find((v) => v.trim() !== "");
+    if (!phoneCell || !emailCell) return null;
+    const phone = normalizeE164(phoneCell);
+    const email = emailCell.trim();
+    if (!phone || !email) return null;
+    const { data, error } = await db
+      .from("contacts")
+      .select("id, customer_e164, type")
+      .eq("business_id", businessId)
+      .ilike("email", emailIlikePattern(email))
+      .limit(2);
+    if (error) return null;
+    const rows = (data ?? []) as Array<{ id: string; customer_e164?: string; type?: string }>;
+    if (rows.length !== 1 || rows[0].type !== "customer") return null;
+    const established = rows[0].customer_e164;
+    if (!established || !isDialableContactKey(established) || established === phone) return null;
+    return {
+      row: fileRow,
+      contactId: rows[0].id,
+      email,
+      establishedPhone: established,
+      importedPhone: phone
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Placeholder promote: a row whose email matches exactly one email-keyed
+ * customer (no real phone yet) and which carries a dialable phone
+ * promotes that placeholder onto the phone BEFORE the row enqueues. The
+ * flow runtime has no email merge, so without this the runtime would
+ * create a duplicate contact. Only an email-keyed match promotes, so a
+ * row with no placeholder match never creates a contact here. Fail-open:
+ * any lookup/promote error logs and the row enqueues exactly as before.
+ */
+async function promoteEmailKeyedPlaceholder(
+  db: SupabaseClient,
+  businessId: string,
+  row: Record<string, string>
+): Promise<void> {
+  try {
+    const phoneCell = HOLD_PHONE_COLUMNS.map((c) => row[c] ?? "").find((v) => v.trim() !== "");
+    const emailCell = HOLD_EMAIL_COLUMNS.map((c) => row[c] ?? "").find((v) => v.trim() !== "");
+    if (!phoneCell || !emailCell) return;
+    const phone = normalizeE164(phoneCell);
+    const email = emailCell.trim();
+    if (!phone || !email) return;
+    const { data, error } = await db
+      .from("contacts")
+      .select("id, customer_e164, type")
+      .eq("business_id", businessId)
+      .ilike("email", emailIlikePattern(email))
+      .limit(2);
+    if (error) {
+      console.warn("lead-backlog placeholder promote lookup failed, enqueuing as before", error);
+      return;
+    }
+    const rows = (data ?? []) as Array<{ customer_e164?: string; type?: string }>;
+    if (rows.length !== 1 || rows[0].type !== "customer") return;
+    if (!isEmailContactKey(rows[0].customer_e164)) return;
+    await upsertContactIdentity(db, businessId, {
+      key: phone,
+      email,
+      patch: { updated_at: new Date().toISOString() },
+      insert: { email }
+    });
+  } catch (e) {
+    console.warn("lead-backlog placeholder promote failed, enqueuing as before", e);
+  }
+}
 
 export type LeadBacklogImportSummary = {
   totalRows: number;
@@ -233,6 +357,10 @@ export type LeadBacklogImportSummary = {
   duplicates: number;
   unmatched: number;
   skipped: number;
+  /** Rows held for a phone mismatch (never enqueued, no flow run, no text). */
+  held: number;
+  /** One entry per held row, for the owner to review. */
+  heldMismatches: PhoneMismatchDetail[];
   /** Rows whose enqueue threw (transient DB failure etc.); safe to re-upload. */
   errors: { row: number; message: string }[];
   /** Enabled webhook flows each row was evaluated against. */
@@ -315,6 +443,8 @@ export async function importLeadBacklog(
     duplicates: 0,
     unmatched: 0,
     skipped: 0,
+    held: 0,
+    heldMismatches: [],
     errors: [],
     flowsEvaluated: 0,
     rows: []
@@ -339,6 +469,34 @@ export async function importLeadBacklog(
       summary.rows.push({ row: fileRow, status: "skipped" });
       continue;
     }
+
+    // Phone-mismatch hold: a row whose email already belongs to a customer
+    // on a different real phone is held, not enqueued. Enqueueing it would
+    // create a duplicate contact at flow runtime and could text the wrong
+    // number. A held row never consumes a drip slot.
+    const mismatch = await findPhoneMismatch(db, businessId, rows[i], fileRow);
+    if (mismatch) {
+      // Record the imported number on the established contact for owner
+      // review. Best-effort: a record failure never un-holds the row.
+      try {
+        await recordImportedPhoneMismatch(
+          db,
+          businessId,
+          mismatch.contactId,
+          mismatch.importedPhone
+        );
+      } catch (e) {
+        console.warn("lead-backlog mismatch record failed, row stays held", e);
+      }
+      summary.held += 1;
+      summary.heldMismatches.push(mismatch);
+      summary.rows.push({ row: fileRow, status: "held" });
+      continue;
+    }
+
+    // Promote an email-keyed placeholder onto the row phone before the row
+    // enqueues, so the flow runtime does not create a duplicate contact.
+    await promoteEmailKeyedPlaceholder(db, businessId, rows[i]);
 
     const earliestClaimAt =
       slot > 0 && intervalS > 0
@@ -423,6 +581,7 @@ export async function importLeadBacklog(
         duplicates: summary.duplicates,
         unmatched: summary.unmatched,
         skipped: summary.skipped,
+        held: summary.held,
         errored: summary.errors.length,
         flows_evaluated: summary.flowsEvaluated
       }

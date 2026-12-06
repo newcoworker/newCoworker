@@ -27,7 +27,7 @@ import { getSetmoreSettings, type SetmoreSettingsRow } from "@/lib/setmore/db";
 import { setmoreSettingsActive } from "@/lib/setmore/link";
 import { getPublicSetmoreConnection, type PublicSetmoreConnection } from "@/lib/db/setmore-connections";
 import { getPublicCaldavConnection } from "@/lib/db/caldav-connections";
-import { getPublicMetaConnection } from "@/lib/db/meta-connections";
+import { getPublicMetaConnection, listPublicMetaConnections } from "@/lib/db/meta-connections";
 import { getPublicWhatsAppConnection } from "@/lib/db/whatsapp-connections";
 import { getPublicZoomConnection } from "@/lib/db/zoom-connections";
 import { getPublicSquareConnection } from "@/lib/db/square-connections";
@@ -66,6 +66,10 @@ export type IntegrationsContext = {
   setmoreConnection: PublicSetmoreConnection | null;
   caldavConnection: Awaited<ReturnType<typeof getPublicCaldavConnection>>;
   metaConnection: Awaited<ReturnType<typeof getPublicMetaConnection>>;
+  /** Every Meta connection row, oldest first, for the multi-Page card. */
+  metaConnections: Awaited<ReturnType<typeof listPublicMetaConnections>>;
+  /** The business's plan tier, which gates add-another and downgrade copy. */
+  metaTier: string | null;
   whatsappConnection: Awaited<ReturnType<typeof getPublicWhatsAppConnection>>;
   zoomConnection: Awaited<ReturnType<typeof getPublicZoomConnection>>;
   squareConnection: Awaited<ReturnType<typeof getPublicSquareConnection>>;
@@ -153,6 +157,8 @@ export async function loadIntegrationsContext(
     setmoreConnection: businessId ? await getPublicSetmoreConnection(businessId) : null,
     caldavConnection: businessId ? await getPublicCaldavConnection(businessId) : null,
     metaConnection: businessId ? await getPublicMetaConnection(businessId) : null,
+    metaConnections: businessId ? await listPublicMetaConnections(businessId) : [],
+    metaTier: businessRow?.tier ?? null,
     whatsappConnection: businessId ? await getPublicWhatsAppConnection(businessId) : null,
     zoomConnection: businessId ? await getPublicZoomConnection(businessId) : null,
     squareConnection: businessId ? await getPublicSquareConnection(businessId) : null,
@@ -202,6 +208,38 @@ function calendlyTileStatus(
   };
 }
 
+/** Meta tile status over EVERY connection (PR 6), mirroring calendlyTileStatus. */
+function metaTileStatus(
+  connections: IntegrationsContext["metaConnections"]
+): IntegrationStatus {
+  const disconnected: IntegrationStatus = { state: "disconnected", label: "Not connected" };
+  if (connections.length === 0) return disconnected;
+  if (connections.some((c) => c.needs_reconnect || c.needs_reauth)) {
+    return { state: "attention", label: "Needs reconnect" };
+  }
+  // Healthy means the Page is live AND not paused by the owner. A row
+  // with status "active" but is_active false is a soft pause, not a
+  // healthy Page; a row with no is_active field (an old fixture) stays
+  // on, matching the missing-column convention elsewhere. One healthy
+  // Page keeps the tile Connected even while another Page is still
+  // mid-OAuth; the pending Pages are named in the label instead of
+  // demoting the tile.
+  const healthy = connections.filter(
+    (c) => c.status === "active" && c.is_active !== false
+  );
+  if (healthy.length === 0) {
+    return { state: "attention", label: "Almost there" };
+  }
+  const label =
+    healthy.length === 1 ? "Connected" : `${healthy.length} Pages connected`;
+  const pending = connections.filter((c) => c.status === "pending").length;
+  if (pending === 0) return { state: "connected", label };
+  return {
+    state: "connected",
+    label: `${label} · ${pending} Page${pending === 1 ? "" : "s"} pending`
+  };
+}
+
 function tileNeedsReconnect(row: { needs_reauth?: boolean } | null | undefined): boolean {
   return row?.needs_reauth === true;
 }
@@ -222,13 +260,7 @@ export function computeIntegrationStatuses(
   const connected: IntegrationStatus = { state: "connected", label: "Connected" };
   const disconnected: IntegrationStatus = { state: "disconnected", label: "Not connected" };
 
-  const metaStatus: IntegrationStatus = !ctx.metaConnection
-    ? disconnected
-    : ctx.metaConnection.needs_reconnect || ctx.metaConnection.needs_reauth
-      ? { state: "attention", label: "Needs reconnect" }
-      : ctx.metaConnection.status === "active"
-        ? connected
-        : { state: "attention", label: "Almost there" };
+  const metaStatus: IntegrationStatus = metaTileStatus(ctx.metaConnections);
 
   const zoomStatus: IntegrationStatus = !ctx.zoomConnection
     ? disconnected

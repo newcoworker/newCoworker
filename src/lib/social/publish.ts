@@ -34,7 +34,11 @@ import {
   MARKETING_AUTOMATION_UPGRADE_MESSAGE,
   marketingAutomationAllowedForTier
 } from "@/lib/plans/marketing-automation";
-import { getMetaConnection, type MetaConnectionRow } from "@/lib/db/meta-connections";
+import {
+  getMetaConnection,
+  getMetaConnectionById,
+  type MetaConnectionRow
+} from "@/lib/db/meta-connections";
 import {
   createInstagramMediaContainer,
   getInstagramContainerStatus,
@@ -194,6 +198,8 @@ export type SocialSweepDeps = {
     instagram_page_publish_enabled?: boolean;
   }>;
   loadConnection?: typeof getMetaConnection;
+  /** One connection row by id (the Post to pick). Injectable for tests. */
+  loadConnectionById?: typeof getMetaConnectionById;
   now?: () => Date;
   /** Injectable readiness-poll delay (tests run instantly). */
   sleep?: (ms: number) => Promise<void>;
@@ -207,6 +213,7 @@ type GraphDeps = Required<
     | "containerStatus"
     | "mediaPermalink"
     | "loadConnection"
+    | "loadConnectionById"
     | "sleep"
     | "publishFacebookPhoto"
   >
@@ -240,6 +247,34 @@ async function stampOutcome(
 }
 
 /**
+ * The connection a post publishes through. A row that names its Page (the
+ * Post to picker) uses that connection; a row without a pick, or whose
+ * picked row is gone, uses the business's first live connection. A picked
+ * connection that is paused or missing its credential is never silently
+ * swapped for another Page: the call sites check status/is_active/token
+ * and fail the row with reconnect guidance. A database error reading the
+ * pick throws in plain words, so the sweep leaves the row scheduled (the
+ * permission check) or fails it with guidance (the publish itself),
+ * instead of posting to a Page the owner did not choose.
+ */
+async function resolvePostConnection(
+  post: SocialPostRow,
+  deps: Pick<GraphDeps, "loadConnection" | "loadConnectionById">,
+  db: SupabaseClient
+): Promise<MetaConnectionRow | null> {
+  if (!post.meta_connection_id) return deps.loadConnection(post.business_id, db);
+  let picked: MetaConnectionRow | null;
+  try {
+    picked = await deps.loadConnectionById(post.meta_connection_id, db);
+  } catch {
+    throw new Error(
+      "Could not read the picked Page connection, reconnect on the Integrations page, then re-schedule."
+    );
+  }
+  return picked ?? deps.loadConnection(post.business_id, db);
+}
+
+/**
  * Publish one promoted Facebook Page photo. A single POST, not the
  * Instagram two-step. The feed id is patched onto the row before the
  * status flip, so a crash after Meta accepted the photo still resolves to
@@ -257,8 +292,15 @@ async function publishFacebookOne(
   let failure = "";
   let fbPostId = "";
   let unsettled = false;
+  // The row this publish ran on, for the dead-token report: the catch below
+  // cannot see the connection declared inside the try.
+  let connectionId: string | undefined;
   try {
-    const connection: MetaConnectionRow | null = await deps.loadConnection(post.business_id, db);
+    const connection: MetaConnectionRow | null = await resolvePostConnection(
+      post,
+      deps,
+      db
+    );
     if (!connection || connection.status !== "active" || !connection.is_active) {
       failure =
         "Facebook connection is missing or paused, reconnect on the Integrations page, then re-schedule.";
@@ -269,6 +311,7 @@ async function publishFacebookOne(
       failure =
         "The Facebook connection is missing its page credential, reconnect on the Integrations page, then re-schedule.";
     } else {
+      connectionId = connection.id;
       const imageUrl = await mediaUrlForMeta(db, post);
       if (!imageUrl) {
         throw new Error(
@@ -312,7 +355,10 @@ async function publishFacebookOne(
     }
   } catch (err) {
     failure = err instanceof Error ? err.message : String(err);
-    await reportMetaCallFailure(post.business_id, err, { surface: "facebook_publish" });
+    await reportMetaCallFailure(post.business_id, err, {
+      surface: "facebook_publish",
+      connectionId
+    });
   }
   if (unsettled) return { kind: "unsettled" };
   if (failure) {
@@ -349,9 +395,13 @@ async function publishOne(
   let igMediaId = "";
   let igPermalink: string | null = null;
   let unsettled = false;
+  // The row this publish ran on, for the dead-token report: the catch below
+  // cannot see the connection declared inside the try.
+  let connectionId: string | undefined;
   try {
-    const connection: MetaConnectionRow | null = await deps.loadConnection(
-      post.business_id,
+    const connection: MetaConnectionRow | null = await resolvePostConnection(
+      post,
+      deps,
       db
     );
     if (!connection || connection.status !== "active" || !connection.is_active) {
@@ -364,6 +414,7 @@ async function publishOne(
       failure =
         "The Facebook connection is missing its page credential, reconnect on the Integrations page, then re-schedule.";
     } else {
+      connectionId = connection.id;
       const imageUrl = await mediaUrlForMeta(db, post);
       if (!imageUrl) {
         // Falls through to the shared failure stamping below.
@@ -431,7 +482,10 @@ async function publishOne(
     // Without this a 190 here only ever became error_detail text on the post
     // row: the owner read a raw Graph message and nothing flagged the
     // connection or told them their credential had died.
-    await reportMetaCallFailure(post.business_id, err, { surface: "instagram_publish" });
+    await reportMetaCallFailure(post.business_id, err, {
+      surface: "instagram_publish",
+      connectionId
+    });
   }
   if (unsettled) return { kind: "unsettled" };
 
@@ -501,7 +555,7 @@ async function resolveInFlightPost(
   }
   if (post.ig_creation_id) {
     try {
-      const connection = await deps.loadConnection(post.business_id, db);
+      const connection = await resolvePostConnection(post, deps, db);
       if (connection?.pageToken) {
         const status = await deps.containerStatus(post.ig_creation_id, connection.pageToken);
         if (status === "PUBLISHED") {
@@ -604,6 +658,7 @@ export async function processSocialPostSweep(
   const mediaPermalink = deps.mediaPermalink ?? getInstagramMediaPermalink;
   const mediaState = deps.mediaState ?? getInstagramMediaState;
   const loadConnection = deps.loadConnection ?? getMetaConnection;
+  const loadConnectionById = deps.loadConnectionById ?? getMetaConnectionById;
   const publishFacebookPhoto = deps.publishFacebookPhoto ?? publishFacebookPagePhoto;
   const pageTokenGrants = deps.pageTokenGrants ?? pageTokenGrantsPermission;
   const loadBlogSettings = deps.loadBlogSettings ?? getBlogSettings;
@@ -618,6 +673,7 @@ export async function processSocialPostSweep(
     mediaPermalink,
     mediaState,
     loadConnection,
+    loadConnectionById,
     sleep,
     publishFacebookPhoto
   } satisfies GraphDeps & { mediaState: typeof getInstagramMediaState };
@@ -782,7 +838,7 @@ export async function processSocialPostSweep(
                 missing: INSTAGRAM_PERMISSION_MISSING_DETAIL,
                 unknown: INSTAGRAM_PERMISSION_UNKNOWN_DETAIL
               };
-        const connection = await loadConnection(post.business_id, db);
+        const connection = await resolvePostConnection(post, graph, db);
         const token =
           connection && connection.status === "active" && connection.is_active
             ? connection.pageToken
@@ -897,15 +953,22 @@ async function recheckPublishedPosts(
   }
 
   // One connection read per tenant per pass, not per post: a batch is
-  // usually one tenant's backlog.
+  // usually one tenant's backlog. A row that names its Page reads that
+  // Page's connection instead: the media was published with its token,
+  // and asking with another Page's token cannot see it.
   const connections = new Map<string, MetaConnectionRow | null>();
 
   for (const post of posts) {
     try {
-      if (!connections.has(post.business_id)) {
-        connections.set(post.business_id, await graph.loadConnection(post.business_id, db));
+      let connection: MetaConnectionRow | null;
+      if (post.meta_connection_id) {
+        connection = await resolvePostConnection(post, graph, db);
+      } else {
+        if (!connections.has(post.business_id)) {
+          connections.set(post.business_id, await graph.loadConnection(post.business_id, db));
+        }
+        connection = connections.get(post.business_id) ?? null;
       }
-      const connection = connections.get(post.business_id) ?? null;
       // No usable connection is not evidence of deletion, it is evidence we
       // cannot ask. Disconnecting Meta must not wipe a tenant's post history.
       const askable = Boolean(connection?.pageToken) && connection?.is_active === true;

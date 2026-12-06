@@ -273,6 +273,9 @@ describe("HomeLight contact browse fallback and resume", () => {
     });
     expect(first.url).toBe("https://hmlt.co/example");
     expect(first.actions.map((action) => action.target)).toEqual([NAV.target, ROW.target, DETAILS.target]);
+    // Joseph King, run 6a736349: the referralId URL lands on the Referrals
+    // list with no detail panel open, so attempts 1 and later keep the row
+    // click before Contact Details instead of dropping it.
     const later = contactBrowseRequest({
       url: "https://hmlt.co/example",
       actions: [NAV, ROW, DETAILS],
@@ -280,7 +283,8 @@ describe("HomeLight contact browse fallback and resume", () => {
       referralId: "15525971"
     });
     expect(later.url).toBe(referralDetailUrl("15525971"));
-    expect(later.actions.map((action) => action.target)).toEqual([DETAILS.target]);
+    expect(later.actions.map((action) => action.target)).toEqual([ROW.target, DETAILS.target]);
+    expect(later.actions[1]?.alternateTargets).toEqual(["Copy Contact Info", "Contact card"]);
   });
 
   it("resumes a failed contact step in place and refuses a different step", () => {
@@ -501,7 +505,15 @@ describe("HomeLight contact browse fallback and resume", () => {
       attempt: 2,
       referralId: "15525971"
     });
-    expect(onlyDetails.actions.map((action) => action.kind)).toEqual(["click_text"]);
-    expect(onlyDetails.actions[0]?.target).toBe("Contact Details");
+    expect(onlyDetails.actions.map((action) => action.kind)).toEqual([
+      "click_selector",
+      "click_text"
+    ]);
+    expect(onlyDetails.actions[0]?.target).toBe(ROW.target);
+    expect(onlyDetails.actions[1]?.target).toBe("Contact Details");
+    expect(onlyDetails.actions[1]?.alternateTargets).toEqual([
+      "Copy Contact Info",
+      "Contact card"
+    ]);
   });
 });

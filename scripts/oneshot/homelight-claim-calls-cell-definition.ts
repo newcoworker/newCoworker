@@ -7,15 +7,15 @@
  * `61550503-622a-46a3-97b4-9165ae03e949`. Inbound `hmlt.co` at 20:48Z.
  * `open` read `claim_mode=call`, `already_claimed=no`. The claim page said
  * it would call the number currently selected on Amy's HomeLight profile
- * (a cell, not the AI DID `+1 555 555 0137`). `claim_click` completed.
+ * (a cell, not the AI DID `+1 602 555 0123`). `claim_click` completed.
  * HomeLight then showed "already claimed by another agent" (the same modal
  * Amy saw later in the iOS app). `card` re-extracted `already_claimed=yes`
  * from that overlay and overwrote open's `no`. Email later said Claimed
  * By Amy Laidlaw: our click registered. `wait_hl_call` looks up HomeLight's
- * FROM (`+1 415 985 1909`), not the DID. The first patch compared the selected
+ * FROM (`+1 415 555 0107`), not the DID. The first patch compared the selected
  * callback to 415, which is HomeLight's caller ID, not Amy's number, so
  * call-mode almost always took `cell_ring_alert`. Office on the HomeLight
- * profile should be 555 555 0137. Press-1 is the other path (warm
+ * profile should be 602 555 0123. Press-1 is the other path (warm
  * transfer IVR, `is_warm_transfer`). This SMS referral is `digital_call`.
  *
  * HomeLight's claim-page Edit control is a mobile/office picker, not a
@@ -24,9 +24,9 @@
  *
  * WHAT THIS CHANGES (no net trunk add):
  *   - `open` gains `claim_callback_is_ai` (yes/no). yes if the selected
- *     callback is the AI DID (555 555 0137, from telnyx_sms_from_e164),
+ *     callback is the AI DID (602 555 0123, from telnyx_sms_from_e164),
  *     or if the model cannot tell (keeps the wait path for in-flight runs
- *     that never extracted the field). Do not compare to 415 985 1909:
+ *     that never extracted the field). Do not compare to 415 555 0107:
  *     that is HomeLight's FROM, which `wait_hl_call.fromE164` uses.
  *   - Nest the call arm behind `callback_gate`. Arm on
  *     `claim_callback_is_ai equals no`: `cell_ring_alert` (pick up the
@@ -94,7 +94,7 @@ export const CELL_ALERT_ID = "cell_ring_alert";
 export const CALLBACK_VAR = "claim_callback_is_ai";
 export const ALREADY_CLAIMED_VAR = "already_claimed";
 /** The AI coworker's DID as shown on HomeLight's claim page. Not 415: that is HomeLight's FROM. */
-export const AI_DID_DISPLAY = "555 555 0137";
+export const AI_DID_DISPLAY = "602 555 0123";
 export const UNCLAIMED_CELL_SKIP_ID = "unclaimed_cell_skip";
 export const UNCLAIMED_TEXT_ARM_ID = "unclaimed_not_call";
 export const UNCLAIMED_AI_CALLBACK_ARM_ID = "unclaimed_ai_callback";
@@ -105,7 +105,7 @@ export const CALLBACK_NOT_CELL_WHEN = { var: CALLBACK_VAR, notEquals: "no" } as 
 
 export const CALLBACK_CELL_WHEN = { var: CALLBACK_VAR, equals: "no" } as const;
 
-/** NANP DID to the spaced form HomeLight's claim page shows, e.g. +15555550137 -> 555 555 0137. */
+/** NANP DID to the spaced form HomeLight's claim page shows, e.g. +16025550123 -> 602 555 0123. */
 export function formatAiDidDisplay(e164: string): string {
   const digits = e164.replace(/\D/g, "");
   const national = digits.length === 11 && digits.startsWith("1") ? digits.slice(1) : digits;

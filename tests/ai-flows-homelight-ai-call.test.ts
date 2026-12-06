@@ -20,9 +20,9 @@ import {
   rewordOffer
 } from "../scripts/oneshot/homelight-ai-call-referral-patch";
 
-const HOMELIGHT = "+14159851909";
+const HOMELIGHT = "+14155550107";
 const DAVE = "+16025245719";
-const AMY = "+15555550135";
+const AMY = "+16025550122";
 
 describe("aiCallVoiceDefinition", () => {
   const built = () =>

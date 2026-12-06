@@ -40,8 +40,8 @@ export const AMY_NAME = "Amy Laidlaw";
 export const GABRIELLE_NAME = "Gabrielle Mota";
 
 /** The callback number Amy wants spoken and texted. Her own line. */
-export const CALLBACK_E164 = "+15555550135";
-export const CALLBACK_SPOKEN = "555 555 0135";
+export const CALLBACK_E164 = "+16025550122";
+export const CALLBACK_SPOKEN = "602 555 0122";
 
 /**
  * The retry ladder's shape, in ONE place. The offer copy below is generated
@@ -120,7 +120,7 @@ export const NEW_CLEVER_OFFERS_CLAUSE = "Clever offered you a cash offer program
 /**
  * Belt on the pitch: even if a stale extraction still hands the model a
  * placeholder pair, it is told not to speak dollar amounts for cash offers.
- * Real offers arrive later by text (Clever Homeward Offers, 555-555-0113).
+ * Real offers arrive later by text (Clever Homeward Offers, 470-555-0110).
  */
 export const NEVER_QUOTE_CASH_OFFERS =
   "Never quote a cash-offer dollar amount on this call: those figures are not in your briefing, and a later text from Clever is where the real offers arrive.";

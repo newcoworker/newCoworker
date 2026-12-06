@@ -74,6 +74,7 @@ import {
   guardOwnerAlertField,
   guardOwnerFacingAlertText
 } from "../../../supabase/functions/_shared/owner_alert_text";
+import { trimTrailingChars } from "../../../supabase/functions/_shared/text_trim";
 import { logger } from "@/lib/logger";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { resolveOwnerUiLocaleForEmail } from "@/lib/i18n/owner-locale";
@@ -371,7 +372,7 @@ export async function resolveNotificationTargets(
     storedAlertEmail = prefs.alert_email;
     // Normalize to E.164 at READ time, not just at save time: rows written
     // before the preferences route validated (observed live: Amy's
-    // "5555550135", saved June 2026, failed its first urgent SMS with Telnyx
+    // "6025550122", saved June 2026, failed its first urgent SMS with Telnyx
     // 40310 "Invalid 'to' address" a month later) must still deliver.
     // NANP coercion only, a bare 10-digit number becomes +1XXXXXXXXXX; an
     // ambiguous value we can't safely coerce is treated as no phone (the
@@ -1112,7 +1113,7 @@ export async function dispatchUrgentNotification(
       const alertLine =
         phiFree?.smsBody ??
         smsBody ??
-        `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`;
+        `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`;
       const claimable =
         claimableAlert
           ? `${alertLine}\nReply 1 to claim, or claim them in the dashboard.`
@@ -1289,7 +1290,7 @@ export async function dispatchUrgentNotification(
     const text =
       phiFree?.smsBody ??
       smsBody ??
-      `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`;
+      `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`;
     try {
       // Owner alerts follow the owner's saved UI language, keyed to the
       // OWNER login email (a custom alert_email may be someone else's).
@@ -1375,7 +1376,7 @@ export async function dispatchUrgentNotification(
     const text =
       phiFree?.smsBody ??
       smsBody ??
-      `New Coworker Alert: ${summary.replace(/\.+$/, "")}. Details: ${dashboardUrl}`;
+      `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`;
     try {
       const delivered = await deliverSlackAlert({
         businessId: input.businessId,
@@ -1687,7 +1688,7 @@ export async function dispatchUrgentNotification(
       const delivered = await deliverPush({
         scope: { businessId: input.businessId },
         title: "New Coworker",
-        body: phiFree?.summary ?? summary.replace(/\.+$/, ""),
+        body: phiFree?.summary ?? trimTrailingChars(summary, "."),
         /**
          * Where the tap lands. An explicit ctaPath wins, but only 5 of the 12
          * callers pass one, and the rest were dropping the owner on the

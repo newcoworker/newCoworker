@@ -94,6 +94,14 @@ import { sortRows } from "@/lib/dashboard/sort";
 import { usePersistentSort } from "@/components/dashboard/usePersistentSort";
 import { useUnsavedChangesWarning } from "@/components/dashboard/useBusinessConfigSave";
 
+/** One connected Meta Page, for the flow editor Page picker. */
+type MetaPageOption = {
+  pageId: string;
+  pageName: string | null;
+  label: string | null;
+  instagramAccountId?: string | null;
+};
+
 // Sort fields for the flows list. Default is "last run" desc, matching the
 // server's activity ordering so the list opens unchanged.
 const AIFLOW_SORT_OPTIONS: SortOption[] = [
@@ -823,13 +831,102 @@ function varsProducedBefore(steps: FlowStep[], index: number): string[] {
  * Save-time condition cleanup: a from_matches with a picked ref must not also
  * carry stale text (exactly-one rule), and an empty text value is dropped so
  * the semantic "needs a sender" message shows instead of a zod min(1) error.
+ * The final from_matches value is also reconciled against the Page pins:
+ * typing keeps pins while the value is still an incomplete Meta source (a
+ * prefix like "facebook" or an extension like "facebook_lead_ads_v2"), but
+ * a saved flow must never carry a field_equals pin its source cannot match,
+ * so the pins drop here regardless of isIncompleteMetaSourceValue. An exact
+ * Meta source keeps its matching pin and drops only a mismatched one.
+ * field_equals is picker-only (the condition dropdown never offers it), so
+ * the only pins this can drop are Page pins on Meta webhook flows.
  */
 function sanitizeConditions(conditions: TriggerCondition[]): TriggerCondition[] {
-  return conditions.map((c) =>
+  const cleaned = conditions.map((c) =>
     c.type === "from_matches"
       ? { ...c, value: c.ref ? undefined : c.value?.trim() || undefined }
       : c
   );
+  return dropStalePagePins(cleaned, metaPagePickerSource(cleaned));
+}
+
+/**
+ * Meta webhook sources a flow can be pinned to one connected Page. The Page
+ * picker (below) only appears when the trigger's from_matches names one of
+ * these; a bridge webhook or a DM source has no Page pin to write.
+ */
+const META_PAGE_PICKER_SOURCES = [
+  "facebook_lead_ads",
+  "facebook_comment",
+  "instagram_comment"
+] as const;
+type MetaPagePickerSource = (typeof META_PAGE_PICKER_SOURCES)[number];
+
+function metaPagePickerSource(conditions: TriggerCondition[]): MetaPagePickerSource | null {
+  for (const c of conditions) {
+    if (c.type !== "from_matches" || typeof c.value !== "string") continue;
+    const source = c.value.trim();
+    if ((META_PAGE_PICKER_SOURCES as readonly string[]).includes(source)) {
+      return source as MetaPagePickerSource;
+    }
+  }
+  return null;
+}
+
+/** The id field a Page pin tests: the IG account for Instagram comments. */
+function metaPagePickerField(
+  source: MetaPagePickerSource
+): "page_id" | "instagram_account_id" {
+  return source === "instagram_comment" ? "instagram_account_id" : "page_id";
+}
+
+/**
+ * A source value still being typed: it is a strict prefix of a Meta source
+ * ("facebook_lead_ad" on the way to facebook_lead_ads) or has a Meta
+ * source as a strict prefix ("facebook_lead_adsx" before a backspace).
+ * An exact Meta source is resolved, not incomplete. While the value is
+ * incomplete, the Page pins stay: reconciling on each keystroke would drop
+ * pins the user is about to retype into a valid source, and retyping does
+ * not restore them. Once the value resolves (an exact Meta source, or a
+ * value that can never become one), reconcile as usual.
+ */
+function isIncompleteMetaSourceValue(value: string): boolean {
+  const text = value.trim();
+  return META_PAGE_PICKER_SOURCES.some(
+    (source) =>
+      source !== text && (source.startsWith(text) || text.startsWith(source))
+  );
+}
+
+/**
+ * Drop Page pins that no longer match the webhook source after an edit.
+ * `source` is the Meta source the trigger is pinned to now (null when none):
+ * a pin testing a different field than the new source's can never match
+ * (events on the new source never carry that other id), and with no Meta
+ * source at all no pin can match, so every field_equals pin goes. Switching
+ * between two Facebook sources keeps a page_id pin, since both use that
+ * field; switching to or from instagram_comment drops the old pin.
+ */
+function dropStalePagePins(
+  conditions: TriggerCondition[],
+  source: MetaPagePickerSource | null
+): TriggerCondition[] {
+  if (source === null) {
+    return conditions.filter((c) => c.type !== "field_equals");
+  }
+  const field = metaPagePickerField(source);
+  return conditions.filter((c) => !(c.type === "field_equals" && c.field !== field));
+}
+
+/** "Main Page (Acme Bakery)", or the name/id alone when there is no label. */
+function metaPageDisplayName(page: MetaPageOption): string {
+  return page.label
+    ? `${page.label} (${page.pageName ?? page.pageId})`
+    : (page.pageName ?? page.pageId);
+}
+
+/** The name a pinned Page shows as in a condition row, falling back to label, then id. */
+function metaPageShortName(page: MetaPageOption): string {
+  return page.pageName ?? page.label ?? page.pageId;
 }
 
 function editorTrigger(s: EditorState): FlowTrigger {
@@ -1110,17 +1207,21 @@ function sanitizeStepForSave(step: FlowStep): FlowStep {
       actions: step.actions,
       forEachLink: step.forEachLink,
       ...(step.forEachLinkMatchVar ? { forEachLinkMatchVar: step.forEachLinkMatchVar } : {}),
+      ...(step.forEachSetupActions && step.forEachSetupActions.length > 0
+        ? { forEachSetupActions: step.forEachSetupActions }
+        : {}),
       ...(step.skipWhenText ? { skipWhenText: step.skipWhenText } : {}),
       ...(step.continueWhenText ? { continueWhenText: step.continueWhenText } : {}),
       ...(step.auth ? { auth: step.auth } : {}),
       ...(step.when ? { when: step.when } : {})
     };
   }
-  // forEachLinkMatchVar is only valid alongside forEachLink. The editor hides
-  // (but keeps) it when the selector is cleared, so drop a stale value here,
-  // otherwise parseAiFlowDefinition rejects the otherwise-valid flow on save.
-  if (step.forEachLinkMatchVar) {
-    const { forEachLinkMatchVar: _drop, ...rest } = step;
+  // forEachLinkMatchVar and forEachSetupActions are only valid alongside
+  // forEachLink. The editor hides (but keeps) them when the selector is
+  // cleared, so drop stale values here, otherwise parseAiFlowDefinition
+  // rejects the otherwise-valid flow on save.
+  if (step.forEachLinkMatchVar || step.forEachSetupActions) {
+    const { forEachLinkMatchVar: _drop, forEachSetupActions: _dropSetup, ...rest } = step;
     return rest;
   }
   return step;
@@ -1212,6 +1313,9 @@ export function AiFlowsManager({
     { field: "last_run_at", dir: "desc" },
     AIFLOW_SORT_OPTIONS.map((o) => o.key)
   );
+  // Connected Meta Pages, for the Page picker in the trigger editor below.
+  // Best-effort: when the fetch fails the picker simply stays hidden.
+  const [metaPages, setMetaPages] = useState<MetaPageOption[]>([]);
   const [editor, setEditor] = useState<EditorState | null>(() => {
     if (!initialEditId) return null;
     const row = initialFlows.find((f) => f.id === initialEditId);
@@ -1358,6 +1462,48 @@ export function AiFlowsManager({
       }
     })();
   }, [initialAdaptDraft, businessTimezone]);
+
+  // Connected Meta Pages for the Page picker (GET /api/integrations/meta
+  // already lists them for the integrations card). Best-effort: on any
+  // failure the picker simply stays hidden.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(
+          `/api/integrations/meta?businessId=${encodeURIComponent(businessId)}`,
+          { cache: "no-store" }
+        );
+        const json = (await res.json()) as {
+          ok: boolean;
+          data?: {
+            connections?: Array<{
+              page_id?: string | null;
+              page_name?: string | null;
+              label?: string | null;
+              instagram_account_id?: string | null;
+            }>;
+          };
+        };
+        if (cancelled || !json.ok || !json.data?.connections) return;
+        setMetaPages(
+          json.data.connections
+            .filter((c) => typeof c.page_id === "string" && c.page_id.length > 0)
+            .map((c) => ({
+              pageId: c.page_id as string,
+              pageName: c.page_name ?? null,
+              label: c.label ?? null,
+              instagramAccountId: c.instagram_account_id ?? null
+            }))
+        );
+      } catch {
+        /* the picker stays hidden; the list still renders */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [businessId]);
 
   // Connected owner mailboxes for the send_email "From" dropdown (and the
   // quiet-hours email fallback). Best-effort: on any failure the dropdown
@@ -2070,6 +2216,49 @@ export function AiFlowsManager({
         (outboundAiCallsEnabled || t !== "place_ai_call") &&
         (browseActionEnabled || t !== "browse_action")
     );
+    // The Page picker: which Meta source this webhook trigger is pinned to
+    // (if any), the id field the pin tests, and the Page it names. A pin is
+    // one field_equals condition; picking All Pages removes it.
+    const pickerSource =
+      editor.channel === "webhook" ? metaPagePickerSource(editor.conditions) : null;
+    const pickerField = pickerSource ? metaPagePickerField(pickerSource) : null;
+    const pickerPages = pickerField
+      ? metaPages.filter((page) =>
+          pickerField === "page_id" ? true : page.instagramAccountId != null
+        )
+      : [];
+    const pickerPin =
+      pickerField === null
+        ? undefined
+        : editor.conditions.find(
+            (c): c is Extract<TriggerCondition, { type: "field_equals" }> =>
+              c.type === "field_equals" && c.field === pickerField
+          );
+    const pickerSelectedPageId =
+      pickerPin && pickerField
+        ? (pickerPages.find(
+            (page) =>
+              (pickerField === "page_id" ? page.pageId : page.instagramAccountId) ===
+              pickerPin.value
+          )?.pageId ?? "")
+        : "";
+    const setPagePin = (pageId: string) => {
+      if (!pickerField) return;
+      // Remove EVERY field_equals pin, not only the current field's, so a
+      // leftover from an earlier source cannot remain alongside the new one.
+      const withoutPin = editor.conditions.filter((c) => c.type !== "field_equals");
+      if (!pageId) {
+        setEditor({ ...editor, conditions: withoutPin });
+        return;
+      }
+      const page = metaPages.find((p) => p.pageId === pageId);
+      const value = pickerField === "page_id" ? page?.pageId : page?.instagramAccountId;
+      if (!value) return;
+      setEditor({
+        ...editor,
+        conditions: [...withoutPin, { type: "field_equals", field: pickerField, value }]
+      });
+    };
     const canvasAddable =
       editor.channel === "voice"
         ? editor.voiceDirection === "outbound"
@@ -2989,6 +3178,27 @@ export function AiFlowsManager({
               </p>
             </div>
           )}
+          {pickerSource && pickerPages.length > 0 && (
+            <div className="flex items-center gap-2">
+              <label className={labelClass}>Only for this Page</label>
+              <select
+                aria-label="Pin this flow to one Page"
+                className={inputClass}
+                value={pickerSelectedPageId}
+                onChange={(ev) => setPagePin(ev.target.value)}
+              >
+                <option value="">All Pages</option>
+                {pickerPages.map((page) => (
+                  <option key={page.pageId} value={page.pageId}>
+                    {metaPageDisplayName(page)}
+                  </option>
+                ))}
+              </select>
+              <span className="text-[11px] text-parchment/40">
+                Only events from this Page start the flow.
+              </span>
+            </div>
+          )}
           {(editor.channel === "sms" ||
             editor.channel === "email" ||
             editor.channel === "tenant_email" ||
@@ -3000,11 +3210,29 @@ export function AiFlowsManager({
             editor.channel === "birthday") &&
             editor.conditions.map((c, i) => (
             <div key={i} className="flex items-center gap-2">
+              {c.type === "field_equals" ? (
+                // A Page pin, written by the picker above: read-only here,
+                // shown by Page name or label, removed with the trash button
+                // like any other condition (or by picking All Pages above).
+                <span className="flex-1 text-sm text-parchment">
+                  Page equals{" "}
+                  {(() => {
+                    const page = metaPages.find(
+                      (p) =>
+                        (c.field === "page_id" ? p.pageId : p.instagramAccountId) === c.value
+                    );
+                    return page ? metaPageShortName(page) : c.value;
+                  })()}
+                </span>
+              ) : (
+                <>
               <select
                 className={inputClass}
                 value={c.type}
                 onChange={(ev) => {
-                  const type = ev.target.value as TriggerCondition["type"];
+                  // The dropdown offers only the four generic types
+                  // (field_equals is picker-only and renders no select).
+                  const type = ev.target.value as (typeof TRIGGER_CONDITION_TYPES)[number];
                   const next: TriggerCondition =
                     type === "has_url" ? { type } : { type, value: ("value" in c ? c.value : "") ?? "" };
                   setEditor({
@@ -3028,24 +3256,39 @@ export function AiFlowsManager({
                   textValue={c.value ?? ""}
                   refValue={c.ref}
                   people={pickerPeople}
-                  onChangeText={(v) =>
+                  onChangeText={(v) => {
+                    // Changing the webhook source can strand the Page pin:
+                    // a pin for the old source's field never matches events
+                    // on the new source, so drop it (or every pin, when the
+                    // new source is not a Meta Page-picker source). But only
+                    // once the typed value has resolved: while it is still
+                    // an incomplete Meta source (a backspace or a character
+                    // between facebook_lead_ads and facebook_comment), keep
+                    // every pin, or the keystroke would drop pins retyping
+                    // cannot restore.
+                    const next = editor.conditions.map((x, xi) =>
+                      xi === i ? ({ ...x, value: v, ref: undefined } as TriggerCondition) : x
+                    );
                     setEditor({
                       ...editor,
-                      conditions: editor.conditions.map((x, xi) =>
-                        xi === i ? ({ ...x, value: v, ref: undefined } as TriggerCondition) : x
-                      )
-                    })
-                  }
-                  onChangeRef={(ref) =>
+                      conditions: isIncompleteMetaSourceValue(v)
+                        ? next
+                        : dropStalePagePins(next, metaPagePickerSource(next))
+                    });
+                  }}
+                  onChangeRef={(ref) => {
+                    // Switching to a saved-person sender drops the source
+                    // label entirely, so no Page pin can match anymore.
+                    const next = editor.conditions.map((x, xi) =>
+                      // Spread so options like caseInsensitive survive the
+                      // switch to a saved-person sender.
+                      xi === i ? ({ ...x, ref, value: undefined } as TriggerCondition) : x
+                    );
                     setEditor({
                       ...editor,
-                      conditions: editor.conditions.map((x, xi) =>
-                        // Spread so options like caseInsensitive survive the
-                        // switch to a saved-person sender.
-                        xi === i ? ({ ...x, ref, value: undefined } as TriggerCondition) : x
-                      )
-                    })
-                  }
+                      conditions: dropStalePagePins(next, metaPagePickerSource(next))
+                    });
+                  }}
                 />
               ) : (
                 c.type !== "has_url" && (
@@ -3063,6 +3306,8 @@ export function AiFlowsManager({
                     placeholder="text / pattern / sender"
                   />
                 )
+              )}
+                </>
               )}
               <button
                 onClick={() =>
@@ -3501,17 +3746,19 @@ export function AiFlowsManager({
         </p>
       )}
       <div className="flex items-center justify-between gap-3">
-        {flows.length > 0 ? (
-          <SortControl
-            options={AIFLOW_SORT_OPTIONS}
-            field={sort.field}
-            dir={sort.dir}
-            onChange={setSort}
-            idPrefix="aiflow-sort"
-          />
-        ) : (
-          <span />
-        )}
+        <div className="flex flex-wrap items-center gap-3">
+          {flows.length > 0 ? (
+            <SortControl
+              options={AIFLOW_SORT_OPTIONS}
+              field={sort.field}
+              dir={sort.dir}
+              onChange={setSort}
+              idPrefix="aiflow-sort"
+            />
+          ) : (
+            <span />
+          )}
+        </div>
         <button
           onClick={() => {
             resetEditorMessages();
@@ -3521,10 +3768,18 @@ export function AiFlowsManager({
             setEditorBaseline(JSON.stringify(fresh));
           }}
           className="inline-flex items-center gap-1 rounded-md bg-signal-teal px-3 py-2 text-sm font-semibold text-deep-ink hover:bg-signal-teal/90"
->
+        >
           <Plus className="h-4 w-4" /> New AiFlow
         </button>
       </div>
+      {metaPages.length > 0 && (
+        <p className="text-xs text-parchment/50">
+          Leads and comments carry the Page they came from. Each event includes the Page
+          name and its label, so a flow can tell Pages apart, and a comment reply goes
+          out from the Page the comment was left on. Open a Meta lead or comment flow
+          to pin it to one Page.
+        </p>
+      )}
       {runNotice && (
         <p className="rounded-md border border-signal-teal/40 bg-signal-teal/5 px-3 py-2 text-sm text-signal-teal">
           {runNotice}
@@ -3600,8 +3855,7 @@ export function AiFlowsManager({
       {flows.length === 0 ? (
         <Card>
           <p className="py-6 text-center text-sm text-parchment/60">
-            No AiFlows yet. Create one to automate a workflow: start it from a text, an
-            email, a schedule, or run it on demand.
+            No AiFlows yet. Create one to automate a workflow: start it from a text, an email, a schedule, or run it on demand.
           </p>
         </Card>
       ) : (
@@ -4400,6 +4654,13 @@ function StepFields({
           label="From contains (sender filter, optional)"
           value={step.fromContains ?? ""}
           onChange={(v) => patchStep(index, { fromContains: v || undefined })}
+        />
+        <Field
+          label="Subject must name this first name anywhere (whole word, optional)"
+          value={step.subjectFirstName ?? ""}
+          onChange={(v) =>
+            patchStep(index, { subjectFirstName: v.trim() ? v.trim() : undefined })
+          }
         />
         <Field
           label="Match terms (one per line; the email must contain ALL of them)"
@@ -5916,6 +6177,98 @@ function StepFields({
               }
               help="A variable from an earlier step holding a list of names (comma/newline/semicolon separated). Only list links whose text contains one of those names are acted on. Leave blank to act on every matching link."
             />
+            <label className={labelClass}>
+              Actions to run once before the list is collected (optional; e.g. open the tab
+              holding the rows)
+            </label>
+            {(step.forEachSetupActions ?? []).map((a, ai) => (
+              <div key={ai} className="flex flex-wrap items-center gap-2">
+                <select
+                  className={`${inputClass} w-auto`}
+                  value={a.kind}
+                  onChange={(ev) =>
+                    patchStep(index, {
+                      forEachSetupActions: (step.forEachSetupActions ?? []).map((x, xi) =>
+                        xi === ai
+                          ? { ...x, kind: ev.target.value as (typeof BROWSE_ACTION_KINDS)[number] }
+                          : x
+                      )
+                    })
+                  }
+                >
+                  {BROWSE_ACTION_KINDS.map((k) => (
+                    <option key={k} value={k}>
+                      {BROWSE_ACTION_LABELS[k]}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  className={`${inputClass} flex-1`}
+                  value={a.target}
+                  placeholder={
+                    a.kind === "select_option" || a.kind.endsWith("_selector")
+                      ? "CSS selector"
+                      : a.kind === "click_role"
+                        ? "ARIA role (e.g. option, button)"
+                        : "visible text / placeholder"
+                  }
+                  onChange={(ev) =>
+                    patchStep(index, {
+                      forEachSetupActions: (step.forEachSetupActions ?? []).map((x, xi) =>
+                        xi === ai ? { ...x, target: ev.target.value } : x
+                      )
+                    })
+                  }
+                />
+                {(a.kind.startsWith("fill") || a.kind === "click_role" || a.kind === "select_option") && (
+                  <input
+                    className={`${inputClass} flex-1`}
+                    value={a.valueTemplate ?? ""}
+                    placeholder={
+                      a.kind === "click_role"
+                        ? "accessible name to click"
+                        : a.kind === "select_option"
+                          ? "option to choose"
+                          : "value to type"
+                    }
+                    onChange={(ev) =>
+                      patchStep(index, {
+                        forEachSetupActions: (step.forEachSetupActions ?? []).map((x, xi) =>
+                          xi === ai
+                            ? { ...x, valueTemplate: ev.target.value ? ev.target.value : undefined }
+                            : x
+                        )
+                      })
+                    }
+                  />
+                )}
+                <button
+                  onClick={() => {
+                    const next = (step.forEachSetupActions ?? []).filter((_, xi) => xi !== ai);
+                    patchStep(index, {
+                      forEachSetupActions: next.length > 0 ? next : undefined
+                    });
+                  }}
+                  className="text-parchment/40 hover:text-spark-orange"
+                  aria-label="Remove setup action"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              </div>
+            ))}
+            <button
+              onClick={() =>
+                patchStep(index, {
+                  forEachSetupActions: [
+                    ...(step.forEachSetupActions ?? []),
+                    { kind: "click_text", target: "" }
+                  ]
+                })
+              }
+              className="text-xs text-signal-teal hover:underline"
+            >
+              + setup action
+            </button>
             <p className="text-xs text-parchment/50">
               Looping over each matching link, so per-page field extraction, screenshot, and
               remember-link are unavailable. Clear the selector above to re-enable them.
@@ -6779,6 +7132,21 @@ function StepFields({
             Text the summary to whichever teammate rang first on this call
           </label>
         )}
+        <label className="flex items-center gap-2 text-xs text-parchment/70">
+          <input
+            type="checkbox"
+            checked={Boolean(step.copySummaryToAssignedAgent)}
+            onChange={(ev) =>
+              patchStep(
+                index,
+                ev.target.checked
+                  ? { copySummaryToAssignedAgent: true }
+                  : { copySummaryToAssignedAgent: undefined }
+              )
+            }
+          />
+          Also text the call summary to the contact&apos;s assigned agent
+        </label>
         {!step.notifyOwner && !step.notifyFirstReachTarget && (
           <ContactRefPicker
             label="Text the summary to (E.164, e.g. +16025551234)"
@@ -6915,6 +7283,22 @@ function StepFields({
                 Teammates in the rotating window take turns ringing first; anyone after it keeps their spot (the last resort stays last).
               </p>
             </div>
+            <label className="flex items-center gap-2 text-xs text-parchment/70">
+              <input
+                type="checkbox"
+                checked={Boolean(step.reachTeammate?.reachAssignedAgentFirst)}
+                onChange={(ev) =>
+                  patchStep(index, {
+                    reachTeammate: {
+                      refs: [],
+                      ...step.reachTeammate,
+                      reachAssignedAgentFirst: ev.target.checked ? true : undefined
+                    }
+                  })
+                }
+              />
+              Ring the contact&apos;s assigned agent first
+            </label>
             <Field
               label="Each phone rings for (seconds, optional)"
               value={
@@ -7421,6 +7805,21 @@ function StepFields({
           onChange={(v) => patchStep(index, { whisper: v.trim() ? v : undefined })}
           help="A short message played to the caller before they're connected, e.g. 'Connecting you now.'"
         />
+        <label className="flex items-center gap-2 text-xs text-parchment/70">
+          <input
+            type="checkbox"
+            checked={step.missedCallback !== false}
+            onChange={(ev) =>
+              patchStep(index, { missedCallback: ev.target.checked ? undefined : false })
+            }
+          />
+          Call the caller back when nobody answers
+        </label>
+        <p className="text-[11px] text-parchment/40">
+          When no one on the ladder picks up, the caller hears that you will call them right
+          back, and every number on the ladder gets a missed-transfer text. Uncheck to just
+          hang up instead.
+        </p>
       </div>
     );
   }
@@ -8180,7 +8579,55 @@ function ForceWhenTextEditor({
  * Both stay editable rather than becoming one either/or control: the schema
  * allows both, several live flows set both, and a radio would silently drop
  * whichever the owner did not pick.
+ *
+ * A marker may also be an array of phrases (up to 5). The boxes are one
+ * phrase per line, so an array is shown joined with newlines and a note
+ * says how many phrases are set. The stored value is untouched unless the
+ * owner edits the box, and an edit never flattens the array into one
+ * combined needle: typing splits on newlines (trim, drop blanks, cap at
+ * 5), so the two phrases stay two phrases. A single remaining phrase
+ * becomes a plain string. A save without an edit keeps the array exactly
+ * as it is. Commas stay inside a phrase: a stored single phrase such as
+ * "Sorry, this lead was claimed" must never be split into an array, or a
+ * bare "Sorry" would then match almost any page.
+ *
+ * While a box is focused it shows the raw typed text, held in local state:
+ * parsing on every keystroke would trim each segment and drop blanks, so a
+ * trailing space or newline would be erased on the next render and a
+ * multi-word phrase or a second phrase could not be typed key by key. The
+ * typed text is parsed into the stored value on blur (clicking Save blurs
+ * the box first, so the blur commit is what the save reads). A blur that
+ * changed nothing leaves the stored value alone, so focusing and leaving a
+ * box does not mark the flow dirty.
  */
+function parseMarkerEdit(typed: string): string | string[] | undefined {
+  const phrases = typed
+    .split("\n")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+    .slice(0, 5);
+  if (phrases.length === 0) return undefined;
+  if (phrases.length === 1) return phrases[0];
+  return phrases;
+}
+
+function sameMarker(
+  a: string | string[] | undefined,
+  b: string | string[] | undefined
+): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((v, i) => v === b[i])
+    );
+  }
+  return false;
+}
+
 function AlreadyDoneMarkers({
   stopValue,
   continueValue,
@@ -8192,10 +8639,10 @@ function AlreadyDoneMarkers({
   continueExample,
   continueMeaning
 }: {
-  stopValue: string;
-  continueValue: string;
-  onChangeStop: (v: string | undefined) => void;
-  onChangeContinue: (v: string | undefined) => void;
+  stopValue: string | string[];
+  continueValue: string | string[];
+  onChangeStop: (v: string | string[] | undefined) => void;
+  onChangeContinue: (v: string | string[] | undefined) => void;
   /** What has to happen before these are even consulted. */
   trigger: string;
   stopExample: string;
@@ -8203,7 +8650,35 @@ function AlreadyDoneMarkers({
   continueExample: string;
   continueMeaning: string;
 }) {
-  const bothSet = stopValue.trim().length > 0 && continueValue.trim().length > 0;
+  const stopText = Array.isArray(stopValue) ? stopValue.join("\n") : stopValue;
+  const continueText = Array.isArray(continueValue) ? continueValue.join("\n") : continueValue;
+  const stopPhrases = Array.isArray(stopValue) ? stopValue.length : 0;
+  const continuePhrases = Array.isArray(continueValue) ? continueValue.length : 0;
+  const bothSet = stopText.trim().length > 0 && continueText.trim().length > 0;
+  // Raw typed text while a box is focused; null when not editing, so the box
+  // shows the stored value. parseMarkerEdit runs on blur, never per
+  // keystroke, or a trailing space or newline would be erased on the next
+  // render and the phrase could not be typed.
+  const [stopDraft, setStopDraft] = useState<string | null>(null);
+  const [continueDraft, setContinueDraft] = useState<string | null>(null);
+  const commitStop = () => {
+    if (stopDraft === null) return;
+    // A blur that changed nothing leaves the stored value alone, so
+    // focusing and leaving a box does not mark the flow dirty.
+    if (stopDraft !== stopText) {
+      const parsed = parseMarkerEdit(stopDraft);
+      if (!sameMarker(parsed, stopValue)) onChangeStop(parsed);
+    }
+    setStopDraft(null);
+  };
+  const commitContinue = () => {
+    if (continueDraft === null) return;
+    if (continueDraft !== continueText) {
+      const parsed = parseMarkerEdit(continueDraft);
+      if (!sameMarker(parsed, continueValue)) onChangeContinue(parsed);
+    }
+    setContinueDraft(null);
+  };
   return (
     <div className="space-y-2 rounded-lg border border-parchment/10 bg-deep-ink/30 p-3">
       <p className="text-xs font-semibold text-parchment/80">
@@ -8212,12 +8687,21 @@ function AlreadyDoneMarkers({
       <p className="text-[11px] leading-snug text-parchment/50">{trigger} Both are optional.</p>
 
       <div>
-        <input
+        <textarea
           className={inputClass}
-          value={stopValue}
+          rows={2}
+          value={stopDraft ?? stopText}
           placeholder={stopExample}
-          onChange={(e) => onChangeStop(e.target.value.trim() ? e.target.value : undefined)}
+          onFocus={() => setStopDraft(stopText)}
+          onChange={(e) => setStopDraft(e.target.value)}
+          onBlur={commitStop}
         />
+        {stopPhrases > 1 && (
+          <p className="mt-1 text-[11px] leading-snug text-parchment/40">
+            {stopPhrases} phrases set. Editing keeps them as separate phrases; one
+            phrase per line.
+          </p>
+        )}
         <p className="mt-1 text-[11px] leading-snug text-parchment/60">
           <span className="font-semibold text-parchment/80">then stop the whole flow.</span>{" "}
           {stopMeaning} The run finishes as done, not failed.
@@ -8225,12 +8709,21 @@ function AlreadyDoneMarkers({
       </div>
 
       <div>
-        <input
+        <textarea
           className={inputClass}
-          value={continueValue}
+          rows={2}
+          value={continueDraft ?? continueText}
           placeholder={continueExample}
-          onChange={(e) => onChangeContinue(e.target.value.trim() ? e.target.value : undefined)}
+          onFocus={() => setContinueDraft(continueText)}
+          onChange={(e) => setContinueDraft(e.target.value)}
+          onBlur={commitContinue}
         />
+        {continuePhrases > 1 && (
+          <p className="mt-1 text-[11px] leading-snug text-parchment/40">
+            {continuePhrases} phrases set. Editing keeps them as separate phrases; one
+            phrase per line.
+          </p>
+        )}
         <p className="mt-1 text-[11px] leading-snug text-parchment/60">
           <span className="font-semibold text-parchment/80">
             then skip just this step and keep going.
@@ -8281,7 +8774,9 @@ function Field({
  * a business_locations row id; there is no locations picker in the dashboard
  * yet, so the id is pasted in and the save validator rejects a non-UUID.
  * At run time the location time zone sits between the contact and the
- * business when quiet hours or the call/offer window resolve.
+ * business when quiet hours or the call window resolve. The offer window
+ * on a route_to_team step resolves on the staff clock instead: the team
+ * member first, then the location, then the business.
  */
 function LocationIdField({
   value,
@@ -8295,7 +8790,7 @@ function LocationIdField({
       label="Location id (optional)"
       value={value}
       onChange={onChange}
-      help="The clinic or office this step belongs to, as a business_locations id. Its time zone sits between the contact and the business when quiet hours or the call/offer window resolve. Leave blank for no location clock."
+      help="The clinic or office this step belongs to, as a business_locations id. Its time zone sits between the contact and the business when quiet hours or the call window resolve; the offer window on a route_to_team step resolves on the staff clock instead (team member, then location, then business). Leave blank for no location clock."
     />
   );
 }

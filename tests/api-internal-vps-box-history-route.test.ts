@@ -33,7 +33,16 @@ function queryChain(result: QueryResult) {
     api[method] = vi.fn(self);
   }
   api.limit = vi.fn(async () => result);
-  api.insert = vi.fn(async () => ({ error: null }));
+  // withSweepRun inserts the run's start row and reads its id back, then
+  // UPDATES that row at the finish (and deletes it on 401/403), so the
+  // insert must be chainable and the update/delete legs must exist.
+  api.insert = vi.fn(() => ({
+    select: () => ({
+      single: async () => ({ data: { id: 7 }, error: null })
+    })
+  }));
+  api.update = vi.fn(() => ({ eq: vi.fn(async () => ({ error: null })) }));
+  api.delete = vi.fn(() => ({ eq: vi.fn(async () => ({ error: null })) }));
   return api;
 }
 
@@ -69,7 +78,11 @@ describe("api/internal/vps-box-history route", () => {
     vi.mocked(assertCronAuth).mockReturnValue(false);
     const res = await POST(makeRequest());
     expect(res.status).toBe(403);
-    expect(createSupabaseServiceClient).not.toHaveBeenCalled();
+    // The wrapper inserts the run's start row before the handler runs and
+    // deletes it best-effort when the handler answers 401/403, so a probe
+    // touches the ledger transiently but leaves no sweep row behind.
+    expect(runs.insert).toHaveBeenCalledTimes(1);
+    expect(runs.delete).toHaveBeenCalledTimes(1);
   });
 
   it("skips the sweep when the Hostinger token is missing", async () => {

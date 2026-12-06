@@ -1,0 +1,4 @@
+[submodule ".nc-private"]
+	path = .nc-private
+	url = https://github.com/newcoworker/newCoworker-private.git
+	branch = main

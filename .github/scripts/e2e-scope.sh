@@ -91,6 +91,7 @@ tests/e2e/reply-reasoning.e2e.test.ts
 tests/e2e/human-request-intent-support.e2e.test.ts
 tests/e2e/sms-burst-reply.e2e.test.ts
 tests/e2e/sms-call-promise.e2e.test.ts
+tests/e2e/sms-physical-presence.e2e.test.ts
 tests/e2e/sms-duplicate-replies.e2e.test.ts
 tests/e2e/truly-human-handoff.e2e.test.ts
 tests/e2e/truly-renewal-context.e2e.test.ts
@@ -254,6 +255,9 @@ scope_file() {
     debug/* | scripts/*) ;;                                        # operator one-shots, not in the app bundle
     tests/*) ;;                                                    # unit tests (tests/e2e/* handled above)
     .claude/* | .cursor/* | .github/*) ;;                          # repo meta (own workflow files handled above)
+    .nc-private) ;;                                               # submodule pointer into the private repo;
+                                                                    # CI never checks it out, so a pointer bump
+                                                                    # changes nothing the app reads
 
     # --- Scoped AI surfaces (import-audited, see header rule 2) -----------
     supabase/functions/_shared/ai_flows/*) add "$FLOW_TESTS" ;;

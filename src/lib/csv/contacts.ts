@@ -19,11 +19,17 @@
  *     and nothing is removed. Each newly added tag fires `tag_changed`.
  *   * New phone whose EMAIL matches exactly ONE existing customer profile →
  *     the same person (CustomerLinker-style email cross-conflict
- *     resolution). A phone-keyed profile keeps its key and records the
- *     new number in alias_e164s. An email-keyed profile is rekeyed so
- *     the phone is the primary key and the address stays in email.
- *     Ambiguous emails (2+ matches) or non-customer matches fall through
- *     to a plain create.
+ *     resolution). An email-keyed profile is rekeyed so the phone is the
+ *     primary key and the address stays in email. A phone-keyed profile
+ *     with a DIFFERENT real phone is a phone mismatch: the established
+ *     phone is kept, the imported number is recorded on the profile for
+ *     owner review (never as an alias, so no flow ever texts it), and
+ *     the row is flagged in the summary. A short-code profile has no real
+ *     phone, so a new number still folds in as its alias. Ambiguous
+ *     emails (2+ matches) or non-customer matches fall through to a
+ *     plain create.
+ *   * Same phone, different email → the current behavior (the row's email
+ *     wins on the existing contact), reported in the summary.
  *   * No contact yet → create.
  *   * Bad rows are reported with their 1-based file row number and skipped;
  *     good rows still apply.
@@ -43,11 +49,16 @@ import {
   type SmsReplyMode
 } from "@/lib/customer-memory/types";
 import { fireContactEvent } from "@/lib/ai-flows/contact-event-hooks";
-import { upsertContactIdentity } from "@/lib/contacts/identity";
+import {
+  upsertContactIdentity,
+  type EmailChangeDetail,
+  type PhoneMismatchDetail
+} from "@/lib/contacts/identity";
 import {
   contactKeyEmail,
   emailContactKey
 } from "../../../supabase/functions/_shared/contact_key";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 import { parseCsv, serializeCsv } from "./csv";
 import { CONTACTS_EXPORT_HEADERS } from "./contacts-export-shape";
 
@@ -63,6 +74,16 @@ export type CsvImportSummary = {
   updated: number;
   skipped: number;
   errors: CsvImportError[];
+  /** Rows merged into an existing contact by email (not mismatches). */
+  merged: number;
+  /** Rows whose email matched a contact with a different real phone. */
+  mismatched: number;
+  /** One entry per mismatched row, for the owner to review. */
+  mismatches: PhoneMismatchDetail[];
+  /** Rows that changed the email on an existing contact (same phone). */
+  emailChanged: number;
+  /** One entry per email-changed row. */
+  emailChanges: EmailChangeDetail[];
 };
 
 // Column contract shared with the client-side selected-rows export; the
@@ -140,7 +161,7 @@ export function contactsCsvTemplate(): string {
   return serializeCsv([
     ["phone", "name", "type", "email", "sms_reply_mode", "pinned_notes", "tags"],
     [
-      "+16025551234",
+      "+16025550121",
       "Jane Doe",
       "customer",
       "jane@example.com",
@@ -151,8 +172,6 @@ export function contactsCsvTemplate(): string {
     ["", "Sam Okoye", "customer", "sam@example.com", "auto", "Email only, no number yet", ""]
   ]);
 }
-
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /**
  * Import a contacts CSV. Applies row-by-row (good rows land even when others
@@ -168,7 +187,12 @@ export async function importContactsCsv(
     created: 0,
     updated: 0,
     skipped: 0,
-    errors: []
+    errors: [],
+    merged: 0,
+    mismatched: 0,
+    mismatches: [],
+    emailChanged: 0,
+    emailChanges: []
   };
   const parsed = parseCsv(csvText);
   if (!parsed.ok) {
@@ -207,7 +231,7 @@ export async function importContactsCsv(
 
     // Address validation runs FIRST because the address can be the row's
     // identity, not just one of its fields.
-    if (email && !EMAIL_RE.test(email)) {
+    if (email && !isPlausibleEmail(email)) {
       summary.errors.push({ row: fileRow, message: `email: "${email}" is not a valid address.` });
       summary.skipped += 1;
       continue;
@@ -270,7 +294,8 @@ export async function importContactsCsv(
       // The alias-aware update / email-fold / create decision lives in the
       // shared identity core (upsertContactIdentity), which the Follow Up
       // Boss importer reuses; this caller only owns the row shapes and the
-      // created-contact event.
+      // created-contact event. `email` is always read back so a same-phone
+      // row that changes the contact's address can be reported.
       const result = await upsertContactIdentity(db, businessId, {
         key: phone,
         email: rowEmail || null,
@@ -285,8 +310,43 @@ export async function importContactsCsv(
           ...(importedTags.length > 0 ? { tags: importedTags } : {})
         },
         declaredType: type,
-        ...(importedTags.length > 0 ? { readColumns: ["tags"] as const } : {})
+        readColumns: importedTags.length > 0 ? ["tags", "email"] : ["email"]
       });
+
+      // Events and flow enrollments address the ESTABLISHED number on a
+      // phone mismatch, never the imported one: the imported number is
+      // review-only, and no text may ever go to it.
+      const eventKey = result.mismatch?.establishedPhone ?? phone;
+      // A mismatch is an update that also flags the row.
+      if (result.via === "phone_mismatch" && result.mismatch) {
+        summary.mismatched += 1;
+        summary.mismatches.push({
+          row: fileRow,
+          contactId: result.mismatch.contactId,
+          email: rowEmail,
+          establishedPhone: result.mismatch.establishedPhone,
+          importedPhone: result.mismatch.importedPhone
+        });
+      } else if (
+        result.via === "fold_patch" ||
+        result.via === "phone_promoted" ||
+        result.via === "fold_merge"
+      ) {
+        summary.merged += 1;
+      }
+      // Same phone, different email: the row's email wins on the existing
+      // contact (current behavior), reported here.
+      const beforeEmail =
+        typeof result.before?.email === "string" ? (result.before.email as string) : "";
+      if (
+        result.kind === "updated" &&
+        rowEmail &&
+        beforeEmail &&
+        beforeEmail.toLowerCase() !== rowEmail.toLowerCase()
+      ) {
+        summary.emailChanged += 1;
+        summary.emailChanges.push({ row: fileRow, from: beforeEmail, to: rowEmail });
+      }
 
       const beforeTags = Array.isArray(result.before?.tags)
         ? (result.before.tags as string[])
@@ -317,12 +377,12 @@ export async function importContactsCsv(
         await fireContactEvent(businessId, {
           kind: "contact_created",
           contact: {
-            e164: phone,
+            e164: eventKey,
             ...(name ? { name } : {}),
             ...(rowEmail ? { email: rowEmail } : {}),
             ...(createdTags.length > 0 ? { tags: createdTags } : {})
           },
-          dedupeKey: `ce:created:${phone}:${Date.now()}`
+          dedupeKey: `ce:created:${eventKey}:${Date.now()}`
         });
       } else {
         summary.updated += 1;
@@ -331,10 +391,10 @@ export async function importContactsCsv(
         for (const tag of addedTags) {
           await fireContactEvent(businessId, {
             kind: "tag_changed",
-            contact: { e164: phone, tags: mergedTags },
+            contact: { e164: eventKey, tags: mergedTags },
             tag,
             change: "added",
-            dedupeKey: `ce:tag:${phone}:${tag.toLowerCase()}:added:${Date.now()}`
+            dedupeKey: `ce:tag:${eventKey}:${tag.toLowerCase()}:added:${Date.now()}`
           });
         }
       }

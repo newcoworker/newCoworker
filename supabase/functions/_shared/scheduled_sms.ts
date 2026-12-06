@@ -8,7 +8,9 @@
  * Per-row gate chain (each failure marks THAT row and moves on, one bad row
  * must never wedge the batch):
  *   1. tier still allows (standard/enterprise, a downgrade between
- *      scheduling and dispatch voids the perk)
+ *      scheduling and dispatch voids the perk; a held MCP text is a
+ *      deferral of a send the owner already asked for, not the perk, so
+ *      created_by='mcp' still dispatches on Starter)
  *   2. CTIA opt-out (sms_is_opted_out) → canceled, not failed
  *   3. Telnyx messaging configured for the tenant
  *   4. monthly SMS cap (try_reserve_sms_outbound_slot, owner-scheduled
@@ -32,6 +34,10 @@ import { retrySmsReserveAfterAutoReload } from "./sms_cap_recovery.ts";
 import { smsTextUnits } from "./sms_text_units.ts";
 import { smsDestinationCountry, smsDestinationMultiplier } from "./sms_destination_rates.ts";
 import { isContactDoNotContact } from "./do_not_contact.ts";
+import {
+  isContactPhoneUnreachable,
+  PHONE_UNREACHABLE_SKIP_REASON
+} from "./phone_unreachable.ts";
 
 type Row = { data: unknown; error: { message: string } | null };
 
@@ -57,9 +63,11 @@ export type ScheduledSmsRow = {
   body: string;
   /**
    * Who queued it: 'owner' (dashboard "Send later"), 'sms_coworker'
-   * (the schedule_text tool), or 'warm_call_followup' (a missed warm call
-   * deferred for quiet hours). Decides whether the body is encoding-normalized
-   * on the way out, see `dispatchBody`.
+   * (the schedule_text tool), 'warm_call_followup' (a missed warm call
+   * deferred for quiet hours), or 'mcp' (a held MCP text deferred until
+   * quiet hours end). Decides whether the body is encoding-normalized
+   * on the way out, see `dispatchBody`, and whether a Starter tenant
+   * still dispatches it, see `scheduledSmsTierAllowed`.
    */
   created_by?: string | null;
 };
@@ -81,7 +89,8 @@ export type ScheduledSmsOutcome = {
  * them re-encodes the whole message as UCS-2 and cuts the per-segment budget
  * from 153 characters to 67, doubling what the send costs against the tenant's
  * monthly allowance while looking identical. So it gets the same
- * `gsmSafeSmsText` pass every AiFlow send has always had.
+ * `gsmSafeSmsText` pass every AiFlow send has always had. A held MCP text
+ * is model-written too, so it gets the same pass.
  *
  * A body the OWNER typed into the dashboard composer is left exactly as
  * written. Their composer warns them about encoding as they type
@@ -89,14 +98,26 @@ export type ScheduledSmsOutcome = {
  * words is a different thing from cleaning up the model's.
  */
 export function dispatchBody(row: ScheduledSmsRow): string {
-  return row.created_by === "sms_coworker" || row.created_by === "warm_call_followup"
+  return row.created_by === "sms_coworker" ||
+    row.created_by === "warm_call_followup" ||
+    row.created_by === "mcp"
     ? gsmSafeSmsText(row.body)
     : row.body;
 }
 
-/** Tiers entitled to scheduled + template SMS. */
-export function scheduledSmsTierAllowed(tier: string | null | undefined): boolean {
-  return tier === "standard" || tier === "enterprise";
+/**
+ * Tiers entitled to scheduled + template SMS.
+ *
+ * A held MCP text is a deferral of a send the owner already asked for, not
+ * the Standard queue-for-later perk, so a created_by='mcp' row still
+ * dispatches on Starter. Every other creator still fails there.
+ */
+export function scheduledSmsTierAllowed(
+  tier: string | null | undefined,
+  createdBy?: string | null
+): boolean {
+  if (tier === "standard" || tier === "enterprise") return true;
+  return createdBy === "mcp" && tier === "starter";
 }
 
 /** Claim batch size per sweep run (the RPC clamps to 1..100 anyway). */
@@ -199,7 +220,7 @@ async function dispatchOne(
       .maybeSingle();
     if (bizErr) return await fail(`business_lookup:${bizErr.message}`);
     const tier = (bizData as { tier?: string | null } | null)?.tier ?? null;
-    if (!scheduledSmsTierAllowed(tier)) return await fail("tier_not_allowed");
+    if (!scheduledSmsTierAllowed(tier, row.created_by)) return await fail("tier_not_allowed");
 
     // Opt-out is a recipient decision, not a system fault → canceled. A
     // lookup error fails toward NOT sending (scheduled texts are
@@ -224,6 +245,23 @@ async function dispatchOne(
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return await fail(`do_not_contact_lookup:${message}`);
+    }
+
+    // Flagged unreachable after a wrong-person call (or a dead carrier
+    // number): the number does not reach the contact, so a scheduled text
+    // to it is canceled, never sent. Same posture as do-not-contact above
+    // it, and a lookup error fails closed the same way.
+    try {
+      if (await isContactPhoneUnreachable(supabase, row.business_id, row.to_e164)) {
+        await markRow(supabase, row.id, {
+          status: "canceled",
+          error: PHONE_UNREACHABLE_SKIP_REASON
+        });
+        return { id: row.id, status: "canceled", detail: PHONE_UNREACHABLE_SKIP_REASON };
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return await fail(`phone_unreachable_lookup:${message}`);
     }
 
     const { data: tsetData } = await supabase
@@ -358,7 +396,11 @@ async function dispatchOne(
       to_e164: row.to_e164,
       from_e164: fromE164 || null,
       body: outboundBody,
-      source: "owner_scheduled",
+      // A held MCP dispatch logs the same source family as the immediate
+      // MCP path (which logs `mcp` / `mcp_chatgpt`); the row carries no
+      // OAuth client name, so it is plain `mcp`. Anything else is an
+      // owner-scheduled send (TQYI).
+      source: row.created_by === "mcp" ? "mcp" : "owner_scheduled",
       run_id: null,
       flow_id: null,
       telnyx_message_id: messageId,

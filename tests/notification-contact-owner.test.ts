@@ -4,6 +4,7 @@ import {
   contactIdentityPhones,
   decideOwnerRedirect,
   filterUnownedBroadcastTeam,
+  resolveAssignedAgentMember,
   resolveContactOwnerTarget,
   resolveRotationLeadTag,
   type OwnerContactRow,
@@ -11,7 +12,7 @@ import {
 } from "../supabase/functions/_shared/contact_owner_target";
 /**
  * Who receives an urgent alert about one contact. The bug this fixes: a lead
- * Dave Lane had claimed texted asking for a callback, and all four
+ * Sam Rivera had claimed texted asking for a callback, and all four
  * notification rows went to the business owner instead.
  *
  * Every negative path must fall DOWN to the business owner, never out, an
@@ -20,15 +21,15 @@ import {
  */
 
 const BIZ = "00000000-0000-0000-0000-000000000001";
-const LEAD = "+16026160662";
-const DAVE = "+16025245719";
-const JASON = "+14807039575";
+const LEAD = "+16025550101";
+const SAM = "+16025550100";
+const CASEY = "+16025550102";
 
 /** A roster row as the broadcast lookup selects it. */
 const roster = (over: Record<string, unknown> = {}) => ({
   id: "m1",
-  name: "Dave Lane",
-  phone_e164: DAVE,
+  name: "Sam Rivera",
+  phone_e164: SAM,
   team_broadcast_enabled: null,
   tags: ["seller", "buyer"],
   ...over
@@ -37,10 +38,10 @@ const roster = (over: Record<string, unknown> = {}) => ({
 const owned: OwnerContactRow = { id: "c1", owner_employee_id: "m1" };
 /** Scripted empty park lookup. Must sit after every unowned-contact result. */
 const noPark = { data: [] as unknown[] };
-const dave = (over: Partial<OwnerMemberRow> = {}): OwnerMemberRow => ({
+const sam = (over: Partial<OwnerMemberRow> = {}): OwnerMemberRow => ({
   id: "m1",
-  name: "Dave Lane",
-  phone_e164: DAVE,
+  name: "Sam Rivera",
+  phone_e164: SAM,
   email: null,
   active: true,
   ...over
@@ -53,7 +54,7 @@ describe("contactIdentityPhones", () => {
 
   it("unions the primary and aliases, dropping junk and duplicates", () => {
     expect(
-      contactIdentityPhones("+1 (602) 616-0662", {
+      contactIdentityPhones("+1 (602) 555-0101", {
         customer_e164: LEAD,
         alias_e164s: [LEAD, "+16025550177", "", 12, "not-a-phone"]
       })
@@ -63,21 +64,21 @@ describe("contactIdentityPhones", () => {
 
 describe("decideOwnerRedirect: redirecting", () => {
   it("routes to the owning employee", () => {
-    const out = decideOwnerRedirect(owned, dave());
+    const out = decideOwnerRedirect(owned, sam());
     expect(out).toMatchObject({
       target: "contact_owner",
       memberId: "m1",
-      memberName: "Dave Lane",
-      phone: DAVE,
+      memberName: "Sam Rivera",
+      phone: SAM,
       matchedBy: "phone"
     });
   });
 
   it("keeps email with the business owner when the roster row has none", () => {
-    // Every one of Amy's four employees has a null email, so this is the
+    // Every one of Alex's four employees has a null email, so this is the
     // live path, not an edge case. Dropping the email instead would leave a
     // redirected alert with exactly one delivery channel.
-    const out = decideOwnerRedirect(owned, dave({ email: null }));
+    const out = decideOwnerRedirect(owned, sam({ email: null }));
     expect(out.target).toBe("contact_owner");
     expect(out.emailTarget).toBe("business_owner");
     expect(out.email).toBeNull();
@@ -85,26 +86,26 @@ describe("decideOwnerRedirect: redirecting", () => {
   });
 
   it("redirects email too when the roster row has an address", () => {
-    const out = decideOwnerRedirect(owned, dave({ email: "dave@example.com" }));
+    const out = decideOwnerRedirect(owned, sam({ email: "sam@example.com" }));
     expect(out.emailTarget).toBe("contact_owner");
-    expect(out.email).toBe("dave@example.com");
+    expect(out.email).toBe("sam@example.com");
     expect(out.reason).toBeNull();
   });
 
   it("treats a whitespace-only email as absent", () => {
-    const out = decideOwnerRedirect(owned, dave({ email: "   " }));
+    const out = decideOwnerRedirect(owned, sam({ email: "   " }));
     expect(out.emailTarget).toBe("business_owner");
     expect(out.email).toBeNull();
   });
 
   it("trims the phone and normalizes a blank name to null", () => {
-    const out = decideOwnerRedirect(owned, dave({ phone_e164: `  ${DAVE} `, name: "  " }));
-    expect(out.phone).toBe(DAVE);
+    const out = decideOwnerRedirect(owned, sam({ phone_e164: `  ${SAM} `, name: "  " }));
+    expect(out.phone).toBe(SAM);
     expect(out.memberName).toBeNull();
   });
 
   it("normalizes a null name to null", () => {
-    expect(decideOwnerRedirect(owned, dave({ name: null })).memberName).toBeNull();
+    expect(decideOwnerRedirect(owned, sam({ name: null })).memberName).toBeNull();
   });
 });
 
@@ -113,10 +114,10 @@ describe("decideOwnerRedirect: every fallback reaches the business owner", () =>
     ["no contact row", null, null, "contact_not_found"],
     ["contact nobody owns", { id: "c1", owner_employee_id: null }, null, "contact_unowned"],
     ["roster row gone", owned, null, "member_missing"],
-    ["employee left the roster", owned, dave({ active: false }), "member_inactive"],
-    ["active flag absent", owned, dave({ active: null }), "member_inactive"],
-    ["no phone on file", owned, dave({ phone_e164: null }), "member_no_phone"],
-    ["whitespace phone", owned, dave({ phone_e164: "   " }), "member_no_phone"]
+    ["employee left the roster", owned, sam({ active: false }), "member_inactive"],
+    ["active flag absent", owned, sam({ active: null }), "member_inactive"],
+    ["no phone on file", owned, sam({ phone_e164: null }), "member_no_phone"],
+    ["whitespace phone", owned, sam({ phone_e164: "   " }), "member_no_phone"]
   ];
   for (const [label, contact, member, reason] of cases) {
     it(label, () => {
@@ -167,11 +168,11 @@ describe("resolveContactOwnerTarget", () => {
   it("resolves the owning employee end to end", async () => {
     const { db, tables } = makeDb([
       { data: owned },
-      { data: dave() }
+      { data: sam() }
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
     expect(out.target).toBe("contact_owner");
-    expect(out.phone).toBe(DAVE);
+    expect(out.phone).toBe(SAM);
     expect(tables).toEqual(["contacts", "ai_flow_team_members"]);
   });
 
@@ -188,26 +189,26 @@ describe("resolveContactOwnerTarget", () => {
   /**
    * This test used to assert the OPPOSITE: that an unowned contact skipped
    * the roster query, because the answer was the business owner either way.
-   * Amy's rule (2026-08-15) makes the roster the whole point of an unowned
+   * Alex's rule (2026-08-15) makes the roster the whole point of an unowned
    * lead: "unowned/unclaimed should go to all employees respective to seller
-   * vs buyer employees before Amy broadcasted". The lead that forced it sat
-   * two days while both of its alerts went to Amy alone.
+   * vs buyer employees before Alex broadcasted". The lead that forced it sat
+   * two days while both of its alerts went to Alex alone.
    */
   it("reads the roster for an unowned contact and broadcasts to the team", async () => {
     // A single-row roster also consults the three owner-number sources (the
-    // solo-owner rung); Dave is not the owner, so the broadcast still wins.
+    // solo-owner rung); Sam is not the owner, so the broadcast still wins.
     const { db, tables } = makeDb([
       { data: { id: "c1", owner_employee_id: null } },
       noPark,
       { data: [roster()] },
-      { data: { forward_to_e164: "+19998887777" } },
+      { data: { forward_to_e164: "+16025550103" } },
       { data: { phone_number: null } },
       { data: { phone: null } }
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
     expect(out.target).toBe("team_broadcast");
     expect(out.reason).toBe("contact_unowned");
-    expect(out.team.map((m) => m.phone)).toEqual([DAVE]);
+    expect(out.team.map((m) => m.phone)).toEqual([SAM]);
     expect(tables).toEqual([
       "contacts",
       "ai_flow_runs",
@@ -225,7 +226,7 @@ describe("resolveContactOwnerTarget", () => {
     const { db, tables } = makeDb([
       { data: { id: "c1", owner_employee_id: null } },
       noPark,
-      { data: [roster(), roster({ id: "m2", name: "Jason Lane", phone_e164: JASON })] }
+      { data: [roster(), roster({ id: "m2", name: "Casey Lane", phone_e164: CASEY })] }
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
     expect(out.target).toBe("team_broadcast");
@@ -243,14 +244,14 @@ describe("resolveContactOwnerTarget", () => {
     const { db } = makeDb([
       { data: { id: "c1", owner_employee_id: null } },
       noPark,
-      { data: [roster(), roster({ id: "m2", name: "Jason Lane", phone_e164: JASON, tags: ["buyer"] })] }
+      { data: [roster(), roster({ id: "m2", name: "Casey Lane", phone_e164: CASEY, tags: ["buyer"] })] }
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD, "seller");
-    expect(out.team.map((m) => m.name)).toEqual(["Dave Lane"]);
+    expect(out.team.map((m) => m.name)).toEqual(["Sam Rivera"]);
   });
 
   it("keeps the EMAIL with the business owner on a team broadcast", async () => {
-    // Roster rows carry no address on Amy's account, so redirecting the email
+    // Roster rows carry no address on Alex's account, so redirecting the email
     // would mean no email at all for a lead nobody has claimed.
     const { db } = makeDb([
       { data: { id: "c1", owner_employee_id: null } },
@@ -316,8 +317,8 @@ describe("resolveContactOwnerTarget", () => {
   });
 
   it("normalizes a loose NANP number before matching", async () => {
-    const { db, tables } = makeDb([{ data: owned }, { data: dave() }]);
-    const out = await resolveContactOwnerTarget(db, BIZ, "(602) 616-0662");
+    const { db, tables } = makeDb([{ data: owned }, { data: sam() }]);
+    const out = await resolveContactOwnerTarget(db, BIZ, "(602) 555-0101");
     expect(out.target).toBe("contact_owner");
     expect(tables).toEqual(["contacts", "ai_flow_team_members"]);
   });
@@ -384,7 +385,7 @@ describe("resolveContactOwnerTarget: live owner-direct park", () => {
           }
         ]
       },
-      { data: [roster(), roster({ id: "m2", name: "Jason Lane", phone_e164: JASON })] }
+      { data: [roster(), roster({ id: "m2", name: "Casey Lane", phone_e164: CASEY })] }
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
     expect(out.target).toBe("team_broadcast");
@@ -414,11 +415,11 @@ describe("resolveContactOwnerTarget: live owner-direct park", () => {
  * broadcast on any doubt.
  */
 describe("resolveContactOwnerTarget: solo owner", () => {
-  const BRIAN_PHONE = "+16026866672";
+  const OWNER_PHONE = "+16025550105";
   const brianRow = (over: Record<string, unknown> = {}) => ({
     id: "m-brian",
     name: "Brian",
-    phone_e164: BRIAN_PHONE,
+    phone_e164: OWNER_PHONE,
     email: "brian@example.com",
     team_broadcast_enabled: null,
     tags: [],
@@ -431,7 +432,7 @@ describe("resolveContactOwnerTarget: solo owner", () => {
       unowned,
       noPark,
       { data: [brianRow()] },
-      { data: { forward_to_e164: BRIAN_PHONE } },
+      { data: { forward_to_e164: OWNER_PHONE } },
       { data: { phone_number: null } },
       { data: { phone: null } }
     ]);
@@ -441,7 +442,7 @@ describe("resolveContactOwnerTarget: solo owner", () => {
       emailTarget: "contact_owner",
       memberId: "m-brian",
       memberName: "Brian",
-      phone: BRIAN_PHONE,
+      phone: OWNER_PHONE,
       email: "brian@example.com",
       matchedBy: "phone",
       reason: "solo_owner"
@@ -462,7 +463,7 @@ describe("resolveContactOwnerTarget: solo owner", () => {
       unowned,
       noPark,
       { data: [brianRow({ email: null })] },
-      { data: { forward_to_e164: BRIAN_PHONE } },
+      { data: { forward_to_e164: OWNER_PHONE } },
       { data: { phone_number: null } },
       { data: { phone: null } }
     ]);
@@ -478,15 +479,15 @@ describe("resolveContactOwnerTarget: solo owner", () => {
     const { db } = makeDb([
       unowned,
       noPark,
-      { data: [brianRow({ id: "m-a", name: "Dana", phone_e164: DAVE })] },
-      { data: { forward_to_e164: BRIAN_PHONE } },
+      { data: [brianRow({ id: "m-a", name: "Dana", phone_e164: SAM })] },
+      { data: { forward_to_e164: OWNER_PHONE } },
       { data: { phone_number: null } },
       { data: { phone: null } }
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
     expect(out.target).toBe("team_broadcast");
     expect(out.reason).toBe("contact_unowned");
-    expect(out.team.map((m) => m.phone)).toEqual([DAVE]);
+    expect(out.team.map((m) => m.phone)).toEqual([SAM]);
   });
 
   it("unreadable owner numbers fail open to the broadcast, never to a false solo match", async () => {
@@ -501,7 +502,7 @@ describe("resolveContactOwnerTarget: solo owner", () => {
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
     expect(out.target).toBe("team_broadcast");
     expect(out.reason).toBe("contact_unowned");
-    expect(out.team.map((m) => m.phone)).toEqual([BRIAN_PHONE]);
+    expect(out.team.map((m) => m.phone)).toEqual([OWNER_PHONE]);
   });
 
   it("records solo_owner routing telemetry", async () => {
@@ -509,7 +510,7 @@ describe("resolveContactOwnerTarget: solo owner", () => {
       unowned,
       noPark,
       { data: [brianRow()] },
-      { data: { forward_to_e164: BRIAN_PHONE } },
+      { data: { forward_to_e164: OWNER_PHONE } },
       { data: { phone_number: null } },
       { data: { phone: null } }
     ]);
@@ -535,7 +536,7 @@ describe("routing telemetry", () => {
       | undefined;
 
   it("records a redirect with the reason it landed where it did", async () => {
-    const { db, rpcCalls } = makeDb([{ data: owned }, { data: dave() }]);
+    const { db, rpcCalls } = makeDb([{ data: owned }, { data: sam() }]);
     await resolveContactOwnerTarget(db, BIZ, LEAD);
     const ev = eventOf(rpcCalls);
     expect(ev?.p_event_type).toBe("notification_contact_owner_routed");
@@ -571,28 +572,28 @@ describe("routing telemetry", () => {
   });
 
   it("still returns the verdict when telemetry errors", async () => {
-    const { db } = makeDb([{ data: owned }, { data: dave() }], "error");
+    const { db } = makeDb([{ data: owned }, { data: sam() }], "error");
     expect((await resolveContactOwnerTarget(db, BIZ, LEAD)).target).toBe("contact_owner");
   });
 
   it("still returns the verdict when telemetry throws", async () => {
     // Telemetry must never be able to break an alert.
-    const { db } = makeDb([{ data: owned }, { data: dave() }], "throws");
+    const { db } = makeDb([{ data: owned }, { data: sam() }], "throws");
     expect((await resolveContactOwnerTarget(db, BIZ, LEAD)).target).toBe("contact_owner");
   });
 });
 
-const GABBY = "+14807202013";
+const PAT = "+16025550106";
 const jasonBuyer = roster({
   id: "m2",
-  name: "Jason Lane",
-  phone_e164: JASON,
+  name: "Casey Lane",
+  phone_e164: CASEY,
   tags: ["buyer"]
 });
-const gabby = roster({
+const pat = roster({
   id: "m3",
-  name: "Gabrielle Mota",
-  phone_e164: GABBY,
+  name: "Pat Example",
+  phone_e164: PAT,
   tags: ["buyer", "seller", "both"]
 });
 const amyRoster = [
@@ -601,7 +602,7 @@ const amyRoster = [
 ];
 const amyTrio = [
   roster({ tags: ["buyer", "seller", "both"] }),
-  gabby,
+  pat,
   jasonBuyer
 ];
 const unowned = { data: { id: "c1", owner_employee_id: null } };
@@ -611,7 +612,7 @@ const availOk = [
 ];
 
 describe("resolveContactOwnerTarget: infer lead type when the caller omits it", () => {
-  it("a stored seller run excludes Jason even with no leadTag argument", async () => {
+  it("a stored seller run excludes Casey even with no leadTag argument", async () => {
     const { db } = makeDb([
       unowned,
       noPark,
@@ -620,10 +621,10 @@ describe("resolveContactOwnerTarget: infer lead type when the caller omits it", 
       ...availOk
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
-    expect(out.team.map((m) => m.name)).toEqual(["Dave Lane", "Gabrielle Mota"]);
+    expect(out.team.map((m) => m.name)).toEqual(["Sam Rivera", "Pat Example"]);
   });
 
-  it("a both-type run reaches Dave and Gabby, not Jason", async () => {
+  it("a both-type run reaches Sam and Pat, not Casey", async () => {
     const { db } = makeDb([
       unowned,
       noPark,
@@ -632,7 +633,7 @@ describe("resolveContactOwnerTarget: infer lead type when the caller omits it", 
       ...availOk
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
-    expect(out.team.map((m) => m.name)).toEqual(["Dave Lane", "Gabrielle Mota"]);
+    expect(out.team.map((m) => m.name)).toEqual(["Sam Rivera", "Pat Example"]);
   });
 
   it("reads lead_type off the contact note when no run established one", async () => {
@@ -644,7 +645,7 @@ describe("resolveContactOwnerTarget: infer lead type when the caller omits it", 
       ...availOk
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
-    expect(out.team.map((m) => m.name)).toEqual(["Dave Lane"]);
+    expect(out.team.map((m) => m.name)).toEqual(["Sam Rivera"]);
   });
 
   it("fail-safes to everyone when stored types disagree", async () => {
@@ -656,13 +657,13 @@ describe("resolveContactOwnerTarget: infer lead type when the caller omits it", 
       ...availOk
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
-    expect(out.team.map((m) => m.phone).sort()).toEqual([DAVE, JASON].sort());
+    expect(out.team.map((m) => m.phone).sort()).toEqual([SAM, CASEY].sort());
   });
 
   it("skips the run lookup when the caller already passed a tag", async () => {
     const { db, tables } = makeDb([unowned, noPark, { data: amyRoster }, ...availOk]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD, "seller");
-    expect(out.team.map((m) => m.name)).toEqual(["Dave Lane"]);
+    expect(out.team.map((m) => m.name)).toEqual(["Sam Rivera"]);
     expect(tables).toEqual([
       "contacts",
       "ai_flow_runs",
@@ -681,13 +682,13 @@ describe("resolveContactOwnerTarget: infer lead type when the caller omits it", 
       ...availOk
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
-    expect(out.team.map((m) => m.phone).sort()).toEqual([DAVE, JASON].sort());
+    expect(out.team.map((m) => m.phone).sort()).toEqual([SAM, CASEY].sort());
   });
 
   it("fail-safes when the type lookup throws", async () => {
     const { db } = makeDb([unowned, noPark, { data: amyRoster }, { throws: true }, ...availOk]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
-    expect(out.team.map((m) => m.phone).sort()).toEqual([DAVE, JASON].sort());
+    expect(out.team.map((m) => m.phone).sort()).toEqual([SAM, CASEY].sort());
   });
 
   it("fail-safes when the run lookup returns a non-array payload", async () => {
@@ -699,7 +700,7 @@ describe("resolveContactOwnerTarget: infer lead type when the caller omits it", 
       ...availOk
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
-    expect(out.team.map((m) => m.phone).sort()).toEqual([DAVE, JASON].sort());
+    expect(out.team.map((m) => m.phone).sort()).toEqual([SAM, CASEY].sort());
   });
 
   it("a seller run stored on the primary still matches a text from an alias", async () => {
@@ -719,7 +720,7 @@ describe("resolveContactOwnerTarget: infer lead type when the caller omits it", 
       ...availOk
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, alias);
-    expect(out.team.map((m) => m.name)).toEqual(["Dave Lane", "Gabrielle Mota"]);
+    expect(out.team.map((m) => m.name)).toEqual(["Sam Rivera", "Pat Example"]);
     const typeLookup = orFilters.find(
       (f) => f.includes(`lead_phone.eq.${LEAD}`) && f.includes(`lead_phone.eq.${alias}`)
     );
@@ -761,7 +762,7 @@ describe("resolveContactOwnerTarget: unowned availability", () => {
       { error: { message: "time off down" } }
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
-    expect(out.team.map((m) => m.name)).toEqual(["Dave Lane"]);
+    expect(out.team.map((m) => m.name)).toEqual(["Sam Rivera"]);
   });
 
   it("ignores a time-off row that does not cover today", async () => {
@@ -782,7 +783,20 @@ describe("resolveContactOwnerTarget: unowned availability", () => {
       }
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
-    expect(out.team.map((m) => m.name)).toEqual(["Dave Lane"]);
+    expect(out.team.map((m) => m.name)).toEqual(["Sam Rivera"]);
+  });
+
+  it("still pages the tagged team when the time-off lookup returns no rows object", async () => {
+    const { db } = makeDb([
+      unowned,
+      noPark,
+      { data: amyRoster },
+      { data: [{ context: { vars: { lead_type: "seller" } } }] },
+      { data: { timezone: "UTC" } },
+      { data: null }
+    ]);
+    const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
+    expect(out.team.map((m) => m.name)).toEqual(["Sam Rivera"]);
   });
 
   it("UTC-and-nobody-out when the availability lookup throws", async () => {
@@ -794,7 +808,7 @@ describe("resolveContactOwnerTarget: unowned availability", () => {
       { throws: true }
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
-    expect(out.team.map((m) => m.name)).toEqual(["Dave Lane"]);
+    expect(out.team.map((m) => m.name)).toEqual(["Sam Rivera"]);
   });
 
   it("UTC clock when the timezone row is missing, then still pages the tagged team", async () => {
@@ -807,7 +821,7 @@ describe("resolveContactOwnerTarget: unowned availability", () => {
       { data: [] }
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
-    expect(out.team.map((m) => m.name)).toEqual(["Dave Lane"]);
+    expect(out.team.map((m) => m.name)).toEqual(["Sam Rivera"]);
   });
 
   it("UTC clock when the timezone lookup errors, then still pages the tagged team", async () => {
@@ -820,7 +834,7 @@ describe("resolveContactOwnerTarget: unowned availability", () => {
       { data: [] }
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
-    expect(out.team.map((m) => m.name)).toEqual(["Dave Lane"]);
+    expect(out.team.map((m) => m.name)).toEqual(["Sam Rivera"]);
   });
 
   it("UTC clock when the timezone column is null", async () => {
@@ -833,7 +847,7 @@ describe("resolveContactOwnerTarget: unowned availability", () => {
       { data: [] }
     ]);
     const out = await resolveContactOwnerTarget(db, BIZ, LEAD);
-    expect(out.team.map((m) => m.name)).toEqual(["Dave Lane"]);
+    expect(out.team.map((m) => m.name)).toEqual(["Sam Rivera"]);
   });
 });
 
@@ -862,7 +876,7 @@ describe("filterUnownedBroadcastTeam", () => {
     expect(out).toEqual([]);
   });
 
-  it("does not fail-safe onto Jason when the tagged sellers are all unavailable", () => {
+  it("does not fail-safe onto Casey when the tagged sellers are all unavailable", () => {
     const out = filterUnownedBroadcastTeam(
       [daveRow, jasonRow],
       "seller",
@@ -874,12 +888,26 @@ describe("filterUnownedBroadcastTeam", () => {
 
   it("leaves an untagged fail-safe audience in place when nobody is off", () => {
     const out = filterUnownedBroadcastTeam([daveRow, jasonRow], null, new Set(), clock);
-    expect(out.map((m) => m.phone).sort()).toEqual([DAVE, JASON].sort());
+    expect(out.map((m) => m.phone).sort()).toEqual([SAM, CASEY].sort());
   });
 
   it("returns empty when the roster itself is empty", () => {
     const out = filterUnownedBroadcastTeam([], "seller", new Set(), clock);
     expect(out).toEqual([]);
+  });
+
+  it("evaluates a tagged teammate's schedule in their own clock, not the shared one", () => {
+    // Shared clock: Monday 08:00, outside the 09:00-17:00 schedule. The
+    // member's own clock is Monday 10:00, inside it, so they stay.
+    const ownClock = { isoDate: "2026-09-07", weekday: "mon" as const, minutes: 10 * 60 };
+    const scheduled = roster({
+      tags: ["seller"],
+      weekly_schedule: { mon: [["09:00", "17:00"]] },
+      clock: ownClock
+    });
+    const morning = { ...clock, minutes: 8 * 60 };
+    const out = filterUnownedBroadcastTeam([scheduled], "seller", new Set(), morning);
+    expect(out.map((m) => m.phone)).toEqual([SAM]);
   });
 });
 
@@ -995,5 +1023,75 @@ describe("resolveRotationLeadTag", () => {
     ]);
     const out = await resolveRotationLeadTag(db, BIZ, LEAD, "   ", { vars: {} });
     expect(out).toBe("buyer");
+  });
+});
+
+describe("resolveAssignedAgentMember", () => {
+  /**
+   * The dialed contact's assigned agent for reachAssignedAgentFirst: the
+   * owned rung of the contact-owner ladder (contact by alias-aware phone,
+   * then owner_employee_id, then an ACTIVE roster row with a phone), without
+   * the alert fallbacks. Null is a no-op: the worker rings the authored
+   * ladder unchanged, and a lookup failure must never drop the call.
+   */
+  it("resolves the owning employee end to end", async () => {
+    const { db, tables } = makeDb([{ data: owned }, { data: sam() }]);
+    expect(await resolveAssignedAgentMember(db, BIZ, LEAD)).toEqual({
+      memberId: "m1",
+      name: "Sam Rivera",
+      phone: SAM
+    });
+    expect(tables).toEqual(["contacts", "ai_flow_team_members"]);
+  });
+
+  it("falls back to an empty name when the roster row has none", async () => {
+    const { db } = makeDb([{ data: owned }, { data: sam({ name: null }) }]);
+    expect(await resolveAssignedAgentMember(db, BIZ, LEAD)).toEqual({
+      memberId: "m1",
+      name: "",
+      phone: SAM
+    });
+  });
+
+  it("issues NO query at all without a usable phone", async () => {
+    for (const phone of ["", "   ", null, undefined, "not a phone"]) {
+      const { db, tables } = makeDb([]);
+      expect(await resolveAssignedAgentMember(db, BIZ, phone)).toBeNull();
+      expect(tables).toEqual([]);
+    }
+  });
+
+  it("is a no-op when the contact is unowned or not found", async () => {
+    for (const contact of [{ id: "c1", owner_employee_id: null }, null]) {
+      const { db, tables } = makeDb([{ data: contact }]);
+      expect(await resolveAssignedAgentMember(db, BIZ, LEAD)).toBeNull();
+      expect(tables).toEqual(["contacts"]);
+    }
+  });
+
+  it("is a no-op when the owner row is missing, inactive, or has no phone", async () => {
+    const cases: Array<{ data: unknown; label: string }> = [
+      { data: null, label: "missing" },
+      { data: sam({ active: false }), label: "inactive" },
+      { data: sam({ phone_e164: "   " }), label: "no phone" },
+      { data: sam({ phone_e164: null }), label: "null phone" }
+    ];
+    for (const { data } of cases) {
+      const { db } = makeDb([{ data: owned }, { data }]);
+      expect(await resolveAssignedAgentMember(db, BIZ, LEAD)).toBeNull();
+    }
+  });
+
+  it("is a no-op when either lookup errors or throws", async () => {
+    const scripts: Scripted[][] = [
+      [{ error: { message: "contacts down" } }],
+      [{ data: owned }, { error: { message: "roster down" } }],
+      [{ throws: true }],
+      [{ data: owned }, { throws: true }]
+    ];
+    for (const script of scripts) {
+      const { db } = makeDb(script);
+      expect(await resolveAssignedAgentMember(db, BIZ, LEAD)).toBeNull();
+    }
   });
 });

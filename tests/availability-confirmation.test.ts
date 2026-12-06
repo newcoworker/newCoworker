@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import {
   applyAvailabilityEvidence,
+  assertedBookingInstants,
+  assertedBookingInstantsBySentence,
   availabilityCustomerText,
   AVAILABILITY_SUPPRESSED_CUE,
   confirmationViolates,
@@ -11,11 +13,13 @@ import {
   customerTurnRequestsCalendarEmail,
   customerTurnRequestsReschedule,
   customerTurnSoftBookingAck,
+  offerBody,
   ownerOfferedInstants,
   OWNER_TIME_HANDOFF_REPLY,
   parseCustomerTurn,
   parseRequestedInstants,
   recordVerifiedSlots,
+  replyAssertsExistingBooking,
   replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
   UNVERIFIED_TIME_REPLY,
@@ -161,6 +165,314 @@ describe("availability confirmation guard", () => {
     expect(
       replyNeedsAvailabilityCheck("5pm PST works for James, and I'll confirm the address.", "yes")
     ).toBe(true);
+  });
+
+  it("recognizes a reply that asserts an existing booking time (Connor, KYP Ads Nov 26)", () => {
+    // The AI told Connor "See you tomorrow at 11:30 AM Eastern" with no
+    // booking behind it. "See you tomorrow at" is not an availability
+    // affirmation, so the guard never ran. An asserted call or meeting
+    // time must be checked against a live booking, not a free slot.
+    expect(replyAssertsExistingBooking("See you tomorrow at 11:30 AM Eastern")).toBe(true);
+    expect(replyAssertsExistingBooking("Your call is at 11:30 AM Eastern")).toBe(true);
+    expect(replyAssertsExistingBooking("Talk to you at 11:30 AM Eastern")).toBe(true);
+    expect(replyAssertsExistingBooking("See you at 11:30 AM")).toBe(true);
+    expect(
+      replyAssertsExistingBooking("Your appointment is scheduled for tomorrow at 11:30 AM")
+    ).toBe(true);
+    expect(replyAssertsExistingBooking("See you then.")).toBe(false);
+    expect(replyAssertsExistingBooking("What time works for you?")).toBe(false);
+    expect(replyAssertsExistingBooking("Your call is not at 11:30 AM")).toBe(false);
+    expect(replyAssertsExistingBooking("Let's talk tomorrow at 11:30 AM")).toBe(false);
+    expect(replyAssertsExistingBooking("Pick a time that works for you")).toBe(false);
+  });
+
+  it("does not let \"can't wait\" count as a denial of the asserted time (fix brief 2)", () => {
+    // "I can't wait to see you tomorrow at 11:30 AM!" is excitement
+    // about the booked time, not a denial of it: DENIAL_RE hits
+    // "can't", so without the strip the asserted time skipped the
+    // booking check entirely and an unbacked time passed.
+    expect(replyAssertsExistingBooking("I can't wait to see you tomorrow at 11:30 AM!")).toBe(true);
+    expect(replyAssertsExistingBooking("I cannot wait to see you tomorrow at 11:30 AM!")).toBe(
+      true
+    );
+    expect(replyAssertsExistingBooking("I can’t wait to see you tomorrow at 11:30 AM!")).toBe(
+      true
+    );
+    // A real denial still skips the check, even next to excitement.
+    expect(replyAssertsExistingBooking("Your call is not at 11:30 AM")).toBe(false);
+    expect(replyAssertsExistingBooking("I can't wait, your call is not at 11:30 AM")).toBe(false);
+    expect(replyAssertsExistingBooking("Your call can't be at 11:30 AM")).toBe(false);
+  });
+
+  it("drops incidental clocks in the asserted sentence when picking the clocks to check (fix brief 3)", () => {
+    // A closing time, an open-until time, an arrive-by time, or an
+    // around time in the asserted sentence is not the booking: it must
+    // not be one of the clocks the guard checks, or it could satisfy
+    // the any-match on its own.
+    const closed = assertedBookingInstants(
+      "See you tomorrow at 2 PM (we close at 5 PM).",
+      "America/New_York",
+      NOW
+    );
+    expect(closed.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    const openUntil = assertedBookingInstants(
+      "See you tomorrow at 2 PM, we are open until 5 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(openUntil.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    const arriveBy = assertedBookingInstants(
+      "See you tomorrow at 2 PM, please arrive by 1:45 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(arriveBy.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    const around = assertedBookingInstants(
+      "See you tomorrow at 2 PM, around 1:50 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(around.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    // An open-hours range was none of the four phrases, so its clocks
+    // stayed and the guard's any-match handled them instead. Fix brief
+    // 4 drops range clocks too: the hours clock must not back the
+    // asserted time on its own.
+    const range = assertedBookingInstants(
+      "We are open 9 AM to 5 PM, see you tomorrow at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(range.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+  });
+
+  it("drops hours-phrase clocks before matching (fix brief 4)", () => {
+    // "open at", "opens", and "closes" name business hours, not the
+    // booking: their clocks must not be among the clocks the guard
+    // checks, or an hours booking would back a wrong asserted time.
+    const openAt = assertedBookingInstants(
+      "We open at 9 AM, see you tomorrow at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(openAt.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    const opens = assertedBookingInstants(
+      "The office opens at 9 AM, see you tomorrow at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(opens.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    const closes = assertedBookingInstants(
+      "See you tomorrow at 2 PM, the office closes at 5 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(closes.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    // The "open from" range form drops both clocks too.
+    const fromRange = assertedBookingInstants(
+      "We are open from 9 AM to 5 PM, see you tomorrow at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(fromRange.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T18:00:00.000Z"
+    ]);
+  });
+
+  it("drops compact hours-range clocks before matching (fix brief 5)", () => {
+    // The linear-time rewrite of the range arm required a space before
+    // the meridiem, so compact clocks ("9am to 5pm") were no longer
+    // blanked and a 9 AM booking could back a wrong 2 PM again. Every
+    // range form must leave only the asserted 2 PM clock.
+    const variants = [
+      "We're open 9am to 5pm, see you tomorrow at 2pm.",
+      "We're open 9AM to 5PM, see you tomorrow at 2pm.",
+      "We're open from 9am to 5pm, see you tomorrow at 2pm.",
+      "We're open 9:00am to 5:00pm, see you tomorrow at 2pm.",
+      "We're open 9 to 5, see you tomorrow at 2pm.",
+      "We're open 9 AM to 5 PM, see you tomorrow at 2pm."
+    ];
+    for (const reply of variants) {
+      const parsed = assertedBookingInstants(reply, "America/New_York", NOW);
+      expect(parsed.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+        "2026-10-27T18:00:00.000Z"
+      ]);
+    }
+  });
+
+  it("drops hours-range clocks with at/from, weekday, and dash separators (fix brief 6)", () => {
+    // The range arm only covered "open [from] <clock> to <clock>": an
+    // "at" after open, a weekday or day range before the first clock,
+    // or a hyphen/en dash/em dash between the clocks left the hours
+    // clocks behind, so an unbacked asserted time could pass on the
+    // closing clock. Every form below must leave only the asserted
+    // 2 PM clock (2026-12-03T21:00Z, 2 PM Phoenix). The dash forms
+    // use unicode escapes so the source carries no literal dash glyph.
+    const now = new Date("2026-12-02T18:00:00.000Z");
+    const expected = ["2026-12-03T21:00:00.000Z"];
+    const variants = [
+      "We open at 9 AM to 5 PM, see you tomorrow at 2 PM.",
+      "See you tomorrow at 2 PM, we open 9am-5pm.",
+      "See you tomorrow at 2 PM, we open 9 AM - 5 PM.",
+      "See you tomorrow at 2 PM, we open 9 AM \u2013 5 PM.",
+      "See you tomorrow at 2 PM, we open 9 AM \u2014 5 PM.",
+      "See you tomorrow at 2 PM, we are open Mon 9am to 5pm.",
+      "See you tomorrow at 2 PM, we are open Mon-Fri 9am to 5pm.",
+      "We are open from 9 to 5, see you tomorrow at 2 PM.",
+      "We are open 9-5, see you tomorrow at 2 PM.",
+      "The office opens at 9am to 5pm, see you tomorrow at 2 PM."
+    ];
+    for (const reply of variants) {
+      const parsed = assertedBookingInstantsBySentence(reply, "America/Phoenix", now);
+      expect(parsed.groups.map((group) => group.map((ms) => new Date(ms).toISOString()))).toEqual([
+        expected
+      ]);
+    }
+    // An appointment range that is not part of an open phrase still
+    // counts: "see you at 9 AM to 10 AM" is the booking, not hours.
+    const appointment = assertedBookingInstantsBySentence(
+      "See you tomorrow at 9 AM to 10 AM.",
+      "America/Phoenix",
+      now
+    );
+    expect(
+      appointment.groups.map((group) => group.map((ms) => new Date(ms).toISOString()))
+    ).toEqual([["2026-12-03T16:00:00.000Z", "2026-12-03T17:00:00.000Z"]]);
+  });
+
+  it("groups asserted instants by sentence (fix brief 4)", () => {
+    // Each asserted sentence keeps its own clocks, so the guard can
+    // require every sentence to pass instead of letting one matching
+    // sentence carry an unbacked one.
+    const grouped = assertedBookingInstantsBySentence(
+      "See you tomorrow at 11:30 AM. See you Friday at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(grouped.ambiguous).toBe(false);
+    expect(grouped.groups.map((group) => group.map((ms) => new Date(ms).toISOString()))).toEqual([
+      ["2026-10-27T15:30:00.000Z"],
+      ["2026-10-30T18:00:00.000Z"]
+    ]);
+    expect(grouped.zone).toBe("America/New_York");
+    // An hours clock in the same sentence does not join the group.
+    const hoursGrouped = assertedBookingInstantsBySentence(
+      "We open at 9 AM, see you tomorrow at 2 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(hoursGrouped.groups.map((group) => group.map((ms) => new Date(ms).toISOString()))).toEqual([
+      ["2026-10-27T18:00:00.000Z"]
+    ]);
+    // No asserted sentence: no groups, not ambiguous.
+    expect(
+      assertedBookingInstantsBySentence("What time works for you?", "America/New_York", NOW)
+    ).toEqual({ ambiguous: false, groups: [], zone: null });
+  });
+
+  it("takes the asserted clock only, not every clock in the reply (fix brief 2)", () => {
+    // "We close at 5 PM." is a second clock in another sentence: it
+    // must not block a real 11:30 AM booking.
+    const parsed = assertedBookingInstants(
+      "See you tomorrow at 11:30 AM. We close at 5 PM.",
+      "America/New_York",
+      NOW
+    );
+    expect(parsed.ambiguous).toBe(false);
+    expect(parsed.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T15:30:00.000Z"
+    ]);
+    expect(parsed.zone).toBe("America/New_York");
+    // Two asserted sentences both count: both clocks must match a booking.
+    const both = assertedBookingInstants(
+      "See you tomorrow at 11:30 AM. Your call is at 2 PM tomorrow.",
+      "America/New_York",
+      NOW
+    );
+    expect(both.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T15:30:00.000Z",
+      "2026-10-27T18:00:00.000Z"
+    ]);
+    // A day cue from another sentence still resolves the asserted clock.
+    const cued = assertedBookingInstants(
+      "Tomorrow is the day. See you at 11:30 AM.",
+      "America/New_York",
+      NOW
+    );
+    expect(cued.instants.map((ms) => new Date(ms).toISOString())).toEqual([
+      "2026-10-27T15:30:00.000Z"
+    ]);
+    // No asserted sentence: no instants, not ambiguous.
+    expect(assertedBookingInstants("What time works for you?", "America/New_York", NOW)).toEqual({
+      ambiguous: false,
+      instants: [],
+      zone: null
+    });
+    // A bare clock in the asserted sentence is ambiguous, as before.
+    const bare = assertedBookingInstants("See you at 11", "America/New_York", NOW);
+    expect(bare.ambiguous).toBe(true);
+    expect(bare.instants).toEqual([]);
+    // No zone anywhere and no business zone: the clock cannot resolve,
+    // so the asserted time is ambiguous, exactly as the whole-reply
+    // parse reports it, and the zone stays null.
+    const noZone = assertedBookingInstants("See you tomorrow at 11:30 AM", null, NOW);
+    expect(noZone.ambiguous).toBe(true);
+    expect(noZone.instants).toEqual([]);
+    expect(noZone.zone).toBe(null);
+  });
+
+  it("keeps the availability check off an asserted booking time; the SMS path triggers on it separately", () => {
+    // Fix brief 1: replyNeedsAvailabilityCheck stays as on main, so the
+    // voice path (confirmationViolates) never treats a spoken asserted
+    // time as unverified. The asserted-booking trigger lives only in
+    // the SMS path (sms-inbound-worker routing and the availability
+    // guard), through the separate replyAssertsExistingBooking
+    // predicate. The Connor bug was a text; voice behavior must not
+    // change.
+    for (const reply of [
+      "See you tomorrow at 11:30 AM Eastern",
+      "Your call is at 11:30 AM Eastern",
+      "Talk to you at 11:30 AM Eastern",
+      // "Can't wait" is excitement, not a denial: the asserted predicate
+      // catches it (fix brief 2) while the voice check stays silent.
+      "I can't wait to see you tomorrow at 11:30 AM!"
+    ]) {
+      expect(replyNeedsAvailabilityCheck(reply, "What are your fees?")).toBe(false);
+      expect(replyAssertsExistingBooking(reply)).toBe(true);
+    }
+  });
+
+  it("still rewrites an asserted booking time when the evidence is unverified (SMS fail-closed fallback)", () => {
+    // Fix brief 1: the sms-inbound-worker falls back to
+    // applyAvailabilityEvidence with unverified evidence when the
+    // platform route is unreachable. An asserted time must still
+    // rewrite there, even though replyNeedsAvailabilityCheck no longer
+    // fires on it: the asserted trigger is a separate SMS-only
+    // predicate, and this function is the SMS path's fallback.
+    const rewritten = applyAvailabilityEvidence({
+      reply: "See you tomorrow at 11:30 AM Eastern",
+      customerText: "What are your fees?",
+      evidence: { status: "unverified", detail: "guard_unreachable" },
+      businessTimezone: "America/New_York",
+      now: NOW
+    });
+    expect(rewritten.rewritten).toBe(true);
+    expect(rewritten.reply).toBe(UNVERIFIED_TIME_REPLY);
   });
 
   it("treats a booking page as a mention even when the sentence is not a confirmation", () => {
@@ -518,6 +830,28 @@ describe("availability confirmation guard", () => {
       confirmationViolates(
         "I can't confirm that time until I can see an open slot.",
         offered,
+        [],
+        "America/New_York",
+        NOW
+      )
+    ).toBe(false);
+    // Fix brief 1: a spoken reminder or confirmation that states a
+    // booked time is not a violation, exactly as on main. The voice
+    // path has no live booking lookup to pass it, and the Connor bug
+    // was a text, so voice behavior must not change.
+    expect(
+      confirmationViolates(
+        "Hi, this is a reminder that your appointment is at 2 PM tomorrow.",
+        "Hello?",
+        [],
+        "America/New_York",
+        NOW
+      )
+    ).toBe(false);
+    expect(
+      confirmationViolates(
+        "See you tomorrow at 11:30 AM Eastern",
+        "What are your fees?",
         [],
         "America/New_York",
         NOW
@@ -1802,5 +2136,23 @@ describe("box worker owner paste detector (outage fallback)", () => {
     ]
   ])("%s", (_label, text, expected) => {
     expect(ownerTurnPastesSchedule(text)).toBe(expected);
+  });
+});
+
+describe("offerBody", () => {
+  it("returns the text after an owner or staff prefix", () => {
+    expect(offerBody("Owner: Tue 3pm")).toBe("Tue 3pm");
+    expect(offerBody("staff :  9am ")).toBe("9am");
+    expect(offerBody("owner:")).toBe("");
+    expect(offerBody("owners: x")).toBeNull();
+    expect(offerBody("owner: a\u2028b")).toBeNull();
+  });
+
+  it("parses the line-separator attack string in linear time", () => {
+    const line = "owner:" + " ".repeat(50_000) + "x\u2028y";
+    const started = performance.now();
+    const out = offerBody(line);
+    expect(performance.now() - started).toBeLessThan(50);
+    expect(out).toBeNull();
   });
 });

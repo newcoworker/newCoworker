@@ -53,7 +53,7 @@ beforeEach(() => {
   guard.reset();
 });
 
-const LEAD = "+15555550102";
+const LEAD = "+12185550101";
 
 function bookingInput(over: Partial<UnassignedBookingAlertInput> = {}): UnassignedBookingAlertInput {
   return {
@@ -134,7 +134,7 @@ describe("the fetch guard itself", () => {
       // The real hosts are still captured rather than sent.
       await fetch("https://api.resend.com/emails", {
         method: "POST",
-        body: JSON.stringify({ to: "owner@example.com", subject: "s", text: "t", html: "h" })
+        body: JSON.stringify({ to: "redacted16@example.com", subject: "s", text: "t", html: "h" })
       });
       expect(probe.emails).toHaveLength(1);
     } finally {

@@ -289,6 +289,12 @@ export const TRIGGER_SCOPE_KEYS = [
   // Compact prior-thread context (relationship line plus recent messages on
   // the same thread), emitted by emailTriggerScope when the poller found any.
   "thread_context",
+  // A calendar invite's start, rendered in the business timezone
+  // ("Invite: Tue Nov 24, 9:00 AM MST"), emitted by emailTriggerScope when
+  // the mail is an invite and the business zone is known. Omitted otherwise,
+  // so a flow templating it renders nothing for ordinary mail. Nov 20 2026:
+  // the triage text copied the invite's GMT+8 wall time.
+  "invite_start_local",
   // The prospect an introducer put on To/Cc, split so a send step can use
   // them: `to` takes one address, `cc` takes the rest.
   "others_to",
@@ -360,6 +366,24 @@ const varName = z
   .regex(VAR_NAME_PATTERN, "must start with a letter and use letters/digits/underscore");
 
 /**
+ * One page phrase for a browse step's already-done markers (skipWhenText /
+ * continueWhenText). A single string keeps today's meaning (one phrase, 1 to
+ * 200 chars). An array holds 1 to 5 phrases, each 1 to 200 chars; an empty
+ * array and any empty or whitespace-only phrase are rejected, so a blank
+ * phrase can never match every page. The classifier trims phrases before
+ * matching, so a padded phrase still fires.
+ */
+const markerPhraseSchema = z
+  .string()
+  .min(1)
+  .max(200)
+  .refine((s) => s.trim().length > 0, { message: "marker phrase must not be blank" });
+const markerTextSchema = z.union([
+  z.string().min(1).max(200),
+  z.array(markerPhraseSchema).min(1).max(5)
+]);
+
+/**
  * A dynamic contact reference: a saved person whose phone is resolved LIVE at
  * run time (see ContactRef in _shared/ai_flows/types). `id` is a uuid row key in
  * ai_flow_team_members (employee) or contacts (contact). `label` is an
@@ -394,6 +418,17 @@ const conditionSchema = z.discriminatedUnion("type", [
     value: z.string().min(1).max(100).optional(),
     ref: contactRefSchema.optional(),
     caseInsensitive: z.boolean().optional()
+  }),
+  z.object({
+    type: z.literal("field_equals"),
+    // Picker-only: the flow editor Page picker writes this, the generic
+    // condition dropdown (TRIGGER_CONDITION_TYPES) never offers it. Only
+    // the two id fields a Meta webhook event carries as a flattened
+    // `field: value` line, so a flow can be pinned to one connected Page
+    // without typing a raw id. Evaluated as an exact line match (see
+    // evaluateTriggerConditions and the Deno twin in engine.ts).
+    field: z.enum(["page_id", "instagram_account_id"]),
+    value: z.string().min(1).max(200)
   })
 ]);
 
@@ -744,6 +779,7 @@ const stepId = z.string().min(1).max(60);
  */
 const sendSmsQuietHoursSchema = z.object({
   timezone,
+  lockTimezone: z.boolean().optional(),
   noSendAfter: hhmm,
   resumeAt: hhmm,
   emailFallbackVar: varName.optional(),
@@ -935,7 +971,7 @@ const nonBranchStepMembers = [
       // banner instead of the contact card), so the run ENDS gracefully; the
       // step is recorded "skipped" and the run finishes as done; instead of
       // extracting empty fields and failing downstream.
-      skipWhenText: z.string().min(1).max(200).optional(),
+      skipWhenText: markerTextSchema.optional(),
       // Already-satisfied guard (mirrors browse_action.continueWhenText): the
       // page carries this marker, so there is nothing worth reading HERE, but
       // the rest of the run still matters. Step recorded "skipped", run CARRIES
@@ -946,7 +982,7 @@ const nonBranchStepMembers = [
       // through to the next rung, not end the run. Ending it is what
       // skipWhenText is for. skipWhenText is evaluated FIRST and wins when both
       // markers match.
-      continueWhenText: z.string().min(1).max(200).optional(),
+      continueWhenText: markerTextSchema.optional(),
       // Page text overwrites the model's answer. A swallowed portal click can
       // leave the original button on the page while the model reports the
       // success phrase from its own prompt (HomeLight, Ron G., 2026-09-23:
@@ -1024,6 +1060,16 @@ const nonBranchStepMembers = [
         message: `noMatchVars must carry 1..${MAX_EXTRACT_FIELDS} entries`
       })
       .optional(),
+    // Optional whole-word subject guard: when set, the worker only extracts
+    // from a message whose subject names this first name as a whole word
+    // anywhere in it (subjectNamesFirstName); a message that fails the test
+    // is reported as a miss with skipped_subject, before any extraction,
+    // merge, or follow-up. The HomeLight contact retry sets this and
+    // additionally requires the "Contact information for" prefix on its
+    // own path, so a newer "Contact information for Josephine King" email
+    // never overwrites Joseph's contact. Other callers omit it and keep
+    // today's behavior.
+    subjectFirstName: z.string().min(1).max(200).optional(),
     when: whenSchema.optional()
   }),
   // Read typed fields out of a DOCUMENT, the triggering email's PDF/text
@@ -1631,6 +1677,16 @@ const nonBranchStepMembers = [
      * Only the literal `true` is accepted: absence IS the off state.
      */
     notifyFirstReachTarget: z.literal(true).optional(),
+    /**
+     * Copy the post-call summary to the contact's assigned agent
+     * (contacts.owner_employee_id), when one is assigned, available, and
+     * not already the primary recipient. A COPY, not a fifth notify
+     * source: the exactly-one rule still counts only notifyE164 /
+     * notifyRef / notifyOwner / notifyFirstReachTarget, and the owner
+     * still always gets the summary. Only the literal `true` is accepted:
+     * absence IS the off state.
+     */
+    copySummaryToAssignedAgent: z.literal(true).optional(),
     transfer: z
       .object({
         // Exactly one of toE164 / toRef (validateDefinitionSemantics).
@@ -1666,7 +1722,21 @@ const nonBranchStepMembers = [
          * position (the last resort stays last). Rotated refs must be
          * employees, since the cursor lives on the roster row.
          */
-        rotateFirst: z.number().int().min(2).max(3).optional()
+        rotateFirst: z.number().int().min(2).max(3).optional(),
+        /**
+         * Ring the dialed contact's assigned agent FIRST, then the authored
+         * refs: at dial time the worker rings the assigned agent first; if
+         * they are already in refs they move to the front (dropping the
+         * later copy), otherwise the worker prepends the contact's owning
+         * employee (contacts.owner_employee_id, ACTIVE roster row with a
+         * phone) to the ladder. With the flag on the ladder can be up to 4 rungs
+         * (the assigned agent plus up to 3 authored refs), and the total
+         * wait is rungs times ringSeconds, since each rung rings for
+         * ringSeconds before the next one starts. Only the literal `true`
+         * is accepted: absence IS the off state, and a contact with no
+         * assigned agent leaves the ladder unchanged.
+         */
+        reachAssignedAgentFirst: z.literal(true).optional()
       })
       .optional(),
     /** Optional lead fields the AI captures during the call. */
@@ -1985,11 +2055,16 @@ const nonBranchStepMembers = [
     // in this earlier-produced var (split on commas/newlines/semicolons). Only
     // valid alongside forEachLink (enforced in validateDefinitionSemantics).
     forEachLinkMatchVar: varName.optional(),
+    // Pre-loop actions for a forEachLink sweep: run once on the landing page,
+    // after it settles and before the list is collected (e.g. click_text
+    // "This week" to reveal the tab holding the rows). Only valid alongside
+    // forEachLink (enforced in validateDefinitionSemantics).
+    forEachSetupActions: z.array(browseActionItemSchema).min(1).max(15).optional(),
     // Terminal-state guard: when an action fails AND the page contains this
     // marker text (case-insensitive), the goal is already met (e.g. a lead
     // another agent already claimed) so the run ENDS gracefully; the step is
     // recorded "skipped" and the run finishes as done; instead of failing.
-    skipWhenText: z.string().min(1).max(200).optional(),
+    skipWhenText: markerTextSchema.optional(),
     // Already-satisfied guard. Same trigger as skipWhenText (an action failed
     // and the failure page carries this marker) but the OPPOSITE conclusion
     // about the rest of the run:
@@ -2003,7 +2078,7 @@ const nonBranchStepMembers = [
     // of the post-accept confirmation also makes such a step idempotent, so the
     // flow can be safely re-run for the same lead.
     // skipWhenText is evaluated FIRST and wins when both markers match.
-    continueWhenText: z.string().min(1).max(200).optional(),
+    continueWhenText: markerTextSchema.optional(),
     // Soft-fail: when an action fails with "no matching control on the page"
     // AFTER the render service's appear wait, skip this step and keep the rest
     // of the run going. Distinct from continueWhenText, which needs a success
@@ -2254,18 +2329,41 @@ const nonBranchStepMembers = [
     briefFromSmsContaining: z.string().min(2).max(200).optional(),
     when: whenSchema.optional()
   }),
-  // Single blind warm transfer (e.g. a known partner line that should connect
-  // straight to a person, bypassing the AI). Optional `whisper` is spoken to the
-  // caller before the bridge. A voice_transfer flow has exactly one step and no
-  // ring_handoff/voice_ai_intake (enforced in validateVoiceFlow).
+  // Live transfer (e.g. a known partner line that should connect straight to
+  // a person, bypassing the AI). The caller is rung through the same
+  // ring ladder as ring_handoff: ordered targets, each with its own ring
+  // window (default 20s), premium AMD, and a next-target path, so a carrier
+  // voicemail pickup never reads as a human answer. Optional `whisper` is
+  // spoken to the caller before the first ring. A voice_transfer flow has
+  // exactly one step and no ring_handoff/voice_ai_intake (enforced in
+  // validateVoiceFlow).
   z.object({
     id: stepId,
     type: z.literal("voice_transfer"),
-    // Exactly one of toE164 / toRef (enforced in validateVoiceFlow).
+    // Exactly one of toE164 / toRef, OR a non-empty targets list (enforced in
+    // validateVoiceFlow; a single target and a list never mix).
     toE164: e164.optional(),
     // Dynamic transfer target (saved employee/contact, resolved live).
     toRef: contactRefSchema.optional(),
+    // Ordered ring ladder: each target is rung in order until one answers.
+    // A target carries exactly one of toE164 / toRef, plus an optional
+    // per-target ringSeconds (default 20).
+    targets: z
+      .array(
+        z.object({
+          toE164: e164.optional(),
+          toRef: contactRefSchema.optional(),
+          ringSeconds: z.number().int().min(5).max(120).optional()
+        })
+      )
+      .optional(),
+    // Ring window for the single-target form (default 20).
+    ringSeconds: z.number().int().min(5).max(120).optional(),
     whisper: z.string().min(1).max(300).optional(),
+    // Missed-callback at the end of the ladder (spoken "we will call you
+    // right back" + a missed text to every target). Default-on; set false
+    // to opt a step out.
+    missedCallback: z.boolean().optional(),
     when: whenSchema.optional()
   }),
   // Outbound origination: place a call and, when the callee answers, let the AI
@@ -2633,10 +2731,20 @@ function templateStringsForStep(step: FlowStep): string[] {
       // (see planStep), so a templated target needs the same scope check as a
       // valueTemplate: a var no step produces would otherwise surface as a
       // runtime "rendered empty" failure instead of an authoring error.
-      return step.actions.flatMap((a) => [
-        a.valueTemplate ?? "",
-        a.target.includes("{{") ? a.target : ""
-      ]);
+      // forEachSetupActions get the same treatment: planStep renders them
+      // via renderBrowseActionItems, so an undefined {{vars.*}} in a setup
+      // action's target/valueTemplate must fail at author time, not at
+      // runtime when the loop's pre-loop actions run.
+      return [
+        ...step.actions.flatMap((a) => [
+          a.valueTemplate ?? "",
+          a.target.includes("{{") ? a.target : ""
+        ]),
+        ...(step.forEachSetupActions ?? []).flatMap((a) => [
+          a.valueTemplate ?? "",
+          a.target.includes("{{") ? a.target : ""
+        ])
+      ];
     case "email_extract":
       return step.matchTemplates ?? [];
     // The document source and the filing title are ordinary templates (the
@@ -2682,6 +2790,9 @@ function templateStringsForStep(step: FlowStep): string[] {
       const row = cadence as {
         openingEmail?: { subject?: string; body?: string } | null;
         touches?: Array<{ smsBody?: string; emailSubject?: string; emailBody?: string }>;
+        nurture?: {
+          messages?: Array<{ smsBody?: string; emailSubject?: string; emailBody?: string }>;
+        };
       };
       const out: string[] = [];
       if (row.openingEmail) {
@@ -2689,6 +2800,9 @@ function templateStringsForStep(step: FlowStep): string[] {
       }
       for (const touch of row.touches ?? []) {
         out.push(touch.smsBody ?? "", touch.emailSubject ?? "", touch.emailBody ?? "");
+      }
+      for (const message of row.nurture?.messages ?? []) {
+        out.push(message.smsBody ?? "", message.emailSubject ?? "", message.emailBody ?? "");
       }
       return out;
     }
@@ -2756,9 +2870,9 @@ const VOICE_STEPS = new Set<string>(VOICE_STEP_TYPES);
  * Voice flows have no vars/templates, so they get their own rules instead of the
  * scope checks below:
  *   - every step must be a voice step (ring_handoff/voice_ai_intake/voice_transfer);
- *   - a flow is EITHER a single blind transfer (exactly one voice_transfer, nothing
- *     else) OR a handoff chain (>= 1 ring_handoff, then an OPTIONAL single trailing
- *     voice_ai_intake); the two shapes never mix;
+ *   - a flow is EITHER a voice_transfer ladder (exactly one voice_transfer,
+ *     nothing else) OR a handoff chain (>= 1 ring_handoff, then an OPTIONAL
+ *     single trailing voice_ai_intake); the two shapes never mix;
  *   - voice_ai_intake must be the LAST step and needs a preceding ring_handoff
  *     (the product always rings a human before the AI takes over).
  * Returns human-readable issues (step-id uniqueness is checked by the caller).
@@ -2781,7 +2895,44 @@ export function validateVoiceFlow(def: AiFlowDefinition): string[] {
   // would strand the caller. Checked before the shape rules (which have early
   // returns) so every step gets a source check regardless of flow shape.
   for (const s of steps) {
-    if (s.type === "ring_handoff" || s.type === "voice_transfer") {
+    if (s.type === "voice_transfer") {
+      // A transfer step is EITHER one number (toE164 / toRef) OR an ordered
+      // targets list; each target carries exactly one source of its own.
+      if (Array.isArray(s.targets)) {
+        if (s.toE164 || s.toRef) {
+          issues.push(`Step "${s.id}" sets both toE164 and targets; use only one.`);
+        } else {
+          if (s.targets.length === 0) {
+            issues.push(
+              `Step "${s.id}" has no number to ring; set toE164 or pick a saved contact (toRef).`
+            );
+          }
+          s.targets.forEach((t, i) => {
+            const targetSources = [Boolean(t.toE164), Boolean(t.toRef)].filter(Boolean).length;
+            if (targetSources === 0) {
+              issues.push(
+                `Step "${s.id}" target ${i + 1} has no number to ring; set toE164 or pick a saved contact (toRef).`
+              );
+            } else if (targetSources > 1) {
+              issues.push(
+                `Step "${s.id}" target ${i + 1} sets both toE164 and toRef; use only one.`
+              );
+            }
+          });
+        }
+        continue;
+      }
+      const sources = [Boolean(s.toE164), Boolean(s.toRef)].filter(Boolean).length;
+      if (sources !== 1) {
+        issues.push(
+          sources === 0
+            ? `Step "${s.id}" has no number to ring; set toE164 or pick a saved contact (toRef).`
+            : `Step "${s.id}" sets both toE164 and toRef; use only one.`
+        );
+      }
+      continue;
+    }
+    if (s.type === "ring_handoff") {
       const sources = [Boolean(s.toE164), Boolean(s.toRef)].filter(Boolean).length;
       if (sources !== 1) {
         issues.push(
@@ -2895,10 +3046,10 @@ export function validateVoiceFlow(def: AiFlowDefinition): string[] {
   const intakes = steps.filter((s) => s.type === "voice_ai_intake");
 
   if (transfers.length > 0) {
-    // Blind-transfer flow: it must be the ONLY step.
+    // Transfer-ladder flow: it must be the ONLY step.
     if (steps.length !== 1) {
       issues.push(
-        "A voice_transfer flow connects the caller straight to one number; it must be the only step (no ring_handoff/voice_ai_intake)."
+        "A voice_transfer flow rings its targets in order; it must be the only step (no ring_handoff/voice_ai_intake)."
       );
     }
     return issues;
@@ -3165,6 +3316,16 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       }
     }
 
+    // forEachSetupActions runs once on the landing page before the loop's list
+    // is collected. It's meaningless without forEachLink.
+    if (step.type === "browse_action" && step.forEachSetupActions) {
+      if (!step.forEachLink) {
+        issues.push(
+          `Step "${step.id}" sets forEachSetupActions but has no forEachLink to prepare.`
+        );
+      }
+    }
+
     // browse_action.rememberUrlKeyedByVar persists the final URL under a phone
     // value from an EARLIER step OR a field THIS step extracts in the same pass
     // (e.g. accept a lead, read its phone, remember the page by that phone).
@@ -3287,6 +3448,21 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
         const problems = cadenceProblems(step.cadence);
         for (const problem of problems) {
           issues.push(`Step "${step.id}" schedule: ${problem}`);
+        }
+        // Contradiction guard: nurture pauses on a reply instead of
+        // ending, so a flow that stops on response would cancel the very
+        // run the nurture series is parked on. A stored schedule cannot be
+        // checked here (it lives on the business, not the definition), so
+        // this covers the inline schedule the author can see.
+        if (
+          step.cadence !== undefined &&
+          typeof step.cadence === "object" &&
+          (step.cadence as { mode?: unknown }).mode === "nurture" &&
+          def.options?.stopOnResponse === true
+        ) {
+          issues.push(
+            `Step "${step.id}" runs a nurture series, but this flow is set to stop when the contact replies; nurture pauses on a reply instead, so turn off "stop on response" or drop nurture mode.`
+          );
         }
       }
     }
@@ -3466,6 +3642,25 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
         if (ev.kind === "replied" && def.options?.pauseOnResponse !== undefined) {
           issues.push(
             `Step "${step.id}" watches for a reply, but this flow is set to pause when the contact replies; turn off "pause on response" or remove the replied goal.`
+          );
+        }
+        // Same contradiction for nurture mode: the reply pauses the series,
+        // it cannot also jump it to the checkpoint. Only the inline
+        // schedule is visible here; a stored nurture schedule is the
+        // author's responsibility.
+        if (
+          ev.kind === "replied" &&
+          def.steps.some(
+            (s) =>
+              s.type === "follow_up_cadence" &&
+              (s.source ?? "stored") === "inline" &&
+              s.cadence !== undefined &&
+              typeof s.cadence === "object" &&
+              (s.cadence as { mode?: unknown }).mode === "nurture"
+          )
+        ) {
+          issues.push(
+            `Step "${step.id}" watches for a reply, but this flow runs a nurture series that pauses when the contact replies; turn off nurture mode or remove the replied goal.`
           );
         }
       }

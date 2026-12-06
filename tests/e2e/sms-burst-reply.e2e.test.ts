@@ -30,7 +30,7 @@ import { judgeReply } from "./judge";
  * This file runs those exact strings against the live model.
  */
 
-const PHONE = "+15555550140";
+const PHONE = "+16785550127";
 
 const PRIOR = [
   { role: "user" as const, text: "[SMS] Hi" },

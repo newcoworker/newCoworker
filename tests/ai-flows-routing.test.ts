@@ -89,12 +89,12 @@ describe("parseRouting", () => {
       owner_direct: true,
       owner_nudges: 1,
       owner_direct_done: true,
-      owner_direct_e164: "+15555550135"
+      owner_direct_e164: "+16025550122"
     });
     expect(good.owner_direct).toBe(true);
     expect(good.owner_nudges).toBe(1);
     expect(good.owner_direct_done).toBe(true);
-    expect(good.owner_direct_e164).toBe("+15555550135");
+    expect(good.owner_direct_e164).toBe("+16025550122");
 
     const bad = parseRouting({
       owner_direct: "yes",

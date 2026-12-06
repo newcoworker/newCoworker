@@ -23,7 +23,13 @@ export type TriggerCondition =
   // sender matches when it contains ANY of the referenced person's LIVE
   // identity values (phone + aliases + email, resolved by the trigger hook
   // via resolveFromMatchesRefValues just before evaluation).
-  | { type: "from_matches"; value?: string; ref?: ContactRef; caseInsensitive?: boolean };
+  | { type: "from_matches"; value?: string; ref?: ContactRef; caseInsensitive?: boolean }
+  // Picker-only (the flow editor Page picker writes this; the generic
+  // condition dropdown never offers it). Exact equality on one of the two
+  // id fields a Meta webhook event carries as a flattened `field: value`
+  // line. Kept in sync with the zod conditionSchema in
+  // src/lib/ai-flows/schema.ts.
+  | { type: "field_equals"; field: "page_id" | "instagram_account_id"; value: string };
 
 /**
  * Inbound-SMS trigger. Conditions are evaluated against a CORRELATION WINDOW:
@@ -344,6 +350,13 @@ export type SendSmsQuietHours = {
    * see resolveTimezone in _shared/timezone.ts.
    */
   timezone: string;
+  /**
+   * Opt-in author lock: when true, the literal timezone above wins over a
+   * known contact zone, the old behavior. Default off. A step literal is
+   * otherwise the location-level default, below the contact. No existing
+   * flow sets this.
+   */
+  lockTimezone?: boolean;
   /** Last sendable local time, 24h "HH:MM" (e.g. "22:00"). */
   noSendAfter: string;
   /** Local time texting resumes, 24h "HH:MM" (e.g. "08:30"). */
@@ -562,9 +575,10 @@ export type FlowStep =
        * agent already claimed shows an "already been claimed" banner instead of
        * the contact card. The run then ENDS gracefully, the step is recorded
        * "skipped" and the run finishes as done, instead of extracting empty
-       * fields and failing a downstream step.
+       * fields and failing a downstream step. Either one phrase or an array
+       * of 1 to 5 phrases; any one match counts.
        */
-      skipWhenText?: string;
+      skipWhenText?: string | string[];
       /**
        * Already-satisfied guard (mirrors browse_action.continueWhenText): the
        * page carries this marker, so there is nothing worth reading HERE, but
@@ -575,9 +589,10 @@ export type FlowStep =
        * whose details have not landed yet ("details pending") should fall
        * through to the next rung rather than end the run, which is what
        * skipWhenText would do. skipWhenText is checked FIRST and wins when both
-       * markers match.
+       * markers match. Either one phrase or an array of 1 to 5 phrases; any
+       * one match counts.
        */
-      continueWhenText?: string;
+      continueWhenText?: string | string[];
       /**
        * Page text overwrites the model's answer after extraction. Each rule
        * is a case-insensitive substring of the visible text or raw HTML; on a
@@ -641,6 +656,16 @@ export type FlowStep =
        * so an earlier read's real value is never clobbered by a later no-match.
        */
       noMatchVars?: Record<string, string>;
+      /**
+       * Optional whole-word subject guard (a template, rendered at plan
+       * time): the first name the fetched message's subject must name as a
+       * whole word anywhere in it. When set and the subject fails the test,
+       * the worker returns { found: false, skipped_subject } before any
+       * extraction, merge, or follow-up. The HomeLight contact retry sets
+       * this and additionally requires the "Contact information for"
+       * prefix on its own path. Omit it to keep today's behavior.
+       */
+      subjectFirstName?: string;
       when?: StepCondition;
     }
   | {
@@ -1232,6 +1257,12 @@ export type FlowStep =
        */
       forEachLinkMatchVar?: string;
       /**
+       * Pre-loop actions for a `forEachLink` sweep: run once on the landing
+       * page after it settles and before the list is collected (e.g. open the
+       * tab holding the rows). Only meaningful with `forEachLink`.
+       */
+      forEachSetupActions?: BrowseActionItem[];
+      /**
        * Terminal-state guard: when a UI action fails AND the loaded page contains
        * this marker text (case-insensitive substring of the page source), the
        * automation's goal is already met (e.g. a lead another agent already
@@ -1239,8 +1270,9 @@ export type FlowStep =
        * the step is recorded "skipped" and the run finishes as done, instead of
        * dead-lettering as a failure. Use for pages whose action can be a legitimate
        * no-op (e.g. Clever's "this referral opportunity has already been claimed").
+       * Either one phrase or an array of 1 to 5 phrases; any one match counts.
        */
-      skipWhenText?: string;
+      skipWhenText?: string | string[];
       /**
        * Already-satisfied guard. Same trigger as skipWhenText (an action failed
        * and the failure page carries this marker) but the OPPOSITE verdict on
@@ -1253,8 +1285,9 @@ export type FlowStep =
        * Pointing this at a fragment of the post-action confirmation also makes
        * the step idempotent, so the flow can be safely re-run for the same lead.
        * skipWhenText is checked FIRST and wins when both markers match.
+       * Either one phrase or an array of 1 to 5 phrases; any one match counts.
        */
-      continueWhenText?: string;
+      continueWhenText?: string | string[];
       /**
        * Soft-fail: when an action fails with "no matching control on the page"
        * AFTER the appear wait, skip this step and keep the rest of the run
@@ -1636,6 +1669,13 @@ export type FlowStep =
       notifyOwner?: true;
       /** Summary goes to the resolved FIRST reach-ladder target of this call. */
       notifyFirstReachTarget?: true;
+      /**
+       * Copy the post-call summary to the contact's assigned agent
+       * (contacts.owner_employee_id). A copy, not a fifth notify source:
+       * the exactly-one rule ignores it, and the owner still always gets
+       * the summary. The worker resolves the number at plan time.
+       */
+      copySummaryToAssignedAgent?: true;
       /** Optional live-transfer config (pre-alert SMS + warm transfer). */
       transfer?: PlaceCallTransfer;
       /**
@@ -1652,6 +1692,16 @@ export type FlowStep =
         preSmsTemplate?: string;
         /** Round-robin the first N refs by last_reach_first_at (see schema). */
         rotateFirst?: number;
+        /**
+         * Ring the dialed contact's assigned agent first: at dial time the
+         * worker rings the assigned agent first; if they are already in
+         * refs they move to the front (dropping the later copy), otherwise
+         * the worker prepends the contact's owning employee
+         * (contacts.owner_employee_id, ACTIVE roster row with a phone) to
+         * the ladder. Absence IS the off state; a contact with no assigned agent
+         * leaves the ladder unchanged.
+         */
+        reachAssignedAgentFirst?: true;
       };
       /** Optional lead fields the AI captures during the call. */
       captureFields?: string[];
@@ -1821,16 +1871,28 @@ export type FlowStep =
   | {
       id: string;
       /**
-       * Single blind warm transfer: connect the caller straight to `toE164`,
-       * optionally speaking `whisper` first. A voice_transfer flow has exactly
-       * one step (no ring_handoff/voice_ai_intake).
+       * Live transfer: ring the targets in order through the warm-handoff
+       * ladder (per-target ring window, premium AMD, next-target advance),
+       * optionally speaking `whisper` first. A voice_transfer flow has
+       * exactly one step (no ring_handoff/voice_ai_intake). The single-target
+       * form (toE164 / toRef, optional ringSeconds) stays backward
+       * compatible; `targets` carries the ordered ladder.
        */
       type: "voice_transfer";
-      /** Exactly one of toE164 / toRef (validated at author time). */
+      /** Exactly one of toE164 / toRef, unless `targets` is set (validated at author time). */
       toE164?: string;
       /** Dynamic transfer target resolved live just before compile. */
       toRef?: ContactRef;
+      /** Ordered ladder targets; exactly one of toE164 / toRef per target. */
+      targets?: Array<{ toE164?: string; toRef?: ContactRef; ringSeconds?: number }>;
+      /** Ring window (seconds) for the single-target form; default 20. */
+      ringSeconds?: number;
       whisper?: string;
+      /**
+       * Missed-callback at the end of the ladder (spoken callback message +
+       * missed text to every target). Default-on; false opts the step out.
+       */
+      missedCallback?: boolean;
       when?: StepCondition;
     }
   | {
@@ -1859,7 +1921,8 @@ export type FlowStep =
        * Park and wake again for each touch on the business follow-up
        * schedule. Stops when the lead replies, opts out, or the schedule
        * ends. "stored" (the default) reads business_configs. "inline" carries
-       * the schedule on the step.
+       * the schedule on the step. A schedule with mode "nurture" repeats
+       * its message pool until a stop condition instead of ending.
        */
       type: "follow_up_cadence";
       source?: "stored" | "inline";

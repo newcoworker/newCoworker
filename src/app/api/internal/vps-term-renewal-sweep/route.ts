@@ -54,28 +54,34 @@ async function runSweep(request: Request): Promise<Response> {
       token: process.env.HOSTINGER_API_TOKEN ?? ""
     });
 
-    const sweepResult = await runTermRenewalSweep({
-      listBusinesses,
-      listBusinessIdsWithLiveSubscription,
-      listSubscriptionsByBusinessIds,
-      listSubscriptionTiersByBusinessIds,
-      listCatalog: () => hostinger.listCatalog("VPS"),
-      listBillingSubscriptions: () => hostinger.listBillingSubscriptions(),
-      hasActiveVpsMigrationLock,
-      tryClaimVpsMigration,
-      releaseVpsMigrationLock,
-      getBusiness,
-      getSubscription,
-      updateSubscription,
-      getActiveVpsSshKey,
-      hostinger,
-      backupBusinessData,
-      restoreBusinessData,
-      orchestrateProvisioning,
-      releaseVpsToPool,
-      markVpsNeverRenew,
-      sendOpsEmail: sendOpsHardwareMigrationEmail
-    });
+    const sweepResult = await runTermRenewalSweep(
+      {
+        listBusinesses,
+        listBusinessIdsWithLiveSubscription,
+        listSubscriptionsByBusinessIds,
+        listSubscriptionTiersByBusinessIds,
+        listCatalog: () => hostinger.listCatalog("VPS"),
+        listBillingSubscriptions: () => hostinger.listBillingSubscriptions(),
+        hasActiveVpsMigrationLock,
+        tryClaimVpsMigration,
+        releaseVpsMigrationLock,
+        getBusiness,
+        getSubscription,
+        updateSubscription,
+        getActiveVpsSshKey,
+        hostinger,
+        backupBusinessData,
+        restoreBusinessData,
+        orchestrateProvisioning,
+        releaseVpsToPool,
+        markVpsNeverRenew,
+        sendOpsEmail: sendOpsHardwareMigrationEmail
+      },
+      // KYP, Nov 27 2026: one phase per invocation, so no single run can
+      // hit the 30-minute Vercel cap the way the all-in-one migration did.
+      // The watchdog resumes the next persisted phase on its next tick.
+      { chunked: true }
+    );
     const result = await applyHostingerListFlakePaging(
       sweepResult,
       "vps-term-renewal-sweep",

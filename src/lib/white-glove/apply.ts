@@ -33,6 +33,7 @@ import {
   type IntakeAnswers,
   type IntakeMeta
 } from "@/lib/white-glove/template";
+import { trimEdgeChars } from "../../../supabase/functions/_shared/text_trim";
 
 // ── Marker-delimited vault blocks ───────────────────────────────────────────
 
@@ -310,7 +311,7 @@ export function compileGreetingPlaceholders(greeting: string): GreetingCompilati
   const body = greeting.replace(PLACEHOLDER_RE, (whole, rawToken: string) => {
     const token = rawToken.trim();
     if (token.toLowerCase() === "name") return "{{vars.lead_name}}";
-    const slug = token.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+    const slug = trimEdgeChars(token.toLowerCase().replace(/[^a-z0-9]+/g, "_"), "_");
     const varName = `lead_${slug}`;
     if (!slug || !VAR_NAME_PATTERN.test(varName)) return token;
     const existing = extraFields.find((f) => f.name === varName);

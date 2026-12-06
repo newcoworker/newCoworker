@@ -35,7 +35,12 @@
  *   every other rule here stayed silent, and nothing else did either. The
  *   lead ($800K, 85213) was simply lost, and it took a month and a hand
  *   audit to notice. See `isAcceptPrompt` for why the signature is the LAST
- *   caller turn rather than a repeat count.
+ *   caller turn rather than a repeat count. One exemption, from call
+ *   c9fa14f7 (HomeLight claim, 2026-12-01): the last turn was one string,
+ *   "Press one to agree Connecting you now. Say hi at the beep.", and the
+ *   AI had pressed 1, so the rule fired on a claim the partner had already
+ *   confirmed. A recorded press of the requested key plus a connecting line
+ *   in that same turn clears the finding; a press alone never does.
  *
  *   `invented_amount` / `briefed_amount` (calls 60a64ddd 2026-08-20 and
  *   5339954d 2026-09-06, Amy Laidlaw). Calling a Clever seller lead, the AI
@@ -52,8 +57,8 @@
  *
  *   `invented_contact_number` (calls 68ca8cdb 2026-08-26 and 5b335fc8
  *   2026-08-27, again Amy Laidlaw). Ad-libbing a voicemail sign-off, the
- *   model told leads to "give us a call back at 555-555-0118" and
- *   555-555-0119, numbers belonging to nobody on the account. Thirteen
+ *   model told leads to "give us a call back at 480-555-0112" and
+ *   480-555-0113, numbers belonging to nobody on the account. Thirteen
  *   distinct fabrications preceded these over 45 days; the prompt rule
  *   shipped against them (PR #1612, `NO_INVENTED_CONTACT_LINE`) was verified
  *   deployed and still failed on 2 of the first 8 machine calls, which is why
@@ -110,8 +115,11 @@ const ROLE_TOKEN_LEAK = /(^|[\s.!?"'])(user|assistant|model)\s*[:\n]/i;
  * fetching the person (BA Fitness, call 10f2aa1d, 2026-11-17: "I'll see if
  * this person is available."), so the phrase alone must never stamp the leg
  * as a machine. A carrier hold announcement is still caught by
- * "your call is important". Lockstep with
- * vps/voice-bridge/src/machine-phrases.ts.
+ * "your call is important". Call screener prompts are deliberately ABSENT
+ * for the same reason a screen is not a mailbox: a robotic voice asking for
+ * a name is screening for a real person who is listening (PR #2407
+ * follow-up). They live only in SCREENER_PHRASES below, used for quote
+ * filtering. Lockstep with vps/voice-bridge/src/machine-phrases.ts.
  */
 export const MACHINE_PHRASES = [
   "press one",
@@ -128,6 +136,26 @@ export const MACHINE_PHRASES = [
   "is not available",
   "your call is important"
 ];
+
+/**
+ * Phrases a live call screener says (iOS call screening, Google Call
+ * Screen). Deliberately NOT in MACHINE_PHRASES: a screener is screening
+ * for a real person who is listening, not a mailbox, so these prompts must
+ * never arm beep-speak (the bridge's heardMachinePhrase) or flag
+ * talked_to_recording (PR #2407 follow-up). They only ever filter quotes:
+ * a screener prompt quoted in an offer still reads as if the lead said it
+ * (Amy 621a5b0d, Nov 2026), so loadContactSaid drops them through
+ * looksMachineOrScreenerGenerated. The other two prompts from that bug
+ * ("record your name after the tone", "leave a message after the tone")
+ * are already covered by MACHINE_PHRASES above.
+ *
+ * Exported so the bridge can keep a lockstep copy: the owner SMS relabels
+ * a screener prompt as "Call screener:" instead of quoting it as the
+ * lead's words (Dec 2026, greeting and screener fix), and the bridge
+ * cannot import this Deno `_shared` module. Pinned by
+ * tests/voice-bridge-machine-phrases-lockstep.test.ts.
+ */
+export const SCREENER_PHRASES = ["screening service", "state your name and why you're calling"];
 
 /**
  * Assistant turns before "it held a conversation with the machine".
@@ -172,11 +200,99 @@ export const DEFAULT_MIN_ASSISTANT_TURNS = 3;
  * keypress and the same-sentence window still have to hold.
  */
 const ACCEPT_PROMPT =
-  /press\s+(?:\d+|one|two|three|four|five|zero|pound|star)\b[^.!?]{0,90}?\b(?:agree|accept|be\s+connected|connect\s+you|connected\s+to)\b/i;
+  /press\s+(\d+|one|two|three|four|five|zero|pound|star)\b[^.!?]{0,90}?\b(?:agree|accept|be\s+connected|connect\s+you|connected\s+to)\b/i;
 
 /** True when this caller turn is a partner accept prompt (see ACCEPT_PROMPT). */
 export function isAcceptPrompt(text: string): boolean {
   return ACCEPT_PROMPT.test(text);
+}
+
+/**
+ * Spoken key words the partner's accept prompt can ask for, mapped to the
+ * digit the bridge records in the telemetry press events.
+ */
+const SPOKEN_KEY_DIGITS: Record<string, string> = {
+  one: "1",
+  two: "2",
+  three: "3",
+  four: "4",
+  five: "5",
+  zero: "0",
+  pound: "#",
+  star: "*"
+};
+
+/** The key a prompt asked for, as the digit the bridge records, or the digits as spoken. */
+function spokenKeyToDigit(key: string): string {
+  const lower = key.toLowerCase();
+  return SPOKEN_KEY_DIGITS[lower] ?? key;
+}
+
+/**
+ * The partner actually connecting us, in the same turn as the prompt:
+ * "Connecting you now". Present-tense "connecting" only. The prompt's own
+ * "to be connected to the client" is a promise, not the handoff, so "be
+ * connected" / "connected to" must NOT match here: on the 3578b1a7 shape the
+ * last turn is only the prompt, and a press alone is not proof the partner
+ * accepted.
+ */
+const CONNECTING_LINE = /connecting\s+(you|now)\b/i;
+
+/**
+ * Whether the gate was cleared by a recorded press: the press hit the key
+ * the prompt asked for AND the same last caller turn carries a connecting
+ * line AFTER the accept prompt. A press alone is not enough (a provider OK
+ * on the press is not proof the partner accepted), and a press of a
+ * different key still flags even with a connecting line in the turn. The
+ * order matters: if the connecting line comes first and a later accept
+ * prompt is still the last thing the partner said, the flag stays, because
+ * the partner never connected us after asking. promptEnd is the end of the
+ * accept-prompt match (its defining verb), so a connecting line before
+ * that point does not clear the flag.
+ */
+function gateClearedByPress(
+  lastText: string,
+  requestedKey: string,
+  acceptedPresses: readonly string[] | undefined,
+  promptEnd: number
+): boolean {
+  if (!acceptedPresses || acceptedPresses.length === 0) return false;
+  if (!acceptedPresses.includes(spokenKeyToDigit(requestedKey))) return false;
+  return CONNECTING_LINE.test(lastText.slice(promptEnd));
+}
+
+/**
+ * One telemetry_events row, narrowed to what press detection needs.
+ */
+export type TelemetryPressRow = { event_type?: unknown; payload?: unknown };
+
+/**
+ * The successful DTMF presses for one call, as digit strings, from
+ * telemetry_events rows. Only voice_bridge_ivr_gate_pressed and
+ * voice_bridge_ivr_gate_repressed count: a failed or listening event is not
+ * a press at all, and a provider OK on the press is not proof the partner
+ * accepted, which is why this only ever feeds the cleared-case check below
+ * and never clears a flag on its own. Rows carry payload.digits; anything
+ * else is not a press record.
+ */
+export function acceptedPressDigits(rows: readonly TelemetryPressRow[]): string[] {
+  const out: string[] = [];
+  for (const row of rows) {
+    if (
+      row.event_type !== "voice_bridge_ivr_gate_pressed" &&
+      row.event_type !== "voice_bridge_ivr_gate_repressed"
+    ) {
+      continue;
+    }
+    const payload = row.payload;
+    if (!payload || typeof payload !== "object") continue;
+    const digits = (payload as Record<string, unknown>).digits;
+    if (typeof digits !== "string") continue;
+    const d = digits.trim();
+    if (d === "") continue;
+    out.push(d);
+  }
+  return out;
 }
 
 /**
@@ -308,10 +424,10 @@ export function hasRoleLeak(text: string): boolean {
 }
 
 /**
- * A phone-ish value normalized to spoken 3-3-4 form ("555-555-0118"), or null
+ * A phone-ish value normalized to spoken 3-3-4 form ("480-555-0112"), or null
  * when it does not hold a North American number. One canonical form is what
- * lets an E.164 column, a flow script's "(555) 555-0118" and a transcribed
- * "555.555.0118" all compare equal.
+ * lets an E.164 column, a flow script's "(480) 555-0112" and a transcribed
+ * "480.555.0112" all compare equal.
  */
 export function spokenNumberForm(value: unknown): string | null {
   const digits = String(value ?? "").replace(/\D/g, "");
@@ -397,6 +513,20 @@ export function looksMachineGenerated(text: string): boolean {
   return MACHINE_PHRASES.some((p) => t.includes(p));
 }
 
+/**
+ * Machine OR screener evidence, for quote filtering only. A screener prompt
+ * on a call that later reached a person is still not the lead's own words,
+ * so loadContactSaid drops it; but it is not a recording, so nothing else
+ * may use this helper: beep-speak and talked_to_recording read
+ * looksMachineGenerated, never this.
+ */
+export function looksMachineOrScreenerGenerated(text: string): boolean {
+  const t = text.toLowerCase();
+  return (
+    MACHINE_PHRASES.some((p) => t.includes(p)) || SCREENER_PHRASES.some((p) => t.includes(p))
+  );
+}
+
 function isAssistant(turn: IntegrityTurn): boolean {
   return turn.role === "assistant";
 }
@@ -456,6 +586,15 @@ export function detectCallIntegrity(
      * finding. See `amountsFromCallBrief`.
      */
     briefedAmounts?: ReadonlySet<number>;
+    /**
+     * This call's successful DTMF press records, as digit strings (see
+     * `acceptedPressDigits`). Used only by the gate rule: a press of the
+     * requested key plus a connecting line in the same last caller turn
+     * clears gate_never_cleared (call c9fa14f7). A press alone never clears
+     * it, and a press of a different key never clears it. Omitted or empty,
+     * the gate rule runs exactly as before.
+     */
+    acceptedPresses?: readonly string[];
   } = {}
 ): CallIntegrityFinding[] {
   const findings: CallIntegrityFinding[] = [];
@@ -532,15 +671,30 @@ export function detectCallIntegrity(
   // The partner was still asking us to accept when the call ended, so the
   // referral was never taken. Checked against the LAST caller turn only: see
   // ACCEPT_PROMPT for why a repeat count cannot separate a lost referral from
-  // a won one.
+  // a won one. Cleared when the AI pressed the requested key and the partner
+  // then said a connecting line in that same turn (call c9fa14f7): the prompt
+  // and the handoff share one turn with no period between them, so the last
+  // turn still matches ACCEPT_PROMPT even though the gate was cleared.
   const lastCaller = callerTurns[callerTurns.length - 1];
-  if (lastCaller && isAcceptPrompt(textOf(lastCaller))) {
-    findings.push({
-      kind: "gate_never_cleared",
-      detail:
-        "the call ended with the partner still asking us to accept: " +
-        `"${clipEvidenceQuote(textOf(lastCaller), 160)}"`
-    });
+  if (lastCaller) {
+    const lastText = textOf(lastCaller);
+    const keyMatch = ACCEPT_PROMPT.exec(lastText);
+    if (
+      keyMatch !== null &&
+      !gateClearedByPress(
+        lastText,
+        keyMatch[1],
+        opts.acceptedPresses,
+        keyMatch.index + keyMatch[0].length
+      )
+    ) {
+      findings.push({
+        kind: "gate_never_cleared",
+        detail:
+          "the call ended with the partner still asking us to accept: " +
+          `"${clipEvidenceQuote(lastText, 160)}"`
+      });
+    }
   }
 
   const machineTurns = callerTurns.filter((t) => looksMachineGenerated(textOf(t)));

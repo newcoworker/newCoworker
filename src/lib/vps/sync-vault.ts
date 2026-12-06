@@ -41,6 +41,10 @@ import {
   KNOWLEDGE_WINS_LINE,
   memoryForPrompt
 } from "../../../supabase/functions/_shared/knowledge_precedence";
+import {
+  BRAND_POLICY_GUARD_LINE,
+  filterBrandSections
+} from "@/lib/brand-sections";
 import { sshExecPinned } from "@/lib/hostinger/ssh-pinned";
 import { getActiveVpsSshKeyForBusiness, type VpsSshKeyRow } from "@/lib/db/vps-ssh-keys";
 import { getBusinessConfig, type ConfigRow } from "@/lib/db/configs";
@@ -144,24 +148,58 @@ export const DEFAULT_AGENT_INSTRUCTIONS_FALLBACK =
  * Exported for test parity, the same composition runs both at provision
  * time (in bash) and on every dashboard save (here in TS), and a
  * regression in either path silently breaks the agent's grounding.
+ *
+ * Brand-scoped knowledge (one tenant, two businesses): `opts.brand` is
+ * the conversation's brand when the caller knows it (lead source, flow,
+ * or inbound number), or null/omitted when it cannot be determined.
+ * A section marked for a named brand is only injected into a
+ * conversation attributed to that brand. When the brand is unknown, every
+ * brand-scoped section is withheld and the guard line is appended, so
+ * the AI hands a policy question to the owner instead of quoting the
+ * wrong brand's terms. The vault sync calls without a brand (there is no
+ * conversation), so the synced Rowboat instructions never carry a
+ * brand's policy facts to the wrong contact.
  */
 export function buildAgentInstructions(
   config: Pick<ConfigRow, "soul_md" | "identity_md" | "memory_md" | "website_md" | "profile_md">,
-  documentsMd: string = ""
+  documentsMd: string = "",
+  opts: { brand?: string | null } = {}
 ): string {
   const trim = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
-  const identity = trim(config.identity_md);
-  const profile = trim(config.profile_md);
-  const soul = trim(config.soul_md);
-  const website = trim(config.website_md);
-  const documents = trim(documentsMd);
+  const brand = typeof opts.brand === "string" ? opts.brand : null;
+  const filter = (md: string): { filtered: string; dropped: boolean } => {
+    const filtered = filterBrandSections(md, brand);
+    return { filtered, dropped: filtered !== md };
+  };
+  const identityPart = filter(trim(config.identity_md));
+  const profilePart = filter(trim(config.profile_md));
+  const soulPart = filter(trim(config.soul_md));
+  const websitePart = filter(trim(config.website_md));
+  const documentsPart = filter(trim(documentsMd));
   // The stored memory.md file stays the owner's document. The instructions
   // string drops bullets that contradict the knowledge document or a
   // specific instruction in soul, which is what the coworker actually reads.
-  const memory = memoryForPrompt(identity, trim(config.memory_md), soul).trim();
+  // memoryForPrompt sees the brand-filtered identity and soul, so a memory
+  // bullet is only dropped for a contradiction the agent can actually see.
+  const memoryRaw = memoryForPrompt(identityPart.filtered, trim(config.memory_md), soulPart.filtered).trim();
+  const memoryPart = filter(memoryRaw);
+  const identity = identityPart.filtered;
+  const profile = profilePart.filtered;
+  const soul = soulPart.filtered;
+  const website = websitePart.filtered;
+  const documents = documentsPart.filtered;
+  const memory = memoryPart.filtered;
+  const droppedBrandSections =
+    identityPart.dropped ||
+    profilePart.dropped ||
+    soulPart.dropped ||
+    websitePart.dropped ||
+    documentsPart.dropped ||
+    memoryPart.dropped;
   const parts = [identity, profile, soul, website, documents, memory].filter((s) => s.length > 0);
   if ((identity || soul) && memory) parts.push(KNOWLEDGE_WINS_LINE);
   if (parts.length === 0) return DEFAULT_AGENT_INSTRUCTIONS_FALLBACK;
+  if (!brand && droppedBrandSections) parts.push(BRAND_POLICY_GUARD_LINE);
   return parts.join("\n\n");
 }
 

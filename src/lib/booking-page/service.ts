@@ -26,6 +26,7 @@ import { randomUUID } from "crypto";
 import {
   BOOKING_PAGE_SOURCE,
   DASHBOARD_BOOKING_SOURCE,
+  bookingPageDisplayName,
   countBookingsBetween,
   countUpcomingByAssignee,
   stampAssigneeIfUnset,
@@ -41,6 +42,7 @@ import {
   deleteManagedBooking
 } from "@/lib/booking-page/db";
 import type { BookingPageRow } from "@/lib/booking-page/db";
+import { pageLogoUrl, themeForBackground } from "@/lib/booking-page/branding";
 import {
   mintBookingManageToken,
   parseBookingPageRef,
@@ -98,6 +100,7 @@ import {
 } from "@/lib/calendar-tools/handlers";
 import { getCaldavBusyBlocks } from "@/lib/calendar-tools/caldav";
 import { withSelectedBusySources } from "@/lib/calendar-tools/busy-source-read";
+import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 import { nativeBookingSuppressed } from "@/lib/setmore/link";
 import { mergeSetmoreBusy } from "@/lib/setmore/busy";
 import { getBusiness, isGoogleMeetEnabled } from "@/lib/db/businesses";
@@ -198,6 +201,18 @@ export type BookingPageMode = "provider" | "platform";
 export type BookingPageContext = {
   businessId: string;
   businessName: string;
+  /** The name visitors see: the page brand when set, else the business name. */
+  displayName: string;
+  /** The page logo URL, or null when the page has none. */
+  logoUrl: string | null;
+  /** Hide the "Powered by New Coworker" footer on this page. */
+  hidePoweredBy: boolean;
+  /** The page's own colors, each null when unset. */
+  brandColors: { primary: string | null; text: string | null; background: string | null };
+  /** "light" when the page background is light, else "dark" (today's default). */
+  logoTheme: "light" | "dark";
+  /** The wide logo for the page's theme, null when unset (falls back to square). */
+  headerLogoUrl: string | null;
   timezone: string;
   description: string | null;
   allowedDurations: number[];
@@ -300,6 +315,16 @@ export async function getBookingPageContext(
     context: {
       businessId: page.business_id,
       businessName: business.name,
+      displayName: bookingPageDisplayName(page, business.name),
+      logoUrl: page.logo_url?.trim() || null,
+      hidePoweredBy: page.hide_powered_by ?? false,
+      brandColors: {
+        primary: page.brand_primary_color?.trim() || null,
+        text: page.brand_text_color?.trim() || null,
+        background: page.brand_background_color?.trim() || null
+      },
+      logoTheme: themeForBackground(page.brand_background_color),
+      headerLogoUrl: pageLogoUrl(page, "wide", themeForBackground(page.brand_background_color)),
       timezone: business.timezone?.trim() || "UTC",
       description: page.description,
       allowedDurations: page.allowed_durations,
@@ -863,8 +888,6 @@ export type SubmitPublicBookingResult =
     }
   | BookingPageFailure;
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
 /** Who is submitting. The write path is shared. The stamp is not. */
 type BookingOrigin = "booking_page" | "dashboard";
 
@@ -996,8 +1019,8 @@ async function submitResolvedBooking(
   // meeting type puts its own name on the event, so "Liz + New Coworker:
   // Discovery call" beats a bare duration.
   const summary = meetingType
-    ? `${name} + ${context.businessName}: ${meetingType.name}`
-    : `${name} + ${context.businessName} (${durationMinutes} min)`;
+    ? `${name} + ${context.displayName}: ${meetingType.name}`
+    : `${name} + ${context.displayName} (${durationMinutes} min)`;
 
   // The page's intake questions, answered. Validated here but only REFUSED
   // after the idempotent resubmit check below: a visitor whose first submit
@@ -1023,8 +1046,7 @@ async function submitResolvedBooking(
   if (
     name.length === 0 ||
     name.length > 200 ||
-    !EMAIL_RE.test(email) ||
-    email.length > 320 ||
+    !isPlausibleEmail(email) ||
     note.length > 1000 ||
     !phoneResult.ok ||
     // Full E.164 only: normalizeContactNumber also passes 3-8 digit short
@@ -1131,6 +1153,7 @@ async function submitResolvedBooking(
         name,
         intakeAnswers: intakeLines.length > 0 ? intakeAnswers : null,
         meetingTypeId: meetingType?.id ?? null,
+        bookingPageId: context.page.id,
         bookingSource
       }
     ).catch((err: unknown) => {
@@ -1313,7 +1336,7 @@ async function submitResolvedBooking(
       kind: effective.paymentKind,
       amountCents: effective.paymentAmountCents,
       currency: effective.paymentCurrency,
-      title: effective.title ?? `${context.businessName} (${durationMinutes} min)`,
+      title: effective.title ?? `${context.displayName} (${durationMinutes} min)`,
       catalogObjectId: effective.squareCatalogObjectId,
       startAt: start.toISOString(),
       startLocal: formatBookingStartLocal(start.toISOString(), context.timezone),
@@ -1611,6 +1634,7 @@ async function submitResolvedBooking(
       assigneeMemberId: assignee,
       intakeAnswers: intakeLines.length > 0 ? intakeAnswers : null,
       meetingTypeId: meetingType?.id ?? null,
+      bookingPageId: context.page.id,
       bookingSource
     }
   )
@@ -1727,7 +1751,12 @@ async function submitResolvedBooking(
   if (context.page.send_confirmation_email) {
     await sendBookingConfirmationEmail({
       businessId: context.businessId,
-      businessName: context.businessName,
+      businessName: context.displayName,
+      brandLogoUrl: context.logoUrl,
+      hidePlatformSignature: context.hidePoweredBy,
+      customBody: context.page.confirmation_text ?? null,
+      senderDisplayName: context.page.sender_display_name ?? null,
+      replyToEmail: context.page.reply_to_email ?? null,
       businessTimeZone: context.timezone,
       startIso: start.toISOString(),
       durationMinutes,
@@ -1852,7 +1881,7 @@ function dashboardAttendee(input: {
     return { ok: false, detail: "contact_incomplete", missing: "name" };
   }
   const email = input.email?.trim() ?? "";
-  if (!EMAIL_RE.test(email) || email.length > 320) {
+  if (!isPlausibleEmail(email)) {
     return { ok: false, detail: "contact_incomplete", missing: "email" };
   }
   return { ok: true, name, phone, email };

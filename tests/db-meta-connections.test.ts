@@ -23,18 +23,30 @@ import {
   getActiveMetaConnectionByInstagramId,
   getActiveMetaConnectionByPageId,
   getMetaConnection,
+  getMetaConnectionById,
+  getMetaConnectionByInstagramId,
   getMetaConnectionByPageId,
   getMetaPageClaim,
   getPublicMetaConnection,
+  getPublicMetaConnectionById,
+  insertPendingMetaConnection,
+  listMetaConnections,
+  listMetaConnectionsByMetaUserId,
+  listPublicMetaConnections,
   savePendingMetaConnection,
   setMetaConnectionActive,
+  setMetaConnectionActiveById,
   setMetaConnectionDataset,
+  setMetaConnectionDatasetById,
   setMetaConnectionDmAutoReply,
+  setMetaConnectionDmAutoReplyById,
+  setMetaConnectionLabel,
+  setMetaConnectionLabelById,
   toPublicMetaConnection,
-  listMetaConnectionsByMetaUserId,
   deleteMetaConnectionById,
   setMetaConnectionUserId,
-  setMetaTokenInvalid
+  setMetaTokenInvalid,
+  setMetaTokenInvalidById
 } from "@/lib/db/meta-connections";
 
 type Chain = {
@@ -45,6 +57,7 @@ type Chain = {
   eq: ReturnType<typeof vi.fn>;
   is: ReturnType<typeof vi.fn>;
   limit: ReturnType<typeof vi.fn>;
+  order: ReturnType<typeof vi.fn>;
   single: ReturnType<typeof vi.fn>;
   maybeSingle: ReturnType<typeof vi.fn>;
 };
@@ -58,6 +71,7 @@ function chain(terminal?: unknown): Chain & PromiseLike<unknown> {
     eq: vi.fn(() => c),
     is: vi.fn(() => c),
     limit: vi.fn(() => c),
+    order: vi.fn(() => c),
     single: vi.fn(),
     maybeSingle: vi.fn(),
     then: (resolve: (v: unknown) => unknown) => Promise.resolve(terminal).then(resolve)
@@ -119,47 +133,182 @@ describe("toPublicMetaConnection", () => {
 
 describe("getMetaConnection", () => {
   it("returns null when no row exists", async () => {
-    const c = chain();
-    c.maybeSingle.mockResolvedValue({ data: null, error: null });
+    const c = chain({ data: [], error: null });
+    expect(await getMetaConnection(BIZ, makeDb(c))).toBeNull();
+  });
+
+  it("returns null when the read returns no data", async () => {
+    const c = chain({ data: null, error: null });
     expect(await getMetaConnection(BIZ, makeDb(c))).toBeNull();
   });
 
   it("decrypts stored tokens (null-safe)", async () => {
-    const c = chain();
-    c.maybeSingle.mockResolvedValue({ data: PENDING, error: null });
+    const c = chain({ data: [PENDING], error: null });
     const row = await getMetaConnection(BIZ, makeDb(c));
     expect(row?.userToken).toBe("user-token");
     expect(row?.pageToken).toBeNull();
     expect(row).not.toHaveProperty("user_token_encrypted");
 
-    const c2 = chain();
-    c2.maybeSingle.mockResolvedValue({ data: ACTIVE, error: null });
+    const c2 = chain({ data: [ACTIVE], error: null });
     const row2 = await getMetaConnection(BIZ, makeDb(c2));
     expect(row2?.userToken).toBeNull();
     expect(row2?.pageToken).toBe("page-token");
   });
 
   it("throws on a query error", async () => {
-    const c = chain();
-    c.maybeSingle.mockResolvedValue({ data: null, error: { message: "boom" } });
+    const c = chain({ data: null, error: { message: "boom" } });
     await expect(getMetaConnection(BIZ, makeDb(c))).rejects.toThrow(/boom/);
+  });
+
+  it("returns the FIRST row (oldest created_at, then id), never maybeSingle", async () => {
+    // Two rows for one business: maybeSingle would throw in production
+    // (PostgREST PGRST116). The reader must take the first row instead.
+    const older = { ...ACTIVE, id: "mc-old", created_at: "2026-07-01T00:00:00Z" };
+    const newer = { ...ACTIVE, id: "mc-new", created_at: "2026-08-01T00:00:00Z" };
+    const c = chain({ data: [older, newer], error: null });
+    // The old maybeSingle path, scripted to fail exactly as PostgREST does
+    // with two rows, so this test fails on the pre-fix code.
+    c.maybeSingle.mockResolvedValue({
+      data: null,
+      error: { message: "JSON object requested, multiple (or no) rows returned" }
+    });
+    const row = await getMetaConnection(BIZ, makeDb(c));
+    expect(row?.id).toBe("mc-old");
+    expect(c.maybeSingle).not.toHaveBeenCalled();
+    expect(c.order).toHaveBeenCalledWith("created_at", { ascending: true });
+    expect(c.order).toHaveBeenCalledWith("id", { ascending: true });
+    expect(c.limit).toHaveBeenCalledWith(1);
+  });
+});
+
+describe("listMetaConnections", () => {
+  it("returns every row for the business, oldest first, decrypted", async () => {
+    const older = { ...ACTIVE, id: "mc-old", created_at: "2026-07-01T00:00:00Z" };
+    const newer = { ...ACTIVE, id: "mc-new", created_at: "2026-08-01T00:00:00Z" };
+    const c = chain({ data: [older, newer], error: null });
+    const rows = await listMetaConnections(BIZ, makeDb(c));
+    expect(rows.map((r) => r.id)).toEqual(["mc-old", "mc-new"]);
+    expect(rows[0]?.pageToken).toBe("page-token");
+    expect(c.order).toHaveBeenCalledWith("created_at", { ascending: true });
+    expect(c.order).toHaveBeenCalledWith("id", { ascending: true });
+    expect(c.limit).not.toHaveBeenCalled();
+  });
+
+  it("returns [] when there are no rows, and throws on error", async () => {
+    expect(await listMetaConnections(BIZ, makeDb(chain({ data: [], error: null })))).toEqual(
+      []
+    );
+    expect(
+      await listMetaConnections(BIZ, makeDb(chain({ data: null, error: null })))
+    ).toEqual([]);
+    await expect(
+      listMetaConnections(BIZ, makeDb(chain({ data: null, error: { message: "list fail" } })))
+    ).rejects.toThrow(/list fail/);
+  });
+});
+
+describe("listPublicMetaConnections", () => {
+  it("returns every public row for the business, oldest first", async () => {
+    const older = { ...ACTIVE, id: "mc-old", created_at: "2026-07-01T00:00:00Z" };
+    const newer = { ...ACTIVE, id: "mc-new", created_at: "2026-08-01T00:00:00Z" };
+    const c = chain({ data: [older, newer], error: null });
+    const rows = await listPublicMetaConnections(BIZ, makeDb(c));
+    expect(rows.map((r) => r.id)).toEqual(["mc-old", "mc-new"]);
+    expect(rows[0]).not.toHaveProperty("page_token_encrypted");
+    expect(c.order).toHaveBeenCalledWith("created_at", { ascending: true });
+  });
+
+  it("returns [] when there are no rows, and throws on error", async () => {
+    expect(
+      await listPublicMetaConnections(BIZ, makeDb(chain({ data: [], error: null })))
+    ).toEqual([]);
+    // A read that returns no data at all is an empty list, not a crash.
+    expect(
+      await listPublicMetaConnections(BIZ, makeDb(chain({ data: null, error: null })))
+    ).toEqual([]);
+    await expect(
+      listPublicMetaConnections(
+        BIZ,
+        makeDb(chain({ data: null, error: { message: "list fail" } }))
+      )
+    ).rejects.toThrow(/list fail/);
+  });
+});
+
+describe("getMetaConnectionById", () => {
+  it("returns the row by id, decrypted, or null", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: ACTIVE, error: null });
+    const row = await getMetaConnectionById("mc-1", makeDb(c));
+    expect(row?.pageToken).toBe("page-token");
+    expect(c.eq).toHaveBeenCalledWith("id", "mc-1");
+
+    const c2 = chain();
+    c2.maybeSingle.mockResolvedValue({ data: null, error: null });
+    expect(await getMetaConnectionById("gone", makeDb(c2))).toBeNull();
+  });
+
+  it("throws on a query error", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: null, error: { message: "by-id fail" } });
+    await expect(getMetaConnectionById("mc-1", makeDb(c))).rejects.toThrow(/by-id fail/);
+  });
+});
+
+describe("getPublicMetaConnectionById", () => {
+  it("returns the masked row by id, or null", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: ACTIVE, error: null });
+    const pub = await getPublicMetaConnectionById("mc-1", makeDb(c));
+    expect(pub?.has_page_token).toBe(true);
+    expect(c.eq).toHaveBeenCalledWith("id", "mc-1");
+
+    const c2 = chain();
+    c2.maybeSingle.mockResolvedValue({ data: null, error: null });
+    expect(await getPublicMetaConnectionById("gone", makeDb(c2))).toBeNull();
+  });
+
+  it("throws on a query error", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: null, error: { message: "by-id fail" } });
+    await expect(getPublicMetaConnectionById("mc-1", makeDb(c))).rejects.toThrow(
+      /by-id fail/
+    );
   });
 });
 
 describe("getPublicMetaConnection", () => {
   it("returns the masked row / null / throws on error", async () => {
-    const c = chain();
-    c.maybeSingle.mockResolvedValue({ data: ACTIVE, error: null });
+    const c = chain({ data: [ACTIVE], error: null });
     const pub = await getPublicMetaConnection(BIZ, makeDb(c));
     expect(pub?.has_page_token).toBe(true);
 
-    const c2 = chain();
-    c2.maybeSingle.mockResolvedValue({ data: null, error: null });
+    const c2 = chain({ data: [], error: null });
     expect(await getPublicMetaConnection(BIZ, makeDb(c2))).toBeNull();
 
-    const c3 = chain();
-    c3.maybeSingle.mockResolvedValue({ data: null, error: { message: "err" } });
+    // A read that returns no data at all (not even an empty array) is also
+    // null, not a crash on the first-row lookup.
+    const c2b = chain({ data: null, error: null });
+    expect(await getPublicMetaConnection(BIZ, makeDb(c2b))).toBeNull();
+
+    const c3 = chain({ data: null, error: { message: "err" } });
     await expect(getPublicMetaConnection(BIZ, makeDb(c3))).rejects.toThrow(/err/);
+  });
+
+  it("returns the FIRST row (oldest created_at, then id), never maybeSingle", async () => {
+    const older = { ...ACTIVE, id: "mc-old", created_at: "2026-07-01T00:00:00Z" };
+    const newer = { ...ACTIVE, id: "mc-new", created_at: "2026-08-01T00:00:00Z" };
+    const c = chain({ data: [older, newer], error: null });
+    c.maybeSingle.mockResolvedValue({
+      data: null,
+      error: { message: "JSON object requested, multiple (or no) rows returned" }
+    });
+    const pub = await getPublicMetaConnection(BIZ, makeDb(c));
+    expect(pub?.id).toBe("mc-old");
+    expect(c.maybeSingle).not.toHaveBeenCalled();
+    expect(c.order).toHaveBeenCalledWith("created_at", { ascending: true });
+    expect(c.order).toHaveBeenCalledWith("id", { ascending: true });
+    expect(c.limit).toHaveBeenCalledWith(1);
   });
 });
 
@@ -237,11 +386,47 @@ describe("getActiveMetaConnectionByInstagramId", () => {
   });
 });
 
+describe("getMetaConnectionByInstagramId", () => {
+  it("returns the IG account's connection even when it needs reconnect", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({
+      data: { ...ACTIVE, needs_reauth: true },
+      error: null
+    });
+    const row = await getMetaConnectionByInstagramId("ig-9", makeDb(c));
+    expect(row?.pageToken).toBe("page-token");
+    expect(row?.needs_reauth).toBe(true);
+    expect(c.eq).toHaveBeenCalledTimes(1);
+    expect(c.eq).toHaveBeenCalledWith("instagram_account_id", "ig-9");
+  });
+
+  it("returns null when absent and throws on error", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: null, error: null });
+    expect(await getMetaConnectionByInstagramId("ig-9", makeDb(c))).toBeNull();
+
+    const c2 = chain();
+    c2.maybeSingle.mockResolvedValue({ data: null, error: { message: "ig down" } });
+    await expect(getMetaConnectionByInstagramId("ig-9", makeDb(c2))).rejects.toThrow(
+      /ig down/
+    );
+  });
+});
+
 describe("getMetaPageClaim", () => {
   it("returns whoever holds the page (active or paused), null when unclaimed", async () => {
     const c = chain();
-    c.maybeSingle.mockResolvedValue({ data: { business_id: BIZ }, error: null });
-    expect(await getMetaPageClaim("page-9", makeDb(c))).toEqual({ business_id: BIZ });
+    c.maybeSingle.mockResolvedValue({
+      data: { id: "mc-1", business_id: BIZ },
+      error: null
+    });
+    // The connection id rides along so the route can tell "this row already
+    // holds the Page" apart from "another row holds it".
+    expect(await getMetaPageClaim("page-9", makeDb(c))).toEqual({
+      id: "mc-1",
+      business_id: BIZ
+    });
+    expect(c.select).toHaveBeenCalledWith("id,business_id");
     // No status/is_active filters: paused rows keep their claim.
     expect(c.eq).toHaveBeenCalledTimes(1);
     expect(c.eq).toHaveBeenCalledWith("page_id", "page-9");
@@ -275,8 +460,7 @@ describe("savePendingMetaConnection", () => {
   });
 
   it("throws on an existence-check error", async () => {
-    const c = chain();
-    c.maybeSingle.mockResolvedValue({ data: null, error: { message: "read fail" } });
+    const c = chain({ data: null, error: { message: "read fail" } });
     await expect(
       savePendingMetaConnection(
         { businessId: BIZ, userToken: "tok", accountName: null },
@@ -286,8 +470,7 @@ describe("savePendingMetaConnection", () => {
   });
 
   it("inserts a pending row with the encrypted user token", async () => {
-    const c = chain();
-    c.maybeSingle.mockResolvedValue({ data: null, error: null });
+    const c = chain({ data: [], error: null });
     c.single.mockResolvedValue({ data: PENDING, error: null });
     const pub = await savePendingMetaConnection(
       { businessId: BIZ, userToken: " user-token ", accountName: "Brian Lane" },
@@ -305,11 +488,21 @@ describe("savePendingMetaConnection", () => {
     expect(inserted.page_token_encrypted).toBeNull();
     expect(inserted.account_name).toBe("Brian Lane");
     expect(inserted.is_active).toBe(true);
+
+    // A first-row read that returns no data at all still inserts, it does
+    // not crash the nullish lookup.
+    const cNull = chain({ data: null, error: null });
+    cNull.single.mockResolvedValue({ data: PENDING, error: null });
+    const pubNull = await savePendingMetaConnection(
+      { businessId: BIZ, userToken: "tok", accountName: null },
+      makeDb(cNull)
+    );
+    expect(pubNull.status).toBe("pending");
+    expect(cNull.insert).toHaveBeenCalled();
   });
 
   it("surfaces an insert error", async () => {
-    const c = chain();
-    c.maybeSingle.mockResolvedValue({ data: null, error: null });
+    const c = chain({ data: [], error: null });
     c.single.mockResolvedValue({ data: null, error: { message: "insert fail" } });
     await expect(
       savePendingMetaConnection(
@@ -320,8 +513,7 @@ describe("savePendingMetaConnection", () => {
   });
 
   it("resets an existing row back to pending (reconnect)", async () => {
-    const c = chain();
-    c.maybeSingle.mockResolvedValue({ data: { id: "mc-1" }, error: null });
+    const c = chain({ data: [{ id: "mc-1" }], error: null });
     c.single.mockResolvedValue({ data: PENDING, error: null });
     await savePendingMetaConnection(
       { businessId: BIZ, userToken: "fresh", accountName: null },
@@ -330,6 +522,12 @@ describe("savePendingMetaConnection", () => {
     const patch = c.update.mock.calls[0][0] as Record<string, unknown>;
     expect(patch.status).toBe("pending");
     expect(patch.user_token_encrypted).toBe("enc(fresh)");
+    // The reset targets the business's FIRST row by id, never every row
+    // the business holds: a second row must keep its own tokens. The
+    // business_id filter belongs to the first-row read, not the update.
+    expect(c.eq).toHaveBeenCalledWith("business_id", BIZ);
+    expect(c.eq).toHaveBeenCalledWith("id", "mc-1");
+    expect(c.eq).toHaveBeenCalledTimes(2);
     // Last-known Page identity + dataset survive the reconnect reset so a
     // same-Page re-pick can reuse the dataset if discovery hiccups.
     expect(patch).not.toHaveProperty("page_id");
@@ -341,8 +539,7 @@ describe("savePendingMetaConnection", () => {
   });
 
   it("surfaces an update error", async () => {
-    const c = chain();
-    c.maybeSingle.mockResolvedValue({ data: { id: "mc-1" }, error: null });
+    const c = chain({ data: [{ id: "mc-1" }], error: null });
     c.single.mockResolvedValue({ data: null, error: { message: "update fail" } });
     await expect(
       savePendingMetaConnection(
@@ -350,6 +547,120 @@ describe("savePendingMetaConnection", () => {
         makeDb(c)
       )
     ).rejects.toThrow(/update fail/);
+  });
+
+  it("targets the given connection id, scoped to this business", async () => {
+    const c = chain({ data: [], error: null });
+    c.single.mockResolvedValue({ data: PENDING, error: null });
+    await savePendingMetaConnection(
+      { businessId: BIZ, userToken: "fresh", accountName: null, connectionId: "mc-2" },
+      makeDb(c)
+    );
+    // No existence read, no insert: the caller named the row.
+    expect(c.insert).not.toHaveBeenCalled();
+    expect(c.eq).toHaveBeenCalledWith("id", "mc-2");
+    expect(c.eq).toHaveBeenCalledWith("business_id", BIZ);
+    const patch = c.update.mock.calls[0][0] as Record<string, unknown>;
+    expect(patch.status).toBe("pending");
+    expect(patch.user_token_encrypted).toBe("enc(fresh)");
+  });
+
+  it("throws when the named connection id matches no row for this business", async () => {
+    const c = chain({ data: [], error: null });
+    c.single.mockResolvedValue({ data: null, error: { message: "no rows" } });
+    await expect(
+      savePendingMetaConnection(
+        { businessId: BIZ, userToken: "tok", accountName: null, connectionId: "gone" },
+        makeDb(c)
+      )
+    ).rejects.toThrow(/no rows/);
+    expect(c.insert).not.toHaveBeenCalled();
+  });
+});
+
+describe("insertPendingMetaConnection", () => {
+  it("inserts a fresh pending row and never touches an existing row", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({ data: PENDING, error: null });
+    const pub = await insertPendingMetaConnection(
+      {
+        businessId: BIZ,
+        userToken: " user-token ",
+        accountName: "Brian Lane",
+        metaUserId: "fb-user-1"
+      },
+      makeDb(c)
+    );
+    expect(pub.status).toBe("pending");
+    expect(c.update).not.toHaveBeenCalled();
+    expect(c.select).toHaveBeenCalledWith(expect.stringContaining("id,business_id"));
+    const inserted = c.insert.mock.calls[0][0] as Record<string, unknown>;
+    expect(inserted.business_id).toBe(BIZ);
+    expect(inserted.status).toBe("pending");
+    expect(inserted.user_token_encrypted).toBe("enc(user-token)");
+    expect(inserted.account_name).toBe("Brian Lane");
+    expect(inserted.meta_user_id).toBe("fb-user-1");
+    expect(inserted.page_token_encrypted).toBeNull();
+    expect(inserted.is_active).toBe(true);
+    expect(inserted).not.toHaveProperty("page_id");
+    expect(inserted).not.toHaveProperty("dataset_id");
+  });
+
+  it("omits meta_user_id when none is provided", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({ data: PENDING, error: null });
+    await insertPendingMetaConnection(
+      { businessId: BIZ, userToken: "tok", accountName: null },
+      makeDb(c)
+    );
+    const inserted = c.insert.mock.calls[0][0] as Record<string, unknown>;
+    expect(inserted).not.toHaveProperty("meta_user_id");
+  });
+
+  it("falls back to the service client when no client is passed", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({ data: PENDING, error: null });
+    defaultClientSpy.mockReturnValueOnce(makeDb(c));
+    const pub = await insertPendingMetaConnection({
+      businessId: BIZ,
+      userToken: "tok",
+      accountName: null
+    });
+    expect(pub.status).toBe("pending");
+    expect(c.insert).toHaveBeenCalled();
+  });
+
+  it("turns a 23505 into the clear unfinished-add message", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({
+      data: null,
+      error: { code: "23505", message: "duplicate key value violates unique constraint" }
+    });
+    await expect(
+      insertPendingMetaConnection(
+        { businessId: BIZ, userToken: "tok", accountName: null },
+        makeDb(c)
+      )
+    ).rejects.toThrow(MetaConnectionValidationError);
+    await expect(
+      insertPendingMetaConnection(
+        { businessId: BIZ, userToken: "tok", accountName: null },
+        makeDb(c)
+      )
+    ).rejects.toThrow(
+      /Another Facebook add is still unfinished for this business\. Finish picking its Page first, then add another\./
+    );
+  });
+
+  it("surfaces other insert errors with the function name", async () => {
+    const c = chain();
+    c.single.mockResolvedValue({ data: null, error: { message: "insert fail" } });
+    await expect(
+      insertPendingMetaConnection(
+        { businessId: BIZ, userToken: "tok", accountName: null },
+        makeDb(c)
+      )
+    ).rejects.toThrow(/insertPendingMetaConnection: insert fail/);
   });
 });
 
@@ -370,7 +681,7 @@ describe("activateMetaConnection", () => {
   });
 
   it("activates: page fields set, user token cleared, guarded on pending", async () => {
-    const c = chain();
+    const c = chain({ data: [PENDING], error: null });
     c.single.mockResolvedValue({ data: ACTIVE, error: null });
     const pub = await activateMetaConnection(
       {
@@ -395,12 +706,14 @@ describe("activateMetaConnection", () => {
     expect(patch.instagram_username).toBe("trulyinsurance");
     expect(patch.dataset_id).toBe("ds-9");
     expect(patch.is_active).toBe(true);
-    // Concurrency guard: only a still-pending row can be activated.
+    // Concurrency guard: only a still-pending row can be activated, and
+    // the activation targets the business's FIRST row by id.
+    expect(c.eq).toHaveBeenCalledWith("id", "mc-1");
     expect(c.eq).toHaveBeenCalledWith("status", "pending");
   });
 
   it("defaults the IG columns to null when the Page has no linked account", async () => {
-    const c = chain();
+    const c = chain({ data: [PENDING], error: null });
     c.single.mockResolvedValue({ data: { ...ACTIVE, instagram_account_id: null }, error: null });
     await activateMetaConnection(
       { businessId: BIZ, pageId: "page-9", pageName: null, pageToken: "t" },
@@ -414,7 +727,7 @@ describe("activateMetaConnection", () => {
   });
 
   it("surfaces an update error", async () => {
-    const c = chain();
+    const c = chain({ data: [PENDING], error: null });
     c.single.mockResolvedValue({ data: null, error: { message: "act fail" } });
     await expect(
       activateMetaConnection(
@@ -423,20 +736,100 @@ describe("activateMetaConnection", () => {
       )
     ).rejects.toThrow(/act fail/);
   });
+
+  it("throws when there is no row to activate", async () => {
+    const c = chain({ data: [], error: null });
+    c.single.mockResolvedValue({ data: ACTIVE, error: null });
+    await expect(
+      activateMetaConnection(
+        { businessId: BIZ, pageId: "p", pageName: null, pageToken: "t" },
+        makeDb(c)
+      )
+    ).rejects.toThrow(/no Meta connection/);
+    expect(c.update).not.toHaveBeenCalled();
+  });
+
+  it("targets the given connection id, still guarded on pending", async () => {
+    const c = chain({ data: [], error: null });
+    c.single.mockResolvedValue({ data: ACTIVE, error: null });
+    await activateMetaConnection(
+      {
+        businessId: BIZ,
+        pageId: "page-9",
+        pageName: "Truly Insurance",
+        pageToken: "t",
+        connectionId: "mc-2"
+      },
+      makeDb(c)
+    );
+    // No first-row read: the caller named the row.
+    expect(c.order).not.toHaveBeenCalled();
+    expect(c.eq).toHaveBeenCalledWith("id", "mc-2");
+    expect(c.eq).toHaveBeenCalledWith("business_id", BIZ);
+    expect(c.eq).toHaveBeenCalledWith("status", "pending");
+    const patch = c.update.mock.calls[0][0] as Record<string, unknown>;
+    expect(patch.status).toBe("active");
+    expect(patch.page_id).toBe("page-9");
+
+    // The named-row update surfacing its own error, same as the first-row
+    // path above.
+    const c2 = chain({ data: [], error: null });
+    c2.single.mockResolvedValue({ data: null, error: { message: "act fail" } });
+    await expect(
+      activateMetaConnection(
+        {
+          businessId: BIZ,
+          pageId: "page-9",
+          pageName: null,
+          pageToken: "t",
+          connectionId: "mc-2"
+        },
+        makeDb(c2)
+      )
+    ).rejects.toThrow(/act fail/);
+  });
 });
 
 describe("setMetaConnectionActive", () => {
   it("updates the flag and throws on error", async () => {
-    const c = chain();
+    const c = chain({ data: [ACTIVE], error: null });
     c.single.mockResolvedValue({ data: { ...ACTIVE, is_active: false }, error: null });
     const pub = await setMetaConnectionActive(BIZ, false, makeDb(c));
     expect(pub.is_active).toBe(false);
     const patch = c.update.mock.calls[0][0] as Record<string, unknown>;
     expect(patch.is_active).toBe(false);
+    // Delegates to the first row by id.
+    expect(c.eq).toHaveBeenCalledWith("id", "mc-1");
 
-    const c2 = chain();
+    const c2 = chain({ data: [ACTIVE], error: null });
     c2.single.mockResolvedValue({ data: null, error: { message: "toggle fail" } });
     await expect(setMetaConnectionActive(BIZ, true, makeDb(c2))).rejects.toThrow(
+      /toggle fail/
+    );
+  });
+
+  it("throws when there is no row to toggle", async () => {
+    const c = chain({ data: [], error: null });
+    c.single.mockResolvedValue({ data: ACTIVE, error: null });
+    await expect(setMetaConnectionActive(BIZ, false, makeDb(c))).rejects.toThrow(
+      /no Meta connection/
+    );
+    expect(c.update).not.toHaveBeenCalled();
+  });
+});
+
+describe("setMetaConnectionActiveById", () => {
+  it("toggles the named row and throws on error", async () => {
+    const c = chain({ data: [ACTIVE], error: null });
+    c.single.mockResolvedValue({ data: { ...ACTIVE, is_active: false }, error: null });
+    const pub = await setMetaConnectionActiveById("mc-2", false, makeDb(c));
+    expect(pub.is_active).toBe(false);
+    expect(c.eq).toHaveBeenCalledWith("id", "mc-2");
+    expect(c.eq).not.toHaveBeenCalledWith("business_id", BIZ);
+
+    const c2 = chain({ data: [ACTIVE], error: null });
+    c2.single.mockResolvedValue({ data: null, error: { message: "toggle fail" } });
+    await expect(setMetaConnectionActiveById("mc-2", true, makeDb(c2))).rejects.toThrow(
       /toggle fail/
     );
   });
@@ -444,7 +837,7 @@ describe("setMetaConnectionActive", () => {
 
 describe("setMetaConnectionDmAutoReply", () => {
   it("writes the switch and returns the masked row", async () => {
-    const c = chain();
+    const c = chain({ data: [ACTIVE], error: null });
     c.single.mockResolvedValue({
       data: { ...ACTIVE, dm_auto_reply_enabled: false },
       error: null
@@ -455,19 +848,43 @@ describe("setMetaConnectionDmAutoReply", () => {
     const patch = c.update.mock.calls[0][0] as Record<string, unknown>;
     expect(patch.dm_auto_reply_enabled).toBe(false);
     expect(patch.updated_at).toEqual(expect.any(String));
-    expect(c.eq).toHaveBeenCalledWith("business_id", BIZ);
+    // Delegates to the first row by id.
+    expect(c.eq).toHaveBeenCalledWith("id", "mc-1");
 
-    const c2 = chain();
+    const c2 = chain({ data: [ACTIVE], error: null });
     c2.single.mockResolvedValue({ data: null, error: { message: "auto-reply toggle fail" } });
     await expect(setMetaConnectionDmAutoReply(BIZ, true, makeDb(c2))).rejects.toThrow(
       /auto-reply toggle fail/
     );
   });
+
+  it("throws when there is no row to switch", async () => {
+    const c = chain({ data: [], error: null });
+    c.single.mockResolvedValue({ data: ACTIVE, error: null });
+    await expect(setMetaConnectionDmAutoReply(BIZ, false, makeDb(c))).rejects.toThrow(
+      /no Meta connection/
+    );
+    expect(c.update).not.toHaveBeenCalled();
+  });
+});
+
+describe("setMetaConnectionDmAutoReplyById", () => {
+  it("writes the switch on the named row", async () => {
+    const c = chain({ data: [ACTIVE], error: null });
+    c.single.mockResolvedValue({
+      data: { ...ACTIVE, dm_auto_reply_enabled: false },
+      error: null
+    });
+    const pub = await setMetaConnectionDmAutoReplyById("mc-2", false, makeDb(c));
+    expect(pub.dm_auto_reply_enabled).toBe(false);
+    expect(c.eq).toHaveBeenCalledWith("id", "mc-2");
+    expect(c.eq).not.toHaveBeenCalledWith("business_id", BIZ);
+  });
 });
 
 describe("setMetaConnectionDataset", () => {
   it("writes the owner-entered dataset on an ACTIVE row and returns the masked row", async () => {
-    const c = chain();
+    const c = chain({ data: [ACTIVE], error: null });
     c.maybeSingle.mockResolvedValue({ data: { ...ACTIVE, dataset_id: "ds-new" }, error: null });
     const row = await setMetaConnectionDataset(BIZ, "ds-new", makeDb(c));
     expect(row?.dataset_id).toBe("ds-new");
@@ -476,12 +893,13 @@ describe("setMetaConnectionDataset", () => {
     expect(patch.dataset_id).toBe("ds-new");
     expect(patch.updated_at).toEqual(expect.any(String));
     // Scoped to an ACTIVE row: a pending row has no Page to attach it to.
-    expect(c.eq).toHaveBeenCalledWith("business_id", BIZ);
+    // Delegates to the first row by id, still guarded on active.
+    expect(c.eq).toHaveBeenCalledWith("id", "mc-1");
     expect(c.eq).toHaveBeenCalledWith("status", "active");
   });
 
   it("clears the dataset when passed null (owner turning the loop off)", async () => {
-    const c = chain();
+    const c = chain({ data: [ACTIVE], error: null });
     c.maybeSingle.mockResolvedValue({ data: { ...ACTIVE, dataset_id: null }, error: null });
     const row = await setMetaConnectionDataset(BIZ, null, makeDb(c));
     expect(row?.dataset_id).toBeNull();
@@ -489,13 +907,19 @@ describe("setMetaConnectionDataset", () => {
   });
 
   it("returns null when no ACTIVE row matched, so a save is never reported that did not land", async () => {
-    const c = chain();
-    c.maybeSingle.mockResolvedValue({ data: null, error: null });
+    // First row is pending, so there is no ACTIVE row to attach to.
+    const c = chain({ data: [PENDING], error: null });
+    c.maybeSingle.mockResolvedValue({ data: { ...ACTIVE, dataset_id: "ds-new" }, error: null });
     expect(await setMetaConnectionDataset(BIZ, "ds-new", makeDb(c))).toBeNull();
+    expect(c.update).not.toHaveBeenCalled();
+
+    const c2 = chain({ data: [], error: null });
+    expect(await setMetaConnectionDataset(BIZ, "ds-new", makeDb(c2))).toBeNull();
+    expect(c2.update).not.toHaveBeenCalled();
   });
 
   it("throws on a write error", async () => {
-    const c = chain();
+    const c = chain({ data: [ACTIVE], error: null });
     c.maybeSingle.mockResolvedValue({ data: null, error: { message: "dataset write fail" } });
     await expect(setMetaConnectionDataset(BIZ, "ds-new", makeDb(c))).rejects.toThrow(
       /dataset write fail/
@@ -503,30 +927,66 @@ describe("setMetaConnectionDataset", () => {
   });
 });
 
+describe("setMetaConnectionDatasetById", () => {
+  it("writes the dataset on the named ACTIVE row, null when it is not active", async () => {
+    const c = chain();
+    c.maybeSingle.mockResolvedValue({ data: { ...ACTIVE, dataset_id: "ds-new" }, error: null });
+    const row = await setMetaConnectionDatasetById("mc-2", "ds-new", makeDb(c));
+    expect(row?.dataset_id).toBe("ds-new");
+    expect(c.eq).toHaveBeenCalledWith("id", "mc-2");
+    expect(c.eq).toHaveBeenCalledWith("status", "active");
+
+    const c2 = chain();
+    c2.maybeSingle.mockResolvedValue({ data: null, error: null });
+    expect(await setMetaConnectionDatasetById("mc-2", "ds-new", makeDb(c2))).toBeNull();
+  });
+});
+
 describe("deleteMetaConnection", () => {
-  it("deletes by business id and throws on error", async () => {
-    const c = chain({ error: null });
+  it("deletes ONLY the business's first row (oldest created_at, then id), leaves a newer row", async () => {
+    // The route's DELETE without connectionId only unsubscribes the first
+    // row's Page, so the delete must remove only that row: a bare
+    // business_id delete would erase every row the business holds and leave
+    // the other Pages subscribed with no row to route them (Bugbot Y52o).
+    const older = { ...ACTIVE, id: "mc-1" };
+    const newer = { ...ACTIVE, id: "mc-2" };
+    const c = chain({ data: [older, newer], error: null });
     await deleteMetaConnection(BIZ, makeDb(c));
     expect(c.delete).toHaveBeenCalled();
-    expect(c.eq).toHaveBeenCalledWith("business_id", BIZ);
+    // The first-row read filters by business, the delete targets only the
+    // first row by id. The newer row is never named.
+    expect(c.eq.mock.calls).toEqual([
+      ["business_id", BIZ],
+      ["id", "mc-1"]
+    ]);
+    expect(c.eq).not.toHaveBeenCalledWith("id", "mc-2");
+  });
 
-    const c2 = chain({ error: { message: "del fail" } });
+  it("returns without error when there is no row to delete", async () => {
+    const c = chain({ data: [], error: null });
+    await deleteMetaConnection(BIZ, makeDb(c));
+    expect(c.delete).not.toHaveBeenCalled();
+  });
+
+  it("throws on error", async () => {
+    const c2 = chain({ data: null, error: { message: "del fail" } });
     await expect(deleteMetaConnection(BIZ, makeDb(c2))).rejects.toThrow(/del fail/);
   });
 });
 
 describe("default service client", () => {
   it("falls back to createSupabaseServiceClient when no client is passed", async () => {
-    const c = chain({ error: null });
+    const c = chain({ data: [ACTIVE], error: null });
     c.maybeSingle.mockResolvedValue({ data: null, error: null });
     c.single.mockResolvedValue({ data: ACTIVE, error: null });
     defaultClientSpy.mockReturnValue(makeDb(c));
 
-    expect(await getMetaConnection(BIZ)).toBeNull();
-    expect(await getPublicMetaConnection(BIZ)).toBeNull();
+    expect((await getMetaConnection(BIZ))?.id).toBe("mc-1");
+    expect((await getPublicMetaConnection(BIZ))?.id).toBe("mc-1");
     expect(await getActiveMetaConnectionByPageId("page-9")).toBeNull();
     expect(await getMetaConnectionByPageId("page-9")).toBeNull();
     expect(await getActiveMetaConnectionByInstagramId("ig-9")).toBeNull();
+    expect(await getMetaConnectionByInstagramId("ig-9")).toBeNull();
     expect(await getMetaPageClaim("page-9")).toBeNull();
     await savePendingMetaConnection({ businessId: BIZ, userToken: "t", accountName: null });
     await activateMetaConnection({
@@ -543,7 +1003,17 @@ describe("default service client", () => {
     await deleteMetaConnectionById("mc-1");
     await setMetaConnectionUserId("mc-1", "asid-1");
     await setMetaTokenInvalid(BIZ, false);
-    expect(defaultClientSpy).toHaveBeenCalledTimes(16);
+    await listMetaConnections(BIZ);
+    await listPublicMetaConnections(BIZ);
+    await getMetaConnectionById("mc-1");
+    await getPublicMetaConnectionById("mc-1");
+    await setMetaConnectionDatasetById("mc-1", "ds-new");
+    await setMetaConnectionDmAutoReplyById("mc-1", false);
+    await setMetaConnectionActiveById("mc-1", true);
+    await setMetaTokenInvalidById("mc-1", false);
+    await setMetaConnectionLabel(BIZ, null);
+    await setMetaConnectionLabelById("mc-1", null);
+    expect(defaultClientSpy).toHaveBeenCalledTimes(27);
   });
 });
 
@@ -551,8 +1021,7 @@ describe("meta_user_id lookups (the deauthorize / data-deletion join key)", () =
   const ASID = "122098495527401398";
 
   it("records the id at connect, and never blanks it on a reconnect", async () => {
-    const c = chain({ error: null });
-    c.maybeSingle.mockResolvedValue({ data: { id: "mc-1" }, error: null });
+    const c = chain({ data: [{ id: "mc-1" }], error: null });
     c.single.mockResolvedValue({ data: ACTIVE, error: null });
     await savePendingMetaConnection(
       { businessId: BIZ, userToken: "t", accountName: "Brian", metaUserId: ASID },
@@ -562,8 +1031,7 @@ describe("meta_user_id lookups (the deauthorize / data-deletion join key)", () =
 
     // A reconnect whose /me lookup failed must NOT erase the id the Meta
     // callbacks depend on, so the field is omitted rather than set to null.
-    const c2 = chain({ error: null });
-    c2.maybeSingle.mockResolvedValue({ data: { id: "mc-1" }, error: null });
+    const c2 = chain({ data: [{ id: "mc-1" }], error: null });
     c2.single.mockResolvedValue({ data: ACTIVE, error: null });
     await savePendingMetaConnection(
       { businessId: BIZ, userToken: "t", accountName: "Brian", metaUserId: null },
@@ -650,12 +1118,14 @@ describe("setMetaTokenInvalid (the dead-token flag)", () => {
   it("stamps only a connection that is not already flagged", async () => {
     // Guarded so a fleet of failing calls cannot keep moving the timestamp
     // forward and re-arming the owner alert.
-    const c = chain({ data: [{ id: "mc-1" }], error: null });
+    const c = chain({ data: [ACTIVE], error: null });
     expect(await setMetaTokenInvalid(BIZ, true, makeDb(c))).toBe(true);
     expect(c.is).toHaveBeenCalledWith("token_invalid_at", null);
     expect(c.update.mock.calls[0][0]).toMatchObject({
       token_invalid_at: expect.any(String)
     });
+    // Delegates to the first row by id.
+    expect(c.eq).toHaveBeenCalledWith("id", "mc-1");
   });
 
   it("reports false when it was already flagged, so only the first alerts", async () => {
@@ -665,7 +1135,7 @@ describe("setMetaTokenInvalid (the dead-token flag)", () => {
   });
 
   it("clears UNCONDITIONALLY, so a reconnect always heals", async () => {
-    const c = chain({ data: [{ id: "mc-1" }], error: null });
+    const c = chain({ data: [ACTIVE], error: null });
     expect(await setMetaTokenInvalid(BIZ, false, makeDb(c))).toBe(true);
     expect(c.update.mock.calls[0][0]).toMatchObject({ token_invalid_at: null });
     // No is() guard on the clear path: it must work from any state.
@@ -675,6 +1145,47 @@ describe("setMetaTokenInvalid (the dead-token flag)", () => {
   it("throws on error", async () => {
     await expect(
       setMetaTokenInvalid(BIZ, true, makeDb(chain({ data: null, error: { message: "t" } })))
+    ).rejects.toThrow(/t/);
+  });
+
+  it("returns false when there is no row to flag", async () => {
+    expect(await setMetaTokenInvalid(BIZ, true, makeDb(chain({ data: [], error: null })))).toBe(
+      false
+    );
+  });
+});
+
+describe("setMetaTokenInvalidById (the dead-token flag, by row)", () => {
+  it("stamps only a connection that is not already flagged", async () => {
+    const c = chain({ data: [{ id: "mc-2" }], error: null });
+    expect(await setMetaTokenInvalidById("mc-2", true, makeDb(c))).toBe(true);
+    expect(c.eq).toHaveBeenCalledWith("id", "mc-2");
+    expect(c.eq).not.toHaveBeenCalledWith("business_id", BIZ);
+    expect(c.is).toHaveBeenCalledWith("token_invalid_at", null);
+    expect(c.update.mock.calls[0][0]).toMatchObject({
+      token_invalid_at: expect.any(String)
+    });
+  });
+
+  it("reports false when it was already flagged", async () => {
+    expect(
+      await setMetaTokenInvalidById("mc-2", true, makeDb(chain({ data: [], error: null })))
+    ).toBe(false);
+  });
+
+  it("clears UNCONDITIONALLY", async () => {
+    const c = chain({ data: [{ id: "mc-2" }], error: null });
+    expect(await setMetaTokenInvalidById("mc-2", false, makeDb(c))).toBe(true);
+    expect(c.is).not.toHaveBeenCalled();
+  });
+
+  it("throws on error", async () => {
+    await expect(
+      setMetaTokenInvalidById(
+        "mc-2",
+        true,
+        makeDb(chain({ data: null, error: { message: "t" } }))
+      )
     ).rejects.toThrow(/t/);
   });
 });

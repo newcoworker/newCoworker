@@ -10,7 +10,7 @@ import {
   squareHost,
   type SquareEnvironment
 } from "@/lib/square/config";
-import { SquareOAuthError, squareErrorDetail } from "@/lib/square/errors";
+import { SquareOAuthError, parseSquareErrorEntries, squareErrorDetail } from "@/lib/square/errors";
 import { squareHttp } from "@/lib/square/http";
 import { parseSquareRefreshResponse, parseSquareTokenResponse, type SquareTokenSet } from "@/lib/square/payloads";
 
@@ -59,6 +59,40 @@ function tokenUrl(environment: SquareEnvironment): string {
   return `${squareHost(environment)}/oauth2/token`;
 }
 
+function tokenError(body: unknown, status: number, fallback: string): SquareOAuthError {
+  const squareErrors = parseSquareErrorEntries(body);
+  if (status === 401) {
+    // The token endpoint names a dead grant two ways: an errors[] entry
+    // with code UNAUTHORIZED (Square's live shape for a dead refresh token
+    // or a used or unknown auth code), or the OAuth2-style error
+    // invalid_grant. Those map to invalid_grant, which marks the row for
+    // reauth. Only a bad platform app credential maps to invalid_client:
+    // the live {message, type} body with type service.not_authorized, or
+    // the OAuth2-style error invalid_client. Any other 401 here defaults
+    // to invalid_grant, because asking an owner to reconnect is safer
+    // than hiding a revoked connection behind an app-credentials error.
+    const hasDeadGrant = squareErrors.some(
+      (entry) => entry.code === "UNAUTHORIZED" || entry.code === "invalid_grant"
+    );
+    const hasBadAppCredential = squareErrors.some(
+      (entry) => entry.code === "service.not_authorized" || entry.code === "invalid_client"
+    );
+    const code = hasDeadGrant || !hasBadAppCredential ? "invalid_grant" : "invalid_client";
+    return new SquareOAuthError(
+      code,
+      squareErrorDetail(body, fallback),
+      status,
+      squareErrors
+    );
+  }
+  return new SquareOAuthError(
+    "request_failed",
+    squareErrorDetail(body, fallback),
+    status,
+    squareErrors
+  );
+}
+
 export async function exchangeSquareAuthCode(
   code: string,
   environment: SquareEnvironment,
@@ -78,18 +112,10 @@ export async function exchangeSquareAuthCode(
     fetchImpl
   });
   if (result.status === 401) {
-    throw new SquareOAuthError(
-      "invalid_grant",
-      squareErrorDetail(result.body, "Square rejected the authorization"),
-      result.status
-    );
+    throw tokenError(result.body, result.status, "Square rejected the authorization");
   }
   if (result.status < 200 || result.status >= 300) {
-    throw new SquareOAuthError(
-      "request_failed",
-      squareErrorDetail(result.body, "Square token exchange failed"),
-      result.status
-    );
+    throw tokenError(result.body, result.status, "Square token exchange failed");
   }
   const tokens = parseSquareTokenResponse(result.body);
   if (!tokens) {
@@ -116,18 +142,10 @@ export async function refreshSquareToken(
     fetchImpl
   });
   if (result.status === 401) {
-    throw new SquareOAuthError(
-      "invalid_grant",
-      squareErrorDetail(result.body, "Square rejected the refresh token"),
-      result.status
-    );
+    throw tokenError(result.body, result.status, "Square rejected the refresh token");
   }
   if (result.status < 200 || result.status >= 300) {
-    throw new SquareOAuthError(
-      "request_failed",
-      squareErrorDetail(result.body, "Square token refresh failed"),
-      result.status
-    );
+    throw tokenError(result.body, result.status, "Square token refresh failed");
   }
   const parsed = parseSquareRefreshResponse(result.body);
   if (!parsed) {

@@ -13,13 +13,13 @@ import {
 
 /**
  * What the lead themselves has said, rendered for a teammate. The fixture is
- * Daniel Villanueva's real Aug 7 call: the ask he made ("shoot me an email
+ * Sam Rivera's Aug 7 call: the ask he made ("shoot me an email
  * then we can talk on Monday") is the third of four turns, followed by a
  * two-word pleasantry, which is exactly the shape the highlight rules exist
  * to handle.
  */
 
-const DANIEL_TURNS = [
+const SAM_TURNS = [
   "Not really. Nope. I mean",
   "What are we going to talk about?",
   "It's full of shit. Yeah, feel free to shoot me an email then we can talk on Monday.",
@@ -28,7 +28,7 @@ const DANIEL_TURNS = [
 
 describe("pickCallerHighlights", () => {
   it("keeps the ask and drops the trailing pleasantry", () => {
-    const picked = pickCallerHighlights(DANIEL_TURNS, 3);
+    const picked = pickCallerHighlights(SAM_TURNS, 3);
     expect(picked).toContain(
       "It's full of shit. Yeah, feel free to shoot me an email then we can talk on Monday."
     );
@@ -36,7 +36,7 @@ describe("pickCallerHighlights", () => {
   });
 
   it("keeps the LAST turns, where a lead states what they want", () => {
-    const picked = pickCallerHighlights(DANIEL_TURNS, 2);
+    const picked = pickCallerHighlights(SAM_TURNS, 2);
     expect(picked).toEqual([
       "What are we going to talk about?",
       "It's full of shit. Yeah, feel free to shoot me an email then we can talk on Monday."
@@ -73,11 +73,11 @@ describe("formatContactSaid", () => {
 
   it("names the lead and quotes only their words, oldest first", () => {
     const block = formatContactSaid(events, {
-      leadLabel: "Daniel Villanueva",
+      leadLabel: "Sam Rivera",
       maxItems: SAID_CLAIM_MAX_ITEMS,
       maxLineChars: SAID_CLAIM_MAX_LINE_CHARS
     });
-    expect(block).toContain("What Daniel Villanueva has said so far:");
+    expect(block).toContain("What Sam Rivera has said so far:");
     // Conversation order, ending on the most recent thing they said.
     const lines = (block ?? "").split("\n");
     expect(lines[1]).toContain("shoot me an email");
@@ -151,6 +151,32 @@ describe("formatContactSaid", () => {
   it("keeps the copy free of em dashes", () => {
     expect(formatContactSaid(events, { maxItems: 2, maxLineChars: 100 })).not.toMatch(/—/);
   });
+
+  it("dates a call in the business timezone, not UTC", () => {
+    // Pat Example, Nov 24 2026: a 7 PM MST call is Nov 22 02:00 UTC.
+    const block = formatContactSaid(
+      [{ at: "2026-11-22T02:00:00Z", channel: "call", text: "I want to sell" }],
+      { maxItems: 2, maxLineChars: 100, timezone: "America/Phoenix" }
+    );
+    expect(block).toContain("(call, Nov 21)");
+    expect(block).not.toContain("Nov 22");
+  });
+
+  it("keeps UTC when no business timezone is known", () => {
+    const block = formatContactSaid(
+      [{ at: "2026-11-22T02:00:00Z", channel: "call", text: "I want to sell" }],
+      { maxItems: 2, maxLineChars: 100 }
+    );
+    expect(block).toContain("(call, Nov 22)");
+  });
+
+  it("falls back to UTC on an unknown timezone name", () => {
+    const block = formatContactSaid(
+      [{ at: "2026-11-22T02:00:00Z", channel: "call", text: "I want to sell" }],
+      { maxItems: 2, maxLineChars: 100, timezone: "Not/AZone" }
+    );
+    expect(block).toContain("(call, Nov 22)");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -158,7 +184,7 @@ describe("formatContactSaid", () => {
 // ---------------------------------------------------------------------------
 
 const BIZ = "b1";
-const LEAD = "+14802949456";
+const LEAD = "+16025550105";
 
 type Scripted = { data?: unknown; error?: unknown };
 
@@ -218,7 +244,7 @@ describe("loadContactSaid", () => {
       { data: [inboundJob("Still waiting on those comps", "2026-08-08T15:00:00Z")] },
       { data: [{ id: "call-1", started_at: "2026-08-07T22:57:00Z" }] },
       {
-        data: DANIEL_TURNS.map((content, i) => ({ content, turn_index: i }))
+        data: SAM_TURNS.map((content, i) => ({ content, turn_index: i }))
       }
     ]);
     const events = await loadContactSaid(db, BIZ, LEAD);
@@ -345,5 +371,233 @@ describe("loadContactSaid: null columns from the database", () => {
       { data: null }
     ]);
     expect(await loadContactSaid(db, BIZ, LEAD)).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// loadContactSaid: machine and screener calls (Amy 621a5b0d, Nov 2026)
+// ---------------------------------------------------------------------------
+// The bridge labels everything heard on the far end as "caller", including a
+// voicemail greeting or a call screener prompt. Nothing checked whether a
+// machine or screener answered, so Joanne Patterson's offer quoted her
+// voicemail greeting ("I won't take your call right now...") as if she said
+// it, and Rosana Meisterling's offer quoted a call screener. Synthetic data
+// only (Pat Example style).
+describe("loadContactSaid: machine and screener calls", () => {
+  const STARTED = "2026-11-20T18:00:00Z";
+
+  it("skips a whole call the AMD verdict says a machine answered", async () => {
+    const { db, calls } = makeDb([
+      PLAIN_CONTACT,
+      { data: [] },
+      {
+        data: [
+          {
+            id: "call-vm",
+            started_at: STARTED,
+            answering_machine_result: "machine",
+            voicemail_left: false
+          }
+        ]
+      },
+      {
+        data: [
+          {
+            content:
+              "Hi, you have reached Pat Example. I won't take your call right now, please leave a message after the tone.",
+            turn_index: 0
+          }
+        ]
+      }
+    ]);
+    expect(await loadContactSaid(db, BIZ, LEAD)).toEqual([]);
+    // The call is skipped before its turns are ever read.
+    expect(calls.some((c) => c.table === "voice_call_transcript_turns")).toBe(false);
+  });
+
+  it("skips a whole call a voicemail was left on", async () => {
+    const { db, calls } = makeDb([
+      PLAIN_CONTACT,
+      { data: [] },
+      {
+        data: [
+          {
+            id: "call-vm",
+            started_at: STARTED,
+            answering_machine_result: "human",
+            voicemail_left: true
+          }
+        ]
+      },
+      {
+        data: [{ content: "Hi, this is Pat Example, leave me a message.", turn_index: 0 }]
+      }
+    ]);
+    expect(await loadContactSaid(db, BIZ, LEAD)).toEqual([]);
+    expect(calls.some((c) => c.table === "voice_call_transcript_turns")).toBe(false);
+  });
+
+  it("selects the AMD verdict and voicemail flag on the calls query", async () => {
+    const { db, calls } = makeDb([
+      PLAIN_CONTACT,
+      { data: [] },
+      {
+        data: [
+          {
+            id: "call-1",
+            started_at: STARTED,
+            answering_machine_result: "human",
+            voicemail_left: false
+          }
+        ]
+      },
+      { data: [{ content: "we spoke about the roof", turn_index: 0 }] }
+    ]);
+    await loadContactSaid(db, BIZ, LEAD);
+    const select = calls.find((c) => c.table === "voice_call_transcripts" && c.name === "select");
+    expect(String(select?.args[0])).toContain("answering_machine_result");
+    expect(String(select?.args[0])).toContain("voicemail_left");
+  });
+
+  it("drops a screener prompt but keeps the person's lines on the same call", async () => {
+    const { db } = makeDb([
+      PLAIN_CONTACT,
+      { data: [] },
+      {
+        data: [
+          {
+            id: "call-1",
+            started_at: STARTED,
+            answering_machine_result: "human",
+            voicemail_left: false
+          }
+        ]
+      },
+      {
+        data: [
+          {
+            content:
+              "The person you're calling is using a screening service. Please state your name and why you're calling.",
+            turn_index: 0
+          },
+          {
+            content:
+              "Hi, this is Pat Example. I want to sell my house in Phoenix, can you send me an offer?",
+            turn_index: 1
+          }
+        ]
+      }
+    ]);
+    const events = await loadContactSaid(db, BIZ, LEAD);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.text).toContain("sell my house");
+    expect(events[0]!.text).not.toContain("screening service");
+  });
+
+  it("drops iOS call screening phrasing", async () => {
+    const { db } = makeDb([
+      PLAIN_CONTACT,
+      { data: [] },
+      {
+        data: [
+          {
+            id: "call-1",
+            started_at: STARTED,
+            answering_machine_result: "human",
+            voicemail_left: false
+          }
+        ]
+      },
+      {
+        data: [
+          {
+            content: "The person you're calling is using a screening service.",
+            turn_index: 0
+          },
+          { content: "This is Pat Example, call me back about the house.", turn_index: 1 }
+        ]
+      }
+    ]);
+    const events = await loadContactSaid(db, BIZ, LEAD);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.text).toContain("call me back");
+    expect(events[0]!.text).not.toContain("screening service");
+  });
+
+  it("drops Google call screen phrasing", async () => {
+    const { db } = makeDb([
+      PLAIN_CONTACT,
+      { data: [] },
+      {
+        data: [
+          {
+            id: "call-1",
+            started_at: STARTED,
+            answering_machine_result: "human",
+            voicemail_left: false
+          }
+        ]
+      },
+      {
+        data: [
+          { content: "Please state your name and why you're calling.", turn_index: 0 },
+          { content: "Record your name after the tone.", turn_index: 1 },
+          { content: "This is Pat Example, call me back about the house.", turn_index: 2 }
+        ]
+      }
+    ]);
+    const events = await loadContactSaid(db, BIZ, LEAD);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.text).toContain("call me back");
+    expect(events[0]!.text).not.toContain("state your name");
+    expect(events[0]!.text).not.toContain("Record your name");
+  });
+
+  it("still quotes a real person whose line happens to contain 'message'", async () => {
+    const { db } = makeDb([
+      PLAIN_CONTACT,
+      { data: [] },
+      {
+        data: [
+          {
+            id: "call-1",
+            started_at: STARTED,
+            answering_machine_result: "human",
+            voicemail_left: false
+          }
+        ]
+      },
+      { data: [{ content: "Please send me a message tomorrow with the offer.", turn_index: 0 }] }
+    ]);
+    const events = await loadContactSaid(db, BIZ, LEAD);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.text).toContain("send me a message tomorrow");
+  });
+
+  it("shows only the text when a call has nothing but machine turns", async () => {
+    const { db } = makeDb([
+      PLAIN_CONTACT,
+      { data: [inboundJob("Still waiting on those comps", "2026-11-20T19:00:00Z")] },
+      {
+        data: [
+          {
+            id: "call-1",
+            started_at: STARTED,
+            answering_machine_result: null,
+            voicemail_left: false
+          }
+        ]
+      },
+      {
+        data: [
+          { content: "Please leave a message after the tone.", turn_index: 0 },
+          { content: "To re-record your message, press one.", turn_index: 1 }
+        ]
+      }
+    ]);
+    const events = await loadContactSaid(db, BIZ, LEAD);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.channel).toBe("text");
+    expect(events[0]!.text).toBe("Still waiting on those comps");
   });
 });
