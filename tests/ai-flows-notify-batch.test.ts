@@ -11,12 +11,15 @@ import { describe, expect, it } from "vitest";
 import {
   buildNoReplySummary,
   classifyNotifyOwnerForBatch,
+  fetchUnflushedNotifyBatchRows,
   flushDueNoReplyBatches,
   isNoReplyCondition,
   noReplyBatchGroupKey,
   shouldFlushBatch,
   NOTIFY_BATCH_HOLD_MS,
+  NOTIFY_BATCH_LIST_PAGE_SIZE,
   NOTIFY_BATCH_MAX_MS,
+  type NotifyBatchDb,
   type NotifyBatchEntry,
   type NotifyBatchSender,
   type NotifyBatchStore
@@ -491,5 +494,127 @@ describe("planStep: notify_owner batch metadata", () => {
     if (planned.ok && planned.action.kind === "notify_owner") {
       expect(planned.action.notifyBatch).toBeUndefined();
     }
+  });
+});
+
+/** Minimal PostgREST stub: records the builder calls, serves rows by .range(). */
+type FakeQueryCall = Array<string | number | boolean | null | { ascending: boolean }>;
+class FakeBatchQuery {
+  calls: FakeQueryCall[] = [];
+  constructor(
+    private respond: (q: FakeBatchQuery) => { data: unknown; error: { message: string } | null }
+  ) {}
+  eq(column: string, value: unknown): this {
+    this.calls.push(["eq", column, value as string | number | boolean | null]);
+    return this;
+  }
+  gte(column: string, value: unknown): this {
+    this.calls.push(["gte", column, value as string | number | boolean | null]);
+    return this;
+  }
+  is(column: string, value: unknown): this {
+    this.calls.push(["is", column, value as string | number | boolean | null]);
+    return this;
+  }
+  order(column: string, options: { ascending: boolean }): this {
+    this.calls.push(["order", column, options]);
+    return this;
+  }
+  range(from: number, to: number): this {
+    this.calls.push(["range", from, to]);
+    return this;
+  }
+  then(
+    onF: (v: { data: unknown; error: { message: string } | null }) => unknown,
+    onR?: (e: unknown) => unknown
+  ): Promise<unknown> {
+    return Promise.resolve(this.respond(this)).then(onF, onR);
+  }
+}
+
+function stubBatchDb(opts: {
+  query?: (table: string, q: FakeBatchQuery) => { data: unknown; error: { message: string } | null };
+}): { db: NotifyBatchDb; queries: FakeBatchQuery[] } {
+  const queries: FakeBatchQuery[] = [];
+  const db = {
+    from: (table: string) => ({
+      select: (_columns: string) => {
+        const q = new FakeBatchQuery((qq) =>
+          opts.query ? opts.query(table, qq) : { data: [], error: null }
+        );
+        queries.push(q);
+        return q;
+      }
+    })
+  };
+  return { db: db as unknown as NotifyBatchDb, queries };
+}
+
+/** Rows for one .range() page, generated from the requested window. */
+function pagedBatchRows(total: number) {
+  return (_table: string, q: FakeBatchQuery): { data: unknown; error: { message: string } | null } => {
+    const rangeCall = q.calls.find((c) => c[0] === "range");
+    const from = (rangeCall?.[1] as number) ?? 0;
+    const to = (rangeCall?.[2] as number) ?? from;
+    const count = Math.max(0, Math.min(total - from, to - from + 1));
+    const rows = Array.from({ length: count }, (_, i) => ({
+      id: `step-${from + i}`,
+      run_id: "run-1",
+      business_id: "biz-1",
+      step_index: 0,
+      step_type: "notify_owner",
+      status: "done",
+      result: { notified: "batched" },
+      created_at: new Date(NOW).toISOString(),
+      updated_at: new Date(NOW).toISOString(),
+      ai_flow_runs: { flow_id: "flow-1" }
+    }));
+    return { data: rows, error: null };
+  };
+}
+
+describe("fetchUnflushedNotifyBatchRows", () => {
+  const SINCE = new Date(NOW - 24 * 60 * 60 * 1000).toISOString();
+
+  it("filters server-side to batched, unflushed rows only", async () => {
+    const { db, queries } = stubBatchDb({ query: pagedBatchRows(2) });
+    const rows = await fetchUnflushedNotifyBatchRows(db, SINCE);
+    expect(rows).toHaveLength(2);
+    expect(queries).toHaveLength(1);
+    const calls = queries[0].calls;
+    expect(calls).toContainEqual(["eq", "step_type", "notify_owner"]);
+    expect(calls).toContainEqual(["eq", "status", "done"]);
+    expect(calls).toContainEqual(["gte", "created_at", SINCE]);
+    expect(calls).toContainEqual(["eq", "result->>notified", "batched"]);
+    expect(calls).toContainEqual(["is", "result->>batch_flushed_at", null]);
+    expect(calls).toContainEqual(["order", "created_at", { ascending: true }]);
+    expect(calls).toContainEqual(["range", 0, NOTIFY_BATCH_LIST_PAGE_SIZE - 1]);
+  });
+
+  it("pages through every row instead of truncating at the page size", async () => {
+    const total = 2 * NOTIFY_BATCH_LIST_PAGE_SIZE + 3;
+    const { db, queries } = stubBatchDb({ query: pagedBatchRows(total) });
+    const rows = await fetchUnflushedNotifyBatchRows(db, SINCE);
+    expect(rows).toHaveLength(total);
+    const ranges = queries.flatMap((q) => q.calls).filter((c) => c[0] === "range");
+    expect(ranges).toEqual([
+      ["range", 0, NOTIFY_BATCH_LIST_PAGE_SIZE - 1],
+      ["range", NOTIFY_BATCH_LIST_PAGE_SIZE, 2 * NOTIFY_BATCH_LIST_PAGE_SIZE - 1],
+      ["range", 2 * NOTIFY_BATCH_LIST_PAGE_SIZE, 3 * NOTIFY_BATCH_LIST_PAGE_SIZE - 1]
+    ]);
+  });
+
+  it("returns an empty list when nothing matches", async () => {
+    const { db, queries } = stubBatchDb({ query: () => ({ data: null, error: null }) });
+    const rows = await fetchUnflushedNotifyBatchRows(db, SINCE);
+    expect(rows).toEqual([]);
+    expect(queries).toHaveLength(1);
+  });
+
+  it("throws when the listing fails instead of silently flushing nothing", async () => {
+    const { db } = stubBatchDb({
+      query: () => ({ data: null, error: { message: "boom" } })
+    });
+    await expect(fetchUnflushedNotifyBatchRows(db, SINCE)).rejects.toThrow("boom");
   });
 });

@@ -198,6 +198,7 @@ import { businessDefaultPhoneCountry } from "../_shared/business_country.ts";
 import { callRowboatChatOnce } from "../_shared/sms_rowboat.ts";
 import { resolveRowboatBearerForBusiness } from "../_shared/gateway_token.ts";
 import {
+  fetchUnflushedNotifyBatchRows,
   flushDueNoReplyBatches,
   noReplyBatchGroupKey,
   type NotifyBatchEntry,
@@ -13183,22 +13184,18 @@ function createNoReplyBatchStore(supabase: Supabase): NotifyBatchStore {
   return {
     listUnflushedEntries: async () => {
       const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-      const { data, error } = await supabase
-        .from("ai_flow_run_steps")
-        .select(
-          "id, run_id, business_id, step_index, step_type, status, result, created_at, updated_at, ai_flow_runs!inner(flow_id)"
-        )
-        .eq("step_type", "notify_owner")
-        .eq("status", "done")
-        .gte("created_at", since)
-        .order("created_at", { ascending: true })
-        .limit(1000);
-      if (error) {
-        console.error("notify_batch: listing batched steps failed", error.message);
-        throw error;
+      let rows: Record<string, unknown>[];
+      try {
+        rows = await fetchUnflushedNotifyBatchRows(supabase, since);
+      } catch (err) {
+        console.error(
+          "notify_batch: listing batched steps failed",
+          err instanceof Error ? err.message : err
+        );
+        throw err;
       }
       const entries: NotifyBatchEntry[] = [];
-      for (const row of (data ?? []) as Record<string, unknown>[]) {
+      for (const row of rows) {
         const entry = toEntry(row);
         if (!entry) continue;
         byId.set(entry.id, entry);

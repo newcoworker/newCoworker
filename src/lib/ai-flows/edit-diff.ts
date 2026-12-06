@@ -245,6 +245,8 @@ export function diffFlowDefinitions(
  * byte-identical to a `when` on one of the removed notify_owner steps, and
  * it must be REMOVED, not retargeted. A `when` retarget on a surviving step
  * changes when that step runs, which stays refused on a text surface.
+ * The survivor must itself be a notify_owner step: a send_sms gated on the
+ * same condition would run for every lead once the gate is dropped.
  * Callers still refuse `in_flight` before consulting this: a parked run
  * that would resume on the wrong step is never staged by text.
  */
@@ -270,6 +272,7 @@ export function isNotifyOwnerRemovalOnly(
     const b = beforeSteps.get(id);
     const a = afterSteps.get(id);
     if (!b || !a) return false;
+    if (String(a.type) !== "notify_owner") return false;
     const fields = changedFields(b, a);
     if (fields.length !== 1 || fields[0] !== "when") return false;
     if (a.when !== undefined && a.when !== null) return false;

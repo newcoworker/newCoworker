@@ -814,13 +814,63 @@ describe("isNotifyOwnerRemovalOnly", () => {
   it("allows removing a notify_owner step and dropping its when from a survivor", () => {
     const before = def([
       { id: "s1", type: "notify_owner", message: "alert", when: WHEN },
+      { id: "s2", type: "notify_owner", message: "other alert", when: WHEN }
+    ]);
+    const after = def([{ id: "s2", type: "notify_owner", message: "other alert" }]);
+    const diff = diffFlowDefinitions(before, after);
+    expect(diff.stepsRemoved).toEqual(["s1"]);
+    expect(diff.stepsChanged).toEqual(["s2"]);
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(true);
+  });
+
+  it("refuses when a send_sms survivor would drop the removed step's when", () => {
+    const before = def([
+      { id: "s1", type: "notify_owner", message: "alert", when: WHEN },
       { id: "s2", type: "send_sms", body: "hi", when: WHEN }
     ]);
     const after = withoutNotify();
     const diff = diffFlowDefinitions(before, after);
     expect(diff.stepsRemoved).toEqual(["s1"]);
     expect(diff.stepsChanged).toEqual(["s2"]);
-    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(true);
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
+  });
+
+  it("refuses when a notify_owner survivor changes more than its when", () => {
+    const before = def([
+      { id: "s1", type: "notify_owner", message: "alert", when: WHEN },
+      { id: "s2", type: "notify_owner", message: "other alert", when: WHEN }
+    ]);
+    const after = def([{ id: "s2", type: "notify_owner", message: "rewritten", when: null }]);
+    const diff = diffFlowDefinitions(before, after);
+    expect(diff.stepsRemoved).toEqual(["s1"]);
+    expect(diff.stepsChanged).toEqual(["s2"]);
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
+  });
+
+  it("refuses when a notify_owner survivor retargets its when instead of dropping it", () => {
+    const otherWhen = { var: "reply2", equals: "no_reply" };
+    const before = def([
+      { id: "s1", type: "notify_owner", message: "alert", when: WHEN },
+      { id: "s2", type: "notify_owner", message: "other alert", when: WHEN }
+    ]);
+    const after = def([{ id: "s2", type: "notify_owner", message: "other alert", when: otherWhen }]);
+    const diff = diffFlowDefinitions(before, after);
+    expect(diff.stepsRemoved).toEqual(["s1"]);
+    expect(diff.stepsChanged).toEqual(["s2"]);
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
+  });
+
+  it("refuses when a notify_owner survivor drops a when the removed steps never carried", () => {
+    const otherWhen = { var: "reply2", equals: "no_reply" };
+    const before = def([
+      { id: "s1", type: "notify_owner", message: "alert", when: WHEN },
+      { id: "s2", type: "notify_owner", message: "other alert", when: otherWhen }
+    ]);
+    const after = def([{ id: "s2", type: "notify_owner", message: "other alert" }]);
+    const diff = diffFlowDefinitions(before, after);
+    expect(diff.stepsRemoved).toEqual(["s1"]);
+    expect(diff.stepsChanged).toEqual(["s2"]);
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
   });
 
   it("refuses when the trigger also changed", () => {

@@ -228,6 +228,55 @@ export interface NotifyBatchSender {
 
 export type NotifyBatchFlushResult = { flushed: number; deferred: number; failed: number };
 
+/** Page size for the unflushed-entry listing; PostgREST caps a single response at 1000 rows. */
+export const NOTIFY_BATCH_LIST_PAGE_SIZE = 1000;
+
+/**
+ * Structural client: the edge functions pass a real Supabase client. The
+ * query builder is `any` on purpose: the Deno client types do not model
+ * this thenable as Promise<RowResult>, and the test fake only implements
+ * `eq`, `gte`, `is`, `order`, `range`, and `then`.
+ */
+export type NotifyBatchDb = {
+  from(table: string): {
+    select(columns?: string): any;
+  };
+};
+
+/**
+ * List the raw ai_flow_run_steps rows that may hold unflushed batched
+ * notifies. Filtered server-side (notified = batched, no flush stamp) so
+ * batched rows cannot fall off a page of unrelated done notifies, and
+ * paged so a burst bigger than one page is never truncated. THROWS on a
+ * query error so the caller logs and retries rather than silently
+ * flushing nothing.
+ */
+export async function fetchUnflushedNotifyBatchRows(
+  db: NotifyBatchDb,
+  sinceIso: string
+): Promise<Record<string, unknown>[]> {
+  const rows: Record<string, unknown>[] = [];
+  for (let offset = 0; ; offset += NOTIFY_BATCH_LIST_PAGE_SIZE) {
+    const { data, error } = await db
+      .from("ai_flow_run_steps")
+      .select(
+        "id, run_id, business_id, step_index, step_type, status, result, created_at, updated_at, ai_flow_runs!inner(flow_id)"
+      )
+      .eq("step_type", "notify_owner")
+      .eq("status", "done")
+      .gte("created_at", sinceIso)
+      .eq("result->>notified", "batched")
+      .is("result->>batch_flushed_at", null)
+      .order("created_at", { ascending: true })
+      .range(offset, offset + NOTIFY_BATCH_LIST_PAGE_SIZE - 1);
+    if (error) throw new Error(`notify_batch: listing batched steps failed: ${error.message}`);
+    const page = Array.isArray(data) ? (data as Record<string, unknown>[]) : [];
+    rows.push(...page);
+    if (page.length < NOTIFY_BATCH_LIST_PAGE_SIZE) break;
+  }
+  return rows;
+}
+
 /**
  * Flush every due group. A group of one sends its original message
  * unchanged; a group of two or more sends one summary. A send failure or
