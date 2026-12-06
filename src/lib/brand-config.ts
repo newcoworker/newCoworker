@@ -3,7 +3,7 @@
  *
  * A tenant with two brands in one brain (HQ + Fillrate; KYP Ads + VFM)
  * configures its brands on the business row (`businesses.brand_config`,
- * migration 20261205165553). The config is what the brand resolver
+ * migration 20261206204942). The config is what the brand resolver
  * (src/lib/brand-resolver.ts) matches against: contact tags, Meta page
  * ids, lead source, and inbound numbers all resolve through it.
  *

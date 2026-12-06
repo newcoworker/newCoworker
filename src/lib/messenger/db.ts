@@ -39,7 +39,7 @@ export type MessengerConversationRow = {
   /** Sticky thread language for AI replies (en/es); null until known. */
   preferred_language?: "en" | "es" | null;
   /**
-   * Resolved brand key for this conversation (migration 20261205165553).
+   * Resolved brand key for this conversation (migration 20261206204942).
    * Null = primary brand only. Written by the Messenger engine after
    * resolving; read back on later turns so the attribution stays
    * consistent.

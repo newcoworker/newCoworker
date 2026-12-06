@@ -71,7 +71,7 @@ export type BusinessRow = {
   enterprise_limits?: Record<string, unknown> | null;
   /**
    * Per-business brand config for per-conversation brand separation
-   * (migration 20261205165553; parsed by parseBrandConfig in
+   * (migration 20261206204942; parsed by parseBrandConfig in
    * src/lib/brand-config.ts). Null = single-brand tenant, no brand
    * filtering beyond the fail-closed default.
    */
@@ -1351,7 +1351,7 @@ export async function getBusinessTimezone(
 
 /**
  * Parsed per-business brand config for per-conversation brand separation
- * (migration 20261205165553). Null when the business has no config or it
+ * (migration 20261206204942). Null when the business has no config or it
  * is malformed (fail-closed: the resolver treats that as single-brand).
  * A read error also returns null rather than throwing, so a brand-config
  * lookup blip degrades to the primary brand instead of failing the turn.
