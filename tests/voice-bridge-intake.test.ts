@@ -928,7 +928,11 @@ describe("composeIntakeLeadSms", () => {
       runVars: { lead_type: "seller", lead_address: "72 Farnsworth Drive" }
     });
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
-    expect(text.startsWith("Lead type: Seller\nAddress: 72 Farnsworth Drive\n")).toBe(true);
+    expect(
+      text.startsWith(
+        "AI FOLLOW-UP CALL SUMMARY\nLead type: Seller\nAddress: 72 Farnsworth Drive\n"
+      )
+    ).toBe(true);
   });
 
   it("joins a turn that spans lines, and ignores a lone ellipsis line", () => {
@@ -1342,9 +1346,11 @@ describe("composeIntakeLeadSms", () => {
       runVars: { lead_type: "seller" }
     });
     expect(text).toContain("Address: 72 Farnsworth Drive, Mesa AZ 85209");
-    // The standard header stamps "Lead type: Seller" at the top, so the
-    // inserted address lands right after it.
-    expect(text.split("\n")[1]).toBe("Address: 72 Farnsworth Drive, Mesa AZ 85209");
+    // The standard header stamps "Lead type: Seller" right after the
+    // caps title, so the inserted address lands right after it.
+    expect(text.split("\n")[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(text.split("\n")[1]).toBe("Lead type: Seller");
+    expect(text.split("\n")[2]).toBe("Address: 72 Farnsworth Drive, Mesa AZ 85209");
   });
 });
 
@@ -1664,9 +1670,11 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
     callDirection: "outbound" as const
   };
 
-  it("drops the missed-warm-handoff claim and uses the follow-up header", () => {
+  it("drops the missed-warm-handoff claim and uses the caps follow-up header", () => {
     const text = composeIntakeLeadSms(base);
-    expect(text).toContain("Amy Laidlaw Real Estate: AI follow-up call summary (AI intake).");
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Amy Laidlaw Real Estate");
     expect(text).not.toContain("missed the warm handoff");
     expect(text).not.toContain("New live-transfer lead");
   });
@@ -2211,6 +2219,176 @@ describe("composeIntakeLeadSms: outbound calls the platform placed", () => {
       voicemail: { detected: true, messageLeft: true }
     });
     expect(text).not.toMatch(/—/);
+  });
+});
+
+/**
+ * Outbound follow-up summaries open with a plain caps title, not a
+ * "BusinessName: ..." header line. Special Unicode "bold" letters are
+ * rejected: they flip the body to the 70-char UCS-2 alphabet and roughly
+ * double segments on long owner summaries. GSM-7 ASCII only, no emoji.
+ * The title is line 1, the Outcome line is line 2 with its wording
+ * unchanged, and the business name rides a later line, so the title is
+ * the first thing the owner sees. Inbound headers are untouched.
+ */
+describe("composeIntakeLeadSms: outbound follow-up caps header", () => {
+  const amyBase = {
+    businessName: "Amy Laidlaw Real Estate",
+    lead: {} as Record<string, string>,
+    transcript: "AI: Hi Pat, this is Amy Laidlaw's office.",
+    maxChars: 3000,
+    callDirection: "outbound" as const
+  };
+
+  it("opens with the exact caps title, then the Outcome line, then the business name", () => {
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      voicemail: { detected: true, messageLeft: true }
+    });
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: reached voicemail, left the scripted message.");
+    expect(lines[2]).toBe("Amy Laidlaw Real Estate");
+    expect(text).not.toContain("Amy Laidlaw Real Estate: AI follow-up call summary (AI intake).");
+  });
+
+  it("keeps the caps title first when runVars carry a lead type and address", () => {
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      voicemail: { detected: true, messageLeft: true },
+      runVars: { lead_type: "seller", lead_address: "4821 E Calle Ventura, Phoenix, AZ 85018" }
+    });
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Lead type: Seller");
+    expect(lines[2]).toBe("Address: 4821 E Calle Ventura, Phoenix, AZ 85018");
+    expect(lines[3]).toBe("Outcome: reached voicemail, left the scripted message.");
+    expect(lines[4]).toBe("Amy Laidlaw Real Estate");
+    expect(text).not.toContain("Amy Laidlaw Real Estate: AI follow-up call summary (AI intake).");
+    expect(text).not.toContain("New live-transfer lead");
+  });
+
+  it("keeps the Outcome wording on a live answer, with the business name after it", () => {
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      callerTurns: 1,
+      callDurationSec: 180
+    });
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: spoke with the lead.");
+    expect(lines[2]).toBe("Amy Laidlaw Real Estate");
+  });
+
+  it("carries the no-answer note on the Outcome line, not on the title", () => {
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: reached voicemail, left the scripted message, and sent text.");
+    expect(lines[2]).toBe("Amy Laidlaw Real Estate");
+  });
+
+  it("puts the business name right after the title when there is no Outcome line", () => {
+    const text = composeIntakeLeadSms(amyBase);
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Amy Laidlaw Real Estate");
+    expect(text).not.toContain("AI follow-up call summary (AI intake).");
+  });
+
+  it("leaves the inbound live-transfer header untouched", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: { name: "Javier", phone: "+15551112222" },
+      transferFromE164: "+14155550109",
+      transcript: "AI: Hi\nClient: I want to sell",
+      maxChars: 3000
+    });
+    expect(text.split("\n")[0]).toBe(
+      "Amy Laidlaw Real Estate: New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call."
+    );
+    expect(text).not.toContain("AI FOLLOW-UP CALL SUMMARY");
+  });
+
+  it("leaves the inbound voicemail live-transfer header untouched", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: {},
+      transferFromE164: "+14155550109",
+      transcript: "",
+      maxChars: 3000,
+      voicemail: { detected: true, messageLeft: false }
+    });
+    expect(text.split("\n")[0]).toBe(
+      "Amy Laidlaw Real Estate: Live-transfer referral (AI intake), the client's line went to voicemail, so there was nobody to capture."
+    );
+    expect(text).not.toContain("AI FOLLOW-UP CALL SUMMARY");
+  });
+
+  it("keeps the caps title while trimming an over-cap outbound body", () => {
+    // Same shape as the Karen-shaped 10-segment test: a long briefing
+    // and transcript force the trim, and the header must survive it.
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      leadE164: "+16025550100",
+      known: { name: "Pat Example" },
+      transcript: [
+        "AI: Hi Pat, this is Amy Laidlaw's office, thanks for calling about selling your home.",
+        "Client: We have been thinking about selling for a while now, and the timing finally feels right for our family, and we would love to get the process started while the market is still strong for sellers in Mesa.",
+        "AI: I will email you the comparables for 123 Example St, Mesa tonight and call you Monday morning to talk through them."
+      ].join("\n"),
+      flowContextNote: `Seller lead via RealEstateAgents.com. ${"Briefing detail about the seller and the listing. ".repeat(40)}`,
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: reached voicemail, left the scripted message, and sent text.");
+    expect(lines).toContain("Amy Laidlaw Real Estate");
+  });
+
+  it("never grows segments on a long Amy-length body", () => {
+    // Amy-length: lead lines, briefing, a long transcript, voicemail
+    // outcome. The new header is shorter than the old one-line header,
+    // so the new body must cost no more segments than the old wording.
+    const longTranscript = [
+      "AI: Hi Pat, this is Amy Laidlaw's office calling about your home in Mesa.",
+      ...Array.from(
+        { length: 12 },
+        (_, i) =>
+          `AI: Follow-up detail ${i + 1} about the listing, the pricing, and the timing for the sale.`
+      ),
+      "Client: Thanks, that all sounds good, let us talk again on Monday morning.",
+      "AI: Perfect, I will call you Monday morning to talk through the comparables. Have a great day."
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      ...amyBase,
+      leadE164: "+16025550100",
+      known: { name: "Pat Example", email: "patexample@example.com", leadSource: "Clever" },
+      transcript: longTranscript,
+      flowContextNote: `Pat Example inquired about selling in Mesa. ${"Briefing detail about the seller and the listing. ".repeat(20)}`,
+      voicemail: { detected: true, messageLeft: true },
+      noAnswerSummaryNote: "and sent text"
+    });
+    // The old wording carried the same name and wording on one line.
+    const lines = text.split("\n");
+    const titleIdx = lines.indexOf("AI FOLLOW-UP CALL SUMMARY");
+    expect(titleIdx).toBeGreaterThanOrEqual(0);
+    const nameIdx = lines.indexOf("Amy Laidlaw Real Estate", titleIdx + 1);
+    expect(nameIdx).toBeGreaterThan(titleIdx);
+    const oldLines = [...lines];
+    oldLines.splice(nameIdx, 1);
+    oldLines[titleIdx] = "Amy Laidlaw Real Estate: AI follow-up call summary (AI intake).";
+    const oldBody = oldLines.join("\n");
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(smsSegmentCount(oldBody));
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
+    // GSM-7 only: no Unicode bold, no emoji, nothing outside ASCII.
+    expect(text).not.toMatch(/[^\x00-\x7F]/);
   });
 });
 
@@ -3643,8 +3821,10 @@ describe("composeIntakeLeadSms: Telnyx 10-segment cap", () => {
 
   it("keeps the header, outcome, lead, and briefing while trimming the transcript middle", () => {
     const text = composeIntakeLeadSms(karenLike);
-    expect(text).toContain("BA Fitness: AI follow-up call summary (AI intake).");
-    expect(text).toContain("Outcome: reached voicemail, left the scripted message, and sent text.");
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: reached voicemail, left the scripted message, and sent text.");
+    expect(lines).toContain("BA Fitness");
     expect(text).toContain("Lead: Pat Example (+16025550102)");
     expect(text).toContain("Call briefing: Patient name: Pat Example.");
     expect(text).toContain("Transcript:");
@@ -3740,8 +3920,10 @@ describe("composeIntakeLeadSms: over-cap body with a transcript shrinks above th
     expect(briefingLine).toBeDefined();
     expect(briefingLine?.endsWith("...")).toBe(true);
     // The header, outcome and lead survive the trim intact.
-    expect(text).toContain("Acme: AI follow-up call summary (AI intake).");
-    expect(text).toContain("Outcome: spoke with the lead.");
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: spoke with the lead.");
+    expect(lines).toContain("Acme");
     expect(text).toContain("Lead: Pat Example (+16025550100)");
   });
 
@@ -3755,7 +3937,9 @@ describe("composeIntakeLeadSms: over-cap body with a transcript shrinks above th
       flowContextNote: `Briefing: ${"word ".repeat(600)}ENDMARKER`
     });
     expect(smsSegmentCount(text)).toBeLessThanOrEqual(10);
-    expect(text).toContain("Acme: AI follow-up call summary (AI intake).");
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Acme");
     // The tail slice cut the end of the briefing, which is the last line.
     expect(text).not.toContain("ENDMARKER");
     expect(text).toContain("Call briefing: Briefing: word word");
@@ -4313,7 +4497,10 @@ describe("composeIntakeLeadSms: trimming floors hold at their floors", () => {
     });
     expect(smsSegmentCount(gsm)).toBeLessThanOrEqual(10);
     expect(gsm.length).toBeGreaterThanOrEqual(160);
-    expect(gsm).toContain("Acme: AI follow-up call summary (AI intake).");
+    const lines = gsm.split("\n");
+    expect(lines[0]).toBe("AI FOLLOW-UP CALL SUMMARY");
+    expect(lines[1]).toBe("Outcome: spoke with the lead.");
+    expect(lines).toContain("Acme");
     expect(gsm).not.toContain("ENDMARKER");
     const ucs2 = composeIntakeLeadSms({
       ...noTranscriptBase,

@@ -856,9 +856,11 @@ claim was false and the lead's own number rendered as "Transferred via".
 Closed as a PLATFORM change (`composeIntakeLeadSms` +
 `sendIntakeLeadSms`, `vps/voice-bridge/src/`), not a tenant patch, since the
 mislabeling hit every tenant with outbound `place_ai_call` summaries. An
-outbound finished-call alert now reads: an honest "AI follow-up call summary"
-header, an "Outcome: reached voicemail..." line when the model's own machine
-verdict stamped the session, `Lead: <name> (<number>)` plus
+outbound finished-call alert now reads: line 1 exactly AI FOLLOW-UP CALL
+SUMMARY, line 2 the "Outcome: ..." line ("Outcome: reached voicemail..."
+when the model's own machine verdict stamped the session), the business
+name on its own line right after the Outcome line (or right after the
+title when there is no Outcome line), `Lead: <name> (<number>)` plus
 `Lead email:` / `Lead source:` from the central contacts row for the dialed
 number (signed caller only), and `Call briefing:` with the flow's
 `contextTemplate` note verbatim, which is where buyer/seller intent and the

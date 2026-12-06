@@ -1225,7 +1225,7 @@ describe("sms-history vps reads (outbound log only)", () => {
         business_id: BIZ,
         to_e164: "+1555",
         from_e164: "+16025550000",
-        body: "Amy Laidlaw Real Estate: AI follow-up call summary (AI intake).",
+        body: "AI FOLLOW-UP CALL SUMMARY\nAmy Laidlaw Real Estate",
         source: "voice_owner_summary",
         run_id: null,
         flow_id: null,
@@ -1251,7 +1251,7 @@ describe("sms-history vps reads (outbound log only)", () => {
     expect(page.messages.map((m) => m.source)).toEqual(["missed_call_autotext", "voice_owner_summary"]);
     expect(page.messages.map((m) => m.content)).toEqual([
       "Sorry we missed your call! This is Amy. Reply here and we'll help you by text.",
-      "Amy Laidlaw Real Estate: AI follow-up call summary (AI intake)."
+      "AI FOLLOW-UP CALL SUMMARY\nAmy Laidlaw Real Estate"
     ]);
     expect(readMovedRows).toHaveBeenCalledWith(
       BIZ,
