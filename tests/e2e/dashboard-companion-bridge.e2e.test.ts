@@ -100,7 +100,7 @@ const TOOLS = [
 const KYP_IDENTITY = [
   "Business Name: KYP Ads",
   "Owner / Primary Contact: James Lee",
-  "Business Phone: +15555550129",
+  "Business Phone: +15145550118",
   "Timezone: America/Toronto"
 ].join("\n");
 
@@ -519,7 +519,7 @@ describe("scenario 4, boundary: phone-number changes are out of scope for every 
     async () => {
       const out = await companionTurn(
         [],
-        "can you replace my 555-555-0129 number to +85260100607",
+        "can you replace my 514-555-0118 number to +85260100607",
         () => ({ ok: false, message: "no tool should run for this request" })
       );
       // The description contract: update_business_profile can NOT change

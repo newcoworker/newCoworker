@@ -57,8 +57,8 @@
  *
  *   `invented_contact_number` (calls 68ca8cdb 2026-08-26 and 5b335fc8
  *   2026-08-27, again Amy Laidlaw). Ad-libbing a voicemail sign-off, the
- *   model told leads to "give us a call back at 555-555-0118" and
- *   555-555-0119, numbers belonging to nobody on the account. Thirteen
+ *   model told leads to "give us a call back at 480-555-0112" and
+ *   480-555-0113, numbers belonging to nobody on the account. Thirteen
  *   distinct fabrications preceded these over 45 days; the prompt rule
  *   shipped against them (PR #1612, `NO_INVENTED_CONTACT_LINE`) was verified
  *   deployed and still failed on 2 of the first 8 machine calls, which is why
@@ -424,10 +424,10 @@ export function hasRoleLeak(text: string): boolean {
 }
 
 /**
- * A phone-ish value normalized to spoken 3-3-4 form ("555-555-0118"), or null
+ * A phone-ish value normalized to spoken 3-3-4 form ("480-555-0112"), or null
  * when it does not hold a North American number. One canonical form is what
- * lets an E.164 column, a flow script's "(555) 555-0118" and a transcribed
- * "555.555.0118" all compare equal.
+ * lets an E.164 column, a flow script's "(480) 555-0112" and a transcribed
+ * "480.555.0112" all compare equal.
  */
 export function spokenNumberForm(value: unknown): string | null {
   const digits = String(value ?? "").replace(/\D/g, "");

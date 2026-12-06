@@ -9,15 +9,15 @@ import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 function voiceDef(intake: Record<string, unknown> = {}): Definition {
   return {
     version: 1,
-    trigger: { channel: "voice", fromE164: "+14159851909" },
+    trigger: { channel: "voice", fromE164: "+14155550107" },
     steps: [
       { id: "ring1", type: "ring_handoff", toE164: "+16025245719", ringSeconds: 20 },
-      { id: "ring2", type: "ring_handoff", toE164: "+15555550135", ringSeconds: 20 },
+      { id: "ring2", type: "ring_handoff", toE164: "+16025550122", ringSeconds: 20 },
       {
         id: "ai",
         type: "voice_ai_intake",
         notifyE164: "+16025245719",
-        alsoNotifyE164: "+15555550135",
+        alsoNotifyE164: "+16025550122",
         persona: "Hi, this is Amy Laidlaw's office with HomeSmart.",
         captureFields: ["name", "phone", "address", "timeframe", "notes"],
         answerFirst: true,
@@ -56,7 +56,7 @@ describe("homelight-accept-on-prompt", () => {
     expect(intakeOf(def)).toMatchObject({
       answerFirst: true,
       notifyE164: "+16025245719",
-      alsoNotifyE164: "+15555550135",
+      alsoNotifyE164: "+16025550122",
       briefFromSmsContaining: "HomeLight Referral",
       captureFields: ["name", "phone", "address", "timeframe", "notes"]
     });
@@ -81,7 +81,7 @@ describe("homelight-accept-on-prompt", () => {
   it("fails loudly on a flow it cannot patch", () => {
     const noIntake: Definition = {
       version: 1,
-      trigger: { channel: "voice", fromE164: "+14159851909" },
+      trigger: { channel: "voice", fromE164: "+14155550107" },
       steps: [{ id: "ring1", type: "ring_handoff", toE164: "+16025245719" }]
     };
     expect(() => switchToAcceptOnPrompt(noIntake, { digit: "1", fallbackSeconds: 12 })).toThrow(

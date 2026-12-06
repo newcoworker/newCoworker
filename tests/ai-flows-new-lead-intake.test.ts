@@ -216,7 +216,7 @@ describe("seed-amy-new-lead-intake definition", () => {
       expect(email.when).toEqual({ var: "email_intro_type", notEquals: "none" });
       // Spanish copy, in Spanish, with her real phone number.
       expect(String(sms.body)).toContain("Amy Laidlaw");
-      expect(String(sms.body)).toContain("555-555-0135");
+      expect(String(sms.body)).toContain("602-555-0122");
       expect(String(sms.body)).toContain("Hola");
     }
   });

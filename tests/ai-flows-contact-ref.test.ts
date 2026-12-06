@@ -56,10 +56,10 @@ function stubDb(results: Record<string, TableResult>) {
 describe("resolveContactRef", () => {
   it("resolves an active employee to their live name + phone", async () => {
     const { db, calls } = stubDb({
-      ai_flow_team_members: { data: { name: " Dave ", phone_e164: " +16025551234 " }, error: null }
+      ai_flow_team_members: { data: { name: " Dave ", phone_e164: " +16025550121 " }, error: null }
     });
     const hit = await resolveContactRef(db, "biz", { source: "employee", id: EMP_ID });
-    expect(hit).toEqual({ name: "Dave", phone: "+16025551234" });
+    expect(hit).toEqual({ name: "Dave", phone: "+16025550121" });
     expect(calls).toEqual([
       {
         table: "ai_flow_team_members",
@@ -70,10 +70,10 @@ describe("resolveContactRef", () => {
 
   it("falls back to a generic employee name when the row has none", async () => {
     const { db } = stubDb({
-      ai_flow_team_members: { data: { phone_e164: "+16025551234" }, error: null }
+      ai_flow_team_members: { data: { phone_e164: "+16025550121" }, error: null }
     });
     const hit = await resolveContactRef(db, "biz", { source: "employee", id: EMP_ID });
-    expect(hit).toEqual({ name: "teammate", phone: "+16025551234" });
+    expect(hit).toEqual({ name: "teammate", phone: "+16025550121" });
   });
 
   it("returns null for a missing / inactive / phoneless employee", async () => {
@@ -183,8 +183,8 @@ describe("resolveVoiceContactRefs", () => {
   it("returns the SAME definition when no step carries a ref", async () => {
     const { db, calls } = stubDb({});
     const def = voiceDef([
-      { id: "r", type: "ring_handoff", toE164: "+16025551234" },
-      { id: "ai", type: "voice_ai_intake", notifyE164: "+16025551234" }
+      { id: "r", type: "ring_handoff", toE164: "+16025550121" },
+      { id: "ai", type: "voice_ai_intake", notifyE164: "+16025550121" }
     ]);
     expect(await resolveVoiceContactRefs(db, "biz", def)).toBe(def);
     expect(calls).toEqual([]);
@@ -192,7 +192,7 @@ describe("resolveVoiceContactRefs", () => {
 
   it("resolves ring_handoff / voice_transfer toRef into toE164 (input not mutated)", async () => {
     const { db } = stubDb({
-      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025551234" }, error: null }
+      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025550121" }, error: null }
     });
     const def = voiceDef([
       { id: "r", type: "ring_handoff", toRef: empRef, ringSeconds: 25 },
@@ -205,14 +205,14 @@ describe("resolveVoiceContactRefs", () => {
       type: "ring_handoff",
       toRef: empRef,
       ringSeconds: 25,
-      toE164: "+16025551234"
+      toE164: "+16025550121"
     });
     expect(out.steps[1]).toEqual({
       id: "t",
       type: "voice_transfer",
       toRef: empRef,
       whisper: "hi",
-      toE164: "+16025551234"
+      toE164: "+16025550121"
     });
     // Original untouched (raw JSONB reads are often shared/cached).
     expect((def.steps[0] as { toE164?: string }).toE164).toBeUndefined();
@@ -220,7 +220,7 @@ describe("resolveVoiceContactRefs", () => {
 
   it("resolves toRef inside voice_transfer targets, in order", async () => {
     const { db } = stubDb({
-      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025551234" }, error: null },
+      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025550121" }, error: null },
       contacts: { data: { display_name: "Pat", customer_e164: "+16025550000" }, error: null }
     });
     const def = voiceDef([
@@ -240,7 +240,7 @@ describe("resolveVoiceContactRefs", () => {
       id: "t",
       type: "voice_transfer",
       targets: [
-        { toRef: empRef, ringSeconds: 25, toE164: "+16025551234" },
+        { toRef: empRef, ringSeconds: 25, toE164: "+16025550121" },
         { toE164: "+16025559999" },
         { toRef: conRef, toE164: "+16025550000" }
       ]
@@ -271,14 +271,14 @@ describe("resolveVoiceContactRefs", () => {
     // Fully numbered: nothing to resolve, so the definition passes through
     // untouched (same identity, no new object).
     const numbered = voiceDef([
-      { id: "t", type: "voice_transfer", targets: [{ toE164: "+16025551234" }] }
+      { id: "t", type: "voice_transfer", targets: [{ toE164: "+16025550121" }] }
     ]);
     expect(await resolveVoiceContactRefs(db, "biz", numbered)).toBe(numbered);
   });
 
   it("memoizes repeated refs to one query", async () => {
     const { db, calls } = stubDb({
-      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025551234" }, error: null }
+      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025550121" }, error: null }
     });
     const def = voiceDef([
       { id: "r1", type: "ring_handoff", toRef: empRef },
@@ -293,7 +293,7 @@ describe("resolveVoiceContactRefs", () => {
       contacts: { data: { display_name: "Pat", customer_e164: "+16025550000" }, error: null }
     });
     const def = voiceDef([
-      { id: "r", type: "ring_handoff", toE164: "+16025551234" },
+      { id: "r", type: "ring_handoff", toE164: "+16025550121" },
       { id: "ai", type: "voice_ai_intake", notifyRef: conRef }
     ]);
     const out = await resolveVoiceContactRefs(db, "biz", def);
@@ -304,16 +304,16 @@ describe("resolveVoiceContactRefs", () => {
     // The owner-copy recipient is late-bound like every other voice target, so a
     // saved teammate keeps working after their number changes.
     const { db } = stubDb({
-      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025551234" }, error: null },
+      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025550121" }, error: null },
       contacts: { data: { display_name: "Pat", customer_e164: "+16025550000" }, error: null }
     });
     const def = voiceDef([
-      { id: "r", type: "ring_handoff", toE164: "+16025551234" },
+      { id: "r", type: "ring_handoff", toE164: "+16025550121" },
       { id: "ai", type: "voice_ai_intake", notifyRef: empRef, alsoNotifyRef: conRef }
     ]);
     const out = await resolveVoiceContactRefs(db, "biz", def);
     expect(out.steps[1]).toMatchObject({
-      notifyE164: "+16025551234",
+      notifyE164: "+16025550121",
       alsoNotifyE164: "+16025550000"
     });
   });
@@ -321,12 +321,12 @@ describe("resolveVoiceContactRefs", () => {
   it("leaves alsoNotifyE164 alone when it is hardcoded or its ref misses", async () => {
     const { db, calls } = stubDb({ contacts: { data: null, error: null } });
     const pinned = voiceDef([
-      { id: "r", type: "ring_handoff", toE164: "+16025551234" },
+      { id: "r", type: "ring_handoff", toE164: "+16025550121" },
       {
         id: "ai",
         type: "voice_ai_intake",
-        notifyE164: "+16025551234",
-        alsoNotifyE164: "+15555550135",
+        notifyE164: "+16025550121",
+        alsoNotifyE164: "+16025550122",
         alsoNotifyRef: conRef
       }
     ]);
@@ -334,8 +334,8 @@ describe("resolveVoiceContactRefs", () => {
     expect(await resolveVoiceContactRefs(db, "biz", pinned)).toBe(pinned);
     expect(calls).toEqual([]);
     const unresolvable = voiceDef([
-      { id: "r", type: "ring_handoff", toE164: "+16025551234" },
-      { id: "ai", type: "voice_ai_intake", notifyE164: "+16025551234", alsoNotifyRef: conRef }
+      { id: "r", type: "ring_handoff", toE164: "+16025550121" },
+      { id: "ai", type: "voice_ai_intake", notifyE164: "+16025550121", alsoNotifyRef: conRef }
     ]);
     const out = await resolveVoiceContactRefs(db, "biz", unresolvable);
     expect((out.steps[1] as { alsoNotifyE164?: string }).alsoNotifyE164).toBeUndefined();
@@ -343,7 +343,7 @@ describe("resolveVoiceContactRefs", () => {
 
   it("resolves outbound_call toRef AND notifyRef independently", async () => {
     const { db } = stubDb({
-      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025551234" }, error: null },
+      ai_flow_team_members: { data: { name: "Dave", phone_e164: "+16025550121" }, error: null },
       contacts: { data: { display_name: "Pat", customer_e164: "+16025550000" }, error: null }
     });
     const def = {
@@ -352,7 +352,7 @@ describe("resolveVoiceContactRefs", () => {
       steps: [{ id: "c", type: "outbound_call", toRef: conRef, notifyRef: empRef }]
     } as AiFlowDefinition;
     const out = await resolveVoiceContactRefs(db, "biz", def);
-    expect(out.steps[0]).toMatchObject({ toE164: "+16025550000", notifyE164: "+16025551234" });
+    expect(out.steps[0]).toMatchObject({ toE164: "+16025550000", notifyE164: "+16025550121" });
   });
 
   it("leaves outbound_call E164s unset when its refs do not resolve", async () => {
@@ -390,7 +390,7 @@ describe("resolveVoiceContactRefs", () => {
     const { db, calls } = stubDb({});
     const def = voiceDef([
       // toE164 wins, the ref must NOT be queried.
-      { id: "r", type: "ring_handoff", toE164: "+16025551234", toRef: empRef },
+      { id: "r", type: "ring_handoff", toE164: "+16025550121", toRef: empRef },
       // Malformed refs (wrong source / missing id / non-object) are ignored.
       { id: "t", type: "voice_transfer", toRef: { source: "owner", id: "x" } },
       { id: "ai", type: "voice_ai_intake", notifyRef: "not-an-object" },
@@ -415,10 +415,10 @@ describe("resolveVoiceContactRefs", () => {
 describe("resolveRefIdentityValues", () => {
   it("returns an employee's phone + email (trimmed, blanks dropped)", async () => {
     const { db, calls } = stubDb({
-      ai_flow_team_members: { data: { phone_e164: " +16025551234 ", email: "dave@x.com" }, error: null }
+      ai_flow_team_members: { data: { phone_e164: " +16025550121 ", email: "dave@x.com" }, error: null }
     });
     expect(await resolveRefIdentityValues(db, "biz", { source: "employee", id: EMP_ID })).toEqual([
-      "+16025551234",
+      "+16025550121",
       "dave@x.com"
     ]);
     expect(calls[0]).toEqual({
@@ -426,10 +426,10 @@ describe("resolveRefIdentityValues", () => {
       filters: { business_id: "biz", id: EMP_ID, active: true }
     });
     const noEmail = stubDb({
-      ai_flow_team_members: { data: { phone_e164: "+16025551234", email: null }, error: null }
+      ai_flow_team_members: { data: { phone_e164: "+16025550121", email: null }, error: null }
     });
     expect(await resolveRefIdentityValues(noEmail.db, "biz", { source: "employee", id: EMP_ID })).toEqual([
-      "+16025551234"
+      "+16025550121"
     ]);
   });
 
@@ -505,7 +505,7 @@ describe("resolveFromMatchesRefValues", () => {
 
   it("resolves each distinct from_matches ref once, keyed by contactRefKey", async () => {
     const { db, calls } = stubDb({
-      ai_flow_team_members: { data: { phone_e164: "+16025551234", email: null }, error: null }
+      ai_flow_team_members: { data: { phone_e164: "+16025550121", email: null }, error: null }
     });
     const conditions: TriggerCondition[] = [
       { type: "contains", value: "lead" },
@@ -514,7 +514,7 @@ describe("resolveFromMatchesRefValues", () => {
       { type: "from_matches", value: "+1602" }
     ];
     const map = await resolveFromMatchesRefValues(db, "biz", conditions);
-    expect(map.get(contactRefKey(empRef))).toEqual(["+16025551234"]);
+    expect(map.get(contactRefKey(empRef))).toEqual(["+16025550121"]);
     expect(map.size).toBe(1);
     expect(calls).toHaveLength(1);
   });
@@ -630,12 +630,12 @@ describe("resolveContactRef timezone", () => {
   it("carries the teammate's stored zone", async () => {
     const { db } = stubDb({
       ai_flow_team_members: {
-        data: { name: "Dave", phone_e164: "+16025551234", timezone: "America/Phoenix" },
+        data: { name: "Dave", phone_e164: "+16025550121", timezone: "America/Phoenix" },
         error: null
       }
     });
     const hit = await resolveContactRef(db, "biz", { source: "employee", id: EMP_ID });
-    expect(hit).toEqual({ name: "Dave", phone: "+16025551234", timezone: "America/Phoenix" });
+    expect(hit).toEqual({ name: "Dave", phone: "+16025550121", timezone: "America/Phoenix" });
   });
 
   it("omits the zone when the row has none", async () => {

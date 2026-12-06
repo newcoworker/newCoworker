@@ -842,8 +842,10 @@ describe("waitForForEachLinks", () => {
   });
 
   it("the sweep waits before it snapshots the list", () => {
-    // server.mjs calls app.listen at import time and exports nothing, so the
-    // wiring is pinned by source, like the dry-run structural test below.
+    // performForEach lives in actions.mjs (server.mjs calls app.listen at
+    // import time and exports nothing, so the loop moved there to be
+    // importable); the branch wiring is still pinned by server.mjs source,
+    // like the dry-run structural test below.
     // Two waits, one budget: the forEachLink branch in respondWithActions
     // waits at the TOP of the branch (before its first snapshot/count), and
     // performForEach waits again as a fallback for any other entry, so the
@@ -854,9 +856,16 @@ describe("waitForForEachLinks", () => {
       new URL("../vps/aiflow-render/server.mjs", import.meta.url),
       "utf8"
     );
-    const performStart = server.indexOf("async function performForEach(");
+    const actions = readFileSync(
+      new URL("../vps/aiflow-render/actions.mjs", import.meta.url),
+      "utf8"
+    );
+    const performStart = actions.indexOf("export async function performForEach(");
     expect(performStart).toBeGreaterThan(-1);
-    const performBody = server.slice(performStart, server.indexOf("\nasync function", performStart + 10));
+    const performBody = actions.slice(
+      performStart,
+      actions.indexOf("\nexport const ACTION_KINDS", performStart)
+    );
     const performWaitAt = performBody.indexOf("waitForForEachListSettled(page, forEachLink)");
     const snapshotAt = performBody.indexOf("page.evaluate(");
     expect(performWaitAt).toBeGreaterThan(-1);
@@ -872,9 +881,14 @@ describe("waitForForEachLinks", () => {
     expect(branchWaitAt).toBeGreaterThan(-1);
     expect(branchWaitAt).toBeLessThan(dismissAt);
     expect(branchWaitAt).toBeLessThan(shotAt);
+    // The branch threads its wait outcome AND the pre-loop setup actions into
+    // performForEach: with setup actions the branch passes null for the wait
+    // (it must run after setup changed the list) and the setup runs inside
+    // performForEach, before its own wait and snapshot.
     expect(server).toContain(
-      "performForEach(page, forEachLink, actions, forEachMatch, listWait)"
+      "performForEach(page, forEachLink, actions, forEachMatch, listWait, {"
     );
+    expect(server).toContain("setupActions: forEachSetupActions");
   });
 });
 

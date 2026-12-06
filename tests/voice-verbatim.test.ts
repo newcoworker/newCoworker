@@ -17,7 +17,7 @@ import {
 const SCRIPT =
   "Hi Sarah, this is the Amy Laidlaw Team with HomeSmart, calling about your " +
   "request through Clever and selling your home. We would love to help. Give " +
-  "us a call back at 555 555 0135. Looking forward to hearing back from you soon.";
+  "us a call back at 602 555 0122. Looking forward to hearing back from you soon.";
 
 describe("normalizeSpokenText", () => {
   it("reduces case, punctuation, and spacing to plain words", () => {
@@ -41,11 +41,11 @@ describe("normalizeSpokenText", () => {
   // Dropping a digit from a callback number is exactly the drift worth
   // catching, so digits stay as their own comparable words.
   it("keeps digits as words", () => {
-    expect(normalizeSpokenText("call 555 555 0135")).toEqual([
+    expect(normalizeSpokenText("call 602 555 0122")).toEqual([
       "call",
       "602",
-      "695",
-      "1142"
+      "555",
+      "0122"
     ]);
   });
 
@@ -98,7 +98,7 @@ describe("scoreVerbatim", () => {
 
   // A wrong callback number is a functional failure, not a stylistic one.
   it("notices a mangled phone number", () => {
-    const spoken = SCRIPT.replace("555 555 0135", "602 695 1143");
+    const spoken = SCRIPT.replace("602 555 0122", "602 555 0123");
     const r = scoreVerbatim(spoken, SCRIPT);
     expect(r.edits).toBe(1);
   });

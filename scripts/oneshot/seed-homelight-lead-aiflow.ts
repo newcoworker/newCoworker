@@ -127,7 +127,7 @@ const DEFAULT_LEAD_EMAIL_BODY =
   "Re: Your recent inquiry online & the value of your home with HomeLight.com.\n\n" +
   "I'm an excellent negotiator and have it down to an Art Form on how I negotiate " +
   "offers and create bidding wars in this market for your home. Call me today to " +
-  "claim your FREE listing appraisal! 555-555-0135. I'd love to help you.\n\n" +
+  "claim your FREE listing appraisal! 602-555-0122. I'd love to help you.\n\n" +
   "I'm licensed since 1989. One of the top agents in Arizona. I have systems in " +
   "place to get your home listed and sold in one weekend with a bidding war getting " +
   "the price to escalate rapidly thousands above list price with the offer being " +
@@ -138,14 +138,14 @@ const DEFAULT_LEAD_EMAIL_BODY =
   "your bottom line 1st in mind!\n\n" +
   "When is a good time to discuss next steps for your free appraisal & to get your " +
   "home listed & sold?\n\n" +
-  "Amy Laidlaw\nredacted01@example.com\nHomeSmart\n555-555-0135";
+  "Amy Laidlaw\nredacted15@example.com\nHomeSmart\n602-555-0122";
 
 // Condensed SMS version (kept well under the 1600-char cap).
 const DEFAULT_LEAD_SMS =
   "Hi {{vars.lead_first_name}}, this is Amy Laidlaw (HomeSmart) re: your HomeLight " +
   "inquiry to sell your home. I'm a top AZ agent (licensed since 1989) and create " +
   "bidding wars that push offers thousands over list. Call me for your FREE listing " +
-  "appraisal: 555-555-0135. When's a good time to talk?";
+  "appraisal: 602-555-0122. When's a good time to talk?";
 
 export function buildDefinition(opts: {
   integrationLabel: string;

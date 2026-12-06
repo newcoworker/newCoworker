@@ -66,7 +66,7 @@ beforeEach(() => {
     contactId: "c1",
     before: null
   });
-  recordImportedPhoneMismatch.mockResolvedValue(["+16025551234"]);
+  recordImportedPhoneMismatch.mockResolvedValue(["+16025550121"]);
 });
 
 afterEach(() => {
@@ -75,12 +75,12 @@ afterEach(() => {
 
 describe("parseLeadBacklog", () => {
   it("parses a sheet into normalized header-keyed rows", () => {
-    const res = parseLeadBacklog("Full Name,Phone Number\nJane,+16025551234\nBob,+16025555678");
+    const res = parseLeadBacklog("Full Name,Phone Number\nJane,+16025550121\nBob,+16025555678");
     expect(res).toEqual({
       ok: true,
       headers: ["full_name", "phone_number"],
       rows: [
-        { full_name: "Jane", phone_number: "+16025551234" },
+        { full_name: "Jane", phone_number: "+16025550121" },
         { full_name: "Bob", phone_number: "+16025555678" }
       ]
     });
@@ -166,7 +166,7 @@ describe("missingSheetFields", () => {
   const MDR_ROWS = [
     {
       originating_number: "73339",
-      terminating_number: "+15555550137",
+      terminating_number: "+16025550123",
       cost: "0.004000",
       message_body: "Your verification code is 482913"
     }
@@ -201,7 +201,7 @@ describe("missingSheetFields", () => {
 
   it("phone shape tolerates formatting characters but NOT decimals", () => {
     expect(
-      missingSheetFields(["lead_phone"], ["weird"], [{ weird: "(602) 555-1234" }])
+      missingSheetFields(["lead_phone"], ["weird"], [{ weird: "(602) 555-0121" }])
     ).toEqual([]);
     // A billing amount must not read as a phone number.
     expect(missingSheetFields(["lead_phone"], ["cost"], [{ cost: "0.004000" }])).toEqual([
@@ -217,7 +217,7 @@ describe("missingSheetFields", () => {
 describe("importLeadBacklog", () => {
   it("sends each row as a webhook event: empty cells dropped, default source, drip staggered", async () => {
     const rows = [
-      { full_name: "Jane", phone: "+16025551234", notes: "" },
+      { full_name: "Jane", phone: "+16025550121", notes: "" },
       { full_name: "Bob", phone: "+16025555678", notes: "warm" }
     ];
     const summary = await importLeadBacklog("biz-1", rows, {}, DB as never);
@@ -227,8 +227,8 @@ describe("importLeadBacklog", () => {
       "biz-1",
       {
         source: DEFAULT_BACKLOG_SOURCE,
-        data: { full_name: "Jane", phone: "+16025551234" },
-        eventId: 'digest({"full_name":"Jane","phone":"+16025551234"})'
+        data: { full_name: "Jane", phone: "+16025550121" },
+        eventId: 'digest({"full_name":"Jane","phone":"+16025550121"})'
       },
       DB,
       // Owner-initiated import: internal origin, exempt from the webhook
@@ -466,7 +466,7 @@ describe("importLeadBacklog", () => {
     const summary = await importLeadBacklog(
       "biz-1",
       [
-        { name: "Jane", phone: "+16025551234" },
+        { name: "Jane", phone: "+16025550121" },
         { lead_id: "L-9", name: "Bob" }
       ],
       { flowId: "flow-target" },
@@ -479,11 +479,11 @@ describe("importLeadBacklog", () => {
       expect.objectContaining({
         businessId: "biz-1",
         flowId: "flow-target",
-        dedupeKey: 'webhook:digest({"name":"Jane","phone":"+16025551234"})',
+        dedupeKey: 'webhook:digest({"name":"Jane","phone":"+16025550121"})',
         trigger: expect.objectContaining({
           channel: "webhook",
           from: "backlog_import",
-          windowText: "name: Jane\nphone: +16025551234"
+          windowText: "name: Jane\nphone: +16025550121"
         })
       }),
       DB
@@ -573,7 +573,7 @@ describe("importLeadBacklog", () => {
       }
     };
     const rows = [
-      { full_name: "Jane", phone: "+16025551234", email: "jane@example.com" },
+      { full_name: "Jane", phone: "+16025550121", email: "jane@example.com" },
       { full_name: "Bob", phone: "+16025555678", email: "bob@example.com" }
     ];
     const summary = await importLeadBacklog("biz-1", rows, {}, heldDb as never);
@@ -594,7 +594,7 @@ describe("importLeadBacklog", () => {
           contactId: "c1",
           email: "jane@example.com",
           establishedPhone: "+15550009999",
-          importedPhone: "+16025551234"
+          importedPhone: "+16025550121"
         }
       ]
     });
@@ -609,7 +609,7 @@ describe("importLeadBacklog", () => {
       heldDb,
       "biz-1",
       "c1",
-      "+16025551234"
+      "+16025550121"
     );
   });
 
@@ -638,7 +638,7 @@ describe("importLeadBacklog", () => {
       }
     };
     const rows = [
-      { full_name: "Jane", phone: "+16025551234", email: "jane@example.com" },
+      { full_name: "Jane", phone: "+16025550121", email: "jane@example.com" },
       { full_name: "Bob", phone: "+16025555678", email: "bob@example.com" }
     ];
     const summary = await importLeadBacklog("biz-1", rows, {}, heldDb as never);
@@ -648,7 +648,7 @@ describe("importLeadBacklog", () => {
   });
 
   it("records nothing on non-held rows", async () => {
-    const rows = [{ full_name: "Jane", phone: "+16025551234", email: "jane@example.com" }];
+    const rows = [{ full_name: "Jane", phone: "+16025550121", email: "jane@example.com" }];
     const summary = await importLeadBacklog("biz-1", rows, {}, DB as never);
     expect(summary).toMatchObject({ totalRows: 1, enqueued: 1, held: 0 });
     expect(recordImportedPhoneMismatch).not.toHaveBeenCalled();
@@ -684,12 +684,12 @@ describe("importLeadBacklog", () => {
         ? [{ id: "c1", customer_e164: "email:jane@example.com", type: "customer" }]
         : []
     );
-    const rows = [{ full_name: "Jane", phone: "+16025551234", email: "jane@example.com" }];
+    const rows = [{ full_name: "Jane", phone: "+16025550121", email: "jane@example.com" }];
     const summary = await importLeadBacklog("biz-1", rows, {}, db as never);
 
     expect(upsertContactIdentity).toHaveBeenCalledTimes(1);
     expect(upsertContactIdentity).toHaveBeenCalledWith(db, "biz-1", {
-      key: "+16025551234",
+      key: "+16025550121",
       email: "jane@example.com",
       patch: { updated_at: new Date(BASE_MS).toISOString() },
       insert: { email: "jane@example.com" }
@@ -702,7 +702,7 @@ describe("importLeadBacklog", () => {
 
   it("does NOT promote when the email matches no contact", async () => {
     const db = scriptedContactsDb(() => []);
-    const rows = [{ full_name: "Jane", phone: "+16025551234", email: "jane@example.com" }];
+    const rows = [{ full_name: "Jane", phone: "+16025550121", email: "jane@example.com" }];
     const summary = await importLeadBacklog("biz-1", rows, {}, db as never);
     expect(upsertContactIdentity).not.toHaveBeenCalled();
     expect(summary).toMatchObject({ totalRows: 1, enqueued: 1, held: 0 });
@@ -717,7 +717,7 @@ describe("importLeadBacklog", () => {
           ]
         : []
     );
-    const rows = [{ full_name: "Jane", phone: "+16025551234", email: "jane@example.com" }];
+    const rows = [{ full_name: "Jane", phone: "+16025550121", email: "jane@example.com" }];
     const summary = await importLeadBacklog("biz-1", rows, {}, db as never);
     expect(upsertContactIdentity).not.toHaveBeenCalled();
     expect(summary).toMatchObject({ totalRows: 1, enqueued: 1, held: 0 });
@@ -729,11 +729,11 @@ describe("importLeadBacklog", () => {
         ? [{ id: "c1", customer_e164: "+15550009999", type: "customer" }]
         : []
     );
-    const rows = [{ full_name: "Jane", phone: "+16025551234", email: "jane@example.com" }];
+    const rows = [{ full_name: "Jane", phone: "+16025550121", email: "jane@example.com" }];
     const summary = await importLeadBacklog("biz-1", rows, {}, db as never);
     expect(upsertContactIdentity).not.toHaveBeenCalled();
     expect(recordImportedPhoneMismatch).toHaveBeenCalledTimes(1);
-    expect(recordImportedPhoneMismatch).toHaveBeenCalledWith(db, "biz-1", "c1", "+16025551234");
+    expect(recordImportedPhoneMismatch).toHaveBeenCalledWith(db, "biz-1", "c1", "+16025550121");
     expect(processWebhookFlowEvent).not.toHaveBeenCalled();
     expect(summary).toMatchObject({ totalRows: 1, enqueued: 0, held: 1 });
     expect(summary.rows).toEqual([{ row: 2, status: "held" }]);
@@ -746,7 +746,7 @@ describe("importLeadBacklog", () => {
         ? [{ id: "c1", customer_e164: "email:jane@example.com", type: "customer" }]
         : []
     );
-    const rows = [{ full_name: "Jane", phone: "+16025551234", email: "jane@example.com" }];
+    const rows = [{ full_name: "Jane", phone: "+16025550121", email: "jane@example.com" }];
     const summary = await importLeadBacklog("biz-1", rows, {}, db as never);
     expect(upsertContactIdentity).toHaveBeenCalledTimes(1);
     expect(processWebhookFlowEvent).toHaveBeenCalledTimes(1);
@@ -787,7 +787,7 @@ describe("importLeadBacklog", () => {
   it("enqueues normally when the mismatch lookup cannot run (fail-open)", async () => {
     // The shared fake DB has no `from` method: the lookup throws, the row
     // still enqueues exactly as it did before the hold existed.
-    const rows = [{ full_name: "Jane", phone: "+16025551234", email: "jane@example.com" }];
+    const rows = [{ full_name: "Jane", phone: "+16025550121", email: "jane@example.com" }];
     const summary = await importLeadBacklog("biz-1", rows, {}, DB as never);
     expect(processWebhookFlowEvent).toHaveBeenCalledTimes(1);
     expect(summary).toMatchObject({ totalRows: 1, enqueued: 1, held: 0 });
@@ -872,7 +872,7 @@ describe("importLeadBacklog", () => {
       }
     };
     const rows = [
-      { full_name: "Ten", phone: "6025551234", email: "ten@example.com" },
+      { full_name: "Ten", phone: "6025550121", email: "ten@example.com" },
       { full_name: "Err", phone: "+16025551111", email: "err@example.com" },
       { full_name: "Null", phone: "+16025554444", email: "nullpage@example.com" },
       { full_name: "NullKey", phone: "+16025555555", email: "nullkey@example.com" },

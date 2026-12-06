@@ -80,7 +80,7 @@ async function seedVoiceCall(
     .insert({
       business_id: businessId,
       call_control_id: callControlId,
-      caller_e164: "+15555550148",
+      caller_e164: "+19285550132",
       model: "[REDACTED]",
       status: "completed",
       direction: "outbound",
@@ -159,7 +159,7 @@ describe("weighted voice allowance units (local stack)", () => {
   it("bills 1x for a Zone 1 LRN", async () => {
     const { businessId, callControlId } = await seedVoiceCall(db, {
       label: "Voice weight itest (Zone 1 LRN)",
-      terminatingLrn: "6028384497",
+      terminatingLrn: "6025550124",
       zoneWeight: 1
     });
     const { data, error } = await db.rpc("voice_try_finalize_settlement", {
@@ -177,7 +177,7 @@ describe("weighted voice allowance units (local stack)", () => {
   it("bills 14x for Payson Zone 5 without a second ceil, and reconcile keeps it", async () => {
     const { businessId, callControlId, periodStart } = await seedVoiceCall(db, {
       label: "Voice weight itest (Zone 5 Payson)",
-      terminatingLrn: "5555550146",
+      terminatingLrn: "9283630100",
       zoneWeight: ZONE5_WEIGHT
     });
     const { data, error } = await db.rpc("voice_try_finalize_settlement", {
@@ -216,7 +216,7 @@ describe("weighted voice allowance units (local stack)", () => {
 
     const { data, error } = await db.rpc("voice_apply_settlement_lrn", {
       p_call_control_id: callControlId,
-      p_terminating_lrn: "5555550146",
+      p_terminating_lrn: "9283630100",
       p_zone_weight: ZONE5_WEIGHT
     });
     if (error) throw new Error(`apply lrn: ${error.message}`);
@@ -229,7 +229,7 @@ describe("weighted voice allowance units (local stack)", () => {
 
     const { data: again, error: againErr } = await db.rpc("voice_apply_settlement_lrn", {
       p_call_control_id: callControlId,
-      p_terminating_lrn: "5555550146",
+      p_terminating_lrn: "9283630100",
       p_zone_weight: ZONE5_WEIGHT
     });
     if (againErr) throw new Error(`apply lrn again: ${againErr.message}`);
@@ -250,7 +250,7 @@ describe("weighted voice allowance units (local stack)", () => {
 
     const { data: pending, error: pendingErr } = await db.rpc("voice_apply_settlement_lrn", {
       p_call_control_id: callControlId,
-      p_terminating_lrn: "5555550146",
+      p_terminating_lrn: "9283630100",
       p_zone_weight: ZONE5_WEIGHT
     });
     if (pendingErr) throw new Error(`apply pending: ${pendingErr.message}`);
@@ -258,7 +258,7 @@ describe("weighted voice allowance units (local stack)", () => {
 
     const { data: rawN11, error: rawErr } = await db.rpc("voice_apply_settlement_lrn", {
       p_call_control_id: callControlId,
-      p_terminating_lrn: "5555550146",
+      p_terminating_lrn: "9283630100",
       p_zone_weight: N11_RAW_WEIGHT
     });
     if (rawErr) throw new Error(`apply raw n11: ${rawErr.message}`);
@@ -278,7 +278,7 @@ describe("weighted voice allowance units (local stack)", () => {
 
     const { data: missing, error: missingErr } = await db.rpc("voice_apply_settlement_lrn", {
       p_call_control_id: "itest:cc:does-not-exist",
-      p_terminating_lrn: "5555550146",
+      p_terminating_lrn: "9283630100",
       p_zone_weight: ZONE5_WEIGHT
     });
     if (missingErr) throw new Error(`apply missing: ${missingErr.message}`);
@@ -286,7 +286,7 @@ describe("weighted voice allowance units (local stack)", () => {
 
     const { data: blank, error: blankErr } = await db.rpc("voice_apply_settlement_lrn", {
       p_call_control_id: "  ",
-      p_terminating_lrn: "5555550146",
+      p_terminating_lrn: "9283630100",
       p_zone_weight: 0
     });
     if (blankErr) throw new Error(`apply blank: ${blankErr.message}`);
@@ -346,7 +346,7 @@ describe("weighted voice allowance units (local stack)", () => {
   it("keeps Zone 5 at 14x on a long call and N11 at 150x past 60s", async () => {
     const zone5 = await seedVoiceCall(db, {
       label: "Voice weight itest (Zone 5 long)",
-      terminatingLrn: "5555550146",
+      terminatingLrn: "9283630100",
       zoneWeight: ZONE5_WEIGHT,
       rawSeconds: LONG_RAW_SECONDS
     });

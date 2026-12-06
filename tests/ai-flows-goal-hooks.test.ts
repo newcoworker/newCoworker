@@ -43,7 +43,7 @@ describe("fireGoalEvent", () => {
     // at all. They booked and kept receiving follow-ups.
     for (const identity of [
       "redacted20@example.com",
-      "  redacted20@example.com ",
+      "  Redacted20@Example.com ",
       "email:redacted20@example.com"
     ]) {
       const { db, calls } = makeDb();

@@ -6,7 +6,7 @@
  *
  * What --apply does, in order:
  *   1. Fix the malformed owner phone ("5188192" from a truncated signup
- *      field) to +15555550129 (James, the number on the intake's team line).
+ *      field) to +15145550118 (James, the number on the intake's team line).
  *   2. Run the apply: white-glove marker blocks into soul/memory, business
  *      hours (11am–6pm → Mon–Fri) merged into the profile, and the
  *      "Lead follow-up (white-glove build)" flow installed DISABLED for
@@ -30,7 +30,7 @@ loadEnv();
 const APPLY = process.argv.includes("--apply");
 const INTAKE_ID = "851d0a36-be68-414f-9968-e00fa18685bb";
 const BUSINESS_ID = "056034a7-e84c-444d-8d15-747eeb1fa899";
-const OWNER_PHONE_E164 = "+15555550129";
+const OWNER_PHONE_E164 = "+15145550118";
 
 const { getBusiness, updateBusinessPhone } = await import("../../src/lib/db/businesses.ts");
 const { getWhiteGloveIntake } = await import("../../src/lib/white-glove/intake.ts");

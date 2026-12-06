@@ -112,9 +112,9 @@ describe("buildIntegrationsStatusLine", () => {
     const assigned = await buildIntegrationsStatusLine(BIZ, {
       resolveCalendar: vi.fn(async () => null) as never,
       resolveEmail: vi.fn(async () => null) as never,
-      fetchCoworkerDid: vi.fn(async () => ({ to_e164: "+15555550127" }))
+      fetchCoworkerDid: vi.fn(async () => ({ to_e164: "+14805550116" }))
     });
-    expect(assigned).toContain("+15555550127");
+    expect(assigned).toContain("+14805550116");
     expect(assigned).toContain("Never substitute a number the owner described as personal");
 
     const down = await buildIntegrationsStatusLine(BIZ, {
