@@ -15,6 +15,7 @@
 
 import { NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE } from "./sms_prompt_lines.ts";
 import { edgeMessage, type EdgeLocale } from "./edge_messages.ts";
+import { emailContactKey, emailIlikePattern } from "./contact_key.ts";
 import {
   INBOUND_INTENT_LABELS,
   fastPathInboundIntent,
@@ -272,25 +273,123 @@ function preferFlagged(rows: Record<string, unknown>[]): Record<string, unknown>
 }
 
 /**
- * True when this number, or a contact that lists it as an alias, is flagged.
- * Throws when the read fails so a caller can fail closed instead of dialing.
- * A non-dialable value is not flagged (there is nothing to look up).
+ * True when any tag on the contact reads "DNC", in full or abbreviated, or
+ * reads "Opted out" in any spelling. Normalize each tag by lowercasing it
+ * and dropping every character that is not a letter or digit, then match
+ * exactly: "donotcontact", "dnc", "optedout" or "optout". So "Do Not
+ * Contact", "dnc", " DNC ", "D.N.C." and "Do-Not-Contact" all match, as do
+ * "Opted out", "Opt out" and "Opted-out" in any case or spacing, while
+ * "Contacted", "DNC list" and "Unsubscribed" never do: the match is exact
+ * after normalizing, never a substring. Non-string values are ignored, and
+ * a non-array input never matches.
+ *
+ * Case: Margarita Romero (KYP) texted "Stop out" on Nov 26 2026 and carries
+ * the tags "Opted out" and "Do Not Contact", but contacts.do_not_contact is
+ * false and there is no sms_opt_outs row, so every outbound gate let her
+ * through until the tag itself was honored.
+ */
+export function tagsHaveDncTag(tags: unknown): boolean {
+  if (!Array.isArray(tags)) return false;
+  for (const tag of tags) {
+    if (typeof tag !== "string") continue;
+    const normalized = tag.toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (
+      normalized === "donotcontact" ||
+      normalized === "dnc" ||
+      normalized === "optedout" ||
+      normalized === "optout"
+    )
+      return true;
+  }
+  return false;
+}
+
+export type DoNotContactMatch = {
+  blocked: boolean;
+  /** Which signal did the work: the flag, the tag, or neither. */
+  matchedBy: "flag" | "tag" | null;
+};
+
+/** Pure flag OR tag rule over matched contact rows: any matched row counts. */
+export function contactDoNotContactMatch(rows: Record<string, unknown>[]): DoNotContactMatch {
+  if (rows.some((row) => row.do_not_contact === true)) {
+    return { blocked: true, matchedBy: "flag" };
+  }
+  if (rows.some((row) => tagsHaveDncTag(row.tags))) {
+    return { blocked: true, matchedBy: "tag" };
+  }
+  return { blocked: false, matchedBy: null };
+}
+
+/**
+ * True when this number, or a contact that lists it as an alias, is flagged
+ * OR carries a DNC tag. Throws when the read fails so a caller can fail
+ * closed instead of dialing. A non-dialable value is not flagged (there is
+ * nothing to look up).
  */
 export async function isContactDoNotContact(
   client: DoNotContactClient,
   businessId: string,
   phoneE164: string
 ): Promise<boolean> {
+  return (await checkContactDoNotContact(client, businessId, phoneE164)).blocked;
+}
+
+/** Detail variant of {@link isContactDoNotContact}: which signal blocked. */
+export async function checkContactDoNotContact(
+  client: DoNotContactClient,
+  businessId: string,
+  phoneE164: string
+): Promise<DoNotContactMatch> {
   const phone = phoneE164.trim();
-  if (!isDialableE164(phone)) return false;
+  if (!isDialableE164(phone)) return { blocked: false, matchedBy: null };
   const { data, error } = (await client
     .from("contacts")
-    .select("do_not_contact")
+    .select("do_not_contact, tags")
     .eq("business_id", businessId)
     .or(contactMatchOr(phone))
     .limit(CONTACT_MATCH_LIMIT)) as DbResult;
   if (error) throw new Error(`do_not_contact lookup: ${error.message}`);
-  return asRows(data).some((row) => row.do_not_contact === true);
+  return contactDoNotContactMatch(asRows(data));
+}
+
+/**
+ * Email twin of {@link isContactDoNotContact}: true when the contact with
+ * this address is flagged OR carries a DNC tag. Matches the `email` column
+ * case-insensitively plus `customer_e164` rows keyed `email:<address>`; an
+ * `email:`-keyed row always carries the address in its `email` column too,
+ * so the ilike already covers those rows and the OR is belt and braces.
+ * Throws when the read fails so a caller can fail closed. A bare string
+ * with no @ is not a lookup (there is nothing to match).
+ */
+export async function isContactEmailDoNotContact(
+  client: DoNotContactClient,
+  businessId: string,
+  email: string
+): Promise<boolean> {
+  return (await checkContactEmailDoNotContact(client, businessId, email)).blocked;
+}
+
+/** Detail variant of {@link isContactEmailDoNotContact}: which signal blocked. */
+export async function checkContactEmailDoNotContact(
+  client: DoNotContactClient,
+  businessId: string,
+  email: string
+): Promise<DoNotContactMatch> {
+  const address = email.trim().toLowerCase();
+  if (!address.includes("@")) return { blocked: false, matchedBy: null };
+  const key = emailContactKey(address);
+  const orFilter = key
+    ? `email.ilike.${emailIlikePattern(address)},customer_e164.eq.${key}`
+    : `email.ilike.${emailIlikePattern(address)}`;
+  const { data, error } = (await client
+    .from("contacts")
+    .select("do_not_contact, tags")
+    .eq("business_id", businessId)
+    .or(orFilter)
+    .limit(CONTACT_MATCH_LIMIT)) as DbResult;
+  if (error) throw new Error(`do_not_contact email lookup: ${error.message}`);
+  return contactDoNotContactMatch(asRows(data));
 }
 
 export type DoNotContactFlagView = {

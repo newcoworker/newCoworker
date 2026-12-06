@@ -12,9 +12,10 @@
  *   2. tier allows (standard/enterprise)
  *   3. per-tenant kill switch (business_channel_settings, default ON)
  *   4. CTIA opt-out (sms_is_opted_out)
- *   5. once-per-window dedup (try_mark_missed_call_autotext, 1h default)
- *   6. Telnyx messaging is configured for the tenant
- *   7. monthly SMS cap (try_reserve_sms_outbound_slot, customer-facing
+ *   5. do-not-contact flag OR DNC tag (shared lookup; lookup error fails closed)
+ *   6. once-per-window dedup (try_mark_missed_call_autotext, 1h default)
+ *   7. Telnyx messaging is configured for the tenant
+ *   8. monthly SMS cap (try_reserve_sms_outbound_slot, customer-facing
  *      sends are metered like any other outbound)
  *
  * Dependency-injected (structural supabase type + fetchFn) so this is
@@ -25,6 +26,7 @@
 import { smsTextUnits } from "./sms_text_units.ts";
 import { smsDestinationCountry, smsDestinationMultiplier } from "./sms_destination_rates.ts";
 import { resolveInternationalFrom } from "./sms_international_gateway.ts";
+import { isContactDoNotContact } from "./do_not_contact.ts";
 
 type Row = { data: unknown; error: { message: string } | null };
 
@@ -57,9 +59,9 @@ export type MissedCallReason =
 export type MissedCallAutotextOutcome = {
   status: "sent" | "skipped" | "failed";
   /**
-   * Machine-readable detail: no_caller | tier | disabled | opt_out | deduped |
-   * no_messaging | sms_cap:<reason> | telnyx_<status> | <error>. Unset on
-   * "sent".
+   * Machine-readable detail: no_caller | tier | disabled | opt_out |
+   * do_not_contact | deduped | no_messaging | sms_cap:<reason> |
+   * telnyx_<status> | <error>. Unset on "sent".
    */
   reason?: string;
   telnyxMessageId?: string;
@@ -132,6 +134,16 @@ export async function sendMissedCallAutotext(
     // an opted-out number.
     if (optErr) return { status: "skipped", reason: "opt_out_lookup_failed" };
     if (optedRaw === true) return { status: "skipped", reason: "opt_out" };
+
+    // Do-not-contact flag OR DNC tag. A lookup error fails closed, like the
+    // opt-out check above: never text a number whose status is unknown.
+    let dnc = false;
+    try {
+      dnc = await isContactDoNotContact(supabase, opts.businessId, caller);
+    } catch {
+      return { status: "skipped", reason: "do_not_contact_lookup_failed" };
+    }
+    if (dnc) return { status: "skipped", reason: "do_not_contact" };
 
     const { data: claimRaw, error: claimErr } = await supabase.rpc(
       "try_mark_missed_call_autotext",
