@@ -129,7 +129,7 @@ function fixture(): Def {
       {
         id: QT_EMAIL_STEP_ID,
         type: "send_email",
-        to: "amy@amylaidlaw.com",
+        to: "redacted01@example.com",
         subject: "{{vars.lead_name}} QT, Clever",
         body:
           "New Clever lead accepted: {{vars.lead_name}} ({{vars.lead_phone}}) {{vars.lead_email}}\n" +
