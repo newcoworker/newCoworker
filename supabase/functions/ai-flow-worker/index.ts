@@ -198,9 +198,11 @@ import { businessDefaultPhoneCountry } from "../_shared/business_country.ts";
 import { callRowboatChatOnce } from "../_shared/sms_rowboat.ts";
 import { resolveRowboatBearerForBusiness } from "../_shared/gateway_token.ts";
 import {
+  countStaleUnflushedNotifyBatchRows,
   fetchUnflushedNotifyBatchRows,
   flushDueNoReplyBatches,
   noReplyBatchGroupKey,
+  notifyBatchListSinceIso,
   type NotifyBatchEntry,
   type NotifyBatchSender,
   type NotifyBatchStore
@@ -13183,7 +13185,7 @@ function createNoReplyBatchStore(supabase: Supabase): NotifyBatchStore {
   };
   return {
     listUnflushedEntries: async () => {
-      const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      const since = notifyBatchListSinceIso(Date.now());
       let rows: Record<string, unknown>[];
       try {
         rows = await fetchUnflushedNotifyBatchRows(supabase, since);
@@ -13193,6 +13195,23 @@ function createNoReplyBatchStore(supabase: Supabase): NotifyBatchStore {
           err instanceof Error ? err.message : err
         );
         throw err;
+      }
+      // Entries older than the listing cutoff are outside the window, so
+      // they would otherwise stay notified=batched forever without a
+      // trace. Log how many are stuck; a failed count must not block the
+      // flush, so it only warns.
+      try {
+        const stale = await countStaleUnflushedNotifyBatchRows(supabase, since);
+        if (stale > 0) {
+          console.warn(
+            `notify_batch: ${stale} batched entries older than the listing cutoff (${since}) are still unflushed`
+          );
+        }
+      } catch (err) {
+        console.warn(
+          "notify_batch: counting stale batched entries failed",
+          err instanceof Error ? err.message : err
+        );
       }
       const entries: NotifyBatchEntry[] = [];
       for (const row of rows) {

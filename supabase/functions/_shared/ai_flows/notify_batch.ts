@@ -232,14 +232,61 @@ export type NotifyBatchFlushResult = { flushed: number; deferred: number; failed
 export const NOTIFY_BATCH_LIST_PAGE_SIZE = 1000;
 
 /**
+ * How far back the unflushed-entry listing looks. Entries are deliberately
+ * deferred while the flow timeWindow is closed (the claim is released and
+ * retried on later ticks), so a weekdays-only flow that batches at Friday's
+ * close defers through the weekend, about 60h, and a worker outage can defer
+ * even longer. A 24h window silently dropped those entries (they stayed
+ * notified=batched forever and the owner never got the alert); 14 days
+ * covers the deferral with room to spare, and the filter is server-side so
+ * the wider window costs one cheap query, not a bigger page.
+ */
+export const NOTIFY_BATCH_LIST_WINDOW_DAYS = 14;
+
+/** The listing cutoff for a tick: 14 days before `nowMs`. */
+export function notifyBatchListSinceIso(nowMs: number): string {
+  return new Date(
+    nowMs - NOTIFY_BATCH_LIST_WINDOW_DAYS * 24 * 60 * 60 * 1000
+  ).toISOString();
+}
+
+/**
+ * Count the batched, unflushed rows older than the listing cutoff. Those
+ * rows are outside the listing window, so without this count they would
+ * silently stay notified=batched forever. The caller logs the count so a
+ * stuck entry is visible instead of dropped. THROWS on a query error so the
+ * caller can tell a failed count from a clean zero.
+ */
+export async function countStaleUnflushedNotifyBatchRows(
+  db: NotifyBatchDb,
+  cutoffIso: string
+): Promise<number> {
+  const { count, error } = await db
+    .from("ai_flow_run_steps")
+    .select("id", { count: "exact", head: true })
+    .eq("step_type", "notify_owner")
+    .eq("status", "done")
+    .lt("created_at", cutoffIso)
+    .eq("result->>notified", "batched")
+    .is("result->>batch_flushed_at", null);
+  if (error) {
+    throw new Error(`notify_batch: counting stale batched steps failed: ${error.message}`);
+  }
+  return typeof count === "number" ? count : 0;
+}
+
+/**
  * Structural client: the edge functions pass a real Supabase client. The
  * query builder is `any` on purpose: the Deno client types do not model
  * this thenable as Promise<RowResult>, and the test fake only implements
- * `eq`, `gte`, `is`, `order`, `range`, and `then`.
+ * `eq`, `gte`, `lt`, `is`, `order`, `range`, and `then`.
  */
 export type NotifyBatchDb = {
   from(table: string): {
-    select(columns?: string): any;
+    select(
+      columns?: string,
+      options?: { count?: "exact" | "planned" | "estimated"; head?: boolean }
+    ): any;
   };
 };
 

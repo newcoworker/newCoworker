@@ -11,10 +11,12 @@ import { describe, expect, it } from "vitest";
 import {
   buildNoReplySummary,
   classifyNotifyOwnerForBatch,
+  countStaleUnflushedNotifyBatchRows,
   fetchUnflushedNotifyBatchRows,
   flushDueNoReplyBatches,
   isNoReplyCondition,
   noReplyBatchGroupKey,
+  notifyBatchListSinceIso,
   shouldFlushBatch,
   NOTIFY_BATCH_HOLD_MS,
   NOTIFY_BATCH_LIST_PAGE_SIZE,
@@ -499,17 +501,24 @@ describe("planStep: notify_owner batch metadata", () => {
 
 /** Minimal PostgREST stub: records the builder calls, serves rows by .range(). */
 type FakeQueryCall = Array<string | number | boolean | null | { ascending: boolean }>;
+type FakeBatchResult = {
+  data: unknown;
+  error: { message: string } | null;
+  count?: number | null;
+};
 class FakeBatchQuery {
   calls: FakeQueryCall[] = [];
-  constructor(
-    private respond: (q: FakeBatchQuery) => { data: unknown; error: { message: string } | null }
-  ) {}
+  constructor(private respond: (q: FakeBatchQuery) => FakeBatchResult) {}
   eq(column: string, value: unknown): this {
     this.calls.push(["eq", column, value as string | number | boolean | null]);
     return this;
   }
   gte(column: string, value: unknown): this {
     this.calls.push(["gte", column, value as string | number | boolean | null]);
+    return this;
+  }
+  lt(column: string, value: unknown): this {
+    this.calls.push(["lt", column, value as string | number | boolean | null]);
     return this;
   }
   is(column: string, value: unknown): this {
@@ -524,16 +533,13 @@ class FakeBatchQuery {
     this.calls.push(["range", from, to]);
     return this;
   }
-  then(
-    onF: (v: { data: unknown; error: { message: string } | null }) => unknown,
-    onR?: (e: unknown) => unknown
-  ): Promise<unknown> {
+  then(onF: (v: FakeBatchResult) => unknown, onR?: (e: unknown) => unknown): Promise<unknown> {
     return Promise.resolve(this.respond(this)).then(onF, onR);
   }
 }
 
 function stubBatchDb(opts: {
-  query?: (table: string, q: FakeBatchQuery) => { data: unknown; error: { message: string } | null };
+  query?: (table: string, q: FakeBatchQuery) => FakeBatchResult;
 }): { db: NotifyBatchDb; queries: FakeBatchQuery[] } {
   const queries: FakeBatchQuery[] = [];
   const db = {
@@ -616,5 +622,103 @@ describe("fetchUnflushedNotifyBatchRows", () => {
       query: () => ({ data: null, error: { message: "boom" } })
     });
     await expect(fetchUnflushedNotifyBatchRows(db, SINCE)).rejects.toThrow("boom");
+  });
+});
+
+describe("notifyBatchListSinceIso", () => {
+  it("looks back 14 days so a 60h weekend deferral stays listed", () => {
+    const since = notifyBatchListSinceIso(NOW);
+    expect(since).toBe(new Date(NOW - 14 * 24 * 60 * 60 * 1000).toISOString());
+    const sixtyHoursAgo = new Date(NOW - 60 * 60 * 60 * 1000).toISOString();
+    expect(sixtyHoursAgo >= since).toBe(true);
+    const fifteenDaysAgo = new Date(NOW - 15 * 24 * 60 * 60 * 1000).toISOString();
+    expect(fifteenDaysAgo >= since).toBe(false);
+  });
+});
+
+describe("60h-old deferred entry", () => {
+  it("is listed for flushing when the window is 14 days", async () => {
+    const rows = [
+      {
+        id: "step-60h",
+        run_id: "run-1",
+        business_id: "biz-1",
+        step_index: 0,
+        step_type: "notify_owner",
+        status: "done",
+        result: { notified: "batched" },
+        created_at: new Date(NOW - 60 * 60 * 60 * 1000).toISOString(),
+        updated_at: new Date(NOW - 60 * 60 * 60 * 1000).toISOString(),
+        ai_flow_runs: { flow_id: "flow-1" }
+      },
+      {
+        id: "step-15d",
+        run_id: "run-2",
+        business_id: "biz-1",
+        step_index: 0,
+        step_type: "notify_owner",
+        status: "done",
+        result: { notified: "batched" },
+        created_at: new Date(NOW - 15 * 24 * 60 * 60 * 1000).toISOString(),
+        updated_at: new Date(NOW - 15 * 24 * 60 * 60 * 1000).toISOString(),
+        ai_flow_runs: { flow_id: "flow-1" }
+      }
+    ];
+    const { db } = stubBatchDb({
+      query: (_table, q) => {
+        const gteCall = q.calls.find((c) => c[0] === "gte");
+        const since = String(gteCall?.[2] ?? "");
+        return { data: rows.filter((r) => r.created_at >= since), error: null };
+      }
+    });
+    const found = await fetchUnflushedNotifyBatchRows(db, notifyBatchListSinceIso(NOW));
+    expect(found.map((r) => r.id)).toEqual(["step-60h"]);
+  });
+
+  it("flushes once the window opens after a ~60h deferral", async () => {
+    // A weekdays-only flow batches at Friday's close; the flush defers
+    // through the weekend (about 60h) and must still send on Monday.
+    // NOW is Fri Dec 4 2026, 15:00 EST, inside 09:00-17:00 on Fridays.
+    const old = entry({ createdAtMs: NOW - 60 * 60 * 60 * 1000 });
+    const { store } = memoryStore([old], {
+      timeWindow: { timezone: "America/New_York", start: "09:00", end: "17:00", daysOfWeek: [5] }
+    });
+    const { sender, calls } = recordingSender();
+    const res = await flushDueNoReplyBatches(store, sender, NOW);
+    expect(res.flushed).toBe(1);
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe("countStaleUnflushedNotifyBatchRows", () => {
+  const CUTOFF = new Date(NOW - 14 * 24 * 60 * 60 * 1000).toISOString();
+
+  it("counts rows older than the cutoff that are still unflushed", async () => {
+    const { db, queries } = stubBatchDb({
+      query: () => ({ data: null, error: null, count: 3 })
+    });
+    const count = await countStaleUnflushedNotifyBatchRows(db, CUTOFF);
+    expect(count).toBe(3);
+    expect(queries).toHaveLength(1);
+    const calls = queries[0].calls;
+    expect(calls).toContainEqual(["eq", "step_type", "notify_owner"]);
+    expect(calls).toContainEqual(["eq", "status", "done"]);
+    expect(calls).toContainEqual(["lt", "created_at", CUTOFF]);
+    expect(calls).toContainEqual(["eq", "result->>notified", "batched"]);
+    expect(calls).toContainEqual(["is", "result->>batch_flushed_at", null]);
+  });
+
+  it("returns 0 when the count comes back null", async () => {
+    const { db } = stubBatchDb({
+      query: () => ({ data: null, error: null, count: null })
+    });
+    await expect(countStaleUnflushedNotifyBatchRows(db, CUTOFF)).resolves.toBe(0);
+  });
+
+  it("throws when the count query fails instead of silently reporting none", async () => {
+    const { db } = stubBatchDb({
+      query: () => ({ data: null, error: { message: "boom" } })
+    });
+    await expect(countStaleUnflushedNotifyBatchRows(db, CUTOFF)).rejects.toThrow("boom");
   });
 });
