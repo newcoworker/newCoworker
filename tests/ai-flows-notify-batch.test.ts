@@ -12,6 +12,7 @@ import {
   buildNoReplySummary,
   classifyNotifyOwnerForBatch,
   flushDueNoReplyBatches,
+  isNoReplyCondition,
   noReplyBatchGroupKey,
   shouldFlushBatch,
   NOTIFY_BATCH_HOLD_MS,
@@ -59,7 +60,7 @@ function entry(overrides: Partial<NotifyBatchEntry> = {}): NotifyBatchEntry {
 /** In-memory stand-in for the Supabase-backed store. */
 function memoryStore(
   entries: NotifyBatchEntry[],
-  flowWindow?: { timeWindow?: { timezone: string; start: string; end: string } } | null
+  flowWindow?: { timeWindow?: { timezone: string; start: string; end: string; daysOfWeek?: number[] } } | null
 ): {
   store: NotifyBatchStore;
   claimed: Set<string>;
@@ -99,6 +100,31 @@ function recordingSender(outcome: { ok: true } | { ok: false } = { ok: true }): 
   };
   return { sender, calls };
 }
+
+describe("isNoReplyCondition", () => {
+  it("fires only on a reply var equal to no_reply", () => {
+    expect(isNoReplyCondition({ var: "reply3", equals: "no_reply" })).toBe(true);
+    expect(isNoReplyCondition({ var: "REPLY3", equals: "NO_REPLY" })).toBe(true);
+    expect(isNoReplyCondition({ var: "reply3", equals: " no_reply " })).toBe(true);
+  });
+
+  it("does not fire without a when-condition", () => {
+    expect(isNoReplyCondition(undefined)).toBe(false);
+    expect(isNoReplyCondition(null)).toBe(false);
+    expect(isNoReplyCondition({} as never)).toBe(false);
+  });
+
+  it("does not fire when the var is not a reply var", () => {
+    expect(isNoReplyCondition({ var: "lead_name", equals: "no_reply" })).toBe(false);
+    expect(isNoReplyCondition({ var: 42, equals: "no_reply" } as never)).toBe(false);
+  });
+
+  it("does not fire when the value is anything but no_reply", () => {
+    expect(isNoReplyCondition({ var: "reply3", equals: "replied" })).toBe(false);
+    expect(isNoReplyCondition({ var: "reply3", equals: 5 } as never)).toBe(false);
+    expect(isNoReplyCondition({ var: "reply3" } as never)).toBe(false);
+  });
+});
 
 describe("classifyNotifyOwnerForBatch", () => {
   it("batches a no-reply notify gated on a reply var equals no_reply", () => {
@@ -156,6 +182,38 @@ describe("classifyNotifyOwnerForBatch", () => {
     expect(res.batchable).toBe(true);
     if (res.batchable) expect(res.leadName).toBe("Cynthia Brown");
   });
+
+  it("parses a no-reply line with no prefix", () => {
+    const res = classifyNotifyOwnerForBatch({
+      step: NO_REPLY_STEP,
+      message: "Cynthia Brown never replied to any of the 3 texts.",
+      vars: { lead_name: "Cynthia Brown" }
+    });
+    expect(res.batchable).toBe(true);
+    if (res.batchable) {
+      expect(res.prefix).toBe("");
+      expect(res.leadName).toBe("Cynthia Brown");
+      expect(res.rest).toBe("any of the 3 texts");
+    }
+  });
+
+  it("falls back to the name in the message when vars carry no usable name", () => {
+    const noName = classifyNotifyOwnerForBatch({
+      step: NO_REPLY_STEP,
+      message: "BLACK FRIDAY: Cynthia Brown never replied to any of the 3 texts.",
+      vars: {}
+    });
+    expect(noName.batchable).toBe(true);
+    if (noName.batchable) expect(noName.leadName).toBe("Cynthia Brown");
+
+    const placeholder = classifyNotifyOwnerForBatch({
+      step: NO_REPLY_STEP,
+      message: "BLACK FRIDAY: Cynthia Brown never replied to any of the 3 texts.",
+      vars: { lead_name: "none", name: "  " }
+    });
+    expect(placeholder.batchable).toBe(true);
+    if (placeholder.batchable) expect(placeholder.leadName).toBe("Cynthia Brown");
+  });
 });
 
 describe("buildNoReplySummary", () => {
@@ -178,6 +236,26 @@ describe("buildNoReplySummary", () => {
     expect(summary).toContain("and");
     expect(summary).toContain("more");
     expect(summary.length).toBeLessThanOrEqual(1500);
+  });
+
+  it("says person for one name and drops the prefix when there is none", () => {
+    expect(
+      buildNoReplySummary({ prefix: "", rest: "any of the 3 texts", names: ["Cynthia Brown"] })
+    ).toBe("1 person never replied to any of the 3 texts. Cynthia Brown");
+  });
+
+  it("returns just the head when every name is blank", () => {
+    // The head counts the raw entries, so two blank entries still say "2 people".
+    expect(
+      buildNoReplySummary({ prefix: "BLACK FRIDAY:", rest: "any of the 3 texts", names: ["", "   "] })
+    ).toBe("BLACK FRIDAY: 2 people never replied to any of the 3 texts.");
+  });
+
+  it("falls back to an and-N-more tail when even one name cannot fit", () => {
+    const huge = "X".repeat(2000);
+    expect(
+      buildNoReplySummary({ prefix: "BLACK FRIDAY:", rest: "any of the 3 texts", names: [huge] })
+    ).toBe("BLACK FRIDAY: 1 person never replied to any of the 3 texts. and 1 more");
   });
 });
 
@@ -311,6 +389,81 @@ describe("flushDueNoReplyBatches", () => {
     const res = await flushDueNoReplyBatches(store, sender, NOW);
     expect(res.flushed).toBe(0);
     expect(calls).toHaveLength(0);
+  });
+
+  it("flushes inside an open window, honoring its days of week", async () => {
+    // NOW is Fri Dec 4 2026, 15:00 EST, inside 09:00-17:00 on Fridays.
+    const { store } = memoryStore([entry()], {
+      timeWindow: { timezone: "America/New_York", start: "09:00", end: "17:00", daysOfWeek: [5] }
+    });
+    const { sender, calls } = recordingSender();
+    const res = await flushDueNoReplyBatches(store, sender, NOW);
+    expect(res.flushed).toBe(1);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("returns an empty result when the ledger cannot be listed", async () => {
+    const store: NotifyBatchStore = {
+      listUnflushedEntries: async () => {
+        throw new Error("db down");
+      },
+      claimEntries: async () => [],
+      releaseEntries: async () => {},
+      getFlowDefinition: async () => null
+    };
+    const { sender, calls } = recordingSender();
+    const res = await flushDueNoReplyBatches(store, sender, NOW);
+    expect(res).toEqual({ flushed: 0, deferred: 0, failed: 0 });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("skips a group nothing was claimed for", async () => {
+    const { store } = memoryStore([entry()]);
+    // Another tick claimed the entries first, so this tick gets none back.
+    const noClaim: NotifyBatchStore = { ...store, claimEntries: async () => [] };
+    const { sender, calls } = recordingSender();
+    const res = await flushDueNoReplyBatches(noClaim, sender, NOW);
+    expect(res.flushed).toBe(0);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("skips a group whose claim came back with no matching entry", async () => {
+    const { store } = memoryStore([entry()]);
+    const foreignClaim: NotifyBatchStore = {
+      ...store,
+      claimEntries: async () => ["someone-elses-id"]
+    };
+    const { sender, calls } = recordingSender();
+    const res = await flushDueNoReplyBatches(foreignClaim, sender, NOW);
+    expect(res).toEqual({ flushed: 0, deferred: 0, failed: 0 });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("one group's failure does not block the rest of the tick", async () => {
+    const entries = [
+      entry({ id: "a1", flowId: "flow-1", leadName: "Cynthia Brown" }),
+      entry({
+        id: "b1",
+        runId: "run-2",
+        flowId: "flow-2",
+        leadName: "Deana Scheddin",
+        message: "BLACK FRIDAY: Deana Scheddin never replied to any of the 3 texts."
+      })
+    ];
+    const { store } = memoryStore(entries);
+    const flaky: NotifyBatchStore = {
+      ...store,
+      claimEntries: async (ids, flushId) => {
+        if (ids.includes("a1")) throw new Error("claim failed");
+        return store.claimEntries(ids, flushId);
+      }
+    };
+    const { sender, calls } = recordingSender();
+    const res = await flushDueNoReplyBatches(flaky, sender, NOW);
+    expect(res.failed).toBe(1);
+    expect(res.flushed).toBe(1);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.message).toContain("Deana Scheddin");
   });
 });
 

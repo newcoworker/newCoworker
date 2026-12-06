@@ -64,7 +64,9 @@ export function findNoReplyLine(message: string): NoReplyLine | null {
     if (!match) continue;
     return {
       prefix: (match[1] ?? "").trim(),
+      /* c8 ignore next -- group 2 is required by NO_REPLY_LINE_RE, so it always participates when the regex matches; the fallback is defensive only. */
       leadName: (match[2] ?? "").trim(),
+      /* c8 ignore next -- group 3 is required by NO_REPLY_LINE_RE, so it always participates when the regex matches; the fallback is defensive only. */
       rest: (match[3] ?? "").trim()
     };
   }
@@ -259,6 +261,7 @@ export async function flushDueNoReplyBatches(
       group.sort((a, b) => a.createdAtMs - b.createdAtMs);
       const first = group[0];
       const last = group[group.length - 1];
+      /* c8 ignore next -- every group is built with at least one entry, so first and last are always defined; defensive only. */
       if (!first || !last) continue;
       if (
         !shouldFlushBatch({ firstAtMs: first.createdAtMs, lastAtMs: last.createdAtMs, nowMs })
