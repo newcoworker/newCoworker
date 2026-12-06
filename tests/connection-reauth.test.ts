@@ -397,6 +397,52 @@ describe("listConnectionReauthBannerState", () => {
     expect(banners[0].bannerBody.toLowerCase()).not.toContain("token rejected");
     expect(banners[0].bannerBody).toContain("Meetings and transcripts");
   });
+
+  it("covers every flagged Meta Page, one banner per connection (PR 6)", async () => {
+    const metaList = chain();
+    metaList.limit.mockResolvedValue({
+      data: [
+        {
+          id: "aaaaaaaa-1111-4111-8111-111111111111",
+          business_id: BIZ,
+          account_name: null,
+          page_name: "First Page",
+          last_healthy_at: "2026-09-16T12:01:00.000Z",
+          reauth_email_count: 0,
+          reauth_email_last_sent_at: null,
+          needs_reauth: true
+        },
+        {
+          id: "bbbbbbbb-1111-4111-8111-111111111111",
+          business_id: BIZ,
+          account_name: null,
+          page_name: "Second Page",
+          last_healthy_at: "2026-09-16T12:01:00.000Z",
+          reauth_email_count: 0,
+          reauth_email_last_sent_at: null,
+          needs_reauth: true
+        }
+      ],
+      error: null
+    });
+    const empty = chain();
+    empty.limit.mockResolvedValue({ data: [], error: null });
+    const db = {
+      from: vi.fn((table: string) => (table === "meta_connections" ? metaList : empty))
+    } as never;
+    const banners = await listConnectionReauthBannerState(BIZ, db);
+    expect(banners).toHaveLength(2);
+    expect(banners.map((banner) => banner.provider)).toEqual(["Facebook", "Facebook"]);
+    expect(banners.map((banner) => banner.accountLabel)).toEqual([
+      "First Page",
+      "Second Page"
+    ]);
+    // Distinct rows, distinct reconnect paths: two Pages never collapse
+    // into one banner.
+    expect(new Set(banners.map((banner) => banner.id)).size).toBe(2);
+    expect(banners[0]?.reconnectPath).toContain("aaaaaaaa-1111-4111-8111-111111111111");
+    expect(banners[1]?.reconnectPath).toContain("bbbbbbbb-1111-4111-8111-111111111111");
+  });
 });
 
 describe("clearedReauthFields (reconnect same row, no backfill)", () => {

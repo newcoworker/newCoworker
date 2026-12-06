@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { LinkifiedText } from "@/components/booking/LinkifiedText";
+import { brandSurfaceStyle, readableTextColor, themeParchmentStyle } from "@/lib/booking-page/branding";
 
 /** The question shape the server passes down (already validated). */
 export type IntakeQuestionView = {
@@ -64,6 +65,12 @@ export type PublicBookingStrings = {
 type Props = {
   token: string;
   businessName: string;
+  /** The page logo URL, or null when the page has none. */
+  logoUrl?: string | null;
+  /** Hide the "Powered by New Coworker" footer on this page. */
+  hidePoweredBy?: boolean;
+  /** The page's own colors, each null when unset. Null reads as today's palette. */
+  brandColors?: { primary: string | null; text: string | null; background: string | null };
   description: string | null;
   allowedDurations: number[];
   videoCall: boolean;
@@ -143,6 +150,9 @@ function fullDayLabel(isoDate: string): string {
 export function PublicBookingPage({
   token,
   businessName,
+  logoUrl,
+  hidePoweredBy,
+  brandColors,
   description,
   allowedDurations,
   videoCall,
@@ -336,14 +346,36 @@ export function PublicBookingPage({
   const input =
     "mt-1 w-full rounded-md border border-parchment/20 bg-deep-ink px-3 py-2 text-sm " +
     "text-parchment placeholder:text-parchment/30 focus:border-claw-green focus:outline-none";
+  // The inputs sit on a dark surface inside the panel, so their parchment
+  // text keeps the theme value, not the panel's copy color.
+  const inputParchmentStyle = themeParchmentStyle;
+
+  // The page's own colors ride as inline styles so they win over the
+  // default palette without a class rewrite: background on the panel,
+  // text on the brand name, primary on the submit button. Null reads as
+  // today's palette everywhere. The panel style carries the copy color
+  // and the --parchment override; the dark inputs reset the variable, so
+  // their parchment text stays on the dark input surface.
+  const panelStyle = brandSurfaceStyle(brandColors);
+  const brandTextStyle = brandColors?.text ? { color: brandColors.text } : undefined;
 
   if (booked) {
     const localLine =
       booked.startLocal ??
       `${fullDayLabel(isoDateInZone(booked.startIso, timezone))}, ${timeLabelInZone(booked.startIso, timezone)}`;
     return (
-      <div className={`${panel} mx-auto max-w-xl p-8 text-center`}>
-        <h1 className="text-2xl font-bold text-claw-green">{strings.bookedHeading}</h1>
+      <div className={`${panel} mx-auto max-w-xl p-8 text-center`} style={panelStyle}>
+        {logoUrl ? (
+          <img
+            src={logoUrl}
+            alt={businessName}
+            className="mx-auto mb-3 block max-h-16 w-auto max-w-56 object-contain"
+          />
+        ) : null}
+        <p className="text-xs uppercase tracking-wider text-parchment/40" style={brandTextStyle}>
+          {businessName}
+        </p>
+        <h1 className="mt-2 text-2xl font-bold text-claw-green">{strings.bookedHeading}</h1>
         <p className="mt-3 text-sm text-parchment/80">
           {sendsInvite ? strings.bookedBody : strings.bookedBodyNoInvite}
         </p>
@@ -380,17 +412,37 @@ export function PublicBookingPage({
             </a>
           </p>
         ) : null}
-        <p className="mt-8 text-xs text-parchment/30">{strings.poweredBy}</p>
+        {hidePoweredBy ? null : (
+          <p className="mt-8 text-xs text-parchment/30">{strings.poweredBy}</p>
+        )}
       </div>
     );
   }
 
+
   return (
-    <div className={`${panel} grid grid-cols-1 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]`}>
+    <div
+      className={`${panel} grid grid-cols-1 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]`}
+      style={panelStyle}
+    >
       {/* Left panel: business + event details */}
       <div className="border-b border-parchment/10 p-6 md:border-b-0 md:border-r">
-        <p className="text-xs uppercase tracking-wider text-parchment/40">{businessName}</p>
-        <h1 className="mt-2 text-xl font-bold text-parchment">{strings.eventTitle}</h1>
+        {logoUrl ? (
+          <img
+            src={logoUrl}
+            alt={businessName}
+            className="mb-3 block max-h-16 w-auto max-w-56 object-contain"
+          />
+        ) : null}
+        <p
+          className="text-xs uppercase tracking-wider text-parchment/40"
+          style={brandTextStyle}
+        >
+          {businessName}
+        </p>
+        <h1 className="mt-2 text-xl font-bold text-parchment" style={brandTextStyle}>
+          {strings.eventTitle}
+        </h1>
         <div className="mt-4 space-y-2 text-sm text-parchment/60">
           {allowedDurations.length > 1 && !meetingTypeSlug ? (
             <div className="flex flex-wrap gap-2">
@@ -432,7 +484,9 @@ export function PublicBookingPage({
             </p>
           ) : null}
         </div>
-        <p className="mt-8 hidden text-xs text-parchment/30 md:block">{strings.poweredBy}</p>
+        {hidePoweredBy ? null : (
+          <p className="mt-8 hidden text-xs text-parchment/30 md:block">{strings.poweredBy}</p>
+        )}
       </div>
 
       {/* Right panel: calendar → times → confirm */}
@@ -486,6 +540,7 @@ export function PublicBookingPage({
                   required
                   maxLength={200}
                   className={input}
+                  style={inputParchmentStyle}
                   value={form.name}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
                 />
@@ -500,6 +555,7 @@ export function PublicBookingPage({
                   type="tel"
                   maxLength={40}
                   className={input}
+                  style={inputParchmentStyle}
                   value={form.phone}
                   onChange={(e) => setForm({ ...form, phone: e.target.value })}
                 />
@@ -514,6 +570,7 @@ export function PublicBookingPage({
                   type="email"
                   maxLength={320}
                   className={input}
+                  style={inputParchmentStyle}
                   value={form.email}
                   onChange={(e) => setForm({ ...form, email: e.target.value })}
                 />
@@ -527,6 +584,7 @@ export function PublicBookingPage({
                   maxLength={1000}
                   rows={3}
                   className={input}
+                  style={inputParchmentStyle}
                   value={form.note}
                   onChange={(e) => setForm({ ...form, note: e.target.value })}
                 />
@@ -550,6 +608,7 @@ export function PublicBookingPage({
                       id={`bk-q-${q.id}`}
                       required={q.required}
                       className={input}
+                      style={inputParchmentStyle}
                       value={typeof intake[q.id] === "string" ? (intake[q.id] as string) : ""}
                       onChange={(e) =>
                         setIntake((prev) =>
@@ -607,6 +666,7 @@ export function PublicBookingPage({
                       maxLength={500}
                       rows={3}
                       className={input}
+                      style={inputParchmentStyle}
                       value={typeof intake[q.id] === "string" ? (intake[q.id] as string) : ""}
                       onChange={(e) =>
                         setIntake((prev) => ({ ...prev, [q.id]: e.target.value }))
@@ -618,6 +678,7 @@ export function PublicBookingPage({
                       required={q.required}
                       maxLength={500}
                       className={input}
+                      style={inputParchmentStyle}
                       value={typeof intake[q.id] === "string" ? (intake[q.id] as string) : ""}
                       onChange={(e) =>
                         setIntake((prev) => ({ ...prev, [q.id]: e.target.value }))
@@ -658,6 +719,14 @@ export function PublicBookingPage({
                 type="submit"
                 disabled={submitState === "submitting" || (payment?.required === true && !payment.canCollect)}
                 className="w-full rounded-md bg-claw-green px-4 py-2 text-sm font-semibold text-deep-ink hover:opacity-90 disabled:opacity-50"
+                style={
+                  brandColors?.primary
+                    ? {
+                        backgroundColor: brandColors.primary,
+                        color: readableTextColor(brandColors.primary)
+                      }
+                    : undefined
+                }
               >
                 {submitState === "submitting"
                   ? payment?.canCollect
@@ -757,6 +826,7 @@ export function PublicBookingPage({
                       <select
                         id="bk-tz"
                         className={input}
+                        style={inputParchmentStyle}
                         value={timezone}
                         onChange={(e) => {
                           setTimezone(e.target.value);

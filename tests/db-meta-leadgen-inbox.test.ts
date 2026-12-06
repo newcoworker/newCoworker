@@ -11,6 +11,7 @@ vi.mock("@/lib/supabase/server", () => ({
 
 import {
   claimMetaLeadgenInboxRow,
+  getMetaLeadgenInboxRowByLeadgenId,
   insertMetaLeadgenReceipt,
   listDueMetaLeadgenInbox,
   reclaimStaleMetaLeadgenClaims,
@@ -205,5 +206,22 @@ describe("claim, update, list, and reclaim", () => {
     await expect(
       reclaimStaleMetaLeadgenClaims("2026-10-07T11:50:00.000Z", broken.db)
     ).rejects.toThrow(/reclaim down/);
+  });
+
+  it("reads one receipt by leadgen id, null when missing, throws on error", async () => {
+    const found = makeDb([{ data: ROW, error: null }]);
+    expect(await getMetaLeadgenInboxRowByLeadgenId("lg-1", found.db)).toEqual(ROW);
+    expect(found.calls.find((c) => c.method === "eq")?.args).toEqual([
+      "leadgen_id",
+      "lg-1"
+    ]);
+
+    const missing = makeDb([{ data: null, error: null }]);
+    expect(await getMetaLeadgenInboxRowByLeadgenId("lg-9", missing.db)).toBeNull();
+
+    const broken = makeDb([{ data: null, error: { message: "read down" } }]);
+    await expect(getMetaLeadgenInboxRowByLeadgenId("lg-1", broken.db)).rejects.toThrow(
+      /read down/
+    );
   });
 });
