@@ -160,6 +160,25 @@ export type BookingPageBrandMeta = {
 };
 
 /**
+ * The root layout's site-wide metadata values a branded booking page
+ * must carry over. Next.js replaces top-level metadata keys instead of
+ * deep-merging, so a branded page that sets appleWebApp, openGraph, or
+ * twitter drops whatever the root layout set on those keys. The root
+ * layout reads the same constant, so the two cannot drift: a branded
+ * page keeps the iOS home-screen launch (capable + black-translucent
+ * status bar), the website Open Graph type, and the large-image Twitter
+ * card.
+ */
+export const SITE_METADATA = {
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "black-translucent"
+  },
+  openGraphType: "website",
+  twitterCard: "summary_large_image"
+} as const;
+
+/**
  * Branded document metadata for a public booking page, or null when the
  * page has no brand_name set. The title is absolute (the root layout
  * template must not append New Coworker): "<meeting name> | <brand>" on a

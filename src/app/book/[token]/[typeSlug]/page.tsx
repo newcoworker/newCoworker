@@ -13,7 +13,7 @@ import { notFound } from "next/navigation";
 import { getTranslations } from "next-intl/server";
 import { parseBookingPageRef, parseBookingPageSlug } from "@/lib/booking-page/keys";
 import { getBookingPageContext } from "@/lib/booking-page/service";
-import { bookingPageBrandMeta, bookingPageMeta } from "@/lib/booking-page/branding";
+import { bookingPageBrandMeta, bookingPageMeta, SITE_METADATA } from "@/lib/booking-page/branding";
 import { BookingSurface, BookingUnavailable } from "@/components/booking/BookingSurface";
 
 export const dynamic = "force-dynamic";
@@ -43,8 +43,9 @@ export async function generateMetadata({
       title: { absolute: brand.title },
       description: brand.description,
       applicationName: brand.brandName,
-      appleWebApp: { title: brand.brandName },
+      appleWebApp: { ...SITE_METADATA.appleWebApp, title: brand.brandName },
       openGraph: {
+        type: SITE_METADATA.openGraphType,
         title: brand.title,
         description: brand.description,
         siteName: brand.brandName,
@@ -53,6 +54,7 @@ export async function generateMetadata({
           : {})
       },
       twitter: {
+        card: SITE_METADATA.twitterCard,
         title: brand.title,
         description: brand.description,
         ...(brand.imageUrl ? { images: [brand.imageUrl] } : {})

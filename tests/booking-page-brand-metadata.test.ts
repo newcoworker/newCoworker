@@ -100,20 +100,56 @@ describe("booking page brand metadata", () => {
         title: { absolute: "Fillrate Fit Call | Fillrate" },
         description: "Book a fit call with Fillrate's AI team.",
         applicationName: "Fillrate",
-        appleWebApp: { title: "Fillrate" },
+        appleWebApp: {
+          capable: true,
+          title: "Fillrate",
+          statusBarStyle: "black-translucent"
+        },
         openGraph: {
+          type: "website",
           title: "Fillrate Fit Call | Fillrate",
           description: "Book a fit call with Fillrate's AI team.",
           siteName: "Fillrate",
           images: [{ url: "https://cdn.example.com/fillrate-wide-dark.png", alt: "Fillrate" }]
         },
         twitter: {
+          card: "summary_large_image",
           title: "Fillrate Fit Call | Fillrate",
           description: "Book a fit call with Fillrate's AI team.",
           images: ["https://cdn.example.com/fillrate-wide-dark.png"]
         },
         robots: { index: false }
       });
+    });
+
+    it("pins the full appleWebApp object on both routes", async () => {
+      // Next.js replaces top-level metadata keys instead of deep-merging,
+      // so a branded page that sets only appleWebApp.title drops the root
+      // layout's capable + statusBarStyle and the iOS home-screen launch
+      // loses standalone mode. The full object is pinned here, and the
+      // same root-layout fields are carried over on openGraph/twitter.
+      mockGetContext.mockResolvedValue(contextFor(BRANDED_PAGE));
+      const meeting = await typeMetadata({
+        params: Promise.resolve({ token: "fillrate", typeSlug: "fit-call" })
+      });
+      expect(meeting.appleWebApp).toEqual({
+        capable: true,
+        title: "Fillrate",
+        statusBarStyle: "black-translucent"
+      });
+      expect(meeting.openGraph).toMatchObject({ type: "website" });
+      expect(meeting.twitter).toMatchObject({ card: "summary_large_image" });
+
+      const menu = await menuMetadata({
+        params: Promise.resolve({ token: "fillrate" })
+      });
+      expect(menu.appleWebApp).toEqual({
+        capable: true,
+        title: "Fillrate",
+        statusBarStyle: "black-translucent"
+      });
+      expect(menu.openGraph).toMatchObject({ type: "website" });
+      expect(menu.twitter).toMatchObject({ card: "summary_large_image" });
     });
 
     it("falls back to the square logo, then to the site default image", async () => {
@@ -186,14 +222,20 @@ describe("booking page brand metadata", () => {
         title: { absolute: "Book a call | Fillrate" },
         description: "Book a fit call with Fillrate's AI team.",
         applicationName: "Fillrate",
-        appleWebApp: { title: "Fillrate" },
+        appleWebApp: {
+          capable: true,
+          title: "Fillrate",
+          statusBarStyle: "black-translucent"
+        },
         openGraph: {
+          type: "website",
           title: "Book a call | Fillrate",
           description: "Book a fit call with Fillrate's AI team.",
           siteName: "Fillrate",
           images: [{ url: "https://cdn.example.com/fillrate-wide-dark.png", alt: "Fillrate" }]
         },
         twitter: {
+          card: "summary_large_image",
           title: "Book a call | Fillrate",
           description: "Book a fit call with Fillrate's AI team.",
           images: ["https://cdn.example.com/fillrate-wide-dark.png"]
