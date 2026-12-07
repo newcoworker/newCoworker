@@ -47,6 +47,12 @@ export type SmsQuietHoursConfig = {
   /** Morning local time texting resumes, 24h "HH:MM" (e.g. "08:30"). */
   resumeAt: string;
   /**
+   * Days texting is allowed (0=Sun..6=Sat). Absent or empty means every
+   * day. A closed day defers to the next open day at resumeAt, the same
+   * way the flow time window's daysOfWeek works (see timeWindowDecision).
+   */
+  daysOfWeek?: number[];
+  /**
    * Ambiguous candidate zones for the contact (a multi-zone area code or a
    * split-state address). Two or more decide together: the send is allowed
    * only when every candidate zone is outside quiet hours, so a
@@ -349,6 +355,10 @@ export type SmsQuietDecision =
  * A malformed clock fails open (no window). An unresolvable zone fails
  * closed: defer UNRESOLVED_ZONE_DEFER_MS and try again, rather than send.
  * With two or more candidate zones the multi-zone decision applies instead.
+ * With daysOfWeek set, a closed day also defers, to the next open day at
+ * resumeAt (scanning up to a week ahead in 24h hops, like
+ * timeWindowDecision; exact for fixed-offset zones and within an hour
+ * around a DST jump).
  */
 export function smsQuietDecision(nowMs: number, cfg: SmsQuietHoursConfig): SmsQuietDecision {
   const candidates = (cfg.candidateTimezones ?? [])
@@ -358,7 +368,8 @@ export function smsQuietDecision(nowMs: number, cfg: SmsQuietHoursConfig): SmsQu
     return smsQuietDecisionMultiZone(nowMs, {
       timezones: candidates,
       noSendAfter: cfg.noSendAfter,
-      resumeAt: cfg.resumeAt
+      resumeAt: cfg.resumeAt,
+      ...(cfg.daysOfWeek ? { daysOfWeek: cfg.daysOfWeek } : {})
     });
   }
   const start = parseHHMM(cfg.noSendAfter);
@@ -366,6 +377,33 @@ export function smsQuietDecision(nowMs: number, cfg: SmsQuietHoursConfig): SmsQu
   if (start === null || end === null) return { allowed: true };
   const clock = zonedClock(nowMs, cfg.timezone);
   if (!clock) return { allowed: false, resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS };
+  const days =
+    cfg.daysOfWeek && cfg.daysOfWeek.length > 0
+      ? new Set(cfg.daysOfWeek.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
+      : null;
+  if (days && days.size === 0) return { allowed: true };
+  if (days) {
+    const weekday = zonedWeekday(nowMs, cfg.timezone);
+    /* c8 ignore next -- zonedClock succeeded above, so the weekday always resolves */
+    if (weekday === null) return { allowed: false, resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS };
+    if (!days.has(weekday)) {
+      // Next open day at resumeAt: the next occurrence of resumeAt, then
+      // 24h hops until an allowed weekday (max 7). nextTimeOfDayMs never
+      // fails here, zonedClock already succeeded for this zone.
+      let resume = nextTimeOfDayMs(nowMs, cfg.timezone, end);
+      /* c8 ignore next -- zonedClock succeeded above, so the same zone can't fail here */
+      if (resume === null) return { allowed: true };
+      for (let i = 0; i < 8; i++) {
+        const d = zonedWeekday(resume, cfg.timezone);
+        /* c8 ignore next -- zonedClock succeeded above, so the same zone can't fail here */
+        if (d === null) return { allowed: true };
+        if (days.has(d)) return { allowed: false, resumeAtMs: resume };
+        resume += 24 * 60 * 60_000;
+      }
+      /* c8 ignore next 2 -- unreachable: 8 daily hops always hit one of <=7 allowed weekdays */
+      return { allowed: true };
+    }
+  }
   if (!inDailyWindow(clock.minutesOfDay, start, end)) return { allowed: true };
   const resumeAtMs = nextTimeOfDayMs(nowMs, cfg.timezone, end);
   /* c8 ignore next -- zonedClock succeeded above, so the same zone can't fail here */
@@ -387,7 +425,7 @@ export function smsQuietDecision(nowMs: number, cfg: SmsQuietHoursConfig): SmsQu
  */
 export function smsQuietDecisionMultiZone(
   nowMs: number,
-  cfg: { timezones: string[]; noSendAfter: string; resumeAt: string }
+  cfg: { timezones: string[]; noSendAfter: string; resumeAt: string; daysOfWeek?: number[] }
 ): SmsQuietDecision {
   const start = parseHHMM(cfg.noSendAfter);
   const end = parseHHMM(cfg.resumeAt);
@@ -409,7 +447,8 @@ export function smsQuietDecisionMultiZone(
       const decision = smsQuietDecision(atMs, {
         timezone: zone,
         noSendAfter: cfg.noSendAfter,
-        resumeAt: cfg.resumeAt
+        resumeAt: cfg.resumeAt,
+        ...(cfg.daysOfWeek ? { daysOfWeek: cfg.daysOfWeek } : {})
       });
       if (!decision.allowed && (blocked === null || decision.resumeAtMs > blocked.resumeAtMs)) {
         blocked = { zone, resumeAtMs: decision.resumeAtMs };

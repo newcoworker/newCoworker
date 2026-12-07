@@ -2016,6 +2016,15 @@ export type AiFlowOptions = {
    */
   skipIfBooked?: boolean;
   /**
+   * Booking link click check opt-out: when EXPLICITLY false, the worker
+   * skips the booking-link-click check before a flow marks a lead Inactive,
+   * so a lead who tapped a tracked booking link is marked Inactive as
+   * today, with no rerouted alert and no extra booking link text. Default
+   * (undefined/true) = the check runs, the behavior every existing flow
+   * already has once this ships.
+   */
+  checkBookingLinkBeforeInactive?: boolean;
+  /**
    * Post-extraction lead dedupe: when true, the worker cancels a run before
    * its FIRST communication step if the extracted lead identity
    * (vars.lead_phone / vars.lead_email, contact-expanded), plus the
