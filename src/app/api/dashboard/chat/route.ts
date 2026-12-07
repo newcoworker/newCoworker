@@ -850,7 +850,8 @@ export async function handleDashboardChatPost(
       "manage_agents",
       "update_business_profile",
       "update_business_knowledge",
-      "manage_coworker_tools"
+      "manage_coworker_tools",
+      "manage_meetings"
     ] as const);
     const emailToolEnabled = toolStates.send_email;
     const knowledgeToolEnabled = toolStates.business_knowledge_lookup;
@@ -1022,7 +1023,8 @@ export async function handleDashboardChatPost(
         manage_agents: toolStates.manage_agents,
         update_business_profile: toolStates.update_business_profile,
         update_business_knowledge: toolStates.update_business_knowledge,
-        manage_coworker_tools: toolStates.manage_coworker_tools
+        manage_coworker_tools: toolStates.manage_coworker_tools,
+        manage_meetings: toolStates.manage_meetings
       },
       callerRole
     );
