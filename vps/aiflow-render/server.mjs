@@ -102,6 +102,9 @@ import {
   parseActions,
   failedActionResult,
   performActions,
+  captureWithin,
+  capturePageJpeg,
+  DEBUG_MAX_RESPONSE_BYTES,
   performForEach,
   referralIdFromRequest,
   settlePage,
@@ -110,7 +113,8 @@ import {
   formatForEachWaitNote,
   checkActions,
   dismissBlockingOverlays,
-  dismissReferralExchangeAnnouncements
+  dismissReferralExchangeAnnouncements,
+  DEBUG_MAX_RESPONSE_FRAMES
 } from "./actions.mjs";
 // Same reasoning for the login form: see the Clever 2026-08-17 incident in
 // login.mjs for why the submit control needs an enabled check and a blur, and
@@ -563,7 +567,7 @@ async function ensureLoggedIn(page, { url, businessId, label, login }) {
  * The login_failed response body, shared by /render and /demo/start: the page
  * itself is the only real explanation of a failed login, so both carry it.
  */
-async function loginFailedBody(page, detail) {
+async function loginFailedBody(page, detail, debugActions) {
   const screenshotBase64 = await captureScreenshot(page);
   const text = await readPageText(page).catch(() => "");
   return {
@@ -574,7 +578,8 @@ async function loginFailedBody(page, detail) {
     // Bounded: enough to spot "invalid password" / MFA / a bot challenge
     // without shipping a whole SPA back through the tunnel.
     pageTextExcerpt: String(text).slice(0, 600),
-    ...(screenshotBase64 ? { screenshotBase64 } : {})
+    ...(screenshotBase64 ? { screenshotBase64 } : {}),
+    ...(Array.isArray(debugActions) && debugActions.length ? { debugActions } : {})
   };
 }
 
@@ -648,21 +653,10 @@ async function dismissAnnouncementsBeforeCapture(page) {
 /** Capture a height-capped full-width JPEG of the page as base64, or null. */
 async function captureScreenshot(page) {
   try {
-    const size = await page.evaluate(() => ({
-      width: Math.min(document.documentElement.scrollWidth || 1280, 1920),
-      height: document.documentElement.scrollHeight || 720
-    }));
-    const buf = await page.screenshot({
-      type: "jpeg",
+    return await capturePageJpeg(page, {
       quality: SCREENSHOT_QUALITY,
-      clip: {
-        x: 0,
-        y: 0,
-        width: Math.max(size.width, 320),
-        height: Math.max(Math.min(size.height, SCREENSHOT_MAX_HEIGHT), 240)
-      }
+      maxHeight: SCREENSHOT_MAX_HEIGHT
     });
-    return buf.toString("base64");
   } catch {
     // A failed screenshot must not fail the browse, text/html still flow.
     return null;
@@ -681,6 +675,99 @@ async function capturePageSource(page) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Debug-max JPEG. Filled fields and password inputs (including a field a
+ * show-password toggle turned into text) are masked before the shot.
+ */
+async function captureMaskedScreenshot(page) {
+  try {
+    return await capturePageJpeg(page, {
+      quality: SCREENSHOT_QUALITY,
+      maxHeight: SCREENSHOT_MAX_HEIGHT,
+      mask: true
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** One debug-max frame. Screenshot and HTML only: no cookies, no headers. */
+async function captureDebugFrame(page) {
+  const screenshotBase64 = await captureMaskedScreenshot(page);
+  const pageSource = await capturePageSource(page);
+  return {
+    ...(screenshotBase64 ? { screenshotBase64 } : {}),
+    ...(pageSource ? { pageSource } : {})
+  };
+}
+
+/**
+ * Shared capture callback for one render response. Stops when the byte
+ * budget or the frame cap is exhausted so the JSON body stays bounded.
+ */
+function makeDebugCapture(budgetBytes) {
+  const ceiling = Math.min(budgetBytes, DEBUG_MAX_RESPONSE_BYTES);
+  let used = 0;
+  let frames = 0;
+  return async (page) => {
+    if (frames >= DEBUG_MAX_RESPONSE_FRAMES || used >= ceiling) return null;
+    const frame = await captureDebugFrame(page);
+    const cost =
+      Math.ceil(((frame.screenshotBase64 && frame.screenshotBase64.length) || 0) * 0.75) +
+      ((frame.pageSource && frame.pageSource.length) || 0);
+    if (cost <= 0 || used + cost > ceiling) return null;
+    used += cost;
+    frames += 1;
+    return frame;
+  };
+}
+
+/**
+ * Open the requested URL. When debug max is on, record a before and after
+ * frame around the navigation. Without it, this is the same goto plus settle
+ * the handler used before.
+ */
+async function openPage(page, url, capture) {
+  if (!capture) {
+    await page.goto(url, { waitUntil: NAV_WAIT_UNTIL, timeout: NAV_TIMEOUT_MS });
+    await settlePage(page);
+    return [];
+  }
+  const before = await captureWithin(capture, page);
+  const startedAt = new Date().toISOString();
+  try {
+    await page.goto(url, { waitUntil: NAV_WAIT_UNTIL, timeout: NAV_TIMEOUT_MS });
+    await settlePage(page);
+  } catch (e) {
+    const after = await captureWithin(capture, page);
+    const frames = [
+      {
+        action: "navigate",
+        target: String(url).slice(0, 500),
+        result: "error",
+        error: String(e?.message ?? e).slice(0, 300),
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        before,
+        ...(after ? { after } : {})
+      }
+    ];
+    e.debugFrames = frames;
+    throw e;
+  }
+  return [
+    {
+      action: "navigate",
+      target: String(url).slice(0, 500),
+      result: "ok",
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      before,
+      after: await captureWithin(capture, page)
+    }
+  ];
 }
 
 /**
@@ -721,8 +808,14 @@ async function respondWithActions(
   forEachMatch,
   forEachSetupActions,
   expectText,
-  referralId
+  referralId,
+  debugCapture = null,
+  navigateFrames = []
 ) {
+  const actionOpts = {
+    ...(referralId ? { referralId } : {}),
+    ...(debugCapture ? { capture: debugCapture } : {})
+  };
   if (forEachLink) {
     // Wait at the TOP of the forEachLink branch, before the branch does its
     // first snapshot/count (the debug before-shot below, and the sweep
@@ -762,6 +855,7 @@ async function respondWithActions(
     const beforeBase64 = wantListDebug ? await captureScreenshot(page) : null;
     const beforeSource = wantListDebug ? await capturePageSource(page) : null;
     const fe = await performForEach(page, forEachLink, actions, forEachMatch, listWait, {
+      ...actionOpts,
       setupActions: forEachSetupActions
     });
     // An empty or partially failed loop returns the list-page evidence
@@ -771,6 +865,7 @@ async function respondWithActions(
     // actually saw. A clean sweep returns no list capture, so a weekly
     // bulk update pays no extra payload.
     const listDebug = fe.items === 0 || fe.failed > 0;
+    const debugActions = [...navigateFrames, ...(fe.captures ?? [])];
     return res.json({
       ...(summarizeDiagnostics(page.__diag) ? { diagnostics: summarizeDiagnostics(page.__diag) } : {}),
       finalUrl: page.url(),
@@ -787,7 +882,8 @@ async function respondWithActions(
       text: "",
       html: listDebug && beforeSource ? beforeSource : "",
       ...(beforeBase64 && listDebug ? { screenshotBeforeBase64: beforeBase64 } : {}),
-      ...(beforeSource && listDebug ? { pageSourceBefore: beforeSource } : {})
+      ...(beforeSource && listDebug ? { pageSourceBefore: beforeSource } : {}),
+      ...(debugActions.length ? { debugActions } : {})
     });
   }
   // When debug capture is on, snapshot the page as it loaded, BEFORE the action
@@ -798,7 +894,8 @@ async function respondWithActions(
   // Page source paired with the before-shot, so the dashboard can link the exact
   // markup the automation was about to act on. Debug-only, like the before-shot.
   const beforeSource = wantDebug ? await capturePageSource(page) : null;
-  let acted = await performActions(page, actions, referralId ? { referralId } : {});
+  let acted = await performActions(page, actions, actionOpts);
+  const debugActions = [...navigateFrames, ...(acted.captures ?? [])];
   // The actions all completed; now hold the step to its declared postcondition.
   // A miss is reported exactly like an action failure so the worker's existing
   // classification (permanent fail, page-marker skip/continue, failure shots)
@@ -836,7 +933,8 @@ async function respondWithActions(
       ...(screenshotBase64 ? { screenshotBase64 } : {}),
       ...(pageSource ? { pageSource } : {}),
       ...(beforeBase64 ? { screenshotBeforeBase64: beforeBase64 } : {}),
-      ...(beforeSource ? { pageSourceBefore: beforeSource } : {})
+      ...(beforeSource ? { pageSourceBefore: beforeSource } : {}),
+      ...(debugActions.length ? { debugActions } : {})
     });
   }
   // Return the post-action page text/html alongside the count so the worker can
@@ -869,7 +967,8 @@ async function respondWithActions(
     ...(acted.actionStartedAt ? { actionStartedAt: acted.actionStartedAt } : {}),
     text,
     html,
-    ...(screenshotBase64 ? { screenshotBase64 } : {})
+    ...(screenshotBase64 ? { screenshotBase64 } : {}),
+    ...(debugActions.length ? { debugActions } : {})
   });
 }
 
@@ -937,6 +1036,12 @@ const renderHandler = async (req, res) => {
   // Collected passively on every request; returned only under debugScreenshots.
   let pageDiagnostics = null;
   const wantDebug = req.body?.debugScreenshots === true;
+  const wantDebugMax = req.body?.debugMax === true;
+  const debugBudgetRaw = Number(req.body?.debugMaxBudget);
+  const debugCapture =
+    wantDebugMax && Number.isFinite(debugBudgetRaw) && debugBudgetRaw > 0
+      ? makeDebugCapture(debugBudgetRaw)
+      : null;
   const rawActions = req.body?.actions;
   const actions = rawActions === undefined ? null : parseActions(rawActions);
   if (rawActions !== undefined && !actions) {
@@ -1033,8 +1138,7 @@ const renderHandler = async (req, res) => {
       await alignClientHints(page, browser);
       pageDiagnostics = attachDiagnostics(page);
       page.__diag = pageDiagnostics;
-      await page.goto(safe, { waitUntil: NAV_WAIT_UNTIL, timeout: NAV_TIMEOUT_MS });
-      await settlePage(page);
+      const navigateFrames = await openPage(page, safe, debugCapture);
       if (actions)
         return checkOnly
           ? await respondWithActionChecks(page, res, actions, wantScreenshot || wantDebug)
@@ -1048,7 +1152,9 @@ const renderHandler = async (req, res) => {
               forEachMatch,
               forEachSetupActions,
               expectText,
-              referralId
+              referralId,
+              debugCapture,
+              navigateFrames
             );
       await dismissAnnouncementsBeforeCapture(page);
       const html = await page.content();
@@ -1060,7 +1166,8 @@ const renderHandler = async (req, res) => {
         finalUrl: page.url(),
         text,
         html,
-        ...(screenshotBase64 ? { screenshotBase64 } : {})
+        ...(screenshotBase64 ? { screenshotBase64 } : {}),
+        ...(navigateFrames.length ? { debugActions: navigateFrames } : {})
       });
     } catch (e) {
       console.error(`[render] render_failed (unauthenticated) for ${safe}: ${String(e).slice(0, 300)}`);
@@ -1071,7 +1178,8 @@ const renderHandler = async (req, res) => {
         error: "render_failed",
         detail: String(e).slice(0, 300),
         ...(screenshotBase64 ? { screenshotBase64 } : {}),
-        ...(pageSource ? { pageSource } : {})
+        ...(pageSource ? { pageSource } : {}),
+        ...(Array.isArray(e?.debugFrames) && e.debugFrames.length ? { debugActions: e.debugFrames } : {})
       });
     } finally {
       if (context) await context.close().catch(() => {});
@@ -1099,14 +1207,14 @@ const renderHandler = async (req, res) => {
     await alignClientHints(page, await getBrowser());
     pageDiagnostics = attachDiagnostics(page);
     page.__diag = pageDiagnostics;
-    await page.goto(safe, { waitUntil: NAV_WAIT_UNTIL, timeout: NAV_TIMEOUT_MS });
     // Settle BEFORE judging whether this is a login page. looksLikeLogin takes
     // an instant locator count with no auto-wait, and goto now returns at
     // domcontentloaded, so on a login-gated SPA whose form renders client-side
     // it would see no password field, skip authentication, and hand the
     // extractor a logged-out shell. Under the old waitUntil: "networkidle" the
     // page had already painted by this line; settling here is what restores it.
-    await settlePage(page);
+    // openPage settles on both the debug-max path and the normal path.
+    const navigateFrames = await openPage(page, safe, debugCapture);
 
     // The login itself lives in ensureLoggedIn (shared with /demo/start, so
     // the two paths cannot drift). Failures poison the session entry HERE,
@@ -1126,7 +1234,7 @@ const renderHandler = async (req, res) => {
           .json({ error: "auth_config_error", detail: loginOutcome.detail });
       }
       console.error(`[render] login_failed for ${key}: ${loginOutcome.detail}`);
-      return res.status(200).json(await loginFailedBody(page, loginOutcome.detail));
+      return res.status(200).json(await loginFailedBody(page, loginOutcome.detail, navigateFrames));
     }
 
     // The SPA has already been settled: every path to this line settles right
@@ -1150,7 +1258,9 @@ const renderHandler = async (req, res) => {
             forEachMatch,
             forEachSetupActions,
             expectText,
-            referralId
+            referralId,
+            debugCapture,
+            navigateFrames
           );
 
     await dismissAnnouncementsBeforeCapture(page);
@@ -1166,7 +1276,8 @@ const renderHandler = async (req, res) => {
       finalUrl: page.url(),
       text,
       html,
-      ...(screenshotBase64 ? { screenshotBase64 } : {})
+      ...(screenshotBase64 ? { screenshotBase64 } : {}),
+      ...(navigateFrames.length ? { debugActions: navigateFrames } : {})
     });
   } catch (e) {
     poisoned = true;
@@ -1181,6 +1292,7 @@ const renderHandler = async (req, res) => {
       ...(page && summarizeDiagnostics(page.__diag)
         ? { diagnostics: summarizeDiagnostics(page.__diag) }
         : {}),
+      ...(Array.isArray(e?.debugFrames) && e.debugFrames.length ? { debugActions: e.debugFrames } : {}),
       ...(screenshotBase64 ? { screenshotBase64 } : {}),
       ...(pageSource ? { pageSource } : {})
     });

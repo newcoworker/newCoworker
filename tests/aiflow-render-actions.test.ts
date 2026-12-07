@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { describe, it, expect, vi } from "vitest";
 import {
+  captureWithin,
+  capturePageJpeg,
   checkActions,
   failedActionResult,
   performActions,
@@ -117,7 +119,8 @@ function makeStubPage(script: LocatorScript): { page: unknown; run: StubRun } {
       const err = clickErrors.length > 0 ? clickErrors.shift() : undefined;
       if (err) throw err;
       run.clicks++;
-    }
+    },
+    fill: async () => {}
   };
 
   const page = {
@@ -258,8 +261,93 @@ describe("click_text", () => {
 
     const acted = await performActions(page, [{ kind: "click_text", target: "Accept", value: "" }]);
     expect(acted.completed).toBe(1);
+    expect(acted.captures).toBeUndefined();
     expect(typeof acted.actionStartedAt).toBe("string");
     expect(Number.isNaN(Date.parse(acted.actionStartedAt ?? ""))).toBe(false);
+  });
+
+  it("captures a before and after frame for every action without the typed value", async () => {
+    const { page } = makeStubPage({});
+    const shots: string[] = [];
+    const acted = await performActions(
+      page,
+      [
+        { kind: "fill_selector", target: "input[name=email]", value: "secret-token-value" },
+        { kind: "click_text", target: "Save", value: "" }
+      ],
+      {
+        capture: async () => {
+          shots.push("frame");
+          return { screenshotBase64: "abc", pageSource: "<p>page</p>" };
+        }
+      }
+    );
+    expect(acted.completed).toBe(2);
+    expect(shots).toHaveLength(4);
+    expect(acted.captures).toHaveLength(2);
+    const dumped = JSON.stringify(acted.captures);
+    expect(dumped).not.toContain("secret-token-value");
+    expect(dumped).toContain("input[name=email]");
+    expect(dumped).toContain("Save");
+    expect(acted.captures?.[0]?.before?.screenshotBase64).toBe("abc");
+    expect(acted.captures?.[1]?.result).toBe("ok");
+
+    const { page: broken } = makeStubPage({ clickErrors: [timeoutError()] });
+    const failed = await performActions(
+      broken,
+      [{ kind: "click_text", target: "Missing", value: "" }],
+      { capture: async () => ({ pageSource: "<p>stuck</p>" }) }
+    );
+    expect(failed.error).toBeTruthy();
+    expect(failed.captures).toHaveLength(1);
+    expect(failed.captures?.[0]?.result).toBe("error");
+    expect(failed.captures?.[0]?.after?.pageSource).toBe("<p>stuck</p>");
+
+    const { page: shaky } = makeStubPage({});
+    const survived = await performActions(
+      shaky,
+      [{ kind: "click_text", target: "Save", value: "" }],
+      {
+        capture: async () => {
+          throw new Error("shot failed");
+        }
+      }
+    );
+    expect(survived.completed).toBe(1);
+    expect(survived.error).toBeUndefined();
+    expect(survived.captures?.[0]?.before).toBeUndefined();
+
+    vi.useFakeTimers();
+    const hung = captureWithin(() => new Promise(() => {}), {});
+    await vi.advanceTimersByTimeAsync(3000);
+    await expect(hung).resolves.toBeNull();
+    vi.useRealTimers();
+  });
+
+  it("masks a debug shot without changing the page, so the next normal shot is clear", async () => {
+    const shots: Array<{ mask?: unknown }> = [];
+    const page = {
+      evaluate: async (fn: () => unknown) => {
+        expect(fn.toString()).not.toContain("webkit-text-security");
+        expect(fn.toString()).not.toContain("blur");
+        return { width: 800, height: 600 };
+      },
+      locator: (selector: string) => ({ selector }),
+      screenshot: async (opts: { mask?: unknown }) => {
+        shots.push(opts);
+        return Buffer.from("jpeg-bytes");
+      }
+    };
+    const masked = await capturePageJpeg(page, { quality: 40, maxHeight: 4000, mask: true });
+    const plain = await capturePageJpeg(page, { quality: 40, maxHeight: 4000 });
+    expect(masked).toBe(Buffer.from("jpeg-bytes").toString("base64"));
+    expect(plain).toBe(masked);
+    const mask = shots[0]?.mask as Array<{ selector: string }> | undefined;
+    expect(mask?.[0]?.selector).toContain("input");
+    expect(mask?.[0]?.selector).toContain("textarea");
+    expect(mask?.[0]?.selector).toContain("select");
+    expect(mask?.[0]?.selector).toContain("[contenteditable]");
+    expect(shots[1]?.mask).toBeUndefined();
   });
 
   it("keeps the last click that landed", async () => {

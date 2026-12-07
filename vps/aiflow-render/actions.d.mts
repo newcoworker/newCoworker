@@ -40,6 +40,16 @@ export const MAX_ACTIONS: number;
 export const MAX_WHILE_PRESENT_CLICKS: number;
 export const WHILE_PRESENT_PROBE_MS: number;
 export const MAX_FOREACH_ITEMS: number;
+export const DEBUG_MAX_RESPONSE_FRAMES: number;
+export const DEBUG_MAX_RESPONSE_BYTES: number;
+export function capturePageJpeg(
+  page: RenderPage,
+  opts: { quality: number; maxHeight: number; mask?: boolean }
+): Promise<string>;
+export function captureWithin(
+  capture: (page: RenderPage) => Promise<unknown>,
+  page: RenderPage
+): Promise<unknown>;
 export const OPTIONAL_TARGET_PROBE_MS: number;
 export function optionalTargetPresent(
   page: RenderPage,
@@ -202,12 +212,29 @@ export interface ActionRunResult {
    */
   contactCard?: { via: string };
   error?: string;
+  /**
+   * Present only when opts.capture was passed (debug max). Each entry is a
+   * before and after frame. The typed fill value is not included.
+   */
+  captures?: Array<{
+    action: string;
+    target?: string;
+    result: "ok" | "error";
+    error?: string;
+    startedAt: string;
+    finishedAt: string;
+    before?: { screenshotBase64?: string; pageSource?: string };
+    after?: { screenshotBase64?: string; pageSource?: string };
+  }>;
 }
 export function failedActionResult(acted: ActionRunResult, error: string): ActionRunResult;
 export function performActions(
   page: RenderPage,
   actions: readonly RenderAction[],
-  opts?: { referralId?: string }
+  opts?: {
+    referralId?: string;
+    capture?: (page: RenderPage) => Promise<{ screenshotBase64?: string; pageSource?: string }>;
+  }
 ): Promise<ActionRunResult>;
 export function runAction(
   page: RenderPage,
