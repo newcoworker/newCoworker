@@ -1073,10 +1073,12 @@ const nonBranchStepMembers = [
     // anywhere in it (subjectNamesFirstName); a message that fails the test
     // is reported as a miss with skipped_subject, before any extraction,
     // merge, or follow-up. The HomeLight contact retry sets this and
-    // additionally requires the "Contact information for" prefix on its
-    // own path, so a newer "Contact information for Josephine King" email
-    // never overwrites Joseph's contact. Other callers omit it and keep
-    // today's behavior.
+    // requires the "Contact information for" prefix, so a newer "Contact
+    // information for Josephine King" email never overwrites Joseph's
+    // contact. A HomeLight contact-detail read gets the same default from
+    // the planner even when the step omits this field. A New Referral alert
+    // parse (it also extracts price, timeframe, or summary) omits it and
+    // keeps today's match.
     subjectFirstName: z.string().min(1).max(200).optional(),
     when: whenSchema.optional()
   }),
@@ -2544,6 +2546,19 @@ export const aiFlowDefinitionSchema = z.object({
        * reason they are in the flow, not a reason to skip them.
        */
       skipIfBooked: z.boolean().optional(),
+      /**
+       * Booking link click check before mark Inactive: when EXPLICITLY
+       * false, the worker skips the recent booking link check entirely
+       * for this flow, a lead who tapped a booking link is still tagged
+       * Inactive and still gets the cold lead alert. Default
+       * (undefined/true) = the check runs: a tracked booking link tap
+       * in the last 3 days skips the Inactive tag, alerts the owner
+       * that the lead opened the calendar but did not book, and sends
+       * the lead the booking link once more. Set false for flows whose
+       * Inactive tag is load-bearing for a downstream system that must
+       * see every non-reply, even an engaged one.
+       */
+      checkBookingLinkBeforeInactive: z.boolean().optional(),
       // Post-extraction lead dedupe: when true, a run whose extracted lead
       // identity (vars.lead_phone / vars.lead_email, contact-expanded) plus
       // property (vars.lead_address, when both runs have one) matches an
@@ -4377,6 +4392,11 @@ export function salvageFlowDefinition(candidate: unknown): SalvagedFlow | null {
             (raw.options as Record<string, unknown>).starAlerts === true || undefined,
           skipIfBooked:
             (raw.options as Record<string, unknown>).skipIfBooked === false
+              ? false
+              : undefined,
+          checkBookingLinkBeforeInactive:
+            (raw.options as Record<string, unknown>).checkBookingLinkBeforeInactive ===
+            false
               ? false
               : undefined,
           // An owner's digest preference has to survive a repair. Salvage runs

@@ -151,19 +151,26 @@ describe("customer-called diversion: run-level gate", () => {
     // The phone side already guards trigger.from with dealsInLeadPhone;
     // the email side did not, so on a partner-fed email flow a stamped
     // run ended on an email to the partner. trigger.contact_email and
-    // the lead-email vars always count.
+    // the lead-email vars always count. The rule lives in the module
+    // helper isLeadEmailAddress (extracted so send steps can gate
+    // lead-facing mail on the do-not-contact flag or tag); the closure
+    // inside isLeadFacingStep delegates to it.
+    const helperStart = worker.indexOf("function isLeadEmailAddress(");
+    expect(helperStart).toBeGreaterThan(-1);
+    const helperEnd = worker.indexOf("\nasync function isLeadFacingStep", helperStart);
+    const helper = worker.slice(helperStart, helperEnd);
+    expect(helper).toContain("scope.dealsInLeadPhone === true");
+    expect(helper).toContain('["contact_email"]');
+    expect(helper).toContain('["contact_email", "from"]');
+    expect(helper).toContain("LEAD_EMAIL_KEYS");
+    expect(helper).toContain('"contact_email"');
     const fnStart = worker.indexOf("async function isLeadFacingStep");
     expect(fnStart).toBeGreaterThan(-1);
     const fnEnd = worker.indexOf("\nasync function ", fnStart + 1);
     const fn = worker.slice(fnStart, fnEnd);
-    const emailAt = fn.indexOf("const isLeadEmail = (to: string): boolean => {");
-    expect(emailAt).toBeGreaterThan(-1);
-    const emailFn = fn.slice(emailAt);
-    expect(emailFn).toContain("scope.dealsInLeadPhone === true");
-    expect(emailFn).toContain('["contact_email"]');
-    expect(emailFn).toContain('["contact_email", "from"]');
-    expect(emailFn).toContain("LEAD_EMAIL_KEYS");
-    expect(emailFn).toContain('"contact_email"');
+    expect(fn).toContain(
+      "const isLeadEmail = (to: string): boolean => isLeadEmailAddress(scope, to);"
+    );
   });
 
   it("share_document is lead-facing on its own recipient (D3)", () => {

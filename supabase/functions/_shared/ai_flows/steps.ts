@@ -20,17 +20,20 @@ import {
   type PhoneCountry
 } from "./engine.ts";
 import { normalizeMarkerValue } from "./page_markers.ts";
+import { triggeringMessageText } from "./referral_identity.ts";
 import { branchChoiceVar, chooseBranchArm } from "./branching.ts";
+import { isHomeLightContactDetailRead } from "./homelight_contact_retry.ts";
 import { goalReachedVar } from "./goal_events.ts";
 import { resolveNotificationMessage } from "./extract_recovery.ts";
 import { applyStandardLeadHeader } from "./lead_alert_header.ts";
+import { classifyNotifyOwnerForBatch } from "./notify_batch.ts";
 import { withUntextableSmsNote } from "./untextable_sms.ts";
 import { emailContactKey } from "../contact_key.ts";
 import { isPlausibleEmail } from "../email_shape.ts";
 import { normalizeIanaTimezone, resolveTimezone } from "../timezone.ts";
 import { clipNoAnswerSummaryNote } from "../voice_outbound.ts";
 import { applyLeadFacingSourceNames, overridesFromVars } from "../leads/public_lead_source.ts";
-import { scrubUnsourcedIndustry } from "./industry_source.ts";
+import { dropPlaceholderIndustryClause, scrubUnsourcedIndustry } from "./industry_source.ts";
 import {
   WARM_CALL_DEFAULT_RESPONSE_MINUTES,
   WARM_CALL_DEFAULT_SAVE_AS,
@@ -211,6 +214,12 @@ export type SendSmsQuietPlan = {
   lockTimezone?: true;
   noSendAfter: string;
   resumeAt: string;
+  /**
+   * Days sending is allowed (0=Sun..6=Sat), from the flow time window when
+   * the plan is built from it. Absent means every day. The worker's quiet
+   * check defers a closed day to the next open day at resumeAt.
+   */
+  daysOfWeek?: number[];
   /**
    * Ambiguous candidate zones for the contact, when the worker inferred
    * more than one. The worker decides quiet hours across all of them and
@@ -457,16 +466,19 @@ export type StepAction =
        * message's subject must name as a whole word anywhere in it
        * (subjectNamesFirstName). When set and the subject fails the test,
        * the step returns { found: false, skipped_subject } before any
-       * extraction, merge, or follow-up. Omit it to keep today's behavior.
+       * extraction, merge, or follow-up. A HomeLight contact-detail read
+       * defaults this to the lead's first name when the step omits it.
        */
       subjectFirstName?: string;
       /**
-       * Set only by the HomeLight contact retry (never by the planner from
-       * a flow step, so it is not an authorable step field): when true, the
-       * worker additionally requires the "Contact information for" prefix
+       * When this is set, the worker requires the "Contact information for" prefix
        * (isHomeLightContactEmailSubject) before extraction, so a
        * non-prefixed message that happens to contain the name cannot
-       * overwrite the lead's contact.
+       * overwrite the lead's contact. Not an authorable step field. The
+       * HomeLight contact retry sets it, and the planner sets it for a
+       * HomeLight contact-detail read (sender homelight.com, extracts a
+       * phone, email, or street, and does not also parse referral-alert
+       * fields such as price, timeframe, or summary).
        */
       requireHomeLightSubject?: boolean;
     }
@@ -718,6 +730,12 @@ export type StepAction =
       kind: "notify_owner";
       message: string;
       cooldown?: { stepId: string; key: string; minutes: number };
+      /**
+       * Set only for a batchable no-reply result (see notify_batch.ts):
+       * the worker queues it into the burst summary instead of sending
+       * one text per contact. Absent for every other owner alert.
+       */
+      notifyBatch?: { stepId: string; leadName: string; prefix: string; rest: string };
     }
   // Text whoever the lead belongs to: the contact's owning employee when one
   // is on record, else the business owner. phone/name are the RESOLVED var
@@ -1351,9 +1369,11 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
     }
     case "extract_text": {
       // Read the same structured fields out of the inbound message text rather
-      // than a fetched page. windowText is the combined correlation-window text
-      // the trigger evaluated, so it carries everything the lead sent.
-      const text = triggerString(scope, "windowText").trim();
+      // than a fetched page. For an SMS run, that text is the message that
+      // started the run (the one that carries trigger.url), not the oldest
+      // alert still sitting in the correlation window. A single-message
+      // window is unchanged.
+      const text = triggeringMessageText(scope.trigger).trim();
       if (!text) {
         return { ok: false, error: "extract_text: no message text to read" };
       }
@@ -1425,17 +1445,30 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       const bodyContains = (step.matchTemplates ?? [])
         .map((t) => renderTemplate(t, scope).trim())
         .filter((t) => t.length > 0);
-      // The whole-word subject guard, rendered the same way; a blank render
-      // means "no guard", so the worker keeps today's behavior.
-      const subjectFirstName = step.subjectFirstName
+      // The author's whole-word subject guard, when the step sets one. A
+      // blank render means the step did not pin a name.
+      const authoredSubjectFirstName = step.subjectFirstName
         ? renderTemplate(step.subjectFirstName, scope).trim()
         : "";
+      const fromContains = (step.fromContains ?? "").trim();
+      // Contact-detail reads default the guard to the lead's first name and
+      // require the contact-email subject. New Referral alert parses (they
+      // also extract price, timeframe, or summary) do not, so they still
+      // match the notification email.
+      const contactDetailRead = isHomeLightContactDetailRead(
+        fromContains,
+        step.fields.map((field) => field.name)
+      );
+      const leadFirstRaw = scope.vars?.lead_first_name;
+      const leadFirstName = typeof leadFirstRaw === "string" ? leadFirstRaw.trim() : "";
+      const subjectFirstName = authoredSubjectFirstName || (contactDetailRead ? leadFirstName : "");
+      const requireHomeLightSubject = contactDetailRead && subjectFirstName.length > 0;
       return {
         ok: true,
         action: {
           kind: "email_extract",
           connectionId: step.connectionId,
-          fromContains: (step.fromContains ?? "").trim(),
+          fromContains,
           bodyContains,
           lookbackMinutes: Math.max(1, Math.round(step.lookbackMinutes ?? 60)),
           fields: step.fields,
@@ -1444,7 +1477,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           ...(step.noMatchVars && Object.keys(step.noMatchVars).length > 0
             ? { noMatchVars: step.noMatchVars }
             : {}),
-          ...(subjectFirstName ? { subjectFirstName } : {})
+          ...(subjectFirstName ? { subjectFirstName } : {}),
+          ...(requireHomeLightSubject ? { requireHomeLightSubject: true } : {}) // pragma: allowlist secret
         }
       };
     }
@@ -2096,10 +2130,14 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       // omitUnknownLeadType: a batch run with no lead context at all (a
       // weekly portal sweep) must not gain a "Lead type: Unknown" line it
       // never asked for; a real lead run still has a lead var and keeps it.
-      const message = applyStandardLeadHeader(
-        withUntextableSmsNote(resolved.message, scope.vars),
-        scope.vars ?? {},
-        { omitUnknownLeadType: true }
+      // A placeholder industry ("Industry: your business") drops the whole
+      // clause from the owner alert; lead-facing texts keep the var.
+      const message = dropPlaceholderIndustryClause(
+        applyStandardLeadHeader(
+          withUntextableSmsNote(resolved.message, scope.vars),
+          scope.vars ?? {},
+          { omitUnknownLeadType: true }
+        )
       );
       // An unrenderable cooldown key (no thread id on this provider, a var the
       // run never set) drops the cooldown rather than falling back to a shared
@@ -2108,11 +2146,29 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       const cooldownKey = step.cooldown
         ? renderTemplate(step.cooldown.key, scope, { collapseEmpty: true }).trim()
         : "";
+      // A no-reply result joins the burst summary instead of texting the
+      // owner once per contact. Per-person alerts (interested, a question)
+      // never classify, so they keep today's immediate send.
+      const batch = classifyNotifyOwnerForBatch({
+        step: { id: step.id, when: step.when },
+        message,
+        vars: scope.vars ?? {}
+      });
       return {
         ok: true,
         action: {
           kind: "notify_owner",
           message,
+          ...(batch.batchable
+            ? {
+                notifyBatch: {
+                  stepId: batch.stepId,
+                  leadName: batch.leadName,
+                  prefix: batch.prefix,
+                  rest: batch.rest
+                }
+              }
+            : {}),
           ...(step.cooldown && cooldownKey
             ? {
                 cooldown: {
@@ -2132,11 +2188,14 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       }
       // Same honesty rule as notify_owner: whoever owns this lead hears that
       // the texts did not go out. Same header rule too: no lead context, no
-      // "Lead type: Unknown" line on a batch alert.
-      const message = applyStandardLeadHeader(
-        withUntextableSmsNote(resolved.message, scope.vars),
-        scope.vars ?? {},
-        { omitUnknownLeadType: true }
+      // "Lead type: Unknown" line on a batch alert. Same placeholder
+      // industry drop: the owner never sees "Industry: your business".
+      const message = dropPlaceholderIndustryClause(
+        applyStandardLeadHeader(
+          withUntextableSmsNote(resolved.message, scope.vars),
+          scope.vars ?? {},
+          { omitUnknownLeadType: true }
+        )
       );
       const readVar = (name?: string): string => {
         const v = name ? scope.vars?.[name] : undefined;

@@ -108,7 +108,8 @@ function isEmptyExtracted(value: string): boolean {
 /**
  * Lockstep with isCoarsePostalAddress in referral_identity.ts. A trailing
  * ZIP is coarse with or without a state, in either order, including a full
- * state name and a trailing USA. A street number stays.
+ * state name and a trailing USA. A ZIP then a two-letter state is coarse
+ * with or without a comma ("85213, AZ" and "85142 AZ"). A street number stays.
  *
  * Exported for the call summary composer: a full briefing street replaces
  * an Address line only when this says the line is coarse.
@@ -116,7 +117,7 @@ function isEmptyExtracted(value: string): boolean {
 const ZIP_GROUP = String.raw`\d{5}(?:-\d{4})?`;
 const ZIP_ONLY = new RegExp(`^${ZIP_GROUP}$`);
 const TRAILING_COUNTRY = /\s*,?\s*(?:USA|U\.S\.A\.|United States)\s*$/i;
-const ZIP_THEN_STATE = new RegExp(`(?:^|[\\s,])${ZIP_GROUP}\\s+[A-Za-z]{2}\\s*$`);
+const ZIP_THEN_STATE = new RegExp(`(?:^|[\\s,])${ZIP_GROUP}(?:\\s*,\\s*|\\s+)[A-Za-z]{2}\\s*$`);
 const WORDS_THEN_ZIP = new RegExp(
   `(?:^|[\\s,])(?:[A-Za-z]{2}|[A-Za-z][A-Za-z .'-]{2,})\\s*,?\\s*${ZIP_GROUP}\\s*$`
 );
@@ -230,6 +231,19 @@ const LEAD_TYPE_LINE = /^lead type\s*:/i;
 const ADDRESS_LINE = /^address(?:\s*\(heard on the call\))?\s*:/i;
 const SOURCE_LINE = /^(source|lead source)\s*:/i;
 const STAR_LINE = /^\*{8,}\s*$/;
+
+/**
+ * The outbound follow-up summary title, on its own line: the first thing
+ * the owner sees. GSM-7 ASCII only, no emoji, no Unicode "bold" letters
+ * (those flip the body to the 70-char UCS-2 alphabet and roughly double
+ * segments on long owner summaries). Exported so the composer (intake.ts)
+ * and this header share one spelling instead of copying the string. The
+ * lockstep copy in supabase/functions/_shared/ai_flows/
+ * lead_alert_header.ts carries the same export. A body that opens with
+ * this title keeps it on line 1: the missing Lead type and Address lines
+ * go right after it, the same way they go after the star frame.
+ */
+export const INTAKE_OUTBOUND_SUMMARY_TITLE = "AI FOLLOW-UP CALL SUMMARY";
 
 /**
  * Whether a "Lead type:" line already on the template carries a real
@@ -364,7 +378,13 @@ export function applyStandardLeadHeader(
     missing.push(`${spec.label}: ${display}`);
   }
 
-  const insertAt = kept.length > 0 && STAR_LINE.test(kept[0].trim()) ? 1 : 0;
+  // The outbound follow-up title stays line 1: the runVars lines go
+  // right after it, the same way they go after the star frame.
+  const insertAt =
+    kept.length > 0 &&
+    (STAR_LINE.test(kept[0].trim()) || kept[0].trim() === INTAKE_OUTBOUND_SUMMARY_TITLE)
+      ? 1
+      : 0;
   kept.splice(insertAt, 0, ...missing);
   return kept.join("\n");
 }

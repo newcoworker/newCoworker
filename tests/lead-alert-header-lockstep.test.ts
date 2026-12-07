@@ -3,8 +3,10 @@ import {
   applyStandardLeadHeader as shared,
   isPlaceholderAddress as sharedIsPlaceholder
 } from "../supabase/functions/_shared/ai_flows/lead_alert_header";
+import { isCoarsePostalAddress as sharedCoarse } from "../supabase/functions/_shared/ai_flows/referral_identity";
 import {
   applyStandardLeadHeader as bridge,
+  isCoarsePostalAddress as bridgeCoarse,
   isPlaceholderAddress as bridgeIsPlaceholder
 } from "../vps/voice-bridge/src/lead-alert-header";
 
@@ -17,6 +19,12 @@ const FIXTURES: {
   { body: "", vars: {} },
   { body: "New lead", vars: { lead_type: "selling", lead_address: "72 Farnsworth Drive, Mesa AZ 85209" } },
   { body: "****************\nHello", vars: { buyer_or_seller: "both" } },
+  // An outbound follow-up summary opens with the caps title: the runVars
+  // lines go right after it, never above it (PR #2422 follow-up).
+  {
+    body: "AI FOLLOW-UP CALL SUMMARY\nOutcome: reached voicemail, left the scripted message.",
+    vars: { lead_type: "seller", lead_address: "72 Farnsworth Drive, Mesa AZ 85209" }
+  },
   {
     body: "Lead type: Seller\nAddress: 1 Main St",
     vars: { lead_address: "Mesa, AZ 85209" }
@@ -96,6 +104,14 @@ describe("voice-bridge lead alert header lockstep", () => {
         "New lead"
       );
     }
+  });
+
+  it("agrees on which postal lines are coarse in both copies", () => {
+    for (const value of ["85213, AZ", "85213,AZ", "85142 AZ", "123 Main St, 85213, AZ", "Mesa, AZ 85205"]) {
+      expect(bridgeCoarse(value)).toBe(sharedCoarse(value));
+    }
+    expect(sharedCoarse("85213, AZ")).toBe(true); // pragma: allowlist secret
+    expect(bridgeCoarse("85213, AZ")).toBe(true); // pragma: allowlist secret
   });
 
   it("agrees on which addresses are placeholders in both copies", () => {
