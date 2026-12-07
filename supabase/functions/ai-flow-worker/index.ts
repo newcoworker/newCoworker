@@ -273,12 +273,10 @@ import {
   leadNoticeSlot,
   leadNoticeVar,
   mergeExtractedValue,
-  parseHomeLightAlertIdentity,
   priorLeadNoticeSent,
   realSellerPhone,
-  referralIdFromText,
+  referralDedupeDecision,
   referralIdFromVars,
-  referralIdentityFromFields,
   rememberReferralId,
   TEAM_PHONE_SLOT,
   teamPhoneSkipReason
@@ -2162,22 +2160,47 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       // referral id, when both runs have one, is the primary key inside
       // that same window.
       if (referralOpts.fields.length > 0) {
-        const windowText =
-          typeof scope.trigger.windowText === "string" ? scope.trigger.windowText : "";
-        const identity =
-          referralIdentityFromFields(scope.vars, referralOpts.fields) ??
-          (referralOpts.fields.join(",") === "lead_first_name,price,city"
-            ? parseHomeLightAlertIdentity(windowText)
-            : null);
-        isDuplicate = await findRecentReferralRun(supabase, {
-          businessId: run.business_id,
-          flowId: run.flow_id,
-          identity,
+        const decision = referralDedupeDecision({
+          vars: scope.vars,
           fields: referralOpts.fields,
-          windowMinutes: referralOpts.windowMinutes,
-          excludeRunId: run.id,
-          referralId: currentReferralId(scope)
+          trigger: scope.trigger
         });
+        // The text step can read an older alert that is still in the
+        // correlation window. That identity is not this lead. Do not cancel
+        // the run that the newest link just started.
+        if (decision.mismatch) {
+          await telemetryRecord(supabase, "ai_flow_run_duplicate_identity_mismatch", {
+            run_id: run.id,
+            business_id: run.business_id,
+            flow_id: run.flow_id,
+            step_index: index
+          });
+          await systemLog(supabase, {
+            businessId: run.business_id,
+            source: "aiflow",
+            level: "info",
+            event: "ai_flow_run_duplicate_identity_mismatch",
+            message:
+              "Run kept: the extracted lead does not match the SMS that started this run, so it was not canceled as a duplicate",
+            payload: {
+              run_id: run.id,
+              flow_id: run.flow_id,
+              step_index: index,
+              extracted_key: decision.extractedKey,
+              triggering_key: decision.triggeringKey
+            }
+          });
+        } else {
+          isDuplicate = await findRecentReferralRun(supabase, {
+            businessId: run.business_id,
+            flowId: run.flow_id,
+            identity: decision.identity,
+            fields: referralOpts.fields,
+            windowMinutes: referralOpts.windowMinutes,
+            excludeRunId: run.id,
+            referralId: decision.referralId
+          });
+        }
       } else if (flowDedupesLeadRuns(def)) {
         isDuplicate = await duplicateLeadRunExists(
           supabase,
@@ -2479,22 +2502,20 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         const ownedByThisStep = stamped === step.id;
         let priorRunSent = false;
         if (!ownedByThisStep && (typeof stamped !== "string" || stamped.trim() === "")) {
-          const windowText =
-            typeof scope.trigger.windowText === "string" ? scope.trigger.windowText : "";
-          const identity =
-            referralIdentityFromFields(scope.vars, referralOpts.fields) ??
-            (referralOpts.fields.join(",") === "lead_first_name,price,city"
-              ? parseHomeLightAlertIdentity(windowText)
-              : null);
+          const decision = referralDedupeDecision({
+            vars: scope.vars,
+            fields: referralOpts.fields,
+            trigger: scope.trigger
+          });
           priorRunSent = await priorLeadNoticeSent(supabase, {
             businessId: run.business_id,
             flowId: run.flow_id,
             runId: run.id,
             slot,
-            identity,
+            identity: decision.identity,
             fields: referralOpts.fields,
             windowMinutes: referralOpts.windowMinutes,
-            referralId: currentReferralId(scope)
+            referralId: decision.referralId
           });
         }
         const skipReason = leadNoticeSkipReason({
@@ -2526,22 +2547,20 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         const ownedByThisStep = stamped === step.id;
         let priorRunSent = false;
         if (!ownedByThisStep && (typeof stamped !== "string" || stamped.trim() === "")) {
-          const windowText =
-            typeof scope.trigger.windowText === "string" ? scope.trigger.windowText : "";
-          const identity =
-            referralIdentityFromFields(scope.vars, referralOpts.fields) ??
-            (referralOpts.fields.join(",") === "lead_first_name,price,city"
-              ? parseHomeLightAlertIdentity(windowText)
-              : null);
+          const decision = referralDedupeDecision({
+            vars: scope.vars,
+            fields: referralOpts.fields,
+            trigger: scope.trigger
+          });
           priorRunSent = await priorLeadNoticeSent(supabase, {
             businessId: run.business_id,
             flowId: run.flow_id,
             runId: run.id,
             slot: TEAM_PHONE_SLOT,
-            identity,
+            identity: decision.identity,
             fields: referralOpts.fields,
             windowMinutes: referralOpts.windowMinutes,
-            referralId: currentReferralId(scope)
+            referralId: decision.referralId
           });
         }
         const revealSkip = teamPhoneSkipReason({
@@ -3513,13 +3532,6 @@ const LEAD_FACING_PRECHECK_STEPS = new Set<string>([
  * lookup. Stamped whether or not a duplicate was found.
  */
 const LEAD_DEDUPE_VAR = "__lead_dedupe";
-
-/** Referral id already extracted, or one sitting in the trigger URL or text. */
-function currentReferralId(scope: Scope): string {
-  const windowText = typeof scope.trigger.windowText === "string" ? scope.trigger.windowText : "";
-  const url = typeof scope.trigger.url === "string" ? scope.trigger.url : "";
-  return referralIdFromVars(scope.vars) || referralIdFromText(url) || referralIdFromText(windowText);
-}
 
 /** Account owner display name. Empty on a lookup miss, which fails the page check open. */
 async function businessOwnerName(supabase: Supabase, businessId: string): Promise<string> {

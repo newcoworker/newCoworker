@@ -3,8 +3,10 @@ import {
   applyStandardLeadHeader as shared,
   isPlaceholderAddress as sharedIsPlaceholder
 } from "../supabase/functions/_shared/ai_flows/lead_alert_header";
+import { isCoarsePostalAddress as sharedCoarse } from "../supabase/functions/_shared/ai_flows/referral_identity";
 import {
   applyStandardLeadHeader as bridge,
+  isCoarsePostalAddress as bridgeCoarse,
   isPlaceholderAddress as bridgeIsPlaceholder
 } from "../vps/voice-bridge/src/lead-alert-header";
 
@@ -102,6 +104,14 @@ describe("voice-bridge lead alert header lockstep", () => {
         "New lead"
       );
     }
+  });
+
+  it("agrees on which postal lines are coarse in both copies", () => {
+    for (const value of ["85213, AZ", "85213,AZ", "85142 AZ", "123 Main St, 85213, AZ", "Mesa, AZ 85205"]) {
+      expect(bridgeCoarse(value)).toBe(sharedCoarse(value));
+    }
+    expect(sharedCoarse("85213, AZ")).toBe(true); // pragma: allowlist secret
+    expect(bridgeCoarse("85213, AZ")).toBe(true); // pragma: allowlist secret
   });
 
   it("agrees on which addresses are placeholders in both copies", () => {

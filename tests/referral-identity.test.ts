@@ -15,6 +15,9 @@ import {
   normalizeReferralPrice,
   parseHomeLightAlertIdentity,
   priorLeadNoticeSent,
+  referralDedupeDecision,
+  triggeringAlertFromMessages,
+  triggeringMessageText,
   realSellerPhone,
   reconcileNoPhoneClaim,
   referralIdFromText,
@@ -82,6 +85,9 @@ describe("contact merge", () => {
     expect(isCoarsePostalAddress("123 Main St Unit 4B, Mesa, AZ 85205")).toBe(false);
     expect(isCoarsePostalAddress("12357 N Hohokam Rd")).toBe(false);
     expect(isCoarsePostalAddress("85142 AZ")).toBe(true);
+    expect(isCoarsePostalAddress("85213, AZ")).toBe(true); // pragma: allowlist secret
+    expect(isCoarsePostalAddress("85213,AZ")).toBe(true); // pragma: allowlist secret
+    expect(isCoarsePostalAddress("123 Main St, 85213, AZ")).toBe(false);
     expect(isCoarsePostalAddress("Florence 85132")).toBe(true);
     expect(isCoarsePostalAddress("Florence, 85132")).toBe(true);
     expect(isCoarsePostalAddress("Florence, Arizona 85132")).toBe(true);
@@ -170,6 +176,308 @@ describe("referral identity", () => {
     expect(sameReferralIdentity(a, null)).toBe(false);
     expect(sameReferralIdentity(null, null)).toBe(false);
     expect(sameReferralIdentity(a, referralIdentityFromVars({ ...GAIL, city: "Tempe" }))).toBe(false);
+  });
+});
+
+describe("triggering SMS identity", () => {
+  const TIM =
+    "New HomeLight Referral: Tim K. - $495K seller in Mesa, AZ https://hmlt.co/tim";
+  const JAVIER =
+    "New HomeLight Referral: Javier M. - $422K seller in Mesa, AZ https://hmlt.co/javier";
+  const WINDOW = `${TIM}\n${JAVIER}`;
+  const JAVIER_URL = "https://hmlt.co/javier";
+
+  it("keeps the message that carries the triggering link, not the older alert", () => {
+    expect(triggeringAlertFromMessages([], null)).toBe("");
+    expect(triggeringAlertFromMessages([{ text: "a" }, { text: "b" }], null)).toBe("a\nb");
+    expect(triggeringAlertFromMessages([{ text: TIM }, { text: JAVIER }], JAVIER_URL)).toBe(JAVIER);
+    expect(
+      triggeringAlertFromMessages(
+        [
+          { text: "noise" },
+          { text: "https://hmlt.co/tim" },
+          { text: "https://hmlt.co/javier" }
+        ],
+        JAVIER_URL
+      )
+    ).toBe("https://hmlt.co/javier");
+    const textHalf = "New HomeLight Referral: Javier M. - $422K seller in Mesa, AZ";
+    expect(
+      triggeringAlertFromMessages(
+        [
+          { text: textHalf },
+          { text: "see https://hmlt.co/javier again" },
+          { text: "https://hmlt.co/javier" }
+        ],
+        JAVIER_URL
+      )
+    ).toBe(`${textHalf}\nsee https://hmlt.co/javier again\nhttps://hmlt.co/javier`);
+    expect(
+      triggeringAlertFromMessages(
+        [{ text: JAVIER }, { text: "thanks" }],
+        JAVIER_URL
+      )
+    ).toBe(JAVIER);
+    expect(
+      triggeringAlertFromMessages(
+        [{ text: "hello" }, { text: "https://other.example/x" }],
+        "https://missing.example/z"
+      )
+    ).toBe("hello\nhttps://other.example/x");
+  });
+
+  it("slices a stored window to the newest link when messageText was not saved", () => {
+    expect(triggeringMessageText(null)).toBe("");
+    expect(triggeringMessageText()).toBe("");
+    expect(triggeringMessageText({ messageText: "  Javier only  ", windowText: WINDOW, url: JAVIER_URL })).toBe(
+      "Javier only"
+    );
+    expect(triggeringMessageText({ messageText: 1, windowText: "hello" })).toBe("hello");
+    expect(triggeringMessageText({ messageText: "  ", windowText: "hello" })).toBe("hello");
+    expect(triggeringMessageText({ windowText: 12 })).toBe("");
+    expect(triggeringMessageText({ windowText: "   " })).toBe("");
+    expect(triggeringMessageText({ windowText: "hello", url: 4 })).toBe("hello");
+    expect(triggeringMessageText({ windowText: "hello", url: "  " })).toBe("hello");
+    expect(
+      triggeringMessageText({ windowText: "see https://hmlt.co/only", url: "https://hmlt.co/only" })
+    ).toBe("see https://hmlt.co/only");
+    expect(
+      triggeringMessageText({
+        windowText: "https://hmlt.co/old\nhttps://hmlt.co/new",
+        url: "https://hmlt.co/old"
+      })
+    ).toBe("https://hmlt.co/old\nhttps://hmlt.co/new");
+    expect(triggeringMessageText({ windowText: WINDOW, url: JAVIER_URL })).toBe(JAVIER);
+    expect(
+      triggeringMessageText({
+        windowText: "https://hmlt.co/a. https://hmlt.co/a\nhttps://hmlt.co/b",
+        url: "https://hmlt.co/b"
+      })
+    ).toBe("https://hmlt.co/b");
+    const sameLine =
+      "New HomeLight Referral: Tim K. - $495K seller in Mesa, AZ https://hmlt.co/tim New HomeLight Referral: Javier M. - $422K seller in Mesa, AZ https://hmlt.co/javier";
+    expect(triggeringMessageText({ windowText: sameLine, url: JAVIER_URL })).toBe(
+      "New HomeLight Referral: Javier M. - $422K seller in Mesa, AZ https://hmlt.co/javier"
+    );
+    const repeated = "https://hmlt.co/tim https://hmlt.co/javier https://hmlt.co/tim";
+    expect(triggeringMessageText({ windowText: repeated, url: JAVIER_URL })).toBe(repeated);
+  });
+
+  it("does not cancel the second back-to-back alert as a duplicate of the first", async () => {
+    const trigger = { windowText: WINDOW, url: JAVIER_URL };
+    const javierVars = { lead_first_name: "Javier", price: "$422K", city: "Mesa" };
+    const timVars = { lead_first_name: "Tim", price: "$495K", city: "Mesa" };
+    const kept = referralDedupeDecision({ vars: javierVars, fields: FIELDS, trigger });
+    expect(kept.mismatch).toBe(false);
+    expect(kept.identity?.key).toBe("javier|422000|mesa");
+    expect(kept.triggeringKey).toBe("javier|422000|mesa");
+    expect(parseHomeLightAlertIdentity(WINDOW)?.key).toBe("tim|495000|mesa");
+
+    const timRun = {
+      id: "tim-run",
+      created_at: "2026-12-07T15:10:00.000Z",
+      context: { vars: timVars }
+    };
+    const lookup = {
+      businessId: "b",
+      flowId: "f",
+      fields: FIELDS,
+      windowMinutes: 720,
+      createdBefore: "2026-12-07T16:00:00.000Z"
+    };
+    expect(
+      await findRecentReferralRun(db([{ data: [timRun] }]), { ...lookup, identity: kept.identity })
+    ).toBe(false);
+    expect(
+      await findRecentReferralRun(db([{ data: [timRun] }]), {
+        ...lookup,
+        identity: parseHomeLightAlertIdentity(WINDOW)
+      })
+    ).toBe(true); // pragma: allowlist secret
+
+    const poisoned = referralDedupeDecision({ vars: timVars, fields: FIELDS, trigger });
+    expect(poisoned.mismatch).toBe(true); // pragma: allowlist secret
+    expect(poisoned.identity).toBeNull();
+    expect(poisoned.referralId).toBe("");
+    expect(poisoned.extractedKey).toBe("tim|495000|mesa");
+    expect(
+      await findRecentReferralRun(db([{ data: [timRun] }]), { ...lookup, identity: poisoned.identity })
+    ).toBe(false);
+  });
+
+  it("treats a referral id or a name that is not in the triggering message as a disagreement", () => {
+    const javierText = "New HomeLight Referral: Javier M. - $422K seller in Mesa, AZ";
+    const priceOff = referralDedupeDecision({
+      vars: { lead_first_name: "Javier", price: "$495K", city: "Mesa" },
+      fields: FIELDS,
+      trigger: { messageText: javierText }
+    });
+    expect(priceOff.mismatch).toBe(true); // pragma: allowlist secret
+    expect(priceOff.identity).toBeNull();
+
+    const idsDiffer = referralDedupeDecision({
+      vars: {
+        lead_first_name: "Javier",
+        price: "$422K",
+        city: "Mesa",
+        referral_id: "11111"
+      },
+      fields: FIELDS,
+      trigger: { messageText: javierText, url: "https://x.test/r?referralId=22222" }
+    });
+    expect(idsDiffer.mismatch).toBe(true); // pragma: allowlist secret
+    expect(idsDiffer.referralId).toBe("");
+
+    const idsAgree = referralDedupeDecision({
+      vars: {
+        lead_first_name: "Javier",
+        price: "$422K",
+        city: "Mesa",
+        referral_id: "22222"
+      },
+      fields: FIELDS,
+      trigger: { messageText: javierText, url: "https://x.test/r?referralId=22222" }
+    });
+    expect(idsAgree.mismatch).toBe(false);
+    expect(idsAgree.referralId).toBe("22222");
+
+    const idFromText = referralDedupeDecision({
+      vars: { lead_first_name: "Javier", price: "$422K", city: "Mesa" },
+      fields: FIELDS,
+      trigger: { messageText: `${javierText} referralId=33333`, url: "https://hmlt.co/javier" }
+    });
+    expect(idFromText.mismatch).toBe(false);
+    expect(idFromText.referralId).toBe("33333");
+
+    const idFromVars = referralDedupeDecision({
+      vars: {
+        lead_first_name: "Javier",
+        price: "$422K",
+        city: "Mesa",
+        referral_id: "44444"
+      },
+      fields: FIELDS,
+      trigger: { messageText: javierText, url: "https://hmlt.co/javier" }
+    });
+    expect(idFromVars.mismatch).toBe(false);
+    expect(idFromVars.referralId).toBe("44444");
+
+    const nameOnly = referralDedupeDecision({
+      vars: { lead_first_name: "Tim", price: "$495K", city: "Mesa" },
+      fields: FIELDS,
+      trigger: { messageText: "a note about someone else" }
+    });
+    expect(nameOnly.mismatch).toBe(true); // pragma: allowlist secret
+
+    const namePresent = referralDedupeDecision({
+      vars: { lead_first_name: "Tim", price: "$495K", city: "Mesa" },
+      fields: FIELDS,
+      trigger: { messageText: "tim called" }
+    });
+    expect(namePresent.mismatch).toBe(false);
+    expect(namePresent.identity?.key).toBe("tim|495000|mesa");
+
+    const fromVars = referralDedupeDecision({ vars: GAIL, fields: FIELDS });
+    expect(fromVars.mismatch).toBe(false);
+    expect(fromVars.identity?.key).toBe("gail|250000|mesa");
+    expect(fromVars.referralId).toBe("");
+
+    const numericUrl = referralDedupeDecision({
+      vars: { lead_first_name: "Javier", price: "$422K", city: "Mesa" },
+      fields: FIELDS,
+      trigger: { messageText: javierText, url: 4 }
+    });
+    expect(numericUrl.mismatch).toBe(false);
+    expect(numericUrl.referralId).toBe("");
+
+    const otherFields = referralDedupeDecision({
+      vars: { note: "Hello" },
+      fields: ["note"],
+      trigger: { windowText: WINDOW, url: JAVIER_URL }
+    });
+    expect(otherFields.mismatch).toBe(false);
+    expect(otherFields.identity?.key).toBe("hello");
+
+    const textOnly = referralDedupeDecision({
+      vars: {},
+      fields: FIELDS,
+      trigger: { messageText: javierText }
+    });
+    expect(textOnly.mismatch).toBe(false);
+    expect(textOnly.identity?.key).toBe("javier|422000|mesa");
+
+    const noText = referralDedupeDecision({
+      vars: GAIL,
+      fields: FIELDS,
+      trigger: { windowText: "" }
+    });
+    expect(noText.mismatch).toBe(false);
+    expect(noText.identity?.key).toBe("gail|250000|mesa");
+
+    const neither = referralDedupeDecision({
+      vars: {},
+      fields: FIELDS,
+      trigger: { messageText: "hello" }
+    });
+    expect(neither.mismatch).toBe(false);
+    expect(neither.identity).toBeNull();
+    expect(neither.referralId).toBe("");
+  });
+
+  it("reads a prior run as the alert that started it when stored vars name someone else", async () => {
+    const poisoned = {
+      id: "poisoned",
+      created_at: "2026-12-07T15:16:00.000Z",
+      context: {
+        vars: { lead_first_name: "Tim", price: "$495K", city: "Mesa" },
+        trigger: { messageText: JAVIER, url: JAVIER_URL }
+      }
+    };
+    const agreed = {
+      id: "agreed",
+      created_at: "2026-12-07T15:16:00.000Z",
+      context: {
+        vars: { lead_first_name: "Javier", price: "$422K", city: "Mesa" },
+        trigger: { messageText: JAVIER }
+      }
+    };
+    const lookup = {
+      businessId: "b",
+      flowId: "f",
+      fields: FIELDS,
+      windowMinutes: 720,
+      createdBefore: "2026-12-07T18:00:00.000Z"
+    };
+    const javier = referralIdentityFromVars({
+      lead_first_name: "Javier",
+      price: "$422K",
+      city: "Mesa"
+    });
+    const tim = referralIdentityFromVars({ lead_first_name: "Tim", price: "$495K", city: "Mesa" });
+    expect(
+      await findRecentReferralRun(db([{ data: [poisoned] }]), { ...lookup, identity: javier })
+    ).toBe(true); // pragma: allowlist secret
+    expect(
+      await findRecentReferralRun(db([{ data: [poisoned] }]), { ...lookup, identity: tim })
+    ).toBe(false);
+    expect(
+      await findRecentReferralRun(db([{ data: [agreed] }]), { ...lookup, identity: javier })
+    ).toBe(true); // pragma: allowlist secret
+    expect(
+      sameConfiguredReferral(
+        {
+          id: "two-ids",
+          context: {
+            vars: {},
+            trigger: {
+              url: "https://hmlt.co/b",
+              windowText: "referralId=11111 https://hmlt.co/a\nreferralId=22222 https://hmlt.co/b"
+            }
+          }
+        },
+        { identity: null, fields: FIELDS, referralId: "22222" }
+      )
+    ).toBe(true); // pragma: allowlist secret
   });
 });
 

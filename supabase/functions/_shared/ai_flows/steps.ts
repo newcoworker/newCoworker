@@ -20,6 +20,7 @@ import {
   type PhoneCountry
 } from "./engine.ts";
 import { normalizeMarkerValue } from "./page_markers.ts";
+import { triggeringMessageText } from "./referral_identity.ts";
 import { branchChoiceVar, chooseBranchArm } from "./branching.ts";
 import { goalReachedVar } from "./goal_events.ts";
 import { resolveNotificationMessage } from "./extract_recovery.ts";
@@ -1348,9 +1349,11 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
     }
     case "extract_text": {
       // Read the same structured fields out of the inbound message text rather
-      // than a fetched page. windowText is the combined correlation-window text
-      // the trigger evaluated, so it carries everything the lead sent.
-      const text = triggerString(scope, "windowText").trim();
+      // than a fetched page. For an SMS run, that text is the message that
+      // started the run (the one that carries trigger.url), not the oldest
+      // alert still sitting in the correlation window. A single-message
+      // window is unchanged.
+      const text = triggeringMessageText(scope.trigger).trim();
       if (!text) {
         return { ok: false, error: "extract_text: no message text to read" };
       }
