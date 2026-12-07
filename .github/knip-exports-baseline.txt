@@ -234,6 +234,9 @@ src/lib/ai-flows/doc-source.ts :: parseDocumentRef
 src/lib/ai-flows/document-steps.ts :: ShareDocumentStepRef
 src/lib/ai-flows/document-steps.ts :: collectShareDocumentSteps
 src/lib/ai-flows/email-fetch.ts :: EMAIL_FETCH_MAX_MESSAGES
+src/lib/ai-flows/email-fetch.ts :: PickBestMatchOptions
+src/lib/ai-flows/email-fetch.ts :: emailSubjectIsHomeLightContact
+src/lib/ai-flows/email-fetch.ts :: emailSubjectNamesFirstName
 src/lib/ai-flows/email-fetch.ts :: pickBestMatch
 src/lib/ai-flows/email-poll.ts :: EMAIL_POLL_FLOW_PAGE
 src/lib/ai-flows/email-poll.ts :: EMAIL_POLL_LOOKBACK_MINUTES

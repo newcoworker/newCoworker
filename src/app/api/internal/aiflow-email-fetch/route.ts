@@ -35,7 +35,12 @@ const bodySchema = z.object({
   fromContains: z.string().max(200).optional(),
   // Each term must appear in the email (all required); narrows to THIS lead.
   bodyContains: z.array(z.string().max(500)).max(5).optional(),
-  lookbackMinutes: z.number().int().min(1).max(1440)
+  lookbackMinutes: z.number().int().min(1).max(1440),
+  // Whole-word subject guard. The worker sends these for a HomeLight
+  // contact-detail read so a newer wrong-lead email is skipped and an
+  // older message for this lead can still be chosen.
+  subjectFirstName: z.string().max(200).optional(),
+  requireHomeLightSubject: z.boolean().optional()
 });
 
 export async function POST(request: Request) {
@@ -57,7 +62,9 @@ export async function POST(request: Request) {
       connectionId: body.connectionId,
       fromContains: body.fromContains,
       bodyContains: body.bodyContains,
-      lookbackMinutes: body.lookbackMinutes
+      lookbackMinutes: body.lookbackMinutes,
+      ...(body.subjectFirstName ? { subjectFirstName: body.subjectFirstName } : {}),
+      ...(body.requireHomeLightSubject ? { requireHomeLightSubject: true } : {}) // pragma: allowlist secret
     });
     return voiceToolResponse({ ok: true, data: result });
   } catch (err) {

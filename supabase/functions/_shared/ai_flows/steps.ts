@@ -21,6 +21,7 @@ import {
 } from "./engine.ts";
 import { normalizeMarkerValue } from "./page_markers.ts";
 import { branchChoiceVar, chooseBranchArm } from "./branching.ts";
+import { isHomeLightContactDetailRead } from "./homelight_contact_retry.ts";
 import { goalReachedVar } from "./goal_events.ts";
 import { resolveNotificationMessage } from "./extract_recovery.ts";
 import { applyStandardLeadHeader } from "./lead_alert_header.ts";
@@ -464,16 +465,19 @@ export type StepAction =
        * message's subject must name as a whole word anywhere in it
        * (subjectNamesFirstName). When set and the subject fails the test,
        * the step returns { found: false, skipped_subject } before any
-       * extraction, merge, or follow-up. Omit it to keep today's behavior.
+       * extraction, merge, or follow-up. A HomeLight contact-detail read
+       * defaults this to the lead's first name when the step omits it.
        */
       subjectFirstName?: string;
       /**
-       * Set only by the HomeLight contact retry (never by the planner from
-       * a flow step, so it is not an authorable step field): when true, the
-       * worker additionally requires the "Contact information for" prefix
+       * When this is set, the worker requires the "Contact information for" prefix
        * (isHomeLightContactEmailSubject) before extraction, so a
        * non-prefixed message that happens to contain the name cannot
-       * overwrite the lead's contact.
+       * overwrite the lead's contact. Not an authorable step field. The
+       * HomeLight contact retry sets it, and the planner sets it for a
+       * HomeLight contact-detail read (sender homelight.com, extracts a
+       * phone, email, or street, and does not also parse referral-alert
+       * fields such as price, timeframe, or summary).
        */
       requireHomeLightSubject?: boolean;
     }
@@ -1422,17 +1426,30 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       const bodyContains = (step.matchTemplates ?? [])
         .map((t) => renderTemplate(t, scope).trim())
         .filter((t) => t.length > 0);
-      // The whole-word subject guard, rendered the same way; a blank render
-      // means "no guard", so the worker keeps today's behavior.
-      const subjectFirstName = step.subjectFirstName
+      // The author's whole-word subject guard, when the step sets one. A
+      // blank render means the step did not pin a name.
+      const authoredSubjectFirstName = step.subjectFirstName
         ? renderTemplate(step.subjectFirstName, scope).trim()
         : "";
+      const fromContains = (step.fromContains ?? "").trim();
+      // Contact-detail reads default the guard to the lead's first name and
+      // require the contact-email subject. New Referral alert parses (they
+      // also extract price, timeframe, or summary) do not, so they still
+      // match the notification email.
+      const contactDetailRead = isHomeLightContactDetailRead(
+        fromContains,
+        step.fields.map((field) => field.name)
+      );
+      const leadFirstRaw = scope.vars?.lead_first_name;
+      const leadFirstName = typeof leadFirstRaw === "string" ? leadFirstRaw.trim() : "";
+      const subjectFirstName = authoredSubjectFirstName || (contactDetailRead ? leadFirstName : "");
+      const requireHomeLightSubject = contactDetailRead && subjectFirstName.length > 0;
       return {
         ok: true,
         action: {
           kind: "email_extract",
           connectionId: step.connectionId,
-          fromContains: (step.fromContains ?? "").trim(),
+          fromContains,
           bodyContains,
           lookbackMinutes: Math.max(1, Math.round(step.lookbackMinutes ?? 60)),
           fields: step.fields,
@@ -1441,7 +1458,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           ...(step.noMatchVars && Object.keys(step.noMatchVars).length > 0
             ? { noMatchVars: step.noMatchVars }
             : {}),
-          ...(subjectFirstName ? { subjectFirstName } : {})
+          ...(subjectFirstName ? { subjectFirstName } : {}),
+          ...(requireHomeLightSubject ? { requireHomeLightSubject: true } : {}) // pragma: allowlist secret
         }
       };
     }
