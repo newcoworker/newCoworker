@@ -18,7 +18,7 @@
  * `sendWebPush` possible at all.
  */
 
-type VapidKeys = {
+export type VapidKeys = {
   publicKey: string;
   privateKey: string;
   /** Contact URI the push service can reach us at, per RFC 8292. */

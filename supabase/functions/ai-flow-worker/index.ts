@@ -38,6 +38,19 @@ import {
   SKIP_IF_BOOKED_RECOVERY_STEPS_VAR,
   SKIP_IF_BOOKED_RECOVERY_VAR
 } from "../_shared/ai_flows/skip_if_booked.ts";
+import {
+  BOOKING_LINK_CLICK_LOOKBACK_DAYS,
+  BOOKING_LINK_NUDGE_SENT_VAR,
+  BOOKING_LINK_REROUTED_VAR,
+  bookingLinkCheckAppliesForRun,
+  bookingClickNudgeText,
+  bookingClickRerouteAlert,
+  formatClickTime,
+  formatLinkClickSummary,
+  isColdLeadOwnerAlert,
+  listRecentLinkClicks,
+  recentBookingClick
+} from "../_shared/ai_flows/booking_link_click.ts";
 import { resolveSmsSender } from "../_shared/ai_flows/sender_identity.ts";
 import {
   applyBookingPrecheckHoldVars,
@@ -198,6 +211,16 @@ import { businessDefaultPhoneCountry } from "../_shared/business_country.ts";
 import { callRowboatChatOnce } from "../_shared/sms_rowboat.ts";
 import { resolveRowboatBearerForBusiness } from "../_shared/gateway_token.ts";
 import {
+  countStaleUnflushedNotifyBatchRows,
+  fetchUnflushedNotifyBatchRows,
+  flushDueNoReplyBatches,
+  noReplyBatchGroupKey,
+  notifyBatchListSinceIso,
+  type NotifyBatchEntry,
+  type NotifyBatchSender,
+  type NotifyBatchStore
+} from "../_shared/ai_flows/notify_batch.ts";
+import {
   CALL_NOT_PLACED_SENTINEL,
   MAX_WAIT_MINUTES,
   SHARE_URL_TOKEN,
@@ -207,6 +230,7 @@ import {
   resolveOfferWindow,
   resolveRecipientZone,
   stepOverridesFlowTimeWindow,
+  type SendSmsQuietPlan,
   type StepAction
 } from "../_shared/ai_flows/steps.ts";
 import {
@@ -545,6 +569,7 @@ import type {
   ExtractField,
   FlowStep,
   FlowTimeWindow,
+  SendSmsQuietHours,
   SmsTrigger
 } from "../_shared/ai_flows/types.ts";
 import {
@@ -877,6 +902,16 @@ type Scope = {
    * texts as a first touch. Derived only; buildContext omits it.
    */
   leadFacingSmsStepIndexes?: ReadonlySet<number>;
+  // Whether the booking link click check before mark Inactive applies to
+  // this run (flow option checkBookingLinkBeforeInactive, default on).
+  // Derived once per claim from the definition; never persisted in run
+  // context (buildContext omits it).
+  bookingLinkCheckApplies?: boolean;
+  // The flow's lead-facing quiet hours, from the first lead-facing
+  // send_sms step that carries them. The one extra booking link text
+  // reuses them so it respects the same overnight window as the flow's
+  // own texts. Derived only; never persisted.
+  flowQuietHours?: SendSmsQuietHours;
   // Does this flow deal in lead phone numbers anywhere in its DEFINITION?
   // Read once per claim (flowDealsInLeadPhone), because the alternative,
   // asking the variable bag, only becomes true once the extracting step has
@@ -939,6 +974,18 @@ serve(async (req: Request): Promise<Response> => {
   // Re-queue place_ai_call runs whose call-end webhook never arrived before
   // the wait ceiling, with the no_answer sentinel (lost-webhook backstop).
   await supabase.rpc("resume_overdue_call_waits");
+
+  // Flush due no-reply owner-alert batches: one summary per burst instead
+  // of one text per contact. Failure-isolated like the sweeps below: a
+  // flush problem must never stall run processing.
+  try {
+    const batchFlush = await flushDueNoReplyNotifyBatches(supabase);
+    if (batchFlush.flushed > 0 || batchFlush.failed > 0) {
+      console.log("notify_batch flush", batchFlush);
+    }
+  } catch (err) {
+    console.error("notify_batch flush failed", err instanceof Error ? err.message : err);
+  }
 
   // Non-SMS trigger sources, all failure-isolated so a bad schedule or a
   // mailbox/calendar outage never stalls run processing below. The email and
@@ -1652,6 +1699,21 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // only steps the original run already skipped, so re-checking would
   // re-skip the very sends it exists to deliver.
   const bookingPrecheckApplies = bookingPrecheckAppliesForRun(def, scope.vars);
+  // Booking link click check before mark Inactive (options
+  // .checkBookingLinkBeforeInactive, default on): derived once per claim
+  // like the booking precheck, so runStep never re-reads the definition.
+  scope.bookingLinkCheckApplies = bookingLinkCheckAppliesForRun(def);
+  // The flow's lead-facing quiet hours for the one extra booking link
+  // text: the first lead-facing send_sms step that carries quietHours. A
+  // flow with none falls back to its flow time window in the nudge.
+  for (const [i, entry] of flat.entries()) {
+    if (!leadFacingSmsStepIndexes.has(i)) continue;
+    const entryStep = entry.step;
+    if (entryStep.type === "send_sms" && entryStep.quietHours) {
+      scope.flowQuietHours = entryStep.quietHours;
+      break;
+    }
+  }
   // Flat step indexes this run may send. Null on a normal run (every step
   // may send); on a recovery run, only the listed already_booked steps.
   const recoverySteps = parseRecoveryStepIndexes(scope.vars);
@@ -5362,7 +5424,7 @@ async function runStep(
       return shareDocumentStep(supabase, run, index, scope, action);
     case "run_agent":
       return runAgentStep(scope, run, action);
-    case "notify_owner":
+    case "notify_owner": {
       if (skipHomeLightDetailsNotify(scope, step)) {
         return {
           kind: "ok",
@@ -5370,8 +5432,26 @@ async function runStep(
           result: { skipped: "contact_details_missing" }
         };
       }
-      return notifyOwnerStep(supabase, run, index, action);
-    case "notify_lead_owner":
+      const alertAction = await applyBookingLinkClickToOwnerAlert(
+        supabase,
+        run,
+        scope,
+        action,
+        { reroute: true }
+      );
+      if (!alertAction) {
+        // Already rerouted for this run (update_contact sent the calendar
+        // alert): the owner already has the click info, so the cold text
+        // is skipped with a recorded reason instead of sent again.
+        return {
+          kind: "ok",
+          skipped: true,
+          result: { skipped: "booking_link_click_rerouted" }
+        };
+      }
+      return notifyOwnerStep(supabase, run, index, alertAction);
+    }
+    case "notify_lead_owner": {
       if (skipHomeLightDetailsNotify(scope, step)) {
         return {
           kind: "ok",
@@ -5379,7 +5459,25 @@ async function runStep(
           result: { skipped: "contact_details_missing" }
         };
       }
-      return notifyLeadOwnerStep(supabase, run, index, scope, action);
+      const alertAction = await applyBookingLinkClickToOwnerAlert(
+        supabase,
+        run,
+        scope,
+        action,
+        { reroute: false }
+      );
+      if (!alertAction) {
+        // Unreachable today (the lead-owner path never reroutes), but the
+        // shared helper returns null when a run was already rerouted, so
+        // the skip is recorded the same way rather than assumed away.
+        return {
+          kind: "ok",
+          skipped: true,
+          result: { skipped: "booking_link_click_rerouted" }
+        };
+      }
+      return notifyLeadOwnerStep(supabase, run, index, scope, alertAction);
+    }
     case "arm_voice_transfer":
       return armVoiceTransferStep(supabase, run, scope, action);
     case "voice_brief":
@@ -5470,8 +5568,17 @@ async function runStep(
         }
       }
       return upsertCustomerStep(supabase, run, scope, action);
-    case "update_contact":
+    case "update_contact": {
+      const rerouted = await maybeRerouteInactiveForBookingClick(
+        supabase,
+        run,
+        index,
+        scope,
+        action
+      );
+      if (rerouted) return rerouted;
       return updateContactStep(supabase, run, scope, action);
+    }
     case "classify":
       return classifyStep(supabase, run, scope, action);
     case "generate_image":
@@ -11216,6 +11323,7 @@ async function sendSmsStep(
       timezone: action.quiet.timezone,
       noSendAfter: action.quiet.noSendAfter,
       resumeAt: action.quiet.resumeAt,
+      daysOfWeek: action.quiet.daysOfWeek,
       candidateTimezones: action.quiet.candidateTimezones
     });
     if (!decision.allowed) {
@@ -12766,16 +12874,243 @@ async function deliverOwnerMailboxEmail(
   };
 }
 
+/**
+ * Booking link click guard (KYP Ads, NCPO brief Dec 4): a lead who tapped
+ * a tracked booking link must not be tagged Inactive as a cold lead.
+ *
+ * The guard runs in runStep, not the planner: planStep is pure and cannot
+ * read sms_links. It hooks the two steps the cold sequence already has,
+ * in order: a cold notify_owner alert is rerouted to the "opened the
+ * calendar but didn't book" alert, and the update_contact step that adds
+ * the Inactive tag is skipped, with the lead getting one more text with
+ * the same booking link. No flow edit is needed: the check is default-on
+ * for every flow (options.checkBookingLinkBeforeInactive opts out), and
+ * the reroute/nudge markers in scope.vars keep each send to once per run.
+ */
+function bookingLinkLeadPhone(scope: Scope): string {
+  const raw = scope.vars?.lead_phone;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+function bookingLinkLeadName(scope: Scope): string {
+  const raw = bookingLinkLeadNameRaw(scope);
+  return raw ? raw : "This lead";
+}
+
+/**
+ * Raw lead name, "" when absent: the lead-facing nudge greeting. The
+ * "This lead" fallback in bookingLinkLeadName is owner-facing only;
+ * passing it to the nudge would greet a nameless lead as "Hi This,".
+ */
+function bookingLinkLeadNameRaw(scope: Scope): string {
+  const raw = scope.vars?.lead_name;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+function bookingLinkClickZone(scope: Scope): string {
+  return scope.businessTimezone ?? scope.contactTimezone ?? "UTC";
+}
+
+/**
+ * The quiet-hours plan for the one extra booking link text: the flow's
+ * own lead-facing quiet hours when it has any, else the flow time window
+ * as a quiet plan (do not send after it closes, resume when it opens).
+ * Undefined when the flow configures neither, so the text goes out
+ * immediately, exactly like the flow's own sends would.
+ */
+function bookingLinkNudgeQuiet(scope: Scope): SendSmsQuietPlan | undefined {
+  const q = scope.flowQuietHours;
+  if (q) {
+    return {
+      timezone: resolveRecipientZone(scope, q.timezone, q.lockTimezone === true),
+      ...(q.lockTimezone === true ? { lockTimezone: true as const } : {}),
+      noSendAfter: q.noSendAfter,
+      resumeAt: q.resumeAt,
+      ...(scope.contactTimezoneCandidates?.length
+        ? { candidateTimezones: scope.contactTimezoneCandidates }
+        : {}),
+      emailTo: "",
+      emailSubject: "Following up on your inquiry"
+    };
+  }
+  const window = scope.timeWindow;
+  if (!window) return undefined;
+  return {
+    timezone: resolveRecipientZone(scope, window.timezone),
+    noSendAfter: window.end,
+    resumeAt: window.start,
+    // The nudge goes out through sendSmsStep, outside the flow
+    // time-window gate, so the window's days carry into the quiet plan:
+    // a closed day defers the nudge to the next open day at resumeAt.
+    // (FlowTimeWindow has no windows list on this main, so there is no
+    // list to carry.)
+    ...(window.daysOfWeek ? { daysOfWeek: window.daysOfWeek } : {}),
+    ...(scope.contactTimezoneCandidates?.length
+      ? { candidateTimezones: scope.contactTimezoneCandidates }
+      : {}),
+    emailTo: "",
+    emailSubject: "Following up on your inquiry"
+  };
+}
+
+/**
+ * Cold lead owner alerts gain the lead's tracked link clicks, and when
+ * the lead tapped a booking link in the last 3 days the alert is
+ * rerouted to the "opened the calendar but didn't book" text instead.
+ * Non-cold alerts are untouched, and an alert with no clicks reads
+ * exactly as today. When the run was already rerouted (update_contact
+ * sent the calendar alert and set the flag), the notify_owner alert is
+ * skipped instead: null, so the caller records a skipped step with the
+ * reason rather than sending the cold text again. The lead-owner path
+ * never reroutes and its recipient never got the calendar alert, so it
+ * keeps the click summary append.
+ */
+async function applyBookingLinkClickToOwnerAlert<
+  A extends
+    | Extract<StepAction, { kind: "notify_owner" }>
+    | Extract<StepAction, { kind: "notify_lead_owner" }>
+>(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  action: A,
+  opts: { reroute: boolean }
+): Promise<A | null> {
+  if (scope.bookingLinkCheckApplies === false) return action;
+  if (!isColdLeadOwnerAlert(action.message)) return action;
+  const phone = bookingLinkLeadPhone(scope);
+  if (!phone) return action;
+  // sms_links.to_e164 stores the coerced number, so the lookup must use
+  // the same coerceDialableE164 number the step does: a loose NANP
+  // lead_phone would otherwise find no clicks.
+  const e164 = coerceDialableE164(phone, { defaultCountry: scope.phoneCountry });
+  if (!e164) return action;
+  const clicks = await listRecentLinkClicks(supabase, {
+    businessId: run.business_id,
+    toE164: e164,
+    days: BOOKING_LINK_CLICK_LOOKBACK_DAYS,
+    now: new Date()
+  });
+  if (clicks.length === 0) return action;
+  const zone = bookingLinkClickZone(scope);
+  const recent = recentBookingClick(clicks, new Date());
+  // A flow that tags Inactive before the cold alert already sent the
+  // calendar alert from the update_contact path and set the flag; this
+  // path must not send it a second time. When the flag is unset it
+  // reroutes; when it is already set the owner already has the calendar
+  // alert with the click info, so the cold text (which says the lead was
+  // marked Inactive) would contradict the reroute and the alert is
+  // skipped instead, with null so the caller records the skip reason.
+  if (opts.reroute && recent && scope.vars[BOOKING_LINK_REROUTED_VAR] !== "1") {
+    scope.vars[BOOKING_LINK_REROUTED_VAR] = "1";
+    return {
+      ...action,
+      message: bookingClickRerouteAlert(bookingLinkLeadName(scope), recent, zone, clicks)
+    };
+  }
+  if (opts.reroute && recent && scope.vars[BOOKING_LINK_REROUTED_VAR] === "1") {
+    return null;
+  }
+  return { ...action, message: `${action.message}\n${formatLinkClickSummary(clicks, zone)}` };
+}
+
+/**
+ * The Inactive tag guard: when the lead tapped a tracked booking link in
+ * the last 3 days, skip the tag, alert the owner (unless the cold alert
+ * step already rerouted this run), and send the lead the booking link
+ * once more. Returns null when the tag should land as today.
+ */
+async function maybeRerouteInactiveForBookingClick(
+  supabase: Supabase,
+  run: RunRow,
+  index: number,
+  scope: Scope,
+  action: Extract<StepAction, { kind: "update_contact" }>
+): Promise<StepOutcome | null> {
+  if (scope.bookingLinkCheckApplies === false) return null;
+  if (action.skipReason) return null;
+  if (!action.addTags.some((tag) => tag.trim().toLowerCase() === "inactive")) return null;
+  // The click lookup and the nudge must use the step's own coerced number
+  // (action.e164, the contact being updated): the step's phoneVar may be
+  // something other than lead_phone, and sms_links.to_e164 stores the
+  // coerced number, so the raw lead_phone var would find no clicks and
+  // could text the wrong number.
+  const phone = action.e164;
+  if (!phone) return null;
+  const clicks = await listRecentLinkClicks(supabase, {
+    businessId: run.business_id,
+    toE164: phone,
+    days: BOOKING_LINK_CLICK_LOOKBACK_DAYS,
+    now: new Date()
+  });
+  const recent = recentBookingClick(clicks, new Date());
+  if (!recent) return null;
+  const zone = bookingLinkClickZone(scope);
+  const leadName = bookingLinkLeadName(scope);
+  // Owner alert first, unless the cold alert step already rerouted this run.
+  if (scope.vars[BOOKING_LINK_REROUTED_VAR] !== "1") {
+    const alertOutcome = await notifyOwnerStep(supabase, run, index, {
+      kind: "notify_owner",
+      message: bookingClickRerouteAlert(leadName, recent, zone, clicks)
+    });
+    if (alertOutcome.kind !== "ok") return alertOutcome;
+    scope.vars[BOOKING_LINK_REROUTED_VAR] = "1";
+  }
+  // One extra booking link text, through the normal send path so quiet
+  // hours, DNC, and link shortening all apply. A defer parks the run and
+  // the step retries at resume; a failed send is noted, not fatal: the
+  // tag skip is the decision, the nudge is best-effort.
+  if (scope.vars[BOOKING_LINK_NUDGE_SENT_VAR] !== "1") {
+    const quiet = bookingLinkNudgeQuiet(scope);
+    const nudgeOutcome = await sendSmsStep(supabase, run, index, scope, {
+      kind: "send_sms",
+      to: phone,
+      // The nudge is lead-facing, so it gets the raw name (empty when
+      // absent, which bookingClickNudgeText greets as "Hi there,"); the
+      // "This lead" fallback stays with the owner alert above.
+      body: bookingClickNudgeText(bookingLinkLeadNameRaw(scope), recent.originalUrl),
+      ...(quiet ? { quiet } : {})
+    });
+    if (nudgeOutcome.kind === "defer") return nudgeOutcome;
+    if (nudgeOutcome.kind === "ok" && !nudgeOutcome.skipped) {
+      scope.vars[BOOKING_LINK_NUDGE_SENT_VAR] = "1";
+    } else {
+      appendActionTaken(
+        scope,
+        `the booking link nudge to ${leadName} did not go out ` +
+          `(${nudgeOutcome.kind === "ok" ? "skipped" : "failed"}), the Inactive tag was still skipped`
+      );
+    }
+  }
+  appendActionTaken(
+    scope,
+    `${leadName} tapped the booking link ${formatClickTime(recent.clickedAt, zone)} so the Inactive tag was skipped`
+  );
+  return {
+    kind: "ok",
+    skipped: true,
+    result: { skipped: "booking_link_click_reroute", customer_e164: phone }
+  };
+}
+
 async function notifyOwnerStep(
   supabase: Supabase,
   run: RunRow,
   index: number,
   action: Extract<StepAction, { kind: "notify_owner" }>,
-  mediaUrls?: string[]
+  mediaUrls?: string[],
+  opts?: { skipRender?: boolean }
 ): Promise<StepOutcome> {
-  const rendered = await renderOwnerAlert(supabase, run, action.message);
-  if (rendered.kind === "wait") return rendered.wait;
-  action = { ...action, message: rendered.text };
+  // A batched no-reply result and a flush send both skip the render: the
+  // planned message already carries its lead header, and rendering would
+  // stamp this run as alerted (stampOwnerAlert) before anything went out.
+  // A flush summary must never gain the representative run's single-lead
+  // header either, so it travels verbatim.
+  if (!action.notifyBatch && !opts?.skipRender) {
+    const rendered = await renderOwnerAlert(supabase, run, action.message);
+    if (rendered.kind === "wait") return rendered.wait;
+    action = { ...action, message: rendered.text };
+  }
   await telemetryRecord(supabase, "ai_flow_notify_owner", {
     run_id: run.id,
     business_id: run.business_id,
@@ -12797,6 +13132,42 @@ async function notifyOwnerStep(
   if (destination) {
     const filtered = await filterFlowAlertPhones(supabase, run.business_id, [destination]);
     destination = filtered.recipients[0] ?? "";
+  }
+  // Batched no-reply results never reach the send ladder below: the run is
+  // complete once this result is recorded (recordStep stores the outcome in
+  // ai_flow_run_steps), and the per-minute tick flushes the burst as one
+  // summary. The cooldown claim is deliberately skipped here: the batch
+  // window IS the coalescing, and claiming at queue time would stamp a
+  // window for a text that has not gone out yet and silently drop later
+  // names when the key is shared across leads.
+  if (action.notifyBatch) {
+    const batch = action.notifyBatch;
+    const batchKey = noReplyBatchGroupKey({
+      businessId: run.business_id,
+      flowId: run.flow_id,
+      stepId: batch.stepId,
+      destination
+    });
+    await telemetryRecord(supabase, "ai_flow_notify_owner_batched", {
+      run_id: run.id,
+      business_id: run.business_id,
+      step_id: batch.stepId,
+      batch_key: batchKey
+    });
+    return {
+      kind: "ok",
+      result: {
+        notified: "batched",
+        batch: "no_reply",
+        batch_key: batchKey,
+        batch_step_id: batch.stepId,
+        batch_lead_name: batch.leadName,
+        batch_prefix: batch.prefix,
+        batch_rest: batch.rest,
+        batch_message: action.message,
+        batch_destination: destination
+      }
+    };
   }
   const cfg = await messagingConfig(supabase, run.business_id);
   // Email-fallback plumbing (owner_notify_fallback.ts): the notify CONTENT
@@ -13138,6 +13509,285 @@ async function notifyOwnerStep(
     }
     throw e;
   }
+}
+
+/**
+ * No-reply batch ledger, backed by ai_flow_run_steps (no new table, no
+ * migration): a batched notify's step result carries `notified: "batched"`
+ * plus the batch metadata, and the flush claim stamps
+ * `batch_flushed_at` / `batch_flush_id` onto that same result JSON.
+ * The claim is optimistic on `updated_at`: a concurrent tick's claim
+ * moves the row first, so this tick's guarded update affects zero rows
+ * and the group waits. If the guard never matches (a timestamptz
+ * round-trip quirk), one re-read verifies the row is still unflushed
+ * before an unguarded claim, and the Telnyx idempotency key on the
+ * representative run + step index still dedupes a double send.
+ */
+function createNoReplyBatchStore(supabase: Supabase): NotifyBatchStore {
+  const byId = new Map<string, NotifyBatchEntry>();
+  const claimedFlushId = new Map<string, string>();
+  const toEntry = (row: Record<string, unknown>): NotifyBatchEntry | null => {
+    const result = (row.result ?? {}) as Record<string, unknown>;
+    if (result.notified !== "batched") return null;
+    if (result.batch_flushed_at) return null;
+    const runs = row.ai_flow_runs as { flow_id?: string } | { flow_id?: string }[] | null;
+    const flowId = Array.isArray(runs) ? runs[0]?.flow_id : runs?.flow_id;
+    if (typeof flowId !== "string" || flowId === "") return null;
+    const createdAtMs = Date.parse(String(row.created_at ?? ""));
+    if (Number.isNaN(createdAtMs)) return null;
+    const entry: NotifyBatchEntry = {
+      id: String(row.id ?? ""),
+      runId: String(row.run_id ?? ""),
+      businessId: String(row.business_id ?? ""),
+      flowId,
+      stepIndex: typeof row.step_index === "number" ? row.step_index : 0,
+      stepId: String(result.batch_step_id ?? ""),
+      destination: String(result.batch_destination ?? ""),
+      leadName: String(result.batch_lead_name ?? ""),
+      prefix: String(result.batch_prefix ?? ""),
+      rest: String(result.batch_rest ?? ""),
+      message: String(result.batch_message ?? ""),
+      createdAtMs,
+      result,
+      updatedAtIso: String(row.updated_at ?? "")
+    };
+    if (entry.id === "" || entry.runId === "" || entry.stepId === "") return null;
+    return entry;
+  };
+  return {
+    listUnflushedEntries: async () => {
+      const since = notifyBatchListSinceIso(Date.now());
+      let rows: Record<string, unknown>[];
+      try {
+        rows = await fetchUnflushedNotifyBatchRows(supabase, since);
+      } catch (err) {
+        console.error(
+          "notify_batch: listing batched steps failed",
+          err instanceof Error ? err.message : err
+        );
+        throw err;
+      }
+      // Entries older than the listing cutoff are outside the window, so
+      // they would otherwise stay notified=batched forever without a
+      // trace. Log how many are stuck; a failed count must not block the
+      // flush, so it only warns.
+      try {
+        const stale = await countStaleUnflushedNotifyBatchRows(supabase, since);
+        if (stale > 0) {
+          console.warn(
+            `notify_batch: ${stale} batched entries older than the listing cutoff (${since}) are still unflushed`
+          );
+        }
+      } catch (err) {
+        console.warn(
+          "notify_batch: counting stale batched entries failed",
+          err instanceof Error ? err.message : err
+        );
+      }
+      const entries: NotifyBatchEntry[] = [];
+      for (const row of rows) {
+        const entry = toEntry(row);
+        if (!entry) continue;
+        byId.set(entry.id, entry);
+        entries.push(entry);
+      }
+      return entries;
+    },
+    claimEntries: async (ids, flushId) => {
+      const claimed: string[] = [];
+      for (const id of ids) {
+        const entry = byId.get(id);
+        if (!entry) continue;
+        const stamp = new Date().toISOString();
+        const nextResult = {
+          ...entry.result,
+          batch_flushed_at: stamp,
+          batch_flush_id: flushId
+        };
+        const guarded = await supabase
+          .from("ai_flow_run_steps")
+          .update({ result: nextResult, updated_at: stamp })
+          .eq("id", id)
+          .eq("updated_at", entry.updatedAtIso)
+          .select("id");
+        if (!guarded.error && (guarded.data?.length ?? 0) > 0) {
+          claimed.push(id);
+          claimedFlushId.set(id, flushId);
+          byId.set(id, { ...entry, result: nextResult, updatedAtIso: stamp });
+          continue;
+        }
+        // Guard missed: re-read, and claim only if still unflushed.
+        const reread = await supabase
+          .from("ai_flow_run_steps")
+          .select("result, updated_at")
+          .eq("id", id)
+          .maybeSingle();
+        const current = (reread.data?.result ?? {}) as Record<string, unknown>;
+        if (reread.error || current.batch_flushed_at) continue;
+        const retry = await supabase
+          .from("ai_flow_run_steps")
+          .update({ result: nextResult, updated_at: stamp })
+          .eq("id", id)
+          .select("id");
+        if (!retry.error && (retry.data?.length ?? 0) > 0) {
+          claimed.push(id);
+          claimedFlushId.set(id, flushId);
+          byId.set(id, { ...entry, result: nextResult, updatedAtIso: stamp });
+        } else if (retry.error) {
+          console.warn("notify_batch: claim retry failed", retry.error.message);
+        }
+      }
+      return claimed;
+    },
+    releaseEntries: async (ids) => {
+      for (const id of ids) {
+        const flushId = claimedFlushId.get(id);
+        if (!flushId) continue;
+        const reread = await supabase
+          .from("ai_flow_run_steps")
+          .select("result, updated_at")
+          .eq("id", id)
+          .maybeSingle();
+        if (reread.error || !reread.data) continue;
+        const current = { ...((reread.data.result ?? {}) as Record<string, unknown>) };
+        if (current.batch_flush_id !== flushId) continue;
+        delete current.batch_flushed_at;
+        delete current.batch_flush_id;
+        const stamp = new Date().toISOString();
+        const released = await supabase
+          .from("ai_flow_run_steps")
+          .update({ result: current, updated_at: stamp })
+          .eq("id", id)
+          .eq("updated_at", String(reread.data.updated_at ?? ""))
+          .select("id");
+        if (!released.error && (released.data?.length ?? 0) > 0) {
+          claimedFlushId.delete(id);
+          const entry = byId.get(id);
+          if (entry) byId.set(id, { ...entry, result: current, updatedAtIso: stamp });
+          continue;
+        }
+        // The updated_at guard missed: the row moved since the re-read.
+        // Re-read and retry guarded on batch_flush_id, which still
+        // identifies our claim; only clear the local state on success,
+        // so a still-claimed row is never dropped silently.
+        const fresh = await supabase
+          .from("ai_flow_run_steps")
+          .select("result, updated_at")
+          .eq("id", id)
+          .maybeSingle();
+        if (fresh.error || !fresh.data) {
+          console.error(
+            "notify_batch: release failed for step",
+            id,
+            fresh.error?.message ?? "release re-read returned no row"
+          );
+          continue;
+        }
+        const freshResult = { ...((fresh.data.result ?? {}) as Record<string, unknown>) };
+        if (freshResult.batch_flush_id !== flushId) continue;
+        delete freshResult.batch_flushed_at;
+        delete freshResult.batch_flush_id;
+        const retryStamp = new Date().toISOString();
+        const retried = await supabase
+          .from("ai_flow_run_steps")
+          .update({ result: freshResult, updated_at: retryStamp })
+          .eq("id", id)
+          .eq("result->>batch_flush_id", flushId)
+          .select("id");
+        if (!retried.error && (retried.data?.length ?? 0) > 0) {
+          claimedFlushId.delete(id);
+          const entry = byId.get(id);
+          if (entry) byId.set(id, { ...entry, result: freshResult, updatedAtIso: retryStamp });
+        } else {
+          console.error(
+            "notify_batch: release failed for step",
+            id,
+            retried.error?.message ?? "no rows matched the batch_flush_id guard"
+          );
+        }
+      }
+    },
+    getFlowDefinition: async (businessId, flowId) => {
+      const { data, error } = await supabase
+        .from("ai_flows")
+        .select("definition")
+        .eq("business_id", businessId)
+        .eq("id", flowId)
+        .maybeSingle();
+      if (error || !data) return null;
+      const definition = (data as { definition?: Record<string, unknown> }).definition ?? {};
+      const tw = definition.timeWindow as
+        | { timezone?: unknown; start?: unknown; end?: unknown; daysOfWeek?: unknown }
+        | null
+        | undefined;
+      if (!tw || typeof tw !== "object") return { timeWindow: null };
+      if (typeof tw.timezone !== "string" || typeof tw.start !== "string" || typeof tw.end !== "string") {
+        return { timeWindow: null };
+      }
+      return {
+        timeWindow: {
+          timezone: tw.timezone,
+          start: tw.start,
+          end: tw.end,
+          ...(Array.isArray(tw.daysOfWeek) ? { daysOfWeek: tw.daysOfWeek as number[] } : {})
+        }
+      };
+    }
+  };
+}
+
+/**
+ * Flush due no-reply batches through the normal notify_owner ladder,
+ * using one entry's own run as the representative: its id + step index
+ * form the Telnyx idempotency key, so a retried flush cannot double-send.
+ * The summary travels verbatim (skipRender): it must never gain the
+ * representative run's single-lead header. A send that notifies nobody
+ * (no number and the email fallback post failed, or no messaging profile)
+ * counts as failed, so the claim is released and the next tick retries.
+ */
+async function flushDueNoReplyNotifyBatches(
+  supabase: Supabase
+): Promise<{ flushed: number; deferred: number; failed: number }> {
+  const sender: NotifyBatchSender = {
+    sendSummary: async ({ representative, message }) => {
+      const { data: runRow, error } = await supabase
+        .from("ai_flow_runs")
+        .select("*")
+        .eq("id", representative.runId)
+        .maybeSingle();
+      if (error || !runRow) {
+        console.error(
+          "notify_batch: representative run missing",
+          representative.runId,
+          error?.message ?? ""
+        );
+        return { ok: false };
+      }
+      try {
+        const outcome = await notifyOwnerStep(
+          supabase,
+          runRow as RunRow,
+          representative.stepIndex,
+          { kind: "notify_owner", message },
+          undefined,
+          { skipRender: true }
+        );
+        if (outcome.kind === "ok" && outcome.result?.notified != null) return { ok: true };
+        return { ok: false };
+      } catch (err) {
+        console.error(
+          "notify_batch: summary send threw",
+          err instanceof Error ? err.message : err
+        );
+        return { ok: false };
+      }
+    }
+  };
+  return await flushDueNoReplyBatches(
+    createNoReplyBatchStore(supabase),
+    sender,
+    Date.now()
+  );
 }
 
 /**
@@ -14464,8 +15114,11 @@ async function warmCallStep(
   const bearer = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
   // The lead leg is a dial to the lead, so it runs the same guard as
   // place_ai_call: a flagged contact or a DNC tag refuses before anything
-  // is dialed, and the failure path below texts the owner. A guard lookup
-  // error throws so the run retries instead of dialing blind.
+  // is dialed. A guard lookup error throws so the run retries instead of
+  // dialing blind. A guard refusal is not a dial failure: the guard's own
+  // reason is carried through so the failure plan can skip consent blocks,
+  // defer the dial cap, and reserve the reply-1 text for a real dial
+  // failure.
   const guard = await callDialGuard(supabase, {
     businessId: run.business_id,
     toE164: action.leadE164,
@@ -14492,8 +15145,8 @@ async function warmCallStep(
     : {
         ok: false,
         retryable: false,
-        errorCode: "do_not_contact",
-        reason: "do_not_contact"
+        errorCode: guard.reason,
+        reason: guard.reason
       };
   if (!placed.ok || !placed.callControlId) {
     // last_event stays "claim" across a defer so the resume dials again
@@ -14525,6 +15178,29 @@ async function warmCallStep(
         reason: `warm call ${plan.errorCode} (retry ${plan.retriesSoFar + 1})`,
         event: "ai_flow_warm_call_capacity_retry",
         detail: { placedReason: plan.reason, errorCode: plan.errorCode }
+      };
+    }
+    if (plan?.kind === "skip") {
+      // A guard refusal is not a dial failure: the call never went out, so
+      // there is no failure text to send, no admin alert, and no re-dial
+      // to invite. Record the guard's reason and end the step; the offer
+      // is closed so a later "1" cannot re-trigger a dial the guard will
+      // refuse again.
+      const endRun = routing.late_claim === true;
+      delete scope.vars[countVar];
+      scope.vars[action.saveAs] = "failed";
+      scope.vars[warmCallContinueVar(action.saveAs)] = warmCallContinues("failed");
+      scope.vars[action.marker] = "1";
+      delete routing.last_event;
+      stampOfferEnded(routing, Date.now());
+      delete routing.step_index;
+      delete routing.offered;
+      if (endRun) delete routing.late_claim;
+      appendActionTaken(scope, `Warm call skipped (${plan.reason})`);
+      return {
+        kind: "ok",
+        result: { warm_call: "failed", reason: plan.reason, errorCode: plan.errorCode },
+        ...(endRun ? { endRun: true } : {})
       };
     }
     const stopReason = plan?.kind === "stop" ? plan.reason : placed.reason ?? "dial_failed";

@@ -360,7 +360,9 @@ export async function checkContactDoNotContact(
  * `email:`-keyed row always carries the address in its `email` column too,
  * so the ilike already covers those rows and the OR is belt and braces.
  * Throws when the read fails so a caller can fail closed. A bare string
- * with no @ is not a lookup (there is nothing to match).
+ * with no @ is not a lookup (there is nothing to match). An address
+ * `emailContactKey` refuses is blocked WITHOUT a lookup: it carries a
+ * PostgREST filter metacharacter and cannot be matched safely.
  */
 export async function isContactEmailDoNotContact(
   client: DoNotContactClient,
@@ -379,9 +381,18 @@ export async function checkContactEmailDoNotContact(
   const address = email.trim().toLowerCase();
   if (!address.includes("@")) return { blocked: false, matchedBy: null };
   const key = emailContactKey(address);
-  const orFilter = key
-    ? `email.ilike.${emailIlikePattern(address)},customer_e164.eq.${key}`
-    : `email.ilike.${emailIlikePattern(address)}`;
+  // A rejected key means the address carries a PostgREST filter
+  // metacharacter (comma, parens, quote, asterisk) or is otherwise not a
+  // contact-key address, so it cannot be looked up safely: `*` cannot be
+  // escaped at all (PostgREST translates it to `%` before SQL sees it),
+  // and `,` `(` `)` would split an .or() filter, letting the 8-row limit
+  // return other contacts and miss the flagged row. Fail closed instead of
+  // querying: the send is suppressed rather than risk matching the wrong
+  // rows. Real addresses never fail this gate, so refusing costs nothing.
+  // matchedBy is null: no flag or tag signal was read, the block is the
+  // fail-closed verdict itself.
+  if (!key) return { blocked: true, matchedBy: null };
+  const orFilter = `email.ilike.${emailIlikePattern(address)},customer_e164.eq.${key}`;
   const { data, error } = (await client
     .from("contacts")
     .select("do_not_contact, tags")

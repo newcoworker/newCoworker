@@ -862,6 +862,18 @@ export interface IntakeAlertContext {
    */
   voicemailCutShort: boolean;
   /**
+   * Someone holds the voicemail speak claim (edge, sweep, or model path).
+   * A claim is proof a mailbox was reached even when the delivered stamp
+   * has not landed yet: the claim is only won to speak into a mailbox.
+   */
+  voicemailClaimed: boolean;
+  /**
+   * call-end stamped greeting_beep_detected_at: Telnyx delivered
+   * greeting.ended with beep_detected. A beep is its own proof of a
+   * voicemail, even when no script was configured and nothing was spoken.
+   */
+  voicemailBeepDetected: boolean;
+  /**
    * The live transfer on this call failed while the caller was live
    * (`transfer_failed` stamp, set by onTransferFailedLive). The owner
    * summary adds the callback block for it, but only when the caller
@@ -904,13 +916,36 @@ export type VoicemailOutcome =
  * teardown, never the model path, never a cut-short read); everything
  * else is not-left. Not-detected is its own outcome so a caller that
  * forgot the detected guard renders nothing sensible by accident.
+ *
+ * Proof: a machine stamp alone is provisional. Premium AMD fires
+ * detection.ended "machine" first and only then listens for a screening
+ * prompt or tone, so a screened iPhone (or a call screener) looks exactly
+ * like a voicemail at that moment, and the stamp is withdrawn only by an
+ * iOS screening event. The voicemail line needs proof a mailbox was
+ * reached: a message spoken, being left, claimed, cut short, or a beep.
+ * Without proof the outcome is not_voicemail and the composer falls
+ * through to the live-answer lines (Pat Example, Nov 30 2026: a screener
+ * answered, the stamp stood, and the owner SMS wrongly said voicemail).
  */
 export function resolveVoicemailOutcome(voicemail?: {
   detected?: boolean;
   messageLeft?: boolean;
   messageBeingLeft?: boolean;
+  /** A voicemail speak was claimed (edge, sweep, or model path). */
+  claimed?: boolean;
+  /** The end_call plausibility gate refused to confirm the read. */
+  cutShort?: boolean;
+  /** Telnyx delivered greeting.ended with beep_detected. */
+  beepDetected?: boolean;
 }): VoicemailOutcome {
   if (voicemail?.detected !== true) return "not_voicemail";
+  const proven =
+    voicemail.messageLeft === true ||
+    voicemail.messageBeingLeft === true ||
+    voicemail.claimed === true ||
+    voicemail.cutShort === true ||
+    voicemail.beepDetected === true;
+  if (!proven) return "not_voicemail";
   if (voicemail.messageLeft === true) return "voicemail_left";
   if (voicemail.messageBeingLeft === true) return "voicemail_being_left";
   return "voicemail_not_left";
@@ -937,6 +972,10 @@ export function extractIntakeAlertContext(ctx: unknown): IntakeAlertContext {
     voicemailSpoken: spoken,
     voicemailBeingLeft: !spoken && c.voicemail_claimed === true,
     voicemailCutShort: c.voicemail_cut_short === true,
+    voicemailClaimed: c.voicemail_claimed === true,
+    voicemailBeepDetected:
+      typeof c.greeting_beep_detected_at === "string" &&
+      c.greeting_beep_detected_at.length > 0,
     transferFailed: c.transfer_failed === true
   };
 }
@@ -2528,7 +2567,17 @@ export function composeIntakeLeadSms(input: {
   /** The flow's briefing for this call, rendered verbatim under "Call briefing:". */
   flowContextNote?: string;
   /** The model's own machine verdict for the call, and whether a scripted message was left. */
-  voicemail?: { detected: boolean; messageLeft: boolean; messageBeingLeft?: boolean };
+  voicemail?: {
+    detected: boolean;
+    messageLeft: boolean;
+    messageBeingLeft?: boolean;
+    /** A voicemail speak was claimed (edge, sweep, or model path). */
+    claimed?: boolean;
+    /** The end_call plausibility gate refused to confirm the read. */
+    cutShort?: boolean;
+    /** Telnyx delivered greeting.ended with beep_detected. */
+    beepDetected?: boolean;
+  };
   /**
    * Outbound only. Appended to the voicemail outcome line when nobody live
    * answered, and to the silent live-answer outcome line (answered, nobody
@@ -2580,7 +2629,11 @@ export function composeIntakeLeadSms(input: {
   // conversation that did not happen. Measured 2026-08-28: 5 of the 8
   // HomeLight live transfers on record landed in the seller's voicemail, and
   // every one of them alerted under that header with an empty capture.
-  const reachedMachine = input.voicemail?.detected === true;
+  // The header uses the same proof rule as the Outcome line below: a
+  // provisional machine stamp with no proof of a mailbox is not a
+  // voicemail, so the header falls back to the live-transfer shape.
+  const voicemailOutcome = resolveVoicemailOutcome(input.voicemail);
+  const reachedMachine = voicemailOutcome !== "not_voicemail";
   // A mailbox greeting and a screener prompt are not the lead's words, so
   // they render under their own label in the transcript below, and the
   // digest (built from this same text) skips them: it quotes only what
@@ -2601,20 +2654,19 @@ export function composeIntakeLeadSms(input: {
   if (claim) {
     lines.push(`Claim confirmed: ${claim.confirmed}`);
   }
-  if (input.voicemail?.detected) {
+  if (voicemailOutcome !== "not_voicemail") {
     // A voicemail is a no-live-answer: the lead's follow-up text, when the
     // flow has one, has not been sent yet (this SMS goes out at hangup). The
     // clause is the author's way to say that text follows, on every voicemail
     // wording, including "no message left" and "being left". A live answer
     // that spoke gets no clause: the note is a no-answer note, so it only
-    // attaches to the silent live line below. Inbound alerts ignore the
-    // clause: it is a place_ai_call field, and a partner transfer is not
-    // that step.
-    const outcome = resolveVoicemailOutcome(input.voicemail);
+    // attaches to the silent live line and the screener line below. Inbound
+    // alerts ignore the clause: it is a place_ai_call field, and a partner
+    // transfer is not that step.
     const base =
-      outcome === "voicemail_left"
+      voicemailOutcome === "voicemail_left"
         ? "Outcome: reached voicemail, left the scripted message"
-        : outcome === "voicemail_being_left"
+        : voicemailOutcome === "voicemail_being_left"
           ? // The platform speaks the script AFTER the media stream (and so
             // this alert) is torn down; the call page shows the final result.
             "Outcome: reached voicemail, the scripted message is being left"
@@ -2625,22 +2677,30 @@ export function composeIntakeLeadSms(input: {
     input.callerTurns !== undefined &&
     input.callDurationSec !== undefined
   ) {
-    // A live answer has no voicemail verdict, so the Outcome line says
-    // whether the lead actually spoke. Zero caller turns means the line
-    // was answered and nobody said anything; the duration is the whole
+    // A live answer has no proven voicemail verdict, so the Outcome line
+    // says whether the lead actually spoke. Zero caller turns means the
+    // line was answered and nobody said anything; the duration is the whole
     // call, rounded to the nearest second, and the flow's no-answer note
     // rides the silent line the same way it rides the voicemail line. A
-    // lead that spoke gets no note. Inbound alerts keep the old shape:
-    // the transfer partner's line is not the lead, and a live-transfer
-    // summary never carried an Outcome line.
+    // caller that spoke under a provisional machine stamp is a screener,
+    // not the lead: the line says so and carries the note, because the run
+    // went no_answer. A lead that spoke gets no note. Inbound alerts keep
+    // the old shape: the transfer partner's line is not the lead, and a
+    // live-transfer summary never carried an Outcome line.
     lines.push(
-      input.callerTurns > 0
-        ? "Outcome: spoke with the lead."
-        : outcomeWithNoAnswerNote(
-            `Outcome: answered, nobody spoke (${Math.round(input.callDurationSec)} s)`,
+      input.voicemail?.detected === true && input.callerTurns > 0
+        ? outcomeWithNoAnswerNote(
+            `Outcome: a call screener answered, nobody came on the line (${Math.round(input.callDurationSec)} s)`,
             input.noAnswerSummaryNote,
             outbound
           )
+        : input.callerTurns > 0
+          ? "Outcome: spoke with the lead."
+          : outcomeWithNoAnswerNote(
+              `Outcome: answered, nobody spoke (${Math.round(input.callDurationSec)} s)`,
+              input.noAnswerSummaryNote,
+              outbound
+            )
     );
   }
   // Outbound follow-up only: the business name rides its own line after

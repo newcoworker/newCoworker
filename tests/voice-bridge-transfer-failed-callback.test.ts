@@ -72,6 +72,20 @@ describe("onTransferFailedLive fires where the live-lead flag is armed", () => {
     expect(block).toContain('result.detail !== "caller_gone"');
   });
 
+  it("a gate refusal or mid-ladder voicemail does not call it (Bugbot c7AYyIz)", () => {
+    // A gate refusal (the line is not confirmed live) or a mid-ladder
+    // voicemail result is not a live-lead transfer failure: the host marks
+    // it with skipLiveLead and the bridge must not arm the flag, or a later
+    // voicemail_reached would be refused and call-end would log a failed
+    // live transfer for a recording.
+    const block = armingBlock();
+    expect(block).toContain("!result.skipLiveLead");
+  });
+
+  it("the transfer execute result carries the skip flag", () => {
+    expect(bridge).toContain("skipLiveLead?: boolean");
+  });
+
   it("machine-detected does not call it", () => {
     const block = armingBlock();
     expect(block).toContain("callerIsLive(");
