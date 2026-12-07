@@ -1196,8 +1196,10 @@ describe("HomeLight contact subject re-check is wired before send (source pin)",
     expect(fn).toContain("subjectFirstName: action.subjectFirstName");
     expect(fn).toContain("requireHomeLightSubject: true"); // pragma: allowlist secret
     expect(fn).toContain("contactDetailRead: Boolean(action.requireHomeLightSubject)");
+    const unknownAt = fn.indexOf("data?.unknown");
     const noMatchAt = fn.indexOf("action.noMatchVars");
-    expect(noMatchAt).toBeGreaterThan(-1);
+    expect(unknownAt).toBeGreaterThan(-1);
+    expect(noMatchAt).toBeGreaterThan(unknownAt);
     expect(fn.includes("data?.skippedSubject")).toBe(false);
     const rememberAt = fn.indexOf("rememberHomeLightEmailContact(scope.vars,");
     const dropAt = fn.indexOf("dropMismatchedEmailContact(scope.vars)");

@@ -7715,7 +7715,13 @@ async function emailExtractStep(
     | {
         ok?: boolean;
         detail?: string;
-        data?: { found?: boolean; bodyText?: string; subject?: string; receivedAt?: string };
+        data?: {
+          found?: boolean;
+          bodyText?: string;
+          subject?: string;
+          receivedAt?: string;
+          unknown?: boolean;
+        };
       }
     | null;
   // ok:false on a 2xx is a permanent setup error (connection missing / wrong type
@@ -7731,6 +7737,12 @@ async function emailExtractStep(
   // equals/contains condition, which is how the HomeLight reveal ladder sat
   // inert on every first-read-too-early run (2026-08-16).
   if (!data?.found || typeof data.bodyText !== "string" || !data.bodyText.trim()) {
+    // A full page is not proof the contact email is absent. Stamping
+    // noMatchVars would leave a value such as "missing" in place, and a
+    // later fillOnlyEmpty read would not replace it.
+    if (data?.unknown) {
+      return { kind: "ok", result: { found: false, unknown: data.unknown } };
+    }
     const noMatch: Record<string, string> = {};
     for (const [k, v] of Object.entries(action.noMatchVars ?? {})) {
       if (isEmptyVarValue(scope.vars[k])) noMatch[k] = v;
