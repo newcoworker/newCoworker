@@ -2116,8 +2116,19 @@ async function revertEdit(
       if (!matching) {
         // Round 31 (lupe 4738218440): already put back by an earlier
         // undo attempt; a retry must finish, not fail on the spot.
+        // Lupe (round 31): only treat the spot as already reverted
+        // when edit.sourceTextBefore is defined and equals the row's
+        // source_text. An object-only match would report success for
+        // a source-text-only rewrite whose source moved, even though
+        // nothing was restored. Records written before the source
+        // text was stored carry no before copy and keep the
+        // object-only check.
         const already = current.find(
-          (row) => !row.object_entity_id && (row.object_value ?? "") === edit.before
+          (row) =>
+            !row.object_entity_id &&
+            (row.object_value ?? "") === edit.before &&
+            (edit.sourceTextBefore === undefined ||
+              (row.source_text ?? "") === edit.sourceTextBefore)
         );
         if (already) {
           return {
