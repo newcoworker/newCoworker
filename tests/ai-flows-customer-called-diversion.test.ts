@@ -57,7 +57,14 @@ describe("customer-called diversion: branch hook", () => {
     // The branch step's own recordStep lands first, so its row reads done
     // even when the diversion then completes the run.
     expect(hookSlice).toContain(
-      'await recordStep(supabase, run, index, step, outcome.skipped ? "skipped" : "done", outcome.result);'
+      `await recordStep(
+      supabase,
+      run,
+      index,
+      step,
+      outcome.skipped ? "skipped" : "done",
+      await mergeDebugMax(supabase, run, scope, index, outcome.result)
+    );`
     );
     // A diverted run returns from executeRun: nothing after the gate runs.
     const afterHook = worker.slice(hookCall, hookCall + 600);

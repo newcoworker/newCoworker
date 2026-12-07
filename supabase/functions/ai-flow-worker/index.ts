@@ -7574,13 +7574,18 @@ async function browseStep(
       return { kind: "fail", error: `browse: ${e.message}${which}` };
     }
     // A render_failed (timeout/interstitial) is transient and normally retries.
-    // But when the flow opted into step screenshots and the render captured the
-    // stuck page, store it and fail the step so the investigate view shows the
-    // failure instead of dropping the image into the silent retry path.
+    // But when the flow opted into step screenshots (or debug max) and the
+    // render captured the stuck page, store it and fail the step so the
+    // investigate view shows the failure instead of dropping the image into
+    // the silent retry path.
     if (e instanceof RenderFailedError && debugMaxActive(scope) && e.debugActions) {
       rememberDebugFrames(scope, e.debugActions);
     }
-    if (e instanceof RenderFailedError && scope.captureScreenshots && e.screenshotBase64) {
+    if (
+      e instanceof RenderFailedError &&
+      (scope.captureScreenshots || debugMaxActive(scope)) &&
+      e.screenshotBase64
+    ) {
       const shotPath = await storeScreenshotBestEffort(supabase, run, index, e.screenshotBase64);
       const srcPath = await storeSourceBestEffort(supabase, run, index, e.pageSource);
       const diag: Record<string, unknown> = {};
@@ -9113,9 +9118,9 @@ async function browseActionStepAttempt(
       }
       // render_failed / unknown → transient; carry the detail so the run log
       // shows WHY (e.g. a Playwright navigation timeout). When the flow opted into
-      // step screenshots and the render captured the stuck page, store it and fail
-      // the step so the investigate view shows the failure instead of dropping the
-      // image into the silent retry path.
+      // step screenshots (or debug max) and the render captured the stuck page,
+      // store it and fail the step so the investigate view shows the failure
+      // instead of dropping the image into the silent retry path.
       const why = [
         [errCode, detail].filter(Boolean).join(": "),
         readRenderDiagnostics(parsedBody)
@@ -9123,7 +9128,7 @@ async function browseActionStepAttempt(
         .filter(Boolean)
         .join(" | ");
       const failBase64 = readScreenshotBase64(parsedBody);
-      if (scope.captureScreenshots && failBase64) {
+      if ((scope.captureScreenshots || debugMaxActive(scope)) && failBase64) {
         const failShot = await storeScreenshotBestEffort(supabase, run, index, failBase64);
         const failSrc = await storeSourceBestEffort(supabase, run, index, readPageSource(parsedBody));
         const diag: Record<string, unknown> = {};
