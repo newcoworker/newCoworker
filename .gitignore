@@ -53,6 +53,7 @@ pnpm-debug.log*
 !.cursor/hooks/**
 !.cursor/hooks.json
 !.cursor/settings.json
+!.cursor/memory
 !.cursor/memory/
 !.cursor/memory/**
 .vscode/*

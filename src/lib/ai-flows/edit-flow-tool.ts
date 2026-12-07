@@ -31,7 +31,7 @@ import { z } from "zod";
 import { highestActiveRunStep, listAiFlows, updateAiFlow } from "@/lib/ai-flows/db";
 import { editAiFlowDefinition } from "@/lib/ai-flows/compile-service";
 import { resolveAiFlowByRef } from "@/lib/ai-flows/manual-run-tool";
-import { classifyEditRisk, diffFlowDefinitions } from "@/lib/ai-flows/edit-diff";
+import { classifyEditRisk, diffFlowDefinitions, isNotifyOwnerRemovalOnly } from "@/lib/ai-flows/edit-diff";
 import {
   consumePendingEdit,
   peekPendingEdit,
@@ -213,13 +213,22 @@ export async function editAiFlowTool(
   }
 
   if (surfaceKind === "text" && risk !== "wording") {
-    // The line: by text you can change what an automation SAYS; changing
-    // what it DOES needs the owner looking at it.
-    return {
-      ok: false,
-      message:
-        `This change would alter what the automation DOES (${describeRisk(risk, liveStep, diff.topLevelChange)}), not just its wording, and that is not something to approve from a text message. NOTHING was changed and nothing was saved anywhere, so there is no pending change waiting. Tell the owner plainly that this one needs to be made where they can see the whole automation: ${dashboardPointer(flow.id)}, or by asking you again from the dashboard chat.`
-    };
+    // Narrow exception: removing ONLY notify_owner steps (and any
+    // when-condition that existed only to fire them) may be approved by
+    // text, because the owner is deleting their own alerts, not changing
+    // what the automation does to a lead. The risk label stays
+    // "structural" so the model describes a real behavior change, and an
+    // in_flight edit never reaches this branch: classifyEditRisk returns
+    // in_flight, not structural, when a parked run would be rerouted.
+    if (!(risk === "structural" && isNotifyOwnerRemovalOnly(flow.definition, compiled.definition, diff))) {
+      // The line: by text you can change what an automation SAYS; changing
+      // what it DOES needs the owner looking at it.
+      return {
+        ok: false,
+        message:
+          `This change would alter what the automation DOES (${describeRisk(risk, liveStep, diff.topLevelChange)}), not just its wording, and that is not something to approve from a text message. NOTHING was changed and nothing was saved anywhere, so there is no pending change waiting. Tell the owner plainly that this one needs to be made where they can see the whole automation: ${dashboardPointer(flow.id)}, or by asking you again from the dashboard chat.`
+      };
+    }
   }
 
   let staged;

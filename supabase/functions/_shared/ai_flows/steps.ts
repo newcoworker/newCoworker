@@ -24,13 +24,14 @@ import { branchChoiceVar, chooseBranchArm } from "./branching.ts";
 import { goalReachedVar } from "./goal_events.ts";
 import { resolveNotificationMessage } from "./extract_recovery.ts";
 import { applyStandardLeadHeader } from "./lead_alert_header.ts";
+import { classifyNotifyOwnerForBatch } from "./notify_batch.ts";
 import { withUntextableSmsNote } from "./untextable_sms.ts";
 import { emailContactKey } from "../contact_key.ts";
 import { isPlausibleEmail } from "../email_shape.ts";
 import { normalizeIanaTimezone, resolveTimezone } from "../timezone.ts";
 import { clipNoAnswerSummaryNote } from "../voice_outbound.ts";
 import { applyLeadFacingSourceNames, overridesFromVars } from "../leads/public_lead_source.ts";
-import { scrubUnsourcedIndustry } from "./industry_source.ts";
+import { dropPlaceholderIndustryClause, scrubUnsourcedIndustry } from "./industry_source.ts";
 import {
   WARM_CALL_DEFAULT_RESPONSE_MINUTES,
   WARM_CALL_DEFAULT_SAVE_AS,
@@ -211,6 +212,12 @@ export type SendSmsQuietPlan = {
   lockTimezone?: true;
   noSendAfter: string;
   resumeAt: string;
+  /**
+   * Days sending is allowed (0=Sun..6=Sat), from the flow time window when
+   * the plan is built from it. Absent means every day. The worker's quiet
+   * check defers a closed day to the next open day at resumeAt.
+   */
+  daysOfWeek?: number[];
   /**
    * Ambiguous candidate zones for the contact, when the worker inferred
    * more than one. The worker decides quiet hours across all of them and
@@ -718,6 +725,12 @@ export type StepAction =
       kind: "notify_owner";
       message: string;
       cooldown?: { stepId: string; key: string; minutes: number };
+      /**
+       * Set only for a batchable no-reply result (see notify_batch.ts):
+       * the worker queues it into the burst summary instead of sending
+       * one text per contact. Absent for every other owner alert.
+       */
+      notifyBatch?: { stepId: string; leadName: string; prefix: string; rest: string };
     }
   // Text whoever the lead belongs to: the contact's owning employee when one
   // is on record, else the business owner. phone/name are the RESOLVED var
@@ -2080,10 +2093,14 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       // omitUnknownLeadType: a batch run with no lead context at all (a
       // weekly portal sweep) must not gain a "Lead type: Unknown" line it
       // never asked for; a real lead run still has a lead var and keeps it.
-      const message = applyStandardLeadHeader(
-        withUntextableSmsNote(resolved.message, scope.vars),
-        scope.vars ?? {},
-        { omitUnknownLeadType: true }
+      // A placeholder industry ("Industry: your business") drops the whole
+      // clause from the owner alert; lead-facing texts keep the var.
+      const message = dropPlaceholderIndustryClause(
+        applyStandardLeadHeader(
+          withUntextableSmsNote(resolved.message, scope.vars),
+          scope.vars ?? {},
+          { omitUnknownLeadType: true }
+        )
       );
       // An unrenderable cooldown key (no thread id on this provider, a var the
       // run never set) drops the cooldown rather than falling back to a shared
@@ -2092,11 +2109,29 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       const cooldownKey = step.cooldown
         ? renderTemplate(step.cooldown.key, scope, { collapseEmpty: true }).trim()
         : "";
+      // A no-reply result joins the burst summary instead of texting the
+      // owner once per contact. Per-person alerts (interested, a question)
+      // never classify, so they keep today's immediate send.
+      const batch = classifyNotifyOwnerForBatch({
+        step: { id: step.id, when: step.when },
+        message,
+        vars: scope.vars ?? {}
+      });
       return {
         ok: true,
         action: {
           kind: "notify_owner",
           message,
+          ...(batch.batchable
+            ? {
+                notifyBatch: {
+                  stepId: batch.stepId,
+                  leadName: batch.leadName,
+                  prefix: batch.prefix,
+                  rest: batch.rest
+                }
+              }
+            : {}),
           ...(step.cooldown && cooldownKey
             ? {
                 cooldown: {
@@ -2116,11 +2151,14 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       }
       // Same honesty rule as notify_owner: whoever owns this lead hears that
       // the texts did not go out. Same header rule too: no lead context, no
-      // "Lead type: Unknown" line on a batch alert.
-      const message = applyStandardLeadHeader(
-        withUntextableSmsNote(resolved.message, scope.vars),
-        scope.vars ?? {},
-        { omitUnknownLeadType: true }
+      // "Lead type: Unknown" line on a batch alert. Same placeholder
+      // industry drop: the owner never sees "Industry: your business".
+      const message = dropPlaceholderIndustryClause(
+        applyStandardLeadHeader(
+          withUntextableSmsNote(resolved.message, scope.vars),
+          scope.vars ?? {},
+          { omitUnknownLeadType: true }
+        )
       );
       const readVar = (name?: string): string => {
         const v = name ? scope.vars?.[name] : undefined;
