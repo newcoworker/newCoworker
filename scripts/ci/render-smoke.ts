@@ -41,7 +41,7 @@ import {
   RENDER_SMOKE_ROUTES,
   buildSsrSessionCookies,
   findRenderErrorMarkers,
-  findServerLogErrors,
+  findServerLogErrorsSince,
   isLocalAppUrl,
   isLocalSupabaseUrl,
   isLoginRedirect,
@@ -278,8 +278,10 @@ function logBaseline(): number {
 function logErrorsSince(baseline: number): string[] {
   if (!SERVER_LOG_PATH) return [];
   try {
-    const content = readFileSync(SERVER_LOG_PATH, "utf8");
-    return findServerLogErrors(content.slice(baseline));
+    // Read as a Buffer and slice by bytes: the baseline is a byte offset,
+    // and slicing the decoded string by it drops Error lines whenever
+    // non-ASCII text before the baseline shifts the cursor.
+    return findServerLogErrorsSince(readFileSync(SERVER_LOG_PATH), baseline);
   } catch {
     return [];
   }

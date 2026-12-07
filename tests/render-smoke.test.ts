@@ -23,6 +23,7 @@ import {
   chunkCookieValue,
   findRenderErrorMarkers,
   findServerLogErrors,
+  findServerLogErrorsSince,
   isLocalAppUrl,
   isLocalSupabaseUrl,
   isLoginRedirect,
@@ -244,6 +245,39 @@ describe("chunkCookieValue", () => {
     const reassembled = chunks.map((c) => encodeURIComponent(c.value)).join("");
     expect(reassembled).toBe(encodeURIComponent(value));
   });
+
+  it("trims a chunk head that ends mid-escape instead of cutting the escape", () => {
+    // The 3180-char boundary lands inside the %C3 of an "é": the "%" sits
+    // at index 3178, inside the last 3 chars of the head, so the head is
+    // trimmed to the ASCII run before it.
+    const value = `${"a".repeat(3178)}${"é".repeat(100)}`;
+    const chunks = chunkCookieValue("sb-127-auth-token", value);
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0].value).toBe("a".repeat(3178));
+    expect(chunks[1].value).toBe("é".repeat(100));
+    const reassembled = chunks.map((c) => encodeURIComponent(c.value)).join("");
+    expect(reassembled).toBe(encodeURIComponent(value));
+  });
+
+  it("trims a split multi-byte head that fails to decode", () => {
+    // The 3180-char boundary lands after the %C3 of an "é" (the "%" sits at
+    // index 3177, NOT inside the last 3 chars, so the escape trim above does
+    // not fire) and the head ends mid-character, so decodeURIComponent
+    // throws and the recovery path trims the dangling %XX instead.
+    const value = `${"a".repeat(3177)}é${"b".repeat(100)}`;
+    const chunks = chunkCookieValue("sb-127-auth-token", value);
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0].value).toBe("a".repeat(3177));
+    expect(chunks[1].value).toBe(`é${"b".repeat(100)}`);
+    const reassembled = chunks.map((c) => encodeURIComponent(c.value)).join("");
+    expect(reassembled).toBe(encodeURIComponent(value));
+  });
+
+  it("throws when a chunk head is too short to trim a dangling escape", () => {
+    // A 3-char chunk head "%C3" fails to decode and has no room to trim
+    // (length 3 is not > 3), so the URIError propagates.
+    expect(() => chunkCookieValue("sb-127-auth-token", "éé", 3)).toThrow(URIError);
+  });
 });
 
 describe("isLoginRedirect", () => {
@@ -275,6 +309,38 @@ describe("isLoginRedirect", () => {
   it("does not flag a null or unparseable Location", () => {
     expect(isLoginRedirect(null, appUrl)).toBe(false);
     expect(isLoginRedirect("http://[", appUrl)).toBe(false);
+  });
+});
+
+describe("findServerLogErrorsSince", () => {
+  it("finds Error lines written after the baseline when earlier lines are multibyte", () => {
+    // logBaseline records a BYTE offset; slicing the decoded string by it
+    // drops the "Error:" prefix whenever non-ASCII text before the baseline
+    // makes byte and char counts differ (here 72 bytes vs 67 chars).
+    const before = "- ready started server on 0.0.0.0:3000\nGET /dashboard 200 — café ☕\n";
+    const after = "Error: Cannot read properties of undefined (reading 'map')\n";
+    const log = Buffer.from(`${before}${after}`, "utf8");
+    const baseline = Buffer.byteLength(before, "utf8");
+    expect(findServerLogErrorsSince(log, baseline)).toEqual([
+      "Error: Cannot read properties of undefined (reading 'map')"
+    ]);
+  });
+
+  it("is clean when nothing after the baseline is an error", () => {
+    const before = "GET /dashboard 200 — café ☕\n";
+    const after = "GET /dashboard/webchat 200 in 98ms\n";
+    const log = Buffer.from(`${before}${after}`, "utf8");
+    expect(findServerLogErrorsSince(log, Buffer.byteLength(before, "utf8"))).toEqual([]);
+  });
+
+  it("finds all errors from a zero baseline", () => {
+    const log = Buffer.from("Error: first\n- ok\nError: second\n", "utf8");
+    expect(findServerLogErrorsSince(log, 0)).toEqual(["Error: first", "Error: second"]);
+  });
+
+  it("is clean for a baseline at the end of the log", () => {
+    const log = Buffer.from("Error: before the check\n", "utf8");
+    expect(findServerLogErrorsSince(log, log.length)).toEqual([]);
   });
 });
 

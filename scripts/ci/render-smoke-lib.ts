@@ -213,6 +213,19 @@ export function findServerLogErrors(log: string): string[] {
 }
 
 /**
+ * Server-log Error lines written at or after a byte `baseline` (the byte
+ * offset logBaseline records). The baseline is a BYTE count, so the log must
+ * be sliced as a Buffer first and decoded after: slicing the decoded string
+ * by a byte offset drops the "Error:" prefix of later lines whenever
+ * non-ASCII text before the baseline makes byte and char counts differ.
+ * The baseline always falls on a character boundary (it was the end of the
+ * file at an earlier read), so decoding the sliced Buffer is exact.
+ */
+export function findServerLogErrorsSince(log: Buffer, baseline: number): string[] {
+  return findServerLogErrors(log.subarray(baseline).toString("utf8"));
+}
+
+/**
  * True when a redirect Location is a bounce back to /login, meaning the
  * session was not accepted. The proxy builds the unauthenticated redirect
  * with NextResponse.redirect on a cloned nextUrl (src/proxy.ts), so the
