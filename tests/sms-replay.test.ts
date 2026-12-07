@@ -202,6 +202,7 @@ describe("replayInboundSms", () => {
         trigger: {
           url: "https://x.example/a",
           windowText: "I need a quote https://x.example/a",
+          messageText: "I need a quote https://x.example/a",
           from: "+14165550001",
           to: "+18885550100",
           participants: ["+14165550001", "+18885550100", "+14165550002"],
@@ -291,8 +292,11 @@ describe("replayInboundSms", () => {
     // the combined window.
     expect(summary.enqueued).toBe(1);
     expect(summary.skipped).toBe(1);
-    const enq = enqueueAiFlowRun.mock.calls[0][0] as { trigger: { windowText: string } };
+    const enq = enqueueAiFlowRun.mock.calls[0][0] as {
+      trigger: { windowText: string; messageText: string };
+    };
     expect(enq.trigger.windowText).toBe("I want a quote\nthe link is https://x.example/b");
+    expect(enq.trigger.messageText).toBe("I want a quote\nthe link is https://x.example/b");
   });
 
   it("skips a text with no usable sender and tolerates a malformed envelope", async () => {

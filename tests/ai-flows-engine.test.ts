@@ -323,6 +323,7 @@ describe("evaluateSmsTrigger", () => {
     expect(r.matched).toBe(true);
     expect(r.url).toBeNull();
     expect(r.windowText).toBe("hi");
+    expect(r.messageText).toBe("hi");
   });
 
   it("AND-s contains + has_url across the correlation window and extracts the url", () => {
@@ -355,6 +356,11 @@ describe("evaluateSmsTrigger", () => {
     );
     expect(r.matched).toBe(true);
     expect(r.url).toBe("https://hmlt.co/new");
+    expect(r.windowText).toContain("https://hmlt.co/old");
+    expect(r.messageText).toBe(
+      "New HomeLight Warm Transfer Opportunity: later lead\nhttps://hmlt.co/new"
+    );
+    expect(r.messageText).not.toContain("hmlt.co/old");
   });
 
   it("fails when a condition is unmet", () => {
@@ -434,7 +440,9 @@ describe("evaluateSmsTrigger", () => {
       conditions: [{ type: "from_matches", value: "anything" }]
     };
     const empty: TriggerContext = { nowMs: base, messages: [] };
-    expect(evaluateSmsTrigger(trig, empty).matched).toBe(false);
+    const emptyResult = evaluateSmsTrigger(trig, empty);
+    expect(emptyResult.matched).toBe(false);
+    expect(emptyResult.messageText).toBe("");
   });
 
   it("matches a from_matches contact ref against pre-resolved identity values", () => {

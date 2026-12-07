@@ -1097,6 +1097,18 @@ describe("planStep: extract_text", () => {
       }
     });
   });
+  it("reads the triggering SMS, not an older alert still in the window", () => {
+    const tim =
+      "New HomeLight Referral: Tim K. - $495K seller in Mesa, AZ https://hmlt.co/tim";
+    const javier =
+      "New HomeLight Referral: Javier M. - $422K seller in Mesa, AZ https://hmlt.co/javier";
+    const planned = planStep(step, {
+      trigger: { windowText: `${tim}\n${javier}`, url: "https://hmlt.co/javier" }
+    });
+    expect(planned.ok).toBe(true); // pragma: allowlist secret
+    if (planned.ok) expect(planned.action).toMatchObject({ kind: "extract_text", text: javier });
+  });
+
   it("fails when there is no message text to read", () => {
     expect(planStep(step, { trigger: {} })).toEqual({
       ok: false,

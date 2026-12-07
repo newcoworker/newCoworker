@@ -2130,8 +2130,14 @@ export type TriggerContext = {
 
 export type TriggerResult = {
   matched: boolean;
-  /** Combined text of the in-window messages (newest last), for step use. */
+  /** Combined text of the in-window messages (newest last). Conditions use this. */
   windowText: string;
-  /** First URL seen in the window, if any. */
+  /** Newest URL in the window, if any. */
   url: string | null;
+  /**
+   * The message that started this run: the one that carries `url`, plus the
+   * text half of a text-then-link pair. Older alerts in the window are not
+   * included. Empty when the window is empty.
+   */
+  messageText: string;
 };

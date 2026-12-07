@@ -235,6 +235,8 @@ type MatchedAiFlow = {
   def: AiFlowDefinition;
   url: string | null;
   windowText: string;
+  /** The alert that started this run, not older alerts still in the window. */
+  messageText: string;
 };
 
 type AiFlowEval = { suppress: boolean; matched: MatchedAiFlow[] };
@@ -343,7 +345,13 @@ async function evaluateAiFlows(
       }
       const res = evaluateSmsTrigger(trigger, { messages: correlated, nowMs: current.nowMs }, refValues);
       if (res.matched) {
-        matched.push({ id: f.id, def, url: res.url, windowText: res.windowText });
+        matched.push({
+          id: f.id,
+          def,
+          url: res.url,
+          windowText: res.windowText,
+          messageText: res.messageText
+        });
         break;
       }
     }
@@ -469,6 +477,7 @@ async function evaluateAndEnqueueAiFlows(
           trigger: {
             url: m.url,
             windowText: m.windowText,
+            messageText: m.messageText,
             from: ctx.from ?? "",
             to: ctx.to,
             // The full thread roster (sender + every `to`). More than two
