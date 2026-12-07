@@ -428,6 +428,51 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.workflows).toBe("");
   });
 
+  it("does not dispatch when a queued pull_request_target run for this head is waiting", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "workflow-runs-api.json", {
+      workflow_runs: [
+        { id: 12, status: "queued", conclusion: null, head_sha: SHA, display_title: "Add the thing" }
+      ]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "47",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toMatch(/already running/);
+    expect(res.workflows).toBe("");
+  });
+
+  it("does not dispatch when a dispatched run for this PR is queued past the newest page", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "workflow-runs-api.json", {
+      workflow_runs: [
+        {
+          id: 13,
+          status: "queued",
+          conclusion: null,
+          head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          display_title: "lupe review for PR #47"
+        }
+      ]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "47",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toMatch(/already running/);
+    expect(res.workflows).toBe("");
+    // Unfinished runs are queried by status, not the newest 30, so an old
+    // queued run is still seen.
+    expect(res.log).toMatch(/status=queued/);
+    expect(res.log).toMatch(/per_page=100/);
+    expect(res.log).not.toMatch(/per_page=30/);
+  });
+
   it("dispatches when the only in-flight run is for another PR", () => {
     const sb = makeSandbox();
     writeJson(sb.dir, "workflow-runs-api.json", {

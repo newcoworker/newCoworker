@@ -82,20 +82,31 @@ if [ -n "$raw" ]; then
   fi
 fi
 
-# A queued dispatched run may not have published its check yet. Only an
-# in-flight run blocks here. A completed run is not coverage, even when its
-# model step succeeded: that step list is missed when the run is
-# recorded against the merge commit.
+# A queued run may not have published its check yet. Only an in-flight run
+# blocks here. A completed run is not coverage, even when its model step
+# succeeded: that step list is missed when the run is recorded against the
+# merge commit.
 #
-# The run cannot be matched by head_sha: dispatch runs on the default
-# branch, so the run is stored under the default-branch SHA, not the PR
-# head. lupe.yml names a dispatched run "lupe review for PR #N", so match
-# the display title instead. The number is anchored at the end, so a run
-# for PR #471 does not block a wake for PR #47.
-runs=$(gh api "repos/$REPO/actions/workflows/lupe.yml/runs?per_page=30" \
-  --jq '.workflow_runs[] | {id, status, display_title}')
+# A run is in flight for this PR in two shapes. A pull_request_target run
+# sits on the PR head SHA under the PR title, so match it by head_sha. A
+# dispatched run sits on the default-branch SHA under the run name
+# "lupe review for PR #N", so match it by display title. The number is
+# anchored at the end, so a run for PR #471 does not block a wake for
+# PR #47.
+#
+# The newest-30 page misses both shapes: a queued pull_request_target run
+# and a dispatched run that fell off the page. Query unfinished runs only,
+# by status, so the page is the whole set.
+runs=""
+for run_status in queued in_progress waiting requested pending; do
+  page=$(gh api "repos/$REPO/actions/workflows/lupe.yml/runs?status=${run_status}&per_page=100" \
+    --jq '.workflow_runs[] | {id, status, head_sha, display_title}')
+  if [ -n "$page" ]; then
+    runs=$(printf '%s\n%s' "$runs" "$page")
+  fi
+done
 if [ -n "$runs" ]; then
-  run_flight=$(printf '%s\n' "$runs" | jq -s --arg pr "$PR_NUMBER" '[.[] | select(.status != "completed" and ((.display_title // "") | test("PR #" + $pr + "$")))] | length')
+  run_flight=$(printf '%s\n' "$runs" | jq -s --arg pr "$PR_NUMBER" --arg sha "$HEAD_SHA" '[.[] | select(.status != "completed" and (.head_sha == $sha or ((.display_title // "") | test("PR #" + $pr + "$"))))] | length')
   if [ "$run_flight" -gt 0 ]; then
     log "Loupe is already running for PR #$PR_NUMBER; not dispatching."
     exit 0
