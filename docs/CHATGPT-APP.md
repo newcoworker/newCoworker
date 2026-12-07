@@ -20,7 +20,7 @@ marketplace submission is run here.
 | Client registry (routes, metadata paths) | `src/lib/mcp/routes.ts` |
 | Claude endpoint | `src/app/api/mcp/route.ts` |
 | ChatGPT endpoint | `src/app/api/mcp/chatgpt/route.ts` (live since 2026-08-11) |
-| Tool registry (31 tools) | `src/lib/mcp/registry.ts`, `src/lib/mcp/tools/*` |
+| Tool registry | `src/lib/mcp/registry.ts` (`allMcpTools`), `src/lib/mcp/tools/*` |
 | Tool metadata contract (titles, annotations, output schemas) | `src/lib/mcp/tooling.ts` |
 | OAuth discovery metadata | `src/lib/mcp/oauth.ts` + `src/app/.well-known/oauth-protected-resource/**` |
 | Domain-ownership proof | `src/app/.well-known/openai-apps-challenge/route.ts`, `src/lib/marketing/openai-apps.ts` |
@@ -74,6 +74,23 @@ touches:
   independent trigger causes. Stays local.
 
 `tests/mcp-tool-metadata-guard.test.ts` pins the cases no static check can see.
+
+## Meetings
+
+`list_meetings`, `get_meeting`, `create_meeting`, `update_meeting`, and
+`delete_meeting` manage Meetings: the bookable meeting types on the Bookings
+page (a 30 minute Discovery call, each with its own public link). They are
+not appointments someone has already booked. Those stay on
+`calendar_find_slots` and `calendar_book_appointment`.
+
+Writes use the same `manage_settings` role as the Bookings page. Payment and
+Square catalog fields come back on reads and are not writable here; the
+Bookings page still edits them. A business can have at most 10 Meetings.
+Deleting a Meeting leaves appointments that were already booked on the calendar.
+
+Both `/api/mcp` and `/api/mcp/chatgpt` advertise these tools from the same
+registry. A published ChatGPT app version does not show a new tool until that
+version is scanned, submitted, approved, and published.
 
 ---
 
