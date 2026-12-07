@@ -255,14 +255,28 @@ function urlsInText(text: string): string[] {
 }
 
 /**
+ * Text then link for one lead arrives together. A name from several
+ * minutes earlier is a different lead, even when that SMS has no link.
+ */
+const TEXT_THEN_LINK_GAP_MS = 2 * 60 * 1000;
+
+function inSameBurst(
+  anchor: { atMs?: number },
+  prior: { atMs?: number }
+): boolean {
+  if (typeof anchor.atMs !== "number" || typeof prior.atMs !== "number") return true;
+  return Math.abs(anchor.atMs - prior.atMs) <= TEXT_THEN_LINK_GAP_MS;
+}
+
+/**
  * Text of the alert that started this run, chosen from the correlation
  * messages (oldest first). `url` is the newest link in the window
  * (trigger.url). The message that carries that link is this lead. A
- * link-only follow-up may keep a short preamble that is not itself an
- * alert. It does not adopt an earlier alert that has no link of its own.
+ * link-only follow-up also keeps the text half when it arrived in the
+ * same short burst and has no different link. An older alert stays out.
  */
 export function triggeringAlertFromMessages(
-  messages: ReadonlyArray<{ text: string }>,
+  messages: ReadonlyArray<{ text: string; atMs?: number }>,
   url: string | null
 ): string {
   if (messages.length === 0) return "";
@@ -277,11 +291,11 @@ export function triggeringAlertFromMessages(
   let start = end;
   if (!parseHomeLightAlertIdentity(messages[end].text)) {
     for (let i = end - 1; i >= 0; i--) {
+      if (!inSameBurst(messages[end], messages[i])) break;
       const urls = urlsInText(messages[i].text);
       if (urls.some((u) => u !== url)) break;
-      // A previous lead often arrives as text with no link. Do not inherit it.
-      if (parseHomeLightAlertIdentity(messages[i].text)) break;
       start = i;
+      if (parseHomeLightAlertIdentity(messages[i].text)) break;
     }
   }
   return messages
@@ -357,8 +371,14 @@ export function referralDedupeDecision(args: {
   const triggerReferralId = referralIdFromText(url) || referralIdFromText(triggeringText);
   const extractedReferralId = referralIdFromVars(args.vars);
   const name = extracted?.firstName ?? "";
+  // A bare link has no name. A name filled later from the portal is not a
+  // disagreement. A HomeLight alert that does not contain the extracted
+  // name is.
   const nameMissing =
-    homeLight && name !== "" && triggeringText !== "" && !nameInText(name, triggeringText);
+    homeLight &&
+    name !== "" &&
+    /HomeLight/i.test(triggeringText) &&
+    !nameInText(name, triggeringText);
   const idMismatch =
     extractedReferralId !== "" &&
     triggerReferralId !== "" &&

@@ -211,11 +211,27 @@ describe("triggering SMS identity", () => {
         ],
         JAVIER_URL
       )
-    ).toBe(`see https://hmlt.co/javier again\nhttps://hmlt.co/javier`);
+    ).toBe(`${textHalf}\nsee https://hmlt.co/javier again\nhttps://hmlt.co/javier`);
     const timOnly = "New HomeLight Referral: Tim K. - $495K seller in Mesa, AZ";
+    const burst = 1_700_000_000_000;
     expect(
-      triggeringAlertFromMessages([{ text: timOnly }, { text: "https://hmlt.co/javier" }], JAVIER_URL)
+      triggeringAlertFromMessages(
+        [
+          { text: timOnly, atMs: burst },
+          { text: "https://hmlt.co/javier", atMs: burst + 6 * 60_000 }
+        ],
+        JAVIER_URL
+      )
     ).toBe("https://hmlt.co/javier");
+    expect(
+      triggeringAlertFromMessages(
+        [
+          { text: textHalf, atMs: burst },
+          { text: "https://hmlt.co/javier", atMs: burst + 2_000 }
+        ],
+        JAVIER_URL
+      )
+    ).toBe(`${textHalf}\nhttps://hmlt.co/javier`);
     expect(
       triggeringAlertFromMessages(
         [{ text: JAVIER }, { text: "thanks" }],
@@ -379,7 +395,7 @@ describe("triggering SMS identity", () => {
     const nameOnly = referralDedupeDecision({
       vars: { lead_first_name: "Tim", price: "$495K", city: "Mesa" },
       fields: FIELDS,
-      trigger: { messageText: "a note about someone else" }
+      trigger: { messageText: "New HomeLight note with no price" }
     });
     expect(nameOnly.mismatch).toBe(true); // pragma: allowlist secret
 
@@ -390,6 +406,14 @@ describe("triggering SMS identity", () => {
     });
     expect(namePresent.mismatch).toBe(false);
     expect(namePresent.identity?.key).toBe("tim|495000|mesa");
+
+    const linkOnly = referralDedupeDecision({
+      vars: { lead_first_name: "Javier", price: "$422K", city: "Mesa" },
+      fields: FIELDS,
+      trigger: { messageText: "https://hmlt.co/javier", url: "https://hmlt.co/javier" }
+    });
+    expect(linkOnly.mismatch).toBe(false);
+    expect(linkOnly.identity?.key).toBe("javier|422000|mesa");
 
     const fromVars = referralDedupeDecision({ vars: GAIL, fields: FIELDS });
     expect(fromVars.mismatch).toBe(false);
