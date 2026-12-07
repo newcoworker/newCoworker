@@ -957,9 +957,12 @@ export function hasEmailContactSource(vars: Record<string, unknown>): boolean {
 }
 
 /**
- * Remember contact values this HomeLight email just wrote, with the subject
- * they came from. A later check can refuse them when that subject does not
- * name the lead. Non-HomeLight reads and unchanged fields are ignored.
+ * Remember contact values a HomeLight contact-detail read just wrote, with
+ * the subject they came from. A later check can refuse them when that
+ * subject does not name the lead. Alert parses (the New Referral
+ * notification) are not recorded: their subject does not name the lead, and
+ * the phone or street in that email is still this lead's. Non-HomeLight
+ * reads and unchanged fields are ignored.
  */
 export function rememberHomeLightEmailContact(
   vars: Record<string, unknown>,
@@ -968,8 +971,11 @@ export function rememberHomeLightEmailContact(
     subject: string;
     written: Record<string, string>;
     previous: Record<string, unknown>;
+    /** Set only for a contact-detail read (requireHomeLightSubject). */
+    contactDetailRead: boolean;
   }
 ): void {
+  if (!args.contactDetailRead) return;
   if (!args.fromContains.toLowerCase().includes("homelight.com")) return;
   const source = readEmailContactSource(vars);
   let changed = false;

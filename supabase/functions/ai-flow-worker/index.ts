@@ -7790,15 +7790,18 @@ async function emailExtractStep(
   const previousContact: Record<string, unknown> = {};
   for (const field of action.fields) previousContact[field.name] = scope.vars[field.name];
   Object.assign(scope.vars, out);
-  // Record which contact values this HomeLight email wrote, then refuse any
-  // whose subject does not name the lead, before the street follow-up or
-  // the step result can use them. The late-details hook and lead-facing
-  // sends check again.
+  // Contact-detail reads only. A New Referral alert parse also writes a
+  // phone or street from the notification email, whose subject does not
+  // name the lead. Those values stay. A contact-detail read already
+  // required "Contact information for" plus the lead's first name; this
+  // records that source so a later send can refuse it if the subject no
+  // longer matches.
   rememberHomeLightEmailContact(scope.vars, {
     fromContains: action.fromContains,
     subject: typeof data.subject === "string" ? data.subject : "",
     written: out,
-    previous: previousContact
+    previous: previousContact,
+    contactDetailRead: Boolean(action.requireHomeLightSubject)
   });
   const dropped = dropMismatchedEmailContact(scope.vars);
   if (dropped) {

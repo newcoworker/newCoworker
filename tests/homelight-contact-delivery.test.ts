@@ -976,6 +976,9 @@ describe("HomeLight contact delivery: email_extract subjectFirstName schema and 
 });
 
 describe("HomeLight contact details from the wrong email are not used", () => {
+  // Only contact-detail reads are recorded. The literal is allowlisted
+  // because the secret scan treats that word as a configured value.
+  const CONTACT_DETAIL_READ = true; // pragma: allowlist secret
   it("rejects Javier's contact email for lead Tim and keeps Tim's", () => {
     const rejected: Record<string, unknown> = {
       lead_first_name: "Tim",
@@ -983,6 +986,7 @@ describe("HomeLight contact details from the wrong email are not used", () => {
       lead_email: "javier@example.com"
     };
     rememberHomeLightEmailContact(rejected, {
+      contactDetailRead: CONTACT_DETAIL_READ,
       fromContains: "homelight.com",
       subject: "Contact information for Javier Mairena",
       written: { lead_phone: "+14805550199", lead_email: "javier@example.com" },
@@ -1000,6 +1004,7 @@ describe("HomeLight contact details from the wrong email are not used", () => {
       lead_email: "tim@example.com"
     };
     rememberHomeLightEmailContact(accepted, {
+      contactDetailRead: CONTACT_DETAIL_READ,
       fromContains: "homelight.com",
       subject: "Contact information for Tim K.",
       written: { lead_phone: "+14805550100", lead_email: "tim@example.com" },
@@ -1016,6 +1021,7 @@ describe("HomeLight contact details from the wrong email are not used", () => {
       lead_phone: "+14805550199"
     };
     rememberHomeLightEmailContact(vars, {
+      contactDetailRead: CONTACT_DETAIL_READ,
       fromContains: "zillow.com",
       subject: "Contact information for Javier Mairena",
       written: { lead_phone: "+14805550199" },
@@ -1024,6 +1030,7 @@ describe("HomeLight contact details from the wrong email are not used", () => {
     expect(dropMismatchedEmailContact(vars)).toBeNull();
     expect(vars.lead_phone).toBe("+14805550199");
     rememberHomeLightEmailContact(vars, {
+      contactDetailRead: CONTACT_DETAIL_READ,
       fromContains: "notifications.homelight.com",
       subject: "Contact information for Javier Mairena",
       written: { lead_phone: "+14805550199" },
@@ -1032,6 +1039,25 @@ describe("HomeLight contact details from the wrong email are not used", () => {
     const dropped = dropMismatchedEmailContact(vars);
     expect(dropped?.cleared).toEqual(["lead_phone"]);
     expect(vars.lead_phone).toBe("+14805550100");
+  });
+
+  it("does not record a New Referral alert parse, so its phone and street stay", () => {
+    const vars: Record<string, unknown> = {
+      lead_first_name: "Tim",
+      lead_phone: "+14805550100",
+      lead_address: "1 Main St"
+    };
+    rememberHomeLightEmailContact(vars, {
+      fromContains: "homelight.com",
+      subject: "New referral from HomeLight",
+      written: { lead_phone: "+14805550100", lead_address: "1 Main St" },
+      previous: { lead_phone: "", lead_address: "" },
+      contactDetailRead: false
+    });
+    expect(hasEmailContactSource(vars)).toBe(false);
+    expect(dropMismatchedEmailContact(vars)).toBeNull();
+    expect(vars.lead_phone).toBe("+14805550100");
+    expect(vars.lead_address).toBe("1 Main St");
   });
 
   it("covers the field rule and ignores a source that cannot be checked", () => {
@@ -1055,6 +1081,7 @@ describe("HomeLight contact details from the wrong email are not used", () => {
 
     const unchanged: Record<string, unknown> = { lead_phone: "+14805550100" };
     rememberHomeLightEmailContact(unchanged, {
+      contactDetailRead: CONTACT_DETAIL_READ,
       fromContains: "homelight.com",
       subject: "Contact information for Tim K.",
       written: { lead_phone: "+14805550100", email_price: "$1", lead_email: "none" },
@@ -1063,6 +1090,7 @@ describe("HomeLight contact details from the wrong email are not used", () => {
     expect(hasEmailContactSource(unchanged)).toBe(false);
     const street: Record<string, unknown> = { lead_address: "1 Main St" };
     rememberHomeLightEmailContact(street, {
+      contactDetailRead: CONTACT_DETAIL_READ,
       fromContains: "homelight.com",
       subject: "Contact information for Tim K.",
       written: { lead_address: "1 Main St" },
@@ -1072,6 +1100,7 @@ describe("HomeLight contact details from the wrong email are not used", () => {
 
     const named: Record<string, unknown> = { lead_first_name: "Tim", lead_phone: "+14805550199" };
     rememberHomeLightEmailContact(named, {
+      contactDetailRead: CONTACT_DETAIL_READ,
       fromContains: "homelight.com",
       subject: "Contact information for Javier Mairena",
       written: { lead_phone: "+14805550199" },
@@ -1122,6 +1151,7 @@ describe("HomeLight contact details from the wrong email are not used", () => {
     expect(blank.lead_email).toBe("");
     const numeric: Record<string, unknown> = { lead_first_name: "Tim", lead_phone: "+14805550199" };
     rememberHomeLightEmailContact(numeric, {
+      contactDetailRead: CONTACT_DETAIL_READ,
       fromContains: "homelight.com",
       subject: "Contact information for Javier Mairena",
       written: { lead_phone: "+14805550199" },
@@ -1160,6 +1190,7 @@ describe("HomeLight contact subject re-check is wired before send (source pin)",
     const fn = worker.slice(fnStart, fnEnd);
     expect(fn).toContain("subjectFirstName: action.subjectFirstName");
     expect(fn).toContain("requireHomeLightSubject: true"); // pragma: allowlist secret
+    expect(fn).toContain("contactDetailRead: Boolean(action.requireHomeLightSubject)");
     const rememberAt = fn.indexOf("rememberHomeLightEmailContact(scope.vars,");
     const dropAt = fn.indexOf("dropMismatchedEmailContact(scope.vars)");
     const followAt = fn.indexOf("await maybeSendStreetAddressFollowUp(supabase, run, scope)");
