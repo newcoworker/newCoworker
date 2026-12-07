@@ -7715,13 +7715,7 @@ async function emailExtractStep(
     | {
         ok?: boolean;
         detail?: string;
-        data?: {
-          found?: boolean;
-          bodyText?: string;
-          subject?: string;
-          receivedAt?: string;
-          skippedSubject?: string;
-        };
+        data?: { found?: boolean; bodyText?: string; subject?: string; receivedAt?: string };
       }
     | null;
   // ok:false on a 2xx is a permanent setup error (connection missing / wrong type
@@ -7730,12 +7724,6 @@ async function emailExtractStep(
     return blocked(`email_extract: ${payload?.detail ?? "mailbox read rejected"}`, false);
   }
   const data = payload.data;
-  // The mailbox read skipped every message on the page because the subject
-  // did not name this lead. That is not "no email", so noMatchVars stay
-  // unset and a later read can still fill them.
-  if (!data?.found && typeof data?.skippedSubject === "string" && data.skippedSubject) {
-    return { kind: "ok", result: { found: false, skipped_subject: data.skippedSubject } };
-  }
   // No matching email yet (the alert may still be in flight): this is a fallback,
   // not a hard dependency, backfill nothing and let the run continue. The step's
   // noMatchVars ARE written (into still-empty vars only), because "looked and

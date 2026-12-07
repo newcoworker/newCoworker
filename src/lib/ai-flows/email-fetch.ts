@@ -57,7 +57,7 @@ export type EmailFetchQuery = {
 
 export type EmailFetchResult =
   | { found: true; subject: string; from: string; bodyText: string; receivedAt?: string }
-  | { found: false; unknown?: boolean; skippedSubject?: string };
+  | { found: false; unknown?: boolean };
 
 /**
  * Opt-in reader behaviors, passed only by the rerun-skipifbooked oneshot
@@ -148,11 +148,6 @@ export function emailSubjectIsHomeLightContact(
 export type PickBestMatchOptions = {
   subjectFirstName?: string;
   requireHomeLightSubject?: boolean;
-  /**
-   * When no message wins, the newest subject that failed the subject guard.
-   * The worker must treat that as a skipped subject, not as a clean miss.
-   */
-  skipped?: { subject?: string };
 };
 
 /**
@@ -161,8 +156,10 @@ export type PickBestMatchOptions = {
  * messages without one sort last (treated as oldest) so a dated match always
  * wins. Blank terms are ignored; an empty term list means "no body filter".
  * A name term matches as a whole word. When subjectFirstName is set, a message
- * whose subject fails that check is skipped so an older matching message can
- * still win.
+ * that passes the body terms but fails the subject check is not chosen, so an
+ * older message that passes both can still win. Mail that does not pass the
+ * body terms is ignored: another HomeLight message, including this lead's
+ * referral alert, must not turn a real miss into a subject skip.
  */
 export function pickBestMatch(
   messages: InboundEmailMessage[],
@@ -178,39 +175,26 @@ export function pickBestMatch(
   const firstName = (options.subjectFirstName ?? "").trim();
   let best: InboundEmailMessage | null = null;
   let bestMs = -Infinity;
-  let skippedMessage: InboundEmailMessage | null = null;
-  let skippedMs = -Infinity;
   for (const m of messages) {
     if (from && !m.fromEmail.toLowerCase().includes(from)) continue;
-    if (firstName) {
-      const subjectOk = options.requireHomeLightSubject
-        ? emailSubjectIsHomeLightContact(m.subject, firstName)
-        : emailSubjectNamesFirstName(m.subject, firstName);
-      if (!subjectOk) {
-        const skippedAt = m.receivedAt ? Date.parse(m.receivedAt) : Number.NaN;
-        const skippedSort = Number.isFinite(skippedAt) ? skippedAt : -Infinity;
-        if (skippedMessage === null || skippedSort > skippedMs) {
-          skippedMessage = m;
-          skippedMs = skippedSort;
-        }
-        continue;
-      }
-    }
     const originalHay = `${m.subject}\n${m.bodyText}`;
     const hay = originalHay.toLowerCase();
     const termsOk = terms.every((t) =>
       t.name ? emailSubjectNamesFirstName(originalHay, t.raw) : hay.includes(t.lower)
     );
     if (!termsOk) continue;
+    if (firstName) {
+      const subjectOk = options.requireHomeLightSubject
+        ? emailSubjectIsHomeLightContact(m.subject, firstName)
+        : emailSubjectNamesFirstName(m.subject, firstName);
+      if (!subjectOk) continue;
+    }
     const ms = m.receivedAt ? Date.parse(m.receivedAt) : Number.NaN;
     const sortMs = Number.isFinite(ms) ? ms : -Infinity;
     if (best === null || sortMs > bestMs) {
       best = m;
       bestMs = sortMs;
     }
-  }
-  if (best === null && skippedMessage && options.skipped) {
-    options.skipped.subject = skippedMessage.subject;
   }
   return best;
 }
@@ -403,16 +387,14 @@ export async function findMatchingInboundEmail(
     providerFromKey(conn.provider_config_key) === "google"
       ? await readGmailInbox(query.businessId, link, sinceMs, fromContains, options)
       : await readMicrosoftInbox(query.businessId, link, sinceMs, fromContains, options);
-  const skipped: { subject?: string } = {};
   const best = pickBestMatch(messages, fromContains, query.bodyContains ?? [], {
     subjectFirstName: query.subjectFirstName,
-    requireHomeLightSubject: query.requireHomeLightSubject,
-    skipped
+    requireHomeLightSubject: query.requireHomeLightSubject
   });
-  // A page of messages whose subjects fail the guard is not "no email".
-  // The worker must not write noMatchVars for that, or a later read cannot
-  // replace the stamped miss. The 25-message page is unchanged.
-  if (!best && skipped.subject) return { found: false, skippedSubject: skipped.subject };
+  // No chosen message is a miss. A capped page stays unknown so a full inbox
+  // is not reported as a clean miss. A subject that failed the guard is not
+  // a separate result: other HomeLight mail, including this lead's referral
+  // alert, must not hide that miss.
   if (!best) return capped ? { found: false, unknown: true } : { found: false }; // pragma: allowlist secret
   return {
     found: true,

@@ -179,36 +179,27 @@ describe("pickBestMatch", () => {
     expect(pickBestMatch([longer], "", ["José"])).toBeNull();
   });
 
-  it("reports the newest rejected subject when every message fails the subject guard", () => {
-    const older = msg({
-      id: "older",
+  it("does not treat this lead's referral alert as a contact-email match", () => {
+    const alert = msg({
+      id: "alert",
       fromEmail: "alerts@homelight.com",
-      subject: "Contact information for Amy",
-      bodyText: "Tim called",
-      receivedAt: "2026-12-07T16:00:00Z"
-    });
-    const newer = msg({
-      id: "newer",
-      fromEmail: "alerts@homelight.com",
-      subject: "Contact information for Javier Mairena",
-      bodyText: "Please call Tim",
+      subject: "New Referral: Tim Smith",
+      bodyText: "Tim is a seller in Mesa.",
       receivedAt: "2026-12-07T18:00:00Z"
     });
-    const undated = msg({
-      id: "undated",
+    const other = msg({
+      id: "other",
       fromEmail: "alerts@homelight.com",
-      subject: "Contact information for Pat",
-      bodyText: "Tim stopped by"
+      subject: "Weekly digest",
+      bodyText: "No lead named here.",
+      receivedAt: "2026-12-07T17:00:00Z"
     });
-    const skipped: { subject?: string } = {};
     expect(
-      pickBestMatch([older, newer, undated], "homelight.com", ["Tim"], {
+      pickBestMatch([alert, other], "homelight.com", ["Tim"], {
         subjectFirstName: "Tim",
-        requireHomeLightSubject: true, // pragma: allowlist secret
-        skipped
+        requireHomeLightSubject: true // pragma: allowlist secret
       })
     ).toBeNull();
-    expect(skipped.subject).toBe("Contact information for Javier Mairena");
   });
 });
 
@@ -276,7 +267,7 @@ describe("findMatchingInboundEmail: Gmail", () => {
     vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue(conn("google-mail"));
   });
 
-  it("returns the rejected subject instead of a clean miss when the subject guard fails", async () => {
+  it("returns a clean miss when the only message fails the subject guard", async () => {
     vi.mocked(workspaceProxyForBusiness).mockImplementation((async (_biz: string, _link: unknown, req: { endpoint: string }) => {
       if (req.endpoint.includes("/messages?")) {
         return { data: { messages: [{ id: "m1" }] } } as never;
@@ -307,10 +298,7 @@ describe("findMatchingInboundEmail: Gmail", () => {
       },
       DB
     );
-    expect(result).toEqual({
-      found: false,
-      skippedSubject: "Contact information for Javier Mairena"
-    });
+    expect(result).toEqual({ found: false });
   });
 
   it("reads the inbox, parses messages, and returns the best match with receivedAt", async () => {
