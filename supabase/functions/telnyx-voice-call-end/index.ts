@@ -1298,6 +1298,18 @@ async function handleMachineDetection(
       }
       return jsonOk("amd_greeting_noted");
     }
+    // A beep is its own proof of a voicemail: stamp it so the owner summary
+    // can tell a mailbox from a provisional machine verdict that never
+    // resolved (a screener that never sent a screening event leaves only
+    // the provisional machine stamp; Pat Example, Nov 30 2026). Lands whether or not a script
+    // is configured: a script-less beep still reached a mailbox. Best
+    // effort: a failed stamp only re-opens the old provisional wording,
+    // it never blocks the speak or hangup below.
+    const { error: beepErr } = await supabase.rpc("voice_session_context_merge", {
+      p_call_control_id: callControlId,
+      p_patch: { greeting_beep_detected_at: new Date().toISOString() }
+    });
+    if (beepErr) console.error("amd: greeting_beep_detected_at stamp failed", beepErr);
     const script = await voicemailScriptFor(supabase, callControlId);
     if (!already) {
       await telemetryRecord(supabase, "voice_amd_verdict", {

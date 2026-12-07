@@ -95,7 +95,7 @@ const DASHBOARD_NAME_MAP: Record<string, string[] | null> = {
   // receives leads. A customer talking to the texting coworker must never be
   // able to add themselves to it, or take a real teammate off it.
   manage_employee: null,
-  // The seven MCP-bridge gate groups (src/lib/dashboard-chat/mcp-bridge.ts)
+  // The MCP-bridge gate groups (src/lib/dashboard-chat/mcp-bridge.ts)
   // are all INLINE-ONLY by design, the update_notification_preferences
   // posture generalized: bridged tools run as the authed caller's verified
   // identity through requireMcpBusinessRole per call, and the Rowboat
@@ -107,7 +107,8 @@ const DASHBOARD_NAME_MAP: Record<string, string[] | null> = {
   manage_agents: null,
   update_business_profile: null,
   update_business_knowledge: null,
-  manage_coworker_tools: null
+  manage_coworker_tools: null,
+  manage_meetings: null
 };
 
 const WEBCHAT_CANONICAL = [

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { applyFlowStepPatch, classifyEditRisk, diffFlowDefinitions } from "@/lib/ai-flows/edit-diff";
+import {
+  applyFlowStepPatch,
+  classifyEditRisk,
+  diffFlowDefinitions,
+  isNotifyOwnerRemovalOnly,
+  type FlowEditDiff
+} from "@/lib/ai-flows/edit-diff";
 import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
 
 function def(steps: unknown[], trigger: unknown = { channel: "manual" }): AiFlowDefinition {
@@ -774,5 +780,163 @@ describe("applyFlowStepPatch", () => {
     for (const [current, patch, reason] of cases) {
       expect(applyFlowStepPatch(current, patch), reason).toEqual({ ok: false, reason });
     }
+  });
+});
+
+describe("isNotifyOwnerRemovalOnly", () => {
+  const WHEN = { var: "reply3", equals: "no_reply" };
+  const withNotify = (when?: unknown) =>
+    def([
+      { id: "s1", type: "notify_owner", message: "alert", ...(when !== undefined ? { when } : {}) },
+      { id: "s2", type: "send_sms", body: "hi" }
+    ]);
+  const withoutNotify = () => def([{ id: "s2", type: "send_sms", body: "hi" }]);
+  const emptyDiff = (overrides: Partial<FlowEditDiff> = {}): FlowEditDiff => ({
+    renamedTo: null,
+    triggerChanged: false,
+    stepsAdded: [],
+    stepsRemoved: [],
+    stepsChanged: [],
+    stepsChangedBeyondWording: [],
+    firstDivergenceIndex: null,
+    summary: [],
+    topLevelChange: "none",
+    ...overrides
+  });
+
+  it("allows removing only a notify_owner step", () => {
+    const before = withNotify(WHEN);
+    const diff = diffFlowDefinitions(before, withoutNotify());
+    expect(diff.stepsRemoved).toEqual(["s1"]);
+    expect(isNotifyOwnerRemovalOnly(before, withoutNotify(), diff)).toBe(true);
+  });
+
+  it("allows removing a notify_owner step and dropping its when from a survivor", () => {
+    const before = def([
+      { id: "s1", type: "notify_owner", message: "alert", when: WHEN },
+      { id: "s2", type: "notify_owner", message: "other alert", when: WHEN }
+    ]);
+    const after = def([{ id: "s2", type: "notify_owner", message: "other alert" }]);
+    const diff = diffFlowDefinitions(before, after);
+    expect(diff.stepsRemoved).toEqual(["s1"]);
+    expect(diff.stepsChanged).toEqual(["s2"]);
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(true);
+  });
+
+  it("refuses when a send_sms survivor would drop the removed step's when", () => {
+    const before = def([
+      { id: "s1", type: "notify_owner", message: "alert", when: WHEN },
+      { id: "s2", type: "send_sms", body: "hi", when: WHEN }
+    ]);
+    const after = withoutNotify();
+    const diff = diffFlowDefinitions(before, after);
+    expect(diff.stepsRemoved).toEqual(["s1"]);
+    expect(diff.stepsChanged).toEqual(["s2"]);
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
+  });
+
+  it("refuses when a notify_owner survivor changes more than its when", () => {
+    const before = def([
+      { id: "s1", type: "notify_owner", message: "alert", when: WHEN },
+      { id: "s2", type: "notify_owner", message: "other alert", when: WHEN }
+    ]);
+    const after = def([{ id: "s2", type: "notify_owner", message: "rewritten", when: null }]);
+    const diff = diffFlowDefinitions(before, after);
+    expect(diff.stepsRemoved).toEqual(["s1"]);
+    expect(diff.stepsChanged).toEqual(["s2"]);
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
+  });
+
+  it("refuses when a notify_owner survivor retargets its when instead of dropping it", () => {
+    const otherWhen = { var: "reply2", equals: "no_reply" };
+    const before = def([
+      { id: "s1", type: "notify_owner", message: "alert", when: WHEN },
+      { id: "s2", type: "notify_owner", message: "other alert", when: WHEN }
+    ]);
+    const after = def([{ id: "s2", type: "notify_owner", message: "other alert", when: otherWhen }]);
+    const diff = diffFlowDefinitions(before, after);
+    expect(diff.stepsRemoved).toEqual(["s1"]);
+    expect(diff.stepsChanged).toEqual(["s2"]);
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
+  });
+
+  it("refuses when a notify_owner survivor drops a when the removed steps never carried", () => {
+    const otherWhen = { var: "reply2", equals: "no_reply" };
+    const before = def([
+      { id: "s1", type: "notify_owner", message: "alert", when: WHEN },
+      { id: "s2", type: "notify_owner", message: "other alert", when: otherWhen }
+    ]);
+    const after = def([{ id: "s2", type: "notify_owner", message: "other alert" }]);
+    const diff = diffFlowDefinitions(before, after);
+    expect(diff.stepsRemoved).toEqual(["s1"]);
+    expect(diff.stepsChanged).toEqual(["s2"]);
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
+  });
+
+  it("refuses when the trigger also changed", () => {
+    const before = withNotify(WHEN);
+    const after = def([{ id: "s2", type: "send_sms", body: "hi" }], { channel: "sms" });
+    const diff = diffFlowDefinitions(before, after);
+    expect(diff.triggerChanged).toBe(true);
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
+  });
+
+  it("refuses when a top-level option also changed", () => {
+    const before = withNotify(WHEN);
+    const after = { ...withoutNotify(), options: { agentInvocable: true } } as unknown as AiFlowDefinition;
+    const diff = diffFlowDefinitions(before, after);
+    expect(diff.topLevelChange).toBe("options");
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
+  });
+
+  it("refuses when the flow was also renamed", () => {
+    const before = withNotify(WHEN);
+    const after = withoutNotify();
+    const diff = diffFlowDefinitions(before, after, { currentName: "A", newName: "B" });
+    expect(diff.renamedTo).toBe("B");
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
+  });
+
+  it("refuses when the removed step is not a notify_owner step", () => {
+    const before = withNotify(WHEN);
+    const after = def([{ id: "s1", type: "notify_owner", message: "alert", when: WHEN }]);
+    const diff = diffFlowDefinitions(before, after);
+    expect(diff.stepsRemoved).toEqual(["s2"]);
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
+  });
+
+  it("refuses a removed id with no step behind it", () => {
+    const before = withNotify(WHEN);
+    const after = withoutNotify();
+    const diff = emptyDiff({ stepsRemoved: ["ghost"] });
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
+  });
+
+  it("refuses a changed id with no step on either side", () => {
+    const before = withNotify(WHEN);
+    const after = withoutNotify();
+    const diff = emptyDiff({ stepsRemoved: ["s1"], stepsChanged: ["ghost"] });
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
+  });
+
+  it("refuses when a survivor drops a when the removed steps never carried", () => {
+    const otherWhen = { var: "reply2", equals: "no_reply" };
+    const before = def([
+      { id: "s1", type: "notify_owner", message: "alert", when: WHEN },
+      { id: "s2", type: "send_sms", body: "hi", when: otherWhen }
+    ]);
+    const after = withoutNotify();
+    const diff = diffFlowDefinitions(before, after);
+    expect(diff.stepsChanged).toEqual(["s2"]);
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
+  });
+
+  it("refuses when a survivor gains a null when the removed steps never carried", () => {
+    const before = withNotify();
+    const after = def([{ id: "s2", type: "send_sms", body: "hi", when: null }]);
+    const diff = diffFlowDefinitions(before, after);
+    expect(diff.stepsRemoved).toEqual(["s1"]);
+    expect(diff.stepsChanged).toEqual(["s2"]);
+    expect(isNotifyOwnerRemovalOnly(before, after, diff)).toBe(false);
   });
 });
