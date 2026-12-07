@@ -788,9 +788,16 @@ export const FIRST_TOUCH_DEFER_REASON = "first_touch_window";
 
 /**
  * A step's own allowed window as HH:MM bounds: send_sms quietHours as
- * [resumeAt, noSendAfter], place_ai_call callWindow as [start, end].
+ * [resumeAt, noSendAfter], place_ai_call callWindow as [start, end]. A
+ * place_ai_call callWindow may also carry a `windows` list: when present
+ * it IS the step window the first-touch decision reads, the same effective
+ * set the step's own gate enforces, and the legacy pair is ignored.
  */
-export type FirstTouchStepWindow = { start: string; end: string };
+export type FirstTouchStepWindow = {
+  start: string;
+  end: string;
+  windows?: TimeWindowListEntry[];
+};
 
 /**
  * The step window's bounds as lead-zone wall-clock minutes, for the
@@ -830,18 +837,22 @@ function stepWindowInLeadMinutes(
 /**
  * The first-touch window for a run's first outbound text / call, given the
  * step's own allowed window (send_sms quietHours as [resumeAt,
- * noSendAfter], place_ai_call callWindow as [start, end]).
+ * noSendAfter], place_ai_call callWindow as [start, end], or its `windows`
+ * list when present: the list IS the effective window set, the same one
+ * the step's own gate enforces, and the legacy pair is ignored).
  *
- * - No step window, or a malformed / zero-length one: the 9-8 default
- *   governs (fails open like the rest of this module).
+ * - No step window, a malformed / zero-length one, or an empty / malformed
+ *   list: the 9-8 default governs (fails open like the rest of this module).
  * - A step window fully inside 9-8 governs on its own: the decision is
- *   allowed and the step's own gate defers per its window.
+ *   allowed and the step's own gate defers per its window. With a list,
+ *   every entry must sit inside 9-8.
  * - A step window with no overlap with 9-8 governs on its own: allowed
  *   inside it, and outside it the run resumes at the step window's open,
  *   not 9 AM. Without this a disjoint window (e.g. 8:30-10 PM, or an
  *   overnight 10 PM-6 AM window) loops forever: at the step's open the
  *   default parks to 9 AM, at 9 AM the step parks to its own open, and at
- *   that open the default parks to 9 AM again.
+ *   that open the default parks to 9 AM again. With a list, no entry may
+ *   overlap 9-8.
  * - A step window that overlaps 9-8 is narrowed to the intersection: the
  *   default decides, and the resume is the later open.
  *
@@ -871,44 +882,76 @@ export function firstTouchWindowDecision(
   stepWindow?: FirstTouchStepWindow | null,
   stepWindowZone?: string | null
 ): TimeWindowDecision {
-  let stepStart: number | null = null;
-  let stepEnd: number | null = null;
   // The zone the step window is read in: the zone its own gate uses.
   const zone = stepWindowZone ?? timeZone;
+  // The effective step window set: the `windows` list when present (and
+  // with at least one valid entry), else the legacy [start, end] pair. A
+  // malformed or empty list fails open like timeWindowDecision: no step
+  // window, so only the 9-8 default governs. Each entry's bounds are
+  // converted to lead-zone wall-clock minutes for the relationship check
+  // against 9-8; an entry's own days do not affect that relationship
+  // (9-8 applies every day), and the step's own gate still enforces them.
+  let effective: {
+    start: string;
+    end: string;
+    windows?: TimeWindowListEntry[];
+    rels: [number, number][];
+  } | null = null;
   if (stepWindow) {
-    stepStart = parseHHMM(stepWindow.start);
-    stepEnd = parseHHMM(stepWindow.end);
-    if (stepStart !== null && stepEnd !== null && stepStart !== stepEnd) {
-      // Relationship to 9-8, compared by instant: the step window's
-      // bounds as lead-zone wall-clock minutes.
-      const rel = stepWindowInLeadMinutes(nowMs, zone, timeZone, stepStart, stepEnd);
-      if (rel === null) return { allowed: true };
-      const [relStart, relEnd] = rel;
-      // A stricter window (fully inside 9-8) governs on its own; the default
-      // does not apply.
-      if (
-        relStart < relEnd &&
-        relStart >= FIRST_TOUCH_WINDOW_START_MIN &&
-        relEnd <= FIRST_TOUCH_WINDOW_END_MIN
-      ) {
-        return { allowed: true };
+    if (stepWindow.windows !== undefined) {
+      const entries = validListEntries(stepWindow.windows);
+      if (entries.length > 0) {
+        const rels: [number, number][] = [];
+        for (const entry of entries) {
+          const rel = stepWindowInLeadMinutes(nowMs, zone, timeZone, entry.start, entry.end);
+          if (rel === null) return { allowed: true };
+          rels.push(rel);
+        }
+        effective = { start: stepWindow.start, end: stepWindow.end, windows: stepWindow.windows, rels };
       }
-      // A window with no overlap with 9-8 governs on its own: inside it the
-      // send proceeds, outside it the run resumes at the step window's open.
-      if (
-        !dailyWindowsOverlap(
+    } else {
+      const stepStart = parseHHMM(stepWindow.start);
+      const stepEnd = parseHHMM(stepWindow.end);
+      if (stepStart !== null && stepEnd !== null && stepStart !== stepEnd) {
+        // Relationship to 9-8, compared by instant: the step window's
+        // bounds as lead-zone wall-clock minutes.
+        const rel = stepWindowInLeadMinutes(nowMs, zone, timeZone, stepStart, stepEnd);
+        if (rel === null) return { allowed: true };
+        effective = { start: stepWindow.start, end: stepWindow.end, rels: [rel] };
+      }
+    }
+  }
+  if (effective) {
+    // A stricter window (fully inside 9-8) governs on its own; the default
+    // does not apply.
+    if (
+      effective.rels.every(
+        ([relStart, relEnd]) =>
+          relStart < relEnd &&
+          relStart >= FIRST_TOUCH_WINDOW_START_MIN &&
+          relEnd <= FIRST_TOUCH_WINDOW_END_MIN
+      )
+    ) {
+      return { allowed: true };
+    }
+    // A window with no overlap with 9-8 governs on its own: inside it the
+    // send proceeds, outside it the run resumes at the step window's open.
+    if (
+      !effective.rels.some(([relStart, relEnd]) =>
+        dailyWindowsOverlap(
           relStart,
           relEnd,
           FIRST_TOUCH_WINDOW_START_MIN,
           FIRST_TOUCH_WINDOW_END_MIN
         )
-      ) {
-        return timeWindowDecision(nowMs, {
-          timezone: zone,
-          start: stepWindow.start,
-          end: stepWindow.end
-        });
-      }
+      )
+    ) {
+      return timeWindowDecision(nowMs, {
+        timezone: zone,
+        start: effective.start,
+        end: effective.end,
+        windows: effective.windows
+      });
     }
   }
   const decision = timeWindowDecision(nowMs, {
@@ -919,18 +962,14 @@ export function firstTouchWindowDecision(
   // Bounded check: never return a resume the step's own window would
   // immediately push back. When the default resume falls outside the step
   // window, fall through to the step window and resume at its next open
-  // after the default resume. The step window is read in its own zone.
-  if (
-    !decision.allowed &&
-    stepWindow &&
-    stepStart !== null &&
-    stepEnd !== null &&
-    stepStart !== stepEnd
-  ) {
+  // after the default resume. The step window is read in its own zone,
+  // and is the effective set (the list when present).
+  if (!decision.allowed && effective) {
     const stepAtResume = timeWindowDecision(decision.resumeAtMs, {
       timezone: zone,
-      start: stepWindow.start,
-      end: stepWindow.end
+      start: effective.start,
+      end: effective.end,
+      windows: effective.windows
     });
     if (!stepAtResume.allowed) return stepAtResume;
   }

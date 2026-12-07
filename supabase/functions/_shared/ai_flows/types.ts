@@ -529,8 +529,9 @@ export type CallWindow = {
    * Optional list of windows, each with its own days and [start, end) range.
    * When present it IS the allowed set: the single start/end/daysOfWeek
    * above are ignored by timeWindowDecision. The legacy pair still rides
-   * along (first touch reads it, and older surfaces render it), so authors
-   * should set it to the window they want first touch to respect.
+   * along (first touch reads the list when present, and older surfaces
+   * render the pair), so authors should set it to the window they want
+   * first touch to respect when no list is present.
    */
   windows?: CallWindowEntry[];
 };

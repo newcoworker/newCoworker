@@ -1346,6 +1346,118 @@ describe("firstTouchWindowDecision", () => {
     );
     expect(d).toEqual({ allowed: true });
   });
+
+  // Nov 23, 2026 is a Monday and Nov 28 a Saturday (Nov 25 is a
+  // Wednesday), so the weekday/weekend list below applies on those days.
+  function torNov23(hour: number, minute: number): number {
+    return Date.UTC(2026, 10, 23, hour + 5, minute, 0);
+  }
+  function torNov28(hour: number, minute: number): number {
+    return Date.UTC(2026, 10, 28, hour + 5, minute, 0);
+  }
+
+  it("a windows list governs the first touch when the legacy pair differs", () => {
+    // Legacy 8-9 AM, list weekdays 5-8 PM. Monday 5:30 PM is inside the
+    // list (and inside 9-8), so the first touch proceeds. Reading only
+    // the legacy pair would park it to Tuesday 8 AM, where the step's own
+    // gate parks it back to Tuesday 5 PM, and the first touch parks it to
+    // Wednesday 8 AM: the gates defer past each other forever.
+    const list = {
+      start: "08:00",
+      end: "09:00",
+      windows: [{ start: "17:00", end: "20:00", daysOfWeek: [1, 2, 3, 4, 5] }]
+    };
+    expect(firstTouchWindowDecision(torNov23(17, 30), TOR, list)).toEqual({ allowed: true });
+  });
+
+  it("a windows list disjoint from 9-8 governs on its own", () => {
+    // Legacy 5-8 PM sits inside 9-8, but the list is weekdays 9-10 PM.
+    // Monday 2 PM is outside the list: resume at the list's 9 PM open,
+    // not "allowed" as the legacy pair alone would say. Monday 9:30 PM
+    // is inside the list: the first touch proceeds.
+    const evenings = {
+      start: "17:00",
+      end: "20:00",
+      windows: [{ start: "21:00", end: "22:00", daysOfWeek: [1, 2, 3, 4, 5] }]
+    };
+    expect(firstTouchWindowDecision(torNov23(14, 0), TOR, evenings)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 24, 2, 0)
+    });
+    expect(firstTouchWindowDecision(torNov23(21, 30), TOR, evenings)).toEqual({ allowed: true });
+  });
+
+  it("a mixed windows list is narrowed against the list, not the legacy pair", () => {
+    // Legacy 6-10 PM, list weekdays 8-9 AM and 5-6 PM. Monday 8:30 AM:
+    // the 9-8 default defers to 9 AM, and 9 AM falls outside the list, so
+    // the run resumes at the list's next open (5 PM), not at the legacy
+    // pair's 6 PM open (outside the list, where the step gate would park
+    // it to Tuesday 8 AM and loop).
+    const mixed = {
+      start: "18:00",
+      end: "21:00",
+      windows: [
+        { start: "08:00", end: "09:00", daysOfWeek: [1, 2, 3, 4, 5] },
+        { start: "17:00", end: "18:00", daysOfWeek: [1, 2, 3, 4, 5] }
+      ]
+    };
+    expect(firstTouchWindowDecision(torNov23(8, 30), TOR, mixed)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 23, 22, 0)
+    });
+  });
+
+  it("an empty or malformed windows list fails open to the 9-8 default", () => {
+    // No valid entry: no step window, so only the 9-8 default governs.
+    // Reading only the legacy pair would return allowed at 1:22 AM.
+    const empty = { start: "17:00", end: "20:00", windows: [] };
+    expect(firstTouchWindowDecision(torNov23(1, 22), TOR, empty)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 23, 14, 0)
+    });
+    const malformed = {
+      start: "17:00",
+      end: "20:00",
+      windows: [{ start: "25:00", end: "26:00" }]
+    };
+    expect(firstTouchWindowDecision(torNov23(1, 22), TOR, malformed)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 23, 14, 0)
+    });
+  });
+
+  it("the canonical list: weekdays 5-8 PM, weekends 10 AM-6 PM", () => {
+    // Both list entries sit inside 9-8, so the first touch stands aside
+    // and the step's own gate enforces the list: Saturday 11 AM (inside
+    // the weekend list) and Saturday 7 PM (outside it) both proceed past
+    // the first-touch gate.
+    const canonical = {
+      start: "17:00",
+      end: "20:00",
+      windows: [
+        { start: "17:00", end: "20:00", daysOfWeek: [1, 2, 3, 4, 5] },
+        { start: "10:00", end: "18:00", daysOfWeek: [0, 6] }
+      ]
+    };
+    expect(firstTouchWindowDecision(torNov28(11, 0), TOR, canonical)).toEqual({ allowed: true });
+    expect(firstTouchWindowDecision(torNov28(19, 0), TOR, canonical)).toEqual({ allowed: true });
+  });
+
+  it("an unresolvable step window zone fails open with a windows list", () => {
+    // A zone the list cannot be read in lets the send proceed; the step's
+    // own gate still applies, and it fails open the same way.
+    const d = firstTouchWindowDecision(
+      etNov25(21, 0),
+      ET,
+      {
+        start: "17:00",
+        end: "20:00",
+        windows: [{ start: "17:00", end: "20:00", daysOfWeek: [1, 2, 3, 4, 5] }]
+      },
+      "Not/AZone"
+    );
+    expect(d).toEqual({ allowed: true });
+  });
 });
 
 describe("dailyWindowsOverlap", () => {
@@ -1422,11 +1534,17 @@ describe("disjoint step window: the two-hop sequence terminates in a send", () =
   }
 
   /**
-   * Same sequence for a place_ai_call step with a callWindow.
+   * Same sequence for a place_ai_call step with a callWindow, which may
+   * carry a `windows` list: the step's own gate enforces the list and the
+   * first-touch gate must read the same effective set.
    */
   function simulateCallFirstTouch(
     startMs: number,
-    callWindow: { start: string; end: string },
+    callWindow: {
+      start: string;
+      end: string;
+      windows?: { start: string; end: string; daysOfWeek?: number[] }[];
+    },
     maxHops = 6
   ): { hops: Hop[]; sentAtMs: number | null } {
     let now = startMs;
@@ -1476,6 +1594,23 @@ describe("disjoint step window: the two-hop sequence terminates in a send", () =
     // resume would be pushed straight back to 6 PM by the step's own gate.
     expect(hops).toEqual([{ gate: "first-touch", resumeAtMs: Date.UTC(2026, 10, 26, 23, 0) }]);
     expect(sentAtMs).toBe(Date.UTC(2026, 10, 26, 23, 0));
+  });
+
+  it("windows list with a morning legacy pair: 5:30 PM Wednesday sends instead of looping", () => {
+    // Legacy 8-9 AM, list weekdays 5-8 PM. Reading only the legacy pair,
+    // the first touch parks the run to Thursday 8 AM, where the step's
+    // own gate parks it back to Thursday 5 PM, and the first touch parks
+    // it to Friday 8 AM: the gates defer past each other forever (the
+    // simulation exhausts its hops without sending). Reading the list,
+    // the first touch stands aside at 5:30 PM Wednesday and the call goes
+    // out with no hop at all.
+    const { hops, sentAtMs } = simulateCallFirstTouch(torNov25(17, 30), {
+      start: "08:00",
+      end: "09:00",
+      windows: [{ start: "17:00", end: "20:00", daysOfWeek: [1, 2, 3, 4, 5] }]
+    });
+    expect(hops).toEqual([]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 25, 22, 30));
   });
 
   it("overlapping window 8:30 AM-10 PM at 9 PM: one first-touch hop to 9 AM, then sends", () => {
