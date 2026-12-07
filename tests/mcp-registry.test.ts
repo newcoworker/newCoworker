@@ -29,6 +29,12 @@ describe("allMcpTools", () => {
       [
         "calendar_book_appointment",
         "calendar_find_slots",
+        // Meetings: bookable types on the Bookings page, not booked appointments.
+        "list_meetings",
+        "get_meeting",
+        "create_meeting",
+        "update_meeting",
+        "delete_meeting",
         "create_agent",
         "create_contact",
       // Custom tables: the owner's own Tables. Verb-first names, the MCP

@@ -597,6 +597,36 @@ re-annotated without this file being updated in the same PR.
 - **Open World: False** A row update in our own database. No message is sent by this call; sending remains a separate owner action or the sweep's, exactly as before the edit.
 - **Destructive: True** Destructive because the submitted subject or paragraphs overwrite the stored text, and skip retires the draft so it will not be sent and the prospect will not be rediscovered.
 
+### `list_meetings`
+
+- **Read Only: True** Lists the business's bookable Meetings (name, duration, public link, questions, assignment) from our own database. It books nothing and writes nothing. <!-- // pragma: allowlist secret -->
+- **Open World: False** Reads meeting types and the booking page link from our own tables. No customer is contacted and no third-party calendar is called.
+- **Destructive: False** Nothing is created, changed, or removed. Appointments already on the calendar are not touched.
+
+### `get_meeting`
+
+- **Read Only: True** Reads one bookable Meeting by id. It does not book, change, or delete anything. <!-- // pragma: allowlist secret -->
+- **Open World: False** Reads one meeting type from our own database. No external service is contacted.
+- **Destructive: False** The Meeting is returned unchanged. Payment and Square fields are included as read-only data, not as a write.
+
+### `create_meeting`
+
+- **Read Only: False** It inserts a new bookable Meeting on the business's Bookings page.
+- **Open World: False** The new Meeting is stored in our own database. Creating it does not book an appointment, text anyone, or call a calendar provider.
+- **Destructive: False** Additive only: a new Meeting is created. An existing Meeting is not overwritten. A taken link gets a numeric suffix when the link was derived from the name, or a clear error when the caller chose the slug.
+
+### `update_meeting`
+
+- **Read Only: False** It edits an existing bookable Meeting (name, duration, link, questions, assignment, or whether it is listed).
+- **Open World: False** The change is stored in our own database. This call does not move an appointment or contact a customer.
+- **Destructive: True** Destructive because each supplied field replaces the stored value, and null on description, questions, or assignment restores the booking page's shared setting, dropping the Meeting's own copy. <!-- // pragma: allowlist secret -->
+
+### `delete_meeting`
+
+- **Read Only: False** It removes a bookable Meeting from the Bookings page.
+- **Open World: False** A delete in our own database. No cancellation notice is sent and no calendar provider is called.
+- **Destructive: True** Destructive because the Meeting leaves the booking page immediately and new visitors cannot book it. Appointments already booked under it stay on the calendar. <!-- // pragma: allowlist secret -->
+
 ### `list_system_logs`
 
 - **Read Only: True** Reads operational system log rows. No writes, no sends, and nothing is marked read or resolved.
