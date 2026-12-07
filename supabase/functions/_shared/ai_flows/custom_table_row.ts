@@ -49,7 +49,30 @@ interface TableRowQueryBuilder {
 
 export interface CustomTableRowSupabase {
   from(table: string): TableRowQueryBuilder;
+  /**
+   * The custom_table_row_apply RPC (see
+   * supabase/migrations/20260825194223_custom_table_row_apply.sql): the one
+   * statement that merges a patch under the row lock. Same shape as
+   * CircuitRpcDb in calendar_circuit.ts.
+   */
+  rpc(
+    fn: "custom_table_row_apply",
+    args: {
+      p_table_id: string;
+      p_row_id: string;
+      p_patch: Record<string, unknown>;
+      p_clear: string[];
+      p_replace: boolean;
+      p_set_contact: boolean;
+      p_contact_id: string | null;
+      p_edit_source: string | null;
+      p_edit_actor: string | null;
+    }
+  ): PromiseLike<{ data: unknown; error: { message: string } | null }>;
 }
+
+/** Mirror of NIL_UUID in src/lib/ai-flows/scrub.ts: a scrubbed library copy's table. */
+const NIL_UUID = "00000000-0000-0000-0000-000000000000";
 
 // --- Field shapes (structural copies of src/lib/custom-tables/types.ts) ---
 
@@ -434,6 +457,15 @@ export async function executeAddTableRow(
   businessId: string,
   input: AddTableRowInput
 ): Promise<AddTableRowResult> {
+  // A scrubbed library copy carries the nil table until the owner picks one
+  // of their own tables (see scrubDefinition): fail clearly here, naming the
+  // fix, instead of reporting the nil UUID as "not found for this business".
+  if (input.tableId === NIL_UUID) {
+    return {
+      ok: false,
+      error: "add_table_row: no table is picked for this step; pick a table in the flow editor."
+    };
+  }
   const table = await loadTable(supabase, businessId, input.tableId);
   if (table && "error" in table) return { ok: false, error: table.error };
   if (!table) {
@@ -539,11 +571,16 @@ export async function executeAddTableRow(
   }
 
   // Upsert: a redelivery finds the row the first attempt wrote and updates
-  // it (merge, new values win) instead of inserting a duplicate.
+  // it (merge, new values win) instead of inserting a duplicate. The merge
+  // happens inside the custom_table_row_apply RPC, under the row lock:
+  // reading field_values, merging in app code, and writing the whole bag
+  // back lost a cell edited between the read and the write (grid, AI
+  // coworker, or a second redelivery), the exact race updateCustomTableRow
+  // in src/lib/custom-tables/db.ts avoids the same way.
   if (keyField && keyValue !== null) {
     const { data, error } = await supabase
       .from("custom_table_rows")
-      .select("id, field_values")
+      .select("id")
       .eq("table_id", table.id)
       .eq(`field_values->>${keyField.id}`, String(keyValue))
       .order("created_at", { ascending: true })
@@ -555,27 +592,32 @@ export async function executeAddTableRow(
         error: `add_table_row: could not look up the existing row: ${error.message}`
       };
     }
-    const existing = data as { id?: string; field_values?: Record<string, unknown> } | null;
+    const existing = data as { id?: string } | null;
     if (existing && typeof existing.id === "string") {
-      // Spreading an absent field_values is a no-op, so a row the lookup
-      // matched on an empty bag still merges cleanly.
-      const merged = { ...existing.field_values, ...values };
-      const { error: updateError } = await supabase
-        .from("custom_table_rows")
-        .update({
-          field_values: merged,
-          ...(contactId ? { contact_id: contactId } : {})
-        })
-        .eq("id", existing.id)
-        .select("id")
-        .maybeSingle();
-      if (updateError) {
+      const { data: applied, error: applyError } = await supabase.rpc("custom_table_row_apply", {
+        p_table_id: table.id,
+        p_row_id: existing.id,
+        p_patch: values,
+        p_clear: [],
+        p_replace: false,
+        p_set_contact: contactId !== null,
+        p_contact_id: contactId,
+        p_edit_source: "aiflow",
+        p_edit_actor: null
+      });
+      if (applyError) {
         return {
           ok: false,
-          error: `add_table_row: could not update the row: ${updateError.message}`
+          error: `add_table_row: could not update the row: ${applyError.message}`
         };
       }
-      return { ok: true, rowId: existing.id, updated: true };
+      const appliedRows = (applied ?? []) as Array<{ id?: string }>;
+      if (appliedRows.length > 0) {
+        return { ok: true, rowId: existing.id, updated: true };
+      }
+      // The row was deleted between the lookup and the apply: the RPC
+      // returns nothing for a missing row, so fall through to the insert
+      // below and re-file it rather than reporting a phantom update.
     }
   }
 

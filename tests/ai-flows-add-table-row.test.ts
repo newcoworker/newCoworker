@@ -5,6 +5,7 @@ import {
   parseAiFlowDefinition,
   validateDefinitionSemantics
 } from "@/lib/ai-flows/schema";
+import { LIBRARY_STRIPPED_PLACEHOLDER, NIL_UUID, scrubDefinition } from "@/lib/ai-flows/scrub";
 import { varsProducedByStep } from "@/lib/ai-flows/tree";
 import type { CustomTableField } from "@/lib/custom-tables/types";
 import { planStep } from "../supabase/functions/_shared/ai_flows/steps";
@@ -125,6 +126,12 @@ function createFakeClient(seed: {
   insertNoId?: boolean;
   /** Head-count queries return a null count, to cover the `?? 0` fallback. */
   countNull?: boolean;
+  /** Force the custom_table_row_apply RPC to error, to cover the upsert failure path. */
+  rpcFail?: string;
+  /** Force the RPC to return no rows, as if the row was deleted between lookup and apply. */
+  rpcEmpty?: boolean;
+  /** Force the RPC to return null data (no error), covering the `?? []` fallback. */
+  rpcNullData?: boolean;
 }) {
   const state = {
     tables: (seed.tables ?? []).map((r) => ({ ...r })),
@@ -132,6 +139,35 @@ function createFakeClient(seed: {
     contacts: (seed.contacts ?? []).map((r) => ({ ...r }))
   };
   let rowSeq = 100;
+  const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
+  /** Mirror of the real custom_table_row_apply: merge under the row lock. */
+  async function rpc(
+    fn: string,
+    args: Record<string, unknown>
+  ): Promise<{ data: unknown; error: { message: string } | null }> {
+    rpcCalls.push({ fn, args });
+    if (seed.rpcFail) return { data: null, error: { message: seed.rpcFail } };
+    if (fn !== "custom_table_row_apply") throw new Error(`unexpected rpc ${fn}`);
+    if (seed.rpcEmpty) return { data: [], error: null };
+    if (seed.rpcNullData) return { data: null, error: null };
+    const row = state.rows.find(
+      (r) => r.table_id === args.p_table_id && r.id === args.p_row_id
+    );
+    if (!row) return { data: [], error: null };
+    const patch = (args.p_patch ?? {}) as Record<string, unknown>;
+    const clear = (args.p_clear ?? []) as string[];
+    const merged =
+      args.p_replace === true
+        ? { ...patch }
+        : { ...((row.field_values as Record<string, unknown> | null) ?? {}), ...patch };
+    for (const key of clear) delete merged[key];
+    row.field_values = merged;
+    if (args.p_set_contact === true) row.contact_id = args.p_contact_id ?? null;
+    row.edit_source = args.p_edit_source ?? null;
+    row.edit_actor = args.p_edit_actor ?? null;
+    row.updated_at = new Date().toISOString();
+    return { data: [row], error: null };
+  }
   function tableData(name: string): FakeRow[] {
     if (name === "custom_tables") return state.tables;
     if (name === "custom_table_rows") return state.rows;
@@ -240,7 +276,7 @@ function createFakeClient(seed: {
     };
     return builder;
   }
-  return { from: (table: string) => makeBuilder(table), __state: state };
+  return { from: (table: string) => makeBuilder(table), rpc, __state: state, __rpcCalls: rpcCalls };
 }
 
 describe("schema: add_table_row", () => {
@@ -608,7 +644,7 @@ describe("executeAddTableRow (worker-side executor)", () => {
     const updateErr = createFakeClient({
       tables: [TABLE_ROW],
       rows: [seeded],
-      fail: [{ table: "custom_table_rows", op: "update" }]
+      rpcFail: "db down"
     });
     const updateRes = await executeAddTableRow(updateErr as never, BUSINESS_ID, {
       tableId: TABLE_ID,
@@ -725,6 +761,168 @@ describe("executeAddTableRow (worker-side executor)", () => {
       score: 43,
       subscribed: true
     });
+  });
+
+  it("upserts through the custom_table_row_apply RPC, patching only the new values", async () => {
+    // The read-merge-write race: the old code read field_values, merged in
+    // app code, and wrote the whole bag back, so a cell edited between the
+    // read and the write was lost. The merge now happens inside the RPC
+    // under the row lock, so the executor must send only the new values.
+    const seeded = {
+      id: "row-1",
+      table_id: TABLE_ID,
+      field_values: { name: "Old", email: "ada@example.com", score: 99 },
+      created_at: "2026-12-01T00:00:00.000Z"
+    };
+    const client = createFakeClient({ tables: [TABLE_ROW], rows: [seeded] });
+    const res = await executeAddTableRow(client as never, BUSINESS_ID, {
+      tableId: TABLE_ID,
+      values: { name: "Ada", email: "ada@example.com" },
+      upsertKeyField: "email"
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) throw new Error("expected ok");
+    expect(res.updated).toBe(true);
+    expect(res.rowId).toBe("row-1");
+    expect(client.__rpcCalls).toHaveLength(1);
+    const call = client.__rpcCalls[0];
+    expect(call.fn).toBe("custom_table_row_apply");
+    expect(call.args.p_table_id).toBe(TABLE_ID);
+    expect(call.args.p_row_id).toBe("row-1");
+    expect(call.args.p_patch).toEqual({ name: "Ada", email: "ada@example.com" });
+    expect(call.args.p_clear).toEqual([]);
+    expect(call.args.p_replace).toBe(false);
+    expect(call.args.p_set_contact).toBe(false);
+    expect(call.args.p_contact_id).toBeNull();
+    expect(call.args.p_edit_source).toBe("aiflow");
+    expect(call.args.p_edit_actor).toBeNull();
+    // The cell the patch never touched (score 99, edited in between) survives.
+    expect(client.__state.rows[0].field_values).toEqual({
+      name: "Ada",
+      email: "ada@example.com",
+      score: 99
+    });
+  });
+
+  it("stamps the contact onto the RPC upsert on a contact-linked table", async () => {
+    const linked = { ...TABLE_ROW, row_link: "contact" };
+    const contact = { id: "c-1", business_id: BUSINESS_ID, customer_e164: "+16025550100" };
+    const client = createFakeClient({
+      tables: [linked],
+      rows: [
+        {
+          id: "row-1",
+          table_id: TABLE_ID,
+          field_values: { name: "Ada", email: "ada@example.com" },
+          created_at: "2026-12-01T00:00:00.000Z"
+        }
+      ],
+      contacts: [contact]
+    });
+    const res = await executeAddTableRow(client as never, BUSINESS_ID, {
+      tableId: TABLE_ID,
+      values: { name: "Ada", email: "ada@example.com" },
+      upsertKeyField: "email",
+      contactE164: "+16025550100"
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) throw new Error("expected ok");
+    expect(res.updated).toBe(true);
+    expect(client.__rpcCalls).toHaveLength(1);
+    expect(client.__rpcCalls[0].args.p_set_contact).toBe(true);
+    expect(client.__rpcCalls[0].args.p_contact_id).toBe("c-1");
+    expect(client.__state.rows[0].contact_id).toBe("c-1");
+  });
+
+  it("re-files the row when it was deleted between the lookup and the apply", async () => {
+    // The RPC merges under the row lock and returns nothing for a missing
+    // row; reporting ok with the deleted id would be a phantom update, so
+    // the executor falls through to the insert below instead.
+    const seeded = {
+      id: "row-1",
+      table_id: TABLE_ID,
+      field_values: { name: "Ada", email: "ada@example.com" },
+      created_at: "2026-12-01T00:00:00.000Z"
+    };
+    const client = createFakeClient({ tables: [TABLE_ROW], rows: [seeded], rpcEmpty: true });
+    const res = await executeAddTableRow(client as never, BUSINESS_ID, {
+      tableId: TABLE_ID,
+      values: { name: "Ada", email: "ada@example.com" },
+      upsertKeyField: "email"
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) throw new Error("expected ok");
+    expect(res.updated).toBe(false);
+    expect(res.rowId).not.toBe("row-1");
+    expect(client.__state.rows).toHaveLength(2);
+    const filed = client.__state.rows.find((r) => r.id === res.rowId);
+    expect(filed?.field_values).toEqual({ name: "Ada", email: "ada@example.com" });
+  });
+
+  it("re-files the row when the RPC returns no data at all", async () => {
+    const seeded = {
+      id: "row-1",
+      table_id: TABLE_ID,
+      field_values: { name: "Ada", email: "ada@example.com" },
+      created_at: "2026-12-01T00:00:00.000Z"
+    };
+    const client = createFakeClient({ tables: [TABLE_ROW], rows: [seeded], rpcNullData: true });
+    const res = await executeAddTableRow(client as never, BUSINESS_ID, {
+      tableId: TABLE_ID,
+      values: { name: "Ada", email: "ada@example.com" },
+      upsertKeyField: "email"
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) throw new Error("expected ok");
+    expect(res.updated).toBe(false);
+    expect(res.rowId).not.toBe("row-1");
+    expect(client.__state.rows).toHaveLength(2);
+  });
+
+  it("fails clearly when no table is picked (a scrubbed library copy)", async () => {
+    const client = createFakeClient({ tables: [TABLE_ROW] });
+    const res = await executeAddTableRow(client as never, BUSINESS_ID, {
+      tableId: NIL_UUID,
+      values: { name: "Ada" }
+    });
+    expect(res).toEqual({
+      ok: false,
+      error: "add_table_row: no table is picked for this step; pick a table in the flow editor."
+    });
+    expect(client.__state.rows).toHaveLength(0);
+  });
+
+  it("a scrubbed library copy still parses, and its step fails clearly until a table is picked", async () => {
+    const scrubbed = scrubDefinition(
+      parseAiFlowDefinition(
+        defWith(
+          {
+            tableId: TABLE_ID,
+            tableName: "Leads",
+            values: { name: "{{vars.lead_name}}", email: "{{vars.lead_email}}" },
+            upsertKeyField: "email",
+            contactPhoneVar: "lead_phone",
+            saveAs: "lead_row_id"
+          },
+          []
+        )
+      ),
+      { knownNames: [] }
+    );
+    // The scrubbed copy is schema-valid (nil table, placeholder name and
+    // templates), so installing it succeeds; the run fails clearly instead.
+    const reparsed = parseAiFlowDefinition(scrubbed);
+    const step = reparsed.steps.find((s) => s.type === "add_table_row");
+    expect(step).toBeDefined();
+    expect((step as { tableId: string }).tableId).toBe(NIL_UUID);
+    expect((step as { tableName?: string }).tableName).toBe(LIBRARY_STRIPPED_PLACEHOLDER);
+    const client = createFakeClient({ tables: [TABLE_ROW] });
+    const res = await executeAddTableRow(client as never, BUSINESS_ID, {
+      tableId: (step as { tableId: string }).tableId,
+      values: { name: "Ada", email: "ada@example.com" }
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toContain("no table is picked for this step");
   });
 
   it("fails the upsert when the key column has no value to match on", async () => {
