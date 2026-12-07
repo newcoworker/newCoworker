@@ -105,7 +105,10 @@ function bridgeClient(onInsert: (values: Record<string, unknown>) => { error: { 
   };
 }
 
-function autotextClient(businessName: string): AutotextSupabase {
+function autotextClient(
+  businessName: string,
+  contacts?: { data: unknown; error: { message: string } | null }
+): AutotextSupabase {
   return {
     from(table: string) {
       return {
@@ -125,7 +128,17 @@ function autotextClient(businessName: string): AutotextSupabase {
                 };
               }
               return { data: null, error: null };
-            }
+            },
+            // The DNC guard reads contacts with .or(...).limit(...); the fake
+            // answers no tags by default so the guard lets the send through.
+            or: () => ({
+              limit: async () => {
+                if (table === "contacts") {
+                  return contacts ?? { data: [], error: null };
+                }
+                return { data: [], error: null };
+              }
+            })
           })
         }),
         insert: async (values: Record<string, unknown>) => {
@@ -231,6 +244,58 @@ describe("platform SMS the owner and the caller receive land in dashboard histor
     expect(callerThread[0]?.source).toBe("missed_call_autotext");
   });
 
+  it("skips a DNC-tagged contact instead of sending the auto-text", async () => {
+    const before = history.length;
+    const fetchFn = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ data: { id: "msg-dnc" } })
+    }) as unknown as typeof fetch;
+    const outcome = await sendMissedCallAutotext(
+      autotextClient("Amy Laidlaw Real Estate", {
+        data: [{ do_not_contact: false, tags: ["Do Not Contact"] }],
+        error: null
+      }),
+      {
+        businessId: BUSINESS_ID,
+        callerE164: CALLER_E164,
+        reason: "concurrent_limit",
+        telnyxApiKey: "key_test",
+        defaultMessagingProfileId: "prof_env",
+        defaultFromE164: FROM_E164,
+        fetchFn
+      }
+    );
+    expect(outcome).toEqual({ status: "skipped", reason: "do_not_contact" });
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(history).toHaveLength(before);
+  });
+
+  it("fails closed when the DNC lookup errors", async () => {
+    const before = history.length;
+    const fetchFn = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ data: { id: "msg-dnc-err" } })
+    }) as unknown as typeof fetch;
+    const outcome = await sendMissedCallAutotext(
+      autotextClient("Amy Laidlaw Real Estate", {
+        data: null,
+        error: { message: "contacts down" }
+      }),
+      {
+        businessId: BUSINESS_ID,
+        callerE164: CALLER_E164,
+        reason: "concurrent_limit",
+        telnyxApiKey: "key_test",
+        defaultMessagingProfileId: "prof_env",
+        defaultFromE164: FROM_E164,
+        fetchFn
+      }
+    );
+    expect(outcome).toEqual({ status: "skipped", reason: "do_not_contact_lookup_failed" });
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(history).toHaveLength(before);
+  });
+
   it("does not log a bridge text Telnyx refused", async () => {
     const before = history.length;
     const res = await deliverBridgeOperationalSms({
@@ -322,5 +387,39 @@ describe("platform SMS the owner and the caller receive land in dashboard histor
     expect(src.match(/reloadBearer: SMS_RELOAD_BEARER/g)).toHaveLength(3);
     expect(src).toContain("VOICE_BRIDGE_SMS_RELOAD_SECRET");
     expect(src).not.toContain("INTERNAL_CRON_SECRET");
+  });
+
+  it("every bridge SMS source is allowed by the sms_outbound_log check constraint", () => {
+    // The constraint lives in the latest migration that defines it
+    // (20261003044047 as of this PR). If a later migration widens the
+    // constraint, point this test at that migration instead. recordBridgeOutboundSms
+    // is best-effort, so a source outside this list sends the text but
+    // silently never lands in the dashboard Texts thread.
+    const migration = readFileSync(
+      join(
+        __dirname,
+        "../supabase/migrations/20261003044047_sms_outbound_voice_and_autotext_sources.sql"
+      ),
+      "utf8"
+    );
+    const checkStart = migration.indexOf("check (source in (");
+    const check = migration.slice(checkStart, migration.indexOf("));", checkStart));
+    const allowed = [...check.matchAll(/'([a-z_]+)'/g)].map((m) => m[1]);
+    expect(allowed).toHaveLength(15);
+    // Every source string the bridge sends with (index.ts send sites).
+    const src = readFileSync(join(__dirname, "../vps/voice-bridge/src/index.ts"), "utf8");
+    const used = [...src.matchAll(/source: "([a-z_]+)"/g)].map((m) => m[1]);
+    expect(used.length).toBeGreaterThan(0);
+    for (const s of new Set(used)) expect(allowed).toContain(s);
+    // And the union type in telnyx-call-actions.ts lists only allowed sources.
+    const actions = readFileSync(
+      join(__dirname, "../vps/voice-bridge/src/telnyx-call-actions.ts"),
+      "utf8"
+    );
+    const unionStart = actions.indexOf("export type BridgeOperationalSmsSource");
+    const union = actions.slice(unionStart, actions.indexOf(";", unionStart));
+    const members = [...union.matchAll(/"([a-z_]+)"/g)].map((m) => m[1]);
+    expect(members.length).toBeGreaterThan(0);
+    for (const s of members) expect(allowed).toContain(s);
   });
 });

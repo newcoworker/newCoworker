@@ -10,7 +10,7 @@ vi.mock("web-push", () => {
     }
   }
   return {
-    default: { sendNotification: vi.fn(), setVapidDetails: vi.fn() },
+    sendNotification: vi.fn(),
     WebPushError
   };
 });
@@ -33,7 +33,7 @@ vi.mock("@/lib/push/eligibility", async () => {
   return { ...actual, listEligiblePushUserIds: vi.fn() };
 });
 
-import webpush, { WebPushError } from "web-push";
+import { sendNotification, WebPushError } from "web-push";
 import { deliverPush } from "@/lib/push/send";
 import {
   listDeliverablePushSubscriptions,
@@ -90,7 +90,7 @@ beforeEach(() => {
   vi.mocked(pushAllowedForBusiness).mockResolvedValue(true);
   vi.mocked(listDeliverablePushSubscriptions).mockResolvedValue([row()]);
   vi.mocked(listEligiblePushUserIds).mockResolvedValue(new Set(["user-1"]));
-  vi.mocked(webpush.sendNotification).mockResolvedValue({} as never);
+  vi.mocked(sendNotification).mockResolvedValue({} as never);
 });
 
 afterEach(() => {
@@ -108,7 +108,7 @@ describe("push/send: deliverPush", () => {
     ]);
     const result = await deliverPush(INPUT);
     expect(result).toEqual({ ok: true, sent: 2, revoked: 0 });
-    expect(webpush.sendNotification).toHaveBeenCalledTimes(2);
+    expect(sendNotification).toHaveBeenCalledTimes(2);
     expect(stampPushSent).toHaveBeenCalledWith(["a", "b"]);
   });
 
@@ -121,13 +121,13 @@ describe("push/send: deliverPush", () => {
   it("reports not_connected when the scope has no devices", async () => {
     vi.mocked(listDeliverablePushSubscriptions).mockResolvedValue([]);
     expect(await deliverPush(INPUT)).toEqual({ ok: false, reason: "not_connected" });
-    expect(webpush.sendNotification).not.toHaveBeenCalled();
+    expect(sendNotification).not.toHaveBeenCalled();
   });
 
   it("refuses below the tier bar without sending", async () => {
     vi.mocked(pushAllowedForBusiness).mockResolvedValue(false);
     expect(await deliverPush(INPUT)).toEqual({ ok: false, reason: "tier_blocked" });
-    expect(webpush.sendNotification).not.toHaveBeenCalled();
+    expect(sendNotification).not.toHaveBeenCalled();
   });
 
   it("delivers anyway when the tier lookup itself fails", async () => {
@@ -147,7 +147,7 @@ describe("push/send: deliverPush", () => {
   });
 
   it.each([404, 410])("revokes a subscription the push service reports gone (%i)", async (code) => {
-    vi.mocked(webpush.sendNotification).mockRejectedValue(pushError(code));
+    vi.mocked(sendNotification).mockRejectedValue(pushError(code));
     const result = await deliverPush(INPUT);
     expect(result).toEqual({
       ok: false,
@@ -171,14 +171,14 @@ describe("push/send: deliverPush", () => {
    * each device on its next dashboard load.
    */
   it("does NOT revoke on 403, which is a key mismatch and not an expiry", async () => {
-    vi.mocked(webpush.sendNotification).mockRejectedValue(pushError(403));
+    vi.mocked(sendNotification).mockRejectedValue(pushError(403));
     const result = await deliverPush(INPUT);
     expect(revokePushSubscription).not.toHaveBeenCalled();
     expect(result).toEqual({ ok: false, reason: "send_failed", detail: "http_403" });
   });
 
   it.each([413, 429, 500, 503])("does not revoke on %i", async (code) => {
-    vi.mocked(webpush.sendNotification).mockRejectedValue(pushError(code));
+    vi.mocked(sendNotification).mockRejectedValue(pushError(code));
     await deliverPush(INPUT);
     expect(revokePushSubscription).not.toHaveBeenCalled();
   });
@@ -188,7 +188,7 @@ describe("push/send: deliverPush", () => {
       row({ id: "dead", endpoint: "https://fcm.googleapis.com/fcm/send/dead" }),
       row({ id: "live", endpoint: "https://fcm.googleapis.com/fcm/send/live" })
     ]);
-    vi.mocked(webpush.sendNotification)
+    vi.mocked(sendNotification)
       .mockRejectedValueOnce(pushError(410))
       .mockResolvedValueOnce({} as never);
 
@@ -204,7 +204,7 @@ describe("push/send: deliverPush", () => {
     vi.mocked(listDeliverablePushSubscriptions).mockResolvedValue([
       row({ id: "bad", endpoint: "not-a-url" })
     ]);
-    vi.mocked(webpush.sendNotification).mockRejectedValue(pushError(500));
+    vi.mocked(sendNotification).mockRejectedValue(pushError(500));
     expect(await deliverPush(INPUT)).toEqual({
       ok: false,
       reason: "send_failed",
@@ -213,7 +213,7 @@ describe("push/send: deliverPush", () => {
   });
 
   it("reports send_failed on a non-WebPushError throw", async () => {
-    vi.mocked(webpush.sendNotification).mockRejectedValue(new Error("socket hang up"));
+    vi.mocked(sendNotification).mockRejectedValue(new Error("socket hang up"));
     expect(await deliverPush(INPUT)).toEqual({
       ok: false,
       reason: "send_failed",
@@ -222,7 +222,7 @@ describe("push/send: deliverPush", () => {
   });
 
   it("reports send_failed on a thrown non-Error", async () => {
-    vi.mocked(webpush.sendNotification).mockRejectedValue("string blew up");
+    vi.mocked(sendNotification).mockRejectedValue("string blew up");
     expect(await deliverPush(INPUT)).toEqual({
       ok: false,
       reason: "send_failed",
@@ -253,7 +253,7 @@ describe("push/send: deliverPush", () => {
       row({ id: "dead", endpoint: "https://fcm.googleapis.com/fcm/send/dead" }),
       row({ id: "live", endpoint: "https://fcm.googleapis.com/fcm/send/live" })
     ]);
-    vi.mocked(webpush.sendNotification)
+    vi.mocked(sendNotification)
       .mockRejectedValueOnce(pushError(410))
       .mockResolvedValueOnce({} as never);
     vi.mocked(revokePushSubscription).mockRejectedValue(new Error("write failed"));
@@ -269,21 +269,30 @@ describe("push/send: deliverPush", () => {
 
   it("passes the notification id through so a tap can be attributed", async () => {
     await deliverPush({ ...INPUT, notificationId: "n-1", tag: "contact:x" });
-    const payload = JSON.parse(vi.mocked(webpush.sendNotification).mock.calls[0][1] as string);
+    const payload = JSON.parse(vi.mocked(sendNotification).mock.calls[0][1] as string);
     expect(payload.notificationId).toBe("n-1");
     expect(payload.tag).toBe("contact:x");
   });
 
-  it("sends the subscription in the shape web-push expects", async () => {
+  it("sends the subscription and the per-request VAPID keys", async () => {
     await deliverPush(INPUT);
-    expect(vi.mocked(webpush.sendNotification).mock.calls[0][0]).toEqual({
+    expect(vi.mocked(sendNotification).mock.calls[0][0]).toEqual({
       endpoint: "https://fcm.googleapis.com/fcm/send/one",
       keys: { p256dh: "key", auth: "auth" }
+    });
+    // web-push 4 signs from options.vapidDetails. The process-global
+    // setVapidDetails export is unbound and must not be the path we use.
+    expect(vi.mocked(sendNotification).mock.calls[0][2]).toEqual({
+      vapidDetails: {
+        subject: "mailto:a@b.com",
+        publicKey: "pub",
+        privateKey: "priv"
+      }
     });
   });
 
   it("reports send_failed, not all_expired, when nothing landed and nothing expired", async () => {
-    vi.mocked(webpush.sendNotification).mockRejectedValue(pushError(500));
+    vi.mocked(sendNotification).mockRejectedValue(pushError(500));
     const result = await deliverPush(INPUT);
     expect(result).toEqual({ ok: false, reason: "send_failed", detail: "http_500" });
   });
@@ -299,8 +308,8 @@ describe("push/send: deliverPush", () => {
     ]);
     const result = await deliverPush(INPUT);
     expect(result).toEqual({ ok: true, sent: 1, revoked: 0 });
-    expect(webpush.sendNotification).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(webpush.sendNotification).mock.calls[0][0]).toEqual({
+    expect(sendNotification).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(sendNotification).mock.calls[0][0]).toEqual({
       endpoint: "https://fcm.googleapis.com/fcm/send/owner",
       keys: { p256dh: "key", auth: "auth" }
     });
@@ -314,7 +323,7 @@ describe("push/send: deliverPush", () => {
       row({ id: "admin-b", user_id: "admin-1", endpoint: "https://fcm.googleapis.com/fcm/send/admin-b" })
     ]);
     expect(await deliverPush(INPUT)).toEqual({ ok: false, reason: "not_connected" });
-    expect(webpush.sendNotification).not.toHaveBeenCalled();
+    expect(sendNotification).not.toHaveBeenCalled();
     // Two devices, one user: revoke once, scoped to the business, not the endpoint.
     expect(revokePushSubscriptionsForUser).toHaveBeenCalledTimes(1);
     expect(revokePushSubscriptionsForUser).toHaveBeenCalledWith(BIZ, "admin-1");
@@ -331,7 +340,7 @@ describe("push/send: deliverPush", () => {
     ]);
     vi.mocked(revokePushSubscriptionsForUser).mockRejectedValue(new Error("write failed"));
     expect(await deliverPush(INPUT)).toEqual({ ok: true, sent: 1, revoked: 0 });
-    expect(webpush.sendNotification).toHaveBeenCalledTimes(1);
+    expect(sendNotification).toHaveBeenCalledTimes(1);
   });
 
   it("fails open and sends to every row when eligibility cannot be resolved", async () => {

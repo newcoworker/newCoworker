@@ -223,6 +223,23 @@ describe("salvageFlowDefinition: step salvage (zod level)", () => {
     const off = salvageFlowDefinition({ ...VALID, options: { hideFromDigest: false } });
     expect(off!.definition.options?.hideFromDigest).toBeUndefined();
   });
+
+  it("keeps checkBookingLinkBeforeInactive: false through a repair, so the opt-out survives", () => {
+    // Salvage runs on an EDIT of a live flow, not only on AI-generated drafts.
+    // Dropping an explicit false here would silently re-enable the booking-link
+    // check before mark Inactive, and the next cold owner alert is where the
+    // owner would find out.
+    const off = salvageFlowDefinition({
+      ...VALID,
+      options: { checkBookingLinkBeforeInactive: false }
+    });
+    expect(off!.definition.options?.checkBookingLinkBeforeInactive).toBe(false);
+    const on = salvageFlowDefinition({
+      ...VALID,
+      options: { checkBookingLinkBeforeInactive: true }
+    });
+    expect(on!.definition.options?.checkBookingLinkBeforeInactive).toBeUndefined();
+  });
 });
 
 describe("salvageFlowDefinition: semantic repair loop", () => {

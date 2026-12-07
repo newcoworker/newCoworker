@@ -149,6 +149,10 @@ describe("buildOwnerSurfaceSystem, optional blocks", () => {
     const without = build({ bridgeToolsDeclared: false });
     const with_ = build({ bridgeToolsDeclared: true });
     expect(with_.length).toBeGreaterThan(without.length);
+    expect(with_).not.toContain("list_meetings");
+    const meetings = build({ bridgeToolsDeclared: true, meetingToolsDeclared: true }); // pragma: allowlist secret
+    expect(meetings).toContain("list_meetings");
+    expect(meetings.length).toBeGreaterThan(with_.length);
   });
 
   it("labels the transcript with the surface's own wording", () => {

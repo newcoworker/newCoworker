@@ -27,6 +27,7 @@ import { greetingFirstName } from "../greeting_name.ts";
 import { NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE } from "../sms_prompt_lines.ts";
 import { smsBodyIncompleteReason, stripTrailingOptOutFooter } from "../sms_outbound_guard.ts";
 import { truncateAtWord } from "../text_truncate.ts";
+import { CALL_REASON } from "./call_outcome_meta.ts";
 import { capacityRetryPlan } from "./capacity_retry.ts";
 import { stampOfferEnded } from "./late_claim.ts";
 import type { OfferRouting } from "./routing.ts";
@@ -878,6 +879,16 @@ export function warmCallPlaceFailureText(leadLabel: string, phrase: string): str
   return `Couldn't call you about ${who} (${why}). Reply 1 to retry.`;
 }
 
+/**
+ * Owner text when the rolling dial cap, not a failed dial, ends the call.
+ * No reply-1 invitation: the cap is temporary and the call never failed
+ * to connect, so the retry text would misstate what happened.
+ */
+function warmCallDialCapNotice(leadLabel: string): string {
+  const who = leadLabel.trim() || "this lead";
+  return `Couldn't call you about ${who} (already tried them several times today).`;
+}
+
 /** Who hears that the call did not go out: the person who replied, else the dial target. */
 export function warmCallFailureRecipient(replyFrom: unknown, ownerE164: unknown): string {
   const reply = typeof replyFrom === "string" ? replyFrom.trim() : "";
@@ -926,6 +937,11 @@ export type WarmCallDialFailurePlan =
       errorCode: string;
     }
   | {
+      kind: "skip";
+      reason: string;
+      errorCode: string;
+    }
+  | {
       kind: "stop";
       reason: string;
       errorCode: string;
@@ -937,6 +953,12 @@ export type WarmCallDialFailurePlan =
  * Capacity and budget with dialed:false (retryable) use capacityRetryPlan,
  * the same 2, 5, 12 minute backoff as place_ai_call. Anything else, and a
  * plan that has given up, stops and tells the owner to reply 1.
+ *
+ * A guard refusal is not an originate refusal: the call never went out.
+ * Consent blocks (opt-out, do-not-contact) and a permanently unreachable
+ * number skip outright, and the rolling dial cap defers on the same backoff
+ * instead of failing. Only a real dial failure gets the "couldn't connect,
+ * reply 1 to retry" owner text.
  */
 export function decideWarmCallDialFailure(
   attempt: WarmCallDialAttempt,
@@ -945,6 +967,33 @@ export function decideWarmCallDialFailure(
   if (attempt.ok) return null;
   const errorCode = (attempt.errorCode ?? "").trim();
   const reason = (attempt.reason ?? "").trim() || errorCode || "dial_failed";
+  // A guard refusal is not a dial failure: the call never went out. A
+  // consent block and a permanently unreachable number are skipped
+  // outright, never retried and never texted "reply 1 to retry".
+  if (
+    reason === CALL_REASON.OPTED_OUT ||
+    reason === CALL_REASON.DO_NOT_CONTACT ||
+    reason === CALL_REASON.NUMBER_NOT_REACHABLE
+  ) {
+    return { kind: "skip", reason, errorCode };
+  }
+  // The rolling dial cap is transient: defer on the same backoff as a
+  // capacity refusal, and re-check the guard on resume. Once the backoff
+  // is exhausted the step stops, but the owner hears the true reason, not
+  // "couldn't connect, reply 1 to retry": the cap is not a dial failure.
+  if (reason === CALL_REASON.DIAL_CAP) {
+    const plan = capacityRetryPlan(args.retriesSoFar, args.rand);
+    if (plan.kind === "defer") {
+      return {
+        kind: "retry",
+        delayMs: plan.delayMs,
+        retriesSoFar: plan.retriesSoFar,
+        reason,
+        errorCode
+      };
+    }
+    return { kind: "stop", reason, errorCode, notice: warmCallDialCapNotice(args.leadLabel) };
+  }
   const notice = warmCallPlaceFailureText(args.leadLabel, warmCallFailurePhrase(errorCode, reason));
   if (attempt.retryable && (errorCode === "capacity" || errorCode === "budget")) {
     const plan = capacityRetryPlan(args.retriesSoFar, args.rand);
