@@ -1786,6 +1786,49 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
+  it("confirms a longer hours spelling when a holidays range shares the excerpt", async () => {
+    // Bugbot (round 31): after the memory-fact hours rewrite, the
+    // leftover check still classifies the new field against the
+    // pre-rewrite combined document, so the longer confirmed
+    // spelling shifts the holidays copy onto the wrong span and the
+    // confirm is rejected even though the plain-hours copy was
+    // already replaced. The leftover check must rebuild its context
+    // from the rewritten text. On the parent head the confirm fails
+    // and nothing is written.
+    const factConflict = memoryFactPlainHoursConflict();
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Hours", content: "Open 9:00 AM to 5:00 PM." }],
+        total_chars: 30
+      }))
+    });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "hours",
+        object_value: "Open 9am-5pm, holidays 9am-5pm.",
+        object_entity_id: null,
+        source_text: "Open 9am-5pm, holidays 9am-5pm."
+      }
+    ];
+    const result = await resolveConflict(BIZ, "conflict-1", "9:00 AM to 5:00 PM", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    const factCall = harness.deps.replaceFact.mock.calls[0] as unknown[];
+    expect(factCall[1]).toMatchObject({
+      objectValue: "Open 9:00 AM to 5:00 PM, holidays 9am-5pm.",
+      sourceText: "Open 9:00 AM to 5:00 PM, holidays 9am-5pm."
+    });
+    const factEdit = result.edits.find((edit) => edit.ref.kind === "memory_fact");
+    expect(factEdit?.status).toBe("rewritten");
+    expect(factEdit?.before).toBe("Open 9am-5pm, holidays 9am-5pm.");
+    expect(factEdit?.after).toBe("Open 9:00 AM to 5:00 PM, holidays 9am-5pm.");
+    expect(harness.deps.markResolved).toHaveBeenCalledTimes(1);
+  });
+
   it("leaves a Saturday-only source text alone while rewriting the plain object value", async () => {
     // Bugbot PBBg: the object value states the plain hours, so it is
     // rewritten, but the source text states only Saturday hours. The

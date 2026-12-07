@@ -1569,6 +1569,17 @@ async function rewriteMemoryFactLocation(
     (sourceText === ""
       ? `Owner-confirmed value: ${confirmedValue}`
       : sourceText);
+  // Bugbot (round 31): rebuild the hours contexts from the rewritten
+  // text before the leftover check. The contexts above classify the
+  // pre-rewrite row, so a longer confirmed spelling shifts a
+  // leftover copy (a holiday line, another day) onto the wrong span
+  // of the pre-rewrite combined document, and bindRangeDays throws
+  // or the confirm is rejected even though the plain-hours copy was
+  // already replaced.
+  const newHoursContexts = hoursContextsForRow({
+    object_value: newObjectValue,
+    source_text: newSourceText
+  });
   if (
     holdsStaleExcerptAfterRewrite(
       newObjectValue,
@@ -1576,7 +1587,7 @@ async function rewriteMemoryFactLocation(
       confirmedValue,
       dayQualifier,
       kind,
-      hoursContexts?.object
+      newHoursContexts?.object
     ) ||
     holdsStaleExcerptAfterRewrite(
       newSourceText,
@@ -1584,7 +1595,7 @@ async function rewriteMemoryFactLocation(
       confirmedValue,
       dayQualifier,
       kind,
-      hoursContexts?.source
+      newHoursContexts?.source
     )
   ) {
     return [
