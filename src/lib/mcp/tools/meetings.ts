@@ -307,7 +307,7 @@ function patchFrom(args: {
 const PAYMENT_NOTE =
   "Payment and Square catalog settings are included as read-only. Change those on the Bookings page.";
 
-export const listMeetingsTool = defineMcpTool({
+const listMeetingsTool = defineMcpTool({
   name: "list_meetings",
   title: "List Meetings",
   annotations: TOOL_BEHAVIOR.readLocal,
@@ -326,7 +326,7 @@ export const listMeetingsTool = defineMcpTool({
   }
 });
 
-export const getMeetingTool = defineMcpTool({
+const getMeetingTool = defineMcpTool({
   name: "get_meeting",
   title: "Get a Meeting",
   annotations: TOOL_BEHAVIOR.readLocal,
@@ -350,7 +350,7 @@ export const getMeetingTool = defineMcpTool({
   }
 });
 
-export const createMeetingTool = defineMcpTool({
+const createMeetingTool = defineMcpTool({
   name: "create_meeting",
   title: "Create a Meeting",
   annotations: TOOL_BEHAVIOR.writeLocal,
@@ -386,7 +386,7 @@ export const createMeetingTool = defineMcpTool({
   }
 });
 
-export const updateMeetingTool = defineMcpTool({
+const updateMeetingTool = defineMcpTool({
   name: "update_meeting",
   title: "Update a Meeting",
   annotations: TOOL_BEHAVIOR.mutateLocal,
@@ -418,7 +418,7 @@ export const updateMeetingTool = defineMcpTool({
   }
 });
 
-export const deleteMeetingTool = defineMcpTool({
+const deleteMeetingTool = defineMcpTool({
   name: "delete_meeting",
   title: "Delete a Meeting",
   annotations: TOOL_BEHAVIOR.mutateLocal,
