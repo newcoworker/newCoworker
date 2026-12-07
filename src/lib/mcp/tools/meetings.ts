@@ -439,7 +439,7 @@ export const deleteMeetingTool = defineMcpTool({
     if (!rows.some((row) => row.id === args.id)) throw new McpToolError(NOT_FOUND);
     await deleteMeetingType(businessId, args.id);
     return {
-      deleted: YES as const,
+      deleted: YES,
       id: args.id,
       note: "Appointments already booked under this Meeting stay on the calendar."
     };
