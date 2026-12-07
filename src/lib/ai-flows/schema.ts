@@ -1065,10 +1065,12 @@ const nonBranchStepMembers = [
     // anywhere in it (subjectNamesFirstName); a message that fails the test
     // is reported as a miss with skipped_subject, before any extraction,
     // merge, or follow-up. The HomeLight contact retry sets this and
-    // additionally requires the "Contact information for" prefix on its
-    // own path, so a newer "Contact information for Josephine King" email
-    // never overwrites Joseph's contact. Other callers omit it and keep
-    // today's behavior.
+    // requires the "Contact information for" prefix, so a newer "Contact
+    // information for Josephine King" email never overwrites Joseph's
+    // contact. A HomeLight contact-detail read gets the same default from
+    // the planner even when the step omits this field. A New Referral alert
+    // parse (it also extracts price, timeframe, or summary) omits it and
+    // keeps today's match.
     subjectFirstName: z.string().min(1).max(200).optional(),
     when: whenSchema.optional()
   }),

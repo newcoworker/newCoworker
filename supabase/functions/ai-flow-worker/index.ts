@@ -319,7 +319,12 @@ import {
   lateHomeLightDetailsText,
   readContactRetryState,
   reconcileHomeLightPendingContact,
-  subjectNamesFirstName
+  dropMismatchedEmailContact,
+  hasEmailContactSource,
+  rememberHomeLightEmailContact,
+  stepReferencesEmailContact,
+  subjectNamesFirstName,
+  type DroppedEmailContact
 } from "../_shared/ai_flows/homelight_contact_retry.ts";
 import { saveLeadOnFirstSight } from "../_shared/ai_flows/lead_contact_sight.ts";
 import {
@@ -5358,6 +5363,11 @@ async function runStep(
     stampPostRouteAi(routing, Date.now());
   }
   await recordStep(supabase, run, index, step, "running");
+  // A lead-facing send that would use contact details taken from a HomeLight
+  // email re-checks that email's subject before the planner renders the
+  // recipient. A mismatch restores the previous values and the send does
+  // not use them.
+  await maybeRejectEmailContactForLeadSend(supabase, run, step, index, scope);
   // planStep's switch is compile-time exhaustive, but at RUNTIME a stored
   // definition can carry a step type this deploy predates (two agents
   // deploying in parallel raced exactly this way once, the old worker died
@@ -7684,7 +7694,9 @@ async function emailExtractStep(
         connectionId: action.connectionId,
         ...(action.fromContains ? { fromContains: action.fromContains } : {}),
         ...(action.bodyContains.length ? { bodyContains: action.bodyContains } : {}),
-        lookbackMinutes: action.lookbackMinutes
+        lookbackMinutes: action.lookbackMinutes,
+        ...(action.subjectFirstName ? { subjectFirstName: action.subjectFirstName } : {}),
+        ...(action.requireHomeLightSubject ? { requireHomeLightSubject: true } : {}) // pragma: allowlist secret
       })
     });
   } catch (e) {
@@ -7775,7 +7787,27 @@ async function emailExtractStep(
   }
   const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "email_extract");
   canonicalizeExtractedWebSource(out, scope);
+  const previousContact: Record<string, unknown> = {};
+  for (const field of action.fields) previousContact[field.name] = scope.vars[field.name];
   Object.assign(scope.vars, out);
+  // Record which contact values this HomeLight email wrote, then refuse any
+  // whose subject does not name the lead, before the street follow-up or
+  // the step result can use them. The late-details hook and lead-facing
+  // sends check again.
+  rememberHomeLightEmailContact(scope.vars, {
+    fromContains: action.fromContains,
+    subject: typeof data.subject === "string" ? data.subject : "",
+    written: out,
+    previous: previousContact
+  });
+  const dropped = dropMismatchedEmailContact(scope.vars);
+  if (dropped) {
+    for (const name of dropped.cleared) {
+      const restored = scope.vars[name];
+      out[name] = typeof restored === "string" ? restored : "";
+    }
+    await logRejectedEmailContact(supabase, run, scope, dropped);
+  }
   await maybeSendStreetAddressFollowUp(supabase, run, scope);
   // Surface the message identity so a caller that reads by query (the
   // HomeLight contact retry) can log which message it actually read.
@@ -8104,11 +8136,74 @@ async function resolveHomeLightLateDetailsTeamPhone(
  * both sends return without throwing. Best-effort: the caller catches, so
  * a hook failure never breaks the run.
  */
+const EMAIL_CONTACT_LEAD_SEND_TYPES = new Set([
+  "send_sms",
+  "send_whatsapp",
+  "send_email",
+  "place_ai_call",
+  "warm_call",
+  "follow_up_cadence",
+  "share_document",
+  "reply_to_comment"
+]);
+
+async function logRejectedEmailContact(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  dropped: DroppedEmailContact,
+  stepIndex?: number
+): Promise<void> {
+  const first =
+    typeof scope.vars.lead_first_name === "string" ? scope.vars.lead_first_name.trim() : "";
+  await systemLog(supabase, {
+    businessId: run.business_id,
+    source: "aiflow",
+    level: "warn",
+    event: "ai_flow_email_contact_subject_rejected",
+    message: first
+      ? `HomeLight email subject does not name ${first}, so those contact details were not used.`
+      : "HomeLight email subject does not name this lead, so those contact details were not used.",
+    payload: {
+      run_id: run.id,
+      flow_id: run.flow_id,
+      ...(stepIndex !== undefined ? { step_index: stepIndex } : {}),
+      subjects: dropped.subjects,
+      cleared: dropped.cleared
+    }
+  });
+}
+
+/**
+ * Before a lead-facing send that uses contact vars taken from a HomeLight
+ * email, re-check that the source subject names this lead. If it does not,
+ * those details are restored to their previous values and are not sent.
+ */
+async function maybeRejectEmailContactForLeadSend(
+  supabase: Supabase,
+  run: RunRow,
+  step: FlowStep,
+  index: number,
+  scope: Scope
+): Promise<void> {
+  if (!EMAIL_CONTACT_LEAD_SEND_TYPES.has(step.type)) return;
+  if (!hasEmailContactSource(scope.vars)) return;
+  if (!stepReferencesEmailContact(step, scope.vars)) return;
+  if (!(await isLeadFacingStep(supabase, run, step, scope))) return;
+  const dropped = dropMismatchedEmailContact(scope.vars);
+  if (!dropped) return;
+  await logRejectedEmailContact(supabase, run, scope, dropped, index);
+}
+
 async function maybeSendLateHomeLightDetails(
   supabase: Supabase,
   run: RunRow,
   scope: Scope
 ): Promise<{ parked: boolean; resumeAtMs?: number }> {
+  // The late text is built from the contact vars. Refuse details whose
+  // source email subject does not name this lead before deciding to send.
+  const dropped = dropMismatchedEmailContact(scope.vars);
+  if (dropped) await logRejectedEmailContact(supabase, run, scope, dropped);
   const windowZone = scope.timeWindow
     ? resolveRecipientZone(scope, scope.timeWindow.timezone)
     : undefined;

@@ -11,9 +11,15 @@
  * /api/internal/aiflow-email-fetch route, which invokes this. Matching: the most
  * recent inbox message (within `lookbackMinutes`) whose sender contains
  * `fromContains` AND whose subject+body contains EVERY `bodyContains` term (all
- * case-insensitive; an empty list/term matches everything). Requiring multiple
- * terms (e.g. first name AND city) disambiguates two leads who share a first
- * name within the same window.
+ * case-insensitive; an empty list/term matches everything). A term that is only
+ * a name (letters, with internal apostrophes or hyphens) matches as a whole
+ * word, so Tim does not match Timeframe. Other terms stay substrings.
+ * Requiring multiple terms (e.g. first name AND city) disambiguates two leads
+ * who share a first name within the same window. When `subjectFirstName` is
+ * set, the chosen message's subject must name that first name the same way.
+ * `requireHomeLightSubject` also requires the "Contact information for" prefix.
+ * Those two checks are lockstep with subjectNamesFirstName and
+ * isHomeLightContactEmailSubject in the worker shared module.
  *
  * Read-only and best-effort: a miss returns `{ found: false }` (the step simply
  * backfills nothing), and a provider/connection error throws (the worker retries).
@@ -39,6 +45,14 @@ export type EmailFetchQuery = {
   bodyContains?: string[];
   /** How far back to look (minutes). */
   lookbackMinutes: number;
+  /**
+   * When set, skip a message whose subject does not name this first name as
+   * a whole word, and keep looking. A newer wrong-lead email must not hide
+   * this lead's older message.
+   */
+  subjectFirstName?: string;
+  /** With subjectFirstName, also require the HomeLight contact-email prefix. */
+  requireHomeLightSubject?: boolean;
 };
 
 export type EmailFetchResult =
@@ -79,25 +93,92 @@ function providerFromAddress(fromContains: string): string {
 
 type MailboxLink = { connectionId: string; providerConfigKey: string };
 
+/** Escape a name for a RegExp. Same set as the worker's subjectNamesFirstName. */
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * A match term that is only a personal name. Digits, spaces, and other
+ * punctuation stay on the substring path (a price fragment, a city and
+ * state, a full subject line).
+ */
+function isNameMatchTerm(term: string): boolean {
+  return /^[A-Za-z]+(?:[-'][A-Za-z]+)*$/.test(term);
+}
+
+/**
+ * Whether `text` names `firstName` as a whole word. A hyphen counts as a
+ * word character, so Tim does not match Timeframe or Tim-K, and Joseph does
+ * not match Josephine. Lockstep with subjectNamesFirstName in
+ * supabase/functions/_shared/ai_flows/homelight_contact_retry.ts.
+ */
+export function emailSubjectNamesFirstName(
+  subject: string | null | undefined,
+  firstName: string | null | undefined
+): boolean {
+  const text = String(subject ?? "").trim();
+  const name = String(firstName ?? "").trim();
+  if (!text || !name) return false;
+  const pattern = new RegExp(`(?<![\\w-])${escapeRegExp(name)}(?![\\w-])`, "i");
+  return pattern.test(text);
+}
+
+/**
+ * Whether the subject is HomeLight's contact email for this lead.
+ * Lockstep with isHomeLightContactEmailSubject in the worker shared module.
+ */
+export function emailSubjectIsHomeLightContact(
+  subject: string | null | undefined,
+  firstName: string | null | undefined
+): boolean {
+  const text = String(subject ?? "").trim();
+  if (!/^contact information for\s+/i.test(text)) return false;
+  return emailSubjectNamesFirstName(text, firstName);
+}
+
+export type PickBestMatchOptions = {
+  subjectFirstName?: string;
+  requireHomeLightSubject?: boolean;
+};
+
 /**
  * Pick the most recent message that passes the from filter AND contains EVERY
  * body term. Pure + exported for unit tests. `receivedAt` (ISO) drives recency;
  * messages without one sort last (treated as oldest) so a dated match always
  * wins. Blank terms are ignored; an empty term list means "no body filter".
+ * A name term matches as a whole word. When subjectFirstName is set, a message
+ * whose subject fails that check is skipped so an older matching message can
+ * still win.
  */
 export function pickBestMatch(
   messages: InboundEmailMessage[],
   fromContains: string,
-  bodyContains: string[]
+  bodyContains: string[],
+  options: PickBestMatchOptions = {}
 ): InboundEmailMessage | null {
   const from = fromContains.trim().toLowerCase();
-  const terms = bodyContains.map((t) => t.trim().toLowerCase()).filter((t) => t.length > 0);
+  const terms = bodyContains
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0)
+    .map((t) => ({ raw: t, lower: t.toLowerCase(), name: isNameMatchTerm(t) }));
+  const firstName = (options.subjectFirstName ?? "").trim();
   let best: InboundEmailMessage | null = null;
   let bestMs = -Infinity;
   for (const m of messages) {
     if (from && !m.fromEmail.toLowerCase().includes(from)) continue;
-    const hay = `${m.subject}\n${m.bodyText}`.toLowerCase();
-    if (!terms.every((t) => hay.includes(t))) continue;
+    if (firstName) {
+      const subjectOk = options.requireHomeLightSubject
+        ? emailSubjectIsHomeLightContact(m.subject, firstName)
+        : emailSubjectNamesFirstName(m.subject, firstName);
+      if (!subjectOk) continue;
+    }
+    const originalHay = `${m.subject}\n${m.bodyText}`;
+    const hay = originalHay.toLowerCase();
+    const termsOk = terms.every((t) =>
+      t.name ? emailSubjectNamesFirstName(originalHay, t.raw) : hay.includes(t.lower)
+    );
+    if (!termsOk) continue;
     const ms = m.receivedAt ? Date.parse(m.receivedAt) : Number.NaN;
     const sortMs = Number.isFinite(ms) ? ms : -Infinity;
     if (best === null || sortMs > bestMs) {
@@ -296,7 +377,10 @@ export async function findMatchingInboundEmail(
     providerFromKey(conn.provider_config_key) === "google"
       ? await readGmailInbox(query.businessId, link, sinceMs, fromContains, options)
       : await readMicrosoftInbox(query.businessId, link, sinceMs, fromContains, options);
-  const best = pickBestMatch(messages, fromContains, query.bodyContains ?? []);
+  const best = pickBestMatch(messages, fromContains, query.bodyContains ?? [], {
+    subjectFirstName: query.subjectFirstName,
+    requireHomeLightSubject: query.requireHomeLightSubject
+  });
   if (!best) return capped ? { found: false, unknown: true } : { found: false };
   return {
     found: true,

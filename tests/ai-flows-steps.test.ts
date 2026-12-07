@@ -1128,9 +1128,29 @@ describe("planStep: email_extract", () => {
         bodyContains: ["Javier", "Mesa, AZ"],
         lookbackMinutes: 30,
         fields: [{ name: "lead_phone" }, { name: "lead_address" }],
-        fillOnlyEmpty: true
+        fillOnlyEmpty: true, // pragma: allowlist secret
+        // HomeLight contact-detail read: default the subject guard to the
+        // lead's first name and require the contact-email prefix.
+        subjectFirstName: "Javier",
+        requireHomeLightSubject: true // pragma: allowlist secret
       }
     });
+  });
+  it("does not default the contact-email prefix on a New Referral alert parse", () => {
+    const alert = {
+      ...base,
+      fields: [
+        { name: "lead_phone" },
+        { name: "email_price" },
+        { name: "email_timeframe" },
+        { name: "email_summary" }
+      ]
+    };
+    const r = planStep(alert, { vars: { lead_first_name: "Tim", city: "Mesa" } });
+    expect(r.ok).toBe(true); // pragma: allowlist secret
+    if (!r.ok || r.action.kind !== "email_extract") return;
+    expect(r.action.subjectFirstName).toBeUndefined();
+    expect(r.action.requireHomeLightSubject).toBeUndefined();
   });
   it("drops terms that render blank so a missing optional var never blocks the match", () => {
     const r = planStep(base, { vars: { lead_first_name: "Javier" } });
