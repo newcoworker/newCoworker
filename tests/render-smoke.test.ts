@@ -25,6 +25,7 @@ import {
   findServerLogErrors,
   isLocalAppUrl,
   isLocalSupabaseUrl,
+  isLoginRedirect,
   ssrStorageKey
 } from "../scripts/ci/render-smoke-lib";
 
@@ -242,6 +243,38 @@ describe("chunkCookieValue", () => {
     });
     const reassembled = chunks.map((c) => encodeURIComponent(c.value)).join("");
     expect(reassembled).toBe(encodeURIComponent(value));
+  });
+});
+
+describe("isLoginRedirect", () => {
+  const appUrl = "http://localhost:3000";
+
+  it("flags the absolute login Location the proxy sends", () => {
+    // src/proxy.ts builds the unauthenticated redirect with
+    // NextResponse.redirect on a cloned nextUrl, so the Location is absolute.
+    expect(
+      isLoginRedirect("http://localhost:3000/login?redirectTo=%2Fdashboard%2Fwebchat", appUrl)
+    ).toBe(true);
+  });
+
+  it("flags a relative login redirect", () => {
+    expect(isLoginRedirect("/login?redirectTo=/dashboard", appUrl)).toBe(true);
+    expect(isLoginRedirect("/login", appUrl)).toBe(true);
+  });
+
+  it("does not flag a plan-gate redirect to another dashboard page", () => {
+    expect(isLoginRedirect("http://localhost:3000/dashboard/billing", appUrl)).toBe(false);
+    expect(isLoginRedirect("/dashboard/billing", appUrl)).toBe(false);
+  });
+
+  it("does not flag a path that merely starts with /login", () => {
+    expect(isLoginRedirect("/loginx", appUrl)).toBe(false);
+    expect(isLoginRedirect("http://localhost:3000/login-help", appUrl)).toBe(false);
+  });
+
+  it("does not flag a null or unparseable Location", () => {
+    expect(isLoginRedirect(null, appUrl)).toBe(false);
+    expect(isLoginRedirect("http://[", appUrl)).toBe(false);
   });
 });
 

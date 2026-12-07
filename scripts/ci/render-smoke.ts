@@ -44,6 +44,7 @@ import {
   findServerLogErrors,
   isLocalAppUrl,
   isLocalSupabaseUrl,
+  isLoginRedirect,
   type RenderSmokeRoute,
   type SsrSession
 } from "./render-smoke-lib";
@@ -254,8 +255,10 @@ async function checkRoute(
     passed = markers.length === 0;
   } else if (status !== null && status >= 300 && status < 400) {
     // A redirect is a pass only when it is a plan-gate redirect, never a
-    // bounce back to login (that means the session was not accepted).
-    passed = location !== null && !location.startsWith("/login");
+    // bounce back to login (that means the session was not accepted). The
+    // Location is absolute (the proxy redirects with NextResponse.redirect),
+    // so resolve it against APP_URL and compare the pathname.
+    passed = location !== null && !isLoginRedirect(location, APP_URL);
   } else {
     passed = false;
   }

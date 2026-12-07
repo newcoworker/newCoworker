@@ -211,3 +211,21 @@ export function findServerLogErrors(log: string): string[] {
   if (!log) return [];
   return log.split("\n").filter((line) => line.includes("Error:"));
 }
+
+/**
+ * True when a redirect Location is a bounce back to /login, meaning the
+ * session was not accepted. The proxy builds the unauthenticated redirect
+ * with NextResponse.redirect on a cloned nextUrl (src/proxy.ts), so the
+ * Location is absolute (http://localhost:3000/login?redirectTo=...); a bare
+ * startsWith("/login") never matches it and the bounce counts as a pass.
+ * Resolve against the app URL and compare the pathname. A null or
+ * unparseable Location is not a login bounce.
+ */
+export function isLoginRedirect(location: string | null, appUrl: string): boolean {
+  if (location === null) return false;
+  try {
+    return new URL(location, appUrl).pathname === "/login";
+  } catch {
+    return false;
+  }
+}
