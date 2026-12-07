@@ -45,7 +45,8 @@ export const MCP_BRIDGE_GATE_KEYS = [
   "manage_agents",
   "update_business_profile",
   "update_business_knowledge",
-  "manage_coworker_tools"
+  "manage_coworker_tools",
+  "manage_meetings"
 ] as const;
 
 export type McpBridgeGateKey = (typeof MCP_BRIDGE_GATE_KEYS)[number];
@@ -82,7 +83,12 @@ export const MCP_BRIDGE_TOOL_GATES: Readonly<Record<string, McpBridgeGateKey>> =
   update_business_profile: "update_business_profile",
   get_business_knowledge: "update_business_knowledge",
   update_business_knowledge: "update_business_knowledge",
-  update_coworker_tool_settings: "manage_coworker_tools"
+  update_coworker_tool_settings: "manage_coworker_tools",
+  list_meetings: "manage_meetings",
+  get_meeting: "manage_meetings",
+  create_meeting: "manage_meetings",
+  update_meeting: "manage_meetings",
+  delete_meeting: "manage_meetings"
 };
 
 export const MCP_BRIDGE_TOOL_NAMES: readonly string[] = Object.keys(MCP_BRIDGE_TOOL_GATES);
@@ -124,7 +130,12 @@ export const MCP_BRIDGE_TOOL_ACTIONS: Readonly<Record<string, BusinessAction>> =
   update_business_profile: "manage_settings",
   get_business_knowledge: "manage_settings",
   update_business_knowledge: "manage_settings",
-  update_coworker_tool_settings: "manage_settings"
+  update_coworker_tool_settings: "manage_settings",
+  list_meetings: "manage_settings",
+  get_meeting: "manage_settings",
+  create_meeting: "manage_settings",
+  update_meeting: "manage_settings",
+  delete_meeting: "manage_settings"
 };
 
 /** Handlers that additionally require the literal owner role. */
@@ -191,20 +202,7 @@ export const MCP_BRIDGE_EXCLUDED: Readonly<Record<string, string>> = {
   search_platform_businesses:
     "platform directory of every tenant; the companion is pinned to one business and must not enumerate other customers",
   get_flow_run_captures:
-    "run screenshots and page source are a connector investigate read; the dashboard already shows them on the run, and inlining page source into a chat turn is the wrong surface",
-  // Meetings (bookable types on the Bookings page). Connector-only until the
-  // in-app coworker has a Settings toggle for them. Bridging without that
-  // gate would declare the tools on every owner turn.
-  list_meetings:
-    "Reads bookable meeting types. Held off the in-app bridge until the Meetings Settings toggle exists, so a chat turn does not declare it early.",
-  get_meeting:
-    "Reads one bookable meeting type. Held off the in-app bridge until the Meetings Settings toggle exists, so a chat turn does not declare it early.",
-  create_meeting:
-    "Creates a bookable meeting type. Held off the in-app bridge until the Meetings Settings toggle exists, so a chat turn does not create one with no owner switch.",
-  update_meeting:
-    "Edits a bookable meeting type. Held off the in-app bridge until the Meetings Settings toggle exists, so a chat turn does not rewrite the booking page with no owner switch.",
-  delete_meeting:
-    "Deletes a bookable meeting type. Held off the in-app bridge until the Meetings Settings toggle exists, so a chat turn does not remove one with no owner switch."
+    "run screenshots and page source are a connector investigate read; the dashboard already shows them on the run, and inlining page source into a chat turn is the wrong surface"
 };
 
 /**
@@ -223,7 +221,10 @@ export const MCP_BRIDGE_SIDE_EFFECT_TOOLS: ReadonlySet<string> = new Set([
   "delete_agent",
   "update_business_profile",
   "update_business_knowledge",
-  "update_coworker_tool_settings"
+  "update_coworker_tool_settings",
+  "create_meeting",
+  "update_meeting",
+  "delete_meeting"
 ]);
 
 /**
@@ -280,6 +281,11 @@ export function mcpBridgeSideEffectNote(name: string, result: unknown): string {
   if (name === "update_business_profile") return "The business hours/timezone were updated.";
   if (name === "update_business_knowledge") return "The coworker's knowledge section was updated.";
   if (name === "update_coworker_tool_settings") return "The coworker tool policy was changed for the listed channels.";
+  if (name === "create_meeting") return "The Meeting was created on the Bookings page.";
+  if (name === "update_meeting") return "The Meeting was updated on the Bookings page.";
+  if (name === "delete_meeting") {
+    return "The Meeting was removed from the Bookings page. Appointments already booked still stand.";
+  }
   return `The ${name} action went through.`;
 }
 
@@ -315,6 +321,7 @@ export function mcpBridgeToolsPreamble(opts: { creationToolsDeclared: boolean })
 - edit_aiflow changes a live automation only when its result says applied is true. A staged result, or a confirmationToken, has written nothing: say it is waiting for a yes. Never say it was saved, updated, or applied.
 - set_flow_enabled turns one automation on or off. Never tell the owner you cannot turn an automation on or off. There is no tool that deletes an automation: point them at /dashboard/aiflows, and never say you deleted one.
 - Never tell the owner to call or text a number to test the coworker unless that number is the coworker phone in the CONNECTED INTEGRATIONS line. A number they called personal, or their own cell, is not the test number.
+- Meetings (list_meetings, get_meeting, create_meeting, update_meeting, delete_meeting) are the bookable types on the Bookings page, like a 30 minute Discovery call. They are not appointments already on the calendar. Use the calendar tools to book, move, or cancel an appointment. Confirm before delete_meeting. Payment and Square settings stay on the Bookings page.
 - OUT OF SCOPE, never attempt with any tool; direct the owner to Settings or support instead: changing any phone number (business line, owner phone), plan or billing changes, buying/porting numbers, connecting or disconnecting integrations, bulk deletions, refunds.`;
 }
 
