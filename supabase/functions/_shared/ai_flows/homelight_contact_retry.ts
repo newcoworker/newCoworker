@@ -418,7 +418,12 @@ export function subjectNamesFirstName(
   const text = String(subject ?? "").trim();
   const name = String(firstName ?? "").trim();
   if (!text || !name) return false;
-  const pattern = new RegExp(`(?<![\\w-])${escapeRegExp(name)}(?![\\w-])`, "i");
+  // Letters from any alphabet count, so José does not match Joséfina.
+  // Lockstep with emailSubjectNamesFirstName in src/lib/ai-flows/email-fetch.ts.
+  const pattern = new RegExp(
+    `(?<![\\p{L}\\p{N}_-])${escapeRegExp(name)}(?![\\p{L}\\p{N}_-])`,
+    "iu"
+  );
   return pattern.test(text);
 }
 

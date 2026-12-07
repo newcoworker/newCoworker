@@ -57,7 +57,7 @@ export type EmailFetchQuery = {
 
 export type EmailFetchResult =
   | { found: true; subject: string; from: string; bodyText: string; receivedAt?: string }
-  | { found: false; unknown?: boolean };
+  | { found: false; unknown?: boolean; skippedSubject?: string };
 
 /**
  * Opt-in reader behaviors, passed only by the rerun-skipifbooked oneshot
@@ -99,12 +99,21 @@ function escapeRegExp(value: string): string {
 }
 
 /**
- * A match term that is only a personal name. Digits, spaces, and other
- * punctuation stay on the substring path (a price fragment, a city and
- * state, a full subject line).
+ * A match term that is only a personal name. Letters from any alphabet
+ * count, so José is a name and not a substring of Joséfina. Digits, spaces,
+ * and other punctuation stay on the substring path (a price fragment, a
+ * city and state, a full subject line).
  */
 function isNameMatchTerm(term: string): boolean {
-  return /^[A-Za-z]+(?:[-'][A-Za-z]+)*$/.test(term);
+  return /^[\p{L}]+(?:[-'][\p{L}]+)*$/u.test(term);
+}
+
+/** Whole-word boundary. A letter or digit on either side is not a match. */
+function namePattern(name: string): RegExp {
+  return new RegExp(
+    `(?<![\\p{L}\\p{N}_-])${escapeRegExp(name)}(?![\\p{L}\\p{N}_-])`,
+    "iu"
+  );
 }
 
 /**
@@ -120,8 +129,7 @@ export function emailSubjectNamesFirstName(
   const text = String(subject ?? "").trim();
   const name = String(firstName ?? "").trim();
   if (!text || !name) return false;
-  const pattern = new RegExp(`(?<![\\w-])${escapeRegExp(name)}(?![\\w-])`, "i");
-  return pattern.test(text);
+  return namePattern(name).test(text);
 }
 
 /**
@@ -140,6 +148,11 @@ export function emailSubjectIsHomeLightContact(
 export type PickBestMatchOptions = {
   subjectFirstName?: string;
   requireHomeLightSubject?: boolean;
+  /**
+   * When no message wins, the newest subject that failed the subject guard.
+   * The worker must treat that as a skipped subject, not as a clean miss.
+   */
+  skipped?: { subject?: string };
 };
 
 /**
@@ -165,13 +178,23 @@ export function pickBestMatch(
   const firstName = (options.subjectFirstName ?? "").trim();
   let best: InboundEmailMessage | null = null;
   let bestMs = -Infinity;
+  let skippedMessage: InboundEmailMessage | null = null;
+  let skippedMs = -Infinity;
   for (const m of messages) {
     if (from && !m.fromEmail.toLowerCase().includes(from)) continue;
     if (firstName) {
       const subjectOk = options.requireHomeLightSubject
         ? emailSubjectIsHomeLightContact(m.subject, firstName)
         : emailSubjectNamesFirstName(m.subject, firstName);
-      if (!subjectOk) continue;
+      if (!subjectOk) {
+        const skippedAt = m.receivedAt ? Date.parse(m.receivedAt) : Number.NaN;
+        const skippedSort = Number.isFinite(skippedAt) ? skippedAt : -Infinity;
+        if (skippedMessage === null || skippedSort > skippedMs) {
+          skippedMessage = m;
+          skippedMs = skippedSort;
+        }
+        continue;
+      }
     }
     const originalHay = `${m.subject}\n${m.bodyText}`;
     const hay = originalHay.toLowerCase();
@@ -185,6 +208,9 @@ export function pickBestMatch(
       best = m;
       bestMs = sortMs;
     }
+  }
+  if (best === null && skippedMessage && options.skipped) {
+    options.skipped.subject = skippedMessage.subject;
   }
   return best;
 }
@@ -377,11 +403,17 @@ export async function findMatchingInboundEmail(
     providerFromKey(conn.provider_config_key) === "google"
       ? await readGmailInbox(query.businessId, link, sinceMs, fromContains, options)
       : await readMicrosoftInbox(query.businessId, link, sinceMs, fromContains, options);
+  const skipped: { subject?: string } = {};
   const best = pickBestMatch(messages, fromContains, query.bodyContains ?? [], {
     subjectFirstName: query.subjectFirstName,
-    requireHomeLightSubject: query.requireHomeLightSubject
+    requireHomeLightSubject: query.requireHomeLightSubject,
+    skipped
   });
-  if (!best) return capped ? { found: false, unknown: true } : { found: false };
+  // A page of messages whose subjects fail the guard is not "no email".
+  // The worker must not write noMatchVars for that, or a later read cannot
+  // replace the stamped miss. The 25-message page is unchanged.
+  if (!best && skipped.subject) return { found: false, skippedSubject: skipped.subject };
+  if (!best) return capped ? { found: false, unknown: true } : { found: false }; // pragma: allowlist secret
   return {
     found: true,
     subject: best.subject,

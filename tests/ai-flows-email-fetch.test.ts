@@ -161,6 +161,55 @@ describe("pickBestMatch", () => {
       pickBestMatch([javier], "homelight.com", ["Tim"], { subjectFirstName: "Tim" })
     ).toBeNull();
   });
+
+  it("matches an accented first name as a whole word, so José does not match Joséfina", () => {
+    const longer = msg({
+      id: "longer",
+      subject: "Note",
+      bodyText: "See Joséfina today",
+      receivedAt: "2026-12-07T18:00:00Z"
+    });
+    const jose = msg({
+      id: "jose",
+      subject: "Contact information for José",
+      bodyText: "Phone for José",
+      receivedAt: "2026-12-07T17:00:00Z"
+    });
+    expect(pickBestMatch([longer, jose], "", ["José"])?.id).toBe("jose");
+    expect(pickBestMatch([longer], "", ["José"])).toBeNull();
+  });
+
+  it("reports the newest rejected subject when every message fails the subject guard", () => {
+    const older = msg({
+      id: "older",
+      fromEmail: "alerts@homelight.com",
+      subject: "Contact information for Amy",
+      bodyText: "Tim called",
+      receivedAt: "2026-12-07T16:00:00Z"
+    });
+    const newer = msg({
+      id: "newer",
+      fromEmail: "alerts@homelight.com",
+      subject: "Contact information for Javier Mairena",
+      bodyText: "Please call Tim",
+      receivedAt: "2026-12-07T18:00:00Z"
+    });
+    const undated = msg({
+      id: "undated",
+      fromEmail: "alerts@homelight.com",
+      subject: "Contact information for Pat",
+      bodyText: "Tim stopped by"
+    });
+    const skipped: { subject?: string } = {};
+    expect(
+      pickBestMatch([older, newer, undated], "homelight.com", ["Tim"], {
+        subjectFirstName: "Tim",
+        requireHomeLightSubject: true, // pragma: allowlist secret
+        skipped
+      })
+    ).toBeNull();
+    expect(skipped.subject).toBe("Contact information for Javier Mairena");
+  });
 });
 
 describe("email subject name check stays in lockstep with the worker", () => {
@@ -172,7 +221,9 @@ describe("email subject name check stays in lockstep with the worker", () => {
     ["New Referral: Tim Smith", "Tim", true, false], // pragma: allowlist secret
     ["Timeframe update", "Tim", false, false],
     ["", "Tim", false, false],
-    ["Contact information for Tim K.", "", false, false]
+    ["Contact information for Tim K.", "", false, false],
+    ["Contact information for José García", "José", true, true], // pragma: allowlist secret
+    ["Contact information for Joséfina García", "José", false, false]
   ];
 
   it("agrees with subjectNamesFirstName and isHomeLightContactEmailSubject", () => {
@@ -223,6 +274,43 @@ describe("findMatchingInboundEmail: connection guards", () => {
 describe("findMatchingInboundEmail: Gmail", () => {
   beforeEach(() => {
     vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue(conn("google-mail"));
+  });
+
+  it("returns the rejected subject instead of a clean miss when the subject guard fails", async () => {
+    vi.mocked(workspaceProxyForBusiness).mockImplementation((async (_biz: string, _link: unknown, req: { endpoint: string }) => {
+      if (req.endpoint.includes("/messages?")) {
+        return { data: { messages: [{ id: "m1" }] } } as never;
+      }
+      return {
+        data: {
+          payload: {
+            headers: [
+              { name: "From", value: "HomeLight <alerts@example.com>" },
+              { name: "Subject", value: "Contact information for Javier Mairena" }
+            ],
+            mimeType: "text/plain",
+            body: { data: b64url("Please call Tim about the timeframe.") }
+          },
+          internalDate: "1719400000000"
+        }
+      } as never;
+    }) as never);
+    const result = await findMatchingInboundEmail(
+      {
+        businessId: BIZ,
+        connectionId: CONN,
+        fromContains: "example.com",
+        bodyContains: ["Tim"],
+        lookbackMinutes: 30,
+        subjectFirstName: "Tim",
+        requireHomeLightSubject: true // pragma: allowlist secret
+      },
+      DB
+    );
+    expect(result).toEqual({
+      found: false,
+      skippedSubject: "Contact information for Javier Mairena"
+    });
   });
 
   it("reads the inbox, parses messages, and returns the best match with receivedAt", async () => {
