@@ -211,7 +211,11 @@ describe("triggering SMS identity", () => {
         ],
         JAVIER_URL
       )
-    ).toBe(`${textHalf}\nsee https://hmlt.co/javier again\nhttps://hmlt.co/javier`);
+    ).toBe(`see https://hmlt.co/javier again\nhttps://hmlt.co/javier`);
+    const timOnly = "New HomeLight Referral: Tim K. - $495K seller in Mesa, AZ";
+    expect(
+      triggeringAlertFromMessages([{ text: timOnly }, { text: "https://hmlt.co/javier" }], JAVIER_URL)
+    ).toBe("https://hmlt.co/javier");
     expect(
       triggeringAlertFromMessages(
         [{ text: JAVIER }, { text: "thanks" }],
@@ -260,7 +264,17 @@ describe("triggering SMS identity", () => {
       "New HomeLight Referral: Javier M. - $422K seller in Mesa, AZ https://hmlt.co/javier"
     );
     const repeated = "https://hmlt.co/tim https://hmlt.co/javier https://hmlt.co/tim";
-    expect(triggeringMessageText({ windowText: repeated, url: JAVIER_URL })).toBe(repeated);
+    expect(triggeringMessageText({ windowText: repeated, url: JAVIER_URL })).toBe(
+      "https://hmlt.co/javier https://hmlt.co/tim"
+    );
+    const quoted = [
+      "https://hmlt.co/tim",
+      "New HomeLight Referral: Javier M. - $422K seller in Mesa, AZ https://hmlt.co/javier",
+      "quoted https://hmlt.co/tim and the rest of a different note"
+    ].join("\n");
+    expect(triggeringMessageText({ windowText: quoted, url: JAVIER_URL })).toBe(
+      "New HomeLight Referral: Javier M. - $422K seller in Mesa, AZ https://hmlt.co/javier"
+    );
   });
 
   it("does not cancel the second back-to-back alert as a duplicate of the first", async () => {

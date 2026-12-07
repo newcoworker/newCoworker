@@ -253,9 +253,8 @@ describe("HomeLight SMS trigger (Sonia window)", () => {
     );
     expect(r.matched).toBe(true);
     expect(r.url).toBe("https://hmlt.co/08dba950");
-    expect(r.messageText).toBe(
-      "New HomeLight Warm Transfer Opportunity: Sonia - $448K seller in Queen Creek AZ\nhttps://hmlt.co/08dba950"
-    );
+    expect(r.messageText).toBe("https://hmlt.co/08dba950");
+    expect(r.windowText).toContain("Sonia");
     expect(r.messageText).not.toContain("earlier lead");
   });
 

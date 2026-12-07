@@ -258,8 +258,8 @@ function urlsInText(text: string): string[] {
  * Text of the alert that started this run, chosen from the correlation
  * messages (oldest first). `url` is the newest link in the window
  * (trigger.url). The message that carries that link is this lead. A
- * link-only follow-up SMS also keeps the immediately preceding text that
- * does not belong to an earlier link. Older alerts stay out.
+ * link-only follow-up may keep a short preamble that is not itself an
+ * alert. It does not adopt an earlier alert that has no link of its own.
  */
 export function triggeringAlertFromMessages(
   messages: ReadonlyArray<{ text: string }>,
@@ -279,8 +279,9 @@ export function triggeringAlertFromMessages(
     for (let i = end - 1; i >= 0; i--) {
       const urls = urlsInText(messages[i].text);
       if (urls.some((u) => u !== url)) break;
-      start = i;
+      // A previous lead often arrives as text with no link. Do not inherit it.
       if (parseHomeLightAlertIdentity(messages[i].text)) break;
+      start = i;
     }
   }
   return messages
@@ -292,8 +293,10 @@ export function triggeringAlertFromMessages(
 /**
  * Stored-run form of triggeringAlertFromMessages. Prefer messageText captured
  * at enqueue. Otherwise, when trigger.url is the newest link and an older
- * link is still in windowText, keep only the text after that older link.
- * A single-link window (one lead, or email/webhook) is unchanged.
+ * link is still in windowText, keep the text after that older link and
+ * through the line that carries trigger.url. A later repeat of the older
+ * link does not move the cut. A single-link window (one lead, or
+ * email/webhook) is unchanged.
  */
 export function triggeringMessageText(
   trigger?: { messageText?: unknown; windowText?: unknown; url?: unknown } | null
@@ -308,12 +311,14 @@ export function triggeringMessageText(
   const urls = urlsInText(windowText);
   if (urls.length < 2 || urls[urls.length - 1] !== url) return windowText;
   const prev = urls[urls.length - 2];
-  const prevAt = windowText.lastIndexOf(prev);
+  const urlAt = windowText.lastIndexOf(url);
+  const prevAt = windowText.lastIndexOf(prev, Math.max(0, urlAt - 1));
   let start = prevAt + prev.length;
   const nl = windowText.indexOf("\n", start);
-  if (nl >= 0) start = nl + 1;
-  const slice = windowText.slice(start).trim();
-  return slice || windowText;
+  if (nl >= 0 && nl < urlAt) start = nl + 1;
+  const lineEnd = windowText.indexOf("\n", urlAt);
+  const end = lineEnd >= 0 ? lineEnd : windowText.length;
+  return windowText.slice(start, end).trim();
 }
 
 export type ReferralDedupeDecision = {
