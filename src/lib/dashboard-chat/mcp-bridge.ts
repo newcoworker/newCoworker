@@ -203,19 +203,10 @@ export const MCP_BRIDGE_EXCLUDED: Readonly<Record<string, string>> = {
     "platform directory of every tenant; the companion is pinned to one business and must not enumerate other customers",
   get_flow_run_captures:
     "run screenshots and page source are a connector investigate read; the dashboard already shows them on the run, and inlining page source into a chat turn is the wrong surface",
-  // Meetings (bookable types on the Bookings page). Connector-only until the
-  // in-app coworker has a Settings toggle for them. Bridging without that
-  // gate would declare the tools on every owner turn.
-  list_meetings:
-    "Reads bookable meeting types. Held off the in-app bridge until the Meetings Settings toggle exists, so a chat turn does not declare it early.",
-  get_meeting:
-    "Reads one bookable meeting type. Held off the in-app bridge until the Meetings Settings toggle exists, so a chat turn does not declare it early.",
-  create_meeting:
-    "Creates a bookable meeting type. Held off the in-app bridge until the Meetings Settings toggle exists, so a chat turn does not create one with no owner switch.",
-  update_meeting:
-    "Edits a bookable meeting type. Held off the in-app bridge until the Meetings Settings toggle exists, so a chat turn does not rewrite the booking page with no owner switch.",
-  delete_meeting:
-    "Deletes a bookable meeting type. Held off the in-app bridge until the Meetings Settings toggle exists, so a chat turn does not remove one with no owner switch."
+  // Meetings CRUD (list_meetings, get_meeting, create_meeting, update_meeting,
+  // delete_meeting) is bridged under manage_meetings in MCP_BRIDGE_TOOL_GATES.
+  // Owner surfaces that declare the bridge do full CRUD on bookable meeting
+  // types. The manage_meetings Settings toggle is the gate.
 };
 
 /**
