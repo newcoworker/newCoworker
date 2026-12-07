@@ -765,6 +765,179 @@ describe("editAiFlowTool: the tool name in the notes follows the calling path", 
   });
 });
 
+describe("editAiFlowTool: notify_owner removal by text", () => {
+  /** A lead text plus the no-reply owner alert, as in the BA Black Friday flows. */
+  const NOTIFY_BASE: AiFlowDefinition = {
+    version: 1,
+    trigger: { channel: "manual" },
+    steps: [
+      { id: "s1", type: "send_sms", body: "Black Friday deal inside" },
+      {
+        id: "l4",
+        type: "notify_owner",
+        message: "BLACK FRIDAY: {{vars.lead_name}} never replied to any of the 3 texts.",
+        when: { var: "reply3", equals: "no_reply" }
+      }
+    ]
+  } as AiFlowDefinition;
+
+  /** Only the notify_owner step is gone: the narrow Fix 1 exception. */
+  const NOTIFY_REMOVED: AiFlowDefinition = {
+    version: 1,
+    trigger: { channel: "manual" },
+    steps: [{ id: "s1", type: "send_sms", body: "Black Friday deal inside" }]
+  } as AiFlowDefinition;
+
+  const notifyDeps = (definition: AiFlowDefinition, extra: Partial<EditFlowToolDeps> = {}) =>
+    happyDeps({
+      listFlows: vi.fn(async () => [flowRow({ definition: NOTIFY_BASE })]),
+      compileEdit: vi.fn(async () => ({ ok: true as const, definition, warnings: [] })),
+      surfaceKind: "text",
+      ...extra
+    });
+
+  it("stages removing only a notify_owner step on a text surface, risk stays structural", async () => {
+    const deps = notifyDeps(NOTIFY_REMOVED);
+    const res = await editAiFlowTool(BIZ, ARGS, deps);
+    expect(res).toMatchObject({ ok: true, staged: true, risk: "structural" });
+    expect(deps.stageEdit).toHaveBeenCalledWith(
+      expect.objectContaining({ risk: "structural", definition: NOTIFY_REMOVED })
+    );
+    expect(deps.persistUpdate).not.toHaveBeenCalled();
+    if (res.ok && "confirmationToken" in res) {
+      expect(res.note).toContain("NOTHING HAS CHANGED YET");
+      expect(res.note).toContain(TOKEN);
+    } else {
+      throw new Error("expected a staged result");
+    }
+  });
+
+  it("the confirmation call applies the staged notify_owner removal", async () => {
+    const deps = notifyDeps(NOTIFY_REMOVED, {
+      stageEdit: vi.fn(async () =>
+        pendingRow({ definition: NOTIFY_REMOVED, risk: "structural" })
+      ),
+      consumeEdit: vi.fn(async () => ({
+        ok: true as const,
+        row: pendingRow({ definition: NOTIFY_REMOVED, risk: "structural" })
+      })),
+      peekEdit: vi.fn(async () =>
+        pendingRow({ definition: NOTIFY_REMOVED, risk: "structural" })
+      ),
+      persistUpdate: vi.fn(async () => flowRow({ definition: NOTIFY_REMOVED }))
+    });
+    const staged = await editAiFlowTool(BIZ, ARGS, deps);
+    expect(staged).toMatchObject({ ok: true, staged: true });
+    const applied = await editAiFlowTool(BIZ, CONFIRM, deps);
+    expect(applied).toMatchObject({ ok: true, applied: true, stepCount: 1 });
+    expect(deps.persistUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ definition: NOTIFY_REMOVED })
+    );
+  });
+
+  it("still refuses a mixed edit: notify removal plus a lead-facing body change", async () => {
+    const mixed: AiFlowDefinition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [{ id: "s1", type: "send_sms", body: "A different Black Friday deal" }]
+    } as AiFlowDefinition;
+    const deps = notifyDeps(mixed);
+    const res = await editAiFlowTool(BIZ, ARGS, deps);
+    expect(res).toMatchObject({ ok: false });
+    if (!res.ok) {
+      expect(res.message).toContain(`/dashboard/aiflows?edit=${FLOW_ID}`);
+      expect(res.message).toContain("nothing was saved anywhere");
+    }
+    expect(deps.stageEdit).not.toHaveBeenCalled();
+  });
+
+  it("still refuses a mixed edit: notify removal plus an added non-notify step", async () => {
+    const mixed: AiFlowDefinition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        { id: "s1", type: "send_sms", body: "Black Friday deal inside" },
+        { id: "s2", type: "send_sms", body: "One more nudge" }
+      ]
+    } as AiFlowDefinition;
+    const deps = notifyDeps(mixed);
+    const res = await editAiFlowTool(BIZ, ARGS, deps);
+    expect(res).toMatchObject({ ok: false });
+    if (!res.ok) expect(res.message).toContain("nothing was saved anywhere");
+    expect(deps.stageEdit).not.toHaveBeenCalled();
+  });
+
+  it("still refuses when a parked run would resume on the wrong step (in_flight)", async () => {
+    // Flat ids before are [s1, l4]; removing l4 diverges at index 1, and a
+    // run parked at step 1 would resume past the removed alert.
+    const deps = notifyDeps(NOTIFY_REMOVED, {
+      highestLiveStep: vi.fn(async () => 1)
+    });
+    const res = await editAiFlowTool(BIZ, ARGS, deps);
+    expect(res).toMatchObject({ ok: false });
+    if (!res.ok) expect(res.message).toContain("runs already at step 1");
+    expect(deps.stageEdit).not.toHaveBeenCalled();
+  });
+
+  it("stages when the edit also drops a when-condition that only fired the removed step", async () => {
+    // A second notify step shares the removed step's no-reply gate; the
+    // compiled edit removes l4 and strips that same gate from l5.
+    const base: AiFlowDefinition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        { id: "s1", type: "send_sms", body: "Black Friday deal inside" },
+        {
+          id: "l4",
+          type: "notify_owner",
+          message: "BLACK FRIDAY: {{vars.lead_name}} never replied.",
+          when: { var: "reply3", equals: "no_reply" }
+        },
+        {
+          id: "l5",
+          type: "notify_owner",
+          message: "Second alert.",
+          when: { var: "reply3", equals: "no_reply" }
+        }
+      ]
+    } as AiFlowDefinition;
+    const edited: AiFlowDefinition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        { id: "s1", type: "send_sms", body: "Black Friday deal inside" },
+        { id: "l5", type: "notify_owner", message: "Second alert." }
+      ]
+    } as AiFlowDefinition;
+    const deps = happyDeps({
+      listFlows: vi.fn(async () => [flowRow({ definition: base })]),
+      compileEdit: vi.fn(async () => ({ ok: true as const, definition: edited, warnings: [] })),
+      surfaceKind: "text"
+    });
+    const res = await editAiFlowTool(BIZ, ARGS, deps);
+    expect(res).toMatchObject({ ok: true, staged: true, risk: "structural" });
+  });
+
+  it("still refuses when the edit retargets a surviving step's when-condition", async () => {
+    const edited: AiFlowDefinition = {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        {
+          id: "s1",
+          type: "send_sms",
+          body: "Black Friday deal inside",
+          when: { var: "reply3", equals: "replied" }
+        }
+      ]
+    } as AiFlowDefinition;
+    const deps = notifyDeps(edited);
+    const res = await editAiFlowTool(BIZ, ARGS, deps);
+    expect(res).toMatchObject({ ok: false });
+    expect(deps.stageEdit).not.toHaveBeenCalled();
+  });
+});
+
 describe("editAiflowToolArgsSchema", () => {
   it("requires flow + instructions, bounds newName and the token", () => {
     expect(editAiflowToolArgsSchema.safeParse(ARGS).success).toBe(true);

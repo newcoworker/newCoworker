@@ -854,3 +854,31 @@ describe("telnyx-voice-call-end silent connected call", () => {
     expect(callEndSrc.slice(warmStart, warmEnd)).not.toContain("derivePlaceCallOutcome");
   });
 });
+
+describe("telnyx-voice-call-end greeting beep stamp", () => {
+  it("stamps greeting_beep_detected_at when greeting.ended reports a beep", () => {
+    // Nov 30 2026 (Pat Example): a provisional machine stamp with no beep
+    // is not proof of a voicemail, so the owner summary needs a beep stamp
+    // to tell a mailbox from a screener. The greeting branch already stamps
+    // greeting_prompt_ended_at for prompt_ended; a beep_detected greeting
+    // gets the parallel stamp, so the close handler can read it as proof.
+    // Scoped to the greeting branch so a stamp elsewhere in the file cannot
+    // stand in for this one.
+    const start = callEndSrc.indexOf("if (!AMD_DETECTION_EVENTS.has(eventType)) {");
+    const end = callEndSrc.indexOf('const verdict = classifyAmdResult(payload["result"]);', start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const branch = callEndSrc.slice(start, end);
+    expect(branch).toContain("greeting_beep_detected_at");
+    expect(branch).toContain("voice_session_context_merge");
+    // The stamp lands on the beep path, not on the prompt_ended noted path:
+    // prompt_ended is the first pause in a greeting, not the beep. The
+    // noted block returns before the stamp, so the stamp sits past it.
+    const notedStart = branch.indexOf('if (greeting === "noted") {');
+    const notedReturn = branch.indexOf('return jsonOk("amd_greeting_noted");', notedStart);
+    expect(notedStart).toBeGreaterThan(0);
+    expect(notedReturn).toBeGreaterThan(notedStart);
+    expect(branch.slice(notedStart, notedReturn)).not.toContain("greeting_beep_detected_at");
+    expect(branch.indexOf("greeting_beep_detected_at")).toBeGreaterThan(notedReturn);
+  });
+});
