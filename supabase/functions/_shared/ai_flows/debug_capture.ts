@@ -780,11 +780,43 @@ function textWithoutMarkup(html: string): string {
   return out.replace(/\s+/g, "");
 }
 
+// Tags that carry no visible content on their own: the document shell and
+// head metadata. Any other tag (img, iframe, div, ...) means the page has
+// real content even when it has no text.
+const BLANK_SHELL_TAGS = new Set([
+  "html",
+  "head",
+  "body",
+  "title",
+  "meta",
+  "link",
+  "base",
+  "style",
+  "script",
+  "noscript",
+  "template"
+]);
+
+function hasContentElement(html: string): boolean {
+  const tag = /<\/?([a-zA-Z][a-zA-Z0-9]*)/g;
+  let match: RegExpExecArray | null;
+  while ((match = tag.exec(html)) !== null) {
+    if (!BLANK_SHELL_TAGS.has(match[1].toLowerCase())) return true;
+  }
+  return false;
+}
+
 function isAboutBlank(frame: DebugFrame | null | undefined): boolean {
+  // A screenshot is real content: never a blank frame.
+  if (frame?.screenshotBase64) return false;
   const html = frame?.pageSource ?? "";
-  if (!html) return !frame?.screenshotBase64;
-  if (/about:blank/i.test(html)) return true;
-  return textWithoutMarkup(html).length === 0;
+  if (!html.trim()) return true;
+  // Real text is real content, even when it merely mentions about:blank
+  // (a title, an iframe src). With no text, the frame is blank only when
+  // the document is the empty about:blank shell itself, with no content
+  // element (img, iframe, ...) that could carry the page.
+  if (textWithoutMarkup(html).length > 0) return false;
+  return !hasContentElement(html);
 }
 
 /**

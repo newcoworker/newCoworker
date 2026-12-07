@@ -929,7 +929,7 @@ describe("attempt folders and uploads", () => {
   it("drops a blank before and a frame that copies the previous bytes", () => {
     const page = { pageSource: "<p>lead</p>", screenshotBase64: "abc" };
     const frames = dedupeDebugFrames([
-      { action: "navigate", result: "ok", before: { pageSource: "<html><head><title>about:blank</title></head></html>" }, after: page },
+      { action: "navigate", result: "ok", before: { pageSource: "<html><head></head><body></body></html>" }, after: page },
       { action: "extract", result: "ok", before: page, after: page }
     ]);
     expect(frames).toHaveLength(1);
@@ -954,6 +954,39 @@ describe("attempt folders and uploads", () => {
       { action: "navigate", result: "ok", before: { pageSource: "lead" }, after: page }
     ]);
     expect(words[0].before?.pageSource).toBe("lead");
+  });
+
+  it("keeps a before that merely mentions about:blank or has content without text", () => {
+    const page = { pageSource: "<p>lead</p>", screenshotBase64: "abc" };
+    // A title (or iframe src) that mentions about:blank is not the
+    // about:blank document: the text is real, so the frame is kept.
+    const titled = dedupeDebugFrames([
+      { action: "navigate", result: "ok", before: { pageSource: "<html><head><title>about:blank</title></head></html>" }, after: page }
+    ]);
+    expect(titled[0].before?.pageSource).toBe("<html><head><title>about:blank</title></head></html>");
+    const framed = dedupeDebugFrames([
+      { action: "navigate", result: "ok", before: { pageSource: '<html><body><iframe src="about:blank"></iframe></body></html>' }, after: page }
+    ]);
+    expect(framed[0].before?.pageSource).toContain("iframe");
+    // An image-only screen has no text but real content.
+    const imageOnly = dedupeDebugFrames([
+      { action: "navigate", result: "ok", before: { pageSource: '<html><body><img src="shot.png"></body></html>' }, after: page }
+    ]);
+    expect(imageOnly[0].before?.pageSource).toContain("img");
+    // A screenshot is real content even with an empty source.
+    const shotOnly = dedupeDebugFrames([
+      { action: "navigate", result: "ok", before: { screenshotBase64: "abc" }, after: page }
+    ]);
+    expect(shotOnly[0].before?.screenshotBase64).toBe("abc");
+    // The about:blank document itself (empty shell, no screenshot) still drops.
+    const blank = dedupeDebugFrames([
+      { action: "navigate", result: "ok", before: { pageSource: "<html><head></head><body></body></html>" }, after: page }
+    ]);
+    expect(blank[0].before).toBeUndefined();
+    const empty = dedupeDebugFrames([
+      { action: "navigate", result: "ok", before: { pageSource: "" }, after: page }
+    ]);
+    expect(empty[0].before).toBeUndefined();
   });
 
   it("drops an unterminated or nested tag and keeps truncated real text", () => {
@@ -1181,5 +1214,25 @@ describe("debug migration pins", () => {
     expect(sql).toContain(
       "grant execute on function public.merge_ai_flow_debug_counters(uuid, bigint, integer) to service_role"
     );
+  });
+
+  it("hides debug_capture from owners: table-level select revoked, every other column granted", () => {
+    const migrationName = readdirSync("supabase/migrations").find((name) =>
+      name.endsWith("_guard_aiflow_debug_level.sql")
+    );
+    expect(migrationName).toBeTruthy();
+    const sql = readFileSync(join("supabase/migrations", migrationName!), "utf8");
+    // A column-level revoke alone does not hide the column while
+    // authenticated keeps table-level select (Postgres grants access when
+    // either holds), so the migration must revoke table-level select and
+    // grant back every other column instead.
+    expect(sql).toContain("revoke select on table public.ai_flow_run_steps from authenticated");
+    expect(sql).toContain("revoke select on table public.ai_flow_run_steps from anon");
+    expect(sql).toContain("grant select on table public.ai_flow_run_steps to service_role");
+    expect(sql).toContain(
+      "grant select (id, run_id, business_id, step_index, step_type, status, result, error, created_at, updated_at) on table public.ai_flow_run_steps to authenticated"
+    );
+    expect(sql).not.toContain("grant select (debug_capture)");
+    expect(sql).not.toContain("revoke select (debug_capture)");
   });
 });

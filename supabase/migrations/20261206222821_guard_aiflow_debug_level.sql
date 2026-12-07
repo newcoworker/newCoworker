@@ -56,10 +56,21 @@ alter table public.ai_flow_run_steps
 comment on column public.ai_flow_run_steps.debug_capture is
   'Debug-max manifest taken out of result. Authenticated and anon cannot select this column. service_role can.';
 
-revoke select (debug_capture) on table public.ai_flow_run_steps from public;
-revoke select (debug_capture) on table public.ai_flow_run_steps from anon;
-revoke select (debug_capture) on table public.ai_flow_run_steps from authenticated;
-grant select (debug_capture) on table public.ai_flow_run_steps to service_role;
+-- A column-level REVOKE alone does not hide debug_capture: authenticated
+-- keeps table-level SELECT on ai_flow_run_steps from the pre-20260820
+-- defaults (the table predates the default-grant revoke), and Postgres
+-- grants access when EITHER the table-level or the column-level privilege
+-- holds. So revoke the table-level privilege and grant back every other
+-- column instead; service_role keeps full table-level access.
+-- WARNING: any future migration adding a column to ai_flow_run_steps must
+-- also grant column-level select on the new column to authenticated, or
+-- owners lose that column (see tests/aiflow-debug-capture.test.ts,
+-- "debug migration pins").
+revoke select on table public.ai_flow_run_steps from public;
+revoke select on table public.ai_flow_run_steps from anon;
+revoke select on table public.ai_flow_run_steps from authenticated;
+grant select on table public.ai_flow_run_steps to service_role;
+grant select (id, run_id, business_id, step_index, step_type, status, result, error, created_at, updated_at) on table public.ai_flow_run_steps to authenticated;
 
 create or replace function public.ai_flow_run_steps_hide_debug_capture()
 returns trigger
