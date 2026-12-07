@@ -1078,6 +1078,11 @@ describe("HomeLight contact details from the wrong email are not used", () => {
     expect(isHomeLightContactDetailRead("homelight.com", [])).toBe(false);
     expect(isHomeLightContactDetailRead("homelight.com", ["email_release1"])).toBe(false);
     expect(isHomeLightContactDetailRead("homelight.com", ["client_phone"])).toBe(true); // pragma: allowlist secret
+    expect(isHomeLightContactDetailRead("notifications.homelight.com", ["lead_phone"])).toBe(true); // pragma: allowlist secret
+    expect(isHomeLightContactDetailRead("nothomelight.com", ["lead_phone"])).toBe(false);
+    expect(isHomeLightContactDetailRead("homelight.com.evil.example", ["lead_phone"])).toBe(false);
+    expect(isHomeLightContactDetailRead("localhost", ["lead_phone"])).toBe(false);
+    expect(isHomeLightContactDetailRead("bad host", ["lead_phone"])).toBe(false); // pragma: allowlist secret
 
     const unchanged: Record<string, unknown> = { lead_phone: "+14805550100" };
     rememberHomeLightEmailContact(unchanged, {

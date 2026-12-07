@@ -62,6 +62,27 @@ export const HOMELIGHT_CONTACT_DETAILS_ALTERNATES = [
 /** The referral email comes from a homelight.com sender. */
 export const HOMELIGHT_CONTACT_EMAIL_FROM = "homelight.com";
 
+/**
+ * Whether a sender filter names the homelight.com host. A filter that only
+ * contains those letters inside a different host (nothomelight.com,
+ * homelight.com.evil.example) does not count. Parsed as a host so the check
+ * is the domain, not a substring of a URL.
+ */
+function senderFilterIsHomeLight(fromContains: string | null | undefined): boolean {
+  const raw = String(fromContains ?? "").trim();
+  if (!raw) return false;
+  const withScheme = /^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : `https://${raw}`;
+  let host = "";
+  try {
+    host = new URL(withScheme).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  const labels = host.split(".");
+  if (labels.length < 2) return false;
+  return labels.slice(-2).join(".") === HOMELIGHT_CONTACT_EMAIL_FROM;
+}
+
 const CONTACT_FIELD_NAMES = ["lead_phone", "lead_email", "lead_address"] as const;
 
 export type ContactFacts = {
@@ -903,8 +924,7 @@ export function isHomeLightContactDetailRead(
   fromContains: string | null | undefined,
   fieldNames: readonly string[]
 ): boolean {
-  const from = String(fromContains ?? "").trim().toLowerCase();
-  if (!from.includes("homelight.com")) return false;
+  if (!senderFilterIsHomeLight(fromContains)) return false;
   if (fieldNames.some((name) => isReferralAlertField(name))) return false;
   return fieldNames.some((name) => isEmailContactField(name));
 }
@@ -981,7 +1001,7 @@ export function rememberHomeLightEmailContact(
   }
 ): void {
   if (!args.contactDetailRead) return;
-  if (!args.fromContains.toLowerCase().includes("homelight.com")) return;
+  if (!senderFilterIsHomeLight(args.fromContains)) return;
   const source = readEmailContactSource(vars);
   let changed = false;
   for (const [name, next] of Object.entries(args.written)) {
