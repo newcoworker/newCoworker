@@ -347,6 +347,14 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
           "Turn another coworker tool on or off per channel when you ask in chat (for example, stop appointment cancellations over text). Managers and owners only; the same switches as this page.",
         defaultEnabled: true,
         configurable: true
+      },
+      {
+        toolKey: "manage_meetings",
+        label: "Manage booking Meetings",
+        description:
+          "List, create, rename, and delete the Meetings on your Bookings page (a Discovery call, a 30 minute support call) when you ask in chat or by text. These are bookable meeting types, not appointments already on the calendar. Managers and owners only. Payment and Square settings stay on the Bookings page.",
+        defaultEnabled: true, // pragma: allowlist secret
+        configurable: true // pragma: allowlist secret
       }
     ]
   },
@@ -965,6 +973,14 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
           "Turn another coworker tool on or off per channel when the verified owner asks.",
         defaultEnabled: true,
         configurable: true
+      },
+      {
+        toolKey: "manage_meetings",
+        label: "Manage booking Meetings (owner only)",
+        description:
+          "List, create, rename, and delete the Meetings on the Bookings page when the verified owner asks. These are bookable meeting types, not appointments already on the calendar. Payment and Square settings stay on the Bookings page.",
+        defaultEnabled: true, // pragma: allowlist secret
+        configurable: true // pragma: allowlist secret
       }
     ]
   }
