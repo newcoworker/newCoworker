@@ -7,7 +7,11 @@
  * merged contact's tags follow the texter. Returns null when there is no
  * contact row (fail-closed: the resolver treats that as no tag/lead
  * evidence) or when the read errors (a lookup blip degrades to the
- * primary brand instead of failing the turn).
+ * primary brand instead of failing the turn). Also returns null, without
+ * querying, when the value is not E.164: it is interpolated into the
+ * PostgREST `.or()` filter, and on Messenger it comes from the
+ * model-produced capture_lead phone argument, so commas, parentheses or
+ * braces could add filter terms and steer which contact row is matched.
  */
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
@@ -23,6 +27,7 @@ export async function getContactBrandSignals(
   businessId: string,
   customerE164: string
 ): Promise<ContactBrandSignals | null> {
+  if (!/^\+[1-9]\d{7,14}$/.test(customerE164)) return null;
   const db = await createSupabaseServiceClient();
   const { data, error } = await db
     .from("contacts")

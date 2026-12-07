@@ -78,4 +78,19 @@ describe("getContactBrandSignals", () => {
     mockClient({ tags: [], lead_source: 42 });
     expect(await getContactBrandSignals(BIZ, PHONE)).toEqual({ tags: [], leadSource: null });
   });
+
+  it("refuses a value that is not E.164 before building the filter", async () => {
+    // Lupe low (security) on PR #2470: customerE164 was interpolated
+    // straight into the PostgREST .or() filter, so a value with commas,
+    // parentheses or braces (e.g. from the model-produced capture_lead
+    // phone argument) could add filter terms and steer which contact
+    // row picks the brand.
+    const chain = mockClient({ tags: ["fillrate-lead"], lead_source: "facebook" });
+    expect(await getContactBrandSignals(BIZ, "+1,tags.cs.{fillrate-lead}")).toBeNull();
+    expect(chain.or).not.toHaveBeenCalled();
+    expect(await getContactBrandSignals(BIZ, "602-555-0199")).toBeNull();
+    expect(chain.or).not.toHaveBeenCalled();
+    expect(await getContactBrandSignals(BIZ, "+1")).toBeNull();
+    expect(chain.or).not.toHaveBeenCalled();
+  });
 });
