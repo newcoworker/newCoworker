@@ -2100,8 +2100,18 @@ async function revertEdit(
     }
     case "memory_fact": {
       const current = await deps.listFacts(businessId, ref.subjectEntityId, ref.predicate);
+      // Bugbot (round 31): the undo must match the live row on the
+      // source text too, not only on object_value. A later edit to
+      // source_text means the fact moved since the resolution, so the
+      // undo refuses instead of overwriting that sentence with
+      // sourceTextBefore. Records written before the source text was
+      // stored carry no after copy and keep the object-only match.
       const matching = current.find(
-        (row) => !row.object_entity_id && (row.object_value ?? "") === edit.after
+        (row) =>
+          !row.object_entity_id &&
+          (row.object_value ?? "") === edit.after &&
+          (edit.sourceTextAfter === undefined ||
+            (row.source_text ?? "") === edit.sourceTextAfter)
       );
       if (!matching) {
         // Round 31 (lupe 4738218440): already put back by an earlier

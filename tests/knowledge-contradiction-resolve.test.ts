@@ -2833,6 +2833,130 @@ describe("knowledge-contradiction resolve", () => {
     expect(facts[0]?.source_text).toBe("Call 480 555-0199 or 480 555-0199");
   });
 
+  it("refuses undo of a memory fact rewrite when only its source text moved", async () => {
+    // Bugbot (round 31): undo matches the live row only on
+    // object_value against the stored after text, so a later edit to
+    // source_text is not treated as moved and the undo overwrites
+    // that sentence with sourceTextBefore. The undo must also require
+    // source_text to equal the stored after source text. On the
+    // parent head the undo succeeds and clobbers the edited sentence.
+    const factConflict = memoryFactPhoneConflict();
+    const facts: Array<Record<string, unknown>> = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "phone",
+        object_value: "Call 480 555-0199 or 480 555-0199",
+        object_entity_id: null,
+        source_text: "Call 480 555-0199 or 480 555-0199"
+      }
+    ];
+    const harness = makeHarness({
+      getConflict: vi.fn(async () => factConflict),
+      readKnowledge: vi.fn(async () => ({
+        sections: [{ index: 0, heading: "Contact", content: "Call 602-555-0100." }],
+        total_chars: 30
+      })),
+      replaceFact: movingReplaceFact(facts)
+    });
+    harness.state.facts = facts;
+    const result = await resolveConflict(BIZ, "conflict-1", "602-555-0100", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(facts[0]?.object_value).toBe("Call 602-555-0100 or 602-555-0100");
+    expect(facts[0]?.source_text).toBe("Call 602-555-0100 or 602-555-0100");
+    const resolution = harness.deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const resolvedRow: KnowledgeConflictRow = {
+      ...factConflict,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    // A later edit touches only the source text: the object value
+    // still says the confirmed value, so an object-only match would
+    // still find the row.
+    facts[0] = {
+      ...facts[0],
+      source_text: "Call 602-555-0100 or 602-555-0100 any time, day or night."
+    };
+    const undoDeps = { ...harness.deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(false);
+    expect(undone.edits).toHaveLength(1);
+    expect(undone.edits[0]?.status).toBe("failed");
+    expect(undone.edits[0]?.reason).toBe(
+      "The fact changed since the resolution, so the undo refused to touch it."
+    );
+    // The undo wrote nothing: the confirm's replaceFact is the only
+    // call, and the edited sentence is untouched.
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(1);
+    expect(facts[0]?.object_value).toBe("Call 602-555-0100 or 602-555-0100");
+    expect(facts[0]?.source_text).toBe("Call 602-555-0100 or 602-555-0100 any time, day or night.");
+    expect(harness.deps.reopen).not.toHaveBeenCalled();
+  });
+
+  it("refuses the undo when the live fact row carries no source text to compare", async () => {
+    // Round 31: the undo matches on the source text too. A live row
+    // whose object value still says the confirmed value but whose
+    // source text is gone cannot be verified against the stored
+    // after source text, so it is treated as moved and the undo
+    // refuses instead of overwriting it. The record is hand-built
+    // here because the confirm always writes a source text: only a
+    // later change can leave the row without one.
+    const factConflict = memoryFactPhoneConflict();
+    const resolution: ConflictResolution = {
+      confirmedValue: "602-555-0100",
+      confirmedBy: ACTOR,
+      resolvedAt: "2026-11-20T16:00:00Z",
+      edits: [
+        {
+          location: "memory fact phone",
+          source: "memory_fact",
+          before: "Call 480 555-0199",
+          after: "Call 602-555-0100",
+          sourceTextBefore: "Call 480 555-0199",
+          sourceTextAfter: "Call 602-555-0100",
+          status: "rewritten",
+          ref: {
+            kind: "memory_fact",
+            factId: "fact-1",
+            predicate: "phone",
+            subjectEntityId: "entity-1"
+          }
+        }
+      ]
+    };
+    const resolvedRow: KnowledgeConflictRow = {
+      ...factConflict,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => resolvedRow) });
+    harness.state.facts = [
+      {
+        id: "fact-1",
+        business_id: BIZ,
+        subject_entity_id: "entity-1",
+        predicate: "phone",
+        object_value: "Call 602-555-0100",
+        object_entity_id: null,
+        source_text: null
+      }
+    ];
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, harness.deps);
+    expect(undone.ok).toBe(false);
+    expect(undone.edits).toHaveLength(1);
+    expect(undone.edits[0]?.status).toBe("failed");
+    expect(undone.edits[0]?.reason).toBe(
+      "The fact changed since the resolution, so the undo refused to touch it."
+    );
+    expect(harness.deps.replaceFact).not.toHaveBeenCalled();
+    expect(harness.deps.reopen).not.toHaveBeenCalled();
+  });
+
   /**
    * A conflict whose only live rewrite is a memory fact: the identity
    * location already says the confirmed value, so the memory fact is
@@ -3076,15 +3200,16 @@ describe("knowledge-contradiction resolve", () => {
     const second = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
     expect(second.ok).toBe(true);
     expect(second.edits.map((e) => e.status)).toEqual(["rewritten"]);
-    // The retry writes the undo again (the object value alone still
-    // matches), but it writes the stored original, not the canned
-    // string, so the fact keeps the original sentence.
-    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(3);
-    const retryCall = harness.deps.replaceFact.mock.calls[2] as unknown[];
-    expect(retryCall[1]).toMatchObject({
-      objectValue: "Premium",
-      sourceText: "The premium plan costs $100/week."
-    });
+    // Round 31: the retry no longer writes the undo a second time.
+    // The undo now matches on the source text too, so the reverted
+    // spot (object "Premium", source back to the original sentence)
+    // no longer matches the stored after text, and the retry takes
+    // the already-put-back path instead. The fact keeps the original
+    // sentence either way.
+    expect(second.edits[0]?.reason).toBe(
+      "This location was already put back, so there was nothing left to undo."
+    );
+    expect(harness.deps.replaceFact).toHaveBeenCalledTimes(2);
     expect(facts[0]?.source_text).toBe("The premium plan costs $100/week.");
     expect(undoDeps.reopen).toHaveBeenCalledTimes(2);
   });
@@ -4147,7 +4272,11 @@ describe("knowledge-contradiction resolve", () => {
         subject_entity_id: "entity-1",
         predicate: "weekly_price",
         object_value: "$200/week",
-        object_entity_id: null
+        object_entity_id: null,
+        // Round 31: the undo matches on the source text too, so the
+        // simulated post-confirm row must carry the source text the
+        // confirm wrote, like the live graph row does.
+        source_text: "Owner-confirmed value: $200/week"
       }
     ];
     const resolvedRow: KnowledgeConflictRow = {
@@ -4833,7 +4962,11 @@ describe("knowledge-contradiction resolve", () => {
         subject_entity_id: "entity-1",
         predicate: "weekly_price",
         object_value: "$200/week",
-        object_entity_id: null
+        object_entity_id: null,
+        // Round 31: the undo matches on the source text too, so the
+        // simulated post-confirm row must carry the source text the
+        // confirm wrote, like the live graph row does.
+        source_text: "Owner-confirmed value: $200/week"
       }
     ];
     harness.deps.replaceFact.mockResolvedValue({ needsConfirmation: true } as never);
@@ -7611,7 +7744,11 @@ describe("knowledge-contradiction resolve", () => {
           subject_entity_id: "entity-1",
           predicate: "weekly_price",
           object_value: input.objectValue as string,
-          object_entity_id: null
+          object_entity_id: null,
+          // Round 31: the undo matches on the source text too, so
+          // the mock must move the source text like the live graph
+          // replace does.
+          source_text: input.sourceText as string
         });
         return { factId: "fact-1", retired: 2, inserted: true };
       })
