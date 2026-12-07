@@ -1953,6 +1953,15 @@ export type AiFlowOptions = {
    */
   captureStepScreenshots?: boolean;
   /**
+   * Browser debug capture. `screens` matches captureStepScreenshots. `max`
+   * stores a before and after shot plus page source for every browser
+   * action until `debugMaxUntil`. Only a verified platform admin can set
+   * `max`. Absent means the legacy boolean decides.
+   */
+  debugLevel?: "off" | "screens" | "max";
+  /** ISO time after which `max` is no longer honored. */
+  debugMaxUntil?: string;
+  /**
    * GHL "stop on response" / FUB "pause on reply": when true, an inbound SMS
    * from the lead CANCELS their pending runs of this flow (queued /
    * awaiting_reply / awaiting_call, never the human-parked states) instead
