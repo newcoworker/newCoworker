@@ -30,6 +30,7 @@ import { readTools } from "@/lib/mcp/tools/read";
 import { smsTools } from "@/lib/mcp/tools/sms";
 import { placeCallTools } from "@/lib/mcp/tools/place-call";
 import { calendarTools } from "@/lib/mcp/tools/calendar";
+import { meetingTools } from "@/lib/mcp/tools/meetings";
 import { contactTools } from "@/lib/mcp/tools/contacts";
 import { employeeTools } from "@/lib/mcp/tools/employees";
 import { flowTools } from "@/lib/mcp/tools/flows";
@@ -56,6 +57,7 @@ export const allMcpTools: McpToolDef[] = [
   ...smsTools,
   ...placeCallTools,
   ...calendarTools,
+  ...meetingTools,
   ...contactTools,
   ...employeeTools,
   ...flowTools,

@@ -214,7 +214,20 @@ export type TransferCapability = {
   execute: (args: {
     reason?: string;
     signal?: AbortSignal;
-  }) => Promise<{ ok: boolean; detail?: string }>;
+  }) => Promise<{
+    ok: boolean;
+    detail?: string;
+    /**
+     * Set when this failure is NOT a live-lead transfer failure, so the
+     * bridge must not arm transferFailedLiveLead: a gate refusal (the A
+     * leg is not confirmed live) or a mid-ladder voicemail result. Without
+     * it, a screener or voicemail arms the flag, refusing a later
+     * voicemail_reached and logging a failed live transfer (Bugbot
+     * c7AYyIz). A genuine failure (nobody answered, dials refused, Telnyx
+     * error) leaves it unset.
+     */
+    skipLiveLead?: boolean;
+  }>;
   /**
    * Detach the AI from the call after a SUCCESSFUL warm transfer: stop the
    * Telnyx media fork so the bridge stops injecting/hearing audio, while the
@@ -717,8 +730,9 @@ export type GeminiBridgeOptions = {
    * the failure so call-end logs `transfer_failed_live_lead` instead of
    * a normal answered call. Fires from the one place the flag is armed,
    * so a throw inside `transfer.execute` (converted to ok:false by the
-   * catch) stamps exactly like an ok:false return; `caller_gone` and
-   * machine-greeting calls never arm the flag, so they never fire this.
+   * catch) stamps exactly like an ok:false return; `caller_gone`,
+   * machine-greeting calls, and gate refusals / mid-ladder voicemail
+   * results (`skipLiveLead`) never arm the flag, so they never fire this.
    * Errors are caught and logged by the bridge.
    */
   onTransferFailedLive?: () => Promise<void> | void;
@@ -2815,7 +2829,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         // the unhandled rejection from tearing down every active call on the
         // VPS under Node >= 15.
         void (async () => {
-          let result: { ok: boolean; detail?: string };
+          let result: { ok: boolean; detail?: string; skipLiveLead?: boolean };
           try {
             result = await opts.transfer!.execute({ reason, signal: transferAbort.signal });
           } catch (err) {
@@ -2832,6 +2846,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           // `voicemail_reached` refuses instead of handing the model the
           // script to read to a live lead. `caller_gone` is not armed:
           // the caller has hung up, so there is no live lead to protect.
+          // A gate refusal or mid-ladder voicemail (`skipLiveLead`) is not
+          // armed either: the line was never confirmed live, or it proved
+          // a recording, so there is no live lead to protect and a later
+          // voicemail_reached must still be able to leave the script.
           // A machine greeting is speech on the leg but not a live lead:
           // once machine detection has fired (a machine phrase was heard
           // or a voicemail verdict was accepted), the turns do not count
@@ -2843,6 +2861,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           if (
             !result.ok &&
             result.detail !== "caller_gone" &&
+            !result.skipLiveLead &&
             callerIsLive(
               callerSpeech.turns(),
               heardMachinePhrase || voicemailReachedAccepted
