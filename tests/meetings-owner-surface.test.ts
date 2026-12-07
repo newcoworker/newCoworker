@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { AGENT_TOOL_REGISTRY } from "@/lib/agent-tools/registry";
 import {
   mcpBridgeDeclarations,
+  mcpBridgeDeclaresMeetingTools,
   mcpBridgeSideEffectNote,
   mcpBridgeToolsPreamble,
   MCP_BRIDGE_GATE_KEYS,
@@ -66,14 +67,38 @@ describe("Meetings stay on owner surfaces", () => {
     expect(off).toContain("search_contacts");
   });
 
-  it("tells the model these are bookable Meetings, not booked appointments", () => {
-    const preamble = mcpBridgeToolsPreamble({ creationToolsDeclared: false });
-    expect(preamble).toContain("list_meetings");
-    expect(preamble).toContain("not appointments already on the calendar");
-    expect(preamble).toContain("Confirm before delete_meeting");
+  it("tells the model these are bookable Meetings only when the tools are declared", () => {
+    const declared = mcpBridgeToolsPreamble({
+      creationToolsDeclared: false,
+      meetingToolsDeclared: on
+    });
+    expect(declared).toContain("list_meetings");
+    expect(declared).toContain("not appointments already on the calendar");
+    expect(declared).toContain("Confirm before delete_meeting");
+    expect(declared).toContain(
+      "Payment and Square settings stay on the Bookings page.\n- OUT OF SCOPE"
+    );
+    const hidden = mcpBridgeToolsPreamble({ creationToolsDeclared: false });
+    expect(hidden).not.toContain("list_meetings");
+    expect(hidden).not.toContain("delete_meeting");
+    expect(hidden).toContain("not the test number.\n- OUT OF SCOPE");
     expect(mcpBridgeSideEffectNote("create_meeting", { data: {} })).toContain("Bookings page");
     expect(mcpBridgeSideEffectNote("update_meeting", { data: {} })).toContain("updated");
     expect(mcpBridgeSideEffectNote("delete_meeting", { data: {} })).toMatch(/Appointments already booked/);
     expect(mcpBridgeSideEffectNote("delete_meeting", { data: {} })).not.toContain("went through");
+  });
+
+  it("detects list_meetings in the turn's declarations", () => {
+    expect(mcpBridgeDeclaresMeetingTools(null)).toBe(false);
+    expect(mcpBridgeDeclaresMeetingTools(undefined)).toBe(false);
+    expect(mcpBridgeDeclaresMeetingTools({ declarations: [] })).toBe(false);
+    expect(
+      mcpBridgeDeclaresMeetingTools({ declarations: [{ name: "search_contacts" }] })
+    ).toBe(false);
+    expect(
+      mcpBridgeDeclaresMeetingTools({
+        declarations: [{ name: "search_contacts" }, { name: "list_meetings" }]
+      })
+    ).toBe(on);
   });
 });

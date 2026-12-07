@@ -304,15 +304,32 @@ const BRIDGE_DESCRIPTION_OVERRIDES: Readonly<Record<string, string>> = {
  * System block appended whenever bridge tools are declared: the one-obvious-
  * path ladder for overlapping capabilities, plus the human-only boundary
  * (the one-shot classes that stay with Settings/support). A function
- * because the automations line must only advertise `create_aiflow` on
- * surfaces that actually declare the creation tools, owner-SMS and Slack
- * pass includeCreationTools: false, and a preamble naming a missing tool
- * invites calls to nothing (Bugbot Medium on PR #1382).
+ * because two lines must only name tools this turn actually declared.
+ * Owner SMS and Slack pass creationToolsDeclared false, so the ladder must
+ * not advertise create_aiflow. meetingToolsDeclared is false for a staff
+ * caller and when manage_meetings is off, so the ladder must not name
+ * list_meetings. A named missing tool invites calls to nothing (Bugbot
+ * Medium on PR #1382).
  */
-export function mcpBridgeToolsPreamble(opts: { creationToolsDeclared: boolean }): string {
+export function mcpBridgeDeclaresMeetingTools(
+  extra: { declarations: ReadonlyArray<{ name: string }> } | null | undefined
+): boolean {
+  const names = extra?.declarations;
+  if (!names) return false;
+  return names.some((decl) => decl.name === "list_meetings");
+}
+
+export function mcpBridgeToolsPreamble(opts: {
+  creationToolsDeclared: boolean;
+  /** Omit or false when list_meetings was not declared this turn. */
+  meetingToolsDeclared?: boolean;
+}): string {
   const creationArm = opts.creationToolsDeclared
     ? " create_aiflow drafts a new one for the owner to activate in the builder;"
     : " there is NO creation tool on this surface, to build a new automation point the owner at dashboard chat or the AiFlows builder;";
+  const meetingsArm = opts.meetingToolsDeclared
+    ? "- Meetings (list_meetings, get_meeting, create_meeting, update_meeting, delete_meeting) are the bookable types on the Bookings page, like a 30 minute Discovery call. They are not appointments already on the calendar. Use the calendar tools to book, move, or cancel an appointment. Confirm before delete_meeting. Payment and Square settings stay on the Bookings page.\n"
+    : "";
   return `DIRECT BUSINESS TOOLS: you can read and change this business's real data (contacts, text conversations, call transcripts, recent activity, tasks, automations, roster, hours, knowledge, per-channel tool policies). Ground answers in tool reads; when a read tool can answer, call it instead of guessing.
 - Automations, one path each: list_aiflows finds one; get_flow inspects its steps, and when the flow paces sends its drip_queue says how many are queued and when the first and last go out; edit_aiflow applies a plain-English change to a live automation (validated; prefer it for ANY edit); undo_aiflow_edit puts the version before the last edit back, and list_flow_versions says what changed, when, and from which surface;${creationArm} set_flow_enabled turns one on or off; run_aiflow starts one for a contact. Noting a preference in your reply is not an automation change: when the owner asks to change what their automations send, list them and edit them, never just note it.
 - Look the contact up with search_contacts BEFORE texting or calling anyone by name. Never invent or guess a phone number or email.
@@ -321,8 +338,7 @@ export function mcpBridgeToolsPreamble(opts: { creationToolsDeclared: boolean })
 - edit_aiflow changes a live automation only when its result says applied is true. A staged result, or a confirmationToken, has written nothing: say it is waiting for a yes. Never say it was saved, updated, or applied.
 - set_flow_enabled turns one automation on or off. Never tell the owner you cannot turn an automation on or off. There is no tool that deletes an automation: point them at /dashboard/aiflows, and never say you deleted one.
 - Never tell the owner to call or text a number to test the coworker unless that number is the coworker phone in the CONNECTED INTEGRATIONS line. A number they called personal, or their own cell, is not the test number.
-- Meetings (list_meetings, get_meeting, create_meeting, update_meeting, delete_meeting) are the bookable types on the Bookings page, like a 30 minute Discovery call. They are not appointments already on the calendar. Use the calendar tools to book, move, or cancel an appointment. Confirm before delete_meeting. Payment and Square settings stay on the Bookings page.
-- OUT OF SCOPE, never attempt with any tool; direct the owner to Settings or support instead: changing any phone number (business line, owner phone), plan or billing changes, buying/porting numbers, connecting or disconnecting integrations, bulk deletions, refunds.`;
+${meetingsArm}- OUT OF SCOPE, never attempt with any tool; direct the owner to Settings or support instead: changing any phone number (business line, owner phone), plan or billing changes, buying/porting numbers, connecting or disconnecting integrations, bulk deletions, refunds.`;
 }
 
 /**
