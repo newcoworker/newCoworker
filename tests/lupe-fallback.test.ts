@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 const GATE = join(__dirname, "..", ".github", "scripts", "lupe-fallback-gate.sh");
 const WAKE = join(__dirname, "..", ".github", "scripts", "lupe-bugbot-wake.sh");
+const DISPATCH_CHECK = join(__dirname, "..", ".github", "scripts", "lupe-dispatch-check.sh");
 const LUPE_WORKFLOW = join(__dirname, "..", ".github", "workflows", "lupe.yml");
 const WAKE_WORKFLOW = join(__dirname, "..", ".github", "workflows", "lupe-bugbot-wake.yml");
 const LUPE_CONFIG = join(__dirname, "..", ".lupe.yaml");
@@ -70,6 +71,11 @@ if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "view" ]; then
   else
     apply_jq '{"headRefName":"","headRefOid":"","isDraft":false,"isCrossRepository":false}'
   fi
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/check-runs/"* ]]; then
+  apply_jq '{"id": 1, "status": "completed", "conclusion": "success"}'
   exit 0
 fi
 
@@ -140,9 +146,10 @@ function runScript(
   script: string,
   dir: string,
   bin: string,
-  env: Record<string, string>
+  env: Record<string, string>,
+  args: string[] = []
 ): { status: number | null; stdout: string; stderr: string; workflows: string; log: string } {
-  const res = spawnSync("bash", [script], {
+  const res = spawnSync("bash", [script, ...args], {
     cwd: dir,
     encoding: "utf8",
     env: {
@@ -474,6 +481,66 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.status).toBe(1);
     expect(res.stderr).toMatch(/not on cursor\/old-a8f4/);
     expect(res.workflows).toBe("");
+  });
+});
+
+describe("lupe-dispatch-check.sh", () => {
+  it("creates a lupe check-run on the target head SHA and prints its id", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "check-runs.json", { id: 12345 });
+    const res = runScript(DISPATCH_CHECK, sb.dir, sb.bin, {}, ["create", SHA]);
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toBe("12345");
+    expect(res.log).toMatch(/--method\tPOST/);
+    expect(res.log).toMatch(/repos\/owner\/repo\/check-runs/);
+    expect(res.log).toMatch(/-f\tname=lupe/);
+    expect(res.log).toMatch(new RegExp(`-f\\thead_sha=${SHA}`));
+    expect(res.log).toMatch(/-f\tstatus=in_progress/);
+    // The head SHA comes from the workflow's resolved target, never from
+    // the run's own GITHUB_SHA (which is main's SHA for a dispatch).
+    expect(res.log).not.toMatch(/GITHUB_SHA/);
+  });
+
+  it("refuses to create a check-run without a full head SHA", () => {
+    const sb = makeSandbox();
+    const res = runScript(DISPATCH_CHECK, sb.dir, sb.bin, {}, ["create", "not-a-sha"]);
+    expect(res.status).toBe(1);
+    expect(res.stderr).toMatch(/No pull request head SHA/);
+    expect(res.log).not.toMatch(/check-runs/);
+  });
+
+  it("completes the check as failure for a failed review", () => {
+    const sb = makeSandbox();
+    const res = runScript(DISPATCH_CHECK, sb.dir, sb.bin, {}, ["complete", "12345", "failure"]);
+    expect(res.status).toBe(0);
+    expect(res.log).toMatch(/--method\tPATCH/);
+    expect(res.log).toMatch(/repos\/owner\/repo\/check-runs\/12345/);
+    expect(res.log).toMatch(/-f\tstatus=completed/);
+    expect(res.log).toMatch(/-f\tconclusion=failure/);
+  });
+
+  it("completes the check as failure for a cancelled review, never success", () => {
+    const sb = makeSandbox();
+    const res = runScript(DISPATCH_CHECK, sb.dir, sb.bin, {}, ["complete", "12345", "cancelled"]);
+    expect(res.status).toBe(0);
+    expect(res.log).toMatch(/-f\tconclusion=failure/);
+    expect(res.log).not.toMatch(/conclusion=cancelled/);
+    expect(res.log).not.toMatch(/conclusion=success/);
+  });
+
+  it("completes the check as success for a successful review", () => {
+    const sb = makeSandbox();
+    const res = runScript(DISPATCH_CHECK, sb.dir, sb.bin, {}, ["complete", "12345", "success"]);
+    expect(res.status).toBe(0);
+    expect(res.log).toMatch(/-f\tconclusion=success/);
+  });
+
+  it("refuses an unknown job status instead of completing with it", () => {
+    const sb = makeSandbox();
+    const res = runScript(DISPATCH_CHECK, sb.dir, sb.bin, {}, ["complete", "12345", "bogus"]);
+    expect(res.status).toBe(1);
+    expect(res.stderr).toMatch(/Unknown job status/);
+    expect(res.log).not.toMatch(/conclusion=bogus/);
   });
 });
 

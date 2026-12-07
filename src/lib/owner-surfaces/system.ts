@@ -34,6 +34,11 @@ export type OwnerSurfaceSystemArgs = {
   businessContextBlock?: string | null;
   /** True when MCP-bridged tools were declared for this turn. */
   bridgeToolsDeclared: boolean;
+  /**
+   * Set only when this turn declared list_meetings. The bridge preamble
+   * names those tools only then. Absent means they were not declared.
+   */
+  meetingToolsDeclared?: boolean;
   transcript?: string | null;
   now?: Date;
 };
@@ -73,7 +78,12 @@ export function buildOwnerSurfaceSystem(args: OwnerSurfaceSystemArgs): string {
     args.businessContextBlock ?? "",
     // includeCreationTools is false on every one of these surfaces, so the
     // ladder must not advertise create_aiflow (Bugbot Medium, PR #1382).
-    args.bridgeToolsDeclared ? mcpBridgeToolsPreamble({ creationToolsDeclared: false }) : "",
+    args.bridgeToolsDeclared
+      ? mcpBridgeToolsPreamble({
+          creationToolsDeclared: false,
+          meetingToolsDeclared: Boolean(args.meetingToolsDeclared)
+        })
+      : "",
     transcript ? `${surface.transcriptLabel}\n${transcript}` : ""
   ]
     // Empty parts are dropped rather than joined, so an absent optional
