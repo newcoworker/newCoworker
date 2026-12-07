@@ -76,7 +76,7 @@ type CheckRun = {
   name: string;
   status: string;
   conclusion: string | null;
-  started_at?: string;
+  started_at?: string | null;
   completed_at?: string | null;
   id?: number;
 };
@@ -245,7 +245,7 @@ describe("e2e-gate.sh latest run per check name", () => {
   const lupeRun = (
     conclusion: string | null,
     status: string,
-    started_at: string,
+    started_at: string | null,
     completed_at: string | null,
     id: number
   ): CheckRun => ({ name: "lupe", status, conclusion, started_at, completed_at, id });
@@ -308,6 +308,23 @@ describe("e2e-gate.sh latest run per check name", () => {
     expect(res.out).toMatch(/timed out/);
     expect(res.out).toMatch(/Cursor Bugbot/);
     expect(res.out).not.toMatch(/check\(s\) failed/);
+  });
+
+  it("does not let an older successful lupe cover a newer queued lupe with a null start time", () => {
+    // Bugbot thread (Medium): jq sorts a null started_at before any
+    // timestamp, so a newer queued run (started_at null, higher id) lost to
+    // an older completed success and the gate opened on the stale success.
+    // A queued run has started_at null and completed_at null.
+    const newQueued = lupeRun(null, "queued", null, null, 101);
+    const sb = makeSandbox();
+    seed(sb.dir, [tests, bugbot("neutral"), oldSuccess, newQueued]);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/timed out/);
+    expect(res.out).toMatch(/lupe/);
+    expect(res.out).toMatch(/Cursor Bugbot/);
+    expect(res.out).not.toMatch(/check\(s\) failed/);
+    expect(res.out).not.toMatch(/gate open/);
   });
 
   it("does not let an older successful lupe cover Bugbot when a newer lupe is still running", () => {

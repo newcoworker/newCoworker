@@ -74,13 +74,16 @@ while true; do
   # no filter) and all three returned both lupe runs on #2411, an older
   # cancelled run and a newer successful one. They are two workflow runs,
   # not two attempts of one run. So the script collapses to the newest run
-  # per name itself: later started_at, then completed_at, then id, so a
-  # later in-progress attempt is not hidden behind an older completed
-  # success. lupe_ok, hard_failed, and not_green below all read this
-  # reduced set.
+  # per name itself: the highest check run id per name is the newest run,
+  # because check run ids grow with creation. Timestamps cannot order the
+  # runs: a newer queued run has a null started_at, and jq sorts null
+  # before any timestamp, so the older completed run would win and the gate
+  # would open on a stale success (or hard-fail on a stale cancellation)
+  # while the replacement run is already queued. lupe_ok, hard_failed, and
+  # not_green below all read this reduced set.
   check_runs=$(gh api "repos/${REPO}/commits/${SHA}/check-runs" --paginate -q '
     .check_runs[] | {name, status, conclusion, started_at, completed_at, id}' | jq -s '
-    sort_by([.name, .started_at, .completed_at, .id]) | group_by(.name) | map(last)')
+    sort_by([.name, .id]) | group_by(.name) | map(last)')
   # lupe SUCCESS covers a non-success Bugbot for this deploy gate. Once it
   # has success, a non-success Cursor Bugbot (NEUTRAL spend cap,
   # missing is already absent, failure, cancelled, skipped) is not a deploy
