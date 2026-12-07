@@ -46,6 +46,8 @@ import {
 } from "@/lib/db/contact-brand";
 import { resolveConversationBrand } from "@/lib/brand-resolver";
 import type { BrandConfig } from "@/lib/brand-config";
+import type { BrandIdentity } from "@/lib/brand-sections";
+import { coerceOwnerPhoneToE164 } from "@/lib/phone/e164";
 import type { OverCapBehavior } from "@/lib/dashboard-chat/local-gate";
 import {
   getChatSpendSnapshotForBusiness,
@@ -403,11 +405,20 @@ export type MessengerGeminiTurnResult = {
 /**
  * Resolve this conversation's brand for the turn (per-conversation brand
  * separation). Evidence in resolver order: the contact's tags and lead
- * source (via the conversation's captured phone), the conversation's Meta
+ * source (via the conversation's phone), the conversation's Meta
  * page_id, then the brand already stored on the conversation row. The
  * flow and inbound-number sources do not apply to Messenger (no flow
  * context or inbound number on this surface). Never throws: any read
  * failure resolves to null (primary brand only, fail-closed).
+ *
+ * The phone is the sender's number on WhatsApp (the psid IS the
+ * Meta-verified wa_id) and the captured contact_phone otherwise; it is
+ * coerced to E.164 before the lookup and the lookup is skipped when it
+ * cannot be coerced, so a filter-injection-shaped value never reaches
+ * the contact read and a typed number like 602-555-0199 still matches
+ * the stored E.164 row. Returns the brand identity (key plus display
+ * name): section headings name the brand while the resolver returns the
+ * key, so the instructions need both strings to match.
  */
 async function resolveMessengerConversationBrand(args: {
   businessId: string;
@@ -417,21 +428,31 @@ async function resolveMessengerConversationBrand(args: {
     businessId: string,
     customerE164: string
   ) => Promise<ContactBrandSignals | null>;
-}): Promise<string | null> {
+}): Promise<BrandIdentity | null> {
   try {
     const config = await args.fetchBrandConfig(args.businessId);
     if (!config) return null;
-    const phone = args.conversation.contact_phone?.trim() || null;
+    const rawPhone =
+      messengerBookingPhone(args.conversation) ??
+      args.conversation.contact_phone?.trim() ??
+      null;
+    const phone = coerceOwnerPhoneToE164(rawPhone);
     const signals = phone
       ? await args.fetchContactBrandSignals(args.businessId, phone)
       : null;
-    return resolveConversationBrand({
+    const key = resolveConversationBrand({
       config,
       contactTags: signals?.tags ?? null,
       contactLeadSource: signals?.leadSource ?? null,
       pageId: args.conversation.page_id,
       storedBrand: args.conversation.brand ?? null
     });
+    if (!key) return null;
+    // Total: the resolver only returns a key the config defines, so the
+    // definition is always present; a miss would throw here, inside the
+    // try, and degrade to null rather than fail the turn.
+    const displayName = config.brands.find((b) => b.key === key)!.displayName;
+    return { key, displayName };
   } catch (err) {
     logger.warn("messenger engine: brand resolution failed; continuing without brand", {
       businessId: args.businessId,
@@ -802,10 +823,10 @@ export async function runMessengerGeminiTurn(
   });
   if (
     conversationBrand !== null &&
-    conversationBrand !== (args.conversation.brand ?? null)
+    conversationBrand.key !== (args.conversation.brand ?? null)
   ) {
     try {
-      await persistConversationBrand(args.conversation.id, conversationBrand);
+      await persistConversationBrand(args.conversation.id, conversationBrand.key);
     } catch (err) {
       logger.warn("messenger engine: brand persist failed; continuing without", {
         businessId: args.businessId,

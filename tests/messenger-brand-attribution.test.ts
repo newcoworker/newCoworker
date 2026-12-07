@@ -144,6 +144,27 @@ function makeDeps(overrides: Partial<MessengerGeminiTurnDeps> = {}) {
   };
 }
 
+const VFM_BRAND_CONFIG = parseBrandConfig({
+  brands: [
+    { key: "kyp", displayName: "KYP Ads", tagMapping: { "kyp-lead": "kyp" } },
+    { key: "vfm", displayName: "Vantage Flow Media", tagMapping: { "vfm-lead": "vfm" } }
+  ]
+})!;
+
+const VFM_CONFIG: ConfigRow = {
+  ...CONFIG,
+  identity_md: [
+    "Business Name: KYP Ads",
+    "We run Meta ads for home service businesses.",
+    "",
+    "<!-- vfm-brand:identity:start -->",
+    "## Second business: Vantage Flow Media",
+    "",
+    "Vantage Flow Media is month-to-month with no long-term contracts.",
+    "<!-- vfm-brand:identity:end -->"
+  ].join("\n")
+};
+
 async function systemInstructionFor(
   conv: MessengerConversationRow,
   overrides: Partial<MessengerGeminiTurnDeps> = {}
@@ -297,5 +318,83 @@ describe("Messenger brand attribution", () => {
     const instruction = await systemInstructionFor(conversation({ contact_phone: null }), deps);
     expect(deps.fetchContactBrandSignals).not.toHaveBeenCalled();
     expect(instruction).not.toContain("Samantha from Fillrate");
+  });
+
+  it("a VFM-tagged contact gets the VFM sections even though the key differs from the display name", async () => {
+    // Bugbot High on PR #2470: the resolved key "vfm" was compared to
+    // the heading "Vantage Flow Media", so the sections were dropped and
+    // the guard line skipped. The key must match via the display name.
+    const deps = makeDeps({
+      fetchConfig: vi.fn(async () => VFM_CONFIG),
+      fetchBrandConfig: vi.fn(async () => VFM_BRAND_CONFIG),
+      fetchContactBrandSignals: vi.fn(async () => ({ tags: ["vfm-lead"], leadSource: null }))
+    });
+    const instruction = await systemInstructionFor(conversation(), deps);
+    expect(instruction).toContain("no long-term contracts");
+    expect(instruction).toContain("Second business: Vantage Flow Media");
+    expect(instruction).not.toContain(BRAND_POLICY_GUARD_LINE);
+    expect(deps.persistConversationBrand).toHaveBeenCalledWith(CONV_ID, "vfm");
+  });
+
+  it("on WhatsApp the sender's psid is the phone when contact_phone is empty", async () => {
+    // Bugbot Medium on PR #2470: brand resolution only read
+    // contact_phone, so on WhatsApp (psid IS the number) the tag and
+    // lead-source signals never loaded.
+    const deps = makeDeps({
+      fetchContactBrandSignals: vi.fn(async () => ({ tags: ["fillrate-lead"], leadSource: null })),
+      checkScheduleTextEnabled: vi.fn(async () => false)
+    });
+    const instruction = await systemInstructionFor(
+      conversation({ platform: "whatsapp", psid: "16025550199", contact_phone: null }),
+      deps
+    );
+    expect(deps.fetchContactBrandSignals).toHaveBeenCalledWith(BIZ, "+16025550199");
+    expect(instruction).toContain("Samantha from Fillrate");
+    expect(instruction).not.toContain(BRAND_POLICY_GUARD_LINE);
+    expect(deps.persistConversationBrand).toHaveBeenCalledWith(CONV_ID, "fillrate");
+  });
+
+  it("on WhatsApp a non-numeric psid falls back to the captured contact_phone", async () => {
+    const deps = makeDeps({
+      fetchContactBrandSignals: vi.fn(async () => ({ tags: ["fillrate-lead"], leadSource: null })),
+      checkScheduleTextEnabled: vi.fn(async () => false)
+    });
+    const instruction = await systemInstructionFor(
+      conversation({ platform: "whatsapp", psid: "not-a-wa-id", contact_phone: PHONE }),
+      deps
+    );
+    expect(deps.fetchContactBrandSignals).toHaveBeenCalledWith(BIZ, PHONE);
+    expect(instruction).toContain("Samantha from Fillrate");
+  });
+
+  it("a typed number like 602-555-0199 is coerced to E.164 before the lookup", async () => {
+    // Lupe low (security) on PR #2470: a legitimately typed number never
+    // equalled the stored E.164 customer_e164, so tag-based resolution
+    // silently missed for those conversations.
+    const deps = makeDeps({
+      fetchContactBrandSignals: vi.fn(async () => ({ tags: ["fillrate-lead"], leadSource: null }))
+    });
+    const instruction = await systemInstructionFor(
+      conversation({ contact_phone: "602-555-0199" }),
+      deps
+    );
+    expect(deps.fetchContactBrandSignals).toHaveBeenCalledWith(BIZ, "+16025550199");
+    expect(instruction).toContain("Samantha from Fillrate");
+  });
+
+  it("a filter-injection-shaped phone is never passed to the contact lookup", async () => {
+    // Lupe low (security) on PR #2470: a value with commas, parentheses
+    // or braces could add PostgREST filter terms; coerce-and-skip means
+    // the lookup never runs for it.
+    const deps = makeDeps({
+      fetchContactBrandSignals: vi.fn(async () => ({ tags: ["fillrate-lead"], leadSource: null }))
+    });
+    const instruction = await systemInstructionFor(
+      conversation({ contact_phone: "+1,tags.cs.{fillrate-lead}" }),
+      deps
+    );
+    expect(deps.fetchContactBrandSignals).not.toHaveBeenCalled();
+    expect(instruction).not.toContain("Samantha from Fillrate");
+    expect(instruction).toContain(BRAND_POLICY_GUARD_LINE);
   });
 });
