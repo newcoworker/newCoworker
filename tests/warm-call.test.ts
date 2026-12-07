@@ -1193,6 +1193,64 @@ describe("warm call dial failure", () => {
     ).toMatchObject({ kind: "stop", reason: "dial_failed", errorCode: "", notice: expect.stringContaining("couldn't connect") });
   });
 
+  it("skips a guard refusal instead of recording a dial failure", () => {
+    // The guard refuses before anything is dialed: opt-out and DNC are
+    // consent blocks, and an unreachable number is permanent. None of them
+    // is a dial failure, so none retries and none gets the reply-1 text.
+    for (const reason of ["recipient_opted_out", "do_not_contact", "number_not_reachable"]) {
+      expect(
+        decideWarmCallDialFailure(
+          { ok: false, retryable: false, errorCode: reason, reason },
+          { retriesSoFar: 0, leadLabel: "Ada", rand: noJitter }
+        )
+      ).toEqual({ kind: "skip", reason, errorCode: reason });
+    }
+  });
+
+  it("defers the rolling dial cap instead of failing the call", () => {
+    expect(
+      decideWarmCallDialFailure(
+        { ok: false, retryable: false, errorCode: "dial_cap", reason: "dial_cap" },
+        { retriesSoFar: 0, leadLabel: "Ada", rand: noJitter }
+      )
+    ).toEqual({
+      kind: "retry",
+      delayMs: 120_000,
+      retriesSoFar: 0,
+      reason: "dial_cap",
+      errorCode: "dial_cap"
+    });
+    expect(
+      decideWarmCallDialFailure(
+        { ok: false, retryable: false, errorCode: "dial_cap", reason: "dial_cap" },
+        { retriesSoFar: 2, leadLabel: "Ada", rand: noJitter }
+      )
+    ).toMatchObject({ kind: "retry", delayMs: 720_000, retriesSoFar: 2 });
+    // Once the backoff is exhausted the step stops, but the owner is told
+    // the true reason, not "couldn't connect, reply 1 to retry": the cap
+    // is not a dial failure.
+    expect(
+      decideWarmCallDialFailure(
+        { ok: false, retryable: false, errorCode: "dial_cap", reason: "dial_cap" },
+        { retriesSoFar: 3, leadLabel: "Ada", rand: noJitter }
+      )
+    ).toEqual({
+      kind: "stop",
+      reason: "dial_cap",
+      errorCode: "dial_cap",
+      notice: "Couldn't call you about Ada (already tried them several times today)."
+    });
+    expect(
+      decideWarmCallDialFailure(
+        { ok: false, retryable: false, errorCode: "dial_cap", reason: "dial_cap" },
+        { retriesSoFar: 3, leadLabel: "  ", rand: noJitter }
+      )
+    ).toMatchObject({
+      kind: "stop",
+      notice: "Couldn't call you about this lead (already tried them several times today)."
+    });
+  });
+
   it("names the failure the owner should read", () => {
     expect(warmCallFailurePhrase("capacity", "whatever")).toBe("line busy");
     expect(warmCallFailurePhrase("", "concurrent_limit")).toBe("line busy");
@@ -1313,6 +1371,18 @@ describe("warm call worker and originate wiring", () => {
     expect(callEnd).toContain("warmCallFailureLegIdempotencyKey");
     expect(callEnd).not.toContain("warmCallFailureIdempotencyKey(warm.flow_run.run_id, 1)");
     expect(worker).not.toContain('return finish("failed", true)');
+  });
+
+  it("carries the guard's reason through instead of mislabeling every refusal do_not_contact", () => {
+    // A refused warm-call lead used to be recorded as do_not_contact and
+    // sent down the generic dial-failure path whatever the guard refused
+    // for. The guard refusal now passes its own reason to the failure plan,
+    // and the worker handles the skip plan a guard refusal resolves to.
+    expect(worker).toContain("errorCode: guard.reason");
+    expect(worker).toContain("reason: guard.reason");
+    expect(worker).toContain('plan?.kind === "skip"');
+    expect(worker).toContain("Warm call skipped (");
+    expect(worker).not.toContain('errorCode: "do_not_contact"');
   });
 
   it("lets the warm owner dial use the reserved headroom", () => {

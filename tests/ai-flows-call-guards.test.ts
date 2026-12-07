@@ -24,6 +24,8 @@ function fakeClient(opts: {
   countError?: string;
   countThrows?: boolean;
   doNotContact?: boolean;
+  /** Tags on the matched contact row, for the tag-only DNC case. */
+  dncTags?: string[];
   dncError?: string;
   unreachable?: boolean;
   unreachableError?: string;
@@ -67,7 +69,11 @@ function fakeClient(opts: {
               opts.dncError
                 ? { data: null, error: { message: opts.dncError } }
                 : {
-                    data: opts.doNotContact ? [{ do_not_contact: true }] : [],
+                    data: opts.doNotContact
+                      ? [{ do_not_contact: true }]
+                      : opts.dncTags !== undefined
+                        ? [{ do_not_contact: false, tags: opts.dncTags }]
+                        : [],
                     error: null
                   }
             );
@@ -153,6 +159,20 @@ describe("callDialGuard: consent", () => {
       callDialGuard(client, { businessId: BIZ, toE164: LEAD, nowMs: NOW })
     ).resolves.toEqual({ allowed: false, reason: CALL_REASON.DO_NOT_CONTACT });
     expect(filters.table).toBe("contacts");
+  });
+
+  it("refuses a tag-only callee: the flag is off but the contact carries the DNC tag", async () => {
+    const { client } = fakeClient({ dncTags: ["Opted out", "Do Not Contact"] });
+    await expect(
+      callDialGuard(client, { businessId: BIZ, toE164: LEAD, nowMs: NOW })
+    ).resolves.toEqual({ allowed: false, reason: CALL_REASON.DO_NOT_CONTACT });
+  });
+
+  it("still allows a callee tagged only Contacted", async () => {
+    const { client } = fakeClient({ dncTags: ["Contacted"] });
+    await expect(
+      callDialGuard(client, { businessId: BIZ, toE164: LEAD, nowMs: NOW })
+    ).resolves.toEqual({ allowed: true });
   });
 
   it("throws rather than dialing when the do-not-contact lookup errors", async () => {

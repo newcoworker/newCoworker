@@ -74,6 +74,7 @@ import {
   loadRosterAvailability
 } from "../_shared/ai_flows/roster_availability.ts";
 import { bridgeHttpOrigin, postEarlyVoiceSetup } from "../_shared/voice_early_setup.ts";
+import { callDialGuard } from "../_shared/ai_flows/call_guards.ts";
 import {
   parseWarmCallDialRequest,
   warmCallOwnerContext,
@@ -455,6 +456,34 @@ serve(async (req: Request) => {
   const overrideTo = typeof body.toE164 === "string" ? body.toE164 : "";
   const callee = normalizeE164(overrideTo || plan.toE164);
   if (!callee) return json(422, { ok: false, error: "invalid_callee", dialed: false });
+
+  // Consent gate for lead callees, before anything is dialed. This is the
+  // choke point for the scheduled outbound_call sweep, the dashboard Place
+  // call route, and MCP place_call: none of them knows the callee, so none
+  // of them can guard at the caller. place_ai_call already guarded upstream;
+  // the double guard is harmless. The warm-call branch above dials the
+  // OWNER, never the lead, so it is not guarded here; the lead leg is
+  // guarded at the warm_call step before it originates. A lookup error
+  // fails closed: never dial a number whose status is unknown.
+  let guard;
+  try {
+    guard = await callDialGuard(supabase, {
+      businessId,
+      toE164: callee,
+      nowMs: Date.now()
+    });
+  } catch (err) {
+    console.error("originate: do-not-contact lookup failed", err);
+    return json(500, { ok: false, error: "do_not_contact_lookup_failed", dialed: false });
+  }
+  if (!guard.allowed) {
+    return json(200, {
+      ok: false,
+      error: guard.reason,
+      reason: guard.reason,
+      dialed: false
+    });
+  }
 
   // Caller ID + connection: the business's own DID (a telnyx_voice_routes row)
   // presented as `from`, dialed on its Call Control connection.
