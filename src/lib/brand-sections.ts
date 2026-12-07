@@ -33,14 +33,45 @@
  * already in the config. A heading that does not mark a brand is unbranded
  * and always included.
  *
- * Only `filterBrandSections` and `BRAND_POLICY_GUARD_LINE` are exported:
- * the rest of this module is an implementation detail, and the repo's
- * knip-exports ratchet fails CI on any new export whose only caller is a
- * test (see scripts/knip-exports-ratchet.mjs).
+ * Only `filterBrandSections`, `toBrandIdentity`, and
+ * `BRAND_POLICY_GUARD_LINE` are exported: the rest of this module is an
+ * implementation detail, and the repo's knip-exports ratchet fails CI on
+ * any new export whose only caller is a test (see
+ * scripts/knip-exports-ratchet.mjs).
  *
  * One more export carries a production caller: `findUnbrandedPersonaNames`
  * (the soul lint, called from the vault sync).
  */
+
+/** A brand as the resolver knows it: the canonical key plus the display name. */
+export type BrandIdentity = {
+  /** Canonical brand key, e.g. "vfm". Normalized to lowercase by the parser. */
+  key: string;
+  /** Display name, e.g. "Vantage Flow Media". */
+  displayName: string;
+};
+
+/**
+ * Normalize a brand argument to an identity, or null when it carries no
+ * usable brand (null, undefined, an empty string, or an identity with
+ * neither a key nor a display name). A bare string is its own key and
+ * display name, so existing string callers keep matching on the heading
+ * text. A half-empty identity borrows the other half, so a key-only or
+ * display-name-only identity still matches.
+ */
+export function toBrandIdentity(
+  brand: string | BrandIdentity | null | undefined
+): BrandIdentity | null {
+  if (typeof brand === "string") {
+    const key = brand.trim();
+    return key.length > 0 ? { key, displayName: key } : null;
+  }
+  if (!brand) return null;
+  const key = brand.key.trim();
+  const displayName = brand.displayName.trim();
+  if (key.length === 0 && displayName.length === 0) return null;
+  return { key: key || displayName, displayName: displayName || key };
+}
 
 /** A heading that marks a section as belonging to a named brand. */
 const BRAND_SECTION_HEADING_RE = /\bbusiness\s*:\s*(\S.*)$/i;
@@ -185,6 +216,13 @@ function normalizeBrand(name: string): string {
  * Return the markdown with brand-scoped sections filtered for a
  * conversation attributed to `brand` (null/empty = unknown).
  *
+ * `brand` is the resolved brand key, or the brand identity (key plus
+ * display name) when the caller has it. A section matches when its
+ * heading equals the brand key OR the brand's display name
+ * (case-insensitive): headings name the brand ("Vantage Flow Media")
+ * while the resolver returns the key ("vfm"), and comparing the key to
+ * the heading alone never matched.
+ *
  * - brand given: keep unbranded sections plus sections for that brand
  *   (case-insensitive); drop every other brand's sections.
  * - brand unknown: drop ALL brand-scoped sections (their policy facts
@@ -193,14 +231,21 @@ function normalizeBrand(name: string): string {
  * Kept sections are returned byte-for-byte, so a document with no brand
  * sections round-trips unchanged.
  */
-export function filterBrandSections(md: string, brand: string | null | undefined): string {
+export function filterBrandSections(
+  md: string,
+  brand: string | BrandIdentity | null | undefined
+): string {
   if (md.length === 0) return md;
-  const want = typeof brand === "string" ? normalizeBrand(brand) : "";
+  const identity = toBrandIdentity(brand);
   const sections = splitBrandSections(md);
   const kept = sections.filter((s) => {
     if (s.brand === null) return true;
-    if (!want) return false;
-    return normalizeBrand(s.brand) === want;
+    if (!identity) return false;
+    const heading = normalizeBrand(s.brand);
+    return (
+      heading === normalizeBrand(identity.key) ||
+      heading === normalizeBrand(identity.displayName)
+    );
   });
   return kept.map((s) => s.content).join("\n");
 }

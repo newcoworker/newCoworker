@@ -190,6 +190,75 @@ describe("filterBrandSections", () => {
   });
 });
 
+describe("filterBrandSections with a brand identity (key + displayName)", () => {
+  // Bugbot High on PR #2470: the resolved brand KEY (e.g. "vfm") was
+  // compared to the "business:" heading text ("Vantage Flow Media"), so
+  // the key never matched, the brand's sections were dropped, and the
+  // policy guard line was skipped too because a brand string was
+  // resolved. A section matches when its heading equals the brand key
+  // OR the brand's displayName (normalized).
+  it("keeps the section when the heading equals the display name, not the key", () => {
+    const out = filterBrandSections(KYP_VFM_IDENTITY, {
+      key: "vfm",
+      displayName: "Vantage Flow Media"
+    });
+    expect(out).toContain("no long-term contracts");
+    expect(out).toContain("Second business: Vantage Flow Media");
+  });
+
+  it("keeps the section when the heading equals the key", () => {
+    const out = filterBrandSections(KYP_VFM_IDENTITY, {
+      key: "Vantage Flow Media",
+      displayName: "VFM"
+    });
+    expect(out).toContain("no long-term contracts");
+  });
+
+  it("matches key and display name case-insensitively", () => {
+    const out = filterBrandSections(KYP_VFM_IDENTITY, {
+      key: "VFM",
+      displayName: "vantage flow media"
+    });
+    expect(out).toContain("no long-term contracts");
+  });
+
+  it("drops the section when neither the key nor the display name matches the heading", () => {
+    const out = filterBrandSections(KYP_VFM_IDENTITY, {
+      key: "other",
+      displayName: "Other Brand"
+    });
+    expect(out).not.toContain("no long-term contracts");
+    expect(out).not.toContain("Second business: Vantage Flow Media");
+  });
+
+  it("an identity with no usable key or display name is unknown", () => {
+    for (const brand of [
+      { key: "", displayName: "" },
+      { key: "  ", displayName: "   " }
+    ]) {
+      const out = filterBrandSections(KYP_VFM_IDENTITY, brand);
+      expect(out).not.toContain("no long-term contracts");
+      expect(out).toContain("Business Name: KYP Ads");
+    }
+  });
+
+  it("a missing display name still matches on the key", () => {
+    const out = filterBrandSections(KYP_VFM_IDENTITY, {
+      key: "Vantage Flow Media",
+      displayName: ""
+    });
+    expect(out).toContain("no long-term contracts");
+  });
+
+  it("a missing key still matches on the display name", () => {
+    const out = filterBrandSections(KYP_VFM_IDENTITY, {
+      key: "",
+      displayName: "Vantage Flow Media"
+    });
+    expect(out).toContain("no long-term contracts");
+  });
+});
+
 describe("findUnbrandedPersonaNames", () => {
   const SOUL_WITH_LEAK = [
     "You are the owner's assistant: warm, concise, helpful.",

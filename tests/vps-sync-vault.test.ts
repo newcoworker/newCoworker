@@ -332,6 +332,26 @@ describe("buildAgentInstructions brand-scoped knowledge", () => {
     expect(out).toContain("Vantage Flow Media");
   });
 
+  it("a brand key that differs from the display name still matches the heading", () => {
+    // Bugbot High on PR #2470: the resolved key "vfm" never matched the
+    // "Vantage Flow Media" heading, so the VFM sections were dropped and
+    // the guard line skipped. The identity carries both strings, so the
+    // heading matches the display name.
+    const out = buildAgentInstructions(KYP_VFM_CONFIG, "", {
+      brand: { key: "vfm", displayName: "Vantage Flow Media" }
+    });
+    expect(out).toContain("month-to-month basis with no long-term contracts");
+    expect(out).toContain("Vantage Flow Media");
+    expect(out).not.toContain(BRAND_POLICY_GUARD_LINE);
+  });
+
+  it("a brand identity matches on the key when the display name differs", () => {
+    const out = buildAgentInstructions(KYP_VFM_CONFIG, "", {
+      brand: { key: "Vantage Flow Media", displayName: "VFM" }
+    });
+    expect(out).toContain("month-to-month basis with no long-term contracts");
+  });
+
   it("matches the brand case-insensitively", () => {
     const out = buildAgentInstructions(KYP_VFM_CONFIG, "", { brand: "vantage flow media" });
     expect(out).toContain("month-to-month basis with no long-term contracts");

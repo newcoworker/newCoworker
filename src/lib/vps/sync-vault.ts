@@ -44,7 +44,9 @@ import {
 import {
   BRAND_POLICY_GUARD_LINE,
   filterBrandSections,
-  findUnbrandedPersonaNames
+  findUnbrandedPersonaNames,
+  toBrandIdentity,
+  type BrandIdentity
 } from "@/lib/brand-sections";
 import { brandPersonaNames, parseBrandConfig } from "@/lib/brand-config";
 import { sshExecPinned } from "@/lib/hostinger/ssh-pinned";
@@ -154,6 +156,10 @@ export const DEFAULT_AGENT_INSTRUCTIONS_FALLBACK =
  * Brand-scoped knowledge (one tenant, two businesses): `opts.brand` is
  * the conversation's brand when the caller knows it (lead source, flow,
  * or inbound number), or null/omitted when it cannot be determined.
+ * Pass the brand identity (key plus display name) when the caller has
+ * it: section headings name the brand ("Vantage Flow Media") while the
+ * resolver returns the key ("vfm"), so the key alone never matches a
+ * heading. A bare string still matches on the heading text, as before.
  * A section marked for a named brand is only injected into a
  * conversation attributed to that brand. When the brand is unknown, every
  * brand-scoped section is withheld and the guard line is appended, so
@@ -165,10 +171,10 @@ export const DEFAULT_AGENT_INSTRUCTIONS_FALLBACK =
 export function buildAgentInstructions(
   config: Pick<ConfigRow, "soul_md" | "identity_md" | "memory_md" | "website_md" | "profile_md">,
   documentsMd: string = "",
-  opts: { brand?: string | null } = {}
+  opts: { brand?: string | BrandIdentity | null } = {}
 ): string {
   const trim = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
-  const brand = typeof opts.brand === "string" ? opts.brand : null;
+  const brand = toBrandIdentity(opts.brand);
   const filter = (md: string): { filtered: string; dropped: boolean } => {
     const filtered = filterBrandSections(md, brand);
     return { filtered, dropped: filtered !== md };
