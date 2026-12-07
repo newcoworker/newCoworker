@@ -13,6 +13,7 @@ function makeSupabase(overrides: {
   business?: RpcResult;
   channelSettings?: RpcResult;
   telnyxSettings?: RpcResult;
+  contacts?: RpcResult;
   rpc?: (fn: string, args: Record<string, unknown>) => RpcResult;
 }) {
   const updateEq = vi.fn().mockResolvedValue({ data: null, error: null });
@@ -51,6 +52,16 @@ function makeSupabase(overrides: {
             );
           }
           return { data: null, error: null };
+        }),
+        // The DNC guard reads contacts with .or(...).limit(...); the fake
+        // answers no tags by default so the guard lets the send through.
+        or: vi.fn().mockReturnValue({
+          limit: vi.fn(async () => {
+            if (table === "contacts") {
+              return overrides.contacts ?? { data: [], error: null };
+            }
+            return { data: [], error: null };
+          })
         })
       })
     }),
@@ -278,6 +289,29 @@ describe("missed-call auto-text helper", () => {
       status: "skipped",
       reason: "opt_out_lookup_failed"
     });
+  });
+
+  it("skips a DNC-tagged contact before claiming the dedup row", async () => {
+    const { supabase, rpc } = makeSupabase({
+      contacts: { data: [{ do_not_contact: false, tags: ["Do Not Contact"] }], error: null }
+    });
+    const fetchFn = okFetch("msg_dnc");
+
+    const outcome = await sendMissedCallAutotext(supabase, { ...baseOpts, fetchFn });
+    expect(outcome).toEqual({ status: "skipped", reason: "do_not_contact" });
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(rpc).not.toHaveBeenCalledWith("try_mark_missed_call_autotext", expect.anything());
+  });
+
+  it("fails closed when the DNC lookup errors", async () => {
+    const { supabase } = makeSupabase({
+      contacts: { data: null, error: { message: "contacts down" } }
+    });
+    const fetchFn = okFetch("msg_dnc_err");
+
+    const outcome = await sendMissedCallAutotext(supabase, { ...baseOpts, fetchFn });
+    expect(outcome).toEqual({ status: "skipped", reason: "do_not_contact_lookup_failed" });
+    expect(fetchFn).not.toHaveBeenCalled();
   });
 
   it("skips when the caller was already texted within the window", async () => {

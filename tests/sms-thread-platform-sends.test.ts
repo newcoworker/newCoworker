@@ -105,7 +105,10 @@ function bridgeClient(onInsert: (values: Record<string, unknown>) => { error: { 
   };
 }
 
-function autotextClient(businessName: string): AutotextSupabase {
+function autotextClient(
+  businessName: string,
+  contacts?: { data: unknown; error: { message: string } | null }
+): AutotextSupabase {
   return {
     from(table: string) {
       return {
@@ -125,7 +128,17 @@ function autotextClient(businessName: string): AutotextSupabase {
                 };
               }
               return { data: null, error: null };
-            }
+            },
+            // The DNC guard reads contacts with .or(...).limit(...); the fake
+            // answers no tags by default so the guard lets the send through.
+            or: () => ({
+              limit: async () => {
+                if (table === "contacts") {
+                  return contacts ?? { data: [], error: null };
+                }
+                return { data: [], error: null };
+              }
+            })
           })
         }),
         insert: async (values: Record<string, unknown>) => {
@@ -229,6 +242,58 @@ describe("platform SMS the owner and the caller receive land in dashboard histor
     expect(callerThread).toHaveLength(1);
     expect(callerThread[0]?.content).toBe(autotext);
     expect(callerThread[0]?.source).toBe("missed_call_autotext");
+  });
+
+  it("skips a DNC-tagged contact instead of sending the auto-text", async () => {
+    const before = history.length;
+    const fetchFn = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ data: { id: "msg-dnc" } })
+    }) as unknown as typeof fetch;
+    const outcome = await sendMissedCallAutotext(
+      autotextClient("Amy Laidlaw Real Estate", {
+        data: [{ do_not_contact: false, tags: ["Do Not Contact"] }],
+        error: null
+      }),
+      {
+        businessId: BUSINESS_ID,
+        callerE164: CALLER_E164,
+        reason: "concurrent_limit",
+        telnyxApiKey: "key_test",
+        defaultMessagingProfileId: "prof_env",
+        defaultFromE164: FROM_E164,
+        fetchFn
+      }
+    );
+    expect(outcome).toEqual({ status: "skipped", reason: "do_not_contact" });
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(history).toHaveLength(before);
+  });
+
+  it("fails closed when the DNC lookup errors", async () => {
+    const before = history.length;
+    const fetchFn = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ data: { id: "msg-dnc-err" } })
+    }) as unknown as typeof fetch;
+    const outcome = await sendMissedCallAutotext(
+      autotextClient("Amy Laidlaw Real Estate", {
+        data: null,
+        error: { message: "contacts down" }
+      }),
+      {
+        businessId: BUSINESS_ID,
+        callerE164: CALLER_E164,
+        reason: "concurrent_limit",
+        telnyxApiKey: "key_test",
+        defaultMessagingProfileId: "prof_env",
+        defaultFromE164: FROM_E164,
+        fetchFn
+      }
+    );
+    expect(outcome).toEqual({ status: "skipped", reason: "do_not_contact_lookup_failed" });
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(history).toHaveLength(before);
   });
 
   it("does not log a bridge text Telnyx refused", async () => {
