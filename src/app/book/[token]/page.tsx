@@ -17,7 +17,7 @@ import { notFound } from "next/navigation";
 import { getTranslations } from "next-intl/server";
 import { parseBookingPageRef } from "@/lib/booking-page/keys";
 import { getBookingPageContext } from "@/lib/booking-page/service";
-import { bookingPageBrandMeta, bookingPageMeta, brandSurfaceStyle, SITE_METADATA } from "@/lib/booking-page/branding";
+import { bookingPageBrandMeta, bookingPageMeta, brandSurfaceStyle, DEFAULT_OPEN_GRAPH_IMAGES, DEFAULT_TWITTER_IMAGES, SITE_METADATA } from "@/lib/booking-page/branding";
 import { visibleMeetingTypes } from "@/lib/booking-page/meeting-types";
 import { BookingSurface, BookingUnavailable } from "@/components/booking/BookingSurface";
 
@@ -51,15 +51,15 @@ export async function generateMetadata({
         title: brand.title,
         description: brand.description,
         siteName: brand.brandName,
-        ...(brand.imageUrl
-          ? { images: [{ url: brand.imageUrl, alt: brand.brandName }] }
-          : {})
+        images: brand.imageUrl
+          ? [{ url: brand.imageUrl, alt: brand.brandName }]
+          : DEFAULT_OPEN_GRAPH_IMAGES
       },
       twitter: {
         card: SITE_METADATA.twitterCard,
         title: brand.title,
         description: brand.description,
-        ...(brand.imageUrl ? { images: [brand.imageUrl] } : {})
+        images: brand.imageUrl ? [brand.imageUrl] : DEFAULT_TWITTER_IMAGES
       },
       robots: { index: false }
     };

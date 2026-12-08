@@ -172,8 +172,21 @@ describe("booking page brand metadata", () => {
       const none = await typeMetadata({
         params: Promise.resolve({ token: "fillrate", typeSlug: "fit-call" })
       });
-      expect(none.openGraph).not.toHaveProperty("images");
-      expect(none.twitter).not.toHaveProperty("images");
+      // No logo means the site default image, not no image at all:
+      // Next.js replaces openGraph/twitter instead of merging them, so
+      // omitting images here would drop the root layout's defaults and
+      // shares of the page would have no social image.
+      expect(none.openGraph).toMatchObject({
+        images: [
+          {
+            url: "/opengraph-image",
+            width: 1200,
+            height: 630,
+            alt: "New Coworker social preview"
+          }
+        ]
+      });
+      expect(none.twitter).toMatchObject({ images: ["/twitter-image"] });
       expect(none.openGraph?.siteName).toBe("Fillrate");
     });
 
@@ -242,6 +255,24 @@ describe("booking page brand metadata", () => {
         },
         robots: { index: false }
       });
+    });
+
+    it("keeps the site default image on a branded menu with no logo", async () => {
+      mockGetContext.mockResolvedValue(
+        contextFor({ ...BRANDED_PAGE, logo_url_wide: null, logo_url: null })
+      );
+      const meta = await menuMetadata({ params: Promise.resolve({ token: "fillrate" }) });
+      expect(meta.openGraph).toMatchObject({
+        images: [
+          {
+            url: "/opengraph-image",
+            width: 1200,
+            height: 630,
+            alt: "New Coworker social preview"
+          }
+        ]
+      });
+      expect(meta.twitter).toMatchObject({ images: ["/twitter-image"] });
     });
 
     it("keeps an unbranded menu exactly as today", async () => {

@@ -13,7 +13,7 @@ import { notFound } from "next/navigation";
 import { getTranslations } from "next-intl/server";
 import { parseBookingPageRef, parseBookingPageSlug } from "@/lib/booking-page/keys";
 import { getBookingPageContext } from "@/lib/booking-page/service";
-import { bookingPageBrandMeta, bookingPageMeta, SITE_METADATA } from "@/lib/booking-page/branding";
+import { bookingPageBrandMeta, bookingPageMeta, DEFAULT_OPEN_GRAPH_IMAGES, DEFAULT_TWITTER_IMAGES, SITE_METADATA } from "@/lib/booking-page/branding";
 import { BookingSurface, BookingUnavailable } from "@/components/booking/BookingSurface";
 
 export const dynamic = "force-dynamic";
@@ -49,15 +49,15 @@ export async function generateMetadata({
         title: brand.title,
         description: brand.description,
         siteName: brand.brandName,
-        ...(brand.imageUrl
-          ? { images: [{ url: brand.imageUrl, alt: brand.brandName }] }
-          : {})
+        images: brand.imageUrl
+          ? [{ url: brand.imageUrl, alt: brand.brandName }]
+          : DEFAULT_OPEN_GRAPH_IMAGES
       },
       twitter: {
         card: SITE_METADATA.twitterCard,
         title: brand.title,
         description: brand.description,
-        ...(brand.imageUrl ? { images: [brand.imageUrl] } : {})
+        images: brand.imageUrl ? [brand.imageUrl] : DEFAULT_TWITTER_IMAGES
       },
       robots: { index: false }
     };

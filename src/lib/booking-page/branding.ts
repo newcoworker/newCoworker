@@ -179,13 +179,32 @@ export const SITE_METADATA = {
 } as const;
 
 /**
+ * The root layout's default social images, the ones a branded booking
+ * page must carry over when it has no logo of its own. Next.js replaces
+ * openGraph and twitter instead of merging them, so a branded page that
+ * sets those objects without images drops the layout's /opengraph-image
+ * and /twitter-image and shares with no social image at all. The root
+ * layout reads the same constants, so the two cannot drift.
+ */
+export const DEFAULT_OPEN_GRAPH_IMAGES: {
+  url: string;
+  width: number;
+  height: number;
+  alt: string;
+}[] = [
+  { url: "/opengraph-image", width: 1200, height: 630, alt: "New Coworker social preview" }
+];
+
+export const DEFAULT_TWITTER_IMAGES: string[] = ["/twitter-image"];
+
+/**
  * Branded document metadata for a public booking page, or null when the
  * page has no brand_name set. The title is absolute (the root layout
  * template must not append New Coworker): "<meeting name> | <brand>" on a
  * meeting page, "Book a call | <brand>" on the menu. Description is the
  * page's own when set, else the usual "Book ... with ..." line. The
  * social image is logo_url_wide, else logo_url, else null (the caller
- * keeps the site default when null). A blank brand reads as unset, like
+ * falls back to the site default images when null). A blank brand reads as unset, like
  * bookingPageDisplayName.
  */
 export function bookingPageBrandMeta(
