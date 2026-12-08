@@ -504,7 +504,12 @@ export async function replaceActiveLiteralFact(
     // fact keeps its stale sentence while the caller records
     // "rewritten" and resolves the conflict. The stored fact must
     // carry the sentence the owner confirmed.
-    if ((same.source_text ?? "") !== input.sourceText) {
+    // Round 34: the `?? ""` is gone. source_text is `text not null`
+    // in 20260820100100_memory_graph.sql and `string` in
+    // MemoryFactRow, so a nullish source text is unreachable; the
+    // fallback was the one uncovered branch in the full suite
+    // (branches 99.99% vs 100%).
+    if (same.source_text !== input.sourceText) {
       await updateFactSourceText(same.id, input.sourceText);
     }
     await touchFact(same.id);
