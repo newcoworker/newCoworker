@@ -120,15 +120,26 @@ const EXPLICIT_STOP_DENY_PATTERNS: RegExp[] = [
   /\bcall (you|me) back\b/,
   /\bcall me later\b/,
   /\b(calling|texting|contacting) me later\b/,
-  /\bdon'?t stop\b/,
-  /\bdo not stop\b/,
   // A negated stop: "never stop calling", "won't stop calling", "don't
   // ever stop calling". Without this, "stop calling" inside the phrase
   // matches the explicit-stop list and an engaged caller is flagged as
-  // opted out (Bugbot, PR #2436). Covers the negator class, not just the
-  // two forms above: never, won't / will not, can't / cannot, and "ever"
-  // between the negator and "stop".
-  /\b(don'?t|do not|never|not|won'?t|will not|can'?t|cannot)(\s+ever)?\s+stop\b/,
+  // opted out (Bugbot, PR #2436). Covers the negator class, not just
+  // "don't stop" / "do not stop": never, won't / will not, can't /
+  // cannot, and "ever" between the negator and "stop".
+  //
+  // Scoped to the stop phrase itself: the deny only fires when the
+  // negated "stop" is followed by the same tail the stop list matches
+  // (calling / texting / contacting / messaging / emailing, "now", or
+  // "sending me texts"). A negated stop with any other verb ("never
+  // stop getting these calls", "cannot stop thinking about it") does
+  // NOT deny the text, so a separate real stop later in the same
+  // message ("Please stop calling me") still flags. The broad form
+  // matched a negator before any "stop" and one hit rejected the whole
+  // text, hiding real opt-outs (Bugbot follow-up, PR #2436, thread
+  // c7A-Eg6). The bare "don't stop" / "do not stop" forms are folded
+  // into this pattern for the same reason: bare, they vetoed a real
+  // stop later in the message too.
+  /\b(don'?t|do not|never|not|won'?t|will not|can'?t|cannot)(\s+ever)*\s+stop\s+((texting|calling|contacting|messaging|emailing)(\s+me)?|now|sending(\s+me)?\s+(texts|messages|emails|sms))\b/,
   /\bkeep (texting|calling|contacting|messaging)\b/,
   /\bhold on\b/,
   // A channel preference, not a stop: "don't call me, just text me".

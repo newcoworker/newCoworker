@@ -1279,6 +1279,24 @@ describe("matchesExplicitStopRequest", () => {
     expect(matchesExplicitStopRequest("Do not ever stop calling me")).toBe(false);
     expect(matchesExplicitStopRequest("I will not stop calling, this is helpful")).toBe(false);
   });
+
+  it("flags a real stop later in a mixed message", () => {
+    // Bugbot follow-up (PR #2436, thread c7A-Eg6): the negated-stop deny
+    // used to match a negator before any "stop" and reject the whole
+    // text, so a real opt-out later in the same message was missed. The
+    // deny now only covers the stop phrase that is itself negated.
+    expect(
+      matchesExplicitStopRequest("I never stop getting these calls. Please stop calling me.")
+    ).toBe(true);
+    expect(
+      matchesExplicitStopRequest("I cannot stop thinking about it, but please stop texting me.")
+    ).toBe(true);
+    // A bare "don't stop" with no channel word is not a stop phrase, so
+    // it no longer vetoes a separate real stop later in the message.
+    expect(matchesExplicitStopRequest("Don't stop. Please stop calling me.")).toBe(true);
+    // The negated phrase alone is still engagement, not an opt-out.
+    expect(matchesExplicitStopRequest("Never stop calling, I love the updates")).toBe(false);
+  });
 });
 
 describe("matchSpokenOptOut", () => {
@@ -1393,6 +1411,28 @@ describe("matchSpokenOptOut", () => {
     expect(matchSpokenOptOut("Don't ever stop calling me")).toEqual({
       matched: false,
       quote: ""
+    });
+  });
+
+  it("flags a real stop later in a mixed message on a call", () => {
+    // Bugbot follow-up (PR #2436, thread c7A-Eg6): same scoping as the
+    // SMS detector; the deny only covers the stop phrase that is itself
+    // negated, so a separate real stop later in the same call still flags.
+    expect(
+      matchSpokenOptOut("I never stop getting these calls. Please stop calling me.")
+    ).toEqual({
+      matched: true,
+      quote: "I never stop getting these calls. Please stop calling me."
+    });
+    expect(
+      matchSpokenOptOut("I cannot stop thinking about it, but please stop texting me.")
+    ).toEqual({
+      matched: true,
+      quote: "I cannot stop thinking about it, but please stop texting me."
+    });
+    expect(matchSpokenOptOut("Don't stop. Please stop calling me.")).toEqual({
+      matched: true,
+      quote: "Don't stop. Please stop calling me."
     });
   });
 });
