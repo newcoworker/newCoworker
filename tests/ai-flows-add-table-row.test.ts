@@ -126,9 +126,9 @@ function createFakeClient(seed: {
   insertNoId?: boolean;
   /** Head-count queries return a null count, to cover the `?? 0` fallback. */
   countNull?: boolean;
-  /** Force the custom_table_row_apply RPC to error, to cover the upsert failure path. */
+  /** Force the custom_table_row_upsert RPC to error, to cover the upsert failure path. */
   rpcFail?: string;
-  /** Force the RPC to return no rows, as if the row was deleted between lookup and apply. */
+  /** Force the RPC to return no rows, covering the "row was not created" failure path. */
   rpcEmpty?: boolean;
   /** Force the RPC to return null data (no error), covering the `?? []` fallback. */
   rpcNullData?: boolean;
@@ -140,33 +140,69 @@ function createFakeClient(seed: {
   };
   let rowSeq = 100;
   const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
-  /** Mirror of the real custom_table_row_apply: merge under the row lock. */
+  /** Mirror of the real custom_table_row_upsert: atomic lookup + merge-or-insert under a per-key lock. */
   async function rpc(
     fn: string,
     args: Record<string, unknown>
   ): Promise<{ data: unknown; error: { message: string } | null }> {
     rpcCalls.push({ fn, args });
     if (seed.rpcFail) return { data: null, error: { message: seed.rpcFail } };
-    if (fn !== "custom_table_row_apply") throw new Error(`unexpected rpc ${fn}`);
+    if (fn !== "custom_table_row_upsert") throw new Error(`unexpected rpc ${fn}`);
     if (seed.rpcEmpty) return { data: [], error: null };
     if (seed.rpcNullData) return { data: null, error: null };
-    const row = state.rows.find(
-      (r) => r.table_id === args.p_table_id && r.id === args.p_row_id
-    );
-    if (!row) return { data: [], error: null };
-    const patch = (args.p_patch ?? {}) as Record<string, unknown>;
-    const clear = (args.p_clear ?? []) as string[];
-    const merged =
-      args.p_replace === true
-        ? { ...patch }
-        : { ...((row.field_values as Record<string, unknown> | null) ?? {}), ...patch };
-    for (const key of clear) delete merged[key];
-    row.field_values = merged;
-    if (args.p_set_contact === true) row.contact_id = args.p_contact_id ?? null;
-    row.edit_source = args.p_edit_source ?? null;
-    row.edit_actor = args.p_edit_actor ?? null;
-    row.updated_at = new Date().toISOString();
-    return { data: [row], error: null };
+    const keyField = args.p_key_field_id as string;
+    const keyValue = String(args.p_key_value ?? "");
+    const existing = state.rows
+      .filter(
+        (r) =>
+          r.table_id === args.p_table_id &&
+          String(((r.field_values as Record<string, unknown> | null) ?? {})[keyField] ?? "") ===
+            keyValue
+      )
+      .sort((a, b) => (String(a.created_at ?? "") < String(b.created_at ?? "") ? -1 : 1))[0];
+    if (existing) {
+      const patch = (args.p_patch ?? {}) as Record<string, unknown>;
+      const clear = (args.p_clear ?? []) as string[];
+      const merged =
+        args.p_replace === true
+          ? { ...patch }
+          : { ...((existing.field_values as Record<string, unknown> | null) ?? {}), ...patch };
+      for (const key of clear) delete merged[key];
+      existing.field_values = merged;
+      if (args.p_set_contact === true) existing.contact_id = args.p_contact_id ?? null;
+      existing.edit_source = args.p_edit_source ?? null;
+      existing.edit_actor = args.p_edit_actor ?? null;
+      existing.updated_at = new Date().toISOString();
+      return { data: [{ row_id: existing.id, was_update: true }], error: null };
+    }
+    // Insert branch: the row cap is enforced here, not in the caller.
+    if (
+      state.rows.filter((r) => r.table_id === args.p_table_id).length >=
+      (args.p_max_rows as number)
+    ) {
+      const tableName =
+        (state.tables.find((t) => t.id === args.p_table_id)?.name as string | undefined) ??
+        "table";
+      return {
+        data: null,
+        error: {
+          message: `"${tableName}" is at ${args.p_max_rows} rows, which is the most a table can hold.`
+        }
+      };
+    }
+    const row: FakeRow = {
+      id: `row-${rowSeq++}`,
+      business_id: args.p_business_id,
+      table_id: args.p_table_id,
+      contact_id: args.p_set_contact === true ? (args.p_contact_id ?? null) : null,
+      field_values: { ...(args.p_patch as Record<string, unknown>) },
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      edit_source: args.p_edit_source ?? null,
+      edit_actor: args.p_edit_actor ?? null
+    };
+    state.rows.push(row);
+    return { data: [{ row_id: row.id, was_update: false }], error: null };
   }
   function tableData(name: string): FakeRow[] {
     if (name === "custom_tables") return state.tables;
@@ -623,18 +659,6 @@ describe("executeAddTableRow (worker-side executor)", () => {
     expect(contactRes.ok).toBe(false);
     if (!contactRes.ok) expect(contactRes.error).toContain("could not look up the contact: db down");
 
-    const lookupErr = createFakeClient({
-      tables: [TABLE_ROW],
-      fail: [{ table: "custom_table_rows", op: "select", message: "lookup failed" }]
-    });
-    const lookupRes = await executeAddTableRow(lookupErr as never, BUSINESS_ID, {
-      tableId: TABLE_ID,
-      values: { name: "Ada", email: "ada@example.com" },
-      upsertKeyField: "email"
-    });
-    expect(lookupRes.ok).toBe(false);
-    if (!lookupRes.ok) expect(lookupRes.error).toContain("could not look up the existing row: lookup failed");
-
     const seeded = {
       id: "row-1",
       table_id: TABLE_ID,
@@ -652,7 +676,7 @@ describe("executeAddTableRow (worker-side executor)", () => {
       upsertKeyField: "email"
     });
     expect(updateRes.ok).toBe(false);
-    if (!updateRes.ok) expect(updateRes.error).toContain("could not update the row: db down");
+    if (!updateRes.ok) expect(updateRes.error).toContain("could not upsert the row: db down");
 
     const countErr = createFakeClient({
       tables: [TABLE_ROW],
@@ -763,11 +787,14 @@ describe("executeAddTableRow (worker-side executor)", () => {
     });
   });
 
-  it("upserts through the custom_table_row_apply RPC, patching only the new values", async () => {
-    // The read-merge-write race: the old code read field_values, merged in
-    // app code, and wrote the whole bag back, so a cell edited between the
-    // read and the write was lost. The merge now happens inside the RPC
-    // under the row lock, so the executor must send only the new values.
+  it("upserts through the custom_table_row_upsert RPC, patching only the new values", async () => {
+    // The lookup-then-insert race: the old code looked the row up, then
+    // inserted when the lookup missed, so two overlapping runs could both
+    // miss and both insert (field_values has no unique key). The lookup +
+    // merge-or-insert now happens inside the RPC under a per-key advisory
+    // lock, so the executor sends the key and the patch and never looks the
+    // row up itself. The merge still patches only the new values, so a cell
+    // edited in between survives.
     const seeded = {
       id: "row-1",
       table_id: TABLE_ID,
@@ -786,9 +813,11 @@ describe("executeAddTableRow (worker-side executor)", () => {
     expect(res.rowId).toBe("row-1");
     expect(client.__rpcCalls).toHaveLength(1);
     const call = client.__rpcCalls[0];
-    expect(call.fn).toBe("custom_table_row_apply");
+    expect(call.fn).toBe("custom_table_row_upsert");
+    expect(call.args.p_business_id).toBe(BUSINESS_ID);
     expect(call.args.p_table_id).toBe(TABLE_ID);
-    expect(call.args.p_row_id).toBe("row-1");
+    expect(call.args.p_key_field_id).toBe("email");
+    expect(call.args.p_key_value).toBe("ada@example.com");
     expect(call.args.p_patch).toEqual({ name: "Ada", email: "ada@example.com" });
     expect(call.args.p_clear).toEqual([]);
     expect(call.args.p_replace).toBe(false);
@@ -796,6 +825,7 @@ describe("executeAddTableRow (worker-side executor)", () => {
     expect(call.args.p_contact_id).toBeNull();
     expect(call.args.p_edit_source).toBe("aiflow");
     expect(call.args.p_edit_actor).toBeNull();
+    expect(call.args.p_max_rows).toBe(5000);
     // The cell the patch never touched (score 99, edited in between) survives.
     expect(client.__state.rows[0].field_values).toEqual({
       name: "Ada",
@@ -834,10 +864,10 @@ describe("executeAddTableRow (worker-side executor)", () => {
     expect(client.__state.rows[0].contact_id).toBe("c-1");
   });
 
-  it("re-files the row when it was deleted between the lookup and the apply", async () => {
-    // The RPC merges under the row lock and returns nothing for a missing
-    // row; reporting ok with the deleted id would be a phantom update, so
-    // the executor falls through to the insert below instead.
+  it("fails when the upsert RPC returns no row", async () => {
+    // The RPC always returns exactly one row or raises; a bare empty result
+    // means something is deeply wrong, so the executor fails clearly
+    // instead of reporting ok with no row id.
     const seeded = {
       id: "row-1",
       table_id: TABLE_ID,
@@ -850,16 +880,12 @@ describe("executeAddTableRow (worker-side executor)", () => {
       values: { name: "Ada", email: "ada@example.com" },
       upsertKeyField: "email"
     });
-    expect(res.ok).toBe(true);
-    if (!res.ok) throw new Error("expected ok");
-    expect(res.updated).toBe(false);
-    expect(res.rowId).not.toBe("row-1");
-    expect(client.__state.rows).toHaveLength(2);
-    const filed = client.__state.rows.find((r) => r.id === res.rowId);
-    expect(filed?.field_values).toEqual({ name: "Ada", email: "ada@example.com" });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toContain("the row was not created");
+    expect(client.__state.rows).toHaveLength(1);
   });
 
-  it("re-files the row when the RPC returns no data at all", async () => {
+  it("fails when the upsert RPC returns no data at all", async () => {
     const seeded = {
       id: "row-1",
       table_id: TABLE_ID,
@@ -872,11 +898,9 @@ describe("executeAddTableRow (worker-side executor)", () => {
       values: { name: "Ada", email: "ada@example.com" },
       upsertKeyField: "email"
     });
-    expect(res.ok).toBe(true);
-    if (!res.ok) throw new Error("expected ok");
-    expect(res.updated).toBe(false);
-    expect(res.rowId).not.toBe("row-1");
-    expect(client.__state.rows).toHaveLength(2);
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toContain("the row was not created");
+    expect(client.__state.rows).toHaveLength(1);
   });
 
   it("fails clearly when no table is picked (a scrubbed library copy)", async () => {
@@ -959,6 +983,67 @@ describe("executeAddTableRow (worker-side executor)", () => {
     }));
     const client = createFakeClient({ tables: [TABLE_ROW], rows });
     const res = await executeAddTableRow(client as never, BUSINESS_ID, input);
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toContain("is at 5000 rows");
+    expect(client.__state.rows).toHaveLength(5000);
+  });
+
+  it("upserts at the row cap still update the existing row", async () => {
+    // The cap is enforced inside the upsert RPC on the insert branch only:
+    // a table at the cap must still update the row the key matches, or a
+    // redelivery would start failing once the table fills up.
+    const rows: FakeRow[] = Array.from({ length: 4999 }, (_, i) => ({
+      id: `row-${i}`,
+      business_id: BUSINESS_ID,
+      table_id: TABLE_ID,
+      contact_id: null,
+      field_values: { name: `Row ${i}` },
+      created_at: "2026-12-01T00:00:00.000Z",
+      updated_at: "2026-12-01T00:00:00.000Z"
+    }));
+    rows.push({
+      id: "row-ada",
+      business_id: BUSINESS_ID,
+      table_id: TABLE_ID,
+      contact_id: null,
+      field_values: { name: "Ada", email: "ada@example.com", score: 99 },
+      created_at: "2026-12-01T00:00:00.000Z",
+      updated_at: "2026-12-01T00:00:00.000Z"
+    });
+    const client = createFakeClient({ tables: [TABLE_ROW], rows });
+    const res = await executeAddTableRow(client as never, BUSINESS_ID, {
+      tableId: TABLE_ID,
+      values: { name: "Ada", email: "ada@example.com", score: "43" },
+      upsertKeyField: "email"
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) throw new Error("expected ok");
+    expect(res.updated).toBe(true);
+    expect(res.rowId).toBe("row-ada");
+    expect(client.__state.rows).toHaveLength(5000);
+    expect(client.__state.rows.find((r) => r.id === "row-ada")?.field_values).toEqual({
+      name: "Ada",
+      email: "ada@example.com",
+      score: 43
+    });
+  });
+
+  it("refuses the upsert insert when the table is at the row cap", async () => {
+    const rows = Array.from({ length: 5000 }, (_, i) => ({
+      id: `row-${i}`,
+      business_id: BUSINESS_ID,
+      table_id: TABLE_ID,
+      contact_id: null,
+      field_values: { name: `Row ${i}` },
+      created_at: "2026-12-01T00:00:00.000Z",
+      updated_at: "2026-12-01T00:00:00.000Z"
+    }));
+    const client = createFakeClient({ tables: [TABLE_ROW], rows });
+    const res = await executeAddTableRow(client as never, BUSINESS_ID, {
+      tableId: TABLE_ID,
+      values: { name: "Ada", email: "ada@example.com" },
+      upsertKeyField: "email"
+    });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.error).toContain("is at 5000 rows");
     expect(client.__state.rows).toHaveLength(5000);

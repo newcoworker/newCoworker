@@ -50,16 +50,20 @@ interface TableRowQueryBuilder {
 export interface CustomTableRowSupabase {
   from(table: string): TableRowQueryBuilder;
   /**
-   * The custom_table_row_apply RPC (see
-   * supabase/migrations/20260825194223_custom_table_row_apply.sql): the one
-   * statement that merges a patch under the row lock. Same shape as
-   * CircuitRpcDb in calendar_circuit.ts.
+   * The custom_table_row_upsert RPC (see
+   * supabase/migrations/20261208020617_custom_table_row_upsert.sql): the one
+   * call that looks a row up by its upsert key and merges-or-inserts it
+   * under a per-key advisory lock, so two overlapping runs cannot both miss
+   * the lookup and both insert. Same shape as CircuitRpcDb in
+   * calendar_circuit.ts.
    */
   rpc(
-    fn: "custom_table_row_apply",
+    fn: "custom_table_row_upsert",
     args: {
+      p_business_id: string;
       p_table_id: string;
-      p_row_id: string;
+      p_key_field_id: string;
+      p_key_value: string;
       p_patch: Record<string, unknown>;
       p_clear: string[];
       p_replace: boolean;
@@ -67,6 +71,7 @@ export interface CustomTableRowSupabase {
       p_contact_id: string | null;
       p_edit_source: string | null;
       p_edit_actor: string | null;
+      p_max_rows: number;
     }
   ): PromiseLike<{ data: unknown; error: { message: string } | null }>;
 }
@@ -571,54 +576,41 @@ export async function executeAddTableRow(
   }
 
   // Upsert: a redelivery finds the row the first attempt wrote and updates
-  // it (merge, new values win) instead of inserting a duplicate. The merge
-  // happens inside the custom_table_row_apply RPC, under the row lock:
-  // reading field_values, merging in app code, and writing the whole bag
-  // back lost a cell edited between the read and the write (grid, AI
-  // coworker, or a second redelivery), the exact race updateCustomTableRow
-  // in src/lib/custom-tables/db.ts avoids the same way.
+  // it (merge, new values win) instead of inserting a duplicate. The
+  // lookup + merge-or-insert happens inside the custom_table_row_upsert
+  // RPC, under a per-key advisory lock: a lookup in the worker followed by
+  // an insert lets two overlapping runs both miss and both insert, because
+  // field_values has no unique key to conflict on. The merge uses the same
+  // (field_values || patch) semantics as custom_table_row_apply, and the
+  // row cap is enforced inside the RPC on the insert branch only, so a
+  // table at the cap still updates its existing row.
   if (keyField && keyValue !== null) {
-    const { data, error } = await supabase
-      .from("custom_table_rows")
-      .select("id")
-      .eq("table_id", table.id)
-      .eq(`field_values->>${keyField.id}`, String(keyValue))
-      .order("created_at", { ascending: true })
-      .limit(1)
-      .maybeSingle();
-    if (error) {
+    const { data: upserted, error: upsertError } = await supabase.rpc("custom_table_row_upsert", {
+      p_business_id: businessId,
+      p_table_id: table.id,
+      p_key_field_id: keyField.id,
+      p_key_value: String(keyValue),
+      p_patch: values,
+      p_clear: [],
+      p_replace: false,
+      p_set_contact: contactId !== null,
+      p_contact_id: contactId,
+      p_edit_source: "aiflow",
+      p_edit_actor: null,
+      p_max_rows: MAX_ROWS_PER_TABLE
+    });
+    if (upsertError) {
       return {
         ok: false,
-        error: `add_table_row: could not look up the existing row: ${error.message}`
+        error: `add_table_row: could not upsert the row: ${upsertError.message}`
       };
     }
-    const existing = data as { id?: string } | null;
-    if (existing && typeof existing.id === "string") {
-      const { data: applied, error: applyError } = await supabase.rpc("custom_table_row_apply", {
-        p_table_id: table.id,
-        p_row_id: existing.id,
-        p_patch: values,
-        p_clear: [],
-        p_replace: false,
-        p_set_contact: contactId !== null,
-        p_contact_id: contactId,
-        p_edit_source: "aiflow",
-        p_edit_actor: null
-      });
-      if (applyError) {
-        return {
-          ok: false,
-          error: `add_table_row: could not update the row: ${applyError.message}`
-        };
-      }
-      const appliedRows = (applied ?? []) as Array<{ id?: string }>;
-      if (appliedRows.length > 0) {
-        return { ok: true, rowId: existing.id, updated: true };
-      }
-      // The row was deleted between the lookup and the apply: the RPC
-      // returns nothing for a missing row, so fall through to the insert
-      // below and re-file it rather than reporting a phantom update.
+    const upsertedRows = (upserted ?? []) as Array<{ row_id?: string; was_update?: boolean }>;
+    const upsertedRow = upsertedRows[0];
+    if (!upsertedRow || typeof upsertedRow.row_id !== "string") {
+      return { ok: false, error: "add_table_row: the row was not created." };
     }
+    return { ok: true, rowId: upsertedRow.row_id, updated: upsertedRow.was_update === true };
   }
 
   // Insert: honor the per-table row cap, same as createCustomTableRow.
