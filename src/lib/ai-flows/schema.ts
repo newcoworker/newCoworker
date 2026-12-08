@@ -2384,6 +2384,17 @@ const nonBranchStepMembers = [
     // earlier, so this is the only lead detail available when the AI picks up.
     // Only meaningful with answerFirst.
     briefFromSmsContaining: z.string().min(2).max(200).optional(),
+    // AI-first warm forward: while the AI holds the caller, the bridge dials
+    // each teammate IN ORDER on a fresh B leg and bridges the first who
+    // genuinely answers (the place_ai_call reach ladder). Nobody answers =>
+    // the AI keeps screening and the summary goes out as usual. Saved-roster
+    // refs only, never bare numbers. Only meaningful with answerFirst.
+    reachTeammate: z
+      .object({
+        refs: z.array(contactRefSchema).min(1).max(3),
+        ringSeconds: z.number().int().min(5).max(45).optional()
+      })
+      .optional(),
     when: whenSchema.optional()
   }),
   // Live transfer (e.g. a known partner line that should connect straight to
@@ -3041,6 +3052,11 @@ export function validateVoiceFlow(def: AiFlowDefinition): string[] {
       // The accept sequence, media pause, and pre-call brief only mean
       // something when the AI answers the call itself; on the takeover path a
       // human already accepted and the flow has long since run.
+      if (s.reachTeammate && !s.answerFirst) {
+        issues.push(
+          `Step "${s.id}" sets reachTeammate without answerFirst; the AI can only warm-forward a call it answered itself.`
+        );
+      }
       if (
         !s.answerFirst &&
         (s.acceptDigits ||

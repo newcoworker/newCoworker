@@ -50,6 +50,7 @@ import {
 import {
   AI_FIRST_BRIEF_LOOKBACK_MINUTES,
   buildHandoffContext,
+  stampReachDialer,
   buildPreCallBrief,
   encodeHandoffClientState,
   planAiFirstAccept,
@@ -1184,7 +1185,10 @@ serve(async (req: Request) => {
       // ladder's ring timeout + premium AMD replace the old blind transfer.
       if (plan?.kind === "handoff") {
         const availability = await rosterAvailability();
-        const ctx = availability ? filterHandoffContext(plan.context, availability) : plan.context;
+        const filtered = availability
+          ? filterHandoffContext(plan.context, availability)
+          : plan.context;
+        const ctx = stampReachDialer(filtered, String(payload["connection_id"] ?? ""), toE164);
         if (availability && handoffRosterChanged(plan.context, ctx)) {
           await systemLog(supabase, {
             businessId,
