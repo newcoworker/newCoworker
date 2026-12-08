@@ -15857,9 +15857,29 @@ async function placeAiCallStep(
   // with the assigned-agent copy; it never fails the call: an unresolvable
   // ref (removed teammate, no phone) or the primary recipient again simply
   // means no copy.
+  // Same roster check as every other recipient: a teammate on time off or
+  // off-hours (or opted out by named routing) gets no copy.
   if (!copyNotifyE164 && action.alsoNotifyRef) {
-    const copy = await resolveContactRef(supabase, run.business_id, action.alsoNotifyRef);
-    if (copy && copy.phone && copy.phone !== notifyE164) {
+    const ref = action.alsoNotifyRef;
+    let copy: Awaited<ReturnType<typeof resolveContactRef>> = null;
+    try {
+      copy = await resolveContactRef(supabase, run.business_id, ref);
+    } catch (e) {
+      console.error("place_ai_call: alsoNotifyRef lookup failed, no summary copy", {
+        run_id: run.id,
+        error: e instanceof Error ? e.message : String(e)
+      });
+    }
+    const available =
+      copy && copy.phone
+        ? availableHandoffTargets(
+            [{ memberId: ref.source === "employee" ? ref.id : undefined, e164: copy.phone }],
+            availability.roster,
+            availability.offIds,
+            availability.clock
+          ).length > 0
+        : false;
+    if (copy && copy.phone && copy.phone !== notifyE164 && available) {
       copyNotifyE164 = copy.phone;
     } else if (!copy) {
       console.warn("place_ai_call: alsoNotifyRef could not be resolved, no summary copy", {

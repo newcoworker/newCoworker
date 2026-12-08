@@ -89,10 +89,17 @@ describe("draft summary", () => {
 });
 
 describe("worker wiring (source pin)", () => {
-  it("resolves the copy only when no assigned-agent copy was set, never failing the call", () => {
-    const src = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
-    expect(src).toMatch(
-      /if \(!copyNotifyE164 && action\.alsoNotifyRef\) \{\s*const copy = await resolveContactRef\(supabase, run\.business_id, action\.alsoNotifyRef\);\s*if \(copy && copy\.phone && copy\.phone !== notifyE164\) \{\s*copyNotifyE164 = copy\.phone;/
-    );
+  const src = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+  const block = src.slice(src.indexOf("if (!copyNotifyE164 && action.alsoNotifyRef) {"));
+  it("resolves the copy only when no assigned-agent copy was set", () => {
+    expect(block.length).toBeGreaterThan(0);
+    expect(src).toContain("if (!copyNotifyE164 && action.alsoNotifyRef) {");
+  });
+  it("never fails the call when the lookup throws", () => {
+    expect(block).toMatch(/try \{\s*copy = await resolveContactRef\(supabase, run\.business_id, ref\);\s*\} catch/);
+  });
+  it("applies the roster availability check (time off, off-hours, opt-outs)", () => {
+    expect(block).toMatch(/availableHandoffTargets\(\s*\[\{ memberId: ref\.source === "employee" \? ref\.id : undefined, e164: copy\.phone \}\],\s*availability\.roster,\s*availability\.offIds,\s*availability\.clock/);
+    expect(block).toMatch(/if \(copy && copy\.phone && copy\.phone !== notifyE164 && available\) \{\s*copyNotifyE164 = copy\.phone;/);
   });
 });
