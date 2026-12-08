@@ -476,6 +476,67 @@ describe("knowledge-contradiction extract", () => {
     expect(facts[0]?.normalized).toBe(`${9 * 60}-${17 * 60}`);
   });
 
+  it("keeps a day list open across a comma between day abbreviations", () => {
+    // Round 38 (Bugbot c7BGdFz): nextDayAbbreviationIsListItem only
+    // treated the next day abbreviation as a list item when another
+    // day abbreviation or a digit followed it, so a comma ended the
+    // span and the earlier day lost its hours. "Mon. Tue, Wed.
+    // 9am-5pm." stays one span with all three days bound to the
+    // hours.
+    const facts = extractFacts(input("Mon. Tue, Wed. 9am-5pm."));
+    expect(facts).toHaveLength(1);
+    expect(facts[0]?.factKey).toBe("hours:monday+tuesday+wednesday");
+    expect(facts[0]?.normalized).toBe(`${9 * 60}-${17 * 60}`);
+  });
+
+  it("keeps a day list open across and, or, and & between day abbreviations", () => {
+    // Round 38 (Bugbot c7BGdFz): "and", "or", and "&" between day
+    // abbreviations are list connectors, not sentence ends, so each
+    // of these stays one span with all three days bound to the
+    // hours. The last case pairs a comma with "and".
+    for (const text of [
+      "Open Mon. Tue and Wed 9am-5pm.",
+      "Mon. Tue or Wed 9am-5pm.",
+      "Mon. Tue & Wed. 9am-5pm.",
+      "Mon. Tue. and Wed. 9am-5pm.",
+      "Mon. Tue, and Wed. 9am-5pm."
+    ]) {
+      const facts = extractFacts(input(text));
+      expect(facts).toHaveLength(1);
+      expect(facts[0]?.factKey).toBe("hours:monday+tuesday+wednesday");
+      expect(facts[0]?.normalized).toBe(`${9 * 60}-${17 * 60}`);
+    }
+  });
+
+  it("does not split a trailing day list with no hours before its last day", () => {
+    // Round 38 (Bugbot c7BGdFz): "Mon. Tue. Wed." with no hours
+    // split before Wed. because the trailing abbreviation was
+    // followed by nothing, so it read as a new sentence. A trailing
+    // abbreviation at the end of the text is the last list item:
+    // the hours before the list bind to all three days, not just
+    // Monday and Tuesday.
+    const facts = extractFacts(input("Open 9am-5pm Mon. Tue. Wed."));
+    expect(facts).toHaveLength(1);
+    expect(facts[0]?.factKey).toBe("hours:monday+tuesday+wednesday");
+    expect(facts[0]?.normalized).toBe(`${9 * 60}-${17 * 60}`);
+  });
+
+  it("still splits when a list connector is followed by a word that is not a day", () => {
+    // Round 38 (Bugbot c7BGdFz): a connector only continues the
+    // list when a day abbreviation or the hours follow it. "Tue.
+    // and then we open" and "Tue, is open" still split after Mon.,
+    // so the hours belong to Tuesday alone.
+    for (const text of [
+      "Mon. Tue. and then we open 9am-5pm.",
+      "Mon. Tue, is open 9am-5pm."
+    ]) {
+      const facts = extractFacts(input(text));
+      expect(facts).toHaveLength(1);
+      expect(facts[0]?.factKey).toBe("hours:tuesday");
+      expect(facts[0]?.normalized).toBe(`${9 * 60}-${17 * 60}`);
+    }
+  });
+
   it("does not read a discount or a duration as a money range", () => {
     // Bugbot (round 35, c7BCH6o): the MONEY_RE range branch made the
     // second $ optional, so "$200 - 20% off", "$99 - 3 months included"

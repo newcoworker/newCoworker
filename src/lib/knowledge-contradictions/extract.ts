@@ -712,8 +712,15 @@ function isAbbreviationPeriod(text: string, index: number): boolean {
  * is followed by a period (or a space) and then another day
  * abbreviation or a digit: "Tue." before "Wed." or "9am" continues
  * the list, while "Tue." before "is open" starts a new sentence.
- * The text after the word is sliced, so running past the end reads
- * as an empty rest and is not a list item.
+ * Round 38 (Bugbot c7BGdFz): list connectors between day
+ * abbreviations keep the list open, so "Tue," before "Wed.", "Tue
+ * and Wed", "Tue or Wed", "Tue & Wed.", and "Tue. and Wed." all
+ * continue the list; a connector only continues it when a day
+ * abbreviation or a digit follows it ("Tue. and then we open"
+ * still splits). A trailing abbreviation at the end of the text is
+ * the last list item, not a new sentence ("Mon. Tue. Wed." does
+ * not split before Wed.). The text after the word is sliced, so
+ * running past the end reads as an empty rest and is a list item.
  */
 function nextDayAbbreviationIsListItem(text: string, next: number, word: string): boolean {
   let after = next + word.length;
@@ -722,7 +729,21 @@ function nextDayAbbreviationIsListItem(text: string, next: number, word: string)
     after += 1;
     while (after < text.length && (text[after] === " " || text[after] === "\t")) after += 1;
   }
-  const rest = text.slice(after);
+  let rest = text.slice(after);
+  for (;;) {
+    rest = rest.replace(/^[ \t]+/, "");
+    if (rest.startsWith(",") || rest.startsWith("&")) {
+      rest = rest.slice(1);
+      continue;
+    }
+    const join = /^(and|or)\b/i.exec(rest)?.[0];
+    if (join !== undefined) {
+      rest = rest.slice(join.length);
+      continue;
+    }
+    break;
+  }
+  if (rest.length === 0) return true;
   const following = rest.match(/^[A-Za-z]+/)?.[0];
   if (following !== undefined && DAY_ABBREVIATIONS.has(following.toLowerCase())) return true;
   return /^\d/.test(rest);
@@ -1426,19 +1447,24 @@ function isListFiller(segment: string): boolean {
 
 /**
  * Whether a segment is a bare list of days: it names days and nothing
- * else. The day words and the joins between them ("and", "or", "to",
- * "through", "thru", "&", and hyphens) are the whole segment, so
- * "Mon-Fri", "Mon-Fri and Sat", or "Tue through Thu" can bind a
- * day-less part before it, while "Saturdays 10-2", "closed Sundays",
- * and "except Sundays" cannot: each states something of its own.
- * Round 36 (Bugbot c7BDhFQ): the joins were left in place, so a
- * trailing day range written with a hyphen, "to", "through", or
- * "thru" was not a bare day list and its range stayed plain hours.
+ * else. The day words, their abbreviation periods, and the joins
+ * between them ("and", "or", "to", "through", "thru", "&", and
+ * hyphens) are the whole segment, so "Mon-Fri", "Mon-Fri and Sat",
+ * "Tue through Thu", or "Mon. Tue" can bind a day-less part before
+ * it, while "Saturdays 10-2", "closed Sundays", and "except Sundays"
+ * cannot: each states something of its own. Round 36 (Bugbot
+ * c7BDhFQ): the joins were left in place, so a trailing day range
+ * written with a hyphen, "to", "through", or "thru" was not a bare
+ * day list and its range stayed plain hours. Round 38 (Bugbot
+ * c7BGdFz): the periods after abbreviated days were left in place
+ * too, so "Mon. Tue" before a comma was not a bare day list and
+ * the range after the comma bound to Wednesday alone.
  */
 function isBareDayList(segment: string): boolean {
   if (dayQualifiersIn(segment).size === 0) return false;
   const stripped = segment
     .replace(DAY_WORD_RE, "")
+    .replace(/\./g, "")
     .replace(/\b(and|or|to|through|thru)\b/gi, "")
     .replace(/&/g, "")
     .replace(/[-\u2013\u2014]/g, "")
