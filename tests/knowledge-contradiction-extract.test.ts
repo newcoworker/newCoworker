@@ -301,6 +301,25 @@ describe("knowledge-contradiction extract", () => {
     expect(facts).toHaveLength(1);
   });
 
+  it("keeps a range beside a point with the same low end in one source", () => {
+    // Bugbot (round 34, c7A_DEi): the same-source price dedupe keyed on
+    // factKey + normalized and ignored rangeHigh, so a point seen before
+    // a range with the same low end dropped the range, and a later amount
+    // inside the range was stored as a conflict. The dedupe key now
+    // carries rangeHigh, so the point and the range are two facts.
+    const facts = extractFacts(input("Ad spend is $25/day. Typical range $25-$30/day."));
+    expect(facts).toHaveLength(2);
+    expect(facts.map((f) => f.displayValue)).toEqual(["$25/day", "$25-$30/day"]);
+    expect(facts[0]?.rangeHigh).toBeUndefined();
+    expect(facts[1]?.rangeHigh).toBe(900);
+  });
+
+  it("still dedupes the same range twice in one source", () => {
+    const facts = extractFacts(input("Ad spend runs $25-$30/day. Yes, $25-$30/day."));
+    expect(facts).toHaveLength(1);
+    expect(facts[0]?.rangeHigh).toBe(900);
+  });
+
   it("extracts business hours as start and end minutes, qualified by weekday", () => {
     const facts = extractFacts(input("We are open 9am-5pm every weekday."));
     expect(facts).toHaveLength(1);

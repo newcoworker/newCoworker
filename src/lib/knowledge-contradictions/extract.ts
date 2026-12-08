@@ -1997,7 +1997,13 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
   const seen = new Set<string>();
 
   const push = (fact: ExtractedFact): void => {
-    const key = `${fact.factKey}|${String(fact.normalized)}`;
+    // Round 34 (c7A_DEi): the key carries rangeHigh. A point and a range
+    // with the same low end are two facts: a point seen before a range
+    // used to drop the range, and a later amount inside the range was
+    // then stored as a conflict. Two identical ranges still dedupe.
+    const key = `${fact.factKey}|${String(fact.normalized)}|${
+      fact.rangeHigh === undefined ? "" : String(fact.rangeHigh)
+    }`;
     if (seen.has(key)) return;
     seen.add(key);
     found.push(fact);
