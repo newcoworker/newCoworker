@@ -43,8 +43,12 @@ import {
 } from "../../../supabase/functions/_shared/knowledge_precedence";
 import {
   BRAND_POLICY_GUARD_LINE,
-  filterBrandSections
+  filterBrandSections,
+  findUnbrandedPersonaNames,
+  toBrandIdentity,
+  type BrandIdentity
 } from "@/lib/brand-sections";
+import { brandPersonaNames, parseBrandConfig } from "@/lib/brand-config";
 import { sshExecPinned } from "@/lib/hostinger/ssh-pinned";
 import { getActiveVpsSshKeyForBusiness, type VpsSshKeyRow } from "@/lib/db/vps-ssh-keys";
 import { getBusinessConfig, type ConfigRow } from "@/lib/db/configs";
@@ -152,6 +156,10 @@ export const DEFAULT_AGENT_INSTRUCTIONS_FALLBACK =
  * Brand-scoped knowledge (one tenant, two businesses): `opts.brand` is
  * the conversation's brand when the caller knows it (lead source, flow,
  * or inbound number), or null/omitted when it cannot be determined.
+ * Pass the brand identity (key plus display name) when the caller has
+ * it: section headings name the brand ("Vantage Flow Media") while the
+ * resolver returns the key ("vfm"), so the key alone never matches a
+ * heading. A bare string still matches on the heading text, as before.
  * A section marked for a named brand is only injected into a
  * conversation attributed to that brand. When the brand is unknown, every
  * brand-scoped section is withheld and the guard line is appended, so
@@ -163,10 +171,10 @@ export const DEFAULT_AGENT_INSTRUCTIONS_FALLBACK =
 export function buildAgentInstructions(
   config: Pick<ConfigRow, "soul_md" | "identity_md" | "memory_md" | "website_md" | "profile_md">,
   documentsMd: string = "",
-  opts: { brand?: string | null } = {}
+  opts: { brand?: string | BrandIdentity | null } = {}
 ): string {
   const trim = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
-  const brand = typeof opts.brand === "string" ? opts.brand : null;
+  const brand = toBrandIdentity(opts.brand);
   const filter = (md: string): { filtered: string; dropped: boolean } => {
     const filtered = filterBrandSections(md, brand);
     return { filtered, dropped: filtered !== md };
@@ -511,6 +519,23 @@ export async function syncVaultToVps(
   if (!config) return { ok: false, reason: "no_business_config" };
   if (!biz.hostinger_vps_id) return { ok: false, reason: "no_vps_assigned" };
   if (!key) return { ok: false, reason: "no_ssh_key" };
+
+  // Soul lint (per-conversation brand separation): a persona name inside
+  // an unbranded soul block leaks that brand's persona into every
+  // conversation. Warn so the owner can move the name into the brand's
+  // own section; the sync itself proceeds (the unbranded block stays
+  // shared by design, the warning is the flag, not a block).
+  const brandConfig = parseBrandConfig(biz.brand_config ?? null);
+  const personaNames = brandPersonaNames(brandConfig);
+  if (personaNames.length > 0) {
+    const leaked = findUnbrandedPersonaNames(config.soul_md, personaNames);
+    if (leaked.length > 0) {
+      logger.warn("syncVaultToVps: persona name in unbranded soul block", {
+        businessId,
+        personaNames: leaked
+      });
+    }
+  }
 
   // The default IP resolver short-circuits to `null` when
   // HOSTINGER_API_TOKEN is missing. Treat that as a distinct failure

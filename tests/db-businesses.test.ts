@@ -3,6 +3,7 @@ import {
   businessExists,
   createBusiness,
   getBusiness,
+  getBusinessBrandConfig,
   getBusinessTimezone,
   isValidIanaTimezone,
   listBusinesses,
@@ -1408,5 +1409,52 @@ describe("db/businesses", () => {
     await expect(
       updateBusinessProfileFields("uuid-biz-1", { address: "x" }, failing as never)
     ).rejects.toThrow("updateBusinessProfileFields");
+  });
+});
+
+describe("getBusinessBrandConfig", () => {
+  const BRAND_CONFIG = {
+    brands: [{ key: "fillrate", displayName: "Fillrate", pageIds: ["111"] }]
+  };
+
+  it("parses the stored brand config for the business", async () => {
+    const db = mockDb({
+      single: vi.fn().mockResolvedValue({
+        data: { ...MOCK_BUSINESS, brand_config: BRAND_CONFIG },
+        error: null
+      })
+    });
+    const config = await getBusinessBrandConfig("uuid-biz-1", db as never);
+    expect(config).not.toBeNull();
+    expect(config!.brands).toHaveLength(1);
+    expect(config!.brands[0].key).toBe("fillrate");
+    expect(db.from).toHaveBeenCalledWith("businesses");
+  });
+
+  it("returns null when the business has no brand config", async () => {
+    const db = mockDb({
+      single: vi.fn().mockResolvedValue({
+        data: { ...MOCK_BUSINESS, brand_config: null },
+        error: null
+      })
+    });
+    expect(await getBusinessBrandConfig("uuid-biz-1", db as never)).toBeNull();
+  });
+
+  it("returns null for a malformed stored brand config (fail-closed)", async () => {
+    const db = mockDb({
+      single: vi.fn().mockResolvedValue({
+        data: { ...MOCK_BUSINESS, brand_config: { brands: "nope" } },
+        error: null
+      })
+    });
+    expect(await getBusinessBrandConfig("uuid-biz-1", db as never)).toBeNull();
+  });
+
+  it("returns null when the business row does not exist", async () => {
+    const db = mockDb({
+      single: vi.fn().mockResolvedValue({ data: null, error: { message: "not found" } })
+    });
+    expect(await getBusinessBrandConfig("uuid-biz-1", db as never)).toBeNull();
   });
 });
