@@ -30,6 +30,7 @@ import type {
 } from "@/lib/messenger/db";
 import type { ConfigRow } from "@/lib/db/configs";
 import type { ChatSpendSnapshot } from "@/lib/db/chat-usage";
+import type { KnowledgeConflictRow } from "@/lib/knowledge-contradictions/store";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const CONV_ID = "22222222-2222-4222-8222-222222222222";
@@ -42,6 +43,45 @@ const CONFIG: ConfigRow = {
   website_md: "# website\nAI coworker platform.",
   profile_md: "# profile\nOpen 9-5.",
   updated_at: "2026-07-14T00:00:00Z"
+};
+
+// Same shape as the vault's hold-off fixture: the price is disputed
+// between $100/week (identity) and $200/week (a flow).
+const CONFLICT_ROW: KnowledgeConflictRow = {
+  id: "conflict-1",
+  business_id: BIZ,
+  fact_key: "price",
+  fact_label: "price",
+  kind: "price" as const,
+  values: [
+    {
+      displayValue: "$100/week",
+      displayValues: ["$100/week"],
+      normalized: (100 * 52) / 12,
+      locations: [{ source: "identity", location: "identity.md", excerpt: "$100/week", ref: { kind: "identity" } }]
+    },
+    {
+      displayValue: "$200/week",
+      displayValues: ["$200/week"],
+      normalized: (200 * 52) / 12,
+      locations: [
+        {
+          source: "flow",
+          location: "flow KYP Leads",
+          excerpt: "$200/week",
+          ref: { kind: "flow", flowId: "flow-1", flowName: "KYP Leads", stepId: "s1", field: "body" }
+        }
+      ]
+    }
+  ],
+  status: "open" as const,
+  detected_at: "2026-11-20T15:00:00Z",
+  resolved_at: null,
+  resolved_by: null,
+  resolution: null,
+  alerted_at: null,
+  created_at: "2026-11-20T15:00:00Z",
+  updated_at: "2026-11-20T15:00:00Z"
 };
 
 const SNAPSHOT_UNDER: ChatSpendSnapshot = {
@@ -105,6 +145,7 @@ function makeDeps(overrides: Partial<MessengerGeminiTurnDeps> = {}): Required<
     MessengerGeminiTurnDeps,
     | "fetchConfig"
     | "fetchDocuments"
+    | "fetchConflicts"
     | "getSpendSnapshot"
     | "chatStep"
     | "executeTool"
@@ -122,6 +163,7 @@ function makeDeps(overrides: Partial<MessengerGeminiTurnDeps> = {}): Required<
   return {
     fetchConfig: vi.fn(async () => CONFIG),
     fetchDocuments: vi.fn(async () => []),
+    fetchConflicts: vi.fn(async () => []),
     getSpendSnapshot: vi.fn(async () => SNAPSHOT_UNDER),
     chatStep: vi.fn(async () => textStep("Standard is $99/mo on a 24-month plan.")),
     executeTool: vi.fn(async () => ({ ok: true, data: { answer: "$99/mo" } })),
@@ -555,6 +597,33 @@ describe("runMessengerGeminiTurn", () => {
       fetchDocuments: vi.fn(async () => Promise.reject("plain refusal"))
     });
     expect((await runMessengerGeminiTurn(ARGS, stringy)).reply).toContain("$99");
+  });
+
+  it("passes open conflicts into the instructions: hold-off note plus redaction, brand kept", async () => {
+    // lupe (round 34, c7A_Efz): buildAgentInstructions' open-conflicts
+    // argument defaulted to [], so Messenger got no hold-off and no
+    // [unconfirmed] redaction while a conflict was open. The turn now
+    // reads the open conflicts and passes them through alongside the
+    // conversation brand (third argument array, fourth argument brand).
+    const deps = makeDeps({
+      fetchConfig: vi.fn(async () => ({ ...CONFIG, identity_md: "# identity\nOur rate is $100/week." })),
+      fetchConflicts: vi.fn(async () => [CONFLICT_ROW])
+    });
+    await runMessengerGeminiTurn(ARGS, deps);
+    expect(deps.fetchConflicts).toHaveBeenCalledWith(BIZ);
+    const step = vi.mocked(deps.chatStep).mock.calls[0][0];
+    expect(step.systemInstruction).toContain("Do not quote the business's price");
+    expect(step.systemInstruction).toContain("The values are unconfirmed, do not repeat them");
+    expect(step.systemInstruction).toContain("Our rate is [unconfirmed]");
+    expect(step.systemInstruction).not.toContain("$100/week");
+    expect(step.systemInstruction).not.toContain("$200/week");
+  });
+
+  it("continues without the hold-off note when the conflicts read fails", async () => {
+    const deps = makeDeps({ fetchConflicts: vi.fn(async () => Promise.reject(new Error("db down"))) });
+    expect((await runMessengerGeminiTurn(ARGS, deps)).reply).toContain("$99");
+    const step = vi.mocked(deps.chatStep).mock.calls[0][0];
+    expect(step.systemInstruction).not.toContain("UNCONFIRMED FACTS");
   });
 
   it("runs a tool round: executes the call, feeds the result back, aggregates usage", async () => {

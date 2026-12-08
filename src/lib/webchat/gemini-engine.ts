@@ -37,6 +37,10 @@ import {
   type GeminiChatStepResult
 } from "@/lib/gemini-chat";
 import { buildAgentInstructions } from "@/lib/vps/sync-vault";
+import {
+  listOpenConflicts,
+  type KnowledgeConflictRow
+} from "@/lib/knowledge-contradictions/store";
 import { customerLanguageLine } from "@/lib/i18n/customer-language";
 import {
   AVAILABILITY_CONFIRMATION_PROMPT_LINE,
@@ -143,6 +147,7 @@ export type RunWebchatGeminiTurnArgs = {
 export type WebchatGeminiTurnDeps = {
   fetchConfig?: (businessId: string) => Promise<ConfigRow | null>;
   fetchDocuments?: (businessId: string) => Promise<BusinessDocumentRow[]>;
+  fetchConflicts?: (businessId: string) => Promise<KnowledgeConflictRow[]>;
   getSpendSnapshot?: (
     businessId: string,
     tier: PlanTier | null
@@ -235,6 +240,7 @@ export async function runWebchatGeminiTurn(
   const fetchDocuments =
     deps.fetchDocuments ??
     ((businessId: string) => listBusinessDocuments(businessId));
+  const fetchConflicts = deps.fetchConflicts ?? listOpenConflicts;
   const getSpendSnapshot =
     deps.getSpendSnapshot ??
     ((businessId: string, tier: PlanTier | null) =>
@@ -409,7 +415,7 @@ export async function runWebchatGeminiTurn(
   // them, then the per-turn system blocks. Documents are best-effort (same
   // rationale as the knowledge lookup: a digest failure must not kill the
   // turn, the document_share tool still resolves titles server-side).
-  const [config, documents, customerLanguages] = await Promise.all([
+  const [config, documents, openConflicts, customerLanguages] = await Promise.all([
     fetchConfig(args.businessId),
     fetchDocuments(args.businessId).catch((err) => {
       logger.warn("webchat gemini-engine: document digest failed; continuing without", {
@@ -417,6 +423,17 @@ export async function runWebchatGeminiTurn(
         error: err instanceof Error ? err.message : String(err)
       });
       return [] as BusinessDocumentRow[];
+    }),
+    // Same best-effort rule as the vault sync: an open-conflicts read
+    // failure turns the hold-off note off for this turn (the next turn
+    // re-reads), it never fails the turn. Without the read the agent
+    // would quote a disputed value as settled.
+    fetchConflicts(args.businessId).catch((err) => {
+      logger.warn("webchat gemini-engine: open conflicts read failed; continuing without hold-off note", {
+        businessId: args.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return [] as KnowledgeConflictRow[];
     }),
     getCustomerLanguages(args.businessId)
   ]);
@@ -429,7 +446,8 @@ export async function runWebchatGeminiTurn(
       website_md: config?.website_md ?? "",
       profile_md: config?.profile_md ?? ""
     },
-    documentsMd
+    documentsMd,
+    openConflicts
   );
   const languageLine = customerLanguageLine({
     detected: undefined,
