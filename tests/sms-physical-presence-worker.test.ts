@@ -36,12 +36,16 @@ describe("presence guard: the worker re-reads a stale pre-turn booking (brief 4,
     // gsmSafeSmsText. The re-read lives between the person-names fetch
     // and the guardLeadOutboundSms call: only when the pre-turn read
     // said no booking and the reply itself claims a visit, so the
-    // common no-booking turn pays no second round-trip.
+    // common no-booking turn pays no second round-trip. The names are
+    // fetched whenever no booking is known (hasUpcomingBooking !==
+    // true), so an unknown booking state still gets its names checked
+    // rather than only a known false.
     const block = sliceBetween(
       WORKER,
-      "const personNames =\n        hasUpcomingBooking === false",
+      "const personNames =\n        hasUpcomingBooking !== true",
       "const guarded = await guardLeadOutboundSms(supabase, {"
     );
+    expect(block).toContain("hasUpcomingBooking !== true");
     expect(block).toContain("smsBodyPhysicalPresenceClaim(reply");
     expect(block).toContain("fetchContactBookingLine(job.business_id, fromE164, knownZone)");
     expect(block).toContain("hasUpcomingBookingFromStatus(fresh.status)");

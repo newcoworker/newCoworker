@@ -194,8 +194,6 @@ const PURGED_READ_ENGINE_CENTRAL: Record<SiteKey, string> = {
     "digest window is bounded and inside the keep-window",
   "supabase/functions/notifications-digest/index.ts::fetchActivity::voice_call_transcripts":
     "digest window is bounded and inside the keep-window",
-  "supabase/functions/notifications/index.ts::<module>::notifications":
-    "notifications edge function serving the owner's live list",
   "supabase/functions/telnyx-sms-inbound/index.ts::ownerReplyPromptIsNewer::sms_owner_reply_prompts":
     "compares the live owner prompt against the newest one; unanswered prompts are never purged",
   "supabase/functions/telnyx-sms-inbound/index.ts::tryOwnerReplyRelay::sms_owner_reply_prompts":
