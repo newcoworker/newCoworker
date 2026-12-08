@@ -233,16 +233,24 @@ const PHYSICAL_PRESENCE_PATTERNS: PresencePattern[] = [
 ];
 
 /**
- * A negation that directly governs a bare phrase ("I'm not stepping in",
+ * A negation that governs a bare phrase ("I'm not stepping in",
  * "Don't expect a call", "I won't expect", "Amy is not waiting
  * outside"): the negation word is the last word before the phrase, with
- * the subject and auxiliary before it. A courtesy "no" ("No worries",
- * "No problem", "No rush") never matches, because it sits before the
- * subject and is not the last word before the phrase. Used by the
- * call-claim bare patterns and by the presence guard's bare
- * "waiting outside" pattern.
+ * the subject and auxiliary before it, or it is followed only by filler
+ * words before the phrase: the subject "one" ("no one is waiting
+ * outside"), a temporal ("no longer", "not currently", "not yet"), an
+ * intensifier ("not really", "not actually"), a quantifier ("no more"),
+ * or a copula/auxiliary ("no one is", "no one will be"). "Just" and
+ * "only" are deliberately not fillers: "not just waiting outside" means
+ * the person IS waiting outside. A courtesy "no" ("No worries", "No
+ * problem", "No rush") never matches, because it is followed by a word
+ * that is not a filler, so the filler run cannot reach the phrase; a
+ * "no" set off by a comma ("No, Amy is waiting outside") never matches
+ * either. Used by the call-claim bare patterns and by the presence
+ * guard's bare "waiting outside" pattern.
  */
-const GOVERNED_NEGATION_BEFORE = /(?:^|\s)(?:not|never|do not|will not|cannot|\w+n't)\s*$/;
+const GOVERNED_NEGATION_BEFORE =
+  /(?:^|\s)(?:not|never|nobody|none|no|do not|will not|cannot|\w+n't)(?:\s+(?:one|longer|currently|really|actually|even|still|any|more|yet|ever|right|now|is|are|am|was|were|be|been|being|will|would|can|could|do|does|did|have|has|had))*\s*$/;
 const VIRTUAL_CONTEXT = /\b(zoom|video call|on the (phone|call)|virtually)\b/;
 /**
  * A time or place cue for "will be there" / "will be over" / "going to

@@ -164,6 +164,15 @@ describe("smsBodyCallClaim", () => {
     expect(smsBodyCallClaim("Don't expect a call from us.")).toBeNull();
     expect(smsBodyCallClaim("I'm not stepping in to give you a call.")).toBeNull();
     expect(smsBodyCallClaim("Never expect a call from us.")).toBeNull();
+    // A negation that governs the bare phrase through filler words
+    // (Bugbot, "Bare negation misses real denials").
+    expect(smsBodyCallClaim("I'm not currently stepping in to give you a call.")).toBeNull();
+    expect(smsBodyCallClaim("No one is stepping in to give you a call.")).toBeNull();
+    expect(smsBodyCallClaim("Nobody is stepping in to give you a call.")).toBeNull();
+    expect(
+      smsBodyCallClaim("We are not currently stepping in to give you a call.")
+    ).toBeNull();
+    expect(smsBodyCallClaim("We're not yet stepping in to give you a call.")).toBeNull();
     // Unnegated bare patterns still match.
     expect(smsBodyCallClaim("Expect a call from Amy tomorrow.", { personNames: ["Amy"] })).toBe(
       "call_claim"
