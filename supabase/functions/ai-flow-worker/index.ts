@@ -564,6 +564,7 @@ import {
 } from "../_shared/ai_flows/birthday.ts";
 import { outboundAiCallsAllowedForTier } from "../_shared/outbound_ai_call_tier.ts";
 import { browseActionRefusal } from "../_shared/browse_action_tier.ts";
+import { blankDetailsFailure, isBlankDetailsFailure } from "../_shared/ai_flows/blank_details.ts";
 import { scheduleDue, type ScheduleConfig } from "../_shared/ai_flows/schedule.ts";
 import {
   effectiveChatCapMicros,
@@ -2707,14 +2708,19 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         true,
         level
       );
+      // A claim step that failed ON the click says "claim it by hand". One that
+      // clicked and then read nothing (failWhenBlank) already owns the lead, so
+      // its alert carries the reason instead.
+      const failureReason = outcome.error;
+      const blankRead = isBlankDetailsFailure(failureReason);
       const skipGenericAlert =
         !scope.testMode &&
-        (isPartnerLeadClaimStep(step) || referralOpts.alertOnRunFailure) &&
+        (isPartnerLeadClaimStep(step) || referralOpts.alertOnRunFailure || blankRead) &&
         (await alertClaimFailure(
           supabase,
           run,
           scope,
-          isPartnerLeadClaimStep(step) ? undefined : outcome.error
+          isPartnerLeadClaimStep(step) && !blankRead ? undefined : failureReason
         ));
       await failRun(
         supabase,
@@ -7639,6 +7645,25 @@ async function browseStep(
   // attach var) so the run timeline can link "View page source" for the shot.
   const srcPath = shotPath ? await storeSourceBestEffort(supabase, run, index, page.html) : "";
 
+  // Blank-parse guard: an all-blank read must not feed the rest of the flow.
+  // Judged on the vars as they will stand after this step (an earlier read's
+  // values still count), and BEFORE they are written.
+  const blankRead = blankDetailsFailure(
+    action.failWhenBlank,
+    { ...scope.vars, ...out },
+    "browse_extract"
+  );
+  if (blankRead) {
+    return {
+      kind: "fail",
+      error: blankRead,
+      result: {
+        ...(shotPath ? { screenshot_path: shotPath } : {}),
+        ...(srcPath ? { source_path: srcPath } : {})
+      }
+    };
+  }
+
   Object.assign(scope.vars, out);
   await maybeSendStreetAddressFollowUp(supabase, run, scope);
   const seenId = rememberReferralId(scope.vars, [page.finalUrl, pageText, page.html]);
@@ -9182,6 +9207,26 @@ async function browseActionStepAttempt(
         );
       }
     }
+  }
+
+  // Blank-parse guard (same rule as browse_extract): the actions ran, so the
+  // lead may well be accepted, but a page that gave back no name, phone, email
+  // or address must stop the run and page a person, not feed the flow nothing.
+  const blankAfterActions = blankDetailsFailure(
+    action.failWhenBlank,
+    scope.vars,
+    "browse_action"
+  );
+  if (blankAfterActions) {
+    return {
+      kind: "fail",
+      error: blankAfterActions,
+      result: {
+        ...(screenshotPath ? { screenshot_path: screenshotPath } : {}),
+        ...(sourcePath ? { source_path: sourcePath } : {}),
+        finalUrl: parsed.finalUrl
+      }
+    };
   }
 
   // Persist the final URL keyed by a phone so a LATER run for the same person

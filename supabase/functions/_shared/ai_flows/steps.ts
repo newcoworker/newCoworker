@@ -435,6 +435,8 @@ export type StepAction =
        * See FlowStep (browse_extract).forceWhenText.
        */
       forceWhenText?: Array<{ contains: string; set: Record<string, string> }>;
+      /** Blank-parse guard, see FlowStep (browse_extract).failWhenBlank. */
+      failWhenBlank?: string[];
     }
   | { kind: "extract_text"; text: string; fields: ExtractField[] }
   | {
@@ -952,6 +954,8 @@ export type StepAction =
        * failure (and the markers above classify it), see FlowStep.expectText.
        */
       expectText?: string;
+      /** Blank-parse guard, see FlowStep (browse_action).failWhenBlank. */
+      failWhenBlank?: string[];
     }
   | {
       kind: "recall_url";
@@ -1365,6 +1369,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
                   }))
                   .filter((rule) => rule.contains.length > 0)
               }
+            : {}),
+          ...(step.failWhenBlank && step.failWhenBlank.length > 0
+            ? { failWhenBlank: step.failWhenBlank }
             : {})
         }
       };
@@ -2415,6 +2422,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             : {}),
           ...(step.expectText && step.expectText.trim()
             ? { expectText: step.expectText.trim() }
+            : {}),
+          ...(step.failWhenBlank && step.failWhenBlank.length > 0
+            ? { failWhenBlank: step.failWhenBlank }
             : {})
         }
       };

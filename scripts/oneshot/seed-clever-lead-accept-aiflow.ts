@@ -110,6 +110,39 @@ function parseActionsEnv(name: string, fallback: unknown): unknown {
   }
 }
 
+/**
+ * The fields read off a claimed Clever lead. The accept step reads them from the
+ * screen the claim leaves ("You just accepted a Clever referral", which carries
+ * the contact card on the new portal); read_details re-reads them only when that
+ * pass left the name blank (the old portal's half-rendered confirmation), because
+ * on the new portal a second visit to the invitation link shows only "You have
+ * already claimed this one" with no contact card (Amy, Dec 3 and Dec 8 2026).
+ */
+export const LEAD_DETAIL_FIELDS = [
+    { name: "lead_name", description: "The seller's full name from the contact card" },
+    {
+      name: "lead_phone",
+      description:
+        "The seller's mobile phone from the contact card in E.164 if possible, NOT Clever support (614-363-2845)"
+    },
+    { name: "lead_email", description: "The seller's email address from the contact card, or 'none'" },
+    {
+      name: "lead_address",
+      description:
+        "The property street address from the contact card, the FULL address " +
+        "including street, city, state, and ZIP code"
+    },
+    {
+      name: "price_band",
+      description:
+        "Answer exactly one lowercase token: over_1m or under_1m. Is the " +
+        "price/home value ONE MILLION DOLLARS or more? $1M, $1,000,000, $1.2M " +
+        "and above are over_1m; $999,999 and below are under_1m. If no price " +
+        "is shown, answer under_1m. Based on the estimated home value / price " +
+        "shown on the lead page."
+    }
+];
+
 export function buildDefinition(opts: {
   integrationLabel: string;
   matchText: string;
@@ -144,7 +177,14 @@ export function buildDefinition(opts: {
         // is no Accept button, the click times out. That's not a failure: end
         // the run gracefully (this step "skipped", run "done") instead of
         // dead-lettering it. Match a distinctive substring of that banner.
-        skipWhenText: opts.skipWhenText
+        skipWhenText: opts.skipWhenText,
+        // Read the details in the SAME pass, off the screen the claim leaves.
+        // expectText holds the read until that screen is up (it appears a
+        // moment after the click); "You just accepted" is on the new portal's
+        // claimed screen and the old portal's confirmation.
+        fields: LEAD_DETAIL_FIELDS,
+        expectText: "You just accepted",
+        screenshot: true
       },
       // Credentialed pass 2: re-open the (now claimed) lead URL, which redirects
       // to the claimed details card, and read the seller's real contact info +
@@ -163,31 +203,15 @@ export function buildDefinition(opts: {
         // catches an accept that "succeeded" without actually claiming, e.g.
         // a page layout whose prose defeated the click matcher.)
         skipWhenText: opts.skipWhenText,
-        fields: [
-          { name: "lead_name", description: "The seller's full name from the contact card" },
-          {
-            name: "lead_phone",
-            description:
-              "The seller's mobile phone from the contact card in E.164 if possible, NOT Clever support (614-363-2845)"
-          },
-          { name: "lead_email", description: "The seller's email address from the contact card, or 'none'" },
-          {
-            name: "lead_address",
-            description:
-              "The property street address from the contact card, the FULL address " +
-              "including street, city, state, and ZIP code"
-          },
-          {
-            name: "price_band",
-            description:
-              "Answer exactly one lowercase token: over_1m or under_1m. Is the " +
-              "price/home value ONE MILLION DOLLARS or more? $1M, $1,000,000, $1.2M " +
-              "and above are over_1m; $999,999 and below are under_1m. If no price " +
-              "is shown, answer under_1m. Based on the estimated home value / price " +
-              "shown on the lead page."
-          }
-        ],
-        screenshot: true
+        fields: LEAD_DETAIL_FIELDS,
+        // Fallback read, no screenshot: a second visit to a claimed link shows
+        // no contact card (just "already claimed"), so it must neither overwrite
+        // what the claim pass read (fillOnlyEmpty; "none" counts as empty) nor
+        // replace the QT screenshot the claim pass took.
+        fillOnlyEmpty: true,
+        // A page that still gives no name, phone, email or address stops the run
+        // and pages the team with the lead link instead of working an empty lead.
+        failWhenBlank: ["lead_name", "lead_phone", "lead_email", "lead_address"]
       },
       // File/fill the customer contact from the extracted fields so the lead
       // shows on the Customers page with a name + email, not a bare number.
