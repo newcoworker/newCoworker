@@ -26,6 +26,8 @@ const LEAD = "+14805551212";
 const FROM = "+16025550999";
 const PROFILE = "40000000-0000-4000-8000-000000000001";
 
+// Amy-only FOLLOW-UP header (lead-alert category header, 2026-12-08).
+const FU = "FOLLOW-UP\n***\n";
 const WITH_NOTE = `AI follow-up call to Pat Example (${LEAD}): rang out, no answer, and sent text.`;
 const NO_NOTE = `AI follow-up call to Pat Example (${LEAD}): rang out, no answer.`;
 
@@ -192,7 +194,7 @@ describe("sendRingoutOwnerSms", () => {
     expect(first).toEqual({ sent: true, reason: "sent" });
     expect(second).toEqual({ sent: false, reason: "duplicate" });
     expect(h.fetchImpl).toHaveBeenCalledTimes(1);
-    expect(sentText(h)).toBe(WITH_NOTE);
+    expect(sentText(h)).toBe(FU + WITH_NOTE);
     const init = h.fetchImpl.mock.calls[0][1] as RequestInit;
     expect((init.headers as Record<string, string>)["Idempotency-Key"]).toBe(
       "ringout-owner-v3-ringout-test"
@@ -205,7 +207,7 @@ describe("sendRingoutOwnerSms", () => {
         business_id: BIZ,
         to_e164: OWNER,
         from_e164: FROM,
-        body: WITH_NOTE,
+        body: FU + WITH_NOTE,
         source: "voice_owner_summary",
         run_id: null,
         flow_id: null,
@@ -223,8 +225,8 @@ describe("sendRingoutOwnerSms", () => {
     const result = await send(h, args({ context: sessionContext("and sent text", COPY) }));
     expect(result).toEqual({ sent: true, reason: "sent" });
     expect(h.fetchImpl).toHaveBeenCalledTimes(2);
-    expect(sentTextAt(h, 0)).toBe(WITH_NOTE);
-    expect(sentTextAt(h, 1)).toBe(WITH_NOTE);
+    expect(sentTextAt(h, 0)).toBe(FU + WITH_NOTE);
+    expect(sentTextAt(h, 1)).toBe(FU + WITH_NOTE);
     const copyInit = h.fetchImpl.mock.calls[1][1] as RequestInit;
     expect((copyInit.headers as Record<string, string>)["Idempotency-Key"]).toBe(
       "ringout-copy-v3-ringout-test"
@@ -234,7 +236,7 @@ describe("sendRingoutOwnerSms", () => {
         business_id: BIZ,
         to_e164: OWNER,
         from_e164: FROM,
-        body: WITH_NOTE,
+        body: FU + WITH_NOTE,
         source: "voice_owner_summary",
         run_id: null,
         flow_id: null,
@@ -245,7 +247,7 @@ describe("sendRingoutOwnerSms", () => {
         business_id: BIZ,
         to_e164: COPY,
         from_e164: FROM,
-        body: WITH_NOTE,
+        body: FU + WITH_NOTE,
         source: "voice_owner_summary",
         run_id: null,
         flow_id: null,
@@ -310,8 +312,8 @@ describe("sendRingoutOwnerSms", () => {
     const h = harness();
     const result = await send(h, args({ context: sessionContext() }));
     expect(result).toEqual({ sent: true, reason: "sent" });
-    expect(sentText(h)).toBe(NO_NOTE);
-    expect(h.inserts[0]?.body).toBe(NO_NOTE);
+    expect(sentText(h)).toBe(FU + NO_NOTE);
+    expect(h.inserts[0]?.body).toBe(FU + NO_NOTE);
     expect(h.fetchImpl).toHaveBeenCalledTimes(1);
   });
 
@@ -414,21 +416,21 @@ describe("sendRingoutOwnerSms", () => {
       const h = harness({ contact });
       const result = await send(h, args({ context: sessionContext() }));
       expect(result).toEqual({ sent: true, reason: "sent" });
-      expect(sentText(h)).toBe(`AI follow-up call to ${LEAD}: rang out, no answer.`);
+      expect(sentText(h)).toBe(FU + `AI follow-up call to ${LEAD}: rang out, no answer.`);
     }
     const noPhone = harness();
     expect(await send(noPhone, args({ context: sessionContext(), leadE164: "  " }))).toEqual({
       sent: true,
       reason: "sent"
     });
-    expect(sentText(noPhone)).toBe("AI follow-up call: rang out, no answer.");
+    expect(sentText(noPhone)).toBe(FU + "AI follow-up call: rang out, no answer.");
     expect(noPhone.contactFilters).toEqual([]);
   });
 
   it("keeps a spaced display name, trimmed", async () => {
     const h = harness({ contact: { data: [{ display_name: "  Pat Example  " }], error: null } });
     expect(await send(h, args({ context: sessionContext() }))).toEqual({ sent: true, reason: "sent" });
-    expect(sentText(h)).toBe(NO_NOTE);
+    expect(sentText(h)).toBe(FU + NO_NOTE);
   });
 
   it("does not send when the claim fails or another delivery already owns it", async () => {

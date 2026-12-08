@@ -60,6 +60,7 @@ import {
   type IntakeKnownLead
 } from "./intake.js";
 import { loadVoiceFlowContext } from "./flow-run-context.js";
+import { applyLeadAlertCategoryHeader } from "./lead-alert-category-header.js";
 import { readLeadSourceDisplayNames } from "./public-lead-source.js";
 import { callerSavedNameLine } from "./greeting-name.js";
 import { loadVoiceContactTimeline } from "./contact-context.js";
@@ -1097,6 +1098,12 @@ async function sendIntakeLeadSms(params: {
       claimCall: params.claimCall
     });
 
+    // Amy-only NEW LEAD / FOLLOW-UP header. Outbound calls are AI follow-up
+    // calls; inbound live-transfer and claim calls are new leads.
+    const headerText = applyLeadAlertCategoryHeader(businessId, text, {
+      explicit: params.callDirection === "outbound" ? "follow_up" : "new_lead"
+    });
+
     const res = await deliverBridgeOperationalSms({
       supabase,
       apiKey,
@@ -1104,7 +1111,7 @@ async function sendIntakeLeadSms(params: {
       toE164: notifyE164,
       fromE164: settings.smsFromE164,
       messagingProfileId: settings.messagingProfileId ?? undefined,
-      text,
+      text: headerText,
       source: "voice_owner_summary",
       capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
       capAlertBearer: CAP_ALERT_BEARER,
@@ -1182,7 +1189,8 @@ async function sendTransferPreAlertSms(params: {
       toE164,
       fromE164: settings.smsFromE164,
       messagingProfileId: settings.messagingProfileId ?? undefined,
-      text: body,
+      // Amy-only: a live-transfer pre-alert is a new lead.
+      text: applyLeadAlertCategoryHeader(businessId, body, { explicit: "new_lead" }),
       source: "voice_transfer_alert",
       capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
       capAlertBearer: CAP_ALERT_BEARER,
