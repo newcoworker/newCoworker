@@ -268,12 +268,27 @@ const UNIT_WITH_TIME_PATTERN = String.raw`${TIME_UNIT_PATTERN}|sessions?|visits?
  * the high end as a price, so the range branch now splits in two:
  * with a second $ there is no following-text guard, without one the
  * guard applies. The digit, decimal, and thousands guards still
- * apply to the bare high end. Groups: 1 is the low amount, 2 the
- * high amount with a second $, 3 the high amount without one, 4
- * the unit (which may be "each" plus a following time unit).
+ * apply to the bare high end. Round 37 (Bugbot c7BEyeV): the bare
+ * lookahead still treated a following "each" as a blocking unit even
+ * when a time unit followed, so a range with no second $ followed by
+ * "each week" lost its high end. "Each" plus a time unit now passes
+ * the lookahead the same way the unit pattern reads it: the unit
+ * alternative carries a negative lookahead for "each" plus a time
+ * unit, so only a bare "each" still blocks. Round 37 (lupe
+ * c7BCH6o, still open): the round-36 split dropped the percent guard
+ * on the second-$ branch, so "$100 - $20% off" parsed as the range
+ * $100 to $20. The second-$ branch now carries its own percent
+ * guard, with the same digit, decimal, and thousands guards as the
+ * bare branch so the amount cannot backtrack to a prefix ("20" to
+ * "2" leaves "0", which the bare guard would have caught); the bare
+ * branch keeps its full guard, and no unit guard is added to the
+ * second-$ branch, so "$50 - $100 each" still parses.
+ * Groups: 1 is the low amount, 2 the high amount with a second $,
+ * 3 the high amount without one, 4 the unit (which may be "each"
+ * plus a following time unit).
  */
 const MONEY_RE = new RegExp(
-  `\\$\\s*(${AMOUNT_PATTERN})(?:\\s*-\\s*(?:\\$\\s*(${AMOUNT_PATTERN})|(${AMOUNT_PATTERN})(?![\\d]|\\.\\d|,\\d|\\s*(?:%|(?:${UNIT_PATTERN})\\b))))?` +
+  `\\$\\s*(${AMOUNT_PATTERN})(?:\\s*-\\s*(?:\\$\\s*(${AMOUNT_PATTERN})(?![\\d]|\\.\\d|,\\d|\\s*%)|(${AMOUNT_PATTERN})(?![\\d]|\\.\\d|,\\d|\\s*(?:%|(?:(?!each\\s+(?:${TIME_UNIT_PATTERN})\\b)(?:${UNIT_PATTERN})\\b)))))?` +
     `(?:\\s*(?:an?|per|\\/)(?=\\s*(?:${UNIT_PATTERN})\\b))?\\s*(?:((${UNIT_WITH_TIME_PATTERN}))\\b)?`,
   "gi"
 );
@@ -678,9 +693,39 @@ function isAbbreviationPeriod(text: string, index: number): boolean {
   // Round 36 (side note): a day abbreviation after another ("Mon.
   // Tue. Wed. 9am-5pm.") is a day list, not a new sentence: the
   // period keeps the span open so all three days bind the range.
+  // Round 37 (Bugbot c7BEyeH): that rule kept the span open whenever
+  // the next word was any day abbreviation, even when it started a
+  // new sentence ("Closed Mon. Tue. is open late." merged, and the
+  // hours bound to both days). The next abbreviation is a list item
+  // only when it is itself followed by a period and then another day
+  // abbreviation or the hours.
   const nextWord = text.slice(next).match(/^[A-Za-z]+/)?.[0];
-  if (nextWord !== undefined && DAY_ABBREVIATIONS.has(nextWord.toLowerCase())) return true;
+  if (nextWord !== undefined && DAY_ABBREVIATIONS.has(nextWord.toLowerCase())) {
+    return nextDayAbbreviationIsListItem(text, next, nextWord);
+  }
   return !/[A-Z]/.test(nextChar);
+}
+
+/**
+ * Whether the day abbreviation `word` starting at `next` is an item
+ * in a day list rather than the start of a new sentence. A list item
+ * is followed by a period (or a space) and then another day
+ * abbreviation or a digit: "Tue." before "Wed." or "9am" continues
+ * the list, while "Tue." before "is open" starts a new sentence.
+ * The text after the word is sliced, so running past the end reads
+ * as an empty rest and is not a list item.
+ */
+function nextDayAbbreviationIsListItem(text: string, next: number, word: string): boolean {
+  let after = next + word.length;
+  while (after < text.length && (text[after] === " " || text[after] === "\t")) after += 1;
+  if (text[after] === ".") {
+    after += 1;
+    while (after < text.length && (text[after] === " " || text[after] === "\t")) after += 1;
+  }
+  const rest = text.slice(after);
+  const following = rest.match(/^[A-Za-z]+/)?.[0];
+  if (following !== undefined && DAY_ABBREVIATIONS.has(following.toLowerCase())) return true;
+  return /^\d/.test(rest);
 }
 
 /**

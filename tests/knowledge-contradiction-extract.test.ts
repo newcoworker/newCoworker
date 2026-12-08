@@ -436,6 +436,46 @@ describe("knowledge-contradiction extract", () => {
     expect(facts[0]?.normalized).toBe(`${9 * 60}-${17 * 60}`);
   });
 
+  it("splits a sentence that ends on a day abbreviation before a new sentence starting with one", () => {
+    // Round 37 (Bugbot c7BEyeH): isAbbreviationPeriod kept the span
+    // open whenever the next word was any day abbreviation, so "We
+    // are closed Mon. Tue. is open 9am-5pm." merged and the hours
+    // bound to both days. A day abbreviation after a period is a
+    // list item only when it is itself followed by a period and then
+    // another day abbreviation or the hours; "Tue." before "is open"
+    // starts a new sentence, so the hours belong to Tuesday alone.
+    const facts = extractFacts(input("We are closed Mon. Tue. is open 9am-5pm."));
+    expect(facts).toHaveLength(1);
+    expect(facts[0]?.factKey).toBe("hours:tuesday");
+    expect(facts[0]?.normalized).toBe(`${9 * 60}-${17 * 60}`);
+  });
+
+  it("still splits after p.m. when a day abbreviation starts the next sentence", () => {
+    // Round 37 (Bugbot c7BEyeH): "5 p.m. Sat" still splits where it
+    // should: the period after "p.m." ends the sentence when "Sat."
+    // is followed by a new sentence instead of a list or the hours.
+    // Without the split the merged span let Monday leak into the
+    // 10am-2pm hours, binding them to monday+saturday; with it,
+    // Saturday keeps its own hours.
+    const facts = extractFacts(input("Mon. 9am-5pm doors close 5 p.m. Sat. open 10am-2pm."));
+    expect(facts).toHaveLength(2);
+    expect(facts.map((f) => f.factKey)).toEqual(["hours:monday", "hours:saturday"]);
+    expect(facts.map((f) => f.normalized)).toEqual([
+      `${9 * 60}-${17 * 60}`,
+      `${10 * 60}-${14 * 60}`
+    ]);
+  });
+
+  it("keeps a day list open when the next abbreviation has no period before the hours", () => {
+    // Round 37 (Bugbot c7BEyeH): the list check must not require a
+    // period after the next abbreviation: "Mon. Tue 9am-5pm." is the
+    // same list as "Mon. Tue. 9am-5pm.".
+    const facts = extractFacts(input("Mon. Tue 9am-5pm."));
+    expect(facts).toHaveLength(1);
+    expect(facts[0]?.factKey).toBe("hours:monday+tuesday");
+    expect(facts[0]?.normalized).toBe(`${9 * 60}-${17 * 60}`);
+  });
+
   it("does not read a discount or a duration as a money range", () => {
     // Bugbot (round 35, c7BCH6o): the MONEY_RE range branch made the
     // second $ optional, so "$200 - 20% off", "$99 - 3 months included"
@@ -495,6 +535,57 @@ describe("knowledge-contradiction extract", () => {
       "$99"
     );
     expect(extractFacts(input("Trial is $100 - 30 days."))[0]?.displayValue).toBe("$100");
+  });
+
+  it("reads a bare range followed by each plus a time unit", () => {
+    // Round 37 (Bugbot c7BEyeV): the bare high end lookahead treated
+    // a following "each" as a blocking unit even when a time unit
+    // followed, so "$100 - 150 each week" lost its high end. "Each"
+    // plus a time unit now passes the lookahead the same way the unit
+    // pattern reads it, so the range parses with the shared rate.
+    const week = extractFacts(input("Plans run $100 - 150 each week."));
+    expect(week).toHaveLength(1);
+    expect(week[0]?.displayValue).toBe("$100 - 150 each week");
+    expect(week[0]?.factKey).toBe("price");
+    expect(week[0]?.rangeHigh).toBe((150 * 52) / 12);
+    const month = extractFacts(input("Plans run $100 - 150 each month."));
+    expect(month).toHaveLength(1);
+    expect(month[0]?.displayValue).toBe("$100 - 150 each month");
+    expect(month[0]?.factKey).toBe("price");
+    expect(month[0]?.rangeHigh).toBe(150);
+    const day = extractFacts(input("Plans run $100 - 150 each day."));
+    expect(day).toHaveLength(1);
+    expect(day[0]?.displayValue).toBe("$100 - 150 each day");
+    expect(day[0]?.factKey).toBe("price:daily");
+    expect(day[0]?.rangeHigh).toBe(150 * 30);
+    // A bare "each" still blocks the range, as does "each" plus a
+    // non-time unit: only "each" plus a time unit passes.
+    expect(extractFacts(input("Plans run $100 - 150 each."))[0]?.displayValue).toBe("$100");
+    expect(extractFacts(input("Plans run $100 - 150 each."))[0]?.rangeHigh).toBeUndefined();
+    expect(extractFacts(input("Plans run $100 - 150 each session."))[0]?.displayValue).toBe(
+      "$100"
+    );
+    expect(extractFacts(input("Plans run $100 - 150 each session."))[0]?.rangeHigh).toBeUndefined();
+  });
+
+  it("does not read a percent discount as a money range when the high end carries a second dollar sign", () => {
+    // Round 37 (lupe c7BCH6o, still open): the round-36 split dropped
+    // the percent guard on the second-$ branch, so "$100 - $20% off"
+    // parsed as the range $100 to $20. The second-$ branch now
+    // carries its own percent guard; the two dollar amounts still
+    // extract as bare amounts.
+    const facts = extractFacts(input("Sale is $100 - $20% off."));
+    expect(facts).toHaveLength(2);
+    expect(facts.map((f) => f.displayValue)).toEqual(["$100", "$20"]);
+    expect(facts.every((f) => f.rangeHigh === undefined)).toBe(true);
+    const spaced = extractFacts(input("Sale is $100 - $20 % off."));
+    expect(spaced).toHaveLength(2);
+    expect(spaced.map((f) => f.displayValue)).toEqual(["$100", "$20"]);
+    expect(spaced.every((f) => f.rangeHigh === undefined)).toBe(true);
+    // The round-36 second-$ ranges still parse.
+    expect(extractFacts(input("Plans run $50 - $100 each."))[0]?.rangeHigh).toBe(100);
+    expect(extractFacts(input("Plans run $100 - $150 sessions."))[0]?.rangeHigh).toBe(150);
+    expect(extractFacts(input("Plans run $100 - $200 monthly."))[0]?.rangeHigh).toBe(200);
   });
 
   it("extracts business hours as start and end minutes, qualified by weekday", () => {
