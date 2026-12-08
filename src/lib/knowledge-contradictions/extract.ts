@@ -239,10 +239,21 @@ const UNIT_PATTERN = String.raw`weeks?|days?|months?|years?|hours?|sessions?|vis
  * A money mention. Amounts accept thousands separators ("$1,200/month"
  * is 1200, not $1), and the "a / per / an" connector only matches when
  * a real unit follows it, so "$500 and up" extracts as "$500" with no
- * unit and "$100 person" never becomes "$100 per".
+ * unit and "$100 person" never becomes "$100 per". Round 35 (Bugbot
+ * c7BCH6o): the range branch made the second $ optional, so "$200 -
+ * 20% off", "$99 - 3 months included" and "$100 - 30 days" read as
+ * money ranges. The high end now carries a lookahead: it must be a
+ * plain amount, not followed by %, a duration unit (months, days, or
+ * similar), or a digit, decimal, or thousands continuation. The
+ * continuation guards stop the amount from backtracking to a prefix
+ * ("30" to "3" leaves "0", "150.50" to "150" leaves ".50",
+ * "1,200" to "1" leaves ",200"), so a rejected range falls back to
+ * the bare low amount instead of a shorter false range. A shared unit
+ * after the high end still makes a range ("$100-$150/week",
+ * "$100 - 150/month", "$100 - 150 per month"), as does a second $.
  */
 const MONEY_RE = new RegExp(
-  `\\$\\s*(${AMOUNT_PATTERN})(?:\\s*-\\s*\\$?\\s*(${AMOUNT_PATTERN}))?` +
+  `\\$\\s*(${AMOUNT_PATTERN})(?:\\s*-\\s*\\$?\\s*(${AMOUNT_PATTERN})(?![\\d]|\\.\\d|,\\d|\\s*(?:%|${UNIT_PATTERN}\\b)))?` +
     `(?:\\s*(?:an?|per|\\/)(?=\\s*(?:${UNIT_PATTERN})\\b))?\\s*(?:(${UNIT_PATTERN})\\b)?`,
   "gi"
 );
@@ -585,6 +596,76 @@ function hasOtherMainHours(
 }
 
 /**
+ * Day abbreviations that may end with a period without ending the
+ * sentence ("Mon. 9am-5pm" is one sentence, not two).
+ */
+const DAY_ABBREVIATIONS: ReadonlySet<string> = new Set([
+  "mon",
+  "tue",
+  "tues",
+  "wed",
+  "thu",
+  "thur",
+  "thurs",
+  "fri",
+  "sat",
+  "sun"
+]);
+
+/**
+ * Whether the period at `index` ends a known abbreviation and does
+ * not end the sentence. Round 35 (Bugbot c7BCNbp): sentenceSpan and
+ * sentenceSpans treated every period as a sentence boundary, so
+ * "Mon. 9am-5pm" cut the day off the hours, bindRangeDays stored
+ * bare hours, and different days collided as one fact. The period
+ * inside "a.m." / "p.m." sits between the abbreviation's letters,
+ * so it never ends the sentence. The period ending "a.m." / "p.m."
+ * or a day abbreviation ends the sentence only when a capital letter
+ * or another terminator follows it ("Closed Mon. Open Tue.", "Sat.."),
+ * so only a continuation (a digit, a lowercase letter, or other
+ * punctuation) keeps the span open.
+ */
+function isAbbreviationPeriod(text: string, index: number): boolean {
+  // charAt returns "" past either end, so a period at the edge of the
+  // text reads as no letter on that side instead of throwing.
+  const before = text.charAt(index - 1).toLowerCase();
+  const after = text.charAt(index + 1).toLowerCase();
+  if ((before === "a" || before === "p") && after === "m") return true;
+  const endsAmPm =
+    before === "m" &&
+    text[index - 2] === "." &&
+    (text.charAt(index - 3).toLowerCase() === "a" ||
+      text.charAt(index - 3).toLowerCase() === "p");
+  if (!endsAmPm) {
+    const word = text.slice(0, index).match(/[A-Za-z]+$/)?.[0];
+    if (word === undefined || !DAY_ABBREVIATIONS.has(word.toLowerCase())) return false;
+  }
+  let next = index + 1;
+  while (next < text.length && (text[next] === " " || text[next] === "\t")) next += 1;
+  if (next >= text.length) return false;
+  const nextChar = text[next] as string;
+  // Another terminator right after the abbreviation (a second period,
+  // as in "Sat.." when a test appends one) still ends the sentence:
+  // only real sentence content keeps the span open.
+  if (nextChar === "." || nextChar === "!" || nextChar === "?" || nextChar === "\n") {
+    return false;
+  }
+  return !/[A-Z]/.test(nextChar);
+}
+
+/**
+ * Whether the character at `index` ends a sentence: a newline,
+ * exclamation, or question mark always does, and a period does
+ * unless it ends a known abbreviation (see isAbbreviationPeriod).
+ */
+function isSentenceBoundary(text: string, index: number): boolean {
+  const char = text[index];
+  if (char === "\n" || char === "!" || char === "?") return true;
+  if (char !== ".") return false;
+  return !isAbbreviationPeriod(text, index);
+}
+
+/**
  * The sentence spans of `text`, split on the same terminators
  * sentenceSpan uses: a period, newline, exclamation, or question
  * mark. A span excludes its terminator, and a trailing span without
@@ -594,8 +675,7 @@ function sentenceSpans(text: string): Array<{ start: number; end: number }> {
   const spans: Array<{ start: number; end: number }> = [];
   let start = 0;
   for (let i = 0; i < text.length; i++) {
-    const char = text[i] as string;
-    if (char === "." || char === "\n" || char === "!" || char === "?") {
+    if (isSentenceBoundary(text, i)) {
       spans.push({ start, end: i });
       start = i + 1;
     }
@@ -1180,20 +1260,20 @@ export function dayQualifierForConflict(factKey: string): string | null {
  * excludes the terminator itself.
  */
 function sentenceSpan(text: string, start: number, end: number): { start: number; end: number } {
-  const sentenceStart =
-    Math.max(
-      text.lastIndexOf(".", start),
-      text.lastIndexOf("\n", start),
-      text.lastIndexOf("!", start),
-      text.lastIndexOf("?", start)
-    ) + 1;
-  const afterCandidates = [
-    text.indexOf(".", end),
-    text.indexOf("\n", end),
-    text.indexOf("!", end),
-    text.indexOf("?", end)
-  ].filter((i) => i !== -1);
-  const sentenceEnd = afterCandidates.length === 0 ? text.length : Math.min(...afterCandidates);
+  let sentenceStart = 0;
+  for (let i = start; i >= 0; i--) {
+    if (isSentenceBoundary(text, i)) {
+      sentenceStart = i + 1;
+      break;
+    }
+  }
+  let sentenceEnd = text.length;
+  for (let i = end; i < text.length; i++) {
+    if (isSentenceBoundary(text, i)) {
+      sentenceEnd = i;
+      break;
+    }
+  }
   return { start: sentenceStart, end: sentenceEnd };
 }
 
@@ -2001,9 +2081,22 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     // with the same low end are two facts: a point seen before a range
     // used to drop the range, and a later amount inside the range was
     // then stored as a conflict. Two identical ranges still dedupe.
+    // Round 35 (c7BCNb1): a price fact's key also carries the raw unit
+    // and amount. $100/month and $1200/year share a normalized monthly
+    // equivalent, so they used to collapse to the first spelling, and
+    // isExactSpelling later replaced only that spelling, so the other
+    // stayed live and the next sweep reopened the conflict. Both
+    // spellings are now facts; detection still clusters them as one
+    // price (moneyValuesAgree), and the confirm rewrites each spelling
+    // through its own location. A repeated identical spelling still
+    // dedupes: same unit, same raw amount.
+    const raw =
+      fact.kind === "price" && typeof fact.normalized === "number"
+        ? `|${fact.unit ?? ""}|${String(rawAmount(fact.normalized, fact.unit ?? null))}`
+        : "";
     const key = `${fact.factKey}|${String(fact.normalized)}|${
       fact.rangeHigh === undefined ? "" : String(fact.rangeHigh)
-    }`;
+    }${raw}`;
     if (seen.has(key)) return;
     seen.add(key);
     found.push(fact);

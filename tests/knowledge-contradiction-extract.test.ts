@@ -320,6 +320,98 @@ describe("knowledge-contradiction extract", () => {
     expect(facts[0]?.rangeHigh).toBe(900);
   });
 
+  it("keeps equivalent spellings across units as two facts in one source", () => {
+    // Bugbot (round 35, c7BCNb1): the same-source price dedupe keyed on
+    // factKey + normalized, so $100/month and $1200/year in one source
+    // collapsed to the first spelling, and isExactSpelling later replaced
+    // only that spelling, so the other stayed live and the next sweep
+    // reopened the conflict. The dedupe key now carries the raw unit and
+    // amount, so both spellings are facts.
+    const facts = extractFacts(input("Membership is $100/month, or $1200/year."));
+    expect(facts).toHaveLength(2);
+    expect(facts.map((f) => f.displayValue)).toEqual(["$100/month", "$1200/year"]);
+    expect(facts.map((f) => f.normalized)).toEqual([100, 100]);
+  });
+
+  it("still dedupes the same price spelling twice in one source", () => {
+    expect(extractFacts(input("Membership is $100/month. Yes, $100/month."))).toHaveLength(1);
+    expect(extractFacts(input("Rate is $100/week ($100 per week)."))).toHaveLength(1);
+  });
+
+  it("keeps a day abbreviation with its hours instead of cutting the day off", () => {
+    // Bugbot (round 35, c7BCNbp): sentenceSpan and sentenceSpans treated
+    // every period as a sentence boundary, so "Mon. 9am-5pm" cut the day
+    // off the hours, bindRangeDays stored bare hours, and different days
+    // collided as one fact. A period ending a known day abbreviation (or
+    // a.m./p.m.) no longer splits the sentence when it continues.
+    const facts = extractFacts(input("Mon. 9am-5pm. Tue. 10am-2pm."));
+    expect(facts).toHaveLength(2);
+    expect(facts.map((f) => f.factKey)).toEqual(["hours:monday", "hours:tuesday"]);
+    expect(facts.map((f) => f.normalized)).toEqual([`${9 * 60}-${17 * 60}`, `${10 * 60}-${14 * 60}`]);
+  });
+
+  it("keeps two days with the same hours as separate facts when written with abbreviations", () => {
+    const facts = extractFacts(input("Mon. 9am-5pm. Tue. 9am-5pm."));
+    expect(facts).toHaveLength(2);
+    expect(facts.map((f) => f.factKey)).toEqual(["hours:monday", "hours:tuesday"]);
+    expect(facts.map((f) => f.normalized)).toEqual([`${9 * 60}-${17 * 60}`, `${9 * 60}-${17 * 60}`]);
+  });
+
+  it("keeps abbreviated Tues and Thurs with their hours", () => {
+    const facts = extractFacts(input("Tues. 9am-5pm. Thurs. 10am-2pm."));
+    expect(facts).toHaveLength(2);
+    expect(facts.map((f) => f.factKey)).toEqual(["hours:tuesday", "hours:thursday"]);
+  });
+
+  it("does not split a sentence on the periods inside a.m. and p.m.", () => {
+    expect(
+      extractFacts(input("Mon. 9am-5pm, open at 9 a.m. sharp."))[0]?.factKey
+    ).toBe("hours:monday");
+    expect(
+      extractFacts(input("Mon. 9am-5pm, doors close at 5 p.m. sharp."))[0]?.factKey
+    ).toBe("hours:monday");
+    expect(
+      extractFacts(input("Doors open 9 a.m. Mon. 9am-5pm."))[0]?.factKey
+    ).toBe("hours:monday");
+  });
+
+  it("still ends the sentence when a capital letter follows a day abbreviation", () => {
+    // "Mon." ends the sentence here, so the range belongs to Tuesday,
+    // not Monday: the abbreviation only holds the span open when the
+    // sentence continues after it.
+    expect(extractFacts(input("We are closed Mon. Open 9am-5pm Tue."))[0]?.factKey).toBe(
+      "hours:tuesday"
+    );
+  });
+
+  it("keeps a trailing day abbreviation with the range before it", () => {
+    expect(extractFacts(input("Open 9am-5pm Mon."))[0]?.factKey).toBe("hours:monday");
+    // A period after a bare number is no abbreviation at all: the
+    // sentence still ends there.
+    expect(extractFacts(input("Room 9. Open 9am-5pm."))[0]?.factKey).toBe("hours");
+  });
+
+  it("does not read a discount or a duration as a money range", () => {
+    // Bugbot (round 35, c7BCH6o): the MONEY_RE range branch made the
+    // second $ optional, so "$200 - 20% off", "$99 - 3 months included"
+    // and "$100 - 30 days" read as money ranges. The high end must now
+    // be a plain amount, not followed by %, months, days, or similar
+    // units.
+    const discount = extractFacts(input("Sale is $200 - 20% off."));
+    expect(discount).toHaveLength(1);
+    expect(discount[0]?.displayValue).toBe("$200");
+    expect(discount[0]?.rangeHigh).toBeUndefined();
+    expect(extractFacts(input("Plan is $99 - 3 months included."))[0]?.displayValue).toBe("$99");
+    expect(extractFacts(input("Trial is $100 - 30 days."))[0]?.displayValue).toBe("$100");
+    // Real ranges still parse: a second $ or a shared unit after the
+    // high end.
+    expect(extractFacts(input("Plans run $100-$150/week."))[0]?.rangeHigh).toBe(
+      (150 * 52) / 12
+    );
+    expect(extractFacts(input("Plans run $100 - $150/month."))[0]?.rangeHigh).toBe(150);
+    expect(extractFacts(input("Plans run $100 - 150/month."))[0]?.rangeHigh).toBe(150);
+  });
+
   it("extracts business hours as start and end minutes, qualified by weekday", () => {
     const facts = extractFacts(input("We are open 9am-5pm every weekday."));
     expect(facts).toHaveLength(1);

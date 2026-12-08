@@ -725,6 +725,73 @@ describe("knowledge-contradiction resolve", () => {
     expect(result.edits.map((edit) => edit.status)).toEqual(["unchanged", "failed", "skipped"]);
   });
 
+  it("rewrites every equivalent spelling, so a confirm plus re-sweep does not reopen", async () => {
+    // Bugbot (round 35, c7BCNb1): $100/month and $1200/year in one source
+    // collapsed to the first spelling, so the confirm rewrote only that
+    // spelling and the other stayed live, reopening the conflict on the
+    // next sweep. Both spellings are now facts with their own locations,
+    // so the confirm rewrites each one and the re-sweep finds no
+    // disagreement.
+    const detected = detectConflicts([
+      {
+        source: "identity",
+        location: "identity.md",
+        text: "## Pricing\nOur monthly rate is $100/month, or $1200/year.",
+        ref: { kind: "identity" }
+      },
+      {
+        source: "memory",
+        location: "memory.md",
+        text: "The owner confirmed the price is $150/month.",
+        ref: { kind: "memory" }
+      }
+    ]);
+    expect(detected).toHaveLength(1);
+    const found = detected[0] as NonNullable<(typeof detected)[number]>;
+    expect(found.values).toHaveLength(2);
+    expect(found.values[0]?.displayValues).toEqual(["$100/month", "$1200/year"]);
+    const factConflict: KnowledgeConflictRow = {
+      id: "conflict-1",
+      business_id: BIZ,
+      fact_key: found.factKey,
+      fact_label: found.factLabel,
+      kind: found.kind,
+      values: found.values,
+      status: "open",
+      detected_at: "2026-11-20T15:00:00Z",
+      resolved_at: null,
+      resolved_by: null,
+      resolution: null,
+      alerted_at: "2026-11-20T15:05:00Z",
+      created_at: "2026-11-20T15:00:00Z",
+      updated_at: "2026-11-20T15:00:00Z"
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => factConflict) });
+    harness.state.identityDoc = "## Pricing\nOur monthly rate is $100/month, or $1200/year.";
+    harness.state.memoryDoc = "The owner confirmed the price is $150/month.";
+    const result = await resolveConflict(BIZ, "conflict-1", "$150/month", ACTOR, harness.deps);
+    expect(result.ok).toBe(true);
+    expect(harness.state.identityDoc).toBe(
+      "## Pricing\nOur monthly rate is $150/month, or $150/month."
+    );
+    // Re-sweep: the rewritten sources no longer disagree.
+    const reswept = detectConflicts([
+      {
+        source: "identity",
+        location: "identity.md",
+        text: harness.state.identityDoc,
+        ref: { kind: "identity" }
+      },
+      {
+        source: "memory",
+        location: "memory.md",
+        text: harness.state.memoryDoc,
+        ref: { kind: "memory" }
+      }
+    ]);
+    expect(reswept).toHaveLength(0);
+  });
+
   it("rewrites only the stale excerpt inside a memory fact's object value", async () => {
     // Round 31 (lupe 4738218457): rewriteMemoryFactLocation matched
     // when the stale excerpt appeared in object_value or source_text,
