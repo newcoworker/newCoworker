@@ -312,7 +312,10 @@ describe("reachTeammate edge cases (coverage)", () => {
   it("describes the warm forward in the draft summary", async () => {
     const { describeAiFlowDraft } = await import("@/lib/dashboard-chat/draft-summary");
     const text = describeAiFlowDraft(
-      def([{ id: "r", type: "ring_handoff", toE164: TEAM_A }, intakeStep])
+      def([
+        { id: "r", type: "ring_handoff", toE164: TEAM_A },
+        intakeStep
+      ]) as unknown as Parameters<typeof describeAiFlowDraft>[0]
     );
     expect(text).toContain("warm-forwards the caller to");
     expect(text).toContain("Gabrielle");
