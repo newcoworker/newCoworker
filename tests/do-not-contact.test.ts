@@ -17,6 +17,7 @@ import {
   isContactDoNotContact,
   isDialableE164,
   matchesExplicitStopRequest,
+  matchSpokenOptOut,
   parseDoNotContactDecision,
   postDoNotContactReview,
   postDoNotContactReviewWithRetry,
@@ -1265,6 +1266,174 @@ describe("matchesExplicitStopRequest", () => {
     expect(matchesExplicitStopRequest("I'm busy right now")).toBe(false);
     expect(matchesExplicitStopRequest("")).toBe(false);
     expect(matchesExplicitStopRequest("   ")).toBe(false);
+  });
+
+  it("does not flag negated stop phrases", () => {
+    // Bugbot (PR #2436, "Negated stop phrases flag as opt-out"): "never
+    // stop calling", "won't stop calling", and "don't ever stop calling"
+    // are engagement, not opt-outs; the "stop calling" inside them used
+    // to match the explicit-stop list.
+    expect(matchesExplicitStopRequest("Never stop calling, I love the updates")).toBe(false);
+    expect(matchesExplicitStopRequest("Won't stop calling, keep them coming")).toBe(false);
+    expect(matchesExplicitStopRequest("Don't ever stop calling me")).toBe(false);
+    expect(matchesExplicitStopRequest("Do not ever stop calling me")).toBe(false);
+    expect(matchesExplicitStopRequest("I will not stop calling, this is helpful")).toBe(false);
+  });
+
+  it("flags a real stop later in a mixed message", () => {
+    // Bugbot follow-up (PR #2436, thread c7A-Eg6): the negated-stop deny
+    // used to match a negator before any "stop" and reject the whole
+    // text, so a real opt-out later in the same message was missed. The
+    // deny now only covers the stop phrase that is itself negated.
+    expect(
+      matchesExplicitStopRequest("I never stop getting these calls. Please stop calling me.")
+    ).toBe(true);
+    expect(
+      matchesExplicitStopRequest("I cannot stop thinking about it, but please stop texting me.")
+    ).toBe(true);
+    // A bare "don't stop" with no channel word is not a stop phrase, so
+    // it no longer vetoes a separate real stop later in the message.
+    expect(matchesExplicitStopRequest("Don't stop. Please stop calling me.")).toBe(true);
+    // The negated phrase alone is still engagement, not an opt-out.
+    expect(matchesExplicitStopRequest("Never stop calling, I love the updates")).toBe(false);
+  });
+});
+
+describe("matchSpokenOptOut", () => {
+  it("flags the explicit stop family on a call and quotes the caller line", () => {
+    expect(matchSpokenOptOut("Please take me off your list")).toEqual({
+      matched: true,
+      quote: "Please take me off your list"
+    });
+    expect(matchSpokenOptOut("Remove me from your list")).toEqual({
+      matched: true,
+      quote: "Remove me from your list"
+    });
+    expect(matchSpokenOptOut("Stop calling")).toEqual({
+      matched: true,
+      quote: "Stop calling"
+    });
+    expect(matchSpokenOptOut("Never call me again")).toEqual({
+      matched: true,
+      quote: "Never call me again"
+    });
+    expect(matchSpokenOptOut("Leave me alone")).toEqual({
+      matched: true,
+      quote: "Leave me alone"
+    });
+  });
+
+  it("flags already sold plus cancel in one turn, and quotes that turn", () => {
+    expect(matchSpokenOptOut("I didn't already sold it. Cancel, please.")).toEqual({
+      matched: true,
+      quote: "I didn't already sold it. Cancel, please."
+    });
+    expect(matchSpokenOptOut("we already sold, cancel this")).toEqual({
+      matched: true,
+      quote: "we already sold, cancel this"
+    });
+  });
+
+  it("quotes the joined span when the match spans a turn boundary", () => {
+    expect(matchSpokenOptOut("stop\ncalling me")).toEqual({
+      matched: true,
+      quote: "stop\ncalling me"
+    });
+    // The span that matches is not always the first one tried: the
+    // unrelated opening turn is skipped and the two matching turns join.
+    expect(matchSpokenOptOut("hello there\nstop\ncalling me")).toEqual({
+      matched: true,
+      quote: "stop\ncalling me"
+    });
+  });
+
+  it("does not flag benign uses or half of the already sold combination", () => {
+    expect(matchSpokenOptOut("Stop by the office tomorrow")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("call me back")).toEqual({ matched: false, quote: "" });
+    expect(matchSpokenOptOut("Don't stop calling, I need the update")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("cancel the appointment")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("I already sold it")).toEqual({ matched: false, quote: "" });
+    // Both halves in different turns: a status update plus a reschedule,
+    // not an opt-out.
+    expect(matchSpokenOptOut("Yeah, we already sold the house.\nOkay, cancel then.")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(
+      matchSpokenOptOut("We already sold the house.\nCancel my appointment next Tuesday.")
+    ).toEqual({ matched: false, quote: "" });
+    // The cancel is negated in the same turn.
+    expect(
+      matchSpokenOptOut("We already sold the house, please don't cancel the showing")
+    ).toEqual({ matched: false, quote: "" });
+    expect(matchSpokenOptOut("We already sold it, do not cancel anything")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    // The sale is negated in the same turn.
+    expect(matchSpokenOptOut("The house hasn't already sold, cancel the showing")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("It's not already sold, cancel the appointment")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    // A deny phrase in the same turn as the combination.
+    expect(
+      matchSpokenOptOut("Don't stop calling, we already sold, cancel this")
+    ).toEqual({ matched: false, quote: "" });
+    expect(matchSpokenOptOut("")).toEqual({ matched: false, quote: "" });
+  });
+
+  it("does not flag negated stop phrases on a call", () => {
+    // Bugbot (PR #2436, "Negated stop phrases flag as opt-out"): the
+    // deny list only covered "don't stop" and "do not stop" immediately
+    // before "stop", so "never stop calling", "won't stop calling", and
+    // "don't ever stop calling" flagged as opt-outs.
+    expect(matchSpokenOptOut("Never stop calling, I love these updates")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("I won't stop calling, keep me posted")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("Don't ever stop calling me")).toEqual({
+      matched: false,
+      quote: ""
+    });
+  });
+
+  it("flags a real stop later in a mixed message on a call", () => {
+    // Bugbot follow-up (PR #2436, thread c7A-Eg6): same scoping as the
+    // SMS detector; the deny only covers the stop phrase that is itself
+    // negated, so a separate real stop later in the same call still flags.
+    expect(
+      matchSpokenOptOut("I never stop getting these calls. Please stop calling me.")
+    ).toEqual({
+      matched: true,
+      quote: "I never stop getting these calls. Please stop calling me."
+    });
+    expect(
+      matchSpokenOptOut("I cannot stop thinking about it, but please stop texting me.")
+    ).toEqual({
+      matched: true,
+      quote: "I cannot stop thinking about it, but please stop texting me."
+    });
+    expect(matchSpokenOptOut("Don't stop. Please stop calling me.")).toEqual({
+      matched: true,
+      quote: "Don't stop. Please stop calling me."
+    });
   });
 });
 

@@ -251,6 +251,29 @@ export function scrubDefinition(
           step.agentId = NIL_UUID;
           delete step.agentName;
           break;
+        case "add_table_row": {
+          // The table id/name are tenant-specific, same as documentId/agentId
+          // above: blank the id to the schema-valid nil so a duplicating
+          // owner re-picks one of THEIR tables in the editor, and blank the
+          // display name to the stripped placeholder (it is the source
+          // business's table name). The executor refuses a nil table with a
+          // clear "pick a table" error, so the nil can never silently file
+          // into the wrong table. The value templates are author-written
+          // prose (they can embed literal names/numbers), so they blank like
+          // every other template; the upsert key, contact var, and saveAs are
+          // column/var names, not tenant data, and survive.
+          step.tableId = NIL_UUID;
+          if (typeof step.tableName === "string") {
+            step.tableName = LIBRARY_STRIPPED_PLACEHOLDER;
+          }
+          const values = step.values as Record<string, unknown> | undefined;
+          if (values && typeof values === "object") {
+            for (const key of Object.keys(values)) {
+              values[key] = LIBRARY_STRIPPED_PLACEHOLDER;
+            }
+          }
+          break;
+        }
         case "branch": {
           // `def` is a parsed AiFlowDefinition, so arms/else are always arrays.
           for (const arm of step.branches as Array<{ steps: Record<string, unknown>[] }>) {

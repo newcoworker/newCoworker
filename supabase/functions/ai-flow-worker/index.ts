@@ -514,6 +514,7 @@ import {
   recoverEmptyExtraction
 } from "../_shared/ai_flows/extract_recovery.ts";
 import { isTestModeTrigger, simulateTestAction } from "../_shared/ai_flows/test_mode.ts";
+import { executeAddTableRow } from "../_shared/ai_flows/custom_table_row.ts";
 import {
   flowMediaSent,
   tenantScreenshotPath
@@ -5595,6 +5596,8 @@ async function runStep(
         }
       }
       return upsertCustomerStep(supabase, run, scope, action);
+    case "add_table_row":
+      return addTableRowStep(supabase, run, scope, action);
     case "update_contact": {
       const rerouted = await maybeRerouteInactiveForBookingClick(
         supabase,
@@ -6346,6 +6349,39 @@ async function readContactLanguageValue(
 ): Promise<string> {
   const state = await readContactLanguageState(supabase, businessId, customerE164);
   return state.preferred ?? "";
+}
+
+async function addTableRowStep(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  action: Extract<StepAction, { kind: "add_table_row" }>
+): Promise<StepOutcome> {
+  const result = await executeAddTableRow(supabase, run.business_id, {
+    tableId: action.tableId,
+    values: action.values,
+    ...(action.upsertKeyField ? { upsertKeyField: action.upsertKeyField } : {}),
+    ...(action.contactE164 ? { contactE164: action.contactE164 } : {})
+  });
+  if (!result.ok) {
+    return { kind: "fail", error: result.error };
+  }
+  if (action.saveAs) scope.vars[action.saveAs] = result.rowId;
+  appendActionTaken(
+    scope,
+    result.updated
+      ? `updated the ${action.tableName ?? "custom table"} row ${result.rowId}`
+      : `added a row to ${action.tableName ?? "the custom table"} (${result.rowId})`
+  );
+  return {
+    kind: "ok",
+    result: {
+      rowId: result.rowId,
+      tableId: action.tableId,
+      ...(action.tableName ? { tableName: action.tableName } : {}),
+      updated: result.updated
+    }
+  };
 }
 
 async function upsertCustomerStep(

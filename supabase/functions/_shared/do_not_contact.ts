@@ -120,8 +120,26 @@ const EXPLICIT_STOP_DENY_PATTERNS: RegExp[] = [
   /\bcall (you|me) back\b/,
   /\bcall me later\b/,
   /\b(calling|texting|contacting) me later\b/,
-  /\bdon'?t stop\b/,
-  /\bdo not stop\b/,
+  // A negated stop: "never stop calling", "won't stop calling", "don't
+  // ever stop calling". Without this, "stop calling" inside the phrase
+  // matches the explicit-stop list and an engaged caller is flagged as
+  // opted out (Bugbot, PR #2436). Covers the negator class, not just
+  // "don't stop" / "do not stop": never, won't / will not, can't /
+  // cannot, and "ever" between the negator and "stop".
+  //
+  // Scoped to the stop phrase itself: the deny only fires when the
+  // negated "stop" is followed by the same tail the stop list matches
+  // (calling / texting / contacting / messaging / emailing, "now", or
+  // "sending me texts"). A negated stop with any other verb ("never
+  // stop getting these calls", "cannot stop thinking about it") does
+  // NOT deny the text, so a separate real stop later in the same
+  // message ("Please stop calling me") still flags. The broad form
+  // matched a negator before any "stop" and one hit rejected the whole
+  // text, hiding real opt-outs (Bugbot follow-up, PR #2436, thread
+  // c7A-Eg6). The bare "don't stop" / "do not stop" forms are folded
+  // into this pattern for the same reason: bare, they vetoed a real
+  // stop later in the message too.
+  /\b(don'?t|do not|never|not|won'?t|will not|can'?t|cannot)(\s+ever)*\s+stop\s+((texting|calling|contacting|messaging|emailing)(\s+me)?|now|sending(\s+me)?\s+(texts|messages|emails|sms))\b/,
   /\bkeep (texting|calling|contacting|messaging)\b/,
   /\bhold on\b/,
   // A channel preference, not a stop: "don't call me, just text me".
@@ -154,16 +172,21 @@ const EXPLICIT_STOP_PATTERNS: RegExp[] = [
   /\bno more (texts|calls|messages)\b/
 ];
 
-/** True when the text is a high-confidence explicit request to stop contact. */
-export function matchesExplicitStopRequest(text: string): boolean {
+/** Lowercase, straighten smart apostrophes, collapse whitespace. */
+function normalizeStopText(text: string): string {
   // iOS Smart Punctuation sends U+2019. The deny list is written with a
   // straight apostrophe, so a curly one used to miss "don't stop" and
   // then match "stop calling".
-  const normalized = text
+  return text
     .toLowerCase()
     .replace(/[\u2018\u2019\u201B\u2032]/g, "'")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/** True when the text is a high-confidence explicit request to stop contact. */
+export function matchesExplicitStopRequest(text: string): boolean {
+  const normalized = normalizeStopText(text);
   if (!normalized) return false;
   // Bare stop with only polite words or "out" ("Stop.", "Stop out") is an
   // explicit stop too: the carrier keyword check misses the punctuation
@@ -176,6 +199,95 @@ export function matchesExplicitStopRequest(text: string): boolean {
     if (deny.test(normalized)) return false;
   }
   return EXPLICIT_STOP_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+/** "already sold" half of the spoken already-sold-plus-cancel combination. */
+const ALREADY_SOLD_RE = /\balready sold\b/;
+
+/** "cancel" half of the spoken already-sold-plus-cancel combination. */
+const CANCEL_RE = /\bcancel\b/;
+
+/** A negated cancel in the combination turn: "don't cancel", "do not cancel". */
+const NEGATED_CANCEL_RE = /\b(don'?t|do not|never|not)(\s+ever)?\s+cancel\b/;
+
+/**
+ * A negated sale in the combination turn: "not already sold", "hasn't
+ * already sold". Did-forms are deliberately absent: "I didn't already
+ * sold it" is Barry's ungrammatical affirmation, not a negation (see
+ * matchSpokenOptOut).
+ */
+const NEGATED_SALE_RE =
+  /\b(not|never|hasn'?t|haven'?t|isn'?t|aren'?t|wasn'?t|weren'?t)\s+already\s+sold\b/;
+
+/**
+ * Deterministic spoken opt-out detector for voice calls. Same explicit-stop
+ * patterns and deny list as matchesExplicitStopRequest, plus the
+ * call-specific "already sold + cancel" combination: a caller who says the
+ * house already sold and asks to cancel is opting out, while "cancel" alone
+ * could be a reschedule and "already sold" alone is just a status update.
+ *
+ * Takes the CALLER's lines only. Only the customer's words count: an
+ * assistant offering to remove the caller must never trigger a flag.
+ * Returns the verbatim caller line that matched, for the stored quote.
+ */
+export function matchSpokenOptOut(callerText: string): {
+  matched: boolean;
+  quote: string;
+} {
+  const no = (): { matched: boolean; quote: string } => ({ matched: false, quote: "" });
+  const lines = callerText
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return no();
+  const normalized = normalizeStopText(callerText);
+  // The explicit-stop patterns read the whole call: a "don't stop calling"
+  // in any turn vetoes them, as before. The already-sold-plus-cancel
+  // combination below is scoped to one turn instead, so a deny phrase in
+  // another turn does not veto it; its own deny and negation checks run on
+  // the combination turn.
+  const denied = EXPLICIT_STOP_DENY_PATTERNS.some((deny) => deny.test(normalized));
+  if (!denied) {
+    // The verbatim caller line(s) that matched. When the match spans a
+    // turn boundary ("stop" on one line, "calling me" on the next),
+    // return the joined span of the turns that actually matched, not the
+    // first line of the whole call (which can be unrelated speech).
+    const lineMatching = (pattern: RegExp): string => {
+      const single = lines.find((line) => pattern.test(normalizeStopText(line)));
+      if (single) return single;
+      for (let span = 2; span <= lines.length; span++) {
+        for (let start = 0; start + span <= lines.length; start++) {
+          const joined = lines.slice(start, start + span).join("\n");
+          if (pattern.test(normalizeStopText(joined))) return joined;
+        }
+      }
+      /* v8 ignore next -- unreachable: the full span is the whole text,
+         which the caller already matched, so the loop above always finds
+         a span. Kept so the function returns on every path. */
+      return lines[0];
+    };
+    for (const pattern of EXPLICIT_STOP_PATTERNS) {
+      if (pattern.test(normalized)) {
+        return { matched: true, quote: lineMatching(pattern) };
+      }
+    }
+  }
+  // The call-specific combination: "already sold" and "cancel" must sit in
+  // the SAME caller turn. "We already sold" in one turn and "cancel my
+  // appointment" in another is a status update plus a reschedule, not an
+  // opt-out. The deny list and the negation check run on that turn, so
+  // "don't cancel" or a negated sale ("hasn't already sold", "not already
+  // sold") never flags. Did-forms are not negators here: Barry's Dec 2
+  // transcript reads "I didn't already sold it. Cancel, please." and is a
+  // real opt-out, so "didn't already sold" reads as an affirmation.
+  for (const line of lines) {
+    const turn = normalizeStopText(line);
+    if (!ALREADY_SOLD_RE.test(turn) || !CANCEL_RE.test(turn)) continue;
+    if (EXPLICIT_STOP_DENY_PATTERNS.some((deny) => deny.test(turn))) continue;
+    if (NEGATED_CANCEL_RE.test(turn) || NEGATED_SALE_RE.test(turn)) continue;
+    return { matched: true, quote: line };
+  }
+  return no();
 }
 
 /**
