@@ -261,8 +261,14 @@ export function coordinatorPostAcceptCue(opener: string): string {
  */
 export function coordinatorGreetingCue(
   opener: string,
-  kind: "transfer" | "outbound" | "inbound"
+  kind: "transfer" | "outbound" | "inbound" | "inbound_forward",
+  /** inbound_forward only: the teammate the AI tries to connect. */
+  forwardAgentName?: string
 ): string {
+  if (kind === "inbound_forward") {
+    const agent = forwardAgentName?.trim() || "the right person on the team";
+    return `[Coordinator, speak aloud now] A live caller has just been connected. Greet them warmly with your opening line ("${opener}"), say it only once, never restart it, get their name and their best callback number, then tell them one moment while you get ${agent} on the line and call transfer_to_owner.`;
+  }
   if (kind === "transfer") {
     return (
       `[Coordinator, speak aloud now] The person has just answered the phone. Say your opening line ONCE ("${opener}"), then stop and listen, never repeat the opener, even if they talk over it, and follow your call script. ` +
@@ -451,7 +457,16 @@ export function intakeSystemInstruction(
    * The business's lead-source display names (tenant A: ReferralExchange
    * shows as "Realestateagents.com"). Null keeps the built-in spelling.
    */
-  leadSourceDisplayNames?: PublicLeadSourceOverrides | null
+  leadSourceDisplayNames?: PublicLeadSourceOverrides | null,
+  /**
+   * Inbound AI-first warm forward (voice_ai_intake.reachTeammate): a live
+   * caller reached us on a partner line, the AI tries to connect them to
+   * `agentName` first, and when nobody answers it keeps screening and
+   * (with `canBook`) books a phone call back with that teammate. Inbound
+   * semantics throughout: the caller id is often the partner's, so the
+   * callback number is ALWAYS asked for. Pass `transfer` undefined with it.
+   */
+  inboundForward?: { agentName?: string; canBook: boolean }
 ): string {
   const opener = intakeOpener(
     businessName,
@@ -522,6 +537,21 @@ export function intakeSystemInstruction(
       "If they ask to stop being contacted, apologize briefly, promise to pass that on, capture it in `capture_lead` notes, and end the call.",
       "Do NOT claim to be a person if asked directly, and do not say you're an AI unless asked, keep it light and steer back to helping. Never read a tool's raw response aloud."
     );
+  } else if (inboundForward && !outboundCall) {
+    const agent = inboundForward.agentName?.trim() || "the right person on the team";
+    lines.push(
+      `You are the phone assistant for ${businessName}, taking a live referral call that was just connected to you.`,
+      `Open with this, warmly and naturally: "${opener}"`,
+      greetOnce,
+      "Keep replies concise, natural, and spoken (not bulleted). Be friendly and efficient, this is a real person who expected to reach someone, so reassure them they're in the right place.",
+      `Your first goal is to connect them live with ${agent}. Right after your opening, get their name and their best callback number (the number this call came from may belong to the referral service, not to them, so always ask, read it back to confirm, and record it with \`capture_lead\`). Then tell them "one moment while I get ${agent} on the line" and call the \`transfer_to_owner\` tool. If they ask for a person sooner, call it right away.`,
+      `If the transfer does not connect, stay with them and keep going: collect these details, one or two at a time, confirming as you go: ${fields.join(", ")}.`,
+      inboundForward.canBook
+        ? `Then offer to set up a phone call back with ${agent}: call \`calendar_find_slots\` with purpose "Phone call back with ${agent}", offer one or two of the returned times, and once they say yes to ONE time, book it with \`calendar_book_appointment\` and read the result's \`startLocal\` back to them. If no offered time works or the booking does not go through, tell them ${agent} will call them back soon. Never use the calendar tools before the transfer has been tried.`
+        : `Then let them know ${agent} will call them back soon.`,
+      "As soon as you have any of these details, call the `capture_lead` tool with what you have (you can call it again as you learn more). Always call it before you say goodbye.",
+      "Do NOT claim to be a person if asked directly, and do not say you're an AI unless asked, keep it light and steer back to helping. Never read a tool's raw response aloud."
+    );
   } else {
     lines.push(
       outboundCall
@@ -563,13 +593,20 @@ export function intakeSystemInstruction(
   // never). If the caller expects us to already have them, own it briefly and
   // ask instead of stalling or pretending to look something up.
   if (!outboundCall && !transfer) {
+    // The inbound forward branch owns its own number ask and close: the
+    // seller-only "first priority" and "someone will be in touch" lines
+    // would contradict the transfer-first script, so they stay out there.
     lines.push(
       "If they refer to details you were not given (their address, their price, what they submitted), apologize briefly that it has not reached your side yet, then simply ask them for it and carry on.",
       // The partner withholds the seller's number until after this call, so the
       // person on the line is often the ONLY source for it. A hang-up two
       // minutes in otherwise leaves the team with no way to reach them at all.
-      "YOUR FIRST PRIORITY is their phone number. Ask for the best number to reach them within your first couple of exchanges, naturally and early (\"what's the best number for you?\"), read it back to confirm it, and record it with `capture_lead` immediately, before you work through anything else on the list. If the call ends abruptly, that number is the one thing that must not be missing.",
-      "Once you have it, tell them someone from the team will be in touch shortly, and use the rest of the call to be useful: answer their questions about selling as best you can, and be honest that a person will handle the specifics you cannot.",
+      ...(inboundForward
+        ? []
+        : [
+            "YOUR FIRST PRIORITY is their phone number. Ask for the best number to reach them within your first couple of exchanges, naturally and early (\"what's the best number for you?\"), read it back to confirm it, and record it with `capture_lead` immediately, before you work through anything else on the list. If the call ends abruptly, that number is the one thing that must not be missing.",
+            "Once you have it, tell them someone from the team will be in touch shortly, and use the rest of the call to be useful: answer their questions about selling as best you can, and be honest that a person will handle the specifics you cannot."
+          ]),
       // The partner bridges this call ONWARD to the client's own line after
       // the accept keypress, and that leg can reach a switched-off phone. On
       // 2026-08-16 (Pat Example) the bridge landed in a carrier voicemail: the
@@ -679,7 +716,7 @@ export function intakeSystemInstruction(
   if (sourceInstruction) lines.push(sourceInstruction);
   if (hasEndCall) {
     lines.push(
-      transfer
+      transfer || inboundForward
         ? "When a person answered and no transfer happened, say your goodbye and stop. " +
             END_CALL_STAY_SILENT +
             " Only end the call once the conversation is genuinely over, and never after a successful transfer, the human conversation continues without you."
@@ -2621,6 +2658,20 @@ export function composeIntakeLeadSms(input: {
    * the lead. Ignored on outbound calls.
    */
   claimCall?: ClaimCallSummary;
+  /**
+   * Inbound warm forward: the phone call back the AI booked after the
+   * forward failed. Rendered right under the title so the length trim can
+   * never cut it, with the day and time exactly as the booking tool
+   * formatted it (startLocal), never recomputed here.
+   */
+  callbackBooking?: { startLocal: string; withName?: string };
+  /**
+   * Inbound warm forward: the caller's number is captured in the "phone"
+   * field (asked up front, the caller id is the partner's line), not in
+   * callback_phone. The failed-transfer block then reads it from there and
+   * the plain Phone line is left out, so the number shows exactly once.
+   */
+  phoneIsCallback?: boolean;
 }): string {
   const outbound = input.callDirection === "outbound";
   const claim = !outbound && input.claimCall ? input.claimCall : undefined;
@@ -2653,6 +2704,13 @@ export function composeIntakeLeadSms(input: {
   ];
   if (claim) {
     lines.push(`Claim confirmed: ${claim.confirmed}`);
+  }
+  const booking = !claim && !outbound ? input.callbackBooking : undefined;
+  if (booking && booking.startLocal.trim()) {
+    const who = booking.withName?.trim();
+    lines.push(
+      `Callback booked: ${booking.startLocal.trim()}${who ? ` (phone call back with ${who})` : ""}`
+    );
   }
   if (voicemailOutcome !== "not_voicemail") {
     // A voicemail is a no-live-answer: the lead's follow-up text, when the
@@ -2747,18 +2805,30 @@ export function composeIntakeLeadSms(input: {
   // as a raw generic line, so the number appears exactly once.
   const showTransferBlock =
     !claim && input.transferFailed === true && (input.callerTurns ?? 0) > 0;
+  // The forward path keeps the number in "phone"; it stands in for
+  // callback_phone only when the model did not record one separately.
+  const phoneAsCallback =
+    showTransferBlock &&
+    input.phoneIsCallback === true &&
+    !(input.lead.callback_phone ?? "").trim() &&
+    Boolean((input.lead.phone ?? "").trim());
+  const transferLead: CapturedLead = phoneAsCallback
+    ? { ...input.lead, callback_phone: input.lead.phone ?? "" }
+    : input.lead;
   const capturedLines = claim
     ? []
     : renderedCapturedFieldLines(
         input.lead,
         input.runVars,
-        showTransferBlock ? new Set(["callback_phone"]) : undefined
+        showTransferBlock
+          ? new Set(phoneAsCallback ? ["callback_phone", "phone"] : ["callback_phone"])
+          : undefined
       );
   lines.push(...capturedLines);
   if (showTransferBlock) {
     lines.push(
       ...transferCallbackLines({
-        lead: input.lead,
+        lead: transferLead,
         transferCallerIdE164: input.transferCallerIdE164,
         transferBusinessNumbers: input.transferBusinessNumbers
       })

@@ -194,6 +194,42 @@ export function transferFailedDetail(kind: TransferFailureKind): string {
 }
 
 /**
+ * The model-facing failure detail on an INBOUND warm forward
+ * (voice_ai_intake.reachTeammate). Unlike transferFailedDetail it names the
+ * teammate and, when the calendar tools are registered, sends the model to
+ * book a phone call back with them: that booked day and time is the whole
+ * point of the forward-fail path (Amy Laidlaw, 2026-12-08). The honesty
+ * rules stay: the caller is live, no voicemail script, no retry, and a
+ * refused dial is never blamed on the team.
+ */
+export function inboundForwardFailedDetail(
+  kind: TransferFailureKind,
+  agentName: string | undefined,
+  canBook: boolean
+): string {
+  const agent = agentName?.trim() || "the team";
+  const lead =
+    kind === "nobody_answered"
+      ? `${agent} could not pick up right now; they were texted a heads-up. `
+      : `Could not get ${agent} on the line just now (nobody was actually rung, so do not say they missed it). `;
+  const next =
+    "The caller is live on the line: do not read the voicemail script. " +
+    "Apologize briefly, then keep screening: make sure you have their name, " +
+    "their best callback number (read it back digit by digit), and the other " +
+    "details on your list, recording them with capture_lead. " +
+    (canBook
+      ? `Then offer a phone call back with ${agent}: call calendar_find_slots with purpose ` +
+        `"Phone call back with ${agent}", offer one or two times, and book the ONE they ` +
+        "confirm with calendar_book_appointment, then read its startLocal back to them. " +
+        `If nothing works or the booking fails, say ${agent} will call them back soon. `
+      : `Say ${agent} will call them back soon. `) +
+    "If the caller declines to give details, accept it politely, record " +
+    "'declined to leave details' in notes with capture_lead, and do not push. " +
+    "Do not call transfer_to_owner again on this call.";
+  return lead + next;
+}
+
+/**
  * The voicemail tool's refusal once a transfer has failed on a live lead.
  * The caller is on the line, so there is no voicemail to leave; the model
  * apologizes and asks for a callback number instead.
