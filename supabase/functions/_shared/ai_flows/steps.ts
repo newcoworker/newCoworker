@@ -1117,6 +1117,8 @@ export type StepAction =
       notifyFirstReachTarget?: true;
       /** Copy the summary to the contact's assigned agent (worker-resolved). */
       copySummaryToAssignedAgent?: true;
+      /** Copy the summary to this saved teammate (worker-resolved). */
+      alsoNotifyRef?: ContactRef;
       captureFields?: string[];
       /** Per-step calling window, passed through for the worker to evaluate. */
       callWindow?: CallWindow;
@@ -2610,6 +2612,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         ...(step.copySummaryToAssignedAgent === true
           ? { copySummaryToAssignedAgent: true as const }
           : {}),
+        ...(step.alsoNotifyRef ? { alsoNotifyRef: step.alsoNotifyRef } : {}),
         ...(step.captureFields && step.captureFields.length > 0
           ? { captureFields: step.captureFields }
           : {}),

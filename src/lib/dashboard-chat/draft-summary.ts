@@ -424,6 +424,7 @@ function describeStep(step: FlowStep, depth = 0): string {
       if (step.notifyRef) parts.push(`(summary to ${describeContactRef(step.notifyRef)})`);
       if (step.notifyFirstReachTarget) parts.push("(summary to the first teammate reached)");
       if (step.copySummaryToAssignedAgent) parts.push("(copy to the assigned agent)");
+      if (step.alsoNotifyRef) parts.push(`(copy to ${describeContactRef(step.alsoNotifyRef)})`);
       if (step.transfer) {
         parts.push(
           `(transfer to ${step.transfer.toE164 ?? describeContactRef(step.transfer.toRef)})`
