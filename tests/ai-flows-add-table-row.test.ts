@@ -132,6 +132,12 @@ function createFakeClient(seed: {
   rpcEmpty?: boolean;
   /** Force the RPC to return null data (no error), covering the `?? []` fallback. */
   rpcNullData?: boolean;
+  /**
+   * Delete the matched row between the RPC's lookup and its update, to
+   * cover the grid-delete race: a grid hard delete does not take the
+   * per-key advisory lock, so it can commit in that window.
+   */
+  rpcDeleteBetweenLookupAndUpdate?: boolean;
 }) {
   const state = {
     tables: (seed.tables ?? []).map((r) => ({ ...r })),
@@ -161,19 +167,34 @@ function createFakeClient(seed: {
       )
       .sort((a, b) => (String(a.created_at ?? "") < String(b.created_at ?? "") ? -1 : 1))[0];
     if (existing) {
-      const patch = (args.p_patch ?? {}) as Record<string, unknown>;
-      const clear = (args.p_clear ?? []) as string[];
-      const merged =
-        args.p_replace === true
-          ? { ...patch }
-          : { ...((existing.field_values as Record<string, unknown> | null) ?? {}), ...patch };
-      for (const key of clear) delete merged[key];
-      existing.field_values = merged;
-      if (args.p_set_contact === true) existing.contact_id = args.p_contact_id ?? null;
-      existing.edit_source = args.p_edit_source ?? null;
-      existing.edit_actor = args.p_edit_actor ?? null;
-      existing.updated_at = new Date().toISOString();
-      return { data: [{ row_id: existing.id, was_update: true }], error: null };
+      // A grid hard delete does not take the per-key advisory lock, so it
+      // can commit between the RPC's lookup and its update. The seed flag
+      // deletes the matched row at exactly that point, so the test pins
+      // the fix with synthetic fixtures only.
+      if (seed.rpcDeleteBetweenLookupAndUpdate === true) {
+        const at = state.rows.findIndex((r) => r.id === existing.id);
+        if (at !== -1) state.rows.splice(at, 1);
+      }
+      // Mirror of the real UPDATE ... RETURNING: the update only lands
+      // when the row is still there. When it vanished, fall through to
+      // the insert branch below instead of reporting an update on the
+      // deleted id.
+      const target = state.rows.find((r) => r.id === existing.id);
+      if (target) {
+        const patch = (args.p_patch ?? {}) as Record<string, unknown>;
+        const clear = (args.p_clear ?? []) as string[];
+        const merged =
+          args.p_replace === true
+            ? { ...patch }
+            : { ...((target.field_values as Record<string, unknown> | null) ?? {}), ...patch };
+        for (const key of clear) delete merged[key];
+        target.field_values = merged;
+        if (args.p_set_contact === true) target.contact_id = args.p_contact_id ?? null;
+        target.edit_source = args.p_edit_source ?? null;
+        target.edit_actor = args.p_edit_actor ?? null;
+        target.updated_at = new Date().toISOString();
+        return { data: [{ row_id: target.id, was_update: true }], error: null };
+      }
     }
     // Insert branch: the row cap is enforced here, not in the caller.
     if (
@@ -831,6 +852,41 @@ describe("executeAddTableRow (worker-side executor)", () => {
       name: "Ada",
       email: "ada@example.com",
       score: 99
+    });
+  });
+
+  it("inserts a fresh row when the matched row is deleted between the lookup and the update", async () => {
+    // Bugbot follow-up on the upsert RPC: the lookup found the row, but a
+    // grid hard delete (which does not take the per-key advisory lock)
+    // committed before the update, so the old code still returned the dead
+    // id with was_update true and saveAs kept it. The RPC now checks
+    // UPDATE ... RETURNING, and when no row comes back it inserts a fresh
+    // row instead of reporting an update.
+    const seeded = {
+      id: "row-1",
+      table_id: TABLE_ID,
+      field_values: { name: "Old", email: "ada@example.com" },
+      created_at: "2026-12-01T00:00:00.000Z"
+    };
+    const client = createFakeClient({
+      tables: [TABLE_ROW],
+      rows: [seeded],
+      rpcDeleteBetweenLookupAndUpdate: true
+    });
+    const res = await executeAddTableRow(client as never, BUSINESS_ID, {
+      tableId: TABLE_ID,
+      values: { name: "Ada", email: "ada@example.com" },
+      upsertKeyField: "email"
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) throw new Error("expected ok");
+    expect(res.updated).toBe(false);
+    expect(res.rowId).not.toBe("row-1");
+    expect(client.__state.rows).toHaveLength(1);
+    expect(client.__state.rows[0].id).toBe(res.rowId);
+    expect(client.__state.rows[0].field_values).toEqual({
+      name: "Ada",
+      email: "ada@example.com"
     });
   });
 

@@ -20,7 +20,12 @@
 -- held for the transaction (xact), so concurrent upserts for the same key
 -- serialize; different keys never block each other. The merge uses the same
 -- (field_values || patch) - clear semantics as custom_table_row_apply, and
--- the edit carriers are set the same way in both arms.
+-- the edit carriers are set the same way in both arms. The update proves it
+-- landed with UPDATE ... RETURNING: a grid row delete is a hard delete and
+-- does not take the per-key advisory lock, so it can commit between the
+-- lookup and the update, and when it does the update changes no row and
+-- the insert branch creates a fresh row instead of reporting an update on
+-- the deleted id.
 --
 -- The row cap is enforced here, on the insert branch only: the caller cannot
 -- know whether this call will insert, and a table at the cap must still
@@ -68,6 +73,11 @@ begin
    limit 1;
 
   if v_row_id is not null then
+    -- The update must prove it landed. A grid row delete is a hard delete
+    -- and does not take the per-key advisory lock, so it can commit between
+    -- the lookup above and this update. When it does, the update changes no
+    -- row, RETURNING leaves v_row_id null, and the insert branch below
+    -- creates a fresh row instead of reporting an update on the deleted id.
     update public.custom_table_rows
        set field_values = (
              case when p_replace then coalesce(p_patch, '{}'::jsonb)
@@ -78,9 +88,14 @@ begin
            edit_source = p_edit_source,
            edit_actor = p_edit_actor,
            updated_at = now()
-     where id = v_row_id;
-    v_is_update := true;
-  else
+     where id = v_row_id
+     returning id into v_row_id;
+    if v_row_id is not null then
+      v_is_update := true;
+    end if;
+  end if;
+
+  if v_row_id is null then
     -- The cap lives here, not in the caller (see the header comment).
     select count(*) into v_count
       from public.custom_table_rows
@@ -107,7 +122,7 @@ end;
 $$;
 
 comment on function public.custom_table_row_upsert is
-  'Atomically upsert one custom-table row by key: lookup + merge-or-insert under a per-key advisory lock, so two overlapping runs cannot both insert. Merge is (field_values || patch) - clear, same as custom_table_row_apply; the row cap is enforced on the insert branch only.';
+  'Atomically upsert one custom-table row by key: lookup + merge-or-insert under a per-key advisory lock, so two overlapping runs cannot both insert. Merge is (field_values || patch) - clear, same as custom_table_row_apply; the row cap is enforced on the insert branch only. The update proves it landed with UPDATE ... RETURNING, so a row deleted between the lookup and the update falls through to a fresh insert instead of reporting an update on the deleted id.';
 
 grant execute on function public.custom_table_row_upsert(
   uuid, uuid, text, text, jsonb, text[], boolean, boolean, uuid, text, text, integer
