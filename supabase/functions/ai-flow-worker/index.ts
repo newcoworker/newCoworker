@@ -2666,9 +2666,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       if (
         terminal &&
         !scope.testMode &&
-        (isPartnerLeadClaimStep(step) ||
-          referralOpts.alertOnRunFailure ||
-          isBlankDetailsFailure(outcome.error)) &&
+        (isPartnerLeadClaimStep(step) || referralOpts.alertOnRunFailure) &&
         (await alertClaimFailure(
           supabase,
           run,
@@ -2713,18 +2711,16 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       // A claim step that failed ON the click says "claim it by hand". One that
       // clicked and then read nothing (failWhenBlank) already owns the lead, so
       // its alert carries the reason instead.
+      const failureReason = outcome.error;
+      const blankRead = isBlankDetailsFailure(failureReason);
       const skipGenericAlert =
         !scope.testMode &&
-        (isPartnerLeadClaimStep(step) ||
-          referralOpts.alertOnRunFailure ||
-          isBlankDetailsFailure(outcome.error)) &&
+        (isPartnerLeadClaimStep(step) || referralOpts.alertOnRunFailure || blankRead) &&
         (await alertClaimFailure(
           supabase,
           run,
           scope,
-          isPartnerLeadClaimStep(step) && !isBlankDetailsFailure(outcome.error)
-            ? undefined
-            : outcome.error
+          isPartnerLeadClaimStep(step) && !blankRead ? undefined : failureReason
         ));
       await failRun(
         supabase,
