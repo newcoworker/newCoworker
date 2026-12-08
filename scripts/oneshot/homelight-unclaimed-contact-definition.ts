@@ -18,6 +18,11 @@
  *     from the contact email subject as `lead_full_name` (seeded from the
  *     portal's "First L." label until then).
  *
+ * The headline keeps the exact wording "HomeLight referral: ..." and the
+ * "Not claimed, full details in the portal" line of the current notice.
+ * PR #2496 adds Amy's FOLLOW-UP header in code at send time and recognises
+ * this notice by that wording, so the flow message itself adds no header.
+ *
  * Ships dark: merge does not apply it. Apply after the worker deploy:
  *   npx tsx scripts/oneshot/homelight-unclaimed-contact.ts --apply
  *
@@ -35,13 +40,13 @@ export const UNCLAIMED_BANNER = "\u203C\uFE0F\u203C\uFE0F\u203C\uFE0F\u203C\uFE0
 
 export const UNCLAIMED_NOTICE_MESSAGE = [
   UNCLAIMED_BANNER,
-  "HomeLight referral NOT claimed: {{vars.lead_full_name}} ({{vars.lead_type}} in {{vars.city}}).",
+  "HomeLight referral: {{vars.lead_full_name}} ({{vars.lead_type}} in {{vars.city}}).",
   "Phone: {{vars.lead_phone}}",
   "Email: {{vars.lead_email}}",
   "Address: {{vars.lead_address}}",
   "Price: {{vars.price}}",
   "Claim status: {{vars.claim_state}}.",
-  "Portal: {{vars.leadUrl}}",
+  "Not claimed, full details in the portal: {{vars.leadUrl}}",
   "Outcome: {{vars.actions_taken}}."
 ].join("\n");
 

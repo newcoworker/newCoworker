@@ -64,3 +64,13 @@ describe("homelight-unclaimed-contact definition patch", () => {
     expect(patchDefinition(d)).toEqual([]);
   });
 });
+
+describe("keeps the wording the send-time FOLLOW-UP header recognises (#2496)", () => {
+  it("is classified as a follow-up alert", async () => {
+    const { classifyLeadAlertHeaderByContent } = await import(
+      "../supabase/functions/_shared/lead_alert_category_header"
+    );
+    expect(classifyLeadAlertHeaderByContent(UNCLAIMED_NOTICE_MESSAGE)).toBe("follow_up");
+    expect(UNCLAIMED_NOTICE_MESSAGE).not.toMatch(/FOLLOW-UP\n\*\*\*/);
+  });
+});
