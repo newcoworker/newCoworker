@@ -243,6 +243,16 @@ export type TelnyxTransferOptions = {
    * encode it here.
    */
   clientState?: string;
+  /**
+   * Opaque state for the transfer's NEW (B) leg webhooks. Telnyx attaches
+   * `client_state` to the commanded (A) leg only; the B leg's call.bridged,
+   * AMD, and no-answer call.hangup carry `target_leg_client_state` instead.
+   * The handoff ladder needs it on the B leg: without it the ring-window
+   * hangup arrives with no state, the chain never advances, and the caller's
+   * own later hangup (which carries the A-leg state) used to read as a
+   * completed step (NCPO-26). Plain text here, base64 on the wire.
+   */
+  targetLegClientState?: string;
 };
 
 function encodeClientState(raw: string): string {
@@ -275,6 +285,9 @@ export async function telnyxTransferCall(
   }
   if (opts.clientState) {
     body.client_state = encodeClientState(opts.clientState);
+  }
+  if (opts.targetLegClientState) {
+    body.target_leg_client_state = encodeClientState(opts.targetLegClientState);
   }
   return fetchImpl(url, {
     method: "POST",

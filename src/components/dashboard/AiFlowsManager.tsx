@@ -4400,6 +4400,10 @@ function StepFields({
           Turn this on when you are re-opening a page to look for details that were not there
           the first time, so a page that is still blank cannot erase what you already have.
         </p>
+        <FailWhenBlankField
+          value={step.failWhenBlank}
+          onChange={(failWhenBlank) => patchStep(index, { failWhenBlank })}
+        />
         <label className={labelClass}>Fields to extract</label>
         {fields.map((f, fi) => (
           <div key={fi} className="flex gap-2">
@@ -6101,6 +6105,10 @@ function StepFields({
             the page is loading, and without this the step reports success having changed nothing.
           </p>
         </div>
+        <FailWhenBlankField
+          value={step.failWhenBlank}
+          onChange={(failWhenBlank) => patchStep(index, { failWhenBlank })}
+        />
         <label className={labelClass}>
           Page actions, in order (use {"{{vars.actions_taken}}"} in a fill value to describe what this flow did)
         </label>
@@ -8903,6 +8911,46 @@ function AlreadyDoneMarkers({
           Both are filled in. If the page shows both phrases, the flow stops.
         </p>
       )}
+    </div>
+  );
+}
+
+/**
+ * Blank-parse guard editor (failWhenBlank): comma-separated field names. When
+ * EVERY one of them comes back blank the step fails and the owner and team are
+ * paged with the lead link, instead of the flow working a lead with nothing in it.
+ */
+function FailWhenBlankField({
+  value,
+  onChange
+}: {
+  value: string[] | undefined;
+  onChange: (next: string[] | undefined) => void;
+}) {
+  // Keep the raw text while typing so a trailing comma survives; parse on blur.
+  const saved = (value ?? []).join(", ");
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = (text: string) => {
+    const names = text
+      .split(",")
+      .map((n) => n.trim())
+      .filter(Boolean);
+    onChange(names.length > 0 ? names : undefined);
+    setDraft(null);
+  };
+  return (
+    <div>
+      <label className={labelClass}>Stop the run if all of these come back blank (optional)</label>
+      <input
+        className={inputClass}
+        value={draft ?? saved}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={(e) => commit(e.target.value)}
+      />
+      <p className="mt-1 text-[11px] text-parchment/40">
+        Field names, for example lead_name, lead_phone, lead_email, lead_address. Use it when a
+        page that loads but shows no details would otherwise send your team an empty lead.
+      </p>
     </div>
   );
 }

@@ -332,6 +332,23 @@ export async function resolveVoiceContactRefs(
         if (hit) next = { ...next, alsoNotifyE164: hit.phone };
         changed = true;
       }
+      // The AI-first warm-forward ladder: each ref resolves to the roster
+      // name the AI announces plus the live number its B leg dials, in the
+      // authored order. An unresolvable ref (deleted teammate, no phone) is
+      // dropped rather than failing the call; an empty result means the AI
+      // simply has no transfer tool on this call.
+      if (step.reachTeammate && Array.isArray(step.reachTeammate.refs)) {
+        const resolved: Array<{ name: string; e164: string }> = [];
+        for (const ref of step.reachTeammate.refs) {
+          if (!isRef(ref)) continue;
+          const hit = await resolve(ref);
+          if (hit && !resolved.some((r) => r.e164 === hit.phone)) {
+            resolved.push({ name: hit.name, e164: hit.phone });
+          }
+        }
+        next = { ...next, reachResolved: resolved };
+        changed = true;
+      }
       steps.push(next);
       continue;
     }

@@ -424,6 +424,7 @@ function describeStep(step: FlowStep, depth = 0): string {
       if (step.notifyRef) parts.push(`(summary to ${describeContactRef(step.notifyRef)})`);
       if (step.notifyFirstReachTarget) parts.push("(summary to the first teammate reached)");
       if (step.copySummaryToAssignedAgent) parts.push("(copy to the assigned agent)");
+      if (step.alsoNotifyRef) parts.push(`(copy to ${describeContactRef(step.alsoNotifyRef)})`);
       if (step.transfer) {
         parts.push(
           `(transfer to ${step.transfer.toE164 ?? describeContactRef(step.transfer.toRef)})`
@@ -554,6 +555,10 @@ function describeStep(step: FlowStep, depth = 0): string {
       const parts: string[] = [];
       if (step.alsoNotifyE164) parts.push(`(copy to ${step.alsoNotifyE164})`);
       if (step.alsoNotifyRef) parts.push(`(copy to ${describeContactRef(step.alsoNotifyRef)})`);
+      if (step.reachTeammate?.refs?.length) {
+        const who = step.reachTeammate.refs.map((ref) => describeContactRef(ref)).join(", then ");
+        parts.push(`(warm-forwards the caller to ${who})`);
+      }
       if (step.acceptDigits?.length) {
         const presses = step.acceptDigits
           .map((press) =>

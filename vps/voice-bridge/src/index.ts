@@ -47,7 +47,7 @@ import {
   runReachLadder,
   type ReachLadderConfig
 } from "./reach-teammate.js";
-import { transferFailedDetail } from "./transfer-live-lead.js";
+import { inboundForwardFailedDetail, transferFailedDetail } from "./transfer-live-lead.js";
 import { stampTransferInitiated } from "./transfer-stamps.js";
 import {
   composeIntakeLeadSms,
@@ -965,6 +965,10 @@ async function sendIntakeLeadSms(params: {
    * alert. Inbound only; ignored on outbound calls.
    */
   claimCall?: ClaimCallSummary;
+  /** Inbound warm forward: the call back booked after the forward failed. */
+  callbackBooking?: { startLocal: string; withName?: string };
+  /** Inbound warm forward: the callback number lives in "phone". */
+  phoneIsCallback?: boolean;
 }): Promise<void> {
   const { supabase, businessId, settings, notifyE164, callControlId, transferFromE164, businessName, lead } =
     params;
@@ -1094,7 +1098,9 @@ async function sendIntakeLeadSms(params: {
       transferCallerIdE164,
       transferBusinessNumbers,
       runVars: params.runVars,
-      claimCall: params.claimCall
+      claimCall: params.claimCall,
+      callbackBooking: params.callbackBooking,
+      phoneIsCallback: params.phoneIsCallback
     });
 
     const res = await deliverBridgeOperationalSms({
@@ -1370,6 +1376,8 @@ type BootedGemini = {
   getIvrGateOutcome:
     | (() => { armed: boolean; pressed: boolean; partnerContinued: boolean })
     | undefined;
+  /** Inbound warm forward: the call back booked after a failed forward. */
+  getCallbackBooking: (() => { startLocal: string; withName?: string } | null) | undefined;
   attachTelnyxSocket: ((socket: WebSocket) => void) | undefined;
   model: string | undefined;
   intake: IntakeCapability | undefined;
@@ -1489,6 +1497,9 @@ async function bootGeminiCall(args: {
   let geminiGetUsage: (() => GeminiLiveUsage | null) | undefined;
   let geminiGetIvrGateOutcome:
     | (() => { armed: boolean; pressed: boolean; partnerContinued: boolean })
+    | undefined;
+  let geminiGetCallbackBooking:
+    | (() => { startLocal: string; withName?: string } | null)
     | undefined;
   let geminiLiveModel: string | undefined;
   let attachTelnyxSocket: ((socket: WebSocket) => void) | undefined;
@@ -1714,6 +1725,10 @@ async function bootGeminiCall(args: {
           intakeReachConfig = parsed;
           intake.allowTransfer = true;
           intake.transferAgentName = parsed.targets[0]?.name || undefined;
+          // A ladder on a call that came IN is the AI-first warm forward
+          // (voice_ai_intake.reachTeammate): inbound semantics, callback
+          // booking with the teammate when nobody answers.
+          if (callDirection === "inbound") intake.inboundForward = true;
         } else {
           // A ladder that cannot dial must not register the tool: the
           // model would promise a transfer that can only fail.
@@ -2243,6 +2258,13 @@ async function bootGeminiCall(args: {
   if (intake && intakeReachConfig) {
     const telnyxApiKey = process.env.TELNYX_API_KEY ?? "";
     const reachConfig = intakeReachConfig;
+    // Inbound warm forward: name the teammate and steer to the call-back
+    // booking (offered only when the app tools that book it are wired).
+    const forwardIntake = intake.inboundForward === true;
+    const forwardCanBook = Boolean(
+      (process.env.APP_BASE_URL ?? "") && (process.env.ROWBOAT_GATEWAY_TOKEN ?? "")
+    );
+    const forwardAgent = reachConfig.targets[0]?.name;
     transfer = {
       toE164: reachConfig.targets[0]!.e164,
       execute: async ({ reason, signal }) => {
@@ -2338,7 +2360,9 @@ async function bootGeminiCall(args: {
             // the team for missing a call that never reached them.
             return {
               ok: false,
-              detail: transferFailedDetail("dials_refused")
+              detail: forwardIntake
+              ? inboundForwardFailedDetail("dials_refused", forwardAgent, forwardCanBook)
+              : transferFailedDetail("dials_refused")
             };
           }
           // The honest failure the persona's script depends on: the
@@ -2349,7 +2373,9 @@ async function bootGeminiCall(args: {
           // tool eight times on one seller call.
           return {
             ok: false,
-            detail: transferFailedDetail("nobody_answered")
+            detail: forwardIntake
+              ? inboundForwardFailedDetail("nobody_answered", forwardAgent, forwardCanBook)
+              : transferFailedDetail("nobody_answered")
           };
         }
         console.log("voice-bridge: reach ladder bridged", {
@@ -2392,6 +2418,7 @@ async function bootGeminiCall(args: {
     getLead: geminiGetLead,
     getUsage: geminiGetUsage,
     getIvrGateOutcome: geminiGetIvrGateOutcome,
+    getCallbackBooking: geminiGetCallbackBooking,
     attachTelnyxSocket,
     model: geminiLiveModel,
     intake,
@@ -2829,6 +2856,7 @@ async function bootGeminiCall(args: {
       geminiGetLead = bridge.getLead;
       geminiGetUsage = bridge.getUsage;
       geminiGetIvrGateOutcome = bridge.getIvrGateOutcome;
+      geminiGetCallbackBooking = bridge.getCallbackBooking;
       attachTelnyxSocket = bridge.attachTelnyxSocket;
       geminiLiveModel = model;
     } catch (e) {
@@ -3260,6 +3288,7 @@ function main(): void {
       const geminiGetLead = booted.getLead;
       const geminiGetUsage = booted.getUsage;
       const geminiGetIvrGateOutcome = booted.getIvrGateOutcome;
+      const geminiGetCallbackBooking = booted.getCallbackBooking;
       const geminiLiveModel = booted.model;
       // Meter from media attach, not from the pre-open. A ring is not audio.
       const geminiStartedAtMs = booted.geminiReady ? Date.now() : undefined;
@@ -3522,7 +3551,9 @@ function main(): void {
                   noAnswerSummaryNote:
                     alertCtx.noAnswerSummaryNote || intakeNoAnswerSummaryNote || undefined,
                   runVars: await loadIntakeRunVars(supabase, liveLink),
-                  claimCall: claimCall ?? undefined
+                  claimCall: claimCall ?? undefined,
+                  callbackBooking: geminiGetCallbackBooking?.() ?? undefined,
+                  phoneIsCallback: intake.inboundForward === true
                 });
               } catch (err) {
                 console.error("voice-bridge: intake SMS error", err, { notifyE164 });
