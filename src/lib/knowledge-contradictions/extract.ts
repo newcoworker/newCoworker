@@ -690,63 +690,76 @@ function isAbbreviationPeriod(text: string, index: number): boolean {
   if (nextChar === "." || nextChar === "!" || nextChar === "?" || nextChar === "\n") {
     return false;
   }
-  // Round 36 (side note): a day abbreviation after another ("Mon.
-  // Tue. Wed. 9am-5pm.") is a day list, not a new sentence: the
-  // period keeps the span open so all three days bind the range.
-  // Round 37 (Bugbot c7BEyeH): that rule kept the span open whenever
-  // the next word was any day abbreviation, even when it started a
-  // new sentence ("Closed Mon. Tue. is open late." merged, and the
-  // hours bound to both days). The next abbreviation is a list item
-  // only when it is itself followed by a period and then another day
-  // abbreviation or the hours.
+  // Round 39 (Bugbot c7BH-wI): rounds 37 and 38 patched the
+  // day-list check one way and then the other, swapping a split bug
+  // for a merge bug in the same function. The patching is replaced
+  // with one explicit walk (dayAbbreviationPeriodKeepsSpanOpen),
+  // taken only when the next word is another day abbreviation: the
+  // walk passes at least one more day abbreviation and then must
+  // reach an hours range or digit, the words open or from, or the
+  // end of the text. Any other continuation keeps the round-35
+  // rule below, so a period before the hours ("Mon. Tue. Wed.
+  // 9am-5pm.") still keeps the span open, and a period closing
+  // a.m. or p.m. falls through the same way, so "5 p.m. Sat. open
+  // 10am-2pm." still splits after p.m. (the walk's "open" reach
+  // word would otherwise merge it).
   const nextWord = text.slice(next).match(/^[A-Za-z]+/)?.[0];
-  if (nextWord !== undefined && DAY_ABBREVIATIONS.has(nextWord.toLowerCase())) {
-    return nextDayAbbreviationIsListItem(text, next, nextWord);
+  if (!endsAmPm && nextWord !== undefined && DAY_ABBREVIATIONS.has(nextWord.toLowerCase())) {
+    return dayAbbreviationPeriodKeepsSpanOpen(text, next);
   }
   return !/[A-Z]/.test(nextChar);
 }
 
 /**
- * Whether the day abbreviation `word` starting at `next` is an item
- * in a day list rather than the start of a new sentence. A list item
- * is followed by a period (or a space) and then another day
- * abbreviation or a digit: "Tue." before "Wed." or "9am" continues
- * the list, while "Tue." before "is open" starts a new sentence.
- * Round 38 (Bugbot c7BGdFz): list connectors between day
- * abbreviations keep the list open, so "Tue," before "Wed.", "Tue
- * and Wed", "Tue or Wed", "Tue & Wed.", and "Tue. and Wed." all
- * continue the list; a connector only continues it when a day
- * abbreviation or a digit follows it ("Tue. and then we open"
- * still splits). A trailing abbreviation at the end of the text is
- * the last list item, not a new sentence ("Mon. Tue. Wed." does
- * not split before Wed.). The text after the word is sliced, so
- * running past the end reads as an empty rest and is a list item.
+ * Whether the period closing a day abbreviation, with the text after
+ * it starting at `next`, keeps the span open. Called only when the
+ * word at `next` is another day abbreviation, so the walk always
+ * passes at least one more day abbreviation first. Walk forward over
+ * day abbreviations and list connectors (comma, &, and, or): the
+ * span stays open only when the walk then reaches an hours range or
+ * digit, the words open or from, or the end of the text. A run of
+ * connectors must be followed by a day abbreviation: a connector
+ * followed by anything else ends the sentence, so "Mon. Tue. and
+ * then we open" and "Mon. Tue, 9am-5pm." split, while "Mon. Tue,
+ * and Wed. 9am-5pm." stays one span. Round 39 (Bugbot c7BH-wI):
+ * this single explicit walk replaces the round-37/38 patching of
+ * nextDayAbbreviationIsListItem.
  */
-function nextDayAbbreviationIsListItem(text: string, next: number, word: string): boolean {
-  let after = next + word.length;
-  while (after < text.length && (text[after] === " " || text[after] === "\t")) after += 1;
-  if (text[after] === ".") {
-    after += 1;
-    while (after < text.length && (text[after] === " " || text[after] === "\t")) after += 1;
-  }
-  let rest = text.slice(after);
+function dayAbbreviationPeriodKeepsSpanOpen(text: string, next: number): boolean {
+  let pos = next;
   for (;;) {
-    rest = rest.replace(/^[ \t]+/, "");
-    if (rest.startsWith(",") || rest.startsWith("&")) {
-      rest = rest.slice(1);
+    while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) pos += 1;
+    if (pos >= text.length) break;
+    const word = text.slice(pos).match(/^[A-Za-z]+/)?.[0];
+    if (word !== undefined && DAY_ABBREVIATIONS.has(word.toLowerCase())) {
+      pos += word.length;
+      if (text[pos] === ".") pos += 1;
       continue;
     }
-    const join = /^(and|or)\b/i.exec(rest)?.[0];
-    if (join !== undefined) {
-      rest = rest.slice(join.length);
+    // A list connector: consume the whole run of connectors, then
+    // the run must be followed by a day abbreviation.
+    if (text[pos] === "," || text[pos] === "&" || /^(and|or)\b/i.test(text.slice(pos))) {
+      for (;;) {
+        if (text[pos] === "," || text[pos] === "&") {
+          pos += 1;
+        } else {
+          const join = /^(and|or)\b/i.exec(text.slice(pos))?.[0];
+          if (join === undefined) break;
+          pos += join.length;
+        }
+        while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) pos += 1;
+      }
+      const following = text.slice(pos).match(/^[A-Za-z]+/)?.[0];
+      if (following === undefined || !DAY_ABBREVIATIONS.has(following.toLowerCase())) {
+        return false;
+      }
       continue;
     }
     break;
   }
-  if (rest.length === 0) return true;
-  const following = rest.match(/^[A-Za-z]+/)?.[0];
-  if (following !== undefined && DAY_ABBREVIATIONS.has(following.toLowerCase())) return true;
-  return /^\d/.test(rest);
+  if (pos >= text.length) return true;
+  const rest = text.slice(pos);
+  return /^\d/.test(rest) || /^(open|from)\b/i.test(rest);
 }
 
 /**
