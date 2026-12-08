@@ -525,6 +525,29 @@ export type CallWindow = {
   end: string;
   daysOfWeek?: number[];
   outside?: "defer" | "skip";
+  /**
+   * Optional list of windows, each with its own days and [start, end) range.
+   * When present it IS the allowed set: the single start/end/daysOfWeek
+   * above are ignored by timeWindowDecision. The legacy pair still rides
+   * along (first touch reads the list when present, and older surfaces
+   * render the pair), so authors should set it to the window they want
+   * first touch to respect when no list is present.
+   */
+  windows?: CallWindowEntry[];
+};
+
+/**
+ * One entry of a CallWindow `windows` list: a half-open [start, end) range
+ * on its own days of the week (0 = Sunday through 6 = Saturday; absent
+ * means every day). Same rules as the single window: start and end are
+ * "HH:MM", the range is half-open, and a zero-length or malformed entry
+ * is skipped (a list with no valid entry fails open, like a malformed
+ * single window).
+ */
+export type CallWindowEntry = {
+  start: string;
+  end: string;
+  daysOfWeek?: number[];
 };
 
 export type PlaceCallTransfer = {

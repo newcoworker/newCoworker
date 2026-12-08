@@ -5288,7 +5288,14 @@ async function runStep(
             ? { start: step.quietHours.resumeAt, end: step.quietHours.noSendAfter }
             : null
           : step.callWindow
-            ? { start: step.callWindow.start, end: step.callWindow.end }
+            ? {
+                start: step.callWindow.start,
+                end: step.callWindow.end,
+                // The first-touch decision reads the same effective window
+                // set the step's own gate enforces: the `windows` list
+                // when present, else the legacy pair.
+                windows: step.callWindow.windows
+              }
             : null;
       // The step window's own zone: the zone its own gate reads it in.
       // send_sms quietHours resolve like the planner (a typed zone wins);
@@ -15515,7 +15522,8 @@ async function placeAiCallStep(
           timezones: candidates,
           start: action.callWindow.start,
           end: action.callWindow.end,
-          daysOfWeek: action.callWindow.daysOfWeek
+          daysOfWeek: action.callWindow.daysOfWeek,
+          windows: action.callWindow.windows
         })
       : timeWindowDecision(Date.now(), { ...action.callWindow, timezone: windowZone });
     if (!decision.allowed) {

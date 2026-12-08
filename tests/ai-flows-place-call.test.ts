@@ -871,6 +871,81 @@ describe("schema: place_ai_call calling window", () => {
       }).length
     ).toBeGreaterThan(0);
   });
+
+  // A `windows` list: weekdays 17:00-20:00, weekends 10:00-18:00. When the
+  // list is present it is the allowed set; the legacy start/end ride along
+  // (first touch reads them).
+  it("accepts a windows list and round-trips it", () => {
+    const def = parseAiFlowDefinition(
+      withWindow({
+        timezone: "America/Phoenix",
+        start: "08:30",
+        end: "20:00",
+        windows: [
+          { start: "17:00", end: "20:00", daysOfWeek: [1, 2, 3, 4, 5] },
+          { start: "10:00", end: "18:00", daysOfWeek: [0, 6] }
+        ]
+      })
+    );
+    const step = def.steps[1] as Extract<UiFlowStep, { type: "place_ai_call" }>;
+    expect(step.callWindow?.windows).toEqual([
+      { start: "17:00", end: "20:00", daysOfWeek: [1, 2, 3, 4, 5] },
+      { start: "10:00", end: "18:00", daysOfWeek: [0, 6] }
+    ]);
+    expect(step.callWindow?.start).toBe("08:30");
+    expect(step.callWindow?.end).toBe("20:00");
+  });
+
+  it("rejects a zero-length list entry, a malformed entry time, and an empty list", () => {
+    expect(
+      issuesOf(
+        withWindow({
+          timezone: "America/Phoenix",
+          start: "08:30",
+          end: "20:00",
+          windows: [{ start: "17:00", end: "17:00", daysOfWeek: [1, 2, 3, 4, 5] }]
+        })
+      ).join(" ")
+    ).toMatch(/start and end at the same time/);
+    expect(
+      issuesOf(
+        withWindow({
+          timezone: "America/Phoenix",
+          start: "08:30",
+          end: "20:00",
+          windows: [{ start: "5:00", end: "20:00", daysOfWeek: [1] }]
+        })
+      ).length
+    ).toBeGreaterThan(0);
+    expect(
+      issuesOf(
+        withWindow({
+          timezone: "America/Phoenix",
+          start: "08:30",
+          end: "20:00",
+          windows: []
+        })
+      ).length
+    ).toBeGreaterThan(0);
+  });
+
+  it("rejects a list longer than 14 entries", () => {
+    const tooMany = Array.from({ length: 15 }, (_, i) => ({
+      start: "17:00",
+      end: "20:00",
+      daysOfWeek: [i % 7]
+    }));
+    expect(
+      issuesOf(
+        withWindow({
+          timezone: "America/Phoenix",
+          start: "08:30",
+          end: "20:00",
+          windows: tooMany
+        })
+      ).length
+    ).toBeGreaterThan(0);
+  });
 });
 
 describe("schema: place_ai_call waitMinutes", () => {

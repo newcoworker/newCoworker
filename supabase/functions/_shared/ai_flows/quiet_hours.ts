@@ -483,6 +483,18 @@ export function zonedWeekday(ms: number, timeZone: string): number | null {
   return idx === -1 ? null : idx;
 }
 
+/**
+ * One entry of a FlowTimeWindowConfig `windows` list: a half-open
+ * [start, end) range on its own days of the week (0=Sun..6=Sat; absent
+ * means every day). Same shape as CallWindowEntry in types.ts, kept
+ * structurally identical (no cross-file import) so the two stay assignable.
+ */
+export type TimeWindowListEntry = {
+  start: string;
+  end: string;
+  daysOfWeek?: number[];
+};
+
 export type FlowTimeWindowConfig = {
   timezone: string;
   /** Window opens, 24h "HH:MM". */
@@ -491,6 +503,13 @@ export type FlowTimeWindowConfig = {
   end: string;
   /** Days the window is open (0=Sun..6=Sat). Default: every day. */
   daysOfWeek?: number[];
+  /**
+   * Optional list of windows, each with its own days and [start, end)
+   * range. When present it IS the allowed set: the single start/end/
+   * daysOfWeek above are ignored. A list with no valid entry fails open,
+   * like a malformed single window.
+   */
+  windows?: TimeWindowListEntry[];
 };
 
 export type TimeWindowDecision =
@@ -510,6 +529,140 @@ export type TimeWindowDecision =
     };
 
 /**
+ * The valid entries of a `windows` list. An entry needs a parseable
+ * start/end that differ, and a day list that is absent, empty (every day),
+ * or has at least one valid day (0-6). A non-object entry, a non-string
+ * clock, a zero-length range, a non-array day list, or a day list with no
+ * valid day is skipped. A list with no valid entry is empty, and the
+ * caller fails open.
+ */
+function validListEntries(windows: unknown): {
+  start: number;
+  end: number;
+  days: Set<number> | null;
+}[] {
+  if (!Array.isArray(windows)) return [];
+  const entries: { start: number; end: number; days: Set<number> | null }[] = [];
+  for (const raw of windows) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const { start, end, daysOfWeek } = raw as {
+      start?: unknown;
+      end?: unknown;
+      daysOfWeek?: unknown;
+    };
+    if (typeof start !== "string" || typeof end !== "string") continue;
+    // A day list that is present but not an array is malformed: skip the entry.
+    if (daysOfWeek !== undefined && !Array.isArray(daysOfWeek)) {
+      continue;
+    }
+    const s = parseHHMM(start);
+    const e = parseHHMM(end);
+    if (s === null || e === null || s === e) continue;
+    const days =
+      Array.isArray(daysOfWeek) && daysOfWeek.length > 0
+        ? new Set(daysOfWeek.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
+        : null;
+    if (days !== null && days.size === 0) continue;
+    entries.push({ start: s, end: e, days });
+  }
+  return entries;
+}
+
+/**
+ * Next instant a single window entry opens at or after nowMs: the next
+ * occurrence of the entry's `start` on an allowed weekday, or, for an
+ * overnight entry, midnight on an allowed weekday whose previous day is
+ * not allowed (the morning tail opens there: the entry is closed just
+ * before that midnight, because the previous day's evening piece does
+ * not run into it). The earlier of the two, scanning up to 8 days.
+ * nextTimeOfDayMs never fails here, zonedClock already succeeded for
+ * this zone.
+ */
+function nextOpenForEntry(
+  nowMs: number,
+  timezone: string,
+  entry: { start: number; end: number; days: Set<number> | null }
+): number | null {
+  let resume: number | null = null;
+  let start = nextTimeOfDayMs(nowMs, timezone, entry.start);
+  /* c8 ignore next -- zonedClock succeeded before this is called, so the same zone can't fail here */
+  if (start === null) return null;
+  for (let i = 0; i < 8; i++) {
+    const d = zonedWeekday(start, timezone);
+    /* c8 ignore next -- the zone was valid above; a weekday always resolves */
+    if (d === null) return null;
+    if (entry.days === null || entry.days.has(d)) {
+      resume = start;
+      break;
+    }
+    start += 24 * 60 * 60_000;
+  }
+  /* c8 ignore next -- unreachable: 8 daily hops always hit one of <=7 allowed weekdays */
+  if (resume === null) return null;
+  // An overnight entry also opens at midnight on an allowed weekday
+  // (its morning tail), when the previous weekday is not allowed; that
+  // opening can precede the next start, and the resume must be the
+  // earliest opening, not just the next start. Without it the resume
+  // skips the tail's intersection with 9-8 (see
+  // firstTouchWindowDecision). No tail opening exists when every day is
+  // allowed (the previous evening runs straight into midnight) or the
+  // tail is empty.
+  if (entry.end < entry.start && entry.end > 0 && entry.days !== null) {
+    let midnight = nextTimeOfDayMs(nowMs, timezone, 0);
+    /* c8 ignore next -- zonedClock succeeded before this is called, so the same zone can't fail here */
+    if (midnight === null) return resume;
+    for (let i = 0; i < 8; i++) {
+      const d = zonedWeekday(midnight, timezone);
+      /* c8 ignore next -- the zone was valid above; a weekday always resolves */
+      if (d === null) return resume;
+      if (entry.days.has(d) && !entry.days.has((d + 6) % 7)) {
+        if (midnight < resume) resume = midnight;
+        break;
+      }
+      midnight += 24 * 60 * 60_000;
+    }
+  }
+  return resume;
+}
+
+/**
+ * Shared core of timeWindowDecision: allowed iff the local time is inside
+ * ANY entry (its own days + half-open [start, end)); when blocked, the
+ * resume is the earliest next opening across the entries. An unresolvable
+ * zone fails closed: defer UNRESOLVED_ZONE_DEFER_MS and try again, rather
+ * than send or dial at an unknown local time.
+ */
+function timeWindowDecisionEntries(
+  nowMs: number,
+  timezone: string,
+  entries: { start: number; end: number; days: Set<number> | null }[]
+): TimeWindowDecision {
+  const clock = zonedClock(nowMs, timezone);
+  const weekday = zonedWeekday(nowMs, timezone);
+  if (!clock || weekday === null) {
+    return {
+      allowed: false,
+      resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS,
+      unresolvedZone: true
+    };
+  }
+  for (const entry of entries) {
+    const dayAllowed = entry.days === null || entry.days.has(weekday);
+    if (dayAllowed && inDailyWindow(clock.minutesOfDay, entry.start, entry.end)) {
+      return { allowed: true };
+    }
+  }
+  let resume: number | null = null;
+  for (const entry of entries) {
+    const next = nextOpenForEntry(nowMs, timezone, entry);
+    if (next !== null && (resume === null || next < resume)) resume = next;
+  }
+  /* c8 ignore next -- nextOpenForEntry returns null only when the zone fails, and it succeeded above */
+  if (resume === null) return { allowed: true };
+  return { allowed: false, resumeAtMs: resume };
+}
+
+/**
  * Flow-level time window: may a communication step execute right now? Allowed
  * iff the local time in cfg.timezone is inside [start, end) AND the current
  * local day is in daysOfWeek (absent = every day). When blocked, resumeAtMs is
@@ -520,44 +673,28 @@ export type TimeWindowDecision =
  * day list fails open (no window). An unresolvable zone fails closed:
  * defer UNRESOLVED_ZONE_DEFER_MS and try again, rather than send or dial
  * at an unknown local time.
+ *
+ * A `windows` list governs when present: the allowed set is the list, and
+ * the single start/end/daysOfWeek are ignored. The list is parsed before
+ * the zone check, so a malformed list fails open the same way a malformed
+ * single window does. When blocked, resumeAtMs is the earliest instant any
+ * listed window opens.
  */
 export function timeWindowDecision(nowMs: number, cfg: FlowTimeWindowConfig): TimeWindowDecision {
+  if (cfg.windows !== undefined) {
+    const entries = validListEntries(cfg.windows);
+    if (entries.length === 0) return { allowed: true };
+    return timeWindowDecisionEntries(nowMs, cfg.timezone, entries);
+  }
   const start = parseHHMM(cfg.start);
   const end = parseHHMM(cfg.end);
   if (start === null || end === null || start === end) return { allowed: true };
-  const clock = zonedClock(nowMs, cfg.timezone);
-  const weekday = zonedWeekday(nowMs, cfg.timezone);
-  if (!clock || weekday === null) {
-    return {
-      allowed: false,
-      resumeAtMs: nowMs + UNRESOLVED_ZONE_DEFER_MS,
-      unresolvedZone: true
-    };
-  }
   const days =
     cfg.daysOfWeek && cfg.daysOfWeek.length > 0
       ? new Set(cfg.daysOfWeek.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
       : null;
   if (days && days.size === 0) return { allowed: true };
-  const dayAllowed = (d: number) => days === null || days.has(d);
-  if (dayAllowed(weekday) && inDailyWindow(clock.minutesOfDay, start, end)) {
-    return { allowed: true };
-  }
-  // Next open instant: the next occurrence of `start`, then 24h hops until an
-  // allowed weekday (max 7). nextTimeOfDayMs never fails here, zonedClock
-  // already succeeded for this zone.
-  let resume = nextTimeOfDayMs(nowMs, cfg.timezone, start);
-  /* c8 ignore next -- zonedClock succeeded above, so the same zone can't fail here */
-  if (resume === null) return { allowed: true };
-  for (let i = 0; i < 8; i++) {
-    const d = zonedWeekday(resume, cfg.timezone);
-    /* c8 ignore next -- the zone was valid above; a weekday always resolves */
-    if (d === null) return { allowed: true };
-    if (dayAllowed(d)) return { allowed: false, resumeAtMs: resume };
-    resume += 24 * 60 * 60_000;
-  }
-  /* c8 ignore next 2 -- unreachable: 8 daily hops always hit one of <=7 allowed weekdays */
-  return { allowed: true };
+  return timeWindowDecisionEntries(nowMs, cfg.timezone, [{ start, end, days }]);
 }
 
 /**
@@ -574,11 +711,21 @@ export function timeWindowDecision(nowMs: number, cfg: FlowTimeWindowConfig): Ti
  */
 export function timeWindowDecisionMultiZone(
   nowMs: number,
-  cfg: { timezones: string[]; start: string; end: string; daysOfWeek?: number[] }
+  cfg: {
+    timezones: string[];
+    start: string;
+    end: string;
+    daysOfWeek?: number[];
+    windows?: TimeWindowListEntry[];
+  }
 ): TimeWindowDecision {
-  const start = parseHHMM(cfg.start);
-  const end = parseHHMM(cfg.end);
-  if (start === null || end === null || start === end) return { allowed: true };
+  // A `windows` list governs when present: the single start/end are
+  // ignored, so a malformed legacy pair must not fail the list open.
+  if (cfg.windows === undefined) {
+    const start = parseHHMM(cfg.start);
+    const end = parseHHMM(cfg.end);
+    if (start === null || end === null || start === end) return { allowed: true };
+  }
   const zones = [...new Set(cfg.timezones.map((zone) => zone.trim()).filter(Boolean))];
   if (zones.length === 0) {
     return {
@@ -605,7 +752,8 @@ export function timeWindowDecisionMultiZone(
         timezone: zone,
         start: cfg.start,
         end: cfg.end,
-        daysOfWeek: cfg.daysOfWeek
+        daysOfWeek: cfg.daysOfWeek,
+        windows: cfg.windows
       });
       if (!decision.allowed && (blocked === null || decision.resumeAtMs > blocked.resumeAtMs)) {
         blocked = { zone, resumeAtMs: decision.resumeAtMs };
@@ -672,9 +820,16 @@ export const FIRST_TOUCH_DEFER_REASON = "first_touch_window";
 
 /**
  * A step's own allowed window as HH:MM bounds: send_sms quietHours as
- * [resumeAt, noSendAfter], place_ai_call callWindow as [start, end].
+ * [resumeAt, noSendAfter], place_ai_call callWindow as [start, end]. A
+ * place_ai_call callWindow may also carry a `windows` list: when present
+ * it IS the step window the first-touch decision reads, the same effective
+ * set the step's own gate enforces, and the legacy pair is ignored.
  */
-export type FirstTouchStepWindow = { start: string; end: string };
+export type FirstTouchStepWindow = {
+  start: string;
+  end: string;
+  windows?: TimeWindowListEntry[];
+};
 
 /**
  * The step window's bounds as lead-zone wall-clock minutes, for the
@@ -712,20 +867,57 @@ function stepWindowInLeadMinutes(
 }
 
 /**
+ * Does one list entry's span meet the 9-8 default on a day the entry
+ * covers? A non-overnight entry meets it exactly when its clock range
+ * overlaps 9-8 (9-8 applies every day). An overnight entry's evening
+ * piece sits on a listed day, and its morning tail sits on a listed day
+ * too: timeWindowDecision opens the tail on the listed day itself (an
+ * overnight range matches both the evening and the early morning on a
+ * listed day), so a tail that runs past 9 AM meets 9-8 on that day.
+ * `relStart`/`relEnd` are the entry's bounds as lead-zone wall-clock
+ * minutes. The day list does not gate the tail: the tail is open on
+ * every listed day, and the entry always lists at least one.
+ */
+function entryOverlapsDefault(relStart: number, relEnd: number): boolean {
+  if (relStart < relEnd) {
+    return dailyWindowsOverlap(
+      relStart,
+      relEnd,
+      FIRST_TOUCH_WINDOW_START_MIN,
+      FIRST_TOUCH_WINDOW_END_MIN
+    );
+  }
+  // Overnight: the evening piece [relStart, 24:00) meets 9-8 when it
+  // starts before 8 PM; the morning tail [00:00, relEnd) meets 9-8 when
+  // it runs past 9 AM, on a listed day itself. The day list does not
+  // gate the tail: the tail is open on every listed day, and the entry
+  // always lists at least one (null = every day).
+  if (relStart < FIRST_TOUCH_WINDOW_END_MIN) return true;
+  if (relEnd <= FIRST_TOUCH_WINDOW_START_MIN) return false;
+  return true;
+}
+
+/**
  * The first-touch window for a run's first outbound text / call, given the
  * step's own allowed window (send_sms quietHours as [resumeAt,
- * noSendAfter], place_ai_call callWindow as [start, end]).
+ * noSendAfter], place_ai_call callWindow as [start, end], or its `windows`
+ * list when present: the list IS the effective window set, the same one
+ * the step's own gate enforces, and the legacy pair is ignored).
  *
- * - No step window, or a malformed / zero-length one: the 9-8 default
- *   governs (fails open like the rest of this module).
+ * - No step window, a malformed / zero-length one, or an empty / malformed
+ *   list: the 9-8 default governs (fails open like the rest of this module).
  * - A step window fully inside 9-8 governs on its own: the decision is
- *   allowed and the step's own gate defers per its window.
+ *   allowed and the step's own gate defers per its window. With a list,
+ *   every entry must sit inside 9-8.
  * - A step window with no overlap with 9-8 governs on its own: allowed
  *   inside it, and outside it the run resumes at the step window's open,
  *   not 9 AM. Without this a disjoint window (e.g. 8:30-10 PM, or an
  *   overnight 10 PM-6 AM window) loops forever: at the step's open the
  *   default parks to 9 AM, at 9 AM the step parks to its own open, and at
- *   that open the default parks to 9 AM again.
+ *   that open the default parks to 9 AM again. With a list, no entry may
+ *   overlap 9-8. An overnight entry's morning tail counts toward the
+ *   overlap when it runs past 9 AM: the tail sits on a listed day itself,
+ *   the same weekday rule timeWindowDecision uses.
  * - A step window that overlaps 9-8 is narrowed to the intersection: the
  *   default decides, and the resume is the later open.
  *
@@ -742,9 +934,18 @@ function stepWindowInLeadMinutes(
  * lead zone (the old single-zone callers).
  *
  * Bounded check: the decision must never return a resume time that the
- * step's own window would immediately push back. When the default resume
- * (9 AM) falls outside the step window, the decision falls through to the
- * step window and resumes at its next open after 9 AM. That makes two
+ * step's own window would immediately push back, nor one that 9-8 would
+ * immediately push back. The resume hops between the two gates until it
+ * lands when both windows are open, so the next attempt sends instead of
+ * deferring again: when the default resume (9 AM) falls outside the step
+ * window, the decision falls through to the step window and resumes at
+ * its next open after 9 AM, and when that open falls outside 9-8 it
+ * hops to the next 9 AM after it. The hop is bounded (the pattern
+ * repeats weekly, so sixteen hops cover more than a full week even when
+ * each day costs two hops); when no joint instant exists within the
+ * bound the step window never meets 9-8, so it governs on its own and
+ * the decision allows (the step's own gate still enforces it, and the
+ * worker only calls here when the step is open now). That makes two
  * consecutive first-touch defers on the same run impossible by
  * construction: every resume lands when both windows are open, so the
  * next attempt sends instead of deferring again.
@@ -755,44 +956,84 @@ export function firstTouchWindowDecision(
   stepWindow?: FirstTouchStepWindow | null,
   stepWindowZone?: string | null
 ): TimeWindowDecision {
-  let stepStart: number | null = null;
-  let stepEnd: number | null = null;
   // The zone the step window is read in: the zone its own gate uses.
   const zone = stepWindowZone ?? timeZone;
+  // The effective step window set: the `windows` list when present (and
+  // with at least one valid entry), else the legacy [start, end] pair. A
+  // malformed or empty list fails open like timeWindowDecision: no step
+  // window, so only the 9-8 default governs. Each entry's bounds are
+  // converted to lead-zone wall-clock minutes for the relationship check
+  // against 9-8; an overnight entry's morning tail counts toward that
+  // relationship when it runs past 9 AM on a listed day itself (see
+  // entryOverlapsDefault), and the step's own gate still enforces the
+  // entry's days.
+  let effective: {
+    start: string;
+    end: string;
+    windows?: TimeWindowListEntry[];
+    rels: [number, number][];
+    overlapsDefault: boolean[];
+  } | null = null;
   if (stepWindow) {
-    stepStart = parseHHMM(stepWindow.start);
-    stepEnd = parseHHMM(stepWindow.end);
-    if (stepStart !== null && stepEnd !== null && stepStart !== stepEnd) {
-      // Relationship to 9-8, compared by instant: the step window's
-      // bounds as lead-zone wall-clock minutes.
-      const rel = stepWindowInLeadMinutes(nowMs, zone, timeZone, stepStart, stepEnd);
-      if (rel === null) return { allowed: true };
-      const [relStart, relEnd] = rel;
-      // A stricter window (fully inside 9-8) governs on its own; the default
-      // does not apply.
-      if (
-        relStart < relEnd &&
-        relStart >= FIRST_TOUCH_WINDOW_START_MIN &&
-        relEnd <= FIRST_TOUCH_WINDOW_END_MIN
-      ) {
-        return { allowed: true };
+    if (stepWindow.windows !== undefined) {
+      const entries = validListEntries(stepWindow.windows);
+      if (entries.length > 0) {
+        const rels: [number, number][] = [];
+        const overlapsDefault: boolean[] = [];
+        for (const entry of entries) {
+          const rel = stepWindowInLeadMinutes(nowMs, zone, timeZone, entry.start, entry.end);
+          if (rel === null) return { allowed: true };
+          rels.push(rel);
+          overlapsDefault.push(entryOverlapsDefault(rel[0], rel[1]));
+        }
+        effective = { start: stepWindow.start, end: stepWindow.end, windows: stepWindow.windows, rels, overlapsDefault };
       }
-      // A window with no overlap with 9-8 governs on its own: inside it the
-      // send proceeds, outside it the run resumes at the step window's open.
-      if (
-        !dailyWindowsOverlap(
-          relStart,
-          relEnd,
-          FIRST_TOUCH_WINDOW_START_MIN,
-          FIRST_TOUCH_WINDOW_END_MIN
-        )
-      ) {
-        return timeWindowDecision(nowMs, {
-          timezone: zone,
+    } else {
+      const stepStart = parseHHMM(stepWindow.start);
+      const stepEnd = parseHHMM(stepWindow.end);
+      if (stepStart !== null && stepEnd !== null && stepStart !== stepEnd) {
+        // Relationship to 9-8, compared by instant: the step window's
+        // bounds as lead-zone wall-clock minutes.
+        const rel = stepWindowInLeadMinutes(nowMs, zone, timeZone, stepStart, stepEnd);
+        if (rel === null) return { allowed: true };
+        effective = {
           start: stepWindow.start,
-          end: stepWindow.end
-        });
+          end: stepWindow.end,
+          rels: [rel],
+          overlapsDefault: [
+            dailyWindowsOverlap(
+              rel[0],
+              rel[1],
+              FIRST_TOUCH_WINDOW_START_MIN,
+              FIRST_TOUCH_WINDOW_END_MIN
+            )
+          ]
+        };
       }
+    }
+  }
+  if (effective) {
+    // A stricter window (fully inside 9-8) governs on its own; the default
+    // does not apply.
+    if (
+      effective.rels.every(
+        ([relStart, relEnd]) =>
+          relStart < relEnd &&
+          relStart >= FIRST_TOUCH_WINDOW_START_MIN &&
+          relEnd <= FIRST_TOUCH_WINDOW_END_MIN
+      )
+    ) {
+      return { allowed: true };
+    }
+    // A window with no overlap with 9-8 governs on its own: inside it the
+    // send proceeds, outside it the run resumes at the step window's open.
+    if (!effective.overlapsDefault.some(Boolean)) {
+      return timeWindowDecision(nowMs, {
+        timezone: zone,
+        start: effective.start,
+        end: effective.end,
+        windows: effective.windows
+      });
     }
   }
   const decision = timeWindowDecision(nowMs, {
@@ -800,23 +1041,41 @@ export function firstTouchWindowDecision(
     start: FIRST_TOUCH_WINDOW_START,
     end: FIRST_TOUCH_WINDOW_END
   });
-  // Bounded check: never return a resume the step's own window would
-  // immediately push back. When the default resume falls outside the step
-  // window, fall through to the step window and resume at its next open
-  // after the default resume. The step window is read in its own zone.
-  if (
-    !decision.allowed &&
-    stepWindow &&
-    stepStart !== null &&
-    stepEnd !== null &&
-    stepStart !== stepEnd
-  ) {
-    const stepAtResume = timeWindowDecision(decision.resumeAtMs, {
-      timezone: zone,
-      start: stepWindow.start,
-      end: stepWindow.end
-    });
-    if (!stepAtResume.allowed) return stepAtResume;
+  // Bounded check: never return a resume that either gate would
+  // immediately push back. An unresolvable 9-8 zone fails closed with
+  // the default's own one-hour deferral, not a hop.
+  if (!decision.allowed && decision.unresolvedZone) return decision;
+  if (!decision.allowed && effective) {
+    // Hop between the two gates until the resume lands when both windows
+    // are open. `atMs` is always a 9 AM instant (the default's resume),
+    // so when the step window is open there both gates are open; when it
+    // is closed the hop goes to its next open, and when that open sits
+    // outside 9-8 it hops to the next 9 AM after it. Each hop advances
+    // at least to the next 9 AM, so sixteen hops cover more than a full
+    // week. When no joint instant exists within the bound the step
+    // window never meets 9-8, so it governs on its own.
+    let atMs = decision.resumeAtMs;
+    for (let hop = 0; hop < 16; hop++) {
+      const stepAt = timeWindowDecision(atMs, {
+        timezone: zone,
+        start: effective.start,
+        end: effective.end,
+        windows: effective.windows
+      });
+      if (stepAt.allowed) return { allowed: false, resumeAtMs: atMs };
+      const defaultAtOpen = timeWindowDecision(stepAt.resumeAtMs, {
+        timezone: timeZone,
+        start: FIRST_TOUCH_WINDOW_START,
+        end: FIRST_TOUCH_WINDOW_END
+      });
+      if (defaultAtOpen.allowed) return { allowed: false, resumeAtMs: stepAt.resumeAtMs };
+      atMs = defaultAtOpen.resumeAtMs;
+    }
+    /* c8 ignore next -- unreachable: a genuine overlap (see
+       entryOverlapsDefault) recurs weekly, and each hop advances at
+       least to the next 9 AM, so sixteen hops cover more than a full
+       week; reaching here means the step window never meets 9-8. */
+    return { allowed: true };
   }
   return decision;
 }
