@@ -457,6 +457,13 @@ describe("runWebchatGeminiTurn", () => {
     expect(res.reply).toContain("$99");
     const step = vi.mocked(deps.chatStep).mock.calls[0][0];
     expect(step.systemInstruction).not.toContain("UNCONFIRMED FACTS");
+
+    // Non-Error rejection shapes (libraries throwing strings) log safely too.
+    const stringy = makeDeps({ fetchConflicts: vi.fn(async () => Promise.reject("plain refusal")) });
+    const res2 = await runWebchatGeminiTurn(ARGS, stringy);
+    expect(res2.reply).toContain("$99");
+    const step2 = vi.mocked(stringy.chatStep).mock.calls[0][0];
+    expect(step2.systemInstruction).not.toContain("UNCONFIRMED FACTS");
   });
 
   it("runs a tool round: executes the call, feeds the result back, aggregates usage", async () => {
