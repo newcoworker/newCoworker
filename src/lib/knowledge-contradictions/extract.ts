@@ -41,9 +41,21 @@ export type FactKind = "price" | "hours" | "phone" | "address" | "policy";
  * the normal save paths, instead of re-searching for the value later.
  */
 export type ConflictLocationRef =
-  | { kind: "identity" }
-  | { kind: "soul" }
-  | { kind: "memory" }
+  | {
+      kind: "identity";
+      /**
+       * Section the rewrite touched, recorded at rewrite time (round 32).
+       * The undo writes the before text back to this section instead of
+       * searching by body: two sections can end up with the same body,
+       * and a body search writes each edit's before into the first
+       * match, swapping distinct prior text. Records written before
+       * round 32 carry no index and the undo falls back to a body
+       * search that only trusts a single match.
+       */
+      sectionIndex?: number;
+    }
+  | { kind: "soul"; sectionIndex?: number }
+  | { kind: "memory"; sectionIndex?: number }
   | {
       kind: "memory_fact";
       factId: string;

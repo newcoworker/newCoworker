@@ -906,7 +906,10 @@ async function rewriteIdentityLocation(
       before: plan.before,
       after: plan.after,
       status: "rewritten",
-      ref: location.ref
+      // Round 32 (Bugbot c7A7KuA): record which section this edit
+      // touched, so the undo writes the before text back to the same
+      // section instead of the first section whose body matches.
+      ref: withSectionIndex(location.ref, plan.index)
     });
   }
   return records;
@@ -968,7 +971,7 @@ async function rewriteDocLocation(
   // section is spliced in memory first, so a stale copy that survives
   // the rewrite fails the location before anything is written.
   let next = doc;
-  const planned: Array<{ before: string; after: string }> = [];
+  const planned: Array<{ index: number; before: string; after: string }> = [];
   for (const target of targets) {
     const before = sectionBody(target);
     const offset = bodyOffsets[target.index];
@@ -997,16 +1000,19 @@ async function rewriteDocLocation(
       return [failedEdit(location, `The document save refused the edit: ${spliced.message}`)];
     }
     next = spliced.next;
-    planned.push({ before, after });
+    planned.push({ index: target.index, before, after });
   }
   await deps.patchConfig(businessId, { [field]: next });
-  return planned.map(({ before, after }) => ({
+  return planned.map(({ index, before, after }) => ({
     location: location.location,
     source: location.source,
     before,
     after,
     status: "rewritten",
-    ref: location.ref
+    // Round 32 (Bugbot c7A7KuA): record which section this edit
+    // touched, so the undo writes the before text back to the same
+    // section instead of the first section whose body matches.
+    ref: withSectionIndex(location.ref, index)
   }));
 }
 
@@ -1997,6 +2003,59 @@ export type RevertConflictResult = {
   message: string;
 };
 
+/**
+ * Stamp the section a rewrite touched onto the edit's ref, so the undo
+ * writes the before text back to the same section (round 32, Bugbot
+ * c7A7KuA). Only identity, soul, and memory refs carry a section
+ * index; every other kind passes through unchanged.
+ */
+function withSectionIndex(ref: ConflictLocationRef, sectionIndex: number): ConflictLocationRef {
+  if (ref.kind === "identity" || ref.kind === "soul" || ref.kind === "memory") {
+    return { ...ref, sectionIndex };
+  }
+  return ref;
+}
+
+type UndoSectionOutcome<T> =
+  | { kind: "section"; section: T }
+  | { kind: "already" }
+  | { kind: "ambiguous" }
+  | { kind: "missing" };
+
+/**
+ * Find the section an undo should write back into (round 32, Bugbot
+ * c7A7KuA). The rewrite records the section index in the edit ref, and
+ * that index wins when its body still says edit.after: two sections can
+ * end up with the same body, and a body search writes each edit's
+ * before into the first match, swapping distinct prior text. When the
+ * recorded section already says edit.before, the spot is already put
+ * back. Without a recorded index (records written before round 32) or
+ * when the recorded section moved, a body match is only trusted when
+ * exactly one section matches; several matches mean the undo refuses
+ * to guess which one to restore.
+ */
+function findUndoSection<T>(
+  sections: Array<T>,
+  body: (section: T) => string,
+  edit: ConflictEditRecord,
+  recordedIndex?: number
+): UndoSectionOutcome<T> {
+  if (recordedIndex !== undefined) {
+    const atRecorded = sections[recordedIndex];
+    if (atRecorded !== undefined && body(atRecorded) === edit.after) {
+      return { kind: "section", section: atRecorded };
+    }
+    if (atRecorded !== undefined && body(atRecorded) === edit.before) {
+      return { kind: "already" };
+    }
+    return { kind: "missing" };
+  }
+  const matches = sections.filter((section) => body(section) === edit.after);
+  if (matches.length === 1) return { kind: "section", section: matches[0] as T };
+  if (matches.length > 1) return { kind: "ambiguous" };
+  return { kind: "missing" };
+}
+
 async function revertEdit(
   businessId: string,
   edit: ConflictEditRecord,
@@ -2007,8 +2066,30 @@ async function revertEdit(
   switch (ref.kind) {
     case "identity": {
       const read = await deps.readKnowledge(businessId);
-      const target = read.sections.find((section) => section.content === edit.after);
-      if (!target) {
+      const found = findUndoSection(
+        read.sections,
+        (section) => section.content,
+        edit,
+        ref.sectionIndex
+      );
+      if (found.kind === "already") {
+        return {
+          ...edit,
+          status: "rewritten",
+          before: edit.after,
+          after: edit.before,
+          reason: "This location was already put back, so there was nothing left to undo."
+        };
+      }
+      if (found.kind === "ambiguous") {
+        return {
+          ...edit,
+          status: "failed",
+          reason:
+            "More than one section still holds the rewritten text, so the undo refused to guess which one to restore."
+        };
+      }
+      if (found.kind === "missing") {
         // Round 31 (lupe 4738218440): an earlier undo attempt may
         // already have put this spot back. Treat the already-reverted
         // state as a success so a retry can finish instead of failing
@@ -2025,6 +2106,7 @@ async function revertEdit(
         }
         return { ...edit, status: "failed", reason: "The section changed since the resolution, so the undo refused to touch it." };
       }
+      const target = found.section;
       const result = await deps.updateKnowledge(businessId, {
         mode: "replace",
         sectionIndex: target.index,
@@ -2042,8 +2124,30 @@ async function revertEdit(
       const config = await deps.readConfig(businessId);
       const doc = config?.[field] ?? "";
       const sections = splitIdentitySections(doc);
-      const target = sections.find((section) => sectionBody(section) === edit.after);
-      if (!target) {
+      const found = findUndoSection(
+        sections,
+        (section) => sectionBody(section),
+        edit,
+        ref.sectionIndex
+      );
+      if (found.kind === "already") {
+        return {
+          ...edit,
+          status: "rewritten",
+          before: edit.after,
+          after: edit.before,
+          reason: "This location was already put back, so there was nothing left to undo."
+        };
+      }
+      if (found.kind === "ambiguous") {
+        return {
+          ...edit,
+          status: "failed",
+          reason:
+            "More than one section still holds the rewritten text, so the undo refused to guess which one to restore."
+        };
+      }
+      if (found.kind === "missing") {
         // Round 31 (lupe 4738218440): already put back by an earlier
         // undo attempt; a retry must finish, not fail on the spot.
         const already = sections.find((section) => sectionBody(section) === edit.before);
@@ -2058,6 +2162,7 @@ async function revertEdit(
         }
         return { ...edit, status: "failed", reason: "The section changed since the resolution, so the undo refused to touch it." };
       }
+      const target = found.section;
       const spliced = replaceIdentitySection(doc, { index: target.index }, edit.before);
       if (!spliced.ok) {
         return { ...edit, status: "failed", reason: `The document save refused the undo: ${spliced.message}` };

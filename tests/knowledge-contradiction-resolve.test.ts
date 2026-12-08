@@ -5198,6 +5198,169 @@ describe("knowledge-contradiction resolve", () => {
     expect(deps.reopen).toHaveBeenCalledWith("conflict-1");
   });
 
+  it("undoes two sections that rewrote to the same body into their own section, not the first match", async () => {
+    // Bugbot (round 32, c7A7KuA): identity undos picked a section by
+    // comparing its body to edit.after, not by section index. When
+    // two sections end up with the same body, reverse-order undo
+    // writes each edit's before into the first match, swapping
+    // distinct prior text. The rewrite records the section index in
+    // the edit ref, so the undo writes each before back to its own
+    // section. On the parent head the two spellings come back
+    // swapped: Pricing ends up with the spaced spelling and Details
+    // with the plain one.
+    const doc = "## Pricing\nRate $100/week.\n## Details\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "identity", location: "identity.md", text: doc, ref: { kind: "identity" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.identityDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    expect(state.identityDoc).toBe("## Pricing\nRate $200/week.\n## Details\nRate $200/week.");
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const identityEdits = resolution.edits.filter(
+      (e) => e.ref.kind === "identity" && e.status === "rewritten"
+    );
+    expect(identityEdits).toHaveLength(2);
+    expect(identityEdits.map((e) => (e.ref as { sectionIndex?: number }).sectionIndex)).toEqual([
+      0, 1
+    ]);
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(true);
+    expect(state.identityDoc).toBe(doc);
+    expect(deps.reopen).toHaveBeenCalledWith("conflict-1");
+  });
+
+  it("undoes two memory sections that rewrote to the same body into their own section", async () => {
+    // Bugbot (round 32, c7A7KuA): the soul/memory undo has the same
+    // body-match defect as the identity undo: the section is picked
+    // by body, so twin sections swap their prior text on a
+    // reverse-order undo. The doc rewrite records the section index
+    // too.
+    const doc = "## Notes\nRate $100/week.\n## More\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "memory", location: "memory.md", text: doc, ref: { kind: "memory" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.memoryDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    expect(state.memoryDoc).toBe("## Notes\nRate $200/week.\n## More\nRate $200/week.");
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const memoryEdits = resolution.edits.filter(
+      (e) => e.ref.kind === "memory" && e.status === "rewritten"
+    );
+    expect(memoryEdits).toHaveLength(2);
+    expect(memoryEdits.map((e) => (e.ref as { sectionIndex?: number }).sectionIndex)).toEqual([
+      0, 1
+    ]);
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(true);
+    expect(state.memoryDoc).toBe(doc);
+    expect(deps.reopen).toHaveBeenCalledWith("conflict-1");
+  });
+
+  it("refuses an undo when two sections share a body and the record carries no section index", async () => {
+    // Bugbot (round 32, c7A7KuA): records written before the section
+    // index was recorded have no index to trust, so a body search
+    // that matches more than one section must refuse to guess which
+    // one to restore, instead of writing the before text into the
+    // first match. The doc is left untouched and the resolution stays
+    // in place.
+    const doc = "## Pricing\nRate $100/week.\n## Details\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "identity", location: "identity.md", text: doc, ref: { kind: "identity" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.identityDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    // Strip the recorded index, as a record written before round 32.
+    const oldResolution: ConflictResolution = {
+      ...resolution,
+      edits: resolution.edits.map((edit) =>
+        edit.ref.kind === "identity"
+          ? { ...edit, ref: { kind: "identity" as const } }
+          : edit
+      )
+    };
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution: oldResolution
+    };
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(false);
+    expect(undone.message).toContain("stays in place");
+    expect(state.identityDoc).toBe("## Pricing\nRate $200/week.\n## Details\nRate $200/week.");
+    expect(deps.reopen).not.toHaveBeenCalled();
+  });
+
   it("leaves a spot that already says the confirmed value alone on retry", async () => {
     const { state, deps } = makeHarness();
     // A previous attempt already rewrote identity; memory and the flow
