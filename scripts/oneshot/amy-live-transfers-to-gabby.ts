@@ -212,6 +212,13 @@ export function patchDefinition(
     if (tr && isRefTo(tr.toRef, people.from)) {
       problems.push(`${String(step.id)} still transfers to ${people.from.label}`);
     }
+    if (isRefTo(step.toRef, people.from)) {
+      problems.push(`${String(step.id)} still rings or transfers to ${people.from.label}`);
+    }
+    const targets = Array.isArray(step.targets) ? (step.targets as Array<{ toRef?: unknown }>) : [];
+    if (targets.some((t) => isRefTo(t?.toRef, people.from))) {
+      problems.push(`${String(step.id)} still has ${people.from.label} as a target`);
+    }
   }
   return { changed, problems };
 }
@@ -338,11 +345,17 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     }
     console.log(formatAiFlowDefinitionDiff(diffAiFlowDefinitions(flow.definition, validated)));
     console.log(`  after: ${summarizeDefinition(validated)}`);
-    const { data: live } = await db
+    const { data: live, error: liveErr } = await db
       .from("ai_flow_runs")
       .select("id,status")
       .eq("flow_id", flow.id)
       .not("status", "in", '("done","failed","canceled")');
+    if (liveErr) {
+      // Fail closed: an unknown in-flight count must not skip the guard.
+      console.error(`  in-flight run check failed: ${liveErr.message}`);
+      failed = true;
+      continue;
+    }
     if ((live ?? []).length > 0) {
       console.log(`  ${(live ?? []).length} run(s) in flight`);
       if (!FORCE) {

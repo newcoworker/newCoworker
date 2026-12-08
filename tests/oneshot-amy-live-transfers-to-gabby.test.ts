@@ -165,6 +165,20 @@ describe("patchDefinition", () => {
       "still dials Dave Example"
     );
   });
+
+  it("refuses a leftover ring or target that points at the removed teammate by ref", () => {
+    const def: Record<string, unknown> = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      steps: [
+        { id: "ring", type: "ring_handoff", toRef: ref(people.from), ringSeconds: 20 },
+        { id: "multi", type: "ring_handoff", targets: [{ toRef: ref(people.from) }] }
+      ]
+    };
+    const problems = patchDefinition(def, people, { persona }).problems.join("\n");
+    expect(problems).toContain("ring still rings or transfers to Dave Example");
+    expect(problems).toContain("multi still has Dave Example as a target");
+  });
 });
 
 describe("keysDroppedByValidation", () => {
