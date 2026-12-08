@@ -218,7 +218,12 @@ export const ENGINE_PROVIDED_VARS = [
    * yields Jane), falling back to the guest's display name. "" when neither
    * names a person, so a greeting collapses cleanly.
    */
-  "client_first_name"
+  "client_first_name",
+  // HomeLight Referral (Amy, 2026-12-08): the worker seeds the lead's whole
+  // name (from the contact email subject, else the portal's "First L." label)
+  // so the still-unclaimed owner notice can print first and last name. Set by
+  // the engine, not by any step, so a template may reference it.
+  "lead_full_name"
 ] as const;
 
 /** The UI action kinds a browse_action step may perform. */
@@ -358,12 +363,7 @@ export const TRIGGER_SCOPE_KEYS = [
   "tag",
   "change",
   "owner_name",
-  "note",
-  // HomeLight Referral (Amy, 2026-12-08): the worker seeds the lead's whole
-  // name (from the contact email subject, else the portal's "First L." label)
-  // so the still-unclaimed owner notice can print first and last name. Set by
-  // the engine, not by any step, so a template may reference it.
-  "lead_full_name"
+  "note"
 ] as const;
 
 /**
