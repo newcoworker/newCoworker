@@ -1036,6 +1036,12 @@ const nonBranchStepMembers = [
         .min(1)
         .max(4)
         .optional(),
+      // Blank-parse guard: when EVERY named field is blank (or "none") after the
+      // extraction is merged into the run vars, the step fails and the owner and
+      // team are paged with the lead link, instead of the flow working a lead
+      // with no name, phone, email or address. Each name must be one of this
+      // step's `fields` (validateDefinitionSemantics).
+      failWhenBlank: z.array(varName).min(1).max(10).optional(),
       when: whenSchema.optional()
     })
     .refine((s) => (s.fields?.length ?? 0) > 0 || (s.extractLinks?.length ?? 0) > 0, {
@@ -2140,6 +2146,12 @@ const nonBranchStepMembers = [
     // with forEachLink (no single after-page in a loop; enforced in
     // validateDefinitionSemantics).
     expectText: z.string().min(1).max(200).optional(),
+    // Blank-parse guard: when EVERY named field is blank (or "none") after the
+    // extraction is merged into the run vars, the step fails and the owner and
+    // team are paged with the lead link, instead of the flow working a lead
+    // with no name, phone, email or address. Each name must be one of this
+    // step's `fields` (validateDefinitionSemantics).
+    failWhenBlank: z.array(varName).min(1).max(10).optional(),
     when: whenSchema.optional()
   }),
   // Recall a URL a PRIOR run persisted (browse_action.rememberUrlKeyedByVar) for
@@ -3365,6 +3377,21 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
         issues.push(
           `Step "${step.id}" can't combine forEachLink with continueWhenMissingControl; a loop has no single failure page to classify.`
         );
+      }
+    }
+
+    if (
+      (step.type === "browse_extract" || step.type === "browse_action") &&
+      step.failWhenBlank &&
+      step.failWhenBlank.length > 0
+    ) {
+      const fieldNames = new Set((step.fields ?? []).map((f) => f.name));
+      for (const name of step.failWhenBlank) {
+        if (!fieldNames.has(name)) {
+          issues.push(
+            `Step "${step.id}" sets failWhenBlank on "${name}", which is not one of its fields.`
+          );
+        }
       }
     }
 

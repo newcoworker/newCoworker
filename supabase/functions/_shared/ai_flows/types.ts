@@ -622,6 +622,19 @@ export type FlowStep =
        * match, `set` is written even when the model said something else.
        */
       forceWhenText?: Array<{ contains: string; set: Record<string, string> }>;
+      /**
+       * Blank-parse guard. Names fields of this step; when EVERY one of them
+       * is blank (or "none") once the extraction has been merged into the run
+       * vars, the step fails instead of letting the rest of the flow work a
+       * lead with no name, phone, email or address. The owner and team are
+       * paged with the lead link (alertClaimFailure) so a person works it by
+       * hand. Exists because a portal redesign (Clever, Dec 2026) left the
+       * page without the contact card and the flow went on to text "NOBODY
+       * claimed the unreachable Clever lead" with every field empty, an alert
+       * that looked like a real lead. Each name must be one of this step's
+       * `fields` (enforced in validateDefinitionSemantics).
+       */
+      failWhenBlank?: string[];
       when?: StepCondition;
     }
   | {
@@ -1336,6 +1349,19 @@ export type FlowStep =
        * 2026-08-16). Incompatible with forEachLink.
        */
       expectText?: string;
+      /**
+       * Blank-parse guard. Names fields of this step; when EVERY one of them
+       * is blank (or "none") once the extraction has been merged into the run
+       * vars, the step fails instead of letting the rest of the flow work a
+       * lead with no name, phone, email or address. The owner and team are
+       * paged with the lead link (alertClaimFailure) so a person works it by
+       * hand. Exists because a portal redesign (Clever, Dec 2026) left the
+       * page without the contact card and the flow went on to text "NOBODY
+       * claimed the unreachable Clever lead" with every field empty, an alert
+       * that looked like a real lead. Each name must be one of this step's
+       * `fields` (enforced in validateDefinitionSemantics).
+       */
+      failWhenBlank?: string[];
       when?: StepCondition;
     }
   | {
