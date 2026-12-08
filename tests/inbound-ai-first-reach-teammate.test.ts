@@ -262,3 +262,60 @@ describe("parseAiFlowDefinition round trip", () => {
     expect(step).not.toHaveProperty("reachResolved");
   });
 });
+
+describe("reachTeammate edge cases (coverage)", () => {
+  it("skips a malformed ref in the ladder", async () => {
+    const db = stubDb({ [EMP_A]: { name: "Gabrielle Mota", phone_e164: TEAM_A } });
+    const out = await resolveVoiceContactRefs(
+      db,
+      "biz",
+      def([
+        { id: "r", type: "ring_handoff", toE164: TEAM_A },
+        { ...intakeStep, reachTeammate: { refs: [{ nope: true }, refA] } }
+      ])
+    );
+    expect((out.steps[1] as { reachResolved?: unknown }).reachResolved).toEqual([
+      { name: "Gabrielle Mota", e164: TEAM_A }
+    ]);
+  });
+
+  it("drops blank or non-string numbers, blanks a non-string name, and omits ring_seconds when unset", () => {
+    const plan = compileVoiceFlow(
+      def([
+        { id: "r", type: "ring_handoff", toE164: TEAM_A },
+        {
+          ...intakeStep,
+          reachTeammate: { refs: [refA] },
+          reachResolved: [
+            { name: 5, e164: ` ${TEAM_A} ` },
+            { name: "Blank", e164: "  " },
+            { name: "NoNumber", e164: 7 },
+            null
+          ]
+        }
+      ]),
+      TO
+    );
+    if (plan?.kind !== "handoff") throw new Error("expected handoff");
+    expect(plan.context.reach_targets).toEqual({ targets: [{ name: "", e164: TEAM_A }] });
+  });
+
+  it("leaves reach_targets off when nothing was resolved at all", () => {
+    const plan = compileVoiceFlow(
+      def([{ id: "r", type: "ring_handoff", toE164: TEAM_A }, intakeStep]),
+      TO
+    );
+    if (plan?.kind !== "handoff") throw new Error("expected handoff");
+    expect(plan.context).not.toHaveProperty("reach_targets");
+  });
+
+  it("describes the warm forward in the draft summary", async () => {
+    const { describeAiFlowDraft } = await import("@/lib/dashboard-chat/draft-summary");
+    const text = describeAiFlowDraft(
+      def([{ id: "r", type: "ring_handoff", toE164: TEAM_A }, intakeStep])
+    );
+    expect(text).toContain("warm-forwards the caller to");
+    expect(text).toContain("Gabrielle");
+    expect(text).toContain("then");
+  });
+});
