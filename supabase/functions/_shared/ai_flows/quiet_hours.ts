@@ -570,27 +570,59 @@ function validListEntries(windows: unknown): {
 
 /**
  * Next instant a single window entry opens at or after nowMs: the next
- * occurrence of the entry's `start`, then 24h hops until an allowed
- * weekday (max 7). nextTimeOfDayMs never fails here, zonedClock already
- * succeeded for this zone.
+ * occurrence of the entry's `start` on an allowed weekday, or, for an
+ * overnight entry, midnight on an allowed weekday whose previous day is
+ * not allowed (the morning tail opens there: the entry is closed just
+ * before that midnight, because the previous day's evening piece does
+ * not run into it). The earlier of the two, scanning up to 8 days.
+ * nextTimeOfDayMs never fails here, zonedClock already succeeded for
+ * this zone.
  */
 function nextOpenForEntry(
   nowMs: number,
   timezone: string,
-  entry: { start: number; days: Set<number> | null }
+  entry: { start: number; end: number; days: Set<number> | null }
 ): number | null {
-  let resume = nextTimeOfDayMs(nowMs, timezone, entry.start);
+  let resume: number | null = null;
+  let start = nextTimeOfDayMs(nowMs, timezone, entry.start);
   /* c8 ignore next -- zonedClock succeeded before this is called, so the same zone can't fail here */
-  if (resume === null) return null;
+  if (start === null) return null;
   for (let i = 0; i < 8; i++) {
-    const d = zonedWeekday(resume, timezone);
+    const d = zonedWeekday(start, timezone);
     /* c8 ignore next -- the zone was valid above; a weekday always resolves */
     if (d === null) return null;
-    if (entry.days === null || entry.days.has(d)) return resume;
-    resume += 24 * 60 * 60_000;
+    if (entry.days === null || entry.days.has(d)) {
+      resume = start;
+      break;
+    }
+    start += 24 * 60 * 60_000;
   }
   /* c8 ignore next -- unreachable: 8 daily hops always hit one of <=7 allowed weekdays */
-  return null;
+  if (resume === null) return null;
+  // An overnight entry also opens at midnight on an allowed weekday
+  // (its morning tail), when the previous weekday is not allowed; that
+  // opening can precede the next start, and the resume must be the
+  // earliest opening, not just the next start. Without it the resume
+  // skips the tail's intersection with 9-8 (see
+  // firstTouchWindowDecision). No tail opening exists when every day is
+  // allowed (the previous evening runs straight into midnight) or the
+  // tail is empty.
+  if (entry.end < entry.start && entry.end > 0 && entry.days !== null) {
+    let midnight = nextTimeOfDayMs(nowMs, timezone, 0);
+    /* c8 ignore next -- zonedClock succeeded before this is called, so the same zone can't fail here */
+    if (midnight === null) return resume;
+    for (let i = 0; i < 8; i++) {
+      const d = zonedWeekday(midnight, timezone);
+      /* c8 ignore next -- the zone was valid above; a weekday always resolves */
+      if (d === null) return resume;
+      if (entry.days.has(d) && !entry.days.has((d + 6) % 7)) {
+        if (midnight < resume) resume = midnight;
+        break;
+      }
+      midnight += 24 * 60 * 60_000;
+    }
+  }
+  return resume;
 }
 
 /**
@@ -838,18 +870,15 @@ function stepWindowInLeadMinutes(
  * Does one list entry's span meet the 9-8 default on a day the entry
  * covers? A non-overnight entry meets it exactly when its clock range
  * overlaps 9-8 (9-8 applies every day). An overnight entry's evening
- * piece sits on a listed day, but its morning tail lands on the NEXT
- * day, so the tail only counts when the day after a listed day is
- * listed too: an entry listed for Monday only whose tail runs 9-10 AM
- * Tuesday never meets 9-8, even though its clock range overlaps it.
+ * piece sits on a listed day, and its morning tail sits on a listed day
+ * too: timeWindowDecision opens the tail on the listed day itself (an
+ * overnight range matches both the evening and the early morning on a
+ * listed day), so a tail that runs past 9 AM meets 9-8 on that day.
  * `relStart`/`relEnd` are the entry's bounds as lead-zone wall-clock
- * minutes; `days` is the entry's own day list (null = every day).
+ * minutes. The day list does not gate the tail: the tail is open on
+ * every listed day, and the entry always lists at least one.
  */
-function entryOverlapsDefault(
-  relStart: number,
-  relEnd: number,
-  days: Set<number> | null
-): boolean {
+function entryOverlapsDefault(relStart: number, relEnd: number): boolean {
   if (relStart < relEnd) {
     return dailyWindowsOverlap(
       relStart,
@@ -860,14 +889,12 @@ function entryOverlapsDefault(
   }
   // Overnight: the evening piece [relStart, 24:00) meets 9-8 when it
   // starts before 8 PM; the morning tail [00:00, relEnd) meets 9-8 when
-  // it runs past 9 AM, but only on a day after a listed day.
+  // it runs past 9 AM, on a listed day itself. The day list does not
+  // gate the tail: the tail is open on every listed day, and the entry
+  // always lists at least one (null = every day).
   if (relStart < FIRST_TOUCH_WINDOW_END_MIN) return true;
   if (relEnd <= FIRST_TOUCH_WINDOW_START_MIN) return false;
-  if (days === null) return true;
-  for (const day of days) {
-    if (days.has((day + 1) % 7)) return true;
-  }
-  return false;
+  return true;
 }
 
 /**
@@ -889,8 +916,8 @@ function entryOverlapsDefault(
  *   default parks to 9 AM, at 9 AM the step parks to its own open, and at
  *   that open the default parks to 9 AM again. With a list, no entry may
  *   overlap 9-8. An overnight entry's morning tail counts toward the
- *   overlap only when the following day is listed too: a tail that lands
- *   on a day the entry does not cover never meets 9-8.
+ *   overlap when it runs past 9 AM: the tail sits on a listed day itself,
+ *   the same weekday rule timeWindowDecision uses.
  * - A step window that overlaps 9-8 is narrowed to the intersection: the
  *   default decides, and the resume is the later open.
  *
@@ -937,7 +964,7 @@ export function firstTouchWindowDecision(
   // window, so only the 9-8 default governs. Each entry's bounds are
   // converted to lead-zone wall-clock minutes for the relationship check
   // against 9-8; an overnight entry's morning tail counts toward that
-  // relationship only when the following day is listed too (see
+  // relationship when it runs past 9 AM on a listed day itself (see
   // entryOverlapsDefault), and the step's own gate still enforces the
   // entry's days.
   let effective: {
@@ -957,7 +984,7 @@ export function firstTouchWindowDecision(
           const rel = stepWindowInLeadMinutes(nowMs, zone, timeZone, entry.start, entry.end);
           if (rel === null) return { allowed: true };
           rels.push(rel);
-          overlapsDefault.push(entryOverlapsDefault(rel[0], rel[1], entry.days));
+          overlapsDefault.push(entryOverlapsDefault(rel[0], rel[1]));
         }
         effective = { start: stepWindow.start, end: stepWindow.end, windows: stepWindow.windows, rels, overlapsDefault };
       }

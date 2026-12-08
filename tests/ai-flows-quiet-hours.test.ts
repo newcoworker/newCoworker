@@ -1446,20 +1446,28 @@ describe("firstTouchWindowDecision", () => {
     expect(firstTouchWindowDecision(torNov28(19, 0), TOR, canonical)).toEqual({ allowed: true });
   });
 
-  it("an overnight entry whose only 9-8 overlap falls on a day it does not cover governs on its own", () => {
-    // Single entry Monday 11 PM-10 AM. Its clock range overlaps 9-8
-    // only in the 9-10 AM tail, which lands on Tuesday, a day the entry
-    // does not cover, so the entry never meets 9-8: it governs on its
-    // own and Monday 11:30 PM sends. Classifying it as overlapping from
-    // the clock range alone resumes at the entry's next open (Monday
-    // 11 PM, outside 9-8), so the two gates defer past each other
-    // forever.
+  it("a single listed day overnight window past 9 AM meets 9-8 in its morning tail", () => {
+    // Single entry Monday 11 PM-10 AM. The morning tail sits on Monday
+    // itself (timeWindowDecision opens 00:00-10:00 on the listed day),
+    // so the 9-10 AM tail meets 9-8: Monday 8 AM is inside the step
+    // window but outside 9-8, so the first touch defers to 9 AM, when
+    // both are open; Monday 9:30 AM is inside both, so it sends; and
+    // Monday 11:30 PM defers to next Monday 9 AM, the next instant
+    // inside both gates.
     const overnight = {
       start: "23:00",
       end: "10:00",
       windows: [{ start: "23:00", end: "10:00", daysOfWeek: [1] }]
     };
-    expect(firstTouchWindowDecision(torNov23(23, 30), TOR, overnight)).toEqual({ allowed: true });
+    expect(firstTouchWindowDecision(torNov23(8, 0), TOR, overnight)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 23, 14, 0)
+    });
+    expect(firstTouchWindowDecision(torNov23(9, 30), TOR, overnight)).toEqual({ allowed: true });
+    expect(firstTouchWindowDecision(torNov23(23, 30), TOR, overnight)).toEqual({
+      allowed: false,
+      resumeAtMs: Date.UTC(2026, 10, 30, 14, 0)
+    });
   });
 
   it("a mixed list whose next open after 9 AM sits outside 9-8 resumes inside both gates", () => {
@@ -1716,20 +1724,18 @@ describe("disjoint step window: the two-hop sequence terminates in a send", () =
     expect(sentAtMs).toBe(Date.UTC(2026, 10, 25, 22, 30));
   });
 
-  it("overnight entry with no covered 9-8 overlap: Monday 11:30 PM sends instead of deferring forever", () => {
-    // Single entry Monday 11 PM-10 AM. Its only clock-range overlap
-    // with 9-8 is the 9-10 AM tail on Tuesday, a day the entry does not
-    // cover, so the entry never meets 9-8 and governs on its own: the
-    // call goes out at 11:30 PM Monday with no hop at all. Before the
-    // fix the two gates deferred past each other forever (the simulation
-    // exhausts its hops without sending).
+  it("overnight entry with a covered 9-8 overlap in its tail: Monday 11:30 PM defers to Monday 9 AM", () => {
+    // Single entry Monday 11 PM-10 AM. The morning tail sits on Monday
+    // itself, so the 9-10 AM tail meets 9-8: the call does not go out
+    // at 11:30 PM Monday. It defers once, to next Monday 9 AM, when
+    // both the step and 9-8 are open, and sends there.
     const { hops, sentAtMs } = simulateCallFirstTouch(torNov23(23, 30), {
       start: "23:00",
       end: "10:00",
       windows: [{ start: "23:00", end: "10:00", daysOfWeek: [1] }]
     });
-    expect(hops).toEqual([]);
-    expect(sentAtMs).toBe(Date.UTC(2026, 10, 24, 4, 30));
+    expect(hops).toEqual([{ gate: "first-touch", resumeAtMs: Date.UTC(2026, 10, 30, 14, 0) }]);
+    expect(sentAtMs).toBe(Date.UTC(2026, 10, 30, 14, 0));
   });
 
   it("mixed list with 8 PM opens: one first-touch hop to Monday 5 PM, then sends", () => {
