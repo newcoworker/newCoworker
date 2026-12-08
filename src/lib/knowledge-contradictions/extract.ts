@@ -53,9 +53,37 @@ export type ConflictLocationRef =
        * search that only trusts a single match.
        */
       sectionIndex?: number;
+      /**
+       * Heading of the touched section, recorded at rewrite time
+       * (round 33, Bugbot c7A-feV). The index alone is a position in
+       * document order, so inserting or deleting a section before it
+       * shifts every later position and the undo can write into the
+       * wrong section. The heading survives an insert or delete, so
+       * the undo finds the section by heading identity instead. Null
+       * for a pre-heading intro section. Records written before round
+       * 33 carry no heading and keep the round-32 behavior.
+       */
+      sectionHeading?: string | null;
+      /**
+       * Which occurrence of that heading the touched section was,
+       * 0-based in document order (round 33). Headings repeat, so the
+       * heading alone can match more than one section; the occurrence
+       * picks which one. Records written before round 33 carry none.
+       */
+      sectionHeadingOccurrence?: number;
     }
-  | { kind: "soul"; sectionIndex?: number }
-  | { kind: "memory"; sectionIndex?: number }
+  | {
+      kind: "soul";
+      sectionIndex?: number;
+      sectionHeading?: string | null;
+      sectionHeadingOccurrence?: number;
+    }
+  | {
+      kind: "memory";
+      sectionIndex?: number;
+      sectionHeading?: string | null;
+      sectionHeadingOccurrence?: number;
+    }
   | {
       kind: "memory_fact";
       factId: string;

@@ -849,7 +849,13 @@ async function rewriteIdentityLocation(
   // (a spelling the finder cannot match) fails the whole location
   // before anything is written, so the conflict is never marked
   // resolved while a stale copy remains.
-  const planned: Array<{ index: number; before: string; after: string }> = [];
+  const planned: Array<{
+    index: number;
+    heading: string | null;
+    occurrence: number;
+    before: string;
+    after: string;
+  }> = [];
   for (const target of targets) {
     const before = target.content;
     const offset = bodyOffsets[target.index];
@@ -873,7 +879,13 @@ async function rewriteIdentityLocation(
         )
       ];
     }
-    planned.push({ index: target.index, before, after });
+    planned.push({
+      index: target.index,
+      heading: target.heading,
+      occurrence: headingOccurrence(sections, target.index, target.heading),
+      before,
+      after
+    });
   }
   const records: ConflictEditRecord[] = [];
   for (const plan of planned) {
@@ -906,10 +918,12 @@ async function rewriteIdentityLocation(
       before: plan.before,
       after: plan.after,
       status: "rewritten",
-      // Round 32 (Bugbot c7A7KuA): record which section this edit
-      // touched, so the undo writes the before text back to the same
-      // section instead of the first section whose body matches.
-      ref: withSectionIndex(location.ref, plan.index)
+      // Round 33 (Bugbot c7A-feV): record the section's heading plus
+      // which occurrence of that heading it was, so the undo finds the
+      // same section even when an insert or delete before it shifts
+      // every position. The index alone is a position in document
+      // order and does not survive a shift.
+      ref: withSectionIdentity(location.ref, plan.index, plan.heading, plan.occurrence)
     });
   }
   return records;
@@ -971,7 +985,13 @@ async function rewriteDocLocation(
   // section is spliced in memory first, so a stale copy that survives
   // the rewrite fails the location before anything is written.
   let next = doc;
-  const planned: Array<{ index: number; before: string; after: string }> = [];
+  const planned: Array<{
+    index: number;
+    heading: string | null;
+    occurrence: number;
+    before: string;
+    after: string;
+  }> = [];
   for (const target of targets) {
     const before = sectionBody(target);
     const offset = bodyOffsets[target.index];
@@ -1000,19 +1020,27 @@ async function rewriteDocLocation(
       return [failedEdit(location, `The document save refused the edit: ${spliced.message}`)];
     }
     next = spliced.next;
-    planned.push({ index: target.index, before, after });
+    planned.push({
+      index: target.index,
+      heading: target.heading,
+      occurrence: headingOccurrence(sections, target.index, target.heading),
+      before,
+      after
+    });
   }
   await deps.patchConfig(businessId, { [field]: next });
-  return planned.map(({ index, before, after }) => ({
+  return planned.map(({ index, heading, occurrence, before, after }) => ({
     location: location.location,
     source: location.source,
     before,
     after,
     status: "rewritten",
-    // Round 32 (Bugbot c7A7KuA): record which section this edit
-    // touched, so the undo writes the before text back to the same
-    // section instead of the first section whose body matches.
-    ref: withSectionIndex(location.ref, index)
+    // Round 33 (Bugbot c7A-feV): record the section's heading plus
+    // which occurrence of that heading it was, so the undo finds the
+    // same section even when an insert or delete before it shifts
+    // every position. The index alone is a position in document
+    // order and does not survive a shift.
+    ref: withSectionIdentity(location.ref, index, heading, occurrence)
   }));
 }
 
@@ -2003,17 +2031,80 @@ export type RevertConflictResult = {
   message: string;
 };
 
+/** Headings match case-insensitively on trimmed text. A null heading is the pre-heading intro section; it folds to "" so it only ever matches another intro, since a real heading is never empty. */
+function headingMatches(a: string | null, b: string | null): boolean {
+  return (a ?? "").trim().toLowerCase() === (b ?? "").trim().toLowerCase();
+}
+
+/**
+ * Which occurrence of a section's heading it is, 0-based in document
+ * order (round 33): headings repeat, so the heading alone does not
+ * name a section. The count is over sections before it carrying the
+ * same heading.
+ */
+function headingOccurrence(
+  sections: Array<{ heading: string | null }>,
+  index: number,
+  heading: string | null
+): number {
+  return sections
+    .slice(0, index)
+    .filter((section) => headingMatches(section.heading, heading)).length;
+}
+
 /**
  * Stamp the section a rewrite touched onto the edit's ref, so the undo
  * writes the before text back to the same section (round 32, Bugbot
- * c7A7KuA). Only identity, soul, and memory refs carry a section
- * index; every other kind passes through unchanged.
+ * c7A7KuA; round 33, Bugbot c7A-feV): the section's heading plus which
+ * occurrence of that heading it was, so the undo finds the section
+ * even when an insert or delete before it shifts every position. The
+ * section index stays alongside as a legacy hint. Only identity,
+ * soul, and memory refs carry a section identity; every other kind
+ * passes through unchanged.
  */
-function withSectionIndex(ref: ConflictLocationRef, sectionIndex: number): ConflictLocationRef {
-  if (ref.kind === "identity" || ref.kind === "soul" || ref.kind === "memory") {
-    return { ...ref, sectionIndex };
+function withSectionIdentity(
+  ref: ConflictLocationRef,
+  sectionIndex: number,
+  heading: string | null,
+  occurrence: number
+): ConflictLocationRef {
+  /* c8 ignore next 3 -- unreachable by construction: rewriteLocation only
+     calls the stampers for identity, soul, and memory refs, so the guard
+     is a seatbelt, not a branch. */
+  if (ref.kind !== "identity" && ref.kind !== "soul" && ref.kind !== "memory") {
+    return ref;
   }
-  return ref;
+  return { ...ref, sectionIndex, sectionHeading: heading, sectionHeadingOccurrence: occurrence };
+}
+
+/** Whether the edit's ref carries a heading identity (round 33 records). */
+function hasHeadingIdentity(ref: ConflictLocationRef): boolean {
+  return (
+    (ref.kind === "identity" || ref.kind === "soul" || ref.kind === "memory") &&
+    ref.sectionHeading !== undefined
+  );
+}
+
+/**
+ * The section a heading identity names: the occurrence-th section
+ * carrying that heading, in document order (round 33). Without an
+ * occurrence the heading alone must name exactly one section; more
+ * than one is ambiguous, and none is missing.
+ */
+function findHeadingSection<T>(
+  sections: Array<T>,
+  heading: (section: T) => string | null,
+  wanted: string | null,
+  occurrence?: number
+): { kind: "section"; section: T } | { kind: "ambiguous" } | { kind: "missing" } {
+  const candidates = sections.filter((section) => headingMatches(heading(section), wanted));
+  if (occurrence !== undefined) {
+    const target = candidates[occurrence];
+    return target === undefined ? { kind: "missing" } : { kind: "section", section: target };
+  }
+  if (candidates.length === 1) return { kind: "section", section: candidates[0] as T };
+  if (candidates.length > 1) return { kind: "ambiguous" };
+  return { kind: "missing" };
 }
 
 type UndoSectionOutcome<T> =
@@ -2024,22 +2115,50 @@ type UndoSectionOutcome<T> =
 
 /**
  * Find the section an undo should write back into (round 32, Bugbot
- * c7A7KuA). The rewrite records the section index in the edit ref, and
- * that index wins when its body still says edit.after: two sections can
- * end up with the same body, and a body search writes each edit's
- * before into the first match, swapping distinct prior text. When the
- * recorded section already says edit.before, the spot is already put
- * back. Without a recorded index (records written before round 32) or
- * when the recorded section moved, a body match is only trusted when
- * exactly one section matches; several matches mean the undo refuses
- * to guess which one to restore.
+ * c7A7KuA; round 33, Bugbot c7A-feV). The rewrite records the section's
+ * heading plus which occurrence of that heading it was, and that
+ * heading identity is the authority: it survives a section inserted or
+ * deleted before it, while the recorded index is only a position in
+ * document order. The stored index is trusted only when the section
+ * there still has the recorded heading; the identity search finds the
+ * same section when the position shifted, and refuses instead of
+ * writing into whatever section now sits at the stored index. When the
+ * identified section already says edit.before, the spot is already put
+ * back. Records written before round 33 carry no heading identity and
+ * keep the round-32 behavior: the index wins when its body still says
+ * edit.after, and without a recorded index a body match is only
+ * trusted when exactly one section matches.
  */
 function findUndoSection<T>(
   sections: Array<T>,
   body: (section: T) => string,
+  heading: (section: T) => string | null,
   edit: ConflictEditRecord,
-  recordedIndex?: number
+  ref: ConflictLocationRef
 ): UndoSectionOutcome<T> {
+  // Only identity, soul, and memory refs carry a heading identity or a
+  // section index. Other refs have no such property, so the reads below
+  // yield undefined and the record falls through to the body search.
+  const sectionRef = ref as {
+    sectionHeading?: string | null;
+    sectionHeadingOccurrence?: number;
+    sectionIndex?: number;
+  };
+  const recordedHeading = sectionRef.sectionHeading;
+  if (recordedHeading !== undefined) {
+    const found = findHeadingSection(
+      sections,
+      heading,
+      recordedHeading,
+      sectionRef.sectionHeadingOccurrence
+    );
+    if (found.kind === "ambiguous") return { kind: "ambiguous" };
+    if (found.kind === "missing") return { kind: "missing" };
+    if (body(found.section) === edit.after) return { kind: "section", section: found.section };
+    if (body(found.section) === edit.before) return { kind: "already" };
+    return { kind: "missing" };
+  }
+  const recordedIndex = sectionRef.sectionIndex;
   if (recordedIndex !== undefined) {
     const atRecorded = sections[recordedIndex];
     if (atRecorded !== undefined && body(atRecorded) === edit.after) {
@@ -2069,8 +2188,9 @@ async function revertEdit(
       const found = findUndoSection(
         read.sections,
         (section) => section.content,
+        (section) => section.heading,
         edit,
-        ref.sectionIndex
+        ref
       );
       if (found.kind === "already") {
         return {
@@ -2090,19 +2210,28 @@ async function revertEdit(
         };
       }
       if (found.kind === "missing") {
-        // Round 31 (lupe 4738218440): an earlier undo attempt may
-        // already have put this spot back. Treat the already-reverted
-        // state as a success so a retry can finish instead of failing
-        // on a spot that no longer says edit.after.
-        const already = read.sections.find((section) => section.content === edit.before);
-        if (already) {
-          return {
-            ...edit,
-            status: "rewritten",
-            before: edit.after,
-            after: edit.before,
-            reason: "This location was already put back, so there was nothing left to undo."
-          };
+        // Round 33 (Bugbot c7A-feV): the already-put-back check is
+        // scoped to the same heading identity. findUndoSection
+        // already checked the identified section, so reaching here
+        // with a heading identity means that section is gone or
+        // changed: never fall back to an unscoped body search, which
+        // can report success while the original section still holds
+        // the rewritten text. Records written before round 33 carry
+        // no heading identity and keep the round-31 retry behavior:
+        // an earlier undo attempt may already have put this spot
+        // back, so a retry can finish instead of failing on a spot
+        // that no longer says edit.after.
+        if (!hasHeadingIdentity(ref)) {
+          const already = read.sections.find((section) => section.content === edit.before);
+          if (already) {
+            return {
+              ...edit,
+              status: "rewritten",
+              before: edit.after,
+              after: edit.before,
+              reason: "This location was already put back, so there was nothing left to undo."
+            };
+          }
         }
         return { ...edit, status: "failed", reason: "The section changed since the resolution, so the undo refused to touch it." };
       }
@@ -2127,8 +2256,9 @@ async function revertEdit(
       const found = findUndoSection(
         sections,
         (section) => sectionBody(section),
+        (section) => section.heading,
         edit,
-        ref.sectionIndex
+        ref
       );
       if (found.kind === "already") {
         return {
@@ -2148,17 +2278,23 @@ async function revertEdit(
         };
       }
       if (found.kind === "missing") {
-        // Round 31 (lupe 4738218440): already put back by an earlier
-        // undo attempt; a retry must finish, not fail on the spot.
-        const already = sections.find((section) => sectionBody(section) === edit.before);
-        if (already) {
-          return {
-            ...edit,
-            status: "rewritten",
-            before: edit.after,
-            after: edit.before,
-            reason: "This location was already put back, so there was nothing left to undo."
-          };
+        // Round 33 (Bugbot c7A-feV): the already-put-back check is
+        // scoped to the same heading identity, as in the identity
+        // case above: never fall back to an unscoped body search,
+        // which can report success while the original section still
+        // holds the rewritten text. Records written before round 33
+        // keep the round-31 retry behavior.
+        if (!hasHeadingIdentity(ref)) {
+          const already = sections.find((section) => sectionBody(section) === edit.before);
+          if (already) {
+            return {
+              ...edit,
+              status: "rewritten",
+              before: edit.after,
+              after: edit.before,
+              reason: "This location was already put back, so there was nothing left to undo."
+            };
+          }
         }
         return { ...edit, status: "failed", reason: "The section changed since the resolution, so the undo refused to touch it." };
       }

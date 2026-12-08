@@ -7,6 +7,7 @@ import {
   extractFacts,
   plainHoursOccurrences
 } from "@/lib/knowledge-contradictions/extract";
+import type { ConflictLocationRef } from "@/lib/knowledge-contradictions/extract";
 import { DAY_BINDING_CORPUS, daysForKey } from "./knowledge-contradiction-corpus";
 import type { MemoryFactRow } from "@/lib/memory/graph-db";
 import {
@@ -5358,6 +5359,765 @@ describe("knowledge-contradiction resolve", () => {
     expect(undone.ok).toBe(false);
     expect(undone.message).toContain("stays in place");
     expect(state.identityDoc).toBe("## Pricing\nRate $200/week.\n## Details\nRate $200/week.");
+    expect(deps.reopen).not.toHaveBeenCalled();
+  });
+
+  it("restores each section by heading identity when a section is inserted before them", async () => {
+    // Bugbot (round 33, c7A-feV): the recorded section index is a
+    // position in document order, so inserting a section before the
+    // rewritten ones shifts every later position and the undo writes
+    // into the wrong section. The rewrite records the section heading
+    // plus which occurrence of that heading it was, so the undo finds
+    // the same section by heading identity. On the parent head the
+    // insert shifts Pricing to index 1 and Details to index 2, and
+    // the index-based undo writes Pricing's before text into Details.
+    const doc = "## Pricing\nRate $100/week.\n## Details\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "identity", location: "identity.md", text: doc, ref: { kind: "identity" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.identityDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    expect(state.identityDoc).toBe("## Pricing\nRate $200/week.\n## Details\nRate $200/week.");
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const identityEdits = resolution.edits.filter(
+      (e) => e.ref.kind === "identity" && e.status === "rewritten"
+    );
+    expect(identityEdits).toHaveLength(2);
+    expect(
+      identityEdits.map((e) => (e.ref as { sectionHeading?: string }).sectionHeading)
+    ).toEqual(["Pricing", "Details"]);
+    expect(
+      identityEdits.map((e) => (e.ref as { sectionHeadingOccurrence?: number }).sectionHeadingOccurrence)
+    ).toEqual([0, 0]);
+    // A section inserted before the rewritten ones shifts the positions.
+    state.identityDoc =
+      "## Intro\nWelcome.\n## Pricing\nRate $200/week.\n## Details\nRate $200/week.";
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(true);
+    expect(state.identityDoc).toBe(
+      "## Intro\nWelcome.\n## Pricing\nRate $100/week.\n## Details\nRate $100 / week."
+    );
+    expect(deps.reopen).toHaveBeenCalledWith("conflict-1");
+  });
+
+  it("restores each section by heading identity when a section is deleted before them", async () => {
+    // Bugbot (round 33, c7A-feV): deleting a section before the
+    // rewritten ones shifts every later position down, so the undo
+    // writes into the section that slid into the stored index. The
+    // heading identity still names the right sections. On the parent
+    // head the delete shifts Details to index 1, and the index-based
+    // undo writes Pricing's before text into Details.
+    const doc = "## Intro\nWelcome.\n## Pricing\nRate $100/week.\n## Details\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "identity", location: "identity.md", text: doc, ref: { kind: "identity" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.identityDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    expect(state.identityDoc).toBe(
+      "## Intro\nWelcome.\n## Pricing\nRate $200/week.\n## Details\nRate $200/week."
+    );
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const identityEdits = resolution.edits.filter(
+      (e) => e.ref.kind === "identity" && e.status === "rewritten"
+    );
+    expect(identityEdits).toHaveLength(2);
+    // The leading section is deleted, shifting the positions down.
+    state.identityDoc = "## Pricing\nRate $200/week.\n## Details\nRate $200/week.";
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(true);
+    // Both sections are back to their own prior text. The deleted
+    // Intro section stays deleted: the undo restores rewritten
+    // sections, it does not resurrect one the owner removed.
+    expect(state.identityDoc).toBe("## Pricing\nRate $100/week.\n## Details\nRate $100 / week.");
+    expect(deps.reopen).toHaveBeenCalledWith("conflict-1");
+  });
+
+  it("refuses an undo when the heading identity is ambiguous", async () => {
+    // Bugbot (round 33, c7A-feV): headings repeat, so a heading
+    // identity without an occurrence can name more than one section.
+    // The undo refuses instead of writing into whatever section the
+    // stored index now points at. The record here is stripped of its
+    // occurrence, as a record written by a version that recorded the
+    // heading but not which occurrence it was.
+    const doc = "## Pricing\nRate $100/week.\n## Pricing\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "identity", location: "identity.md", text: doc, ref: { kind: "identity" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.identityDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const identityEdits = resolution.edits.filter(
+      (e) => e.ref.kind === "identity" && e.status === "rewritten"
+    );
+    expect(identityEdits).toHaveLength(2);
+    expect(
+      identityEdits.map((e) => (e.ref as { sectionHeadingOccurrence?: number }).sectionHeadingOccurrence)
+    ).toEqual([0, 1]);
+    const headingOnlyResolution: ConflictResolution = {
+      ...resolution,
+      edits: resolution.edits.map((edit) => {
+        if (edit.ref.kind !== "identity") return edit;
+        const { sectionHeadingOccurrence: _dropped, ...ref } = edit.ref as {
+          sectionHeadingOccurrence?: number;
+        } & ConflictLocationRef;
+        return { ...edit, ref };
+      })
+    };
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution: headingOnlyResolution
+    };
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(false);
+    expect(undone.message).toContain("stays in place");
+    expect(state.identityDoc).toBe("## Pricing\nRate $200/week.\n## Pricing\nRate $200/week.");
+    expect(deps.reopen).not.toHaveBeenCalled();
+  });
+
+  it("restores by heading identity when the record carries a heading but no occurrence and the heading is unique", async () => {
+    // A heading-only record (no occurrence) still names its section
+    // when the heading occurs exactly once in the document, so the
+    // undo restores it instead of refusing.
+    const doc = "## Pricing\nRate $100/week.\n## Details\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "identity", location: "identity.md", text: doc, ref: { kind: "identity" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.identityDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const headingOnlyResolution: ConflictResolution = {
+      ...resolution,
+      edits: resolution.edits.map((edit) => {
+        if (edit.ref.kind !== "identity") return edit;
+        const { sectionHeadingOccurrence: _dropped, ...ref } = edit.ref as {
+          sectionHeadingOccurrence?: number;
+        } & ConflictLocationRef;
+        return { ...edit, ref };
+      })
+    };
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution: headingOnlyResolution
+    };
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(true);
+    expect(state.identityDoc).toBe(doc);
+    expect(deps.reopen).toHaveBeenCalledWith("conflict-1");
+  });
+
+  it("refuses an undo when the section heading changed since the resolution", async () => {
+    // Bugbot (round 33, c7A-feV): the heading identity is missing
+    // when the section was renamed, so the undo refuses instead of
+    // writing into whatever section now sits at the stored index.
+    // The other section still restores; the resolution stays in place.
+    const doc = "## Pricing\nRate $100/week.\n## Details\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "identity", location: "identity.md", text: doc, ref: { kind: "identity" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.identityDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    // The Pricing section was renamed after the resolution.
+    state.identityDoc = "## Rates\nRate $200/week.\n## Details\nRate $200/week.";
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(false);
+    expect(undone.message).toContain("stays in place");
+    expect(state.identityDoc).toBe("## Rates\nRate $200/week.\n## Details\nRate $100 / week.");
+    expect(deps.reopen).not.toHaveBeenCalled();
+  });
+
+  it("refuses an undo when a heading-only record names a section that is gone", async () => {
+    // A heading-only record (no occurrence) whose heading matches no
+    // section anymore refuses, instead of falling back to the stored
+    // index or a body search.
+    const doc = "## Pricing\nRate $100/week.\n## Details\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "identity", location: "identity.md", text: doc, ref: { kind: "identity" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.identityDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const headingOnlyResolution: ConflictResolution = {
+      ...resolution,
+      edits: resolution.edits.map((edit) => {
+        if (edit.ref.kind !== "identity") return edit;
+        const { sectionHeadingOccurrence: _dropped, ...ref } = edit.ref as {
+          sectionHeadingOccurrence?: number;
+        } & ConflictLocationRef;
+        return { ...edit, ref };
+      })
+    };
+    // The Pricing section was renamed after the resolution.
+    state.identityDoc = "## Rates\nRate $200/week.\n## Details\nRate $200/week.";
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution: headingOnlyResolution
+    };
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(false);
+    expect(undone.message).toContain("stays in place");
+    expect(state.identityDoc).toBe("## Rates\nRate $200/week.\n## Details\nRate $100 / week.");
+    expect(deps.reopen).not.toHaveBeenCalled();
+  });
+
+  it("lets a retry finish after an identity spot was already put back", async () => {
+    // A second undo of the same resolution finds every section
+    // already saying edit.before through the heading identity, so it
+    // reports already put back and reopens instead of failing.
+    const doc = "## Pricing\nRate $100/week.\n## Details\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "identity", location: "identity.md", text: doc, ref: { kind: "identity" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.identityDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution
+    };
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(true);
+    expect(state.identityDoc).toBe(doc);
+    const retried = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(retried.ok).toBe(true);
+    expect(state.identityDoc).toBe(doc);
+    expect(deps.reopen).toHaveBeenCalledTimes(2);
+  });
+
+  /** Strip the heading identity from one kind's edits, as a record written
+      before round 33: the section index stays, the heading does not. */
+  function stripSectionHeading(
+    resolution: ConflictResolution,
+    kind: "identity" | "memory" | "soul"
+  ): ConflictResolution {
+    return {
+      ...resolution,
+      edits: resolution.edits.map((edit) => {
+        if (edit.ref.kind !== kind) return edit;
+        const { sectionHeading: _heading, sectionHeadingOccurrence: _occurrence, ...ref } =
+          edit.ref as {
+            sectionHeading?: string | null;
+            sectionHeadingOccurrence?: number;
+          } & ConflictLocationRef;
+        return { ...edit, ref };
+      })
+    };
+  }
+
+  it("refuses a memory undo when the heading identity is ambiguous", async () => {
+    // The soul/memory ambiguous branch: headings repeat, so a heading
+    // identity without an occurrence can name more than one section,
+    // and the undo refuses instead of guessing.
+    const doc = "## Notes\nRate $100/week.\n## Notes\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "memory", location: "memory.md", text: doc, ref: { kind: "memory" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.memoryDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const memoryEdits = resolution.edits.filter(
+      (e) => e.ref.kind === "memory" && e.status === "rewritten"
+    );
+    expect(memoryEdits).toHaveLength(2);
+    expect(
+      memoryEdits.map((e) => (e.ref as { sectionHeadingOccurrence?: number }).sectionHeadingOccurrence)
+    ).toEqual([0, 1]);
+    const headingOnlyResolution: ConflictResolution = {
+      ...resolution,
+      edits: resolution.edits.map((edit) => {
+        if (edit.ref.kind !== "memory") return edit;
+        const { sectionHeadingOccurrence: _dropped, ...ref } = edit.ref as {
+          sectionHeadingOccurrence?: number;
+        } & ConflictLocationRef;
+        return { ...edit, ref };
+      })
+    };
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution: headingOnlyResolution
+    };
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(false);
+    expect(undone.message).toContain("stays in place");
+    expect(state.memoryDoc).toBe("## Notes\nRate $200/week.\n## Notes\nRate $200/week.");
+    expect(deps.reopen).not.toHaveBeenCalled();
+  });
+
+  it("restores by section index when the record predates heading identity, and lets a retry finish", async () => {
+    // Records written before round 33 carry a section index but no
+    // heading. The undo still trusts the index while the section
+    // there holds the rewritten text, and a retry finds the spot
+    // already put back through the same index path.
+    const doc = "## Pricing\nRate $100/week.\n## Details\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "identity", location: "identity.md", text: doc, ref: { kind: "identity" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.identityDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const legacyResolution = stripSectionHeading(resolution, "identity");
+    const identityEdits = legacyResolution.edits.filter(
+      (e) => e.ref.kind === "identity" && e.status === "rewritten"
+    );
+    expect(identityEdits).toHaveLength(2);
+    expect(identityEdits.map((e) => (e.ref as { sectionIndex?: number }).sectionIndex)).toEqual([
+      0, 1
+    ]);
+    expect(
+      identityEdits.map((e) => (e.ref as { sectionHeading?: string | null }).sectionHeading)
+    ).toEqual([undefined, undefined]);
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution: legacyResolution
+    };
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(true);
+    expect(state.identityDoc).toBe(doc);
+    const retried = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(retried.ok).toBe(true);
+    expect(state.identityDoc).toBe(doc);
+    expect(deps.reopen).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses a pre-heading record when the recorded section no longer matches", async () => {
+    // A pre-round-33 record names its section only by index. When
+    // the section at that index holds neither the rewritten text nor
+    // the original, the undo refuses instead of writing anywhere.
+    const doc = "## Pricing\nRate $100/week.\n## Details\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "identity", location: "identity.md", text: doc, ref: { kind: "identity" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.identityDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution: stripSectionHeading(resolution, "identity")
+    };
+    state.identityDoc = "## Pricing\nSomething else.\n## Details\nSomething different.";
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(false);
+    expect(undone.message).toContain("stays in place");
+    expect(state.identityDoc).toBe("## Pricing\nSomething else.\n## Details\nSomething different.");
+    expect(deps.reopen).not.toHaveBeenCalled();
+  });
+
+  it("lets a retry finish for a pre-heading record after a section was inserted before it", async () => {
+    // The pre-round-33 missing-path fallback is scoped by the
+    // recorded section: after an insert shifts the stored index, a
+    // retry still finishes because the original section says
+    // edit.before, while the index itself no longer points at it.
+    const doc = "## Pricing\nRate $100/week.\n## Details\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "identity", location: "identity.md", text: doc, ref: { kind: "identity" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.identityDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution: stripSectionHeading(resolution, "identity")
+    };
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(true);
+    expect(state.identityDoc).toBe(doc);
+    state.identityDoc =
+      "## Intro\nWelcome.\n## Pricing\nRate $100/week.\n## Details\nRate $100 / week.";
+    const retried = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(retried.ok).toBe(true);
+    expect(state.identityDoc).toBe(
+      "## Intro\nWelcome.\n## Pricing\nRate $100/week.\n## Details\nRate $100 / week."
+    );
+    expect(deps.reopen).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets a retry finish for a pre-heading memory record after a section was inserted before it", async () => {
+    // The same missing-path fallback for a pre-round-33 memory
+    // record: the insert shifts the stored index, but the retry
+    // finishes because the original memory section already says
+    // edit.before.
+    const doc = "## Notes\nRate $100/week.\n## More\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "memory", location: "memory.md", text: doc, ref: { kind: "memory" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.memoryDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution: stripSectionHeading(resolution, "memory")
+    };
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(true);
+    expect(state.memoryDoc).toBe(doc);
+    state.memoryDoc =
+      "## Intro\nWelcome.\n## Notes\nRate $100/week.\n## More\nRate $100 / week.";
+    const retried = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(retried.ok).toBe(true);
+    expect(state.memoryDoc).toBe(
+      "## Intro\nWelcome.\n## Notes\nRate $100/week.\n## More\nRate $100 / week."
+    );
+    expect(deps.reopen).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses a record with no index when no section still holds the rewritten text", async () => {
+    // A record with neither a heading identity nor a section index
+    // falls back to a body search. When no section holds the
+    // rewritten text, the undo refuses instead of guessing.
+    const doc = "## Pricing\nRate $100/week.\n## Details\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "identity", location: "identity.md", text: doc, ref: { kind: "identity" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.identityDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const oldResolution: ConflictResolution = {
+      ...resolution,
+      edits: resolution.edits.map((edit) =>
+        edit.ref.kind === "identity"
+          ? { ...edit, ref: { kind: "identity" as const } }
+          : edit
+      )
+    };
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution: oldResolution
+    };
+    state.identityDoc = "## Pricing\nSomething else.\n## Details\nSomething different.";
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(false);
+    expect(undone.message).toContain("stays in place");
+    expect(state.identityDoc).toBe("## Pricing\nSomething else.\n## Details\nSomething different.");
+    expect(deps.reopen).not.toHaveBeenCalled();
+  });
+
+  it("refuses a pre-heading memory record when the recorded section no longer matches and nothing was put back", async () => {
+    // The soul/memory side of the pre-round-33 missing path: the
+    // recorded section holds neither the rewritten text nor the
+    // original, and no other section says edit.before, so the
+    // already-put-back check finds nothing and the undo refuses.
+    const doc = "## Notes\nRate $100/week.\n## More\nRate $100 / week.";
+    const conflicts = detectConflicts([
+      { source: "memory", location: "memory.md", text: doc, ref: { kind: "memory" } },
+      {
+        source: "flow",
+        location: "flow KYP Leads, step send_sms (send_sms)",
+        text: "Your first week is just $200/week.",
+        ref: {
+          kind: "flow",
+          flowId: FLOW_ID,
+          flowName: "KYP Leads",
+          stepId: "send_sms",
+          field: "body"
+        }
+      }
+    ]);
+    expect(conflicts).toHaveLength(1);
+    const detected = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    const twin: KnowledgeConflictRow = { ...kypConflict(), values: detected.values };
+    const { state, deps } = makeHarness({ getConflict: vi.fn(async () => twin) });
+    state.memoryDoc = doc;
+    const resolved = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
+    expect(resolved.ok).toBe(true);
+    const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
+    const resolvedRow: KnowledgeConflictRow = {
+      ...twin,
+      status: "resolved",
+      resolved_at: "2026-11-20T16:00:00Z",
+      resolved_by: ACTOR,
+      resolution: stripSectionHeading(resolution, "memory")
+    };
+    state.memoryDoc = "## Notes\nSomething else.\n## More\nSomething different.";
+    const undoDeps = { ...deps, getConflict: vi.fn(async () => resolvedRow) };
+    const undone = await revertConflictResolution(BIZ, "conflict-1", ACTOR, undoDeps);
+    expect(undone.ok).toBe(false);
+    expect(undone.message).toContain("stays in place");
+    expect(state.memoryDoc).toBe("## Notes\nSomething else.\n## More\nSomething different.");
     expect(deps.reopen).not.toHaveBeenCalled();
   });
 
