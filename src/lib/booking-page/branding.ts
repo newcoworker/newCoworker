@@ -151,6 +151,76 @@ export function bookingPageMeta(
   };
 }
 
+/** Branded document metadata for a public booking page. */
+export type BookingPageBrandMeta = {
+  brandName: string;
+  title: string;
+  description: string;
+  imageUrl: string | null;
+};
+
+/**
+ * The root layout's site-wide metadata values a branded booking page
+ * must carry over. Next.js replaces top-level metadata keys instead of
+ * deep-merging, so a branded page that sets appleWebApp, openGraph, or
+ * twitter drops whatever the root layout set on those keys. The root
+ * layout reads the same constant, so the two cannot drift: a branded
+ * page keeps the iOS home-screen launch (capable + black-translucent
+ * status bar), the website Open Graph type, and the large-image Twitter
+ * card.
+ */
+export const SITE_METADATA = {
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "black-translucent"
+  },
+  openGraphType: "website",
+  twitterCard: "summary_large_image"
+} as const;
+
+/**
+ * The root layout's default social images, the ones a branded booking
+ * page must carry over when it has no logo of its own. Next.js replaces
+ * openGraph and twitter instead of merging them, so a branded page that
+ * sets those objects without images drops the layout's /opengraph-image
+ * and /twitter-image and shares with no social image at all. The root
+ * layout reads the same constants, so the two cannot drift.
+ */
+export const DEFAULT_OPEN_GRAPH_IMAGES: {
+  url: string;
+  width: number;
+  height: number;
+  alt: string;
+}[] = [
+  { url: "/opengraph-image", width: 1200, height: 630, alt: "New Coworker social preview" }
+];
+
+export const DEFAULT_TWITTER_IMAGES: string[] = ["/twitter-image"];
+
+/**
+ * Branded document metadata for a public booking page, or null when the
+ * page has no brand_name set. The title is absolute (the root layout
+ * template must not append New Coworker): "<meeting name> | <brand>" on a
+ * meeting page, "Book a call | <brand>" on the menu. Description is the
+ * page's own when set, else the usual "Book ... with ..." line. The
+ * social image is logo_url_wide, else logo_url, else null (the caller
+ * falls back to the site default images when null). A blank brand reads as unset, like
+ * bookingPageDisplayName.
+ */
+export function bookingPageBrandMeta(
+  page: Pick<BookingPageRow, "brand_name" | "logo_url" | "logo_url_wide" | "description">,
+  meetingName?: string | null
+): BookingPageBrandMeta | null {
+  const brandName = page.brand_name?.trim();
+  if (!brandName) return null;
+  const meeting = meetingName?.trim();
+  const title = meeting ? `${meeting} | ${brandName}` : `Book a call | ${brandName}`;
+  const what = meeting ?? "a call";
+  const description = page.description?.trim() || `Book ${what} with ${brandName}`;
+  const imageUrl = page.logo_url_wide?.trim() || page.logo_url?.trim() || null;
+  return { brandName, title, description, imageUrl };
+}
+
 /** The placeholders owner-written copy may use. Module-private: the only
 callers are the validators in this file, so exporting it would trip the
 dead-export ratchet (an export whose only caller is a test). */
