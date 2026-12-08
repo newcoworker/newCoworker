@@ -314,6 +314,8 @@ import {
   homeLightContactEmailLookbackMinutes,
   homeLightContactEmailSubject,
   homeLightContactExhaustedLog,
+  homeLightContactEmailFullName,
+  homeLightLeadFullName,
   homeLightListRowStreet,
   homeLightReminderClaimLine,
   isHomeLightContactDetailsStep,
@@ -322,6 +324,9 @@ import {
   lateHomeLightDetailsText,
   readContactRetryState,
   reconcileHomeLightPendingContact,
+  seedHomeLightLeadFullName,
+  shouldRefreshHomeLightContact,
+  HOMELIGHT_LEAD_FULL_NAME_VAR,
   dropMismatchedEmailContact,
   hasEmailContactSource,
   rememberHomeLightEmailContact,
@@ -5393,6 +5398,9 @@ async function runStep(
   // recipient. A mismatch restores the previous values and the send does
   // not use them.
   await maybeRejectEmailContactForLeadSend(supabase, run, step, index, scope);
+  // A HomeLight run always carries lead_full_name so an alert template can
+  // print the lead's whole name without a blank before the contact email lands.
+  seedHomeLightLeadFullName(scope.vars);
   // planStep's switch is compile-time exhaustive, but at RUNTIME a stored
   // definition can carry a step type this deploy predates (two agents
   // deploying in parallel raced exactly this way once, the old worker died
@@ -5484,7 +5492,12 @@ async function runStep(
           result: { skipped: "booking_link_click_rerouted" }
         };
       }
-      return notifyOwnerStep(supabase, run, index, alertAction);
+      // A HomeLight owner alert that prints a contact field HomeLight has not
+      // sent yet says "pending from HomeLight", never "none".
+      return notifyOwnerStep(supabase, run, index, {
+        ...alertAction,
+        message: reconcileHomeLightPendingContact(alertAction.message, scope.vars)
+      });
     }
     case "notify_lead_owner": {
       if (skipHomeLightDetailsNotify(scope, step)) {
@@ -7883,6 +7896,18 @@ async function emailExtractStep(
     }
     await logRejectedEmailContact(supabase, run, scope, dropped);
   }
+  // HomeLight's contact email spells the lead's whole name in its subject
+  // (the portal and the alert only show "First L."). Keep it for the
+  // unclaimed alerts, which print first and last name. Only a subject that
+  // names this lead counts, and only after the mismatch check above kept the
+  // message's details.
+  if (!dropped && isHomeLightSender(action.fromContains)) {
+    const fullName = homeLightContactEmailFullName(
+      typeof data.subject === "string" ? data.subject : "",
+      typeof scope.vars.lead_first_name === "string" ? scope.vars.lead_first_name : ""
+    );
+    if (fullName) scope.vars[HOMELIGHT_LEAD_FULL_NAME_VAR] = fullName;
+  }
   await maybeSendStreetAddressFollowUp(supabase, run, scope);
   // Surface the message identity so a caller that reads by query (the
   // HomeLight contact retry) can log which message it actually read.
@@ -8268,6 +8293,37 @@ async function maybeRejectEmailContactForLeadSend(
   const dropped = dropMismatchedEmailContact(scope.vars);
   if (!dropped) return;
   await logRejectedEmailContact(supabase, run, scope, dropped, index);
+}
+
+/** True when a mailbox sender filter names homelight.com. */
+function isHomeLightSender(fromContains: string | null | undefined): boolean {
+  return /(^|[@.])homelight\.com\b/i.test(String(fromContains ?? ""));
+}
+
+/**
+ * One best-effort read of HomeLight's contact email just before an unclaimed
+ * alert is composed (a reminder round or the owner handover). Only runs for a
+ * HomeLight referral that still lacks phone, email, or a street. The flow's
+ * own retry already spent its 30 minutes on the portal and the mailbox, and
+ * the reveal ladder that keeps looking sits after the route step, so without
+ * this the reminders go out on the original alert's facts only (Amy
+ * Laidlaw, Dec 8 2026). A failure never blocks the alert. The late-details
+ * hook still sends its one-time "details are in" text once the route ends.
+ */
+async function refreshHomeLightContactBeforeAlert(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope
+): Promise<void> {
+  if (!shouldRefreshHomeLightContact(scope.vars)) return;
+  try {
+    await tryHomeLightContactEmail(supabase, run, scope);
+  } catch (e) {
+    console.error("HomeLight contact refresh before alert failed", e);
+  }
+  if (contactDetailsComplete(scope.vars).complete) {
+    appendActionTaken(scope, "HomeLight contact details came from the referral email");
+  }
 }
 
 async function maybeSendLateHomeLightDetails(
@@ -17231,7 +17287,13 @@ async function remindOrOwnerFallback(
   // business, never one teammate's clock.
   const offerWindow = resolveOfferWindow(scope, action.offerWindow);
   const deadlineMs = offerRespondByMs(nowMs, config.intervalMinutes, offerWindow);
-  const leadLabel = leadLabelFromVars(scope.vars);
+  // HomeLight's contact email usually lands a few minutes after the lead, and
+  // this run cannot read it any other way while it sits parked on the offer
+  // (the reveal ladder is after the route step). Try the referral email once
+  // more before each round so the reminder carries phone, email, and street
+  // as soon as HomeLight has sent them, and names the lead in full.
+  await refreshHomeLightContactBeforeAlert(supabase, run, scope);
+  const leadLabel = homeLightLeadFullName(scope.vars) || leadLabelFromVars(scope.vars);
   const leadPhone = leadPhoneFromVars(scope.vars);
   const details = config.detailsTemplate
     ? renderTemplate(config.detailsTemplate, scope, { collapseEmpty: true })
@@ -17327,7 +17389,13 @@ async function ownerFallbackOutcome(
   scope.vars.claimed_agent = "none";
   scope.vars.claimed_agent_phone = "none";
   scope.vars.claimed_agent_eta_minutes = "0";
-  let body = renderTemplate(action.ownerFallbackTemplate, scope, { collapseEmpty: true });
+  // Same refresh as each reminder round: the handover text should carry the
+  // contact details if HomeLight has sent them since the offer went out.
+  await refreshHomeLightContactBeforeAlert(supabase, run, scope);
+  let body = reconcileHomeLightPendingContact(
+    renderTemplate(action.ownerFallbackTemplate, scope, { collapseEmpty: true }),
+    scope.vars
+  );
   // Appended (not templated) so EVERY flow's fallback notice carries the pass
   // reasons teammates stated ("2, <reason>") without editing each template.
   const passReasons = Array.isArray(routing.pass_reasons)

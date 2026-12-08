@@ -458,6 +458,86 @@ export function isHomeLightContactEmailSubject(
   return subjectNamesFirstName(text, firstName);
 }
 
+/** Run var holding the lead's whole name, once HomeLight's contact email spells it out. */
+export const HOMELIGHT_LEAD_FULL_NAME_VAR = "lead_full_name";
+
+/**
+ * The lead's whole name from a HomeLight contact email subject
+ * ("Contact information for <First Last> — HomeLight"). The portal and the
+ * alert only ever show "First L.", and Amy wants first and last name on every
+ * unclaimed alert. Returns "" unless the subject is this lead's contact email
+ * and the name after the prefix starts with the lead's first name and carries
+ * at least one more word, so a first-name-only subject never overwrites a
+ * fuller name already on the run.
+ */
+export function homeLightContactEmailFullName(
+  subject: string | null | undefined,
+  firstName: string | null | undefined
+): string {
+  const text = String(subject ?? "").trim();
+  const first = String(firstName ?? "").trim();
+  if (!first || !isHomeLightContactEmailSubject(text, first)) return "";
+  const afterPrefix = text.replace(/^contact information for\s+/i, "");
+  const name = afterPrefix
+    .replace(/\s+[\u2014\u2013-]+\s+homelight\b.*$/iu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const words = name.split(" ");
+  if (words.length < 2 || words.length > 5) return "";
+  if (!words.every((w) => /^[\p{L}][\p{L}'.\u2019-]*$/u.test(w))) return "";
+  const lead = words[0].toLowerCase();
+  if (lead !== first.toLowerCase()) return "";
+  return name;
+}
+
+/** True when the run is a HomeLight referral (the portal link or a contact retry marks it). */
+export function isHomeLightReferralRun(vars: Record<string, unknown> | null | undefined): boolean {
+  const bag = vars ?? {};
+  const url = typeof bag.leadUrl === "string" ? bag.leadUrl : "";
+  if (/(^|[/.])(hmlt\.co|homelight\.com)(\/|$)/i.test(url)) return true;
+  if (bag[HOMELIGHT_CONTACT_MISSING_VAR] === "yes") return true;
+  return !isEmptyExtracted(bag[HOMELIGHT_CONTACT_RETRY_STARTED_VAR]);
+}
+
+/**
+ * Make sure a HomeLight run always has `lead_full_name`, so an alert template
+ * can print it without a blank when the contact email has not arrived yet.
+ * Falls back to HomeLight's own "First L." label, then the first name. Never
+ * replaces a name that is already there: the contact email read sets the real
+ * full name and wins.
+ */
+export function seedHomeLightLeadFullName(vars: Record<string, unknown> | null | undefined): void {
+  if (!vars || !isHomeLightReferralRun(vars)) return;
+  if (!isEmptyExtracted(vars[HOMELIGHT_LEAD_FULL_NAME_VAR])) return;
+  for (const key of ["lead_name", "lead_first_name"] as const) {
+    const value = vars[key];
+    if (typeof value === "string" && !isEmptyExtracted(value)) {
+      vars[HOMELIGHT_LEAD_FULL_NAME_VAR] = value.trim();
+      return;
+    }
+  }
+}
+
+/** The label a HomeLight reminder or alert uses for the lead: the whole name when known, else "". */
+export function homeLightLeadFullName(vars: Record<string, unknown> | null | undefined): string {
+  const value = vars?.[HOMELIGHT_LEAD_FULL_NAME_VAR];
+  return typeof value === "string" && !isEmptyExtracted(value) ? value.trim() : "";
+}
+
+/**
+ * Whether an unclaimed-lead alert should first try the referral email once
+ * more. True for a HomeLight run that still lacks phone, email, or a street.
+ * HomeLight's contact email usually lands about five minutes after the lead,
+ * and a run parked on its offer cannot read it any other way: the reveal
+ * ladder sits after the route step.
+ */
+export function shouldRefreshHomeLightContact(vars: Record<string, unknown> | null | undefined): boolean {
+  if (!isHomeLightReferralRun(vars)) return false;
+  if (contactDetailsComplete(vars).complete) return false;
+  const first = typeof vars?.lead_first_name === "string" ? vars.lead_first_name.trim() : "";
+  return first.length > 0;
+}
+
 export type HomeLightContactMessage = {
   subject: string;
   receivedAt?: string;
