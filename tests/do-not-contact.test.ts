@@ -1293,21 +1293,27 @@ describe("matchSpokenOptOut", () => {
     });
   });
 
-  it("flags already sold plus cancel, and quotes the cancel line", () => {
+  it("flags already sold plus cancel in one turn, and quotes that turn", () => {
     expect(matchSpokenOptOut("I didn't already sold it. Cancel, please.")).toEqual({
       matched: true,
       quote: "I didn't already sold it. Cancel, please."
     });
-    expect(matchSpokenOptOut("Yeah, we already sold the house.\nOkay, cancel then.")).toEqual({
+    expect(matchSpokenOptOut("we already sold, cancel this")).toEqual({
       matched: true,
-      quote: "Okay, cancel then."
+      quote: "we already sold, cancel this"
     });
   });
 
-  it("quotes the first line when the match spans a turn boundary", () => {
+  it("quotes the joined span when the match spans a turn boundary", () => {
     expect(matchSpokenOptOut("stop\ncalling me")).toEqual({
       matched: true,
-      quote: "stop"
+      quote: "stop\ncalling me"
+    });
+    // The span that matches is not always the first one tried: the
+    // unrelated opening turn is skipped and the two matching turns join.
+    expect(matchSpokenOptOut("hello there\nstop\ncalling me")).toEqual({
+      matched: true,
+      quote: "stop\ncalling me"
     });
   });
 
@@ -1326,6 +1332,36 @@ describe("matchSpokenOptOut", () => {
       quote: ""
     });
     expect(matchSpokenOptOut("I already sold it")).toEqual({ matched: false, quote: "" });
+    // Both halves in different turns: a status update plus a reschedule,
+    // not an opt-out.
+    expect(matchSpokenOptOut("Yeah, we already sold the house.\nOkay, cancel then.")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(
+      matchSpokenOptOut("We already sold the house.\nCancel my appointment next Tuesday.")
+    ).toEqual({ matched: false, quote: "" });
+    // The cancel is negated in the same turn.
+    expect(
+      matchSpokenOptOut("We already sold the house, please don't cancel the showing")
+    ).toEqual({ matched: false, quote: "" });
+    expect(matchSpokenOptOut("We already sold it, do not cancel anything")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    // The sale is negated in the same turn.
+    expect(matchSpokenOptOut("The house hasn't already sold, cancel the showing")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("It's not already sold, cancel the appointment")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    // A deny phrase in the same turn as the combination.
+    expect(
+      matchSpokenOptOut("Don't stop calling, we already sold, cancel this")
+    ).toEqual({ matched: false, quote: "" });
     expect(matchSpokenOptOut("")).toEqual({ matched: false, quote: "" });
   });
 });

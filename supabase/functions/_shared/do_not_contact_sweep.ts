@@ -16,7 +16,6 @@
 
 import {
   DO_NOT_CONTACT_MAX_ATTEMPTS,
-  applyDoNotContact,
   clampForDoNotContact,
   isDialableE164,
   matchSpokenOptOut
@@ -201,38 +200,13 @@ export async function processDoNotContactSweep(
       continue;
     }
 
-    // A spoken opt-out is as explicit as a texted STOP: flag it here, on
-    // the caller's own words only, and skip the model dispatch entirely.
+    // A spoken opt-out is as explicit as a texted STOP, so it goes to the
+    // review route with the deterministic match attached: the route applies
+    // the flag and sends the owner the same alert as the model path, with
+    // no model call. The route's reply decides the counts below, exactly
+    // as for a model dispatch.
     const spoken = matchSpokenOptOut(callerLines(turns.data).join("\n"));
-    if (spoken.matched) {
-      try {
-        const applied = await applyDoNotContact(client, {
-          businessId: row.business_id,
-          phoneE164: row.caller_e164,
-          source: "voice_call",
-          sourceId: row.id,
-          quote: spoken.quote,
-          reason: "spoken opt-out on call"
-        });
-        if (!applied.ok) {
-          console.error("do_not_contact spoken opt-out", applied.reason);
-          if (exhausted) await stamp(client, row.id, nowIso);
-          failed += 1;
-          continue;
-        }
-      } catch (err) {
-        console.error(
-          "do_not_contact spoken opt-out",
-          err instanceof Error ? err.message : String(err)
-        );
-        if (exhausted) await stamp(client, row.id, nowIso);
-        failed += 1;
-        continue;
-      }
-      await stamp(client, row.id, nowIso);
-      flagged += 1;
-      continue;
-    }
+    const spokenQuote = spoken.matched ? spoken.quote : undefined;
 
     dispatched += 1;
     try {
@@ -247,7 +221,8 @@ export async function processDoNotContactSweep(
           businessId: row.business_id,
           transcriptId: row.id,
           callerE164: row.caller_e164,
-          text: clampForDoNotContact(text)
+          text: clampForDoNotContact(text),
+          ...(spokenQuote ? { spokenQuote } : {})
         })
       });
       if (!res.ok) {

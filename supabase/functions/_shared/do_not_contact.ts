@@ -183,6 +183,24 @@ export function matchesExplicitStopRequest(text: string): boolean {
   return EXPLICIT_STOP_PATTERNS.some((pattern) => pattern.test(normalized));
 }
 
+/** "already sold" half of the spoken already-sold-plus-cancel combination. */
+const ALREADY_SOLD_RE = /\balready sold\b/;
+
+/** "cancel" half of the spoken already-sold-plus-cancel combination. */
+const CANCEL_RE = /\bcancel\b/;
+
+/** A negated cancel in the combination turn: "don't cancel", "do not cancel". */
+const NEGATED_CANCEL_RE = /\b(don'?t|do not|never|not)(\s+ever)?\s+cancel\b/;
+
+/**
+ * A negated sale in the combination turn: "not already sold", "hasn't
+ * already sold". Did-forms are deliberately absent: "I didn't already
+ * sold it" is Barry's ungrammatical affirmation, not a negation (see
+ * matchSpokenOptOut).
+ */
+const NEGATED_SALE_RE =
+  /\b(not|never|hasn'?t|haven'?t|isn'?t|aren'?t|wasn'?t|weren'?t)\s+already\s+sold\b/;
+
 /**
  * Deterministic spoken opt-out detector for voice calls. Same explicit-stop
  * patterns and deny list as matchesExplicitStopRequest, plus the
@@ -205,24 +223,51 @@ export function matchSpokenOptOut(callerText: string): {
     .filter((line) => line.length > 0);
   if (lines.length === 0) return no();
   const normalized = normalizeStopText(callerText);
-  for (const deny of EXPLICIT_STOP_DENY_PATTERNS) {
-    if (deny.test(normalized)) return no();
-  }
-  // The verbatim caller line that matched, or the first line when the match
-  // spans a turn boundary ("stop" on one line, "calling me" on the next).
-  const lineMatching = (pattern: RegExp): string =>
-    lines.find((line) => pattern.test(normalizeStopText(line))) ?? lines[0];
-  for (const pattern of EXPLICIT_STOP_PATTERNS) {
-    if (pattern.test(normalized)) {
-      return { matched: true, quote: lineMatching(pattern) };
+  // The explicit-stop patterns read the whole call: a "don't stop calling"
+  // in any turn vetoes them, as before. The already-sold-plus-cancel
+  // combination below is scoped to one turn instead, so a deny phrase in
+  // another turn does not veto it; its own deny and negation checks run on
+  // the combination turn.
+  const denied = EXPLICIT_STOP_DENY_PATTERNS.some((deny) => deny.test(normalized));
+  if (!denied) {
+    // The verbatim caller line(s) that matched. When the match spans a
+    // turn boundary ("stop" on one line, "calling me" on the next),
+    // return the joined span of the turns that actually matched, not the
+    // first line of the whole call (which can be unrelated speech).
+    const lineMatching = (pattern: RegExp): string => {
+      const single = lines.find((line) => pattern.test(normalizeStopText(line)));
+      if (single) return single;
+      for (let span = 2; span <= lines.length; span++) {
+        for (let start = 0; start + span <= lines.length; start++) {
+          const joined = lines.slice(start, start + span).join("\n");
+          if (pattern.test(normalizeStopText(joined))) return joined;
+        }
+      }
+      /* v8 ignore next -- unreachable: the full span is the whole text,
+         which the caller already matched, so the loop above always finds
+         a span. Kept so the function returns on every path. */
+      return lines[0];
+    };
+    for (const pattern of EXPLICIT_STOP_PATTERNS) {
+      if (pattern.test(normalized)) {
+        return { matched: true, quote: lineMatching(pattern) };
+      }
     }
   }
-  const alreadySold = /\balready sold\b/.test(normalized);
-  const cancel = /\bcancel\b/.test(normalized);
-  if (alreadySold && cancel) {
-    // A whole-text "cancel" always sits on one caller line, so the cancel
-    // line is the quote.
-    return { matched: true, quote: lineMatching(/\bcancel\b/) };
+  // The call-specific combination: "already sold" and "cancel" must sit in
+  // the SAME caller turn. "We already sold" in one turn and "cancel my
+  // appointment" in another is a status update plus a reschedule, not an
+  // opt-out. The deny list and the negation check run on that turn, so
+  // "don't cancel" or a negated sale ("hasn't already sold", "not already
+  // sold") never flags. Did-forms are not negators here: Barry's Dec 2
+  // transcript reads "I didn't already sold it. Cancel, please." and is a
+  // real opt-out, so "didn't already sold" reads as an affirmation.
+  for (const line of lines) {
+    const turn = normalizeStopText(line);
+    if (!ALREADY_SOLD_RE.test(turn) || !CANCEL_RE.test(turn)) continue;
+    if (EXPLICIT_STOP_DENY_PATTERNS.some((deny) => deny.test(turn))) continue;
+    if (NEGATED_CANCEL_RE.test(turn) || NEGATED_SALE_RE.test(turn)) continue;
+    return { matched: true, quote: line };
   }
   return no();
 }
