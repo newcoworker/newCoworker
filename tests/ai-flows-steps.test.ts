@@ -1097,6 +1097,18 @@ describe("planStep: extract_text", () => {
       }
     });
   });
+  it("reads the triggering SMS, not an older alert still in the window", () => {
+    const tim =
+      "New HomeLight Referral: Tim K. - $495K seller in Mesa, AZ https://hmlt.co/tim";
+    const javier =
+      "New HomeLight Referral: Javier M. - $422K seller in Mesa, AZ https://hmlt.co/javier";
+    const planned = planStep(step, {
+      trigger: { windowText: `${tim}\n${javier}`, url: "https://hmlt.co/javier" }
+    });
+    expect(planned.ok).toBe(true); // pragma: allowlist secret
+    if (planned.ok) expect(planned.action).toMatchObject({ kind: "extract_text", text: javier });
+  });
+
   it("fails when there is no message text to read", () => {
     expect(planStep(step, { trigger: {} })).toEqual({
       ok: false,
@@ -1128,9 +1140,29 @@ describe("planStep: email_extract", () => {
         bodyContains: ["Javier", "Mesa, AZ"],
         lookbackMinutes: 30,
         fields: [{ name: "lead_phone" }, { name: "lead_address" }],
-        fillOnlyEmpty: true
+        fillOnlyEmpty: true, // pragma: allowlist secret
+        // HomeLight contact-detail read: default the subject guard to the
+        // lead's first name and require the contact-email prefix.
+        subjectFirstName: "Javier",
+        requireHomeLightSubject: true // pragma: allowlist secret
       }
     });
+  });
+  it("does not default the contact-email prefix on a New Referral alert parse", () => {
+    const alert = {
+      ...base,
+      fields: [
+        { name: "lead_phone" },
+        { name: "email_price" },
+        { name: "email_timeframe" },
+        { name: "email_summary" }
+      ]
+    };
+    const r = planStep(alert, { vars: { lead_first_name: "Tim", city: "Mesa" } });
+    expect(r.ok).toBe(true); // pragma: allowlist secret
+    if (!r.ok || r.action.kind !== "email_extract") return;
+    expect(r.action.subjectFirstName).toBeUndefined();
+    expect(r.action.requireHomeLightSubject).toBeUndefined();
   });
   it("drops terms that render blank so a missing optional var never blocks the match", () => {
     const r = planStep(base, { vars: { lead_first_name: "Javier" } });

@@ -138,6 +138,13 @@ export type DocumentOption = { id: string; title: string; expired: boolean };
 /** A saved agent, offered in the run_agent step picker. */
 export type AgentOption = { id: string; name: string; enabled: boolean };
 
+/** A business custom table, offered in the add_table_row step picker. */
+export type CustomTableOption = {
+  id: string;
+  name: string;
+  fields: Array<{ id: string; label: string }>;
+};
+
 const inputClass =
   "w-full rounded-md border border-parchment/15 bg-deep-ink/40 px-3 py-2 text-sm text-parchment placeholder:text-parchment/30 focus:border-signal-teal focus:outline-none";
 const labelClass = "block text-xs font-medium text-parchment/60 mb-1";
@@ -673,6 +680,10 @@ function newStep(type: FlowStep["type"], examples: AiFlowExampleCopy): FlowStep 
       return { id, type, keyFromTrigger: "participants", saveAs: "saved_url" };
     case "upsert_customer":
       return { id, type, phoneVar: "lead_phone", nameVar: "lead_name", emailVar: "lead_email" };
+    case "add_table_row":
+      // tableId is filled from the picker; the empty string never saves (the
+      // API validates the table exists for this business).
+      return { id, type, tableId: "", values: {} };
     case "update_contact":
       return { id, type, phoneVar: "lead_phone", addTags: ["Contacted"], removeTags: ["New Lead"] };
     case "classify":
@@ -1382,6 +1393,8 @@ export function AiFlowsManager({
   const [documents, setDocuments] = useState<DocumentOption[]>([]);
   // Saved agents for the run_agent step picker.
   const [agents, setAgents] = useState<AgentOption[]>([]);
+  // Business custom tables for the add_table_row step picker.
+  const [tables, setTables] = useState<CustomTableOption[]>([]);
   // Run-now panel: which flow's panel is open, its input, and the last outcome.
   const [runFor, setRunFor] = useState<string | null>(null);
   const [runInput, setRunInput] = useState("");
@@ -1705,6 +1718,53 @@ export function AiFlowsManager({
                 typeof a.id === "string" && typeof a.name === "string"
             )
             .map((a) => ({ id: a.id, name: a.name, enabled: a.enabled !== false }))
+        );
+      } catch {
+        /* picker stays empty */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [businessId]);
+
+  // Business custom tables for the add_table_row step picker. Best-effort:
+  // on failure the picker hides and the step shows a hint.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(
+          `/api/dashboard/custom-tables?businessId=${encodeURIComponent(businessId)}`,
+          { cache: "no-store" }
+        );
+        const json = (await res.json()) as {
+          ok: boolean;
+          data?: {
+            tables?: Array<{
+              id?: string;
+              name?: string;
+              fields?: Array<{ id?: string; label?: string; enabled?: boolean }>;
+            }>;
+          };
+        };
+        if (cancelled || !json.ok || !json.data?.tables) return;
+        setTables(
+          json.data.tables
+            .filter(
+              (t): t is { id: string; name: string; fields: Array<{ id: string; label: string; enabled?: boolean }> } =>
+                typeof t.id === "string" && typeof t.name === "string" && Array.isArray(t.fields)
+            )
+            .map((t) => ({
+              id: t.id,
+              name: t.name,
+              fields: t.fields
+                .filter(
+                  (f): f is { id: string; label: string } =>
+                    typeof f.id === "string" && typeof f.label === "string" && f.enabled !== false
+                )
+                .map((f) => ({ id: f.id, label: f.label }))
+            }))
         );
       } catch {
         /* picker stays empty */
@@ -2457,6 +2517,7 @@ export function AiFlowsManager({
                     people={pickerPeople}
                     documents={documents}
                     agents={agents}
+                    tables={tables}
                     examples={examples}
                     timezoneInput={editorTz(businessTimezone, editor.timeWindow?.timezone)}
                     suggestVars={
@@ -3411,6 +3472,7 @@ export function AiFlowsManager({
                 people={pickerPeople}
                 documents={documents}
                 agents={agents}
+                tables={tables}
                 examples={examples}
                 timezoneInput={editorTz(businessTimezone, editor.timeWindow?.timezone)}
                 suggestVars={
@@ -4251,6 +4313,7 @@ function StepFields({
   people,
   documents,
   agents,
+  tables,
   examples,
   suggestVars,
   timezoneInput
@@ -4280,6 +4343,8 @@ function StepFields({
   documents: DocumentOption[];
   /** Saved agents for the run_agent picker. */
   agents: AgentOption[];
+  /** Business custom tables for the add_table_row picker. */
+  tables: CustomTableOption[];
   examples: AiFlowExampleCopy;
   /** Business zone, then this flow's time window. Used only when a window is turned on. */
   timezoneInput: FlowEditorTimezoneInput;
@@ -6459,6 +6524,105 @@ function StepFields({
           value={step.languageVar ?? ""}
           onChange={(v) => patchStep(index, { languageVar: v || undefined })}
           help='A variable holding "en" or "es" (anything else is ignored), e.g. a field that extracted "she speaks Spanish". Saves it on the contact so later texts, emails, and AI replies use that language. Their own replies can still correct it.'
+        />
+      </div>
+    );
+  }
+  if (step.type === "add_table_row") {
+    const table = tables.find((t) => t.id === step.tableId);
+    const mappedKeys = Object.keys(step.values);
+    return (
+      <div className="space-y-2">
+        <div>
+          <label className={labelClass}>Table</label>
+          <select
+            className={inputClass}
+            value={step.tableId}
+            onChange={(e) => {
+              const picked = tables.find((t) => t.id === e.target.value);
+              // A new table has its own columns, so stale mappings and the
+              // upsert key go with the old table.
+              patchStep(index, {
+                tableId: e.target.value,
+                tableName: picked?.name,
+                values: {},
+                upsertKeyField: undefined
+              });
+            }}
+          >
+            <option value="">Pick a table…</option>
+            {tables.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name}
+              </option>
+            ))}
+          </select>
+          {tables.length === 0 && (
+            <p className="mt-1 text-[11px] text-parchment/40">
+              No custom tables yet, create one under Data → Tables first.
+            </p>
+          )}
+        </div>
+        {table && (
+          <>
+            <label className={labelClass}>Column values (templates)</label>
+            {table.fields.map((f) => (
+              <Field
+                key={f.id}
+                label={f.label}
+                value={step.values[f.id] ?? ""}
+                onChange={(v) => {
+                  const next = { ...step.values };
+                  if (v.trim()) next[f.id] = v;
+                  else delete next[f.id];
+                  // Dropping a mapped column drops it as the upsert key too.
+                  patchStep(index, {
+                    values: next,
+                    ...(step.upsertKeyField === f.id && !next[f.id]
+                      ? { upsertKeyField: undefined }
+                      : {})
+                  });
+                }}
+                help="A template, e.g. {{vars.lead_name}} or {{trigger.page_name}}."
+              />
+            ))}
+            <div>
+              <label className={labelClass}>Upsert key (optional)</label>
+              <select
+                className={inputClass}
+                value={step.upsertKeyField ?? ""}
+                onChange={(e) =>
+                  patchStep(index, { upsertKeyField: e.target.value || undefined })
+                }
+              >
+                <option value="">Insert a new row every time</option>
+                {mappedKeys.map((k) => {
+                  const field = table.fields.find((f) => f.id === k);
+                  return (
+                    <option key={k} value={k}>
+                      {field?.label ?? k}
+                    </option>
+                  );
+                })}
+              </select>
+              <p className="mt-1 text-[11px] text-parchment/40">
+                When set, a redelivery updates the row whose key column matches instead of
+                adding a duplicate.
+              </p>
+            </div>
+          </>
+        )}
+        <Field
+          label="Contact phone variable (optional)"
+          value={step.contactPhoneVar ?? ""}
+          onChange={(v) => patchStep(index, { contactPhoneVar: v.trim() ? v.trim() : undefined })}
+          help="A variable holding the lead's phone, e.g. lead_phone. On a contact-linked table the row is linked to that contact, and the step fails when no contact with that phone exists yet."
+        />
+        <Field
+          label="Save the row id as (optional)"
+          value={step.saveAs ?? ""}
+          onChange={(v) => patchStep(index, { saveAs: v.trim() ? v.trim() : undefined })}
+          help="A short name so later steps can reuse the row id (e.g. lead_row_id)."
         />
       </div>
     );

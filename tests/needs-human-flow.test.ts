@@ -87,7 +87,8 @@ describe("ensureNeedsHumanTeamFlow", () => {
   it("creates the flow when absent", async () => {
     const { db, calls } = fakeDb([
       { data: null }, // name lookup: absent
-      { data: { id: "flow-9" } } // insert returning id
+      { data: { id: "flow-9" } }, // insert returning id
+      { data: [{ id: "flow-9", enabled: true, deleted_at: null }] } // converge: only our row
     ]);
     const res = await ensureNeedsHumanTeamFlow(BIZ, db as never);
     expect(res).toEqual({ flowId: "flow-9", created: true });
@@ -96,6 +97,17 @@ describe("ensureNeedsHumanTeamFlow", () => {
     expect(row.name).toBe(NEEDS_HUMAN_TEAM_FLOW_NAME);
     expect(row.enabled).toBe(true);
     expect(row.business_id).toBe(BIZ);
+    // The converge re-select lists live rows only, oldest first.
+    expect(calls.filter((c) => c.name === "is")).toEqual([
+      { name: "is", args: ["deleted_at", null] }
+    ]);
+    expect(calls.filter((c) => c.name === "order").map((c) => c.args)).toEqual([
+      ["deleted_at", { ascending: false }],
+      ["created_at", { ascending: true }],
+      ["created_at", { ascending: true }],
+      ["id", { ascending: true }]
+    ]);
+    expect(calls.some((c) => c.name === "update")).toBe(false);
   });
 
   it("re-enables an existing disabled flow instead of duplicating it", async () => {
@@ -132,6 +144,125 @@ describe("ensureNeedsHumanTeamFlow", () => {
     const res = await ensureNeedsHumanTeamFlow(BIZ, db as never);
     expect(res).toEqual({ flowId: "flow-1", created: false });
     expect(calls.some((c) => c.name === "update" || c.name === "insert")).toBe(false);
+  });
+
+  it("lost race soft-deletes its own insert and uses the oldest live row", async () => {
+    // Two callers racing the lookup-then-insert seed two flows with the
+    // same name. There is no unique index on the name, so the insert
+    // succeeds for both; the converge re-select finds the oldest live
+    // row, the loser soft-deletes its own insert and uses the oldest.
+    const { db, calls } = fakeDb([
+      { data: null }, // name lookup: absent
+      { data: { id: "flow-loser" } }, // insert succeeds (no 23505 without the index)
+      {
+        data: [
+          { id: "flow-winner", enabled: true, deleted_at: null },
+          { id: "flow-loser", enabled: true, deleted_at: null }
+        ]
+      }, // converge: oldest live row first
+      { data: null } // soft-delete of our own insert
+    ]);
+    const res = await ensureNeedsHumanTeamFlow(BIZ, db as never);
+    expect(res).toEqual({ flowId: "flow-winner", created: false });
+    expect(calls.filter((c) => c.name === "insert")).toHaveLength(1);
+    const updates = calls.filter((c) => c.name === "update");
+    expect(updates).toHaveLength(1);
+    const softDelete = updates[0].args[0] as { deleted_at: string; enabled: boolean };
+    expect(typeof softDelete.deleted_at).toBe("string");
+    expect(softDelete.enabled).toBe(false);
+    const updateIdx = calls.indexOf(updates[0]);
+    const scopedEq = calls.slice(updateIdx).find((c) => c.name === "eq");
+    expect(scopedEq?.args).toEqual(["id", "flow-loser"]);
+  });
+
+  it("lost race with a disabled winner: soft-deletes its own insert and re-enables the winner", async () => {
+    const { db, calls } = fakeDb([
+      { data: null }, // name lookup: absent
+      { data: { id: "flow-loser" } }, // insert succeeds
+      {
+        data: [
+          { id: "flow-winner", enabled: false, deleted_at: null },
+          { id: "flow-loser", enabled: true, deleted_at: null }
+        ]
+      }, // converge: oldest live row first, disabled
+      { data: null }, // soft-delete of our own insert
+      { data: null } // re-enable the winner
+    ]);
+    const res = await ensureNeedsHumanTeamFlow(BIZ, db as never);
+    expect(res).toEqual({ flowId: "flow-winner", created: false });
+    const updates = calls.filter((c) => c.name === "update");
+    expect(updates).toHaveLength(2);
+    expect((updates[0].args[0] as { enabled: boolean }).enabled).toBe(false);
+    expect(updates[1].args[0]).toEqual({ enabled: true });
+    const secondEq = calls.slice(calls.indexOf(updates[1])).find((c) => c.name === "eq");
+    expect(secondEq?.args).toEqual(["id", "flow-winner"]);
+  });
+
+  it("won race keeps its own insert", async () => {
+    const { db, calls } = fakeDb([
+      { data: null }, // name lookup: absent
+      { data: { id: "flow-9" } }, // insert succeeds
+      { data: [{ id: "flow-9", enabled: true, deleted_at: null }] } // converge: only our row
+    ]);
+    const res = await ensureNeedsHumanTeamFlow(BIZ, db as never);
+    expect(res).toEqual({ flowId: "flow-9", created: true });
+    expect(calls.some((c) => c.name === "update")).toBe(false);
+  });
+
+  it("live row preferred over deleted in the lookup", async () => {
+    // The lookup orders deleted_at DESC (NULL first) before created_at,
+    // so when both a live row and an older soft-deleted row exist, the
+    // live row is returned and the deleted one is never restored next
+    // to it.
+    const { db, calls } = fakeDb([
+      { data: { id: "flow-1", enabled: true, deleted_at: null } }
+    ]);
+    const res = await ensureNeedsHumanTeamFlow(BIZ, db as never);
+    expect(res).toEqual({ flowId: "flow-1", created: false });
+    expect(calls.filter((c) => c.name === "order").map((c) => c.args)).toEqual([
+      ["deleted_at", { ascending: false }],
+      ["created_at", { ascending: true }]
+    ]);
+    expect(calls.some((c) => c.name === "update" || c.name === "insert")).toBe(false);
+  });
+
+  it("throws when the converge re-select fails", async () => {
+    const { db } = fakeDb([
+      { data: null }, // name lookup: absent
+      { data: { id: "flow-9" } }, // insert succeeds
+      { data: null, error: { message: "boom" } } // converge re-select fails
+    ]);
+    await expect(ensureNeedsHumanTeamFlow(BIZ, db as never)).rejects.toThrow(
+      "ensureNeedsHumanTeamFlow: converge"
+    );
+  });
+
+  it("throws when the converge re-select finds no live rows", async () => {
+    const { db } = fakeDb([
+      { data: null }, // name lookup: absent
+      { data: { id: "flow-9" } }, // insert succeeds
+      { data: [] } // converge: no live rows (our insert should be there)
+    ]);
+    await expect(ensureNeedsHumanTeamFlow(BIZ, db as never)).rejects.toThrow(
+      "ensureNeedsHumanTeamFlow: converge: no live flow found after insert"
+    );
+  });
+
+  it("throws when the converge soft-delete fails", async () => {
+    const { db } = fakeDb([
+      { data: null }, // name lookup: absent
+      { data: { id: "flow-loser" } }, // insert succeeds
+      {
+        data: [
+          { id: "flow-winner", enabled: true, deleted_at: null },
+          { id: "flow-loser", enabled: true, deleted_at: null }
+        ]
+      }, // converge: oldest live row first
+      { data: null, error: { message: "boom" } } // soft-delete of our own insert fails
+    ]);
+    await expect(ensureNeedsHumanTeamFlow(BIZ, db as never)).rejects.toThrow(
+      "ensureNeedsHumanTeamFlow: converge soft-delete"
+    );
   });
 
   it("throws on lookup/insert/enable errors (the toggle save must fail loudly)", async () => {
@@ -219,6 +350,7 @@ describe("applyNeedsHumanTeamFirstSetting", () => {
     const { db, calls } = fakeDb([
       { data: null }, // flow lookup: absent
       { data: { id: "flow-9" } }, // insert (armed)
+      { data: [{ id: "flow-9", enabled: true, deleted_at: null }] }, // converge: only our row
       { data: null, error: { message: "boom" } }, // column write fails
       { data: null } // disarm update (rollback)
     ]);

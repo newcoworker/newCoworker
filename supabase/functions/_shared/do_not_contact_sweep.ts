@@ -17,7 +17,8 @@
 import {
   DO_NOT_CONTACT_MAX_ATTEMPTS,
   clampForDoNotContact,
-  isDialableE164
+  isDialableE164,
+  matchSpokenOptOut
 } from "./do_not_contact.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -62,12 +63,24 @@ function asRows(data: unknown): Record<string, unknown>[] {
 function formatLines(data: unknown): string {
   const lines: string[] = [];
   for (const row of asRows(data)) {
-    const text = typeof row.text === "string" ? row.text.trim() : "";
+    const text = typeof row.content === "string" ? row.content.trim() : "";
     if (!text) continue;
     const role = row.role === "caller" ? "Caller" : "Assistant";
     lines.push(`${role}: ${text}`);
   }
   return lines.join("\n");
+}
+
+/** The caller's own words, one line per turn, in order. */
+function callerLines(data: unknown): string[] {
+  const lines: string[] = [];
+  for (const row of asRows(data)) {
+    if (row.role !== "caller") continue;
+    const text = typeof row.content === "string" ? row.content.trim() : "";
+    if (!text) continue;
+    lines.push(text);
+  }
+  return lines;
 }
 
 async function stamp(
@@ -172,7 +185,7 @@ export async function processDoNotContactSweep(
 
     const turns = (await client
       .from("voice_call_transcript_turns")
-      .select("role, text")
+      .select("role, content")
       .eq("transcript_id", row.id)
       .order("turn_index", { ascending: true })) as Rows;
     if (turns.error) {
@@ -187,6 +200,14 @@ export async function processDoNotContactSweep(
       continue;
     }
 
+    // A spoken opt-out is as explicit as a texted STOP, so it goes to the
+    // review route with the deterministic match attached: the route applies
+    // the flag and sends the owner the same alert as the model path, with
+    // no model call. The route's reply decides the counts below, exactly
+    // as for a model dispatch.
+    const spoken = matchSpokenOptOut(callerLines(turns.data).join("\n"));
+    const spokenQuote = spoken.matched ? spoken.quote : undefined;
+
     dispatched += 1;
     try {
       const res = await doFetch(endpoint, {
@@ -200,7 +221,8 @@ export async function processDoNotContactSweep(
           businessId: row.business_id,
           transcriptId: row.id,
           callerE164: row.caller_e164,
-          text: clampForDoNotContact(text)
+          text: clampForDoNotContact(text),
+          ...(spokenQuote ? { spokenQuote } : {})
         })
       });
       if (!res.ok) {

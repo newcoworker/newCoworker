@@ -14,6 +14,7 @@ import {
   bookingClockLabel,
   bookingCopyError,
   bookingDateLabel,
+  bookingPageBrandMeta,
   bookingPageMeta,
   isBrandHexColor,
   isReplyToEmail,
@@ -209,6 +210,84 @@ describe("bookingPageMeta", () => {
     expect(bookingPageMeta("Fillrate", "Fillrate Fit Call")).toEqual({
       title: "Book Fillrate Fit Call | Fillrate",
       description: "Book Fillrate Fit Call with Fillrate"
+    });
+  });
+});
+
+describe("bookingPageBrandMeta", () => {
+  it("brands a meeting page: absolute title, page description, wide logo", () => {
+    expect(
+      bookingPageBrandMeta(
+        {
+          ...FILLRATE,
+          description: "Book a fit call with Fillrate's AI team."
+        } as never,
+        "Fillrate Fit Call"
+      )
+    ).toEqual({
+      brandName: "Fillrate",
+      title: "Fillrate Fit Call | Fillrate",
+      description: "Book a fit call with Fillrate's AI team.",
+      imageUrl: "https://cdn.example.com/fillrate-wide-dark.png"
+    });
+  });
+
+  it("falls back to the square logo for the social image, then to no image", () => {
+    expect(
+      bookingPageBrandMeta(
+        { ...FILLRATE, logo_url_wide: null } as never,
+        "Fillrate Fit Call"
+      )
+    ).toMatchObject({
+      imageUrl: "https://cdn.example.com/fillrate-square-dark.png"
+    });
+    expect(
+      bookingPageBrandMeta(
+        { ...FILLRATE, logo_url_wide: null, logo_url: null } as never,
+        "Fillrate Fit Call"
+      )
+    ).toMatchObject({ imageUrl: null });
+    expect(
+      bookingPageBrandMeta(
+        { ...FILLRATE, logo_url_wide: "   ", logo_url: "   " } as never,
+        "Fillrate Fit Call"
+      )
+    ).toMatchObject({ imageUrl: null });
+  });
+
+  it("names the menu page 'Book a call' and falls back to the standard description", () => {
+    expect(bookingPageBrandMeta(FILLRATE as never)).toEqual({
+      brandName: "Fillrate",
+      title: "Book a call | Fillrate",
+      description: "Book a call with Fillrate",
+      imageUrl: "https://cdn.example.com/fillrate-wide-dark.png"
+    });
+    expect(
+      bookingPageBrandMeta({ ...FILLRATE, description: "   " } as never, "Fillrate Fit Call")
+    ).toMatchObject({ description: "Book Fillrate Fit Call with Fillrate" });
+  });
+
+  it("returns null when the page has no brand", () => {
+    expect(bookingPageBrandMeta({ ...FILLRATE, brand_name: null } as never)).toBeNull();
+    expect(bookingPageBrandMeta({ ...FILLRATE, brand_name: "   " } as never)).toBeNull();
+    expect(bookingPageBrandMeta({} as never)).toBeNull();
+  });
+
+  it("trims a padded brand name, meeting name, and logo URLs", () => {
+    expect(
+      bookingPageBrandMeta(
+        {
+          ...FILLRATE,
+          brand_name: "  Fillrate  ",
+          logo_url_wide: "  https://cdn.example.com/wide.png  "
+        } as never,
+        "  Fillrate Fit Call  "
+      )
+    ).toEqual({
+      brandName: "Fillrate",
+      title: "Fillrate Fit Call | Fillrate",
+      description: "Book Fillrate Fit Call with Fillrate",
+      imageUrl: "https://cdn.example.com/wide.png"
     });
   });
 });

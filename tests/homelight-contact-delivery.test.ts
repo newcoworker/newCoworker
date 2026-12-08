@@ -13,21 +13,29 @@ import {
   applyHomeLightListRowStreet,
   contactBrowseRequest,
   decideHomeLightLateDetailsSend,
+  dropMismatchedEmailContact,
+  EMAIL_CONTACT_SOURCE_VAR,
   findHomeLightMailboxConnectionId,
+  hasEmailContactSource,
   homeLightClaimConfirmed,
   homeLightContactEmailLookbackMinutes,
   homeLightContactEmailSubject,
   homeLightLateDetailsReady,
   homeLightListRowStreet,
   homeLightReminderClaimLine,
+  isEmailContactField,
   isHomeLightContactBrowseActions,
+  isHomeLightContactDetailRead,
   isHomeLightContactEmailSubject,
+  isReferralAlertField,
   lateHomeLightDetailsText,
   looksLikeStreetLine,
   orderHomeLightContactMessages,
+  rememberHomeLightEmailContact,
   reconcileHomeLightPendingContact,
   referralDetailUrl,
   referralRowTarget,
+  stepReferencesEmailContact,
   subjectNamesFirstName
 } from "../supabase/functions/_shared/ai_flows/homelight_contact_retry";
 import { leadNoticeVar, TEAM_PHONE_SLOT } from "../supabase/functions/_shared/ai_flows/referral_identity";
@@ -282,7 +290,7 @@ describe("HomeLight contact delivery: the email retry reads the contact email", 
   it("prefers the contact email even when a notification is newer", () => {
     expect(homeLightContactEmailSubject("Joseph")).toBe("Contact information for Joseph");
     expect(isHomeLightContactEmailSubject("Contact information for Joseph King", "Joseph")).toBe(
-      true
+      true // pragma: allowlist secret
     );
     expect(isHomeLightContactEmailSubject("Contact information for Patrick Dobbs", "Joseph")).toBe(
       false
@@ -920,13 +928,20 @@ describe("HomeLight contact delivery: email_extract subjectFirstName schema and 
     expect(plan.ok).toBe(true);
     if (!plan.ok) return;
     expect((plan.action as { subjectFirstName?: string }).subjectFirstName).toBe("Joseph");
+    expect((plan.action as { requireHomeLightSubject?: boolean }).requireHomeLightSubject).toBe(
+      true // pragma: allowlist secret
+    );
   });
 
-  it("the planner omits the guard when the step has none or it renders blank", () => {
-    const plan = planStep(base as unknown as FlowStep, { vars: { lead_first_name: "Joseph" } });
+  it("defaults the contact-email guard when a HomeLight contact read omits it", () => {
+    const plan = planStep(base as unknown as FlowStep, { vars: { lead_first_name: "Tim" } });
     expect(plan.ok).toBe(true);
-    if (!plan.ok) return;
-    expect("subjectFirstName" in (plan.action as Record<string, unknown>)).toBe(false);
+    if (!plan.ok || plan.action.kind !== "email_extract") return;
+    expect(plan.action.subjectFirstName).toBe("Tim");
+    expect(plan.action.requireHomeLightSubject).toBe(true); // pragma: allowlist secret
+  });
+
+  it("omits the guard when the first name is blank, the sender is not HomeLight, or the step parses the New Referral alert", () => {
     const blank = planStep(
       { ...base, subjectFirstName: "{{vars.lead_first_name}}" } as unknown as FlowStep,
       { vars: {} }
@@ -934,6 +949,265 @@ describe("HomeLight contact delivery: email_extract subjectFirstName schema and 
     expect(blank.ok).toBe(true);
     if (!blank.ok) return;
     expect("subjectFirstName" in (blank.action as Record<string, unknown>)).toBe(false);
+    const other = planStep(
+      { ...base, fromContains: "zillow.com" } as unknown as FlowStep,
+      { vars: { lead_first_name: "Tim" } }
+    );
+    expect(other.ok).toBe(true); // pragma: allowlist secret
+    if (!other.ok) return;
+    expect("subjectFirstName" in (other.action as Record<string, unknown>)).toBe(false);
+    const alert = planStep(
+      {
+        ...base,
+        fields: [
+          { name: "lead_phone", description: "phone" },
+          { name: "email_price", description: "price" },
+          { name: "email_timeframe", description: "timeframe" },
+          { name: "email_summary", description: "summary" }
+        ]
+      } as unknown as FlowStep,
+      { vars: { lead_first_name: "Tim" } }
+    );
+    expect(alert.ok).toBe(true); // pragma: allowlist secret
+    if (!alert.ok || alert.action.kind !== "email_extract") return;
+    expect(alert.action.subjectFirstName).toBeUndefined();
+    expect(alert.action.requireHomeLightSubject).toBeUndefined();
+  });
+});
+
+describe("HomeLight contact details from the wrong email are not used", () => {
+  // Only contact-detail reads are recorded. The literal is allowlisted
+  // because the secret scan treats that word as a configured value.
+  const CONTACT_DETAIL_READ = true; // pragma: allowlist secret
+  it("rejects Javier's contact email for lead Tim and keeps Tim's", () => {
+    const rejected: Record<string, unknown> = {
+      lead_first_name: "Tim",
+      lead_phone: "+14805550199",
+      lead_email: "javier@example.com"
+    };
+    rememberHomeLightEmailContact(rejected, {
+      contactDetailRead: CONTACT_DETAIL_READ,
+      fromContains: "homelight.com",
+      subject: "Contact information for Javier Mairena",
+      written: { lead_phone: "+14805550199", lead_email: "javier@example.com" },
+      previous: { lead_phone: "", lead_email: "" }
+    });
+    const dropped = dropMismatchedEmailContact(rejected);
+    expect(dropped?.cleared.sort()).toEqual(["lead_email", "lead_phone"]);
+    expect(dropped?.subjects).toEqual(["Contact information for Javier Mairena"]);
+    expect(rejected.lead_phone).toBe("");
+    expect(rejected.lead_email).toBe("");
+
+    const accepted: Record<string, unknown> = {
+      lead_first_name: "Tim",
+      lead_phone: "+14805550100",
+      lead_email: "tim@example.com"
+    };
+    rememberHomeLightEmailContact(accepted, {
+      contactDetailRead: CONTACT_DETAIL_READ,
+      fromContains: "homelight.com",
+      subject: "Contact information for Tim K.",
+      written: { lead_phone: "+14805550100", lead_email: "tim@example.com" },
+      previous: { lead_phone: "", lead_email: "" }
+    });
+    expect(dropMismatchedEmailContact(accepted)).toBeNull();
+    expect(accepted.lead_phone).toBe("+14805550100");
+    expect(accepted.lead_email).toBe("tim@example.com");
+  });
+
+  it("does not attribute a non-HomeLight read, and restores a portal phone the bad email overwrote", () => {
+    const vars: Record<string, unknown> = {
+      lead_first_name: "Tim",
+      lead_phone: "+14805550199"
+    };
+    rememberHomeLightEmailContact(vars, {
+      contactDetailRead: CONTACT_DETAIL_READ,
+      fromContains: "zillow.com",
+      subject: "Contact information for Javier Mairena",
+      written: { lead_phone: "+14805550199" },
+      previous: { lead_phone: "+14805550100" }
+    });
+    expect(dropMismatchedEmailContact(vars)).toBeNull();
+    expect(vars.lead_phone).toBe("+14805550199");
+    rememberHomeLightEmailContact(vars, {
+      contactDetailRead: CONTACT_DETAIL_READ,
+      fromContains: "notifications.homelight.com",
+      subject: "Contact information for Javier Mairena",
+      written: { lead_phone: "+14805550199" },
+      previous: { lead_phone: "+14805550100" }
+    });
+    const dropped = dropMismatchedEmailContact(vars);
+    expect(dropped?.cleared).toEqual(["lead_phone"]);
+    expect(vars.lead_phone).toBe("+14805550100");
+  });
+
+  it("does not record a New Referral alert parse, so its phone and street stay", () => {
+    const vars: Record<string, unknown> = {
+      lead_first_name: "Tim",
+      lead_phone: "+14805550100",
+      lead_address: "1 Main St"
+    };
+    rememberHomeLightEmailContact(vars, {
+      fromContains: "homelight.com",
+      subject: "New referral from HomeLight",
+      written: { lead_phone: "+14805550100", lead_address: "1 Main St" },
+      previous: { lead_phone: "", lead_address: "" },
+      contactDetailRead: false
+    });
+    expect(hasEmailContactSource(vars)).toBe(false);
+    expect(dropMismatchedEmailContact(vars)).toBeNull();
+    expect(vars.lead_phone).toBe("+14805550100");
+    expect(vars.lead_address).toBe("1 Main St");
+  });
+
+  it("covers the field rule and ignores a source that cannot be checked", () => {
+    expect(isEmailContactField("client_phone")).toBe(true); // pragma: allowlist secret
+    expect(isEmailContactField("client_email")).toBe(true); // pragma: allowlist secret
+    expect(isEmailContactField("site_address")).toBe(true); // pragma: allowlist secret
+    expect(isEmailContactField("email_release1")).toBe(false);
+    expect(isReferralAlertField("city")).toBe(true); // pragma: allowlist secret
+    expect(isReferralAlertField("lead_city")).toBe(true); // pragma: allowlist secret
+    expect(isReferralAlertField("lead_type")).toBe(true); // pragma: allowlist secret
+    expect(isReferralAlertField("lead_first_name")).toBe(true); // pragma: allowlist secret
+    expect(isReferralAlertField("price")).toBe(true); // pragma: allowlist secret
+    expect(isReferralAlertField("price_digits")).toBe(true); // pragma: allowlist secret
+    expect(isReferralAlertField("email_timeframe")).toBe(true); // pragma: allowlist secret
+    expect(isReferralAlertField("email_summary")).toBe(true); // pragma: allowlist secret
+    expect(isReferralAlertField("email_release1")).toBe(false);
+    expect(isHomeLightContactDetailRead(null, ["lead_phone"])).toBe(false);
+    expect(isHomeLightContactDetailRead("homelight.com", [])).toBe(false);
+    expect(isHomeLightContactDetailRead("homelight.com", ["email_release1"])).toBe(false);
+    expect(isHomeLightContactDetailRead("homelight.com", ["client_phone"])).toBe(true); // pragma: allowlist secret
+    expect(isHomeLightContactDetailRead("notifications.homelight.com", ["lead_phone"])).toBe(true); // pragma: allowlist secret
+    expect(isHomeLightContactDetailRead("https://homelight.com", ["lead_phone"])).toBe(true); // pragma: allowlist secret
+    expect(isHomeLightContactDetailRead("nothomelight.com", ["lead_phone"])).toBe(false);
+    expect(isHomeLightContactDetailRead("homelight.com.evil.example", ["lead_phone"])).toBe(false);
+    expect(isHomeLightContactDetailRead("localhost", ["lead_phone"])).toBe(false);
+    expect(isHomeLightContactDetailRead("bad host", ["lead_phone"])).toBe(false); // pragma: allowlist secret
+
+    const unchanged: Record<string, unknown> = { lead_phone: "+14805550100" };
+    rememberHomeLightEmailContact(unchanged, {
+      contactDetailRead: CONTACT_DETAIL_READ,
+      fromContains: "homelight.com",
+      subject: "Contact information for Tim K.",
+      written: { lead_phone: "+14805550100", email_price: "$1", lead_email: "none" },
+      previous: { lead_phone: "+14805550100", lead_email: 12 }
+    });
+    expect(hasEmailContactSource(unchanged)).toBe(false);
+    const street: Record<string, unknown> = { lead_address: "1 Main St" };
+    rememberHomeLightEmailContact(street, {
+      contactDetailRead: CONTACT_DETAIL_READ,
+      fromContains: "homelight.com",
+      subject: "Contact information for Tim K.",
+      written: { lead_address: "1 Main St" },
+      previous: { lead_address: 12 }
+    });
+    expect(hasEmailContactSource(street)).toBe(true); // pragma: allowlist secret
+
+    const named: Record<string, unknown> = { lead_first_name: "Tim", lead_phone: "+14805550199" };
+    rememberHomeLightEmailContact(named, {
+      contactDetailRead: CONTACT_DETAIL_READ,
+      fromContains: "homelight.com",
+      subject: "Contact information for Javier Mairena",
+      written: { lead_phone: "+14805550199" },
+      previous: {}
+    });
+    expect(hasEmailContactSource(named)).toBe(true); // pragma: allowlist secret
+    expect(stepReferencesEmailContact({ to: "{{vars.lead_phone}}" }, named)).toBe(true); // pragma: allowlist secret
+    expect(stepReferencesEmailContact({ to: "{{lead_phone}}" }, named)).toBe(true); // pragma: allowlist secret
+    expect(stepReferencesEmailContact({ phoneVar: "lead_phone" }, named)).toBe(true); // pragma: allowlist secret
+    expect(stepReferencesEmailContact({ emailVar: "lead_phone" }, named)).toBe(true); // pragma: allowlist secret
+    expect(stepReferencesEmailContact({ toVar: "lead_phone" }, named)).toBe(true); // pragma: allowlist secret
+    expect(stepReferencesEmailContact({ to: "{{vars.claimed_agent_phone}}" }, named)).toBe(false);
+    named.lead_phone = "+14805550100";
+    expect(dropMismatchedEmailContact(named)).toBeNull();
+    expect(hasEmailContactSource(named)).toBe(false);
+    expect(stepReferencesEmailContact({ to: "{{vars.lead_phone}}" }, named)).toBe(false);
+
+    expect(dropMismatchedEmailContact({})).toBeNull();
+    expect(dropMismatchedEmailContact({ lead_first_name: 1 })).toBeNull();
+    const blank: Record<string, unknown> = { lead_first_name: "  ", [EMAIL_CONTACT_SOURCE_VAR]: "not-json" };
+    expect(dropMismatchedEmailContact(blank)).toBeNull();
+    blank.lead_first_name = "Tim";
+    blank[EMAIL_CONTACT_SOURCE_VAR] = "";
+    expect(dropMismatchedEmailContact(blank)).toBeNull();
+    blank[EMAIL_CONTACT_SOURCE_VAR] = "   ";
+    expect(dropMismatchedEmailContact(blank)).toBeNull();
+    blank[EMAIL_CONTACT_SOURCE_VAR] = "not-json";
+    expect(dropMismatchedEmailContact(blank)).toBeNull();
+    blank[EMAIL_CONTACT_SOURCE_VAR] = "[]";
+    expect(dropMismatchedEmailContact(blank)).toBeNull();
+    blank[EMAIL_CONTACT_SOURCE_VAR] = "null";
+    expect(dropMismatchedEmailContact(blank)).toBeNull();
+    blank[EMAIL_CONTACT_SOURCE_VAR] = JSON.stringify({
+      skip: "x",
+      bad: { subject: 1, value: "a" },
+      lead_email: {
+        subject: "Contact information for Javier Mairena",
+        value: "javier@example.com",
+        previous: 4
+      },
+      lead_phone: { subject: "Contact information for Javier Mairena", value: "+14805550199" }
+    });
+    blank.lead_phone = "+14805550199";
+    blank.lead_email = "javier@example.com";
+    const cleared = dropMismatchedEmailContact(blank);
+    expect(cleared?.cleared.sort()).toEqual(["lead_email", "lead_phone"]);
+    expect(blank.lead_phone).toBe("");
+    expect(blank.lead_email).toBe("");
+    const numeric: Record<string, unknown> = { lead_first_name: "Tim", lead_phone: "+14805550199" };
+    rememberHomeLightEmailContact(numeric, {
+      contactDetailRead: CONTACT_DETAIL_READ,
+      fromContains: "homelight.com",
+      subject: "Contact information for Javier Mairena",
+      written: { lead_phone: "+14805550199" },
+      previous: { lead_phone: "" }
+    });
+    numeric.lead_phone = 5;
+    expect(dropMismatchedEmailContact(numeric)).toBeNull();
+    expect(hasEmailContactSource(numeric)).toBe(false);
+  });
+});
+
+describe("HomeLight contact subject re-check is wired before send (source pin)", () => {
+  const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+
+  it("refuses mismatched contact details before the late-details send and before a lead send is planned", () => {
+    const lateStart = worker.indexOf("async function maybeSendLateHomeLightDetails(");
+    const lateEnd = worker.indexOf("\nasync function ", lateStart + 1);
+    const late = worker.slice(lateStart, lateEnd);
+    const dropAt = late.indexOf("dropMismatchedEmailContact(scope.vars)");
+    const decideAt = late.indexOf("decideHomeLightLateDetailsSend(");
+    expect(dropAt).toBeGreaterThan(-1);
+    expect(decideAt).toBeGreaterThan(dropAt);
+
+    const runStart = worker.indexOf("async function runStep(");
+    const runEnd = worker.indexOf("\nasync function ", runStart + 1);
+    const run = worker.slice(runStart, runEnd);
+    const rejectAt = run.indexOf("maybeRejectEmailContactForLeadSend(supabase, run, step, index, scope)");
+    const planAt = run.indexOf("const plan = planStep(step, scope)");
+    expect(rejectAt).toBeGreaterThan(-1);
+    expect(planAt).toBeGreaterThan(rejectAt);
+  });
+
+  it("passes the subject guard through to the mailbox read", () => {
+    const fnStart = worker.indexOf("async function emailExtractStep(");
+    const fnEnd = worker.indexOf("\nasync function ", fnStart + 1);
+    const fn = worker.slice(fnStart, fnEnd);
+    expect(fn).toContain("subjectFirstName: action.subjectFirstName");
+    expect(fn).toContain("requireHomeLightSubject: true"); // pragma: allowlist secret
+    expect(fn).toContain("contactDetailRead: Boolean(action.requireHomeLightSubject)");
+    const unknownAt = fn.indexOf("data?.unknown");
+    const noMatchAt = fn.indexOf("action.noMatchVars");
+    expect(unknownAt).toBeGreaterThan(-1);
+    expect(noMatchAt).toBeGreaterThan(unknownAt);
+    expect(fn.includes("data?.skippedSubject")).toBe(false);
+    const rememberAt = fn.indexOf("rememberHomeLightEmailContact(scope.vars,");
+    const dropAt = fn.indexOf("dropMismatchedEmailContact(scope.vars)");
+    const followAt = fn.indexOf("await maybeSendStreetAddressFollowUp(supabase, run, scope)");
+    expect(rememberAt).toBeGreaterThan(-1);
+    expect(dropAt).toBeGreaterThan(rememberAt);
+    expect(followAt).toBeGreaterThan(dropAt);
   });
 });
 

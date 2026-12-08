@@ -514,3 +514,16 @@ describe("the digest lists contact opt-outs (STOP)", () => {
     expect(block).not.toContain("contactOptOuts = []");
   });
 });
+
+describe("urgent owner alerts are never skipped by a recent team-notify", () => {
+  it("has no recent_team_notify transport suppression", () => {
+    // Joseph Fellenz (Amy Laidlaw, Dec 2 2026): a sms_team_notify went out
+    // at 6:19 PM and the urgent sms_needs_human page that followed had its
+    // SMS and email legs skipped with recent_team_notify, so the owner never
+    // heard about it. An urgent owner alert must never be suppressed
+    // because the team was just notified; the dedupe that caused it is
+    // removed, not narrowed.
+    expect(DENO_DISPATCH).not.toContain("suppressTransports");
+    expect(DENO_DISPATCH).not.toContain("recent_team_notify");
+  });
+});

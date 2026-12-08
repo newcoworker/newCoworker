@@ -25,7 +25,10 @@ const bodySchema = z.object({
   text: z.string().max(20_000).optional(),
   message: z.string().max(4_000).optional(),
   transcriptId: z.string().uuid().optional(),
-  sourceId: z.string().min(1).max(80).optional()
+  sourceId: z.string().min(1).max(80).optional(),
+  // Deterministic spoken opt-out the sweep already matched: the review
+  // applies it and alerts the owner with no model call. Voice only.
+  spokenQuote: z.string().max(4_000).optional()
 });
 
 export async function POST(request: Request): Promise<Response> {
@@ -56,7 +59,8 @@ export async function POST(request: Request): Promise<Response> {
     businessId: body.businessId,
     phoneE164,
     text,
-    sourceId
+    sourceId,
+    spokenQuote: body.spokenQuote
   });
   logger.info("do-not-contact review", {
     businessId: body.businessId,

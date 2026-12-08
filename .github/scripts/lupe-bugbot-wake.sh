@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Dispatch lupe.yml onto the PR branch after Cursor Bugbot finishes
+# Dispatch lupe.yml from the default branch after Cursor Bugbot finishes
 # non-success.
 #
 # check_run workflows always load from the default branch. The review job
 # cannot live in this workflow under the name "lupe": a later unrelated
 # check_run would skip that job, and the checks API returns the latest run
-# per name, which would erase a real review. Dispatching lupe.yml on the PR
-# head branch attaches a fresh check named lupe to that SHA.
+# per name, which would erase a real review. Dispatching lupe.yml from the
+# default branch runs the review definition from main's: a PR that edits
+# lupe.yml cannot change its own review. The dispatched run's own job check
+# named lupe lands on the default branch SHA, not the PR head; lupe.yml
+# creates the lupe check on the PR head itself via the Checks API.
 #
 # Do not dispatch when a lupe check for this head is already in progress.
 # lupe.yml cancels in-progress runs for the same PR, so a second start aborts
-# the review the pull_request job already began.
+# the review the pull_request_target job already began.
 #
 # A succeeded lupe check is not coverage. The gate skip (a draft, fork, or
 # Dependabot PR, or a stale head) also concludes success and never calls
@@ -20,13 +23,14 @@
 # on the head SHA, so it does not depend on workflow-run head_sha or on
 # matching a step name.
 #
-# Expected env: GH_TOKEN, REPO, HEAD_SHA.
+# Expected env: GH_TOKEN, REPO, HEAD_SHA, DEFAULT_BRANCH.
 # PR_NUMBER and HEAD_BRANCH are set when the check_run payload lists the PR.
 # Either may be empty or the literal "null" when it does not.
 set -euo pipefail
 
 : "${REPO:?REPO is required}"
 : "${HEAD_SHA:?HEAD_SHA is required}"
+: "${DEFAULT_BRANCH:?DEFAULT_BRANCH is required}"
 
 log() { echo "$*" >&2; }
 
@@ -78,16 +82,33 @@ if [ -n "$raw" ]; then
   fi
 fi
 
-# A queued workflow run may not have published its check yet. Only an
-# in-flight run blocks here. A completed run is not coverage, even when its
-# model step succeeded: that step list is missed when the run is
-# recorded against the merge commit.
-runs=$(gh api "repos/$REPO/actions/workflows/lupe.yml/runs?head_sha=${HEAD_SHA}&per_page=10" \
-  --jq '.workflow_runs[] | {id, status, conclusion}')
+# A queued run may not have published its check yet. Only an in-flight run
+# blocks here. A completed run is not coverage, even when its model step
+# succeeded: that step list is missed when the run is recorded against the
+# merge commit.
+#
+# A run is in flight for this PR in two shapes. A pull_request_target run
+# sits on the PR head SHA under the PR title, so match it by head_sha. A
+# dispatched run sits on the default-branch SHA under the run name
+# "lupe review for PR #N", so match it by display title. The number is
+# anchored at the end, so a run for PR #471 does not block a wake for
+# PR #47.
+#
+# The newest-30 page misses both shapes: a queued pull_request_target run
+# and a dispatched run that fell off the page. Query unfinished runs only,
+# by status, so the page is the whole set.
+runs=""
+for run_status in queued in_progress waiting requested pending; do
+  page=$(gh api "repos/$REPO/actions/workflows/lupe.yml/runs?status=${run_status}&per_page=100" \
+    --jq '.workflow_runs[] | {id, status, head_sha, display_title}')
+  if [ -n "$page" ]; then
+    runs=$(printf '%s\n%s' "$runs" "$page")
+  fi
+done
 if [ -n "$runs" ]; then
-  run_flight=$(printf '%s\n' "$runs" | jq -s '[.[] | select(.status != "completed")] | length')
+  run_flight=$(printf '%s\n' "$runs" | jq -s --arg pr "$PR_NUMBER" --arg sha "$HEAD_SHA" '[.[] | select(.status != "completed" and (.head_sha == $sha or ((.display_title // "") | test("PR #" + $pr + "$"))))] | length')
   if [ "$run_flight" -gt 0 ]; then
-    log "Loupe is already running for $HEAD_SHA; not dispatching."
+    log "Loupe is already running for PR #$PR_NUMBER; not dispatching."
     exit 0
   fi
 fi
@@ -102,16 +123,16 @@ if [ "$status_state" = "success" ]; then
   exit 0
 fi
 
-# pull_request runs are the primary path. This wake only matters once the
-# branch actually contains lupe.yml; dispatching a ref that lacks the file
-# 404s and would not create a lupe check.
+# The review definition always comes from the default branch. Dispatching
+# a ref that lacks the file 404s and would not create a lupe check, so fail
+# loudly when lupe.yml is not on the default branch.
 # gh api treats -f as a POST body. The contents endpoint then returns 404
 # even when the file is on the branch. Pass ref in the query string so this
 # stays a GET.
-if ! gh api "repos/$REPO/contents/.github/workflows/lupe.yml?ref=${HEAD_BRANCH}" --jq .path >/dev/null; then
-  log "lupe.yml is not on $HEAD_BRANCH; cannot dispatch a lupe check onto that head."
+if ! gh api "repos/$REPO/contents/.github/workflows/lupe.yml?ref=${DEFAULT_BRANCH}" --jq .path >/dev/null; then
+  log "lupe.yml is not on $DEFAULT_BRANCH; cannot dispatch."
   exit 1
 fi
 
-log "Dispatching lupe.yml for PR #$PR_NUMBER on $HEAD_BRANCH."
-gh workflow run lupe.yml --repo "$REPO" --ref "$HEAD_BRANCH" -f "pr_number=$PR_NUMBER"
+log "Dispatching lupe.yml from $DEFAULT_BRANCH for PR #$PR_NUMBER."
+gh workflow run lupe.yml --repo "$REPO" --ref "$DEFAULT_BRANCH" -f "pr_number=$PR_NUMBER"

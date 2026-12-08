@@ -51,6 +51,7 @@ export const STEP_TYPE_LABELS: Record<StepType, string> = {
   browse_action: "Do something on a web page (click / type)",
   recall_url: "Recall a saved link from an earlier run",
   upsert_customer: "Save / update a customer contact",
+  add_table_row: "Add a row to a custom table",
   update_contact: "Update the contact's tags (lead status)",
   classify: "Decide what the message means",
   generate_image: "Create an AI-generated image",
@@ -116,6 +117,8 @@ export const STEP_TYPE_HELP: Record<StepType, string> = {
     "Looks up a link a previous run saved for this same person (by phone) so this run can reuse it.",
   upsert_customer:
     "Creates or updates a customer on your Customers page from details earlier steps found (phone, name, email).",
+  add_table_row:
+    "Adds a row to one of your custom tables from details earlier steps found (lead name, phone, email, page name and so on). Optionally updates the matching row on redelivery instead of adding a duplicate.",
   update_contact:
     "Adds/removes tags on the contact (matched by phone) so your Contacts page always shows each lead's current status - e.g. remove \"New Lead\", add \"Contacted\".",
   classify:
