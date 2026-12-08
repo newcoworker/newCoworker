@@ -41,6 +41,7 @@ import { truncateAtWord } from "../_shared/text_truncate.ts";
 import { trimTrailingChars } from "../_shared/text_trim.ts";
 import { aiflowFailureSummary } from "../_shared/ai_flows/owner_failure_text.ts";
 import { guardOwnerFacingAlertText } from "../_shared/owner_alert_text.ts";
+import { applyLeadAlertCategoryHeader } from "../_shared/lead_alert_category_header.ts";
 import {
   CONTACT_SCOPED_TASK_TYPES,
   resolveContactOwnerTarget,
@@ -955,7 +956,12 @@ serve(async (req: Request) => {
     // so the counted units match the exact body sent.
     const alertLine =
       phiFree?.smsBody ?? `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`;
-    const smsText = alphaProfile ? withAlphaNoReplyLine(alertLine) : alertLine;
+    // Amy-only NEW LEAD / FOLLOW-UP header, decided by the alert's wording.
+    // Built before the meter so the counted units match the body sent.
+    const smsText = applyLeadAlertCategoryHeader(
+      record.business_id,
+      alphaProfile ? withAlphaNoReplyLine(alertLine) : alertLine
+    );
     // Owner alerts are METERED against the tenant's monthly pool like all
     // traffic (Jul 14 2026 policy: nothing is exempt). Since the Nov 6 2026
     // hard-stop the SMS leg RESERVES a slot and is REFUSED at the monthly

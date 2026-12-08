@@ -75,6 +75,7 @@ import {
   guardOwnerFacingAlertText
 } from "../../../supabase/functions/_shared/owner_alert_text";
 import { trimTrailingChars } from "../../../supabase/functions/_shared/text_trim";
+import { applyLeadAlertCategoryHeader } from "../../../supabase/functions/_shared/lead_alert_category_header";
 import { logger } from "@/lib/logger";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { resolveOwnerUiLocaleForEmail } from "@/lib/i18n/owner-locale";
@@ -1118,7 +1119,11 @@ export async function dispatchUrgentNotification(
         claimableAlert
           ? `${alertLine}\nReply 1 to claim, or claim them in the dashboard.`
           : alertLine;
-      const text = alphaProfile ? withAlphaNoReplyLine(claimable) : claimable;
+      // Amy-only NEW LEAD / FOLLOW-UP header, decided by the alert's wording.
+      const text = applyLeadAlertCategoryHeader(
+        input.businessId,
+        alphaProfile ? withAlphaNoReplyLine(claimable) : claimable
+      );
       try {
         const tenantConfig = await getTelnyxMessagingForBusiness(input.businessId);
         // On the alpha profile the sender IS the profile's alpha identity:

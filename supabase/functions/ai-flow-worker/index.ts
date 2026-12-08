@@ -357,6 +357,7 @@ import {
   streetAddressFollowUpText,
   streetFollowUpIdempotencyKey
 } from "../_shared/ai_flows/lead_alert_header.ts";
+import { applyLeadAlertCategoryHeader } from "../_shared/lead_alert_category_header.ts";
 import { readStandingAlertFields } from "../_shared/owner_alert_preferences.ts";
 import { prepareOwnerAlertMessage } from "../_shared/owner_alert_call_summary.ts";
 import { guardOwnerFacingAlertText } from "../_shared/owner_alert_text.ts";
@@ -6895,7 +6896,9 @@ async function sendTeammateSms(
   try {
     const cfg = await messagingConfig(supabase, run.business_id);
     if (!cfg || !toE164) return;
-    const body = prepareSmsBody(`[AiFlow] ${text}`);
+    const body = prepareSmsBody(
+      applyLeadAlertCategoryHeader(run.business_id, `[AiFlow] ${text}`, { idempotencyKey })
+    );
     const send = await sendQuotaReservedSms(supabase, run.business_id, {
       apiKey: cfg.apiKey,
       messagingProfileId: cfg.profile,
@@ -10982,7 +10985,7 @@ async function deliverClaimAlertSms(
 ): Promise<{ ok: boolean }> {
   const cfg = await messagingConfig(supabase, run.business_id);
   if (!cfg) return { ok: false };
-  const body = prepareSmsBody(text);
+  const body = prepareSmsBody(applyLeadAlertCategoryHeader(run.business_id, text));
   const send = await sendQuotaReservedSms(supabase, run.business_id, {
     apiKey: cfg.apiKey,
     messagingProfileId: cfg.profile,
@@ -11966,7 +11969,11 @@ async function sendSmsStep(
   // Footer once per thread, and never a cut-off sentence. Done before the
   // reserve so the metered units match the body that can actually go out.
   // A history read that fails leaves the authored body unchanged.
-  let outboundSource = bodyText;
+  // Amy-only lead-alert header (NEW LEAD / FOLLOW-UP), added before the
+  // reserve so the metered units include it. Teammate recipients only.
+  let outboundSource = internalAgentSend && !groupSend
+    ? applyLeadAlertCategoryHeader(run.business_id, bodyText)
+    : bodyText;
   if (!internalAgentSend) {
     // Footer scope, INVERTED: the opt-out footer goes on every consumer
     // text's first SMS, and is skipped ONLY for a recipient positively
@@ -13596,7 +13603,11 @@ async function notifyOwnerStep(
     const alphaProfile = alphaOwnerAlertProfile(smsDestinationCountry(destination));
     const alphaApiKey = cfg?.apiKey ?? Deno.env.get("TELNYX_API_KEY") ?? "";
     if (alphaProfile && alphaApiKey) {
-      const alphaText = prepareSmsBody(withAlphaNoReplyLine(`[AiFlow] ${action.message}`));
+      const alphaText = prepareSmsBody(
+        withAlphaNoReplyLine(
+          applyLeadAlertCategoryHeader(run.business_id, `[AiFlow] ${action.message}`)
+        )
+      );
       const alphaSend = await sendQuotaReservedSms(supabase, run.business_id, {
         apiKey: alphaApiKey,
         messagingProfileId: alphaProfile,
@@ -13719,7 +13730,9 @@ async function notifyOwnerStep(
       // Portal links stay full; only newcoworker.com links shorten.
       shortenExternalUrls: false
     });
-    const text = prepareSmsBody(`[AiFlow] ${shortened.text}`);
+    const text = prepareSmsBody(
+      applyLeadAlertCategoryHeader(run.business_id, `[AiFlow] ${shortened.text}`)
+    );
     // Quota-reserved owner traffic: refused at the monthly cap (after one
     // auto-reload retry), with the content falling back to email below.
     const send = await sendQuotaReservedSms(supabase, run.business_id, {
@@ -14297,7 +14310,9 @@ async function notifyLeadOwnerStep(
         // below routes through notifyOwnerStep and comes out prefixed, so
         // without this the SAME alert looked different depending on whether a
         // teammate happened to own the contact.
-        const text = prepareSmsBody(`[AiFlow] ${shortened.text}`);
+        const text = prepareSmsBody(
+          applyLeadAlertCategoryHeader(run.business_id, `[AiFlow] ${shortened.text}`)
+        );
         const ownerMedia = domesticMmsUrls(recipient.phone, [screenshotUrl]);
         // The contact owner's key stays `aiflow-lead-owner:${run}:${index}` so
         // a retry does not send them a second copy. An extra claimer gets a
@@ -14533,7 +14548,9 @@ async function sendClaimerNotice(
     shorteningEnabled: claimerSmsShortening.shorteningEnabled,
     neverShortenDomains: claimerSmsShortening.neverShortenDomains
   });
-  const text = prepareSmsBody(`[AiFlow] ${shortened.text}`);
+  const text = prepareSmsBody(
+    applyLeadAlertCategoryHeader(run.business_id, `[AiFlow] ${shortened.text}`)
+  );
   const media = domesticMmsUrls(claimer.phone, [screenshotUrl]);
   let sent = false;
   try {
@@ -14675,7 +14692,9 @@ async function alertBroadcastTeam(
       shorteningEnabled: teamSmsShortening.shorteningEnabled,
       neverShortenDomains: teamSmsShortening.neverShortenDomains
     });
-    const text = prepareSmsBody(`[AiFlow] ${shortened.text}`);
+    const text = prepareSmsBody(
+      applyLeadAlertCategoryHeader(run.business_id, `[AiFlow] ${shortened.text}`)
+    );
     const teamMedia = domesticMmsUrls(phone, [screenshotUrl]);
     let sent = false;
     try {
@@ -18884,7 +18903,9 @@ async function sendOfferSms(
 ): Promise<void> {
   const cfg = await messagingConfig(supabase, run.business_id);
   if (!cfg) throw new Error("route_to_team: Telnyx messaging is not configured");
-  const body = prepareSmsBody(text);
+  const body = prepareSmsBody(
+    applyLeadAlertCategoryHeader(run.business_id, text, { idempotencyKey })
+  );
   // An international teammate is reachable only through the text-only P2P
   // gateway, so an attached screenshot is dropped (the offer TEXT is the
   // actionable part; the screenshot is auxiliary context). Domestic
@@ -19205,7 +19226,9 @@ async function sendOwnerSms(
     return;
   }
   const alertText = await decorateOwnerAlertText(supabase, run, text);
-  const body = prepareSmsBody(`[AiFlow] ${alertText}`);
+  const body = prepareSmsBody(
+    applyLeadAlertCategoryHeader(run.business_id, `[AiFlow] ${alertText}`, { idempotencyKey })
+  );
   // Quota-reserved owner traffic: refused at the monthly cap, with the
   // content falling back to email. The idempotency key already uniquely
   // identifies this send within the run, so its hash is the fallback
