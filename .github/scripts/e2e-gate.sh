@@ -54,7 +54,10 @@ set -euo pipefail
 # check completion, so a "skipped" conclusion is plumbing, not a merge signal.
 # The nightly suite is not a PR bar. A failed or cancelled run on this SHA
 # must not hold the preview deploy.
-EXCLUDED_CHECKS='["E2E (live AI + AiFlows)", "Vercel Deploy", "label-dependabot", "auto-merge", "cursor-auto-merge", "lupe-bugbot-wake", "E2E full suite (nightly)", "Decide whether to run nightly e2e"]'
+# Render Smoke (local Supabase) is the pre-merge render check (PR #2416,
+# BRIEF G). It is excluded from the gate until it has been green on 10
+# runs; then NCPO removes it from this list and it becomes a merge bar.
+EXCLUDED_CHECKS='["E2E (live AI + AiFlows)", "Vercel Deploy", "label-dependabot", "auto-merge", "cursor-auto-merge", "lupe-bugbot-wake", "E2E full suite (nightly)", "Decide whether to run nightly e2e", "Render Smoke (local Supabase)"]'
 BUGBOT_CHECK="${BUGBOT_CHECK:-Cursor Bugbot}"
 LUPE_CHECK="${LUPE_CHECK:-lupe}"
 
