@@ -63,6 +63,67 @@ async function resolveDb(client?: SupabaseClient): Promise<SupabaseClient> {
   return client ?? (await createSupabaseServiceClient());
 }
 
+type TeamFirstFlowRow = {
+  id: string;
+  enabled: boolean;
+  deleted_at: string | null;
+};
+
+/** Look the seeded flow up by name (includes soft-deleted rows, for restore).
+ * Live rows sort first: deleted_at DESC puts NULL first, so a live row is
+ * preferred over a soft-deleted one and a restore never revives an old
+ * deleted row next to a live one. */
+async function lookupNeedsHumanTeamFlow(
+  db: SupabaseClient,
+  businessId: string
+): Promise<TeamFirstFlowRow | null> {
+  const { data, error } = await db
+    .from("ai_flows")
+    .select("id, enabled, deleted_at")
+    .eq("business_id", businessId)
+    .eq("name", NEEDS_HUMAN_TEAM_FLOW_NAME)
+    .order("deleted_at", { ascending: false })
+    .order("created_at", { ascending: true })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new Error(`ensureNeedsHumanTeamFlow: lookup: ${error.message}`);
+  return data as TeamFirstFlowRow | null;
+}
+
+/** Restore a soft-deleted row or re-enable a disabled one; throws on failure. */
+async function healNeedsHumanTeamFlow(
+  db: SupabaseClient,
+  businessId: string,
+  existing: TeamFirstFlowRow
+): Promise<void> {
+  if (existing.deleted_at) {
+    try {
+      await restoreContentRows(
+        businessId,
+        "ai_flows",
+        [{ column: "id", op: "eq", value: existing.id }],
+        { client: db },
+        { enabled: true }
+      );
+    } catch (err) {
+      throw new Error(
+        `ensureNeedsHumanTeamFlow: restore: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
+    return;
+  }
+  if (!existing.enabled) {
+    const { error: enableErr } = await db
+      .from("ai_flows")
+      .update({ enabled: true })
+      .eq("id", existing.id)
+      .is("deleted_at", null);
+    if (enableErr) throw new Error(`ensureNeedsHumanTeamFlow: enable: ${enableErr.message}`);
+  }
+}
+
 /**
  * Create the seeded flow (enabled) if the business doesn't have one, or
  * re-enable / un-soft-delete an existing one. Idempotent; throws on any DB
@@ -71,6 +132,13 @@ async function resolveDb(client?: SupabaseClient): Promise<SupabaseClient> {
  * Soft-deleted rows with this name are restored (stamp cleared + enabled)
  * rather than inserting a duplicate, otherwise Admin restore and the
  * Employees toggle can leave two live handoff flows.
+ *
+ * Two callers can also race the lookup-then-insert and seed two flows
+ * with the same name. There is no unique index on the name (a tighter
+ * constraint on existing data needs an owner decision), so the insert
+ * is followed by an app-level convergence: re-select the live rows and,
+ * when the oldest is not the one just inserted, soft-delete the fresh
+ * insert and use the oldest, so both racers land on the same flow.
  */
 export async function ensureNeedsHumanTeamFlow(
   businessId: string,
@@ -79,47 +147,9 @@ export async function ensureNeedsHumanTeamFlow(
   const db = await resolveDb(client);
   // Include soft-deleted rows so we can revive them instead of inserting a
   // second flow with the same seeded name.
-  const { data, error } = await db
-    .from("ai_flows")
-    .select("id, enabled, deleted_at")
-    .eq("business_id", businessId)
-    .eq("name", NEEDS_HUMAN_TEAM_FLOW_NAME)
-    .order("created_at", { ascending: true })
-    .limit(1)
-    .maybeSingle();
-  if (error) throw new Error(`ensureNeedsHumanTeamFlow: lookup: ${error.message}`);
-  const existing = data as {
-    id: string;
-    enabled: boolean;
-    deleted_at: string | null;
-  } | null;
+  const existing = await lookupNeedsHumanTeamFlow(db, businessId);
   if (existing) {
-    if (existing.deleted_at) {
-      try {
-        await restoreContentRows(
-          businessId,
-          "ai_flows",
-          [{ column: "id", op: "eq", value: existing.id }],
-          { client: db },
-          { enabled: true }
-        );
-      } catch (err) {
-        throw new Error(
-          `ensureNeedsHumanTeamFlow: restore: ${
-            err instanceof Error ? err.message : String(err)
-          }`
-        );
-      }
-      return { flowId: existing.id, created: false };
-    }
-    if (!existing.enabled) {
-      const { error: enableErr } = await db
-        .from("ai_flows")
-        .update({ enabled: true })
-        .eq("id", existing.id)
-        .is("deleted_at", null);
-      if (enableErr) throw new Error(`ensureNeedsHumanTeamFlow: enable: ${enableErr.message}`);
-    }
+    await healNeedsHumanTeamFlow(db, businessId, existing);
     return { flowId: existing.id, created: false };
   }
   const { data: inserted, error: insertErr } = await db
@@ -132,8 +162,38 @@ export async function ensureNeedsHumanTeamFlow(
     })
     .select("id")
     .single();
-  if (insertErr) throw new Error(`ensureNeedsHumanTeamFlow: insert: ${insertErr.message}`);
-  return { flowId: (inserted as { id: string }).id, created: true };
+  if (insertErr) {
+    throw new Error(`ensureNeedsHumanTeamFlow: insert: ${insertErr.message}`);
+  }
+  const insertedId = (inserted as { id: string }).id;
+  // Converge: a concurrent caller may have seeded the same name first.
+  // Re-select the live rows; when the oldest is not the one just
+  // inserted, this caller lost the race: soft-delete its own insert
+  // (scoped to its id) and use the oldest, so at most one live flow
+  // survives.
+  const { data: liveRows, error: liveErr } = await db
+    .from("ai_flows")
+    .select("id, enabled, deleted_at")
+    .eq("business_id", businessId)
+    .eq("name", NEEDS_HUMAN_TEAM_FLOW_NAME)
+    .is("deleted_at", null)
+    .order("created_at", { ascending: true })
+    .order("id", { ascending: true });
+  if (liveErr) throw new Error(`ensureNeedsHumanTeamFlow: converge: ${liveErr.message}`);
+  const oldest = (liveRows as TeamFirstFlowRow[] | null)?.[0];
+  if (!oldest) {
+    throw new Error("ensureNeedsHumanTeamFlow: converge: no live flow found after insert");
+  }
+  if (oldest.id === insertedId) return { flowId: insertedId, created: true };
+  const { error: softDeleteErr } = await db
+    .from("ai_flows")
+    .update({ deleted_at: new Date().toISOString(), enabled: false })
+    .eq("id", insertedId);
+  if (softDeleteErr) {
+    throw new Error(`ensureNeedsHumanTeamFlow: converge soft-delete: ${softDeleteErr.message}`);
+  }
+  await healNeedsHumanTeamFlow(db, businessId, oldest);
+  return { flowId: oldest.id, created: false };
 }
 
 /**

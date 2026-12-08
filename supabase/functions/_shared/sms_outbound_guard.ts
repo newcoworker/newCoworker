@@ -23,6 +23,7 @@ import {
 
 export { bodyHasOptOutInstruction };
 import { edgeIsVpsReadMode, edgeReadMovedRowsOrNull } from "./residency.ts";
+import { e164LookupValues } from "./normalize_e164.ts";
 
 // deno-lint-ignore no-explicit-any
 type Db = any;
@@ -231,7 +232,25 @@ const PHYSICAL_PRESENCE_PATTERNS: PresencePattern[] = [
   }
 ];
 
-const NEGATION_BEFORE = /\b(not|never|no)\b|n't\b/;
+/**
+ * A negation that governs a bare phrase ("I'm not stepping in",
+ * "Don't expect a call", "I won't expect", "Amy is not waiting
+ * outside"): the negation word is the last word before the phrase, with
+ * the subject and auxiliary before it, or it is followed only by filler
+ * words before the phrase: the subject "one" ("no one is waiting
+ * outside"), a temporal ("no longer", "not currently", "not yet"), an
+ * intensifier ("not really", "not actually"), a quantifier ("no more"),
+ * or a copula/auxiliary ("no one is", "no one will be"). "Just" and
+ * "only" are deliberately not fillers: "not just waiting outside" means
+ * the person IS waiting outside. A courtesy "no" ("No worries", "No
+ * problem", "No rush") never matches, because it is followed by a word
+ * that is not a filler, so the filler run cannot reach the phrase; a
+ * "no" set off by a comma ("No, Amy is waiting outside") never matches
+ * either. Used by the call-claim bare patterns and by the presence
+ * guard's bare "waiting outside" pattern.
+ */
+const GOVERNED_NEGATION_BEFORE =
+  /(?:^|\s)(?:not|never|nobody|none|no|do not|will not|cannot|\w+n't)(?:\s+(?:one|longer|currently|really|actually|even|still|any|more|yet|ever|right|now|is|are|am|was|were|be|been|being|will|would|can|could|do|does|did|have|has|had))*\s*$/;
 const VIRTUAL_CONTEXT = /\b(zoom|video call|on the (phone|call)|virtually)\b/;
 /**
  * A time or place cue for "will be there" / "will be over" / "going to
@@ -277,7 +296,7 @@ export function smsBodyPhysicalPresenceClaim(
       const after = sentence.slice(match.index + match[0].length);
       if (bare) {
         const before = sentence.slice(Math.max(0, match.index - LOOKAROUND_CHARS), match.index);
-        if (NEGATION_BEFORE.test(before)) continue;
+        if (GOVERNED_NEGATION_BEFORE.test(before)) continue;
       }
       if (virtualAmbiguous) {
         const around = sentence.slice(
@@ -300,6 +319,366 @@ export function smsBodyPhysicalPresenceClaim(
     }
   }
   return null;
+}
+
+/**
+ * Call claims (Joseph Fellenz, Amy Laidlaw, 2026-12-03): after Joseph
+ * texted "No response?" the coworker told him Amy was "stepping in right
+ * now to give you a call directly". No platform call to him was placed or
+ * scheduled at that time. The prompt line (SMS_NO_CALL_CLAIM_LINE) is the
+ * primary fix; this is the deterministic backstop at send time.
+ *
+ * A claim is a person subject (the owner, a teammate, the assistant
+ * itself) plus a call verb, or one of two bare shapes that can only be a
+ * call promise ("stepping in ... to give you a call", "expect a call
+ * from"). The subject group is the same person-subject alternation as the
+ * presence guard, plus the owner and team first names the caller
+ * supplies. A short bridge (up to three words, "from the team") may sit
+ * between the subject and the auxiliary, so "Someone from the team will
+ * call you" still matches. A negation breaks the match by construction
+ * ("will not call", "won't call" never match the auxiliary). A question
+ * is never a promise ("Will Amy call you?" is skipped on its "?"), and a
+ * request, invitation, or direction to call ("Please call me", "Call us
+ * at ...", "Give me a call", "You can call Amy") never matches: the
+ * recipient ("you") is not a person subject, and "give ME a call" is not
+ * "give YOU a call". "Call is scheduled" is deliberately NOT matched:
+ * a noun phrase about a scheduled call is ambiguous with a booking the
+ * guard cannot see here.
+ */
+type CallClaimPattern = {
+  /** Regex source with {S} for the person-subject group. */
+  src: string;
+  /** Bare phrase with no subject: needs the negation lookbehind. */
+  bare?: boolean;
+};
+
+const CALL_CLAIM_PATTERNS: CallClaimPattern[] = [
+  // "I will call you", "Amy will call you", "Someone from the team will
+  // call you", "I'll call you back", "We can call you". The object must
+  // be the lead (you/him/her/them, or call back): "I can call the
+  // vendor" and "Amy will call the supplier" are not promises to the
+  // lead (lupe c7AY61D).
+  { src: "\\b{S}\\b(?:\\s+[a-z'-]+){0,3}?\\s*(will|'ll|can)\\s+call\\s+(you|him|her|them|back)\\b" },
+  // "He is calling you right now." Same object rule.
+  {
+    src: "\\b{S}\\b(?:\\s+[a-z'-]+){0,3}?\\s*(is|'s|are|'re|am|'m)\\s+calling\\s+(you|him|her|them|back)\\b"
+  },
+  // "I am going to call you." Same object rule.
+  {
+    src: "\\b{S}\\b(?:\\s+[a-z'-]+){0,3}?\\s*(is|'s|are|'re|am|'m)\\s+going to call\\s+(you|him|her|them|back)\\b"
+  },
+  // "We will give you a call tomorrow.", "Amy will give you a call."
+  {
+    src: "\\b{S}\\b(?:\\s+[a-z'-]+){0,3}?\\s*(will|'ll|can)\\s+give\\s+(you|him|her|them)\\s+a call\\b"
+  },
+  // "She is going to give you a call.", "He is about to give you a call."
+  {
+    src: "\\b{S}\\b(?:\\s+[a-z'-]+){0,3}?\\s*(is|'s|are|'re|am|'m)\\s+(going to|about to)\\s+give\\s+(you|him|her|them)\\s+a call\\b"
+  },
+  // "She is giving you a call right now."
+  {
+    src: "\\b{S}\\b(?:\\s+[a-z'-]+){0,3}?\\s*(is|'s|are|'re|am|'m)\\s+giving\\s+(you|him|her|them)\\s+a call\\b"
+  },
+  // "I called you earlier today.", "We tried calling you this morning."
+  // Same object rule: "I called the vendor" is not a call to the lead.
+  { src: "\\b{S}\\b\\s+(called|tried calling|tried to call)\\s+(you|him|her|them|back)\\b" },
+  // Bare: the Joseph line. "Amy is stepping in right now to give you a
+  // call directly." No subject is needed: stepping in to give a call can
+  // only be a person about to call. A negation just before the match
+  // breaks it ("I'm not stepping in to give you a call").
+  {
+    src: "\\bstepping in\\b[^.!?\\n]{0,80}\\bgive\\s+(you|him|her|them)\\s+a call\\b",
+    bare: true
+  },
+  // Bare: "Expect a call from Amy tomorrow." The "from" names the caller,
+  // so no subject is needed. A negation just before the match breaks it
+  // ("Don't expect a call from us").
+  { src: "\\bexpect\\s+(a\\s+)?call\\s+from\\b", bare: true }
+];
+
+/**
+ * A conditional offer ("We can call you if you'd like") is not a
+ * promise: the lead has not agreed to be called. Checked per sentence,
+ * so an unconditional promise in another sentence still matches.
+ */
+const CONDITIONAL_OFFER =
+  /\bif\s+(you'?d?\s+like|you\s+would\s+like|you\s+(want|like)|that\s+works|you'?re\s+interested|it\s+works)\b/;
+
+/** Reason a body claims a call happened, is happening, or will happen, or null. */
+export function smsBodyCallClaim(
+  body: string,
+  opts?: { personNames?: string[] }
+): string | null {
+  const text = body.replace(/['’]/g, "'").toLowerCase();
+  const subject = presenceSubjectGroup(opts?.personNames);
+  const compiled = CALL_CLAIM_PATTERNS.map((pattern) => ({
+    ...pattern,
+    re: new RegExp(pattern.src.replaceAll("{S}", () => subject))
+  }));
+  // Keep the sentence terminator: a question ("Will Amy call you?") is a
+  // question, not a promise, and is skipped on its "?".
+  const sentences = text.match(/[^.!?\n]+[.!?]?/g) ?? [];
+  for (const sentence of sentences) {
+    if (sentence.trimEnd().endsWith("?")) continue;
+    if (CONDITIONAL_OFFER.test(sentence)) continue;
+    for (const { re, bare } of compiled) {
+      const match = re.exec(sentence);
+      if (!match || match.index === undefined) continue;
+      if (bare) {
+        // The bare patterns have no auxiliary to break on, so they need
+        // a negation check. Only a negation that directly governs the
+        // phrase counts ("Don't expect a call from us", "I'm not stepping
+        // in..."): a courtesy "no" ("No worries, Amy is stepping in...")
+        // must not suppress the claim.
+        const before = sentence.slice(Math.max(0, match.index - LOOKAROUND_CHARS), match.index);
+        if (GOVERNED_NEGATION_BEFORE.test(before)) continue;
+      }
+      return "call_claim";
+    }
+  }
+  return null;
+}
+
+/** Minutes after a call record or dial during which it still backs a call claim. */
+export const CALL_CLAIM_RECENT_MINUTES = 60;
+
+/**
+ * Whether the lead's own message this turn explicitly asks the business
+ * to call them ("Can you call me at 3pm?", "Please call me", "I need a
+ * call"). A request is backing for the promise that answers it (lupe
+ * c7AYxbn, Dec 6 2026): a first-time "I'll call you at 3pm" has no
+ * agreed-callback to-do yet, because reportAgreedCallback only runs
+ * after delivery, so without this the reply is refused, retried, and
+ * dead-lettered and the lead gets no reply at all.
+ *
+ * Sentence-level, like smsBodyCallClaim. A sentence is skipped when the
+ * lead refuses calls ("Don't call me") or says they will call the
+ * business ("I'll call you at 3pm", "I will call you again when I'm
+ * ready", "I'll call back"): the lead calling us is not a request for
+ * us to call them, and neither is refusing a callback ("no callback",
+ * "don't callback", "I don't want a callback").
+ * A question still counts ("Will you call me?"): it asks for a call.
+ * "Call me later" counts: it asks for a future call.
+ */
+const LEAD_CALL_REQUEST_RES: RegExp[] = [
+  /\bcall me\b/,
+  /\bgive me a call\b/,
+  /\bi (need|want) (a )?call\b/,
+  /\bcall\s?back\b/,
+  /\bcallback\b/
+];
+
+const LEAD_CALL_EXCLUSION_RES: RegExp[] = [
+  /\b(don'?t|do not|never)\s+call\b/,
+  /\bstop\s+calling\b/,
+  /\b(i'?ll|i will|i can|i'?m going to)\s+call (you|them|him|her)\b/,
+  // The lead calling us back is not asking us to call them ("I'll call
+  // back", "I'll callback"), and neither is refusing a callback ("no
+  // callback", "don't callback", "I don't want a callback") in either
+  // spelling: the exclusions use call\s?back, like the request patterns.
+  /\b(i'?ll|i will|i can|i'?m going to)\s+call\s+back\b/,
+  /\b(i'?ll|i will|i can|i'?m going to)\s+callback\b/,
+  /\bno\s+call\s?back\b/,
+  /\b(don'?t|do not|never)\s+(want\s+(a\s+)?)?call\s?back\b/
+];
+
+export function leadAskedForCall(text: string): boolean {
+  const normalized = text.replace(/['’]/g, "'").toLowerCase();
+  const sentences = normalized.match(/[^.!?\n]+[.!?]?/g) ?? [];
+  for (const sentence of sentences) {
+    if (LEAD_CALL_EXCLUSION_RES.some((re) => re.test(sentence))) continue;
+    if (LEAD_CALL_REQUEST_RES.some((re) => re.test(sentence))) return true;
+  }
+  return false;
+}
+
+/** Statuses on voice_outbound_dial_log that mean "we rang" (see call_guards.ts). */
+const CALL_CLAIM_DIAL_STATUSES = ["placed", "failed"] as const;
+
+type CallClaimRows = { data: unknown; error: { message: string } | null };
+
+function callClaimRows(result: CallClaimRows): unknown[] {
+  if (result.error || result.data == null) return [];
+  return Array.isArray(result.data) ? result.data : [result.data];
+}
+
+/**
+ * A real call record for this contact: a transcript row that is still in
+ * progress, or one created inside the just-placed window. Both call tables
+ * are residency-moved, so a vps tenant is read from the box (same shape as
+ * contact_context.ts). Fail-closed: any read failure or a null box read
+ * means "no backing found", and the caller falls through to the next arm.
+ */
+async function hasRecentCallRecord(
+  db: Db,
+  businessId: string,
+  contactE164: string
+): Promise<boolean> {
+  const sinceIso = new Date(Date.now() - CALL_CLAIM_RECENT_MINUTES * 60_000).toISOString();
+  const numbers = e164LookupValues(contactE164);
+  try {
+    if (await edgeIsVpsReadMode(db, businessId)) {
+      const rows = await edgeReadMovedRowsOrNull<{ id?: string }>(db, businessId, {
+        table: "voice_call_transcripts",
+        columns: ["id"],
+        filters: [
+          { column: "business_id", op: "eq", value: businessId },
+          { column: "caller_e164", op: "in", value: numbers },
+          { column: "deleted_at", op: "is", value: null },
+          {
+            or: [
+              [{ column: "status", op: "eq", value: "in_progress" }],
+              [{ column: "created_at", op: "gte", value: sinceIso }]
+            ]
+          }
+        ],
+        limit: 1
+      });
+      return rows !== null && rows.length > 0;
+    }
+    const result = (await db
+      .from("voice_call_transcripts")
+      .select("id")
+      .eq("business_id", businessId)
+      .in("caller_e164", numbers)
+      .is("deleted_at", null)
+      // The ISO timestamp is double-quoted: it carries . and : which
+      // break the PostgREST filter grammar unquoted (same as
+      // missedCallbackDueOrFilter in src/lib/missed-callback/reminders.ts).
+      .or(`status.eq.in_progress,created_at.gte."${sinceIso}"`)
+      .limit(1)) as CallClaimRows;
+    if (result.error) {
+      // A failed query must be visible, not silently read as no rows.
+      console.error(
+        "call-claim backing: voice_call_transcripts query failed",
+        result.error.message
+      );
+      return false;
+    }
+    return callClaimRows(result).length > 0;
+  } catch (err) {
+    console.error(
+      "call-claim backing: voice_call_transcripts read failed",
+      err instanceof Error ? err.message : String(err)
+    );
+    return false;
+  }
+}
+
+/**
+ * A just-placed outbound dial for this contact (placed or failed both mean
+ * "we rang"). Same residency shape as the transcript arm.
+ */
+async function hasRecentDial(
+  db: Db,
+  businessId: string,
+  contactE164: string
+): Promise<boolean> {
+  const sinceIso = new Date(Date.now() - CALL_CLAIM_RECENT_MINUTES * 60_000).toISOString();
+  const numbers = e164LookupValues(contactE164);
+  try {
+    if (await edgeIsVpsReadMode(db, businessId)) {
+      const rows = await edgeReadMovedRowsOrNull<{ id?: string }>(db, businessId, {
+        table: "voice_outbound_dial_log",
+        columns: ["id"],
+        filters: [
+          { column: "business_id", op: "eq", value: businessId },
+          { column: "to_e164", op: "in", value: numbers },
+          { column: "status", op: "in", value: [...CALL_CLAIM_DIAL_STATUSES] },
+          { column: "created_at", op: "gte", value: sinceIso }
+        ],
+        limit: 1
+      });
+      return rows !== null && rows.length > 0;
+    }
+    const result = (await db
+      .from("voice_outbound_dial_log")
+      .select("id")
+      .eq("business_id", businessId)
+      .in("to_e164", numbers)
+      .in("status", [...CALL_CLAIM_DIAL_STATUSES])
+      .gte("created_at", sinceIso)
+      .limit(1)) as CallClaimRows;
+    return callClaimRows(result).length > 0;
+  } catch (err) {
+    console.error(
+      "call-claim backing: voice_outbound_dial_log read failed",
+      err instanceof Error ? err.message : String(err)
+    );
+    return false;
+  }
+}
+
+/**
+ * An open agreed-callback to-do for this contact: a to-do carrying the
+ * `[agreed-callback]` marker in details. A to-do merely titled "Call ..."
+ * does NOT count (lupe c7AY0dn): any open "Call the vendor" task would
+ * otherwise back a claim about calling the lead. contacts is a KEPT
+ * table, so the contact lookup is central; todos is read the same way.
+ */
+async function hasAgreedCallbackTodo(
+  db: Db,
+  businessId: string,
+  contactE164: string
+): Promise<boolean> {
+  try {
+    const contactResult = (await db
+      .from("contacts")
+      .select("id")
+      .eq("business_id", businessId)
+      .or(`customer_e164.eq.${contactE164},alias_e164s.cs.{${contactE164}}`)
+      .maybeSingle()) as CallClaimRows;
+    if (contactResult.error) return false;
+    const contactRow = callClaimRows(contactResult)[0] as { id?: string } | undefined;
+    if (!contactRow?.id) return false;
+    const result = (await db
+      .from("todos")
+      .select("id")
+      .eq("business_id", businessId)
+      .eq("contact_id", contactRow.id)
+      .is("completed_at", null)
+      .ilike("details", "%[agreed-callback]%")
+      .limit(1)) as CallClaimRows;
+    return callClaimRows(result).length > 0;
+  } catch (err) {
+    console.error(
+      "call-claim backing: agreed-callback to-do read failed",
+      err instanceof Error ? err.message : String(err)
+    );
+    return false;
+  }
+}
+
+/**
+ * Whether a call claim about this contact is backed by something real:
+ * an upcoming booking (supplied by the caller, no read needed), the
+ * lead's own request for a call this turn, a recent or in-progress call
+ * record, a just-placed outbound dial, or an open agreed-callback
+ * to-do. True only on positive evidence; any failure or absence is
+ * false, so the guard refuses the claim instead of passing it.
+ */
+export async function hasCallClaimBacking(
+  db: Db,
+  args: {
+    businessId: string;
+    contactE164: string;
+    hasUpcomingBooking?: boolean;
+    /**
+     * The lead explicitly asked for a call in the message this reply
+     * answers (lupe c7AYxbn). Their request backs the promise that
+     * answers it, and reportAgreedCallback still records the to-do
+     * after delivery, so the promise stays tracked. Only an explicit
+     * true passes; false or absent falls through to the database arms,
+     * so the Joseph case (no request) stays refused.
+     */
+    leadAskedForCallThisTurn?: boolean;
+  }
+): Promise<boolean> {
+  if (args.hasUpcomingBooking === true) return true;
+  if (args.leadAskedForCallThisTurn === true) return true;
+  if (await hasRecentCallRecord(db, args.businessId, args.contactE164)) return true;
+  if (await hasRecentDial(db, args.businessId, args.contactE164)) return true;
+  return await hasAgreedCallbackTodo(db, args.businessId, args.contactE164);
 }
 
 /**
@@ -514,6 +893,14 @@ export async function guardLeadOutboundSms(
      * which knows whether the booking is in person.
      */
     hasUpcomingBooking?: boolean;
+    /**
+     * Whether the lead explicitly asked for a call in the message this
+     * reply answers. The request itself backs a call claim about them
+     * (see hasCallClaimBacking); the caller computes it from the
+     * inbound text with leadAskedForCall. Absent or false means no
+     * signal, and the database backing arms decide.
+     */
+    leadAskedForCallThisTurn?: boolean;
     /** Owner and team first names, so a named visit claim is caught. */
     personNames?: string[];
   }
@@ -534,6 +921,26 @@ export async function guardLeadOutboundSms(
     .map((value) => value.trim())
     .filter((value) => value.length > 0);
   if (recipients.length === 0) return { ok: true, text: args.body.trim() };
+  // A call claim ("Amy will call you", "she is calling now", "I called
+  // you earlier") is refused unless a real call record, dial, scheduled
+  // task, booking, or agreed-callback to-do backs it for EVERY recipient
+  // (Joseph Fellenz, Dec 3 2026). Runs after the skipFooter return: an
+  // internal recipient's text is not a lead-facing promise. Runs before
+  // the footer history reads: a refused body needs no thread history.
+  const callClaim = smsBodyCallClaim(args.body, { personNames: args.personNames });
+  if (callClaim) {
+    const backed = await Promise.all(
+      recipients.map((to) =>
+        hasCallClaimBacking(db, {
+          businessId: args.businessId,
+          contactE164: to,
+          hasUpcomingBooking: args.hasUpcomingBooking,
+          leadAskedForCallThisTurn: args.leadAskedForCallThisTurn
+        })
+      )
+    );
+    if (backed.some((value) => value === false)) return { ok: false, reason: callClaim };
+  }
   const flags = await Promise.all(
     recipients.map((to) => leadThreadHasOptOutFooter(db, args.businessId, to))
   );

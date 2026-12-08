@@ -21,7 +21,7 @@ import {
   applyCoupleOfHours,
   reminderScopeForTemplate
 } from "./reminder_clock.ts";
-import { reconcileNoPhoneClaim } from "./referral_identity.ts";
+import { reconcileNoPhoneClaim, triggeringAlertFromMessages } from "./referral_identity.ts";
 import { cityForSentinelCityVar, isSentinel } from "./lead_alert_header.ts";
 import type {
   AiFlowDefinition,
@@ -178,6 +178,10 @@ function evaluateCondition(
  * The URL is the LAST distinct http(s) link in the window, not the first.
  * HomeLight (and other "text then link" vendors) send many leads from one
  * sender; the oldest URL in a 15-minute window is a previous referral.
+ * messageText is that newest lead only (its link, plus the text half of a
+ * text-then-link pair). windowText stays the whole window so conditions
+ * still see a "text then link" pair. Extraction and the duplicate check
+ * must read messageText, not the oldest alert in windowText.
  */
 export function evaluateSmsTrigger(
   trigger: SmsTrigger,
@@ -190,10 +194,11 @@ export function evaluateSmsTrigger(
   const windowText = inWindow.map((m) => m.text).join("\n");
   const latestFrom = inWindow.length > 0 ? inWindow[inWindow.length - 1].from : "";
   const url = lastUrlInText(windowText);
+  const messageText = triggeringAlertFromMessages(inWindow, url);
   const matched = trigger.conditions.every((c) =>
     evaluateCondition(c, windowText, latestFrom, refValues, eventData)
   );
-  return { matched, windowText, url };
+  return { matched, windowText, url, messageText };
 }
 
 // --- Template rendering ------------------------------------------------------

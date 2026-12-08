@@ -587,6 +587,10 @@ describe("smsBodyPhysicalPresenceClaim", () => {
     "I'm on my way!",
     // The one bare phrase: nothing but a person waits outside.
     "I'm waiting outside, come to the door.",
+    // A courtesy "no" before the subject is not a negation: the bare
+    // "waiting outside" pattern uses the same governed check as the
+    // call-claim bare patterns (NCPO follow-up, Dec 6).
+    "No worries, Amy is waiting outside.",
     // Generic person subjects, no name list needed (brief 3, fix 1).
     "Someone from our team is heading over now.",
     "Our technician is on the way!",
@@ -604,6 +608,12 @@ describe("smsBodyPhysicalPresenceClaim", () => {
     "I'm outside the building.",
     "I'm outside.",
     "He is waiting outside the door.",
+    // A "no" answering a question, set off by a comma, does not govern
+    // the phrase: the visit claim still stands.
+    "No, Amy is waiting outside.",
+    // "Not just" is not a denial: the person IS waiting outside, so the
+    // claim stands ("just" is deliberately not a filler word).
+    "I'm not just waiting outside, I'm also on the phone.",
     // "Right now" after outside is a visit claim too (brief 6): "right"
     // is just an intensifier before "now".
     "I'm outside right now",
@@ -654,6 +664,18 @@ describe("smsBodyPhysicalPresenceClaim", () => {
     "We fell head over heels for the new design.",
     // A negation before the bare phrase breaks it, like the anchored ones.
     "I'm not waiting outside, James will email the proposal.",
+    // A negation that directly governs the bare phrase breaks it too.
+    "Amy is not waiting outside.",
+    // A negation that governs the bare phrase through filler words
+    // (Bugbot, "Bare negation misses real denials"): "no one", "no
+    // longer", "nobody" still deny the visit.
+    "No one is waiting outside.",
+    "Amy is no longer waiting outside.",
+    "I am no longer waiting outside.",
+    "No longer waiting outside, we will email instead.",
+    "Nobody is waiting outside.",
+    "No one will be waiting outside.",
+    "I'm not really waiting outside.",
     "Someone from the team will follow up shortly.",
     // Will-be-there with no time or place cue is not a visit claim
     // (brief 3, fix 3).

@@ -327,13 +327,13 @@ export async function replayInboundSms(
     const messages: CorrelationMessage[] = rows
       .filter((r) => r.from === sender && r.atMs <= msg.atMs)
       .map((r) => ({ text: r.text, from: sender, atMs: r.atMs }));
-    let matched: { windowText: string; url: string | null } | null = null;
+    let matched: { windowText: string; url: string | null; messageText: string } | null = null;
     for (let i = 0; i < triggers.length; i++) {
       const refValues = refValuesByTrigger[i];
       if (refValues === null) continue;
       const res = evaluateSmsTrigger(triggers[i], { messages, nowMs: msg.atMs }, refValues);
       if (res.matched) {
-        matched = { windowText: res.windowText, url: res.url };
+        matched = { windowText: res.windowText, url: res.url, messageText: res.messageText };
         break;
       }
     }
@@ -351,6 +351,7 @@ export async function replayInboundSms(
     const trigger = {
       url: matched.url,
       windowText: matched.windowText,
+      messageText: matched.messageText,
       from: sender,
       to: msg.to,
       participants: msg.participants,

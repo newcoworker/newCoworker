@@ -334,6 +334,26 @@ describe("buildAgentInstructions brand-scoped knowledge", () => {
     expect(out).toContain("Vantage Flow Media");
   });
 
+  it("a brand key that differs from the display name still matches the heading", () => {
+    // Bugbot High on PR #2470: the resolved key "vfm" never matched the
+    // "Vantage Flow Media" heading, so the VFM sections were dropped and
+    // the guard line skipped. The identity carries both strings, so the
+    // heading matches the display name.
+    const out = buildAgentInstructions(KYP_VFM_CONFIG, "", {
+      brand: { key: "vfm", displayName: "Vantage Flow Media" }
+    });
+    expect(out).toContain("month-to-month basis with no long-term contracts");
+    expect(out).toContain("Vantage Flow Media");
+    expect(out).not.toContain(BRAND_POLICY_GUARD_LINE);
+  });
+
+  it("a brand identity matches on the key when the display name differs", () => {
+    const out = buildAgentInstructions(KYP_VFM_CONFIG, "", {
+      brand: { key: "Vantage Flow Media", displayName: "VFM" }
+    });
+    expect(out).toContain("month-to-month basis with no long-term contracts");
+  });
+
   it("matches the brand case-insensitively", () => {
     const out = buildAgentInstructions(KYP_VFM_CONFIG, "", { brand: "vantage flow media" });
     expect(out).toContain("month-to-month basis with no long-term contracts");
@@ -813,6 +833,73 @@ describe("syncVaultToVps, success path", () => {
     // The bash command targets the same id.
     const call = (deps.exec as ReturnType<typeof vi.fn>).mock.calls[0][0];
     expect(call.stdin).toContain('{ _id: "different-id" }');
+  });
+});
+
+describe("syncVaultToVps, brand soul lint", () => {
+  const BRAND_CONFIG = {
+    brands: [
+      {
+        key: "fillrate",
+        displayName: "Fillrate",
+        personaNames: ["Samantha"]
+      }
+    ]
+  };
+
+  it("warns when a brand persona name sits in an unbranded soul block, and still syncs", async () => {
+    const deps = freshDeps({
+      fetchBusiness: vi.fn(async () => ({ ...FULL_BIZ, brand_config: BRAND_CONFIG })),
+      fetchConfig: vi.fn(async () => ({
+        ...FULL_CONFIG,
+        soul_md: "Samantha answers the phone for every brand."
+      }))
+    });
+    const r = await syncVaultToVps(BIZ, deps);
+    expect(r.ok).toBe(true);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "syncVaultToVps: persona name in unbranded soul block",
+      { businessId: BIZ, personaNames: ["Samantha"] }
+    );
+  });
+
+  it("stays silent when the persona name only appears inside a brand section", async () => {
+    const deps = freshDeps({
+      fetchBusiness: vi.fn(async () => ({ ...FULL_BIZ, brand_config: BRAND_CONFIG })),
+      fetchConfig: vi.fn(async () => ({
+        ...FULL_CONFIG,
+        soul_md:
+          "Be nice.\n\n<!-- fillrate-brand:soul:start -->\n## Second business: Fillrate\n\nSamantha from Fillrate handles fit calls.\n<!-- fillrate-brand:soul:end -->"
+      }))
+    });
+    const r = await syncVaultToVps(BIZ, deps);
+    expect(r.ok).toBe(true);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("stays silent when the business has no brand config", async () => {
+    const deps = freshDeps({
+      fetchConfig: vi.fn(async () => ({
+        ...FULL_CONFIG,
+        soul_md: "Samantha answers the phone for every brand."
+      }))
+    });
+    const r = await syncVaultToVps(BIZ, deps);
+    expect(r.ok).toBe(true);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("stays silent for a malformed brand config (the parse fails closed)", async () => {
+    const deps = freshDeps({
+      fetchBusiness: vi.fn(async () => ({ ...FULL_BIZ, brand_config: { brands: "nope" } })),
+      fetchConfig: vi.fn(async () => ({
+        ...FULL_CONFIG,
+        soul_md: "Samantha answers the phone for every brand."
+      }))
+    });
+    const r = await syncVaultToVps(BIZ, deps);
+    expect(r.ok).toBe(true);
+    expect(logger.warn).not.toHaveBeenCalled();
   });
 });
 

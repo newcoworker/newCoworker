@@ -108,7 +108,8 @@ function isEmptyExtracted(value: string): boolean {
 /**
  * Lockstep with isCoarsePostalAddress in referral_identity.ts. A trailing
  * ZIP is coarse with or without a state, in either order, including a full
- * state name and a trailing USA. A street number stays.
+ * state name and a trailing USA. A ZIP then a two-letter state is coarse
+ * with or without a comma ("85213, AZ" and "85142 AZ"). A street number stays.
  *
  * Exported for the call summary composer: a full briefing street replaces
  * an Address line only when this says the line is coarse.
@@ -116,7 +117,7 @@ function isEmptyExtracted(value: string): boolean {
 const ZIP_GROUP = String.raw`\d{5}(?:-\d{4})?`;
 const ZIP_ONLY = new RegExp(`^${ZIP_GROUP}$`);
 const TRAILING_COUNTRY = /\s*,?\s*(?:USA|U\.S\.A\.|United States)\s*$/i;
-const ZIP_THEN_STATE = new RegExp(`(?:^|[\\s,])${ZIP_GROUP}\\s+[A-Za-z]{2}\\s*$`);
+const ZIP_THEN_STATE = new RegExp(`(?:^|[\\s,])${ZIP_GROUP}(?:\\s*,\\s*|\\s+)[A-Za-z]{2}\\s*$`);
 const WORDS_THEN_ZIP = new RegExp(
   `(?:^|[\\s,])(?:[A-Za-z]{2}|[A-Za-z][A-Za-z .'-]{2,})\\s*,?\\s*${ZIP_GROUP}\\s*$`
 );

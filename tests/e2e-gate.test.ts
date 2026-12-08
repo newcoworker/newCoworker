@@ -72,11 +72,16 @@ function writeJson(dir: string, name: string, value: unknown) {
   writeFileSync(join(dir, name), JSON.stringify(value));
 }
 
-function seed(
-  dir: string,
-  checks: Array<{ name: string; status: string; conclusion: string | null }>,
-  unresolved = false
-) {
+type CheckRun = {
+  name: string;
+  status: string;
+  conclusion: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+  id?: number;
+};
+
+function seed(dir: string, checks: Array<CheckRun>, unresolved = false) {
   writeJson(dir, "check-runs.json", { check_runs: checks });
   writeJson(dir, "status.json", { statuses: [], state: "success", total_count: 0 });
   writeJson(dir, "graphql.json", {
@@ -227,5 +232,109 @@ describe("e2e-gate.sh in_progress with a success conclusion", () => {
     const res = run(sb.dir, sb.bin);
     expect(res.status).toBe(0);
     expect(res.out).toMatch(/gate open/);
+  });
+});
+
+describe("e2e-gate.sh latest run per check name", () => {
+  // #2411: Vercel Deploy was blocked because an older cancelled lupe run
+  // and a newer successful lupe run share one SHA. They are two workflow
+  // runs, not two attempts of one run, so filter=latest returns both and
+  // the gate must collapse to the newest run per name itself. Times are the
+  // real #2411 lupe runs from Dec 3; ids are synthetic, distinct so the
+  // id tiebreaker is deterministic.
+  const lupeRun = (
+    conclusion: string | null,
+    status: string,
+    started_at: string | null,
+    completed_at: string | null,
+    id: number
+  ): CheckRun => ({ name: "lupe", status, conclusion, started_at, completed_at, id });
+  const oldCancelled = lupeRun("cancelled", "completed", "2026-12-03T21:08:40Z", "2026-12-03T21:08:53Z", 100);
+  const newSuccess = lupeRun("success", "completed", "2026-12-03T21:08:57Z", "2026-12-03T21:09:24Z", 101);
+  const oldSuccess = lupeRun("success", "completed", "2026-12-03T21:08:40Z", "2026-12-03T21:08:53Z", 100);
+  const newFailure = lupeRun("failure", "completed", "2026-12-03T21:08:57Z", "2026-12-03T21:09:24Z", 101);
+  const newCancelled = lupeRun("cancelled", "completed", "2026-12-03T21:08:57Z", "2026-12-03T21:09:24Z", 101);
+  const newInProgress = lupeRun(null, "in_progress", "2026-12-03T21:08:57Z", null, 101);
+
+  it("opens when an older cancelled lupe is followed by a newer successful lupe", () => {
+    const sb = makeSandbox();
+    seed(sb.dir, [tests, bugbot("success"), oldCancelled, newSuccess]);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/gate open/);
+    expect(res.out).not.toMatch(/check\(s\) failed/);
+  });
+
+  it("hard-fails when a successful lupe is followed by a newer failed lupe", () => {
+    const sb = makeSandbox();
+    seed(sb.dir, [tests, bugbot("success"), oldSuccess, newFailure]);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/check\(s\) failed/);
+    expect(res.out).toMatch(/lupe/);
+  });
+
+  it("hard-fails when a successful lupe is followed by a newer cancelled lupe", () => {
+    const sb = makeSandbox();
+    seed(sb.dir, [tests, bugbot("success"), oldSuccess, newCancelled]);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/check\(s\) failed/);
+    expect(res.out).toMatch(/lupe/);
+  });
+
+  it("hard-fails when the only lupe run is cancelled", () => {
+    const sb = makeSandbox();
+    seed(sb.dir, [tests, bugbot("success"), oldCancelled]);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/check\(s\) failed/);
+    expect(res.out).toMatch(/lupe/);
+  });
+
+  it("opens when there is no lupe run at all", () => {
+    const sb = makeSandbox();
+    seed(sb.dir, [tests, bugbot("success")]);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(0);
+    expect(res.out).toMatch(/gate open/);
+  });
+
+  it("times out (not hard-fail) when Bugbot is non-success and there is no lupe run", () => {
+    const sb = makeSandbox();
+    seed(sb.dir, [tests, bugbot("neutral")]);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/timed out/);
+    expect(res.out).toMatch(/Cursor Bugbot/);
+    expect(res.out).not.toMatch(/check\(s\) failed/);
+  });
+
+  it("does not let an older successful lupe cover a newer queued lupe with a null start time", () => {
+    // Bugbot thread (Medium): jq sorts a null started_at before any
+    // timestamp, so a newer queued run (started_at null, higher id) lost to
+    // an older completed success and the gate opened on the stale success.
+    // A queued run has started_at null and completed_at null.
+    const newQueued = lupeRun(null, "queued", null, null, 101);
+    const sb = makeSandbox();
+    seed(sb.dir, [tests, bugbot("neutral"), oldSuccess, newQueued]);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/timed out/);
+    expect(res.out).toMatch(/lupe/);
+    expect(res.out).toMatch(/Cursor Bugbot/);
+    expect(res.out).not.toMatch(/check\(s\) failed/);
+    expect(res.out).not.toMatch(/gate open/);
+  });
+
+  it("does not let an older successful lupe cover Bugbot when a newer lupe is still running", () => {
+    const sb = makeSandbox();
+    seed(sb.dir, [tests, bugbot("neutral"), oldSuccess, newInProgress]);
+    const res = run(sb.dir, sb.bin);
+    expect(res.status).toBe(1);
+    expect(res.out).toMatch(/timed out/);
+    expect(res.out).toMatch(/Cursor Bugbot/);
+    expect(res.out).toMatch(/lupe/);
+    expect(res.out).not.toMatch(/check\(s\) failed/);
   });
 });

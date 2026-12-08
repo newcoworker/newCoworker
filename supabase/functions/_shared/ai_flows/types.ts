@@ -661,9 +661,11 @@ export type FlowStep =
        * time): the first name the fetched message's subject must name as a
        * whole word anywhere in it. When set and the subject fails the test,
        * the worker returns { found: false, skipped_subject } before any
-       * extraction, merge, or follow-up. The HomeLight contact retry sets
-       * this and additionally requires the "Contact information for"
-       * prefix on its own path. Omit it to keep today's behavior.
+       * extraction, merge, or follow-up. A HomeLight contact-detail read
+       * (sender homelight.com, extracts a phone, email, or street, and does
+       * not also parse price, timeframe, or summary) defaults this to the
+       * lead's first name and also requires the "Contact information for"
+       * prefix. Omit it on any other step to keep today's behavior.
        */
       subjectFirstName?: string;
       when?: StepCondition;
@@ -1953,6 +1955,15 @@ export type AiFlowOptions = {
    */
   captureStepScreenshots?: boolean;
   /**
+   * Browser debug capture. `screens` matches captureStepScreenshots. `max`
+   * stores a before and after shot plus page source for every browser
+   * action until `debugMaxUntil`. Only a verified platform admin can set
+   * `max`. Absent means the legacy boolean decides.
+   */
+  debugLevel?: "off" | "screens" | "max";
+  /** ISO time after which `max` is no longer honored. */
+  debugMaxUntil?: string;
+  /**
    * GHL "stop on response" / FUB "pause on reply": when true, an inbound SMS
    * from the lead CANCELS their pending runs of this flow (queued /
    * awaiting_reply / awaiting_call, never the human-parked states) instead
@@ -2128,8 +2139,14 @@ export type TriggerContext = {
 
 export type TriggerResult = {
   matched: boolean;
-  /** Combined text of the in-window messages (newest last), for step use. */
+  /** Combined text of the in-window messages (newest last). Conditions use this. */
   windowText: string;
-  /** First URL seen in the window, if any. */
+  /** Newest URL in the window, if any. */
   url: string | null;
+  /**
+   * The message that started this run: the one that carries `url`, plus the
+   * text half of a text-then-link pair. Older alerts in the window are not
+   * included. Empty when the window is empty.
+   */
+  messageText: string;
 };

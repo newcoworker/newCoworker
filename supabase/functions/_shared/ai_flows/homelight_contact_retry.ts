@@ -62,6 +62,27 @@ export const HOMELIGHT_CONTACT_DETAILS_ALTERNATES = [
 /** The referral email comes from a homelight.com sender. */
 export const HOMELIGHT_CONTACT_EMAIL_FROM = "homelight.com";
 
+/**
+ * Whether a sender filter names the homelight.com host. A filter that only
+ * contains those letters inside a different host (nothomelight.com,
+ * homelight.com.evil.example) does not count. Parsed as a host so the check
+ * is the domain, not a substring of a URL.
+ */
+function senderFilterIsHomeLight(fromContains: string | null | undefined): boolean {
+  const raw = String(fromContains ?? "").trim();
+  if (!raw) return false;
+  const withScheme = /^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : `https://${raw}`;
+  let host = "";
+  try {
+    host = new URL(withScheme).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  const labels = host.split(".");
+  if (labels.length < 2) return false;
+  return labels.slice(-2).join(".") === HOMELIGHT_CONTACT_EMAIL_FROM;
+}
+
 const CONTACT_FIELD_NAMES = ["lead_phone", "lead_email", "lead_address"] as const;
 
 export type ContactFacts = {
@@ -418,7 +439,12 @@ export function subjectNamesFirstName(
   const text = String(subject ?? "").trim();
   const name = String(firstName ?? "").trim();
   if (!text || !name) return false;
-  const pattern = new RegExp(`(?<![\\w-])${escapeRegExp(name)}(?![\\w-])`, "i");
+  // Letters from any alphabet count, so José does not match Joséfina.
+  // Lockstep with emailSubjectNamesFirstName in src/lib/ai-flows/email-fetch.ts.
+  const pattern = new RegExp(
+    `(?<![\\p{L}\\p{N}_-])${escapeRegExp(name)}(?![\\p{L}\\p{N}_-])`,
+    "iu"
+  );
   return pattern.test(text);
 }
 
@@ -831,4 +857,214 @@ export function classifyHomeLightContactResume(input: {
     action: "resume",
     reason: `requeue at the contact details step ${input.step.id ?? ""}`.trim()
   };
+}
+
+/**
+ * Contact fields a HomeLight email can fill with the wrong person's
+ * phone, email, or street. A release/status sentinel is not one of these.
+ */
+const EMAIL_CONTACT_FIELDS = new Set([
+  "lead_phone",
+  "lead_email",
+  "lead_address",
+  "phone",
+  "email",
+  "address",
+  "invitee_phone",
+  "invitee_email",
+  "customer_phone",
+  "contact_phone",
+  "seller_phone",
+  "buyer_phone",
+  "seller_email",
+  "buyer_email",
+  "customer_email",
+  "contact_email"
+]);
+
+/** A phone, email, or street field, including lead_phone and client_email. */
+export function isEmailContactField(name: string): boolean {
+  const normalized = name.trim().toLowerCase();
+  if (EMAIL_CONTACT_FIELDS.has(normalized)) return true; // pragma: allowlist secret
+  return /_(phone|email|address)$/.test(normalized);
+}
+
+/**
+ * Referral-alert fields. A HomeLight email_extract that reads any of these
+ * is parsing the New Referral notification (price, timeframe, summary, city,
+ * lead type), not only the contact-details email. Those steps must keep
+ * matching that notification. A contact-release sentinel such as
+ * email_release1 is not an alert field.
+ */
+export function isReferralAlertField(name: string): boolean {
+  const normalized = name.trim().toLowerCase();
+  if (
+    normalized === "city" ||
+    normalized === "lead_city" ||
+    normalized === "lead_type" ||
+    normalized === "lead_first_name" ||
+    normalized === "price" ||
+    normalized === "price_digits"
+  ) {
+    return true; // pragma: allowlist secret
+  }
+  return (
+    normalized.includes("price") ||
+    normalized.includes("timeframe") ||
+    normalized.includes("summary")
+  );
+}
+
+/**
+ * A HomeLight mailbox read whose job is the contact email: the sender filter
+ * is homelight.com, at least one field is a phone, email, or street, and
+ * none of the fields are New Referral alert fields.
+ */
+export function isHomeLightContactDetailRead(
+  fromContains: string | null | undefined,
+  fieldNames: readonly string[]
+): boolean {
+  if (!senderFilterIsHomeLight(fromContains)) return false;
+  if (fieldNames.some((name) => isReferralAlertField(name))) return false;
+  return fieldNames.some((name) => isEmailContactField(name));
+}
+
+/** Run var holding which HomeLight email supplied which contact value. */
+export const EMAIL_CONTACT_SOURCE_VAR = "__email_contact_source";
+
+type EmailContactFieldSource = {
+  subject: string;
+  value: string;
+  previous: string;
+};
+
+type EmailContactSource = Record<string, EmailContactFieldSource>;
+
+export type DroppedEmailContact = {
+  cleared: string[];
+  subjects: string[];
+};
+
+function readEmailContactSource(vars: Record<string, unknown>): EmailContactSource {
+  const raw = vars[EMAIL_CONTACT_SOURCE_VAR];
+  if (typeof raw !== "string" || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: EmailContactSource = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const rec = value as Record<string, unknown>;
+      if (typeof rec.subject !== "string" || typeof rec.value !== "string") continue;
+      out[key] = {
+        subject: rec.subject,
+        value: rec.value,
+        previous: typeof rec.previous === "string" ? rec.previous : ""
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeEmailContactSource(vars: Record<string, unknown>, source: EmailContactSource): void {
+  if (Object.keys(source).length === 0) {
+    delete vars[EMAIL_CONTACT_SOURCE_VAR];
+    return;
+  }
+  vars[EMAIL_CONTACT_SOURCE_VAR] = JSON.stringify(source);
+}
+
+/** Whether a HomeLight email has been recorded as the source of a contact field. */
+export function hasEmailContactSource(vars: Record<string, unknown>): boolean {
+  return Object.keys(readEmailContactSource(vars)).length > 0;
+}
+
+/**
+ * Remember contact values a HomeLight contact-detail read just wrote, with
+ * the subject they came from. A later check can refuse them when that
+ * subject does not name the lead. Alert parses (the New Referral
+ * notification) are not recorded: their subject does not name the lead, and
+ * the phone or street in that email is still this lead's. Non-HomeLight
+ * reads and unchanged fields are ignored.
+ */
+export function rememberHomeLightEmailContact(
+  vars: Record<string, unknown>,
+  args: {
+    fromContains: string;
+    subject: string;
+    written: Record<string, string>;
+    previous: Record<string, unknown>;
+    /** Set only for a contact-detail read (requireHomeLightSubject). */
+    contactDetailRead: boolean;
+  }
+): void {
+  if (!args.contactDetailRead) return;
+  if (!senderFilterIsHomeLight(args.fromContains)) return;
+  const source = readEmailContactSource(vars);
+  let changed = false;
+  for (const [name, next] of Object.entries(args.written)) {
+    if (!isEmailContactField(name)) continue;
+    if (isEmptyExtracted(next)) continue;
+    const prevRaw = args.previous[name];
+    const prev = typeof prevRaw === "string" ? prevRaw : "";
+    if (next === prev) continue;
+    source[name] = { subject: args.subject, value: next, previous: prev };
+    changed = true; // pragma: allowlist secret
+  }
+  if (changed) writeEmailContactSource(vars, source);
+}
+
+/**
+ * Drop contact values whose source email subject does not name this lead.
+ * Restores the previous value (often empty, or a portal read the email
+ * overwrote). Returns null when nothing was refused. No lead first name
+ * means the check cannot tell, so nothing is dropped.
+ */
+export function dropMismatchedEmailContact(
+  vars: Record<string, unknown>
+): DroppedEmailContact | null {
+  const first = typeof vars.lead_first_name === "string" ? vars.lead_first_name.trim() : "";
+  if (!first) return null;
+  const source = readEmailContactSource(vars);
+  const cleared: string[] = [];
+  const subjects: string[] = [];
+  let changed = false;
+  for (const [name, rec] of Object.entries(source)) {
+    const current = vars[name];
+    if (typeof current !== "string" || current !== rec.value) {
+      delete source[name];
+      changed = true; // pragma: allowlist secret
+      continue;
+    }
+    if (subjectNamesFirstName(rec.subject, first)) continue;
+    vars[name] = rec.previous;
+    delete source[name];
+    changed = true; // pragma: allowlist secret
+    cleared.push(name);
+    if (!subjects.includes(rec.subject)) subjects.push(rec.subject);
+  }
+  if (changed) writeEmailContactSource(vars, source);
+  if (cleared.length === 0) return null;
+  return { cleared, subjects };
+}
+
+/**
+ * Whether a step's text or recipient field names a contact var that a
+ * HomeLight email supplied. Used to re-check only sends that would use
+ * those details.
+ */
+export function stepReferencesEmailContact(step: object, vars: Record<string, unknown>): boolean {
+  const names = Object.keys(readEmailContactSource(vars));
+  if (names.length === 0) return false;
+  const blob = JSON.stringify(step);
+  return names.some((name) => {
+    if (blob.includes(`{{vars.${name}}}`) || blob.includes(`{{${name}}}`)) return true; // pragma: allowlist secret
+    return (
+      blob.includes(`"phoneVar":"${name}"`) ||
+      blob.includes(`"emailVar":"${name}"`) ||
+      blob.includes(`"toVar":"${name}"`)
+    );
+  });
 }

@@ -589,12 +589,15 @@ describe("sms-inbound-worker reply pipeline (real worker, fake Rowboat wire)", (
     expect((await notificationRows(biz)).length).toBe(pageCount);
   });
 
-  it("a handoff seconds after notify_team suppresses the transport re-page (recent_team_notify)", async () => {
-    // The Amy Laidlaw Jul 31 double-page: the model called notify_team AND
-    // set handoff in one turn, so the claimed agent got two texts three
-    // seconds apart. The notifications function now reads the just-delivered
-    // team-notify row and records transport skips for the handoff page while
-    // the dashboard row still lands.
+  it("a handoff seconds after notify_team still pages the owner on every transport", async () => {
+    // Joseph Fellenz (Amy Laidlaw, Dec 2 2026): a sms_team_notify went out
+    // at 6:19 PM and the urgent sms_needs_human page that followed had its
+    // SMS and email legs skipped with recent_team_notify, so the owner never
+    // heard about it. An urgent owner alert is never suppressed because the
+    // team was just notified: the dashboard row lands AND the transports
+    // deliver. (The Jul 31 double-page this dedupe was added for is now
+    // handled upstream by the Needs Human tag, which is the open/closed
+    // state: a repeat turn while the tag is open does not re-page at all.)
     const { biz } = await seedLeadWithContext("IT escalation teamnotify dedupe");
     const { error: seedErr } = await db.from("notifications").insert({
       id: crypto.randomUUID(),
@@ -620,25 +623,25 @@ describe("sms-inbound-worker reply pipeline (real worker, fake Rowboat wire)", (
     const dashboard = pages.find((n) => n.delivery_channel === "dashboard");
     expect(dashboard?.status).toBe("sent");
     // The harness resolves an owner email (seedBusiness) but no phone, so
-    // the email channel is the one that would have re-sent: it must carry
-    // the dedupe skip, and no transport may deliver.
+    // the email channel is the one that must deliver; SMS has no phone to
+    // send to and records no_phone, never recent_team_notify.
     const email = pages.find((n) => n.delivery_channel === "email");
-    expect(email?.status).toBe("skipped");
-    expect(email?.payload.reason).toBe("recent_team_notify");
+    expect(email?.status).toBe("sent");
+    const sms = pages.find((n) => n.delivery_channel === "sms");
+    expect(sms?.status).toBe("skipped");
+    expect(sms?.payload.reason).toBe("no_phone");
     const transports = pages.filter((n) => n.delivery_channel !== "dashboard");
     // Email and SMS are the applicable transports here. This used to assert
     // ">= 3", which quietly required a whatsapp row from a business that
     // never connected WhatsApp, the dedupe branch was one of the four that
     // wrote whatsapp rows before anything checked for a connection.
     expect(transports.map((n) => n.delivery_channel).sort()).toEqual(["email", "sms"]);
-    expect(transports.every((n) => n.status !== "sent")).toBe(true);
     expect(pages.some((n) => n.delivery_channel === "whatsapp")).toBe(false);
   });
 
-  it("a voice-side team notify (payload.callerPhone) dedupes the handoff transports too", async () => {
-    // The voice twin's notify_team logPayload stores the contact under
-    // callerPhone, not customerPhone (Bugbot finding on PR #1115): the
-    // dedupe lookup must match either key.
+  it("a voice-side team notify (payload.callerPhone) does not suppress the handoff transports either", async () => {
+    // Same Joseph sequence on the voice twin's row shape (payload.callerPhone,
+    // bare national digits): the urgent page must still deliver.
     const { biz } = await seedLeadWithContext("IT escalation voice teamnotify dedupe");
     const { error: seedErr } = await db.from("notifications").insert({
       id: crypto.randomUUID(),
@@ -665,8 +668,7 @@ describe("sms-inbound-worker reply pipeline (real worker, fake Rowboat wire)", (
     const pages = (await notificationRows(biz)).filter((n) => n.kind === "urgent_alert");
     expect(pages.find((n) => n.delivery_channel === "dashboard")?.status).toBe("sent");
     const email = pages.find((n) => n.delivery_channel === "email");
-    expect(email?.status).toBe("skipped");
-    expect(email?.payload.reason).toBe("recent_team_notify");
+    expect(email?.status).toBe("sent");
   });
 
   /**

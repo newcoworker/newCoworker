@@ -158,6 +158,7 @@ function runScript(
       STUB_DIR: dir,
       GH_TOKEN: "test-token",
       REPO,
+      DEFAULT_BRANCH: "main",
       ...env
     }
   });
@@ -295,7 +296,7 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.workflows).toBe("");
   });
 
-  it("dispatches lupe.yml on the PR branch", () => {
+  it("dispatches lupe.yml on the default branch", () => {
     const sb = makeSandbox();
     const res = runScript(WAKE, sb.dir, sb.bin, {
       HEAD_SHA: SHA,
@@ -304,12 +305,15 @@ describe("lupe-bugbot-wake.sh", () => {
     });
     expect(res.status).toBe(0);
     expect(res.workflows).toMatch(/workflow run lupe.yml/);
-    expect(res.workflows).toMatch(/--ref cursor\/example-a8f4/);
+    // The review definition always comes from main: dispatching on the PR
+    // branch would let a PR that edits lupe.yml change its own review.
+    expect(res.workflows).toMatch(/--ref main/);
+    expect(res.workflows).not.toMatch(/--ref cursor\/example-a8f4/);
     expect(res.workflows).toMatch(/pr_number=44/);
     // -f would POST the contents lookup, and that endpoint 404s even when
     // the file is on the branch. The ref has to ride the query string.
     expect(res.log).toMatch(
-      /api\trepos\/owner\/repo\/contents\/\.github\/workflows\/lupe\.yml\?ref=cursor\/example-a8f4\t--jq\t\.path/
+      /api\trepos\/owner\/repo\/contents\/\.github\/workflows\/lupe\.yml\?ref=main\t--jq\t\.path/
     );
   });
 
@@ -319,7 +323,8 @@ describe("lupe-bugbot-wake.sh", () => {
     writeJson(sb.dir, "pr.json", { headRefName: "cursor/from-sha-a8f4" });
     const res = runScript(WAKE, sb.dir, sb.bin, { HEAD_SHA: SHA, PR_NUMBER: "null", HEAD_BRANCH: "null" });
     expect(res.status).toBe(0);
-    expect(res.workflows).toMatch(/--ref cursor\/from-sha-a8f4/);
+    expect(res.workflows).toMatch(/--ref main/);
+    expect(res.workflows).not.toMatch(/--ref cursor\/from-sha-a8f4/);
     expect(res.workflows).toMatch(/pr_number=45/);
   });
 
@@ -406,10 +411,12 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.workflows).toMatch(/pr_number=54/);
   });
 
-  it("does not dispatch when Loupe is already running for this head", () => {
+  it("does not dispatch when a dispatched lupe run for this PR is already running", () => {
     const sb = makeSandbox();
     writeJson(sb.dir, "workflow-runs-api.json", {
-      workflow_runs: [{ id: 9, status: "in_progress", conclusion: null }]
+      workflow_runs: [
+        { id: 9, status: "in_progress", conclusion: null, display_title: "lupe review for PR #47" }
+      ]
     });
     const res = runScript(WAKE, sb.dir, sb.bin, {
       HEAD_SHA: SHA,
@@ -419,6 +426,99 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.status).toBe(0);
     expect(res.stderr).toMatch(/already running/);
     expect(res.workflows).toBe("");
+  });
+
+  it("does not dispatch when a queued pull_request_target run for this head is waiting", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "workflow-runs-api.json", {
+      workflow_runs: [
+        { id: 12, status: "queued", conclusion: null, head_sha: SHA, display_title: "Add the thing" }
+      ]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "47",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toMatch(/already running/);
+    expect(res.workflows).toBe("");
+  });
+
+  it("does not dispatch when a dispatched run for this PR is queued past the newest page", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "workflow-runs-api.json", {
+      workflow_runs: [
+        {
+          id: 13,
+          status: "queued",
+          conclusion: null,
+          head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          display_title: "lupe review for PR #47"
+        }
+      ]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "47",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.stderr).toMatch(/already running/);
+    expect(res.workflows).toBe("");
+    // Unfinished runs are queried by status, not the newest 30, so an old
+    // queued run is still seen.
+    expect(res.log).toMatch(/status=queued/);
+    expect(res.log).toMatch(/per_page=100/);
+    expect(res.log).not.toMatch(/per_page=30/);
+  });
+
+  it("dispatches when the only in-flight run is for another PR", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "workflow-runs-api.json", {
+      workflow_runs: [
+        { id: 9, status: "in_progress", conclusion: null, display_title: "lupe review for PR #48" }
+      ]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "47",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.workflows).toMatch(/pr_number=47/);
+  });
+
+  it("does not match a longer PR number sharing the prefix", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "workflow-runs-api.json", {
+      workflow_runs: [
+        { id: 9, status: "in_progress", conclusion: null, display_title: "lupe review for PR #471" }
+      ]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "47",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.workflows).toMatch(/pr_number=47/);
+  });
+
+  it("dispatches when the run for this PR already completed", () => {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "workflow-runs-api.json", {
+      workflow_runs: [
+        { id: 9, status: "completed", conclusion: "success", display_title: "lupe review for PR #47" }
+      ]
+    });
+    const res = runScript(WAKE, sb.dir, sb.bin, {
+      HEAD_SHA: SHA,
+      PR_NUMBER: "47",
+      HEAD_BRANCH: "cursor/example-a8f4"
+    });
+    expect(res.status).toBe(0);
+    expect(res.workflows).toMatch(/pr_number=47/);
   });
 
   it("dispatches when a succeeded lupe check only skipped the review step", () => {
@@ -470,7 +570,7 @@ describe("lupe-bugbot-wake.sh", () => {
     expect(res.workflows).toBe("");
   });
 
-  it("fails when the PR branch does not contain lupe.yml", () => {
+  it("fails when lupe.yml is not on the default branch", () => {
     const sb = makeSandbox();
     writeFileSync(join(sb.dir, "contents-missing"), "1");
     const res = runScript(WAKE, sb.dir, sb.bin, {
@@ -479,7 +579,7 @@ describe("lupe-bugbot-wake.sh", () => {
       HEAD_BRANCH: "cursor/old-a8f4"
     });
     expect(res.status).toBe(1);
-    expect(res.stderr).toMatch(/not on cursor\/old-a8f4/);
+    expect(res.stderr).toMatch(/not on main/);
     expect(res.workflows).toBe("");
   });
 });
@@ -544,8 +644,45 @@ describe("lupe-dispatch-check.sh", () => {
   });
 });
 
+describe("Dispatched lupe check-run on the pull request head", () => {
+  it("creates exactly one lupe check on the resolved head, dispatch only", () => {
+    const workflow = readFileSync(LUPE_WORKFLOW, "utf8");
+    const wakeScript = readFileSync(WAKE, "utf8");
+    // The review job needs checks: write to create and complete the
+    // check-run. Job permissions override the top-level block, so the job
+    // repeats the full set. The top level stays checks: read.
+    expect(workflow).toContain("checks: write");
+    expect(workflow).toContain("checks: read");
+    // One create step and one complete step, both dispatch-only.
+    expect(workflow.match(/lupe-dispatch-check\.sh create/g)?.length).toBe(1);
+    expect(workflow.match(/lupe-dispatch-check\.sh complete/g)?.length).toBe(1);
+    expect(workflow).toContain("github.event_name == 'workflow_dispatch'");
+    expect(workflow).toContain("bash .github/scripts/lupe-dispatch-check.sh create");
+    expect(workflow).toContain("bash .github/scripts/lupe-dispatch-check.sh complete");
+    // The head is the resolved target PR head, never the run's own SHA
+    // (main's SHA for a dispatch) and never the default branch ref.
+    expect(workflow).toContain("SHA: ${{ steps.target.outputs.sha }}");
+    expect(workflow).not.toContain("head_sha: ${{ github.sha }}");
+    // The workflow itself never calls the check-runs API directly; the
+    // helper script owns those calls. pull_request_target therefore cannot
+    // create a second lupe check: its own job check is the one on the head.
+    expect(workflow).not.toContain("repos/$REPO/check-runs");
+    // The completion runs even when an earlier step failed or the run was
+    // cancelled, with the job's real conclusion, and only when a check
+    // was created by this run.
+    expect(workflow).toContain("always()");
+    expect(workflow).toContain("JOB_STATUS: ${{ job.status }}");
+    expect(workflow).toContain("steps.dispatch-check.outputs.id != ''");
+    // The wake header no longer claims the dispatch attaches a fresh lupe
+    // check to the PR head: the dispatched run's own job check lands on
+    // the default branch SHA, and lupe.yml creates the head check itself.
+    expect(wakeScript).not.toContain("attaches a fresh check named lupe to that SHA");
+    expect(wakeScript).toContain("lands on the default branch SHA");
+  });
+});
+
 describe("Loupe workflow pins", () => {
-  it("pins the fork Action, Sonnet 5.5, Haiku 4.5, and the pull_request versus dispatch settings", () => {
+  it("pins the fork Action, Sonnet 5.5, Haiku 4.5, and the pull_request_target versus dispatch settings", () => {
     const workflow = readFileSync(LUPE_WORKFLOW, "utf8");
     const config = readFileSync(LUPE_CONFIG, "utf8");
     const wake = readFileSync(WAKE_WORKFLOW, "utf8");
@@ -577,7 +714,7 @@ describe("Loupe workflow pins", () => {
     expect(workflow).not.toContain("uses: newcoworker/lupe");
     expect(workflow).not.toContain("AUTHORIZATION");
     expect(workflow).toContain("INPUT_PROVIDER=anthropic");
-    // pull_request falls through to chill, thorough false, and $2.
+    // pull_request_target falls through to chill, thorough false, and $2.
     // workflow_dispatch uses the inputs. max_cost defaults to 10.
     expect(workflow).toContain(
       "LUPE_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}"
@@ -586,18 +723,43 @@ describe("Loupe workflow pins", () => {
       "LUPE_THOROUGH: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}"
     );
     expect(workflow).toContain(
-      "LUPE_MAX_COST: ${{ github.event.pull_request.number == 2206 && '50' || (github.event_name == 'workflow_dispatch' && inputs.max_cost || '2') }}"
+      "LUPE_MAX_COST: ${{ github.event_name == 'workflow_dispatch' && inputs.max_cost || '2' }}"
     );
+    // PR 2206 merged, so its $50 cap exception is gone: no 2206
+    // reference survives anywhere in the workflow.
+    expect(workflow).not.toContain("2206");
     expect(workflow).toContain('max_cost:');
     expect(workflow).toContain('default: "10"');
     expect(workflow).toContain("default: chill");
     expect(workflow).toContain('default: "false"');
-    // Dispatch resolves the target PR head. pull_request keeps the event SHA
-    // so the stale-head guard still skips a moved head.
+    // Dispatch resolves the target PR head. pull_request_target keeps the
+    // event SHA so the stale-head guard still skips a moved head. The
+    // dispatch fetches the head SHA from the API for the guard only: it
+    // never checks that head out, and the lupe check lands on the
+    // default branch SHA, not the PR head.
     expect(workflow).toContain('sha="$PR_HEAD"');
     expect(workflow).toContain('gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha');
-    expect(workflow).toContain("ref: ${{ steps.target.outputs.sha }}");
+    // A dispatched run is stored under the default-branch SHA, so the wake
+    // script matches it by run name. The run name carries the PR number
+    // for a dispatch and keeps the PR title for pull_request_target.
+    expect(workflow).toContain("run-name:");
+    expect(workflow).toContain("format('lupe review for PR #{0}', inputs.pr_number)");
+    expect(workflow).toContain("github.event.pull_request.title");
     expect(workflow).toContain("SHA: ${{ steps.target.outputs.sha }}");
+    expect(workflow).not.toContain("checks out the target PR head");
+    expect(workflow).toContain("never checks that head out");
+    // The review definition always comes from main: the trigger is
+    // pull_request_target, the checkout is the default branch, and the
+    // Action runs tool-less with the explicit opt-in. No step checks out
+    // the PR head, so PR code never runs with the token and model key.
+    expect(workflow).toMatch(
+      /^  pull_request_target:\n    types: \[opened, synchronize, reopened, ready_for_review\]/m
+    );
+    expect(workflow).not.toMatch(/^  pull_request:\n/m);
+    expect(workflow).toContain("ref: ${{ github.event.repository.default_branch }}");
+    expect(workflow).not.toContain("ref: ${{ steps.target.outputs.sha }}");
+    expect(workflow).toContain('"INPUT_ALLOW-UNTRUSTED-CHECKOUT=true"');
+    expect(workflow).toContain("github.event_name == 'pull_request_target'");
     expect(workflow).not.toContain("|| github.sha");
     // The node process must inherit the temp event. uses: does not.
     expect(workflow).toContain('export GITHUB_EVENT_PATH="$event_file"');
@@ -637,6 +799,9 @@ describe("Loupe workflow pins", () => {
     expect(wake).toContain("github.event.check_run.conclusion != 'success'");
     expect(wake).toContain("name: lupe-bugbot-wake");
     expect(wake).toContain("statuses: read");
+    // The wake dispatches the review from the default branch, never the PR
+    // branch, so a PR that edits lupe.yml cannot change its own review.
+    expect(wake).toContain("DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}");
     expect(wakeScript).toContain('context == "loupe-reviewed"');
     expect(wakeScript).not.toContain("Loupe review");
     expect(workflow).toContain("head.repo.full_name != github.repository");
@@ -654,5 +819,21 @@ describe("Loupe workflow pins", () => {
     }
     expect(config).toContain("provider: anthropic");
     expect(config).not.toContain("when Cursor Bugbot does not conclude SUCCESS");
+  });
+
+  it("never checks out the pull request head", () => {
+    const workflow = readFileSync(LUPE_WORKFLOW, "utf8");
+    // Every checkout in the review workflow must pin the default branch.
+    // A checkout of the PR head would hand PR code a writable token and
+    // the model key, which is the hole pull_request_target exists to close.
+    const checkouts = workflow.split("uses: actions/checkout@v7").slice(1);
+    expect(checkouts.length).toBeGreaterThan(0);
+    for (const block of checkouts) {
+      const stanza = block.split("\n").slice(0, 12).join("\n");
+      expect(stanza).toContain("github.event.repository.default_branch");
+      expect(stanza).not.toContain("steps.target.outputs.sha");
+      expect(stanza).not.toContain("pull_request.head.sha");
+    }
+    expect(workflow).not.toContain("ref: ${{ steps.target.outputs.sha }}");
   });
 });

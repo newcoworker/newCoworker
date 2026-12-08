@@ -10,7 +10,16 @@ vi.mock("@/lib/voice-tools/connections", () => ({
   providerFromKey: (key: string) => (key === "outlook" ? "microsoft" : "google")
 }));
 
-import { pickBestMatch, findMatchingInboundEmail } from "@/lib/ai-flows/email-fetch";
+import {
+  emailSubjectIsHomeLightContact,
+  emailSubjectNamesFirstName,
+  findMatchingInboundEmail,
+  pickBestMatch
+} from "@/lib/ai-flows/email-fetch";
+import {
+  isHomeLightContactEmailSubject,
+  subjectNamesFirstName
+} from "../supabase/functions/_shared/ai_flows/homelight_contact_retry";
 import type { InboundEmailMessage } from "@/lib/ai-flows/trigger-eval";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { workspaceProxyForBusiness } from "@/lib/workspace/proxy";
@@ -90,6 +99,138 @@ describe("pickBestMatch", () => {
     ];
     expect(pickBestMatch(messages, "", [])?.id).toBe("dated");
   });
+
+  it("matches a first name as a whole word, so Tim does not match Timeframe", () => {
+    const javier = msg({
+      id: "javier",
+      fromEmail: "alerts@homelight.com",
+      subject: "Contact information for Javier Mairena",
+      bodyText: "Timeframe: 1-3 months. Phone 480-555-0199.",
+      receivedAt: "2026-12-07T18:00:00Z"
+    });
+    const tim = msg({
+      id: "tim",
+      fromEmail: "alerts@homelight.com",
+      subject: "Contact information for Tim K.",
+      bodyText: "Phone 480-555-0100. Email tim@example.com.",
+      receivedAt: "2026-12-07T17:00:00Z"
+    });
+    // Javier's email is newer, but Timeframe is not the name Tim. The older
+    // contact email for Tim is the match.
+    expect(pickBestMatch([javier, tim], "homelight.com", ["Tim"])?.id).toBe("tim");
+    expect(pickBestMatch([javier], "homelight.com", ["Tim"])).toBeNull();
+    // A price fragment stays a substring, including inside a longer number.
+    expect(pickBestMatch([msg({ id: "price", bodyText: "listed at 14290" })], "", ["429"])?.id).toBe(
+      "price"
+    );
+  });
+
+  it("skips a newer email whose subject is not this lead's contact email", () => {
+    const javier = msg({
+      id: "javier",
+      fromEmail: "alerts@homelight.com",
+      subject: "Contact information for Javier Mairena",
+      bodyText: "Please call Tim about the timeframe.",
+      receivedAt: "2026-12-07T18:00:00Z"
+    });
+    const tim = msg({
+      id: "tim",
+      fromEmail: "alerts@homelight.com",
+      subject: "Contact information for Tim K.",
+      bodyText: "Client details for Tim.",
+      receivedAt: "2026-12-07T17:00:00Z"
+    });
+    const referral = msg({
+      id: "referral",
+      fromEmail: "alerts@homelight.com",
+      subject: "New Referral: Tim Smith",
+      bodyText: "Tim is a seller in Mesa.",
+      receivedAt: "2026-12-07T16:00:00Z"
+    });
+    expect(
+      pickBestMatch([javier, tim, referral], "homelight.com", ["Tim"], {
+        subjectFirstName: "Tim",
+        requireHomeLightSubject: true // pragma: allowlist secret
+      })?.id
+    ).toBe("tim");
+    // Without the contact-email prefix, the New Referral subject still names Tim.
+    expect(
+      pickBestMatch([referral], "homelight.com", ["Tim"], { subjectFirstName: "Tim" })?.id
+    ).toBe("referral");
+    expect(
+      pickBestMatch([javier], "homelight.com", ["Tim"], { subjectFirstName: "Tim" })
+    ).toBeNull();
+  });
+
+  it("matches an accented first name as a whole word, so José does not match Joséfina", () => {
+    const longer = msg({
+      id: "longer",
+      subject: "Note",
+      bodyText: "See Joséfina today",
+      receivedAt: "2026-12-07T18:00:00Z"
+    });
+    const jose = msg({
+      id: "jose",
+      subject: "Contact information for José",
+      bodyText: "Phone for José",
+      receivedAt: "2026-12-07T17:00:00Z"
+    });
+    expect(pickBestMatch([longer, jose], "", ["José"])?.id).toBe("jose");
+    expect(pickBestMatch([longer], "", ["José"])).toBeNull();
+  });
+
+  it("does not treat this lead's referral alert as a contact-email match", () => {
+    const alert = msg({
+      id: "alert",
+      fromEmail: "alerts@homelight.com",
+      subject: "New Referral: Tim Smith",
+      bodyText: "Tim is a seller in Mesa.",
+      receivedAt: "2026-12-07T18:00:00Z"
+    });
+    const other = msg({
+      id: "other",
+      fromEmail: "alerts@homelight.com",
+      subject: "Weekly digest",
+      bodyText: "No lead named here.",
+      receivedAt: "2026-12-07T17:00:00Z"
+    });
+    expect(
+      pickBestMatch([alert, other], "homelight.com", ["Tim"], {
+        subjectFirstName: "Tim",
+        requireHomeLightSubject: true // pragma: allowlist secret
+      })
+    ).toBeNull();
+  });
+});
+
+describe("email subject name check stays in lockstep with the worker", () => {
+  const cases: Array<[string, string, boolean, boolean]> = [
+    ["Contact information for Tim K.", "Tim", true, true], // pragma: allowlist secret
+    ["Contact information for Javier Mairena", "Tim", false, false],
+    ["Contact information for Josephine King", "Joseph", false, false],
+    ["Contact information for Joseph King", "Jo", false, false],
+    ["New Referral: Tim Smith", "Tim", true, false], // pragma: allowlist secret
+    ["Timeframe update", "Tim", false, false],
+    ["", "Tim", false, false],
+    ["Contact information for Tim K.", "", false, false],
+    ["Contact information for José García", "José", true, true], // pragma: allowlist secret
+    ["Contact information for Joséfina García", "José", false, false]
+  ];
+
+  it("agrees with subjectNamesFirstName and isHomeLightContactEmailSubject", () => {
+    for (const [subject, name, names, contact] of cases) {
+      expect(emailSubjectNamesFirstName(subject, name)).toBe(subjectNamesFirstName(subject, name));
+      expect(emailSubjectNamesFirstName(subject, name)).toBe(names);
+      expect(emailSubjectIsHomeLightContact(subject, name)).toBe(
+        isHomeLightContactEmailSubject(subject, name)
+      );
+      expect(emailSubjectIsHomeLightContact(subject, name)).toBe(contact);
+    }
+    expect(emailSubjectNamesFirstName(null, undefined)).toBe(false);
+    expect(emailSubjectNamesFirstName("Tim", null)).toBe(false);
+    expect(emailSubjectIsHomeLightContact(null, "Tim")).toBe(false);
+    expect(emailSubjectIsHomeLightContact(undefined, null)).toBe(false);
+  });
 });
 
 function conn(provider_config_key: string) {
@@ -124,6 +265,40 @@ describe("findMatchingInboundEmail: connection guards", () => {
 describe("findMatchingInboundEmail: Gmail", () => {
   beforeEach(() => {
     vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue(conn("google-mail"));
+  });
+
+  it("returns a clean miss when the only message fails the subject guard", async () => {
+    vi.mocked(workspaceProxyForBusiness).mockImplementation((async (_biz: string, _link: unknown, req: { endpoint: string }) => {
+      if (req.endpoint.includes("/messages?")) {
+        return { data: { messages: [{ id: "m1" }] } } as never;
+      }
+      return {
+        data: {
+          payload: {
+            headers: [
+              { name: "From", value: "HomeLight <alerts@example.com>" },
+              { name: "Subject", value: "Contact information for Javier Mairena" }
+            ],
+            mimeType: "text/plain",
+            body: { data: b64url("Please call Tim about the timeframe.") }
+          },
+          internalDate: "1719400000000"
+        }
+      } as never;
+    }) as never);
+    const result = await findMatchingInboundEmail(
+      {
+        businessId: BIZ,
+        connectionId: CONN,
+        fromContains: "example.com",
+        bodyContains: ["Tim"],
+        lookbackMinutes: 30,
+        subjectFirstName: "Tim",
+        requireHomeLightSubject: true // pragma: allowlist secret
+      },
+      DB
+    );
+    expect(result).toEqual({ found: false });
   });
 
   it("reads the inbox, parses messages, and returns the best match with receivedAt", async () => {

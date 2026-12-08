@@ -47,14 +47,15 @@ export function isEmptyExtracted(value: unknown): boolean {
 
 /**
  * A trailing ZIP is coarse with or without a state, in either order, with
- * a full state name or a trailing USA. A street number stays. "12357 N
- * Hohokam Rd, Florence, AZ 85132" is a street (Patrick Dobbs, Oct 31 2026).
- * "85142 AZ" is not.
+ * a full state name or a trailing USA. A ZIP then a two-letter state is
+ * coarse with or without a comma ("85213, AZ" and "85142 AZ"). A street
+ * number stays. "12357 N Hohokam Rd, Florence, AZ 85132" is a street
+ * (Patrick Dobbs, Oct 31 2026). "85142 AZ" is not.
  */
 const ZIP_GROUP = String.raw`\d{5}(?:-\d{4})?`;
 const ZIP_ONLY = new RegExp(`^${ZIP_GROUP}$`);
 const TRAILING_COUNTRY = /\s*,?\s*(?:USA|U\.S\.A\.|United States)\s*$/i;
-const ZIP_THEN_STATE = new RegExp(`(?:^|[\\s,])${ZIP_GROUP}\\s+[A-Za-z]{2}\\s*$`);
+const ZIP_THEN_STATE = new RegExp(`(?:^|[\\s,])${ZIP_GROUP}(?:\\s*,\\s*|\\s+)[A-Za-z]{2}\\s*$`);
 const WORDS_THEN_ZIP = new RegExp(
   `(?:^|[\\s,])(?:[A-Za-z]{2}|[A-Za-z][A-Za-z .'-]{2,})\\s*,?\\s*${ZIP_GROUP}\\s*$`
 );
@@ -238,6 +239,164 @@ export function parseHomeLightAlertIdentity(text: string | null | undefined): Re
   );
 }
 
+const HTTP_URL = /https?:\/\/[^\s<>"')]+/gi;
+
+function urlsInText(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of text.match(HTTP_URL) ?? []) {
+    const u = raw.replace(/[.,;:!?]+$/, "");
+    if (!seen.has(u)) {
+      seen.add(u);
+      out.push(u);
+    }
+  }
+  return out;
+}
+
+/**
+ * Text then link for one lead arrives together. A name from several
+ * minutes earlier is a different lead, even when that SMS has no link.
+ */
+const TEXT_THEN_LINK_GAP_MS = 2 * 60 * 1000;
+
+function inSameBurst(
+  anchor: { atMs?: number },
+  prior: { atMs?: number }
+): boolean {
+  if (typeof anchor.atMs !== "number" || typeof prior.atMs !== "number") return true;
+  return Math.abs(anchor.atMs - prior.atMs) <= TEXT_THEN_LINK_GAP_MS;
+}
+
+/**
+ * Text of the alert that started this run, chosen from the correlation
+ * messages (oldest first). `url` is the newest link in the window
+ * (trigger.url). The message that carries that link is this lead. A
+ * link-only follow-up also keeps the text half when it arrived in the
+ * same short burst and has no different link. An older alert stays out.
+ */
+export function triggeringAlertFromMessages(
+  messages: ReadonlyArray<{ text: string; atMs?: number }>,
+  url: string | null
+): string {
+  if (messages.length === 0) return "";
+  if (!url) return messages.map((m) => m.text).join("\n");
+  let end = messages.length - 1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].text.includes(url)) {
+      end = i;
+      break;
+    }
+  }
+  let start = end;
+  if (!parseHomeLightAlertIdentity(messages[end].text)) {
+    for (let i = end - 1; i >= 0; i--) {
+      if (!inSameBurst(messages[end], messages[i])) break;
+      const urls = urlsInText(messages[i].text);
+      if (urls.some((u) => u !== url)) break;
+      start = i;
+      if (parseHomeLightAlertIdentity(messages[i].text)) break;
+    }
+  }
+  return messages
+    .slice(start, end + 1)
+    .map((m) => m.text)
+    .join("\n");
+}
+
+/**
+ * Stored-run form of triggeringAlertFromMessages. Prefer messageText captured
+ * at enqueue. Otherwise, when trigger.url is the newest link and an older
+ * link is still in windowText, keep the text after that older link and
+ * through the line that carries trigger.url. A later repeat of the older
+ * link does not move the cut. A single-link window (one lead, or
+ * email/webhook) is unchanged.
+ */
+export function triggeringMessageText(
+  trigger?: { messageText?: unknown; windowText?: unknown; url?: unknown } | null
+): string {
+  if (!trigger) return "";
+  const stored = typeof trigger.messageText === "string" ? trigger.messageText.trim() : "";
+  if (stored) return stored;
+  const windowText = typeof trigger.windowText === "string" ? trigger.windowText.trim() : "";
+  if (!windowText) return "";
+  const url = typeof trigger.url === "string" ? trigger.url.trim() : "";
+  if (!url) return windowText;
+  const urls = urlsInText(windowText);
+  if (urls.length < 2 || urls[urls.length - 1] !== url) return windowText;
+  const prev = urls[urls.length - 2];
+  const urlAt = windowText.lastIndexOf(url);
+  const prevAt = windowText.lastIndexOf(prev, Math.max(0, urlAt - 1));
+  let start = prevAt + prev.length;
+  const nl = windowText.indexOf("\n", start);
+  if (nl >= 0 && nl < urlAt) start = nl + 1;
+  const lineEnd = windowText.indexOf("\n", urlAt);
+  const end = lineEnd >= 0 ? lineEnd : windowText.length;
+  return windowText.slice(start, end).trim();
+}
+
+export type ReferralDedupeDecision = {
+  /** Identity to compare. Null when this run must not be canceled as a duplicate. */
+  identity: ReferralIdentity | null;
+  /** Referral id to compare. Empty when the extracted id disagrees with the triggering message. */
+  referralId: string;
+  /** Extracted fields disagree with the SMS that started the run. */
+  mismatch: boolean;
+  triggeringText: string;
+  extractedKey: string;
+  triggeringKey: string;
+};
+
+function nameInText(name: string, text: string): boolean {
+  return new RegExp(`\\b${name}\\b`, "i").test(text);
+}
+
+/**
+ * Identity the duplicate check should use. The triggering SMS (trigger.url /
+ * messageText) wins over a read of the whole correlation window. When the
+ * extracted name, price, and city disagree with that message, or the
+ * extracted referral id disagrees with the link, the run is not a duplicate:
+ * canceling it would drop the lead that actually just arrived.
+ */
+export function referralDedupeDecision(args: {
+  vars: Record<string, unknown> | null | undefined;
+  fields: readonly string[];
+  trigger?: { messageText?: unknown; windowText?: unknown; url?: unknown } | null;
+}): ReferralDedupeDecision {
+  const triggeringText = triggeringMessageText(args.trigger);
+  const extracted = referralIdentityFromFields(args.vars, args.fields);
+  const homeLight = args.fields.join(",") === HOMELIGHT_FIELD_KEY;
+  const parsed = homeLight ? parseHomeLightAlertIdentity(triggeringText) : null;
+  const url = args.trigger && typeof args.trigger.url === "string" ? args.trigger.url : "";
+  const triggerReferralId = referralIdFromText(url) || referralIdFromText(triggeringText);
+  const extractedReferralId = referralIdFromVars(args.vars);
+  const name = extracted?.firstName ?? "";
+  // A bare link has no name. A name filled later from the portal is not a
+  // disagreement. A HomeLight alert that does not contain the extracted
+  // name is.
+  const nameMissing =
+    homeLight &&
+    name !== "" &&
+    /HomeLight/i.test(triggeringText) &&
+    !nameInText(name, triggeringText);
+  const idMismatch =
+    extractedReferralId !== "" &&
+    triggerReferralId !== "" &&
+    extractedReferralId !== triggerReferralId;
+  const identityMismatch = Boolean(extracted && parsed && extracted.key !== parsed.key);
+  const mismatch = nameMissing || idMismatch || identityMismatch;
+  const identity = mismatch ? null : (parsed ?? extracted);
+  const referralId = mismatch ? "" : triggerReferralId || extractedReferralId;
+  return {
+    identity,
+    referralId,
+    mismatch,
+    triggeringText,
+    extractedKey: extracted?.key ?? "",
+    triggeringKey: parsed?.key ?? ""
+  };
+}
+
 export function referralIdentityFromVars(
   vars: Record<string, unknown> | null | undefined
 ): ReferralIdentity | null {
@@ -261,7 +420,12 @@ type RunRow = {
   id?: string;
   created_at?: string;
   context?: {
-    trigger?: { windowText?: unknown; test_mode?: unknown; url?: unknown };
+    trigger?: {
+      windowText?: unknown;
+      messageText?: unknown;
+      test_mode?: unknown;
+      url?: unknown;
+    };
     vars?: Record<string, unknown>;
   } | null;
 };
@@ -300,8 +464,7 @@ function rowReferralId(row: RunRow): string {
   if (fromVars) return fromVars;
   const trigger = row.context?.trigger;
   const url = typeof trigger?.url === "string" ? trigger.url : "";
-  const text = typeof trigger?.windowText === "string" ? trigger.windowText : "";
-  return referralIdFromText(url) || referralIdFromText(text);
+  return referralIdFromText(url) || referralIdFromText(triggeringMessageText(trigger));
 }
 
 /**
@@ -326,10 +489,15 @@ const HOMELIGHT_FIELD_KEY = REFERRAL_IDENTITY_FIELDS.join(",");
 
 function rowIdentity(row: RunRow, fields: readonly string[]): ReferralIdentity | null {
   const fromVars = referralIdentityFromFields(row.context?.vars ?? null, fields);
+  const parsed =
+    fields.join(",") === HOMELIGHT_FIELD_KEY
+      ? parseHomeLightAlertIdentity(triggeringMessageText(row.context?.trigger))
+      : null;
+  // Vars filled from the whole window can name an older alert. The message
+  // that started the run is the identity of this row.
+  if (fromVars && parsed && fromVars.key !== parsed.key) return parsed;
   if (fromVars) return fromVars;
-  if (fields.join(",") !== HOMELIGHT_FIELD_KEY) return null;
-  const text = row.context?.trigger?.windowText;
-  return typeof text === "string" ? parseHomeLightAlertIdentity(text) : null;
+  return parsed;
 }
 
 function isTestRun(row: RunRow): boolean {

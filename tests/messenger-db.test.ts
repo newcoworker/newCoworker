@@ -29,6 +29,7 @@ import {
   reclaimStaleMessengerJobs,
   requeueMessengerJob,
   setMessengerConversationLanguage,
+  updateMessengerConversationBrand,
   updateMessengerConversationContact,
   upsertMessengerConversation,
   findMessengerConversation,
@@ -312,6 +313,34 @@ describe("updateMessengerConversationContact", () => {
     await expect(
       updateMessengerConversationContact(CONV_ID, { phone: "+15551234567" }, makeDb(c))
     ).rejects.toThrow(/merge fail/);
+  });
+});
+
+describe("updateMessengerConversationBrand", () => {
+  it("writes the resolved brand so later turns stay on the same brand", async () => {
+    const c = chain();
+    c.eq.mockReturnValue(Promise.resolve({ error: null }));
+    await updateMessengerConversationBrand(CONV_ID, "fillrate", makeDb(c));
+    const patch = c.update.mock.calls[0][0] as Record<string, unknown>;
+    expect(patch.brand).toBe("fillrate");
+    expect(patch.updated_at).toBeTruthy();
+    expect(c.eq).toHaveBeenCalledWith("id", CONV_ID);
+  });
+
+  it("writes null to clear the brand back to the primary brand", async () => {
+    const c = chain();
+    c.eq.mockReturnValue(Promise.resolve({ error: null }));
+    await updateMessengerConversationBrand(CONV_ID, null, makeDb(c));
+    const patch = c.update.mock.calls[0][0] as Record<string, unknown>;
+    expect(patch.brand).toBeNull();
+  });
+
+  it("throws on an update error", async () => {
+    const c = chain();
+    c.eq.mockReturnValue(Promise.resolve({ error: { message: "brand fail" } }));
+    await expect(
+      updateMessengerConversationBrand(CONV_ID, "fillrate", makeDb(c))
+    ).rejects.toThrow(/brand fail/);
   });
 });
 
@@ -626,6 +655,7 @@ describe("default service client", () => {
     });
     await upsertMessengerConversation(IDENTITY);
     await updateMessengerConversationContact(CONV_ID, {});
+    await updateMessengerConversationBrand(CONV_ID, "fillrate");
     await listMessengerConversationPage(BIZ);
     await listMessengerMessages(CONV_ID);
     await appendMessengerMessage({
