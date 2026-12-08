@@ -55,8 +55,9 @@ import {
   Search,
   Send,
   ShieldCheck,
-  Timer,
+  Table,
   Tag,
+  Timer,
   Trash2,
   UserPlus,
   Users,
@@ -113,6 +114,7 @@ const STEP_TONES: Record<StepType, NodeTone> = {
   browse_action: "read",
   recall_url: "read",
   upsert_customer: "read",
+  add_table_row: "read",
   update_contact: "read",
   classify: "branch",
   generate_image: "read",
@@ -164,6 +166,7 @@ const STEP_ICONS: Record<StepType, ReactNode> = {
   browse_action: <Globe className="h-4 w-4" />,
   recall_url: <Link2 className="h-4 w-4" />,
   upsert_customer: <UserPlus className="h-4 w-4" />,
+  add_table_row: <Table className="h-4 w-4" />,
   update_contact: <Tag className="h-4 w-4" />,
   classify: <HelpCircle className="h-4 w-4" />,
   generate_image: <ImageIcon className="h-4 w-4" />,
@@ -280,6 +283,10 @@ function stepSubtitle(step: FlowStep): string {
       return `saves {{vars.${step.saveAs}}}`;
     case "upsert_customer":
       return `phone {{vars.${step.phoneVar}}}`;
+    case "add_table_row":
+      return `${step.tableName ?? "table"} (${Object.keys(step.values).length} column${
+        Object.keys(step.values).length === 1 ? "" : "s"
+      })`;
     case "update_contact":
       return [
         ...(step.addTags ?? []).map((t) => `+${t}`),

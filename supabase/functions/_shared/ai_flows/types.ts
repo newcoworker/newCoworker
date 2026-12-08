@@ -1348,6 +1348,30 @@ export type FlowStep =
   | {
       id: string;
       /**
+       * Add a row to one of the business's custom tables, from a flow run.
+       * `values` maps a column (by its field id, or the label the author saw
+       * in the table picker) to a template rendered at plan time, so the row
+       * can carry lead name, phone, email, page_id, page_name and any other
+       * flow variable. `upsertKeyField` names the column that identifies the
+       * row on redelivery: when set, a redelivery updates the row the first
+       * attempt wrote instead of inserting a duplicate. `contactPhoneVar`
+       * names a var holding the lead's phone; on a contact-linked table the
+       * row is linked to that contact, and the step fails when the contact
+       * does not exist yet for this business. `saveAs` writes the new (or
+       * updated) row id into a var for later steps.
+       */
+      type: "add_table_row";
+      tableId: string;
+      tableName?: string;
+      values: Record<string, string>;
+      upsertKeyField?: string;
+      contactPhoneVar?: string;
+      saveAs?: string;
+      when?: StepCondition;
+    }
+  | {
+      id: string;
+      /**
        * Decisive conversation routing: classify a message into EXACTLY ONE of
        * the author's categories so a `branch` step can fork on meaning instead
        * of brittle substring matches. Reads the text in `textVar` (typically a
