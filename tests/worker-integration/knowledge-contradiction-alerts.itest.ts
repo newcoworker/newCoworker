@@ -33,7 +33,7 @@
  */
 import { createECDH, randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import webpush from "web-push";
+import { generateVAPIDKeys } from "web-push";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { encryptIntegrationSecret } from "@/lib/integrations/secrets";
 import { scanAllBusinesses, type ScanAllResult } from "@/lib/knowledge-contradictions/scan";
@@ -68,7 +68,8 @@ function pointAppAtLocalStack(): void {
   process.env.RESEND_API_KEY = "itest-resend-key";
   process.env.INTEGRATIONS_ENCRYPTION_KEY = "itest-integrations-encryption-key";
   process.env.NEXT_PUBLIC_APP_URL = "https://ncw.example";
-  const vapid = webpush.generateVAPIDKeys();
+  // web-push 4 has no default export: generateVAPIDKeys is a named export.
+  const vapid = generateVAPIDKeys();
   process.env.VAPID_PUBLIC_KEY = vapid.publicKey;
   process.env.VAPID_PRIVATE_KEY = vapid.privateKey;
   process.env.VAPID_SUBJECT = "mailto:itest@example.com";
