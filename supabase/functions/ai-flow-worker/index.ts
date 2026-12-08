@@ -327,6 +327,7 @@ import {
   seedHomeLightLeadFullName,
   shouldRefreshHomeLightContact,
   HOMELIGHT_LEAD_FULL_NAME_VAR,
+  HOMELIGHT_LEAD_FULL_NAME_FROM_EMAIL_VAR,
   dropMismatchedEmailContact,
   hasEmailContactSource,
   rememberHomeLightEmailContact,
@@ -7931,7 +7932,10 @@ async function emailExtractStep(
       typeof data.subject === "string" ? data.subject : "",
       typeof scope.vars.lead_first_name === "string" ? scope.vars.lead_first_name : ""
     );
-    if (fullName) scope.vars[HOMELIGHT_LEAD_FULL_NAME_VAR] = fullName;
+    if (fullName) {
+      scope.vars[HOMELIGHT_LEAD_FULL_NAME_VAR] = fullName;
+      scope.vars[HOMELIGHT_LEAD_FULL_NAME_FROM_EMAIL_VAR] = "yes";
+    }
   }
   await maybeSendStreetAddressFollowUp(supabase, run, scope);
   // Surface the message identity so a caller that reads by query (the

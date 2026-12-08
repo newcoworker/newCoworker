@@ -483,10 +483,15 @@ export function homeLightContactEmailFullName(
     .replace(/\s+/g, " ")
     .trim();
   const words = name.split(" ");
-  if (words.length < 2 || words.length > 5) return "";
+  const firstWords = first.replace(/\s+/g, " ").split(" ");
+  if (words.length <= firstWords.length || words.length > 5) return "";
   if (!words.every((w) => /^[\p{L}][\p{L}'.\u2019-]*$/u.test(w))) return "";
-  const lead = words[0].toLowerCase();
-  if (lead !== first.toLowerCase()) return "";
+  // The name must start with the lead's first name, which can itself be
+  // several words (Mary Jane), so compare word by word.
+  const startsWithFirst = firstWords.every(
+    (w, i) => words[i].toLowerCase() === w.toLowerCase()
+  );
+  if (!startsWithFirst) return "";
   return name;
 }
 
@@ -499,23 +504,47 @@ export function isHomeLightReferralRun(vars: Record<string, unknown> | null | un
   return !isEmptyExtracted(bag[HOMELIGHT_CONTACT_RETRY_STARTED_VAR]);
 }
 
+function usableName(value: unknown): string {
+  return typeof value === "string" && !isEmptyExtracted(value) ? value.trim() : "";
+}
+
+/** True when `longer` is `shorter` plus at least one more word ("Jane" then "Jane D."). */
+function extendsName(shorter: string, longer: string): boolean {
+  const a = shorter.toLowerCase();
+  const b = longer.toLowerCase();
+  return b.startsWith(`${a} `);
+}
+
+/**
+ * Run var: set when lead_full_name came from the contact email subject, so the
+ * seed below never downgrades the real whole name to the "First L." label.
+ */
+export const HOMELIGHT_LEAD_FULL_NAME_FROM_EMAIL_VAR = "__lead_full_name_from_email";
+
 /**
  * Make sure a HomeLight run always has `lead_full_name`, so an alert template
  * can print it without a blank when the contact email has not arrived yet.
- * Falls back to HomeLight's own "First L." label, then the first name. Never
- * replaces a name that is already there: the contact email read sets the real
- * full name and wins.
+ * Falls back to HomeLight's own "First L." label, then the first name. Runs
+ * before every step, and the portal often fills `lead_name` only after the
+ * first name is known, so a stored fallback is upgraded when a fuller label
+ * ("First L." over "First") shows up later. A name taken from the contact
+ * email subject is never replaced here.
  */
 export function seedHomeLightLeadFullName(vars: Record<string, unknown> | null | undefined): void {
   if (!vars || !isHomeLightReferralRun(vars)) return;
-  if (!isEmptyExtracted(vars[HOMELIGHT_LEAD_FULL_NAME_VAR])) return;
+  if (vars[HOMELIGHT_LEAD_FULL_NAME_FROM_EMAIL_VAR] === "yes") return;
+  const current = usableName(vars[HOMELIGHT_LEAD_FULL_NAME_VAR]);
+  let best = current;
   for (const key of ["lead_name", "lead_first_name"] as const) {
-    const value = vars[key];
-    if (typeof value === "string" && !isEmptyExtracted(value)) {
-      vars[HOMELIGHT_LEAD_FULL_NAME_VAR] = value.trim();
-      return;
+    const candidate = usableName(vars[key]);
+    if (!candidate) continue;
+    if (!best) {
+      best = candidate;
+      continue;
     }
+    if (extendsName(best, candidate)) best = candidate;
   }
+  if (best && best !== current) vars[HOMELIGHT_LEAD_FULL_NAME_VAR] = best;
 }
 
 /** The label a HomeLight reminder or alert uses for the lead: the whole name when known, else "". */
