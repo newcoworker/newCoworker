@@ -503,8 +503,9 @@ describe("runStep first-touch gate wiring", () => {
     const runStep = worker.indexOf("async function runStep(");
     const gate = worker.indexOf("runHasFirstTouch(supabase, run.id", runStep);
     // Wide enough to reach the gate's outer if (step.type checks) past
-    // the step-window and stand-aside lines between it and the lookup.
-    const block = worker.slice(gate - 4200, gate + 500);
+    // the step-window (including its windows list) and stand-aside lines
+    // between it and the lookup.
+    const block = worker.slice(gate - 4600, gate + 500);
     // Only send_sms and place_ai_call reach the gate; notify_owner and
     // notify_lead_owner never do.
     expect(block).toContain('step.type === "send_sms"');
@@ -588,6 +589,20 @@ describe("runStep first-touch gate wiring", () => {
     ).toBe(true);
     // And first-touch would then park it: New York 03:21 is outside 9-8.
     expect(firstTouchWindowDecision(nowMs, "America/New_York").allowed).toBe(false);
+  });
+
+  it("the place_ai_call first-touch step window carries the call window's windows list", () => {
+    // The first-touch decision must read the same effective window set the
+    // step's own gate enforces: with a list present, the legacy pair alone
+    // lets the gates disagree (or defer past each other). The worker hands
+    // the list through in the step window it builds for place_ai_call.
+    const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    const runStep = worker.indexOf("async function runStep(");
+    expect(runStep).toBeGreaterThan(-1);
+    const stepWindowAt = worker.indexOf("const stepWindow =", runStep);
+    expect(stepWindowAt).toBeGreaterThan(-1);
+    const block = worker.slice(stepWindowAt, stepWindowAt + 800);
+    expect(block).toContain("windows: step.callWindow.windows");
   });
 
   it("the send_sms stand-aside passes the multi-zone candidates, like the approval gate", () => {

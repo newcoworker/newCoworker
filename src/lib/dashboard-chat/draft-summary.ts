@@ -21,6 +21,49 @@ function formatHhmm(hhmm: string): string {
   return `${hour}:${String(m).padStart(2, "0")} ${ampm}`;
 }
 
+/** A 24h "HH:MM" wall time as minutes after midnight, or null when it is not one. */
+function parseHhmm(hhmm: string): number | null {
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(hhmm.trim());
+  if (!match) return null;
+  return Number(match[1]) * 60 + Number(match[2]);
+}
+
+/**
+ * The valid entries of a callWindow `windows` list, mirroring the runtime
+ * rule in supabase/functions/_shared/ai_flows/quiet_hours.ts: an entry
+ * needs a parseable start/end that differ, and a day list that is absent,
+ * empty (every day), or has at least one valid day (0-6). Anything else is
+ * skipped; a list with no valid entry falls back to the legacy pair, like
+ * a malformed single window fails open in the runtime.
+ */
+function validCallWindowEntries(
+  windows: unknown
+): { start: string; end: string; days: number[] | null }[] {
+  if (!Array.isArray(windows)) return [];
+  const entries: { start: string; end: string; days: number[] | null }[] = [];
+  for (const raw of windows) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const { start, end, daysOfWeek } = raw as {
+      start?: unknown;
+      end?: unknown;
+      daysOfWeek?: unknown;
+    };
+    if (typeof start !== "string" || typeof end !== "string") continue;
+    // A day list that is present but not an array is malformed: skip the entry.
+    if (daysOfWeek !== undefined && !Array.isArray(daysOfWeek)) continue;
+    const s = parseHhmm(start);
+    const e = parseHhmm(end);
+    if (s === null || e === null || s === e) continue;
+    const days =
+      Array.isArray(daysOfWeek) && daysOfWeek.length > 0
+        ? daysOfWeek.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+        : null;
+    if (days !== null && days.length === 0) continue;
+    entries.push({ start, end, days });
+  }
+  return entries;
+}
+
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 function renderDayList(daysOfWeek: number[]): string {
@@ -614,11 +657,23 @@ function collectSendWindows(definition: AiFlowDefinition): string[] {
         );
       } else if (step.type === "place_ai_call" && step.callWindow) {
         const w = step.callWindow;
-        const daysPart = w.daysOfWeek?.length ? ` (${renderDayList(w.daysOfWeek)})` : "";
         const outsidePart = w.outside === "skip" ? ", skipped outside the window" : "";
-        lines.push(
-          `Calls only go out between ${formatHhmm(w.start)} and ${formatHhmm(w.end)} ${w.timezone}${daysPart}${outsidePart}.`
-        );
+        // A windows list, when it has at least one valid entry, IS the
+        // allowed set: describe the list, not the leftover legacy pair.
+        // With no valid entry the legacy sentence stands, byte for byte.
+        const entries = validCallWindowEntries(w.windows);
+        if (entries.length > 0) {
+          const parts = entries.map((entry) => {
+            const daysPart = entry.days ? ` (${renderDayList(entry.days)})` : "";
+            return `between ${formatHhmm(entry.start)} and ${formatHhmm(entry.end)}${daysPart}`;
+          });
+          lines.push(`Calls only go out ${parts.join(" and ")} ${w.timezone}${outsidePart}.`);
+        } else {
+          const daysPart = w.daysOfWeek?.length ? ` (${renderDayList(w.daysOfWeek)})` : "";
+          lines.push(
+            `Calls only go out between ${formatHhmm(w.start)} and ${formatHhmm(w.end)} ${w.timezone}${daysPart}${outsidePart}.`
+          );
+        }
       } else if (step.type === "branch") {
         for (const arm of step.branches) walk(arm.steps);
         walk(step.else);
