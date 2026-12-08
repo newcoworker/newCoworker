@@ -1267,6 +1267,18 @@ describe("matchesExplicitStopRequest", () => {
     expect(matchesExplicitStopRequest("")).toBe(false);
     expect(matchesExplicitStopRequest("   ")).toBe(false);
   });
+
+  it("does not flag negated stop phrases", () => {
+    // Bugbot (PR #2436, "Negated stop phrases flag as opt-out"): "never
+    // stop calling", "won't stop calling", and "don't ever stop calling"
+    // are engagement, not opt-outs; the "stop calling" inside them used
+    // to match the explicit-stop list.
+    expect(matchesExplicitStopRequest("Never stop calling, I love the updates")).toBe(false);
+    expect(matchesExplicitStopRequest("Won't stop calling, keep them coming")).toBe(false);
+    expect(matchesExplicitStopRequest("Don't ever stop calling me")).toBe(false);
+    expect(matchesExplicitStopRequest("Do not ever stop calling me")).toBe(false);
+    expect(matchesExplicitStopRequest("I will not stop calling, this is helpful")).toBe(false);
+  });
 });
 
 describe("matchSpokenOptOut", () => {
@@ -1363,6 +1375,25 @@ describe("matchSpokenOptOut", () => {
       matchSpokenOptOut("Don't stop calling, we already sold, cancel this")
     ).toEqual({ matched: false, quote: "" });
     expect(matchSpokenOptOut("")).toEqual({ matched: false, quote: "" });
+  });
+
+  it("does not flag negated stop phrases on a call", () => {
+    // Bugbot (PR #2436, "Negated stop phrases flag as opt-out"): the
+    // deny list only covered "don't stop" and "do not stop" immediately
+    // before "stop", so "never stop calling", "won't stop calling", and
+    // "don't ever stop calling" flagged as opt-outs.
+    expect(matchSpokenOptOut("Never stop calling, I love these updates")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("I won't stop calling, keep me posted")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("Don't ever stop calling me")).toEqual({
+      matched: false,
+      quote: ""
+    });
   });
 });
 

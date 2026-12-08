@@ -122,6 +122,13 @@ const EXPLICIT_STOP_DENY_PATTERNS: RegExp[] = [
   /\b(calling|texting|contacting) me later\b/,
   /\bdon'?t stop\b/,
   /\bdo not stop\b/,
+  // A negated stop: "never stop calling", "won't stop calling", "don't
+  // ever stop calling". Without this, "stop calling" inside the phrase
+  // matches the explicit-stop list and an engaged caller is flagged as
+  // opted out (Bugbot, PR #2436). Covers the negator class, not just the
+  // two forms above: never, won't / will not, can't / cannot, and "ever"
+  // between the negator and "stop".
+  /\b(don'?t|do not|never|not|won'?t|will not|can'?t|cannot)(\s+ever)?\s+stop\b/,
   /\bkeep (texting|calling|contacting|messaging)\b/,
   /\bhold on\b/,
   // A channel preference, not a stop: "don't call me, just text me".
