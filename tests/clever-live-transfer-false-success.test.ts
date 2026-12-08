@@ -81,7 +81,7 @@ describe("delayed success text", () => {
   });
 
   it("delays the handoff-chain success text the same way", () => {
-    const blk = block(callEnd, "async function handleHandoffLifecycle", 3500);
+    const blk = block(callEnd, "async function handleHandoffLifecycle", 4500);
     expect(blk).toContain("scheduleDelayedHlSuccess");
     expect(blk).not.toContain('outcome: "success"');
   });

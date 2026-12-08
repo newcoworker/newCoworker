@@ -668,7 +668,10 @@ serve(async (req: Request) => {
       // Premium AMD's verdict lets the call-end handler un-stick that (see
       // handleMachineDetection's handoff branch).
       answeringMachineDetection: "premium",
-      clientState: encodeHandoffClientState(callControlId, 0)
+      clientState: encodeHandoffClientState(callControlId, 0),
+      // The B leg's own webhooks (bridged, AMD, ring-out hangup) only carry
+      // target_leg_client_state; without it the ladder never advances.
+      targetLegClientState: encodeHandoffClientState(callControlId, 0)
     });
     if (!tf.ok) {
       const errText = (await tf.text()).slice(0, 300);
