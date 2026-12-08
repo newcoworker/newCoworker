@@ -358,7 +358,12 @@ export const TRIGGER_SCOPE_KEYS = [
   "tag",
   "change",
   "owner_name",
-  "note"
+  "note",
+  // HomeLight Referral (Amy, 2026-12-08): the worker seeds the lead's whole
+  // name (from the contact email subject, else the portal's "First L." label)
+  // so the still-unclaimed owner notice can print first and last name. Set by
+  // the engine, not by any step, so a template may reference it.
+  "lead_full_name"
 ] as const;
 
 /**
