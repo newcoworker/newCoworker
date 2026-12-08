@@ -48,21 +48,97 @@ export function hasLeadAlertHeader(body: string): boolean {
   );
 }
 
+const BANG = "\u203C\uFE0F";
+const AIFLOW_PREFIX = "[aiflow]";
+/** Generic owner-alert prefix from the notifications dispatchers. */
+const NEW_COWORKER_ALERT_PREFIX = "new coworker alert:";
+const HEARD_ON_CALL = "(heard on the call)";
+/** Field labels whose "Label: value" lines sit above the headline. */
+const FIELD_LABELS = ["lead type", "address", "phone", "email", "price", "lead source", "source"] as const;
+/** Heads-up line above a multi-offer headline: "*You have 2 unclaimed leads.*". */
+const MULTI_OFFER_HEADS_UP = /^\*You have \d+ unclaimed leads?\.\*/i;
+
+/**
+ * The line with a leading "[AiFlow]" prefix (and the spaces after it) removed.
+ */
+function stripAiFlowPrefix(line: string): string {
+  const lower = line.toLowerCase();
+  if (lower.startsWith(AIFLOW_PREFIX)) return line.slice(AIFLOW_PREFIX.length).trimStart();
+  // "New Coworker Alert: <summary>" is a generic wrapper, not a headline: the
+  // summary decides the kind ("New Coworker Alert: Flow ... Lead failed" is
+  // not a new lead).
+  if (lower.startsWith(NEW_COWORKER_ALERT_PREFIX)) {
+    return line.slice(NEW_COWORKER_ALERT_PREFIX.length).trimStart();
+  }
+  return line;
+}
+
+/**
+ * True when `line` is exactly one or more copies of the unclaimed banner
+ * (U+203C U+FE0F). Walks the string once.
+ */
+function isBangBanner(line: string): boolean {
+  if (line.length === 0 || line.length % BANG.length !== 0) return false;
+  for (let i = 0; i < line.length; i += BANG.length) {
+    if (!line.startsWith(BANG, i)) return false;
+  }
+  return true;
+}
+
+/** True when every character of `line` is "*" and there are at least three. */
+function isStarRow(line: string): boolean {
+  if (line.length < 3) return false;
+  for (const ch of line) {
+    if (ch !== "*") return false;
+  }
+  return true;
+}
+
+/**
+ * True when `line` is "<label>: ..." for one of the field labels, where the
+ * address label may carry " (heard on the call)" and spaces may surround it.
+ */
+function isFieldLine(line: string): boolean {
+  const lower = line.toLowerCase();
+  for (const label of FIELD_LABELS) {
+    if (!lower.startsWith(label)) continue;
+    let rest = lower.slice(label.length).trimStart();
+    if (label === "address" && rest.startsWith(HEARD_ON_CALL)) {
+      rest = rest.slice(HEARD_ON_CALL.length).trimStart();
+    }
+    if (rest.startsWith(":")) return true;
+  }
+  return false;
+}
+
 /**
  * Structural lines the standard owner-alert header puts above the message's
  * own headline: the "[AiFlow]" prefix, the unclaimed banner, the star frame,
- * and the Lead type / Address lines. They are skipped when reading the
- * headline so the headline decides the kind.
+ * the multi-offer heads-up, and the Lead type / Address / Phone / Email /
+ * Price lines. They are skipped when reading the headline so the headline
+ * decides the kind.
+ *
+ * Written with string walks instead of one regex: the earlier regex had
+ * adjacent optional whitespace runs around "[AiFlow]" and failed CodeQL
+ * js/polynomial-redos. Every check here is linear in the line length.
  */
-const STRUCTURAL_LINE =
-  /^(\[AiFlow\]\s*)?((?:\u203C\uFE0F)+|\*{3,}|\*You have \d+ unclaimed leads?\.\*.*|lead type\s*:.*|address(\s*\(heard on the call\))?\s*:.*|(phone|email|price)\s*:.*)?\s*$/i;
+function isStructuralLine(rawLine: string): boolean {
+  const line = stripAiFlowPrefix(rawLine);
+  return (
+    line === "" ||
+    isBangBanner(line) ||
+    isStarRow(line) ||
+    MULTI_OFFER_HEADS_UP.test(line) ||
+    isFieldLine(line)
+  );
+}
 
 function contentLines(body: string): string[] {
   const lines = body
     .split("\n")
-    .map((line) => line.trim().replace(/^\[AiFlow\]\s*/i, ""));
+    .map((line) => stripAiFlowPrefix(line.trim()));
   let i = 0;
-  while (i < lines.length && STRUCTURAL_LINE.test(lines[i])) i++;
+  while (i < lines.length && isStructuralLine(lines[i])) i++;
   return lines.slice(i);
 }
 

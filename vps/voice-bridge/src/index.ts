@@ -1174,6 +1174,12 @@ async function sendTransferPreAlertSms(params: {
   toE164: string;
   body: string;
   callControlId: string;
+  /**
+   * "new_lead" for a live-transfer pre-alert. null for the voicemail
+   * correction ("Never mind...") sent through the same sender, which gets
+   * no header.
+   */
+  headerKind: "new_lead" | null;
 }): Promise<boolean> {
   const { supabase, businessId, settings, toE164, body, callControlId } = params;
   const apiKey = process.env.TELNYX_API_KEY ?? "";
@@ -1189,8 +1195,12 @@ async function sendTransferPreAlertSms(params: {
       toE164,
       fromE164: settings.smsFromE164,
       messagingProfileId: settings.messagingProfileId ?? undefined,
-      // Amy-only: a live-transfer pre-alert is a new lead.
-      text: applyLeadAlertCategoryHeader(businessId, body, { explicit: "new_lead" }),
+      // Amy-only: a live-transfer pre-alert is a new lead. The voicemail
+      // correction passes headerKind null and is left unchanged.
+      text:
+        params.headerKind === null
+          ? body
+          : applyLeadAlertCategoryHeader(businessId, body, { explicit: params.headerKind }),
       source: "voice_transfer_alert",
       capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
       capAlertBearer: CAP_ALERT_BEARER,
@@ -2173,7 +2183,8 @@ async function bootGeminiCall(args: {
             settings: tenantSettings,
             toE164: flowTransfer.toE164,
             body: flowTransfer.preSmsBody,
-            callControlId
+            callControlId,
+            headerKind: "new_lead"
           });
         }
         const notifyCaller = trustedFromE164 || fromE164Info || "";
@@ -2271,7 +2282,8 @@ async function bootGeminiCall(args: {
                 settings: tenantSettings,
                 toE164,
                 body,
-                callControlId
+                callControlId,
+                headerKind: "new_lead"
               });
             },
             // The correction for a pre-SMS that went out and whose ladder
@@ -2289,7 +2301,8 @@ async function bootGeminiCall(args: {
                 settings: tenantSettings,
                 toE164,
                 body,
-                callControlId
+                callControlId,
+                headerKind: null
               });
             }
           },

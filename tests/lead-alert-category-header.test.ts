@@ -153,6 +153,31 @@ const CASES: Case[] = [
     kind: "follow_up"
   },
   {
+    name: "generic New Coworker Alert whose summary names a lead flow",
+    body: 'New Coworker Alert: Flow "ReferralExchange Lead" failed at step 3. Details: https://www.newcoworker.com/dashboard',
+    kind: null
+  },
+  {
+    name: "generic New Coworker Alert about a new lead",
+    body: "New Coworker Alert: New lead from Zillow. Details: https://www.newcoworker.com/dashboard",
+    kind: "new_lead"
+  },
+  {
+    name: "Source line above a first offer",
+    body: "Source: Clever\nNew seller lead: x",
+    kind: "new_lead"
+  },
+  {
+    name: "Lead source line above a reminder",
+    body: "Lead type: Seller\nLead source: HomeLight\n*REMINDER 1 of 2*: x is *still unclaimed*.",
+    kind: "follow_up"
+  },
+  {
+    name: "voicemail correction after a live-transfer pre-alert",
+    body: "Never mind, the lead's line went to voicemail. No need to pick up.",
+    kind: null
+  },
+  {
     name: "other teammate claimed it",
     body: "Gabrielle Mota claimed this lead, you're all set, no action needed.",
     kind: null
@@ -215,6 +240,61 @@ describe("Amy lead-alert category header", () => {
   it("honors an explicit kind from the voice bridge", () => {
     expect(bridge(AMY, "Anything", { explicit: "new_lead" })).toBe("NEW LEAD\n***\nAnything");
     expect(bridge(AMY, "Anything", { explicit: "follow_up" })).toBe("FOLLOW-UP\n***\nAnything");
+  });
+
+  it("honors an explicit kind in the shared module", () => {
+    expect(shared(AMY, "Anything", { explicit: "new_lead" })).toBe("NEW LEAD\n***\nAnything");
+    expect(
+      shared(AMY, "New seller lead: x", { explicit: "follow_up", idempotencyKey: "aiflow-offer:1" })
+    ).toBe("FOLLOW-UP\n***\nNew seller lead: x");
+  });
+
+  it("treats an idempotency key it does not know as no hint", () => {
+    expect(classifyShared(AMY, "New seller lead: x", { idempotencyKey: "aiflow-notify:run:1" })).toBe(
+      "new_lead"
+    );
+    expect(
+      classifyShared(AMY, "Something else entirely", { idempotencyKey: "aiflow-notify:run:1" })
+    ).toBeNull();
+  });
+
+  it("labels the end-of-run HomeLight summary FOLLOW-UP only when it says Not claimed", () => {
+    const notClaimed =
+      "[AiFlow] Lead type: Seller\n\nHomeLight referral: Lauren (seller in Mesa, AZ).\nClaim status: claim message sent.\nNot claimed, full details in the portal.";
+    expect(classifyShared(AMY, notClaimed)).toBe("follow_up");
+    const claimed =
+      "[AiFlow] Lead type: Seller\n\nHomeLight referral: Lauren (seller in Mesa, AZ).\nClaim status: claim message sent.";
+    expect(classifyShared(AMY, claimed)).toBeNull();
+  });
+
+  it("skips structural lines: short star rows, banner copies, heard-on-call address", () => {
+    // A one- or two-star line is not a star frame, so it is the headline.
+    expect(classifyShared(AMY, "**\nNew seller lead: x")).toBeNull();
+    expect(classifyShared(AMY, "***\nNew seller lead: x")).toBe("new_lead");
+    // A banner followed by other text on the same line is not skipped.
+    expect(classifyShared(AMY, "\u203C\uFE0F hello\nNew seller lead: x")).toBeNull();
+    expect(
+      classifyShared(AMY, "\u203C\uFE0F\u203C\uFE0F\nFINAL REMINDER: x is still unclaimed.")
+    ).toBe("follow_up");
+    expect(
+      classifyShared(
+        AMY,
+        "[AiFlow] Address (heard on the call): Mesa, AZ\n*REMINDER 1 of 2*: x is *still unclaimed*."
+      )
+    ).toBe("follow_up");
+    // A field label without its colon is the headline, not a structural line.
+    expect(classifyShared(AMY, "Address unknown\nNew seller lead: x")).toBeNull();
+  });
+
+  it("returns no kind for a body made only of structural lines, and for a blank Amy body", () => {
+    expect(classifyShared(AMY, "[AiFlow] Lead type: Seller\nAddress: Mesa, AZ\n")).toBeNull();
+    expect(classifyShared(AMY, "   \n  ")).toBeNull();
+  });
+
+  it("returns no kind when the send's key marks it as neither", () => {
+    expect(
+      classifyShared(AMY, "New seller lead: x", { idempotencyKey: "aiflow-claimed:run:1" })
+    ).toBeNull();
   });
 
   it("keeps the voice-bridge copy in lockstep with the shared module", () => {
