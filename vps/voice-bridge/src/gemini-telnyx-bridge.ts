@@ -23,6 +23,10 @@ import {
   intakeSystemInstruction,
   type CapturedLead
 } from "./intake.js";
+import {
+  forwardCallbackBookedStart,
+  shapeForwardCallbackBooking
+} from "./forward-callback.js";
 import { midCallLeadBrief, type PublicLeadSourceOverrides } from "./public-lead-source.js";
 import {
   createTranscriptRecorder,
@@ -387,6 +391,16 @@ export type IntakeCapability = {
   allowTransfer?: boolean;
   /** Display name of the transfer target ("one moment while I get Dave on the line"). */
   transferAgentName?: string;
+  /**
+   * INBOUND AI-first warm forward (voice_ai_intake.reachTeammate on a call
+   * that came IN, not one we placed). Only meaningful with allowTransfer.
+   * The session keeps inbound semantics: the full capture list including
+   * "phone" (the caller id is usually the referral partner's line), the
+   * inbound opener, and, when the voice tools are wired, the two calendar
+   * tools so a failed forward ends in a booked phone call back with the
+   * teammate instead of a vague "someone will call you".
+   */
+  inboundForward?: boolean;
   /**
    * MID-CALL brief source. An AI-first call (voice_ai_intake.answerFirst) is
    * answered within seconds of the partner's alert text, while the flow's own
@@ -963,6 +977,11 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    * talking after the press (the only observable sign it accepted).
    */
   getIvrGateOutcome: () => { armed: boolean; pressed: boolean; partnerContinued: boolean };
+  /**
+   * Inbound warm forward: the phone call back booked after the forward
+   * failed (the booking tool's own startLocal), or null when none was.
+   */
+  getCallbackBooking: () => { startLocal: string; withName?: string } | null;
 }> {
   // Version is pinned in gemini-client.ts. Live.connect copies it into the
   // websocket service name, so a later SDK default (3.0.0 uses v1) cannot
@@ -1028,6 +1047,14 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   let transferInFlight = false;
   let transferAttemptCount = 0;
   let transferLastExhaustedAtMs: number | null = null;
+  // Inbound warm forward (see GeminiBridgeOptions.intake.inboundForward).
+  const intakeInboundForward = Boolean(
+    opts.intake?.inboundForward && opts.intake.allowTransfer && opts.direction !== "outbound"
+  );
+  /** Set once a forward was tried and did not connect: opens the booking tools. */
+  let forwardTried = false;
+  /** The phone call back booked after a failed forward. */
+  let callbackBooking: { startLocal: string; withName?: string } | null = null;
   // Set the moment a transfer fails while the caller is live on the line
   // (the caller has spoken). From then on `voicemail_reached` refuses:
   // a live lead must never be read the voicemail script (Amy 621a5b0d,
@@ -1609,11 +1636,16 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   let callerTurnsAtLastPress = 0;
 
   /** The opening line, shared so no cue can quote a different one. */
+  // An inbound warm forward keeps the inbound opener: the caller reached us.
+  const intakeOpenerMode: "inbound" | "outbound" =
+    (opts.intake?.allowTransfer && !intakeInboundForward) || opts.direction === "outbound"
+      ? "outbound"
+      : "inbound";
   const intakeOpenerText = (): string =>
     intakeOpener(
       opts.businessName,
       opts.intake?.persona,
-      opts.intake?.allowTransfer || opts.direction === "outbound" ? "outbound" : "inbound",
+      intakeOpenerMode,
       opts.leadSourceDisplayNames
     );
 
@@ -1790,7 +1822,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         // The transfer and outbound variants can reach a gatekeeper, so
         // they carry the gatekeeper handoff exception; the inbound
         // variant cannot (the lead is connected directly), so it does not.
-        greetingText = intake.allowTransfer
+        greetingText = intakeInboundForward
+          ? coordinatorGreetingCue(opener, "inbound_forward", intake.transferAgentName)
+          : intake.allowTransfer
           ? coordinatorGreetingCue(opener, "transfer")
           : opts.direction === "outbound"
             ? coordinatorGreetingCue(opener, "outbound")
@@ -1902,7 +1936,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // out of the capture schema so the tool itself can't prompt the model to
   // ask for a callback number (empty after filtering degrades to notes,
   // mirroring intakeSystemInstruction). Inbound keeps the full default set.
-  const intakeIsOutbound = Boolean(intake?.allowTransfer) || opts.direction === "outbound";
+  const intakeIsOutbound =
+    (Boolean(intake?.allowTransfer) && !intakeInboundForward) || opts.direction === "outbound";
   const configuredCaptureFields =
     intake?.captureFields && intake.captureFields.length > 0
       ? intake.captureFields
@@ -1924,7 +1959,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // transfer. The outbound "phone" filter above still applies, and the
   // push is safe: with allowTransfer set, this list is always the fresh
   // filtered copy above, never the shared configured fields.
-  if (opts.transfer && intake?.allowTransfer) {
+  // The inbound forward asks for the number up front in "phone" (the
+  // caller id is the partner's), so it never needs the second field.
+  if (opts.transfer && intake?.allowTransfer && !intakeInboundForward) {
     intakeCaptureFields.push("callback_phone");
   }
   // Lead fields accumulated from `capture_lead` calls; surfaced via getLead()
@@ -1949,7 +1986,11 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       // the caller confirms. "This number" means the line they are on.
       callback_phone:
         "Best callback number, only after a failed live transfer. Ask for it, read it back digit by digit to confirm, and record exactly what the caller confirms. If the caller says to use this number or the number they are calling from, record the number already on the line.",
-      address: "Property address they're selling.",
+      address: intakeInboundForward
+        ? "Property address they're buying near or selling, if any."
+        : "Property address they're selling.",
+      email: "Their email address, spelled back to confirm.",
+      price: "Their price range or expected price, exactly as they said it.",
       timeframe: "Roughly when they want to sell (e.g. 'ASAP', '3 months', '6-12 months').",
       notes: "Anything else useful, price expectations, motivation, condition, constraints. A home-value or comps request goes here too, with the address, so the team can follow up with real comps."
     };
@@ -1962,7 +2003,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     }
     declarations.push({
       name: "capture_lead",
-      description: intakeIsOutbound
+      description: intakeInboundForward
+        ? "Record details about this caller so the team can follow up. Call as soon as you learn any field, and again as you learn more. Always call before saying goodbye."
+        : intakeIsOutbound
         ? "Record details you learn on this call for the office's follow-up notes. Call as soon as you learn any field, and again as you learn more. Always call before saying goodbye. Never ask for their phone number, you called them on it."
         : "Record details about this seller lead so the owner can call them back. Call as soon as you learn any field, and again as you learn more. Always call before saying goodbye.",
       parameters: {
@@ -1980,7 +2023,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     const transferTargetName = intake?.transferAgentName?.trim();
     declarations.push({
       name: "transfer_to_owner",
-      description: intake
+      description: intakeInboundForward
+        ? `Connect this live caller to ${transferTargetName || "the right person on the team"}. Call it once you have their name and callback number, or right away if they ask for a person. Before calling this tool, tell them one moment while you get ${transferTargetName || "the right person"} on the line.`
+        : intake
         ? `Warm-transfer this live call to ${transferTargetName || "the team member handling this lead"}. Call ONLY after the person confirms that now is a good time to talk. Before calling this tool, tell them one moment while you get ${transferTargetName || "the right person"} on the line.`
         : "Warm-transfer the live phone call to the business owner/staff. Call ONLY when the caller explicitly asks for a human, indicates urgency, or raises a matter you cannot handle. Before calling this tool, briefly reassure the caller you're connecting them now.",
       parameters: {
@@ -1995,6 +2040,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         required: []
       }
     });
+  }
+  // Inbound warm forward: the two booking tools, so a forward nobody
+  // answered ends in a booked phone call back with the teammate. Only when
+  // the app tools are wired (the booking is an app round trip), and the
+  // dispatcher refuses them until the forward has actually been tried.
+  if (intakeInboundForward && voiceToolsReady && opts.voiceTools) {
+    for (const decl of buildVoiceToolDeclarations({ mailFromAddresses: opts.mailFromAddresses })) {
+      if (decl.name === "calendar_find_slots" || decl.name === "calendar_book_appointment") {
+        declarations.push(decl);
+      }
+    }
   }
   // Staff (owner/team) callers are NOT customers: never register the customer
   // CRM tools for their session. Relying on the prompt alone ("don't use these")
@@ -2176,7 +2232,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         callTimezone,
         intakeCaptureFields,
         hasEndCall,
-        intake.allowTransfer ? { agentName: intake.transferAgentName } : undefined,
+        intake.allowTransfer && !intakeInboundForward
+          ? { agentName: intake.transferAgentName }
+          : undefined,
         opts.direction === "outbound",
         intake.contextNote,
         opts.languagePrefs,
@@ -2185,7 +2243,13 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         intake.voicemailScript,
         Boolean(opts.deterministicVoicemail),
         opts.salesModeNote,
-        opts.leadSourceDisplayNames
+        opts.leadSourceDisplayNames,
+        intakeInboundForward
+          ? {
+              agentName: intake.transferAgentName,
+              canBook: declarations.some((d) => d.name === "calendar_book_appointment")
+            }
+          : undefined
       )
     : systemInstructionForBusiness(
         opts.businessName,
@@ -2841,6 +2905,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           }
           transferInFlight = false;
           if (!result.ok) transferLastExhaustedAtMs = Date.now();
+          // The forward was genuinely tried and did not connect: open the
+          // callback booking. A gate refusal or a mid-ladder voicemail
+          // (skipLiveLead) and a departed caller do not count.
+          if (!result.ok && !result.skipLiveLead && result.detail !== "caller_gone") {
+            forwardTried = true;
+          }
           // A transfer that fails while the caller is live on the line
           // (they have spoken) arms the voicemail refusal: from here on
           // `voicemail_reached` refuses instead of handing the model the
@@ -3355,19 +3425,59 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
 
       const toolsReady = voiceToolsReady && opts.voiceTools;
       if (toolsReady && voiceToolPath(name)) {
-        const args = (call.args ?? {}) as Record<string, unknown>;
+        let args = (call.args ?? {}) as Record<string, unknown>;
+        let toolCfg = opts.voiceTools!;
+        const forwardCalendarTool =
+          intakeInboundForward &&
+          (name === "calendar_find_slots" || name === "calendar_book_appointment");
+        if (forwardCalendarTool) {
+          // Refuse until the forward was tried: the booking is the fallback
+          // for a missed forward, never a substitute for trying it. With no
+          // transfer capability there is nothing to try first.
+          if (opts.transfer && !forwardTried) {
+            sendToolResponse(call.id, name, {
+              ok: false,
+              detail: "forward_not_tried",
+              message:
+                "Try to connect the caller with transfer_to_owner first. Only offer a call back time if that does not connect."
+            });
+            continue;
+          }
+          if (name === "calendar_book_appointment") {
+            const shaped = shapeForwardCallbackBooking(args, {
+              agentName: intake?.transferAgentName,
+              capturedPhone: leadData.phone,
+              capturedName: leadData.name
+            });
+            args = shaped;
+            // The caller id is the partner's line, never the lead: do not
+            // let the app backfill the attendee phone from it.
+            toolCfg = { ...toolCfg, callerE164: "" };
+          }
+        }
         const slotChoice =
           name === "calendar_book_appointment"
             ? bookingSlots.payload(callerSpeech.completedTurns(), callerSpeech.pendingTurn())
             : undefined;
         void (async () => {
           const result = await callVoiceTool(
-            opts.voiceTools!,
+            toolCfg,
             opts.businessId,
             name,
             args,
             slotChoice
           );
+          if (forwardCalendarTool && name === "calendar_book_appointment") {
+            const booked = forwardCallbackBookedStart(result);
+            if (booked) {
+              callbackBooking = {
+                startLocal: booked,
+                ...(intake?.transferAgentName?.trim()
+                  ? { withName: intake.transferAgentName.trim() }
+                  : {})
+              };
+            }
+          }
           const shown =
             name === "calendar_find_slots" || name === "calendar_book_appointment"
               ? bookingSlots.noteOffer(result)
@@ -3880,6 +3990,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     teardown,
     attachTelnyxSocket,
     getLead: () => ({ ...leadData }),
+    getCallbackBooking: () => (callbackBooking ? { ...callbackBooking } : null),
     getUsage: () => latestUsage,
     /**
      * IVR gate outcome for the owner summary: whether a gate was armed,

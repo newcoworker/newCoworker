@@ -821,8 +821,12 @@ describe("index.ts marks gate refusals to skip the live-lead path (Bugbot c7AYyI
   });
 
   it("a genuine failure still arms the live-lead path: nobody_answered and dials_refused carry no skip", () => {
-    expect(reachExec).toContain('detail: transferFailedDetail("nobody_answered")');
-    expect(reachExec).toContain('detail: transferFailedDetail("dials_refused")');
+    // An inbound warm forward swaps in its own wording; every other
+    // ladder keeps transferFailedDetail. Neither branch carries a skip.
+    expect(reachExec).toContain(': transferFailedDetail("nobody_answered")');
+    expect(reachExec).toContain('? inboundForwardFailedDetail("nobody_answered", forwardAgent, forwardCanBook)');
+    expect(reachExec).toContain(': transferFailedDetail("dials_refused")');
+    expect(reachExec).toContain('? inboundForwardFailedDetail("dials_refused", forwardAgent, forwardCanBook)');
     // The skip flag appears only on the gate-refusal and voicemail returns.
     expect(reachExec.split("skipLiveLead: true").length - 1).toBe(2);
   });
