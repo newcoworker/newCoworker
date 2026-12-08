@@ -8927,19 +8927,31 @@ function FailWhenBlankField({
   value: string[] | undefined;
   onChange: (next: string[] | undefined) => void;
 }) {
+  // Keep the raw text while typing so a trailing comma survives; parse on blur.
+  const saved = (value ?? []).join(", ");
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = (text: string) => {
+    const names = text
+      .split(",")
+      .map((n) => n.trim())
+      .filter(Boolean);
+    onChange(names.length > 0 ? names : undefined);
+    setDraft(null);
+  };
   return (
-    <Field
-      label="Stop the run if all of these come back blank (optional)"
-      value={(value ?? []).join(", ")}
-      onChange={(v) => {
-        const names = v
-          .split(",")
-          .map((n) => n.trim())
-          .filter(Boolean);
-        onChange(names.length > 0 ? names : undefined);
-      }}
-      help="Field names, for example lead_name, lead_phone, lead_email, lead_address. Use it when a page that loads but shows no details would otherwise send your team an empty lead."
-    />
+    <div>
+      <label className={labelClass}>Stop the run if all of these come back blank (optional)</label>
+      <input
+        className={inputClass}
+        value={draft ?? saved}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={(e) => commit(e.target.value)}
+      />
+      <p className="mt-1 text-[11px] text-parchment/40">
+        Field names, for example lead_name, lead_phone, lead_email, lead_address. Use it when a
+        page that loads but shows no details would otherwise send your team an empty lead.
+      </p>
+    </div>
   );
 }
 

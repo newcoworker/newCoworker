@@ -141,7 +141,11 @@ describe("patchClaimedPageDetails", () => {
     const def = fixture();
     patchClaimedPageDetails(def);
     const read = step(def, READ_DETAILS_STEP_ID);
-    expect(read.when).toEqual({ var: "lead_name", blank: true });
+    // Unconditional but non-destructive: "none" counts as empty for fillOnlyEmpty, and a
+    // revisit must not replace the QT screenshot with the "already claimed" card.
+    expect(read.when).toBeUndefined();
+    expect(read.fillOnlyEmpty).toBe(true);
+    expect(read.screenshot).toBeUndefined();
     expect(read.failWhenBlank).toEqual([...BLANK_GUARD_FIELDS]);
     // The fallback must never end the run on the new portal's "already claimed" card.
     expect(JSON.stringify(read.skipWhenText)).not.toContain(ALREADY_YOURS_TEXT);

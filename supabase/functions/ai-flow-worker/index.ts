@@ -2666,7 +2666,9 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       if (
         terminal &&
         !scope.testMode &&
-        (isPartnerLeadClaimStep(step) || referralOpts.alertOnRunFailure) &&
+        (isPartnerLeadClaimStep(step) ||
+          referralOpts.alertOnRunFailure ||
+          isBlankDetailsFailure(outcome.error)) &&
         (await alertClaimFailure(
           supabase,
           run,
@@ -2713,7 +2715,9 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       // its alert carries the reason instead.
       const skipGenericAlert =
         !scope.testMode &&
-        (isPartnerLeadClaimStep(step) || referralOpts.alertOnRunFailure) &&
+        (isPartnerLeadClaimStep(step) ||
+          referralOpts.alertOnRunFailure ||
+          isBlankDetailsFailure(outcome.error)) &&
         (await alertClaimFailure(
           supabase,
           run,

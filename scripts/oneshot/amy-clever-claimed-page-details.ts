@@ -28,10 +28,10 @@
  *     "You just accepted" matches the old portal's confirmation too, so
  *     continueWhenText now uses it, and a referral Amy already holds ("You have
  *     already claimed this one") ends the run instead of failing the click.
- *   - read_details: becomes the FALLBACK. It runs only when the claim pass left
- *     the name blank (the old portal's half-rendered confirmation), so the
- *     claimed-screen values are never overwritten by a re-read of the
- *     "already claimed" card. It carries failWhenBlank: when name, phone, email
+ *   - read_details: becomes the FALLBACK. It fills only what the claim pass
+ *     left empty (fillOnlyEmpty; "none" counts as empty) and no longer takes a
+ *     screenshot, so a re-read of the "already claimed" card can neither
+ *     overwrite the claimed-screen values nor the QT image. It carries failWhenBlank: when name, phone, email
  *     and address are ALL still blank the run stops and the owner and team get
  *     the lead link ("A referral run failed: ... Get their contact from the
  *     portal"), instead of an empty alert that looks like a real lead.
@@ -155,10 +155,11 @@ export function patchClaimedPageDetails(def: AnyDef): {
   );
 
   // read_details: fallback only, with the blank guard.
-  readDetails.when = { var: "lead_name", blank: true };
+  readDetails.fillOnlyEmpty = true;
+  delete readDetails.screenshot;
   readDetails.failWhenBlank = [...BLANK_GUARD_FIELDS];
   changed.push(
-    `${READ_DETAILS_STEP_ID}: runs only when the claim pass left lead_name blank; stops the run and pages the team when name, phone, email and address are all blank`,
+    `${READ_DETAILS_STEP_ID}: fills only what the claim pass left empty and takes no screenshot of the "already claimed" card; stops the run and pages the team when name, phone, email and address are all blank`,
   );
 
   // read_type: city for the alert.
@@ -191,9 +192,10 @@ export function revertClaimedPageDetails(def: AnyDef): string[] {
     else delete accept.skipWhenText;
     changed.push(`${ACCEPT_STEP_ID}: back to click-only`);
   }
-  if (readDetails && (readDetails.failWhenBlank || readDetails.when)) {
+  if (readDetails && readDetails.failWhenBlank) {
     delete readDetails.failWhenBlank;
-    delete readDetails.when;
+    delete readDetails.fillOnlyEmpty;
+    readDetails.screenshot = true;
     changed.push(`${READ_DETAILS_STEP_ID}: back to an unconditional read`);
   }
   if (readType && Array.isArray(readType.fields)) {

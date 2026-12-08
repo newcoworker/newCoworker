@@ -204,11 +204,11 @@ export function buildDefinition(opts: {
         // a page layout whose prose defeated the click matcher.)
         skipWhenText: opts.skipWhenText,
         fields: LEAD_DETAIL_FIELDS,
-        screenshot: true,
-        // Fallback only: skip the re-read when the claim pass already got the
-        // name, because a second visit to a claimed link shows no contact card
-        // and would overwrite the screenshot with the "already claimed" card.
-        when: { var: "lead_name", blank: true },
+        // Fallback read, no screenshot: a second visit to a claimed link shows
+        // no contact card (just "already claimed"), so it must neither overwrite
+        // what the claim pass read (fillOnlyEmpty; "none" counts as empty) nor
+        // replace the QT screenshot the claim pass took.
+        fillOnlyEmpty: true,
         // A page that still gives no name, phone, email or address stops the run
         // and pages the team with the lead link instead of working an empty lead.
         failWhenBlank: ["lead_name", "lead_phone", "lead_email", "lead_address"]
