@@ -150,6 +150,20 @@ describe("failWhenBlank in the flow schema", () => {
     expect(issues.join("\n")).toMatch(/failWhenBlank on "price"/);
   });
 
+  it("refuses a guard on a step that has no fields at all", () => {
+    let issues: string[] = [];
+    try {
+      parseAiFlowDefinition(base({
+          fields: undefined,
+          extractLinks: [{ name: "only_link", matchText: "t" }],
+          failWhenBlank: ["lead_name"]
+        }));
+    } catch (e) {
+      issues = (e as { issues?: string[] }).issues ?? [];
+    }
+    expect(issues.join("\n")).toMatch(/failWhenBlank on "lead_name"/);
+  });
+
   it("refuses an empty list", () => {
     expect(() => parseAiFlowDefinition(base({ failWhenBlank: [] }))).toThrow();
   });

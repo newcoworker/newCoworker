@@ -14,8 +14,7 @@ const BLANK_WORDS = new Set(["", "none", "n/a", "na", "unknown", "null", "undefi
 
 export function isBlankDetail(value: unknown): boolean {
   if (value === null || value === undefined) return true;
-  const text = typeof value === "string" ? value : String(value);
-  return BLANK_WORDS.has(text.trim().toLowerCase());
+  return BLANK_WORDS.has(String(value).trim().toLowerCase());
 }
 
 /**

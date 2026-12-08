@@ -3382,8 +3382,7 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
 
     if (
       (step.type === "browse_extract" || step.type === "browse_action") &&
-      step.failWhenBlank &&
-      step.failWhenBlank.length > 0
+      step.failWhenBlank
     ) {
       const fieldNames = new Set((step.fields ?? []).map((f) => f.name));
       for (const name of step.failWhenBlank) {
