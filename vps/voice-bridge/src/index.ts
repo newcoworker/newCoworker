@@ -60,6 +60,10 @@ import {
   type IntakeKnownLead
 } from "./intake.js";
 import { loadVoiceFlowContext } from "./flow-run-context.js";
+import {
+  applyLeadAlertCategoryHeader,
+  fitCategoryHeaderToIntakeCap
+} from "./lead-alert-category-header.js";
 import { readLeadSourceDisplayNames } from "./public-lead-source.js";
 import { callerSavedNameLine } from "./greeting-name.js";
 import { loadVoiceContactTimeline } from "./contact-context.js";
@@ -1103,6 +1107,15 @@ async function sendIntakeLeadSms(params: {
       phoneIsCallback: params.phoneIsCallback
     });
 
+    // Amy-only NEW LEAD / FOLLOW-UP header. Outbound calls are AI follow-up
+    // calls; inbound live-transfer and claim calls are new leads.
+    const headerText = fitCategoryHeaderToIntakeCap(
+      text,
+      applyLeadAlertCategoryHeader(businessId, text, {
+        explicit: params.callDirection === "outbound" ? "follow_up" : "new_lead"
+      })
+    );
+
     const res = await deliverBridgeOperationalSms({
       supabase,
       apiKey,
@@ -1110,7 +1123,7 @@ async function sendIntakeLeadSms(params: {
       toE164: notifyE164,
       fromE164: settings.smsFromE164,
       messagingProfileId: settings.messagingProfileId ?? undefined,
-      text,
+      text: headerText,
       source: "voice_owner_summary",
       capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
       capAlertBearer: CAP_ALERT_BEARER,
@@ -1173,6 +1186,12 @@ async function sendTransferPreAlertSms(params: {
   toE164: string;
   body: string;
   callControlId: string;
+  /**
+   * "new_lead" for a live-transfer pre-alert. null for the voicemail
+   * correction ("Never mind...") sent through the same sender, which gets
+   * no header.
+   */
+  headerKind: "new_lead" | null;
 }): Promise<boolean> {
   const { supabase, businessId, settings, toE164, body, callControlId } = params;
   const apiKey = process.env.TELNYX_API_KEY ?? "";
@@ -1188,7 +1207,12 @@ async function sendTransferPreAlertSms(params: {
       toE164,
       fromE164: settings.smsFromE164,
       messagingProfileId: settings.messagingProfileId ?? undefined,
-      text: body,
+      // Amy-only: a live-transfer pre-alert is a new lead. The voicemail
+      // correction passes headerKind null and is left unchanged.
+      text:
+        params.headerKind === null
+          ? body
+          : applyLeadAlertCategoryHeader(businessId, body, { explicit: params.headerKind }),
       source: "voice_transfer_alert",
       capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
       capAlertBearer: CAP_ALERT_BEARER,
@@ -2180,7 +2204,8 @@ async function bootGeminiCall(args: {
             settings: tenantSettings,
             toE164: flowTransfer.toE164,
             body: flowTransfer.preSmsBody,
-            callControlId
+            callControlId,
+            headerKind: "new_lead"
           });
         }
         const notifyCaller = trustedFromE164 || fromE164Info || "";
@@ -2285,7 +2310,8 @@ async function bootGeminiCall(args: {
                 settings: tenantSettings,
                 toE164,
                 body,
-                callControlId
+                callControlId,
+                headerKind: "new_lead"
               });
             },
             // The correction for a pre-SMS that went out and whose ladder
@@ -2303,7 +2329,8 @@ async function bootGeminiCall(args: {
                 settings: tenantSettings,
                 toE164,
                 body,
-                callControlId
+                callControlId,
+                headerKind: null
               });
             }
           },
