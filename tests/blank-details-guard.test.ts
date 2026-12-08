@@ -228,8 +228,9 @@ describe("worker wiring", () => {
   });
 
   it("a claim step that read nothing pages with the reason, not claim-by-hand", () => {
-    expect(worker).toContain(
-      "isPartnerLeadClaimStep(step) && !isBlankDetailsFailure(outcome.error)",
-    );
+    expect(worker).toContain("const blankRead = isBlankDetailsFailure(failureReason);");
+    expect(worker).toContain("isPartnerLeadClaimStep(step) && !blankRead ? undefined : failureReason");
+    // The thrown-error catch never reads `outcome`, which may be unassigned there.
+    expect(worker).not.toContain("isBlankDetailsFailure(outcome.error)");
   });
 });
