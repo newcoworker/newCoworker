@@ -563,8 +563,9 @@ export function homeLightLeadFullName(vars: Record<string, unknown> | null | und
 export function shouldRefreshHomeLightContact(vars: Record<string, unknown> | null | undefined): boolean {
   if (!isHomeLightReferralRun(vars)) return false;
   if (contactDetailsComplete(vars).complete) return false;
-  const first = typeof vars?.lead_first_name === "string" ? vars.lead_first_name.trim() : "";
-  return first.length > 0;
+  // A sentinel such as "none" is not a name: it would query the mailbox for
+  // "Contact information for none".
+  return usableName(vars?.lead_first_name).length > 0;
 }
 
 export type HomeLightContactMessage = {

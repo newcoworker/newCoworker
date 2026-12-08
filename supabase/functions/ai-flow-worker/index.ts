@@ -8080,14 +8080,25 @@ function skipHomeLightDetailsNotify(scope: Scope, step: FlowStep): boolean {
 async function tryHomeLightContactEmail(
   supabase: Supabase,
   run: RunRow,
-  scope: Scope
+  scope: Scope,
+  opts?: {
+    /**
+     * Look back this many minutes instead of the retry window's own span.
+     * The unclaimed-alert refresh runs long after the retry window ended and
+     * cleared its start stamp, so its default 10 minutes would miss a contact
+     * email that landed shortly after the lead.
+     */
+    lookbackMinutes?: number;
+  }
 ): Promise<void> {
   const connectionId = findHomeLightMailboxConnectionId(scope.definition);
   if (!connectionId) return;
   const firstName = String(scope.vars.lead_first_name ?? "").trim();
   if (!firstName) return;
   const retryState = readContactRetryState(scope.vars, Date.now());
-  const lookbackMinutes = homeLightContactEmailLookbackMinutes(Date.now(), retryState.startedAtMs);
+  const lookbackMinutes =
+    opts?.lookbackMinutes ??
+    homeLightContactEmailLookbackMinutes(Date.now(), retryState.startedAtMs);
   const queries = [homeLightContactEmailSubject(firstName), firstName];
   for (const query of queries) {
     const action: Extract<StepAction, { kind: "email_extract" }> = {
@@ -8330,6 +8341,15 @@ function isHomeLightSender(fromContains: string | null | undefined): boolean {
 }
 
 /**
+ * Mailbox lookback for the unclaimed-alert refresh. The reminders run about
+ * 20 minutes apart and the owner handover comes after the last one, so the
+ * window has to reach back to the lead itself. Two hours is the cap the
+ * contact retry already uses, which keeps an older lead with the same first
+ * name out of range.
+ */
+const HOMELIGHT_ALERT_REFRESH_LOOKBACK_MINUTES = 120;
+
+/**
  * One best-effort read of HomeLight's contact email just before an unclaimed
  * alert is composed (a reminder round or the owner handover). Only runs for a
  * HomeLight referral that still lacks phone, email, or a street. The flow's
@@ -8346,7 +8366,9 @@ async function refreshHomeLightContactBeforeAlert(
 ): Promise<void> {
   if (!shouldRefreshHomeLightContact(scope.vars)) return;
   try {
-    await tryHomeLightContactEmail(supabase, run, scope);
+    await tryHomeLightContactEmail(supabase, run, scope, {
+      lookbackMinutes: HOMELIGHT_ALERT_REFRESH_LOOKBACK_MINUTES
+    });
   } catch (e) {
     console.error("HomeLight contact refresh before alert failed", e);
   }

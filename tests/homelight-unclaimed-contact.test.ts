@@ -165,3 +165,10 @@ describe("coverage for the full-name helpers", () => {
     expect(isHomeLightReferralRun({ __hl_contact_retry_started_at: "2026-12-08T00:00:00Z" })).toBe(true);
   });
 });
+
+describe("refresh gate ignores sentinel first names", () => {
+  it("does not refresh when the first name is a sentinel", () => {
+    expect(shouldRefreshHomeLightContact({ leadUrl: "https://hmlt.co/abc", lead_first_name: "none" })).toBe(false);
+    expect(shouldRefreshHomeLightContact({ leadUrl: "https://hmlt.co/abc", lead_first_name: "Jane" })).toBe(true);
+  });
+});
