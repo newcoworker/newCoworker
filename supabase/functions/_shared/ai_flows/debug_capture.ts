@@ -257,6 +257,14 @@ function readStartTag(html: string, lt: number): { name: string; attrs: HtmlAttr
       i += 2;
       break;
     }
+    if (html[i] === "/") {
+      // A slash not immediately before ">" (whitespace after it, as in
+      // `<br/ >`, or page HTML truncated on "/"). The HTML spec drops a
+      // stray slash, so skip it: without this the attribute loop below
+      // reads an empty name and never advances, hanging redactPageHtml.
+      i += 1;
+      continue;
+    }
     const attrStart = i;
     while (i < html.length && /[^\s=/>]/.test(html[i])) i += 1;
     const attrName = html.slice(attrStart, i).toLowerCase();
@@ -980,7 +988,10 @@ export async function deliverDebugMaxUploads(args: {
         skipped += 1;
       }
     } else {
-      capped = true;
+      // Only the byte cap marks the run capped. Missing the time budget
+      // leaves capped false, like a per-file upload that hits the
+      // deadline, so a later slow step can still capture.
+      if (reserved + body.byteLength > cap) capped = true;
       skipped += 1;
     }
   }

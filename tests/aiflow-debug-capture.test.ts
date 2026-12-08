@@ -603,6 +603,21 @@ describe("redaction", () => {
     expect(redactSecrets("0x" + "ab".repeat(16))).toBe("[redacted]");
   });
 
+  it("does not hang on a stray slash in a start tag", () => {
+    // A slash not immediately before ">" (whitespace after it, or page
+    // HTML truncated on "/") used to leave readStartTag without progress,
+    // so redactPageHtml looped forever. The stray slash is dropped, like
+    // the HTML spec says, and the tag still parses.
+    expect(redactPageHtml("<br/ >kept")).toContain("kept");
+    expect(redactPageHtml("<img / >kept")).toContain("kept");
+    expect(redactPageHtml("<div /")).toContain("<div");
+    // The dropped slash does not make a script self-closing, so its body
+    // is still stripped.
+    const script = redactPageHtml("<script/ >SECRET</script><p>after</p>");
+    expect(script).not.toContain("SECRET");
+    expect(script).toContain("<p>after</p>");
+  });
+
   it("drops cookies, headers, and typed values when reading render captures", () => {
     const captures = readDebugActionCaptures({
       cookies: "sid=secret",
@@ -1167,6 +1182,56 @@ describe("attempt folders and uploads", () => {
       upload: async () => true
     });
     expect(detailed.manifestPath).toBe(plan.manifestPath);
+  });
+
+  it("does not mark a run capped when only the time budget runs out", async () => {
+    const plan = planDebugMaxUploads({
+      businessId: BIZ,
+      runId: RUN,
+      stepIndex: 0,
+      attempt: 1,
+      usedBytes: 0,
+      capBytes: 1000,
+      actions: [
+        { action: "click_text", target: "Save", result: "ok", before: { pageSource: "<p>ok</p>" } }
+      ]
+    });
+    const html = plan.uploads.find((file) => file.path.endsWith(".html"));
+    expect(html).toBeTruthy();
+    // The file uploads, then the clock passes the deadline before the
+    // manifest check. Nothing hit the byte cap, so the run is not capped
+    // and a later slow step can still capture.
+    let ticks = 0;
+    const expired = await deliverDebugMaxUploads({
+      uploads: html ? [html] : [],
+      actions: plan.actions,
+      manifestPath: plan.manifestPath,
+      priorBytes: 0,
+      capBytes: 1000,
+      budgetMs: 10,
+      now: () => {
+        ticks += 1;
+        return ticks < 4 ? 0 : 1_000;
+      },
+      upload: async () => true
+    });
+    expect(expired.usedBytes).toBe(html?.bytes.byteLength);
+    expect(expired.manifestPath).toBeNull();
+    expect(expired.skipped).toBe(1);
+    expect(expired.capped).toBe(false);
+    // The same manifest skipped only because it would pass the byte cap
+    // still marks the run capped.
+    const tight = await deliverDebugMaxUploads({
+      uploads: html ? [html] : [],
+      actions: plan.actions,
+      manifestPath: plan.manifestPath,
+      priorBytes: 0,
+      capBytes: (html?.bytes.byteLength ?? 0) + 1,
+      now: () => 0,
+      upload: async () => true
+    });
+    expect(tight.manifestPath).toBeNull();
+    expect(tight.capped).toBe(true);
   });
 
   it("drops debug max from a copied or published definition", () => {
