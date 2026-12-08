@@ -78,6 +78,40 @@ describe("knowledge-contradiction extract", () => {
     expect(each[0]?.normalized).toBe(40);
   });
 
+  it("reads 'each week' as a weekly rate, not a session price", () => {
+    // Bugbot (round 36, c7BDhFa): the money matcher treated "each"
+    // as a finished unit and stopped, so "$50 each week" landed on
+    // price:session instead of the recurring rate key. "each" now
+    // takes a following time unit.
+    const week = extractFacts(input("Plan is $50 each week."));
+    expect(week).toHaveLength(1);
+    expect(week[0]?.displayValue).toBe("$50 each week");
+    expect(week[0]?.factKey).toBe("price");
+    expect(week[0]?.normalized).toBe((50 * 52) / 12);
+    const month = extractFacts(input("Plan is $50 each month."));
+    expect(month).toHaveLength(1);
+    expect(month[0]?.displayValue).toBe("$50 each month");
+    expect(month[0]?.factKey).toBe("price");
+    expect(month[0]?.normalized).toBe(50);
+    const day = extractFacts(input("Plan is $50 each day."));
+    expect(day).toHaveLength(1);
+    expect(day[0]?.displayValue).toBe("$50 each day");
+    expect(day[0]?.factKey).toBe("price:daily");
+    expect(day[0]?.normalized).toBe(50 * 30);
+    const year = extractFacts(input("Plan is $50 each year."));
+    expect(year).toHaveLength(1);
+    expect(year[0]?.displayValue).toBe("$50 each year");
+    expect(year[0]?.factKey).toBe("price");
+    expect(year[0]?.normalized).toBe(50 / 12);
+    const hour = extractFacts(input("Plan is $50 each hour."));
+    expect(hour).toHaveLength(1);
+    expect(hour[0]?.displayValue).toBe("$50 each hour");
+    expect(hour[0]?.factKey).toBe("price:hourly");
+    expect(hour[0]?.normalized).toBe(50);
+    // Bare "each" still reads as a session price.
+    expect(extractFacts(input("One class is $40 each."))[0]?.factKey).toBe("price:session");
+  });
+
   it("parses thousands separators instead of reading $1,200 as $1", () => {
     const facts = extractFacts(input("Membership is $1,200/month."));
     expect(facts).toHaveLength(1);
@@ -391,6 +425,17 @@ describe("knowledge-contradiction extract", () => {
     expect(extractFacts(input("Room 9. Open 9am-5pm."))[0]?.factKey).toBe("hours");
   });
 
+  it("keeps a list of abbreviated days with its hours", () => {
+    // Round 36 (side note): "Mon. Tue. Wed. 9am-5pm." split after
+    // "Mon." and "Tue." because a capital letter followed each
+    // period, so only Wednesday kept the hours. A day abbreviation
+    // after a day abbreviation is a day list, not a new sentence.
+    const facts = extractFacts(input("Mon. Tue. Wed. 9am-5pm."));
+    expect(facts).toHaveLength(1);
+    expect(facts[0]?.factKey).toBe("hours:monday+tuesday+wednesday");
+    expect(facts[0]?.normalized).toBe(`${9 * 60}-${17 * 60}`);
+  });
+
   it("does not read a discount or a duration as a money range", () => {
     // Bugbot (round 35, c7BCH6o): the MONEY_RE range branch made the
     // second $ optional, so "$200 - 20% off", "$99 - 3 months included"
@@ -410,6 +455,46 @@ describe("knowledge-contradiction extract", () => {
     );
     expect(extractFacts(input("Plans run $100 - $150/month."))[0]?.rangeHigh).toBe(150);
     expect(extractFacts(input("Plans run $100 - 150/month."))[0]?.rangeHigh).toBe(150);
+  });
+
+  it("restores the real money ranges the round-35 lookahead regressed", () => {
+    // Bugbot (round 36, c7BCH6o follow-up): the round-35 lookahead's
+    // \b bound only to the last UNIT_PATTERN alternative (each), so
+    // a trailing word starting with a unit ("monthly", "daylight",
+    // "weekend") killed the range, and a shared unit after a second
+    // $ ("$50 - $100 each") did too. The unit guard now applies only
+    // when the second $ is absent, and the \b covers every unit.
+    const each = extractFacts(input("Plans run $50 - $100 each."));
+    expect(each).toHaveLength(1);
+    expect(each[0]?.displayValue).toBe("$50 - $100 each");
+    expect(each[0]?.factKey).toBe("price:session");
+    expect(each[0]?.rangeHigh).toBe(100);
+    const cases: Array<{ unit: string; factKey: string; rangeHigh: number }> = [
+      { unit: "sessions", factKey: "price:session", rangeHigh: 150 },
+      { unit: "visits", factKey: "price:session", rangeHigh: 150 },
+      { unit: "hours", factKey: "price:hourly", rangeHigh: 150 },
+      { unit: "years", factKey: "price", rangeHigh: 150 / 12 }
+    ];
+    for (const { unit, factKey, rangeHigh } of cases) {
+      const facts = extractFacts(input(`Plans run $100 - $150 ${unit}.`));
+      expect(facts).toHaveLength(1);
+      expect(facts[0]?.displayValue).toBe(`$100 - $150 ${unit}`);
+      expect(facts[0]?.factKey).toBe(factKey);
+      expect(facts[0]?.rangeHigh).toBe(rangeHigh);
+    }
+    for (const word of ["monthly", "yearly", "weekly", "hourly", "daylight", "weekend"]) {
+      const facts = extractFacts(input(`Plans run $100 - $200 ${word}.`));
+      expect(facts).toHaveLength(1);
+      expect(facts[0]?.displayValue).toBe("$100 - $200");
+      expect(facts[0]?.factKey).toBe("price:amount");
+      expect(facts[0]?.rangeHigh).toBe(200);
+    }
+    // The round-35 bare cases still read as bare amounts.
+    expect(extractFacts(input("Sale is $200 - 20% off."))[0]?.displayValue).toBe("$200");
+    expect(extractFacts(input("Plan is $99 - 3 months included."))[0]?.displayValue).toBe(
+      "$99"
+    );
+    expect(extractFacts(input("Trial is $100 - 30 days."))[0]?.displayValue).toBe("$100");
   });
 
   it("extracts business hours as start and end minutes, qualified by weekday", () => {
@@ -464,6 +549,20 @@ describe("knowledge-contradiction extract", () => {
     expect(extractFacts(input("Friday 9am-5pm."))[0]?.factKey).toBe("hours:friday");
     expect(extractFacts(input("Weekends 10am-2pm."))[0]?.factKey).toBe("hours:weekend");
     expect(extractFacts(input("Open 9am-5pm"))[0]?.factKey).toBe("hours");
+  });
+
+  it("binds a trailing day range written with a hyphen, to, through, or thru", () => {
+    // Bugbot (round 36, c7BDhFQ): isBareDayList left a hyphen, "to",
+    // "through", or "thru" in place, so a later day range was not a
+    // bare day list, segmentLaterDays bound no days, and the range
+    // was stored as plain hours.
+    for (const list of ["Tue-Thu", "Tue to Thu", "Tue through Thu", "Tue thru Thu"]) {
+      const facts = extractFacts(input(`Open 9am-5pm, ${list}.`));
+      expect(facts.map((f) => f.factKey)).toEqual(["hours:tuesday+wednesday+thursday"]);
+      expect(facts.map((f) => f.normalized)).toEqual([`${9 * 60}-${17 * 60}`]);
+    }
+    // The Mon-Fri form already bound.
+    expect(extractFacts(input("Open 9am-5pm, Mon-Fri."))[0]?.factKey).toBe("hours:weekday");
   });
   it("binds each hours range to the day in its own segment, not a day from another segment", () => {
     // Round 14 (spYl): hoursDayQualifier took the last day word
@@ -867,6 +966,39 @@ describe("knowledge-contradiction extract", () => {
     // range is still its continuation, so both ranges state the same
     // amenity's hours and the sentence emits no hours fact.
     expect(extractFacts(input("Gym 5am-11pm, 9am-5pm.")).map((f) => f.factKey)).toEqual([]);
+  });
+
+  it("keeps a through/thru day range as an amenity continuation", () => {
+    // Bugbot (round 36, c7BDhFe): segmentNamesMainHours stripped day
+    // words and hour ranges but not "through" or "thru", so a later
+    // day range using those connectors looked like it named
+    // something else, isBareContinuation rejected it, the earlier
+    // range was dropped, and only the later range was stored. Both
+    // ranges now state the amenity's hours, so both facts are kept,
+    // exactly as the hyphen form already did.
+    const through = extractFacts(
+      input("Our gym hours are Mon-Fri 5am-10pm, Tue through Thu 7am-7pm.")
+    );
+    expect(through.map((f) => f.factKey)).toEqual([
+      "hours:weekday",
+      "hours:tuesday+wednesday+thursday"
+    ]);
+    expect(through.map((f) => f.normalized)).toEqual([
+      `${5 * 60}-${22 * 60}`,
+      `${7 * 60}-${19 * 60}`
+    ]);
+    const thru = extractFacts(
+      input("Our gym hours are Mon-Fri 5am-10pm, Tue thru Thu 7am-7pm.")
+    );
+    expect(thru.map((f) => f.factKey)).toEqual([
+      "hours:weekday",
+      "hours:tuesday+wednesday+thursday"
+    ]);
+    // The hyphen form already kept both.
+    const hyphen = extractFacts(
+      input("Our gym hours are Mon-Fri 5am-10pm, Sat-Sun 7am-7pm.")
+    );
+    expect(hyphen.map((f) => f.factKey)).toEqual(["hours:weekday", "hours:weekend"]);
   });
 
   it("treats a pipe as a segment separator", () => {

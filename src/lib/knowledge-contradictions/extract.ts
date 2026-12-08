@@ -233,7 +233,14 @@ export function moneyValuesAgree(a: MoneyValue, b: MoneyValue): boolean {
 }
 
 const AMOUNT_PATTERN = String.raw`\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?`;
-const UNIT_PATTERN = String.raw`weeks?|days?|months?|years?|hours?|sessions?|visits?|each`;
+const TIME_UNIT_PATTERN = String.raw`weeks?|days?|months?|years?|hours?`;
+const UNIT_PATTERN = String.raw`${TIME_UNIT_PATTERN}|sessions?|visits?|each`;
+/**
+ * A unit a money mention may carry, with "each" able to take a
+ * following time unit: "$50 each week" is a weekly rate, not a
+ * per-session price (round 36, Bugbot c7BDhFa).
+ */
+const UNIT_WITH_TIME_PATTERN = String.raw`${TIME_UNIT_PATTERN}|sessions?|visits?|each(?:\s+(?:${TIME_UNIT_PATTERN}))?`;
 
 /**
  * A money mention. Amounts accept thousands separators ("$1,200/month"
@@ -251,10 +258,23 @@ const UNIT_PATTERN = String.raw`weeks?|days?|months?|years?|hours?|sessions?|vis
  * the bare low amount instead of a shorter false range. A shared unit
  * after the high end still makes a range ("$100-$150/week",
  * "$100 - 150/month", "$100 - 150 per month"), as does a second $.
+ * Round 36 (c7BCH6o follow-up): two defects in that lookahead. The
+ * \b bound only to the last UNIT_PATTERN alternative (each), so a
+ * trailing word starting with a unit ("monthly", "daylight",
+ * "weekend") killed real ranges; the units are now wrapped in a
+ * group so the \b covers every alternative. And a shared unit after
+ * a second $ ("$50 - $100 each", "$100 - $150 sessions") was
+ * rejected by the same guard even though the second $ already marks
+ * the high end as a price, so the range branch now splits in two:
+ * with a second $ there is no following-text guard, without one the
+ * guard applies. The digit, decimal, and thousands guards still
+ * apply to the bare high end. Groups: 1 is the low amount, 2 the
+ * high amount with a second $, 3 the high amount without one, 4
+ * the unit (which may be "each" plus a following time unit).
  */
 const MONEY_RE = new RegExp(
-  `\\$\\s*(${AMOUNT_PATTERN})(?:\\s*-\\s*\\$?\\s*(${AMOUNT_PATTERN})(?![\\d]|\\.\\d|,\\d|\\s*(?:%|${UNIT_PATTERN}\\b)))?` +
-    `(?:\\s*(?:an?|per|\\/)(?=\\s*(?:${UNIT_PATTERN})\\b))?\\s*(?:(${UNIT_PATTERN})\\b)?`,
+  `\\$\\s*(${AMOUNT_PATTERN})(?:\\s*-\\s*(?:\\$\\s*(${AMOUNT_PATTERN})|(${AMOUNT_PATTERN})(?![\\d]|\\.\\d|,\\d|\\s*(?:%|(?:${UNIT_PATTERN})\\b))))?` +
+    `(?:\\s*(?:an?|per|\\/)(?=\\s*(?:${UNIT_PATTERN})\\b))?\\s*(?:((${UNIT_WITH_TIME_PATTERN}))\\b)?`,
   "gi"
 );
 
@@ -469,16 +489,21 @@ const MAIN_HOURS_FILLER = new Set([
 
 /**
  * Whether a segment states hours for a named thing other than an
- * amenity: strip the ranges, the day words, the amenity words, and
- * filler, and see if a word is left ("office" in "office
+ * amenity: strip the ranges, the day words, the connectors between
+ * days ("through", "thru"; "to" is filler below), the amenity words,
+ * and filler, and see if a word is left ("office" in "office
  * 9am-5pm"; nothing is left in "Sat-Sun 7am-7pm" or "spa
- * 9am-5pm").
+ * 9am-5pm"). Round 36 (Bugbot c7BDhFe): "through" and "thru" were
+ * left in place, so a later day range using those connectors looked
+ * like it named something else and was not a bare continuation of
+ * an amenity's hours.
  */
 function segmentNamesMainHours(segText: string): boolean {
   const remainder = segText
     .replace(new RegExp(HOURS_RE.source, "gi"), " ")
     .replace(new RegExp(DAY_WORD_RE.source, "gi"), " ")
     .replace(new RegExp(AMENITY_LABEL_RE.source, "gi"), " ")
+    .replace(/\b(?:through|thru)\b/gi, " ")
     .replace(/[^a-z]+/gi, " ")
     .split(" ")
     .filter((word) => word.length > 0 && !MAIN_HOURS_FILLER.has(word.toLowerCase()));
@@ -650,6 +675,11 @@ function isAbbreviationPeriod(text: string, index: number): boolean {
   if (nextChar === "." || nextChar === "!" || nextChar === "?" || nextChar === "\n") {
     return false;
   }
+  // Round 36 (side note): a day abbreviation after another ("Mon.
+  // Tue. Wed. 9am-5pm.") is a day list, not a new sentence: the
+  // period keeps the span open so all three days bind the range.
+  const nextWord = text.slice(next).match(/^[A-Za-z]+/)?.[0];
+  if (nextWord !== undefined && DAY_ABBREVIATIONS.has(nextWord.toLowerCase())) return true;
   return !/[A-Z]/.test(nextChar);
 }
 
@@ -1351,17 +1381,22 @@ function isListFiller(segment: string): boolean {
 
 /**
  * Whether a segment is a bare list of days: it names days and nothing
- * else. The day words and the joins between them ("and", "or", "&")
- * are the whole segment, so "Mon-Fri" or "Mon-Fri and Sat" can bind a
+ * else. The day words and the joins between them ("and", "or", "to",
+ * "through", "thru", "&", and hyphens) are the whole segment, so
+ * "Mon-Fri", "Mon-Fri and Sat", or "Tue through Thu" can bind a
  * day-less part before it, while "Saturdays 10-2", "closed Sundays",
  * and "except Sundays" cannot: each states something of its own.
+ * Round 36 (Bugbot c7BDhFQ): the joins were left in place, so a
+ * trailing day range written with a hyphen, "to", "through", or
+ * "thru" was not a bare day list and its range stayed plain hours.
  */
 function isBareDayList(segment: string): boolean {
   if (dayQualifiersIn(segment).size === 0) return false;
   const stripped = segment
     .replace(DAY_WORD_RE, "")
-    .replace(/\b(and|or)\b/gi, "")
+    .replace(/\b(and|or|to|through|thru)\b/gi, "")
     .replace(/&/g, "")
+    .replace(/[-\u2013\u2014]/g, "")
     .replace(/[,\s;]+/g, "");
   return stripped.length === 0;
 }
@@ -1874,11 +1909,12 @@ function parseMoneyMention(match: RegExpMatchArray): {
 } | null {
   const low = Number((match[1] as string).replace(/,/g, ""));
   if (!Number.isFinite(low)) return null;
-  const unit = moneyUnit(match[3]);
+  const unit = moneyUnit(match[4]);
   const monthly = monthlyEquivalent(low, unit);
   const normalized = monthly ?? low;
+  const highText = match[2] ?? match[3];
   const highRaw =
-    match[2] === undefined ? undefined : Number((match[2] as string).replace(/,/g, ""));
+    highText === undefined ? undefined : Number(highText.replace(/,/g, ""));
   const highMonthly =
     highRaw === undefined || !Number.isFinite(highRaw)
       ? undefined
@@ -1974,6 +2010,18 @@ export type MoneyUnit = "week" | "day" | "month" | "year" | "hour" | "session" |
 function moneyUnit(raw: string | undefined): MoneyUnit {
   if (!raw) return null;
   const lower = raw.toLowerCase();
+  // Round 36 (Bugbot c7BDhFa): "each" takes a following time unit:
+  // "$50 each week" is a weekly rate, not a per-session price. The
+  // regex only lets a time unit follow "each". A bare "each" falls
+  // through to the plain chain below, which ends in "each".
+  if (lower.startsWith("each")) {
+    const follow = lower.slice("each".length).trim();
+    if (follow.startsWith("week")) return "week";
+    if (follow.startsWith("day")) return "day";
+    if (follow.startsWith("month")) return "month";
+    if (follow.startsWith("year")) return "year";
+    if (follow.startsWith("hour")) return "hour";
+  }
   if (lower.startsWith("week")) return "week";
   if (lower.startsWith("day")) return "day";
   if (lower.startsWith("month")) return "month";
@@ -2110,11 +2158,12 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
   for (const match of text.matchAll(MONEY_RE)) {
     const low = Number((match[1] as string).replace(/,/g, ""));
     if (!Number.isFinite(low)) continue;
-    const unit = moneyUnit(match[3]);
+    const unit = moneyUnit(match[4]);
     const monthly = monthlyEquivalent(low, unit);
     const normalized = monthly ?? low;
+    const highText = match[2] ?? match[3];
     const highRaw =
-      match[2] === undefined ? undefined : Number((match[2] as string).replace(/,/g, ""));
+      highText === undefined ? undefined : Number(highText.replace(/,/g, ""));
     const highMonthly =
       highRaw === undefined || !Number.isFinite(highRaw)
         ? undefined
