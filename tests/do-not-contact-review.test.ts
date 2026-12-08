@@ -231,6 +231,86 @@ describe("reviewDoNotContact", () => {
     );
   });
 
+  it("applies a deterministic spoken opt-out without the model and alerts the owner", async () => {
+    // The sweep matched this on the caller's own words, so the review
+    // applies the flag and sends the same owner alert as the model path,
+    // with no model call.
+    const classify = vi.fn();
+    const result = await reviewDoNotContact(
+      {
+        source: "voice_call",
+        businessId: BIZ,
+        phoneE164: PHONE,
+        text: "I didn't already sold it. Cancel, please.",
+        spokenQuote: "I didn't already sold it. Cancel, please.",
+        sourceId: "call-1"
+      },
+      { classify, client: freshContact("Jaki John") }
+    );
+    expect(classify).not.toHaveBeenCalled();
+    expect(result).toEqual({ flagged: true, terminal: true, reason: "flagged" });
+    expect(dispatchUrgentNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "do_not_contact",
+        contactE164: PHONE,
+        leadLabel: "Jaki John",
+        payload: expect.objectContaining({
+          quote: "I didn't already sold it. Cancel, please.",
+          stopped_flows: ["Follow up"],
+          source: "voice_call",
+          source_id: "call-1"
+        })
+      })
+    );
+  });
+
+  it("ignores a spoken quote on a non-voice source and still classifies", async () => {
+    // spokenQuote is a sweep marker: an SMS that carries one still runs
+    // the intent classifier instead of skipping to an apply.
+    const classifyIntent = vi.fn<typeof classifyInboundIntent>(async () => ({
+      ok: true as const,
+      decision: { intent: "opt_out" as const, confidence: 0.9, quote: "stop" }
+    }));
+    const result = await reviewDoNotContact(
+      {
+        source: "sms",
+        businessId: BIZ,
+        phoneE164: PHONE,
+        text: "hello",
+        spokenQuote: "spoken quote here",
+        sourceId: "j1"
+      },
+      { classifyIntent, client: freshContact("Jaki") }
+    );
+    expect(classifyIntent).toHaveBeenCalled();
+    expect(result.reason).toBe("flagged");
+    expect(dispatchUrgentNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({ quote: "stop", source: "sms" })
+      })
+    );
+  });
+
+  it("falls through to the model when the spoken quote is blank", async () => {
+    const classify = vi.fn(async () => ({
+      ok: true as const,
+      decision: { doNotContact: false as const, quote: null }
+    }));
+    const result = await reviewDoNotContact(
+      {
+        source: "voice_call",
+        businessId: BIZ,
+        phoneE164: PHONE,
+        text: "hello",
+        spokenQuote: "   ",
+        sourceId: "c1"
+      },
+      { classify }
+    );
+    expect(classify).toHaveBeenCalled();
+    expect(result).toEqual({ flagged: false, terminal: true, reason: "not_a_match" });
+  });
+
   it("retries a flag-write failure in-process and leaves it retryable on every source", async () => {
     const apply = vi.fn<typeof applyDoNotContact>(async () => ({
       ok: false,
