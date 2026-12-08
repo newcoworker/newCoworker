@@ -1722,6 +1722,12 @@ const nonBranchStepMembers = [
      * absence IS the off state.
      */
     copySummaryToAssignedAgent: z.literal(true).optional(),
+    /**
+     * Copy the post-call summary to one saved teammate too. A COPY like
+     * copySummaryToAssignedAgent (the exactly-one rule ignores it), and
+     * mutually exclusive with it: the call session has one copy slot.
+     */
+    alsoNotifyRef: contactRefSchema.optional(),
     transfer: z
       .object({
         // Exactly one of toE164 / toRef (validateDefinitionSemantics).
@@ -3602,6 +3608,11 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
           notifySources === 0
             ? `Step "${step.id}" has nowhere to send the call summary; set notifyOwner, notifyE164, notifyFirstReachTarget, or pick a saved contact (notifyRef).`
             : `Step "${step.id}" sets more than one call-summary recipient; use exactly one of notifyOwner / notifyE164 / notifyRef / notifyFirstReachTarget.`
+        );
+      }
+      if (step.alsoNotifyRef && step.copySummaryToAssignedAgent) {
+        issues.push(
+          `Step "${step.id}" sets both alsoNotifyRef and copySummaryToAssignedAgent; a call summary has one copy recipient, so use only one.`
         );
       }
       if (step.notifyFirstReachTarget && !step.reachTeammate) {

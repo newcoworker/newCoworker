@@ -1725,6 +1725,16 @@ export type FlowStep =
        * the summary. The worker resolves the number at plan time.
        */
       copySummaryToAssignedAgent?: true;
+      /**
+       * Copy the post-call summary to one saved teammate as well as the
+       * primary recipient (a second summary recipient, like
+       * voice_ai_intake.alsoNotifyRef). A COPY, not a notify source: the
+       * exactly-one rule ignores it. Mutually exclusive with
+       * copySummaryToAssignedAgent (both use the session's one copy slot).
+       * Resolved by the worker at plan time; an unresolvable ref drops the
+       * copy and the call still places.
+       */
+      alsoNotifyRef?: ContactRef;
       /** Optional live-transfer config (pre-alert SMS + warm transfer). */
       transfer?: PlaceCallTransfer;
       /**
