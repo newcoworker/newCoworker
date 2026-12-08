@@ -835,6 +835,42 @@ function stepWindowInLeadMinutes(
 }
 
 /**
+ * Does one list entry's span meet the 9-8 default on a day the entry
+ * covers? A non-overnight entry meets it exactly when its clock range
+ * overlaps 9-8 (9-8 applies every day). An overnight entry's evening
+ * piece sits on a listed day, but its morning tail lands on the NEXT
+ * day, so the tail only counts when the day after a listed day is
+ * listed too: an entry listed for Monday only whose tail runs 9-10 AM
+ * Tuesday never meets 9-8, even though its clock range overlaps it.
+ * `relStart`/`relEnd` are the entry's bounds as lead-zone wall-clock
+ * minutes; `days` is the entry's own day list (null = every day).
+ */
+function entryOverlapsDefault(
+  relStart: number,
+  relEnd: number,
+  days: Set<number> | null
+): boolean {
+  if (relStart < relEnd) {
+    return dailyWindowsOverlap(
+      relStart,
+      relEnd,
+      FIRST_TOUCH_WINDOW_START_MIN,
+      FIRST_TOUCH_WINDOW_END_MIN
+    );
+  }
+  // Overnight: the evening piece [relStart, 24:00) meets 9-8 when it
+  // starts before 8 PM; the morning tail [00:00, relEnd) meets 9-8 when
+  // it runs past 9 AM, but only on a day after a listed day.
+  if (relStart < FIRST_TOUCH_WINDOW_END_MIN) return true;
+  if (relEnd <= FIRST_TOUCH_WINDOW_START_MIN) return false;
+  if (days === null) return true;
+  for (const day of days) {
+    if (days.has((day + 1) % 7)) return true;
+  }
+  return false;
+}
+
+/**
  * The first-touch window for a run's first outbound text / call, given the
  * step's own allowed window (send_sms quietHours as [resumeAt,
  * noSendAfter], place_ai_call callWindow as [start, end], or its `windows`
@@ -852,7 +888,9 @@ function stepWindowInLeadMinutes(
  *   overnight 10 PM-6 AM window) loops forever: at the step's open the
  *   default parks to 9 AM, at 9 AM the step parks to its own open, and at
  *   that open the default parks to 9 AM again. With a list, no entry may
- *   overlap 9-8.
+ *   overlap 9-8. An overnight entry's morning tail counts toward the
+ *   overlap only when the following day is listed too: a tail that lands
+ *   on a day the entry does not cover never meets 9-8.
  * - A step window that overlaps 9-8 is narrowed to the intersection: the
  *   default decides, and the resume is the later open.
  *
@@ -869,9 +907,18 @@ function stepWindowInLeadMinutes(
  * lead zone (the old single-zone callers).
  *
  * Bounded check: the decision must never return a resume time that the
- * step's own window would immediately push back. When the default resume
- * (9 AM) falls outside the step window, the decision falls through to the
- * step window and resumes at its next open after 9 AM. That makes two
+ * step's own window would immediately push back, nor one that 9-8 would
+ * immediately push back. The resume hops between the two gates until it
+ * lands when both windows are open, so the next attempt sends instead of
+ * deferring again: when the default resume (9 AM) falls outside the step
+ * window, the decision falls through to the step window and resumes at
+ * its next open after 9 AM, and when that open falls outside 9-8 it
+ * hops to the next 9 AM after it. The hop is bounded (the pattern
+ * repeats weekly, so sixteen hops cover more than a full week even when
+ * each day costs two hops); when no joint instant exists within the
+ * bound the step window never meets 9-8, so it governs on its own and
+ * the decision allows (the step's own gate still enforces it, and the
+ * worker only calls here when the step is open now). That makes two
  * consecutive first-touch defers on the same run impossible by
  * construction: every resume lands when both windows are open, so the
  * next attempt sends instead of deferring again.
@@ -889,25 +936,30 @@ export function firstTouchWindowDecision(
   // malformed or empty list fails open like timeWindowDecision: no step
   // window, so only the 9-8 default governs. Each entry's bounds are
   // converted to lead-zone wall-clock minutes for the relationship check
-  // against 9-8; an entry's own days do not affect that relationship
-  // (9-8 applies every day), and the step's own gate still enforces them.
+  // against 9-8; an overnight entry's morning tail counts toward that
+  // relationship only when the following day is listed too (see
+  // entryOverlapsDefault), and the step's own gate still enforces the
+  // entry's days.
   let effective: {
     start: string;
     end: string;
     windows?: TimeWindowListEntry[];
     rels: [number, number][];
+    overlapsDefault: boolean[];
   } | null = null;
   if (stepWindow) {
     if (stepWindow.windows !== undefined) {
       const entries = validListEntries(stepWindow.windows);
       if (entries.length > 0) {
         const rels: [number, number][] = [];
+        const overlapsDefault: boolean[] = [];
         for (const entry of entries) {
           const rel = stepWindowInLeadMinutes(nowMs, zone, timeZone, entry.start, entry.end);
           if (rel === null) return { allowed: true };
           rels.push(rel);
+          overlapsDefault.push(entryOverlapsDefault(rel[0], rel[1], entry.days));
         }
-        effective = { start: stepWindow.start, end: stepWindow.end, windows: stepWindow.windows, rels };
+        effective = { start: stepWindow.start, end: stepWindow.end, windows: stepWindow.windows, rels, overlapsDefault };
       }
     } else {
       const stepStart = parseHHMM(stepWindow.start);
@@ -917,7 +969,19 @@ export function firstTouchWindowDecision(
         // bounds as lead-zone wall-clock minutes.
         const rel = stepWindowInLeadMinutes(nowMs, zone, timeZone, stepStart, stepEnd);
         if (rel === null) return { allowed: true };
-        effective = { start: stepWindow.start, end: stepWindow.end, rels: [rel] };
+        effective = {
+          start: stepWindow.start,
+          end: stepWindow.end,
+          rels: [rel],
+          overlapsDefault: [
+            dailyWindowsOverlap(
+              rel[0],
+              rel[1],
+              FIRST_TOUCH_WINDOW_START_MIN,
+              FIRST_TOUCH_WINDOW_END_MIN
+            )
+          ]
+        };
       }
     }
   }
@@ -936,16 +1000,7 @@ export function firstTouchWindowDecision(
     }
     // A window with no overlap with 9-8 governs on its own: inside it the
     // send proceeds, outside it the run resumes at the step window's open.
-    if (
-      !effective.rels.some(([relStart, relEnd]) =>
-        dailyWindowsOverlap(
-          relStart,
-          relEnd,
-          FIRST_TOUCH_WINDOW_START_MIN,
-          FIRST_TOUCH_WINDOW_END_MIN
-        )
-      )
-    ) {
+    if (!effective.overlapsDefault.some(Boolean)) {
       return timeWindowDecision(nowMs, {
         timezone: zone,
         start: effective.start,
@@ -959,19 +1014,41 @@ export function firstTouchWindowDecision(
     start: FIRST_TOUCH_WINDOW_START,
     end: FIRST_TOUCH_WINDOW_END
   });
-  // Bounded check: never return a resume the step's own window would
-  // immediately push back. When the default resume falls outside the step
-  // window, fall through to the step window and resume at its next open
-  // after the default resume. The step window is read in its own zone,
-  // and is the effective set (the list when present).
+  // Bounded check: never return a resume that either gate would
+  // immediately push back. An unresolvable 9-8 zone fails closed with
+  // the default's own one-hour deferral, not a hop.
+  if (!decision.allowed && decision.unresolvedZone) return decision;
   if (!decision.allowed && effective) {
-    const stepAtResume = timeWindowDecision(decision.resumeAtMs, {
-      timezone: zone,
-      start: effective.start,
-      end: effective.end,
-      windows: effective.windows
-    });
-    if (!stepAtResume.allowed) return stepAtResume;
+    // Hop between the two gates until the resume lands when both windows
+    // are open. `atMs` is always a 9 AM instant (the default's resume),
+    // so when the step window is open there both gates are open; when it
+    // is closed the hop goes to its next open, and when that open sits
+    // outside 9-8 it hops to the next 9 AM after it. Each hop advances
+    // at least to the next 9 AM, so sixteen hops cover more than a full
+    // week. When no joint instant exists within the bound the step
+    // window never meets 9-8, so it governs on its own.
+    let atMs = decision.resumeAtMs;
+    for (let hop = 0; hop < 16; hop++) {
+      const stepAt = timeWindowDecision(atMs, {
+        timezone: zone,
+        start: effective.start,
+        end: effective.end,
+        windows: effective.windows
+      });
+      if (stepAt.allowed) return { allowed: false, resumeAtMs: atMs };
+      const defaultAtOpen = timeWindowDecision(stepAt.resumeAtMs, {
+        timezone: timeZone,
+        start: FIRST_TOUCH_WINDOW_START,
+        end: FIRST_TOUCH_WINDOW_END
+      });
+      if (defaultAtOpen.allowed) return { allowed: false, resumeAtMs: stepAt.resumeAtMs };
+      atMs = defaultAtOpen.resumeAtMs;
+    }
+    /* c8 ignore next -- unreachable: a genuine overlap (see
+       entryOverlapsDefault) recurs weekly, and each hop advances at
+       least to the next 9 AM, so sixteen hops cover more than a full
+       week; reaching here means the step window never meets 9-8. */
+    return { allowed: true };
   }
   return decision;
 }
