@@ -622,6 +622,19 @@ export type FlowStep =
        * match, `set` is written even when the model said something else.
        */
       forceWhenText?: Array<{ contains: string; set: Record<string, string> }>;
+      /**
+       * Blank-parse guard. Names fields of this step; when EVERY one of them
+       * is blank (or "none") once the extraction has been merged into the run
+       * vars, the step fails instead of letting the rest of the flow work a
+       * lead with no name, phone, email or address. The owner and team are
+       * paged with the lead link (alertClaimFailure) so a person works it by
+       * hand. Exists because a portal redesign (Clever, Dec 2026) left the
+       * page without the contact card and the flow went on to text "NOBODY
+       * claimed the unreachable Clever lead" with every field empty, an alert
+       * that looked like a real lead. Each name must be one of this step's
+       * `fields` (enforced in validateDefinitionSemantics).
+       */
+      failWhenBlank?: string[];
       when?: StepCondition;
     }
   | {
@@ -1336,6 +1349,19 @@ export type FlowStep =
        * 2026-08-16). Incompatible with forEachLink.
        */
       expectText?: string;
+      /**
+       * Blank-parse guard. Names fields of this step; when EVERY one of them
+       * is blank (or "none") once the extraction has been merged into the run
+       * vars, the step fails instead of letting the rest of the flow work a
+       * lead with no name, phone, email or address. The owner and team are
+       * paged with the lead link (alertClaimFailure) so a person works it by
+       * hand. Exists because a portal redesign (Clever, Dec 2026) left the
+       * page without the contact card and the flow went on to text "NOBODY
+       * claimed the unreachable Clever lead" with every field empty, an alert
+       * that looked like a real lead. Each name must be one of this step's
+       * `fields` (enforced in validateDefinitionSemantics).
+       */
+      failWhenBlank?: string[];
       when?: StepCondition;
     }
   | {
@@ -1725,6 +1751,16 @@ export type FlowStep =
        * the summary. The worker resolves the number at plan time.
        */
       copySummaryToAssignedAgent?: true;
+      /**
+       * Copy the post-call summary to one saved teammate as well as the
+       * primary recipient (a second summary recipient, like
+       * voice_ai_intake.alsoNotifyRef). A COPY, not a notify source: the
+       * exactly-one rule ignores it. Mutually exclusive with
+       * copySummaryToAssignedAgent (both use the session's one copy slot).
+       * Resolved by the worker at plan time; an unresolvable ref drops the
+       * copy and the call still places.
+       */
+      alsoNotifyRef?: ContactRef;
       /** Optional live-transfer config (pre-alert SMS + warm transfer). */
       transfer?: PlaceCallTransfer;
       /**
@@ -1915,6 +1951,25 @@ export type FlowStep =
        * containing it becomes the AI's pre-call brief. answerFirst only.
        */
       briefFromSmsContaining?: string;
+      /**
+       * AI-first warm forward: while the AI holds the caller on the line it
+       * dials each teammate IN ORDER on a separate B leg (the same
+       * reach_teammate ladder place_ai_call uses) and bridges the first who
+       * genuinely answers. When nobody does, the AI stays on, screens the
+       * caller, and the summary goes to notify/alsoNotify as usual.
+       * answerFirst only. Refs only, never bare numbers.
+       */
+      reachTeammate?: {
+        refs: ContactRef[];
+        /** Seconds each teammate rings before the next. Default 20. */
+        ringSeconds?: number;
+      };
+      /**
+       * Runtime only, never authored: the ladder resolveVoiceContactRefs
+       * resolved from `reachTeammate.refs` (roster name + live number), in
+       * order. compileVoiceFlow turns it into the session's reach_targets.
+       */
+      reachResolved?: Array<{ name: string; e164: string }>;
       when?: StepCondition;
     }
   | {

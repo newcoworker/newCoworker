@@ -1036,6 +1036,12 @@ const nonBranchStepMembers = [
         .min(1)
         .max(4)
         .optional(),
+      // Blank-parse guard: when EVERY named field is blank (or "none") after the
+      // extraction is merged into the run vars, the step fails and the owner and
+      // team are paged with the lead link, instead of the flow working a lead
+      // with no name, phone, email or address. Each name must be one of this
+      // step's `fields` (validateDefinitionSemantics).
+      failWhenBlank: z.array(varName).min(1).max(10).optional(),
       when: whenSchema.optional()
     })
     .refine((s) => (s.fields?.length ?? 0) > 0 || (s.extractLinks?.length ?? 0) > 0, {
@@ -1722,6 +1728,12 @@ const nonBranchStepMembers = [
      * absence IS the off state.
      */
     copySummaryToAssignedAgent: z.literal(true).optional(),
+    /**
+     * Copy the post-call summary to one saved teammate too. A COPY like
+     * copySummaryToAssignedAgent (the exactly-one rule ignores it), and
+     * mutually exclusive with it: the call session has one copy slot.
+     */
+    alsoNotifyRef: contactRefSchema.optional(),
     transfer: z
       .object({
         // Exactly one of toE164 / toRef (validateDefinitionSemantics).
@@ -2140,6 +2152,12 @@ const nonBranchStepMembers = [
     // with forEachLink (no single after-page in a loop; enforced in
     // validateDefinitionSemantics).
     expectText: z.string().min(1).max(200).optional(),
+    // Blank-parse guard: when EVERY named field is blank (or "none") after the
+    // extraction is merged into the run vars, the step fails and the owner and
+    // team are paged with the lead link, instead of the flow working a lead
+    // with no name, phone, email or address. Each name must be one of this
+    // step's `fields` (validateDefinitionSemantics).
+    failWhenBlank: z.array(varName).min(1).max(10).optional(),
     when: whenSchema.optional()
   }),
   // Recall a URL a PRIOR run persisted (browse_action.rememberUrlKeyedByVar) for
@@ -2384,6 +2402,17 @@ const nonBranchStepMembers = [
     // earlier, so this is the only lead detail available when the AI picks up.
     // Only meaningful with answerFirst.
     briefFromSmsContaining: z.string().min(2).max(200).optional(),
+    // AI-first warm forward: while the AI holds the caller, the bridge dials
+    // each teammate IN ORDER on a fresh B leg and bridges the first who
+    // genuinely answers (the place_ai_call reach ladder). Nobody answers =>
+    // the AI keeps screening and the summary goes out as usual. Saved-roster
+    // refs only, never bare numbers. Only meaningful with answerFirst.
+    reachTeammate: z
+      .object({
+        refs: z.array(contactRefSchema).min(1).max(3),
+        ringSeconds: z.number().int().min(5).max(45).optional()
+      })
+      .optional(),
     when: whenSchema.optional()
   }),
   // Live transfer (e.g. a known partner line that should connect straight to
@@ -3041,6 +3070,11 @@ export function validateVoiceFlow(def: AiFlowDefinition): string[] {
       // The accept sequence, media pause, and pre-call brief only mean
       // something when the AI answers the call itself; on the takeover path a
       // human already accepted and the flow has long since run.
+      if (s.reachTeammate && !s.answerFirst) {
+        issues.push(
+          `Step "${s.id}" sets reachTeammate without answerFirst; the AI can only warm-forward a call it answered itself.`
+        );
+      }
       if (
         !s.answerFirst &&
         (s.acceptDigits ||
@@ -3368,6 +3402,20 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       }
     }
 
+    if (
+      (step.type === "browse_extract" || step.type === "browse_action") &&
+      step.failWhenBlank
+    ) {
+      const fieldNames = new Set((step.fields ?? []).map((f) => f.name));
+      for (const name of step.failWhenBlank) {
+        if (!fieldNames.has(name)) {
+          issues.push(
+            `Step "${step.id}" sets failWhenBlank on "${name}", which is not one of its fields.`
+          );
+        }
+      }
+    }
+
     if (step.type === "browse_action" && step.missingControlSaveAs && !step.continueWhenMissingControl) {
       issues.push(
         `Step "${step.id}" sets missingControlSaveAs without continueWhenMissingControl.`
@@ -3602,6 +3650,11 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
           notifySources === 0
             ? `Step "${step.id}" has nowhere to send the call summary; set notifyOwner, notifyE164, notifyFirstReachTarget, or pick a saved contact (notifyRef).`
             : `Step "${step.id}" sets more than one call-summary recipient; use exactly one of notifyOwner / notifyE164 / notifyRef / notifyFirstReachTarget.`
+        );
+      }
+      if (step.alsoNotifyRef && step.copySummaryToAssignedAgent) {
+        issues.push(
+          `Step "${step.id}" sets both alsoNotifyRef and copySummaryToAssignedAgent; a call summary has one copy recipient, so use only one.`
         );
       }
       if (step.notifyFirstReachTarget && !step.reachTeammate) {
