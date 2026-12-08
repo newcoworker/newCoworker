@@ -23,6 +23,12 @@
  * diverge.
  */
 
+import { smsSegmentCount } from "./sms-text-units.js";
+import { STAR_ROW } from "./intake.js";
+
+/** Telnyx rejects SMS bodies over 10 segments (error 40302). Same value as INTAKE_SMS_MAX_SEGMENTS in vps/voice-bridge/src/intake.ts. */
+const INTAKE_SMS_SEGMENT_CAP = 10;
+
 /** Amy Laidlaw Real Estate. */
 export const LEAD_ALERT_HEADER_BUSINESS_IDS: ReadonlySet<string> = new Set([
   "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3"
@@ -292,4 +298,30 @@ export function applyLeadAlertCategoryHeader(
   if (!kind) return body;
   if (hasLeadAlertHeader(body)) return body;
   return `${leadAlertHeaderBlock(kind)}\n${body}`;
+}
+
+/**
+ * The Amy-only NEW LEAD / FOLLOW-UP header is added after the intake summary
+ * has already been trimmed to Telnyx's 10-segment cap, so a summary sitting
+ * on the cap could become 11 segments and be rejected (error 40302). When
+ * the header pushed it over, drop just enough characters from the end of
+ * the summary (before a closing star row, when the summary is star-framed)
+ * to fit again. Unchanged when no header was added or the text still fits.
+ */
+export function fitCategoryHeaderToIntakeCap(original: string, headered: string): string {
+  if (headered === original) return headered;
+  if (smsSegmentCount(headered) <= INTAKE_SMS_SEGMENT_CAP) return headered;
+  const prefix = headered.slice(0, headered.length - original.length);
+  const starClose = `\n${STAR_ROW}`;
+  const framed = original.startsWith(`${STAR_ROW}\n`) && original.endsWith(starClose);
+  let body = framed ? original.slice(0, original.length - starClose.length) : original;
+  const join = (b: string) => (framed ? `${prefix}${b}${starClose}` : `${prefix}${b}`);
+  let out = join(body);
+  // The header is at most 14 characters and one segment holds at least 67,
+  // so this loop runs a handful of times at most.
+  while (smsSegmentCount(out) > INTAKE_SMS_SEGMENT_CAP && body.length > 0) {
+    body = body.slice(0, body.length - 1).trimEnd();
+    out = join(body);
+  }
+  return out;
 }

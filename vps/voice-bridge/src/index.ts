@@ -60,7 +60,10 @@ import {
   type IntakeKnownLead
 } from "./intake.js";
 import { loadVoiceFlowContext } from "./flow-run-context.js";
-import { applyLeadAlertCategoryHeader } from "./lead-alert-category-header.js";
+import {
+  applyLeadAlertCategoryHeader,
+  fitCategoryHeaderToIntakeCap
+} from "./lead-alert-category-header.js";
 import { readLeadSourceDisplayNames } from "./public-lead-source.js";
 import { callerSavedNameLine } from "./greeting-name.js";
 import { loadVoiceContactTimeline } from "./contact-context.js";
@@ -1106,9 +1109,12 @@ async function sendIntakeLeadSms(params: {
 
     // Amy-only NEW LEAD / FOLLOW-UP header. Outbound calls are AI follow-up
     // calls; inbound live-transfer and claim calls are new leads.
-    const headerText = applyLeadAlertCategoryHeader(businessId, text, {
-      explicit: params.callDirection === "outbound" ? "follow_up" : "new_lead"
-    });
+    const headerText = fitCategoryHeaderToIntakeCap(
+      text,
+      applyLeadAlertCategoryHeader(businessId, text, {
+        explicit: params.callDirection === "outbound" ? "follow_up" : "new_lead"
+      })
+    );
 
     const res = await deliverBridgeOperationalSms({
       supabase,

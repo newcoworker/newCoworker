@@ -2,8 +2,10 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   applyLeadAlertCategoryHeader as shared,
-  classifyLeadAlertHeader as classifyShared
+  classifyLeadAlertHeader as classifyShared,
+  fitCategoryHeaderToIntakeCap as fitShared
 } from "../supabase/functions/_shared/lead_alert_category_header";
+import { smsSegmentCount } from "../supabase/functions/_shared/sms_text_units";
 import {
   applyLeadAlertCategoryHeader as bridge,
   classifyLeadAlertHeader as classifyBridge
@@ -297,10 +299,49 @@ describe("Amy lead-alert category header", () => {
     ).toBeNull();
   });
 
+  it("keeps a headered intake summary within the 10-segment cap", () => {
+    // GSM-7: 10 segments = 1530 chars. A summary already at the cap.
+    const summary = "AI FOLLOW-UP CALL SUMMARY\n" + "word ".repeat(300) + "x".repeat(1530 - 26 - 1500);
+    const atCap = summary.slice(0, 1530);
+    expect(smsSegmentCount(atCap)).toBe(10);
+    const headered = shared(AMY, atCap, { explicit: "follow_up" });
+    expect(headered.startsWith("FOLLOW-UP\n***\n")).toBe(true);
+    expect(smsSegmentCount(headered)).toBe(11);
+    const fitted = fitShared(atCap, headered);
+    expect(smsSegmentCount(fitted)).toBeLessThanOrEqual(10);
+    expect(fitted.startsWith("FOLLOW-UP\n***\nAI FOLLOW-UP CALL SUMMARY")).toBe(true);
+    expect(atCap.startsWith(fitted.slice("FOLLOW-UP\n***\n".length))).toBe(true);
+  });
+
+  it("keeps the closing star row when trimming a star-framed summary", () => {
+    const star = "****************";
+    const inner = "y".repeat(1530 - 2 * (star.length + 1));
+    const framed = `${star}\n${inner}\n${star}`;
+    expect(smsSegmentCount(framed)).toBe(10);
+    const headered = shared(AMY, framed, { explicit: "new_lead" });
+    const fitted = fitShared(framed, headered);
+    expect(smsSegmentCount(fitted)).toBeLessThanOrEqual(10);
+    expect(fitted.startsWith(`NEW LEAD\n***\n${star}\n`)).toBe(true);
+    expect(fitted.endsWith(`\n${star}`)).toBe(true);
+  });
+
+  it("leaves summaries that fit, or that got no header, unchanged", () => {
+    const short = "New live-transfer lead";
+    const headered = shared(AMY, short, { explicit: "new_lead" });
+    expect(fitShared(short, headered)).toBe(headered);
+    const other = "z".repeat(1600);
+    expect(fitShared(other, other)).toBe(other);
+  });
+
   it("keeps the voice-bridge copy in lockstep with the shared module", () => {
+    // Import lines differ only by path and extension (.ts vs .js, and where
+    // STAR_ROW lives), so they are dropped before comparing.
     const strip = (s: string) =>
       s
         .replace(/\/\*\*[\s\S]*?\*\//, "")
+        .split("\n")
+        .filter((line) => !/^import .* from "\.\/.*\.js";$/.test(line) && !/^import .* from "\.\/.*\.ts";$/.test(line))
+        .join("\n")
         .trim();
     const a = readFileSync("supabase/functions/_shared/lead_alert_category_header.ts", "utf8");
     const b = readFileSync("vps/voice-bridge/src/lead-alert-category-header.ts", "utf8");
