@@ -1915,6 +1915,25 @@ export type FlowStep =
        * containing it becomes the AI's pre-call brief. answerFirst only.
        */
       briefFromSmsContaining?: string;
+      /**
+       * AI-first warm forward: while the AI holds the caller on the line it
+       * dials each teammate IN ORDER on a separate B leg (the same
+       * reach_teammate ladder place_ai_call uses) and bridges the first who
+       * genuinely answers. When nobody does, the AI stays on, screens the
+       * caller, and the summary goes to notify/alsoNotify as usual.
+       * answerFirst only. Refs only, never bare numbers.
+       */
+      reachTeammate?: {
+        refs: ContactRef[];
+        /** Seconds each teammate rings before the next. Default 20. */
+        ringSeconds?: number;
+      };
+      /**
+       * Runtime only, never authored: the ladder resolveVoiceContactRefs
+       * resolved from `reachTeammate.refs` (roster name + live number), in
+       * order. compileVoiceFlow turns it into the session's reach_targets.
+       */
+      reachResolved?: Array<{ name: string; e164: string }>;
       when?: StepCondition;
     }
   | {

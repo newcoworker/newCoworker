@@ -139,5 +139,24 @@ export function compileVoiceFlow(
     starAlerts: def.options?.starAlerts === true
   });
   if (context.steps.length === 0) return null;
+  // AI-first warm forward: only an AI that answers first holds the caller
+  // while a teammate's B leg rings, so the ladder rides answerFirst only.
+  // The targets were resolved by resolveVoiceContactRefs; the Telnyx
+  // connection and caller id are stamped by telnyx-voice-inbound.
+  const reachTargets = (intake?.answerFirst === true && Array.isArray(intake.reachResolved)
+    ? intake.reachResolved
+    : []
+  ).filter((t) => typeof t?.e164 === "string" && t.e164.trim() !== "");
+  if (aiTakeover && reachTargets.length > 0) {
+    context.reach_targets = {
+      targets: reachTargets.map((t) => ({
+        name: typeof t.name === "string" ? t.name.trim() : "",
+        e164: t.e164.trim()
+      })),
+      ...(typeof intake?.reachTeammate?.ringSeconds === "number"
+        ? { ring_seconds: intake.reachTeammate.ringSeconds }
+        : {})
+    };
+  }
   return { kind: "handoff", context };
 }
