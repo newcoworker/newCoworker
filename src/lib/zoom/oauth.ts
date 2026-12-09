@@ -67,7 +67,7 @@ export const ZOOM_PRODUCTION_CALLBACK_PATH = "/api/integrations/zoom/callback";
 export const ZOOM_DEVELOPMENT_CALLBACK_PATH = "/api/integrations/zoom/dev/callback";
 
 /** The callback path a client env's authorize redirect and code exchange use. */
-export function zoomCallbackPath(clientEnv: ZoomClientEnv): string {
+function zoomCallbackPath(clientEnv: ZoomClientEnv): string {
   return clientEnv === "development"
     ? ZOOM_DEVELOPMENT_CALLBACK_PATH
     : ZOOM_PRODUCTION_CALLBACK_PATH;

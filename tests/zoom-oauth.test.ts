@@ -17,7 +17,6 @@ import {
   resolveZoomClientEnvFromClientId,
   revokeZoomToken,
   verifyZoomOAuthState,
-  zoomCallbackPath,
   ZOOM_DEVELOPMENT_CALLBACK_PATH,
   ZOOM_PRODUCTION_CALLBACK_PATH,
   ZOOM_STATE_TTL_MS
@@ -102,8 +101,13 @@ describe("getZoomOAuthConfig", () => {
   });
 
   it("maps each client env to its own callback path", () => {
-    expect(zoomCallbackPath("production")).toBe(ZOOM_PRODUCTION_CALLBACK_PATH);
-    expect(zoomCallbackPath("development")).toBe(ZOOM_DEVELOPMENT_CALLBACK_PATH);
+    withDevClient();
+    expect(getZoomOAuthConfig("production").redirectUri).toBe(
+      `https://www.newcoworker.com${ZOOM_PRODUCTION_CALLBACK_PATH}`
+    );
+    expect(getZoomOAuthConfig("development").redirectUri).toBe(
+      `https://www.newcoworker.com${ZOOM_DEVELOPMENT_CALLBACK_PATH}`
+    );
     expect(ZOOM_PRODUCTION_CALLBACK_PATH).toBe("/api/integrations/zoom/callback");
     expect(ZOOM_DEVELOPMENT_CALLBACK_PATH).toBe("/api/integrations/zoom/dev/callback");
   });
