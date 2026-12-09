@@ -367,6 +367,31 @@ describe("replacement clause rewrite", () => {
     expect(box.state.memoryDoc).toBe(sentence);
   });
 
+  it("leaves an hours clause alone when the owner confirms a phone", async () => {
+    const sentence = [
+      "Open 9am-5pm (replacing 8am-4pm).",
+      "James's contact number is +852 9123 0607 (replacing +1 (480) 555-8192)."
+    ].join("\n");
+    const conflict = memoryPhoneConflict(sentence);
+    const box = harness({ conflict, memory: sentence });
+    const result = await resolveConflict(BIZ, "conflict-1", "+852 9123 0607", ACTOR, box.deps);
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    expect(box.state.memoryDoc).toContain("Open 9am-5pm (replacing 8am-4pm).");
+    expect(box.state.memoryDoc).toContain("James's contact number is +852 9123 0607");
+    expect(box.state.memoryDoc).not.toContain("8192");
+  });
+
+  it("does not drop the sentence after an overlapping replacement clause", async () => {
+    const sentence = "Call +852 9123 0607 replacing (was (480) 555-8192). The lobby stays open 9am-5pm.";
+    const conflict = memoryPhoneConflict(sentence);
+    const box = harness({ conflict, memory: sentence });
+    const result = await resolveConflict(BIZ, "conflict-1", "+852 9123 0607", ACTOR, box.deps);
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    expect(box.state.memoryDoc).toContain("+852 9123 0607");
+    expect(box.state.memoryDoc).toContain("9am-5pm");
+    expect(box.state.memoryDoc).not.toContain("8192");
+  });
+
   it("does not throw when a replacing parenthesis never closes", async () => {
     const sentence = "Call (480) 555-0199 (replacing +852";
     const conflict = row({

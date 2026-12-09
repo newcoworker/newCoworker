@@ -599,23 +599,30 @@ function readParenGroup(text: string, open: number): number | null {
   return null;
 }
 
+function supersessionFacts(text: string): ExtractedFact[] {
+  return extractFacts({
+    source: "identity",
+    location: "supersession",
+    ref: { kind: "identity" },
+    text
+  });
+}
+
 /**
  * Whether `clause` names this location's excerpt, the confirmed value,
- * or some other phone, price, or address. "replacing the filter" names
- * none of those and is left alone.
+ * or another value of that same kind. An hours clause is not a phone
+ * clause. "replacing the filter" names none of those and is left alone.
  */
 function clauseCarriesValue(clause: string, excerpt: string, confirmed: string): boolean {
   if (collapsedExcerptSpans(clause, excerpt).length > 0) return true; // pragma: allowlist secret
   if (confirmed !== excerpt && collapsedExcerptSpans(clause, confirmed).length > 0) {
     return true; // pragma: allowlist secret
   }
-  const facts = extractFacts({
-    source: "identity",
-    location: "supersession",
-    ref: { kind: "identity" },
-    text: clause
-  });
-  return facts.length > 0;
+  const kinds = new Set([
+    ...supersessionFacts(excerpt).map((fact) => fact.kind),
+    ...supersessionFacts(confirmed).map((fact) => fact.kind)
+  ]);
+  return supersessionFacts(clause).some((fact) => kinds.has(fact.kind));
 }
 
 /**
@@ -671,7 +678,10 @@ function supersessionSpans(text: string, excerpt: string, confirmed: string): Te
   const spans: TextSpan[] = [];
   const covered = (index: number): boolean =>
     spans.some((span) => index >= span.start && index < span.end);
+  const overlaps = (start: number, end: number): boolean =>
+    spans.some((span) => start < span.end && end > span.start);
   const pushIfSafe = (start: number, end: number): void => {
+    if (overlaps(start, end)) return;
     const span = { start, end };
     if (!strippingKeepsConfirmed(text, span, confirmed)) return;
     spans.push(span);
@@ -696,6 +706,8 @@ function supersessionSpans(text: string, excerpt: string, confirmed: string): Te
     if (covered(match.index)) continue;
     const valueEnd = firstValueEnd(text, match.index + match[0].length);
     if (valueEnd === null) continue;
+    const phrase = text.slice(match.index, valueEnd);
+    if (!clauseCarriesValue(phrase, excerpt, confirmed)) continue;
     const start = match.index > 0 && text[match.index - 1] === " " ? match.index - 1 : match.index;
     pushIfSafe(start, valueEnd);
   }
@@ -715,14 +727,11 @@ function tidySupersessionWhitespace(text: string): string {
  * leftovers are not guessed at.
  */
 function soleOtherFactDisplay(text: string, confirmed: string): string | null {
+  const kinds = new Set(supersessionFacts(confirmed).map((fact) => fact.kind));
   const displays = [
     ...new Set(
-      extractFacts({
-        source: "identity",
-        location: "supersession",
-        ref: { kind: "identity" },
-        text
-      })
+      supersessionFacts(text)
+        .filter((fact) => kinds.has(fact.kind))
         .map((fact) => fact.displayValue)
     )
   ].filter((display) => display !== confirmed && collapsedExcerptSpans(text, display).length > 0);
