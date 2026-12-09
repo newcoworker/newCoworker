@@ -29,6 +29,10 @@ import {
 } from "@/lib/gemini-chat";
 import { z } from "zod";
 import { buildAgentInstructions } from "@/lib/vps/sync-vault";
+import {
+  listOpenConflicts,
+  type KnowledgeConflictRow
+} from "@/lib/knowledge-contradictions/store";
 import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
 import { scheduleTextTool } from "@/lib/sms/schedule-text";
 import type { GeminiFunctionDeclaration } from "@/lib/gemini-chat";
@@ -297,6 +301,7 @@ export type RunMessengerGeminiTurnArgs = {
 export type MessengerGeminiTurnDeps = {
   fetchConfig?: (businessId: string) => Promise<ConfigRow | null>;
   fetchDocuments?: (businessId: string) => Promise<BusinessDocumentRow[]>;
+  fetchConflicts?: (businessId: string) => Promise<KnowledgeConflictRow[]>;
   getSpendSnapshot?: (
     businessId: string,
     tier: PlanTier | null
@@ -482,6 +487,7 @@ export async function runMessengerGeminiTurn(
   const fetchDocuments =
     deps.fetchDocuments ??
     ((businessId: string) => listBusinessDocuments(businessId));
+  const fetchConflicts = deps.fetchConflicts ?? listOpenConflicts;
   const getSpendSnapshot =
     deps.getSpendSnapshot ??
     ((businessId: string, tier: PlanTier | null) =>
@@ -795,7 +801,7 @@ export async function runMessengerGeminiTurn(
   // Grounding: agent instructions exactly as the vault sync seeds them,
   // then the channel preamble. Documents are best-effort (webchat
   // rationale: a digest failure must not kill the turn).
-  const [config, documents, bookingStatus] = await Promise.all([
+  const [config, documents, openConflicts, bookingStatus] = await Promise.all([
     fetchConfig(args.businessId),
     fetchDocuments(args.businessId).catch((err) => {
       logger.warn("messenger engine: document digest failed; continuing without", {
@@ -803,6 +809,16 @@ export async function runMessengerGeminiTurn(
         error: err instanceof Error ? err.message : String(err)
       });
       return [] as BusinessDocumentRow[];
+    }),
+    // Same best-effort rule as the vault sync: an open-conflicts read
+    // failure turns the hold-off note off for this turn (the next turn
+    // re-reads), it never fails the turn.
+    fetchConflicts(args.businessId).catch((err) => {
+      logger.warn("messenger engine: open conflicts read failed; continuing without hold-off note", {
+        businessId: args.businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return [] as KnowledgeConflictRow[];
     }),
     bookingStatusPromise
   ]);
@@ -844,6 +860,7 @@ export async function runMessengerGeminiTurn(
       profile_md: config?.profile_md ?? ""
     },
     documentsMd,
+    openConflicts,
     { brand: conversationBrand }
   );
   const systemInstruction = [

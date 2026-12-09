@@ -134,7 +134,8 @@ describe("audit: Brett link openers, live model (live)", () => {
           custom_table_create: false,
           custom_table_update_schema: false,
           custom_table_delete: false,
-          custom_table_restore: false
+          custom_table_restore: false,
+          resolve_knowledge_conflict: false
         }),
         ...mcpBridgeDeclarations(ALL_MCP_GATES, "owner")
       ];

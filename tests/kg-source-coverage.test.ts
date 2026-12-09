@@ -99,6 +99,10 @@ describe("kg-sources registry", () => {
     }
   });
 
+  // 60s, not the 15s default: this test runs one repo-wide grep per
+  // live source (20 of them), about a second each on a loaded machine.
+  // The timeout is a time budget for a static contract check, not a
+  // weakening of it; the assertions still cover every live source.
   it("every LIVE source has a marked ingest call site in the repo", () => {
     for (const source of liveKgSources()) {
       const hits = grepRepo(`kg-source: ${source}`);
@@ -108,7 +112,7 @@ describe("kg-sources registry", () => {
           "wire the hook or change the registry status"
       ).toBeGreaterThan(0);
     }
-  });
+  }, 60_000);
 
   it("the content-surface inventory is fully mapped by the registry", () => {
     const registryKeys = new Set(Object.keys(KG_SOURCES));

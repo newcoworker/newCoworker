@@ -21,6 +21,7 @@ import { WEBCHAT_TOOL_DECLARATIONS } from "@/lib/webchat/engine-tools";
 import type { GeminiChatStepResult } from "@/lib/gemini-chat";
 import type { ConfigRow } from "@/lib/db/configs";
 import type { ChatSpendSnapshot } from "@/lib/db/chat-usage";
+import type { KnowledgeConflictRow } from "@/lib/knowledge-contradictions/store";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 
@@ -48,6 +49,45 @@ const INPUT: WebchatJobInputMessage[] = [
   { role: "user", content: "[Webchat] How much is the Standard plan?" }
 ];
 
+// Same shape as the vault's hold-off fixture: the price is disputed
+// between $100/week (identity) and $200/week (a flow).
+const CONFLICT_ROW: KnowledgeConflictRow = {
+  id: "conflict-1",
+  business_id: BIZ,
+  fact_key: "price",
+  fact_label: "price",
+  kind: "price" as const,
+  values: [
+    {
+      displayValue: "$100/week",
+      displayValues: ["$100/week"],
+      normalized: (100 * 52) / 12,
+      locations: [{ source: "identity", location: "identity.md", excerpt: "$100/week", ref: { kind: "identity" } }]
+    },
+    {
+      displayValue: "$200/week",
+      displayValues: ["$200/week"],
+      normalized: (200 * 52) / 12,
+      locations: [
+        {
+          source: "flow",
+          location: "flow KYP Leads",
+          excerpt: "$200/week",
+          ref: { kind: "flow", flowId: "flow-1", flowName: "KYP Leads", stepId: "s1", field: "body" }
+        }
+      ]
+    }
+  ],
+  status: "open" as const,
+  detected_at: "2026-11-20T15:00:00Z",
+  resolved_at: null,
+  resolved_by: null,
+  resolution: null,
+  alerted_at: null,
+  created_at: "2026-11-20T15:00:00Z",
+  updated_at: "2026-11-20T15:00:00Z"
+};
+
 function textStep(text: string, usage = { promptTokens: 100, outputTokens: 20 }): GeminiChatStepResult {
   return { text, functionCalls: [], modelContent: { role: "model", parts: [{ text }] }, usage };
 }
@@ -66,6 +106,7 @@ function makeDeps(overrides: Partial<WebchatGeminiTurnDeps> = {}): Required<
     WebchatGeminiTurnDeps,
     | "fetchConfig"
     | "fetchDocuments"
+    | "fetchConflicts"
     | "getSpendSnapshot"
     | "chatStep"
     | "executeTool"
@@ -81,6 +122,7 @@ function makeDeps(overrides: Partial<WebchatGeminiTurnDeps> = {}): Required<
   return {
     fetchConfig: vi.fn(async () => CONFIG),
     fetchDocuments: vi.fn(async () => []),
+    fetchConflicts: vi.fn(async () => []),
     getSpendSnapshot: vi.fn(async () => SNAPSHOT_UNDER),
     chatStep: vi.fn(async () => textStep("The Standard plan is $99/mo on a 24-month contract.")),
     executeTool: vi.fn(async () => ({ ok: true, data: { answer: "$99/mo" } })),
@@ -388,6 +430,40 @@ describe("runWebchatGeminiTurn", () => {
     const stringy = makeDeps({ fetchDocuments: vi.fn(async () => Promise.reject("plain refusal")) });
     const res2 = await runWebchatGeminiTurn(ARGS, stringy);
     expect(res2.reply).toContain("$99");
+  });
+
+  it("passes open conflicts into the instructions: hold-off note plus redaction", async () => {
+    // lupe (round 34, c7A_Efz): buildAgentInstructions' open-conflicts
+    // argument defaulted to [], so webchat got no hold-off and no
+    // [unconfirmed] redaction while a conflict was open. The turn now
+    // reads the open conflicts and passes them through.
+    const deps = makeDeps({
+      fetchConfig: vi.fn(async () => ({ ...CONFIG, identity_md: "# identity\nOur rate is $100/week." })),
+      fetchConflicts: vi.fn(async () => [CONFLICT_ROW])
+    });
+    await runWebchatGeminiTurn(ARGS, deps);
+    expect(deps.fetchConflicts).toHaveBeenCalledWith(BIZ);
+    const step = vi.mocked(deps.chatStep).mock.calls[0][0];
+    expect(step.systemInstruction).toContain("Do not quote the business's price");
+    expect(step.systemInstruction).toContain("The values are unconfirmed, do not repeat them");
+    expect(step.systemInstruction).toContain("Our rate is [unconfirmed]");
+    expect(step.systemInstruction).not.toContain("$100/week");
+    expect(step.systemInstruction).not.toContain("$200/week");
+  });
+
+  it("continues without the hold-off note when the conflicts read fails", async () => {
+    const deps = makeDeps({ fetchConflicts: vi.fn(async () => Promise.reject(new Error("db down"))) });
+    const res = await runWebchatGeminiTurn(ARGS, deps);
+    expect(res.reply).toContain("$99");
+    const step = vi.mocked(deps.chatStep).mock.calls[0][0];
+    expect(step.systemInstruction).not.toContain("UNCONFIRMED FACTS");
+
+    // Non-Error rejection shapes (libraries throwing strings) log safely too.
+    const stringy = makeDeps({ fetchConflicts: vi.fn(async () => Promise.reject("plain refusal")) });
+    const res2 = await runWebchatGeminiTurn(ARGS, stringy);
+    expect(res2.reply).toContain("$99");
+    const step2 = vi.mocked(stringy.chatStep).mock.calls[0][0];
+    expect(step2.systemInstruction).not.toContain("UNCONFIRMED FACTS");
   });
 
   it("runs a tool round: executes the call, feeds the result back, aggregates usage", async () => {

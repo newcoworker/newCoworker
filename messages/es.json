@@ -3118,6 +3118,19 @@
         "buyMore": "Comprar más uso",
         "overCapBadge": "Presupuesto agotado",
         "saveError": "No se pudo guardar esa opción. Inténtalo de nuevo."
+      },
+      "knowledgeConflict": {
+        "alsoSeenAs": "También visto como {values}",
+        "foundIn": "Encontrado en {places}",
+        "otherValue": "O escribe el valor actual",
+        "confirm": "Confirmar este valor",
+        "confirming": "Confirmando...",
+        "undo": "Deshacer",
+        "undoing": "Deshaciendo..."
+      },
+      "knowledgeConflictHeading": {
+        "title": "Tu coworker encontró datos contradictorios",
+        "subtitle": "Tu IA ha visto valores distintos para el mismo dato. Elige el actual y corregirá cada lugar que diga lo contrario."
       }
     },
     "activityFilters": {

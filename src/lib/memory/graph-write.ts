@@ -14,7 +14,11 @@
  *   Supersedence, a new fact for the same (subject, predicate) with a
  *   different object marks the old active facts inactive (superseded_by →
  *   the new fact) instead of accumulating contradictions. An identical
- *   object is a no-op. Except multi-valued predicates (owner_of, owner):
+ *   object is a touch, not a second insert, but a changed source text
+ *   is still written: a source-text-only rewrite (the owner-confirmed
+ *   sentence moved) must persist, or the confirm records "rewritten"
+ *   while the stale sentence stays live. Except multi-valued predicates
+ *   (owner_of, owner):
  *   a second value adds to the set instead of retiring the first; only an
  *   explicit ownership-end statement retires one, through the explicit
  *   removal path.
@@ -35,6 +39,7 @@ import {
   supersedeMemoryFacts,
   touchMemoryFactStatedAt,
   updateMemoryEntity,
+  updateMemoryFactSourceText,
   type MemoryEntityRow,
   type MemoryFactRow
 } from "./graph-db";
@@ -195,6 +200,7 @@ export type GraphWriteDeps = {
   insertFact?: typeof insertMemoryFact;
   supersedeFacts?: typeof supersedeMemoryFacts;
   touchFact?: typeof touchMemoryFactStatedAt;
+  updateFactSourceText?: typeof updateMemoryFactSourceText;
 };
 
 export type GraphWriteResult = {
@@ -460,6 +466,7 @@ export async function replaceActiveLiteralFact(
   const insertFact = deps.insertFact ?? insertMemoryFact;
   const supersedeFacts = deps.supersedeFacts ?? supersedeMemoryFacts;
   const touchFact = deps.touchFact ?? touchMemoryFactStatedAt;
+  const updateFactSourceText = deps.updateFactSourceText ?? updateMemoryFactSourceText;
   /* c8 ignore stop */
 
   const wanted = input.objectValue.trim().toLowerCase();
@@ -491,6 +498,20 @@ export async function replaceActiveLiteralFact(
   let factId: string;
   let inserted: boolean;
   if (same) {
+    // Bugbot (round 32): a touch is not a no-op when only the source
+    // text changed. The confirm and the undo both pass the rewritten
+    // sentence here with the same object value; without the write the
+    // fact keeps its stale sentence while the caller records
+    // "rewritten" and resolves the conflict. The stored fact must
+    // carry the sentence the owner confirmed.
+    // Round 34: the `?? ""` is gone. source_text is `text not null`
+    // in 20260820100100_memory_graph.sql and `string` in
+    // MemoryFactRow, so a nullish source text is unreachable; the
+    // fallback was the one uncovered branch in the full suite
+    // (branches 99.99% vs 100%).
+    if (same.source_text !== input.sourceText) {
+      await updateFactSourceText(same.id, input.sourceText);
+    }
     await touchFact(same.id);
     factId = same.id;
     inserted = false;

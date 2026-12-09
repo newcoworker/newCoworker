@@ -955,6 +955,7 @@ describe("replaceActiveLiteralFact", () => {
     );
     const supersedeFacts = vi.fn(async () => undefined);
     const touchFact = vi.fn(async () => undefined);
+    const updateFactSourceText = vi.fn(async () => undefined);
     const result = await replaceActiveLiteralFact(
       BIZ,
       {
@@ -965,11 +966,50 @@ describe("replaceActiveLiteralFact", () => {
         sourceText: "ad spend",
         confirmRemoval: true
       },
-      { listFacts, insertFact: vi.fn(), supersedeFacts, touchFact }
+      { listFacts, insertFact: vi.fn(), supersedeFacts, touchFact, updateFactSourceText }
     );
     expect(result).toEqual({ factId: same.id, retired: 1, inserted: false });
     expect(touchFact).toHaveBeenCalledWith(same.id);
+    expect(updateFactSourceText).toHaveBeenCalledWith(same.id, "ad spend");
     expect(supersedeFacts).toHaveBeenCalledWith([oldMin.id], same.id);
+  });
+
+  it("persists a changed source text on a source-text-only rewrite", async () => {
+    // Bugbot (round 32): a confirm that only changes source_text
+    // calls replaceActiveLiteralFact with the same object value. The
+    // old touch dropped the new sentence, so the stale fact stayed
+    // live while the confirm recorded "rewritten" and resolved the
+    // conflict. The same object value must still carry the new
+    // source text, with no second insert.
+    const same = factRow({
+      id: "ffffffff-0000-4000-8000-000000000030",
+      predicate: "hours",
+      object_value: "Premium",
+      source_text: "Open 9am-5pm.",
+      trust: 3
+    });
+    const listFacts = vi.fn(async () => [same]);
+    const insertFact = vi.fn(async () => same);
+    const supersedeFacts = vi.fn(async () => undefined);
+    const touchFact = vi.fn(async () => undefined);
+    const updateFactSourceText = vi.fn(async () => undefined);
+    const result = await replaceActiveLiteralFact(
+      BIZ,
+      {
+        subjectEntityId: subject,
+        retirePredicate: "hours",
+        predicate: "hours",
+        objectValue: "Premium",
+        sourceText: "Open 9:00 AM to 5:00 PM.",
+        confirmRemoval: true
+      },
+      { listFacts, insertFact, supersedeFacts, touchFact, updateFactSourceText }
+    );
+    expect(result).toEqual({ factId: same.id, retired: 0, inserted: false });
+    expect(updateFactSourceText).toHaveBeenCalledWith(same.id, "Open 9:00 AM to 5:00 PM.");
+    expect(touchFact).toHaveBeenCalledWith(same.id);
+    expect(insertFact).not.toHaveBeenCalled();
+    expect(supersedeFacts).not.toHaveBeenCalled();
   });
 
   it("does not supersede when the only active fact is the one just confirmed", async () => {
@@ -979,6 +1019,7 @@ describe("replaceActiveLiteralFact", () => {
     });
     const listFacts = vi.fn(async () => [same]);
     const supersedeFacts = vi.fn();
+    const updateFactSourceText = vi.fn(async () => undefined);
     const result = await replaceActiveLiteralFact(
       BIZ,
       {
@@ -988,12 +1029,52 @@ describe("replaceActiveLiteralFact", () => {
         objectValue: "  $25-30/day (no Meta minimum) ",
         sourceText: "again"
       },
-      { listFacts, supersedeFacts, touchFact: vi.fn(async () => undefined), insertFact: vi.fn() }
+      {
+        listFacts,
+        supersedeFacts,
+        touchFact: vi.fn(async () => undefined),
+        insertFact: vi.fn(),
+        updateFactSourceText
+      }
     );
     expect(result).toEqual({ factId: same.id, retired: 0, inserted: false });
+    expect(updateFactSourceText).toHaveBeenCalledWith(same.id, "again");
     expect(supersedeFacts).not.toHaveBeenCalled();
     expect(listFacts).toHaveBeenCalledTimes(1);
   });
+
+  it("does not write the source text when it is unchanged", async () => {
+    const same = factRow({
+      predicate: "recommended_ad_spend",
+      object_value: "$25-30/day (no Meta minimum)",
+      source_text: "ad spend"
+    });
+    const listFacts = vi.fn(async () => [same]);
+    const supersedeFacts = vi.fn();
+    const updateFactSourceText = vi.fn(async () => undefined);
+    const result = await replaceActiveLiteralFact(
+      BIZ,
+      {
+        subjectEntityId: subject,
+        retirePredicate: "recommended_ad_spend",
+        predicate: "recommended_ad_spend",
+        objectValue: "  $25-30/day (no Meta minimum) ",
+        sourceText: "ad spend"
+      },
+      {
+        listFacts,
+        supersedeFacts,
+        touchFact: vi.fn(async () => undefined),
+        insertFact: vi.fn(),
+        updateFactSourceText
+      }
+    );
+    expect(result).toEqual({ factId: same.id, retired: 0, inserted: false });
+    expect(updateFactSourceText).not.toHaveBeenCalled();
+    expect(supersedeFacts).not.toHaveBeenCalled();
+    expect(listFacts).toHaveBeenCalledTimes(1);
+  });
+
 });
 
 describe("factRemovedLine", () => {
