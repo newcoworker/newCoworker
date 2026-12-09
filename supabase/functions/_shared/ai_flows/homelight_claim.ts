@@ -18,6 +18,16 @@ export const HOMELIGHT_CLAIM_FROM_E164 = "+14159851909";
  */
 export const HOMELIGHT_CLAIM_CONFIRMED = "claim message sent";
 
+/**
+ * Run var that is "yes" only when the HomeLight PORTAL showed the claim.
+ * `claim_state` stays the routing flag the flows already key on, and an
+ * inbound HomeLight robot call sets it too, but a call reaching us is not
+ * the portal confirming: the robot can ring the seller's voicemail and the
+ * referral stay unclaimed. Anything an owner or the team reads as "the claim
+ * is confirmed" must come from this var, never from `claim_state` alone.
+ */
+export const HOMELIGHT_PORTAL_CONFIRMED_VAR = "claim_portal_confirmed";
+
 export type ClaimConfirmReason = "inbound_call" | "claimed_by_owner";
 
 /**
@@ -48,23 +58,41 @@ export function pageAlreadyClaimedByOwner(pageText: string, ownerName: string): 
 }
 
 /**
- * The call wins over a button that is still on the page. The owner line
- * wins over a model answer of NOT CONFIRMED. Otherwise the extracted state
- * is left alone.
+ * The portal itself shows the claim: the page names the owner as the
+ * claimer, or the extraction read the claim as ours and the page no longer
+ * offers "Call me to claim referral". An inbound call is never evidence.
+ */
+export function portalShowsClaim(args: {
+  claimState: string;
+  pageText: string;
+  ownerName: string;
+}): boolean {
+  if (pageAlreadyClaimedByOwner(args.pageText, args.ownerName)) return true;
+  const extracted = args.claimState.trim().toLowerCase() === HOMELIGHT_CLAIM_CONFIRMED;
+  return extracted && !/call me to claim referral/i.test(args.pageText);
+}
+
+/**
+ * The call wins over a button that is still on the page, for ROUTING only
+ * (the flow stops clicking Claim again and re-reads the page). The owner
+ * line wins over a model answer of NOT CONFIRMED. Otherwise the extracted
+ * state is left alone. `portalConfirmed` is the separate, honest answer to
+ * "did the HomeLight portal confirm it": a call alone never sets it.
  */
 export function confirmClaimState(args: {
   claimState: string;
   pageText: string;
   ownerName: string;
   inboundClaimCall: boolean;
-}): { state: string; reason: ClaimConfirmReason | null } {
+}): { state: string; reason: ClaimConfirmReason | null; portalConfirmed: boolean } {
+  const portalConfirmed = portalShowsClaim(args);
   if (args.inboundClaimCall) {
-    return { state: HOMELIGHT_CLAIM_CONFIRMED, reason: "inbound_call" };
+    return { state: HOMELIGHT_CLAIM_CONFIRMED, reason: "inbound_call", portalConfirmed };
   }
   if (pageAlreadyClaimedByOwner(args.pageText, args.ownerName)) {
-    return { state: HOMELIGHT_CLAIM_CONFIRMED, reason: "claimed_by_owner" };
+    return { state: HOMELIGHT_CLAIM_CONFIRMED, reason: "claimed_by_owner", portalConfirmed };
   }
-  return { state: args.claimState, reason: null };
+  return { state: args.claimState, reason: null, portalConfirmed };
 }
 
 /**

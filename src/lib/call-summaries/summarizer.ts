@@ -41,6 +41,7 @@ import { logger } from "@/lib/logger";
 // missing it entirely.
 import { NO_EM_DASH_PROMPT_LINE } from "../../../supabase/functions/_shared/sms_prompt_lines";
 import {
+  claimCallSummaryOrSafe,
   claimSummaryInstructionFor,
   deliverWarmCallSummary,
   warmSummaryInstructionFor
@@ -535,7 +536,7 @@ export async function summarizeCallTranscript(
   // follows the row: when voicemail_left is false or null, no message
   // was left, so the sentence must not claim one. Live outbound
   // talks are untouched: the guard only runs on outbound mailbox calls.
-  const summary =
+  const guardedSummary =
     direction === "outbound" &&
     isMailbox &&
     OUTBOUND_MAILBOX_CALLBACK_CLAIM.test(parsed.summary)
@@ -543,6 +544,9 @@ export async function summarizeCallTranscript(
         ? OUTBOUND_VOICEMAIL_SUMMARY
         : OUTBOUND_VOICEMAIL_SUMMARY_NO_MESSAGE
       : parsed.summary;
+  // A partner robot call is never a voicemail, a live transfer, or a
+  // confirmed claim on the call page, whatever the model wrote.
+  const summary = claimInstruction ? claimCallSummaryOrSafe(guardedSummary) : guardedSummary;
 
   const { error: writeErr } = await db
     .from("voice_call_transcripts")

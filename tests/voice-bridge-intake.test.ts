@@ -1376,7 +1376,8 @@ describe("composeIntakeLeadSms: AI-first claim callback", () => {
     expect(text).toContain(
       "Amy Laidlaw Real Estate: HomeLight claim call for Joseph K. Our AI answered HomeLight's claim call."
     );
-    expect(text).toContain("Claim confirmed: yes");
+    expect(text).not.toContain("Claim confirmed: yes");
+    expect(text).toContain("Claim confirmed: not yet");
     expect(text).not.toContain("missed the warm handoff");
     expect(text).not.toContain("Transferred via");
     // The partner's prompt is not quoted as the lead, and the captured
@@ -1402,7 +1403,8 @@ describe("composeIntakeLeadSms: AI-first claim callback", () => {
       ...claimArgs,
       claimCall: { partnerName: "HomeLight", leadLabel: "Joseph K", confirmed: "unclear" }
     });
-    expect(text).toContain("Claim confirmed: unclear");
+    expect(text).not.toContain("Claim confirmed: unclear");
+    expect(text).toContain("Claim confirmed: not yet");
     expect(text).not.toContain("missed the warm handoff");
     expect(text).not.toContain("Transferred via");
   });

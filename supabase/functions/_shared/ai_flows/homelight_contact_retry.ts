@@ -25,7 +25,7 @@ import {
   realSellerPhone,
   TEAM_PHONE_SLOT
 } from "./referral_identity.ts";
-import { HOMELIGHT_CLAIM_CONFIRMED } from "./homelight_claim.ts";
+import { HOMELIGHT_CLAIM_CONFIRMED, HOMELIGHT_PORTAL_CONFIRMED_VAR } from "./homelight_claim.ts";
 import {
   timeWindowDecision,
   type FlowTimeWindowConfig
@@ -643,14 +643,50 @@ export function contactDetailsComplete(vars: Record<string, unknown> | null | un
   };
 }
 
-/** True when the HomeLight claim is confirmed for this run. */
+/**
+ * True only when the HomeLight PORTAL confirmed the claim for this run.
+ * `claim_state` alone is not enough: an inbound HomeLight robot call also
+ * sets it, and that call can end in the seller's voicemail with the referral
+ * still unclaimed (Amy Laidlaw Real Estate, Dec 8 2026).
+ */
 export function homeLightClaimConfirmed(vars: Record<string, unknown> | null | undefined): boolean {
-  return vars?.claim_state === HOMELIGHT_CLAIM_CONFIRMED;
+  return (
+    vars?.claim_state === HOMELIGHT_CLAIM_CONFIRMED &&
+    String(vars?.[HOMELIGHT_PORTAL_CONFIRMED_VAR] ?? "").trim().toLowerCase() === "yes"
+  );
 }
 
-/** The reminder line for a confirmed HomeLight claim, else an empty string. */
+/** HomeLight's call reached us (claim_state says so) but the portal has not confirmed it. */
+export function homeLightClaimCallOnly(vars: Record<string, unknown> | null | undefined): boolean {
+  return vars?.claim_state === HOMELIGHT_CLAIM_CONFIRMED && !homeLightClaimConfirmed(vars);
+}
+
+export const HOMELIGHT_CALL_ONLY_CLAIM_TEXT =
+  "HomeLight's call reached us, but the portal has not confirmed the claim yet";
+
+/** The reminder line: confirmed only when the portal says so, honest when only the call arrived. */
 export function homeLightReminderClaimLine(vars: Record<string, unknown> | null | undefined): string {
-  return homeLightClaimConfirmed(vars) ? "HomeLight claim confirmed." : "";
+  if (homeLightClaimConfirmed(vars)) return "HomeLight claim confirmed.";
+  if (homeLightClaimCallOnly(vars)) return `${HOMELIGHT_CALL_ONLY_CLAIM_TEXT}.`;
+  return "";
+}
+
+/**
+ * Flow-authored text shows `Claim: {{vars.claim_state}}`, which reads
+ * "claim message sent" once HomeLight's robot call arrived. When the portal
+ * has not confirmed, say that instead. Only a labeled Claim / Claim status
+ * line holding exactly the routing value is rewritten.
+ */
+export function reconcileHomeLightClaimStatus(
+  text: string | null | undefined,
+  vars: Record<string, unknown> | null | undefined
+): string {
+  if (typeof text !== "string" || text.length === 0) return text ?? "";
+  if (!homeLightClaimCallOnly(vars)) return text;
+  return text.replace(
+    /\b(claim(?: status)?): claim message sent\.?(?=[\s,;\n]|$)/gi,
+    (_match, label: string) => `${label}: ${HOMELIGHT_CALL_ONLY_CLAIM_TEXT}`
+  );
 }
 
 /**
@@ -664,10 +700,11 @@ export function reconcileHomeLightPendingContact(
   vars: Record<string, unknown> | null | undefined
 ): string {
   if (typeof text !== "string" || text.length === 0) return text ?? "";
+  const claimed = reconcileHomeLightClaimStatus(text, vars);
   const missing = vars?.[HOMELIGHT_CONTACT_MISSING_VAR] === "yes";
   const retrying = !isEmptyExtracted(vars?.[HOMELIGHT_CONTACT_RETRY_STARTED_VAR]);
-  if (!missing && !retrying) return text;
-  return text.replace(
+  if (!missing && !retrying) return claimed;
+  return claimed.replace(
     /\b(phone|email|address): none(?=[\s,.;\n]|$)/gi,
     (_match, label: string) => `${label}: ${HOMELIGHT_CONTACT_PENDING_TEXT}`
   );

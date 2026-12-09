@@ -290,6 +290,7 @@ import {
   claimClickStamp,
   confirmClaimState,
   HOMELIGHT_CLAIM_CONFIRMED,
+  HOMELIGHT_PORTAL_CONFIRMED_VAR,
   HOMELIGHT_CLAIM_FROM_E164,
   inboundClaimCallCounts,
   isHomeLightClaimClick,
@@ -3578,6 +3579,22 @@ async function businessOwnerName(supabase: Supabase, businessId: string): Promis
 function homeLightClaimClickedAt(scope: Scope): string {
   const raw = scope.vars.homelight_claim_clicked_at;
   return typeof raw === "string" ? raw.trim() : "";
+}
+
+/**
+ * Record whether the HomeLight PORTAL showed the claim. Sticky: once a read
+ * saw it claimed, a later read of a stale list cannot flip it back. A claim
+ * call alone never sets it (the robot can ring the seller's voicemail with
+ * the referral still unclaimed), so owner texts that say "confirmed" key on
+ * this var, not on `claim_state`.
+ */
+function stampPortalConfirmed(
+  out: Record<string, string>,
+  vars: Record<string, unknown>,
+  portalConfirmed: boolean
+): void {
+  const already = String(vars[HOMELIGHT_PORTAL_CONFIRMED_VAR] ?? "").trim().toLowerCase() === "yes";
+  out[HOMELIGHT_PORTAL_CONFIRMED_VAR] = portalConfirmed || already ? "yes" : "no";
 }
 
 /**
@@ -7639,10 +7656,11 @@ async function browseStep(
       appendActionTaken(
         scope,
         decided.reason === "inbound_call"
-          ? "HomeLight's claim call reached us, so the claim is confirmed"
+          ? "HomeLight's claim call reached us, but only the portal can confirm the claim"
           : "the page shows this referral already claimed by the owner, so the claim is confirmed"
       );
     }
+    stampPortalConfirmed(out, scope.vars, decided.portalConfirmed);
   }
   // Capture link hrefs by their visible button text from the page HTML (parsed
   // here in the worker; the render service already returns html). Empty string
@@ -9268,10 +9286,11 @@ async function browseActionStepAttempt(
         appendActionTaken(
           scope,
           decided.reason === "inbound_call"
-            ? "HomeLight's claim call reached us, so the claim is confirmed"
+            ? "HomeLight's claim call reached us, but only the portal can confirm the claim"
             : "the page shows this referral already claimed by the owner, so the claim is confirmed"
         );
       }
+      stampPortalConfirmed(out, scope.vars, decided.portalConfirmed);
     }
     Object.assign(scope.vars, out);
     const seenId = rememberReferralId(scope.vars, [parsed.finalUrl, pageText, parsed.html]);

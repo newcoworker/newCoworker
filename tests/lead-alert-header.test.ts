@@ -364,9 +364,18 @@ describe("owner alert stamps and the street follow-up", () => {
       shouldSendStreetAddressFollowUp({
         ...base,
         claimed_agent: "none",
-        claim_state: HOMELIGHT_CLAIM_CONFIRMED
+        claim_state: HOMELIGHT_CLAIM_CONFIRMED,
+        claim_portal_confirmed: "yes"
       })
     ).toBe(true);
+    // The robot's call alone sets claim_state, the portal never showed the claim.
+    expect(
+      shouldSendStreetAddressFollowUp({
+        ...base,
+        claimed_agent: "none",
+        claim_state: HOMELIGHT_CLAIM_CONFIRMED
+      })
+    ).toBe(false);
     expect(shouldSendStreetAddressFollowUp({ ...base, lead_address: COARSE, __owner_alert_address: "" })).toBe(
       false
     );

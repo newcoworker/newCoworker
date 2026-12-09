@@ -48,6 +48,7 @@ import { leadNoticeVar, TEAM_PHONE_SLOT } from "../supabase/functions/_shared/ai
  * lead_phone and lead_email "none".
  */
 const JOSEPH_VARS = {
+  claim_portal_confirmed: "yes",
   lead_first_name: "Joseph",
   lead_name: "Joseph K.",
   referral_id: "15619266",

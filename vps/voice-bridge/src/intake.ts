@@ -1047,6 +1047,25 @@ export function partnerNameFromRoutingLabel(label?: string): string {
   return text.replace(/\s+(referral|alert|lead)$/i, "").trim();
 }
 
+/**
+ * The owner-text line for a partner claim call. The voice bridge can only
+ * see that the partner's line kept talking after the accept press, which is
+ * not the partner's portal confirming the claim: a HomeLight robot call can
+ * end in the seller's voicemail with the referral still unclaimed (Amy
+ * Laidlaw Real Estate, Dec 8 2026, "Claim confirmed: yes" on a call whose
+ * portal never showed the claim). So the call never says "yes". The
+ * confirmation comes from the flow's portal read.
+ */
+export function claimConfirmationLine(confirmed: ClaimConfirmation): string {
+  return confirmed === "no"
+    ? "Claim confirmed: no, the accept press did not go through"
+    : "Claim confirmed: not yet, only the partner's portal can confirm it";
+}
+
+/** Outcome line for a partner claim call: never a voicemail, a transfer, or a missed handoff. */
+export const CLAIM_CALL_OUTCOME_LINE =
+  "Outcome: the partner's automated call, no live person to hand off";
+
 export interface ClaimCallSummary {
   partnerName: string;
   leadLabel: string;
@@ -2691,7 +2710,7 @@ export function composeIntakeLeadSms(input: {
   // the lead said.
   const labeledTranscript = relabelIntakeTranscriptForOwnerSms(
     input.transcript,
-    reachedMachine
+    reachedMachine && !claim
   );
   const lines: string[] = [
     claim
@@ -2703,7 +2722,7 @@ export function composeIntakeLeadSms(input: {
           : `${input.businessName}: New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call.`
   ];
   if (claim) {
-    lines.push(`Claim confirmed: ${claim.confirmed}`);
+    lines.push(claimConfirmationLine(claim.confirmed));
   }
   const booking = !claim && !outbound ? input.callbackBooking : undefined;
   if (booking && booking.startLocal.trim()) {
@@ -2712,7 +2731,12 @@ export function composeIntakeLeadSms(input: {
       `Callback booked: ${booking.startLocal.trim()}${who ? ` (phone call back with ${who})` : ""}`
     );
   }
-  if (voicemailOutcome !== "not_voicemail") {
+  if (claim) {
+    // A partner claim call is the partner's robot, not a lead and not a
+    // transfer. Even when the robot connected the AI to the seller's
+    // mailbox, the owner reads one honest line, never a voicemail outcome.
+    lines.push(CLAIM_CALL_OUTCOME_LINE);
+  } else if (voicemailOutcome !== "not_voicemail") {
     // A voicemail is a no-live-answer: the lead's follow-up text, when the
     // flow has one, has not been sent yet (this SMS goes out at hangup). The
     // clause is the author's way to say that text follows, on every voicemail

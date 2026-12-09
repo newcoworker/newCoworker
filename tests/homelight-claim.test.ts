@@ -44,7 +44,7 @@ describe("HomeLight claim confirmation", () => {
         ownerName: "Amy Laidlaw",
         inboundClaimCall: true
       })
-    ).toEqual({ state: HOMELIGHT_CLAIM_CONFIRMED, reason: "inbound_call" });
+    ).toEqual({ state: HOMELIGHT_CLAIM_CONFIRMED, reason: "inbound_call", portalConfirmed: false });
     expect(
       confirmClaimState({
         claimState: "NOT CONFIRMED",
@@ -60,7 +60,7 @@ describe("HomeLight claim confirmation", () => {
         ownerName: "Amy Laidlaw",
         inboundClaimCall: false
       })
-    ).toEqual({ state: "NOT CONFIRMED", reason: null });
+    ).toEqual({ state: "NOT CONFIRMED", reason: null, portalConfirmed: false });
   });
 
   it("counts only HomeLight's caller id during this run", () => {
