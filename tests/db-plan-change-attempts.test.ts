@@ -115,12 +115,27 @@ describe("db/plan-change-attempts", () => {
     });
     expect(db.update).toHaveBeenCalledWith({ status: "rolling_back", updated_at: expect.any(String) });
     expect(db.in).toHaveBeenCalledWith("status", ["pending"]);
+    expect(db.lt).not.toHaveBeenCalled();
     const none = builder({ data: null, error: null }, "maybeSingle");
-    await expect(claimPlanChangeRollback("sub_new", ["pending"], none as never)).resolves.toBeNull();
+    await expect(
+      claimPlanChangeRollback("sub_new", ["pending"], undefined, none as never)
+    ).resolves.toBeNull();
     const bad = builder({ data: null, error: { message: "y" } }, "maybeSingle");
-    await expect(claimPlanChangeRollback("sub_new", ["pending"], bad as never)).rejects.toThrow(
-      "claimPlanChangeRollback: y"
+    await expect(
+      claimPlanChangeRollback("sub_new", ["pending"], undefined, bad as never)
+    ).rejects.toThrow("claimPlanChangeRollback: y");
+  });
+
+  it("claimPlanChangeRollback with a staleness bound only takes rows last written before it", async () => {
+    const db = builder({ data: { status: "rolling_back" }, error: null }, "maybeSingle");
+    await claimPlanChangeRollback(
+      "sub_new",
+      ["pending", "rolling_back"],
+      "2026-12-08T11:25:00.000Z",
+      db as never
     );
+    expect(db.in).toHaveBeenCalledWith("status", ["pending", "rolling_back"]);
+    expect(db.lt).toHaveBeenCalledWith("updated_at", "2026-12-08T11:25:00.000Z");
   });
 
   it("listStalePlanChangeAttempts lists open rows older than the cutoff", async () => {

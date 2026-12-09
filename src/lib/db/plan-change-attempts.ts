@@ -123,21 +123,26 @@ export async function updatePlanChangeAttempt(
 /**
  * Atomically move a row from one of `from` to `rolling_back`. Returns the
  * claimed row, or null when another caller already committed, aborted, or
- * claimed it. The status filter in the WHERE is the lock.
+ * claimed it. The status filter (plus, for the watchdog, the staleness
+ * bound) in the WHERE is the lock.
  */
 export async function claimPlanChangeRollback(
   stripeSubscriptionId: string,
   from: PlanChangeAttemptStatus[],
+  staleBeforeIso?: string,
   client?: SupabaseClient
 ): Promise<PlanChangeAttemptRow | null> {
   const db = client ?? (await createSupabaseServiceClient());
-  const { data, error } = await db
+  const query = db
     .from("plan_change_attempts")
     .update({ status: "rolling_back", updated_at: new Date().toISOString() })
     .eq("stripe_subscription_id", stripeSubscriptionId)
-    .in("status", from)
-    .select(COLUMNS)
-    .maybeSingle();
+    .in("status", from);
+  // The claim bumps updated_at, so with a staleness bound a second caller
+  // (an overlapping watchdog tick) can never claim the row the first one
+  // is still rolling back.
+  const bounded = staleBeforeIso ? query.lt("updated_at", staleBeforeIso) : query;
+  const { data, error } = await bounded.select(COLUMNS).maybeSingle();
   if (error) throw new Error(`claimPlanChangeRollback: ${error.message}`);
   return (data as unknown as PlanChangeAttemptRow | null) ?? null;
 }

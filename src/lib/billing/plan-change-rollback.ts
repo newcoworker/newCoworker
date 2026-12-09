@@ -184,7 +184,9 @@ async function refundFirstChargeOfSubscription(
   const raw = sub.latest_invoice;
   const invoiceId = typeof raw === "string" ? raw : (raw?.id ?? null);
   if (!invoiceId) return { kind: "nothing_to_refund", reason: "no latest invoice" };
-  const invoice = await stripe.invoices.retrieve(invoiceId);
+  // The pinned API version drops invoice.charge and omits invoice.payments
+  // unless expanded, so expand it or the charge lookup finds nothing.
+  const invoice = await stripe.invoices.retrieve(invoiceId, { expand: ["payments"] });
   const amountPaid = invoice.amount_paid ?? 0;
   if (amountPaid <= 0) return { kind: "nothing_to_refund", reason: "invoice paid nothing" };
   const chargeId = await chargeIdForInvoice(invoice, stripe);
@@ -213,6 +215,12 @@ export async function rollBackUncommittedPlanChange(
     stripeSubscriptionId: string;
     reason: string;
     from?: PlanChangeAttemptStatus[];
+    /**
+     * Watchdog only: claim just rows last written before this instant, so
+     * a rollback still running (inline or on an overlapping tick) is never
+     * claimed a second time.
+     */
+    staleBeforeIso?: string;
     toTier?: string;
   },
   depsIn?: PlanChangeRollbackDeps
@@ -221,7 +229,8 @@ export async function rollBackUncommittedPlanChange(
   const deps = await (depsIn ? Promise.resolve(depsIn) : defaultDeps());
   const row: PlanChangeAttemptRow | null = await deps.claim(
     input.stripeSubscriptionId,
-    input.from ?? ["pending"]
+    input.from ?? ["pending"],
+    input.staleBeforeIso
   );
   if (!row) return { kind: "not_claimed" };
   const businessId = row.business_id;
@@ -242,7 +251,12 @@ export async function rollBackUncommittedPlanChange(
   const business = await deps.getBusiness(businessId);
   if (row.flow === "changePlan" && row.old_vm_id && business) {
     const current = business.hostinger_vps_id;
-    if (current && current !== row.old_vm_id) {
+    if (current && current !== row.old_vm_id && !/^\d+$/.test(row.old_vm_id)) {
+      notes.push(
+        `Old box id ${row.old_vm_id} is not a Hostinger VM id, so the pointer was left on ` +
+          `${current}. MANUAL CHECK.`
+      );
+    } else if (current && current !== row.old_vm_id) {
       const oldInv = await deps.getInventoryByVmId(Number.parseInt(row.old_vm_id, 10));
       const stillOurs =
         !oldInv || (oldInv.state === "assigned" && oldInv.assigned_business_id === businessId);
@@ -361,7 +375,8 @@ export async function sweepAbandonedPlanChanges(
       const out = await rollback({
         stripeSubscriptionId: row.stripe_subscription_id,
         reason: `${row.flow} run never committed (abandoned past the route budget, status ${row.status})`,
-        from: ["pending", "rolling_back"]
+        from: ["pending", "rolling_back"],
+        staleBeforeIso: cutoff
       });
       if (out.kind === "rolled_back") rolledBack.push(row.business_id);
     } catch (err) {

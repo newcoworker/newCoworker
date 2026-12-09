@@ -66,7 +66,7 @@ describe("rollBackUncommittedPlanChange", () => {
       deps
     );
 
-    expect(deps.claim).toHaveBeenCalledWith("sub_new", ["pending"]);
+    expect(deps.claim).toHaveBeenCalledWith("sub_new", ["pending"], undefined);
     expect(deps.getInventoryByVmId).toHaveBeenCalledWith(1001);
     expect(deps.repointBusiness).toHaveBeenCalledWith("biz-1", "1001", "kvm2", "online");
     expect(deps.stopVirtualMachine).toHaveBeenCalledWith(2002);
@@ -105,10 +105,19 @@ describe("rollBackUncommittedPlanChange", () => {
   it("claims with the caller's allowed statuses (watchdog retry of a stalled rollback)", async () => {
     const deps = makeDeps();
     await rollBackUncommittedPlanChange(
-      { stripeSubscriptionId: "sub_new", reason: "x", from: ["pending", "rolling_back"] },
+      {
+        stripeSubscriptionId: "sub_new",
+        reason: "x",
+        from: ["pending", "rolling_back"],
+        staleBeforeIso: "2026-12-08T11:25:00.000Z"
+      },
       deps
     );
-    expect(deps.claim).toHaveBeenCalledWith("sub_new", ["pending", "rolling_back"]);
+    expect(deps.claim).toHaveBeenCalledWith(
+      "sub_new",
+      ["pending", "rolling_back"],
+      "2026-12-08T11:25:00.000Z"
+    );
   });
 
   it("does nothing when another caller owns the row", async () => {
@@ -189,6 +198,23 @@ describe("rollBackUncommittedPlanChange", () => {
         fromSize: "weird",
         toSize: "new plan",
         detail: expect.stringContaining("Stopping new box srv2002 FAILED: hostinger 500")
+      })
+    );
+  });
+
+  it("never looks up a non-numeric old box id; flags it and still cancels and refunds", async () => {
+    const deps = makeDeps({ claim: vi.fn().mockResolvedValue(row({ old_vm_id: "byos-old" })) });
+    const out = await rollBackUncommittedPlanChange(
+      { stripeSubscriptionId: "sub_new", reason: "x" },
+      deps
+    );
+    expect(deps.getInventoryByVmId).not.toHaveBeenCalled();
+    expect(deps.repointBusiness).not.toHaveBeenCalled();
+    expect(deps.cancelStripeSubscription).toHaveBeenCalled();
+    expect(out).toMatchObject({ kind: "rolled_back", repointed: false });
+    expect(deps.notifyOps).toHaveBeenCalledWith(
+      expect.objectContaining({
+        detail: expect.stringContaining("Old box id byos-old is not a Hostinger VM id")
       })
     );
   });
@@ -326,6 +352,9 @@ describe("default first-charge refund", () => {
       refundId: "re_9",
       amountCents: 4900
     });
+    expect(
+      (stripe.invoices.retrieve as unknown as ReturnType<typeof vi.fn>)
+    ).toHaveBeenCalledWith("in_1", { expand: ["payments"] });
     expect(refundsCreate).toHaveBeenCalledWith(
       {
         charge: "ch_1",
@@ -408,7 +437,8 @@ describe("sweepAbandonedPlanChanges", () => {
     expect(rollback).toHaveBeenCalledWith({
       stripeSubscriptionId: "sub_a",
       reason: "changePlan run never committed (abandoned past the route budget, status pending)",
-      from: ["pending", "rolling_back"]
+      from: ["pending", "rolling_back"],
+      staleBeforeIso: new Date(now - 35 * 60 * 1000).toISOString()
     });
     expect(out).toEqual({ rolledBack: ["biz-a"], errors: ["biz-b"] });
     expect(logger.error).toHaveBeenCalledWith(
