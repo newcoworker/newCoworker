@@ -1,10 +1,13 @@
 /**
  * Knowledge-contradiction alert fan-out, end to end against the REAL sweep,
  * the REAL dispatcher, and the REAL local Postgres: a seeded business whose
- * identity says one price and whose flow says another gets one owner alert
- * on every enabled channel, a disabled channel is skipped, and a second
- * sweep sends nothing again. The KYP false conflict ($100/week beside
- * $30/day) sends nothing at all.
+ * identity says one price and whose flow says another gets one owner alert.
+ * The first sweep for a tenant with no prior conflict rows writes the
+ * dashboard notification only. A tenant that already has a conflict row
+ * gets the alert on every enabled channel. A disabled channel is skipped,
+ * and a second sweep sends nothing again. The KYP false conflict
+ * ($100/week beside $30/day) sends nothing at all. The alerts kill switch
+ * defaults off, so this file turns it on for the suite.
  *
  * Why this lives in worker-integration, not tests/e2e: the sweep reads
  * business_configs, ai_flows, outbound logs, and knowledge_conflicts from
@@ -68,6 +71,8 @@ function pointAppAtLocalStack(): void {
   process.env.RESEND_API_KEY = "itest-resend-key";
   process.env.INTEGRATIONS_ENCRYPTION_KEY = "itest-integrations-encryption-key";
   process.env.NEXT_PUBLIC_APP_URL = "https://ncw.example";
+  // The sweep skips the whole run when this is unset. "1" is on.
+  process.env.KNOWLEDGE_CONTRADICTION_ALERTS_ENABLED = "1";
   // web-push 4 has no default export: generateVAPIDKeys is a named export.
   const vapid = generateVAPIDKeys();
   process.env.VAPID_PUBLIC_KEY = vapid.publicKey;
@@ -256,6 +261,24 @@ function rowFor(rows: NotificationHistoryRow[], channel: string): NotificationHi
   return rows.find((r) => r.delivery_channel === channel);
 }
 
+/**
+ * A prior row makes this sweep not the tenant's first, so the new
+ * conflict fans out to every channel instead of the dashboard only.
+ * The fact key does not match the price the sweep will find, and no
+ * notification is written, so the 7-day digest cap does not apply.
+ */
+async function seedPriorConflict(biz: string): Promise<void> {
+  const { error } = await db.from("knowledge_conflicts").insert({
+    business_id: biz,
+    fact_key: "hours",
+    fact_label: "business hours",
+    kind: "hours",
+    values: [],
+    status: "resolved"
+  });
+  if (error) throw new Error(`seedPriorConflict: ${error.message}`);
+}
+
 const CONFLICT_IDENTITY = "Our weekly management fee is $100/week.";
 const CONFLICT_FLOW_BODY = "Reminder: your weekly management fee is $200/week.";
 const KYP_IDENTITY = "Our weekly management fee is $100/week. Ad spend runs $30/day.";
@@ -269,6 +292,7 @@ describe("knowledge-contradiction alert fan-out", () => {
       flowBody: CONFLICT_FLOW_BODY,
       whatsapp: true
     });
+    await seedPriorConflict(biz);
     const telnyxBefore = app.telnyxSends.length;
     const resendBefore = app.resendSends.length;
     const metaBefore = app.metaWhatsAppSends.length;
@@ -282,7 +306,7 @@ describe("knowledge-contradiction alert fan-out", () => {
     expect(result.alertsSent).toBe(1);
     expect(vaultSyncs).toEqual([biz]);
 
-    const conflicts = await conflictRows(biz);
+    const conflicts = (await conflictRows(biz)).filter((row) => row.status === "open");
     expect(conflicts).toHaveLength(1);
     expect(conflicts[0]?.status).toBe("open");
     expect(conflicts[0]?.alerted_at).not.toBeNull();
@@ -298,8 +322,8 @@ describe("knowledge-contradiction alert fan-out", () => {
       expect(row.status).toBe("sent");
       expect(row.summary).toContain("$100/week");
       expect(row.summary).toContain("$200/week");
-      expect(row.payload.conflict_id).toBe(conflicts[0]?.id);
-      expect(row.payload.fact_key).toBe("price");
+      expect(row.payload.conflict_ids).toEqual([conflicts[0]?.id]);
+      expect(row.payload.fact_keys).toEqual(["price"]);
     }
     expect(rowFor(rows, "sms")?.payload.recipient).toBe(OWNER_PHONE);
     expect(rowFor(rows, "email")?.payload.recipient).toBe(ownerEmail);
@@ -311,7 +335,7 @@ describe("knowledge-contradiction alert fan-out", () => {
     expect(app.telnyxSends.length).toBe(telnyxBefore + 1);
     const sms = app.telnyxSends[telnyxBefore];
     expect(sms?.body.to).toBe(OWNER_PHONE);
-    expect(sms?.body.text).toContain("Your AI says");
+    expect(sms?.body.text).toContain("Which is right?");
     expect(sms?.body.text).toContain("$100/week");
     expect(sms?.body.text).toContain("$200/week");
     expect(sms?.body.messaging_profile_id).toBe("itest-profile");
@@ -346,7 +370,9 @@ describe("knowledge-contradiction alert fan-out", () => {
     expect(first.result.alertsSent).toBe(1);
     expect(first.result.newConflicts).toBe(1);
     const rowsAfterFirst = await notificationRows(biz);
-    expect(rowsAfterFirst).toHaveLength(3);
+    // First sweep: the dashboard notification only, not SMS or email.
+    expect(rowsAfterFirst).toHaveLength(1);
+    expect(rowsAfterFirst[0]?.delivery_channel).toBe("dashboard");
     const telnyxBefore = app.telnyxSends.length;
     const resendBefore = app.resendSends.length;
 
@@ -358,7 +384,7 @@ describe("knowledge-contradiction alert fan-out", () => {
     expect(second.result.deduped).toBe(1);
     expect(second.result.alertsSent).toBe(0);
     expect(second.vaultSyncs).toEqual([]);
-    expect(await notificationRows(biz)).toHaveLength(3);
+    expect(await notificationRows(biz)).toHaveLength(1);
     expect(await conflictRows(biz)).toHaveLength(1);
     expect(app.telnyxSends.length).toBe(telnyxBefore);
     expect(app.resendSends.length).toBe(resendBefore);
@@ -372,6 +398,7 @@ describe("knowledge-contradiction alert fan-out", () => {
       prefs: { sms_urgent: false },
       whatsapp: true
     });
+    await seedPriorConflict(biz);
     const telnyxBefore = app.telnyxSends.length;
     const resendBefore = app.resendSends.length;
     const metaBefore = app.metaWhatsAppSends.length;
@@ -438,6 +465,7 @@ describe("knowledge-contradiction alert fan-out", () => {
       flowBody: CONFLICT_FLOW_BODY,
       push: true
     });
+    await seedPriorConflict(biz);
 
     const { result } = await sweepBusiness(biz);
 
