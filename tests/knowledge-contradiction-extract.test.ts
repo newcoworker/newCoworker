@@ -1894,6 +1894,8 @@ describe("price units, labels, and phone roles", () => {
           "(480) 555-8193 won't work.",
           "Use (480) 555-0607 (replacing (480) 555-8194).",
           "Use (480) 555-0608 replacing 480-555-8195.",
+          "Use (480) 555-0609 (replacing +1 (480) 555-8196).",
+          "Use (480) 555-0610 replacing 1-800-555-0199.",
           "Call (480) 555-3333 to replace the filter.",
           "Call (480) 555-5555 if the line will not work.",
           "The old motor will not work, call (480) 555-4444."
@@ -1914,6 +1916,11 @@ describe("price units, labels, and phone roles", () => {
     expect(phone("8194")?.stale).toBe(true); // pragma: allowlist secret
     expect(phone("8195")?.stale).toBe(true); // pragma: allowlist secret
     expect(phone("0608")?.label).toBe("business line");
+    expect(phone("8196")?.stale).toBe(true); // pragma: allowlist secret
+    expect(phone("0609")?.label).toBe("business line");
+    expect(phone("0609")?.stale).toBeUndefined();
+    expect(phone("0199")?.stale).toBe(true); // pragma: allowlist secret
+    expect(phone("0610")?.label).toBe("business line");
     expect(phone("3333")?.label).toBeUndefined();
     expect(phone("3333")?.stale).toBeUndefined();
     expect(phone("5555")?.stale).toBeUndefined();

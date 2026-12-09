@@ -2414,6 +2414,15 @@ function tightGap(gap: string): boolean {
 }
 
 /**
+ * The same gap, plus a leading +1 or 1- country prefix. The phone span
+ * starts at the area code, so that prefix sits between "replacing" and
+ * the span ("replacing +1 (480) 555-8192", "replacing 1-800-555-0199").
+ */
+function replacingGap(gap: string): boolean {
+  return /^[\s,.:;()-]*(?:\+?1[\s,.:;()-]*)?$/.test(gap);
+}
+
+/**
  * "(replacing Y)" and "Y will not work" mark Y stale. The number has to
  * sit against those words. "Call 555-0100 to replace the filter" and
  * "the part will not work, call 555-0100" do not.
@@ -2428,7 +2437,7 @@ function phoneMarkedStale(text: string, start: number, end: number): boolean {
   let match: RegExpExecArray | null;
   while ((match = replacing.exec(line)) !== null) {
     const after = line.slice(match.index + match[0].length, localStart);
-    if (localStart >= match.index + match[0].length && tightGap(after)) {
+    if (localStart >= match.index + match[0].length && replacingGap(after)) {
       return true; // pragma: allowlist secret
     }
   }
