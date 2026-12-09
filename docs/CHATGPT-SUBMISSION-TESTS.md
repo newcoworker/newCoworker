@@ -363,6 +363,18 @@ re-annotated without this file being updated in the same PR.
 - **Open World: True** The booking is written to the business's third-party calendar provider and can generate an invitation to the attendee.
 - **Destructive: False** It adds a new event. It does not cancel, overwrite or delete an existing appointment.
 
+### `calendar_list_bookings`
+
+- **Read Only: True** It only reads the booking ledger. It lists confirmed appointments and returns their attendee, start time, meeting name, video link, and provider; it books, moves, or cancels nothing.
+- **Open World: False** It reads the business's own ledger rows in our database. The provider name comes from the stored connection row, not a live provider call.
+- **Destructive: False** No booking is created, moved, or cancelled. It is a lookup.
+
+### `calendar_get_booking`
+
+- **Read Only: True** It only reads one ledger row by bookingId. It moves or cancels nothing.
+- **Open World: False** It reads the business's own ledger row in our database, same as the list tool.
+- **Destructive: False** No booking is created, moved, or cancelled. It is a lookup.
+
 ### `create_contact`
 
 - **Read Only: False** It inserts a new contact into the business's CRM.

@@ -127,7 +127,8 @@ describe("GET /api/dashboard/booking-page", () => {
           event_id: "evt-1",
           zoom_meeting_id: "99",
           meet_join_url: null,
-          attendance_status: "no_show"
+          attendance_status: "no_show",
+          meeting_type_id: null
         }
       ],
       nextCursor: null
@@ -319,7 +320,8 @@ describe("GET /api/dashboard/booking-page", () => {
       event_id: "evt-1",
       zoom_meeting_id: null,
       meet_join_url: null,
-      attendance_status: null
+      attendance_status: null,
+      meeting_type_id: null
     };
     const recent = {
       id: "recent-1",
@@ -330,7 +332,8 @@ describe("GET /api/dashboard/booking-page", () => {
       event_id: "evt-r",
       zoom_meeting_id: null,
       meet_join_url: null,
-      attendance_status: "attended" as const
+      attendance_status: "attended" as const,
+      meeting_type_id: null
     };
     mockUpcoming.mockResolvedValue({ rows: [row], nextCursor: "2026-12-01T15:00:00.000Z|book-1" });
     mockRecent.mockResolvedValue({ rows: [recent], nextCursor: null });
@@ -385,7 +388,8 @@ describe("GET /api/dashboard/booking-page", () => {
       event_id: "evt-1",
       zoom_meeting_id: null,
       meet_join_url: null,
-      attendance_status: null
+      attendance_status: null,
+      meeting_type_id: null
     };
     const recent = {
       id: "recent-1",
@@ -396,7 +400,8 @@ describe("GET /api/dashboard/booking-page", () => {
       event_id: "evt-r",
       zoom_meeting_id: null,
       meet_join_url: null,
-      attendance_status: "no_show" as const
+      attendance_status: "no_show" as const,
+      meeting_type_id: null
     };
     mockUpcoming.mockResolvedValue({ rows: [row], nextCursor: "cur" });
     mockRecent.mockResolvedValue({ rows: [recent], nextCursor: null });
