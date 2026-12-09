@@ -10,8 +10,8 @@
     "dev": "tsx watch src/index.ts"
   },
   "dependencies": {
-    "@google/genai": "^3.6.1",
-    "@supabase/supabase-js": "^2.119.2",
+    "@google/genai": "^3.7.0",
+    "@supabase/supabase-js": "^2.120.0",
     "dotenv": "^18.0.10",
     "ws": "^8.23.1"
   },
