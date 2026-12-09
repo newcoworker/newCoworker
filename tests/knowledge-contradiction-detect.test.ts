@@ -834,6 +834,18 @@ describe("knowledge-contradiction detect", () => {
     expect(detectConflicts([source("Open 9am-5pm. Open 8am-6pm.")])).toHaveLength(0);
   });
 
+  it("drops a street that belongs to a known contact", () => {
+    expect(
+      detectConflicts(
+        [
+          source("Visit 100 Main Street today."),
+          source("Visit 200 Oak Avenue today.", "soul.md")
+        ],
+        { addresses: ["100 Main Street", ""] }
+      )
+    ).toHaveLength(0);
+  });
+
   it("ignores a number or a street written next to a lead label", () => {
     expect(
       detectConflicts([
