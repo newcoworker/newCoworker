@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AiFlowRow } from "@/lib/ai-flows/db";
+import * as businesses from "@/lib/db/businesses";
 import { detectConflicts, spanHash } from "@/lib/knowledge-contradictions/detect";
 import {
   dayQualifiedExcerptSpans,
@@ -10217,5 +10218,38 @@ describe("businesses.phone confirmation", () => {
     expect(restored.ok).toBe(true); // pragma: allowlist secret
     expect(updateBusinessPhone).not.toHaveBeenCalled();
     expect(restored.edits[0]?.reason).toContain("already put back");
+  });
+
+  it("puts a free-form prior number back unchanged on undo", async () => {
+    const prior = "5188192";
+    let phone: string | null = prior;
+    const row = phoneConflictRow();
+    const write = vi.spyOn(businesses, "updateBusinessProfileFields").mockImplementation(async (_id, patch) => {
+      phone = (patch.phone as string | null | undefined) ?? null;
+    });
+    try {
+      const deps = {
+        getConflict: vi.fn(async () => row),
+        claimResolution: vi.fn(async () => true), // pragma: allowlist secret
+        releaseResolution: vi.fn(async () => undefined),
+        readBusinessPhone: vi.fn(async () => phone),
+        markResolved: vi.fn(async (_id: string, resolution: ConflictResolution) => {
+          row.status = "resolved";
+          row.resolution = resolution;
+          return row;
+        }),
+        reopen: vi.fn(async () => row),
+        scheduleVault: vi.fn(async () => undefined)
+      };
+      const confirmed = await resolveConflict(BIZ, row.id, OTHER, ACTOR, deps);
+      expect(confirmed.ok).toBe(true); // pragma: allowlist secret
+      expect(phone).toBe("+14805550199");
+      const undone = await revertConflictResolution(BIZ, row.id, ACTOR, deps);
+      expect(undone.ok).toBe(true); // pragma: allowlist secret
+      expect(phone).toBe(prior);
+      expect(write).toHaveBeenLastCalledWith(BIZ, { phone: prior });
+    } finally {
+      write.mockRestore();
+    }
   });
 });

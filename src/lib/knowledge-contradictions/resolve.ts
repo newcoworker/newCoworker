@@ -90,7 +90,11 @@ export type ResolveDeps = {
   scheduleVault?: typeof scheduleVaultSync;
   /** Current businesses.phone, or null when the column is empty. */
   readBusinessPhone?: (businessId: string) => Promise<string | null>;
-  /** Writes businesses.phone. The value is E.164. */
+  /**
+   * Writes businesses.phone exactly as given. Confirm passes an E.164
+   * number. Undo passes the prior column text, which may be free-form,
+   * so this writer must not coerce or reject it.
+   */
   updateBusinessPhone?: (businessId: string, phone: string) => Promise<void>;
 };
 
@@ -141,13 +145,7 @@ function resolveDeps(deps: ResolveDeps): ResolvedDeps {
       deps.readBusinessPhone ?? (async (id) => (await getBusiness(id))?.phone ?? null),
     updateBusinessPhone:
       deps.updateBusinessPhone ??
-      (async (id, phone) => {
-        const e164 = coerceOwnerPhoneToE164(phone);
-        if (!e164) {
-          throw new Error("businesses.phone requires an E.164 number");
-        }
-        await updateBusinessProfileFields(id, { phone: e164 });
-      })
+      ((id, phone) => updateBusinessProfileFields(id, { phone }))
   };
   /* c8 ignore stop */
 }
@@ -2496,6 +2494,9 @@ async function revertEdit(
           reason: "The phone changed since the resolution, so the undo refused to touch it."
         };
       }
+      // The prior column text, unchanged. Coercing it would turn a bare
+      // 10-digit number into +1, and a free-form value would throw and
+      // leave the confirmed number in place.
       await deps.updateBusinessPhone(businessId, edit.before);
       return { ...edit, status: "rewritten", before: edit.after, after: edit.before };
     }
