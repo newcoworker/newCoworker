@@ -57,7 +57,8 @@ import {
   CALENDLY_CREATED_SCAN_BACK_DAYS,
   CALENDLY_CREATED_SCAN_DAYS,
   CALENDLY_POLL_PAGE_COUNT,
-  calendlyEventUuid
+  calendlyEventUuid,
+  resolveCalendlyPollingUserUri
 } from "@/lib/ai-flows/calendly-poll";
 import { CALENDAR_CREATED_LOOKBACK_MINUTES } from "@/lib/ai-flows/calendar-poll";
 import { ensureCalendlyWebhookSubscription } from "@/lib/calendly/webhook-subscriptions";
@@ -76,11 +77,17 @@ import {
 } from "../../../supabase/functions/_shared/ai_flows/goal_events";
 import type { FlowStep } from "../../../supabase/functions/_shared/ai_flows/types";
 import { isCalendlyTokenRejected } from "@/lib/calendly/reauth-copy";
+import { isCalendlyTransientFailure } from "@/lib/calendly/client";
 import {
   markCalendlyConnectionNeedsReauth,
+  noteCalendlyTransientFailure,
   stampCalendlyConnectionHealthy
 } from "@/lib/calendly/reauth";
-import { calendlyCalendarPauseState } from "@/lib/db/calendly-connections";
+import {
+  calendlyCalendarPauseState,
+  getCalendlyConnectionUserUriById,
+  setCalendlyConnectionUserUri
+} from "@/lib/db/calendly-connections";
 
 // Provider-neutral pieces moved to booking-goal-fire.ts; re-exported so the
 // existing call sites (precheck, webhook receiver, one-shots) are unchanged.
@@ -286,8 +293,13 @@ export type BookingGoalSweepDeps = {
   ensureWebhook?: typeof ensureCalendlyWebhookSubscription;
   /** Injectable permanent-reject flip (tests). */
   markNeedsReauth?: typeof markCalendlyConnectionNeedsReauth;
+  /** Injectable 5xx/timeout/network note (tests). Clears the rejection streak, never flips. */
+  noteTransient?: typeof noteCalendlyTransientFailure;
   /** Injectable last-healthy stamp (tests). */
   stampHealthy?: typeof stampCalendlyConnectionHealthy;
+  /** Injectable user-URI cache reads/writes (tests). */
+  getCachedUserUri?: (connectionId: string) => Promise<string | null>;
+  persistUserUri?: (connectionId: string, userUri: string) => Promise<void>;
   /** Injectable pause-state probe (tests). */
   pauseState?: typeof calendlyCalendarPauseState;
 };
@@ -339,8 +351,11 @@ export async function sweepCalendlyBookingGoals(
   const findByEmails = deps.findByEmails ?? findContactsByEmails;
   const ensureWebhook = deps.ensureWebhook ?? ensureCalendlyWebhookSubscription;
   const markNeedsReauth = deps.markNeedsReauth ?? markCalendlyConnectionNeedsReauth;
+  const noteTransient = deps.noteTransient ?? noteCalendlyTransientFailure;
   const stampHealthy = deps.stampHealthy ?? stampCalendlyConnectionHealthy;
   const pauseState = deps.pauseState ?? calendlyCalendarPauseState;
+  const getCachedUserUri = deps.getCachedUserUri ?? getCalendlyConnectionUserUriById;
+  const persistUserUri = deps.persistUserUri ?? setCalendlyConnectionUserUri;
   const db = client ?? (await createSupabaseServiceClient());
 
   // Enabled flows with any trunk goal step (jsonb containment narrows the
@@ -448,12 +463,11 @@ export async function sweepCalendlyBookingGoals(
         // this sweep keeps running either way. Never throws.
         await ensureWebhook(businessId, sweepConn, { request }, db);
 
-        const userRes = await request(businessId, sweepConn, { endpoint: "/users/me", method: "GET" });
-        const userUri = (userRes?.data as { resource?: { uri?: string } } | undefined)?.resource
-          ?.uri;
-        if (typeof userUri !== "string" || userUri.length === 0) {
-          throw new Error("calendly_token_rejected");
-        }
+        const userUri = await resolveCalendlyPollingUserUri(businessId, sweepConn, {
+          request,
+          getCachedUserUri,
+          persistUserUri
+        });
 
         // Same scan window as the poller's event_created mode: the listing
         // can only filter on START time, so scan upcoming (+ a short back
@@ -563,6 +577,14 @@ export async function sweepCalendlyBookingGoals(
               businessId,
               connectionId: sweepConn.connectionId,
               error: String(markErr)
+            });
+          });
+        } else if (isCalendlyTransientFailure(err)) {
+          await noteTransient(sweepConn.connectionId).catch((noteErr) => {
+            logger.warn("booking goal sweep: transient failure note failed", {
+              businessId,
+              connectionId: sweepConn.connectionId,
+              error: String(noteErr)
             });
           });
         }

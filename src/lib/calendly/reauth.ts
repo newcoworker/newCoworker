@@ -14,7 +14,11 @@ import { recordSystemLog } from "@/lib/db/system-logs";
 import { getBusinessTimezone } from "@/lib/db/businesses";
 import { logger } from "@/lib/logger";
 import { buildCalendlyReauthEmail } from "@/lib/email/templates/calendly-reauth";
-import { calendlyCalendarPauseState } from "@/lib/db/calendly-connections";
+import {
+  calendlyCalendarPauseState,
+  getCalendlyConnectionById
+} from "@/lib/db/calendly-connections";
+import { calendlyDirectRequest } from "@/lib/calendly/client";
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import {
   calendlyAccountLabel,
@@ -33,9 +37,25 @@ const CALENDLY_REAUTH_MAX_EMAILS = 2;
 
 const CALENDLY_REAUTH_REMINDER_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Flip only after this many auth rejections (401, or a 403 that names a
+ * revoked or invalid token) whose first and latest are at least
+ * CALENDLY_AUTH_REJECT_SPAN_MS apart. A 5xx, timeout, or network error
+ * inside that window clears the streak.
+ */
+const CALENDLY_AUTH_REJECTS_TO_FLIP = 3;
+const CALENDLY_AUTH_REJECT_SPAN_MS = 15 * 60 * 1000;
+
+/** Quiet GET /users/me of a flagged row. Inside the 15-30 minute band. */
+const CALENDLY_REAUTH_PROBE_INTERVAL_MS = 20 * 60 * 1000;
+
 const REAUTH_EMAIL_COLUMNS =
   "id,business_id,account_name,account_email,last_healthy_at," +
   "reauth_email_count,reauth_email_last_sent_at,needs_reauth";
+
+const REAUTH_DECISION_COLUMNS =
+  REAUTH_EMAIL_COLUMNS +
+  ",auth_reject_count,auth_reject_first_at,auth_reject_last_at,transient_failure_at";
 
 type ReauthEmailRow = {
   id: string;
@@ -46,6 +66,21 @@ type ReauthEmailRow = {
   reauth_email_count: number | null;
   reauth_email_last_sent_at: string | null;
   needs_reauth: boolean;
+};
+
+type ReauthDecisionRow = ReauthEmailRow & {
+  auth_reject_count: number | null;
+  auth_reject_first_at: string | null;
+  auth_reject_last_at: string | null;
+  transient_failure_at: string | null;
+};
+
+type ProbeListRow = {
+  id: string;
+  business_id: string;
+  account_name: string | null;
+  account_email: string | null;
+  reauth_probe_at: string | null;
 };
 
 export type CalendlyReauthDeps = {
@@ -175,21 +210,71 @@ async function stampEmailSent(
   }
 }
 
+function parseIso(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function authRejectCount(row: { auth_reject_count?: number | null }): number {
+  const n = row.auth_reject_count;
+  return typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
 /**
- * Flip THIS connection to needs_reauth and send the first product email.
- * Idempotent: a row that is already flagged is left alone (no extra email).
- * A transient 5xx never calls this; only calendly_token_rejected does.
+ * A 5xx, timeout, or network stamp at or after the streak's first rejection
+ * means that failure sits inside the window. The streak does not count.
+ */
+function streakWasInterrupted(row: ReauthDecisionRow): boolean {
+  const transientMs = parseIso(row.transient_failure_at);
+  const firstMs = parseIso(row.auth_reject_first_at);
+  if (transientMs === null || firstMs === null) return false;
+  return transientMs >= firstMs;
+}
+
+async function updateHealthyConnection(
+  db: SupabaseClient,
+  connectionId: string,
+  patch: Record<string, unknown>,
+  columns: string
+): Promise<ReauthDecisionRow | null> {
+  const { data, error } = await db
+    .from("calendly_connections")
+    .update(patch)
+    .eq("id", connectionId)
+    .eq("needs_reauth", false)
+    .select(columns)
+    .maybeSingle();
+  if (error) throw new Error(`markCalendlyConnectionNeedsReauth: ${error.message}`);
+  return (data as ReauthDecisionRow | null) ?? null;
+}
+
+/**
+ * Record one auth rejection and maybe flip needs_reauth.
+ *
+ * Callers invoke this when Calendly returned 401, or a 403 whose body says
+ * the token is revoked or invalid (`calendly_token_rejected`). A 5xx,
+ * timeout, or network error must call noteCalendlyTransientFailure
+ * instead: that path never flips, and it clears this streak so a rejection
+ * mixed into an outage cannot accumulate. A transient 5xx can be followed
+ * by a call here when a 401 lands in the same outage. This function does
+ * not assume the caller filtered those out.
+ *
+ * One rejection does not flip. The row flips after at least 3 rejections
+ * spread across at least 15 minutes, with no transient failure in that
+ * window. Already-flagged rows are left alone (no extra email).
  */
 export async function markCalendlyConnectionNeedsReauth(
   connectionId: string,
   deps: CalendlyReauthDeps = {}
 ): Promise<MarkCalendlyNeedsReauthResult> {
   const db = deps.client ?? (await createSupabaseServiceClient());
-  const nowIso = new Date((deps.now ?? Date.now)()).toISOString();
+  const nowMs = (deps.now ?? Date.now)();
+  const nowIso = new Date(nowMs).toISOString();
 
   const { data: existing, error: readError } = await db
     .from("calendly_connections")
-    .select(REAUTH_EMAIL_COLUMNS)
+    .select(REAUTH_DECISION_COLUMNS)
     .eq("id", connectionId)
     .maybeSingle();
   if (readError) {
@@ -198,29 +283,42 @@ export async function markCalendlyConnectionNeedsReauth(
   if (!existing) {
     return { flipped: false, emailed: false };
   }
-  const row = existing as unknown as ReauthEmailRow;
+  const row = existing as unknown as ReauthDecisionRow;
   if (row.needs_reauth) {
     return { flipped: false, emailed: false };
   }
 
-  const { data: updated, error: writeError } = await db
-    .from("calendly_connections")
-    .update({
-      needs_reauth: true,
-      updated_at: nowIso
-    })
-    .eq("id", connectionId)
-    .eq("needs_reauth", false)
-    .select(REAUTH_EMAIL_COLUMNS)
-    .maybeSingle();
-  if (writeError) {
-    throw new Error(`markCalendlyConnectionNeedsReauth: ${writeError.message}`);
+  const interrupted = streakWasInterrupted(row);
+  const priorCount = interrupted ? 0 : authRejectCount(row);
+  const firstAt =
+    interrupted || priorCount === 0 ? nowIso : (row.auth_reject_first_at ?? nowIso);
+  const count = priorCount + 1;
+  const spanMs = nowMs - (parseIso(firstAt) ?? nowMs);
+  const ready =
+    count >= CALENDLY_AUTH_REJECTS_TO_FLIP && spanMs >= CALENDLY_AUTH_REJECT_SPAN_MS;
+  const evidence = {
+    auth_reject_count: count,
+    auth_reject_first_at: firstAt,
+    auth_reject_last_at: nowIso,
+    updated_at: nowIso
+  };
+
+  if (!ready) {
+    await updateHealthyConnection(db, connectionId, evidence, "id");
+    return { flipped: false, emailed: false };
   }
+
+  const updated = await updateHealthyConnection(
+    db,
+    connectionId,
+    { ...evidence, needs_reauth: true }, // pragma: allowlist secret
+    REAUTH_DECISION_COLUMNS
+  );
   if (!updated) {
     // Lost the race with another poller: the row is already flagged.
     return { flipped: false, emailed: false };
   }
-  const flagged = updated as unknown as ReauthEmailRow;
+  const flagged = updated;
 
   await recordSystemLog({
     businessId: flagged.business_id,
@@ -248,6 +346,8 @@ export async function markCalendlyConnectionNeedsReauth(
 /**
  * Stamp last_healthy_at on a successful poll/sweep of THIS connection.
  * Never writes on a needs_reauth row (the dead token is not healthy).
+ * A success also clears the auth-rejection streak: 401s with a healthy
+ * call between them are not a sustained revocation.
  */
 export async function stampCalendlyConnectionHealthy(
   connectionId: string,
@@ -257,13 +357,193 @@ export async function stampCalendlyConnectionHealthy(
   const nowIso = new Date((deps.now ?? Date.now)()).toISOString();
   const { data, error } = await db
     .from("calendly_connections")
-    .update({ last_healthy_at: nowIso, updated_at: nowIso })
+    .update({
+      last_healthy_at: nowIso,
+      updated_at: nowIso,
+      auth_reject_count: 0,
+      auth_reject_first_at: null,
+      auth_reject_last_at: null,
+      transient_failure_at: null
+    })
     .eq("id", connectionId)
     .eq("needs_reauth", false)
     .select("id")
     .maybeSingle();
   if (error) throw new Error(`stampCalendlyConnectionHealthy: ${error.message}`);
   if (!data) return;
+}
+
+/**
+ * Record a Calendly 5xx, timeout, or network error. Clears any auth
+ * rejection streak so those 401s cannot later flip needs_reauth. Never
+ * flips the row, and does not touch a row that is already flagged.
+ */
+export async function noteCalendlyTransientFailure(
+  connectionId: string,
+  deps: CalendlyReauthDeps = {}
+): Promise<void> {
+  const db = deps.client ?? (await createSupabaseServiceClient());
+  const nowIso = new Date((deps.now ?? Date.now)()).toISOString();
+  const { error } = await db
+    .from("calendly_connections")
+    .update({
+      transient_failure_at: nowIso,
+      auth_reject_count: 0,
+      auth_reject_first_at: null,
+      auth_reject_last_at: null,
+      updated_at: nowIso
+    })
+    .eq("id", connectionId)
+    .eq("needs_reauth", false)
+    .select("id")
+    .maybeSingle();
+  if (error) throw new Error(`noteCalendlyTransientFailure: ${error.message}`);
+}
+
+type CalendlyRecoveryProbeDeps = CalendlyReauthDeps & {
+  /** GET /users/me with the stored PAT. Defaults to the direct client, which does not consult needs_reauth. */
+  request?: (accessToken: string) => Promise<{ data: unknown } | null>;
+  /** Decrypt the stored PAT. Null skips this row without stamping the probe clock. */
+  loadToken?: (businessId: string, connectionId: string) => Promise<string | null>;
+};
+
+async function loadCalendlyProbeToken(
+  businessId: string,
+  connectionId: string
+): Promise<string | null> {
+  try {
+    const row = await getCalendlyConnectionById(businessId, connectionId);
+    return row?.accessToken ?? null;
+  } catch (err) {
+    logger.warn("calendly reauth probe: token load failed", {
+      businessId,
+      connectionId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return null;
+  }
+}
+
+/**
+ * Quietly try flagged PATs. calendlyRequest returns null for needs_reauth
+ * rows and would never call Calendly, so this uses the stored token with
+ * the direct client. On a 2xx, clear the flag and the email cadence. No
+ * owner message. A 401 leaves the flag. A 5xx leaves the flag and waits
+ * for the next interval.
+ */
+export async function probeFlaggedCalendlyConnections(
+  deps: CalendlyRecoveryProbeDeps = {}
+): Promise<{ considered: number; probed: number; recovered: number }> {
+  const db = deps.client ?? (await createSupabaseServiceClient());
+  const nowMs = (deps.now ?? Date.now)();
+  const nowIso = new Date(nowMs).toISOString();
+  const request =
+    deps.request ??
+    ((accessToken: string) =>
+      calendlyDirectRequest(accessToken, { endpoint: "/users/me", method: "GET" }));
+  const loadToken = deps.loadToken ?? loadCalendlyProbeToken;
+
+  const { data, error } = await db
+    .from("calendly_connections")
+    .select("id,business_id,account_name,account_email,reauth_probe_at")
+    .eq("needs_reauth", true) // pragma: allowlist secret
+    .order("reauth_probe_at", { ascending: true, nullsFirst: true }) // pragma: allowlist secret
+    .limit(50);
+  if (error) throw new Error(`probeFlaggedCalendlyConnections: ${error.message}`);
+
+  const rows = (data ?? []) as unknown as ProbeListRow[];
+  let probed = 0;
+  let recovered = 0;
+  for (const row of rows) {
+    const lastProbe = parseIso(row.reauth_probe_at);
+    if (lastProbe !== null && nowMs - lastProbe < CALENDLY_REAUTH_PROBE_INTERVAL_MS) continue;
+
+    const token = await loadToken(row.business_id, row.id);
+    if (!token) {
+      logger.warn("calendly reauth probe: no token", {
+        businessId: row.business_id,
+        connectionId: row.id
+      });
+      continue;
+    }
+
+    const { data: claimed, error: claimError } = await db
+      .from("calendly_connections")
+      .update({ reauth_probe_at: nowIso, updated_at: nowIso })
+      .eq("id", row.id)
+      .eq("needs_reauth", true) // pragma: allowlist secret
+      .select("id")
+      .maybeSingle();
+    if (claimError) {
+      logger.warn("calendly reauth probe: claim failed", {
+        businessId: row.business_id,
+        connectionId: row.id,
+        error: claimError.message
+      });
+      continue;
+    }
+    if (!claimed) continue;
+    probed += 1;
+
+    let result: { data: unknown } | null;
+    try {
+      result = await request(token);
+    } catch (err) {
+      logger.warn("calendly reauth probe: request failed", {
+        businessId: row.business_id,
+        connectionId: row.id,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      continue;
+    }
+    if (!result) continue;
+
+    const { data: cleared, error: clearError } = await db
+      .from("calendly_connections")
+      .update({
+        needs_reauth: false,
+        last_healthy_at: nowIso,
+        reauth_email_count: 0,
+        reauth_email_last_sent_at: null,
+        auth_reject_count: 0,
+        auth_reject_first_at: null,
+        auth_reject_last_at: null,
+        transient_failure_at: null,
+        reauth_probe_at: null,
+        updated_at: nowIso
+      })
+      .eq("id", row.id)
+      .eq("needs_reauth", true) // pragma: allowlist secret
+      .select("id")
+      .maybeSingle();
+    if (clearError) {
+      logger.warn("calendly reauth probe: clear failed", {
+        businessId: row.business_id,
+        connectionId: row.id,
+        error: clearError.message
+      });
+      continue;
+    }
+    if (!cleared) continue;
+    recovered += 1;
+    try {
+      await recordSystemLog({
+        businessId: row.business_id,
+        source: "aiflow",
+        level: "info",
+        event: "calendly_connection_recovered",
+        message: `Calendly connection ${calendlyAccountLabel(row)} is working again`,
+        payload: { connection_id: row.id, account_email: row.account_email }
+      });
+    } catch (err) {
+      logger.warn("calendly reauth probe: recovery log failed", {
+        businessId: row.business_id,
+        connectionId: row.id,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  }
+  return { considered: rows.length, probed, recovered };
 }
 
 /**

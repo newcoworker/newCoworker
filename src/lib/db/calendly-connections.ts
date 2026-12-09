@@ -323,6 +323,11 @@ export async function saveCalendlyConnection(
     reauth_email_count: 0,
     reauth_email_last_sent_at: null,
     last_healthy_at: new Date().toISOString(),
+    auth_reject_count: 0,
+    auth_reject_first_at: null,
+    auth_reject_last_at: null,
+    transient_failure_at: null,
+    reauth_probe_at: null,
     updated_at: new Date().toISOString()
   };
 

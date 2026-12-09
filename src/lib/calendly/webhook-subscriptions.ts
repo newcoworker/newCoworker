@@ -224,8 +224,9 @@ export async function ensureCalendlyWebhookSubscription(
         const status = httpStatusOf(err);
         if (status === 409) return "conflict";
         // Plan gating: Calendly refuses webhook creation with 402 on plans
-        // without the feature. (The direct transport maps 403 to null,
-        // handled below; the thrown-403 arm went with the Nango proxy.)
+        // without the feature. A 403 whose body does not say the token is
+        // revoked or invalid is thrown (transient) and lands in the error
+        // arm below. Null here is a 401 or a 403 that names a dead token.
         if (status === 402) return record("unsupported");
         logger.warn("calendly webhook subscribe failed", {
           businessId,

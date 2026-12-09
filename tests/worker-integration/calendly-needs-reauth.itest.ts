@@ -32,6 +32,8 @@ import {
 import {
   listCalendlyReauthBannerState,
   markCalendlyConnectionNeedsReauth,
+  noteCalendlyTransientFailure,
+  probeFlaggedCalendlyConnections,
   processCalendlyReauthReminders,
   stampCalendlyConnectionHealthy
 } from "@/lib/calendly/reauth";
@@ -100,11 +102,16 @@ describe("calendly_connections needs_reauth (real schema)", () => {
     });
 
     const dispatch = dispatchOk();
-    const flipped = await markCalendlyConnectionNeedsReauth(jamesId, {
-      client: db as never,
-      dispatch: dispatch as never,
-      now: () => Date.parse("2026-09-17T02:11:00.000Z")
-    });
+    const t0 = Date.parse("2026-09-17T02:11:00.000Z");
+    const step = 8 * 60 * 1000;
+    let flipped = { flipped: false, emailed: false };
+    for (let i = 0; i < 3; i++) {
+      flipped = await markCalendlyConnectionNeedsReauth(jamesId, {
+        client: db as never,
+        dispatch: dispatch as never,
+        now: () => t0 + i * step
+      });
+    }
     expect(flipped).toEqual({ flipped: true, emailed: true });
     expect(dispatch).toHaveBeenCalledTimes(1);
 
@@ -132,10 +139,14 @@ describe("calendly_connections needs_reauth (real schema)", () => {
     expect(banners[0].accountLabel).toBe("James Lee");
     expect(banners[0].reconnectPath).toContain(jamesId);
 
-    await markCalendlyConnectionNeedsReauth(lizId, {
-      client: db as never,
-      dispatch: dispatchOk() as never
-    });
+    const lizDispatch = dispatchOk();
+    for (let i = 0; i < 3; i++) {
+      await markCalendlyConnectionNeedsReauth(lizId, {
+        client: db as never,
+        dispatch: lizDispatch as never,
+        now: () => t0 + i * step
+      });
+    }
     const pauseAllBroken = await calendlyCalendarPauseState(businessId, db as never);
     expect(pauseAllBroken.pausedCopy).toBe("Paused until Calendly is reconnected.");
   });
@@ -234,5 +245,124 @@ describe("calendly_connections needs_reauth (real schema)", () => {
 
     const publicRows = await listPublicCalendlyConnections(businessId, db as never);
     expect(publicRows[0]?.needs_reauth).toBe(true);
+  });
+
+  it("keeps the streak on real columns: one 401 does not flip, a 503 resets it, three clean 401s do", async () => {
+    const businessId = await seedBusiness(db, "Calendly reauth streak");
+    const jamesId = await insertConnection(db, businessId, {
+      user_uri: `${JAMES_URI}-streak`,
+      account_name: "James Lee",
+      account_email: "james@kyp.test"
+    });
+    const t0 = Date.parse("2026-09-19T02:11:00.000Z");
+    const once = await markCalendlyConnectionNeedsReauth(jamesId, {
+      client: db as never,
+      dispatch: dispatchOk() as never,
+      now: () => t0
+    });
+    expect(once.flipped).toBe(false);
+    const { data: counted, error } = await db
+      .from("calendly_connections")
+      .select("needs_reauth,auth_reject_count,auth_reject_first_at,transient_failure_at")
+      .eq("id", jamesId)
+      .single();
+    if (error) throw new Error(error.message);
+    expect(counted.needs_reauth).toBe(false);
+    expect(counted.auth_reject_count).toBe(1);
+
+    await stampCalendlyConnectionHealthy(jamesId, { client: db as never, now: () => t0 + 60_000 });
+    const { data: healthy, error: healthyErr } = await db
+      .from("calendly_connections")
+      .select("auth_reject_count,last_healthy_at,needs_reauth")
+      .eq("id", jamesId)
+      .single();
+    if (healthyErr) throw new Error(healthyErr.message);
+    expect(healthy.needs_reauth).toBe(false);
+    expect(healthy.auth_reject_count).toBe(0);
+    expect(healthy.last_healthy_at).toBeTruthy();
+
+    await markCalendlyConnectionNeedsReauth(jamesId, {
+      client: db as never,
+      dispatch: dispatchOk() as never,
+      now: () => t0 + 2 * 60_000
+    });
+    await noteCalendlyTransientFailure(jamesId, {
+      client: db as never,
+      now: () => t0 + 3 * 60_000
+    });
+    const { data: reset, error: resetErr } = await db
+      .from("calendly_connections")
+      .select("needs_reauth,auth_reject_count,transient_failure_at")
+      .eq("id", jamesId)
+      .single();
+    if (resetErr) throw new Error(resetErr.message);
+    expect(reset.needs_reauth).toBe(false);
+    expect(reset.auth_reject_count).toBe(0);
+    expect(reset.transient_failure_at).toBeTruthy();
+
+    const step = 8 * 60 * 1000;
+    const start = t0 + 10 * 60_000;
+    let flipped = { flipped: false, emailed: false };
+    for (let i = 0; i < 3; i++) {
+      flipped = await markCalendlyConnectionNeedsReauth(jamesId, {
+        client: db as never,
+        dispatch: dispatchOk() as never,
+        now: () => start + i * step
+      });
+    }
+    expect(flipped.flipped).toBe(true); // pragma: allowlist secret
+  });
+
+  it("recovery probe clears a 200 and keeps the flag on 401", async () => {
+    const businessId = await seedBusiness(db, "Calendly reauth probe");
+    const okId = await insertConnection(db, businessId, {
+      user_uri: `${JAMES_URI}-probe-ok`,
+      account_name: "James Lee",
+      account_email: "james@kyp.test",
+      needs_reauth: true, // pragma: allowlist secret
+      reauth_email_count: 2,
+      reauth_email_last_sent_at: "2026-09-17T02:11:00.000Z"
+    });
+    const deadId = await insertConnection(db, businessId, {
+      user_uri: `${LIZ_URI}-probe-dead`,
+      account_name: "Elizabeth Stone",
+      account_email: "liz@lizdev.test",
+      needs_reauth: true, // pragma: allowlist secret
+      reauth_email_count: 1
+    });
+
+    const recovered = await probeFlaggedCalendlyConnections({
+      client: db as never,
+      now: () => Date.parse("2026-09-20T02:11:00.000Z"),
+      loadToken: async (_businessId, connectionId) =>
+        connectionId === okId || connectionId === deadId ? `pat-${connectionId}` : null,
+      request: async (token) =>
+        token === `pat-${okId}` ? { data: { resource: { uri: `${JAMES_URI}-probe-ok` } } } : null
+    });
+    expect(recovered.recovered).toBeGreaterThanOrEqual(1);
+
+    const { data: okRow, error: okErr } = await db
+      .from("calendly_connections")
+      .select("needs_reauth,last_healthy_at,reauth_email_count,reauth_probe_at")
+      .eq("id", okId)
+      .single();
+    if (okErr) throw new Error(okErr.message);
+    expect(okRow.needs_reauth).toBe(false);
+    expect(okRow.last_healthy_at).toBeTruthy();
+    expect(okRow.reauth_email_count).toBe(0);
+    expect(okRow.reauth_probe_at).toBeNull();
+
+    const { data: deadRow, error: deadErr } = await db
+      .from("calendly_connections")
+      .select("needs_reauth,reauth_probe_at")
+      .eq("id", deadId)
+      .single();
+    if (deadErr) throw new Error(deadErr.message);
+    expect(deadRow.needs_reauth).toBe(true); // pragma: allowlist secret
+    expect(deadRow.reauth_probe_at).toBeTruthy();
+
+    expect(vi.mocked(recordSystemLog)).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "calendly_connection_recovered", businessId })
+    );
   });
 });

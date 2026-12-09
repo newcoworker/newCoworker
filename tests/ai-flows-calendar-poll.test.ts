@@ -25,6 +25,7 @@ vi.mock("@/lib/ai-flows/vagaro-poll", () => ({
 }));
 vi.mock("@/lib/calendly/reauth", () => ({
   markCalendlyConnectionNeedsReauth: vi.fn(async () => ({ flipped: true, emailed: true })),
+  noteCalendlyTransientFailure: vi.fn(async () => undefined),
   stampCalendlyConnectionHealthy: vi.fn(async () => undefined)
 }));
 vi.mock("@/lib/connections/reauth", async (importOriginal) => {
@@ -83,8 +84,10 @@ import { fetchVagaroCandidateEvents } from "@/lib/ai-flows/vagaro-poll";
 import { fetchAcuityCandidateEvents } from "@/lib/ai-flows/acuity-poll";
 import {
   markCalendlyConnectionNeedsReauth,
+  noteCalendlyTransientFailure,
   stampCalendlyConnectionHealthy
 } from "@/lib/calendly/reauth";
+import { CalendlyApiError } from "@/lib/calendly/client";
 import {
   markConnectionNeedsReauth,
   stampConnectionHealthy
@@ -1237,6 +1240,7 @@ describe("pollCalendarTriggers", () => {
     );
     await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
     expect(markCalendlyConnectionNeedsReauth).not.toHaveBeenCalled();
+    expect(noteCalendlyTransientFailure).not.toHaveBeenCalled();
     expect(recordSystemLog).toHaveBeenCalledWith(
       expect.objectContaining({
         event: "ai_flow_calendar_poll_failed",
@@ -1305,6 +1309,37 @@ describe("pollCalendarTriggers", () => {
     expect(res.enqueued).toBe(0);
     expect(stampCalendlyConnectionHealthy).toHaveBeenCalled();
     expect(markCalendlyConnectionNeedsReauth).toHaveBeenCalledWith("cx-liz");
+  });
+
+  it("Calendly: a 2xx without resource.uri does not flip needs_reauth", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "calendly",
+      providerConfigKey: "calendly-direct",
+      connectionId: "cx-calendly"
+    } as never);
+    vi.mocked(listCalendlyCalendarConnections).mockResolvedValue([calendlyConn()] as never);
+    vi.mocked(fetchCalendlyCandidateEvents).mockRejectedValue(
+      new Error("calendly_user_uri_unavailable")
+    );
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(markCalendlyConnectionNeedsReauth).not.toHaveBeenCalled();
+    expect(noteCalendlyTransientFailure).not.toHaveBeenCalled();
+  });
+
+  it("Calendly: a 503 notes the transient failure and a note error does not stop the tick", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "calendly",
+      providerConfigKey: "calendly-direct",
+      connectionId: "cx-calendly"
+    } as never);
+    vi.mocked(listCalendlyCalendarConnections).mockResolvedValue([calendlyConn()] as never);
+    vi.mocked(noteCalendlyTransientFailure).mockRejectedValueOnce("note down");
+    vi.mocked(fetchCalendlyCandidateEvents).mockRejectedValue(
+      new CalendlyApiError("request_failed", "Calendly API failed (503)", 503)
+    );
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(markCalendlyConnectionNeedsReauth).not.toHaveBeenCalled();
+    expect(noteCalendlyTransientFailure).toHaveBeenCalledWith("cx-calendly");
   });
 
   it("stringifies a non-Error failure", async () => {

@@ -389,7 +389,7 @@ describe("fetchCalendlyCandidateEvents", () => {
         },
         { request: emptyUser.fn }
       )
-    ).rejects.toThrow("calendly_token_rejected");
+    ).rejects.toThrow("calendly_user_uri_unavailable");
 
     const refuseListing = requestStub({ events: () => null });
     await expect(

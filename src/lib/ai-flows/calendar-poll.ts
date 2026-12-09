@@ -70,8 +70,10 @@ import { logger } from "@/lib/logger";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
 import { calendlyCalendarPauseState } from "@/lib/db/calendly-connections";
 import { isCalendlyTokenRejected } from "@/lib/calendly/reauth-copy";
+import { isCalendlyTransientFailure } from "@/lib/calendly/client";
 import {
   markCalendlyConnectionNeedsReauth,
+  noteCalendlyTransientFailure,
   stampCalendlyConnectionHealthy
 } from "@/lib/calendly/reauth";
 import {
@@ -1394,6 +1396,14 @@ export async function pollCalendarTriggers(
                     businessId,
                     connectionId: pollConn.connectionId,
                     error: String(markErr)
+                  });
+                });
+              } else if (isCalendlyTransientFailure(err)) {
+                await noteCalendlyTransientFailure(pollConn.connectionId).catch((noteErr) => {
+                  logger.warn("calendar poll: transient failure note failed", {
+                    businessId,
+                    connectionId: pollConn.connectionId,
+                    error: String(noteErr)
                   });
                 });
               }

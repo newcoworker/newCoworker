@@ -4,9 +4,15 @@
  * dead-code sweep. Requests go straight to api.calendly.com with the
  * tenant's PAT as the bearer, returning the `{ data } | null` contract the
  * calendar-tools Calendly cores expect:
- *   - 401/403 → null (revoked/wrong token, "not connected" semantics);
+ *   - 401, or a 403 whose body says the token is revoked or invalid → null
+ *     (possible auth rejection; callers record it and flip needs_reauth
+ *     only after a sustained streak);
+ *   - any other 403 → throw (transient, same as a 5xx: an outage body
+ *     such as "could not be authorized, try again" is not a dead token);
  *   - other non-2xx → throw (mapped by handlers.ts to calendar_lookup_failed
  *     / calendar_book_failed);
+ *   - 2xx with a non-empty non-JSON body → throw (retryable, not a
+ *     rejected token). An empty 2xx (204 from DELETE) stays { data: null };
  *   - timeouts/network failures → throw with a typed code.
  */
 import { logger } from "@/lib/logger";
@@ -24,6 +30,46 @@ export class CalendlyApiError extends Error {
     super(message);
     this.name = "CalendlyApiError";
   }
+}
+
+/**
+ * A 5xx, a timeout, or a network failure. These clear an auth-rejection
+ * streak. A 401 does not, and neither does a 403 that is only transient.
+ */
+export function isCalendlyTransientFailure(err: unknown): boolean {
+  if (!(err instanceof CalendlyApiError)) return false;
+  if (err.code === "upstream_timeout" || err.code === "upstream_unreachable") return true; // pragma: allowlist secret
+  return typeof err.status === "number" && err.status >= 500 && err.status <= 599;
+}
+
+/** A 403 body that names a revoked or invalid token, not an outage. */
+function calendlyBodySaysTokenRejected(body: string): boolean {
+  const text = body.toLowerCase();
+  if (text.includes("revok")) return true; // pragma: allowlist secret
+  // "invalid token", "the access token is invalid", and the same words
+  // reversed. The gap allows the short words between them ("access", "is").
+  return /invalid[\s\S]{0,40}token|token[\s\S]{0,40}invalid/.test(text);
+}
+
+/** Short log body: drop the PAT and bearer material, then clip. */
+function redactCalendlyLogBody(body: string, accessToken: string): string {
+  let out = body;
+  if (accessToken.length > 0) out = out.split(accessToken).join("[redacted]");
+  out = out.replace(/\b(bearer)\s+\S+/gi, "$1 [redacted]");
+  return out.slice(0, 300);
+}
+
+function logCalendlyFailure(
+  req: CalendlyDirectRequest,
+  status: number,
+  body: string,
+  accessToken: string
+): void {
+  logger.warn("calendly direct api call failed", {
+    endpoint: req.endpoint,
+    status,
+    body: redactCalendlyLogBody(body, accessToken)
+  });
 }
 
 export type CalendlyDirectRequest = {
@@ -71,24 +117,40 @@ export async function calendlyDirectRequest(
     clearTimeout(timeout);
   }
 
+  const bodyText = await res.text().catch(() => "");
   if (res.status === 401 || res.status === 403) {
-    // Revoked / wrong PAT: "not connected" semantics.
-    return null;
-  }
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    logger.warn("calendly direct api call failed", {
-      endpoint: req.endpoint,
-      status: res.status,
-      body: text.slice(0, 300)
-    });
+    logCalendlyFailure(req, res.status, bodyText, accessToken);
+    // Only 401 is an auth rejection by itself. A 403 counts only when the
+    // body says the token is revoked or invalid. Calendly's outage 403
+    // ("could not be authorized, try again") is transient.
+    if (res.status === 401 || calendlyBodySaysTokenRejected(bodyText)) return null;
     throw new CalendlyApiError(
       "request_failed",
       `Calendly API ${req.method} ${req.endpoint} failed (${res.status})`,
       res.status
     );
   }
-  return { data: await res.json().catch(() => null) };
+  if (!res.ok) {
+    logCalendlyFailure(req, res.status, bodyText, accessToken);
+    throw new CalendlyApiError(
+      "request_failed",
+      `Calendly API ${req.method} ${req.endpoint} failed (${res.status})`,
+      res.status
+    );
+  }
+  if (bodyText.trim().length === 0) {
+    // 204 / empty success (webhook DELETE). Not an auth signal.
+    return { data: null };
+  }
+  try {
+    return { data: JSON.parse(bodyText) as unknown };
+  } catch {
+    throw new CalendlyApiError(
+      "request_failed",
+      `Calendly API ${req.method} ${req.endpoint} returned a non-JSON body (${res.status})`,
+      res.status
+    );
+  }
 }
 
 export type CalendlyTokenVerification =
