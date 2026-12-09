@@ -4,12 +4,11 @@ import { describe, expect, it } from "vitest";
 import { SignOutButton } from "@/components/auth/SignOutButton";
 
 function markup(scope?: "local" | "global"): string {
-  return renderToStaticMarkup(
-    createElement(SignOutButton, {
-      children: "Sign out",
-      ...(scope ? { scope } : {})
-    })
-  );
+  const element =
+    scope === undefined
+      ? createElement(SignOutButton, null, "Sign out")
+      : createElement(SignOutButton, { scope }, "Sign out");
+  return renderToStaticMarkup(element);
 }
 
 describe("SignOutButton", () => {

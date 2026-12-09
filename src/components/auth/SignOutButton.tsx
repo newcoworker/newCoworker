@@ -1,11 +1,10 @@
 "use client";
 
-import type { ReactNode } from "react";
+import type { PropsWithChildren } from "react";
 import { clearConfidentialBrowserStorage } from "@/lib/auth/clear-confidential-storage";
 
-type SignOutButtonProps = {
+type SignOutButtonProps = PropsWithChildren<{
   className?: string;
-  children: ReactNode;
   /**
    * `local` (the default) ends only this browser. `global` is the
    * danger-zone "Sign out of all sessions" action: every Supabase Auth
@@ -13,7 +12,7 @@ type SignOutButtonProps = {
    * apps. The route ignores any other posted value.
    */
   scope?: "local" | "global";
-};
+}>;
 
 /**
  * Clears confidential browser storage, then submits the server sign-out
