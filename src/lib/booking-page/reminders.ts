@@ -220,6 +220,13 @@ async function sendEmailReminder(
   // a flagged contact or a tagged one gets no reminder email either.
   const dnc = await checkDoNotContactByEmail(row.business_id, row.attendee_email, db);
   if (!dnc.ok || dnc.blocked) return false;
+  // The booking's phone (when the key is phone-keyed) is the same person:
+  // a flag or DNC tag stored on their phone contact blocks the email too.
+  const keyedPhone = attendeePhoneFromKey(row.attendee_key);
+  if (keyedPhone) {
+    const dncByPhone = await checkDoNotContactByPhone(row.business_id, keyedPhone, db);
+    if (!dncByPhone.ok || dncByPhone.blocked) return false;
+  }
   const joinUrl = await joinUrlForRow(row);
   const manageUrl = row.manage_token ? `${siteUrl}/book/manage/${row.manage_token}` : null;
   const email = buildBookingConfirmationEmail({
@@ -278,6 +285,12 @@ async function sendSmsReminder(
   // Do-not-contact flag OR DNC tag, same fail-closed posture.
   const dnc = await checkDoNotContactByPhone(row.business_id, phone, db);
   if (!dnc.ok || dnc.blocked) return false;
+  // The booking's email is the same person: a flag or DNC tag stored on
+  // their email contact blocks the text too.
+  if (row.attendee_email) {
+    const dncByEmail = await checkDoNotContactByEmail(row.business_id, row.attendee_email, db);
+    if (!dncByEmail.ok || dncByEmail.blocked) return false;
+  }
 
   const manageUrl = row.manage_token ? `${siteUrl}/book/manage/${row.manage_token}` : null;
   // Owner-written copy replaces the hardcoded SMS wholesale: the

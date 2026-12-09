@@ -222,6 +222,37 @@ describe("sweepBookingReminders", () => {
     expect(mockSendSms).not.toHaveBeenCalled();
   });
 
+  it("skips the email reminder when only the booking's phone contact is do-not-contact", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+      ok: true,
+      blocked: true,
+      matchedBy: "tag"
+    });
+    const out = await sweepBookingReminders(SITE, db([booking()]).client, NOW);
+    expect(out.emailsSent).toBe(0);
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it("skips the SMS reminder when only the booking's email contact is do-not-contact", async () => {
+    vi.mocked(checkDoNotContactByEmail).mockResolvedValue({
+      ok: true,
+      blocked: true,
+      matchedBy: "flag"
+    });
+    const out = await sweepBookingReminders(
+      SITE,
+      db([
+        booking({
+          start_at: new Date(NOW + 90 * 60_000).toISOString(),
+          reminders_sent: { email: "x" }
+        })
+      ]).client,
+      NOW
+    );
+    expect(out.textsSent).toBe(0);
+    expect(mockSendSms).not.toHaveBeenCalled();
+  });
+
   it("never sends a channel twice (an existing stamp is respected)", async () => {
     const { client } = db([booking({ reminders_sent: { email: "2026-07-26T00:00:00Z" } })]);
     const out = await sweepBookingReminders(SITE, client, NOW);
