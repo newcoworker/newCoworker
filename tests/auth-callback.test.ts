@@ -113,7 +113,7 @@ describe("api/auth/callback", () => {
       const res = await GET(callbackRequest("code=abc&redirectTo=%2Fdashboard"));
 
       expect(res.headers.get("location")).toBe("http://localhost:3000/login?error=no_account");
-      expect(signOut).toHaveBeenCalled();
+      expect(signOut).toHaveBeenCalledWith({ scope: "local" });
       expect(deleteUser).toHaveBeenCalledWith("orphan-1");
       expect(ensureHqSignedUpTag).not.toHaveBeenCalled();
     });
@@ -128,7 +128,7 @@ describe("api/auth/callback", () => {
       const res = await GET(callbackRequest("code=abc"));
 
       expect(res.headers.get("location")).toBe("http://localhost:3000/login?error=no_account");
-      expect(signOut).toHaveBeenCalled();
+      expect(signOut).toHaveBeenCalledWith({ scope: "local" });
       expect(deleteUser).not.toHaveBeenCalled();
     });
 

@@ -21,12 +21,13 @@ function mockAuth(email: string | null) {
 }
 
 /** POST with an optional form body, the way the browser submits it. */
-function signoutRequest(reason?: string): NextRequest {
+function signoutRequest(reason?: string, scope?: string): NextRequest {
   const body = new FormData();
   if (reason !== undefined) body.set("reason", reason);
+  if (scope !== undefined) body.set("scope", scope);
   return new NextRequest("http://localhost:3000/api/auth/signout", {
     method: "POST",
-    ...(reason === undefined ? {} : { body })
+    ...(reason === undefined && scope === undefined ? {} : { body })
   });
 }
 
@@ -47,7 +48,7 @@ describe("api/auth/signout route", () => {
   it("revokes the session and lands on /login", async () => {
     const { signOut } = mockAuth("owner@example.com");
     const res = await POST(signoutRequest());
-    expect(signOut).toHaveBeenCalled();
+    expect(signOut).toHaveBeenCalledWith({ scope: "local" });
     expect(res.status).toBe(303);
     expect(res.headers.get("location")).toBe("http://localhost:3000/login");
   });
@@ -82,7 +83,7 @@ describe("api/auth/signout route", () => {
   it("still signs out when there is no form body at all", async () => {
     const { signOut } = mockAuth("owner@example.com");
     const res = await POST(signoutRequest());
-    expect(signOut).toHaveBeenCalled();
+    expect(signOut).toHaveBeenCalledWith({ scope: "local" });
     expect(res.headers.get("location")).toBe("http://localhost:3000/login");
   });
 
@@ -90,5 +91,44 @@ describe("api/auth/signout route", () => {
     const res = await POST(signoutRequest());
     const cookie = res.cookies.get(VIEW_AS_COOKIE);
     expect(cookie?.value).toBe("");
+  });
+
+  it("ends every session only when the form posts the exact global token", async () => {
+    const { signOut } = mockAuth("owner@example.com");
+    const res = await POST(signoutRequest(undefined, "global"));
+    expect(signOut).toHaveBeenCalledWith({ scope: "global" });
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toMatch(/\/login$/);
+  });
+
+  it("keeps HIPAA idle logout on this browser even though it posts a reason", async () => {
+    const { signOut } = mockAuth("owner@example.com");
+    const res = await POST(signoutRequest("session_timeout"));
+    expect(signOut).toHaveBeenCalledWith({ scope: "local" });
+    expect(res.headers.get("location")).toMatch(/\/login\?error=session_timeout$/);
+  });
+
+  it("refuses any scope other than the exact global token", async () => {
+    for (const hostile of ["GLOBAL", "global ", "others", "local", "all", ""]) {
+      const { signOut } = mockAuth("owner@example.com");
+      const res = await POST(signoutRequest(undefined, hostile));
+      expect(signOut).toHaveBeenCalledWith({ scope: "local" });
+      expect(res.headers.get("location")).toMatch(/\/login$/);
+    }
+  });
+
+  it("can end every session and still explain an idle timeout", async () => {
+    const { signOut } = mockAuth("owner@example.com");
+    const res = await POST(signoutRequest("session_timeout", "global"));
+    expect(signOut).toHaveBeenCalledWith({ scope: "global" });
+    expect(res.headers.get("location")).toMatch(/\/login\?error=session_timeout$/);
+  });
+
+  it("does not reflect a hostile reason when the global token is also present", async () => {
+    const { signOut } = mockAuth("owner@example.com");
+    const res = await POST(signoutRequest("https://evil.example", "global"));
+    expect(signOut).toHaveBeenCalledWith({ scope: "global" });
+    expect(res.headers.get("location")).toMatch(/\/login$/);
+    expect(res.headers.get("location")).not.toContain("evil");
   });
 });

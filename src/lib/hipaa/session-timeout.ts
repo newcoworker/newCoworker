@@ -17,9 +17,10 @@
  * HONEST LIMITATION. The timer runs in the browser, which is how essentially
  * every web-based clinical system implements this control, and it is not
  * tamper-proof: a client with scripting disabled never arms it. What makes it
- * more than cosmetic is that firing it calls supabase.auth.signOut(), which
- * REVOKES the session server-side rather than merely hiding the UI, so the
- * credential is genuinely dead afterwards. Treat it as the automatic-logoff
+ * more than cosmetic is that firing it posts to /api/auth/signout, which
+ * revokes this browser's refresh token on the server (scope local) rather
+ * than merely hiding the UI, so the idle credential is dead afterwards.
+ * Other devices and connected apps stay signed in. Treat it as the automatic-logoff
  * control it is, not as an access-control boundary; authorization is enforced
  * server-side on every request regardless.
  */

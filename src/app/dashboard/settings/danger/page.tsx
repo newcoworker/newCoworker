@@ -17,15 +17,17 @@ export default async function DangerZoneSettingsPage() {
     <SettingsPageShell title={t("hubDangerTitle")} blurb={t("dangerPageBlurb")}>
       <Card>
         <h2 className="text-sm font-semibold text-parchment mb-2">{t("dangerSessions")}</h2>
-        {/* Session-scoped like the password and passkey cards: /api/auth/signout
-            revokes the CALLER's cookies (and clears the view-as cookie), so
-            under impersonation this ends the operator's session, not the
-            tenant's. Labeled rather than hidden: an operator reading "sign out
+        {/* Session-scoped like the password and passkey cards, and this button
+            is the deliberate sign-out of every session: it posts scope=global,
+            so /api/auth/signout revokes every Supabase Auth refresh token for
+            the CALLER (other devices and connected apps) and clears the
+            view-as cookie. Under impersonation that is the operator, not the
+            tenant. Labeled rather than hidden: an operator reading "sign out
             all sessions" on a page showing a customer would reasonably expect
             it to sign the customer out. */}
         <OwnLoginNotice show={impersonating}>{t("viewAsOwnSessionsNotice")}</OwnLoginNotice>
         <p className="text-xs text-parchment/40 mb-4">{t("dangerSessionsBody")}</p>
-        <SignOutButton className="text-sm text-spark-orange hover:underline">
+        <SignOutButton scope="global" className="text-sm text-spark-orange hover:underline">
           {t("dangerSignOutAll")}
         </SignOutButton>
       </Card>
