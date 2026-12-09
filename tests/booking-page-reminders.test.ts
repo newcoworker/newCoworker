@@ -253,6 +253,23 @@ describe("sweepBookingReminders", () => {
     expect(mockSendSms).not.toHaveBeenCalled();
   });
 
+  it("still texts a phone-only booking with no attendee email", async () => {
+    const out = await sweepBookingReminders(
+      SITE,
+      db([
+        booking({
+          attendee_email: null,
+          start_at: new Date(NOW + 90 * 60_000).toISOString(),
+          reminders_sent: { email: "x" }
+        })
+      ]).client,
+      NOW
+    );
+    expect(out.textsSent).toBe(1);
+    expect(mockSendSms).toHaveBeenCalledTimes(1);
+    expect(checkDoNotContactByEmail).not.toHaveBeenCalled();
+  });
+
   it("never sends a channel twice (an existing stamp is respected)", async () => {
     const { client } = db([booking({ reminders_sent: { email: "2026-07-26T00:00:00Z" } })]);
     const out = await sweepBookingReminders(SITE, client, NOW);
