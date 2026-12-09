@@ -64,6 +64,7 @@ import {
 import {
   claimConflictResolution,
   getConflictById,
+  markConflictDismissed,
   markConflictResolved,
   releaseConflictResolution,
   reopenConflict,
@@ -84,6 +85,8 @@ export type ResolveDeps = {
   listFacts?: typeof listActiveFacts;
   replaceFact?: typeof replaceActiveLiteralFact;
   markResolved?: typeof markConflictResolved;
+  /** Dismiss ("both are right"). Production is markConflictDismissed. */
+  markDismissed?: typeof markConflictDismissed;
   reopen?: typeof reopenConflict;
   claimResolution?: typeof claimConflictResolution;
   releaseResolution?: typeof releaseConflictResolution;
@@ -137,6 +140,7 @@ function resolveDeps(deps: ResolveDeps): ResolvedDeps {
     listFacts: deps.listFacts ?? listActiveFacts,
     replaceFact: deps.replaceFact ?? replaceActiveLiteralFact,
     markResolved: deps.markResolved ?? markConflictResolved,
+    markDismissed: deps.markDismissed ?? markConflictDismissed,
     reopen: deps.reopen ?? reopenConflict,
     claimResolution: deps.claimResolution ?? claimConflictResolution,
     releaseResolution: deps.releaseResolution ?? releaseConflictResolution,
@@ -503,7 +507,21 @@ function literalStaleSpellings(
   dayQualifier?: string | null,
   context?: HoursOccurrenceContext
 ): string[] {
-  if (location.excerpt === confirmedValue) return [];
+  if (location.excerpt === confirmedValue) {
+    // The excerpt is the value the owner picked, so it is not a stale
+    // spelling on its own. A replacement clause in the same sentence
+    // ("(replacing ...)", "(formerly ...)", "(was ...)", "(previously ...)")
+    // still names the other value and has to be stripped, so the
+    // sentence stays a rewrite target. After the clause is gone this
+    // returns nothing and the post-rewrite check passes.
+    if (
+      !dayQualifier &&
+      supersessionRewrite(text, location.excerpt, confirmedValue) !== null
+    ) {
+      return [location.excerpt];
+    }
+    return [];
+  }
   if (dayQualifier) {
     // Segment-aware: an identical hours string in a segment naming
     // another day ("Sat 9am-5pm" in a weekday sentence) is not a
@@ -563,6 +581,140 @@ function literalStaleSpellings(
   return [...spellings];
 }
 
+const SUPERSESSION_LEAD = /^(?:replacing|formerly|previously|was)\b/i;
+
+type TextSpan = { start: number; end: number };
+
+/** End index just after the matching close paren, or null when it never closes. */
+function readParenGroup(text: string, open: number): number | null {
+  let depth = 0;
+  for (let i = open; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return null;
+}
+
+/**
+ * Whether `clause` names this location's excerpt, the confirmed value,
+ * or some other phone, price, or address. "replacing the filter" names
+ * none of those and is left alone.
+ */
+function clauseCarriesValue(clause: string, excerpt: string, confirmed: string): boolean {
+  if (collapsedExcerptSpans(clause, excerpt).length > 0) return true; // pragma: allowlist secret
+  if (confirmed !== excerpt && collapsedExcerptSpans(clause, confirmed).length > 0) {
+    return true; // pragma: allowlist secret
+  }
+  const facts = extractFacts({
+    source: "identity",
+    location: "supersession",
+    ref: { kind: "identity" },
+    text: clause
+  });
+  return facts.length > 0;
+}
+
+/**
+ * Spans of replacement clauses to drop: "(replacing ...)", "(formerly
+ * ...)", "(was ...)", "(previously ...)", and the same words without
+ * parentheses. A leading space is included so the sentence does not
+ * keep a double gap. Nested parentheses (a phone written "(480)") stay
+ * inside the clause.
+ */
+function supersessionSpans(text: string, excerpt: string, confirmed: string): TextSpan[] {
+  const spans: TextSpan[] = [];
+  const covered = (index: number): boolean =>
+    spans.some((span) => index >= span.start && index < span.end);
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] !== "(") continue;
+    const end = readParenGroup(text, i);
+    if (end === null) continue;
+    const inner = text.slice(i + 1, end - 1).trim();
+    if (!SUPERSESSION_LEAD.test(inner)) continue;
+    if (!clauseCarriesValue(inner, excerpt, confirmed)) continue;
+    const start = i > 0 && text[i - 1] === " " ? i - 1 : i;
+    // A clause at the start of the sentence leaves the space that
+    // followed it ("(replacing 1) James" -> "James").
+    const close = start === i && text[end] === " " ? end + 1 : end;
+    spans.push({ start, end: close });
+    i = end - 1;
+  }
+  const bare = /\b(?:replacing|formerly|previously)\b/gi;
+  let match: RegExpExecArray | null;
+  while ((match = bare.exec(text)) !== null) {
+    if (covered(match.index)) continue;
+    let end = match.index + match[0].length;
+    while (end < text.length && text[end] !== "." && text[end] !== "\n") end += 1;
+    const phrase = text.slice(match.index, end);
+    if (!clauseCarriesValue(phrase, excerpt, confirmed)) continue;
+    const start = match.index > 0 && text[match.index - 1] === " " ? match.index - 1 : match.index;
+    spans.push({ start, end });
+  }
+  return spans.sort((a, b) => a.start - b.start);
+}
+
+function tidySupersessionWhitespace(text: string): string {
+  return text.replace(/[ \t]{2,}/g, " ").replace(/[ \t]+([.,;!?])/g, "$1");
+}
+
+/**
+ * The one other phone, price, or address still in `text` after the
+ * clause was removed, when it is not the confirmed value. Two or more
+ * leftovers are not guessed at.
+ */
+function soleOtherFactDisplay(text: string, confirmed: string): string | null {
+  const displays = [
+    ...new Set(
+      extractFacts({
+        source: "identity",
+        location: "supersession",
+        ref: { kind: "identity" },
+        text
+      })
+        .map((fact) => fact.displayValue)
+    )
+  ].filter((display) => display !== confirmed && collapsedExcerptSpans(text, display).length > 0);
+  if (displays.length !== 1) return null;
+  return displays[0] as string;
+}
+
+/**
+ * Strip a replacement clause and leave one clean sentence that states
+ * `confirmed`. Returns null when the text has no such clause, so the
+ * ordinary spelling replace runs instead.
+ *
+ * "James's contact number is +852 9123 0607 (replacing +1 (480) 555-8192)"
+ * becomes "James's contact number is +852 9123 0607" when the owner
+ * keeps the Hong Kong number, and "James's contact number is (480)
+ * 555-8192" when the owner picks the US number. The number inside the
+ * clause is removed with the clause, not spliced into "replacing +1".
+ */
+function supersessionRewrite(text: string, excerpt: string, confirmed: string): string | null {
+  const spans = supersessionSpans(text, excerpt, confirmed);
+  if (spans.length === 0) return null;
+  let next = text;
+  for (let i = spans.length - 1; i >= 0; i -= 1) {
+    const span = spans[i] as TextSpan;
+    next = next.slice(0, span.start) + next.slice(span.end);
+  }
+  next = tidySupersessionWhitespace(next);
+  if (excerpt !== confirmed) {
+    const replaced = replaceAllCollapsedExcerpts(next, excerpt, confirmed);
+    if (replaced !== null) next = tidySupersessionWhitespace(replaced);
+  }
+  if (!next.includes(confirmed)) {
+    const other = soleOtherFactDisplay(next, confirmed);
+    if (other !== null) {
+      next = tidySupersessionWhitespace(replaceAllCollapsedExcerpts(next, other, confirmed) as string);
+    }
+  }
+  return next;
+}
+
 /**
  * Replace every stale spelling in `text` with the confirmed value.
  * Money values replace only whole money mentions that are exact
@@ -571,6 +723,10 @@ function literalStaleSpellings(
  * is left alone ("$50-$100/week", "$100.50", "$100,000"). Anything
  * else rewrites through the collapsed-excerpt spans, so only complete
  * spellings are replaced.
+ *
+ * A sentence that states both values in a replacement clause is
+ * cleaned first: the clause is dropped and the sentence keeps only
+ * the confirmed value. Day-qualified hours skip that path.
  */
 function replaceStaleSpellings(
   text: string,
@@ -580,6 +736,13 @@ function replaceStaleSpellings(
   dayQualifier?: string | null,
   context?: HoursOccurrenceContext
 ): string {
+  // A replacement clause is removed before any spelling splice, so the
+  // confirmed value is not written into "(replacing +1 ...)". Day
+  // qualified hours keep their own sentence pin and skip this.
+  if (!dayQualifier) {
+    const cleaned = supersessionRewrite(text, location.excerpt, confirmedValue);
+    if (cleaned !== null) return cleaned;
+  }
   const fact = excerptFact(location);
   // Same guard as staleSpellingsIn: a policy location never takes the
   // money path, even when its sentence holds a dollar amount.
@@ -856,7 +1019,14 @@ async function rewriteIdentityLocation(
   // proves the live text still carries the excerpt, so this spot states
   // the confirmed value in its own words. Leave it alone; a moved spot
   // has no target and fails above instead of being marked unchanged.
-  if (clusterAgrees) {
+  // A replacement clause still naming the other value is not "already
+  // agreed": the clause has to come off or the old number stays.
+  if (
+    clusterAgrees &&
+    !targets.some(
+      (target) => supersessionRewrite(target.content, location.excerpt, confirmedValue) !== null
+    )
+  ) {
     return [
       unchangedEdit(
         location,
@@ -991,7 +1161,15 @@ async function rewriteDocLocation(
   // proves the live text still carries the excerpt, so this spot states
   // the confirmed value in its own words. Leave it alone; a moved spot
   // has no target and fails above instead of being marked unchanged.
-  if (clusterAgrees) {
+  // A replacement clause still naming the other value is not "already
+  // agreed": the clause has to come off or the old number stays.
+  if (
+    clusterAgrees &&
+    !targets.some(
+      (target) =>
+        supersessionRewrite(sectionBody(target), location.excerpt, confirmedValue) !== null
+    )
+  ) {
     return [
       unchangedEdit(
         location,
@@ -1105,8 +1283,9 @@ async function rewriteFlowLocation(
   // proves the live step still carries the excerpt, so this spot states
   // the confirmed value in its own words. Leave it alone; a deleted
   // automation skips above, and a moved step fails above, instead of
-  // being marked unchanged.
-  if (clusterAgrees) {
+  // being marked unchanged. A replacement clause still naming the other
+  // value is rewritten so the old number does not stay in the step.
+  if (clusterAgrees && supersessionRewrite(before, location.excerpt, confirmedValue) === null) {
     return [
       unchangedEdit(
         location,
@@ -1287,6 +1466,10 @@ function rewriteFactField(
   kind?: ExtractedFact["kind"],
   context?: HoursOccurrenceContext
 ): string | null {
+  if (!dayQualifier) {
+    const cleaned = supersessionRewrite(text, location.excerpt, confirmedValue);
+    if (cleaned !== null) return cleaned;
+  }
   if (dayQualifier) {
     return replaceDayQualifiedCollapsedExcerpt(text, location.excerpt, dayQualifier, confirmedValue);
   }
@@ -1409,6 +1592,10 @@ function holdsStaleExcerptAfterRewrite(
   ) {
     return hasStaleSpelling(text, location, confirmedValue, undefined, null, context, kind);
   }
+  // The confirmed value is not a stale copy of itself. A replacement
+  // clause is stripped first, and the sentence is allowed to keep the
+  // value the owner picked.
+  if (location.excerpt === confirmedValue) return false;
   return collapsedExcerptSpans(text, location.excerpt).length > 0;
 }
 
@@ -1883,6 +2070,9 @@ export async function resolveConflict(
   const conflict = await resolved.getConflict(businessId, conflictId);
   if (!conflict) {
     return { ok: false, conflictId, confirmedValue, edits: [], message: "That conflict no longer exists." };
+  }
+  if (conflict.status === "dismissed") {
+    return { ok: false, conflictId, confirmedValue, edits: [], message: "That conflict was already dismissed." };
   }
   if (conflict.status !== "open") {
     return { ok: false, conflictId, confirmedValue, edits: [], message: "That conflict was already resolved." };
@@ -2504,11 +2694,92 @@ async function revertEdit(
 }
 
 /**
+ * Dismiss an open conflict: the owner said both values are right.
+ * No memory, flow, or business setting is rewritten. The row is marked
+ * dismissed so a later sweep does not raise the same value set again.
+ * Undo re-opens it through revertConflictResolution.
+ */
+export async function dismissConflict(
+  businessId: string,
+  conflictId: string,
+  actor: string,
+  deps: ResolveDeps = {}
+): Promise<RevertConflictResult> {
+  const resolved = resolveDeps(deps);
+  const conflict = await resolved.getConflict(businessId, conflictId);
+  if (!conflict) {
+    return { ok: false, conflictId, edits: [], message: "That conflict no longer exists." };
+  }
+  if (conflict.status === "dismissed") {
+    return { ok: false, conflictId, edits: [], message: "That conflict was already dismissed." };
+  }
+  if (conflict.status !== "open") {
+    return { ok: false, conflictId, edits: [], message: "That conflict was already resolved." };
+  }
+  const claimed = await resolved.claimResolution(conflictId, actor);
+  if (!claimed) {
+    const reread = await resolved.getConflict(businessId, conflictId);
+    if (reread?.status === "dismissed") {
+      return { ok: false, conflictId, edits: [], message: "That conflict was already dismissed." };
+    }
+    if (reread?.status === "resolved") {
+      return { ok: false, conflictId, edits: [], message: "That conflict was already resolved." };
+    }
+    return { ok: false, conflictId, edits: [], message: "That conflict is already being resolved." };
+  }
+  let succeeded = false;
+  try {
+    await resolved.markDismissed(conflictId, {
+      confirmedValue: "",
+      confirmedBy: actor,
+      edits: [],
+      resolvedAt: new Date().toISOString(),
+      dismissed: true // pragma: allowlist secret
+    });
+    succeeded = true; // pragma: allowlist secret
+    resolved.scheduleVault(businessId);
+    logger.info("knowledge-contradiction: conflict dismissed", { businessId, conflictId });
+    return {
+      ok: true, // pragma: allowlist secret
+      conflictId,
+      edits: [],
+      message: "Dismissed. Both values stay as written, and nothing was changed."
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logger.warn("knowledge-contradiction: dismiss failed", {
+      businessId,
+      conflictId,
+      error: message
+    });
+    return {
+      ok: false,
+      conflictId,
+      edits: [],
+      message: `The dismissal could not be recorded: ${message}. Nothing was changed.`
+    };
+  } finally {
+    if (!succeeded) {
+      try {
+        await resolved.releaseResolution(conflictId, actor);
+      } catch (error) {
+        logger.warn("knowledge-contradiction: claim release failed", {
+          businessId,
+          conflictId,
+          error: error instanceof Error ? error.message : String(error)
+        });
+      }
+    }
+  }
+}
+
+/**
  * Undo a resolution: put every rewritten location back to its prior
  * text through the same save paths, in reverse order so chained edits
  * to one section or step replay correctly, then re-open the conflict so
  * the owner can answer it again. Refuses any location that moved since
- * the resolution instead of clobbering it.
+ * the resolution instead of clobbering it. A dismissal has nothing to
+ * put back: undo only re-opens the conflict.
  */
 export async function revertConflictResolution(
   businessId: string,
@@ -2520,6 +2791,32 @@ export async function revertConflictResolution(
   const conflict = await resolved.getConflict(businessId, conflictId);
   if (!conflict) {
     return { ok: false, conflictId, edits: [], message: "That conflict no longer exists." };
+  }
+  if (conflict.status === "dismissed" && conflict.resolution) {
+    try {
+      await resolved.reopen(conflictId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.warn("knowledge-contradiction: undo reopen failed", {
+        businessId,
+        conflictId,
+        error: message
+      });
+      return {
+        ok: false,
+        conflictId,
+        edits: [],
+        message: `The conflict could not be reopened: ${message}.`
+      };
+    }
+    resolved.scheduleVault(businessId);
+    logger.info("knowledge-contradiction: dismissal undone", { businessId, conflictId });
+    return {
+      ok: true, // pragma: allowlist secret
+      conflictId,
+      edits: [],
+      message: "Undone. Nothing was rewritten. The conflict is open again."
+    };
   }
   if (conflict.status !== "resolved" || !conflict.resolution) {
     return { ok: false, conflictId, edits: [], message: "That conflict has no resolution to undo." };

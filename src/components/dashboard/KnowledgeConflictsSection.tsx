@@ -10,7 +10,7 @@
 import { getTranslations } from "next-intl/server";
 import { logger } from "@/lib/logger";
 import { listOpenConflicts } from "@/lib/knowledge-contradictions/store";
-import { conflictQuestion } from "@/lib/knowledge-contradictions/detect";
+import { ownerConflictQuestion } from "@/lib/knowledge-contradictions/detect";
 import { KnowledgeConflictList, type KnowledgeConflictView } from "./KnowledgeConflictCard";
 
 export async function KnowledgeConflictsSection({
@@ -45,7 +45,7 @@ export async function KnowledgeConflictsSection({
     factKey: row.fact_key,
     factLabel: row.fact_label,
     kind: row.kind,
-    question: conflictQuestion({
+    question: ownerConflictQuestion({
       factKey: row.fact_key,
       factLabel: row.fact_label,
       kind: row.kind,

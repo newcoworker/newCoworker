@@ -7,7 +7,12 @@
  * found), plus a free-text box for a value that matches none of them.
  * Confirming posts to /api/dashboard/knowledge-conflicts, which rewrites
  * every conflicting location to the confirmed value and returns the edit
- * summary; Undo puts the prior values back and re-opens the conflict.
+ * summary. "Both are right" dismisses the conflict and rewrites nothing.
+ * Undo puts a confirmation back, or re-opens a dismissal.
+ *
+ * `conflict.question` is the owner-facing heading. The dashboard is
+ * owner-only, so that heading may name the real values. Alerts and
+ * emails keep the masked question and never use this heading.
  */
 
 import { useEffect, useRef, useState } from "react";
@@ -50,7 +55,7 @@ export function KnowledgeConflictCard({
   const t = useTranslations("dashboard.home.knowledgeConflict");
   const [selected, setSelected] = useState<string | null>(null);
   const [customValue, setCustomValue] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<null | "confirm" | "dismiss" | "undo">(null);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<DoneState | null>(null);
 
@@ -75,7 +80,7 @@ export function KnowledgeConflictCard({
 
   async function confirm(): Promise<void> {
     if (!chosenValue || busy) return;
-    setBusy(true);
+    setBusy("confirm");
     setError(null);
     try {
       // Round 32 (lupe 4738057818): a fetch rejection or a res.json()
@@ -92,13 +97,31 @@ export function KnowledgeConflictCard({
     } catch (error) {
       setError(error instanceof Error ? error.message : "Something went wrong.");
     } finally {
-      setBusy(false);
+      setBusy(null);
+    }
+  }
+
+  async function dismiss(): Promise<void> {
+    if (busy) return;
+    setBusy("dismiss");
+    setError(null);
+    try {
+      const result = await post({ conflictId: conflict.id, dismiss: true }); // pragma: allowlist secret
+      if (!result.ok) {
+        setError(result.message ?? "Something went wrong.");
+        return;
+      }
+      setDone({ message: result.message ?? "", edits: result.edits ?? [] });
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Something went wrong.");
+    } finally {
+      setBusy(null);
     }
   }
 
   async function undo(): Promise<void> {
     if (busy) return;
-    setBusy(true);
+    setBusy("undo");
     setError(null);
     try {
       // Round 32 (lupe 4738057818): same stuck-busy failure on the
@@ -117,7 +140,7 @@ export function KnowledgeConflictCard({
     } catch (error) {
       setError(error instanceof Error ? error.message : "Something went wrong.");
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   }
 
@@ -138,10 +161,10 @@ export function KnowledgeConflictCard({
         <button
           type="button"
           onClick={undo}
-          disabled={busy}
+          disabled={busy !== null}
           className="mt-3 rounded-lg border border-parchment/20 px-3 py-1.5 text-xs font-semibold text-parchment hover:bg-parchment/10 disabled:opacity-50"
         >
-          {busy ? t("undoing") : t("undo")}
+          {busy === "undo" ? t("undoing") : t("undo")}
         </button>
         {error && <p className="mt-2 text-xs text-red-400">{error}</p>}
       </Card>
@@ -208,14 +231,24 @@ export function KnowledgeConflictCard({
           className="mt-1 w-full rounded-lg border border-parchment/20 bg-transparent px-3 py-2 text-sm text-parchment"
         />
       </label>
-      <button
-        type="button"
-        onClick={confirm}
-        disabled={!chosenValue || busy}
-        className="mt-3 rounded-lg bg-claw-green px-4 py-2 text-sm font-semibold text-deep-ink transition-colors hover:bg-claw-green/90 disabled:opacity-50"
-      >
-        {busy ? t("confirming") : t("confirm")}
-      </button>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={confirm}
+          disabled={!chosenValue || busy !== null}
+          className="rounded-lg bg-claw-green px-4 py-2 text-sm font-semibold text-deep-ink transition-colors hover:bg-claw-green/90 disabled:opacity-50"
+        >
+          {busy === "confirm" ? t("confirming") : t("confirm")}
+        </button>
+        <button
+          type="button"
+          onClick={dismiss}
+          disabled={busy !== null}
+          className="rounded-lg border border-parchment/20 px-4 py-2 text-sm font-semibold text-parchment transition-colors hover:bg-parchment/10 disabled:opacity-50"
+        >
+          {busy === "dismiss" ? t("dismissing") : t("bothRight")}
+        </button>
+      </div>
       {error && <p className="mt-2 text-xs text-red-400">{error}</p>}
       </details>
     </Card>

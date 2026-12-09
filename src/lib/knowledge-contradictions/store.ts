@@ -6,10 +6,11 @@
  * Dedupe lives here, not in the scan: a fact key whose values still
  * disagree is ONE open row, never a fresh question per day, and a
  * conflict the owner already settled with the same values is never
- * re-asked (its locations were rewritten to the confirmed value, so a
- * re-ask would mean a genuinely new disagreement, which carries new
- * values and therefore updates the open row instead of opening a
- * second one). Matching is pairwise by value agreement, never by the
+ * re-asked. A resolved row was rewritten to the confirmed value. A
+ * dismissed row was left as written ("both are right") and must not
+ * be raised again for the same values. A genuinely new disagreeing
+ * value carries a new cluster, so it does not exact-match and opens
+ * a new row. Matching is pairwise by value agreement, never by the
  * anchor-based signature: when an agreeing spelling ages out of the
  * scan window, the clusters still agree and the row still matches.
  */
@@ -21,7 +22,7 @@ import type { ConflictLocation, ConflictLocationRef, FactKind } from "./extract"
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
-type ConflictStatus = "open" | "resolved";
+type ConflictStatus = "open" | "resolved" | "dismissed";
 
 /** One edit the owner confirmation made (or skipped, with the reason). */
 export type ConflictEditRecord = {
@@ -50,6 +51,12 @@ export type ConflictResolution = {
   confirmedBy: string;
   edits: ConflictEditRecord[];
   resolvedAt: string;
+  /**
+   * True when the owner dismissed the conflict ("both are right") // pragma: allowlist secret
+   * instead of confirming one value. No location was rewritten.
+   * Absent on resolutions recorded before dismiss existed.
+   */
+  dismissed?: boolean;
 };
 
 export type KnowledgeConflictRow = {
@@ -104,8 +111,10 @@ type ConflictMatchKind = "exact" | "update" | "none";
  *            the detection carries an extra disagreeing value: the
  *            disagreement moved, refresh the row instead of opening a
  *            second one.
- *   none   - no agreeing pair, or a resolved row that is not an exact
- *            match: a new value after resolution is a new conflict.
+ *   none   - no agreeing pair, or a resolved or dismissed row that is
+ *            not an exact match: a new value after the owner settled
+ *            the fact is a new conflict. A dismissed row is never an
+ *            update target, so a new value does not refresh it.
  */
 function matchConflictRow(
   row: KnowledgeConflictRow,
@@ -208,10 +217,32 @@ export async function listResolvedConflicts(
 }
 
 /**
+ * Resolved and dismissed conflicts, newest settlement first. Undo by
+ * fact searches this list: a dismissal is undone the same way as a
+ * confirmation, and an open row for the same fact is a new
+ * disagreement, never the settlement being undone.
+ */
+export async function listSettledConflicts(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<KnowledgeConflictRow[]> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("knowledge_conflicts")
+    .select()
+    .eq("business_id", businessId)
+    .in("status", ["resolved", "dismissed"])
+    .order("resolved_at", { ascending: false });
+  if (error) throw new Error(`listSettledConflicts: ${error.message}`);
+  return (data ?? []) as KnowledgeConflictRow[];
+}
+
+/**
  * The open row for this disagreement, an open row the disagreement
- * moved on from (update candidate), or a resolved row with the same
- * values (already answered, do not re-ask). Null when this is new.
- * Matching is pairwise by value agreement, never by anchor signature.
+ * moved on from (update candidate), or a resolved or dismissed row
+ * with the same values (already settled, do not re-ask). Null when
+ * this is new. Matching is pairwise by value agreement, never by
+ * anchor signature.
  */
 export async function findMatchingConflict(
   businessId: string,
@@ -224,7 +255,7 @@ export async function findMatchingConflict(
     .select()
     .eq("business_id", businessId)
     .eq("fact_key", detected.factKey)
-    .in("status", ["open", "resolved"])
+    .in("status", ["open", "resolved", "dismissed"])
     .order("detected_at", { ascending: false });
   if (error) throw new Error(`findMatchingConflict: ${error.message}`);
   const rows = (data ?? []) as KnowledgeConflictRow[];
@@ -516,6 +547,39 @@ export async function markConflictResolved(
   return data as KnowledgeConflictRow;
 }
 
+/**
+ * Mark an open conflict dismissed: the owner said both values are
+ * right. Nothing in memory, flows, or business settings is rewritten.
+ * The claim must match, same as a confirmation, so a late finisher
+ * cannot dismiss over a confirm that already won.
+ */
+export async function markConflictDismissed(
+  conflictId: string,
+  resolution: ConflictResolution,
+  client?: SupabaseClient
+): Promise<KnowledgeConflictRow> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const now = new Date().toISOString();
+  const { data, error } = await db
+    .from("knowledge_conflicts")
+    .update({
+      status: "dismissed",
+      resolved_at: now,
+      resolved_by: resolution.confirmedBy,
+      resolution,
+      resolution_claimed_by: null,
+      resolution_claimed_at: null,
+      updated_at: now
+    })
+    .eq("id", conflictId)
+    .eq("status", "open")
+    .eq("resolution_claimed_by", resolution.confirmedBy)
+    .select()
+    .single();
+  if (error) throw new Error(`markConflictDismissed: ${error.message}`);
+  return data as KnowledgeConflictRow;
+}
+
 export async function reopenConflict(
   conflictId: string,
   client?: SupabaseClient
@@ -534,7 +598,7 @@ export async function reopenConflict(
       updated_at: now
     })
     .eq("id", conflictId)
-    .eq("status", "resolved")
+    .in("status", ["resolved", "dismissed"])
     .select()
     .single();
   if (error) throw new Error(`reopenConflict: ${error.message}`);

@@ -10,6 +10,7 @@ vi.mock("@/lib/knowledge-contradictions/store", () => ({
   listOpenConflicts: vi.fn()
 }));
 vi.mock("@/lib/knowledge-contradictions/resolve", () => ({
+  dismissConflict: vi.fn(),
   resolveConflict: vi.fn(),
   revertConflictResolution: vi.fn()
 }));
@@ -20,6 +21,7 @@ import { resolveActiveBusinessContext } from "@/lib/dashboard/active-business";
 import { executeActionTool } from "@/lib/dashboard-chat/action-tools";
 import { listOpenConflicts } from "@/lib/knowledge-contradictions/store";
 import {
+  dismissConflict,
   resolveConflict,
   revertConflictResolution
 } from "@/lib/knowledge-contradictions/resolve";
@@ -97,6 +99,12 @@ describe("api/dashboard/knowledge-conflicts route", () => {
       conflictId: CONFLICT_ID,
       edits: [],
       message: "Undone. 1 location updated. The conflict is open again."
+    });
+    vi.mocked(dismissConflict).mockResolvedValue({
+      ok: true, // pragma: allowlist secret
+      conflictId: CONFLICT_ID,
+      edits: [],
+      message: "Dismissed. Both values stay as written, and nothing was changed."
     });
   });
 
@@ -197,6 +205,33 @@ describe("api/dashboard/knowledge-conflicts route", () => {
     expect(res.status).toBe(400);
     const body = await res.json();
     expect(body.error.message).toBe("That conflict was already resolved.");
+  });
+
+  it("POST dismisses without rewriting and refuses a mixed body", async () => {
+    const res = await POST(jsonReq("POST", { conflictId: CONFLICT_ID, dismiss: true })); // pragma: allowlist secret
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    expect(body.data.dismissed).toBe(true); // pragma: allowlist secret
+    expect(dismissConflict).toHaveBeenCalledWith(BIZ, CONFLICT_ID, "owner@example.com");
+    expect(resolveConflict).not.toHaveBeenCalled();
+
+    const mixed = await POST(
+      jsonReq("POST", { conflictId: CONFLICT_ID, dismiss: true, confirmedValue: "$200/week" }) // pragma: allowlist secret
+    );
+    expect(mixed.status).toBe(400);
+    const both = await POST(jsonReq("POST", { conflictId: CONFLICT_ID, dismiss: true, revert: true })); // pragma: allowlist secret
+    expect(both.status).toBe(400);
+  });
+
+  it("POST 403 when a manager dismisses", async () => {
+    vi.mocked(resolveActiveBusinessContext).mockResolvedValue({
+      businessId: BIZ,
+      role: "manager",
+      accessible: []
+    } as never);
+    const res = await POST(jsonReq("POST", { conflictId: CONFLICT_ID, dismiss: true })); // pragma: allowlist secret
+    expect(res.status).toBe(403);
+    expect(dismissConflict).not.toHaveBeenCalled();
   });
 
   it("POST reverts a resolution", async () => {

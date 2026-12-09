@@ -839,6 +839,22 @@ describe("knowledge-contradiction scan", () => {
     expect(mergeLocations).toHaveBeenCalledWith(existing, expect.any(Object));
   });
 
+  it("does not re-raise a dismissed conflict with the same values", async () => {
+    const existing = { ...kypOpenRow(), status: "dismissed" };
+    const { deps, dispatch, insert, updateValues, mergeLocations } = kypDeps({
+      findMatching: vi.fn().mockResolvedValue(existing)
+    });
+    const result = await sweep(deps);
+    expect(result.newConflicts).toBe(0);
+    expect(result.deduped).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(updateValues).not.toHaveBeenCalled();
+    expect(mergeLocations).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(deps.scheduleVault).not.toHaveBeenCalled();
+  });
+
   it("does not merge locations into a resolved row on an exact match", async () => {
     // McKN: a settled conflict's locations are history. The sweep
     // dedupes against it and moves on.

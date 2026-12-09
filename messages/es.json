@@ -3125,12 +3125,14 @@
         "otherValue": "O escribe el valor actual",
         "confirm": "Confirmar este valor",
         "confirming": "Confirmando...",
+        "bothRight": "Ambos son correctos",
+        "dismissing": "Descartando...",
         "undo": "Deshacer",
         "undoing": "Deshaciendo..."
       },
       "knowledgeConflictHeading": {
         "title": "Tu coworker encontró datos contradictorios",
-        "subtitle": "Tu IA ha visto valores distintos para el mismo dato. Elige el actual y corregirá cada lugar que diga lo contrario.",
+        "subtitle": "Tu IA ha visto valores distintos para el mismo dato. Elige el actual y corregirá cada lugar que diga lo contrario, o elige Ambos son correctos si cada valor debe quedarse.",
         "hint": "Toca una tarjeta para elegir el valor correcto, o dile a tu IA en el chat del panel."
       }
     },

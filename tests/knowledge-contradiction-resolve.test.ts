@@ -17,6 +17,7 @@ import {
   splitIdentitySections
 } from "@/lib/knowledge-tools/identity-sections";
 import {
+  dismissConflict,
   resolveConflict,
   revertConflictResolution
 } from "@/lib/knowledge-contradictions/resolve";
@@ -160,6 +161,7 @@ function makeHarness(overrides: Record<string, unknown> = {}) {
   const listFacts = vi.fn(async () => state.facts as unknown as MemoryFactRow[]);
   const replaceFact = vi.fn(async () => ({ factId: "fact-2", retired: 1, inserted: true }));
   const markResolved = vi.fn(async (_id: string, _resolution: ConflictResolution) => kypConflict());
+  const markDismissed = vi.fn(async (_id: string, _resolution: ConflictResolution) => kypConflict());
   const reopen = vi.fn(async (_id: string) => kypConflict());
   const claimResolution = vi.fn(async () => true);
   const releaseResolution = vi.fn(async () => undefined);
@@ -175,6 +177,7 @@ function makeHarness(overrides: Record<string, unknown> = {}) {
     listFacts,
     replaceFact,
     markResolved,
+    markDismissed,
     reopen,
     claimResolution,
     releaseResolution,

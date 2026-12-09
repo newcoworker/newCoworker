@@ -127,4 +127,51 @@ describe("KnowledgeConflictsSection", () => {
     );
     expect(listOpenConflicts).toHaveBeenCalledWith("biz-1");
   });
+
+  it("shows the full phone numbers in the owner heading", async () => {
+    vi.mocked(listOpenConflicts).mockResolvedValue([
+      {
+        ...ROW,
+        fact_key: "phone",
+        fact_label: "phone number",
+        kind: "phone",
+        values: [
+          {
+            displayValue: "+852 9123 0607",
+            displayValues: ["+852 9123 0607"],
+            normalized: "85291230607",
+            locations: [
+              {
+                source: "memory",
+                location: "memory.md",
+                excerpt: "+852 9123 0607",
+                ref: { kind: "memory" }
+              }
+            ]
+          },
+          {
+            displayValue: "(480) 555-8192",
+            displayValues: ["(480) 555-8192"],
+            normalized: "4805558192",
+            locations: [
+              {
+                source: "identity",
+                location: "identity.md",
+                excerpt: "(480) 555-8192",
+                ref: { kind: "identity" }
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    const element = await KnowledgeConflictsSection({ businessId: "biz-1", isOwner: true }); // pragma: allowlist secret
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(() => element));
+    });
+    expect(container.textContent).toContain("+852 9123 0607");
+    expect(container.textContent).toContain("(480) 555-8192");
+    expect(container.textContent).not.toContain("***");
+  });
 });

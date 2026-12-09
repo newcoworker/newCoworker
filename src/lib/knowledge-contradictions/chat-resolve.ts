@@ -37,11 +37,17 @@
 import type { BusinessRole } from "@/lib/authz/policy";
 import { rateLimit, type RateLimitConfig } from "@/lib/rate-limit";
 import {
+  dismissConflict,
   resolveConflict,
   revertConflictResolution,
   type ResolveDeps
 } from "./resolve";
-import { listOpenConflicts, listResolvedConflicts, type ConflictEditRecord } from "./store";
+import {
+  listOpenConflicts,
+  listResolvedConflicts,
+  listSettledConflicts,
+  type ConflictEditRecord
+} from "./store";
 
 /** The card's write rate, shared so chat and card cannot drift apart. */
 export const KNOWLEDGE_CONFLICT_WRITE_RATE: RateLimitConfig = {
@@ -78,12 +84,19 @@ export type ChatResolveDeps = {
   rateLimitFn?: typeof rateLimit;
   /** Injectable resolve path (tests); production is resolveConflict. */
   resolve?: typeof resolveConflict;
+  /** Injectable dismiss path (tests); production is dismissConflict. */
+  dismiss?: typeof dismissConflict;
   /** Injectable undo path (tests); production is revertConflictResolution. */
   revert?: typeof revertConflictResolution;
   /** Injectable open-conflict list (tests); production reads the store. */
   listConflicts?: typeof listOpenConflicts;
-  /** Injectable resolved-conflict list (tests); production reads the store. */
+  /**
+   * Injectable settled-conflict list (tests). Production reads resolved
+   * and dismissed rows. Tests that pass listResolvedConflicts keep that
+   * injection for the undo lookup.
+   */
   listResolvedConflicts?: typeof listResolvedConflicts;
+  listSettledConflicts?: typeof listSettledConflicts;
   /** Deps forwarded to resolveConflict / revertConflictResolution. */
   resolveDeps?: ResolveDeps;
 };
@@ -93,6 +106,8 @@ export type ChatResolveResult =
       ok: true;
       resolved: boolean;
       undone: boolean;
+      /** True when this turn dismissed the conflict instead of confirming a value. */ // pragma: allowlist secret
+      dismissed?: boolean;
       /** The conflict this turn confirmed or undid, so the model can name it on the next turn. */
       conflictId: string;
       confirmedValue?: string;
@@ -145,6 +160,8 @@ export async function resolveKnowledgeConflictFromChat(
     fact?: string;
     confirmedValue?: string;
     revert?: boolean;
+    /** True when the owner says both values are right. Nothing is rewritten. */ // pragma: allowlist secret
+    dismiss?: boolean;
     /** Who is asking, from the surface's verified speaker. Never the model. */
     actor: string;
     /** The verified speaker's role. Anything but owner refuses. */
@@ -174,17 +191,34 @@ export async function resolveKnowledgeConflictFromChat(
     };
   }
   const resolve = deps.resolve ?? resolveConflict;
+  const dismiss = deps.dismiss ?? dismissConflict;
   const revert = deps.revert ?? revertConflictResolution;
   const resolveDeps = deps.resolveDeps;
+  if (args.revert === true && args.dismiss === true) { // pragma: allowlist secret
+    return {
+      ok: false,
+      code: "validation",
+      message: "Say whether to undo the last answer or to dismiss the conflict, not both."
+    };
+  }
+  if (args.dismiss === true && args.confirmedValue !== undefined) { // pragma: allowlist secret
+    return {
+      ok: false,
+      code: "validation",
+      message: "Dismiss leaves both values as they are, so do not also send a confirmed value."
+    };
+  }
   let conflictId = args.conflictId;
   if (!conflictId && args.fact) {
-    // A confirm names an open conflict. An undo names one that is
-    // already resolved, so it searches only the resolved list: an open
-    // row for the same fact is a new disagreement, never the one being
-    // undone.
+    // A confirm or a dismiss names an open conflict. An undo names one
+    // that is already settled (resolved or dismissed), so it searches
+    // only that list: an open row for the same fact is a new
+    // disagreement, never the one being undone.
     const rows =
       args.revert === true
-        ? await (deps.listResolvedConflicts ?? listResolvedConflicts)(args.businessId)
+        ? await (deps.listSettledConflicts ?? deps.listResolvedConflicts ?? listSettledConflicts)(
+            args.businessId
+          )
         : await (deps.listConflicts ?? listOpenConflicts)(args.businessId);
     const wanted = args.fact.trim().toLowerCase();
     const matches = rows.filter(
@@ -255,6 +289,21 @@ export async function resolveKnowledgeConflictFromChat(
       ok: true,
       resolved: false,
       undone: true,
+      conflictId,
+      edits: result.edits,
+      message: result.message
+    };
+  }
+  if (args.dismiss === true) { // pragma: allowlist secret
+    const result = await dismiss(args.businessId, conflictId, args.actor, resolveDeps);
+    if (!result.ok) {
+      return { ok: false, code: "validation", message: result.message, edits: result.edits };
+    }
+    return {
+      ok: true, // pragma: allowlist secret
+      resolved: false,
+      undone: false,
+      dismissed: true, // pragma: allowlist secret
       conflictId,
       edits: result.edits,
       message: result.message

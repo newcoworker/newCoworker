@@ -1162,6 +1162,20 @@ export function conflictQuestion(conflict: DetectedConflict): string {
   return `Your AI has ${conflict.factLabel} as ${joinedValues(shown)}. Which is right?`;
 }
 
+/**
+ * The dashboard card heading. Only the owner sees this card, so the
+ * choices stay written out: a masked international number and a US
+ * number can share the same last four digits, and the owner has to
+ * tell them apart. Alerts, digests, and review logs keep
+ * conflictQuestion, which masks phones to the last four digits.
+ */
+export function ownerConflictQuestion(conflict: DetectedConflict): string {
+  const shown = conflict.values
+    .slice(0, MAX_CONFLICT_VALUES)
+    .map((value) => value.displayValue);
+  return `Your AI has ${conflict.factLabel} as ${joinedValues(shown)}. Which is right?`;
+}
+
 /** The one line under a digest that tells the owner how to answer. */
 const KNOWLEDGE_CONFLICT_DIGEST_HINT =
   "Tap a card to pick the right value, or tell your AI in dashboard chat.";

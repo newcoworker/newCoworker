@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   conflictDigest,
   conflictQuestion,
+  ownerConflictQuestion,
   contactPhonesFromEntities,
   detectConflicts,
   factValuesAgree,
@@ -1030,6 +1031,13 @@ describe("missed business-phone conflicts", () => {
     expect(question).toContain("***-***-8192");
     expect(question).not.toContain("852");
     expect(question).not.toContain("9123");
+    const digest = conflictDigest([phones[0] as DetectedConflict]);
+    expect(digest).not.toContain("852");
+    expect(digest).not.toContain("9123");
+    const heading = ownerConflictQuestion(phones[0] as DetectedConflict);
+    expect(heading).toContain("+852 9123 0607");
+    expect(heading).toContain("(480) 555-8192");
+    expect(heading).not.toContain("***");
   });
 
   it("flags AURA: a website business-phone fact disagrees with identity and the column", () => {

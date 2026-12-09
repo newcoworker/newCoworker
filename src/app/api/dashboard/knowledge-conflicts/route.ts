@@ -9,7 +9,10 @@
  *      { conflictId, confirmedValue } → resolves the conflict: every
  *      conflicting location is rewritten to the confirmed value through the
  *      normal versioned save paths, and the owner gets the edit summary.
- *      { conflictId, revert: true } → undoes a resolution and re-opens it.
+ *      { conflictId, dismiss: true } → dismisses the conflict. Nothing is // pragma: allowlist secret
+ *      rewritten. The same value set is not asked again.
+ *      { conflictId, revert: true } → undoes a resolution or a dismissal // pragma: allowlist secret
+ *      and re-opens it.
  *
  * Owner only: confirming a value rewrites the business's knowledge, the
  * same bar as the knowledge tools. An impersonating admin resolves through
@@ -23,13 +26,14 @@ import { resolveActiveBusinessContext } from "@/lib/dashboard/active-business";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { rateLimit } from "@/lib/rate-limit";
 import { listOpenConflicts } from "@/lib/knowledge-contradictions/store";
-import { conflictQuestion } from "@/lib/knowledge-contradictions/detect";
+import { ownerConflictQuestion } from "@/lib/knowledge-contradictions/detect";
 import {
   KNOWLEDGE_CONFLICT_WRITE_RATE,
   knowledgeConflictActorKey,
   knowledgeConflictWriteRateKey
 } from "@/lib/knowledge-contradictions/chat-resolve";
 import {
+  dismissConflict,
   resolveConflict,
   revertConflictResolution
 } from "@/lib/knowledge-contradictions/resolve";
@@ -39,7 +43,8 @@ export const dynamic = "force-dynamic";
 const postBodySchema = z.object({
   conflictId: z.string().uuid(),
   confirmedValue: z.string().max(200).optional(),
-  revert: z.boolean().optional()
+  revert: z.boolean().optional(),
+  dismiss: z.boolean().optional()
 });
 
 /** Explicitly annotated so `"error" in auth` narrows cleanly (an inferred
@@ -72,7 +77,7 @@ export async function GET(request: Request) {
         factKey: row.fact_key,
         factLabel: row.fact_label,
         kind: row.kind,
-        question: conflictQuestion({
+        question: ownerConflictQuestion({
           factKey: row.fact_key,
           factLabel: row.fact_label,
           kind: row.kind,
@@ -107,6 +112,18 @@ export async function POST(request: Request) {
       return errorResponse("CONFLICT", "Too many confirmation attempts, try again shortly", 429);
     }
     const body = postBodySchema.parse(await request.json());
+    if (body.revert === true && body.dismiss === true) { // pragma: allowlist secret
+      return errorResponse(
+        "VALIDATION_ERROR",
+        "Say whether to undo the last answer or to dismiss the conflict, not both."
+      );
+    }
+    if (body.dismiss === true && body.confirmedValue !== undefined) { // pragma: allowlist secret
+      return errorResponse(
+        "VALIDATION_ERROR",
+        "Dismiss leaves both values as they are, so do not also send a confirmed value."
+      );
+    }
     if (body.revert === true) {
       const result = await revertConflictResolution(
         auth.businessId,
@@ -115,6 +132,11 @@ export async function POST(request: Request) {
       );
       if (!result.ok) return errorResponse("VALIDATION_ERROR", result.message);
       return successResponse({ undone: true, edits: result.edits, message: result.message });
+    }
+    if (body.dismiss === true) { // pragma: allowlist secret
+      const result = await dismissConflict(auth.businessId, body.conflictId, actor);
+      if (!result.ok) return errorResponse("VALIDATION_ERROR", result.message);
+      return successResponse({ dismissed: true, edits: result.edits, message: result.message }); // pragma: allowlist secret
     }
     if (body.confirmedValue === undefined) {
       return errorResponse("VALIDATION_ERROR", "Pick one of the values found, or type the current value.");

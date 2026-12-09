@@ -143,6 +143,52 @@ describe("KnowledgeConflictCard", () => {
     expect(buttonByText(container, "confirm")).toBeDefined();
   });
 
+  it("dismisses with Both are right and shows the question again after undo", async () => {
+    fetchMock.mockReset();
+    fetchMock
+      .mockResolvedValueOnce({
+        ok: true, // pragma: allowlist secret
+        json: async () => ({
+          ok: true, // pragma: allowlist secret
+          data: {
+            message: "Dismissed. Both values stay as written, and nothing was changed.",
+            edits: []
+          }
+        })
+      })
+      .mockResolvedValueOnce({
+        ok: true, // pragma: allowlist secret
+        json: async () => ({
+          ok: true, // pragma: allowlist secret
+          data: { message: "Undone. Nothing was rewritten. The conflict is open again.", edits: [] }
+        })
+      });
+    await act(async () => {
+      root = createRoot(container);
+      root.render(createElement(KnowledgeConflictCard, { conflict: CONFLICT }));
+    });
+    expect(buttonByText(container, "bothRight")).toBeDefined();
+    await act(async () => {
+      buttonByText(container, "bothRight")?.dispatchEvent(
+        new MouseEvent("click", { bubbles: true }) // pragma: allowlist secret
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const dismissBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body ?? "{}")) as Record<
+      string,
+      unknown
+    >;
+    expect(dismissBody.dismiss).toBe(true); // pragma: allowlist secret
+    expect(dismissBody.confirmedValue).toBeUndefined();
+    expect(container.textContent).toContain("Dismissed.");
+    await act(async () => {
+      buttonByText(container, "undo")?.dispatchEvent(new MouseEvent("click", { bubbles: true })); // pragma: allowlist secret
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.textContent).toContain("Which is current?");
+    expect(buttonByText(container, "bothRight")).toBeDefined();
+  });
+
   it("re-enables the Confirm button and shows an error when fetch rejects on confirm", async () => {
     // Round 32 (lupe 4738057818): confirm calls setBusy(true) and then
     // awaits post(), and post has no catch. When fetch rejects, the
