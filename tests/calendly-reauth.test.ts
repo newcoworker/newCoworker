@@ -68,6 +68,7 @@ function chain(): Chain & PromiseLike<unknown> {
     select: vi.fn(() => c),
     update: vi.fn(() => c),
     eq: vi.fn(() => c),
+    is: vi.fn(() => c),
     lt: vi.fn(() => c),
     or: vi.fn(() => c),
     order: vi.fn(() => c),
@@ -581,6 +582,7 @@ function memoryConnections(initial: Record<string, unknown>) {
   const row: Record<string, unknown> = { ...initial };
   let failUpdate: { message: string } | null = null;
   let missUpdate = false;
+  let afterRead: (() => void) | null = null;
   const db = {
     from(table: string) {
       if (table !== "calendly_connections") throw new Error(`unexpected table ${table}`);
@@ -592,6 +594,10 @@ function memoryConnections(initial: Record<string, unknown>) {
       chain.select = self;
       chain.order = self;
       chain.eq = (col: string, val: unknown) => {
+        filters.push((current) => current[col] === val);
+        return chain;
+      };
+      chain.is = (col: string, val: unknown) => {
         filters.push((current) => current[col] === val);
         return chain;
       };
@@ -615,7 +621,13 @@ function memoryConnections(initial: Record<string, unknown>) {
           Object.assign(row, patch);
           return Promise.resolve({ data: { ...row }, error: null });
         }
-        return Promise.resolve({ data: matches() ? { ...row } : null, error: null });
+        const data = matches() ? { ...row } : null;
+        if (afterRead) {
+          const fn = afterRead;
+          afterRead = null;
+          fn();
+        }
+        return Promise.resolve({ data, error: null });
       };
       return chain;
     }
@@ -628,6 +640,9 @@ function memoryConnections(initial: Record<string, unknown>) {
     },
     missNextUpdate() {
       missUpdate = true; // pragma: allowlist secret
+    },
+    afterNextRead(fn: () => void) {
+      afterRead = fn;
     }
   };
 }
@@ -709,6 +724,30 @@ describe("calendly auth-rejection streak", () => {
     expect(dispatchUrgentNotification).not.toHaveBeenCalled();
   });
 
+  it("does not write a stale streak over a concurrent outage reset", async () => {
+    const mem = memoryConnections(
+      row({
+        auth_reject_count: 2,
+        auth_reject_first_at: new Date(NOW - 20 * 60_000).toISOString(),
+        auth_reject_last_at: new Date(NOW - 10 * 60_000).toISOString(),
+        transient_failure_at: null
+      })
+    );
+    mem.afterNextRead(() => {
+      mem.row.auth_reject_count = 0;
+      mem.row.auth_reject_first_at = null;
+      mem.row.transient_failure_at = new Date(NOW).toISOString();
+    });
+    const result = await markCalendlyConnectionNeedsReauth(CONN_A, {
+      client: mem.db,
+      now: () => NOW
+    });
+    expect(result).toEqual({ flipped: false, emailed: false });
+    expect(mem.row.needs_reauth).toBe(false);
+    expect(mem.row.auth_reject_count).toBe(0);
+    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+  });
+
   it("resets a streak when a transient failure is already inside the window", async () => {
     const mem = memoryConnections(
       row({
@@ -747,11 +786,13 @@ describe("calendly auth-rejection streak", () => {
   });
 
   it("treats a non-numeric count and an unparseable first stamp as a new streak", async () => {
+    // NaN is not a value the integer column can hold, and it does not compare
+    // equal to itself, so the compare-and-swap refuses the write.
     const nan = memoryConnections(row({ auth_reject_count: Number.NaN, auth_reject_first_at: "nope" }));
     expect(
       (await markCalendlyConnectionNeedsReauth(CONN_A, { client: nan.db, now: () => NOW })).flipped
     ).toBe(false);
-    expect(nan.row.auth_reject_count).toBe(1);
+    expect(nan.row.auth_reject_count).toBeNaN();
 
     const zero = memoryConnections(
       row({ auth_reject_count: 0, auth_reject_first_at: new Date(NOW - 60 * 60_000).toISOString() })

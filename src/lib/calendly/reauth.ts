@@ -232,19 +232,40 @@ function streakWasInterrupted(row: ReauthDecisionRow): boolean {
   return transientMs >= firstMs;
 }
 
+type StreakFilter = {
+  eq: (column: string, value: unknown) => StreakFilter;
+  is: (column: string, value: null) => StreakFilter;
+  select: (columns: string) => {
+    maybeSingle: () => Promise<{ data: unknown; error: { message: string } | null }>;
+  };
+};
+
+/** Match the value this decision was computed from, including SQL null. */
+function matchObserved(query: StreakFilter, column: string, value: string | number | null): StreakFilter {
+  if (value === null) return query.is(column, null);
+  return query.eq(column, value);
+}
+
+/**
+ * Write only if the row is still the one we read. A concurrent
+ * noteCalendlyTransientFailure clears the streak; without these filters
+ * this write would put the stale count back and could flip needs_reauth.
+ */
 async function updateHealthyConnection(
   db: SupabaseClient,
-  connectionId: string,
+  observed: ReauthDecisionRow,
   patch: Record<string, unknown>,
   columns: string
 ): Promise<ReauthDecisionRow | null> {
-  const { data, error } = await db
+  let query = db
     .from("calendly_connections")
     .update(patch)
-    .eq("id", connectionId)
-    .eq("needs_reauth", false)
-    .select(columns)
-    .maybeSingle();
+    .eq("id", observed.id)
+    .eq("needs_reauth", false) as unknown as StreakFilter;
+  query = matchObserved(query, "auth_reject_count", observed.auth_reject_count);
+  query = matchObserved(query, "auth_reject_first_at", observed.auth_reject_first_at);
+  query = matchObserved(query, "transient_failure_at", observed.transient_failure_at);
+  const { data, error } = await query.select(columns).maybeSingle();
   if (error) throw new Error(`markCalendlyConnectionNeedsReauth: ${error.message}`);
   return (data as ReauthDecisionRow | null) ?? null;
 }
@@ -304,18 +325,19 @@ export async function markCalendlyConnectionNeedsReauth(
   };
 
   if (!ready) {
-    await updateHealthyConnection(db, connectionId, evidence, "id");
+    await updateHealthyConnection(db, row, evidence, "id");
     return { flipped: false, emailed: false };
   }
 
   const updated = await updateHealthyConnection(
     db,
-    connectionId,
+    row,
     { ...evidence, needs_reauth: true }, // pragma: allowlist secret
     REAUTH_DECISION_COLUMNS
   );
   if (!updated) {
-    // Lost the race with another poller: the row is already flagged.
+    // Lost the race: another poller flagged the row, or a transient
+    // failure cleared the streak after this read.
     return { flipped: false, emailed: false };
   }
   const flagged = updated;

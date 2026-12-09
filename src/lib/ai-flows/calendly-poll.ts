@@ -30,6 +30,7 @@
  */
 
 import { calendlyRequest, type CalendlyRequestConfig } from "@/lib/calendar-tools/calendly";
+import { isCalendlyTransientFailure } from "@/lib/calendly/client";
 import {
   getCalendlyConnectionUserUriById,
   setCalendlyConnectionUserUri
@@ -451,11 +452,15 @@ export async function fetchCalendlyCandidateEvents(
   // going; dedupe keys make the retry on the next tick benign. Only when
   // EVERY window failed and nothing was collected does the failure propagate
   // (with its specific detail), so the poller's business-level log says why.
+  // A transient (5xx, timeout, network) is kept even if a later window is a
+  // 401: the caller must clear the auth streak, not count a rejection.
   let windowFailure: unknown = null;
+  let transientFailure: unknown = null;
   const listSafely = async (label: string, params: Record<string, string>): Promise<void> => {
     try {
       await list(params);
     } catch (err) {
+      if (isCalendlyTransientFailure(err)) transientFailure = err;
       windowFailure = err;
       logger.warn("calendly poll: window listing failed", {
         businessId,
@@ -498,7 +503,8 @@ export async function fetchCalendlyCandidateEvents(
     });
   }
   if (collected.length === 0 && windowFailure !== null) {
-    throw windowFailure instanceof Error ? windowFailure : new Error(String(windowFailure));
+    const surfaced = transientFailure ?? windowFailure;
+    throw surfaced instanceof Error ? surfaced : new Error(String(surfaced));
   }
 
   // Soonest-starting first: the enrichment cap below walks this order, and

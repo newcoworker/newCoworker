@@ -68,6 +68,7 @@ function chain(): Chain & PromiseLike<unknown> {
     select: vi.fn(() => c),
     update: vi.fn(() => c),
     eq: vi.fn(() => c),
+    is: vi.fn(() => c),
     lt: vi.fn(() => c),
     or: vi.fn(() => c),
     order: vi.fn(() => c),
