@@ -303,6 +303,70 @@ describe("replacement clause rewrite", () => {
     expect(box.state.memoryDoc).toBe("Call us at 602-555-0100 (replacing the filter).");
   });
 
+  it("keeps the confirmed number when formerly runs on past the old value", async () => {
+    const sentence = "Formerly we used 602-555-0100, now call (480) 555-0199.";
+    const conflict = memoryPhoneConflict(sentence);
+    const box = harness({ conflict, memory: sentence });
+    const result = await resolveConflict(BIZ, "conflict-1", "(480) 555-0199", ACTOR, box.deps);
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    expect(box.state.memoryDoc).toBe("now call (480) 555-0199.");
+    expect(box.state.memoryDoc).not.toContain("602");
+  });
+
+  it("does not delete the confirmed number when replacing names no earlier value", async () => {
+    const sentence = "We are replacing the old line; call (480) 555-0199.";
+    const phone = phonesIn(sentence)[0];
+    const display = phone?.displayValue ?? "";
+    const conflict = row({
+      values: [
+        {
+          displayValue: display,
+          displayValues: [display],
+          normalized: phone?.normalized ?? "",
+          locations: [
+            {
+              source: "memory",
+              location: "memory.md",
+              excerpt: phone?.excerpt ?? display,
+              ref: { kind: "memory" }
+            }
+          ]
+        }
+      ]
+    });
+    const box = harness({ conflict, memory: sentence });
+    const result = await resolveConflict(BIZ, "conflict-1", display, ACTOR, box.deps);
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    expect(box.state.memoryDoc).toBe(sentence);
+  });
+
+  it("does not delete the only copy of a number written inside (was ...)", async () => {
+    const sentence = "(was (480) 555-0199).";
+    const phone = phonesIn(sentence)[0];
+    const display = phone?.displayValue ?? "";
+    const conflict = row({
+      values: [
+        {
+          displayValue: display,
+          displayValues: [display],
+          normalized: phone?.normalized ?? "",
+          locations: [
+            {
+              source: "memory",
+              location: "memory.md",
+              excerpt: phone?.excerpt ?? display,
+              ref: { kind: "memory" }
+            }
+          ]
+        }
+      ]
+    });
+    const box = harness({ conflict, memory: sentence });
+    const result = await resolveConflict(BIZ, "conflict-1", display, ACTOR, box.deps);
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    expect(box.state.memoryDoc).toBe(sentence);
+  });
+
   it("does not throw when a replacing parenthesis never closes", async () => {
     const sentence = "Call (480) 555-0199 (replacing +852";
     const conflict = row({
@@ -565,7 +629,9 @@ describe("replacement clause rewrite", () => {
     });
     const result = await resolveConflict(BIZ, "conflict-1", "(480) 555-8192", ACTOR, box.deps);
     expect(result.ok).toBe(true); // pragma: allowlist secret
-    expect(box.state.memoryDoc).toBe("Call +852 9123 0607 or (602) 555-0100");
+    // Two other numbers remain, so the clause that holds the chosen
+    // number stays. Dropping it would erase that number.
+    expect(box.state.memoryDoc).toBe(sentence);
   });
 
   it("replaces the only remaining number when the chosen value lived in the clause", async () => {

@@ -619,16 +619,63 @@ function clauseCarriesValue(clause: string, excerpt: string, confirmed: string):
 }
 
 /**
+ * The earliest phone, price, address, or hours spelling at or after
+ * `from`. Null when the tail names no value.
+ */
+function firstValueEnd(text: string, from: number): number | null {
+  const rest = text.slice(from);
+  const facts = extractFacts({
+    source: "identity",
+    location: "supersession",
+    ref: { kind: "identity" },
+    text: rest
+  });
+  let bestStart = Number.POSITIVE_INFINITY;
+  let bestEnd = -1;
+  for (const fact of facts) {
+    const span = collapsedExcerptSpans(rest, fact.displayValue)[0] as {
+      start: number;
+      end: number;
+    };
+    if (span.start < bestStart) {
+      bestStart = span.start;
+      bestEnd = span.end;
+    }
+  }
+  return bestEnd < 0 ? null : from + bestEnd;
+}
+
+/**
+ * Dropping `span` must not erase the confirmed value. It may sit
+ * outside the clause, or only inside it when exactly one other value
+ * remains outside to take its place. A clause that is the only copy,
+ * or that also swallows the confirmed value later in the sentence, stays.
+ */
+function strippingKeepsConfirmed(text: string, span: TextSpan, confirmed: string): boolean {
+  const outside = text.slice(0, span.start) + text.slice(span.end);
+  if (outside.includes(confirmed) || collapsedExcerptSpans(outside, confirmed).length > 0) {
+    return true; // pragma: allowlist secret
+  }
+  return soleOtherFactDisplay(outside, confirmed) !== null;
+}
+
+/**
  * Spans of replacement clauses to drop: "(replacing ...)", "(formerly
  * ...)", "(was ...)", "(previously ...)", and the same words without
- * parentheses. A leading space is included so the sentence does not
- * keep a double gap. Nested parentheses (a phone written "(480)") stay
- * inside the clause.
+ * parentheses. A bare keyword covers only the one value written right
+ * after it, not the rest of the sentence. A leading space is included
+ * so the sentence does not keep a double gap. Nested parentheses (a
+ * phone written "(480)") stay inside the clause.
  */
 function supersessionSpans(text: string, excerpt: string, confirmed: string): TextSpan[] {
   const spans: TextSpan[] = [];
   const covered = (index: number): boolean =>
     spans.some((span) => index >= span.start && index < span.end);
+  const pushIfSafe = (start: number, end: number): void => {
+    const span = { start, end };
+    if (!strippingKeepsConfirmed(text, span, confirmed)) return;
+    spans.push(span);
+  };
   for (let i = 0; i < text.length; i += 1) {
     if (text[i] !== "(") continue;
     const end = readParenGroup(text, i);
@@ -640,25 +687,26 @@ function supersessionSpans(text: string, excerpt: string, confirmed: string): Te
     // A clause at the start of the sentence leaves the space that
     // followed it ("(replacing 1) James" -> "James").
     const close = start === i && text[end] === " " ? end + 1 : end;
-    spans.push({ start, end: close });
+    pushIfSafe(start, close);
     i = end - 1;
   }
   const bare = /\b(?:replacing|formerly|previously)\b/gi;
   let match: RegExpExecArray | null;
   while ((match = bare.exec(text)) !== null) {
     if (covered(match.index)) continue;
-    let end = match.index + match[0].length;
-    while (end < text.length && text[end] !== "." && text[end] !== "\n") end += 1;
-    const phrase = text.slice(match.index, end);
-    if (!clauseCarriesValue(phrase, excerpt, confirmed)) continue;
+    const valueEnd = firstValueEnd(text, match.index + match[0].length);
+    if (valueEnd === null) continue;
     const start = match.index > 0 && text[match.index - 1] === " " ? match.index - 1 : match.index;
-    spans.push({ start, end });
+    pushIfSafe(start, valueEnd);
   }
   return spans.sort((a, b) => a.start - b.start);
 }
 
 function tidySupersessionWhitespace(text: string): string {
-  return text.replace(/[ \t]{2,}/g, " ").replace(/[ \t]+([.,;!?])/g, "$1");
+  return text
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+([.,;!?])/g, "$1")
+    .replace(/^\s*[,;]\s*/, "");
 }
 
 /**
@@ -707,10 +755,8 @@ function supersessionRewrite(text: string, excerpt: string, confirmed: string): 
     if (replaced !== null) next = tidySupersessionWhitespace(replaced);
   }
   if (!next.includes(confirmed)) {
-    const other = soleOtherFactDisplay(next, confirmed);
-    if (other !== null) {
-      next = tidySupersessionWhitespace(replaceAllCollapsedExcerpts(next, other, confirmed) as string);
-    }
+    const other = soleOtherFactDisplay(next, confirmed) as string;
+    next = tidySupersessionWhitespace(replaceAllCollapsedExcerpts(next, other, confirmed) as string);
   }
   return next;
 }
