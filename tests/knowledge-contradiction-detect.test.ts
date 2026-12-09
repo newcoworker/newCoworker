@@ -1096,6 +1096,31 @@ describe("missed business-phone conflicts", () => {
         canonical_name: null,
         phones: undefined,
         customer_e164: "+14805556666"
+      },
+      {
+        kind: "organization",
+        canonical_name: "Pop Up",
+        phones: ["+14805559999"]
+      },
+      {
+        kind: "organization",
+        source: "note",
+        canonical_name: null,
+        phones: ["+14805559991"]
+      },
+      {
+        kind: "organization",
+        source: "website",
+        canonical_name: "AURA Studio",
+        phones: ["+14805557777"],
+        customer_e164: "+14805557770"
+      },
+      {
+        kind: "organization",
+        source: "business_profile",
+        canonical_name: "AURA Studio",
+        phones: ["+14805558888"],
+        customer_e164: "+14805558880"
       }
     ];
     const phones = contactPhonesFromEntities(entities, "AURA Studio");
@@ -1108,7 +1133,13 @@ describe("missed business-phone conflicts", () => {
         "+14805553333",
         "+14805554444",
         "+14805555555",
-        "+14805556666"
+        "+14805556666",
+        "+14805557777",
+        "+14805557770",
+        "+14805558888",
+        "+14805558880",
+        "+14805559999",
+        "+14805559991"
       ])
     );
     // An empty business name does not treat a same-named organization as the business.
@@ -1116,6 +1147,7 @@ describe("missed business-phone conflicts", () => {
     const unnamed = contactPhonesFromEntities(entities, "  ");
     expect(unnamed).toContain("+14805555927");
     expect(unnamed).not.toContain("+14805555926");
+    expect(unnamed).toContain("+14805558888");
 
     const conflicts = detectConflicts(
       [
@@ -1134,7 +1166,8 @@ describe("missed business-phone conflicts", () => {
         },
         source("Call us at (480) 555-1111.", "soul.md"),
         source("Call us at (480) 555-2222.", "memory.md"),
-        source("Call us at (480) 555-3333.", "soul.md")
+        source("Call us at (480) 555-3333.", "soul.md"),
+        source("Call us at (480) 555-7777.", "memory.md")
       ],
       { businessPhone: "+14805559038", phones }
     );

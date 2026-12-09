@@ -549,6 +549,10 @@ export function contactPhonesFromEntities(
 
 function isBusinessOwnOrganization(entity: ContactPhoneEntity, businessName: string): boolean {
   if (entity.kind !== "organization") return false;
+  // Same rule as isBusinessEntity: a customer_e164 is a customer, even
+  // when the organization name matches the business or the row came
+  // from the business profile. Those phones stay in the contact set.
+  if (entity.customer_e164) return false;
   if ((entity.source ?? "") === "business_profile") return true; // pragma: allowlist secret
   const name = businessName.trim().toLowerCase();
   if (name === "") return false;

@@ -1970,11 +1970,14 @@ describe("price units, labels, and phone roles", () => {
     const junk = extractFacts(
       input(
         [
-          "Order +123456789012 shipped.",
+          "Order +923456789012 shipped.",
           "Closed +2024-12-09 and +12/09/2024.",
-          "Quoted +1234567.89 and +123456789012345.99.",
+          "Quoted +9234567.89 and +923456789012345.99.",
           "Short +12345.",
           "Long +1234567890123456.",
+          "Grouped +9234 5678 9012 3456 and +9234-5678-9012-3456.",
+          "Inner +9234 567 890 1234 56.",
+          "Split +9234 5678 9012 345 6.",
           "Trailing +852-9123-0607-",
           "Listed +61 412 345 678, next.",
           "Call us at (480) 555-0100."
@@ -1985,6 +1988,19 @@ describe("price units, labels, and phone roles", () => {
       "4805550100",
       "61412345678",
       "85291230607"
+    ]);
+
+    const extension = extractFacts(input("Dial +1 (480) 555-8192-123 today."));
+    expect(extension.filter((fact) => fact.kind === "phone").map((fact) => fact.normalized)).toEqual([
+      "4805558192"
+    ]);
+    const dottedExtension = extractFacts(input("Dial +1 480.555.8192.123 today."));
+    expect(
+      dottedExtension.filter((fact) => fact.kind === "phone").map((fact) => fact.normalized)
+    ).toEqual(["4805558192"]);
+    const full = extractFacts(input("Full +852 1234 5678 9012."));
+    expect(full.filter((fact) => fact.kind === "phone").map((fact) => fact.normalized)).toEqual([
+      "852123456789012"
     ]);
   });
 });

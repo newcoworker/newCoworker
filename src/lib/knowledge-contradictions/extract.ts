@@ -2463,6 +2463,8 @@ function phoneIsReplacement(text: string, start: number, end: number, stale: boo
 
 type IntlPhoneHit = { start: number; end: number; digits: string; display: string };
 
+type IntlPhoneScan = { phones: IntlPhoneHit[]; blocked: Array<{ start: number; end: number }> };
+
 /**
  * E.164 written with a leading +: country code, then groups separated
  * by spaces, hyphens, dots, slashes, or parentheses. 7 to 15 digits.
@@ -2486,10 +2488,31 @@ function readInternationalPhone(text: string, plusAt: number): IntlPhoneHit | nu
     i = nextDigit;
   }
   if (digits.length < 7) return null;
-  // 16 or more digits is an id, not a phone. Do not keep a 15-digit prefix.
-  if (i < text.length && (text[i] as string) >= "0" && (text[i] as string) <= "9") return null;
   const display = text.slice(plusAt, end).trim().replace(/\s+/g, " ");
   return { start: plusAt, end, digits, display };
+}
+
+/**
+ * Index after the last extra digit of a run that is already 15 digits
+ * long, when another digit follows through a space, hyphen, dot, or
+ * slash. A cents suffix (".99") is not more of the number. Returns
+ * `end` when nothing continues the run.
+ */
+function endOfOverlongRun(text: string, i: number, end: number): number {
+  if (/^\.\d{2}(?!\d)/.test(text.slice(i))) return end;
+  let last = end;
+  while (i < text.length) {
+    const ch = text[i] as string;
+    if (ch >= "0" && ch <= "9") {
+      i += 1;
+      last = i;
+      continue;
+    }
+    const next = intlSeparatorEnd(text, i, 15);
+    if (next === null) break;
+    i = next;
+  }
+  return last;
 }
 
 /** Index of the digit after a short separator run, or null. */
@@ -2526,22 +2549,34 @@ function nonPhoneContext(text: string, plusAt: number): boolean {
 
 /**
  * International phones the NANP pattern cannot see. Country code 1
- * with ten national digits stays with PHONE_RE. Dates, prices, order
- * ids, and runs shorter than 7 or longer than 15 digits are not phones.
+ * stays with PHONE_RE, including when an extension is glued on
+ * ("+1 (480) 555-8192-123"): the longer hit must not cover the
+ * 10-digit line. A run past 15 digits, even with a space or hyphen
+ * before the extra digit, blocks the whole span so a 15-digit prefix
+ * and a North American fragment of an id are both dropped. Dates,
+ * prices, order ids, and runs shorter than 7 digits are not phones.
  */
-function internationalPhones(text: string): IntlPhoneHit[] {
-  const hits: IntlPhoneHit[] = [];
+function internationalPhones(text: string): IntlPhoneScan {
+  const phones: IntlPhoneHit[] = [];
+  const blocked: Array<{ start: number; end: number }> = [];
   for (const mark of text.matchAll(/(?:^|[^\d])\+/g)) {
     const plusAt = (mark.index as number) + mark[0].length - 1;
     const hit = readInternationalPhone(text, plusAt);
     if (!hit) continue;
+    // Country code 1 is NANP. PHONE_RE owns it, including an extension
+    // glued on with a hyphen or dot ("+1 (480) 555-8192-123"). Blocking
+    // that span would drop the 10-digit line.
+    if (hit.digits.startsWith("1")) continue;
+    const overlongEnd = hit.digits.length === 15 ? endOfOverlongRun(text, hit.end, hit.end) : hit.end;
+    if (overlongEnd > hit.end) {
+      blocked.push({ start: hit.start, end: overlongEnd });
+      continue;
+    }
     if (looksLikeCalendarDate(hit.display) || looksLikePrice(text, hit.end, hit.display)) continue;
     if (nonPhoneContext(text, plusAt)) continue;
-    // +1 (480) 555-8192 is NANP. PHONE_RE owns it, including the stale mark.
-    if (hit.digits.length === 11 && hit.digits.startsWith("1")) continue;
-    hits.push(hit);
+    phones.push(hit);
   }
-  return hits;
+  return { phones, blocked };
 }
 
 /**
@@ -2841,12 +2876,18 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
       display
     });
   }
-  for (const hit of internationalPhones(text)) phoneHits.push(hit);
+  const intl = internationalPhones(text);
+  for (const hit of intl.phones) phoneHits.push(hit);
   phoneHits.sort((a, b) => a.start - b.start);
   const keptPhones: IntlPhoneHit[] = [];
+  const overlaps = (start: number, end: number, spans: Array<{ start: number; end: number }>): boolean =>
+    spans.some((prior) => start < prior.end && prior.start < end);
   for (const phone of phoneHits) {
-    // A NANP-shaped fragment inside +7 495 123 4567 is the same number.
-    if (keptPhones.some((prior) => phone.start < prior.end && prior.start < phone.end)) continue;
+    // A fragment inside an international number, or inside an id longer
+    // than 15 digits, is the same span and is not a second phone.
+    if (overlaps(phone.start, phone.end, keptPhones) || overlaps(phone.start, phone.end, intl.blocked)) {
+      continue;
+    }
     keptPhones.push(phone);
   }
   for (const phone of keptPhones) {
