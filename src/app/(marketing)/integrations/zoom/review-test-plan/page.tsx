@@ -48,6 +48,35 @@ export default function ZoomReviewTestPlanPage() {
           <b>Test credentials are provided in the submission&apos;s release notes.</b>
         </p>
 
+        <h2 className="mt-10 text-lg font-semibold text-parchment">
+          Development client and feature flag
+        </h2>
+        <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-parchment/60">
+          <li>
+            The development and production OAuth clients use separate redirect URLs:
+            development{" "}
+            <code className="text-xs text-claw-green">
+              {SITE_URL}/api/integrations/zoom/dev/callback
+            </code>
+            , production{" "}
+            <code className="text-xs">{SITE_URL}/api/integrations/zoom/callback</code>.
+          </li>
+          <li>
+            The development client&apos;s event subscription posts to its own endpoint,{" "}
+            <code className="text-xs text-claw-green">{SITE_URL}/api/webhooks/zoom/dev</code>
+            ; production posts to{" "}
+            <code className="text-xs">{SITE_URL}/api/webhooks/zoom</code>.
+          </li>
+          <li>
+            The test environment is our hosted application (HTTPS, not localhost) with a
+            per-account feature flag: the reviewer test account is the only account flagged to
+            authorize with the development Client ID{" "}
+            <code className="text-xs text-claw-green">TYtgSqgyRPK9rH_Hj5EH2Q</code>, and it can
+            reach all of the new functionality in this update (Step 8). Every other account
+            authorizes with the production client.
+          </li>
+        </ul>
+
         <h2 className="mt-10 text-lg font-semibold text-parchment">Prerequisites</h2>
         <ul className="mt-3 list-disc space-y-1 pl-5 text-sm text-parchment/60">
           <li>The reviewer test account credentials from the release notes.</li>
@@ -84,11 +113,17 @@ export default function ZoomReviewTestPlanPage() {
             <p>
               Click <b>Authorize Zoom</b>. You are redirected to Zoom&apos;s consent page under
               the app&apos;s <b>development Client ID</b>{" "}
-              <code className="text-xs text-claw-green">TYtgSqgyRPK9rH_Hj5EH2Q</code>, which you
-              can confirm in the consent URL. The reviewer test account is deliberately routed to
-              the development client so this review exercises the scope and event-subscription
-              changes in this update, which do not exist on the production client until it is
-              approved. Every other tenant continues to use the production client. Click{" "}
+              <code className="text-xs text-claw-green">TYtgSqgyRPK9rH_Hj5EH2Q</code> with the
+              development redirect URL{" "}
+              <code className="text-xs text-claw-green">
+                {SITE_URL}/api/integrations/zoom/dev/callback
+              </code>
+              , both of which you can confirm in the consent URL. The reviewer test account is
+              deliberately routed to the development client so this review exercises the scope and
+              event-subscription changes in this update, which do not exist on the production
+              client until it is approved. Every other tenant continues to use the production
+              client and its own redirect URL,{" "}
+              <code className="text-xs">/api/integrations/zoom/callback</code>. Click{" "}
               <b>Allow</b>.
             </p>
             <p>
@@ -206,8 +241,8 @@ export default function ZoomReviewTestPlanPage() {
               documents.
             </p>
             <p>
-              The development client&apos;s event subscription posts to the same endpoint,{" "}
-              <code className="text-xs text-claw-green">{SITE_URL}/api/webhooks/zoom</code>
+              The development client&apos;s event subscription posts to its own endpoint,{" "}
+              <code className="text-xs text-claw-green">{SITE_URL}/api/webhooks/zoom/dev</code>
               , and every delivery is verified with the app&apos;s Secret Token. Deauthorization
               events are scoped to the client named in the event payload, and transcript imports
               are de-duplicated per business, so deliveries for this review cannot disturb
