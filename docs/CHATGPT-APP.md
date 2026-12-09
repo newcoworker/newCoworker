@@ -94,6 +94,20 @@ version is scanned, submitted, approved, and published.
 
 ---
 
+## Held tool definitions (2026-12-08 scan)
+
+After the plugin was reconnected, the Findings panel held back the new
+definitions of 17 tools and kept the earlier ones live. The panel's "Copy
+findings" button gives the exact text. Three kinds of finding appeared:
+
+| Finding | Tools | What we did |
+| --- | --- | --- |
+| "This new tool definition needs further review before it can be published." | `fetch`, `get_sms_thread`, `list_call_transcripts`, `place_call`, `list_outreach_queue`, `upsert_outreach_prospect`, `update_outreach_draft` | Nothing in the definition to fix: these read or send customer messages, calls, and outreach, and OpenAI holds changed definitions for them until a person reviews them. Use **Request manual review** on the page. |
+| "This tool appears to execute operations that are not individually exposed." | `list_flows`, `get_flow`, `get_flow_schema`, `create_flow`, `update_flow`, `trigger_flow`, `run_flow` | Removed the platform-admin sentence from the flows `business_id` description (the only text change against the cached definition), said plainly what a flow's steps can do in the descriptions that save or start a flow, and stated that `get_flow_schema` lists every step type. A flow definition is still a free-form object, so this finding may stay until a person reviews it. |
+| "marked openWorldHint: false, but its behavior appears to interact with an independently controlled external system" | `create_meeting`, `update_meeting` | Meeting writes publish, change, or remove a public booking link, so `create_meeting` is `writeExternal` and `update_meeting` and `delete_meeting` are `mutateExternal`. |
+
+The new Meetings tools show "Not published" until a scan passes them.
+
 ## OAuth, and what Supabase actually does
 
 Supabase Auth is the authorization server; we host only the consent page.
