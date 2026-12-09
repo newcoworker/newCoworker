@@ -379,7 +379,14 @@ export async function sweepContractTermNudges(
     return result;
   }
 
-  const rows = await withSignupPromos(loaded, db);
+  // Rows whose stamp was written in this term can never send today. Drop them
+  // before the signup-promo lookup, which sends one `.in()` over every
+  // business id, so stamped rows that share the paged scan cannot bloat it.
+  const actionable = loaded.filter(
+    (row) => !row.contract_term_nudge_sent_at || !contractTermNudgeStampSpent(row)
+  );
+  result.skipped += loaded.length - actionable.length;
+  const rows = await withSignupPromos(actionable, db);
 
   for (const row of rows) {
     try {
