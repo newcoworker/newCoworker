@@ -232,12 +232,10 @@ export async function findMatchingConflict(
 }
 
 /**
- * Refresh an open row's values to the latest detection and clear both
- * alert stamps: the owner has not been told about the new value yet,
- * so the next alert attempt re-sends it. The caller re-alerts
- * best-effort and re-syncs the vault. Returns null when the row was
- * settled between the match and the write, so the caller can skip the
- * re-alert instead of dying on a missed update.
+ * Refresh an open row's values to the latest detection. The alert
+ * stamps stay: a value update refreshes the dashboard card and does
+ * not re-ask the owner. Returns null when the row was settled between
+ * the match and the write.
  */
 export async function updateConflictValues(
   conflictId: string,
@@ -248,7 +246,7 @@ export async function updateConflictValues(
   const now = new Date().toISOString();
   const { data, error } = await db
     .from("knowledge_conflicts")
-    .update({ values, alerted_at: null, dispatched_at: null, updated_at: now })
+    .update({ values, updated_at: now })
     .eq("id", conflictId)
     .eq("status", "open")
     .select()

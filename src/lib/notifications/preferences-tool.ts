@@ -56,6 +56,7 @@ export const NOTIFICATION_TOGGLE_KEYS = [
   "dashboard_alerts",
   "sms_warm_transfer",
   "image_limit_alerts",
+  "knowledge_contradiction_alerts",
   "category_leads",
   "category_team",
   "category_system"

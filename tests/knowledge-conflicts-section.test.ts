@@ -123,7 +123,7 @@ describe("KnowledgeConflictsSection", () => {
       root.render(createElement(() => element));
     });
     expect(container.textContent).toContain(
-      "Your AI says $100/week and $200/week in different places. Which is current?"
+      "Your AI has weekly price as $100/week in one place and $200/week in another. Which is right?"
     );
     expect(listOpenConflicts).toHaveBeenCalledWith("biz-1");
   });

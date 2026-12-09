@@ -912,7 +912,7 @@ describe("chat resolution through the real resolve path", () => {
   function realHarness() {
     const state = {
       identityDoc: "## Pricing\nOur weekly rate is $100/week.",
-      memoryDoc: "The owner confirmed the price is $200/week.",
+      memoryDoc: "Our weekly rate is $200/week.",
       resolution: null as ConflictResolution | null
     };
     const detected = detectConflicts([

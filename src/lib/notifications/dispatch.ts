@@ -190,7 +190,24 @@ export type DispatchInput = {
    * and the dashboard: the owner does not read SMS or WhatsApp.
    */
   emailAndDashboardOnly?: boolean;
+  /**
+   * Dashboard notification only. The first knowledge-contradiction sweep
+   * for a tenant uses this so the card shows up without an SMS or email.
+   */
+  dashboardOnly?: boolean;
 };
+
+/**
+ * The sentence that sits between "New Coworker Alert:" and "Details:". // pragma: allowlist secret
+ * A summary that already ends in ? or ! keeps that mark, so the text
+ * never reads "?. Details". A summary that ends in a period, or in no
+ * punctuation, renders exactly one period.
+ */
+export function ownerAlertSentence(summary: string): string {
+  const trimmed = summary.trim();
+  if (/[?!]$/.test(trimmed)) return trimmed;
+  return `${trimTrailingChars(trimmed, ".")}.`;
+}
 
 export type DispatchChannelResult = {
   channel: NotificationDeliveryChannel;
@@ -834,6 +851,33 @@ export async function dispatchUrgentNotification(
     return { results };
   }
 
+  // Dashboard only: the first knowledge-contradiction sweep writes the
+  // notification the owner sees in the dashboard and does not text,
+  // email, or ping any other channel. No skipped rows for the channels
+  // that were never in play.
+  if (input.dashboardOnly === true) { // pragma: allowlist secret
+    if (targets.dashboardEnabled && !targets.unsubscribed) {
+      results.push(await recordRow(input.businessId, "dashboard", "sent", summary, kind, payload));
+      return { results };
+    }
+    const reason = targets.unsubscribed ? "unsubscribed" : "dashboard_alerts_disabled";
+    results.push(
+      await recordRow(
+        input.businessId,
+        "dashboard",
+        "skipped",
+        summary,
+        kind,
+        payload,
+        reason
+      )
+    );
+    // A skipped dashboard row was not delivered. Throwing keeps the
+    // sweep from stamping alerted_at, so a later run can still send
+    // SMS or email once this is no longer the first sweep.
+    throw new Error(`dashboard_only_not_delivered:${reason}`);
+  }
+
   // 1) Dashboard channel, only suppressed if the toggle is off (or unsubscribed-from-all).
   if (targets.dashboardEnabled && !targets.unsubscribed) {
     results.push(
@@ -1114,7 +1158,7 @@ export async function dispatchUrgentNotification(
       const alertLine =
         phiFree?.smsBody ??
         smsBody ??
-        `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`;
+        `New Coworker Alert: ${ownerAlertSentence(summary)} Details: ${dashboardUrl}`; // pragma: allowlist secret
       const claimable =
         claimableAlert
           ? `${alertLine}\nReply 1 to claim, or claim them in the dashboard.`
@@ -1295,7 +1339,7 @@ export async function dispatchUrgentNotification(
     const text =
       phiFree?.smsBody ??
       smsBody ??
-      `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`;
+      `New Coworker Alert: ${ownerAlertSentence(summary)} Details: ${dashboardUrl}`; // pragma: allowlist secret
     try {
       // Owner alerts follow the owner's saved UI language, keyed to the
       // OWNER login email (a custom alert_email may be someone else's).
@@ -1381,7 +1425,7 @@ export async function dispatchUrgentNotification(
     const text =
       phiFree?.smsBody ??
       smsBody ??
-      `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`;
+      `New Coworker Alert: ${ownerAlertSentence(summary)} Details: ${dashboardUrl}`; // pragma: allowlist secret
     try {
       const delivered = await deliverSlackAlert({
         businessId: input.businessId,

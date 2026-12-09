@@ -178,8 +178,16 @@ export const DEFAULT_AGENT_INSTRUCTIONS_FALLBACK =
 export function buildAgentInstructions(
   config: Pick<ConfigRow, "soul_md" | "identity_md" | "memory_md" | "website_md" | "profile_md">,
   documentsMd: string = "",
-  openConflictsOrOpts: KnowledgeConflictRow[] | { brand?: string | BrandIdentity | null } = [],
-  opts: { brand?: string | BrandIdentity | null } = {}
+  openConflictsOrOpts: KnowledgeConflictRow[] | {
+    brand?: string | BrandIdentity | null;
+    businessPhone?: string | null;
+    businessAddress?: string | null;
+  } = [],
+  opts: {
+    brand?: string | BrandIdentity | null;
+    businessPhone?: string | null;
+    businessAddress?: string | null;
+  } = {}
 ): string {
   const trim = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
   // The third argument accepts either the open-conflicts array (the vault
@@ -190,9 +198,15 @@ export function buildAgentInstructions(
   const openConflicts: KnowledgeConflictRow[] = Array.isArray(openConflictsOrOpts)
     ? openConflictsOrOpts
     : [];
-  const brandOpts: { brand?: string | BrandIdentity | null } = Array.isArray(openConflictsOrOpts)
-    ? opts
-    : openConflictsOrOpts;
+  const brandOpts: {
+    brand?: string | BrandIdentity | null;
+    businessPhone?: string | null;
+    businessAddress?: string | null;
+  } = Array.isArray(openConflictsOrOpts) ? opts : openConflictsOrOpts;
+  const holdOffContext = {
+    businessPhone: brandOpts.businessPhone,
+    businessAddress: brandOpts.businessAddress
+  };
   // A BrandIdentity object (key plus display name) resolves through
   // toBrandIdentity; a bare string still matches on the heading text.
   const brand = toBrandIdentity(brandOpts.brand);
@@ -206,7 +220,7 @@ export function buildAgentInstructions(
   // through untouched: their values are settled and quotable again.
   // Brand filtering runs first (a dropped section needs no redaction),
   // then redaction runs over the visible text.
-  const redact = (value: string): string => redactContestedValues(value, openConflicts);
+  const redact = (value: string): string => redactContestedValues(value, openConflicts, holdOffContext);
   const section = (md: unknown): { text: string; dropped: boolean } => {
     const part = filter(trim(md));
     return { text: redact(part.filtered), dropped: part.dropped };
@@ -243,7 +257,7 @@ export function buildAgentInstructions(
   // settles it. The note names the fact and where the disagreement lives,
   // never the values themselves, so the model says it will confirm
   // instead of guessing.
-  const holdOffNote = formatHoldOffNote(openConflicts);
+  const holdOffNote = formatHoldOffNote(openConflicts, holdOffContext);
   if (holdOffNote) parts.push(holdOffNote);
   if (parts.length === 0) return DEFAULT_AGENT_INSTRUCTIONS_FALLBACK;
   if (!brand && droppedBrandSections) parts.push(BRAND_POLICY_GUARD_LINE);
@@ -598,7 +612,10 @@ export async function syncVaultToVps(
   if (!publicIp) return { ok: false, reason: "no_public_ip" };
 
   const documentsMd = buildDocumentsDigestMd(documents, now);
-  const instructions = buildAgentInstructions(config, documentsMd, openConflicts);
+  const instructions = buildAgentInstructions(config, documentsMd, openConflicts, {
+    businessPhone: biz.phone ?? null,
+    businessAddress: biz.address ?? null
+  });
 
   // On-box knowledge-graph projection (graph tenants only, mode off keeps
   // the command byte-identical). A graph read failure must never block the

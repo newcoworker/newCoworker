@@ -132,7 +132,7 @@ describe("api/dashboard/knowledge-conflicts route", () => {
     expect(res.status).toBe(200);
     expect(body.data.conflicts).toHaveLength(1);
     expect(body.data.conflicts[0].question).toBe(
-      "Your AI says $100/week and $200/week in different places. Which is current?"
+      "Your AI has price as $100/week in one place and $200/week in another. Which is right?"
     );
     expect(body.data.conflicts[0].values).toHaveLength(2);
   });

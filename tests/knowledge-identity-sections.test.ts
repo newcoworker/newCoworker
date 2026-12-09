@@ -1,3 +1,4 @@
+process.env.KNOWLEDGE_CONTRADICTION_HOLDOFF_ENABLED = "true"; // pragma: allowlist secret
 /**
  * Identity-section splice core (get/update_business_knowledge).
  *

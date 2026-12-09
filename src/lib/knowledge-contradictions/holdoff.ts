@@ -18,6 +18,7 @@
  * that heads the owner context block when no conflict is open.
  */
 
+import { MAX_CONFLICT_VALUES, OWNER_AUTHORED_SOURCES } from "./detect";
 import {
   collapsedExcerptSpans,
   dayQualifiedExcerptSpans,
@@ -26,7 +27,83 @@ import {
   replaceExactMoneySpellings
 } from "./extract";
 import type { ExtractedFact } from "./extract";
+import { knowledgeContradictionHoldoffEnabled } from "./flags";
 import type { KnowledgeConflictRow } from "./store";
+
+/** Canonical business facts the hold-off must not hide. */
+export type HoldOffContext = {
+  businessPhone?: string | null;
+  businessAddress?: string | null;
+};
+
+function phoneKey(value: string): string {
+  const digits = value.replace(/\D/g, "");
+  if (digits.length === 11 && digits.startsWith("1")) return digits.slice(1);
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
+
+function samePhone(left: string, right: string): boolean {
+  const a = phoneKey(left);
+  const b = phoneKey(right);
+  return a.length >= 10 && a === b;
+}
+
+function sameAddress(left: string, right: string): boolean {
+  const norm = (value: string) => value.toLowerCase().replace(/[.,]/g, "").replace(/\s+/g, " ").trim();
+  const a = norm(left);
+  return a !== "" && a === norm(right);
+}
+
+/**
+ * Both rival values are stated by an owner-authored record (identity,
+ * soul, memory.md, or a flow step). A memory fact, a sent message, or
+ * a partner note on only one side is not enough to hide the fact.
+ */
+function bothSidesOwnerAuthored(conflict: KnowledgeConflictRow): boolean {
+  if (conflict.values.length === 0) return false;
+  return conflict.values.every((value) =>
+    value.locations.some((location) => OWNER_AUTHORED_SOURCES.has(location.source))
+  );
+}
+
+/**
+ * The conflict names the business's own phone or address. Holding it
+ * off would make the AI refuse to quote that primary fact.
+ */
+function protectsCanonical(conflict: KnowledgeConflictRow, context: HoldOffContext): boolean {
+  if (conflict.kind === "phone" && context.businessPhone) {
+    const phone = context.businessPhone;
+    return conflict.values.some((value) =>
+      [value.displayValue, ...value.displayValues].some((display) => samePhone(display, phone))
+    );
+  }
+  if (conflict.kind === "address" && context.businessAddress) {
+    const address = context.businessAddress;
+    return conflict.values.some((value) =>
+      [value.displayValue, ...value.displayValues].some((display) => sameAddress(display, address))
+    );
+  }
+  return false;
+}
+
+/**
+ * Conflicts the hold-off may act on. The flag defaults off. A group
+ * bigger than MAX_CONFLICT_VALUES, a one-sided low-confidence source,
+ * and the business's own phone or address are all left quotable.
+ */
+function holdOffConflicts(
+  conflicts: KnowledgeConflictRow[],
+  context: HoldOffContext
+): KnowledgeConflictRow[] {
+  // Callers already return early when the hold-off flag is off.
+  return conflicts.filter((conflict) => {
+    if (conflict.status !== "open") return false;
+    if (conflict.values.length > MAX_CONFLICT_VALUES) return false;
+    if (!bothSidesOwnerAuthored(conflict)) return false;
+    if (protectsCanonical(conflict, context)) return false;
+    return true; // pragma: allowlist secret
+  });
+}
 
 /**
  * Marker written over a contested value inside knowledge text. The
@@ -58,7 +135,6 @@ function contestedSentences(conflicts: KnowledgeConflictRow[]): Array<{
   const seen = new Set<string>();
   const excerpts: Array<{ excerpt: string; dayQualifier: string | null }> = [];
   for (const conflict of conflicts) {
-    if (conflict.status !== "open") continue;
     const dayQualifier = dayQualifierForConflict(conflict.fact_key);
     for (const value of conflict.values) {
       for (const location of value.locations) {
@@ -122,9 +198,14 @@ function redactCollapsedExcerpt(text: string, excerpt: string): string {
  * sentence is the contested claim, not the amount. Text with no open
  * conflict passes through untouched.
  */
-export function redactContestedValues(text: string, conflicts: KnowledgeConflictRow[]): string {
+export function redactContestedValues(
+  text: string,
+  conflicts: KnowledgeConflictRow[],
+  context: HoldOffContext = {}
+): string {
+  if (!knowledgeContradictionHoldoffEnabled()) return text;
   let redacted = text;
-  for (const { excerpt: sentence, dayQualifier } of contestedSentences(conflicts)) {
+  for (const { excerpt: sentence, dayQualifier } of contestedSentences(holdOffConflicts(conflicts, context))) {
     const money = extractFacts({
       source: "identity",
       location: "contested sentence",
@@ -171,8 +252,13 @@ function holdOffLineForConflict(conflict: KnowledgeConflictRow): string {
 }
 
 /** The hold-off block for every open conflict, or null when none are open. */
-export function formatHoldOffNote(conflicts: KnowledgeConflictRow[]): string | null {
-  if (conflicts.length === 0) return null;
-  const lines = conflicts.map(holdOffLineForConflict);
+export function formatHoldOffNote(
+  conflicts: KnowledgeConflictRow[],
+  context: HoldOffContext = {}
+): string | null {
+  if (!knowledgeContradictionHoldoffEnabled()) return null;
+  const eligible = holdOffConflicts(conflicts, context);
+  if (eligible.length === 0) return null;
+  const lines = eligible.map(holdOffLineForConflict);
   return `UNCONFIRMED FACTS (this overrides the business configuration below; do not quote these facts, the owner has not settled them):\n${lines.join("\n")}`;
 }

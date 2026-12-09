@@ -43,15 +43,33 @@
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { getBusinessConfig } from "@/lib/db/configs";
-import { listBusinesses, type BusinessRow } from "@/lib/db/businesses";
-import { listActiveFactsForBusiness } from "@/lib/memory/graph-db";
+import { getBusiness, listBusinesses, type BusinessRow } from "@/lib/db/businesses";
+import { getNotificationPreferences } from "@/lib/db/notification-preferences";
+import { recordSystemLog } from "@/lib/db/system-logs";
+import {
+  listActiveFactsForBusiness,
+  listMemoryEntities,
+  type MemoryEntityRow,
+  type MemoryFactRow
+} from "@/lib/memory/graph-db";
 import { listAiFlows, type AiFlowRow } from "@/lib/ai-flows/db";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
 import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
 import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
 import { logger } from "@/lib/logger";
-import { detectConflicts, conflictQuestion, factValuesAgree, type ConflictSource, type ConflictValue, type DetectedConflict } from "./detect";
-import { extractFacts } from "./extract";
+import {
+  detectConflicts,
+  conflictDigest,
+  KNOWLEDGE_CONFLICTS_HREF,
+  factValuesAgree,
+  type ConflictSource,
+  type DetectContacts,
+  type DetectedConflict
+} from "./detect";
+import {
+  knowledgeContradictionAlertsEnabled,
+  knowledgeContradictionDryRunEnv
+} from "./flags";
 import {
   detectPolicyConflicts,
   extractPolicyFacts,
@@ -142,7 +160,7 @@ function shouldRetryAlert(
 /** Per-table page cap: the window is short, this is a guard, not a filter. */
 const OUTBOUND_LIMIT = 200;
 
-type OutboundSmsRow = { id: string; body: string; created_at: string };
+type OutboundSmsRow = { id: string; body: string; created_at: string; to_e164?: string | null };
 type OutboundEmailRow = {
   id: string;
   subject: string | null;
@@ -185,7 +203,7 @@ async function listRecentOutboundMessages(
     const [sms, email] = await Promise.all([
       readBox<OutboundSmsRow>(businessId, {
         table: "sms_outbound_log",
-        columns: ["id", "body", "created_at"],
+        columns: ["id", "body", "created_at", "to_e164"],
         filters: [
           { column: "business_id", op: "eq", value: businessId },
           { column: "created_at", op: "gte", value: sinceIso }
@@ -224,7 +242,7 @@ async function readCentralOutbound(
   const [smsRes, emailRes] = await Promise.all([
     db
       .from("sms_outbound_log")
-      .select("id, body, created_at")
+      .select("id, body, created_at, to_e164")
       .eq("business_id", businessId)
       .gte("created_at", sinceIso)
       .order("created_at", { ascending: false })
@@ -290,6 +308,10 @@ type ScanBusinessDeps = {
   client?: SupabaseClient;
   fetchConfig?: typeof getBusinessConfig;
   fetchFacts?: typeof listActiveFactsForBusiness;
+  fetchEntities?: typeof listMemoryEntities;
+  fetchBusiness?: typeof getBusiness;
+  /** Contact and outbound phones, plus contact addresses, for the detector. */
+  fetchContacts?: (businessId: string, sinceIso: string) => Promise<DetectContacts>;
   fetchFlows?: typeof listAiFlows;
   fetchOutbound?: (businessId: string, sinceIso: string) => Promise<RecentOutbound>;
   findMatching?: typeof findMatchingConflict;
@@ -318,6 +340,26 @@ type ScanBusinessDeps = {
     opts?: { signal?: AbortSignal }
   ) => Promise<PolicyExtractResult>;
   now?: () => Date;
+  /** Owner toggle. Missing or unreadable prefs stay on. The kill switch is separate. */
+  contradictionAlertsEnabled?: (businessId: string) => Promise<boolean>;
+  /** Whether a knowledge_conflict notification was sent in the last 7 days. */
+  hasRecentDigest?: (businessId: string, now: Date) => Promise<boolean>;
+  /** Whether this tenant already has any knowledge_conflicts row. */
+  hasPriorConflicts?: (businessId: string) => Promise<boolean>;
+  /** Review mode: detect and record, never store, hold off, or alert. */
+  dryRun?: boolean;
+};
+
+type KnowledgeConflictFinding = {
+  businessId: string;
+  alertText: string;
+  conflicts: Array<{
+    factKey: string;
+    factLabel: string;
+    kind: string;
+    question: string;
+    values: string[];
+  }>;
 };
 
 type ScanBusinessResult = {
@@ -327,7 +369,132 @@ type ScanBusinessResult = {
   newConflicts: number;
   deduped: number;
   alertsSent: number;
+  finding: KnowledgeConflictFinding | null;
 };
+
+/* c8 ignore start -- production IO; tests inject these deps */
+async function loadEntities(businessId: string): Promise<MemoryEntityRow[]> {
+  try {
+    return await listMemoryEntities(businessId);
+  } catch (err) {
+    logger.warn("knowledge-contradiction-sweep: entity read failed", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return [];
+  }
+}
+
+async function loadContactSet(businessId: string, _sinceIso: string): Promise<DetectContacts> {
+  try {
+    const db = await createSupabaseServiceClient();
+    const business = await getBusiness(businessId, db);
+    // Recent outbound recipients are added in gatherSources from the
+    // residency-routed outbound read. sms_outbound_log is purged from
+    // central for a vps tenant, so this helper does not query it.
+    const [entities, contactsRes] = await Promise.all([
+      loadEntities(businessId),
+      db.from("contacts").select("customer_e164, alias_e164s").eq("business_id", businessId).limit(2000)
+    ]);
+    const phones: string[] = [];
+    const addresses: string[] = [];
+    for (const entity of entities) {
+      if (entity.customer_e164) phones.push(entity.customer_e164);
+      for (const phone of entity.phones ?? []) phones.push(phone);
+    }
+    const contactRows = (contactsRes.data ?? []) as Array<{
+      customer_e164?: string | null;
+      alias_e164s?: string[] | null;
+    }>;
+    for (const row of contactRows) {
+      if (row.customer_e164) phones.push(row.customer_e164);
+      for (const alias of row.alias_e164s ?? []) phones.push(alias);
+    }
+    return {
+      phones,
+      addresses,
+      businessPhone: business?.phone ?? null,
+      businessAddress: business?.address ?? null
+    };
+  } catch (err) {
+    logger.warn("knowledge-contradiction-sweep: contact read failed", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return {};
+  }
+}
+
+async function readOwnerWantsContradictionAlerts(businessId: string): Promise<boolean> {
+  try {
+    const prefs = await getNotificationPreferences(businessId);
+    if (!prefs) return true; // pragma: allowlist secret
+    return prefs.knowledge_contradiction_alerts !== false;
+  } catch (err) {
+    logger.warn("knowledge-contradiction-sweep: preference read failed, alerts stay on", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return true; // pragma: allowlist secret
+  }
+}
+
+async function readRecentDigest(businessId: string, now: Date): Promise<boolean> {
+  try {
+    const since = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const db = await createSupabaseServiceClient();
+    const vps = await isVpsReadMode(businessId, db);
+    if (vps) {
+      const rows = await readMovedRows<{ id: string }>(businessId, {
+        table: "notifications",
+        columns: ["id"],
+        filters: [
+          { column: "business_id", op: "eq", value: businessId },
+          { column: "kind", op: "eq", value: "knowledge_conflict" },
+          { column: "status", op: "eq", value: "sent" },
+          { column: "created_at", op: "gte", value: since }
+        ],
+        limit: 1
+      });
+      return rows.length > 0;
+    }
+    const { data, error } = await db
+      .from("notifications")
+      .select("id")
+      .eq("business_id", businessId)
+      .eq("kind", "knowledge_conflict")
+      .eq("status", "sent")
+      .gte("created_at", since)
+      .limit(1);
+    if (error) throw new Error(error.message);
+    return (data ?? []).length > 0;
+  } catch (err) {
+    logger.warn("knowledge-contradiction-sweep: digest lookup failed, not treating it as recent", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return false;
+  }
+}
+
+async function readPriorConflicts(businessId: string): Promise<boolean> {
+  try {
+    const db = await createSupabaseServiceClient();
+    const { count, error } = await db
+      .from("knowledge_conflicts")
+      .select("id", { count: "exact", head: true }) // pragma: allowlist secret
+      .eq("business_id", businessId);
+    if (error) throw new Error(error.message);
+    return (count ?? 0) > 0;
+  } catch (err) {
+    logger.warn("knowledge-contradiction-sweep: prior-conflict lookup failed", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return false;
+  }
+}
+/* c8 ignore stop */
 
 function resolveScanDeps(deps: ScanBusinessDeps): Required<
   Omit<ScanBusinessDeps, "client">
@@ -337,6 +504,17 @@ function resolveScanDeps(deps: ScanBusinessDeps): Required<
     client: deps.client,
     fetchConfig: deps.fetchConfig ?? getBusinessConfig,
     fetchFacts: deps.fetchFacts ?? listActiveFactsForBusiness,
+    fetchEntities: deps.fetchEntities ?? loadEntities,
+    fetchBusiness:
+      deps.fetchBusiness ??
+      (async (id: string) => {
+        try {
+          return await getBusiness(id);
+        } catch {
+          return null;
+        }
+      }),
+    fetchContacts: deps.fetchContacts ?? loadContactSet,
     fetchFlows: deps.fetchFlows ?? listAiFlows,
     fetchOutbound:
       deps.fetchOutbound ??
@@ -357,7 +535,11 @@ function resolveScanDeps(deps: ScanBusinessDeps): Required<
     dispatch: deps.dispatch ?? dispatchUrgentNotification,
     scheduleVault: deps.scheduleVault ?? scheduleVaultSync,
     extractPolicies: deps.extractPolicies ?? extractPolicyFacts,
-    now: deps.now ?? (() => new Date())
+    now: deps.now ?? (() => new Date()),
+    contradictionAlertsEnabled: deps.contradictionAlertsEnabled ?? readOwnerWantsContradictionAlerts,
+    hasRecentDigest: deps.hasRecentDigest ?? readRecentDigest,
+    hasPriorConflicts: deps.hasPriorConflicts ?? readPriorConflicts,
+    dryRun: deps.dryRun === true // pragma: allowlist secret
   };
   /* c8 ignore stop */
 }
@@ -365,23 +547,37 @@ function resolveScanDeps(deps: ScanBusinessDeps): Required<
 async function gatherSources(
   businessId: string,
   deps: ReturnType<typeof resolveScanDeps>
-): Promise<ConflictSource[]> {
+): Promise<{ sources: ConflictSource[]; contacts: DetectContacts }> {
   const sinceIso = new Date(
     deps.now().getTime() - OUTBOUND_WINDOW_DAYS * 24 * 60 * 60 * 1000
   ).toISOString();
-  const [config, facts, flows, outbound] = await Promise.all([
+  const [config, facts, entities, business, flows, outbound, contacts] = await Promise.all([
     deps.fetchConfig(businessId),
     deps.fetchFacts(businessId),
+    deps.fetchEntities(businessId),
+    deps.fetchBusiness(businessId),
     deps.fetchFlows(businessId),
-    deps.fetchOutbound(businessId, sinceIso)
+    deps.fetchOutbound(businessId, sinceIso),
+    deps.fetchContacts(businessId, sinceIso)
   ]);
+  const entityById = new Map(entities.map((entity) => [entity.id, entity]));
+  const businessName = business?.name ?? "";
+  const contactSet: DetectContacts = {
+    ...contacts,
+    businessPhone: contacts.businessPhone ?? business?.phone ?? null,
+    businessAddress: contacts.businessAddress ?? business?.address ?? null
+  };
+  for (const sms of outbound.sms) {
+    if (sms.to_e164) contactSet.phones = [...(contactSet.phones ?? []), sms.to_e164];
+  }
   const sources: ConflictSource[] = [];
   if (config?.identity_md) {
     sources.push({
       source: "identity",
       location: "identity.md",
       text: config.identity_md,
-      ref: { kind: "identity" }
+      ref: { kind: "identity" },
+      subject: "self"
     });
   }
   if (config?.soul_md) {
@@ -389,7 +585,8 @@ async function gatherSources(
       source: "soul",
       location: "soul.md",
       text: config.soul_md,
-      ref: { kind: "soul" }
+      ref: { kind: "soul" },
+      subject: "self"
     });
   }
   if (config?.memory_md) {
@@ -397,16 +594,25 @@ async function gatherSources(
       source: "memory",
       location: "memory.md",
       text: config.memory_md,
-      ref: { kind: "memory" }
+      ref: { kind: "memory" },
+      subject: "self"
     });
   }
-  for (const fact of facts) {
-    const text = `${fact.object_value ?? ""} ${fact.source_text ?? ""}`.trim();
+  for (const fact of facts as MemoryFactRow[]) {
+    if (SKIP_MEMORY_FACT_SOURCES.has(fact.source)) continue;
+    const entity = entityById.get(fact.subject_entity_id);
+    if (isSkippedSubject(entity)) continue;
+    const businessSubject = isBusinessEntity(entity, businessName);
+    if (!businessSubject && !isBusinessFactPredicate(fact.predicate)) continue;
+    // object_value only. source_text is the raw conversation or document
+    // chunk and stays off the extractor; the card can still quote it.
+    const text = (fact.object_value ?? "").trim();
     if (!text) continue;
     sources.push({
       source: "memory_fact",
       location: `memory fact ${fact.predicate}`,
       text,
+      subject: businessSubject ? "self" : fact.subject_entity_id,
       ref: {
         kind: "memory_fact",
         factId: fact.id,
@@ -427,7 +633,8 @@ async function gatherSources(
           flowName: flow.name,
           stepId: step.stepId,
           field: step.field
-        }
+        },
+        subject: "self"
       });
     }
   }
@@ -436,7 +643,8 @@ async function gatherSources(
       source: "sms_outbound",
       location: `sent SMS ${shortDate(sms.created_at)}`,
       text: sms.body,
-      ref: { kind: "outbound", table: "sms_outbound_log", rowId: sms.id }
+      ref: { kind: "outbound", table: "sms_outbound_log", rowId: sms.id },
+      subject: "self"
     });
   }
   for (const email of outbound.email) {
@@ -446,104 +654,59 @@ async function gatherSources(
       source: "email_outbound",
       location: `sent email ${shortDate(email.created_at)}`,
       text,
-      ref: { kind: "outbound", table: "email_log", rowId: email.id }
+      ref: { kind: "outbound", table: "email_log", rowId: email.id },
+      subject: "self"
     });
   }
-  return sources;
+  return { sources, contacts: contactSet };
 }
 
 /** Sources that are history, never live knowledge: sent SMS and email. */
 const OUTBOUND_SOURCES = new Set(["sms_outbound", "email_outbound"]);
 
-/**
- * The confirmed value, in the comparable form the row itself stored:
- * the cluster it came from. A bare confirmed value ("9am-5pm", policy
- * text) never re-extracts to the row's fact key, so the stored cluster
- * is the form that works for every kind. But the owner may confirm a
- * typed-in value no stored cluster holds (BDD: $150/week, free text,
- * not a pick): then no stored cluster contains it, and the guard would
- * skip the row and re-open the settled conflict. Build the cluster
- * from the confirmed value itself in that case: a deterministic value
- * extracts to its comparable form, and a policy claim compares by its
- * lowercased statement, the form detection stores. The fact key is
- * never re-extracted: the guard already matched the row by its stored
- * fact key.
- */
-function confirmedCluster(row: KnowledgeConflictRow, confirmedValue: string): ConflictValue {
-  const stored = (row.values ?? []).find((value) => value.displayValues.includes(confirmedValue));
-  if (stored) return stored;
-  const extracted = extractFacts({
-    source: "identity",
-    location: "confirmed value",
-    ref: { kind: "identity" },
-    text: confirmedValue
-  })[0];
-  if (extracted) {
-    return {
-      displayValue: confirmedValue,
-      displayValues: [confirmedValue],
-      normalized: extracted.normalized,
-      rangeHigh: extracted.rangeHigh,
-      unit: extracted.unit,
-      locations: []
-    };
-  }
-  return {
-    displayValue: confirmedValue,
-    displayValues: [confirmedValue],
-    normalized: confirmedValue.toLowerCase().replace(/\s+/g, " ").replace(/[.?!]+$/g, "").trim(),
-    locations: []
-  };
+/** Fact surfaces that quote customers, leads, or calls, never the business. */
+const SKIP_MEMORY_FACT_SOURCES = new Set([
+  "customer_sms",
+  "voice_call",
+  "email_unanswered",
+  "customer_pinned_notes",
+  "aiflow_lead"
+]);
+
+function isBusinessFactPredicate(predicate: string): boolean {
+  const name = predicate.toLowerCase();
+  return (
+    name.includes("price") ||
+    name.includes("fee") ||
+    name.includes("hours") ||
+    name.includes("phone") ||
+    name.includes("address") ||
+    name.includes("offer")
+  );
 }
 
-/**
- * Whether this detected conflict is only the echo of one the owner
- * already settled. Sent messages are never rewritten, so the old value
- * stays in the 14-day window and keeps disagreeing with the confirmed
- * live value; that is not a new conflict. Outbound may still help
- * detect a FIRST conflict, but it must never form a new one against a
- * confirmed value: skip when some cluster still agrees with the
- * confirmed value and every cluster that disagrees with it is
- * outbound-only. A live value that moved on since the confirmation
- * keeps its disagreeing live cluster, so that case still alerts.
- */
-function conflictRehashesResolved(
-  conflict: DetectedConflict,
-  resolvedRows: KnowledgeConflictRow[]
-): boolean {
-  for (const row of resolvedRows) {
-    if (row.fact_key !== conflict.factKey || !row.resolution) continue;
-    const confirmed = confirmedCluster(row, row.resolution.confirmedValue);
-    let agrees = false;
-    let allDisagreeingOutboundOnly = true;
-    for (const value of conflict.values) {
-      if (
-        factValuesAgree(
-          {
-            kind: conflict.kind,
-            normalized: value.normalized,
-            rangeHigh: value.rangeHigh,
-            unit: value.unit
-          },
-          {
-            kind: row.kind,
-            normalized: confirmed.normalized,
-            rangeHigh: confirmed.rangeHigh,
-            unit: confirmed.unit
-          }
-        )
-      ) {
-        agrees = true;
-        continue;
-      }
-      if (!value.locations.every((loc) => OUTBOUND_SOURCES.has(loc.source))) {
-        allDisagreeingOutboundOnly = false;
-        break;
-      }
-    }
-    if (agrees && allDisagreeingOutboundOnly) return true;
-  }
-  return false;
+function isSkippedSubject(entity: MemoryEntityRow | undefined): boolean {
+  if (!entity) return false;
+  if (entity.customer_e164) return true; // pragma: allowlist secret
+  return entity.kind === "person" || entity.kind === "place";
+}
+
+function isBusinessEntity(entity: MemoryEntityRow | undefined, businessName: string): boolean {
+  if (!entity || isSkippedSubject(entity)) return false;
+  if (entity.kind !== "organization") return false;
+  if (entity.source === "business_profile") return true; // pragma: allowlist secret
+  const name = businessName.trim().toLowerCase();
+  return name !== "" && entity.canonical_name.trim().toLowerCase() === name;
+}
+
+/** Phones and emails masked for a review log an operator can read. */
+function maskReviewText(value: string): string {
+  const emails = value.replace(/\b([A-Z0-9._%+-])[A-Z0-9._%+-]*@([A-Z0-9.-]+\.[A-Z]{2,})\b/gi, "$1***@$2");
+  return emails.replace(/\+?\d[\d\s().-]{8,}\d/g, (phone) => {
+    const digits = phone.replace(/\D/g, "");
+    if (digits.length < 10) return phone;
+    return `***-***-${digits.slice(-4)}`;
+  });
 }
 
 /**
@@ -573,27 +736,30 @@ function conflictRehashesResolved(
  * message actually left in this run: alertsSent counts sends, not
  * stamp-only retries.
  */
-type ConflictAlertOutcome = { dispatched: boolean; stamped: boolean; sent: boolean };
-
-async function dispatchConflictAlert(
+async function dispatchDigestAlert(
   businessId: string,
-  conflict: DetectedConflict,
-  rowId: string,
+  conflicts: DetectedConflict[],
+  rowIds: string[],
+  dashboardOnly: boolean,
   dispatch: ReturnType<typeof resolveScanDeps>["dispatch"]
 ): Promise<boolean> {
   try {
     await dispatch({
       businessId,
-      summary: conflictQuestion(conflict),
+      summary: conflictDigest(conflicts),
       kind: "knowledge_conflict",
-      ctaPath: "/dashboard",
-      payload: { conflict_id: rowId, fact_key: conflict.factKey }
+      ctaPath: KNOWLEDGE_CONFLICTS_HREF,
+      dashboardOnly,
+      payload: {
+        conflict_ids: rowIds,
+        fact_keys: conflicts.map((conflict) => conflict.factKey)
+      }
     });
     return true;
   } catch (err) {
     logger.error("knowledge-contradiction-sweep: owner alert dispatch failed", {
       businessId,
-      conflictId: rowId,
+      conflictIds: rowIds,
       error: err instanceof Error ? err.message : String(err)
     });
     return false;
@@ -663,35 +829,78 @@ async function releaseAlertDispatch(
   }
 }
 
+type DigestItem = {
+  conflict: DetectedConflict;
+  rowId: string;
+  alreadyDispatched: boolean;
+};
+
+function reviewFinding(businessId: string, conflicts: DetectedConflict[]): KnowledgeConflictFinding {
+  return {
+    businessId,
+    alertText: conflicts.length === 0 ? "" : maskReviewText(conflictDigest(conflicts)),
+    conflicts: conflicts.map((conflict) => ({
+      factKey: conflict.factKey,
+      factLabel: conflict.factLabel,
+      kind: conflict.kind,
+      question: maskReviewText(conflictDigest([conflict])),
+      values: conflict.values.map((value) => maskReviewText(value.displayValue))
+    }))
+  };
+}
+
 /**
- * Alert the owner about one conflict: claim the send, dispatch only
- * when the claim won, release the claim when the send failed, then
- * stamp alerted best-effort. When the caller already knows the
- * dispatch landed (alreadyDispatched), the claim and the dispatch
- * are skipped and only the stamp runs. See the semantics note above.
+ * One digest for every conflict this run still owes the owner.
+ * A value update is not in `items`: the card refreshes with no message.
+ * The owner toggle and the 7-day cap both skip the send. The first
+ * sweep for a tenant with no prior rows writes the dashboard
+ * notification only.
  */
-async function alertConflict(
+async function sendConflictDigest(
   businessId: string,
-  conflict: DetectedConflict,
-  rowId: string,
+  items: DigestItem[],
   deps: ReturnType<typeof resolveScanDeps>,
-  opts: { alreadyDispatched?: boolean } = {}
-): Promise<ConflictAlertOutcome> {
-  if (!opts.alreadyDispatched) {
-    const claimed = await claimAlertDispatch(businessId, rowId, deps.claimDispatched);
-    if (!claimed) return { dispatched: false, stamped: false, sent: false };
-    const dispatched = await dispatchConflictAlert(businessId, conflict, rowId, deps.dispatch);
-    if (!dispatched) {
-      await releaseAlertDispatch(businessId, rowId, deps.releaseDispatched);
-      return { dispatched: false, stamped: false, sent: false };
-    }
-    // The dispatch landed and the claim already recorded
-    // dispatched_at, so no separate dispatched stamp runs.
-    const stamped = await stampConflictAlerted(businessId, rowId, deps.markAlerted);
-    return { dispatched: true, stamped, sent: true };
+  hadPrior: boolean
+): Promise<boolean> {
+  if (items.length === 0) return false;
+  if (!(await deps.contradictionAlertsEnabled(businessId))) return false;
+  if (await deps.hasRecentDigest(businessId, deps.now())) {
+    logger.warn("knowledge-contradiction-sweep: digest cap reached, not alerting", { businessId });
+    return false;
   }
-  const stamped = await stampConflictAlerted(businessId, rowId, deps.markAlerted);
-  return { dispatched: true, stamped, sent: false };
+  const claimed: DigestItem[] = [];
+  for (const item of items) {
+    if (item.alreadyDispatched) {
+      claimed.push(item);
+      continue;
+    }
+    if (await claimAlertDispatch(businessId, item.rowId, deps.claimDispatched)) claimed.push(item);
+  }
+  if (claimed.length === 0) return false;
+  const needsSend = claimed.some((item) => !item.alreadyDispatched);
+  if (!needsSend) {
+    for (const item of claimed) {
+      await stampConflictAlerted(businessId, item.rowId, deps.markAlerted);
+    }
+    return false;
+  }
+  const sent = await dispatchDigestAlert(
+    businessId,
+    claimed.map((item) => item.conflict),
+    claimed.map((item) => item.rowId),
+    !hadPrior,
+    deps.dispatch
+  );
+  if (!sent) {
+    for (const item of claimed) {
+      if (!item.alreadyDispatched) await releaseAlertDispatch(businessId, item.rowId, deps.releaseDispatched);
+    }
+    return false;
+  }
+  for (const item of claimed) {
+    await stampConflictAlerted(businessId, item.rowId, deps.markAlerted);
+  }
+  return true; // pragma: allowlist secret
 }
 
 /**
@@ -705,8 +914,9 @@ async function scanBusiness(
   deps: ScanBusinessDeps = {}
 ): Promise<ScanBusinessResult> {
   const resolved = resolveScanDeps(deps);
-  const sources = await gatherSources(businessId, resolved);
-  const deterministic = detectConflicts(sources);
+  const gathered = await gatherSources(businessId, resolved);
+  const sources = gathered.sources;
+  const deterministic = detectConflicts(sources, gathered.contacts);
   // Policy/offer facts come from the model (gap (c)); a failed or
   // unconfigured extraction contributes nothing and never blocks the
   // deterministic scan. Lower-confidence policy detections are
@@ -732,9 +942,19 @@ async function scanBusiness(
   } finally {
     clearTimeout(policyTimeout);
   }
-  const policyConflicts: PolicyConflict[] = policyExtracted.ok
-    ? detectPolicyConflicts(policyExtracted.facts)
-    : [];
+  const extractedPolicyFacts = policyExtracted.ok ? policyExtracted.facts : [];
+  const policyFacts = extractedPolicyFacts.filter((fact) => {
+    if (!OUTBOUND_SOURCES.has(fact.source)) return true; // pragma: allowlist secret
+    return extractedPolicyFacts.some(
+      (live) =>
+        !OUTBOUND_SOURCES.has(live.source) &&
+        factValuesAgree(
+          { kind: "policy", normalized: live.normalized },
+          { kind: "policy", normalized: fact.normalized }
+        )
+    );
+  });
+  const policyConflicts: PolicyConflict[] = detectPolicyConflicts(policyFacts);
   const alertablePolicy = policyConflicts.filter((conflict) => conflict.alertable);
   if (policyConflicts.length > alertablePolicy.length) {
     logger.warn("knowledge-contradiction-sweep: low-confidence policy conflict dropped, not alerted", {
@@ -743,10 +963,35 @@ async function scanBusiness(
     });
   }
   const conflicts: DetectedConflict[] = [...deterministic, ...alertablePolicy];
-  const resolvedRows = conflicts.length > 0 ? await resolved.listResolved(businessId) : [];
+  if (resolved.dryRun) {
+    const finding = reviewFinding(businessId, conflicts);
+    if (conflicts.length > 0) {
+      await recordSystemLog({
+        businessId,
+        source: "knowledge-contradiction-sweep",
+        level: "info",
+        event: "knowledge_contradiction_dry_run",
+        message: finding.alertText.slice(0, 500),
+        payload: { conflicts: finding.conflicts }
+      });
+    }
+    return {
+      businessId,
+      sourcesScanned: sources.length,
+      conflictsFound: conflicts.length,
+      newConflicts: 0,
+      deduped: 0,
+      alertsSent: 0,
+      finding
+    };
+  }
+  // Read this BEFORE the insert loop. A count taken after the inserts
+  // sees this run's own rows and treats a first sweep as a later one,
+  // so the dashboard-only path never applies.
+  const hadPrior = conflicts.length > 0 ? await resolved.hasPriorConflicts(businessId) : false;
   let newConflicts = 0;
   let deduped = 0;
-  let alertsSent = 0;
+  const digest: DigestItem[] = [];
   for (const conflict of conflicts) {
     const existing = await resolved.findMatching(businessId, conflict);
     if (existing) {
@@ -764,10 +1009,9 @@ async function scanBusiness(
         // was settled between the match and the write the update
         // returns null, so the re-alert is skipped: the owner was
         // already answered by the resolution, and the vault still syncs.
-        const updated = await resolved.updateValues(existing.id, conflict.values);
-        if (updated && (await alertConflict(businessId, conflict, existing.id, resolved)).sent) {
-          alertsSent += 1;
-        }
+        await resolved.updateValues(existing.id, conflict.values);
+        // The card and the vault refresh either way. A value update does
+        // not send another digest.
         resolved.scheduleVault(businessId);
       } else if (existing.status === "open" && !existing.alerted_at) {
         // The first alert never fully landed: retry it now, inside
@@ -777,15 +1021,11 @@ async function scanBusiness(
         // (dispatched_at set) the retry only re-stamps it and never
         // dispatches again, so the owner is asked once per alert.
         if (shouldRetryAlert(existing, resolved.now())) {
-          if (
-            (
-              await alertConflict(businessId, conflict, existing.id, resolved, {
-                alreadyDispatched: existing.dispatched_at != null
-              })
-            ).sent
-          ) {
-            alertsSent += 1;
-          }
+          digest.push({
+            conflict,
+            rowId: existing.id,
+            alreadyDispatched: existing.dispatched_at != null
+          });
           resolved.scheduleVault(businessId);
         } else {
           logger.warn("knowledge-contradiction-sweep: re-dispatch cap reached, not re-alerting", {
@@ -797,27 +1037,23 @@ async function scanBusiness(
       }
       continue;
     }
-    if (conflictRehashesResolved(conflict, resolvedRows)) {
-      deduped += 1;
-      continue;
-    }
     const row: KnowledgeConflictRow = await resolved.insert(businessId, conflict);
     newConflicts += 1;
     // The vault syncs as soon as the conflict is stored: a later alert
     // failure, or a later insert failure in this run, must not leave
     // the vault quoting the disputed value.
     resolved.scheduleVault(businessId);
-    if ((await alertConflict(businessId, conflict, row.id, resolved)).sent) {
-      alertsSent += 1;
-    }
+    digest.push({ conflict, rowId: row.id, alreadyDispatched: false });
   }
+  const alertsSent = (await sendConflictDigest(businessId, digest, resolved, hadPrior)) ? 1 : 0;
   return {
     businessId,
     sourcesScanned: sources.length,
     conflictsFound: conflicts.length,
     newConflicts,
     deduped,
-    alertsSent
+    alertsSent,
+    finding: null
   };
 }
 
@@ -850,7 +1086,26 @@ export type ScanAllResult = {
   unscanned: string[];
   /** First unscanned tenant id, or null when the fleet was fully covered. */
   resumeFrom: string | null;
+  /** Whether the alerts kill switch skipped the run. */
+  skipped?: boolean;
+  /** Dry-run review, one entry per tenant that had anything to report. */
+  findings?: KnowledgeConflictFinding[];
 };
+
+function emptySweepResult(skipped = false): ScanAllResult {
+  return {
+    scanned: 0,
+    newConflicts: 0,
+    deduped: 0,
+    alertsSent: 0,
+    errors: [],
+    partial: false,
+    unscanned: [],
+    resumeFrom: null,
+    skipped,
+    findings: []
+  };
+}
 
 /**
  * Tenants scanned at once. Three bounds the concurrent Gemini calls
@@ -876,6 +1131,11 @@ function isScannableBusiness(business: Pick<BusinessRow, "status">): boolean {
 
 /** Scan every live tenant. One tenant's failure is recorded, never fatal. */
 export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAllResult> {
+  const dryRun = deps.dryRun === true || knowledgeContradictionDryRunEnv(); // pragma: allowlist secret
+  if (!dryRun && !knowledgeContradictionAlertsEnabled()) {
+    logger.info("knowledge-contradiction-sweep: alerts disabled, skipping run");
+    return emptySweepResult(true); // pragma: allowlist secret
+  }
   /* c8 ignore start -- production default; tests inject listBusinesses */
   const list = deps.listBusinesses ?? listBusinesses;
   const scanOne = deps.scanOne ?? scanBusiness;
@@ -902,6 +1162,7 @@ export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAll
     }
   }
   const queue = businesses.slice(startIndex);
+  const findings: KnowledgeConflictFinding[] = [];
   const result: ScanAllResult = {
     scanned: 0,
     newConflicts: 0,
@@ -910,7 +1171,8 @@ export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAll
     errors: [],
     partial: false,
     unscanned: [],
-    resumeFrom: null
+    resumeFrom: null,
+    findings
   };
   let attempted = 0;
   while (attempted < queue.length) {
@@ -926,7 +1188,9 @@ export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAll
     // early still writes the resume row for the unscanned tenants.
     if (nowMs() - startedAt + SWEEP_BATCH_RESERVE_MS > SWEEP_ROUTE_CAP_MS) break;
     const batch = queue.slice(attempted, attempted + SWEEP_SCAN_CONCURRENCY);
-    const settled = await Promise.allSettled(batch.map((business) => scanOne(business.id, deps)));
+    const settled = await Promise.allSettled(
+      batch.map((business) => scanOne(business.id, { ...deps, dryRun }))
+    );
     for (let i = 0; i < batch.length; i += 1) {
       const business = batch[i];
       const outcome = settled[i];
@@ -935,6 +1199,9 @@ export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAll
         result.newConflicts += outcome.value.newConflicts;
         result.deduped += outcome.value.deduped;
         result.alertsSent += outcome.value.alertsSent;
+        if (outcome.value.finding && outcome.value.finding.conflicts.length > 0) {
+          findings.push(outcome.value.finding);
+        }
       } else {
         const reason = outcome.reason;
         const message = reason instanceof Error ? reason.message : String(reason);

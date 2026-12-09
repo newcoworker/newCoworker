@@ -25,6 +25,22 @@ serve(async (req: Request) => {
     return json({ ok: false, error: "unauthorized" }, 401);
   }
 
+  // Same kill switch as the Next.js sweep. Unset means off, so a cron
+  // tick does not reach the app until the secret is explicitly enabled.
+  // A dry-run body still forwards: review does not send alerts.
+  const alertsFlag = (Deno.env.get("KNOWLEDGE_CONTRADICTION_ALERTS_ENABLED") ?? "").trim().toLowerCase();
+  const alertsOn = alertsFlag === "1" || alertsFlag === "true" || alertsFlag === "on" || alertsFlag === "yes"; // pragma: allowlist secret
+  let dryRun = false;
+  try {
+    const body = (await req.clone().json()) as { dryRun?: unknown };
+    dryRun = body?.dryRun === true; // pragma: allowlist secret
+  } catch {
+    dryRun = false;
+  }
+  if (!dryRun && !alertsOn) {
+    return json({ ok: true, skipped: true, reason: "alerts_disabled" }, 200); // pragma: allowlist secret
+  }
+
   const appUrl = (Deno.env.get("NEXT_PUBLIC_APP_URL") ?? "").trim();
   const cronSecret = (Deno.env.get("INTERNAL_CRON_SECRET") ?? "").trim();
   if (!appUrl || !cronSecret) {
@@ -56,7 +72,7 @@ serve(async (req: Request) => {
         // when Origin matches NEXT_PUBLIC_APP_URL.
         Origin: appUrl
       },
-      body: "{}",
+      body: JSON.stringify({ dryRun }),
       signal: controller.signal
     });
     const text = await res.text();

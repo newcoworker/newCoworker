@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AiFlowRow } from "@/lib/ai-flows/db";
+import * as businesses from "@/lib/db/businesses";
 import { detectConflicts, spanHash } from "@/lib/knowledge-contradictions/detect";
 import {
   dayQualifiedExcerptSpans,
@@ -46,7 +47,7 @@ function kypConflict(): KnowledgeConflictRow {
     {
       source: "flow",
       location: "flow KYP Leads, step send_sms (send_sms)",
-      text: "Your first week is just $200/week.",
+      text: "Our weekly rate is $200/week.",
       ref: { kind: "flow", flowId: FLOW_ID, flowName: "KYP Leads", stepId: "send_sms", field: "body" }
     },
     {
@@ -85,7 +86,7 @@ function makeHarness(overrides: Record<string, unknown> = {}) {
     flowDef: {
       version: 1,
       trigger: { type: "manual" },
-      steps: [{ id: "send_sms", type: "send_sms", body: "Your first week is just $200/week." }]
+      steps: [{ id: "send_sms", type: "send_sms", body: "Our weekly rate is $200/week." }]
     } as Record<string, unknown>,
     facts: [] as Array<Record<string, unknown>>
   };
@@ -203,7 +204,7 @@ function flowStaleConflict(): KnowledgeConflictRow {
     {
       source: "flow",
       location: "flow KYP Leads, step send_sms (send_sms)",
-      text: "Your first week is just $100/week.",
+      text: "Our weekly rate is $100/week.",
       ref: {
         kind: "flow",
         flowId: FLOW_ID,
@@ -222,7 +223,7 @@ function flowStaleHarness() {
   harness.state.identityDoc = "## Pricing\nOur weekly rate is $200/week.";
   harness.state.memoryDoc = "The owner confirmed the price is $200/week.";
   (harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body =
-    "Your first week is just $100/week.";
+    "Our weekly rate is $100/week.";
   return harness;
 }
 
@@ -290,7 +291,7 @@ describe("knowledge-contradiction resolve", () => {
     expect(state.identityDoc).not.toContain("$100/week");
     expect(state.memoryDoc).toContain("$200/week");
     const step = (state.flowDef.steps as Array<Record<string, unknown>>)[0] as Record<string, unknown>;
-    expect(step.body).toBe("Your first week is just $200/week.");
+    expect(step.body).toBe("Our weekly rate is $200/week.");
     // The flow step already says the confirmed value, so there is no
     // write to persist and no prior edit to undo later; the edit is
     // recorded as skipped, not rewritten.
@@ -742,7 +743,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "memory",
         location: "memory.md",
-        text: "The owner confirmed the price is $150/month.",
+        text: "Our monthly rate is $150/month.",
         ref: { kind: "memory" }
       }
     ]);
@@ -768,7 +769,7 @@ describe("knowledge-contradiction resolve", () => {
     };
     const harness = makeHarness({ getConflict: vi.fn(async () => factConflict) });
     harness.state.identityDoc = "## Pricing\nOur monthly rate is $100/month, or $1200/year.";
-    harness.state.memoryDoc = "The owner confirmed the price is $150/month.";
+    harness.state.memoryDoc = "Our monthly rate is $150/month.";
     const result = await resolveConflict(BIZ, "conflict-1", "$150/month", ACTOR, harness.deps);
     expect(result.ok).toBe(true);
     expect(harness.state.identityDoc).toBe(
@@ -3962,7 +3963,7 @@ describe("knowledge-contradiction resolve", () => {
     expect(state.identityDoc).toContain("$100/week");
     expect(state.memoryDoc).toContain("$100/week");
     const step = (state.flowDef.steps as Array<Record<string, unknown>>)[0] as Record<string, unknown>;
-    expect(step.body).toBe("Your first week is just $200/week.");
+    expect(step.body).toBe("Our weekly rate is $200/week.");
     expect(deps.reopen).toHaveBeenCalledWith("conflict-1");
     expect(deps.scheduleVault).toHaveBeenCalledTimes(2);
   });
@@ -4085,7 +4086,7 @@ describe("knowledge-contradiction resolve", () => {
   it("fails the flow rewrite when the step text moved", async () => {
     const { state, deps } = makeHarness();
     (state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body =
-      "Your first week is just $300/week.";
+      "Our weekly rate is $300/week.";
     const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
     expect(result.ok).toBe(false);
     expect(result.edits[2]?.status).toBe("failed");
@@ -4414,7 +4415,7 @@ describe("knowledge-contradiction resolve", () => {
     expect(resolved.edits.map((e) => e.status)).toEqual(["skipped", "skipped", "rewritten"]);
     const resolution = deps.markResolved.mock.calls[0]?.[1] as ConflictResolution;
     (state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body =
-      "Your first week is just $999/week.";
+      "Our weekly rate is $999/week.";
     const resolvedRow: KnowledgeConflictRow = {
       ...flowStaleConflict(),
       status: "resolved",
@@ -4673,14 +4674,14 @@ describe("knowledge-contradiction resolve", () => {
       })
     });
     (harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body =
-      "Your first week is just $100/week.";
+      "Our weekly rate is $100/week.";
     harness.state.facts = facts;
     const resolved = await resolveConflict(BIZ, "conflict-1", "$150/week", ACTOR, harness.deps);
     expect(resolved.ok).toBe(true);
     const flowEdit = resolved.edits.find((edit) => edit.ref.kind === "flow");
     expect(flowEdit?.status).toBe("rewritten");
-    expect(flowEdit?.before).toBe("Your first week is just $100/week.");
-    expect(flowEdit?.after).toBe("Your first week is just $150/week.");
+    expect(flowEdit?.before).toBe("Our weekly rate is $100/week.");
+    expect(flowEdit?.after).toBe("Our weekly rate is $150/week.");
     const factEdit = resolved.edits.find((edit) => edit.ref.kind === "memory_fact");
     expect(factEdit?.status).toBe("rewritten");
     expect(factEdit?.before).toBe("weekly fee of $100/week");
@@ -4700,7 +4701,7 @@ describe("knowledge-contradiction resolve", () => {
     expect(first.edits.map((e) => e.status)).toEqual(["rewritten", "rewritten"]);
     expect(
       (harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body
-    ).toBe("Your first week is just $100/week.");
+    ).toBe("Our weekly rate is $100/week.");
     expect(harness.state.facts[0]?.object_value).toBe("weekly fee of $100/week");
     // The reverts wrote, so the vault is scheduled even though the
     // reopen failed. (One call already happened on the resolve.)
@@ -5228,7 +5229,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -5262,7 +5263,7 @@ describe("knowledge-contradiction resolve", () => {
     expect(undone.ok).toBe(true);
     expect(state.identityDoc).toBe(doc);
     const step = (state.flowDef.steps as Array<Record<string, unknown>>)[0] as Record<string, unknown>;
-    expect(step.body).toBe("Your first week is just $200/week.");
+    expect(step.body).toBe("Our weekly rate is $200/week.");
     expect(deps.reopen).toHaveBeenCalledWith("conflict-1");
   });
 
@@ -5282,7 +5283,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -5334,7 +5335,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -5387,7 +5388,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -5444,7 +5445,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -5505,7 +5506,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -5562,7 +5563,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -5622,7 +5623,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -5675,7 +5676,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -5720,7 +5721,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -5775,7 +5776,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -5840,7 +5841,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -5901,7 +5902,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -5957,7 +5958,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -6002,7 +6003,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -6052,7 +6053,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -6101,7 +6102,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -6154,7 +6155,7 @@ describe("knowledge-contradiction resolve", () => {
       {
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
-        text: "Your first week is just $200/week.",
+        text: "Our weekly rate is $200/week.",
         ref: {
           kind: "flow",
           flowId: FLOW_ID,
@@ -7958,7 +7959,7 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.state.identityDoc).toBe("## Pricing\nOur weekly rate is $100/week.");
     expect(harness.state.memoryDoc).toBe("The owner confirmed the price is $100/week.");
     expect((harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]?.body).toBe(
-      "Your first week is just $200/week."
+      "Our weekly rate is $200/week."
     );
     const memoryEdit = result.edits.find((edit) => edit.ref.kind === "memory");
     expect(memoryEdit?.status).toBe("failed");
@@ -8191,7 +8192,7 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.state.identityDoc).toBe("## Pricing\nOur weekly rate is $100/week.");
     expect(harness.state.memoryDoc).toBe("The owner confirmed the price is $100/week.");
     expect((harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]?.body).toBe(
-      "Your first week is just $200/week."
+      "Our weekly rate is $200/week."
     );
     const failed = result.edits.filter((edit) => edit.status === "failed");
     expect(failed).toHaveLength(1);
@@ -8633,11 +8634,11 @@ describe("knowledge-contradiction resolve", () => {
   it("rewrites a double-spaced spelling of the stale value in a flow step", async () => {
     const { state, deps } = makeHarness();
     (state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body =
-      "Your first week is just $200  /  week.";
+      "Our weekly rate is $200  /  week.";
     const result = await resolveConflict(BIZ, "conflict-1", "$200/week", ACTOR, deps);
     expect(result.ok).toBe(true);
     const step = (state.flowDef.steps as Array<Record<string, unknown>>)[0] as Record<string, unknown>;
-    expect(step.body).toBe("Your first week is just $200/week.");
+    expect(step.body).toBe("Our weekly rate is $200/week.");
     expect(deps.markResolved).toHaveBeenCalledTimes(1);
   });
 
@@ -8812,7 +8813,7 @@ describe("knowledge-contradiction resolve", () => {
     expect(state.memoryDoc).toBe("The owner confirmed the price is $100/week.");
     expect(
       (state.flowDef.steps as Array<Record<string, unknown>>)[0]?.body
-    ).toBe("Your first week is just $200/week.");
+    ).toBe("Our weekly rate is $200/week.");
   });
 
   it("rewrites each shared memory-fact predicate once, so undo succeeds", async () => {
@@ -10016,5 +10017,257 @@ describe("knowledge-contradiction resolve", () => {
     const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
     expect(identityEdit?.status).toBe("failed");
     expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+});
+
+describe("businesses.phone confirmation", () => {
+  const COLUMN = "(602) 555-0100";
+  const OTHER = "(480) 555-0199";
+
+  function phoneConflictRow(): KnowledgeConflictRow {
+    return {
+      id: "conflict-phone",
+      business_id: BIZ,
+      fact_key: "phone",
+      fact_label: "phone number",
+      kind: "phone",
+      status: "open",
+      detected_at: "2026-11-20T15:00:00Z",
+      resolved_at: null,
+      resolved_by: null,
+      resolution: null,
+      alerted_at: null,
+      created_at: "2026-11-20T15:00:00Z",
+      updated_at: "2026-11-20T15:00:00Z",
+      values: [
+        {
+          displayValue: COLUMN,
+          displayValues: [COLUMN],
+          normalized: "6025550100",
+          locations: [
+            {
+              source: "identity",
+              location: "businesses.phone",
+              excerpt: COLUMN,
+              subject: "self",
+              ref: { kind: "business_phone" }
+            }
+          ]
+        },
+        {
+          displayValue: OTHER,
+          displayValues: [OTHER],
+          normalized: "4805550199",
+          locations: [
+            {
+              source: "sms_outbound",
+              location: "sent SMS",
+              excerpt: `Call us at ${OTHER}.`,
+              subject: "self",
+              ref: { kind: "outbound", table: "sms_outbound_log", rowId: "sms-1" }
+            }
+          ]
+        }
+      ]
+    };
+  }
+
+  it("updates the column when the owner picks the other number, and undo restores it", async () => {
+    let phone: string | null = COLUMN;
+    const row = phoneConflictRow();
+    const deps = {
+      getConflict: vi.fn(async () => row),
+      claimResolution: vi.fn(async () => true), // pragma: allowlist secret
+      releaseResolution: vi.fn(async () => undefined),
+      readBusinessPhone: vi.fn(async () => phone),
+      updateBusinessPhone: vi.fn(async (_id: string, next: string) => {
+        phone = next;
+      }),
+      markResolved: vi.fn(async (_id: string, resolution: ConflictResolution) => {
+        row.status = "resolved";
+        row.resolution = resolution;
+        return row;
+      }),
+      reopen: vi.fn(async () => {
+        row.status = "open";
+        return row;
+      }),
+      scheduleVault: vi.fn(async () => undefined)
+    };
+    const confirmed = await resolveConflict(BIZ, row.id, OTHER, ACTOR, deps);
+    expect(confirmed.ok).toBe(true); // pragma: allowlist secret
+    expect(phone).toBe("+14805550199");
+    const columnEdit = confirmed.edits.find((edit) => edit.ref.kind === "business_phone");
+    expect(columnEdit?.status).toBe("rewritten");
+    expect(columnEdit?.before).toBe(COLUMN);
+    expect(columnEdit?.after).toBe("+14805550199");
+
+    const undone = await revertConflictResolution(BIZ, row.id, ACTOR, deps);
+    expect(undone.ok).toBe(true); // pragma: allowlist secret
+    expect(phone).toBe(COLUMN);
+  });
+
+  it("leaves the column alone when the owner confirms the number already stored", async () => {
+    let phone: string | null = COLUMN;
+    const row = phoneConflictRow();
+    const updateBusinessPhone = vi.fn(async (_id: string, next: string) => {
+      phone = next;
+    });
+    const confirmed = await resolveConflict(BIZ, row.id, COLUMN, ACTOR, {
+      getConflict: vi.fn(async () => row),
+      claimResolution: vi.fn(async () => true), // pragma: allowlist secret
+      releaseResolution: vi.fn(async () => undefined),
+      readBusinessPhone: vi.fn(async () => phone),
+      updateBusinessPhone,
+      markResolved: vi.fn(async () => row),
+      scheduleVault: vi.fn(async () => undefined)
+    });
+    expect(confirmed.ok).toBe(true); // pragma: allowlist secret
+    expect(updateBusinessPhone).not.toHaveBeenCalled();
+    expect(confirmed.edits.find((edit) => edit.ref.kind === "business_phone")?.status).toBe("unchanged");
+  });
+
+  it("refuses a confirmed answer that is not a phone number and leaves the column alone", async () => {
+    let phone: string | null = COLUMN;
+    const row = phoneConflictRow();
+    const updateBusinessPhone = vi.fn(async (_id: string, next: string) => {
+      phone = next;
+    });
+    const confirmed = await resolveConflict(BIZ, row.id, "call the office", ACTOR, {
+      getConflict: vi.fn(async () => row),
+      claimResolution: vi.fn(async () => true), // pragma: allowlist secret
+      releaseResolution: vi.fn(async () => undefined),
+      readBusinessPhone: vi.fn(async () => phone),
+      updateBusinessPhone,
+      markResolved: vi.fn(async () => row),
+      scheduleVault: vi.fn(async () => undefined)
+    });
+    expect(confirmed.ok).toBe(false);
+    expect(updateBusinessPhone).not.toHaveBeenCalled();
+    expect(phone).toBe(COLUMN);
+    expect(confirmed.edits.find((edit) => edit.ref.kind === "business_phone")?.status).toBe("failed");
+  });
+
+  it("restores the column on undo even when the read comes back empty, and refuses a phone that changed", async () => {
+    const row = phoneConflictRow();
+    row.status = "resolved";
+    row.resolution = {
+      confirmedValue: OTHER,
+      confirmedBy: ACTOR,
+      resolvedAt: "2026-11-21T00:00:00Z",
+      edits: [
+        {
+          location: "businesses.phone",
+          source: "identity",
+          before: COLUMN,
+          after: OTHER,
+          status: "rewritten",
+          ref: { kind: "business_phone" }
+        }
+      ]
+    };
+    let phone: string | null = null;
+    const updateBusinessPhone = vi.fn(async (_id: string, next: string) => {
+      phone = next;
+    });
+    const deps = {
+      getConflict: vi.fn(async () => row),
+      readBusinessPhone: vi.fn(async () => phone),
+      updateBusinessPhone,
+      reopen: vi.fn(async () => row),
+      scheduleVault: vi.fn(async () => undefined)
+    };
+    const restored = await revertConflictResolution(BIZ, row.id, ACTOR, deps);
+    expect(restored.ok).toBe(true); // pragma: allowlist secret
+    expect(phone).toBe(COLUMN);
+
+    phone = "(520) 555-0133";
+    row.status = "resolved";
+    const refused = await revertConflictResolution(BIZ, row.id, ACTOR, deps);
+    expect(refused.ok).toBe(false);
+    expect(phone).toBe("(520) 555-0133");
+    expect(refused.edits[0]?.status).toBe("failed");
+  });
+
+  it("does not write the column again when undo finds the prior number already there", async () => {
+    const row = phoneConflictRow();
+    row.status = "resolved";
+    row.resolution = {
+      confirmedValue: OTHER,
+      confirmedBy: ACTOR,
+      resolvedAt: "2026-11-21T00:00:00Z",
+      edits: [
+        {
+          location: "businesses.phone",
+          source: "identity",
+          before: COLUMN,
+          after: OTHER,
+          status: "rewritten",
+          ref: { kind: "business_phone" }
+        }
+      ]
+    };
+    const updateBusinessPhone = vi.fn(async () => undefined);
+    const restored = await revertConflictResolution(BIZ, row.id, ACTOR, {
+      getConflict: vi.fn(async () => row),
+      readBusinessPhone: vi.fn(async () => COLUMN),
+      updateBusinessPhone,
+      reopen: vi.fn(async () => row),
+      scheduleVault: vi.fn(async () => undefined)
+    });
+    expect(restored.ok).toBe(true); // pragma: allowlist secret
+    expect(updateBusinessPhone).not.toHaveBeenCalled();
+    expect(restored.edits[0]?.reason).toContain("already put back");
+  });
+
+  it("uses the card excerpt when the column read is empty", async () => {
+    const row = phoneConflictRow();
+    const updateBusinessPhone = vi.fn(async () => undefined);
+    const confirmed = await resolveConflict(BIZ, row.id, OTHER, ACTOR, {
+      getConflict: vi.fn(async () => row),
+      claimResolution: vi.fn(async () => true), // pragma: allowlist secret
+      releaseResolution: vi.fn(async () => undefined),
+      readBusinessPhone: vi.fn(async () => null),
+      updateBusinessPhone,
+      markResolved: vi.fn(async () => row),
+      scheduleVault: vi.fn(async () => undefined)
+    });
+    expect(confirmed.ok).toBe(true); // pragma: allowlist secret
+    const edit = confirmed.edits.find((item) => item.ref.kind === "business_phone");
+    expect(edit?.before).toBe(COLUMN);
+    expect(updateBusinessPhone).toHaveBeenCalledWith(BIZ, "+14805550199");
+  });
+
+  it("puts a free-form prior number back unchanged on undo", async () => {
+    const prior = "5188192";
+    let phone: string | null = prior;
+    const row = phoneConflictRow();
+    const write = vi.spyOn(businesses, "updateBusinessProfileFields").mockImplementation(async (_id, patch) => {
+      phone = (patch.phone as string | null | undefined) ?? null;
+    });
+    try {
+      const deps = {
+        getConflict: vi.fn(async () => row),
+        claimResolution: vi.fn(async () => true), // pragma: allowlist secret
+        releaseResolution: vi.fn(async () => undefined),
+        readBusinessPhone: vi.fn(async () => phone),
+        markResolved: vi.fn(async (_id: string, resolution: ConflictResolution) => {
+          row.status = "resolved";
+          row.resolution = resolution;
+          return row;
+        }),
+        reopen: vi.fn(async () => row),
+        scheduleVault: vi.fn(async () => undefined)
+      };
+      const confirmed = await resolveConflict(BIZ, row.id, OTHER, ACTOR, deps);
+      expect(confirmed.ok).toBe(true); // pragma: allowlist secret
+      expect(phone).toBe("+14805550199");
+      const undone = await revertConflictResolution(BIZ, row.id, ACTOR, deps);
+      expect(undone.ok).toBe(true); // pragma: allowlist secret
+      expect(phone).toBe(prior);
+      expect(write).toHaveBeenLastCalledWith(BIZ, { phone: prior });
+    } finally {
+      write.mockRestore();
+    }
   });
 });

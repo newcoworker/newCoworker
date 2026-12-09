@@ -6,6 +6,7 @@
  */
 
 import { ZOOM_ATTENDANCE_SCOPE_KIND } from "@/lib/bookings/attendance-core";
+import { KNOWLEDGE_CONFLICTS_HREF } from "@/lib/knowledge-contradictions/detect";
 import { guardOwnerFacingAlertText } from "../../../supabase/functions/_shared/owner_alert_text";
 import { calendlyReconnectPath } from "@/lib/calendly/reauth-copy";
 import { connectionReconnectPath } from "@/lib/connections/reauth-copy";
@@ -83,6 +84,10 @@ export function notificationLink(n: NotificationLike): NotificationLink {
   // A link click is always a text-thread event, so it stays on Messages even
   // when the stamped href is missing or was tampered with. The recipient
   // number is on the payload for the per-contact throttle, so use it.
+  if (kind === "knowledge_conflict") {
+    return { href: KNOWLEDGE_CONFLICTS_HREF, label: "Review conflicting facts" };
+  }
+
   if (kind === "link_click") {
     const clicked = readE164(p, "to_e164");
     return clicked

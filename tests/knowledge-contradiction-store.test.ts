@@ -553,14 +553,14 @@ describe("knowledge-contradiction store", () => {
     expect(conflictNeedsValueUpdate(match as KnowledgeConflictRow, changed)).toBe(true);
     const updated = await updateConflictValues(row.id, changed.values, db as never);
     expect(updated?.values).toHaveLength(3);
-    // The owner has not been told about the new value yet, so both
-    // alert stamps clear and the next alert attempt re-sends it.
-    expect(updated?.alerted_at).toBeNull();
-    expect(updated?.dispatched_at).toBeNull();
+    // A value update refreshes the card and keeps the alert stamps,
+    // so the owner is not asked again.
+    expect(updated?.alerted_at).not.toBeNull();
+    expect(updated?.dispatched_at).not.toBeNull();
     const stored = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
     expect(stored.values).toHaveLength(3);
-    expect(stored.alerted_at).toBeNull();
-    expect(stored.dispatched_at).toBeNull();
+    expect(stored.alerted_at).not.toBeNull();
+    expect(stored.dispatched_at).not.toBeNull();
   });
 
   it("does not treat a subset detection as a value update, and still matches the open row", async () => {
@@ -926,10 +926,10 @@ describe("knowledge-contradiction store", () => {
     await markConflictAlerted(row.id, db as never);
     await updateConflictValues(row.id, detected().values, db as never);
     const updated = (await getConflictById(BIZ, row.id, db as never)) as KnowledgeConflictRow;
-    expect(updated.dispatched_at).toBeNull();
-    expect(updated.alerted_at).toBeNull();
-    // Both stamps cleared, so a fresh claim wins again.
-    expect(await claimConflictDispatch(row.id, db as never)).toBe(true);
+    expect(updated.dispatched_at).not.toBeNull();
+    expect(updated.alerted_at).not.toBeNull();
+    // The stamps stay, so a second claim does not win and the owner is not re-asked.
+    expect(await claimConflictDispatch(row.id, db as never)).toBe(false);
   });
 
   it("round 11: claims a resolution once, then refuses the second claim", async () => {

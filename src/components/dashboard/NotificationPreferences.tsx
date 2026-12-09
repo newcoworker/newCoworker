@@ -99,6 +99,9 @@ export function NotificationPreferences({ businessId, initial, whatsappConnected
     initial.unassigned_booking_alerts ?? true
   );
   const [optOutSmsAlerts, setOptOutSmsAlerts] = useState(initial.opt_out_sms_alerts ?? true);
+  const [contradictionAlerts, setContradictionAlerts] = useState(
+    initial.knowledge_contradiction_alerts ?? true // pragma: allowlist secret
+  );
   const [categoryLeads, setCategoryLeads] = useState(initial.category_leads ?? true);
   const [categoryTeam, setCategoryTeam] = useState(initial.category_team ?? true);
   const [categorySystem, setCategorySystem] = useState(initial.category_system ?? true);
@@ -160,6 +163,7 @@ export function NotificationPreferences({ businessId, initial, whatsappConnected
       setCustomerReplyAlerts(next.customer_reply_alerts ?? false);
       setUnassignedBookingAlerts(next.unassigned_booking_alerts ?? true);
       setOptOutSmsAlerts(next.opt_out_sms_alerts ?? true);
+      setContradictionAlerts(next.knowledge_contradiction_alerts ?? true); // pragma: allowlist secret
       setCategoryLeads(next.category_leads ?? true);
       setCategoryTeam(next.category_team ?? true);
       setCategorySystem(next.category_system ?? true);
@@ -195,6 +199,7 @@ export function NotificationPreferences({ businessId, initial, whatsappConnected
     setCustomerReplyAlerts(prefs.customer_reply_alerts ?? false);
     setUnassignedBookingAlerts(prefs.unassigned_booking_alerts ?? true);
     setOptOutSmsAlerts(prefs.opt_out_sms_alerts ?? true);
+    setContradictionAlerts(prefs.knowledge_contradiction_alerts ?? true); // pragma: allowlist secret
     setCategoryLeads(prefs.category_leads ?? true);
     setCategoryTeam(prefs.category_team ?? true);
     setCategorySystem(prefs.category_system ?? true);
@@ -252,6 +257,7 @@ export function NotificationPreferences({ businessId, initial, whatsappConnected
           customer_reply_alerts: customerReplyAlerts,
           unassigned_booking_alerts: unassignedBookingAlerts,
           opt_out_sms_alerts: optOutSmsAlerts,
+          knowledge_contradiction_alerts: contradictionAlerts,
           category_leads: categoryLeads,
           category_team: categoryTeam,
           category_system: categorySystem,
@@ -477,6 +483,13 @@ export function NotificationPreferences({ businessId, initial, whatsappConnected
           description="Opt-outs always show in your dashboard, alert email and daily summary."
           checked={optOutSmsAlerts}
           onChange={setOptOutSmsAlerts}
+          disabled={loading || unsubscribing}
+        />
+        <ToggleRow
+          label="Contradiction alerts"
+          description="Get a message when your AI finds facts that disagree (like two different prices)."
+          checked={contradictionAlerts}
+          onChange={setContradictionAlerts}
           disabled={loading || unsubscribing}
         />
       </div>

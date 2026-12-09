@@ -1,3 +1,4 @@
+process.env.KNOWLEDGE_CONTRADICTION_HOLDOFF_ENABLED = "true"; // pragma: allowlist secret
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/mcp/auth", async (importOriginal) => {

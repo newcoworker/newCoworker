@@ -53,7 +53,7 @@ import type {
   FactKind,
   FactSourceKind
 } from "./extract";
-import { factValuesAgree, groundingSentence, spanHash, type ConflictValue, type DetectedConflict } from "./detect";
+import { factValuesAgree, groundingSentence, spanHash, MAX_CONFLICT_VALUES, type ConflictValue, type DetectedConflict } from "./detect";
 
 /** Policy families the model may extract. Nothing else is a policy fact. */
 type PolicyKind = "refund" | "cancellation" | "guarantee" | "promo";
@@ -107,6 +107,36 @@ const POLICY_CONFIDENCES: ReadonlySet<string> = new Set(["high", "medium", "low"
 
 function policyFactKey(kind: PolicyKind): string {
   return `policy:${kind}`;
+}
+
+const OFFER_STOP = new Set([
+  "a", "an", "the", "to", "of", "for", "and", "or", "in", "on", "with",
+  "within", "per", "all", "our", "your", "its", "their"
+]);
+const OFFER_NEGATION = new Set(["no", "not", "never", "without", "none", "non"]);
+
+/**
+ * The specific offer, with numbers and negation removed, so "20% off
+ * first month" and "10% off first month" share a group while "clinic
+ * 10-day trial" and "$50 back holiday head start" do not. Refunds,
+ * cancellations, and guarantees stay one family per kind: a polarity
+ * flip has to be able to meet its opposite.
+ */
+function offerSignature(statement: string): string {
+  const words = statement
+    .toLowerCase()
+    .replace(/n't\b/g, " not")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .flatMap((word) => (word.startsWith("non") && word.length > 3 ? [word.slice(3)] : [word]))
+    .filter((word) => word !== "" && !OFFER_STOP.has(word) && !OFFER_NEGATION.has(word) && !/^\d+$/.test(word));
+  return [...new Set(words)].sort().join(" ");
+}
+
+function policyGroupKey(fact: PolicyFact): string {
+  if (fact.kind !== "promo") return fact.factKey;
+  const signature = offerSignature(fact.normalized);
+  return signature === "" ? fact.factKey : `${fact.factKey}:${signature}`;
 }
 
 function policyFactLabel(kind: PolicyKind): string {
@@ -168,12 +198,13 @@ function toLocation(fact: PolicyFact): ConflictValue["locations"][number] {
 export function detectPolicyConflicts(facts: PolicyFact[]): PolicyConflict[] {
   const byKey = new Map<string, PolicyFact[]>();
   for (const fact of facts) {
-    const list = byKey.get(fact.factKey) ?? [];
+    const groupKey = policyGroupKey(fact);
+    const list = byKey.get(groupKey) ?? [];
     list.push(fact);
-    byKey.set(fact.factKey, list);
+    byKey.set(groupKey, list);
   }
   const conflicts: PolicyConflict[] = [];
-  for (const [factKey, group] of [...byKey.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+  for (const [, group] of [...byKey.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     type Cluster = { members: PolicyFact[]; anchor: PolicyFact };
     const clusters: Cluster[] = [];
     for (const fact of group) {
@@ -190,6 +221,15 @@ export function detectPolicyConflicts(facts: PolicyFact[]): PolicyConflict[] {
       clusters.push({ members: [fact], anchor: fact });
     }
     if (clusters.length < 2) continue;
+    const places = new Set(group.map((fact) => `${fact.source}|${fact.location}`));
+    if (places.size < 2) continue;
+    if (clusters.length > MAX_CONFLICT_VALUES) {
+      logger.warn("knowledge-contradiction: policy conflict dropped, too many values", {
+        factKey: group[0]?.factKey,
+        values: clusters.length
+      });
+      continue;
+    }
     const values: ConflictValue[] = clusters.map((cluster) => {
       const representative = cluster.members[0] as PolicyFact;
       const displayValues: string[] = [];
@@ -206,7 +246,7 @@ export function detectPolicyConflicts(facts: PolicyFact[]): PolicyConflict[] {
     const confidence = minConfidence(group.map((fact) => fact.confidence));
     const first = group[0] as PolicyFact;
     conflicts.push({
-      factKey,
+      factKey: first.factKey,
       factLabel: first.factLabel,
       kind: "policy" satisfies FactKind,
       values,

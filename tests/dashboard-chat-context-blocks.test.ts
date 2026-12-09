@@ -1,3 +1,4 @@
+process.env.KNOWLEDGE_CONTRADICTION_HOLDOFF_ENABLED = "true"; // pragma: allowlist secret
 /**
  * Shared owner-operator context blocks
  * (src/lib/dashboard-chat/context-blocks.ts): the connected-integrations

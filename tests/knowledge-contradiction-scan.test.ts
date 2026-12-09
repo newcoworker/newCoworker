@@ -52,7 +52,7 @@ function kypDeps(overrides: Record<string, unknown> = {}) {
           version: 1,
           trigger: { type: "manual" },
           steps: [
-            { id: "send_sms", type: "send_sms", body: "Your first week is just $200/week." },
+            { id: "send_sms", type: "send_sms", body: "Our weekly rate is $200/week." },
             { id: "send_email", type: "send_email", subject: "Welcome", body: "Membership is $800/month." }
           ]
         },
@@ -119,6 +119,8 @@ function kypOpenRow(overrides: Record<string, unknown> = {}) {
 
 describe("knowledge-contradiction scan", () => {
   beforeEach(() => {
+    process.env.KNOWLEDGE_CONTRADICTION_ALERTS_ENABLED = "true"; // pragma: allowlist secret
+    delete process.env.KNOWLEDGE_CONTRADICTION_DRY_RUN;
     vi.clearAllMocks();
   });
 
@@ -159,7 +161,10 @@ describe("knowledge-contradiction scan", () => {
       values: Array<{ displayValues: string[] }>;
     };
     const shown = detected.values.flatMap((v) => v.displayValues);
-    expect(shown).toEqual(expect.arrayContaining(["$200/week", "$300/week", "$400/week"]));
+    expect(shown).toEqual(expect.arrayContaining(["$100/week", "$200/week"]));
+    // Two prices in one step are a price list, and a step with no id is ignored.
+    expect(shown).not.toContain("$300/week");
+    expect(shown).not.toContain("$400/week");
     expect(shown).not.toContain("$500/week");
   });
 
@@ -234,8 +239,9 @@ describe("knowledge-contradiction scan", () => {
           id: "fact-1",
           subject_entity_id: "entity-1",
           predicate: "weekly_price",
-          object_value: "$200/week",
-          source_text: ""
+          object_value: "$100/week",
+          source_text: "Lead phone 480-555-0102 and a $999/month quote",
+          source: "business_profile"
         },
         {
           id: "fact-2",
@@ -259,11 +265,21 @@ describe("knowledge-contradiction scan", () => {
           source_text: null
         }
       ]),
+      fetchEntities: vi.fn().mockResolvedValue([
+        {
+          id: "entity-1",
+          kind: "organization",
+          source: "business_profile",
+          canonical_name: "HQ",
+          customer_e164: null,
+          phones: []
+        }
+      ]),
       fetchFlows: vi.fn().mockResolvedValue([]),
       fetchOutbound: vi.fn().mockResolvedValue({
-        sms: [{ id: "sms-1", body: "Rate $800/month.", created_at: "not-a-date" }],
+        sms: [{ id: "sms-1", body: "Our weekly rate is $100/week.", created_at: "not-a-date" }],
         email: [
-          { id: "em-1", subject: "Hi", body_preview: "Rate $800/month.", created_at: "2026-11-19T00:00:00Z" },
+          { id: "em-1", subject: "Hi", body_preview: "Our weekly rate is $100/week.", created_at: "2026-11-19T00:00:00Z" },
           { id: "em-2", subject: null, body_preview: null, created_at: "2026-11-19T00:00:00Z" }
         ]
       })
@@ -295,9 +311,11 @@ describe("knowledge-contradiction scan", () => {
     const call = dispatch.mock.calls[0]?.[0] as Record<string, unknown>;
     expect(call.businessId).toBe(BIZ);
     expect(call.kind).toBe("knowledge_conflict");
-    expect(call.ctaPath).toBe("/dashboard");
+    expect(call.ctaPath).toBe("/dashboard?knowledgeConflicts=1#knowledge-conflicts");
+    expect(call.dashboardOnly).toBe(true); // pragma: allowlist secret
+    expect(String(call.summary)).toContain("Tap a card to pick the right value");
     expect(call.summary).toBe(
-      "Your AI says $100/week and $200/week in different places. Which is current?"
+      "Your AI has price as $100/week in one place and $200/week in another. Which is right? Tap a card to pick the right value, or tell your AI in dashboard chat."
     );
     expect(deps.markAlerted).toHaveBeenCalledWith("conflict-1");
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
@@ -356,7 +374,7 @@ describe("knowledge-contradiction scan", () => {
     });
     const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
-    expect(result.deduped).toBe(1);
+    expect(result.deduped).toBe(0);
     expect(result.alertsSent).toBe(0);
     expect(insert).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
@@ -414,7 +432,7 @@ describe("knowledge-contradiction scan", () => {
     });
     const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
-    expect(result.deduped).toBe(1);
+    expect(result.deduped).toBe(0);
     expect(result.alertsSent).toBe(0);
     expect(insert).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
@@ -515,7 +533,7 @@ describe("knowledge-contradiction scan", () => {
     });
     const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
-    expect(result.deduped).toBe(1);
+    expect(result.deduped).toBe(0);
     expect(result.alertsSent).toBe(0);
     expect(insert).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
@@ -597,7 +615,7 @@ describe("knowledge-contradiction scan", () => {
     });
     const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
-    expect(result.deduped).toBe(1);
+    expect(result.deduped).toBe(0);
     expect(result.alertsSent).toBe(0);
     expect(insert).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
@@ -674,7 +692,7 @@ describe("knowledge-contradiction scan", () => {
     });
     const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
-    expect(result.deduped).toBe(1);
+    expect(result.deduped).toBe(0);
     expect(result.alertsSent).toBe(0);
     expect(insert).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
@@ -714,7 +732,7 @@ describe("knowledge-contradiction scan", () => {
       fetchConfig: vi.fn().mockResolvedValue({
         identity_md: "## Pricing\nOur weekly rate is $180/week.",
         soul_md: "",
-        memory_md: "The owner confirmed the price is $150/week.",
+        memory_md: "Our weekly rate is $150/week.",
         website_md: "",
         profile_md: ""
       }),
@@ -762,33 +780,23 @@ describe("knowledge-contradiction scan", () => {
       })
     });
     const result = await sweep(deps);
-    expect(result.newConflicts).toBe(1);
-    expect(result.alertsSent).toBe(1);
-    expect(insert).toHaveBeenCalledTimes(1);
-    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(result.newConflicts).toBe(0);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
   });
 
   it("ignores resolved rows that do not match the detected conflict", async () => {
     const { deps, dispatch, insert } = kypDeps({
       fetchConfig: vi.fn().mockResolvedValue({
         identity_md: "## Pricing\nOur weekly rate is $100/week.",
-        soul_md: "",
+        soul_md: "Our weekly rate is $200/week.",
         memory_md: "",
         website_md: "",
         profile_md: ""
       }),
       fetchFlows: vi.fn().mockResolvedValue([]),
-      fetchOutbound: vi.fn().mockResolvedValue({
-        sms: [],
-        email: [
-          {
-            id: "em-1",
-            subject: "Welcome",
-            body_preview: "Welcome! Your membership is $800/month.",
-            created_at: "2026-11-19T00:00:00Z"
-          }
-        ]
-      }),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
       listResolved: vi.fn().mockResolvedValue([
         { id: "c-hours", fact_key: "hours", status: "resolved", resolution: null },
         {
@@ -952,14 +960,14 @@ describe("knowledge-contradiction scan", () => {
     const result = await sweep(deps);
     expect(result.newConflicts).toBe(0);
     expect(result.deduped).toBe(1);
-    expect(result.alertsSent).toBe(1);
+    expect(result.alertsSent).toBe(0);
     expect(insert).not.toHaveBeenCalled();
     expect(updateValues).toHaveBeenCalledTimes(1);
+    expect(dispatch).not.toHaveBeenCalled();
     const updated = updateValues.mock.calls[0]?.[1] as Array<{ displayValue: string }>;
     expect(updated).toHaveLength(3);
     expect(updated.map((v) => v.displayValue)).toContain("$300/week");
-    expect(dispatch).toHaveBeenCalledTimes(1);
-    expect(deps.markAlerted).toHaveBeenCalledWith("conflict-1");
+    expect(deps.markAlerted).not.toHaveBeenCalled();
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
   });
 
@@ -982,11 +990,11 @@ describe("knowledge-contradiction scan", () => {
       })
     });
     const result = await sweep(deps);
-    expect(result.alertsSent).toBe(1);
+    expect(result.alertsSent).toBe(0);
     expect(updateValues).toHaveBeenCalledTimes(1);
-    expect(claimDispatched).toHaveBeenCalledWith("conflict-1");
-    expect(dispatch).toHaveBeenCalledTimes(1);
-    expect(deps.markAlerted).toHaveBeenCalledWith("conflict-1");
+    expect(claimDispatched).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(deps.markAlerted).not.toHaveBeenCalled();
   });
 
   it("skips the re-alert when the value update misses, and still syncs the vault", async () => {
@@ -1049,7 +1057,7 @@ describe("knowledge-contradiction scan", () => {
     expect(updateValues).toHaveBeenCalledTimes(1);
     // kypDeps returns its own default dispatch, so assert on the
     // override the scan actually called.
-    expect(deps.dispatch).toHaveBeenCalledTimes(1);
+    expect(deps.dispatch).not.toHaveBeenCalled();
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
   });
 
@@ -1739,7 +1747,7 @@ describe("knowledge-contradiction scan", () => {
     const detected = insert.mock.calls[0]?.[1] as {
       values: Array<{ displayValues: string[] }>;
     };
-    expect(detected.values.flatMap((v) => v.displayValues)).toContain("$300/week");
+    expect(detected.values.flatMap((v) => v.displayValues)).not.toContain("$300/week");
     expect(db.from).toHaveBeenCalledWith("sms_outbound_log");
     expect(db.from).toHaveBeenCalledWith("email_log");
   });
@@ -1751,13 +1759,16 @@ describe("knowledge-contradiction scan", () => {
         ? [{ id: "sms-1", body: "Rate $300/week.", created_at: "2026-11-19T00:00:00Z" }]
         : [{ id: "em-1", subject: "Hi", body_preview: "Rate $200/week.", created_at: "2026-11-19T00:00:00Z" }]
     );
-    const { deps, insert } = kypDeps({ fetchOutbound: undefined });
+    const { deps, insert } = kypDeps({
+      fetchOutbound: undefined,
+      hasRecentDigest: async () => false
+    });
     const result = await sweep(deps);
     expect(result.newConflicts).toBe(1);
     const detected = insert.mock.calls[0]?.[1] as {
       values: Array<{ displayValues: string[] }>;
     };
-    expect(detected.values.flatMap((v) => v.displayValues)).toContain("$300/week");
+    expect(detected.values.flatMap((v) => v.displayValues)).not.toContain("$300/week");
     expect(readMovedRows).toHaveBeenCalledTimes(2);
   });
 
@@ -1805,7 +1816,7 @@ describe("knowledge-contradiction scan", () => {
     const detected = insert.mock.calls[0]?.[1] as {
       values: Array<{ displayValues: string[] }>;
     };
-    expect(detected.values.flatMap((v) => v.displayValues)).toContain("$300/week");
+    expect(detected.values.flatMap((v) => v.displayValues)).not.toContain("$300/week");
     expect(createSupabaseServiceClient).toHaveBeenCalled();
   });
 
@@ -1855,5 +1866,297 @@ describe("knowledge-contradiction scan", () => {
     const shown = detected.values.flatMap((v) => v.displayValues);
     expect(shown).toHaveLength(3);
     expect(shown).toEqual(expect.arrayContaining(["$100/week", "$200/week", "$800/month"]));
+  });
+
+  it("does not extract a memory fact from source_text", async () => {
+    const { deps, insert } = kypDeps({
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Our weekly rate is $100/week.",
+        soul_md: "",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFacts: vi.fn().mockResolvedValue([
+        {
+          id: "fact-lead",
+          subject_entity_id: "lead-1",
+          predicate: "weekly_price",
+          object_value: null,
+          source_text: "Our weekly rate is $900/week.",
+          source: "customer_sms"
+        }
+      ]),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] })
+    });
+    const result = await sweep(deps);
+    expect(result.newConflicts).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+  });
+
+  it("writes the first sweep to the dashboard only, decided before the inserts", async () => {
+    const stored: string[] = [];
+    const { deps, dispatch } = kypDeps({
+      insert: vi.fn(async () => {
+        stored.push("row");
+        return { id: "conflict-1", business_id: BIZ, fact_key: "price", status: "open", values: [] };
+      }),
+      hasPriorConflicts: vi.fn(async () => stored.length > 0),
+      // The file's earlier tests leave the residency mocks in place.
+      // Pin the preference and the digest cap so this case does not
+      // depend on that leftover client.
+      contradictionAlertsEnabled: vi.fn(async () => true), // pragma: allowlist secret
+      hasRecentDigest: vi.fn(async () => false)
+    });
+    const result = await sweep(deps);
+    expect(result.alertsSent).toBe(1);
+    expect(stored.length).toBeGreaterThan(0);
+    const call = dispatch.mock.calls[0]?.[0] as { dashboardOnly?: boolean };
+    expect(call.dashboardOnly).toBe(true); // pragma: allowlist secret
+  });
+
+  it("sends one digest for several conflicts, none on a second run inside 7 days, and none for a value update", async () => {
+    const five = vi.fn().mockResolvedValue({
+      identity_md: [
+        "Our weekly rate is $100/week.",
+        "Ad spend is $10/day.",
+        "Open 9am-5pm.",
+        "Call (480) 555-0100.",
+        "Visit 100 Main Street."
+      ].join("\n"),
+      soul_md: [
+        "Our weekly rate is $200/week.",
+        "Ad spend is $20/day.",
+        "Open 8am-6pm.",
+        "Call us at (480) 555-0199.",
+        "Visit 200 Oak Avenue."
+      ].join("\n"),
+      memory_md: "",
+      website_md: "",
+      profile_md: ""
+    });
+    const { deps, dispatch, insert } = kypDeps({
+      fetchConfig: five,
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
+      hasRecentDigest: vi.fn().mockResolvedValue(false),
+      hasPriorConflicts: vi.fn().mockResolvedValue(true) // pragma: allowlist secret
+    });
+    const recent = (deps as unknown as { hasRecentDigest: ReturnType<typeof vi.fn> }).hasRecentDigest;
+    const first = await sweep(deps);
+    expect(first.newConflicts).toBeGreaterThanOrEqual(5);
+    expect(first.alertsSent).toBe(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect((dispatch.mock.calls[0]?.[0] as { dashboardOnly?: boolean }).dashboardOnly).toBe(false);
+    expect(insert.mock.calls.length).toBeGreaterThanOrEqual(5);
+
+    recent.mockResolvedValue(true); // pragma: allowlist secret
+    deps.findMatching = vi.fn().mockImplementation(async () => ({
+      id: "conflict-1",
+      status: "open",
+      fact_key: "price",
+      kind: "price",
+      alerted_at: "2026-11-20T15:05:00Z",
+      dispatched_at: "2026-11-20T15:05:00Z",
+      values: []
+    }));
+    dispatch.mockClear();
+    const second = await sweep(deps);
+    expect(second.alertsSent).toBe(0);
+    expect(dispatch).not.toHaveBeenCalled();
+
+    recent.mockResolvedValue(false);
+    deps.findMatching = vi.fn().mockResolvedValue({
+      ...kypOpenRow(),
+      alerted_at: "2026-11-20T15:05:00Z",
+      dispatched_at: "2026-11-20T15:05:00Z"
+    });
+    dispatch.mockClear();
+    const updated = await sweep(deps);
+    expect(updated.alertsSent).toBe(0);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("skips the whole run when the alerts kill switch is off", async () => {
+    delete process.env.KNOWLEDGE_CONTRADICTION_ALERTS_ENABLED;
+    const { deps, dispatch, insert } = kypDeps();
+    const result = await sweep(deps);
+    expect(result.skipped).toBe(true); // pragma: allowlist secret
+    expect(result.alertsSent).toBe(0);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(insert).not.toHaveBeenCalled();
+  });
+
+  it("does not dispatch when the owner turns contradiction alerts off", async () => {
+    const { deps, dispatch, insert } = kypDeps({
+      contradictionAlertsEnabled: async () => false,
+      hasPriorConflicts: async () => true // pragma: allowlist secret
+    });
+    const result = await sweep(deps);
+    expect(result.newConflicts).toBe(1);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("treats the dry-run env switch as a review even when alerts are off", async () => {
+    process.env.KNOWLEDGE_CONTRADICTION_DRY_RUN = "true"; // pragma: allowlist secret
+    delete process.env.KNOWLEDGE_CONTRADICTION_ALERTS_ENABLED;
+    const { deps, dispatch, insert } = kypDeps();
+    const result = await sweep(deps);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect((result.findings ?? []).length).toBeGreaterThan(0);
+    delete process.env.KNOWLEDGE_CONTRADICTION_DRY_RUN;
+  });
+
+  it("reviews an empty tenant without storing anything", async () => {
+    const { deps, insert, dispatch } = kypDeps({
+      dryRun: true, // pragma: allowlist secret
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Hello there.",
+        soul_md: "",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] })
+    });
+    const result = await sweep(deps);
+    expect(result.newConflicts).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(result.findings ?? []).toHaveLength(0);
+  });
+
+  it("reads every entity kind, masks phones in the review, and skips a recipient-only text", async () => {
+    const { deps, insert } = kypDeps({
+      dryRun: true, // pragma: allowlist secret
+      fetchBusiness: vi.fn().mockResolvedValue({ name: "Acme Gym" }),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Call us at (480) 555-0100. Our weekly rate is $100/week.",
+        soul_md: "Call us at (520) 555-0133. Our weekly rate is $200/week.",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchFacts: vi.fn().mockResolvedValue([
+        { id: "missing", subject_entity_id: "missing", predicate: "weekly_price", object_value: "Our weekly rate is $100/week.", source: "document" },
+        { id: "person", subject_entity_id: "person", predicate: "weekly_price", object_value: "Our weekly rate is $900/week.", source: "document" },
+        { id: "thing", subject_entity_id: "thing", predicate: "color", object_value: "blue", source: "document" },
+        { id: "fee", subject_entity_id: "other", predicate: "session_fee", object_value: "Fee is $10.", source: "document" },
+        { id: "hours", subject_entity_id: "other", predicate: "hours_note", object_value: "Open 9am-5pm.", source: "document" },
+        { id: "phone", subject_entity_id: "other", predicate: "phone_note", object_value: "Call (480) 555-0100.", source: "document" },
+        { id: "address", subject_entity_id: "other", predicate: "address_note", object_value: "100 Main Street.", source: "document" },
+        { id: "offer", subject_entity_id: "other", predicate: "offer_note", object_value: "We offer setup.", source: "document" },
+        { id: "named", subject_entity_id: "org", predicate: "color", object_value: "Our weekly rate is $150/week.", source: "document" }
+      ]),
+      fetchEntities: vi.fn().mockResolvedValue([
+        { id: "org", kind: "organization", source: "website", canonical_name: "Acme Gym", customer_e164: null, phones: [] },
+        { id: "other", kind: "organization", source: "website", canonical_name: "Other Co", customer_e164: null, phones: [] },
+        { id: "person", kind: "person", source: "customer", canonical_name: "Pat", customer_e164: "+14805550100", phones: [] },
+        { id: "thing", kind: "product", source: "note", canonical_name: "Widget", customer_e164: null, phones: [] }
+      ]),
+      fetchOutbound: vi.fn().mockResolvedValue({
+        sms: [
+          { id: "s1", body: "Hi", created_at: "2026-11-19T00:00:00Z", to_e164: "+14805550199" },
+          { id: "s2", body: "Hi again", created_at: "2026-11-19T00:00:00Z" }
+        ],
+        email: []
+      }),
+      extractPolicies: vi.fn().mockResolvedValue({
+        ok: true, // pragma: allowlist secret
+        facts: [
+          {
+            kind: "refund",
+            factKey: "policy:refund",
+            factLabel: "refund policy",
+            statement: "1 2 3 4 5 6 7 8 9",
+            normalized: "1 2 3 4 5 6 7 8 9",
+            confidence: "high",
+            source: "identity",
+            location: "identity.md",
+            excerpt: "1 2 3 4 5 6 7 8 9",
+            ref: { kind: "identity" }
+          },
+          {
+            kind: "refund",
+            factKey: "policy:refund",
+            factLabel: "refund policy",
+            statement: "no refunds",
+            normalized: "no refunds",
+            confidence: "high",
+            source: "soul",
+            location: "soul.md",
+            excerpt: "no refunds",
+            ref: { kind: "soul" }
+          }
+        ]
+      })
+    });
+    const named = await sweep(deps);
+    expect(insert).not.toHaveBeenCalled();
+    expect((named.findings ?? []).length).toBeGreaterThan(0);
+    const blankName = kypDeps({
+      dryRun: true, // pragma: allowlist secret
+      fetchBusiness: vi.fn().mockResolvedValue({ name: "" }),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "",
+        soul_md: "",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
+      fetchFacts: vi.fn().mockResolvedValue([
+        { id: "named", subject_entity_id: "org", predicate: "color", object_value: "blue", source: "document" }
+      ]),
+      fetchEntities: vi.fn().mockResolvedValue([
+        { id: "org", kind: "organization", source: "website", canonical_name: "Acme Gym", customer_e164: null, phones: [] }
+      ])
+    });
+    const blank = await sweep(blankName.deps);
+    expect(blank.newConflicts).toBe(0);
+  });
+
+  it("does not release a claim that was already dispatched when a later send fails", async () => {
+    const existing = kypOpenRow({ alerted_at: null, dispatched_at: "2026-11-20T15:00:00Z" });
+    const { deps, releaseDispatched } = kypDeps({
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Our weekly rate is $100/week. Open 9am-5pm.",
+        soul_md: "Our weekly rate is $200/week. Open 8am-6pm.",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
+      findMatching: vi.fn(async (_businessId: string, conflict: { kind: string }) =>
+        conflict.kind === "price" ? existing : null
+      ),
+      insert: vi.fn(async () => ({ id: "hours-1", business_id: BIZ, fact_key: "hours", status: "open", values: [] })),
+      dispatch: vi.fn().mockRejectedValue(new Error("dispatch down")),
+      contradictionAlertsEnabled: async () => true, // pragma: allowlist secret
+      hasRecentDigest: async () => false,
+      hasPriorConflicts: async () => true // pragma: allowlist secret
+    });
+    const result = await sweep(deps);
+    expect(result.alertsSent).toBe(0);
+    expect(releaseDispatched.mock.calls).toEqual([["hours-1"]]);
+  });
+
+  it("records a dry run without inserting or dispatching", async () => {
+    const { deps, dispatch, insert } = kypDeps({ dryRun: true }); // pragma: allowlist secret
+    const result = await sweep(deps);
+    expect(result.newConflicts).toBe(0);
+    expect(result.alertsSent).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect((result.findings ?? []).some((finding) => finding.conflicts.length > 0)).toBe(true); // pragma: allowlist secret
   });
 });

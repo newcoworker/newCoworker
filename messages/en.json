@@ -3130,7 +3130,8 @@
       },
       "knowledgeConflictHeading": {
         "title": "Your coworker found conflicting facts",
-        "subtitle": "Your AI has seen different values for the same fact. Pick the current one and it will fix every place that says otherwise."
+        "subtitle": "Your AI has seen different values for the same fact. Pick the current one and it will fix every place that says otherwise.",
+        "hint": "Tap a card to pick the right value, or tell your AI in dashboard chat."
       }
     },
     "activityFilters": {

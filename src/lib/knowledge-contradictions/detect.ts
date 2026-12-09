@@ -13,6 +13,7 @@
  * tests/knowledge-contradiction-detect.test.ts.
  */
 
+import { logger } from "@/lib/logger";
 import {
   extractFacts,
   moneyValuesAgree,
@@ -22,6 +23,28 @@ import {
   type FactKind,
   type MoneyUnit
 } from "./extract";
+
+/**
+ * A group with more disagreeing values than this is a list (a price
+ * menu, a contact dump), not a contradiction. It is dropped: never
+ * stored, never alerted, never held off.
+ */
+export const MAX_CONFLICT_VALUES = 3;
+
+/** Known contact phones and addresses the detector must ignore. */
+export type DetectContacts = {
+  phones?: string[];
+  addresses?: string[];
+  /** businesses.phone, the canonical business line. */
+  businessPhone?: string | null;
+  /** businesses.address. Passed through so callers can share one object. */
+  businessAddress?: string | null;
+};
+
+const OUTBOUND_FACT_SOURCES = new Set(["sms_outbound", "email_outbound"]);
+
+/** Owner-authored records. A hold-off requires both sides to come from these. */
+export const OWNER_AUTHORED_SOURCES = new Set(["identity", "soul", "memory", "flow"]);
 
 /** One disagreeing value cluster inside a conflict. */
 export type ConflictValue = {
@@ -83,7 +106,75 @@ function policyClaimsAgree(a: string, b: string): boolean {
   if (a === b) return true;
   if (a.length === 0 || b.length === 0) return false;
   if (polarityFlipped(a, b)) return false;
-  return substringAtWordBoundary(a, b) || substringAtWordBoundary(b, a);
+  if (bareNegationMismatch(a, b)) return false;
+  // A token subset is the same claim said more specifically, even when
+  // the shared words are not a contiguous substring: "free appraisal"
+  // beside "free certified appraisal to all sellers".
+  if (tokenSubset(a, b)) return true; // pragma: allowlist secret
+  if (substringAtWordBoundary(a, b) || substringAtWordBoundary(b, a)) return true; // pragma: allowlist secret
+  // Different numbers for the same term ("20% off" beside "10% off")
+  // are mutually exclusive. Distinct offers are not.
+  if (differentNumbersSameTerm(a, b)) return false;
+  // Anything else still disagrees. Promo offers that are merely different
+  // never reach this comparison: they are grouped apart in policy.ts.
+  return false;
+}
+
+/** Content-word set, negation token included, numbers kept as tokens. */
+function contentTokenSet(text: string): Set<string> {
+  return new Set(contentWords(text));
+}
+
+/**
+ * Whether one claim's content words are a subset of the other's.
+ * Equal token sets agree too ("appraisal free" beside "free appraisal").
+ * An empty claim is not a subset: that is the empty-statement case.
+ */
+function tokenSubset(a: string, b: string): boolean {
+  const left = contentTokenSet(a);
+  const right = contentTokenSet(b);
+  if (left.size === 0 || right.size === 0) return false;
+  const [smaller, larger] = left.size <= right.size ? [left, right] : [right, left];
+  for (const token of smaller) if (!larger.has(token)) return false;
+  return true; // pragma: allowlist secret
+}
+
+function numberTokens(text: string): string[] {
+  return contentWords(text).filter((word) => /^\d+$/.test(word));
+}
+
+function nonNumberTokens(text: string): Set<string> {
+  return new Set(contentWords(text).filter((word) => !/^\d+$/.test(word)));
+}
+
+/**
+ * Whether the two claims name the same term with different numbers.
+ * The non-number words of one side have to sit inside the other, so
+ * "10-day trial" beside "$50 back holiday head start" is two offers,
+ * not two amounts of one offer. A claim that is only a number still
+ * counts ("within 1" beside "within 14 days").
+ */
+function differentNumbersSameTerm(a: string, b: string): boolean {
+  const leftNumbers = numberTokens(a);
+  const rightNumbers = numberTokens(b);
+  if (leftNumbers.length === 0 || rightNumbers.length === 0) return false;
+  if (leftNumbers.join(",") === rightNumbers.join(",")) return false;
+  const leftWords = nonNumberTokens(a);
+  const rightWords = nonNumberTokens(b);
+  const [smaller, larger] = leftWords.size <= rightWords.size ? [leftWords, rightWords] : [rightWords, leftWords];
+  for (const token of smaller) if (!larger.has(token)) return false;
+  return true; // pragma: allowlist secret
+}
+
+/** A claim that is only a negation word disagrees with a real claim. */
+function bareNegationMismatch(a: string, b: string): boolean {
+  const onlyNegation = (statement: string): boolean => {
+    const parts = statement.split(" ").filter((part) => part !== "");
+    return parts.length > 0 && parts.every((part) => isNegationToken(part));
+  };
+  const left = onlyNegation(a);
+  const right = onlyNegation(b);
+  return left !== right && (left || right);
 }
 
 /** Whether a character is part of a word (a letter, a digit, or an underscore). */
@@ -434,7 +525,272 @@ function toLocation(fact: ExtractedFact): ConflictLocation {
     source: fact.source,
     location: fact.location,
     excerpt: fact.excerpt,
+    subject: fact.subject,
     ref: fact.ref
+  };
+}
+
+function factSubject(fact: ExtractedFact): string {
+  // Extraction always sets a subject, "self" when the caller omits one.
+  return fact.subject as string;
+}
+
+function isLiveFact(fact: ExtractedFact): boolean {
+  return !OUTBOUND_FACT_SOURCES.has(fact.source);
+}
+
+function sourceIdentity(fact: Pick<ExtractedFact, "source" | "location">): string {
+  return `${fact.source}|${fact.location}`;
+}
+
+function phoneDigits(value: string): string {
+  const digits = value.replace(/\D/g, "");
+  if (digits.length === 11 && digits.startsWith("1")) return digits.slice(1);
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
+
+function addressKey(value: string): string {
+  return value.toLowerCase().replace(/[.,]/g, "").replace(/\s+/g, " ").trim();
+}
+
+/** identity.md (or a location the tests name "identity.md"), the business phone record. */
+function isIdentityDoc(fact: Pick<ExtractedFact, "source" | "location">): boolean {
+  return fact.source === "identity" && /^identity(\.md)?$/i.test(fact.location.trim());
+}
+
+function textWindow(text: string, display: string, before: number): string {
+  const idx = text.toLowerCase().indexOf(display.toLowerCase());
+  // The display is the span taken from this text, so the search hits.
+  /* c8 ignore next */
+  if (idx < 0) return text.slice(0, before);
+  return text.slice(Math.max(0, idx - before), idx + display.length);
+}
+
+/** Name:, Phone:, Lead:, or Caller: sitting next to the value. */
+function nearLeadLabel(text: string, display: string): boolean {
+  return /(?:Name|Phone|Lead|Caller)\s*:/i.test(textWindow(text, display, 48));
+}
+
+/** "call us at", "text us at", or "call/text us at" next to the number. */
+function statesCallOrTextUs(text: string, display: string): boolean {
+  return /\b(?:call|text)(?:\s*(?:\/|or)\s*(?:call|text))?\s+us\s+at\b/i.test(
+    textWindow(text, display, 80)
+  );
+}
+
+function sourceTextFor(sources: ConflictSource[], fact: ExtractedFact): string {
+  const matches = sources.filter(
+    (source) => source.source === fact.source && source.location === fact.location
+  );
+  const hit = matches.find((source) => source.text.toLowerCase().includes(fact.displayValue.toLowerCase()));
+  // Every fact is extracted from one of these sources, and that source
+  // text contains the display.
+  /* c8 ignore next */
+  return (hit ?? matches[0])?.text ?? "";
+}
+
+function isSuppressedContact(
+  fact: ExtractedFact,
+  text: string,
+  phones: Set<string>,
+  addresses: Set<string>
+): boolean {
+  if (fact.kind === "phone") {
+    if (nearLeadLabel(text, fact.displayValue)) return true; // pragma: allowlist secret
+    if (isIdentityDoc(fact)) return false;
+    const key = phoneDigits(String(fact.normalized));
+    return key.length >= 10 && phones.has(key);
+  }
+  if (fact.kind === "address") {
+    if (nearLeadLabel(text, fact.displayValue)) return true; // pragma: allowlist secret
+    return addresses.has(addressKey(String(fact.normalized)));
+  }
+  return false;
+}
+
+function liveSourceCount(values: ConflictValue[]): number {
+  const ids = new Set<string>();
+  for (const value of values) {
+    for (const location of value.locations) {
+      if (OUTBOUND_FACT_SOURCES.has(location.source)) continue;
+      ids.add(`${location.source}|${location.location}`);
+    }
+  }
+  return ids.size;
+}
+
+function dropOversized(factKey: string, values: ConflictValue[]): ConflictValue[] | null {
+  const liveValues = values.filter((value) =>
+    value.locations.some((location) => !OUTBOUND_FACT_SOURCES.has(location.source))
+  );
+  if (liveValues.length < 2) return null;
+  if (liveSourceCount(liveValues) < 2) return null;
+  if (liveValues.length > MAX_CONFLICT_VALUES) {
+    logger.warn("knowledge-contradiction: conflict group dropped, too many values", {
+      factKey,
+      values: liveValues.length
+    });
+    return null;
+  }
+  return liveValues;
+}
+
+function attachCorroboration(values: ConflictValue[], extras: ExtractedFact[]): void {
+  for (const extra of extras) {
+    const cluster = values.find((value) =>
+      factValuesAgree(
+        {
+          kind: "price",
+          normalized: extra.normalized,
+          rangeHigh: extra.rangeHigh,
+          unit: extra.unit
+        },
+        {
+          kind: "price",
+          normalized: value.normalized,
+          rangeHigh: value.rangeHigh,
+          unit: value.unit
+        }
+      )
+    );
+    if (!cluster) continue;
+    cluster.locations.push(toLocation(extra));
+    if (!cluster.displayValues.includes(extra.displayValue)) {
+      cluster.displayValues.push(extra.displayValue);
+    }
+  }
+}
+
+/**
+ * Prices conflict only when the same product label has incompatible
+ * amounts in two different sources. A source that lists two or more
+ * distinct prices for that label is a price list, not a set of rivals.
+ * A price with no label never starts a conflict. An unlabeled or
+ * outbound amount can still corroborate a labeled value it agrees with.
+ */
+function priceConflicts(facts: ExtractedFact[]): DetectedConflict[] {
+  const labeled = facts.filter(
+    (fact): fact is ExtractedFact & { label: string } => (fact.label ?? "").trim() !== ""
+  );
+  const labels = [...new Set(labeled.map((fact) => fact.label.trim()))];
+  const families: string[][] = [];
+  const overlaps = (left: string, right: string): boolean => {
+    const a = new Set(left.split(" ").filter((word) => word !== ""));
+    const b = new Set(right.split(" ").filter((word) => word !== ""));
+    // Labels that reach here already have a word, so neither set is empty.
+    /* c8 ignore next */
+    if (a.size === 0 || b.size === 0) return false;
+    const [smaller, larger] = a.size <= b.size ? [a, b] : [b, a];
+    for (const word of smaller) if (!larger.has(word)) return false;
+    return true; // pragma: allowlist secret
+  };
+  for (const label of labels) {
+    const family = families.find((group) => group.some((existing) => overlaps(existing, label)));
+    if (family) family.push(label);
+    else families.push([label]);
+  }
+  const byLabel = new Map<string, ExtractedFact[]>();
+  for (const family of families) {
+    byLabel.set(
+      family[0] as string,
+      labeled.filter((fact) => family.includes(fact.label.trim()))
+    );
+  }
+  const conflicts: DetectedConflict[] = [];
+  for (const group of byLabel.values()) {
+    const bySource = new Map<string, ExtractedFact[]>();
+    for (const fact of group) {
+      const id = sourceIdentity(fact);
+      const list = bySource.get(id) ?? [];
+      list.push(fact);
+      bySource.set(id, list);
+    }
+    const kept: ExtractedFact[] = [];
+    for (const list of bySource.values()) {
+      if (clusterFacts(list).length >= 2) continue;
+      kept.push(...list);
+    }
+    const liveKept = kept.filter(isLiveFact);
+    if (liveKept.length === 0) continue;
+    const values = clusterFacts(liveKept);
+    const extras = facts.filter((fact) => !liveKept.includes(fact));
+    attachCorroboration(values, extras);
+    const first = liveKept[0] as ExtractedFact;
+    const keptValues = dropOversized(first.factKey, values);
+    if (!keptValues) continue;
+    conflicts.push({
+      factKey: first.factKey,
+      factLabel: first.factLabel,
+      kind: "price",
+      values: keptValues
+    });
+  }
+  return conflicts;
+}
+
+/**
+ * Phone v1: the only conflict is the business line (identity.md or
+ * businesses.phone) against a different number a live source tells
+ * people to call or text. Arbitrary numbers never rival each other.
+ */
+function phoneConflict(
+  facts: ExtractedFact[],
+  sources: ConflictSource[],
+  businessPhoneRaw: string
+): DetectedConflict | null {
+  const businessPhoneKey = businessPhoneRaw ? phoneDigits(businessPhoneRaw) : "";
+  const live = facts.filter(isLiveFact);
+  let businessMembers = live.filter(isIdentityDoc);
+  if (businessPhoneKey) {
+    const matched = businessMembers.filter(
+      (fact) => phoneDigits(String(fact.normalized)) === businessPhoneKey
+    );
+    if (matched.length > 0) businessMembers = matched;
+    else if (businessMembers.length !== 1) businessMembers = [];
+  } else if (businessMembers.length !== 1) {
+    return null;
+  }
+  const businessKeys = new Set(businessMembers.map((fact) => phoneDigits(String(fact.normalized))));
+  if (businessPhoneKey) businessKeys.add(businessPhoneKey);
+  // Reaching here means an identity phone or the business line supplied a key.
+  /* c8 ignore next */
+  if (businessKeys.size === 0) return null;
+  const rivals = live.filter((fact) => {
+    const key = phoneDigits(String(fact.normalized));
+    if (!key || businessKeys.has(key)) return false;
+    if (isIdentityDoc(fact)) return false;
+    return statesCallOrTextUs(sourceTextFor(sources, fact), fact.displayValue);
+  });
+  if (rivals.length === 0) return null;
+  const businessValues =
+    businessMembers.length > 0
+      ? clusterFacts(businessMembers)
+      : [
+          {
+            displayValue: businessPhoneRaw,
+            displayValues: [businessPhoneRaw],
+            normalized: businessPhoneKey,
+            locations: [
+              {
+                source: "identity" as const,
+                location: "businesses.phone",
+                excerpt: businessPhoneRaw,
+                subject: "self",
+                ref: { kind: "business_phone" as const }
+              }
+            ]
+          }
+        ];
+  const rivalValues = clusterFacts(rivals);
+  const values = [...businessValues, ...rivalValues];
+  const first = (businessMembers[0] ?? rivals[0]) as ExtractedFact;
+  const kept = dropOversized(first.factKey, values);
+  if (!kept) return null;
+  return {
+    factKey: first.factKey,
+    factLabel: first.factLabel,
+    kind: "phone",
+    values: kept
   };
 }
 
@@ -499,39 +855,123 @@ function clusterFacts(facts: ExtractedFact[]): ConflictValue[] {
  * no extractable facts contributes nothing; a fact key with one cluster
  * is agreement even when spelled several ways.
  *
- * Bare amounts ("price:amount") never conflict in v1: a $500 setup fee
- * next to a $200 deposit shares the key but the two figures are
- * unrelated facts, not two spellings of one price.
+ * Bare amounts ("price:amount") never conflict in v1. Prices also need
+ * the same product label in two sources. Phones conflict only when the
+ * business line disagrees with a "call us at" or "text us at" number.
+ * Only the "self" subject alerts. A group with more than
+ * MAX_CONFLICT_VALUES values is dropped.
+ *
+ * `contacts` drops phones and addresses that belong to known contacts
+ * or sit next to a lead label. Outbound SMS and email never contribute
+ * a phone or address, and can only corroborate a price, hours, or
+ * policy value a live source already states.
  */
-export function detectConflicts(sources: ConflictSource[]): DetectedConflict[] {
-  const byKey = new Map<string, ExtractedFact[]>();
-  const meta = new Map<string, { factLabel: string; kind: FactKind }>();
+export function detectConflicts(
+  sources: ConflictSource[],
+  contacts?: DetectContacts
+): DetectedConflict[] {
+  const contactPhones = new Set(
+    (contacts?.phones ?? []).map(phoneDigits).filter((key) => key.length >= 10)
+  );
+  const contactAddresses = new Set((contacts?.addresses ?? []).map(addressKey).filter((key) => key !== ""));
+  const facts: ExtractedFact[] = [];
   for (const source of sources) {
-    for (const fact of extractFacts(source)) {
+    for (const fact of extractFacts({ ...source, subject: source.subject ?? "self" })) {
       if (fact.factKey === "price:amount") continue;
-      const list = byKey.get(fact.factKey) ?? [];
-      list.push(fact);
-      byKey.set(fact.factKey, list);
-      if (!meta.has(fact.factKey)) {
-        meta.set(fact.factKey, { factLabel: fact.factLabel, kind: fact.kind });
-      }
+      if (factSubject(fact) !== "self") continue;
+      if (isSuppressedContact(fact, source.text, contactPhones, contactAddresses)) continue;
+      facts.push(fact);
     }
   }
-  const conflicts: DetectedConflict[] = [];
-  for (const [factKey, facts] of [...byKey.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-    const values = clusterFacts(facts);
-    if (values.length < 2) continue;
-    const info = meta.get(factKey) as { factLabel: string; kind: FactKind };
-    conflicts.push({ factKey, factLabel: info.factLabel, kind: info.kind, values });
+  const live = facts.filter(isLiveFact);
+  const outbound = facts.filter(
+    (fact) => !isLiveFact(fact) && fact.kind !== "phone" && fact.kind !== "address"
+  );
+  const corroboratedOutbound = outbound.filter((fact) =>
+    live.some(
+      (item) =>
+        factSubject(item) === factSubject(fact) &&
+        item.factKey === fact.factKey &&
+        factValuesAgree(item, fact)
+    )
+  );
+  const usable = [...live, ...corroboratedOutbound];
+  const byKey = new Map<string, ExtractedFact[]>();
+  for (const fact of usable) {
+    const key = `${factSubject(fact)}|${fact.factKey}`;
+    const list = byKey.get(key) ?? [];
+    list.push(fact);
+    byKey.set(key, list);
   }
-  return conflicts;
+  const conflicts: DetectedConflict[] = [];
+  for (const [key, group] of [...byKey.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const kind = group[0]?.kind;
+    if (kind === "phone") {
+      const found = phoneConflict(group, sources, contacts?.businessPhone ?? "");
+      if (found) conflicts.push(found);
+      continue;
+    }
+    if (kind === "price") {
+      conflicts.push(...priceConflicts(group));
+      continue;
+    }
+    const values = clusterFacts(group);
+    const factKey = key.split("|").slice(1).join("|");
+    const kept = dropOversized(factKey, values);
+    if (!kept) continue;
+    const first = group[0] as ExtractedFact;
+    conflicts.push({
+      factKey: first.factKey,
+      factLabel: first.factLabel,
+      kind: first.kind,
+      values: kept
+    });
+  }
+  return conflicts.sort((a, b) => a.factKey.localeCompare(b.factKey));
+}
+
+/** Last four digits, so an alert never prints a full phone number. */
+function maskPhoneDisplay(display: string): string {
+  const digits = display.replace(/\D/g, "");
+  if (digits.length < 4) return display;
+  return `***-***-${digits.slice(-4)}`;
+}
+
+function joinedValues(values: string[]): string {
+  if (values.length <= 1) return values[0] ?? "";
+  if (values.length === 2) return `${values[0]} in one place and ${values[1]} in another`;
+  const shown = values.slice(0, MAX_CONFLICT_VALUES);
+  return `${shown.slice(0, -1).join(", ")} or ${shown[shown.length - 1]}`;
 }
 
 /**
- * The owner-facing question for one conflict, e.g. "Your AI says
- * $100/week in one place and $200/week in another. Which is current?"
+ * The owner-facing question for one conflict. At most three values,
+ * phones masked to the last four digits.
  */
 export function conflictQuestion(conflict: DetectedConflict): string {
-  const shown = conflict.values.map((v) => v.displayValue).join(" and ");
-  return `Your AI says ${shown} in different places. Which is current?`;
+  const shown = conflict.values.slice(0, MAX_CONFLICT_VALUES).map((value) =>
+    conflict.kind === "phone" ? maskPhoneDisplay(value.displayValue) : value.displayValue
+  );
+  return `Your AI has ${conflict.factLabel} as ${joinedValues(shown)}. Which is right?`;
+}
+
+/** The one line under a digest that tells the owner how to answer. */
+const KNOWLEDGE_CONFLICT_DIGEST_HINT =
+  "Tap a card to pick the right value, or tell your AI in dashboard chat.";
+
+/** Dashboard anchor the digest links to. Scrolls to and expands the cards. */
+export const KNOWLEDGE_CONFLICTS_HREF = "/dashboard?knowledgeConflicts=1#knowledge-conflicts";
+
+/** One digest sentence covering every conflict in this run, plus the hint. */
+export function conflictDigest(conflicts: DetectedConflict[]): string {
+  const questions = conflicts.slice(0, MAX_CONFLICT_VALUES).map((conflict) => conflictQuestion(conflict));
+  const lead =
+    conflicts.length === 1
+      ? (questions[0] as string)
+      : `Your AI found ${conflicts.length} facts that disagree. ${questions.join(" ")}`;
+  const more =
+    conflicts.length > MAX_CONFLICT_VALUES
+      ? ` ${conflicts.length - MAX_CONFLICT_VALUES} more are on the dashboard.`
+      : "";
+  return `${lead}${more} ${KNOWLEDGE_CONFLICT_DIGEST_HINT}`;
 }

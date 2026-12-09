@@ -101,6 +101,14 @@ export type ConflictLocationRef =
       kind: "outbound";
       table: "sms_outbound_log" | "email_log";
       rowId: string;
+    }
+  | {
+      /**
+       * The businesses.phone column. Confirming writes that column.
+       * It is not a span inside identity.md, so the resolver must not
+       * search the document for the digits.
+       */
+      kind: "business_phone";
     };
 
 export type ConflictLocation = {
@@ -111,6 +119,12 @@ export type ConflictLocation = {
   excerpt: string;
   /** Content hash of the excerpt, when the excerpt is a stored verbatim span. */
   spanHash?: string;
+  /**
+   * "self" for the business's own records (identity, soul, memory.md,
+   * flows, and facts about the business entity). Any other value is an
+   * entity id. Only "self" groups may alert.
+   */
+  subject?: string;
   ref: ConflictLocationRef;
 };
 
@@ -128,6 +142,13 @@ export type ExtractedFact = {
   rangeHigh?: number;
   /** The unit the amount was written in, for price facts; undefined otherwise. */
   unit?: MoneyUnit;
+  /**
+   * Product or plan label nearest the amount ("management fee"), when
+   * one is present. Prices with no label never form a conflict.
+   */
+  label?: string;
+  /** "self" or an entity id. See ConflictLocation.subject. */
+  subject?: string;
   source: FactSourceKind;
   location: string;
   excerpt: string;
@@ -2191,11 +2212,114 @@ function stripTemplatePlaceholders(text: string): string {
   return text.replace(/\{\{[^}]*\}\}/g, " ");
 }
 
+/**
+ * Words that sit next to a price but are not the product name:
+ * "our weekly rate is $100" labels as "weekly rate", not "our" or "is".
+ */
+const PRICE_LABEL_STOP = new Set([
+  "a", "an", "the", "our", "your", "their", "its", "my",
+  "is", "are", "was", "were", "be", "been",
+  "just", "only", "also", "about", "around", "approximately",
+  "at", "of", "for", "to", "in", "on", "per",
+  "runs", "run", "costs", "cost", "priced", "confirmed", "billed", "equals",
+  "and", "or", "but"
+]);
+
+/** Up to four content words, the product or plan a price is attached to. */
+function normalizePriceLabel(raw: string): string | null {
+  const words = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, " ")
+    .split(/\s+/)
+    .filter((word) => word !== "" && !PRICE_LABEL_STOP.has(word));
+  if (words.length === 0) return null;
+  return words.slice(-4).join(" ");
+}
+
+/** Noun phrase immediately after the amount: "$100/week management fee". */
+function followingPriceLabel(text: string, end: number): string | null {
+  const after = text.slice(end, end + 40);
+  // A comma, a sentence end, a line break, or a conjunction starts a
+  // new clause ("$100/week, and we can start", "$100/week\nCall us"),
+  // not a product name. "$100/week management fee" has the name
+  // immediately after the amount, on the same line. Cut the phrase
+  // at a later "and".
+  if (/^\s*[,.;!?]/.test(after)) return null;
+  if (/^\s*(?:and|or|but)\b/i.test(after)) return null;
+  const match = /^(\s+)([A-Za-z][A-Za-z0-9'/-]*(?:[ \t]+[A-Za-z][A-Za-z0-9'/-]*){0,3})/.exec(after);
+  if (!match) return null;
+  if ((match[1] as string).includes("\n")) return null;
+  const phrase = (match[2] as string).split(/\s+(?:and|or|but)\b/i)[0] as string;
+  return normalizePriceLabel(phrase);
+}
+
+/**
+ * Noun phrase in the same clause before the amount. `floor` is the end
+ * of the previous amount, so this phrase does not reach back into that
+ * amount and steal its label. The list then inherits the previous label.
+ */
+function precedingPriceLabel(text: string, start: number, floor = 0): string | null {
+  let chunk = text.slice(Math.max(floor, start - 80), start);
+  const cut = Math.max(
+    chunk.lastIndexOf("."),
+    chunk.lastIndexOf("\n"),
+    chunk.lastIndexOf(";"),
+    chunk.lastIndexOf("!"),
+    chunk.lastIndexOf("?")
+  );
+  if (cut >= 0) chunk = chunk.slice(cut + 1);
+  return normalizePriceLabel(chunk);
+}
+
+/** Markdown heading above the amount, when the clause itself has no label. */
+function headingPriceLabel(text: string, start: number): string | null {
+  const before = text.slice(0, start);
+  const matches = [...before.matchAll(/(?:^|\n)#{1,6}\s+([^\n]+)/g)];
+  const last = matches[matches.length - 1];
+  if (!last) return null;
+  // matchAll always sets index, and the heading group is the words after #.
+  const headingEnd = (last.index as number) + last[0].length;
+  if (start - headingEnd > 200) return null;
+  return normalizePriceLabel(last[1] as string);
+}
+
+/**
+ * The product or plan this amount belongs to. A following noun phrase
+ * wins ("$100/week management fee"), then the clause before the amount.
+ * A list of amounts shares the label of the first one when the gap is
+ * only punctuation or "and"/"or", and that inheritance wins over a
+ * markdown heading so the heading cannot split the list. A heading is
+ * the label only when the amount has no product name of its own.
+ */
+function priceLabelAt(
+  text: string,
+  start: number,
+  end: number,
+  previous: { end: number; label: string | null } | null
+): string | null {
+  const following = followingPriceLabel(text, end);
+  if (following) return following;
+  const preceding = precedingPriceLabel(text, start, previous?.end ?? 0);
+  if (preceding) return preceding;
+  if (previous?.label && start - previous.end <= 40) {
+    const gap = text.slice(previous.end, start);
+    if (/^[\s,;:/&-]*(?:and|or)?[\s,;:/&-]*$/i.test(gap)) return previous.label;
+  }
+  return headingPriceLabel(text, start);
+}
+
 export type ExtractInput = {
   source: FactSourceKind;
   location: string;
   ref: ConflictLocationRef;
   text: string;
+  /**
+   * "self" for identity, soul, memory.md, flows, and business-entity
+   * facts. Anything else is an entity id and cannot alert in v1.
+   * Omitted means "self", so a caller that has not been taught subjects
+   * keeps the previous grouping.
+   */
+  subject?: string;
 };
 
 /**
@@ -2236,9 +2360,11 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
   const base = {
     source: input.source,
     location: input.location,
-    ref: input.ref
+    ref: input.ref,
+    subject: input.subject ?? "self"
   };
 
+  let previousPrice: { end: number; label: string | null } | null = null;
   for (const match of text.matchAll(MONEY_RE)) {
     const low = Number((match[1] as string).replace(/,/g, ""));
     if (!Number.isFinite(low)) continue;
@@ -2252,8 +2378,17 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
       highRaw === undefined || !Number.isFinite(highRaw)
         ? undefined
         : monthlyEquivalent(highRaw, unit);
-    const rangeHigh = highMonthly === undefined ? undefined : (highMonthly ?? highRaw);
+    // A session or hourly range has no monthly equivalent (null), so the
+    // high end stays in its own unit. No high end, or a high end that is
+    // not a number, leaves rangeHigh unset.
+    const rangeHigh =
+      typeof highMonthly === "number" ? highMonthly : highMonthly === null ? highRaw : undefined;
     const display = match[0].trim().replace(/\s+/g, " ");
+    // matchAll always sets index. The money pattern does not keep a trailing space.
+    const matchStart = match.index as number;
+    const matchEnd = matchStart + match[0].length;
+    const label = priceLabelAt(text, matchStart, matchEnd, previousPrice);
+    previousPrice = { end: matchEnd, label };
     push({
       kind: "price",
       factKey: priceFactKey(unit),
@@ -2261,6 +2396,7 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
       displayValue: display,
       normalized,
       ...(rangeHigh === undefined ? {} : { rangeHigh }),
+      ...(label ? { label } : {}),
       unit,
       excerpt: display,
       ...base
