@@ -212,7 +212,7 @@ export function contractTermNudgeRenewalClear(
  * - otherwise spent only if the stamp is at or after the period start
  *   (minus the one-hour boundary slack).
  */
-export function contractTermNudgeStampSpent(row: {
+function contractTermNudgeStampSpent(row: {
   contract_term_nudge_sent_at?: string | null;
   stripe_current_period_start?: string | null;
   stripe_current_period_end?: string | null;
@@ -265,19 +265,29 @@ async function loadCandidates(
 ): Promise<ContractTermNudgeCandidate[]> {
   const nowIso = now.toISOString();
   const scanEnd = new Date(now.getTime() + CONTRACT_TERM_NUDGE_SCAN_DAYS * 24 * 60 * 60 * 1000);
-  const { data, error } = await db
-    .from("subscriptions")
-    .select(COLUMNS)
-    .in("billing_period", ["annual", "biennial"])
-    .eq("status", "active")
-    // Stamped rows are loaded too: a stamp from a previous term must not hide
-    // this term's nudge. contractTermNudgeStampSpent decides per row.
-    .gt("stripe_current_period_end", nowIso)
-    .lte("stripe_current_period_end", scanEnd.toISOString())
-    .order("stripe_current_period_end", { ascending: true })
-    .limit(CONTRACT_TERM_NUDGE_BATCH_LIMIT);
-  if (error) throw new Error(`loadContractTermNudgeCandidates: ${error.message}`);
-  return (data ?? []) as unknown as ContractTermNudgeCandidate[];
+  // Stamped rows are loaded too: a stamp from a previous term must not hide
+  // this term's nudge. contractTermNudgeStampSpent decides per row. Because
+  // stamped rows now share the scan, read it in pages of
+  // CONTRACT_TERM_NUDGE_BATCH_LIMIT until a short page, so stamped rows with
+  // earlier period ends can never push an eligible row past a single limit.
+  const rows: ContractTermNudgeCandidate[] = [];
+  for (let from = 0; ; from += CONTRACT_TERM_NUDGE_BATCH_LIMIT) {
+    const { data, error } = await db
+      .from("subscriptions")
+      .select(COLUMNS)
+      .in("billing_period", ["annual", "biennial"])
+      .eq("status", "active")
+      .gt("stripe_current_period_end", nowIso)
+      .lte("stripe_current_period_end", scanEnd.toISOString())
+      .order("stripe_current_period_end", { ascending: true })
+      .order("id", { ascending: true })
+      .range(from, from + CONTRACT_TERM_NUDGE_BATCH_LIMIT - 1);
+    if (error) throw new Error(`loadContractTermNudgeCandidates: ${error.message}`);
+    const page = (data ?? []) as unknown as ContractTermNudgeCandidate[];
+    rows.push(...page);
+    if (page.length < CONTRACT_TERM_NUDGE_BATCH_LIMIT) break;
+  }
+  return rows;
 }
 
 /**

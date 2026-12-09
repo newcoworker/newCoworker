@@ -14,11 +14,11 @@ import { getStripe } from "@/lib/stripe/client";
 import {
   claimContractTermNudge,
   contractTermNudgeRenewalClear,
-  contractTermNudgeStampSpent,
   isContractTermNudgeCandidate,
   isContractTermNudgeDue,
   shouldRetireContractTermNudgeCandidate,
   sweepContractTermNudges,
+  CONTRACT_TERM_NUDGE_BATCH_LIMIT,
   type ContractTermNudgeCandidate
 } from "@/lib/billing/contract-term-nudge";
 import type { sendOwnerEmail } from "@/lib/email/client";
@@ -55,22 +55,28 @@ function candidate(overrides: Partial<ContractTermNudgeCandidate> = {}): Contrac
 
 type QueryResult = { data: unknown; error: { message: string } | null };
 
-function makeDb(opts: { select?: QueryResult; update?: QueryResult; promos?: QueryResult }) {
+function makeDb(opts: { select?: QueryResult; update?: QueryResult; promos?: QueryResult; pages?: QueryResult[] }) {
   const selectResult = opts.select ?? { data: [], error: null };
   const updateResult = opts.update ?? { data: { id: SUB }, error: null };
   const updateEq = vi.fn();
   const updateIs = vi.fn();
   const selectIs = vi.fn();
+  const selectRange = vi.fn();
+  const pages = opts.pages;
+  let pageIndex = 0;
 
   const chainSelect: Record<string, unknown> = {};
-  for (const m of ["select", "in", "eq", "is", "gt", "lte", "order", "limit"]) {
+  for (const m of ["select", "in", "eq", "is", "gt", "lte", "order", "limit", "range"]) {
     chainSelect[m] = vi.fn((...args: unknown[]) => {
       if (m === "is") selectIs(...args);
+      if (m === "range") selectRange(...args);
       return chainSelect;
     });
   }
-  chainSelect.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
-    Promise.resolve(selectResult).then(resolve, reject);
+  chainSelect.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) => {
+    const result = pages ? (pages[pageIndex++] ?? { data: [], error: null }) : selectResult;
+    return Promise.resolve(result).then(resolve, reject);
+  };
 
   const promoChain: Record<string, unknown> = {};
   for (const m of ["select", "in"]) {
@@ -108,7 +114,7 @@ function makeDb(opts: { select?: QueryResult; update?: QueryResult; promos?: Que
     })
   };
 
-  return { db: root as never, updateEq, updateIs, selectIs };
+  return { db: root as never, updateEq, updateIs, selectIs, selectRange };
 }
 
 const ownerBiz = {
@@ -394,71 +400,84 @@ describe("contract term nudge re-arms on the next prepaid term", () => {
   });
 });
 
-describe("contractTermNudgeStampSpent", () => {
+// The stamp-spent rule is exercised through isContractTermNudgeCandidate, its
+// only production caller (the helper itself is not exported).
+describe("previous-term stamps no longer block the nudge", () => {
   const NEXT_START = PERIOD_END;
   const NEXT_END = "2027-08-12T18:00:00.000Z";
+  const NEXT_NOW = new Date("2027-08-05T18:00:00.000Z");
 
-  it("treats a missing stamp as not spent", () => {
-    expect(contractTermNudgeStampSpent(candidate())).toBe(false);
+  function term2(overrides: Partial<ContractTermNudgeCandidate> = {}) {
+    return candidate({
+      stripe_current_period_start: NEXT_START,
+      stripe_current_period_end: NEXT_END,
+      ...overrides
+    });
+  }
+
+  it("a missing stamp is eligible", () => {
+    expect(isContractTermNudgeCandidate(term2(), NEXT_NOW)).toBe(true);
   });
 
-  it("treats a stamp written inside the current term as spent", () => {
+  it("a stamp written inside the current term blocks", () => {
     expect(
-      contractTermNudgeStampSpent(candidate({ contract_term_nudge_sent_at: "2026-08-05T18:00:00.000Z" }))
-    ).toBe(true);
-  });
-
-  it("treats a stamp from before the current prepaid term as not spent", () => {
-    expect(
-      contractTermNudgeStampSpent(
-        candidate({
-          contract_term_nudge_sent_at: "2026-08-05T18:00:00.000Z",
-          stripe_current_period_start: NEXT_START,
-          stripe_current_period_end: NEXT_END
-        })
+      isContractTermNudgeCandidate(
+        term2({ contract_term_nudge_sent_at: "2027-08-05T12:00:00.000Z" }),
+        NEXT_NOW
       )
     ).toBe(false);
   });
 
-  it("keeps a stamp spent through the month-to-month rollover", () => {
+  it("a stamp from before the current prepaid term does not block", () => {
     expect(
-      contractTermNudgeStampSpent(
-        candidate({
-          contract_term_nudge_sent_at: "2026-08-05T18:00:00.000Z",
-          stripe_current_period_start: NEXT_START,
-          stripe_current_period_end: "2026-09-12T18:00:00.000Z"
-        })
+      isContractTermNudgeCandidate(
+        term2({ contract_term_nudge_sent_at: "2026-08-05T18:00:00.000Z" }),
+        NEXT_NOW
       )
     ).toBe(true);
   });
 
-  it("keeps a stamp spent when the period start is missing or unreadable", () => {
+  it("a stamp stays blocking through the month-to-month rollover", () => {
+    // renewal_at still in the future, so isCommitmentElapsed does not decide
+    // this; only the monthly period length keeps the old stamp spent.
     expect(
-      contractTermNudgeStampSpent(
-        candidate({ contract_term_nudge_sent_at: "2026-08-05T18:00:00.000Z", stripe_current_period_start: null })
-      )
-    ).toBe(true);
-    expect(
-      contractTermNudgeStampSpent(
+      isContractTermNudgeCandidate(
         candidate({
           contract_term_nudge_sent_at: "2026-08-05T18:00:00.000Z",
-          stripe_current_period_start: "not-a-date",
-          stripe_current_period_end: NEXT_END
-        })
+          renewal_at: "2027-01-01T00:00:00.000Z",
+          stripe_current_period_start: "2026-08-20T18:00:00.000Z",
+          stripe_current_period_end: "2026-09-20T18:00:00.000Z"
+        }),
+        new Date("2026-09-15T18:00:00.000Z")
       )
-    ).toBe(true);
+    ).toBe(false);
+  });
+
+  it("a stamp stays blocking when the period start is missing or unreadable", () => {
+    expect(
+      isContractTermNudgeCandidate(
+        term2({ contract_term_nudge_sent_at: "2026-08-05T18:00:00.000Z", stripe_current_period_start: null }),
+        NEXT_NOW
+      )
+    ).toBe(false);
+    expect(
+      isContractTermNudgeCandidate(
+        term2({
+          contract_term_nudge_sent_at: "2026-08-05T18:00:00.000Z",
+          stripe_current_period_start: "not-a-date"
+        }),
+        NEXT_NOW
+      )
+    ).toBe(false);
   });
 
   it("matches a +00:00 stamp against the Z form of the period start", () => {
     expect(
-      contractTermNudgeStampSpent(
-        candidate({
-          contract_term_nudge_sent_at: "2026-08-12T18:00:00+00:00",
-          stripe_current_period_start: NEXT_START,
-          stripe_current_period_end: NEXT_END
-        })
+      isContractTermNudgeCandidate(
+        term2({ contract_term_nudge_sent_at: "2026-08-12T18:00:00+00:00" }),
+        NEXT_NOW
       )
-    ).toBe(true);
+    ).toBe(false);
   });
 });
 
@@ -494,6 +513,37 @@ describe("claimContractTermNudge / sweep", () => {
     const { db, selectIs } = makeDb({ select: { data: [], error: null } });
     await sweepContractTermNudges({ client: db, now: () => NOW, resendApiKey: "re_test" });
     expect(selectIs).not.toHaveBeenCalledWith("contract_term_nudge_sent_at", null);
+  });
+
+  it("pages through the scan so stamped rows cannot starve an eligible row", async () => {
+    const fullPage = Array.from({ length: CONTRACT_TERM_NUDGE_BATCH_LIMIT }, (_, i) =>
+      candidate({
+        id: `33333333-3333-4333-8333-${String(i).padStart(12, "0")}`,
+        contract_term_nudge_sent_at: "2026-08-04T18:00:00.000Z"
+      })
+    );
+    const { db, selectRange } = makeDb({
+      pages: [
+        { data: fullPage, error: null },
+        { data: [candidate()], error: null }
+      ]
+    });
+    const sendEmail = vi.fn(async () => "msg_1") as unknown as typeof sendOwnerEmail;
+    const result = await sweepContractTermNudges({
+      client: db,
+      sendEmail,
+      getBusinessRow: vi.fn(async () => ownerBiz) as unknown as typeof getBusiness,
+      resolveLocale: vi.fn(async () => "en") as unknown as typeof resolveOwnerUiLocaleForEmail,
+      now: () => NOW,
+      resendApiKey: "re_test"
+    });
+    expect(result).toMatchObject({ scanned: CONTRACT_TERM_NUDGE_BATCH_LIMIT + 1, sent: 1 });
+    expect(selectRange).toHaveBeenNthCalledWith(1, 0, CONTRACT_TERM_NUDGE_BATCH_LIMIT - 1);
+    expect(selectRange).toHaveBeenNthCalledWith(
+      2,
+      CONTRACT_TERM_NUDGE_BATCH_LIMIT,
+      2 * CONTRACT_TERM_NUDGE_BATCH_LIMIT - 1
+    );
   });
 
   it("sends this term's nudge when the previous term's stamp was never cleared", async () => {
