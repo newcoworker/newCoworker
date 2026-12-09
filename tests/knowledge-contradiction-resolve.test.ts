@@ -10095,10 +10095,11 @@ describe("businesses.phone confirmation", () => {
     };
     const confirmed = await resolveConflict(BIZ, row.id, OTHER, ACTOR, deps);
     expect(confirmed.ok).toBe(true); // pragma: allowlist secret
-    expect(phone).toBe(OTHER);
+    expect(phone).toBe("+14805550199");
     const columnEdit = confirmed.edits.find((edit) => edit.ref.kind === "business_phone");
     expect(columnEdit?.status).toBe("rewritten");
     expect(columnEdit?.before).toBe(COLUMN);
+    expect(columnEdit?.after).toBe("+14805550199");
 
     const undone = await revertConflictResolution(BIZ, row.id, ACTOR, deps);
     expect(undone.ok).toBe(true); // pragma: allowlist secret
@@ -10123,6 +10124,27 @@ describe("businesses.phone confirmation", () => {
     expect(confirmed.ok).toBe(true); // pragma: allowlist secret
     expect(updateBusinessPhone).not.toHaveBeenCalled();
     expect(confirmed.edits.find((edit) => edit.ref.kind === "business_phone")?.status).toBe("unchanged");
+  });
+
+  it("refuses a confirmed answer that is not a phone number and leaves the column alone", async () => {
+    let phone: string | null = COLUMN;
+    const row = phoneConflictRow();
+    const updateBusinessPhone = vi.fn(async (_id: string, next: string) => {
+      phone = next;
+    });
+    const confirmed = await resolveConflict(BIZ, row.id, "call the office", ACTOR, {
+      getConflict: vi.fn(async () => row),
+      claimResolution: vi.fn(async () => true), // pragma: allowlist secret
+      releaseResolution: vi.fn(async () => undefined),
+      readBusinessPhone: vi.fn(async () => phone),
+      updateBusinessPhone,
+      markResolved: vi.fn(async () => row),
+      scheduleVault: vi.fn(async () => undefined)
+    });
+    expect(confirmed.ok).toBe(false);
+    expect(updateBusinessPhone).not.toHaveBeenCalled();
+    expect(phone).toBe(COLUMN);
+    expect(confirmed.edits.find((edit) => edit.ref.kind === "business_phone")?.status).toBe("failed");
   });
 
   it("restores the column on undo even when the read comes back empty, and refuses a phone that changed", async () => {

@@ -31,6 +31,7 @@
  */
 
 import { getBusiness, updateBusinessProfileFields } from "@/lib/db/businesses";
+import { coerceOwnerPhoneToE164 } from "@/lib/phone/e164";
 import { getBusinessConfig, patchBusinessConfig } from "@/lib/db/configs";
 import { getAiFlow, updateAiFlow } from "@/lib/ai-flows/db";
 import { listActiveFacts } from "@/lib/memory/graph-db";
@@ -89,7 +90,7 @@ export type ResolveDeps = {
   scheduleVault?: typeof scheduleVaultSync;
   /** Current businesses.phone, or null when the column is empty. */
   readBusinessPhone?: (businessId: string) => Promise<string | null>;
-  /** Writes businesses.phone. The value is the owner's confirmed text. */
+  /** Writes businesses.phone. The value is E.164. */
   updateBusinessPhone?: (businessId: string, phone: string) => Promise<void>;
 };
 
@@ -139,7 +140,14 @@ function resolveDeps(deps: ResolveDeps): ResolvedDeps {
     readBusinessPhone:
       deps.readBusinessPhone ?? (async (id) => (await getBusiness(id))?.phone ?? null),
     updateBusinessPhone:
-      deps.updateBusinessPhone ?? ((id, phone) => updateBusinessProfileFields(id, { phone }))
+      deps.updateBusinessPhone ??
+      (async (id, phone) => {
+        const e164 = coerceOwnerPhoneToE164(phone);
+        if (!e164) {
+          throw new Error("businesses.phone requires an E.164 number");
+        }
+        await updateBusinessProfileFields(id, { phone: e164 });
+      })
   };
   /* c8 ignore stop */
 }
@@ -1696,8 +1704,11 @@ function phoneSame(a: string, b: string): boolean {
 
 /**
  * The business line lives in businesses.phone, not in a document.
- * Confirming a different number writes the column. Confirming the
- * number already stored records the location as unchanged.
+ * Confirming a different number writes the column as E.164, the form
+ * Telnyx dials. A formatted card value such as "(480) 555-0199" is
+ * coerced first. Anything that is not a phone number fails the
+ * confirm and leaves the column alone. Confirming the number already
+ * stored records the location as unchanged.
  */
 async function rewriteBusinessPhone(
   businessId: string,
@@ -1709,13 +1720,22 @@ async function rewriteBusinessPhone(
   if (phoneSame(before, confirmedValue)) {
     return [unchangedEdit(location, "The business phone already matches the confirmed number.")];
   }
-  await deps.updateBusinessPhone(businessId, confirmedValue);
+  const e164 = coerceOwnerPhoneToE164(confirmedValue);
+  if (!e164) {
+    return [
+      failedEdit(
+        location,
+        "That is not a phone number the business line can store. Use a 10-digit US or Canada number, or a number that starts with +."
+      )
+    ];
+  }
+  await deps.updateBusinessPhone(businessId, e164);
   return [
     {
       location: location.location,
       source: location.source,
       before,
-      after: confirmedValue,
+      after: e164,
       status: "rewritten",
       ref: location.ref
     }
