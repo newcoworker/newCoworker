@@ -353,7 +353,10 @@ const getMeetingTool = defineMcpTool({
 const createMeetingTool = defineMcpTool({
   name: "create_meeting",
   title: "Create a Meeting",
-  annotations: TOOL_BEHAVIOR.writeLocal,
+  // Publishes a public booking link that anyone on the internet can open, and
+  // the Meeting can be tied to a Square catalog item and a payment, so the
+  // effect leaves our own data.
+  annotations: TOOL_BEHAVIOR.writeExternal,
   description:
     `Create a bookable Meeting on the Bookings page, such as a 30 minute Discovery call, with its own public link. This does not book an appointment for anyone. Name and duration are required (${MIN_MEETING_DURATION_MINUTES} to ${MAX_MEETING_DURATION_MINUTES} minutes). A link is derived from the name unless slug is passed. A business can have at most ${MAX_MEETING_TYPES} Meetings. Payment and Square settings cannot be set here; use the Bookings page.`,
   schema: {
@@ -389,7 +392,8 @@ const createMeetingTool = defineMcpTool({
 const updateMeetingTool = defineMcpTool({
   name: "update_meeting",
   title: "Update a Meeting",
-  annotations: TOOL_BEHAVIOR.mutateLocal,
+  // Changes what the public booking link offers to outside visitors.
+  annotations: TOOL_BEHAVIOR.mutateExternal,
   description:
     "Change one bookable Meeting on the Bookings page: name, duration, description, link, questions, assignment, enabled, hidden, or sort order. Pass only the fields that should change. Null for description, intakeQuestions, assignmentMode, or employeeId restores the booking page's shared setting. This does not move an appointment someone already booked. Payment and Square settings are read-only; change those on the Bookings page.",
   schema: {
@@ -421,7 +425,8 @@ const updateMeetingTool = defineMcpTool({
 const deleteMeetingTool = defineMcpTool({
   name: "delete_meeting",
   title: "Delete a Meeting",
-  annotations: TOOL_BEHAVIOR.mutateLocal,
+  // Takes the public booking link away from outside visitors.
+  annotations: TOOL_BEHAVIOR.mutateExternal,
   description:
     "Remove a bookable Meeting from the Bookings page so new visitors cannot book it. Ask the person to confirm before calling this. Appointments already booked under it stay on the calendar. This does not cancel those appointments.",
   schema: {

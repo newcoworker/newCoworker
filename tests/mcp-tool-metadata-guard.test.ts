@@ -117,7 +117,14 @@ describe("MCP tool metadata", () => {
       "update_contact",
       // Writes a row, but in auto prospecting mode the sweep sends that row
       // to a stranger's inbox with no further human press.
-      "upsert_outreach_prospect"
+      "upsert_outreach_prospect",
+      // Publish, change, or remove the public booking link that outside
+      // visitors open. OpenAI's scan flagged create_meeting and update_meeting
+      // as openWorldHint false while "interacting with an independently
+      // controlled external system".
+      "create_meeting",
+      "update_meeting",
+      "delete_meeting"
     ];
     for (const name of OPEN_WORLD) {
       const tool = allMcpTools.find((t) => t.name === name);

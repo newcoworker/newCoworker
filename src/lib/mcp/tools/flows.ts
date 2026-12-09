@@ -35,8 +35,17 @@ const businessIdField = z
   .uuid()
   .optional()
   .describe(
-    "Business the flows belong to. Optional when the account has exactly one business. The platform admin passes any business id from search_platform_businesses. Omitting this never selects a business this account does not belong to."
+    "Business the flows belong to. Optional when the account has exactly one business."
   );
+
+/**
+ * What a flow can do once it runs. Said plainly in the descriptions of every
+ * tool that saves or starts a flow, because those tools take a free-form
+ * definition and a reviewer (or a model) cannot see the operations inside it
+ * from the schema alone. The step vocabulary itself comes from get_flow_schema.
+ */
+const FLOW_ACTIONS_NOTE =
+  "A flow is a saved automation whose steps can text, email, WhatsApp, or call customers, notify the owner, read a web page or call a web address, wait for a reply, and update contacts and tags.";
 
 // Same ceiling as the public flow-events endpoint.
 const MCP_FLOW_EVENT_RATE = { interval: 60 * 1000, maxRequests: 120 };
@@ -185,7 +194,7 @@ export const getFlowSchemaTool = defineMcpTool({
     json_schema: z.unknown()
   }),
   description:
-    "The AiFlow definition format as JSON Schema, plus the step-type and trigger-channel vocabulary. Read this before authoring or editing a flow definition for create_flow / update_flow.",
+    "Read-only. Returns the AiFlow definition format as JSON Schema, plus the full list of step types a flow can run and the trigger channels it can start from. Use it before writing a definition for create_flow or update_flow.",
   schema: {},
   handler: async () => {
     const {
@@ -232,7 +241,7 @@ export const createFlowTool = defineMcpTool({
     warnings: z.array(z.string()).optional()
   }),
   description:
-    "Create a new AiFlow automation. The definition is validated (call get_flow_schema for the format); invalid definitions are refused with the exact issues. New flows default to disabled unless enabled is true. `warnings` lists customer-facing sends whose text never says who they are from; add the business name or an identity variable such as {{vars.business_name}}.",
+    `Create a new AiFlow automation, saved as a definition (trigger plus ordered steps). ${FLOW_ACTIONS_NOTE} Creating a flow sends nothing: it only saves the definition, and nothing runs until the flow is enabled and its trigger fires. The definition is validated (call get_flow_schema for the format); invalid definitions are refused with the exact issues. New flows default to disabled unless enabled is true. \`warnings\` lists customer-facing sends whose text never says who they are from; add the business name or an identity variable such as {{vars.business_name}}.`,
   schema: {
     business_id: businessIdField,
     name: z.string().trim().min(1).max(120),
@@ -282,7 +291,7 @@ export const updateFlowTool = defineMcpTool({
     warnings: z.array(z.string()).optional()
   }),
   description:
-    "Update an AiFlow's name and/or definition. A supplied definition REPLACES the whole definition and is validated like create_flow (fetch the current one with get_flow first). `warnings` lists customer-facing sends whose text never says who they are from; add the business name or an identity variable such as {{vars.business_name}}.",
+    `Update an AiFlow's name and/or definition. ${FLOW_ACTIONS_NOTE} Saving only changes what the flow will do the next time it runs; it does not start a run. A supplied definition REPLACES the whole definition and is validated like create_flow (fetch the current one with get_flow first). \`warnings\` lists customer-facing sends whose text never says who they are from; add the business name or an identity variable such as {{vars.business_name}}.`,
   schema: {
     business_id: businessIdField,
     flow_id: z.string().uuid(),
@@ -433,7 +442,7 @@ export const triggerFlowTool = defineMcpTool({
     flows_matched: z.number()
   }),
   description:
-    "Send an event to the business's webhook-triggered AiFlows: every enabled webhook flow whose conditions match the payload gets a queued run (e.g. forward a new lead into the flow engine). Idempotent per event_id.",
+    `Send an event to the business's webhook-triggered AiFlows: every enabled webhook flow whose conditions match the payload gets a queued run (e.g. forward a new lead into the flow engine). Idempotent per event_id. ${FLOW_ACTIONS_NOTE} What each matched flow does is set by its own saved steps, so the effects can reach customers.`,
   schema: {
     business_id: businessIdField,
     source: z
@@ -494,7 +503,7 @@ export const runFlowTool = defineMcpTool({
     note: z.string().optional()
   }),
   description:
-    "Run one of the business's ENABLED automations right now (a manual run), the same as pressing Run now in the dashboard. Use this to hand work to a flow directly, e.g. give a new lead's details to the owner's lead-intake automation. `input` is passed to the run as its triggering text, so include everything the flow needs to extract. Unlike trigger_flow (which only reaches webhook-triggered flows), this starts a flow by name or id whatever its trigger, except voice flows, which only run on a live call.",
+    `Run one of the business's ENABLED automations right now (a manual run), the same as pressing Run now in the dashboard. Use this to hand work to a flow directly, e.g. give a new lead's details to the owner's lead-intake automation. \`input\` is passed to the run as its triggering text, so include everything the flow needs to extract. Unlike trigger_flow (which only reaches webhook-triggered flows), this starts a flow by name or id whatever its trigger, except voice flows, which only run on a live call. ${FLOW_ACTIONS_NOTE} What the run does is set by that flow's own saved steps, so the effects can reach customers.`,
   schema: {
     business_id: businessIdField,
     flow: z

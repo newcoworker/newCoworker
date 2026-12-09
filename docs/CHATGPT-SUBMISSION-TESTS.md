@@ -612,19 +612,19 @@ re-annotated without this file being updated in the same PR.
 ### `create_meeting`
 
 - **Read Only: False** It inserts a new bookable Meeting on the business's Bookings page.
-- **Open World: False** The new Meeting is stored in our own database. Creating it does not book an appointment, text anyone, or call a calendar provider.
+- **Open World: True** The Meeting is stored in our own database, but it publishes a public booking link that anyone on the internet can open, and it can later be tied to a Square catalog item and a payment. Creating it does not book an appointment, text anyone, or call a calendar provider.
 - **Destructive: False** Additive only: a new Meeting is created. An existing Meeting is not overwritten. A taken link gets a numeric suffix when the link was derived from the name, or a clear error when the caller chose the slug.
 
 ### `update_meeting`
 
 - **Read Only: False** It edits an existing bookable Meeting (name, duration, link, questions, assignment, or whether it is listed).
-- **Open World: False** The change is stored in our own database. This call does not move an appointment or contact a customer.
+- **Open World: True** The change is stored in our own database, but it changes what the public booking link offers to outside visitors. This call does not move an appointment or contact a customer.
 - **Destructive: True** Destructive because each supplied field replaces the stored value, and null on description, questions, or assignment restores the booking page's shared setting, dropping the Meeting's own copy. <!-- // pragma: allowlist secret -->
 
 ### `delete_meeting`
 
 - **Read Only: False** It removes a bookable Meeting from the Bookings page.
-- **Open World: False** A delete in our own database. No cancellation notice is sent and no calendar provider is called.
+- **Open World: True** The delete is in our own database, but it takes the public booking link away from outside visitors. No cancellation notice is sent and no calendar provider is called.
 - **Destructive: True** Destructive because the Meeting leaves the booking page immediately and new visitors cannot book it. Appointments already booked under it stay on the calendar. <!-- // pragma: allowlist secret -->
 
 ### `list_system_logs`
