@@ -2282,9 +2282,11 @@ function headingPriceLabel(text: string, start: number): string | null {
 
 /**
  * The product or plan this amount belongs to. A following noun phrase
- * wins ("$100/week management fee"), then the clause before the amount,
- * then a markdown heading. A list of amounts shares the label of the
- * first one when the gap is only punctuation or "and"/"or".
+ * wins ("$100/week management fee"), then the clause before the amount.
+ * A list of amounts shares the label of the first one when the gap is
+ * only punctuation or "and"/"or", and that inheritance wins over a
+ * markdown heading so the heading cannot split the list. A heading is
+ * the label only when the amount has no product name of its own.
  */
 function priceLabelAt(
   text: string,
@@ -2292,15 +2294,15 @@ function priceLabelAt(
   end: number,
   previous: { end: number; label: string | null } | null
 ): string | null {
-  const own =
-    followingPriceLabel(text, end) ??
-    precedingPriceLabel(text, start, previous?.end ?? 0) ??
-    headingPriceLabel(text, start);
-  if (own) return own;
-  if (!previous?.label || start - previous.end > 40) return null;
-  const gap = text.slice(previous.end, start);
-  if (!/^[\s,;:/&-]*(?:and|or)?[\s,;:/&-]*$/i.test(gap)) return null;
-  return previous.label;
+  const following = followingPriceLabel(text, end);
+  if (following) return following;
+  const preceding = precedingPriceLabel(text, start, previous?.end ?? 0);
+  if (preceding) return preceding;
+  if (previous?.label && start - previous.end <= 40) {
+    const gap = text.slice(previous.end, start);
+    if (/^[\s,;:/&-]*(?:and|or)?[\s,;:/&-]*$/i.test(gap)) return previous.label;
+  }
+  return headingPriceLabel(text, start);
 }
 
 export type ExtractInput = {

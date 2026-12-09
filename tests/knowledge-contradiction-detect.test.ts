@@ -715,6 +715,39 @@ describe("knowledge-contradiction detect", () => {
     expect(facts.map((fact) => fact.label)).toEqual(["management fee", "management fee"]);
   });
 
+  it("keeps a comma list on the product name when a heading is above it", () => {
+    const facts = extractFacts({
+      source: "identity",
+      location: "identity.md",
+      ref: { kind: "identity" },
+      text: "## Pricing\nManagement fee $100/week, $200/week"
+    }).filter((fact) => fact.kind === "price");
+    expect(facts.map((fact) => fact.label)).toEqual(["management fee", "management fee"]);
+    const conflicts = detectConflicts([
+      source("## Pricing\nManagement fee $100/week, $200/week."),
+      source(`## Pricing\n${"the ".repeat(5)}$300/week`, "soul.md")
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("does not carry a product name across a sentence or a long gap", () => {
+    const sentence = extractFacts({
+      source: "identity",
+      location: "identity.md",
+      ref: { kind: "identity" },
+      text: "Management fee $100/week. $200/week"
+    }).filter((fact) => fact.kind === "price");
+    expect(sentence[0]?.label).toBe("management fee");
+    expect(sentence[1]?.label ?? null).toBeNull();
+    const far = extractFacts({
+      source: "identity",
+      location: "identity.md",
+      ref: { kind: "identity" },
+      text: `Management fee $100/week,${" ".repeat(50)}$200/week`
+    }).filter((fact) => fact.kind === "price");
+    expect(far[1]?.label ?? null).toBeNull();
+  });
+
   it("matches the identity phone to the business line", () => {
     const conflicts = detectConflicts(
       [
