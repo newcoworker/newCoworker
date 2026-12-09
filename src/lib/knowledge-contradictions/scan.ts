@@ -957,7 +957,8 @@ function reviewFinding(businessId: string, conflicts: DetectedConflict[]): Knowl
 async function sendConflictDigest(
   businessId: string,
   items: DigestItem[],
-  deps: ReturnType<typeof resolveScanDeps>
+  deps: ReturnType<typeof resolveScanDeps>,
+  hadPrior: boolean
 ): Promise<boolean> {
   if (items.length === 0) return false;
   if (!(await deps.contradictionAlertsEnabled(businessId))) return false;
@@ -981,7 +982,6 @@ async function sendConflictDigest(
     }
     return false;
   }
-  const hadPrior = await deps.hasPriorConflicts(businessId);
   const sent = await dispatchDigestAlert(
     businessId,
     claimed.map((item) => item.conflict),
@@ -1084,6 +1084,10 @@ async function scanBusiness(
     };
   }
   const resolvedRows = conflicts.length > 0 ? await resolved.listResolved(businessId) : [];
+  // Read this BEFORE the insert loop. A count taken after the inserts
+  // sees this run's own rows and treats a first sweep as a later one,
+  // so the dashboard-only path never applies.
+  const hadPrior = conflicts.length > 0 ? await resolved.hasPriorConflicts(businessId) : false;
   let newConflicts = 0;
   let deduped = 0;
   const digest: DigestItem[] = [];
@@ -1144,7 +1148,7 @@ async function scanBusiness(
     resolved.scheduleVault(businessId);
     digest.push({ conflict, rowId: row.id, alreadyDispatched: false });
   }
-  const alertsSent = (await sendConflictDigest(businessId, digest, resolved)) ? 1 : 0;
+  const alertsSent = (await sendConflictDigest(businessId, digest, resolved, hadPrior)) ? 1 : 0;
   return {
     businessId,
     sourcesScanned: sources.length,

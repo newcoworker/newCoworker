@@ -312,6 +312,7 @@ describe("knowledge-contradiction scan", () => {
     expect(call.businessId).toBe(BIZ);
     expect(call.kind).toBe("knowledge_conflict");
     expect(call.ctaPath).toBe("/dashboard?knowledgeConflicts=1#knowledge-conflicts");
+    expect(call.dashboardOnly).toBe(true); // pragma: allowlist secret
     expect(String(call.summary)).toContain("Tap a card to pick the right value");
     expect(call.summary).toBe(
       "Your AI has price as $100/week in one place and $200/week in another. Which is right? Tap a card to pick the right value, or tell your AI in dashboard chat."
@@ -1894,6 +1895,22 @@ describe("knowledge-contradiction scan", () => {
     expect(insert).not.toHaveBeenCalled();
   });
 
+  it("writes the first sweep to the dashboard only, decided before the inserts", async () => {
+    const stored: string[] = [];
+    const { deps, dispatch } = kypDeps({
+      insert: vi.fn(async () => {
+        stored.push("row");
+        return { id: "conflict-1", business_id: BIZ, fact_key: "price", status: "open", values: [] };
+      }),
+      hasPriorConflicts: vi.fn(async () => stored.length > 0)
+    });
+    const result = await sweep(deps);
+    expect(result.alertsSent).toBe(1);
+    expect(stored.length).toBeGreaterThan(0);
+    const call = dispatch.mock.calls[0]?.[0] as { dashboardOnly?: boolean };
+    expect(call.dashboardOnly).toBe(true); // pragma: allowlist secret
+  });
+
   it("sends one digest for several conflicts, none on a second run inside 7 days, and none for a value update", async () => {
     const five = vi.fn().mockResolvedValue({
       identity_md: [
@@ -1926,6 +1943,7 @@ describe("knowledge-contradiction scan", () => {
     expect(first.newConflicts).toBeGreaterThanOrEqual(5);
     expect(first.alertsSent).toBe(1);
     expect(dispatch).toHaveBeenCalledTimes(1);
+    expect((dispatch.mock.calls[0]?.[0] as { dashboardOnly?: boolean }).dashboardOnly).toBe(false);
     expect(insert.mock.calls.length).toBeGreaterThanOrEqual(5);
 
     recent.mockResolvedValue(true); // pragma: allowlist secret
