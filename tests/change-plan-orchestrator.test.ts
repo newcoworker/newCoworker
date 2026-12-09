@@ -235,6 +235,29 @@ vi.mock("@/lib/billing/billing-pause-effects", () => ({
   releaseBillingPauseIfHeld: releaseBillingPauseIfHeldMock
 }));
 
+const {
+  beginPlanChangeAttemptMock,
+  updatePlanChangeAttemptMock,
+  rollBackUncommittedPlanChangeMock
+} = vi.hoisted(() => ({
+  beginPlanChangeAttemptMock: vi.fn(),
+  updatePlanChangeAttemptMock: vi.fn(),
+  rollBackUncommittedPlanChangeMock: vi.fn()
+}));
+
+// The cutover-guard ledger. The default (set in beforeEach) is a ledger
+// write that throws, which is the fail-open "untracked" path: the existing
+// suite keeps asserting the pre-guard behavior. The "plan-change cutover
+// guard" block below switches it on.
+vi.mock("@/lib/db/plan-change-attempts", () => ({
+  beginPlanChangeAttempt: beginPlanChangeAttemptMock,
+  updatePlanChangeAttempt: updatePlanChangeAttemptMock
+}));
+
+vi.mock("@/lib/billing/plan-change-rollback", () => ({
+  rollBackUncommittedPlanChange: rollBackUncommittedPlanChangeMock
+}));
+
 import {
   runChangePlanFromCheckout,
   runResubscribeFromCheckout
@@ -332,6 +355,9 @@ function starterMonthlySession(
 
 beforeEach(() => {
   vi.clearAllMocks();
+  beginPlanChangeAttemptMock.mockRejectedValue(new Error("ledger unavailable"));
+  updatePlanChangeAttemptMock.mockResolvedValue(undefined);
+  rollBackUncommittedPlanChangeMock.mockResolvedValue({ kind: "rolled_back" });
 
   getBusinessMock.mockResolvedValue({
     id: "biz-1",
@@ -3536,5 +3562,225 @@ describe("runChangePlanFromCheckout meta downgrade pause", () => {
     expect(createSubscriptionMock).toHaveBeenCalledWith(
       expect.objectContaining({ business_id: "biz-1", tier: "standard" })
     );
+  });
+});
+
+describe("plan-change cutover guard (ledger tracked)", () => {
+  const resubSession = () =>
+    makeSession({
+      metadata: {
+        businessId: "biz-1",
+        tier: "standard",
+        billingPeriod: "annual",
+        lifecycleAction: "resubscribe",
+        customerProfileId: "prof-1"
+      }
+    });
+  const graceSub = {
+    id: "sub-row-grace",
+    business_id: "biz-1",
+    customer_profile_id: "prof-1",
+    tier: "starter",
+    billing_period: "monthly",
+    status: "canceled",
+    grace_ends_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+    wiped_at: null
+  };
+
+  beforeEach(() => {
+    beginPlanChangeAttemptMock.mockResolvedValue({ started: true });
+  });
+
+  it("records the attempt with the old box before provisioning, and commits after the new sub row", async () => {
+    mockUnpinnedStandardBusiness();
+    await runChangePlanFromCheckout(starterMonthlySession(), "evt_guard_ok");
+
+    expect(beginPlanChangeAttemptMock).toHaveBeenCalledWith({
+      stripeSubscriptionId: "sub_new",
+      businessId: "biz-1",
+      flow: "changePlan",
+      oldVmId: "1001",
+      oldVpsSize: null,
+      oldBusinessStatus: "online"
+    });
+    expect(updatePlanChangeAttemptMock).toHaveBeenCalledWith("sub_new", {
+      customer_profile_id: "prof-1",
+      lifetime_bumped: true
+    });
+    expect(createSubscriptionMock).toHaveBeenCalled();
+    expect(updatePlanChangeAttemptMock).toHaveBeenCalledWith("sub_new", { status: "committed" });
+    const beginOrder = beginPlanChangeAttemptMock.mock.invocationCallOrder[0];
+    expect(beginOrder).toBeLessThan(orchestrateProvisioningMock.mock.invocationCallOrder[0]);
+    expect(beginOrder).toBeLessThan(incrementLifetimeSubscriptionCountMock.mock.invocationCallOrder[0]);
+    const commitCall = updatePlanChangeAttemptMock.mock.calls.findIndex(
+      (c) => (c[1] as { status?: string }).status === "committed"
+    );
+    expect(updatePlanChangeAttemptMock.mock.invocationCallOrder[commitCall]).toBeGreaterThan(
+      createSubscriptionMock.mock.invocationCallOrder[0]
+    );
+    expect(rollBackUncommittedPlanChangeMock).not.toHaveBeenCalled();
+  });
+
+  it("a failed deploy takes the full rollback (refund + re-point) instead of a bare cancel", async () => {
+    mockUnpinnedStandardBusiness();
+    orchestrateProvisioningMock.mockResolvedValueOnce({
+      vpsId: "2002",
+      tunnelUrl: "https://biz-1.example.com",
+      hostingerBillingSubscriptionId: "billing_new",
+      deploySucceeded: false
+    });
+    await runChangePlanFromCheckout(starterMonthlySession(), "evt_guard_deploy_fail");
+
+    expect(rollBackUncommittedPlanChangeMock).toHaveBeenCalledWith({
+      stripeSubscriptionId: "sub_new",
+      reason: "deploy did not finish on new box srv2002",
+      toTier: "starter"
+    });
+    expect(createSubscriptionMock).not.toHaveBeenCalled();
+    expect(restoreBusinessDataMock).not.toHaveBeenCalled();
+    // The rollback owns cancel + lifetime; the orchestrator does neither itself.
+    expect(stripeCancelMock).not.toHaveBeenCalled();
+    expect(decrementLifetimeSubscriptionCountMock).not.toHaveBeenCalled();
+    expect(updatePlanChangeAttemptMock).not.toHaveBeenCalledWith("sub_new", { status: "committed" });
+  });
+
+  it("a thrown provision takes the rollback too", async () => {
+    mockUnpinnedStandardBusiness();
+    orchestrateProvisioningMock.mockRejectedValueOnce(new Error("hostinger 500"));
+    await runChangePlanFromCheckout(starterMonthlySession(), "evt_guard_throw");
+    expect(rollBackUncommittedPlanChangeMock).toHaveBeenCalledWith({
+      stripeSubscriptionId: "sub_new",
+      reason: "new provisioning failed: hostinger 500",
+      toTier: "starter"
+    });
+    expect(createSubscriptionMock).not.toHaveBeenCalled();
+  });
+
+  it("if the rollback throws, still cancels the fresh sub and leaves the lifetime slot to the watchdog", async () => {
+    mockUnpinnedStandardBusiness();
+    orchestrateProvisioningMock.mockRejectedValueOnce(new Error("boom"));
+    rollBackUncommittedPlanChangeMock.mockRejectedValueOnce(new Error("db down"));
+    await runChangePlanFromCheckout(starterMonthlySession(), "evt_guard_rb_throw");
+    expect(stripeCancelMock).toHaveBeenCalledWith("sub_new", { prorate: false });
+    expect(decrementLifetimeSubscriptionCountMock).not.toHaveBeenCalled();
+    expect(logger.error).toHaveBeenCalledWith(
+      "changePlan: plan-change rollback failed; watchdog will retry",
+      expect.objectContaining({ stripeSubscriptionId: "sub_new", error: "db down" })
+    );
+  });
+
+  it("a re-delivered checkout with a recorded attempt runs nothing", async () => {
+    mockUnpinnedStandardBusiness();
+    beginPlanChangeAttemptMock.mockResolvedValueOnce({
+      started: false,
+      existing: { status: "pending" }
+    });
+    await runChangePlanFromCheckout(starterMonthlySession(), "evt_guard_redeliver");
+    expect(incrementLifetimeSubscriptionCountMock).not.toHaveBeenCalled();
+    expect(orchestrateProvisioningMock).not.toHaveBeenCalled();
+    expect(createSubscriptionMock).not.toHaveBeenCalled();
+    expect(stripeCancelMock).not.toHaveBeenCalled();
+  });
+
+  it("the lifetime-cap abort marks the attempt aborted so the watchdog never refunds it", async () => {
+    incrementLifetimeSubscriptionCountMock.mockRejectedValueOnce(new Error("cap"));
+    await runChangePlanFromCheckout(makeSession(), "evt_guard_cap");
+    expect(updatePlanChangeAttemptMock).toHaveBeenCalledWith("sub_new", { status: "aborted" });
+    expect(rollBackUncommittedPlanChangeMock).not.toHaveBeenCalled();
+  });
+
+  it("ledger flag and commit write failures are logged, never fatal", async () => {
+    updatePlanChangeAttemptMock.mockRejectedValue(new Error("write failed"));
+    await runChangePlanFromCheckout(makeSession(), "evt_guard_write_fail");
+    expect(createSubscriptionMock).toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      "plan-change ledger: lifetime flag write failed (continuing)",
+      expect.objectContaining({ stripeSubscriptionId: "sub_new" })
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      "plan-change ledger: committed mark failed (continuing)",
+      expect.objectContaining({ stripeSubscriptionId: "sub_new" })
+    );
+  });
+
+  it("snapshots a business with no box, size, or status as nulls", async () => {
+    getBusinessMock.mockResolvedValue({ id: "biz-1", owner_email: "owner@example.com" });
+    getSubscriptionMock.mockResolvedValue(graceSub);
+    await runResubscribeFromCheckout(resubSession(), "evt_guard_nulls");
+    expect(beginPlanChangeAttemptMock).toHaveBeenCalledWith(
+      expect.objectContaining({ oldVmId: null, oldVpsSize: null, oldBusinessStatus: null })
+    );
+  });
+
+  it("a checkout with no Stripe subscription id runs untracked", async () => {
+    await runChangePlanFromCheckout(makeSession({ subscription: null }), "evt_guard_nosub");
+    expect(beginPlanChangeAttemptMock).not.toHaveBeenCalled();
+  });
+
+  it("resubscribe: records, commits after the final write, and never commits on a wiped row", async () => {
+    getSubscriptionMock.mockResolvedValue(graceSub);
+    await runResubscribeFromCheckout(resubSession(), "evt_guard_resub_ok");
+    expect(beginPlanChangeAttemptMock).toHaveBeenCalledWith(
+      expect.objectContaining({ flow: "resubscribe", stripeSubscriptionId: "sub_new" })
+    );
+    expect(updatePlanChangeAttemptMock).toHaveBeenCalledWith("sub_new", { status: "committed" });
+
+    vi.clearAllMocks();
+    beginPlanChangeAttemptMock.mockResolvedValue({ started: true });
+    getSubscriptionMock.mockResolvedValue(graceSub);
+    updateSubscriptionIfNotWipedMock.mockResolvedValueOnce(null);
+    await runResubscribeFromCheckout(resubSession(), "evt_guard_resub_wiped");
+    expect(updatePlanChangeAttemptMock).not.toHaveBeenCalledWith("sub_new", { status: "committed" });
+    expect(rollBackUncommittedPlanChangeMock).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: "grace sweep wiped the row before the final write" })
+    );
+  });
+
+  it("resubscribe: every pre-commit failure takes the rollback", async () => {
+    getSubscriptionMock.mockResolvedValue(graceSub);
+    orchestrateProvisioningMock.mockRejectedValueOnce(new Error("buy failed"));
+    await runResubscribeFromCheckout(resubSession(), "evt_r1");
+    expect(rollBackUncommittedPlanChangeMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ reason: "new provisioning failed: buy failed" })
+    );
+
+    orchestrateProvisioningMock.mockResolvedValueOnce({
+      vpsId: "2002",
+      hostingerBillingSubscriptionId: "billing_new",
+      deploySucceeded: false
+    });
+    await runResubscribeFromCheckout(resubSession(), "evt_r2");
+    expect(rollBackUncommittedPlanChangeMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ reason: "deploy did not finish on new box srv2002" })
+    );
+
+    restoreBusinessDataMock.mockRejectedValueOnce(new Error("sha mismatch"));
+    await runResubscribeFromCheckout(resubSession(), "evt_r3");
+    expect(rollBackUncommittedPlanChangeMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ reason: "restore onto the new box failed: sha mismatch" })
+    );
+
+    hostingerGetVmMock.mockResolvedValueOnce({ id: 2002, ipv4: [] });
+    await runResubscribeFromCheckout(resubSession(), "evt_r4");
+    expect(rollBackUncommittedPlanChangeMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ reason: "new box host unresolvable", toTier: "standard" })
+    );
+    expect(stripeCancelMock).not.toHaveBeenCalled();
+    expect(decrementLifetimeSubscriptionCountMock).not.toHaveBeenCalled();
+  });
+
+  it("resubscribe: re-delivery skips, and the cap abort is marked aborted", async () => {
+    getSubscriptionMock.mockResolvedValue(graceSub);
+    beginPlanChangeAttemptMock.mockResolvedValueOnce({
+      started: false,
+      existing: { status: "rolled_back" }
+    });
+    await runResubscribeFromCheckout(resubSession(), "evt_r5");
+    expect(orchestrateProvisioningMock).not.toHaveBeenCalled();
+
+    incrementLifetimeSubscriptionCountMock.mockRejectedValueOnce(new Error("cap"));
+    await runResubscribeFromCheckout(resubSession(), "evt_r6");
+    expect(updatePlanChangeAttemptMock).toHaveBeenCalledWith("sub_new", { status: "aborted" });
+    expect(orchestrateProvisioningMock).not.toHaveBeenCalled();
   });
 });

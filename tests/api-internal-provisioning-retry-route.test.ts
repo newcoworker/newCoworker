@@ -35,6 +35,9 @@ vi.mock("@/lib/billing/heal-plan-change-aftereffects", () => ({
 vi.mock("@/lib/vps/swap-live", () => ({
   resumePendingSwapsLive: vi.fn(async () => ({ kicked: [], waiting: [], errors: [] }))
 }));
+vi.mock("@/lib/billing/plan-change-rollback", () => ({
+  sweepAbandonedPlanChanges: vi.fn(async () => ({ rolledBack: [], errors: [] }))
+}));
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
 }));
@@ -46,6 +49,7 @@ import { orchestrateProvisioning } from "@/lib/provisioning/orchestrate";
 import { scanAndAlertStuckProvisioning } from "@/lib/provisioning/stuck-alert";
 import { healPlanChangeAftereffects } from "@/lib/billing/heal-plan-change-aftereffects";
 import { resumePendingSwapsLive } from "@/lib/vps/swap-live";
+import { sweepAbandonedPlanChanges } from "@/lib/billing/plan-change-rollback";
 import { logger } from "@/lib/logger";
 
 function makeRequest(): Request {
@@ -67,6 +71,36 @@ describe("api/internal/provisioning-retry route", () => {
     vi.mocked(scanAndAlertStuckProvisioning).mockResolvedValue({ alerted: [] });
     vi.mocked(healPlanChangeAftereffects).mockResolvedValue({ scanned: 0, actions: [] });
     vi.mocked(resumePendingSwapsLive).mockResolvedValue({ kicked: [], waiting: [], errors: [] });
+    vi.mocked(sweepAbandonedPlanChanges).mockResolvedValue({ rolledBack: [], errors: [] });
+  });
+
+  it("rolls back abandoned plan changes each tick and reports them", async () => {
+    vi.mocked(sweepAbandonedPlanChanges).mockResolvedValueOnce({
+      rolledBack: ["biz-1"],
+      errors: ["biz-2"]
+    });
+    const res = await POST(makeRequest());
+    const body = await res.json();
+    expect(sweepAbandonedPlanChanges).toHaveBeenCalledTimes(1);
+    expect(body.data.planChangeRollback).toEqual({ rolledBack: ["biz-1"], errors: ["biz-2"] });
+    expect(logger.info).toHaveBeenCalledWith("abandoned plan-change rollback", {
+      rolledBack: ["biz-1"],
+      errors: ["biz-2"]
+    });
+  });
+
+  it("stays quiet on an idle rollback sweep and survives one that throws", async () => {
+    let res = await POST(makeRequest());
+    expect(logger.info).not.toHaveBeenCalledWith("abandoned plan-change rollback", expect.anything());
+    expect((await res.json()).data.planChangeRollback).toEqual({ rolledBack: [], errors: [] });
+
+    vi.mocked(sweepAbandonedPlanChanges).mockRejectedValueOnce(new Error("db down"));
+    res = await POST(makeRequest());
+    expect(res.status).toBe(200);
+    expect(logger.warn).toHaveBeenCalledWith("abandoned plan-change rollback failed", {
+      error: "db down"
+    });
+    expect(resumePendingSwapsLive).toHaveBeenCalled();
   });
 
   it("403s without a valid cron bearer", async () => {

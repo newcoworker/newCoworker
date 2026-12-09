@@ -41,6 +41,7 @@ import { sendOpsHardwareMigrationEmail } from "@/lib/email/ops-notify";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { healPlanChangeAftereffects } from "@/lib/billing/heal-plan-change-aftereffects";
 import { resumePendingSwapsLive } from "@/lib/vps/swap-live";
+import { sweepAbandonedPlanChanges } from "@/lib/billing/plan-change-rollback";
 
 // Vercel Pro ceiling: a full adopt/purchase provision runs ~8-12 minutes.
 // The Edge bridge / pg_cron may stop awaiting sooner, harmless, the
@@ -182,6 +183,25 @@ async function runSweep(request: Request): Promise<Response> {
       });
     }
 
+    // Plan-change cutover guard: a change-plan or resubscribe webhook run
+    // that died past the 30-minute route budget without committing is
+    // rolled back here (old box re-pointed, fresh Stripe sub cancelled and
+    // its first charge refunded), so a killed run never keeps charging.
+    let planChangeRollback: { rolledBack: string[]; errors: string[] } = {
+      rolledBack: [],
+      errors: []
+    };
+    try {
+      planChangeRollback = await sweepAbandonedPlanChanges();
+      if (planChangeRollback.rolledBack.length > 0 || planChangeRollback.errors.length > 0) {
+        logger.info("abandoned plan-change rollback", planChangeRollback);
+      }
+    } catch (err) {
+      logger.warn("abandoned plan-change rollback failed", {
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+
     let swapResume: { kicked: string[]; waiting: string[]; errors: string[] } = {
       kicked: [],
       waiting: [],
@@ -198,7 +218,13 @@ async function runSweep(request: Request): Promise<Response> {
       });
     }
 
-    return successResponse({ ...result, stuckScan, planChangeHeal, swapResume });
+    return successResponse({
+      ...result,
+      stuckScan,
+      planChangeHeal,
+      planChangeRollback,
+      swapResume
+    });
   } catch (err) {
     return handleRouteError(err);
   }

@@ -134,6 +134,13 @@ import {
   hostingerTermForBillingPeriod,
   hostingerTermMonths
 } from "@/lib/hostinger/provision";
+import {
+  beginPlanChangeAttempt,
+  updatePlanChangeAttempt,
+  type PlanChangeAttemptStatus,
+  type PlanChangeFlow
+} from "@/lib/db/plan-change-attempts";
+import { rollBackUncommittedPlanChange } from "@/lib/billing/plan-change-rollback";
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -430,6 +437,19 @@ export async function runChangePlanFromCheckout(
     return;
   }
 
+  // Cutover guard: record the uncommitted plan change BEFORE any lifetime,
+  // hardware, or billing change, so a run that dies past this point is
+  // rolled back (old box re-pointed, fresh sub cancelled and refunded) by
+  // the provisioning watchdog. A re-delivery of a checkout that already has
+  // a row stops here instead of buying a second box.
+  const attempt = await beginAttempt({
+    flow: "changePlan",
+    stripeSubscriptionId,
+    businessId,
+    ...oldBoxSnapshot(business)
+  });
+  if (attempt === "skip") return;
+
   // Abuse profile: re-upsert so the new paid lifetime is attributed to the
   // same profile (handles the edge case where Stripe created a fresh
   // customer or the DB row was missing a profile attachment).
@@ -468,6 +488,7 @@ export async function runChangePlanFromCheckout(
   if (customerProfileId && !verifiedRecontract) {
     try {
       await incrementLifetimeSubscriptionCount(customerProfileId);
+      await noteLifetimeBumped(attempt, stripeSubscriptionId, customerProfileId);
     } catch (err) {
       logger.warn("changePlan: lifetime subscription cap reached; abort", {
         businessId,
@@ -494,6 +515,7 @@ export async function runChangePlanFromCheckout(
       if (stripeSubscriptionId) {
         await cancelStripeSubscriptionSafely(stripeSubscriptionId, businessId);
       }
+      await markAttempt(attempt, stripeSubscriptionId, "aborted");
       return;
     }
   }
@@ -738,12 +760,14 @@ export async function runChangePlanFromCheckout(
           "changePlan: deploy did not finish; refusing restore and Stripe activation",
           { businessId, vpsId: newProv.vpsId }
         );
-        await abortUnactivatedCheckout(
+        await rollBackOrAbort(attempt, {
           stripeSubscriptionId,
           customerProfileId,
           businessId,
-          "changePlan"
-        );
+          flow: "changePlan",
+          reason: `deploy did not finish on new box srv${newProv.vpsId}`,
+          toTier: tier
+        });
         return;
       }
     } catch (err) {
@@ -751,12 +775,14 @@ export async function runChangePlanFromCheckout(
         businessId,
         error: errorMessage(err)
       });
-      await abortUnactivatedCheckout(
+      await rollBackOrAbort(attempt, {
         stripeSubscriptionId,
         customerProfileId,
         businessId,
-        "changePlan"
-      );
+        flow: "changePlan",
+        reason: `new provisioning failed: ${errorMessage(err)}`,
+        toTier: tier
+      });
       return;
     }
 
@@ -823,6 +849,8 @@ export async function runChangePlanFromCheckout(
       : oldSub.hostinger_billing_subscription_id,
     ...periodCache
   });
+  // The new plan is live from here on: never roll it back.
+  await markAttempt(attempt, stripeSubscriptionId, "committed");
 
   // The new membership is a new Stripe subscription, so it is not paused.
   // Thaw anything the old pause was holding, or bundled packs stay open for
@@ -1333,6 +1361,17 @@ export async function runResubscribeFromCheckout(
     billingPeriodSource: billingPeriodFromMeta ? "metadata" : "sub_row"
   });
 
+  // Cutover guard, same as change-plan. Resubscribe never re-points the
+  // business back (the old box is a stopped grace box), so the rollback
+  // there is cancel + refund + lifetime slot.
+  const attempt = await beginAttempt({
+    flow: "resubscribe",
+    stripeSubscriptionId,
+    businessId,
+    ...oldBoxSnapshot(business)
+  });
+  if (attempt === "skip") return;
+
   let customerProfileId: string | null =
     session.metadata?.customerProfileId ??
     oldSub.customer_profile_id ??
@@ -1356,6 +1395,7 @@ export async function runResubscribeFromCheckout(
   if (customerProfileId) {
     try {
       await incrementLifetimeSubscriptionCount(customerProfileId);
+      await noteLifetimeBumped(attempt, stripeSubscriptionId, customerProfileId);
     } catch (err) {
       logger.warn("resubscribe: lifetime subscription cap reached; abort", {
         businessId,
@@ -1370,6 +1410,7 @@ export async function runResubscribeFromCheckout(
       if (stripeSubscriptionId) {
         await cancelStripeSubscriptionSafely(stripeSubscriptionId, businessId);
       }
+      await markAttempt(attempt, stripeSubscriptionId, "aborted");
       return;
     }
   }
@@ -1407,12 +1448,14 @@ export async function runResubscribeFromCheckout(
     // lifetime counter we just bumped so they don't lose a lifetime
     // slot for service they never received. Matches the changePlan
     // provisioning-failed branch.
-    await abortUnactivatedCheckout(
+    await rollBackOrAbort(attempt, {
       stripeSubscriptionId,
       customerProfileId,
       businessId,
-      "resubscribe"
-    );
+      flow: "resubscribe",
+      reason: `new provisioning failed: ${errorMessage(err)}`,
+      toTier: tier
+    });
     return;
   }
 
@@ -1421,12 +1464,14 @@ export async function runResubscribeFromCheckout(
       businessId,
       vpsId: newProv.vpsId
     });
-    await abortUnactivatedCheckout(
+    await rollBackOrAbort(attempt, {
       stripeSubscriptionId,
       customerProfileId,
       businessId,
-      "resubscribe"
-    );
+      flow: "resubscribe",
+      reason: `deploy did not finish on new box srv${newProv.vpsId}`,
+      toTier: tier
+    });
     return;
   }
 
@@ -1468,12 +1513,14 @@ export async function runResubscribeFromCheckout(
           error: errorMessage(err)
         }
       );
-      if (stripeSubscriptionId) {
-        await cancelStripeSubscriptionSafely(stripeSubscriptionId, businessId);
-      }
-      if (customerProfileId) {
-        await rollbackLifetimeCount(customerProfileId, businessId, "resubscribe");
-      }
+      await rollBackOrAbort(attempt, {
+        stripeSubscriptionId,
+        customerProfileId,
+        businessId,
+        flow: "resubscribe",
+        reason: `restore onto the new box failed: ${errorMessage(err)}`,
+        toTier: tier
+      });
       return;
     }
   } else {
@@ -1490,12 +1537,14 @@ export async function runResubscribeFromCheckout(
         stripeSubscriptionId
       }
     );
-    if (stripeSubscriptionId) {
-      await cancelStripeSubscriptionSafely(stripeSubscriptionId, businessId);
-    }
-    if (customerProfileId) {
-      await rollbackLifetimeCount(customerProfileId, businessId, "resubscribe");
-    }
+    await rollBackOrAbort(attempt, {
+      stripeSubscriptionId,
+      customerProfileId,
+      businessId,
+      flow: "resubscribe",
+      reason: "new box host unresolvable",
+      toTier: tier
+    });
     return;
   }
 
@@ -1570,6 +1619,10 @@ export async function runResubscribeFromCheckout(
     ...periodCache
   };
   const updated = await updateSubscriptionIfNotWiped(oldSub.id, writePatch);
+  if (updated) {
+    // The reactivated plan is live from here on: never roll it back.
+    await markAttempt(attempt, stripeSubscriptionId, "committed");
+  }
   if (!updated) {
     logger.warn(
       "resubscribe: grace-sweep wiped row between orchestrator entry and final write; aborting and canceling new Stripe sub",
@@ -1580,12 +1633,14 @@ export async function runResubscribeFromCheckout(
         stripeSubscriptionId
       }
     );
-    if (stripeSubscriptionId) {
-      await cancelStripeSubscriptionSafely(stripeSubscriptionId, businessId);
-    }
-    if (customerProfileId) {
-      await rollbackLifetimeCount(customerProfileId, businessId, "resubscribe");
-    }
+    await rollBackOrAbort(attempt, {
+      stripeSubscriptionId,
+      customerProfileId,
+      businessId,
+      flow: "resubscribe",
+      reason: "grace sweep wiped the row before the final write",
+      toTier: tier
+    });
     return;
   }
 
@@ -1613,6 +1668,149 @@ export async function runResubscribeFromCheckout(
   }
 
   logger.info("resubscribe: complete", { eventId, businessId, tier, billingPeriod });
+}
+
+/**
+ * Whether this run owns a `plan_change_attempts` row. `untracked` means the
+ * checkout carried no Stripe subscription id or the ledger write failed:
+ * the run proceeds exactly as before the cutover guard (fail open), so a
+ * ledger outage never blocks a paid plan change.
+ */
+type AttemptHandle = "tracked" | "untracked";
+
+/** What the rollback needs to put the business back on its old box. */
+function oldBoxSnapshot(business: {
+  hostinger_vps_id?: string | null;
+  vps_size?: string | null;
+  status?: string | null;
+}): { oldVmId: string | null; oldVpsSize: string | null; oldBusinessStatus: string | null } {
+  return {
+    oldVmId: business.hostinger_vps_id ?? null,
+    oldVpsSize: business.vps_size ?? null,
+    oldBusinessStatus: business.status ?? null
+  };
+}
+
+async function beginAttempt(input: {
+  flow: PlanChangeFlow;
+  stripeSubscriptionId: string | null;
+  businessId: string;
+  oldVmId: string | null;
+  oldVpsSize: string | null;
+  oldBusinessStatus: string | null;
+}): Promise<AttemptHandle | "skip"> {
+  if (!input.stripeSubscriptionId) return "untracked";
+  try {
+    const out = await beginPlanChangeAttempt({
+      stripeSubscriptionId: input.stripeSubscriptionId,
+      businessId: input.businessId,
+      flow: input.flow,
+      oldVmId: input.oldVmId,
+      oldVpsSize: input.oldVpsSize,
+      oldBusinessStatus: input.oldBusinessStatus
+    });
+    if (out.started) return "tracked";
+    // A re-delivery of a checkout this webhook already ran (or is running).
+    // Running it again would buy a second box; the existing row's owner, or
+    // the watchdog, finishes or rolls it back.
+    logger.warn(`${input.flow}: plan change already recorded for this checkout; skipping`, {
+      businessId: input.businessId,
+      stripeSubscriptionId: input.stripeSubscriptionId,
+      status: out.existing.status
+    });
+    return "skip";
+  } catch (err) {
+    logger.error(`${input.flow}: plan-change ledger write failed; continuing untracked`, {
+      businessId: input.businessId,
+      stripeSubscriptionId: input.stripeSubscriptionId,
+      error: errorMessage(err)
+    });
+    return "untracked";
+  }
+}
+
+async function noteLifetimeBumped(
+  attempt: AttemptHandle,
+  stripeSubscriptionId: string | null,
+  customerProfileId: string
+): Promise<void> {
+  if (attempt !== "tracked" || !stripeSubscriptionId) return;
+  try {
+    await updatePlanChangeAttempt(stripeSubscriptionId, {
+      customer_profile_id: customerProfileId,
+      lifetime_bumped: true
+    });
+  } catch (err) {
+    logger.warn("plan-change ledger: lifetime flag write failed (continuing)", {
+      stripeSubscriptionId,
+      error: errorMessage(err)
+    });
+  }
+}
+
+async function markAttempt(
+  attempt: AttemptHandle,
+  stripeSubscriptionId: string | null,
+  status: Extract<PlanChangeAttemptStatus, "committed" | "aborted">
+): Promise<void> {
+  if (attempt !== "tracked" || !stripeSubscriptionId) return;
+  try {
+    await updatePlanChangeAttempt(stripeSubscriptionId, { status });
+  } catch (err) {
+    // A committed run whose mark failed is still safe: the rollback checks
+    // for the active subscriptions row first and marks it committed.
+    logger.warn(`plan-change ledger: ${status} mark failed (continuing)`, {
+      stripeSubscriptionId,
+      error: errorMessage(err)
+    });
+  }
+}
+
+/**
+ * Undo a paid checkout whose new plan did not commit. Tracked runs take the
+ * full rollback (old box re-pointed, fresh sub cancelled, first charge
+ * refunded, lifetime slot returned). Untracked runs keep the pre-guard
+ * behavior. If the rollback itself throws, the fresh sub is still
+ * cancelled here and the row stays open for the watchdog to finish.
+ */
+async function rollBackOrAbort(
+  attempt: AttemptHandle,
+  input: {
+    stripeSubscriptionId: string | null;
+    customerProfileId: string | null;
+    businessId: string;
+    flow: PlanChangeFlow;
+    reason: string;
+    toTier: string;
+  }
+): Promise<void> {
+  if (attempt !== "tracked" || !input.stripeSubscriptionId) {
+    await abortUnactivatedCheckout(
+      input.stripeSubscriptionId,
+      input.customerProfileId,
+      input.businessId,
+      input.flow
+    );
+    return;
+  }
+  try {
+    const out = await rollBackUncommittedPlanChange({
+      stripeSubscriptionId: input.stripeSubscriptionId,
+      reason: input.reason,
+      toTier: input.toTier
+    });
+    logger.info(`${input.flow}: plan-change rollback ${out.kind}`, {
+      businessId: input.businessId,
+      stripeSubscriptionId: input.stripeSubscriptionId
+    });
+  } catch (err) {
+    logger.error(`${input.flow}: plan-change rollback failed; watchdog will retry`, {
+      businessId: input.businessId,
+      stripeSubscriptionId: input.stripeSubscriptionId,
+      error: errorMessage(err)
+    });
+    await cancelStripeSubscriptionSafely(input.stripeSubscriptionId, input.businessId);
+  }
 }
 
 /**

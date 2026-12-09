@@ -361,6 +361,8 @@ const EXEMPT: Record<string, string> = {
     "Follow Up Boss import job state: the tenant's own API key (encrypted, nullable, wiped on demand), aggregate counts, and a capped list of failure reasons keyed by FUB record ids, not our person rows. The imported people/notes/deals land in contacts/contact_notes/deals, which carry the erasure story; the job row cascades with the business",
   number_port_requests: "the tenant's own number porting",
   provisioning_jobs: "provisioning state",
+  plan_change_attempts:
+    "billing cutover ledger (Stripe subscription id, box ids, status; no personal data); rows cascade on business delete",
   residency_backup_keys: "backup key escrow",
   residency_write_journal:
     "replication transit journal; rows delete on confirmation, and journaled deletes propagate erasure to the box",
