@@ -2159,4 +2159,208 @@ describe("knowledge-contradiction scan", () => {
     expect(dispatch).not.toHaveBeenCalled();
     expect((result.findings ?? []).some((finding) => finding.conflicts.length > 0)).toBe(true); // pragma: allowlist secret
   });
+
+  it("skips disabled flows", async () => {
+    const { deps, insert } = kypDeps({
+      fetchFlows: vi.fn().mockResolvedValue([
+        {
+          id: FLOW_ID,
+          business_id: BIZ,
+          name: "Live",
+          enabled: true, // pragma: allowlist secret
+          definition: {
+            version: 1,
+            trigger: { type: "manual" },
+            steps: [{ id: "send", type: "send_sms", body: "Our weekly rate is $200/week." }]
+          },
+          created_by: null,
+          created_at: "2026-11-01T00:00:00Z",
+          updated_at: "2026-11-01T00:00:00Z"
+        },
+        {
+          id: "disabled-flow",
+          business_id: BIZ,
+          name: "Black Friday",
+          enabled: false,
+          definition: {
+            version: 1,
+            trigger: { type: "manual" },
+            steps: [{ id: "send", type: "send_sms", body: "Our weekly rate is $900/week." }]
+          },
+          created_by: null,
+          created_at: "2026-11-01T00:00:00Z",
+          updated_at: "2026-11-01T00:00:00Z"
+        }
+      ] as unknown as AiFlowRow[])
+    });
+    await sweep(deps);
+    const shown = (insert.mock.calls[0]?.[1] as { values: Array<{ displayValues: string[] }> }).values.flatMap(
+      (value) => value.displayValues
+    );
+    expect(shown).toContain("$200/week");
+    expect(shown.join(" ")).not.toContain("$900");
+  });
+
+  it("keeps one brand's terms out of another's and out of policy extraction", async () => {
+    const extractPolicies = vi.fn().mockResolvedValue({ ok: true, facts: [] }); // pragma: allowlist secret
+    const { deps, insert } = kypDeps({
+      dryRun: true, // pragma: allowlist secret
+      extractPolicies,
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: [
+          "Management fee is $100/week.",
+          "<!-- vfm-brand:identity:start -->",
+          "Management fee is $200/week. No long-term contracts.",
+          "<!-- vfm-brand:identity:end -->",
+          "<!-- fillrate-brand:soul:start -->",
+          "Minimum is $30/day.",
+          "<!-- fillrate-brand:soul:end -->"
+        ].join("\n"),
+        soul_md: "",
+        memory_md: "Management fee is $100/week.",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([])
+    });
+    const result = await sweep(deps);
+    expect(result.newConflicts).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    const texts = (extractPolicies.mock.calls[0]?.[1] as PolicySource[]).map((source) => source.text).join("\n");
+    expect(texts).toContain("$100/week");
+    expect(texts).not.toContain("$200/week");
+    expect(texts).not.toContain("No long-term contracts");
+    expect(texts).not.toContain("$30/day");
+  });
+
+  it("compares a service price and ignores a dollar of rounding, staff hours, and alert copies", async () => {
+    const { deps } = kypDeps({
+      dryRun: true, // pragma: allowlist secret
+      fetchBusiness: vi.fn().mockResolvedValue({ name: "Acme Gym", phone: "+14805559005" }),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Business phone: (480) 555-9005. Open 8am-4pm.",
+        soul_md: "",
+        memory_md: "Call us at (480) 555-2372.",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchFacts: vi.fn().mockResolvedValue([
+        { id: "a", subject_entity_id: "ignite", predicate: "program_price", object_value: "$799", source: "document" },
+        { id: "b", subject_entity_id: "ignite", predicate: "renewal_price", object_value: "$999", source: "website" },
+        { id: "c", subject_entity_id: "ascend", predicate: "program_price", object_value: "$399", source: "document" },
+        { id: "d", subject_entity_id: "round", predicate: "program_price", object_value: "$400", source: "document" },
+        { id: "e", subject_entity_id: "round", predicate: "renewal_price", object_value: "$399", source: "website" },
+        { id: "f", subject_entity_id: "pat", predicate: "hours", object_value: "Open 9am-5pm.", source: "document" },
+        { id: "ih", subject_entity_id: "ignite", predicate: "hours", object_value: "Open 9am-5pm.", source: "document" },
+        { id: "g", subject_entity_id: "blank", predicate: "setup_fee", object_value: "$7", source: "document" },
+        { id: "h", subject_entity_id: "solo", predicate: "price", object_value: "Solo: $50", source: "document" }
+      ]),
+      fetchEntities: vi.fn().mockResolvedValue([
+        { id: "ignite", kind: "service", source: "website", canonical_name: "Ignite", customer_e164: null, phones: [] },
+        { id: "ascend", kind: "service", source: "website", canonical_name: "Ascend", customer_e164: null, phones: [] },
+        { id: "round", kind: "product", source: "website", canonical_name: "Round", customer_e164: null, phones: [] },
+        { id: "pat", kind: "person", source: "note", canonical_name: "Pat", customer_e164: null, phones: [] },
+        { id: "blank", kind: "product", source: "note", canonical_name: "", customer_e164: null, phones: [] },
+        { id: "solo", kind: "service", source: "note", canonical_name: "Solo", customer_e164: null, phones: [] }
+      ]),
+      fetchOutbound: vi.fn().mockResolvedValue({
+        sms: [
+          {
+            id: "alert",
+            body: "New Coworker Alert: Call us at (480) 555-1111.", // pragma: allowlist secret
+            created_at: "2026-11-19T00:00:00Z",
+            to_e164: "+14805552372"
+          }
+        ],
+        email: [
+          {
+            id: "urgent",
+            subject: "Urgent: Your AI says the price is $999",
+            body_preview: "Details inside.",
+            created_at: "2026-11-19T00:00:00Z"
+          }
+        ]
+      })
+    });
+    const result = await sweep(deps);
+    const conflicts = (result.findings ?? []).flatMap((finding) => finding.conflicts);
+    const prices = conflicts.filter((conflict) => conflict.kind === "price");
+    expect(prices).toHaveLength(1);
+    const priceText = prices[0]?.values.join(" ");
+    expect(priceText).toContain("799");
+    expect(priceText).toContain("999");
+    expect(priceText).not.toContain("399");
+    expect(conflicts.filter((conflict) => conflict.kind === "hours")).toHaveLength(0);
+    const phones = conflicts.filter((conflict) => conflict.kind === "phone");
+    expect(phones).toHaveLength(1);
+    expect(phones[0]?.values.join(" ")).toContain("2372");
+    expect(phones[0]?.values.join(" ")).not.toContain("1111");
+
+    const suppressed = kypDeps({
+      dryRun: true, // pragma: allowlist secret
+      fetchBusiness: vi.fn().mockResolvedValue({ name: "Acme Gym", phone: "+14805559005" }),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Business phone: (480) 555-9005.",
+        soul_md: "",
+        memory_md: "Call us at (480) 555-2372.",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchFacts: vi.fn().mockResolvedValue([]),
+      fetchEntities: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({
+        sms: [
+          {
+            id: "customer",
+            body: "Hi",
+            created_at: "2026-11-19T00:00:00Z",
+            to_e164: "+14805552372"
+          }
+        ],
+        email: []
+      })
+    });
+    const quiet = await sweep(suppressed.deps);
+    const quietPhones = (quiet.findings ?? [])
+      .flatMap((finding) => finding.conflicts)
+      .filter((conflict) => conflict.kind === "phone");
+    expect(quietPhones).toHaveLength(0);
+  });
+
+  it("verbose dry run lists dropped groups and the reasons", async () => {
+    const { deps } = kypDeps({
+      dryRun: true, // pragma: allowlist secret
+      verbose: true, // pragma: allowlist secret
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Plan is $50/week and plan is $60/week. Rate is $100/week.",
+        soul_md: "Addon is $10. Rate is $200/week.",
+        memory_md: "Addon is $11. Rate is $300/week.",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([
+        {
+          id: FLOW_ID,
+          business_id: BIZ,
+          name: "Rates",
+          enabled: true, // pragma: allowlist secret
+          definition: {
+            version: 1,
+            trigger: { type: "manual" },
+            steps: [{ id: "send", type: "send_sms", body: "Rate is $400/week." }]
+          },
+          created_by: null,
+          created_at: "2026-11-01T00:00:00Z",
+          updated_at: "2026-11-01T00:00:00Z"
+        }
+      ] as unknown as AiFlowRow[])
+    });
+    const result = await sweep(deps);
+    const dropped = (result.findings ?? []).flatMap((finding) => finding.dropped ?? []);
+    expect(dropped.map((drop) => drop.reason)).toEqual(
+      expect.arrayContaining(["price list", "within one dollar", "more than 3 values"])
+    );
+  });
 });
