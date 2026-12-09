@@ -309,8 +309,45 @@ describe("replacement clause rewrite", () => {
     const box = harness({ conflict, memory: sentence });
     const result = await resolveConflict(BIZ, "conflict-1", "(480) 555-0199", ACTOR, box.deps);
     expect(result.ok).toBe(true); // pragma: allowlist secret
-    expect(box.state.memoryDoc).toBe("now call (480) 555-0199.");
-    expect(box.state.memoryDoc).not.toContain("602");
+    expect(box.state.memoryDoc).toBe(
+      "Formerly we used (480) 555-0199, now call (480) 555-0199."
+    );
+  });
+
+  it("does not delete the previous sentence when the number is in the next one", async () => {
+    const sentence = "Previously we offered free estimates. Call (480) 555-0199 for a quote.";
+    const phone = phonesIn(sentence)[0];
+    const display = phone?.displayValue ?? "";
+    const conflict = row({
+      values: [
+        {
+          displayValue: display,
+          displayValues: [display],
+          normalized: phone?.normalized ?? "",
+          locations: [
+            {
+              source: "memory",
+              location: "memory.md",
+              excerpt: phone?.excerpt ?? display,
+              ref: { kind: "memory" }
+            }
+          ]
+        }
+      ]
+    });
+    const box = harness({ conflict, memory: sentence });
+    const result = await resolveConflict(BIZ, "conflict-1", display, ACTOR, box.deps);
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    expect(box.state.memoryDoc).toBe(sentence);
+  });
+
+  it("strips a bare replacing with clause that sits against the old number", async () => {
+    const sentence = "James's contact number is +852 9123 0607 replacing with (480) 555-8192";
+    const conflict = memoryPhoneConflict(sentence);
+    const box = harness({ conflict, memory: sentence });
+    const result = await resolveConflict(BIZ, "conflict-1", "+852 9123 0607", ACTOR, box.deps);
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    expect(box.state.memoryDoc).toBe("James's contact number is +852 9123 0607");
   });
 
   it("does not delete the confirmed number when replacing names no earlier value", async () => {

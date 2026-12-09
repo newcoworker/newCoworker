@@ -626,30 +626,26 @@ function clauseCarriesValue(clause: string, excerpt: string, confirmed: string):
 }
 
 /**
- * The earliest phone, price, address, or hours spelling at or after
- * `from`. Null when the tail names no value.
+ * End of the value written against a bare replacing, formerly, or
+ * previously keyword. Only whitespace, "with" or "by", and a leading
+ * +1 may sit between the keyword and the value, and the search stops
+ * at the end of the sentence. "replacing +1 (480) 555-8192" counts.
+ * "Previously we offered free estimates. Call (480) 555-0199" does not.
  */
-function firstValueEnd(text: string, from: number): number | null {
-  const rest = text.slice(from);
-  const facts = extractFacts({
-    source: "identity",
-    location: "supersession",
-    ref: { kind: "identity" },
-    text: rest
-  });
-  let bestStart = Number.POSITIVE_INFINITY;
-  let bestEnd = -1;
-  for (const fact of facts) {
-    const span = collapsedExcerptSpans(rest, fact.displayValue)[0] as {
+function adjacentBareValueEnd(text: string, keywordEnd: number): number | null {
+  let limit = keywordEnd;
+  while (limit < text.length && !/[.!?\n]/.test(text[limit] as string)) limit += 1;
+  const window = text.slice(keywordEnd, limit);
+  const adjacent = /^[\s,]*(?:(?:with|by)\b\s*)?(?:\+?1[\s-]*)?$/i;
+  for (const fact of supersessionFacts(window)) {
+    const span = collapsedExcerptSpans(window, fact.displayValue)[0] as {
       start: number;
       end: number;
     };
-    if (span.start < bestStart) {
-      bestStart = span.start;
-      bestEnd = span.end;
-    }
+    if (!adjacent.test(window.slice(0, span.start))) continue;
+    return keywordEnd + span.end;
   }
-  return bestEnd < 0 ? null : from + bestEnd;
+  return null;
 }
 
 /**
@@ -669,8 +665,8 @@ function strippingKeepsConfirmed(text: string, span: TextSpan, confirmed: string
 /**
  * Spans of replacement clauses to drop: "(replacing ...)", "(formerly
  * ...)", "(was ...)", "(previously ...)", and the same words without
- * parentheses. A bare keyword covers only the one value written right
- * after it, not the rest of the sentence. A leading space is included
+ * parentheses. A bare keyword covers only a value sitting against it, in the
+ * same sentence, not the prose or the next sentence. A leading space is included
  * so the sentence does not keep a double gap. Nested parentheses (a
  * phone written "(480)") stay inside the clause.
  */
@@ -678,10 +674,7 @@ function supersessionSpans(text: string, excerpt: string, confirmed: string): Te
   const spans: TextSpan[] = [];
   const covered = (index: number): boolean =>
     spans.some((span) => index >= span.start && index < span.end);
-  const overlaps = (start: number, end: number): boolean =>
-    spans.some((span) => start < span.end && end > span.start);
   const pushIfSafe = (start: number, end: number): void => {
-    if (overlaps(start, end)) return;
     const span = { start, end };
     if (!strippingKeepsConfirmed(text, span, confirmed)) return;
     spans.push(span);
@@ -704,7 +697,7 @@ function supersessionSpans(text: string, excerpt: string, confirmed: string): Te
   let match: RegExpExecArray | null;
   while ((match = bare.exec(text)) !== null) {
     if (covered(match.index)) continue;
-    const valueEnd = firstValueEnd(text, match.index + match[0].length);
+    const valueEnd = adjacentBareValueEnd(text, match.index + match[0].length);
     if (valueEnd === null) continue;
     const phrase = text.slice(match.index, valueEnd);
     if (!clauseCarriesValue(phrase, excerpt, confirmed)) continue;
