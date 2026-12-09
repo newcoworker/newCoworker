@@ -11,6 +11,10 @@
  *
  *   tsx debug/knowledge-contradiction-dry-run.ts
  *   tsx debug/knowledge-contradiction-dry-run.ts <businessId>
+ *   tsx debug/knowledge-contradiction-dry-run.ts --verbose
+ *   tsx debug/knowledge-contradiction-dry-run.ts <businessId> --verbose
+ *
+ * --verbose also lists groups the detector dropped, and why.
  *
  * The alerts kill switch can stay off. This script forces dry-run mode
  * and turns the hold-off off for the process.
@@ -22,13 +26,16 @@ process.env.KNOWLEDGE_CONTRADICTION_DRY_RUN = "true"; // pragma: allowlist secre
 process.env.KNOWLEDGE_CONTRADICTION_ALERTS_ENABLED = "false";
 process.env.KNOWLEDGE_CONTRADICTION_HOLDOFF_ENABLED = "false";
 
-const onlyBusinessId = process.argv[2]?.trim() || null;
+const args = process.argv.slice(2).map((arg) => arg.trim()).filter((arg) => arg !== "");
+const verbose = args.includes("--verbose");
+const onlyBusinessId = args.find((arg) => arg !== "--verbose") ?? null;
 
 const { scanAllBusinesses } = await import("../src/lib/knowledge-contradictions/scan.ts");
 const { listBusinesses } = await import("../src/lib/db/businesses.ts");
 
 const result = await scanAllBusinesses({
   dryRun: true, // pragma: allowlist secret
+  verbose,
   ...(onlyBusinessId
     ? {
         listBusinesses: async () => {
@@ -42,7 +49,8 @@ const result = await scanAllBusinesses({
 const lines = (result.findings ?? []).map((finding) => ({
   businessId: finding.businessId,
   alertText: finding.alertText,
-  conflicts: finding.conflicts
+  conflicts: finding.conflicts,
+  ...(verbose && finding.dropped ? { dropped: finding.dropped } : {})
 }));
 
 console.log(

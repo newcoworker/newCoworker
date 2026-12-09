@@ -147,6 +147,12 @@ export type ExtractedFact = {
    * one is present. Prices with no label never form a conflict.
    */
   label?: string;
+  /**
+   * The line says this phone is no longer the live number: "(replacing
+   * Y)" or "Y will not work". A stale number can disagree with the
+   * current business line.
+   */
+  stale?: boolean;
   /** "self" or an entity id. See ConflictLocation.subject. */
   subject?: string;
   source: FactSourceKind;
@@ -254,7 +260,7 @@ export function moneyValuesAgree(a: MoneyValue, b: MoneyValue): boolean {
 }
 
 const AMOUNT_PATTERN = String.raw`\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?`;
-const TIME_UNIT_PATTERN = String.raw`weeks?|days?|months?|years?|hours?`;
+const TIME_UNIT_PATTERN = String.raw`months?|weeks?|years?|hours?|days?|mo|wk|yr|hr`;
 const UNIT_PATTERN = String.raw`${TIME_UNIT_PATTERN}|sessions?|visits?|each`;
 /**
  * A unit a money mention may carry, with "each" able to take a
@@ -2112,6 +2118,16 @@ function isExactSpelling(
 
 export type MoneyUnit = "week" | "day" | "month" | "year" | "hour" | "session" | "visit" | "each" | null;
 
+/** mo, wk, yr, and hr are the same units as the full words. Longer forms win. */
+function namedTimeUnit(token: string): MoneyUnit | null {
+  if (token === "wk" || token.startsWith("week")) return "week";
+  if (token === "mo" || token.startsWith("month")) return "month";
+  if (token === "yr" || token.startsWith("year")) return "year";
+  if (token === "hr" || token.startsWith("hour")) return "hour";
+  if (token.startsWith("day")) return "day";
+  return null;
+}
+
 function moneyUnit(raw: string | undefined): MoneyUnit {
   if (!raw) return null;
   const lower = raw.toLowerCase();
@@ -2120,18 +2136,11 @@ function moneyUnit(raw: string | undefined): MoneyUnit {
   // regex only lets a time unit follow "each". A bare "each" falls
   // through to the plain chain below, which ends in "each".
   if (lower.startsWith("each")) {
-    const follow = lower.slice("each".length).trim();
-    if (follow.startsWith("week")) return "week";
-    if (follow.startsWith("day")) return "day";
-    if (follow.startsWith("month")) return "month";
-    if (follow.startsWith("year")) return "year";
-    if (follow.startsWith("hour")) return "hour";
+    const named = namedTimeUnit(lower.slice("each".length).trim());
+    if (named) return named;
   }
-  if (lower.startsWith("week")) return "week";
-  if (lower.startsWith("day")) return "day";
-  if (lower.startsWith("month")) return "month";
-  if (lower.startsWith("year")) return "year";
-  if (lower.startsWith("hour")) return "hour";
+  const named = namedTimeUnit(lower);
+  if (named) return named;
   if (lower.startsWith("session")) return "session";
   if (lower.startsWith("visit")) return "visit";
   return "each";
@@ -2222,16 +2231,22 @@ const PRICE_LABEL_STOP = new Set([
   "just", "only", "also", "about", "around", "approximately",
   "at", "of", "for", "to", "in", "on", "per",
   "runs", "run", "costs", "cost", "priced", "confirmed", "billed", "equals",
-  "and", "or", "but"
+  "and", "or", "but", "plus", "total", "upfront", "mo", "paid", "full"
 ]);
 
 /** Up to four content words, the product or plan a price is attached to. */
+/** A duration token ("24-month", "wk") is a unit, not a product name. */
+function isDurationWord(word: string): boolean {
+  return /^(?:\d{1,3}-)?(?:months?|weeks?|years?|hours?|days?|mo|wk|yr|hr)$/.test(word);
+}
+
 function normalizePriceLabel(raw: string): string | null {
   const words = raw
     .toLowerCase()
+    .replace(/'s\b/g, "")
     .replace(/[^a-z0-9\s-]/g, " ")
     .split(/\s+/)
-    .filter((word) => word !== "" && !PRICE_LABEL_STOP.has(word));
+    .filter((word) => word !== "" && !PRICE_LABEL_STOP.has(word) && !isDurationWord(word));
   if (words.length === 0) return null;
   return words.slice(-4).join(" ");
 }
@@ -2246,11 +2261,26 @@ function followingPriceLabel(text: string, end: number): string | null {
   // at a later "and".
   if (/^\s*[,.;!?]/.test(after)) return null;
   if (/^\s*(?:and|or|but)\b/i.test(after)) return null;
-  const match = /^(\s+)([A-Za-z][A-Za-z0-9'/-]*(?:[ \t]+[A-Za-z][A-Za-z0-9'/-]*){0,3})/.exec(after);
+  // \s* because the money match eats the space before a word that is not a unit
+  // ("$100 upfront fee" leaves "upfront fee" with no leading space).
+  const match = /^(\s*)([A-Za-z][A-Za-z0-9'/-]*(?:[ \t]+[A-Za-z][A-Za-z0-9'/-]*){0,3})/.exec(after);
   if (!match) return null;
   if ((match[1] as string).includes("\n")) return null;
   const phrase = (match[2] as string).split(/\s+(?:and|or|but)\b/i)[0] as string;
   return normalizePriceLabel(phrase);
+}
+
+/**
+ * End of a price plus a unit written right after it ("$99 for 24-month").
+ * The next price's backward label search starts here, so it cannot
+ * inherit that unit.
+ */
+function endAfterTrailingUnit(text: string, end: number): number {
+  const rest = text.slice(end, end + 48);
+  const match =
+    /^\s*(?:for\s+)?(?:\d{1,3}[-\s])?(?:months?|weeks?|years?|hours?|days?|mo|wk|yr|hr)\b/i.exec(rest);
+  if (!match) return end;
+  return end + match[0].length;
 }
 
 /**
@@ -2322,6 +2352,88 @@ export type ExtractInput = {
   subject?: string;
 };
 
+function lineAround(
+  text: string,
+  start: number,
+  end: number
+): { line: string; localStart: number; localEnd: number } {
+  const lineStart = text.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
+  const newline = text.indexOf("\n", end);
+  const lineEnd = newline === -1 ? text.length : newline;
+  return {
+    line: text.slice(lineStart, lineEnd),
+    localStart: start - lineStart,
+    localEnd: end - lineStart
+  };
+}
+
+const PHONE_ROLE_RE =
+  /([A-Za-z][A-Za-z'’-]*)'s\s+(personal\s+)?(?:number|line|phone)\b|(personal|business)\s+(?:number|line|phone)\b/gi;
+
+function labelFromRole(match: RegExpExecArray): string {
+  if (match[2] || (match[3] ?? "").toLowerCase() === "personal") return "personal line";
+  if ((match[3] ?? "").toLowerCase() === "business") return "business line";
+  const name = (match[1] as string).trim();
+  if (/^business$/i.test(name)) return "business line";
+  return `${name.toLowerCase()}'s number`;
+}
+
+/** Last role phrase in `window`, the one nearest a phone that follows it. */
+function lastRolePhrase(window: string): string | null {
+  const roleRe = new RegExp(PHONE_ROLE_RE.source, "gi");
+  let last: RegExpExecArray | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = roleRe.exec(window)) !== null) last = match;
+  return last ? labelFromRole(last) : null;
+}
+
+/** First role phrase in `window`, the one nearest a phone that precedes it. */
+function firstRolePhrase(window: string): string | null {
+  const roleRe = new RegExp(PHONE_ROLE_RE.source, "gi");
+  const match = roleRe.exec(window);
+  return match ? labelFromRole(match) : null;
+}
+
+/**
+ * Role of the phone at `start`, from the same line: the phrase before
+ * the number, or the phrase after it when nothing precedes it.
+ */
+function phoneLabelAt(text: string, start: number, end: number): string | null {
+  const { line, localStart, localEnd } = lineAround(text, start, end);
+  const before = lastRolePhrase(line.slice(0, localStart));
+  if (before) return before;
+  const after = line.slice(localEnd);
+  const nextPhone = /\d{3}[-.\s)]*\d{3}[-.\s]*\d{4}/.exec(after);
+  const window = nextPhone ? after.slice(0, nextPhone.index) : after.slice(0, 48);
+  return firstRolePhrase(window);
+}
+
+/** "(replacing Y)" and "Y will not work" mark Y stale. */
+function phoneMarkedStale(text: string, start: number, end: number): boolean {
+  const { line, localStart, localEnd } = lineAround(text, start, end);
+  const wont = /will\s+not\s+work|won'?t\s+work/i.exec(line);
+  if (wont && localEnd <= wont.index && !/\d/.test(line.slice(localEnd, wont.index))) {
+    return true; // pragma: allowlist secret
+  }
+  const replacing = /replac(?:e|es|ing)\b/gi;
+  let match: RegExpExecArray | null;
+  while ((match = replacing.exec(line)) !== null) {
+    const clauseStart = match.index + match[0].length;
+    const rest = line.slice(clauseStart);
+    const closeAt = rest.search(/[)\n]/);
+    const clauseEnd = clauseStart + (closeAt === -1 ? rest.length : closeAt);
+    if (localStart >= clauseStart && localStart < clauseEnd) return true; // pragma: allowlist secret
+  }
+  return false;
+}
+
+/** The other number on a "replacing Y" line is the live replacement. */
+function phoneIsReplacement(text: string, start: number, stale: boolean): boolean {
+  if (stale) return false;
+  const { line } = lineAround(text, start, start);
+  return /replac(?:e|es|ing)\b/i.test(line);
+}
+
 /**
  * Every comparable fact in one source text, in document order. The same
  * value twice in one source is one fact: a price repeated in a paragraph
@@ -2352,7 +2464,7 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
         : "";
     const key = `${fact.factKey}|${String(fact.normalized)}|${
       fact.rangeHigh === undefined ? "" : String(fact.rangeHigh)
-    }${raw}`;
+    }${raw}${fact.kind === "phone" && fact.stale ? "|stale" : ""}`;
     if (seen.has(key)) return;
     seen.add(key);
     found.push(fact);
@@ -2388,7 +2500,7 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     const matchStart = match.index as number;
     const matchEnd = matchStart + match[0].length;
     const label = priceLabelAt(text, matchStart, matchEnd, previousPrice);
-    previousPrice = { end: matchEnd, label };
+    previousPrice = { end: endAfterTrailingUnit(text, matchEnd), label };
     push({
       kind: "price",
       factKey: priceFactKey(unit),
@@ -2610,6 +2722,13 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     const areaAt = match[0].indexOf(match[2] as string);
     const start = match[0][areaAt - 1] === "(" ? areaAt - 1 : areaAt;
     const display = match[0].slice(start).trim().replace(/\s+/g, " ");
+    const matchAt = match.index as number;
+    const absStart = matchAt + start;
+    const absEnd = matchAt + match[0].length;
+    const stale = phoneMarkedStale(text, absStart, absEnd);
+    const role =
+      phoneLabelAt(text, absStart, absEnd) ??
+      (phoneIsReplacement(text, absStart, stale) ? "business line" : null);
     push({
       kind: "phone",
       factKey: "phone",
@@ -2617,6 +2736,8 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
       displayValue: display,
       normalized: digits,
       excerpt: display,
+      ...(role ? { label: role } : {}),
+      ...(stale ? { stale: true } : {}), // pragma: allowlist secret
       ...base
     });
   }

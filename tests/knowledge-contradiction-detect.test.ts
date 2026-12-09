@@ -933,3 +933,239 @@ describe("factValuesAgree: policy claims agree only on a word boundary", () => {
     expect(factValuesAgree(policy("no refunds"), policy("refunds"))).toBe(false);
   });
 });
+
+function phoneLast4s(conflicts: DetectedConflict[]): string[] {
+  const phone = conflicts.filter((conflict) => conflict.kind === "phone");
+  expect(phone).toHaveLength(1);
+  return (phone[0]?.values ?? [])
+    .map((value) => value.displayValue.replace(/\D/g, "").slice(-4))
+    .sort();
+}
+
+describe("missed business-phone conflicts", () => {
+  it("flags BA: identity lists the personal line, the business line matches the column", () => {
+    const conflicts = detectConflicts(
+      [
+        source("Business phone: (480) 555-2372."),
+        source(
+          "Brett's personal line: (480) 555-2372.\nThe business line is (480) 555-9005.",
+          "memory.md"
+        )
+      ],
+      { businessPhone: "+14805559005", phones: ["+14805552372", "+14805559005"] }
+    );
+    expect(phoneLast4s(conflicts)).toEqual(["2372", "9005"]);
+  });
+
+  it("uses one labeled identity phone when the column is empty, and none when identity labels two", () => {
+    const one = detectConflicts([
+      source("Business phone: (480) 555-6365."),
+      source("Call us at (480) 555-3760.", "soul.md")
+    ]);
+    expect(phoneLast4s(one)).toEqual(["3760", "6365"]);
+    expect(
+      detectConflicts([
+        source("Business phone: (480) 555-6365. Business phone: (480) 555-3760."),
+        source("Call us at (480) 555-1111.", "soul.md")
+      ])
+    ).toHaveLength(0);
+  });
+
+  it("flags KIN: identity disagrees with businesses.phone and a website phone fact", () => {
+    const conflicts = detectConflicts(
+      [
+        source("Business phone: (480) 555-6365."),
+        {
+          source: "memory_fact",
+          location: "memory fact business_phone",
+          text: "(480) 555-3760",
+          subject: "self",
+          ref: {
+            kind: "memory_fact",
+            factId: "kin-phone",
+            predicate: "business_phone",
+            subjectEntityId: "kin"
+          }
+        }
+      ],
+      { businessPhone: "+14805553760" }
+    );
+    expect(phoneLast4s(conflicts)).toEqual(["3760", "6365"]);
+  });
+
+  it("flags KYP: the stored line will not work and a note replaces it", () => {
+    const conflicts = detectConflicts(
+      [
+        source("Business phone: (480) 555-8192."),
+        source(
+          "(480) 555-8192 will NOT work in Hong Kong.\nUse (480) 555-0607 (replacing (480) 555-8192).",
+          "memory.md"
+        )
+      ],
+      { businessPhone: "+14805558192" }
+    );
+    expect(phoneLast4s(conflicts)).toEqual(["0607", "8192"]);
+  });
+
+  it("flags AURA: a website business-phone fact disagrees with identity and the column", () => {
+    const conflicts = detectConflicts(
+      [
+        source("Business phone: (480) 555-9038."),
+        {
+          source: "memory_fact",
+          location: "memory fact business_phone",
+          text: "(480) 555-5926",
+          subject: "self",
+          ref: {
+            kind: "memory_fact",
+            factId: "aura-phone",
+            predicate: "business_phone",
+            subjectEntityId: "aura"
+          }
+        }
+      ],
+      { businessPhone: "+14805559038" }
+    );
+    expect(phoneLast4s(conflicts)).toEqual(["5926", "9038"]);
+  });
+
+  it("keeps a business line that is also a contact, and ignores the owner's own numbers", () => {
+    const kept = detectConflicts(
+      [source("The business line is (480) 555-9005.", "memory.md")],
+      { businessPhone: "+14805552372", phones: ["+14805559005"] }
+    );
+    expect(phoneLast4s(kept)).toEqual(["2372", "9005"]);
+
+    const named = detectConflicts(
+      [
+        source("Business phone: (480) 555-9005."),
+        source("Brett's number is (480) 555-2372.", "memory.md")
+      ],
+      { businessPhone: "+14805559005", phones: ["+14805552372"] }
+    );
+    expect(named.filter((conflict) => conflict.kind === "phone")).toHaveLength(0);
+
+    const stale = detectConflicts(
+      [
+        source("Business phone: (480) 555-9005."),
+        source("(480) 555-1111 will not work.", "memory.md")
+      ],
+      { businessPhone: "+14805559005" }
+    );
+    expect(phoneLast4s(stale)).toEqual(["1111", "9005"]);
+  });
+});
+
+describe("false phone and price patterns stay quiet", () => {
+  it("does not flag lists of distinct phones, other products, sessions, trials, or staff hours", () => {
+    const phoneList = detectConflicts(
+      [
+        source("Business phone: (480) 555-0100."),
+        source(
+          "Call us at (480) 555-0101. Call us at (520) 555-0102. Call us at (602) 555-0103. Call us at (623) 555-0104.",
+          "soul.md"
+        ),
+        source("Desk (480) 555-0105. Desk (480) 555-0106. Desk (480) 555-0107.", "memory.md")
+      ],
+      { businessPhone: "+14805550100" }
+    );
+    expect(phoneList.filter((conflict) => conflict.kind === "phone")).toHaveLength(0);
+
+    const products = detectConflicts([
+      source("Ignite program is $799. Ascend program is $399."),
+      source("Ascend program is $400. Coaching is $40 each.", "soul.md")
+    ]);
+    expect(products).toHaveLength(0);
+
+    const trial = detectConflicts([
+      source("Trial offer is $1 for the first class."),
+      source("Membership is $100/week.", "soul.md")
+    ]);
+    expect(trial).toHaveLength(0);
+
+    const sessionVsPackage = detectConflicts([
+      source("Coaching is $40 each."),
+      source("Coaching is $200/week.", "soul.md")
+    ]);
+    expect(sessionVsPackage).toHaveLength(0);
+
+    const staffHours: ConflictSource[] = [
+      source("Open 8am-4pm."),
+      {
+        source: "memory_fact",
+        location: "staff hours",
+        text: "Open 9am-5pm.",
+        subject: "staff-1",
+        ref: {
+          kind: "memory_fact",
+          factId: "staff-hours",
+          predicate: "hours",
+          subjectEntityId: "staff-1"
+        }
+      }
+    ];
+    expect(detectConflicts(staffHours)).toHaveLength(0);
+
+    expect(detectConflicts([source("Also $500."), source("Also $200.", "soul.md")])).toHaveLength(0);
+  });
+
+  it("drops a dollar of rounding on the same label and still flags a real gap", () => {
+    expect(
+      detectConflicts([
+        source("Ignite program is $799."),
+        source("Ignite program is $800 paid in full.", "soul.md")
+      ])
+    ).toHaveLength(0);
+    expect(
+      detectConflicts([
+        source("Starter is $399."),
+        source("Starter is $400.", "memory.md")
+      ])
+    ).toHaveLength(0);
+    expect(
+      detectConflicts([
+        source("Labor is $25/hr."),
+        source("Labor is $26/hr.", "soul.md")
+      ])
+    ).toHaveLength(0);
+    expect(
+      detectConflicts([
+        source("Ad spend is $30/day."),
+        source("Ad spend is $31/day.", "soul.md")
+      ])
+    ).toHaveLength(0);
+    expect(
+      detectConflicts([
+        source("Annual plan is $1200/yr."),
+        source("Annual plan is $1201/yr.", "soul.md")
+      ])
+    ).toHaveLength(0);
+    const real = detectConflicts([
+      source("Ignite program is $799."),
+      source("Ignite program is $999.", "soul.md")
+    ]);
+    expect(real).toHaveLength(1);
+    expect(real[0]?.values.map((value) => value.displayValue)).toEqual(["$799", "$999"]);
+  });
+
+  it("lists why a group was dropped when the caller asks", () => {
+    const drops: Array<{ factKey: string; reason: string }> = [];
+    const conflicts = detectConflicts(
+      [
+        source("Plan is $100/week and plan is $200/week."),
+        source("Addon is $10.", "soul.md"),
+        source("Addon is $11.", "memory.md"),
+        source("Rate is $100/week.", "a.md"),
+        source("Rate is $200/week.", "b.md"),
+        source("Rate is $300/week.", "c.md"),
+        source("Rate is $400/week.", "d.md")
+      ],
+      undefined,
+      drops
+    );
+    expect(conflicts).toHaveLength(0);
+    expect(drops.map((drop) => drop.reason)).toEqual(
+      expect.arrayContaining(["price list", "within one dollar", "more than 3 values"])
+    );
+  });
+});

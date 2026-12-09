@@ -1847,6 +1847,73 @@ describe("collapsedExcerptSpans", () => {
   });
 });
 
+describe("price units, labels, and phone roles", () => {
+  it("reads mo, wk, yr, and hr as month, week, year, and hour", () => {
+    expect(extractFacts(input("Plan is $10/mo."))[0]?.unit).toBe("month");
+    expect(extractFacts(input("Plan is $10/wk."))[0]?.unit).toBe("week");
+    expect(extractFacts(input("Plan is $120/yr."))[0]?.unit).toBe("year");
+    const hourly = extractFacts(input("Labor is $25/hr."));
+    expect(hourly[0]?.unit).toBe("hour");
+    expect(hourly[0]?.factKey).toBe("price:hourly");
+    expect(extractFacts(input("Plan is $50 each wk."))[0]?.unit).toBe("week");
+    expect(extractFacts(input("Plan is $50 each mo."))[0]?.unit).toBe("month");
+    expect(extractFacts(input("Plan is $50 each yr."))[0]?.unit).toBe("year");
+    expect(extractFacts(input("Labor is $25 each hr."))[0]?.unit).toBe("hour");
+  });
+
+  it("does not label a following plus, total, or upfront, and strips a trailing 's", () => {
+    const plus = extractFacts(input("Commission is $100 a week plus 10%."));
+    expect(plus[0]?.label ?? "").not.toBe("plus");
+    expect(plus[0]?.label).toBe("commission");
+    const upfront = extractFacts(input("$100 upfront fee."));
+    expect(upfront[0]?.label).toBe("fee");
+    const owned = extractFacts(input("The plan's fee is $50."));
+    expect(owned[0]?.label).toBe("plan fee");
+  });
+
+  it("does not let the next price inherit the previous price's unit", () => {
+    const facts = extractFacts(
+      input("Membership is $99 for 24-month customers then HQ $10.99/mo.")
+    );
+    const hq = facts.find((fact) => fact.displayValue.includes("10.99"));
+    expect(hq?.label ?? "").not.toContain("24-month");
+    expect(hq?.label ?? "").toContain("hq");
+    expect(hq?.unit).toBe("month");
+  });
+
+  it("labels a phone by the role on its line and marks a replaced number stale", () => {
+    const facts = extractFacts(
+      input(
+        [
+          "Business phone: (480) 555-9005.",
+          "Brett's personal line: (480) 555-2372.",
+          "Brett's number: (480) 555-2373.",
+          "(480) 555-2374 is Brett's personal line.",
+          "business's phone: (480) 555-2375.",
+          "(480) 555-8192 will NOT work in Hong Kong.",
+          "(480) 555-8193 won't work.",
+          "Use (480) 555-0607 (replacing (480) 555-8194).",
+          "Use (480) 555-0608 replacing 480-555-8195."
+        ].join("\n")
+      )
+    );
+    const phone = (last4: string) => facts.find((fact) => fact.displayValue.includes(last4));
+    expect(phone("9005")?.label).toBe("business line");
+    expect(phone("9005")?.stale).toBeUndefined();
+    expect(phone("2372")?.label).toBe("personal line");
+    expect(phone("2373")?.label).toBe("brett's number");
+    expect(phone("2374")?.label).toBe("personal line");
+    expect(phone("2375")?.label).toBe("business line");
+    expect(phone("8192")?.stale).toBe(true); // pragma: allowlist secret
+    expect(phone("8193")?.stale).toBe(true); // pragma: allowlist secret
+    expect(phone("0607")?.label).toBe("business line");
+    expect(phone("0607")?.stale).toBeUndefined();
+    expect(phone("8194")?.stale).toBe(true); // pragma: allowlist secret
+    expect(phone("8195")?.stale).toBe(true); // pragma: allowlist secret
+    expect(phone("0608")?.label).toBe("business line");
+  });
+});
+
 describe("dayQualifiedExcerptSpans", () => {
   it("returns the raw spans for the disputed day, even with extra spaces", () => {
     // Round 36 (Job A): the day-qualified redaction splices to the span

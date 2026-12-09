@@ -2,9 +2,11 @@
  * Daily per-tenant contradiction scan.
  *
  * Sources, in the order the detector reads them: identity_md, soul_md,
- * memory_md, active memory facts, every flow's outbound step text
- * (SMS/WhatsApp/comment/email bodies and subjects), and the last 14 days
- * of outbound SMS and email. A fact that disagrees across any two of
+ * memory_md, active memory facts, every enabled flow's outbound step
+ * text (SMS/WhatsApp/comment/email bodies and subjects), and the last
+ * 14 days of outbound SMS and email. Disabled flows are skipped.
+ * The sweep's own owner alerts are skipped. Brand sections stay in
+ * their own sources so one brand's terms are not compared with another's. A fact that disagrees across any two of
  * those becomes one knowledge_conflicts row, the owner gets one alert
  * for it, and the vault re-syncs so the customer-facing coworker holds
  * off quoting it until the owner settles it.
@@ -64,7 +66,8 @@ import {
   factValuesAgree,
   type ConflictSource,
   type DetectContacts,
-  type DetectedConflict
+  type DetectedConflict,
+  type DetectionDrop
 } from "./detect";
 import {
   knowledgeContradictionAlertsEnabled,
@@ -348,6 +351,8 @@ type ScanBusinessDeps = {
   hasPriorConflicts?: (businessId: string) => Promise<boolean>;
   /** Review mode: detect and record, never store, hold off, or alert. */
   dryRun?: boolean;
+  /** Review mode: include groups the detector dropped, and why. */
+  verbose?: boolean;
 };
 
 type KnowledgeConflictFinding = {
@@ -360,6 +365,8 @@ type KnowledgeConflictFinding = {
     question: string;
     values: string[];
   }>;
+  /** Groups the detector dropped, when the scan was asked to list them. */
+  dropped?: DetectionDrop[];
 };
 
 type ScanBusinessResult = {
@@ -539,9 +546,51 @@ function resolveScanDeps(deps: ScanBusinessDeps): Required<
     contradictionAlertsEnabled: deps.contradictionAlertsEnabled ?? readOwnerWantsContradictionAlerts,
     hasRecentDigest: deps.hasRecentDigest ?? readRecentDigest,
     hasPriorConflicts: deps.hasPriorConflicts ?? readPriorConflicts,
-    dryRun: deps.dryRun === true // pragma: allowlist secret
+    dryRun: deps.dryRun === true, // pragma: allowlist secret
+    verbose: Boolean(deps.verbose)
   };
   /* c8 ignore stop */
+}
+
+/** <!-- vfm-brand:identity:start --> ... <!-- vfm-brand:identity:end -->, and the same for fillrate. */
+const BRAND_BLOCK_RE =
+  /<!--\s*([\w-]+)-brand:[^>\n]*:start\s*-->([\s\S]*?)<!--\s*\1-brand:[^>\n]*:end\s*-->/gi;
+
+/**
+ * Brand blocks become their own sources. They are not the business
+ * subject, so one brand's prices and terms are never compared with
+ * another's or with the rest of the document.
+ */
+function expandBrandSources(source: ConflictSource): ConflictSource[] {
+  const blocks: ConflictSource[] = [];
+  let cursor = 0;
+  let outside = "";
+  for (const match of source.text.matchAll(BRAND_BLOCK_RE)) {
+    const index = match.index as number;
+    outside += source.text.slice(cursor, index);
+    outside += "\n";
+    cursor = index + match[0].length;
+    const key = (match[1] as string).toLowerCase();
+    const body = match[2] as string;
+    blocks.push({
+      ...source,
+      location: `${source.location} (${key})`,
+      text: body,
+      subject: `brand:${key}`
+    });
+  }
+  if (blocks.length === 0) return [source];
+  outside += source.text.slice(cursor);
+  return [{ ...source, text: outside }, ...blocks];
+}
+
+function pushDocument(sources: ConflictSource[], source: ConflictSource): void {
+  for (const part of expandBrandSources(source)) sources.push(part);
+}
+
+/** The sweep's own owner alerts must not be read back as business knowledge. */
+function isOwnOwnerAlert(text: string): boolean {
+  return /New Coworker Alert\s*:/i.test(text) || /Urgent:\s*Your AI says/i.test(text); // pragma: allowlist secret
 }
 
 async function gatherSources(
@@ -568,11 +617,12 @@ async function gatherSources(
     businessAddress: contacts.businessAddress ?? business?.address ?? null
   };
   for (const sms of outbound.sms) {
+    if (isOwnOwnerAlert(sms.body)) continue;
     if (sms.to_e164) contactSet.phones = [...(contactSet.phones ?? []), sms.to_e164];
   }
   const sources: ConflictSource[] = [];
   if (config?.identity_md) {
-    sources.push({
+    pushDocument(sources, {
       source: "identity",
       location: "identity.md",
       text: config.identity_md,
@@ -581,7 +631,7 @@ async function gatherSources(
     });
   }
   if (config?.soul_md) {
-    sources.push({
+    pushDocument(sources, {
       source: "soul",
       location: "soul.md",
       text: config.soul_md,
@@ -590,7 +640,7 @@ async function gatherSources(
     });
   }
   if (config?.memory_md) {
-    sources.push({
+    pushDocument(sources, {
       source: "memory",
       location: "memory.md",
       text: config.memory_md,
@@ -602,12 +652,19 @@ async function gatherSources(
     if (SKIP_MEMORY_FACT_SOURCES.has(fact.source)) continue;
     const entity = entityById.get(fact.subject_entity_id);
     if (isSkippedSubject(entity)) continue;
-    const businessSubject = isBusinessEntity(entity, businessName);
+    const offering = isBusinessOffering(entity);
+    const businessSubject = isBusinessEntity(entity, businessName) || offering;
     if (!businessSubject && !isBusinessFactPredicate(fact.predicate)) continue;
     // object_value only. source_text is the raw conversation or document
     // chunk and stays off the extractor; the card can still quote it.
-    const text = (fact.object_value ?? "").trim();
+    let text = (fact.object_value ?? "").trim();
     if (!text) continue;
+    if (offering) {
+      const name = (entity as MemoryEntityRow).canonical_name.trim();
+      if (name !== "" && !text.toLowerCase().startsWith(name.toLowerCase())) {
+        text = `${name}: ${text}`;
+      }
+    }
     sources.push({
       source: "memory_fact",
       location: `memory fact ${fact.predicate}`,
@@ -622,6 +679,7 @@ async function gatherSources(
     });
   }
   for (const flow of flows as AiFlowRow[]) {
+    if (flow.enabled === false) continue;
     for (const step of collectFlowStepTexts(flow.definition)) {
       sources.push({
         source: "flow",
@@ -639,6 +697,7 @@ async function gatherSources(
     }
   }
   for (const sms of outbound.sms) {
+    if (isOwnOwnerAlert(sms.body)) continue;
     sources.push({
       source: "sms_outbound",
       location: `sent SMS ${shortDate(sms.created_at)}`,
@@ -649,7 +708,7 @@ async function gatherSources(
   }
   for (const email of outbound.email) {
     const text = `${email.subject ?? ""} ${email.body_preview ?? ""}`.trim();
-    if (!text) continue;
+    if (!text || isOwnOwnerAlert(text)) continue;
     sources.push({
       source: "email_outbound",
       location: `sent email ${shortDate(email.created_at)}`,
@@ -689,6 +748,12 @@ function isSkippedSubject(entity: MemoryEntityRow | undefined): boolean {
   if (!entity) return false;
   if (entity.customer_e164) return true; // pragma: allowlist secret
   return entity.kind === "person" || entity.kind === "place";
+}
+
+/** A service or product the business sells. Its name labels the prices. */
+function isBusinessOffering(entity: MemoryEntityRow | undefined): boolean {
+  if (!entity) return false;
+  return entity.kind === "service" || entity.kind === "product";
 }
 
 function isBusinessEntity(entity: MemoryEntityRow | undefined, businessName: string): boolean {
@@ -835,7 +900,11 @@ type DigestItem = {
   alreadyDispatched: boolean;
 };
 
-function reviewFinding(businessId: string, conflicts: DetectedConflict[]): KnowledgeConflictFinding {
+function reviewFinding(
+  businessId: string,
+  conflicts: DetectedConflict[],
+  dropped?: DetectionDrop[]
+): KnowledgeConflictFinding {
   return {
     businessId,
     alertText: conflicts.length === 0 ? "" : maskReviewText(conflictDigest(conflicts)),
@@ -845,7 +914,8 @@ function reviewFinding(businessId: string, conflicts: DetectedConflict[]): Knowl
       kind: conflict.kind,
       question: maskReviewText(conflictDigest([conflict])),
       values: conflict.values.map((value) => maskReviewText(value.displayValue))
-    }))
+    })),
+    ...(dropped && dropped.length > 0 ? { dropped } : {})
   };
 }
 
@@ -916,18 +986,25 @@ async function scanBusiness(
   const resolved = resolveScanDeps(deps);
   const gathered = await gatherSources(businessId, resolved);
   const sources = gathered.sources;
-  const deterministic = detectConflicts(sources, gathered.contacts);
+  const drops: DetectionDrop[] = [];
+  const deterministic = detectConflicts(
+    sources,
+    gathered.contacts,
+    resolved.verbose ? drops : undefined
+  );
   // Policy/offer facts come from the model (gap (c)); a failed or
   // unconfigured extraction contributes nothing and never blocks the
   // deterministic scan. Lower-confidence policy detections are
   // dropped here, never stored: the retry path below re-alerts any
   // open unalerted row, so storing one would alert it anyway.
-  const policySources: PolicySource[] = sources.map((source) => ({
-    source: source.source,
-    location: source.location,
-    ref: source.ref,
-    text: source.text
-  }));
+  const policySources: PolicySource[] = sources
+    .filter((source) => source.subject === "self")
+    .map((source) => ({
+      source: source.source,
+      location: source.location,
+      ref: source.ref,
+      text: source.text
+    }));
   // The policy extraction runs under a per-tenant timeout (fix 4):
   // one hung model call must not eat the sweep. An aborted call
   // returns generation_failed inside extractPolicyFacts and the
@@ -964,7 +1041,7 @@ async function scanBusiness(
   }
   const conflicts: DetectedConflict[] = [...deterministic, ...alertablePolicy];
   if (resolved.dryRun) {
-    const finding = reviewFinding(businessId, conflicts);
+    const finding = reviewFinding(businessId, conflicts, resolved.verbose ? drops : undefined);
     if (conflicts.length > 0) {
       await recordSystemLog({
         businessId,
@@ -1199,8 +1276,12 @@ export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAll
         result.newConflicts += outcome.value.newConflicts;
         result.deduped += outcome.value.deduped;
         result.alertsSent += outcome.value.alertsSent;
-        if (outcome.value.finding && outcome.value.finding.conflicts.length > 0) {
-          findings.push(outcome.value.finding);
+        const finding = outcome.value.finding;
+        if (
+          finding &&
+          (finding.conflicts.length > 0 || (finding.dropped?.length ?? 0) > 0)
+        ) {
+          findings.push(finding);
         }
       } else {
         const reason = outcome.reason;
