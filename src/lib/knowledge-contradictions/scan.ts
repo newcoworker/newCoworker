@@ -64,6 +64,7 @@ import {
   conflictDigest,
   KNOWLEDGE_CONFLICTS_HREF,
   factValuesAgree,
+  contactPhonesFromEntities,
   type ConflictSource,
   type DetectContacts,
   type DetectedConflict,
@@ -403,12 +404,11 @@ async function loadContactSet(businessId: string, _sinceIso: string): Promise<De
       loadEntities(businessId),
       db.from("contacts").select("customer_e164, alias_e164s").eq("business_id", businessId).limit(2000)
     ]);
-    const phones: string[] = [];
+    // The business's own organization is the business, not a contact.
+    // Its phones stay eligible as the business line. Customer, vendor,
+    // and other organization phones are still contacts.
+    const phones = contactPhonesFromEntities(entities, business?.name ?? "");
     const addresses: string[] = [];
-    for (const entity of entities) {
-      if (entity.customer_e164) phones.push(entity.customer_e164);
-      for (const phone of entity.phones ?? []) phones.push(phone);
-    }
     const contactRows = (contactsRes.data ?? []) as Array<{
       customer_e164?: string | null;
       alias_e164s?: string[] | null;

@@ -513,7 +513,47 @@ export type DetectedConflict = {
 export type ConflictSource = Omit<ExtractInput, "text"> & { text: string };
 
 /** A group the detector saw and chose not to alert on, with the reason. */
-export type DetectionDrop = { factKey: string; reason: string };
+export type DetectionDrop = {
+  factKey: string;
+  reason: string;
+  /** Masked phone, when the drop is a number suppressed as a contact. */
+  value?: string;
+};
+
+/** An entity whose phones may be contacts, or the business's own line. */
+export type ContactPhoneEntity = {
+  kind: string;
+  source?: string | null;
+  canonical_name?: string | null;
+  customer_e164?: string | null;
+  phones?: readonly string[] | null;
+};
+
+/**
+ * The business's own organization (the profile row, or the organization
+ * whose name is the business) is not a contact. Every other entity's
+ * phones are contacts and must not rival the business line.
+ */
+export function contactPhonesFromEntities(
+  entities: readonly ContactPhoneEntity[],
+  businessName: string
+): string[] {
+  const phones: string[] = [];
+  for (const entity of entities) {
+    if (isBusinessOwnOrganization(entity, businessName)) continue;
+    if (entity.customer_e164) phones.push(entity.customer_e164);
+    for (const phone of entity.phones ?? []) phones.push(phone);
+  }
+  return phones;
+}
+
+function isBusinessOwnOrganization(entity: ContactPhoneEntity, businessName: string): boolean {
+  if (entity.kind !== "organization") return false;
+  if ((entity.source ?? "") === "business_profile") return true; // pragma: allowlist secret
+  const name = businessName.trim().toLowerCase();
+  if (name === "") return false;
+  return (entity.canonical_name ?? "").trim().toLowerCase() === name;
+}
 
 function valuesAgree(a: ExtractedFact, b: ExtractedFact): boolean {
   // No kind check here: clusterFacts only compares facts that share a
@@ -548,8 +588,14 @@ function sourceIdentity(fact: Pick<ExtractedFact, "source" | "location">): strin
 
 function phoneDigits(value: string): string {
   const digits = value.replace(/\D/g, "");
+  // NANP +1 is the same line as the 10-digit national number.
   if (digits.length === 11 && digits.startsWith("1")) return digits.slice(1);
-  return digits.length > 10 ? digits.slice(-10) : digits;
+  // Longer than E.164: keep the last 10 for an extension or a padded
+  // contact key. International numbers (7 to 15 digits, country code
+  // included) stay whole so +852 does not collide with a national
+  // number that shares its tail.
+  if (digits.length > 15) return digits.slice(-10);
+  return digits;
 }
 
 function addressKey(value: string): string {
@@ -593,8 +639,19 @@ function sourceTextFor(sources: ConflictSource[], fact: ExtractedFact): string {
   return (hit ?? matches[0])?.text ?? "";
 }
 
+/**
+ * "memory fact phone" and "memory fact business_phone" are the live
+ * locations of the business entity's own number. A contact row that
+ * happens to store that number does not make it someone else's.
+ */
+function isBusinessMemoryPhone(fact: ExtractedFact): boolean {
+  if (fact.source !== "memory_fact") return false;
+  return /^memory fact (?:business_)?phone$/i.test(fact.location.trim());
+}
+
 /** The owner's own numbers stay visible even when a contact row has them. */
 function isOwnerNumber(fact: ExtractedFact, businessPhone: string | null | undefined): boolean {
+  if (isBusinessMemoryPhone(fact)) return true; // pragma: allowlist secret
   const label = (fact.label ?? "").toLowerCase();
   if (
     label.includes("personal") ||
@@ -628,6 +685,12 @@ function isSuppressedContact(
     return addresses.has(addressKey(String(fact.normalized)));
   }
   return false;
+}
+
+/** Masked form of a contact-set phone. A lead label is not this drop. */
+function suppressedContactPhone(fact: ExtractedFact, text: string): string | null {
+  if (nearLeadLabel(text, fact.displayValue)) return null;
+  return maskPhoneDisplay(fact.displayValue);
 }
 
 function liveSourceCount(values: ConflictValue[]): number {
@@ -822,6 +885,9 @@ function phoneRole(fact: ExtractedFact): PhoneRole {
   if (label.includes("'s number") || label.includes("'s line")) return "named";
   if (fact.stale) return "stale";
   if (label.includes("business")) return "business";
+  // "memory fact phone" and "memory fact business_phone" name the
+  // business line. Any other memory-fact location that says phone does too.
+  if (isBusinessMemoryPhone(fact)) return "business";
   if (fact.source === "memory_fact" && /phone/i.test(fact.location)) return "business";
   return "other";
 }
@@ -1009,6 +1075,12 @@ export function detectConflicts(
           contacts?.businessPhone
         )
       ) {
+        if (drops && fact.kind === "phone") {
+          const masked = suppressedContactPhone(fact, source.text);
+          if (masked) {
+            drops.push({ factKey: fact.factKey, reason: "suppressed contact", value: masked });
+          }
+        }
         continue;
       }
       facts.push(fact);

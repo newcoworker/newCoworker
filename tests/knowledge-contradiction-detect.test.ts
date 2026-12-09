@@ -2,11 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   conflictDigest,
   conflictQuestion,
+  contactPhonesFromEntities,
   detectConflicts,
   factValuesAgree,
   groundingSentence,
   type ConflictSource,
-  type DetectedConflict
+  type DetectedConflict,
+  type DetectionDrop
 } from "@/lib/knowledge-contradictions/detect";
 import { extractFacts } from "@/lib/knowledge-contradictions/extract";
 
@@ -1007,6 +1009,29 @@ describe("missed business-phone conflicts", () => {
     expect(phoneLast4s(conflicts)).toEqual(["0607", "8192"]);
   });
 
+  it("flags KYP: a Hong Kong +852 number replaces the +1 line", () => {
+    const conflicts = detectConflicts(
+      [
+        source("Business phone: (480) 555-8192."),
+        {
+          source: "memory",
+          location: "memory.md",
+          text: "James's contact number is +852 9123 0607 (replacing +1 (480) 555-8192).",
+          ref: { kind: "memory" }
+        }
+      ],
+      { businessPhone: "+14805558192" }
+    );
+    const phones = conflicts.filter((conflict) => conflict.kind === "phone");
+    expect(phones).toHaveLength(1);
+    expect(phoneLast4s(conflicts)).toEqual(["0607", "8192"]);
+    const question = conflictQuestion(phones[0] as DetectedConflict);
+    expect(question).toContain("***-***-0607");
+    expect(question).toContain("***-***-8192");
+    expect(question).not.toContain("852");
+    expect(question).not.toContain("9123");
+  });
+
   it("flags AURA: a website business-phone fact disagrees with identity and the column", () => {
     const conflicts = detectConflicts(
       [
@@ -1027,6 +1052,200 @@ describe("missed business-phone conflicts", () => {
       { businessPhone: "+14805559038" }
     );
     expect(phoneLast4s(conflicts)).toEqual(["5926", "9038"]);
+  });
+
+  it("flags AURA: memory fact phone on the business organization, not a vendor phone", () => {
+    const entities = [
+      {
+        kind: "organization",
+        source: "business_profile",
+        canonical_name: "Other Legal Name",
+        phones: ["+14805555926"],
+        customer_e164: null
+      },
+      {
+        kind: "organization",
+        source: "website",
+        canonical_name: "AURA Studio",
+        phones: ["+14805555927"],
+        customer_e164: null
+      },
+      {
+        kind: "organization",
+        source: "website",
+        canonical_name: "Vendor Supply",
+        phones: ["+14805551111"],
+        customer_e164: "+14805552222"
+      },
+      {
+        kind: "organization",
+        source: "customer",
+        canonical_name: "A Customer Org",
+        phones: ["+14805553333"],
+        customer_e164: null
+      },
+      {
+        kind: "person",
+        source: "customer",
+        canonical_name: "Pat",
+        phones: ["+14805554444"],
+        customer_e164: "+14805555555"
+      },
+      {
+        kind: "organization",
+        canonical_name: null,
+        phones: undefined,
+        customer_e164: "+14805556666"
+      }
+    ];
+    const phones = contactPhonesFromEntities(entities, "AURA Studio");
+    expect(phones).not.toContain("+14805555926");
+    expect(phones).not.toContain("+14805555927");
+    expect(phones).toEqual(
+      expect.arrayContaining([
+        "+14805551111",
+        "+14805552222",
+        "+14805553333",
+        "+14805554444",
+        "+14805555555",
+        "+14805556666"
+      ])
+    );
+    // An empty business name does not treat a same-named organization as the business.
+    // The profile row is still the business.
+    const unnamed = contactPhonesFromEntities(entities, "  ");
+    expect(unnamed).toContain("+14805555927");
+    expect(unnamed).not.toContain("+14805555926");
+
+    const conflicts = detectConflicts(
+      [
+        source("Business phone: (480) 555-9038."),
+        {
+          source: "memory_fact",
+          location: "memory fact phone",
+          text: "(480) 555-5926",
+          subject: "self",
+          ref: {
+            kind: "memory_fact",
+            factId: "aura-phone",
+            predicate: "phone",
+            subjectEntityId: "aura"
+          }
+        },
+        source("Call us at (480) 555-1111.", "soul.md"),
+        source("Call us at (480) 555-2222.", "memory.md"),
+        source("Call us at (480) 555-3333.", "soul.md")
+      ],
+      { businessPhone: "+14805559038", phones }
+    );
+    const phoneConflicts = conflicts.filter((conflict) => conflict.kind === "phone");
+    expect(phoneConflicts).toHaveLength(1);
+    expect(phoneLast4s(conflicts)).toEqual(["5926", "9038"]);
+
+    // The same fact stays a business line even when a contact row stores the number.
+    const still = detectConflicts(
+      [
+        source("Business phone: (480) 555-9038."),
+        {
+          source: "memory_fact",
+          location: "memory fact phone",
+          text: "(480) 555-5926",
+          subject: "self",
+          ref: {
+            kind: "memory_fact",
+            factId: "aura-phone",
+            predicate: "phone",
+            subjectEntityId: "aura"
+          }
+        }
+      ],
+      { businessPhone: "+14805559038", phones: ["+14805555926", ...phones] }
+    );
+    expect(phoneLast4s(still)).toEqual(["5926", "9038"]);
+
+    const labeled = detectConflicts(
+      [
+        source("Business phone: (480) 555-9038."),
+        {
+          source: "memory_fact",
+          location: "memory fact business_phone",
+          text: "(480) 555-5926",
+          subject: "self",
+          ref: {
+            kind: "memory_fact",
+            factId: "aura-phone-2",
+            predicate: "business_phone",
+            subjectEntityId: "aura"
+          }
+        }
+      ],
+      { businessPhone: "+14805559038", phones: ["+14805555926"] }
+    );
+    expect(phoneLast4s(labeled)).toEqual(["5926", "9038"]);
+  });
+
+  it("still treats a support_phone memory fact as the business line when it is not a contact", () => {
+    const conflicts = detectConflicts(
+      [
+        source("Business phone: (480) 555-9038."),
+        {
+          source: "memory_fact",
+          location: "memory fact support_phone",
+          text: "Call us at (480) 555-1111.",
+          subject: "self",
+          ref: {
+            kind: "memory_fact",
+            factId: "support",
+            predicate: "support_phone",
+            subjectEntityId: "aura"
+          }
+        }
+      ],
+      { businessPhone: "+14805559038", phones: ["+14805552222"] }
+    );
+    expect(phoneLast4s(conflicts)).toEqual(["1111", "9038"]);
+
+    const suppressed = detectConflicts(
+      [
+        source("Business phone: (480) 555-9038."),
+        {
+          source: "memory_fact",
+          location: "memory fact support_phone",
+          text: "Call us at (480) 555-1111.",
+          subject: "self",
+          ref: {
+            kind: "memory_fact",
+            factId: "support",
+            predicate: "support_phone",
+            subjectEntityId: "aura"
+          }
+        }
+      ],
+      { businessPhone: "+14805559038", phones: ["+14805551111"] }
+    );
+    expect(suppressed.filter((conflict) => conflict.kind === "phone")).toHaveLength(0);
+  });
+
+  it("records a phone dropped as a suppressed contact when asked", () => {
+    const drops: DetectionDrop[] = [];
+    const conflicts = detectConflicts(
+      [
+        source("Business phone: (480) 555-0100."),
+        source("Call us at (480) 555-0199.", "soul.md"),
+        source("Phone: (480) 555-0188.", "memory.md"),
+        source("Visit 100 Main Street today.", "memory.md")
+      ],
+      {
+        businessPhone: "+14805550100",
+        phones: ["0000004805550199"],
+        addresses: ["100 Main Street"]
+      },
+      drops
+    );
+    expect(conflicts.filter((conflict) => conflict.kind === "phone")).toHaveLength(0);
+    expect(drops).toEqual([
+      { factKey: "phone", reason: "suppressed contact", value: "***-***-0199" }
+    ]);
   });
 
   it("keeps a business line that is also a contact, and ignores the owner's own numbers", () => {
