@@ -111,6 +111,8 @@ export const FLOW_STEP_TYPES = [
   "browse_action",
   "recall_url",
   "upsert_customer",
+  // Add a row to one of the business's custom tables, from a flow run.
+  "add_table_row",
   "update_contact",
   "classify",
   "generate_image",
@@ -216,7 +218,12 @@ export const ENGINE_PROVIDED_VARS = [
    * yields Jane), falling back to the guest's display name. "" when neither
    * names a person, so a greeting collapses cleanly.
    */
-  "client_first_name"
+  "client_first_name",
+  // HomeLight Referral (Amy, 2026-12-08): the worker seeds the lead's whole
+  // name (from the contact email subject, else the portal's "First L." label)
+  // so the still-unclaimed owner notice can print first and last name. Set by
+  // the engine, not by any step, so a template may reference it.
+  "lead_full_name"
 ] as const;
 
 /** The UI action kinds a browse_action step may perform. */
@@ -255,6 +262,12 @@ export const VAR_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,40}$/;
 export const TRIGGER_SCOPE_KEYS = [
   "url",
   "windowText",
+  // Meta lead flows: the Page the lead came from. leadgen-inbox sets both
+  // (flowData), and the Meta webhook sets page_id / instagram_account_id
+  // plus page_name, so {{trigger.page_name}} reads plainly in a template.
+  "page_id",
+  "page_name",
+  "instagram_account_id",
   // The newest email message only (subject plus body), without the
   // prior-thread context block or the reply markers: the text trigger
   // conditions test against, and the text a step should template when it
@@ -916,6 +929,25 @@ const flowTimeWindowSchema = z
   });
 
 /**
+ * One entry of a CallWindow `windows` list: a half-open [start, end) range
+ * on its own days of the week (0 = Sunday through 6 = Saturday; absent
+ * means every day). Same rules as the single window: start and end are
+ * "HH:MM", and a zero-length entry is rejected.
+ */
+const callWindowEntrySchema = z
+  .object({
+    start: hhmm,
+    end: hhmm,
+    daysOfWeek: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional()
+  })
+  .refine((w) => w.start !== w.end, {
+    message: "the calling window can't start and end at the same time"
+  });
+
+/** Max entries in a CallWindow `windows` list (two per day of the week). */
+const MAX_CALL_WINDOW_ENTRIES = 14;
+
+/**
  * Per-step calling window on a `place_ai_call` step. Same fields as the
  * flow-level window, plus the one thing that window cannot express: what to do
  * OUTSIDE it.
@@ -930,11 +962,17 @@ const flowTimeWindowSchema = z
  * Defaults to "defer" so a curated template or another tenant keeps the
  * conservative behavior; only a step that explicitly opts into "skip" trades
  * the call away to keep the rest of the run moving.
+ *
+ * Optional `windows` is a list of windows, each with its own days and
+ * [start, end) range. When present it IS the allowed set: the single
+ * start/end/daysOfWeek above are ignored by the runtime. The legacy pair
+ * still rides along (first touch reads it, and older surfaces render it).
  */
 const callWindowSchema = z
   .object({
     ...timeWindowShape,
-    outside: z.enum(["defer", "skip"]).optional()
+    outside: z.enum(["defer", "skip"]).optional(),
+    windows: z.array(callWindowEntrySchema).min(1).max(MAX_CALL_WINDOW_ENTRIES).optional()
   })
   .refine((w) => w.start !== w.end, {
     message: "the calling window can't start and end at the same time"
@@ -1003,6 +1041,12 @@ const nonBranchStepMembers = [
         .min(1)
         .max(4)
         .optional(),
+      // Blank-parse guard: when EVERY named field is blank (or "none") after the
+      // extraction is merged into the run vars, the step fails and the owner and
+      // team are paged with the lead link, instead of the flow working a lead
+      // with no name, phone, email or address. Each name must be one of this
+      // step's `fields` (validateDefinitionSemantics).
+      failWhenBlank: z.array(varName).min(1).max(10).optional(),
       when: whenSchema.optional()
     })
     .refine((s) => (s.fields?.length ?? 0) > 0 || (s.extractLinks?.length ?? 0) > 0, {
@@ -1065,10 +1109,12 @@ const nonBranchStepMembers = [
     // anywhere in it (subjectNamesFirstName); a message that fails the test
     // is reported as a miss with skipped_subject, before any extraction,
     // merge, or follow-up. The HomeLight contact retry sets this and
-    // additionally requires the "Contact information for" prefix on its
-    // own path, so a newer "Contact information for Josephine King" email
-    // never overwrites Joseph's contact. Other callers omit it and keep
-    // today's behavior.
+    // requires the "Contact information for" prefix, so a newer "Contact
+    // information for Josephine King" email never overwrites Joseph's
+    // contact. A HomeLight contact-detail read gets the same default from
+    // the planner even when the step omits this field. A New Referral alert
+    // parse (it also extracts price, timeframe, or summary) omits it and
+    // keeps today's match.
     subjectFirstName: z.string().min(1).max(200).optional(),
     when: whenSchema.optional()
   }),
@@ -1687,6 +1733,12 @@ const nonBranchStepMembers = [
      * absence IS the off state.
      */
     copySummaryToAssignedAgent: z.literal(true).optional(),
+    /**
+     * Copy the post-call summary to one saved teammate too. A COPY like
+     * copySummaryToAssignedAgent (the exactly-one rule ignores it), and
+     * mutually exclusive with it: the call session has one copy slot.
+     */
+    alsoNotifyRef: contactRefSchema.optional(),
     transfer: z
       .object({
         // Exactly one of toE164 / toRef (validateDefinitionSemantics).
@@ -2105,6 +2157,12 @@ const nonBranchStepMembers = [
     // with forEachLink (no single after-page in a loop; enforced in
     // validateDefinitionSemantics).
     expectText: z.string().min(1).max(200).optional(),
+    // Blank-parse guard: when EVERY named field is blank (or "none") after the
+    // extraction is merged into the run vars, the step fails and the owner and
+    // team are paged with the lead link, instead of the flow working a lead
+    // with no name, phone, email or address. Each name must be one of this
+    // step's `fields` (validateDefinitionSemantics).
+    failWhenBlank: z.array(varName).min(1).max(10).optional(),
     when: whenSchema.optional()
   }),
   // Recall a URL a PRIOR run persisted (browse_action.rememberUrlKeyedByVar) for
@@ -2135,6 +2193,28 @@ const nonBranchStepMembers = [
      * {{vars.contact_language}} with the contact's effective language.
      */
     languageVar: varName.optional(),
+    when: whenSchema.optional()
+  }),
+  // Add a row to one of the business's custom tables. `values` maps a column
+  // (by its field id, or the label the author saw in the table picker) to a
+  // template rendered at plan time. `upsertKeyField` names the column that
+  // identifies the row on redelivery: when set, a redelivery updates the row
+  // the first attempt wrote instead of inserting a duplicate. `contactPhoneVar`
+  // names a var holding the lead's phone; on a contact-linked table the row is
+  // linked to that contact. `saveAs` writes the new (or updated) row id into a
+  // var for later steps. The "at least one mapped column" and "upsert key must
+  // name a mapped column" rules live in validateDefinitionSemantics, not a
+  // .refine() here (zod v4 has no .min() on z.record, and a refine would wrap
+  // the member so the step-field parity test's shape introspection breaks).
+  z.object({
+    id: stepId,
+    type: z.literal("add_table_row"),
+    tableId: z.string().uuid(),
+    tableName: z.string().min(1).max(200).optional(),
+    values: z.record(z.string(), z.string().min(1).max(2000)),
+    upsertKeyField: z.string().min(1).max(200).optional(),
+    contactPhoneVar: varName.optional(),
+    saveAs: varName.optional(),
     when: whenSchema.optional()
   }),
   // Generate an AI image from a prompt template and save a signed URL to the
@@ -2327,6 +2407,17 @@ const nonBranchStepMembers = [
     // earlier, so this is the only lead detail available when the AI picks up.
     // Only meaningful with answerFirst.
     briefFromSmsContaining: z.string().min(2).max(200).optional(),
+    // AI-first warm forward: while the AI holds the caller, the bridge dials
+    // each teammate IN ORDER on a fresh B leg and bridges the first who
+    // genuinely answers (the place_ai_call reach ladder). Nobody answers =>
+    // the AI keeps screening and the summary goes out as usual. Saved-roster
+    // refs only, never bare numbers. Only meaningful with answerFirst.
+    reachTeammate: z
+      .object({
+        refs: z.array(contactRefSchema).min(1).max(3),
+        ringSeconds: z.number().int().min(5).max(45).optional()
+      })
+      .optional(),
     when: whenSchema.optional()
   }),
   // Live transfer (e.g. a known partner line that should connect straight to
@@ -2826,6 +2917,10 @@ function templateStringsForStep(step: FlowStep): string[] {
     // event note is a template.
     case "update_contact":
       return [step.noteTemplate ?? ""];
+    // add_table_row: every mapped value is a template; tableId/tableName/
+    // upsertKeyField/contactPhoneVar are ids and var NAMES, not templates.
+    case "add_table_row":
+      return Object.values(step.values);
     // wait_for_call carries a literal partner E.164 and var NAMES, no templates.
     case "wait_for_call":
     case "extract_url":
@@ -2980,6 +3075,11 @@ export function validateVoiceFlow(def: AiFlowDefinition): string[] {
       // The accept sequence, media pause, and pre-call brief only mean
       // something when the AI answers the call itself; on the takeover path a
       // human already accepted and the flow has long since run.
+      if (s.reachTeammate && !s.answerFirst) {
+        issues.push(
+          `Step "${s.id}" sets reachTeammate without answerFirst; the AI can only warm-forward a call it answered itself.`
+        );
+      }
       if (
         !s.answerFirst &&
         (s.acceptDigits ||
@@ -3307,6 +3407,20 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       }
     }
 
+    if (
+      (step.type === "browse_extract" || step.type === "browse_action") &&
+      step.failWhenBlank
+    ) {
+      const fieldNames = new Set((step.fields ?? []).map((f) => f.name));
+      for (const name of step.failWhenBlank) {
+        if (!fieldNames.has(name)) {
+          issues.push(
+            `Step "${step.id}" sets failWhenBlank on "${name}", which is not one of its fields.`
+          );
+        }
+      }
+    }
+
     if (step.type === "browse_action" && step.missingControlSaveAs && !step.continueWhenMissingControl) {
       issues.push(
         `Step "${step.id}" sets missingControlSaveAs without continueWhenMissingControl.`
@@ -3543,6 +3657,11 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
             : `Step "${step.id}" sets more than one call-summary recipient; use exactly one of notifyOwner / notifyE164 / notifyRef / notifyFirstReachTarget.`
         );
       }
+      if (step.alsoNotifyRef && step.copySummaryToAssignedAgent) {
+        issues.push(
+          `Step "${step.id}" sets both alsoNotifyRef and copySummaryToAssignedAgent; a call summary has one copy recipient, so use only one.`
+        );
+      }
       if (step.notifyFirstReachTarget && !step.reachTeammate) {
         issues.push(
           `Step "${step.id}" sets notifyFirstReachTarget with no reachTeammate ladder; there is no first target without one.`
@@ -3715,6 +3834,32 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
             `Step "${step.id}" upserts a customer using ${label} {{vars.${v}}} which no earlier step produces.`
           );
         }
+      }
+    }
+
+    // add_table_row: at least one mapped column (zod's .min(1) on the record
+    // only guards the authoring shape, and the union member can't hold the
+    // cross-field refine), the upsert key must name a mapped column, and the
+    // contact phone var must exist.
+    if (step.type === "add_table_row") {
+      if (Object.keys(step.values).length === 0) {
+        issues.push(
+          `Step "${step.id}" adds a table row but maps no columns in values; add at least one column.`
+        );
+      }
+      if (step.upsertKeyField && !Object.prototype.hasOwnProperty.call(step.values, step.upsertKeyField)) {
+        issues.push(
+          `Step "${step.id}" upserts on column "${step.upsertKeyField}" which is not one of its mapped columns.`
+        );
+      }
+      if (
+        step.contactPhoneVar &&
+        !vars.has(step.contactPhoneVar) &&
+        !ENGINE_VARS.has(step.contactPhoneVar)
+      ) {
+        issues.push(
+          `Step "${step.id}" adds a table row using contactPhoneVar {{vars.${step.contactPhoneVar}}} which no earlier step produces.`
+        );
       }
     }
 
@@ -4071,6 +4216,8 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
     } else if (step.type === "check_calendar") {
       vars.add(step.saveAs);
     } else if (step.type === "share_document" && step.saveAs) {
+      vars.add(step.saveAs);
+    } else if (step.type === "add_table_row" && step.saveAs) {
       vars.add(step.saveAs);
     } else if (step.type === "run_agent") {
       vars.add(step.saveAs);

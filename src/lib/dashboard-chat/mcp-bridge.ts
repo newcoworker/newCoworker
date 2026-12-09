@@ -202,7 +202,11 @@ export const MCP_BRIDGE_EXCLUDED: Readonly<Record<string, string>> = {
   search_platform_businesses:
     "platform directory of every tenant; the companion is pinned to one business and must not enumerate other customers",
   get_flow_run_captures:
-    "run screenshots and page source are a connector investigate read; the dashboard already shows them on the run, and inlining page source into a chat turn is the wrong surface"
+    "run screenshots and page source are a connector investigate read; the dashboard already shows them on the run, and inlining page source into a chat turn is the wrong surface",
+  // Meetings CRUD (list_meetings, get_meeting, create_meeting, update_meeting,
+  // delete_meeting) is bridged under manage_meetings in MCP_BRIDGE_TOOL_GATES.
+  // Owner surfaces that declare the bridge do full CRUD on bookable meeting
+  // types. The manage_meetings Settings toggle is the gate.
 };
 
 /**

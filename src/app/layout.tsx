@@ -14,6 +14,11 @@ import { SignupAttributionCapture } from "@/components/marketing/SignupAttributi
 import { ThemeToggleFallback } from "@/components/marketing/ThemeToggle";
 import "./globals.css";
 import { SITE_URL } from "@/lib/marketing/site-url";
+import {
+  DEFAULT_OPEN_GRAPH_IMAGES,
+  DEFAULT_TWITTER_IMAGES,
+  SITE_METADATA
+} from "@/lib/booking-page/branding";
 
 /**
  * Brand faces, self-hosted at build by next/font (zero runtime requests,
@@ -95,24 +100,17 @@ export const metadata: Metadata = {
     apple: [{ url: "/logo-180.png", type: "image/png", sizes: "180x180" }]
   },
   openGraph: {
-    type: "website",
+    type: SITE_METADATA.openGraphType,
     title: "New Coworker",
     description: "Your AI employee that never sleeps.",
     siteName: "New Coworker",
-    images: [
-      {
-        url: "/opengraph-image",
-        width: 1200,
-        height: 630,
-        alt: "New Coworker social preview"
-      }
-    ]
+    images: DEFAULT_OPEN_GRAPH_IMAGES
   },
   twitter: {
-    card: "summary_large_image",
+    card: SITE_METADATA.twitterCard,
     title: "New Coworker",
     description: "Your AI employee that never sleeps.",
-    images: ["/twitter-image"]
+    images: DEFAULT_TWITTER_IMAGES
   },
   robots: {
     index: true,
@@ -131,9 +129,8 @@ export const metadata: Metadata = {
    * which matches themeColor above.
    */
   appleWebApp: {
-    capable: true,
-    title: "New Coworker",
-    statusBarStyle: "black-translucent"
+    ...SITE_METADATA.appleWebApp,
+    title: "New Coworker"
   }
 };
 

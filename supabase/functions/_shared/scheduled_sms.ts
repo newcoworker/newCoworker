@@ -298,7 +298,16 @@ async function dispatchOne(
         body: outboundBody
       });
       if (!guarded.ok) {
-        console.warn("scheduled sms looks cut off and was not sent", row.id, guarded.reason);
+        // Only a cut-off body or a call claim can refuse here: the guard
+        // is called without hasUpcomingBooking, so the presence check
+        // never runs on this path.
+        console.warn(
+          guarded.reason === "call_claim"
+            ? "scheduled sms claimed a call with no backing and was not sent"
+            : "scheduled sms looks cut off and was not sent",
+          row.id,
+          guarded.reason
+        );
         return await fail(`incomplete_sms:${guarded.reason}`);
       }
       outboundBody = guarded.text;

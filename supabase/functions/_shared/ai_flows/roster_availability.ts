@@ -214,6 +214,21 @@ export function filterHandoffContext(
   );
   if (!ctx.ai_takeover) return { ...ctx, steps };
   const ai = ctx.ai_takeover;
+  // The AI-first warm-forward ladder skips the same teammates the ring
+  // chain does (inactive, time off, outside their own hours).
+  let reach = ctx.reach_targets;
+  if (reach) {
+    const targets = reach.targets.filter(
+      (t) =>
+        availableHandoffTargets(
+          [{ e164: t.e164 }],
+          availability.roster,
+          availability.offIds,
+          availability.clock
+        ).length > 0
+    );
+    reach = targets.length > 0 ? { ...reach, targets } : undefined;
+  }
   const summary = availableSummaryRecipients({
     roster: availability.roster,
     offIds: availability.offIds,
@@ -228,7 +243,10 @@ export function filterHandoffContext(
   const next: HandoffAiTakeover = { ...ai, notify_e164: recipients[0] ?? "" };
   if (recipients[1]) next.also_notify_e164 = recipients[1];
   else delete next.also_notify_e164;
-  return { ...ctx, steps, ai_takeover: next };
+  const out: HandoffContext = { ...ctx, steps, ai_takeover: next };
+  if (reach) out.reach_targets = reach;
+  else delete out.reach_targets;
+  return out;
 }
 
 async function must(query: PromiseLike<RowResult>): Promise<unknown> {

@@ -17,6 +17,7 @@
  * and our HTTP client still reported as failed.
  */
 import { sendQuotaReservedSms } from "./sms_operational_meter.ts";
+import { applyLeadAlertCategoryHeader } from "./lead_alert_category_header.ts";
 import {
   composeRingoutOwnerSms,
   readRingoutOwnerContext,
@@ -206,6 +207,10 @@ export async function sendRingoutOwnerSms(
     leadE164: args.leadE164,
     noAnswerSummaryNote: read.noAnswerSummaryNote
   });
+  // Amy-only: an outbound follow-up call that rang out is a follow-up alert.
+  const alertText = applyLeadAlertCategoryHeader(args.businessId, text, {
+    idempotencyKey: `ringout-owner:${args.callControlId}`
+  });
 
   let send: { ok: boolean; body: string; capped: boolean };
   try {
@@ -214,7 +219,7 @@ export async function sendRingoutOwnerSms(
       messagingProfileId: profile,
       fromE164,
       toE164: read.notifyE164,
-      text,
+      text: alertText,
       idempotencyKey: `ringout-owner:${args.callControlId}`,
       fetchImpl: deps.fetchImpl
     }, { surface: "ringout_owner_sms" });
@@ -240,7 +245,7 @@ export async function sendRingoutOwnerSms(
     businessId: args.businessId,
     toE164: read.notifyE164,
     fromE164,
-    body: text,
+    body: alertText,
     telnyxMessageId: telnyxMessageId(send.body)
   });
 
@@ -262,7 +267,7 @@ export async function sendRingoutOwnerSms(
         messagingProfileId: profile,
         fromE164,
         toE164: read.copyE164,
-        text,
+        text: alertText,
         idempotencyKey: `ringout-copy:${args.callControlId}`,
         fetchImpl: deps.fetchImpl
       },
@@ -281,7 +286,7 @@ export async function sendRingoutOwnerSms(
     businessId: args.businessId,
     toE164: read.copyE164,
     fromE164,
-    body: text,
+    body: alertText,
     telnyxMessageId: telnyxMessageId(copySend.body)
   });
   return { sent: true, reason: "sent" };

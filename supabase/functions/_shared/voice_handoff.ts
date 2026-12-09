@@ -244,7 +244,46 @@ export type HandoffContext = {
    * terminal path (per-step failed notices, then hang up).
    */
   missed_callback?: boolean;
+  /**
+   * AI-first warm-forward ladder (voice_ai_intake.reachTeammate): the
+   * teammates the on-box bridge dials on B legs while the AI holds the
+   * caller, in order. Same shape telnyx-voice-originate writes for
+   * place_ai_call; telnyx-voice-inbound stamps connection_id + from_e164
+   * (the A leg's own connection and the dialed DID) before the session is
+   * written. Absent = the AI has no transfer tool (the historical intake).
+   */
+  reach_targets?: {
+    targets: Array<{ name: string; e164: string }>;
+    ring_seconds?: number;
+    connection_id?: string;
+    from_e164?: string;
+  };
 };
+
+/**
+ * The AI-first warm-forward ladder (voice_ai_intake.reachTeammate) is dialed
+ * by the on-box bridge on fresh B legs, so it needs the Telnyx connection and
+ * the caller id this inbound leg already arrived on: the A leg's own
+ * connection_id and the dialed business DID, the same pair
+ * telnyx-voice-originate stamps for place_ai_call. Without either the ladder
+ * cannot dial, so it is dropped (the bridge would otherwise register a
+ * transfer tool that can only fail).
+ */
+export function stampReachDialer(
+  ctx: HandoffContext,
+  connectionId: string,
+  didE164: string
+): HandoffContext {
+  if (!ctx.reach_targets) return ctx;
+  const conn = connectionId.trim();
+  const from = didE164.trim();
+  if (!conn || !from) {
+    const rest: HandoffContext = { ...ctx };
+    delete rest.reach_targets;
+    return rest;
+  }
+  return { ...ctx, reach_targets: { ...ctx.reach_targets, connection_id: conn, from_e164: from } };
+}
 
 export const HANDOFF_CS_PREFIX = "hl";
 

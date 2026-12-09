@@ -1097,6 +1097,18 @@ describe("planStep: extract_text", () => {
       }
     });
   });
+  it("reads the triggering SMS, not an older alert still in the window", () => {
+    const tim =
+      "New HomeLight Referral: Tim K. - $495K seller in Mesa, AZ https://hmlt.co/tim";
+    const javier =
+      "New HomeLight Referral: Javier M. - $422K seller in Mesa, AZ https://hmlt.co/javier";
+    const planned = planStep(step, {
+      trigger: { windowText: `${tim}\n${javier}`, url: "https://hmlt.co/javier" }
+    });
+    expect(planned.ok).toBe(true); // pragma: allowlist secret
+    if (planned.ok) expect(planned.action).toMatchObject({ kind: "extract_text", text: javier });
+  });
+
   it("fails when there is no message text to read", () => {
     expect(planStep(step, { trigger: {} })).toEqual({
       ok: false,
@@ -1128,9 +1140,29 @@ describe("planStep: email_extract", () => {
         bodyContains: ["Javier", "Mesa, AZ"],
         lookbackMinutes: 30,
         fields: [{ name: "lead_phone" }, { name: "lead_address" }],
-        fillOnlyEmpty: true
+        fillOnlyEmpty: true, // pragma: allowlist secret
+        // HomeLight contact-detail read: default the subject guard to the
+        // lead's first name and require the contact-email prefix.
+        subjectFirstName: "Javier",
+        requireHomeLightSubject: true // pragma: allowlist secret
       }
     });
+  });
+  it("does not default the contact-email prefix on a New Referral alert parse", () => {
+    const alert = {
+      ...base,
+      fields: [
+        { name: "lead_phone" },
+        { name: "email_price" },
+        { name: "email_timeframe" },
+        { name: "email_summary" }
+      ]
+    };
+    const r = planStep(alert, { vars: { lead_first_name: "Tim", city: "Mesa" } });
+    expect(r.ok).toBe(true); // pragma: allowlist secret
+    if (!r.ok || r.action.kind !== "email_extract") return;
+    expect(r.action.subjectFirstName).toBeUndefined();
+    expect(r.action.requireHomeLightSubject).toBeUndefined();
   });
   it("drops terms that render blank so a missing optional var never blocks the match", () => {
     const r = planStep(base, { vars: { lead_first_name: "Javier" } });
@@ -4302,6 +4334,45 @@ describe("planStep: place_ai_call callWindow resolves the recipient zone", () =>
   it("resolves to empty when nothing resolves (fail-open on main; #2261 flips this to defer)", () => {
     const r = planStep(base, { vars: { lead_phone: "+16025550100" } });
     expect(windowZone(r)).toBe("");
+  });
+});
+
+describe("planStep: place_ai_call callWindow windows list is preserved and zoned", () => {
+  // The list is the allowed set; the legacy pair rides along untouched
+  // (first touch reads it) and the contact zone still wins.
+  const base = {
+    id: "call",
+    type: "place_ai_call",
+    toVar: "lead_phone",
+    personaTemplate: "Hi",
+    callWindow: {
+      timezone: "recipient",
+      start: "08:30",
+      end: "20:00",
+      windows: [
+        { start: "17:00", end: "20:00", daysOfWeek: [1, 2, 3, 4, 5] },
+        { start: "10:00", end: "18:00", daysOfWeek: [0, 6] }
+      ]
+    }
+  } as FlowStep;
+  const plannedWindow = (r: ReturnType<typeof planStep>) =>
+    r.ok && r.action.kind === "place_ai_call" ? r.action.callWindow : undefined;
+
+  it("passes the list through and stamps the contact zone (contact wins)", () => {
+    const r = planStep(base, {
+      vars: { lead_phone: "+16025550100" },
+      contactTimezone: "America/Chicago",
+      locationTimezone: "America/Los_Angeles",
+      businessTimezone: "America/New_York"
+    });
+    const w = plannedWindow(r);
+    expect(w?.timezone).toBe("America/Chicago");
+    expect(w?.windows).toEqual([
+      { start: "17:00", end: "20:00", daysOfWeek: [1, 2, 3, 4, 5] },
+      { start: "10:00", end: "18:00", daysOfWeek: [0, 6] }
+    ]);
+    expect(w?.start).toBe("08:30");
+    expect(w?.end).toBe("20:00");
   });
 });
 

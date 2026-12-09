@@ -468,6 +468,117 @@ describe("describeAiFlowDraft send windows and plain labels", () => {
   });
 });
 
+describe("describeAiFlowDraft call window windows list", () => {
+  function callStep(callWindow: unknown): AiFlowDefinition {
+    return {
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [{ id: "s1", type: "place_ai_call", toVar: "lead_phone", callWindow }]
+    } as unknown as AiFlowDefinition;
+  }
+
+  function windowLine(summary: string): string | undefined {
+    return summary.split("\n").find((line) => line.startsWith("Calls only go out"));
+  }
+
+  it("describes the windows list, not the leftover legacy pair", () => {
+    const summary = describeAiFlowDraft(
+      callStep({
+        timezone: "America/Phoenix",
+        start: "08:30",
+        end: "20:00",
+        outside: "skip",
+        windows: [
+          { start: "17:00", end: "20:00", daysOfWeek: [1, 2, 3, 4, 5] },
+          { start: "10:00", end: "18:00", daysOfWeek: [0, 6] }
+        ]
+      })
+    );
+    expect(windowLine(summary)).toBe(
+      "Calls only go out between 5:00 PM and 8:00 PM (Mon, Tue, Wed, Thu, Fri) and between 10:00 AM and 6:00 PM (Sun, Sat) America/Phoenix, skipped outside the window."
+    );
+    expect(summary).not.toContain("8:30 AM");
+  });
+
+  it("keeps the legacy sentence unchanged when there is no list", () => {
+    const summary = describeAiFlowDraft(
+      callStep({
+        timezone: "America/Denver",
+        start: "09:00",
+        end: "17:00",
+        daysOfWeek: [1, 2, 3, 4, 5],
+        outside: "skip"
+      })
+    );
+    expect(windowLine(summary)).toBe(
+      "Calls only go out between 9:00 AM and 5:00 PM America/Denver (Mon, Tue, Wed, Thu, Fri), skipped outside the window."
+    );
+  });
+
+  it("falls back to the legacy pair when the list has no valid entry", () => {
+    const empty = describeAiFlowDraft(
+      callStep({ timezone: "America/Denver", start: "09:00", end: "17:00", windows: [] })
+    );
+    expect(windowLine(empty)).toBe("Calls only go out between 9:00 AM and 5:00 PM America/Denver.");
+    const malformed = describeAiFlowDraft(
+      callStep({
+        timezone: "America/Denver",
+        start: "09:00",
+        end: "17:00",
+        windows: [
+          { start: "17:00", end: "17:00", daysOfWeek: [1] },
+          { start: "25:00", end: "26:00" }
+        ]
+      })
+    );
+    expect(windowLine(malformed)).toBe(
+      "Calls only go out between 9:00 AM and 5:00 PM America/Denver."
+    );
+  });
+
+  it("skips malformed entries and renders only the valid one", () => {
+    const summary = describeAiFlowDraft(
+      callStep({
+        timezone: "America/Phoenix",
+        start: "08:30",
+        end: "20:00",
+        windows: [
+          null,
+          "not a window",
+          { start: 123, end: "20:00" },
+          { start: "17:00", end: 2000 },
+          { start: "17:00", end: "17:00", daysOfWeek: [1] },
+          { start: "17:00", end: "ab:cd" },
+          { start: "17:00", end: "20:00", daysOfWeek: "weekdays" },
+          { start: "17:00", end: "20:00", daysOfWeek: [7, 8] },
+          { start: "17:00", end: "20:00", daysOfWeek: [1, 2, 3, 4, 5] }
+        ]
+      })
+    );
+    expect(windowLine(summary)).toBe(
+      "Calls only go out between 5:00 PM and 8:00 PM (Mon, Tue, Wed, Thu, Fri) America/Phoenix."
+    );
+  });
+
+  it("renders an entry with no days as every day, without a skip suffix when outside is defer", () => {
+    const summary = describeAiFlowDraft(
+      callStep({
+        timezone: "America/Denver",
+        start: "08:30",
+        end: "20:00",
+        outside: "defer",
+        windows: [
+          { start: "09:00", end: "17:00" },
+          { start: "18:00", end: "21:00", daysOfWeek: [] }
+        ]
+      })
+    );
+    expect(windowLine(summary)).toBe(
+      "Calls only go out between 9:00 AM and 5:00 PM and between 6:00 PM and 9:00 PM America/Denver."
+    );
+  });
+});
+
 describe("describeAiFlowDraft trigger audit (brief 20)", () => {
   it("renders the sms correlation window and conditions", () => {
     const definition = {

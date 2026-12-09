@@ -1,4 +1,5 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { parseBrandConfig, type BrandConfig } from "@/lib/brand-config";
 import { parseOverCapBehavior, type OverCapBehavior } from "@/lib/dashboard-chat/local-gate";
 import type { Business } from "@/lib/db/schema";
 import type { EnterpriseLimitsOverride } from "@/lib/plans/enterprise-limits";
@@ -68,6 +69,13 @@ export type BusinessRow = {
   over_cap_behavior?: "local" | "pause" | string | null;
   /** Enterprise tier only: partial TierLimits JSON; merged with defaults in app + Edge. */
   enterprise_limits?: Record<string, unknown> | null;
+  /**
+   * Per-business brand config for per-conversation brand separation
+   * (migration 20261206204942; parsed by parseBrandConfig in
+   * src/lib/brand-config.ts). Null = single-brand tenant, no brand
+   * filtering beyond the fail-closed default.
+   */
+  brand_config?: Record<string, unknown> | null;
   /** Lifetime abuse-tracking profile, null for pre-lifecycle businesses. */
   customer_profile_id?: string | null;
   /** Admin dashboard mutes, hide this business from the fleet-wide feeds
@@ -1339,6 +1347,22 @@ export async function getBusinessTimezone(
   if (error || !data) return null;
   const tz = (data as { timezone?: string | null }).timezone;
   return typeof tz === "string" && tz.trim().length > 0 ? tz : null;
+}
+
+/**
+ * Parsed per-business brand config for per-conversation brand separation
+ * (migration 20261206204942). Null when the business has no config or it
+ * is malformed (fail-closed: the resolver treats that as single-brand).
+ * A read error also returns null rather than throwing, so a brand-config
+ * lookup blip degrades to the primary brand instead of failing the turn.
+ */
+export async function getBusinessBrandConfig(
+  id: string,
+  client?: SupabaseClient
+): Promise<BrandConfig | null> {
+  const business = await getBusiness(id, client);
+  if (!business) return null;
+  return parseBrandConfig(business.brand_config ?? null);
 }
 
 export async function setBusinessCustomerProfile(

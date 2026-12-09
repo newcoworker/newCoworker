@@ -239,6 +239,34 @@ describe("scheduled SMS dispatch", () => {
       );
     });
 
+    it("does not send a scheduled text that promises a call with no backing", async () => {
+      // Joseph Fellenz, 2026-12-03: a scheduled text is a lead-facing path
+      // too, so the call-claim guard refuses it the same way it refuses an
+      // auto-reply. The owner will call tomorrow, but no call record,
+      // booking, or agreed-callback to-do backs it here.
+      const { supabase, update } = makeSupabase({
+        claim: {
+          data: [
+            {
+              ...ROW,
+              body: "The owner will call you tomorrow.",
+              created_by: "sms_coworker"
+            }
+          ],
+          error: null
+        }
+      });
+      const fetchFn = okFetch();
+      const result = await processDueScheduledSms(supabase, { ...baseOpts, fetchFn });
+      expect(result.outcomes).toEqual([
+        { id: "sched-1", status: "failed", detail: "incomplete_sms:call_claim" }
+      ]);
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(update).toHaveBeenCalledWith(
+        expect.objectContaining({ status: "failed", error: "incomplete_sms:call_claim" })
+      );
+    });
+
     it("appends the footer on a warm-call follow-up that is the first text", async () => {
       const { supabase } = makeSupabase({
         claim: {

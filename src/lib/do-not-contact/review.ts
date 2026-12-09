@@ -41,6 +41,14 @@ export type ReviewDoNotContactInput = {
   phoneE164: string;
   text: string;
   sourceId: string;
+  /**
+   * A deterministic spoken opt-out the edge sweep already matched on the
+   * caller's own words (matchSpokenOptOut). Voice only: when set, the
+   * model is skipped and the flag is applied with this quote. A spoken
+   * quote on any other source is ignored and the normal classification
+   * runs.
+   */
+  spokenQuote?: string;
 };
 
 export type ReviewDoNotContactResult = {
@@ -225,7 +233,13 @@ export async function reviewDoNotContact(
 
   let quote: string;
   let reason: string;
-  if (input.source === "sms_stop") {
+  if (input.source === "voice_call" && input.spokenQuote?.trim()) {
+    // Deterministic spoken opt-out, already matched on the edge: no model
+    // call. The flag is applied and the owner notified exactly as on the
+    // model path below.
+    quote = clipQuote(input.spokenQuote);
+    reason = "spoken opt-out on call";
+  } else if (input.source === "sms_stop") {
     // A bare carrier keyword ("STOP", "Stop.") flags without a model call.
     // Anything else runs the intent classifier first: Daniel P Milton
     // ("Call me as a real person or don't call me at all") matches the

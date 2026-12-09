@@ -878,6 +878,22 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
           {step.emailVar && <Row label="Email variable" value={`{{vars.${step.emailVar}}}`} mono />}
         </>
       );
+    case "add_table_row":
+      return (
+        <>
+          <Row label="Table" value={step.tableName ?? step.tableId} mono />
+          {Object.entries(step.values).map(([column, template]) => (
+            <Row key={column} label={column} value={template} mono />
+          ))}
+          {step.upsertKeyField && (
+            <Row label="Upsert key" value={step.upsertKeyField} mono />
+          )}
+          {step.contactPhoneVar && (
+            <Row label="Contact phone" value={`{{vars.${step.contactPhoneVar}}}`} mono />
+          )}
+          {step.saveAs && <Row label="Saves the row id as" value={step.saveAs} mono />}
+        </>
+      );
     case "classify":
       return (
         <>

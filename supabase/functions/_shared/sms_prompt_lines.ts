@@ -79,6 +79,33 @@ export const SMS_NO_PHYSICAL_PRESENCE_LINE =
   "team will follow up.";
 
 /**
+ * Call claims (Joseph Fellenz, Amy Laidlaw, 2026-12-03): the coworker told
+ * Joseph Amy was "stepping in right now to give him a call directly"
+ * when no platform call to him was placed or scheduled. Never tell a lead
+ * someone called, is calling, or will call unless a real call record or a
+ * scheduled task, booking, or agreed-callback to-do backs it. A call
+ * exists only the way a booking exists: a call record for this contact
+ * that is in progress or was just placed, or a scheduled task, booking,
+ * or agreed-callback to-do for them. The deterministic backstop is
+ * smsBodyCallClaim in _shared/sms_outbound_guard, which refuses a call
+ * claim at send time when no backing exists; this line is what keeps the
+ * model from writing one at all. Injected on every SMS turn, customer AND
+ * staff, right after the physical-presence line it extends.
+ */
+export const SMS_NO_CALL_CLAIM_LINE =
+  "Call claims: never say the owner, a teammate, or anyone from the " +
+  "business called, is calling, or will call the texter, unless a real " +
+  "call record for this contact (in progress or just placed) or a " +
+  "scheduled task, booking, or agreed-callback to-do backs it. Saying " +
+  "someone is stepping in to call, is about to call, or will call does " +
+  "not place a call, and a call does not happen because you say one " +
+  "will. If they ask for a call, use notify_team with their number and " +
+  "preferred time so a person can call them; only after it succeeds say " +
+  "that someone from the team will call them. If notify_team is " +
+  "unavailable or fails, do not promise a call AT ALL: say you could not " +
+  "arrange it and someone from the team will follow up.";
+
+/**
  * A specific clock time is confirmed only by a successful availability read
  * or a successful booking of that same instant. Business hours and a bare
  * booking link are not enough (KYP Ads, Oct 26 2026).

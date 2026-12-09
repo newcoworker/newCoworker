@@ -20,7 +20,9 @@ import {
   type PhoneCountry
 } from "./engine.ts";
 import { normalizeMarkerValue } from "./page_markers.ts";
+import { triggeringMessageText } from "./referral_identity.ts";
 import { branchChoiceVar, chooseBranchArm } from "./branching.ts";
+import { isHomeLightContactDetailRead } from "./homelight_contact_retry.ts";
 import { goalReachedVar } from "./goal_events.ts";
 import { resolveNotificationMessage } from "./extract_recovery.ts";
 import { applyStandardLeadHeader } from "./lead_alert_header.ts";
@@ -433,6 +435,8 @@ export type StepAction =
        * See FlowStep (browse_extract).forceWhenText.
        */
       forceWhenText?: Array<{ contains: string; set: Record<string, string> }>;
+      /** Blank-parse guard, see FlowStep (browse_extract).failWhenBlank. */
+      failWhenBlank?: string[];
     }
   | { kind: "extract_text"; text: string; fields: ExtractField[] }
   | {
@@ -464,16 +468,19 @@ export type StepAction =
        * message's subject must name as a whole word anywhere in it
        * (subjectNamesFirstName). When set and the subject fails the test,
        * the step returns { found: false, skipped_subject } before any
-       * extraction, merge, or follow-up. Omit it to keep today's behavior.
+       * extraction, merge, or follow-up. A HomeLight contact-detail read
+       * defaults this to the lead's first name when the step omits it.
        */
       subjectFirstName?: string;
       /**
-       * Set only by the HomeLight contact retry (never by the planner from
-       * a flow step, so it is not an authorable step field): when true, the
-       * worker additionally requires the "Contact information for" prefix
+       * When this is set, the worker requires the "Contact information for" prefix
        * (isHomeLightContactEmailSubject) before extraction, so a
        * non-prefixed message that happens to contain the name cannot
-       * overwrite the lead's contact.
+       * overwrite the lead's contact. Not an authorable step field. The
+       * HomeLight contact retry sets it, and the planner sets it for a
+       * HomeLight contact-detail read (sender homelight.com, extracts a
+       * phone, email, or street, and does not also parse referral-alert
+       * fields such as price, timeframe, or summary).
        */
       requireHomeLightSubject?: boolean;
     }
@@ -947,6 +954,8 @@ export type StepAction =
        * failure (and the markers above classify it), see FlowStep.expectText.
        */
       expectText?: string;
+      /** Blank-parse guard, see FlowStep (browse_action).failWhenBlank. */
+      failWhenBlank?: string[];
     }
   | {
       kind: "recall_url";
@@ -994,6 +1003,22 @@ export type StepAction =
       language?: string;
       /** Set when the phone var was missing/unusable, skip, never fail. */
       skipReason?: string;
+    }
+  | {
+      // Add a row to one of the business's custom tables. The planner renders
+      // every value template and resolves the contact phone to E.164; the
+      // worker validates the rendered values against the table's schema and
+      // inserts (or upserts) the row. All rendered values empty is a plan
+      // error, never a row of blanks.
+      kind: "add_table_row";
+      tableId: string;
+      tableName?: string;
+      /** Rendered column values, keyed by column id or label. Empty renders are dropped by the planner. */
+      values: Record<string, string>;
+      upsertKeyField?: string;
+      /** E.164 of the lead, for a contact-linked table. Absent when the step names no contact phone var. */
+      contactE164?: string;
+      saveAs?: string;
     }
   | {
       /**
@@ -1096,6 +1121,8 @@ export type StepAction =
       notifyFirstReachTarget?: true;
       /** Copy the summary to the contact's assigned agent (worker-resolved). */
       copySummaryToAssignedAgent?: true;
+      /** Copy the summary to this saved teammate (worker-resolved). */
+      alsoNotifyRef?: ContactRef;
       captureFields?: string[];
       /** Per-step calling window, passed through for the worker to evaluate. */
       callWindow?: CallWindow;
@@ -1342,15 +1369,20 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
                   }))
                   .filter((rule) => rule.contains.length > 0)
               }
+            : {}),
+          ...(step.failWhenBlank && step.failWhenBlank.length > 0
+            ? { failWhenBlank: step.failWhenBlank }
             : {})
         }
       };
     }
     case "extract_text": {
       // Read the same structured fields out of the inbound message text rather
-      // than a fetched page. windowText is the combined correlation-window text
-      // the trigger evaluated, so it carries everything the lead sent.
-      const text = triggerString(scope, "windowText").trim();
+      // than a fetched page. For an SMS run, that text is the message that
+      // started the run (the one that carries trigger.url), not the oldest
+      // alert still sitting in the correlation window. A single-message
+      // window is unchanged.
+      const text = triggeringMessageText(scope.trigger).trim();
       if (!text) {
         return { ok: false, error: "extract_text: no message text to read" };
       }
@@ -1422,17 +1454,30 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       const bodyContains = (step.matchTemplates ?? [])
         .map((t) => renderTemplate(t, scope).trim())
         .filter((t) => t.length > 0);
-      // The whole-word subject guard, rendered the same way; a blank render
-      // means "no guard", so the worker keeps today's behavior.
-      const subjectFirstName = step.subjectFirstName
+      // The author's whole-word subject guard, when the step sets one. A
+      // blank render means the step did not pin a name.
+      const authoredSubjectFirstName = step.subjectFirstName
         ? renderTemplate(step.subjectFirstName, scope).trim()
         : "";
+      const fromContains = (step.fromContains ?? "").trim();
+      // Contact-detail reads default the guard to the lead's first name and
+      // require the contact-email subject. New Referral alert parses (they
+      // also extract price, timeframe, or summary) do not, so they still
+      // match the notification email.
+      const contactDetailRead = isHomeLightContactDetailRead(
+        fromContains,
+        step.fields.map((field) => field.name)
+      );
+      const leadFirstRaw = scope.vars?.lead_first_name;
+      const leadFirstName = typeof leadFirstRaw === "string" ? leadFirstRaw.trim() : "";
+      const subjectFirstName = authoredSubjectFirstName || (contactDetailRead ? leadFirstName : "");
+      const requireHomeLightSubject = contactDetailRead && subjectFirstName.length > 0;
       return {
         ok: true,
         action: {
           kind: "email_extract",
           connectionId: step.connectionId,
-          fromContains: (step.fromContains ?? "").trim(),
+          fromContains,
           bodyContains,
           lookbackMinutes: Math.max(1, Math.round(step.lookbackMinutes ?? 60)),
           fields: step.fields,
@@ -1441,7 +1486,8 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           ...(step.noMatchVars && Object.keys(step.noMatchVars).length > 0
             ? { noMatchVars: step.noMatchVars }
             : {}),
-          ...(subjectFirstName ? { subjectFirstName } : {})
+          ...(subjectFirstName ? { subjectFirstName } : {}),
+          ...(requireHomeLightSubject ? { requireHomeLightSubject: true } : {}) // pragma: allowlist secret
         }
       };
     }
@@ -2376,6 +2422,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             : {}),
           ...(step.expectText && step.expectText.trim()
             ? { expectText: step.expectText.trim() }
+            : {}),
+          ...(step.failWhenBlank && step.failWhenBlank.length > 0
+            ? { failWhenBlank: step.failWhenBlank }
             : {})
         }
       };
@@ -2573,6 +2622,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         ...(step.copySummaryToAssignedAgent === true
           ? { copySummaryToAssignedAgent: true as const }
           : {}),
+        ...(step.alsoNotifyRef ? { alsoNotifyRef: step.alsoNotifyRef } : {}),
         ...(step.captureFields && step.captureFields.length > 0
           ? { captureFields: step.captureFields }
           : {}),
@@ -2683,6 +2733,53 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           // same field the flow filled, instead of guessing a convention.
           ...(emailKey && step.emailVar ? { emailVar: step.emailVar } : {}),
           ...(language ? { language } : {})
+        }
+      };
+    }
+    case "add_table_row": {
+      // Render every mapped value template; empty renders drop out (a column
+      // whose template read empty was not answered, and the worker treats a
+      // missing required column as a step failure). All renders empty is a
+      // plan error, never a row of blanks.
+      const rendered: Record<string, string> = {};
+      for (const [key, template] of Object.entries(step.values)) {
+        const value = renderTemplate(template, scope).trim();
+        if (value) rendered[key] = value;
+      }
+      if (Object.keys(rendered).length === 0) {
+        return {
+          ok: false,
+          error: "add_table_row: every value rendered empty"
+        };
+      }
+      // Contact phone: resolve the named var to E.164 when the step names
+      // one. A non-empty but undialable value is a plan error (the worker
+      // would fail the step anyway); no var named means no contact link.
+      let contactE164: string | undefined;
+      if (step.contactPhoneVar) {
+        const raw = scope.vars?.[step.contactPhoneVar];
+        const phone = typeof raw === "string" ? raw.trim() : "";
+        if (phone) {
+          const e164 = coerceDialableE164(phone, { defaultCountry: scope.phoneCountry });
+          if (!e164) {
+            return {
+              ok: false,
+              error: `add_table_row: contactPhoneVar "${step.contactPhoneVar}" is not a usable phone number`
+            };
+          }
+          contactE164 = e164;
+        }
+      }
+      return {
+        ok: true,
+        action: {
+          kind: "add_table_row",
+          tableId: step.tableId,
+          ...(step.tableName ? { tableName: step.tableName } : {}),
+          values: rendered,
+          ...(step.upsertKeyField ? { upsertKeyField: step.upsertKeyField } : {}),
+          ...(contactE164 ? { contactE164 } : {}),
+          ...(step.saveAs ? { saveAs: step.saveAs } : {})
         }
       };
     }

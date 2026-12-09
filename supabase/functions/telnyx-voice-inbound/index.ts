@@ -50,6 +50,7 @@ import {
 import {
   AI_FIRST_BRIEF_LOOKBACK_MINUTES,
   buildHandoffContext,
+  stampReachDialer,
   buildPreCallBrief,
   encodeHandoffClientState,
   planAiFirstAccept,
@@ -668,7 +669,10 @@ serve(async (req: Request) => {
       // Premium AMD's verdict lets the call-end handler un-stick that (see
       // handleMachineDetection's handoff branch).
       answeringMachineDetection: "premium",
-      clientState: encodeHandoffClientState(callControlId, 0)
+      clientState: encodeHandoffClientState(callControlId, 0),
+      // The B leg's own webhooks (bridged, AMD, ring-out hangup) only carry
+      // target_leg_client_state; without it the ladder never advances.
+      targetLegClientState: encodeHandoffClientState(callControlId, 0)
     });
     if (!tf.ok) {
       const errText = (await tf.text()).slice(0, 300);
@@ -1181,7 +1185,10 @@ serve(async (req: Request) => {
       // ladder's ring timeout + premium AMD replace the old blind transfer.
       if (plan?.kind === "handoff") {
         const availability = await rosterAvailability();
-        const ctx = availability ? filterHandoffContext(plan.context, availability) : plan.context;
+        const filtered = availability
+          ? filterHandoffContext(plan.context, availability)
+          : plan.context;
+        const ctx = stampReachDialer(filtered, String(payload["connection_id"] ?? ""), toE164);
         if (availability && handoffRosterChanged(plan.context, ctx)) {
           await systemLog(supabase, {
             businessId,

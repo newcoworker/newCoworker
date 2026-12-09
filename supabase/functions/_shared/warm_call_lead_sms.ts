@@ -334,7 +334,15 @@ export async function sendWarmCallLeadFollowUp(
   // refusal is a backstop for a body that check cannot see.
   /* c8 ignore start */
   if (!guarded.ok) {
-    console.warn("warm lead follow-up: text looks cut off and was not sent", guarded.reason);
+    // Only a cut-off body or a call claim can refuse here: the guard is
+    // called without hasUpcomingBooking, so the presence check never runs
+    // on this path.
+    console.warn(
+      guarded.reason === "call_claim"
+        ? "warm lead follow-up: text claimed a call with no backing and was not sent"
+        : "warm lead follow-up: text looks cut off and was not sent",
+      guarded.reason
+    );
     await releaseClaim(db, callControlId);
     return { status: "skipped", reason: `incomplete_sms:${guarded.reason}` };
   }

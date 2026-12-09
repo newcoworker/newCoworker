@@ -525,6 +525,29 @@ export type CallWindow = {
   end: string;
   daysOfWeek?: number[];
   outside?: "defer" | "skip";
+  /**
+   * Optional list of windows, each with its own days and [start, end) range.
+   * When present it IS the allowed set: the single start/end/daysOfWeek
+   * above are ignored by timeWindowDecision. The legacy pair still rides
+   * along (first touch reads the list when present, and older surfaces
+   * render the pair), so authors should set it to the window they want
+   * first touch to respect when no list is present.
+   */
+  windows?: CallWindowEntry[];
+};
+
+/**
+ * One entry of a CallWindow `windows` list: a half-open [start, end) range
+ * on its own days of the week (0 = Sunday through 6 = Saturday; absent
+ * means every day). Same rules as the single window: start and end are
+ * "HH:MM", the range is half-open, and a zero-length or malformed entry
+ * is skipped (a list with no valid entry fails open, like a malformed
+ * single window).
+ */
+export type CallWindowEntry = {
+  start: string;
+  end: string;
+  daysOfWeek?: number[];
 };
 
 export type PlaceCallTransfer = {
@@ -599,6 +622,19 @@ export type FlowStep =
        * match, `set` is written even when the model said something else.
        */
       forceWhenText?: Array<{ contains: string; set: Record<string, string> }>;
+      /**
+       * Blank-parse guard. Names fields of this step; when EVERY one of them
+       * is blank (or "none") once the extraction has been merged into the run
+       * vars, the step fails instead of letting the rest of the flow work a
+       * lead with no name, phone, email or address. The owner and team are
+       * paged with the lead link (alertClaimFailure) so a person works it by
+       * hand. Exists because a portal redesign (Clever, Dec 2026) left the
+       * page without the contact card and the flow went on to text "NOBODY
+       * claimed the unreachable Clever lead" with every field empty, an alert
+       * that looked like a real lead. Each name must be one of this step's
+       * `fields` (enforced in validateDefinitionSemantics).
+       */
+      failWhenBlank?: string[];
       when?: StepCondition;
     }
   | {
@@ -661,9 +697,11 @@ export type FlowStep =
        * time): the first name the fetched message's subject must name as a
        * whole word anywhere in it. When set and the subject fails the test,
        * the worker returns { found: false, skipped_subject } before any
-       * extraction, merge, or follow-up. The HomeLight contact retry sets
-       * this and additionally requires the "Contact information for"
-       * prefix on its own path. Omit it to keep today's behavior.
+       * extraction, merge, or follow-up. A HomeLight contact-detail read
+       * (sender homelight.com, extracts a phone, email, or street, and does
+       * not also parse price, timeframe, or summary) defaults this to the
+       * lead's first name and also requires the "Contact information for"
+       * prefix. Omit it on any other step to keep today's behavior.
        */
       subjectFirstName?: string;
       when?: StepCondition;
@@ -1311,6 +1349,19 @@ export type FlowStep =
        * 2026-08-16). Incompatible with forEachLink.
        */
       expectText?: string;
+      /**
+       * Blank-parse guard. Names fields of this step; when EVERY one of them
+       * is blank (or "none") once the extraction has been merged into the run
+       * vars, the step fails instead of letting the rest of the flow work a
+       * lead with no name, phone, email or address. The owner and team are
+       * paged with the lead link (alertClaimFailure) so a person works it by
+       * hand. Exists because a portal redesign (Clever, Dec 2026) left the
+       * page without the contact card and the flow went on to text "NOBODY
+       * claimed the unreachable Clever lead" with every field empty, an alert
+       * that looked like a real lead. Each name must be one of this step's
+       * `fields` (enforced in validateDefinitionSemantics).
+       */
+      failWhenBlank?: string[];
       when?: StepCondition;
     }
   | {
@@ -1341,6 +1392,30 @@ export type FlowStep =
        * it, and the step refreshes {{vars.contact_language}} either way.
        */
       languageVar?: string;
+      when?: StepCondition;
+    }
+  | {
+      id: string;
+      /**
+       * Add a row to one of the business's custom tables, from a flow run.
+       * `values` maps a column (by its field id, or the label the author saw
+       * in the table picker) to a template rendered at plan time, so the row
+       * can carry lead name, phone, email, page_id, page_name and any other
+       * flow variable. `upsertKeyField` names the column that identifies the
+       * row on redelivery: when set, a redelivery updates the row the first
+       * attempt wrote instead of inserting a duplicate. `contactPhoneVar`
+       * names a var holding the lead's phone; on a contact-linked table the
+       * row is linked to that contact, and the step fails when the contact
+       * does not exist yet for this business. `saveAs` writes the new (or
+       * updated) row id into a var for later steps.
+       */
+      type: "add_table_row";
+      tableId: string;
+      tableName?: string;
+      values: Record<string, string>;
+      upsertKeyField?: string;
+      contactPhoneVar?: string;
+      saveAs?: string;
       when?: StepCondition;
     }
   | {
@@ -1676,6 +1751,16 @@ export type FlowStep =
        * the summary. The worker resolves the number at plan time.
        */
       copySummaryToAssignedAgent?: true;
+      /**
+       * Copy the post-call summary to one saved teammate as well as the
+       * primary recipient (a second summary recipient, like
+       * voice_ai_intake.alsoNotifyRef). A COPY, not a notify source: the
+       * exactly-one rule ignores it. Mutually exclusive with
+       * copySummaryToAssignedAgent (both use the session's one copy slot).
+       * Resolved by the worker at plan time; an unresolvable ref drops the
+       * copy and the call still places.
+       */
+      alsoNotifyRef?: ContactRef;
       /** Optional live-transfer config (pre-alert SMS + warm transfer). */
       transfer?: PlaceCallTransfer;
       /**
@@ -1866,6 +1951,25 @@ export type FlowStep =
        * containing it becomes the AI's pre-call brief. answerFirst only.
        */
       briefFromSmsContaining?: string;
+      /**
+       * AI-first warm forward: while the AI holds the caller on the line it
+       * dials each teammate IN ORDER on a separate B leg (the same
+       * reach_teammate ladder place_ai_call uses) and bridges the first who
+       * genuinely answers. When nobody does, the AI stays on, screens the
+       * caller, and the summary goes to notify/alsoNotify as usual.
+       * answerFirst only. Refs only, never bare numbers.
+       */
+      reachTeammate?: {
+        refs: ContactRef[];
+        /** Seconds each teammate rings before the next. Default 20. */
+        ringSeconds?: number;
+      };
+      /**
+       * Runtime only, never authored: the ladder resolveVoiceContactRefs
+       * resolved from `reachTeammate.refs` (roster name + live number), in
+       * order. compileVoiceFlow turns it into the session's reach_targets.
+       */
+      reachResolved?: Array<{ name: string; e164: string }>;
       when?: StepCondition;
     }
   | {
@@ -1952,6 +2056,15 @@ export type AiFlowOptions = {
    * pay no extra capture latency/storage.
    */
   captureStepScreenshots?: boolean;
+  /**
+   * Browser debug capture. `screens` matches captureStepScreenshots. `max`
+   * stores a before and after shot plus page source for every browser
+   * action until `debugMaxUntil`. Only a verified platform admin can set
+   * `max`. Absent means the legacy boolean decides.
+   */
+  debugLevel?: "off" | "screens" | "max";
+  /** ISO time after which `max` is no longer honored. */
+  debugMaxUntil?: string;
   /**
    * GHL "stop on response" / FUB "pause on reply": when true, an inbound SMS
    * from the lead CANCELS their pending runs of this flow (queued /
@@ -2128,8 +2241,14 @@ export type TriggerContext = {
 
 export type TriggerResult = {
   matched: boolean;
-  /** Combined text of the in-window messages (newest last), for step use. */
+  /** Combined text of the in-window messages (newest last). Conditions use this. */
   windowText: string;
-  /** First URL seen in the window, if any. */
+  /** Newest URL in the window, if any. */
   url: string | null;
+  /**
+   * The message that started this run: the one that carries `url`, plus the
+   * text half of a text-then-link pair. Older alerts in the window are not
+   * included. Empty when the window is empty.
+   */
+  messageText: string;
 };

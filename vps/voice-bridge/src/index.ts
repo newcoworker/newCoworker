@@ -47,7 +47,7 @@ import {
   runReachLadder,
   type ReachLadderConfig
 } from "./reach-teammate.js";
-import { transferFailedDetail } from "./transfer-live-lead.js";
+import { inboundForwardFailedDetail, transferFailedDetail } from "./transfer-live-lead.js";
 import { stampTransferInitiated } from "./transfer-stamps.js";
 import {
   composeIntakeLeadSms,
@@ -60,6 +60,10 @@ import {
   type IntakeKnownLead
 } from "./intake.js";
 import { loadVoiceFlowContext } from "./flow-run-context.js";
+import {
+  applyLeadAlertCategoryHeader,
+  fitCategoryHeaderToIntakeCap
+} from "./lead-alert-category-header.js";
 import { readLeadSourceDisplayNames } from "./public-lead-source.js";
 import { callerSavedNameLine } from "./greeting-name.js";
 import { loadVoiceContactTimeline } from "./contact-context.js";
@@ -965,6 +969,10 @@ async function sendIntakeLeadSms(params: {
    * alert. Inbound only; ignored on outbound calls.
    */
   claimCall?: ClaimCallSummary;
+  /** Inbound warm forward: the call back booked after the forward failed. */
+  callbackBooking?: { startLocal: string; withName?: string };
+  /** Inbound warm forward: the callback number lives in "phone". */
+  phoneIsCallback?: boolean;
 }): Promise<void> {
   const { supabase, businessId, settings, notifyE164, callControlId, transferFromE164, businessName, lead } =
     params;
@@ -1094,8 +1102,19 @@ async function sendIntakeLeadSms(params: {
       transferCallerIdE164,
       transferBusinessNumbers,
       runVars: params.runVars,
-      claimCall: params.claimCall
+      claimCall: params.claimCall,
+      callbackBooking: params.callbackBooking,
+      phoneIsCallback: params.phoneIsCallback
     });
+
+    // Amy-only NEW LEAD / FOLLOW-UP header. Outbound calls are AI follow-up
+    // calls; inbound live-transfer and claim calls are new leads.
+    const headerText = fitCategoryHeaderToIntakeCap(
+      text,
+      applyLeadAlertCategoryHeader(businessId, text, {
+        explicit: params.callDirection === "outbound" ? "follow_up" : "new_lead"
+      })
+    );
 
     const res = await deliverBridgeOperationalSms({
       supabase,
@@ -1104,7 +1123,7 @@ async function sendIntakeLeadSms(params: {
       toE164: notifyE164,
       fromE164: settings.smsFromE164,
       messagingProfileId: settings.messagingProfileId ?? undefined,
-      text,
+      text: headerText,
       source: "voice_owner_summary",
       capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
       capAlertBearer: CAP_ALERT_BEARER,
@@ -1167,6 +1186,12 @@ async function sendTransferPreAlertSms(params: {
   toE164: string;
   body: string;
   callControlId: string;
+  /**
+   * "new_lead" for a live-transfer pre-alert. null for the voicemail
+   * correction ("Never mind...") sent through the same sender, which gets
+   * no header.
+   */
+  headerKind: "new_lead" | null;
 }): Promise<boolean> {
   const { supabase, businessId, settings, toE164, body, callControlId } = params;
   const apiKey = process.env.TELNYX_API_KEY ?? "";
@@ -1182,7 +1207,12 @@ async function sendTransferPreAlertSms(params: {
       toE164,
       fromE164: settings.smsFromE164,
       messagingProfileId: settings.messagingProfileId ?? undefined,
-      text: body,
+      // Amy-only: a live-transfer pre-alert is a new lead. The voicemail
+      // correction passes headerKind null and is left unchanged.
+      text:
+        params.headerKind === null
+          ? body
+          : applyLeadAlertCategoryHeader(businessId, body, { explicit: params.headerKind }),
       source: "voice_transfer_alert",
       capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
       capAlertBearer: CAP_ALERT_BEARER,
@@ -1370,6 +1400,8 @@ type BootedGemini = {
   getIvrGateOutcome:
     | (() => { armed: boolean; pressed: boolean; partnerContinued: boolean })
     | undefined;
+  /** Inbound warm forward: the call back booked after a failed forward. */
+  getCallbackBooking: (() => { startLocal: string; withName?: string } | null) | undefined;
   attachTelnyxSocket: ((socket: WebSocket) => void) | undefined;
   model: string | undefined;
   intake: IntakeCapability | undefined;
@@ -1489,6 +1521,9 @@ async function bootGeminiCall(args: {
   let geminiGetUsage: (() => GeminiLiveUsage | null) | undefined;
   let geminiGetIvrGateOutcome:
     | (() => { armed: boolean; pressed: boolean; partnerContinued: boolean })
+    | undefined;
+  let geminiGetCallbackBooking:
+    | (() => { startLocal: string; withName?: string } | null)
     | undefined;
   let geminiLiveModel: string | undefined;
   let attachTelnyxSocket: ((socket: WebSocket) => void) | undefined;
@@ -1714,6 +1749,10 @@ async function bootGeminiCall(args: {
           intakeReachConfig = parsed;
           intake.allowTransfer = true;
           intake.transferAgentName = parsed.targets[0]?.name || undefined;
+          // A ladder on a call that came IN is the AI-first warm forward
+          // (voice_ai_intake.reachTeammate): inbound semantics, callback
+          // booking with the teammate when nobody answers.
+          if (callDirection === "inbound") intake.inboundForward = true;
         } else {
           // A ladder that cannot dial must not register the tool: the
           // model would promise a transfer that can only fail.
@@ -2165,7 +2204,8 @@ async function bootGeminiCall(args: {
             settings: tenantSettings,
             toE164: flowTransfer.toE164,
             body: flowTransfer.preSmsBody,
-            callControlId
+            callControlId,
+            headerKind: "new_lead"
           });
         }
         const notifyCaller = trustedFromE164 || fromE164Info || "";
@@ -2243,6 +2283,13 @@ async function bootGeminiCall(args: {
   if (intake && intakeReachConfig) {
     const telnyxApiKey = process.env.TELNYX_API_KEY ?? "";
     const reachConfig = intakeReachConfig;
+    // Inbound warm forward: name the teammate and steer to the call-back
+    // booking (offered only when the app tools that book it are wired).
+    const forwardIntake = intake.inboundForward === true;
+    const forwardCanBook = Boolean(
+      (process.env.APP_BASE_URL ?? "") && (process.env.ROWBOAT_GATEWAY_TOKEN ?? "")
+    );
+    const forwardAgent = reachConfig.targets[0]?.name;
     transfer = {
       toE164: reachConfig.targets[0]!.e164,
       execute: async ({ reason, signal }) => {
@@ -2263,7 +2310,8 @@ async function bootGeminiCall(args: {
                 settings: tenantSettings,
                 toE164,
                 body,
-                callControlId
+                callControlId,
+                headerKind: "new_lead"
               });
             },
             // The correction for a pre-SMS that went out and whose ladder
@@ -2281,7 +2329,8 @@ async function bootGeminiCall(args: {
                 settings: tenantSettings,
                 toE164,
                 body,
-                callControlId
+                callControlId,
+                headerKind: null
               });
             }
           },
@@ -2338,7 +2387,9 @@ async function bootGeminiCall(args: {
             // the team for missing a call that never reached them.
             return {
               ok: false,
-              detail: transferFailedDetail("dials_refused")
+              detail: forwardIntake
+              ? inboundForwardFailedDetail("dials_refused", forwardAgent, forwardCanBook)
+              : transferFailedDetail("dials_refused")
             };
           }
           // The honest failure the persona's script depends on: the
@@ -2349,7 +2400,9 @@ async function bootGeminiCall(args: {
           // tool eight times on one seller call.
           return {
             ok: false,
-            detail: transferFailedDetail("nobody_answered")
+            detail: forwardIntake
+              ? inboundForwardFailedDetail("nobody_answered", forwardAgent, forwardCanBook)
+              : transferFailedDetail("nobody_answered")
           };
         }
         console.log("voice-bridge: reach ladder bridged", {
@@ -2392,6 +2445,7 @@ async function bootGeminiCall(args: {
     getLead: geminiGetLead,
     getUsage: geminiGetUsage,
     getIvrGateOutcome: geminiGetIvrGateOutcome,
+    getCallbackBooking: geminiGetCallbackBooking,
     attachTelnyxSocket,
     model: geminiLiveModel,
     intake,
@@ -2829,6 +2883,7 @@ async function bootGeminiCall(args: {
       geminiGetLead = bridge.getLead;
       geminiGetUsage = bridge.getUsage;
       geminiGetIvrGateOutcome = bridge.getIvrGateOutcome;
+      geminiGetCallbackBooking = bridge.getCallbackBooking;
       attachTelnyxSocket = bridge.attachTelnyxSocket;
       geminiLiveModel = model;
     } catch (e) {
@@ -3260,6 +3315,7 @@ function main(): void {
       const geminiGetLead = booted.getLead;
       const geminiGetUsage = booted.getUsage;
       const geminiGetIvrGateOutcome = booted.getIvrGateOutcome;
+      const geminiGetCallbackBooking = booted.getCallbackBooking;
       const geminiLiveModel = booted.model;
       // Meter from media attach, not from the pre-open. A ring is not audio.
       const geminiStartedAtMs = booted.geminiReady ? Date.now() : undefined;
@@ -3522,7 +3578,9 @@ function main(): void {
                   noAnswerSummaryNote:
                     alertCtx.noAnswerSummaryNote || intakeNoAnswerSummaryNote || undefined,
                   runVars: await loadIntakeRunVars(supabase, liveLink),
-                  claimCall: claimCall ?? undefined
+                  claimCall: claimCall ?? undefined,
+                  callbackBooking: geminiGetCallbackBooking?.() ?? undefined,
+                  phoneIsCallback: intake.inboundForward === true
                 });
               } catch (err) {
                 console.error("voice-bridge: intake SMS error", err, { notifyE164 });

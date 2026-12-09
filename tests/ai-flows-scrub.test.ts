@@ -288,6 +288,89 @@ describe("scrubDefinition", () => {
     expect(branch.branches[0].steps[0].documentId).toBe(NIL_UUID);
     expect(branch.else[0].documentId).toBe(NIL_UUID);
   });
+
+  it("neutralizes add_table_row tenant ids and blanks its value templates (trunk + branch arms)", () => {
+    const def = {
+      version: 1 as const,
+      trigger: { channel: "sms" as const, conditions: [] },
+      steps: [
+        {
+          id: "t1",
+          type: "add_table_row" as const,
+          tableId: "11111111-1111-4111-8111-111111111111",
+          tableName: "Leads",
+          values: { name: "{{vars.lead_name}}", email: "ada@example.com" },
+          upsertKeyField: "email",
+          contactPhoneVar: "lead_phone",
+          saveAs: "lead_row_id"
+        },
+        {
+          id: "br",
+          type: "branch" as const,
+          question: "path?",
+          branches: [
+            {
+              id: "arm1",
+              label: "A",
+              condition: { var: "x", equals: "y" },
+              steps: [
+                {
+                  id: "t2",
+                  type: "add_table_row" as const,
+                  tableId: "22222222-2222-4222-8222-222222222222",
+                  tableName: "Leads",
+                  values: { name: "Ada Lovelace" }
+                }
+              ]
+            }
+          ],
+          else: []
+        }
+      ]
+    };
+    const scrubbed = scrubDefinition(def as unknown as AiFlowDefinition, { knownNames: ["Ada"] });
+    const json = JSON.stringify(scrubbed);
+    expect(json).not.toContain("11111111-1111");
+    expect(json).not.toContain("22222222-2222");
+    expect(json).not.toContain("ada@example.com");
+    expect(json).not.toContain("Ada Lovelace");
+    const steps = scrubbed.steps as Record<string, unknown>[];
+    expect(steps[0].tableId).toBe(NIL_UUID);
+    expect(steps[0].tableName).toBe(LIBRARY_STRIPPED_PLACEHOLDER);
+    expect(steps[0].values).toEqual({
+      name: LIBRARY_STRIPPED_PLACEHOLDER,
+      email: LIBRARY_STRIPPED_PLACEHOLDER
+    });
+    // Structure survives: the upsert key, contact var, and saveAs are
+    // column/var names, not tenant data.
+    expect(steps[0].upsertKeyField).toBe("email");
+    expect(steps[0].contactPhoneVar).toBe("lead_phone");
+    expect(steps[0].saveAs).toBe("lead_row_id");
+    const branch = steps[1] as { branches: Array<{ steps: Record<string, unknown>[] }> };
+    const nested = branch.branches[0].steps[0];
+    expect(nested.tableId).toBe(NIL_UUID);
+    expect(nested.tableName).toBe(LIBRARY_STRIPPED_PLACEHOLDER);
+    expect(nested.values).toEqual({ name: LIBRARY_STRIPPED_PLACEHOLDER });
+  });
+
+  it("leaves an absent tableName and absent values alone on add_table_row", () => {
+    const def = {
+      version: 1 as const,
+      trigger: { channel: "sms" as const, conditions: [] },
+      steps: [
+        {
+          id: "t1",
+          type: "add_table_row" as const,
+          tableId: "11111111-1111-4111-8111-111111111111"
+        }
+      ]
+    };
+    const scrubbed = scrubDefinition(def as unknown as AiFlowDefinition);
+    const steps = scrubbed.steps as Record<string, unknown>[];
+    expect(steps[0].tableId).toBe(NIL_UUID);
+    expect(steps[0].tableName).toBeUndefined();
+    expect(steps[0].values).toBeUndefined();
+  });
 });
 
 describe("scrubDefinition strips prose across all step/condition shapes", () => {

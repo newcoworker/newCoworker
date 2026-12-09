@@ -113,6 +113,176 @@ describe("timeWindowDecision", () => {
   });
 });
 
+/**
+ * A CallWindow `windows` list: weekdays 17:00-20:00, weekends 10:00-18:00.
+ * When the list is present it IS the allowed set and the single start/end
+ * are ignored, so the legacy pair here is deliberately different
+ * (08:30-20:00) from either listed window: if the implementation read the
+ * legacy fields instead of the list, these cases would give different
+ * answers.
+ */
+describe("timeWindowDecision with a window list", () => {
+  // 2026-06-09 is a Tuesday (weekday 2); dayOffset counts days after it.
+  /** Epoch ms for a Phoenix wall-clock time on 2026-06-09 + dayOffset days (UTC-7). */
+  const phxDay = (dayOffset: number, hour: number, minute: number): number =>
+    Date.UTC(2026, 5, 9 + dayOffset, hour + 7, minute, 0);
+  const WEEKDAY_WEEKEND = {
+    timezone: PHX,
+    start: "08:30",
+    end: "20:00",
+    windows: [
+      { start: "17:00", end: "20:00", daysOfWeek: [1, 2, 3, 4, 5] },
+      { start: "10:00", end: "18:00", daysOfWeek: [0, 6] }
+    ]
+  };
+  // Friday = +3, Saturday = +4, Sunday = +5, Monday = +6, Tuesday = +0.
+
+  it("Friday 20:30 defers, resume Saturday 10:00", () => {
+    expect(timeWindowDecision(phxDay(3, 20, 30), WEEKDAY_WEEKEND)).toEqual({
+      allowed: false,
+      resumeAtMs: phxDay(4, 10, 0)
+    });
+  });
+
+  it("Saturday 18:30 defers, resume Sunday 10:00", () => {
+    expect(timeWindowDecision(phxDay(4, 18, 30), WEEKDAY_WEEKEND)).toEqual({
+      allowed: false,
+      resumeAtMs: phxDay(5, 10, 0)
+    });
+  });
+
+  it("Sunday 18:30 defers, resume Monday 17:00", () => {
+    expect(timeWindowDecision(phxDay(5, 18, 30), WEEKDAY_WEEKEND)).toEqual({
+      allowed: false,
+      resumeAtMs: phxDay(6, 17, 0)
+    });
+  });
+
+  it("Monday 09:00 defers, resume Monday 17:00", () => {
+    expect(timeWindowDecision(phxDay(6, 9, 0), WEEKDAY_WEEKEND)).toEqual({
+      allowed: false,
+      resumeAtMs: phxDay(6, 17, 0)
+    });
+  });
+
+  it("Tuesday 17:30 is allowed now", () => {
+    expect(timeWindowDecision(phxDay(0, 17, 30), WEEKDAY_WEEKEND)).toEqual({ allowed: true });
+  });
+
+  it("a legacy single window behaves exactly as before (no list)", () => {
+    const legacy = { timezone: PHX, start: "08:30", end: "20:00" };
+    // Before opening, resume at today's start.
+    expect(timeWindowDecision(phxDay(0, 7, 0), legacy)).toEqual({
+      allowed: false,
+      resumeAtMs: phxDay(0, 8, 30)
+    });
+    // Inside the window, allowed.
+    expect(timeWindowDecision(phxDay(0, 12, 0), legacy)).toEqual({ allowed: true });
+    // After closing, resume at tomorrow's start.
+    expect(timeWindowDecision(phxDay(0, 21, 0), legacy)).toEqual({
+      allowed: false,
+      resumeAtMs: phxDay(1, 8, 30)
+    });
+    // daysOfWeek still gates: a Monday-only window on a Tuesday defers to Monday.
+    const mondayOnly = { ...legacy, daysOfWeek: [1] };
+    const d = timeWindowDecision(phxDay(0, 12, 0), mondayOnly);
+    expect(d.allowed).toBe(false);
+    if (!d.allowed) {
+      expect(d.resumeAtMs).toBe(phxDay(6, 8, 30));
+      expect(zonedWeekday(d.resumeAtMs, PHX)).toBe(1);
+    }
+  });
+
+  it("an empty or malformed list fails open like a malformed single window", () => {
+    // Empty list: no window to enforce.
+    expect(
+      timeWindowDecision(phxDay(3, 20, 30), { ...WEEKDAY_WEEKEND, windows: [] })
+    ).toEqual({ allowed: true });
+    // Every entry malformed (bad clock, zero-length, no valid day): no window.
+    expect(
+      timeWindowDecision(phxDay(3, 20, 30), {
+        ...WEEKDAY_WEEKEND,
+        windows: [
+          { start: "25:00", end: "20:00", daysOfWeek: [1] },
+          { start: "17:00", end: "17:00", daysOfWeek: [1] },
+          { start: "17:00", end: "20:00", daysOfWeek: [99] }
+        ]
+      })
+    ).toEqual({ allowed: true });
+    // A non-array windows value is malformed the same way.
+    expect(
+      timeWindowDecision(phxDay(3, 20, 30), {
+        ...WEEKDAY_WEEKEND,
+        windows: "weekdays" as unknown as never[]
+      })
+    ).toEqual({ allowed: true });
+    // A list entry that is not an object, and one with a non-array day
+    // list, are skipped; with nothing readable left the list fails open.
+    expect(
+      timeWindowDecision(phxDay(3, 20, 30), {
+        ...WEEKDAY_WEEKEND,
+        windows: [
+          null,
+          { start: "17:00", end: "20:00", daysOfWeek: "Mon-Fri" }
+        ] as unknown as never[]
+      })
+    ).toEqual({ allowed: true });
+    // An entry with a non-string clock is malformed too (either side).
+    expect(
+      timeWindowDecision(phxDay(3, 20, 30), {
+        ...WEEKDAY_WEEKEND,
+        windows: [{ start: 1700, end: "20:00", daysOfWeek: [1] }] as unknown as never[]
+      })
+    ).toEqual({ allowed: true });
+    expect(
+      timeWindowDecision(phxDay(3, 20, 30), {
+        ...WEEKDAY_WEEKEND,
+        windows: [{ start: "17:00", end: 2000, daysOfWeek: [1] }] as unknown as never[]
+      })
+    ).toEqual({ allowed: true });
+  });
+
+  it("a malformed entry is skipped while a valid entry still governs", () => {
+    // The bad entry (bad clock) is ignored; the weekday entry still defers
+    // Friday 20:30 to Saturday 10:00.
+    const mixed = {
+      ...WEEKDAY_WEEKEND,
+      windows: [
+        { start: "25:00", end: "20:00", daysOfWeek: [1] },
+        ...WEEKDAY_WEEKEND.windows
+      ]
+    };
+    expect(timeWindowDecision(phxDay(3, 20, 30), mixed)).toEqual({
+      allowed: false,
+      resumeAtMs: phxDay(4, 10, 0)
+    });
+  });
+
+  it("an entry with no day list is open every day", () => {
+    const everyDay = {
+      timezone: PHX,
+      start: "08:30",
+      end: "20:00",
+      windows: [{ start: "17:00", end: "20:00" }]
+    };
+    expect(timeWindowDecision(phxDay(0, 18, 0), everyDay)).toEqual({ allowed: true });
+    // Friday 21:00 is past the 17:00-20:00 close, so resume is Saturday 17:00.
+    expect(timeWindowDecision(phxDay(3, 21, 0), everyDay)).toEqual({
+      allowed: false,
+      resumeAtMs: phxDay(4, 17, 0)
+    });
+  });
+
+  it("fails closed on an unresolvable zone even with a list", () => {
+    const now = phxDay(0, 12, 0);
+    expect(timeWindowDecision(now, { ...WEEKDAY_WEEKEND, timezone: "Not/AZone" })).toEqual({
+      allowed: false,
+      resumeAtMs: now + 60 * 60 * 1000,
+      unresolvedZone: true
+    });
+  });
+});
+
 describe("timeWindowDecisionMultiZone", () => {
   // A split ET/CT area code (701) with 09:00-17:00 business hours. November:
   // EST is UTC-5, CST is UTC-6, so an instant is written in UTC and read in
@@ -158,6 +328,30 @@ describe("timeWindowDecisionMultiZone", () => {
       resumeAtMs: utc(15, 0),
       resumeTimeZone: "America/Chicago"
     });
+  });
+
+  it("honors a window list, resuming at the latest candidate's open", () => {
+    // The same split ET/CT area code, with a weekday 17:00-20:00 /
+    // weekend 10:00-18:00 list (legacy pair deliberately different). Tuesday
+    // 2026-11-17 22:00 UTC is 17:00 ET (inside the weekday window) and
+    // 16:00 CT (before it opens), so the call defers to 17:00 CT
+    // (23:00 UTC), when ET is 18:00 and still inside.
+    const list = {
+      timezones: zones,
+      start: "08:30",
+      end: "20:00",
+      windows: [
+        { start: "17:00", end: "20:00", daysOfWeek: [1, 2, 3, 4, 5] },
+        { start: "10:00", end: "18:00", daysOfWeek: [0, 6] }
+      ]
+    };
+    expect(timeWindowDecisionMultiZone(utc(22, 0), list)).toEqual({
+      allowed: false,
+      resumeAtMs: utc(23, 0),
+      resumeTimeZone: "America/Chicago"
+    });
+    // Both zones inside the weekday window: allowed.
+    expect(timeWindowDecisionMultiZone(utc(23, 30), list)).toEqual({ allowed: true });
   });
 
   it("skips to the next allowed weekday in every candidate zone", () => {

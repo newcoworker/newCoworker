@@ -918,7 +918,10 @@ async function advanceHandoff(deps: HandoffDeps, sess: HandoffSession): Promise<
         // Same reason as the chain's first transfer: a voicemail answering
         // auto-bridges, and the machine verdict is what un-sticks the chain.
         answeringMachineDetection: "premium",
-        clientState: encodeHandoffClientState(aLeg, plan.step)
+        clientState: encodeHandoffClientState(aLeg, plan.step),
+        // B-leg webhooks carry only target_leg_client_state (see the first
+        // transfer in telnyx-voice-inbound).
+        targetLegClientState: encodeHandoffClientState(aLeg, plan.step)
       });
       if (!tf.ok) {
         console.error("handoff: advance transfer failed", tf.status, (await tf.text()).slice(0, 300));
@@ -1476,6 +1479,10 @@ async function handleHandoffAmd(
   // same as the outbound path: a beep-first voicemail would otherwise never
   // stamp the step and the chain would stay stuck, the exact hole this
   // handler exists to close.
+  // The caller's A leg carries the same hl: state (a transfer's client_state
+  // lands on the commanded leg). A verdict on it is not a step target's
+  // voicemail, and hanging "the B leg" up here would hang up the caller.
+  if (bLegCallControlId === handoff.aLegCallId) return jsonOk("amd_handoff_a_leg_ignored");
   const isDetection = AMD_DETECTION_EVENTS.has(eventType);
   const beepMachine = !isDetection && greetingImpliesMachine(payload["result"]);
   if (!isDetection && !beepMachine) return jsonOk("amd_handoff_ignored");
@@ -2103,7 +2110,21 @@ async function handleHandoffLifecycle(
 ): Promise<{ handled: boolean; response: Response }> {
   const { supabase } = deps;
   const callControlId = String(payload["call_control_id"] ?? "");
-  const parsed = parseHandoffClientState(payload["client_state"] as string | undefined);
+  const parsedState = parseHandoffClientState(payload["client_state"] as string | undefined);
+  // Telnyx attaches a transfer's `client_state` to the commanded A leg, so
+  // the caller's own leg carries `hl:<aLeg>:<step>` from the first transfer
+  // on. Its hangup is the CALLER leaving, never a step leg ending: treating
+  // it as one flipped a still-ringing session to bridged on normal_clearing
+  // and texted a false "successful warm transfer" (NCPO-26, Amy Laidlaw's
+  // Clever calls Dec 6). Route the A leg's hangup to the A-leg terminal
+  // branch below, exactly as if it carried no state. Its call.bridged still
+  // counts: Telnyx only bridges the A leg when a step leg really answered.
+  const isALegHangup =
+    eventType === "call.hangup" &&
+    parsedState !== null &&
+    callControlId !== "" &&
+    callControlId === parsedState.aLegCallId;
+  const parsed = isALegHangup ? null : parsedState;
 
   if (eventType === "call.bridged") {
     // A human answered the step leg → mark bridged so a later hangup can't

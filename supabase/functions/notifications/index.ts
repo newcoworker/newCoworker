@@ -41,6 +41,7 @@ import { truncateAtWord } from "../_shared/text_truncate.ts";
 import { trimTrailingChars } from "../_shared/text_trim.ts";
 import { aiflowFailureSummary } from "../_shared/ai_flows/owner_failure_text.ts";
 import { guardOwnerFacingAlertText } from "../_shared/owner_alert_text.ts";
+import { applyLeadAlertCategoryHeader } from "../_shared/lead_alert_category_header.ts";
 import {
   CONTACT_SCOPED_TASK_TYPES,
   resolveContactOwnerTarget,
@@ -688,51 +689,15 @@ serve(async (req: Request) => {
   // and reportFailedChannels reads the whole set once the fan-out is done.
   const ctx: RecordCtx = { supa, outcomes: [] };
 
-  // Transport-level dedupe (Amy Laidlaw, Jul 31 2026, four leads in one
-  // week): persona-driven turns often call notify_team AND set reasoning
-  // handoff for the same contact, which texted the claimed agent twice
-  // within seconds ("[Coworker] Follow up ..." then "New Coworker Alert:
-  // ... take over ..."). When a team-notify row about this contact was
-  // DELIVERED within the last few minutes, the dashboard row still lands
-  // but the sms/email/whatsapp transports record `recent_team_notify`
-  // skips instead of re-sending. Fail-open: a lookup error never blocks
-  // a page.
-  const RECENT_TEAM_NOTIFY_MINUTES = 5;
-  let suppressTransports = false;
-  if (record.task_type === "sms_needs_human" && scopedContactE164) {
-    const sinceIso = new Date(Date.now() - RECENT_TEAM_NOTIFY_MINUTES * 60_000).toISOString();
-    const { data: recentNotify, error: recentNotifyErr } = await supa
-      .from("notifications")
-      .select("id")
-      .eq("business_id", record.business_id)
-      .eq("status", "sent")
-      .in("kind", ["sms_team_notify", "voice_team_notify"])
-      // The texting twin stores the contact as payload.customerPhone, the
-      // voice twin as payload.callerPhone (their notify_team logPayloads
-      // differ); match either. The notify_team routes normalize on write
-      // now, but rows written before that (or via a non-coercible model
-      // value) may carry bare NANP digits, so match those variants too.
-      .or(
-        [
-          ...new Set(
-            [
-              scopedContactE164,
-              scopedContactE164.replace(/\D/g, ""),
-              /^\+1\d{10}$/.test(scopedContactE164) ? scopedContactE164.slice(2) : ""
-            ].filter(Boolean)
-          )
-        ]
-          .flatMap((c) => [`payload->>customerPhone.eq.${c}`, `payload->>callerPhone.eq.${c}`])
-          .join(",")
-      )
-      .gte("created_at", sinceIso)
-      .limit(1);
-    if (recentNotifyErr) {
-      console.error("notifications: recent team-notify lookup failed", recentNotifyErr);
-    } else {
-      suppressTransports = ((recentNotify ?? []) as unknown[]).length > 0;
-    }
-  }
+  // No transport-level dedupe on a recent team-notify (Joseph Fellenz,
+  // Amy Laidlaw, Dec 2 2026): a sms_team_notify at 6:19 PM used to suppress
+  // the SMS, email, and WhatsApp legs of the urgent sms_needs_human page
+  // that followed minutes later, so the owner never heard about it. An
+  // urgent owner alert is never skipped because the team was just
+  // notified. The duplicate-page concern that dedupe was added for (Jul 31
+  // 2026, the model calling notify_team AND setting handoff in one turn)
+  // is handled upstream by the Needs Human tag, which is the open/closed
+  // state: a repeat turn while the tag is open does not re-page at all.
 
   // 1) Dashboard channel
   if (targets.dashboardAlerts && !targets.unsubscribed) {
@@ -920,17 +885,6 @@ serve(async (req: Request) => {
       { ...basePayload, recipient: targets.phone },
       targets.unsubscribed ? "unsubscribed" : "sms_urgent_disabled"
     );
-  } else if (suppressTransports) {
-    await recordRow(
-      ctx,
-      record.business_id,
-      "sms",
-      "skipped",
-      summary,
-      kind,
-      { ...basePayload, recipient: targets.phone },
-      "recent_team_notify"
-    );
   } else if (
     targets.pushReplacesSms &&
     pushDeliverable &&
@@ -1002,7 +956,12 @@ serve(async (req: Request) => {
     // so the counted units match the exact body sent.
     const alertLine =
       phiFree?.smsBody ?? `New Coworker Alert: ${trimTrailingChars(summary, ".")}. Details: ${dashboardUrl}`;
-    const smsText = alphaProfile ? withAlphaNoReplyLine(alertLine) : alertLine;
+    // Amy-only NEW LEAD / FOLLOW-UP header, decided by the alert's wording.
+    // Built before the meter so the counted units match the body sent.
+    const smsText = applyLeadAlertCategoryHeader(
+      record.business_id,
+      alphaProfile ? withAlphaNoReplyLine(alertLine) : alertLine
+    );
     // Owner alerts are METERED against the tenant's monthly pool like all
     // traffic (Jul 14 2026 policy: nothing is exempt). Since the Nov 6 2026
     // hard-stop the SMS leg RESERVES a slot and is REFUSED at the monthly
@@ -1270,17 +1229,6 @@ serve(async (req: Request) => {
       { ...basePayload, recipient: alertRecipients[0] },
       targets.unsubscribed ? "unsubscribed" : "email_urgent_disabled"
     );
-  } else if (suppressTransports) {
-    await recordRow(
-      ctx,
-      record.business_id,
-      "email",
-      "skipped",
-      summary,
-      kind,
-      { ...basePayload, recipient: alertRecipients[0] },
-      "recent_team_notify"
-    );
   } else if (resendKey) {
     const unsubscribeUrl = buildUnsubscribeUrl(record.business_id, appUrl);
     const headers: Record<string, string> = {
@@ -1436,17 +1384,6 @@ serve(async (req: Request) => {
       { ...basePayload, recipient: targets.phone },
       targets.unsubscribed ? "unsubscribed" : "whatsapp_urgent_disabled"
     );
-  } else if (suppressTransports) {
-    await recordRow(
-      ctx,
-      record.business_id,
-      "whatsapp",
-      "skipped",
-      summary,
-      kind,
-      { ...basePayload, recipient: targets.phone },
-      "recent_team_notify"
-    );
   } else if (cronSecret && appUrl) {
     try {
       const waRes = await fetch(`${appUrl}/api/internal/whatsapp-send`, {
@@ -1577,17 +1514,6 @@ serve(async (req: Request) => {
       kind,
       basePayload,
       targets.unsubscribed ? "unsubscribed" : "slack_urgent_disabled"
-    );
-  } else if (suppressTransports) {
-    await recordRow(
-      ctx,
-      record.business_id,
-      "slack",
-      "skipped",
-      summary,
-      kind,
-      basePayload,
-      "recent_team_notify"
     );
   } else if (cronSecret && appUrl) {
     try {
@@ -1726,17 +1652,6 @@ serve(async (req: Request) => {
       basePayload,
       targets.unsubscribed ? "unsubscribed" : "telegram_urgent_disabled"
     );
-  } else if (suppressTransports) {
-    await recordRow(
-      ctx,
-      record.business_id,
-      "telegram",
-      "skipped",
-      summary,
-      kind,
-      basePayload,
-      "recent_team_notify"
-    );
   } else if (cronSecret && appUrl) {
     try {
       const tgRes = await fetch(`${appUrl}/api/internal/telegram-send`, {
@@ -1854,17 +1769,6 @@ serve(async (req: Request) => {
       basePayload,
       targets.unsubscribed ? "unsubscribed" : "teams_urgent_disabled"
     );
-  } else if (suppressTransports) {
-    await recordRow(
-      ctx,
-      record.business_id,
-      "teams",
-      "skipped",
-      summary,
-      kind,
-      basePayload,
-      "recent_team_notify"
-    );
   } else if (cronSecret && appUrl) {
     try {
       const tmRes = await fetch(`${appUrl}/api/internal/teams-send`, {
@@ -1971,17 +1875,6 @@ serve(async (req: Request) => {
       basePayload,
       targets.unsubscribed ? "unsubscribed" : "google_chat_urgent_disabled"
     );
-  } else if (suppressTransports) {
-    await recordRow(
-      ctx,
-      record.business_id,
-      "google_chat",
-      "skipped",
-      summary,
-      kind,
-      basePayload,
-      "recent_team_notify"
-    );
   } else if (cronSecret && appUrl) {
     try {
       const gcRes = await fetch(`${appUrl}/api/internal/google-chat-send`, {
@@ -2083,17 +1976,6 @@ serve(async (req: Request) => {
       kind,
       basePayload,
       targets.unsubscribed ? "unsubscribed" : "push_urgent_disabled"
-    );
-  } else if (suppressTransports) {
-    await recordRow(
-      ctx,
-      record.business_id,
-      "push",
-      "skipped",
-      summary,
-      kind,
-      basePayload,
-      "recent_team_notify"
     );
   } else if (cronSecret && appUrl) {
     // Minted HERE rather than inside recordRow because the service worker
