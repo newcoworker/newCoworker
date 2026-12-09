@@ -1,0 +1,584 @@
+import { describe, expect, it } from "vitest";
+import {
+  conflictQuestion,
+  detectConflicts,
+  factValuesAgree,
+  groundingSentence,
+  type ConflictSource
+} from "@/lib/knowledge-contradictions/detect";
+import { extractFacts } from "@/lib/knowledge-contradictions/extract";
+
+/**
+ * The KYP fixture, built from the brief's values (tenant data lives in
+ * the database, not in code): identity/memory say $100/week, the flow
+ * says $200/week, and a sent email says $800/month.
+ */
+export const KYP_SOURCES: ConflictSource[] = [
+  {
+    source: "identity",
+    location: "identity.md",
+    text: "## Pricing\nOur weekly rate is $100/week. No setup fee.",
+    ref: { kind: "identity" }
+  },
+  {
+    source: "memory",
+    location: "memory.md",
+    text: "The owner confirmed the price is $100/week.",
+    ref: { kind: "memory" }
+  },
+  {
+    source: "flow",
+    location: "flow KYP Leads, step send_sms (send_sms)",
+    text: "Your first week is just $200/week, and we can start tomorrow.",
+    ref: {
+      kind: "flow",
+      flowId: "b8cf86d6-0000-4000-8000-000000000000",
+      flowName: "KYP Leads",
+      stepId: "send_sms",
+      field: "body"
+    }
+  },
+  {
+    source: "email_outbound",
+    location: "sent email 2026-11-18",
+    text: "Welcome! Your membership is $800/month, billed monthly.",
+    ref: { kind: "outbound", table: "email_log", rowId: "email-row-1" }
+  }
+];
+
+function source(text: string, location = "identity.md"): ConflictSource {
+  return { source: "identity", location, text, ref: { kind: "identity" } };
+}
+
+describe("knowledge-contradiction detect", () => {
+  it("grounds a paraphrased policy claim in the verbatim sentence that states it", () => {
+    expect(
+      groundingSentence(
+        "full refund within 30 days",
+        "We offer a full refund within 30 days of purchase. Shipping is free."
+      )
+    ).toBe("We offer a full refund within 30 days of purchase.");
+    // The claim's words are scattered through the sentence, not a
+    // verbatim phrase, and the other sentence shares nothing.
+    expect(
+      groundingSentence(
+        "full refund within 30 days",
+        "We give you your money back in full within 30 days. Shipping is free."
+      )
+    ).toBe("We give you your money back in full within 30 days.");
+  });
+
+  it("grounds nothing when no sentence states the claim", () => {
+    expect(
+      groundingSentence(
+        "free returns for a year",
+        "We offer a full refund within 30 days of purchase."
+      )
+    ).toBeUndefined();
+    expect(groundingSentence("", "We offer a full refund within 30 days.")).toBeUndefined();
+    expect(groundingSentence("full refund within 30 days", "")).toBeUndefined();
+  });
+
+  it("does not ground a claim in an unrelated sentence that only shares a stopword", () => {
+    // Bugbot (new thread on the item 2 fix): "no refunds" shares only
+    // "no" with "There is no parking.", and "free shipping" shares
+    // only "free" with a cancellation sentence. A shared stopword is
+    // not a shared claim, so neither sentence grounds the claim.
+    expect(groundingSentence("no refunds", "There is no parking.")).toBeUndefined();
+    expect(
+      groundingSentence("free shipping", "Free cancellation up to 24 hours before.")
+    ).toBeUndefined();
+    // And the real sentences still ground: the claim's content words
+    // are what match, stopwords excluded.
+    expect(groundingSentence("no refunds", "No refunds, ever.")).toBe("No refunds, ever.");
+    expect(groundingSentence("free shipping", "Shipping is free.")).toBe("Shipping is free.");
+    // Two shared content words are not enough when the claim has five:
+    // the sentence states a refund, but not the 30-day refund claimed.
+    expect(
+      groundingSentence("full refund within 30 days of purchase", "We offer a full refund.")
+    ).toBeUndefined();
+    // A later sentence that shares less than the best does not replace it.
+    expect(
+      groundingSentence(
+        "full refund within 30 days of purchase",
+        "We offer a full refund within 30 days of purchase. We offer a full refund."
+      )
+    ).toBe("We offer a full refund within 30 days of purchase.");
+  });
+
+  it("grounds a negated claim in the sentence with the same polarity, not the opposite one", () => {
+    // lupe and Bugbot (new threads on the stopword fix): negation
+    // words carry claim content, so "no refunds" must not ground in a
+    // sentence that offers refunds. The opposite-polarity sentence
+    // shares only "refunds", below the two-word minimum, while the
+    // matching sentence shares both "no" and "refunds".
+    expect(
+      groundingSentence("no refunds", "Refunds are processed in 5 days. No refunds on sale items.")
+    ).toBe("No refunds on sale items.");
+    expect(
+      groundingSentence("no refunds", "We offer refunds. No refunds on sale items.")
+    ).toBe("No refunds on sale items.");
+  });
+
+  it("grounds a negated claim in a sentence phrased with a different negation word", () => {
+    // Bugbot (new thread on the polarity fix): negation words now count
+    // as content, so "no refunds" no longer grounds in "We do not
+    // offer refunds." Different negation words are one shared negation,
+    // but polarity still has to match: the claim must not ground in a
+    // sentence that offers refunds, or a positive claim in a negated one.
+    expect(groundingSentence("no refunds", "We do not offer refunds.")).toBe(
+      "We do not offer refunds."
+    );
+    expect(groundingSentence("no refunds", "We don't offer refunds.")).toBe(
+      "We don't offer refunds."
+    );
+    // A curly apostrophe from iOS or macOS typing is the same contraction
+    // (lupe, new thread on the negation fix): the claim still grounds.
+    expect(groundingSentence("no refunds", "We don’t offer refunds.")).toBe(
+      "We don’t offer refunds."
+    );
+    // A "non-" claim grounds in the same spelling, negation included.
+    expect(groundingSentence("nonrefundable", "All sales are nonrefundable.")).toBe(
+      "All sales are nonrefundable."
+    );
+    expect(groundingSentence("no refunds", "We offer refunds.")).toBeUndefined();
+    expect(groundingSentence("free returns", "No free returns.")).toBeUndefined();
+    // The earlier stopword case still holds: a shared negation alone is
+    // not a shared claim.
+    expect(groundingSentence("no refunds", "There is no parking.")).toBeUndefined();
+  });
+
+  it("does not let a negation about something else block a positive claim", () => {
+    // Bugbot (new thread on the polarity fix): the polarity check
+    // rejected any sentence carrying a negation anywhere, so a
+    // positive claim no longer grounded in "Full refund within 30
+    // days, no questions asked." The negation has to negate the claim
+    // itself: same clause, about a word of the claim. The mirror case
+    // holds too: a negated claim does not ground in a sentence whose
+    // "no" belongs to another clause.
+    expect(
+      groundingSentence(
+        "full refund within 30 days",
+        "Full refund within 30 days, no questions asked."
+      )
+    ).toBe("Full refund within 30 days, no questions asked.");
+    expect(groundingSentence("free returns", "Free returns and no refunds.")).toBe(
+      "Free returns and no refunds."
+    );
+    expect(
+      groundingSentence("no refunds", "We offer refunds, no questions asked.")
+    ).toBeUndefined();
+    expect(groundingSentence("no refunds", "Refunds are not available.")).toBe(
+      "Refunds are not available."
+    );
+    // And the guard still fires when the negation does negate the claim.
+    expect(groundingSentence("free returns", "No free returns.")).toBeUndefined();
+    expect(groundingSentence("no refunds", "We offer refunds.")).toBeUndefined();
+  });
+
+  it("does not split a negation off from the words it governs", () => {
+    // Bugbot (new thread on the clause-scoped polarity fix): splitting
+    // on "or" cut "No refunds or exchanges." in two, so the
+    // "exchanges" clause looked positive, and "For refunds, we have
+    // none." put the negation and the claim word in different clauses.
+    // A negation scopes forward across "or", and an anaphoric "none"
+    // refers back to a claim word in an earlier clause.
+    expect(groundingSentence("exchanges", "No refunds or exchanges.")).toBeUndefined();
+    expect(groundingSentence("no refunds", "No refunds or exchanges.")).toBe(
+      "No refunds or exchanges."
+    );
+    expect(groundingSentence("no refunds", "For refunds, we have none.")).toBe(
+      "For refunds, we have none."
+    );
+    expect(groundingSentence("refunds", "For refunds, we have none.")).toBeUndefined();
+    // The earlier clause cases still hold.
+    expect(
+      groundingSentence(
+        "full refund within 30 days",
+        "Full refund within 30 days, no questions asked."
+      )
+    ).toBe("Full refund within 30 days, no questions asked.");
+    expect(groundingSentence("free returns", "Free returns and no refunds.")).toBe(
+      "Free returns and no refunds."
+    );
+  });
+
+  it("finds the KYP pricing conflict as one row with two value clusters", () => {
+    const conflicts = detectConflicts(KYP_SOURCES);
+    expect(conflicts).toHaveLength(1);
+    const conflict = conflicts[0] as NonNullable<(typeof conflicts)[number]>;
+    expect(conflict.factKey).toBe("price");
+    expect(conflict.kind).toBe("price");
+    expect(conflict.values).toHaveLength(2);
+
+    const low = conflict.values[0] as NonNullable<(typeof conflict.values)[number]>;
+    expect(low.displayValue).toBe("$100/week");
+    expect(low.locations.map((loc) => loc.source)).toEqual(["identity", "memory"]);
+
+    const high = conflict.values[1] as NonNullable<(typeof conflict.values)[number]>;
+    expect(high.displayValue).toBe("$200/week");
+    expect(high.displayValues).toEqual(["$200/week", "$800/month"]);
+    expect(high.locations.map((loc) => loc.source)).toEqual(["flow", "email_outbound"]);
+  });
+
+  it("asks the owner the question in the brief's words", () => {
+    const conflicts = detectConflicts(KYP_SOURCES);
+    expect(conflictQuestion(conflicts[0] as NonNullable<(typeof conflicts)[number]>)).toBe(
+      "Your AI says $100/week and $200/week in different places. Which is current?"
+    );
+  });
+
+  it("reads $1,000 and $2,000 as full amounts, not a fake $1 vs $2 conflict", () => {
+    const conflicts = detectConflicts([
+      source("Membership is $1,000/month."),
+      source("Membership is $2,000/month.", "flow")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.values.map((v) => v.displayValue)).toEqual(["$1,000/month", "$2,000/month"]);
+  });
+
+  it("does not flag unrelated bare amounts as a conflict (v1)", () => {
+    const conflicts = detectConflicts([
+      source("Setup fee is $500."),
+      source("Deposit is $200.", "flow")
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("does not flag weekday hours against Saturday hours", () => {
+    const conflicts = detectConflicts([
+      source("Open 9am-5pm weekdays."),
+      source("Open 10am-2pm Saturday.", "soul.md")
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("does not raise a false weekday conflict when one sentence states weekday and Saturday hours", () => {
+    // Round 14 (spYl): the Saturday range in the first sentence was
+    // keyed hours:weekday, so it conflicted with the weekday hours
+    // in the second source. Each range keys to its own day, so the
+    // weekday hours agree and the Saturday hours are stated once.
+    const conflicts = detectConflicts([
+      source("We are open 9am-5pm weekdays and 10am-2pm Saturdays."),
+      source("Weekday hours are 9am-5pm.", "soul.md")
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("does not raise a false Saturday conflict for a day-less range before a Saturday range", () => {
+    // Round 15 (item 2): "Open 9am-5pm, Saturdays 10am-2pm." keyed
+    // both ranges hours:saturday, so one sentence raised a Saturday
+    // conflict against itself. The day-less range stays on the bare
+    // hours key, so the sentence states two different facts and no
+    // conflict.
+    const conflicts = detectConflicts([source("Open 9am-5pm, Saturdays 10am-2pm.")]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("still flags hours that share a day qualifier", () => {
+    const weekday = detectConflicts([
+      source("Open 9am-5pm weekdays."),
+      source("Open 8am-6pm weekdays.", "soul.md")
+    ]);
+    expect(weekday).toHaveLength(1);
+    expect(weekday[0]?.factKey).toBe("hours:weekday");
+    const saturday = detectConflicts([
+      source("Saturday hours are 10am-2pm."),
+      source("Saturday hours are 9am-3pm.", "soul.md")
+    ]);
+    expect(saturday).toHaveLength(1);
+    expect(saturday[0]?.factKey).toBe("hours:saturday");
+  });
+
+  it("does not raise a false conflict for general hours against a multi-day key", () => {
+    // Round 16 (item 4): a multi-day range used to fall to bare
+    // "hours", so it false-conflicted with general hours. Each
+    // multi-day key is its own fact, so general hours never conflict
+    // with it, while the same multi-day key with different values
+    // still conflicts.
+    for (const multiDay of [
+      "Sat and Sun 10am-2pm.",
+      "Monday and Tuesday 10am-2pm.",
+      "Monday through Saturday 10am-2pm.",
+      "Tuesday-Thursday 10am-2pm."
+    ]) {
+      expect(detectConflicts([source("Open 9am-5pm."), source(multiDay, "soul.md")])).toHaveLength(
+        0
+      );
+    }
+    const weekend = detectConflicts([
+      source("Sat and Sun 10am-2pm."),
+      source("Sat and Sun 11am-3pm.", "soul.md")
+    ]);
+    expect(weekend).toHaveLength(1);
+    expect(weekend[0]?.factKey).toBe("hours:weekend");
+    const pair = detectConflicts([
+      source("Monday and Tuesday 10am-2pm."),
+      source("Monday and Tuesday 11am-3pm.", "soul.md")
+    ]);
+    expect(pair).toHaveLength(1);
+    expect(pair[0]?.factKey).toBe("hours:monday+tuesday");
+    const span = detectConflicts([
+      source("Monday through Saturday 9am-5pm."),
+      source("Monday through Saturday 10am-2pm.", "soul.md")
+    ]);
+    expect(span).toHaveLength(1);
+    expect(span[0]?.factKey).toBe("hours:monday+tuesday+wednesday+thursday+friday+saturday");
+  });
+
+  it("does not false-conflict a two-day set with an expanded day range", () => {
+    // Round 17 (item 1): "Monday through Saturday" used to key
+    // monday+saturday, so it false-conflicted with a Monday-and-
+    // Saturday sentence. The range now expands to every day in it,
+    // so the two keys differ and there is no conflict.
+    expect(
+      detectConflicts([
+        source("Monday and Saturday 9am-5pm."),
+        source("Monday through Saturday 10am-2pm.", "soul.md")
+      ])
+    ).toHaveLength(0);
+    // Detection groups by exact key, so a single day inside a range
+    // is not flagged either: Wednesday vs Tue-Thu is a missed
+    // conflict under the existing overlap semantics, but at minimum
+    // the range must not collide with an unrelated two-day set.
+    expect(
+      detectConflicts([
+        source("Wednesday 9am-5pm."),
+        source("Tuesday through Thursday 10am-2pm.", "soul.md")
+      ])
+    ).toHaveLength(0);
+  });
+
+  it("emits no conflict for an ambiguous range", () => {
+    // Round 17 (item 3): an ambiguous range gets a key no confirm
+    // can resolve, so detection skips it and no conflict is raised,
+    // even when both sides state the same ambiguous shape with
+    // different hours.
+    expect(
+      detectConflicts([
+        source("Weekdays, 9am-5pm, Saturday."),
+        source("Weekdays, 10am-2pm, Saturday.", "soul.md")
+      ])
+    ).toHaveLength(0);
+    expect(
+      detectConflicts([
+        source("Open Monday, 9am-5pm, Sat."),
+        source("Open Monday, 10am-2pm, Sat.", "soul.md")
+      ])
+    ).toHaveLength(0);
+  });
+
+  it("does not flag a range against an amount inside it (KYP $25-$30/day vs $30/day)", () => {
+    const conflicts = detectConflicts([
+      source("Ad spend runs $25-$30/day."),
+      source("Ad spend is $30/day.", "memory.md")
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("still flags a range against an amount outside it", () => {
+    const conflicts = detectConflicts([
+      source("Ad spend runs $25-$30/day."),
+      source("Ad spend is $40/day.", "memory.md")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.factKey).toBe("price:daily");
+  });
+  it("treats $200/week and $800/month as agreement, not a conflict", () => {
+    const conflicts = detectConflicts([
+      source("The rate is $200/week."),
+      source("Billed at $800/month.", "flow")
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("still flags $100/week against $800/month", () => {
+    const conflicts = detectConflicts([
+      source("Our rate is $100/week."),
+      source("Billed at $800/month.", "flow")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.factKey).toBe("price");
+  });
+
+  it("does not flag a weekly fee next to daily ad spend (KYP regression)", () => {
+    // KYP's live identity: a $100/week management fee and $25-$30/day ad
+    // spend. The daily figure is a different fact, not a second price.
+    const conflicts = detectConflicts([
+      source("Management fee is $100/week. Ad spend runs $30/day."),
+      source("Ad spend is $30/day.", "memory.md")
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("keeps the weekly conflict when daily ad spend sits alongside it", () => {
+    const conflicts = detectConflicts([
+      source("Management fee is $100/week. Ad spend runs $30/day."),
+      source("Your first week is just $200/week.", "flow")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.factKey).toBe("price");
+    expect(conflicts[0]?.values.map((v) => v.displayValue)).toEqual(["$100/week", "$200/week"]);
+  });
+
+  it("flags two disagreeing daily rates against each other", () => {
+    const conflicts = detectConflicts([
+      source("Ad spend runs $30/day."),
+      source("Ad spend is capped at $50/day.", "memory.md")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.factKey).toBe("price:daily");
+    expect(conflicts[0]?.factLabel).toBe("daily price");
+  });
+
+  it("finds no conflict when every source agrees", () => {
+    const conflicts = detectConflicts([
+      source("Our rate is $100/week."),
+      source("The price is $100/week.", "memory.md")
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("finds no conflict for a fact stated once", () => {
+    expect(detectConflicts([source("Our rate is $100/week.")])).toHaveLength(0);
+  });
+
+  it("detects conflicting hours, phones, and addresses", () => {
+    const conflicts = detectConflicts([
+      source("Open 9am-5pm."),
+      source("Open 8am-6pm.", "soul.md"),
+      source("Call (480) 555-1234."),
+      source("Call (480) 555-9999.", "soul.md"),
+      source("Visit 123 Main Street."),
+      source("Visit 456 Oak Avenue.", "soul.md")
+    ]);
+    expect(conflicts.map((c) => c.factKey).sort()).toEqual(["address", "hours", "phone"]);
+  });
+
+  it("does not flag the same address with different casing", () => {
+    const conflicts = detectConflicts([
+      source("Visit 123 Main Street."),
+      source("Visit 123 MAIN STREET.", "soul.md")
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("sorts conflicts by fact key", () => {
+    const conflicts = detectConflicts([
+      source("Open 9am-5pm. Call (480) 555-1234. Our rate is $100/week."),
+      source("Open 8am-6pm. Call (480) 555-9999. Our rate is $200/week.", "soul.md")
+    ]);
+    expect(conflicts.map((c) => c.factKey)).toEqual(["hours", "phone", "price"]);
+  });
+
+  it("never merges facts of different kinds into one conflict", () => {
+    // clusterFacts is internal now: the kind separation it enforced
+    // is pinned through detectConflicts, which keys facts by kind, so
+    // a price and hours never land in one conflict.
+    const conflicts = detectConflicts([
+      source("Rate $100/week. Open 9am-5pm."),
+      source("Rate $200/week. Open 8am-6pm.", "soul.md")
+    ]);
+    expect(conflicts.map((c) => c.factKey)).toEqual(["hours", "price"]);
+    expect(conflicts.find((c) => c.factKey === "price")?.values).toHaveLength(2);
+    expect(conflicts.find((c) => c.factKey === "hours")?.values).toHaveLength(2);
+  });
+
+  it("flags $100/week against $109/week as a conflict", () => {
+    const conflicts = detectConflicts([
+      source("Our rate is $100/week."),
+      source("Our rate is $109/week.", "soul.md")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.values.map((v) => v.displayValue)).toEqual(["$100/week", "$109/week"]);
+  });
+
+  it("flags $99/week against $109/week and $1,000/month against $1,090/month", () => {
+    const weekly = detectConflicts([
+      source("Our rate is $99/week."),
+      source("Our rate is $109/week.", "soul.md")
+    ]);
+    expect(weekly).toHaveLength(1);
+    const monthly = detectConflicts([
+      source("Membership is $1,000/month."),
+      source("Membership is $1,090/month.", "soul.md")
+    ]);
+    expect(monthly).toHaveLength(1);
+    expect(monthly[0]?.values.map((v) => v.displayValue)).toEqual([
+      "$1,000/month",
+      "$1,090/month"
+    ]);
+  });
+
+  it("clusters nearby prices as separate values under exact agreement", () => {
+    // clusterFacts is internal now: the same clustering is pinned
+    // through detectConflicts, which groups one conflict's values.
+    const conflicts = detectConflicts([
+      source("Rate $100/week."),
+      source("Rate $109/week.", "soul.md"),
+      source("Rate $118/week.", "memory.md")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.values.map((v) => v.displayValues)).toEqual([
+      ["$100/week"],
+      ["$109/week"],
+      ["$118/week"]
+    ]);
+  });
+
+  it("does not flag an excepted or closed day as a conflict with that day's own hours", () => {
+    // Round 18 (item 1): "Open 9am-5pm except Sundays" is plain
+    // hours, not Sunday hours, so it never conflicts with a second
+    // source stating Sunday hours. The same holds for the closed
+    // and "except on" forms, with or without a comma.
+    for (const [first, second] of [
+      ["Open 9am-5pm except Sundays.", "Sundays 10am-2pm."],
+      ["Open 9am-5pm (closed Sundays).", "Sundays 10am-2pm."],
+      ["Open 9am-5pm but closed Sundays.", "Sundays 10am-2pm."],
+      ["We are open 9am-5pm except on Saturdays.", "Saturday 10am-2pm."],
+      ["Open 9am-5pm, closed Sundays.", "Sundays 10am-2pm."],
+      ["Open 9am-5pm, except Sundays.", "Sundays 10am-2pm."]
+    ] as Array<[string, string]>) {
+      expect(detectConflicts([source(first), source(second, "memory.md")])).toHaveLength(0);
+    }
+    // The exception's own hours still conflict when they disagree:
+    // "except Sundays 10am-2pm" states Sunday hours.
+    const own = detectConflicts([
+      source("Open 7am-7pm, except Sundays 10am-2pm."),
+      source("Sundays 11am-3pm.", "memory.md")
+    ]);
+    expect(own.map((c) => c.factKey)).toEqual(["hours:sunday"]);
+  });
+});
+
+describe("factValuesAgree: policy claims agree only on a word boundary", () => {
+  const policy = (normalized: string) => ({ kind: "policy" as const, normalized });
+
+  it("disagrees on numeric prefixes: save $10 is not save $100", () => {
+    // Bugbot thread PRRT_kwDOOKLE_c69w6X2: raw substring agreement let
+    // "save $10" agree with "save $100", because the shorter claim
+    // sits inside the longer one. A numeric prefix is a different
+    // amount, not a vaguer spelling of it.
+    expect(factValuesAgree(policy("save $10"), policy("save $100"))).toBe(false);
+    expect(factValuesAgree(policy("save $100"), policy("save $10"))).toBe(false);
+  });
+
+  it("disagrees on numeric prefixes: within 1 is not within 14 days", () => {
+    expect(factValuesAgree(policy("within 1"), policy("within 14 days"))).toBe(false);
+    expect(factValuesAgree(policy("within 14 days"), policy("within 1"))).toBe(false);
+  });
+
+  it("still agrees when a vague claim is a word-boundary substring of a specific one", () => {
+    expect(factValuesAgree(policy("full refund"), policy("full refund within 30 days"))).toBe(
+      true
+    );
+    expect(factValuesAgree(policy("full refund within 30 days"), policy("full refund"))).toBe(
+      true
+    );
+  });
+
+  it("still disagrees on polarity: refunds beside no refunds", () => {
+    expect(factValuesAgree(policy("refunds"), policy("no refunds"))).toBe(false);
+    expect(factValuesAgree(policy("no refunds"), policy("refunds"))).toBe(false);
+  });
+});

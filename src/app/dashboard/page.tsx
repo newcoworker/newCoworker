@@ -2,9 +2,8 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { getLocale, getTranslations } from "next-intl/server";
 import type { AppLocale } from "@/i18n/routing";
-import { resolveActiveBusinessId } from "@/lib/dashboard/active-business";
+import { resolveActiveBusinessContext } from "@/lib/dashboard/active-business";
 import { getAuthUser } from "@/lib/auth";
-import { resolveDashboardOwnerEmail } from "@/lib/admin/view-as";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { getRecentActivity, type ActivityItem } from "@/lib/db/activity";
 import { ACTIVITY_BADGE } from "@/components/dashboard/activity-badge";
@@ -23,6 +22,7 @@ import { PhoneNumberCard } from "@/components/dashboard/PhoneNumberCard";
 import { OverCapBehaviorCard } from "@/components/dashboard/OverCapBehaviorCard";
 import { isChatOverCap } from "@/lib/plans/over-cap";
 import { parseOverCapBehavior } from "@/lib/dashboard-chat/local-gate";
+import { KnowledgeConflictsSection } from "@/components/dashboard/KnowledgeConflictsSection";
 import { UnverifiedEmailBanner } from "@/components/dashboard/UnverifiedEmailBanner";
 import { getCustomerProfileByEmail } from "@/lib/db/customer-profiles";
 import { Card } from "@/components/ui/Card";
@@ -55,11 +55,12 @@ export default async function DashboardPage() {
   if (!user) redirect("/login?redirectTo=/dashboard");
   if (!user.email) redirect("/login?redirectTo=/dashboard");
 
-  // Admin view-as swaps in the impersonated tenant's owner email.
-  const ownerEmail = (await resolveDashboardOwnerEmail(user)) ?? user.email;
+  // The active business and the caller's role on it, the same
+  // resolution the owner-only API routes use.
+  const activeBusiness = await resolveActiveBusinessContext(user);
+  const activeBusinessId = activeBusiness.businessId;
 
   const db = await createSupabaseServiceClient();
-  const activeBusinessId = await resolveActiveBusinessId(user);
   const { data: businesses } = await db
     .from("businesses")
     .select(
@@ -164,6 +165,14 @@ export default async function DashboardPage() {
         }
       : undefined;
 
+  // The knowledge-conflict confirm API is owner-only, so the section
+  // renders only for the owner. The role is the same check the API
+  // makes (ctx.role), so a manager or staff member never sees a card
+  // they cannot use, and an admin viewing as the owner sees it: the
+  // context returns role owner for view-as impersonation, like every
+  // other owner write.
+  const isOwner = activeBusiness.role === "owner";
+
   return (
     <div className="space-y-6 max-w-4xl">
       <div>
@@ -193,6 +202,8 @@ export default async function DashboardPage() {
               <p className="text-xs text-parchment/60 mt-1">{t("pausedBody")}</p>
             </Card>
           )}
+
+          <KnowledgeConflictsSection businessId={business.id} isOwner={isOwner} />
 
           {showProvisioningWidget && (
             <CoworkerProvisioningProgress

@@ -1,0 +1,972 @@
+/**
+ * Daily per-tenant contradiction scan.
+ *
+ * Sources, in the order the detector reads them: identity_md, soul_md,
+ * memory_md, active memory facts, every flow's outbound step text
+ * (SMS/WhatsApp/comment/email bodies and subjects), and the last 14 days
+ * of outbound SMS and email. A fact that disagrees across any two of
+ * those becomes one knowledge_conflicts row, the owner gets one alert
+ * for it, and the vault re-syncs so the customer-facing coworker holds
+ * off quoting it until the owner settles it.
+ *
+ * Dedupe is by pairwise value agreement (see store.findMatchingConflict):
+ * a still-open conflict is never re-asked, and a settled one is never
+ * re-created for the same values. An alert is claimed before it is sent
+ * (see alertConflict): the scan atomically stamps dispatched_at only
+ * when both stamps are still null, sends only when exactly one row was
+ * claimed, and releases the claim when the send fails, so a second run
+ * (or a second sweep overlapping the first) cannot send the same alert
+ * twice, even if the first run is killed between the claim and the
+ * send. An alert whose dispatch landed is retried on the next scan
+ * inside a 7-day re-dispatch window (see shouldRetryAlert); a dispatch
+ * that landed is never sent again, the retry only re-stamps it (see
+ * dispatched_at in store.ts). The vault re-syncs as soon as a conflict
+ * is stored, so a failure later in the run cannot leave the vault
+ * quoting a disputed value. The fleet sweep runs in bounded-concurrency
+ * batches under a time budget and resumes where it stopped instead of
+ * silently timing out (see scanAllBusinesses).
+ * Policy and offer disagreements (refunds, cancellation, guarantees,
+ * promos) are extracted by the model (see policy.ts) and only reach
+ * an owner at high confidence; lower-confidence detections are
+ * dropped, never stored or alerted.
+ * Per-tenant failures are collected and the sweep continues, a dead
+ * tenant must not silence the fleet.
+ *
+ * Only live tenants are scanned (businesses.status = 'online').
+ * Offline, high-load, and wiped businesses get no alerts and no vault
+ * sync.
+ *
+ * Outbound messages are residency-moved tables (sms_outbound_log,
+ * email_log): a vps tenant reads them from the box, everyone else from
+ * central, the same branch getNotifications uses.
+ */
+
+import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { getBusinessConfig } from "@/lib/db/configs";
+import { listBusinesses, type BusinessRow } from "@/lib/db/businesses";
+import { listActiveFactsForBusiness } from "@/lib/memory/graph-db";
+import { listAiFlows, type AiFlowRow } from "@/lib/ai-flows/db";
+import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
+import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
+import { scheduleVaultSync } from "@/lib/vps/schedule-vault-sync";
+import { logger } from "@/lib/logger";
+import { detectConflicts, conflictQuestion, factValuesAgree, type ConflictSource, type ConflictValue, type DetectedConflict } from "./detect";
+import { extractFacts } from "./extract";
+import {
+  detectPolicyConflicts,
+  extractPolicyFacts,
+  type PolicyConflict,
+  type PolicyExtractResult,
+  type PolicySource
+} from "./policy";
+import {
+  claimConflictDispatch,
+  conflictNeedsValueUpdate,
+  findMatchingConflict,
+  insertConflict,
+  listResolvedConflicts,
+  markConflictAlerted,
+  mergeConflictLocations,
+  releaseConflictDispatch,
+  updateConflictValues,
+  type KnowledgeConflictRow
+} from "./store";
+
+type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
+
+/** Outbound window: only recent sends can still mislead the next customer. */
+const OUTBOUND_WINDOW_DAYS = 14;
+
+/**
+ * Re-dispatch cap (round 5): an open conflict whose owner alert
+ * dispatch never landed (dispatch failed, so dispatched_at stayed
+ * null) is re-dispatched for at most this many days after it was
+ * first detected. Past the window the scan stops alerting it: the row
+ * stays open and visible on the dashboard, and the vault hold-off
+ * still applies, but a stuck conflict must not alert forever. The cap
+ * gates dispatch only, never the stamp: a dispatch that already
+ * landed is never sent again, so retrying its stamp needs no cap (see
+ * shouldRetryAlert). A value update is not a re-dispatch (it carries
+ * a new value the owner has not seen), so the cap does not apply to it.
+ */
+const CONFLICT_ALERT_RETRY_WINDOW_DAYS = 7;
+
+/**
+ * Per-tenant bound on the policy-extraction model call (fix 4). The
+ * model call had no timeout: one hung tenant could eat the whole
+ * sweep and the route would be killed at its 150s cap, writing no
+ * cron_sweep_runs row, so the next run rescanned the head and starved
+ * the tail. A tenant whose extraction aborts returns
+ * generation_failed and the deterministic scan still runs, so the
+ * abort costs one tenant's policy facts, never the sweep.
+ */
+const POLICY_EXTRACT_TIMEOUT_MS = 30_000;
+
+/** The route's maxDuration (see the sweep route): the sweep must finish inside this. */
+const SWEEP_ROUTE_CAP_MS = 150_000;
+
+/**
+ * Worst-case batch reserve (fix 4): one bounded model call plus the
+ * reads, the response, and the cron_sweep_runs row. A batch starts
+ * only when this much time still fits under the route cap, so a run
+ * that stops early still writes its resume row.
+ */
+const SWEEP_BATCH_RESERVE_MS = POLICY_EXTRACT_TIMEOUT_MS + 15_000;
+
+/**
+ * Whether an open, never-alerted row still needs an alert attempt.
+ * Pure, so tests can pin the boundary without a scan. The only caller
+ * is the sweep's retry branch, which runs only for rows whose alert
+ * never landed, so alerted_at is always null here.
+ *
+ *   - dispatched_at set, alerted_at null: the dispatch landed and
+ *     only the stamp failed, so the scan retries ONLY the stamp. No
+ *     message is sent on that path, so the re-dispatch cap does not
+ *     apply and the retry is not time-limited.
+ *   - neither set: the dispatch never landed, so the scan may dispatch
+ *     again only inside the re-dispatch window after detection.
+ */
+function shouldRetryAlert(
+  row: Pick<KnowledgeConflictRow, "alerted_at" | "dispatched_at" | "detected_at">,
+  now: Date
+): boolean {
+  if (row.dispatched_at != null) return true;
+  const detectedMs = Date.parse(row.detected_at);
+  // An undated row cannot be shown stale, so it retries: real rows
+  // always carry detected_at (not null in the table), this only covers
+  // callers that hand the helper a partial row.
+  if (!Number.isFinite(detectedMs)) return true;
+  return now.getTime() - detectedMs <= CONFLICT_ALERT_RETRY_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+}
+
+/** Per-table page cap: the window is short, this is a guard, not a filter. */
+const OUTBOUND_LIMIT = 200;
+
+type OutboundSmsRow = { id: string; body: string; created_at: string };
+type OutboundEmailRow = {
+  id: string;
+  subject: string | null;
+  body_preview: string | null;
+  created_at: string;
+};
+
+type RecentOutbound = { sms: OutboundSmsRow[]; email: OutboundEmailRow[] };
+
+type ListOutboundDeps = {
+  client?: SupabaseClient;
+  /** Injectable mode check (tests); production reads the residency mode. */
+  isVpsMode?: (businessId: string) => Promise<boolean>;
+  /** Injectable box read (tests); production reads the tenant's box. */
+  readMoved?: typeof readMovedRows;
+};
+
+/**
+ * Recent outbound SMS and email for one tenant. Central tenants read
+ * central; vps tenants read the box, where the rows live after the purge.
+ * A box read failure surfaces loudly: falling back to central would
+ * quietly scan a 72-hour stub as if it were the full 14 days.
+ */
+async function listRecentOutboundMessages(
+  businessId: string,
+  sinceIso: string,
+  deps: ListOutboundDeps = {}
+): Promise<RecentOutbound> {
+  /* c8 ignore start -- production default; tests inject isVpsMode */
+  const isVps =
+    deps.isVpsMode ??
+    (async (bid: string) => {
+      const db = await createSupabaseServiceClient();
+      return isVpsReadMode(bid, db);
+    });
+  const readBox = deps.readMoved ?? readMovedRows;
+  /* c8 ignore stop */
+  const vpsMode = await isVps(businessId);
+  if (vpsMode) {
+    const [sms, email] = await Promise.all([
+      readBox<OutboundSmsRow>(businessId, {
+        table: "sms_outbound_log",
+        columns: ["id", "body", "created_at"],
+        filters: [
+          { column: "business_id", op: "eq", value: businessId },
+          { column: "created_at", op: "gte", value: sinceIso }
+        ],
+        order: [{ column: "created_at", ascending: false }],
+        limit: OUTBOUND_LIMIT
+      }),
+      readBox<OutboundEmailRow>(businessId, {
+        table: "email_log",
+        columns: ["id", "subject", "body_preview", "created_at"],
+        filters: [
+          { column: "business_id", op: "eq", value: businessId },
+          { column: "direction", op: "eq", value: "outbound" },
+          { column: "created_at", op: "gte", value: sinceIso }
+        ],
+        order: [{ column: "created_at", ascending: false }],
+        limit: OUTBOUND_LIMIT
+      })
+    ]);
+    return { sms, email };
+  }
+  /* c8 ignore next -- production default; tests inject a client */
+  const db = deps.client ?? (await createSupabaseServiceClient());
+  return readCentralOutbound(db, businessId, sinceIso);
+}
+
+/** The two central reads, kept in their own function so the routing above stays readable. */
+async function readCentralOutbound(
+  db: SupabaseClient,
+  businessId: string,
+  sinceIso: string
+): Promise<RecentOutbound> {
+  // residency: routed - listRecentOutboundMessages sends vps tenants to
+  // readMovedRows and only central tenants reach this function, where
+  // central is the complete copy. A vps tenant never reads central here.
+  const [smsRes, emailRes] = await Promise.all([
+    db
+      .from("sms_outbound_log")
+      .select("id, body, created_at")
+      .eq("business_id", businessId)
+      .gte("created_at", sinceIso)
+      .order("created_at", { ascending: false })
+      .limit(OUTBOUND_LIMIT),
+    db
+      .from("email_log")
+      .select("id, subject, body_preview, created_at")
+      .eq("business_id", businessId)
+      .eq("direction", "outbound")
+      .gte("created_at", sinceIso)
+      .order("created_at", { ascending: false })
+      .limit(OUTBOUND_LIMIT)
+  ]);
+  if (smsRes.error) throw new Error(`listRecentOutboundMessages(sms): ${smsRes.error.message}`);
+  if (emailRes.error) throw new Error(`listRecentOutboundMessages(email): ${emailRes.error.message}`);
+  return {
+    sms: (smsRes.data ?? []) as OutboundSmsRow[],
+    email: (emailRes.data ?? []) as OutboundEmailRow[]
+  };
+}
+
+/** One outbound text field of one flow step, for the detector. */
+type FlowStepText = {
+  stepId: string;
+  stepType: string;
+  field: "body" | "subject";
+  text: string;
+};
+
+/**
+ * The customer-visible text of a flow definition: send_sms, send_whatsapp,
+ * reply_to_comment bodies and send_email subjects and bodies. Anything
+ * else in a step (recipients, windows, vars) cannot state a price.
+ */
+function collectFlowStepTexts(definition: unknown): FlowStepText[] {
+  if (!definition || typeof definition !== "object") return [];
+  const steps = (definition as { steps?: unknown }).steps;
+  if (!Array.isArray(steps)) return [];
+  const texts: FlowStepText[] = [];
+  for (const step of steps) {
+    if (!step || typeof step !== "object") continue;
+    const record = step as Record<string, unknown>;
+    const stepId = typeof record.id === "string" ? record.id : null;
+    const stepType = typeof record.type === "string" ? record.type : null;
+    if (!stepId || !stepType) continue;
+    for (const field of ["subject", "body"] as const) {
+      const value = record[field];
+      if (typeof value === "string" && value.trim() !== "") {
+        texts.push({ stepId, stepType, field, text: value });
+      }
+    }
+  }
+  return texts;
+}
+
+function shortDate(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+type ScanBusinessDeps = {
+  client?: SupabaseClient;
+  fetchConfig?: typeof getBusinessConfig;
+  fetchFacts?: typeof listActiveFactsForBusiness;
+  fetchFlows?: typeof listAiFlows;
+  fetchOutbound?: (businessId: string, sinceIso: string) => Promise<RecentOutbound>;
+  findMatching?: typeof findMatchingConflict;
+  /** Resolved rows for the re-ask guard below; production reads the table. */
+  listResolved?: typeof listResolvedConflicts;
+  insert?: typeof insertConflict;
+  updateValues?: typeof updateConflictValues;
+  /** Folds newly found locations into an open row (tests); production merges into the store. */
+  mergeLocations?: typeof mergeConflictLocations;
+  markAlerted?: typeof markConflictAlerted;
+  /**
+   * The atomic dispatch claim (tests); production claims dispatched_at
+   * only when both stamps are still null. Replaces the old
+   * markDispatched stamp: the claim is the send gate, not a record
+   * written after the fact.
+   */
+  claimDispatched?: typeof claimConflictDispatch;
+  /** Releases a claim after a failed send (tests); production clears dispatched_at. */
+  releaseDispatched?: typeof releaseConflictDispatch;
+  dispatch?: typeof dispatchUrgentNotification;
+  scheduleVault?: typeof scheduleVaultSync;
+  /** Injectable policy extraction (tests); production runs the model. */
+  extractPolicies?: (
+    businessId: string,
+    sources: PolicySource[],
+    opts?: { signal?: AbortSignal }
+  ) => Promise<PolicyExtractResult>;
+  now?: () => Date;
+};
+
+type ScanBusinessResult = {
+  businessId: string;
+  sourcesScanned: number;
+  conflictsFound: number;
+  newConflicts: number;
+  deduped: number;
+  alertsSent: number;
+};
+
+function resolveScanDeps(deps: ScanBusinessDeps): Required<
+  Omit<ScanBusinessDeps, "client">
+> & { client?: SupabaseClient } {
+  /* c8 ignore start -- production defaults; tests inject every dep */
+  return {
+    client: deps.client,
+    fetchConfig: deps.fetchConfig ?? getBusinessConfig,
+    fetchFacts: deps.fetchFacts ?? listActiveFactsForBusiness,
+    fetchFlows: deps.fetchFlows ?? listAiFlows,
+    fetchOutbound:
+      deps.fetchOutbound ??
+      ((businessId: string, sinceIso: string) =>
+        listRecentOutboundMessages(
+          businessId,
+          sinceIso,
+          deps.client ? { client: deps.client } : {}
+        )),
+    findMatching: deps.findMatching ?? findMatchingConflict,
+    listResolved: deps.listResolved ?? listResolvedConflicts,
+    insert: deps.insert ?? insertConflict,
+    updateValues: deps.updateValues ?? updateConflictValues,
+    mergeLocations: deps.mergeLocations ?? mergeConflictLocations,
+    markAlerted: deps.markAlerted ?? markConflictAlerted,
+    claimDispatched: deps.claimDispatched ?? claimConflictDispatch,
+    releaseDispatched: deps.releaseDispatched ?? releaseConflictDispatch,
+    dispatch: deps.dispatch ?? dispatchUrgentNotification,
+    scheduleVault: deps.scheduleVault ?? scheduleVaultSync,
+    extractPolicies: deps.extractPolicies ?? extractPolicyFacts,
+    now: deps.now ?? (() => new Date())
+  };
+  /* c8 ignore stop */
+}
+
+async function gatherSources(
+  businessId: string,
+  deps: ReturnType<typeof resolveScanDeps>
+): Promise<ConflictSource[]> {
+  const sinceIso = new Date(
+    deps.now().getTime() - OUTBOUND_WINDOW_DAYS * 24 * 60 * 60 * 1000
+  ).toISOString();
+  const [config, facts, flows, outbound] = await Promise.all([
+    deps.fetchConfig(businessId),
+    deps.fetchFacts(businessId),
+    deps.fetchFlows(businessId),
+    deps.fetchOutbound(businessId, sinceIso)
+  ]);
+  const sources: ConflictSource[] = [];
+  if (config?.identity_md) {
+    sources.push({
+      source: "identity",
+      location: "identity.md",
+      text: config.identity_md,
+      ref: { kind: "identity" }
+    });
+  }
+  if (config?.soul_md) {
+    sources.push({
+      source: "soul",
+      location: "soul.md",
+      text: config.soul_md,
+      ref: { kind: "soul" }
+    });
+  }
+  if (config?.memory_md) {
+    sources.push({
+      source: "memory",
+      location: "memory.md",
+      text: config.memory_md,
+      ref: { kind: "memory" }
+    });
+  }
+  for (const fact of facts) {
+    const text = `${fact.object_value ?? ""} ${fact.source_text ?? ""}`.trim();
+    if (!text) continue;
+    sources.push({
+      source: "memory_fact",
+      location: `memory fact ${fact.predicate}`,
+      text,
+      ref: {
+        kind: "memory_fact",
+        factId: fact.id,
+        predicate: fact.predicate,
+        subjectEntityId: fact.subject_entity_id
+      }
+    });
+  }
+  for (const flow of flows as AiFlowRow[]) {
+    for (const step of collectFlowStepTexts(flow.definition)) {
+      sources.push({
+        source: "flow",
+        location: `flow ${flow.name}, step ${step.stepId} (${step.stepType})`,
+        text: step.text,
+        ref: {
+          kind: "flow",
+          flowId: flow.id,
+          flowName: flow.name,
+          stepId: step.stepId,
+          field: step.field
+        }
+      });
+    }
+  }
+  for (const sms of outbound.sms) {
+    sources.push({
+      source: "sms_outbound",
+      location: `sent SMS ${shortDate(sms.created_at)}`,
+      text: sms.body,
+      ref: { kind: "outbound", table: "sms_outbound_log", rowId: sms.id }
+    });
+  }
+  for (const email of outbound.email) {
+    const text = `${email.subject ?? ""} ${email.body_preview ?? ""}`.trim();
+    if (!text) continue;
+    sources.push({
+      source: "email_outbound",
+      location: `sent email ${shortDate(email.created_at)}`,
+      text,
+      ref: { kind: "outbound", table: "email_log", rowId: email.id }
+    });
+  }
+  return sources;
+}
+
+/** Sources that are history, never live knowledge: sent SMS and email. */
+const OUTBOUND_SOURCES = new Set(["sms_outbound", "email_outbound"]);
+
+/**
+ * The confirmed value, in the comparable form the row itself stored:
+ * the cluster it came from. A bare confirmed value ("9am-5pm", policy
+ * text) never re-extracts to the row's fact key, so the stored cluster
+ * is the form that works for every kind. But the owner may confirm a
+ * typed-in value no stored cluster holds (BDD: $150/week, free text,
+ * not a pick): then no stored cluster contains it, and the guard would
+ * skip the row and re-open the settled conflict. Build the cluster
+ * from the confirmed value itself in that case: a deterministic value
+ * extracts to its comparable form, and a policy claim compares by its
+ * lowercased statement, the form detection stores. The fact key is
+ * never re-extracted: the guard already matched the row by its stored
+ * fact key.
+ */
+function confirmedCluster(row: KnowledgeConflictRow, confirmedValue: string): ConflictValue {
+  const stored = (row.values ?? []).find((value) => value.displayValues.includes(confirmedValue));
+  if (stored) return stored;
+  const extracted = extractFacts({
+    source: "identity",
+    location: "confirmed value",
+    ref: { kind: "identity" },
+    text: confirmedValue
+  })[0];
+  if (extracted) {
+    return {
+      displayValue: confirmedValue,
+      displayValues: [confirmedValue],
+      normalized: extracted.normalized,
+      rangeHigh: extracted.rangeHigh,
+      unit: extracted.unit,
+      locations: []
+    };
+  }
+  return {
+    displayValue: confirmedValue,
+    displayValues: [confirmedValue],
+    normalized: confirmedValue.toLowerCase().replace(/\s+/g, " ").replace(/[.?!]+$/g, "").trim(),
+    locations: []
+  };
+}
+
+/**
+ * Whether this detected conflict is only the echo of one the owner
+ * already settled. Sent messages are never rewritten, so the old value
+ * stays in the 14-day window and keeps disagreeing with the confirmed
+ * live value; that is not a new conflict. Outbound may still help
+ * detect a FIRST conflict, but it must never form a new one against a
+ * confirmed value: skip when some cluster still agrees with the
+ * confirmed value and every cluster that disagrees with it is
+ * outbound-only. A live value that moved on since the confirmation
+ * keeps its disagreeing live cluster, so that case still alerts.
+ */
+function conflictRehashesResolved(
+  conflict: DetectedConflict,
+  resolvedRows: KnowledgeConflictRow[]
+): boolean {
+  for (const row of resolvedRows) {
+    if (row.fact_key !== conflict.factKey || !row.resolution) continue;
+    const confirmed = confirmedCluster(row, row.resolution.confirmedValue);
+    let agrees = false;
+    let allDisagreeingOutboundOnly = true;
+    for (const value of conflict.values) {
+      if (
+        factValuesAgree(
+          {
+            kind: conflict.kind,
+            normalized: value.normalized,
+            rangeHigh: value.rangeHigh,
+            unit: value.unit
+          },
+          {
+            kind: row.kind,
+            normalized: confirmed.normalized,
+            rangeHigh: confirmed.rangeHigh,
+            unit: confirmed.unit
+          }
+        )
+      ) {
+        agrees = true;
+        continue;
+      }
+      if (!value.locations.every((loc) => OUTBOUND_SOURCES.has(loc.source))) {
+        allDisagreeingOutboundOnly = false;
+        break;
+      }
+    }
+    if (agrees && allDisagreeingOutboundOnly) return true;
+  }
+  return false;
+}
+
+/**
+ * Claim, then send (round 6). The dispatch is gated by an atomic
+ * claim on the row, so two runs can never send the same alert:
+ *
+ *   - Claim first: set dispatched_at only when both stamps are still
+ *     null. A lost claim (0 rows updated) means another run claimed
+ *     it, or it already alerted, so this run sends nothing and the
+ *     alert counts as not sent.
+ *   - Send only when the claim won. A failed send releases the claim
+ *     (dispatched_at back to null), so the next scan retries the
+ *     dispatch itself inside the re-dispatch window.
+ *   - On a successful send, stamp alerted_at best-effort. The claim
+ *     already recorded dispatched_at, so no separate dispatched stamp
+ *     runs. A failed alert stamp leaves dispatched_at set and
+ *     alerted_at null, so the next scan retries ONLY the stamp.
+ *   - A run killed between the claim and the send leaves dispatched_at
+ *     set with no message sent. That is the one hole a claim cannot
+ *     close, and it is why the alerted_at stamp matters: the next
+ *     scan sees dispatched_at set and retries only the stamp, so the
+ *     owner is never sent a second message for it.
+ *
+ * Each step logs its own failure and never throws, so one tenant's
+ * alert problem cannot strand the vault sync or abort the rest of
+ * the scan. True means that step landed. `sent` is true only when a
+ * message actually left in this run: alertsSent counts sends, not
+ * stamp-only retries.
+ */
+type ConflictAlertOutcome = { dispatched: boolean; stamped: boolean; sent: boolean };
+
+async function dispatchConflictAlert(
+  businessId: string,
+  conflict: DetectedConflict,
+  rowId: string,
+  dispatch: ReturnType<typeof resolveScanDeps>["dispatch"]
+): Promise<boolean> {
+  try {
+    await dispatch({
+      businessId,
+      summary: conflictQuestion(conflict),
+      kind: "knowledge_conflict",
+      ctaPath: "/dashboard",
+      payload: { conflict_id: rowId, fact_key: conflict.factKey }
+    });
+    return true;
+  } catch (err) {
+    logger.error("knowledge-contradiction-sweep: owner alert dispatch failed", {
+      businessId,
+      conflictId: rowId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return false;
+  }
+}
+
+async function stampConflictAlerted(
+  businessId: string,
+  rowId: string,
+  markAlerted: ReturnType<typeof resolveScanDeps>["markAlerted"]
+): Promise<boolean> {
+  try {
+    await markAlerted(rowId);
+    return true;
+  } catch (err) {
+    logger.error("knowledge-contradiction-sweep: owner alert stamp failed", {
+      businessId,
+      conflictId: rowId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return false;
+  }
+}
+
+/**
+ * Claim the right to send this alert before sending anything. The
+ * recorder always comes from resolved scan deps, so it is never
+ * missing here: a claim that throws is lost, never sent.
+ */
+async function claimAlertDispatch(
+  businessId: string,
+  rowId: string,
+  claimDispatched: ReturnType<typeof resolveScanDeps>["claimDispatched"]
+): Promise<boolean> {
+  try {
+    return await claimDispatched(rowId);
+  } catch (err) {
+    logger.error("knowledge-contradiction-sweep: owner alert dispatch claim failed", {
+      businessId,
+      conflictId: rowId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return false;
+  }
+}
+
+/**
+ * Release a claim after a failed send, so the next scan retries the
+ * dispatch itself. Best effort: a failed release is logged and the
+ * alert still counts as not sent. The row keeps dispatched_at set,
+ * so the next scan treats it as stamp-only retry rather than
+ * re-sending, which is the safe direction.
+ */
+async function releaseAlertDispatch(
+  businessId: string,
+  rowId: string,
+  releaseDispatched: ReturnType<typeof resolveScanDeps>["releaseDispatched"]
+): Promise<void> {
+  try {
+    await releaseDispatched(rowId);
+  } catch (err) {
+    logger.error("knowledge-contradiction-sweep: owner alert dispatch claim release failed", {
+      businessId,
+      conflictId: rowId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+}
+
+/**
+ * Alert the owner about one conflict: claim the send, dispatch only
+ * when the claim won, release the claim when the send failed, then
+ * stamp alerted best-effort. When the caller already knows the
+ * dispatch landed (alreadyDispatched), the claim and the dispatch
+ * are skipped and only the stamp runs. See the semantics note above.
+ */
+async function alertConflict(
+  businessId: string,
+  conflict: DetectedConflict,
+  rowId: string,
+  deps: ReturnType<typeof resolveScanDeps>,
+  opts: { alreadyDispatched?: boolean } = {}
+): Promise<ConflictAlertOutcome> {
+  if (!opts.alreadyDispatched) {
+    const claimed = await claimAlertDispatch(businessId, rowId, deps.claimDispatched);
+    if (!claimed) return { dispatched: false, stamped: false, sent: false };
+    const dispatched = await dispatchConflictAlert(businessId, conflict, rowId, deps.dispatch);
+    if (!dispatched) {
+      await releaseAlertDispatch(businessId, rowId, deps.releaseDispatched);
+      return { dispatched: false, stamped: false, sent: false };
+    }
+    // The dispatch landed and the claim already recorded
+    // dispatched_at, so no separate dispatched stamp runs.
+    const stamped = await stampConflictAlerted(businessId, rowId, deps.markAlerted);
+    return { dispatched: true, stamped, sent: true };
+  }
+  const stamped = await stampConflictAlerted(businessId, rowId, deps.markAlerted);
+  return { dispatched: true, stamped, sent: false };
+}
+
+/**
+ * Scan one tenant: gather, detect, store what is new, alert once per new
+ * conflict. Returns the counts; throws only when gathering itself fails
+ * or a later insert fails, after the conflicts already stored in this
+ * run have been vault-synced.
+ */
+async function scanBusiness(
+  businessId: string,
+  deps: ScanBusinessDeps = {}
+): Promise<ScanBusinessResult> {
+  const resolved = resolveScanDeps(deps);
+  const sources = await gatherSources(businessId, resolved);
+  const deterministic = detectConflicts(sources);
+  // Policy/offer facts come from the model (gap (c)); a failed or
+  // unconfigured extraction contributes nothing and never blocks the
+  // deterministic scan. Lower-confidence policy detections are
+  // dropped here, never stored: the retry path below re-alerts any
+  // open unalerted row, so storing one would alert it anyway.
+  const policySources: PolicySource[] = sources.map((source) => ({
+    source: source.source,
+    location: source.location,
+    ref: source.ref,
+    text: source.text
+  }));
+  // The policy extraction runs under a per-tenant timeout (fix 4):
+  // one hung model call must not eat the sweep. An aborted call
+  // returns generation_failed inside extractPolicyFacts and the
+  // deterministic scan still runs.
+  const policyController = new AbortController();
+  const policyTimeout = setTimeout(() => policyController.abort(), POLICY_EXTRACT_TIMEOUT_MS);
+  let policyExtracted: PolicyExtractResult;
+  try {
+    policyExtracted = await resolved.extractPolicies(businessId, policySources, {
+      signal: policyController.signal
+    });
+  } finally {
+    clearTimeout(policyTimeout);
+  }
+  const policyConflicts: PolicyConflict[] = policyExtracted.ok
+    ? detectPolicyConflicts(policyExtracted.facts)
+    : [];
+  const alertablePolicy = policyConflicts.filter((conflict) => conflict.alertable);
+  if (policyConflicts.length > alertablePolicy.length) {
+    logger.warn("knowledge-contradiction-sweep: low-confidence policy conflict dropped, not alerted", {
+      businessId,
+      dropped: policyConflicts.length - alertablePolicy.length
+    });
+  }
+  const conflicts: DetectedConflict[] = [...deterministic, ...alertablePolicy];
+  const resolvedRows = conflicts.length > 0 ? await resolved.listResolved(businessId) : [];
+  let newConflicts = 0;
+  let deduped = 0;
+  let alertsSent = 0;
+  for (const conflict of conflicts) {
+    const existing = await resolved.findMatching(businessId, conflict);
+    if (existing) {
+      deduped += 1;
+      if (existing.status === "open" && !conflictNeedsValueUpdate(existing, conflict)) {
+        // The same disagreement (or a subset of it): fold any locations
+        // this sweep found into the stored row, so the card names every
+        // place stating each value. The alert stamps are untouched and
+        // no re-alert is sent: the owner was already asked about this.
+        await resolved.mergeLocations(existing, conflict);
+      }
+      if (existing.status === "open" && conflictNeedsValueUpdate(existing, conflict)) {
+        // A genuinely new value joined the disagreement: refresh the
+        // stored values and re-ask the owner, best-effort. When the row
+        // was settled between the match and the write the update
+        // returns null, so the re-alert is skipped: the owner was
+        // already answered by the resolution, and the vault still syncs.
+        const updated = await resolved.updateValues(existing.id, conflict.values);
+        if (updated && (await alertConflict(businessId, conflict, existing.id, resolved)).sent) {
+          alertsSent += 1;
+        }
+        resolved.scheduleVault(businessId);
+      } else if (existing.status === "open" && !existing.alerted_at) {
+        // The first alert never fully landed: retry it now, inside
+        // the re-dispatch window, and sync the vault, best-effort.
+        // Past the window the row stays open but silent; see
+        // shouldRetryAlert. When the dispatch already landed
+        // (dispatched_at set) the retry only re-stamps it and never
+        // dispatches again, so the owner is asked once per alert.
+        if (shouldRetryAlert(existing, resolved.now())) {
+          if (
+            (
+              await alertConflict(businessId, conflict, existing.id, resolved, {
+                alreadyDispatched: existing.dispatched_at != null
+              })
+            ).sent
+          ) {
+            alertsSent += 1;
+          }
+          resolved.scheduleVault(businessId);
+        } else {
+          logger.warn("knowledge-contradiction-sweep: re-dispatch cap reached, not re-alerting", {
+            businessId,
+            conflictId: existing.id,
+            factKey: conflict.factKey
+          });
+        }
+      }
+      continue;
+    }
+    if (conflictRehashesResolved(conflict, resolvedRows)) {
+      deduped += 1;
+      continue;
+    }
+    const row: KnowledgeConflictRow = await resolved.insert(businessId, conflict);
+    newConflicts += 1;
+    // The vault syncs as soon as the conflict is stored: a later alert
+    // failure, or a later insert failure in this run, must not leave
+    // the vault quoting the disputed value.
+    resolved.scheduleVault(businessId);
+    if ((await alertConflict(businessId, conflict, row.id, resolved)).sent) {
+      alertsSent += 1;
+    }
+  }
+  return {
+    businessId,
+    sourcesScanned: sources.length,
+    conflictsFound: conflicts.length,
+    newConflicts,
+    deduped,
+    alertsSent
+  };
+}
+
+export type ScanAllDeps = ScanBusinessDeps & {
+  listBusinesses?: typeof listBusinesses;
+  /** One tenant scan (tests); production runs the real scanBusiness. */
+  scanOne?: typeof scanBusiness;
+  /**
+   * Resume position: the first tenant the next run should scan, from
+   * the previous run's result.resumeFrom. Null starts at the top.
+   * The route reads it from the last cron_sweep_runs row, so no new
+   * table is needed to carry it between runs.
+   */
+  resumeFrom?: string | null;
+  /** Per-run time budget in ms; the sweep stops starting new tenants past it. */
+  timeBudgetMs?: number;
+  /** Clock for the budget check (tests); production uses Date.now. */
+  nowMs?: () => number;
+};
+
+export type ScanAllResult = {
+  scanned: number;
+  newConflicts: number;
+  deduped: number;
+  alertsSent: number;
+  errors: Array<{ businessId: string; message: string }>;
+  /** True when the budget ran out with tenants unscanned. */
+  partial: boolean;
+  /** Ids never attempted this run, in scan order. */
+  unscanned: string[];
+  /** First unscanned tenant id, or null when the fleet was fully covered. */
+  resumeFrom: string | null;
+};
+
+/**
+ * Tenants scanned at once. Three bounds the concurrent Gemini calls
+ * without serialising the fleet: with one slow tenant per batch the
+ * sweep still finishes a batch before the budget check runs again.
+ */
+const SWEEP_SCAN_CONCURRENCY = 3;
+
+/**
+ * Time budget for one sweep run. The Edge bridge 504s at 150s, so the
+ * sweep stops starting new tenants at 120s and leaves the rest for
+ * the next run, with 30s of headroom for the response and the
+ * cron_sweep_runs row. pg_net waits 280s, but that ceiling is never
+ * reachable through the bridge, so it does not set the budget.
+ */
+const SWEEP_TIME_BUDGET_MS = 120_000;
+
+/** Only live tenants are scanned: offline, high-load, and wiped
+ * businesses get no alerts and no vault sync. */
+function isScannableBusiness(business: Pick<BusinessRow, "status">): boolean {
+  return business.status === "online";
+}
+
+/** Scan every live tenant. One tenant's failure is recorded, never fatal. */
+export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAllResult> {
+  /* c8 ignore start -- production default; tests inject listBusinesses */
+  const list = deps.listBusinesses ?? listBusinesses;
+  const scanOne = deps.scanOne ?? scanBusiness;
+  /* c8 ignore stop */
+  const timeBudgetMs = deps.timeBudgetMs ?? SWEEP_TIME_BUDGET_MS;
+  const nowMs = deps.nowMs ?? Date.now;
+  const startedAt = nowMs();
+  // Stable id order, so a resume position means the same thing on
+  // every run no matter what order listBusinesses returns.
+  const businesses = (await list()).filter(isScannableBusiness).sort((a, b) => a.id.localeCompare(b.id));
+  // Resume is inclusive: the stored id is the first tenant the next
+  // run should scan. A stored id that is gone (tenant deleted or
+  // offline) starts at the first greater id; past the end wraps to
+  // the top, since everything after it was already covered.
+  let startIndex = 0;
+  if (deps.resumeFrom) {
+    const resumeFrom = deps.resumeFrom;
+    const at = businesses.findIndex((b) => b.id === resumeFrom);
+    if (at !== -1) {
+      startIndex = at;
+    } else {
+      const after = businesses.findIndex((b) => b.id > resumeFrom);
+      startIndex = after === -1 ? 0 : after;
+    }
+  }
+  const queue = businesses.slice(startIndex);
+  const result: ScanAllResult = {
+    scanned: 0,
+    newConflicts: 0,
+    deduped: 0,
+    alertsSent: 0,
+    errors: [],
+    partial: false,
+    unscanned: [],
+    resumeFrom: null
+  };
+  let attempted = 0;
+  while (attempted < queue.length) {
+    // Budget check per batch, not per tenant: a batch already in
+    // flight runs to completion, so one slow tenant cannot strand the
+    // tenants behind it mid-batch, and the stop point stays a clean
+    // batch boundary the next run can resume from.
+    if (nowMs() - startedAt >= timeBudgetMs) break;
+    // Route-cap guard (fix 4): do not start a batch unless a
+    // worst-case batch still fits under the route cap. A timeout kill
+    // writes no cron_sweep_runs row, so a batch that overruns would
+    // rescan the head and starve the tail on the next run; stopping
+    // early still writes the resume row for the unscanned tenants.
+    if (nowMs() - startedAt + SWEEP_BATCH_RESERVE_MS > SWEEP_ROUTE_CAP_MS) break;
+    const batch = queue.slice(attempted, attempted + SWEEP_SCAN_CONCURRENCY);
+    const settled = await Promise.allSettled(batch.map((business) => scanOne(business.id, deps)));
+    for (let i = 0; i < batch.length; i += 1) {
+      const business = batch[i];
+      const outcome = settled[i];
+      if (outcome.status === "fulfilled") {
+        result.scanned += 1;
+        result.newConflicts += outcome.value.newConflicts;
+        result.deduped += outcome.value.deduped;
+        result.alertsSent += outcome.value.alertsSent;
+      } else {
+        const reason = outcome.reason;
+        const message = reason instanceof Error ? reason.message : String(reason);
+        result.errors.push({ businessId: business.id, message });
+        logger.error("knowledge-contradiction-sweep: tenant scan failed", {
+          businessId: business.id,
+          error: message
+        });
+      }
+    }
+    attempted += batch.length;
+  }
+  const unscanned = queue.slice(attempted).map((b) => b.id);
+  if (unscanned.length > 0) {
+    // A partial sweep must be visible, not a silent timeout: the
+    // error entry is what withSweepRun counts into error_count, which
+    // is what the cron-sweep-watchdog reads to email the operator.
+    // The resume position rides the same result into the
+    // cron_sweep_runs summary, so the next run picks these tenants up.
+    result.partial = true;
+    result.unscanned = unscanned;
+    result.resumeFrom = unscanned[0];
+    const message =
+      `partial sweep: time budget exhausted with ${unscanned.length} of ${queue.length} ` +
+      `tenants unscanned, resumes next run from ${result.resumeFrom}`;
+    result.errors.push({ businessId: "sweep", message });
+    logger.error("knowledge-contradiction-sweep: partial sweep, tenants unscanned", {
+      scanned: result.scanned,
+      unscanned: unscanned.length,
+      total: queue.length,
+      resumeFrom: result.resumeFrom
+    });
+  }
+  return result;
+}

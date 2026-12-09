@@ -186,6 +186,8 @@ const EXEMPT: Record<string, string> = {
     "HIPAA 164.312(b) audit trail: WHO viewed a record, which is evidence about workforce access rather than customer content. Append-only by grant (no update/delete is granted at all, so a sweep could not trim it), retained 6 years per 164.316(b)(2). Erasing it on request would destroy the proof that the erasure duty was met",
 
   // Tenant/platform configuration: no end-customer person rows.
+  knowledge_conflicts:
+    "per-tenant detector state: the business facts that disagreed, the owner's confirmation, and the edit record. No end-customer person columns (values are business facts like prices and hours; excerpts are the matched fact text, not customer content). FK on delete cascade, so the rows die with the business",
   agent_tool_settings: "per-tenant tool toggles",
   coworker_staff_mode:
     "per-tenant, per-surface staff toggles (business_id, surface key, boolean); no person columns, and the rows cascade with the business",

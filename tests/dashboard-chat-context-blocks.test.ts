@@ -329,4 +329,86 @@ describe("buildBusinessContextBlock", () => {
       ).toBeNull();
     }
   });
+
+  it("puts the hold-off first, drops quote-freely, and redacts the contested values", async () => {
+    const block = await buildBusinessContextBlock(BIZ, {
+      fetchConfig: vi.fn(async () => ({
+        identity_md: "Business: X. Our rate is $100/week. Ad spend is $30/day.",
+        memory_md: "The owner confirmed the price is $100/week."
+      })) as never,
+      fetchConflicts: vi.fn(async () => [
+        {
+          id: "conflict-1",
+          business_id: BIZ,
+          fact_key: "price",
+          fact_label: "price",
+          kind: "price",
+          values: [
+            {
+              displayValue: "$100/week",
+              displayValues: ["$100/week"],
+              normalized: (100 * 52) / 12,
+              locations: [{ source: "identity", location: "identity.md", excerpt: "$100/week", ref: { kind: "identity" } }]
+            },
+            {
+              displayValue: "$200/week",
+              displayValues: ["$200/week"],
+              normalized: (200 * 52) / 12,
+              locations: [
+                {
+                  source: "flow",
+                  location: "flow KYP Leads",
+                  excerpt: "$200/week",
+                  ref: { kind: "flow", flowId: "flow-1", flowName: "KYP Leads", stepId: "s1", field: "body" }
+                }
+              ]
+            }
+          ],
+          status: "open",
+          detected_at: "2026-11-20T15:00:00Z",
+          resolved_at: null,
+          resolved_by: null,
+          resolution: null,
+          alerted_at: null,
+          created_at: "2026-11-20T15:00:00Z",
+          updated_at: "2026-11-20T15:00:00Z"
+        }
+      ]) as never
+    });
+    expect(block).toContain("Do not quote the business's price");
+    expect(block).toContain("say you will confirm it with the owner");
+    // The hold-off overrides the quote-freely line and sits ahead of the
+    // identity and memory it constrains.
+    expect(block).not.toContain("quote from it freely");
+    const text = block ?? "";
+    expect(text.indexOf("UNCONFIRMED FACTS")).toBeLessThan(text.indexOf("# identity.md"));
+    // Neither contested value appears verbatim anywhere in the block,
+    // and the undisputed daily figure survives untouched.
+    expect(block).not.toContain("$100/week");
+    expect(block).not.toContain("$200/week");
+    expect(block).toContain("Our rate is [unconfirmed]");
+    expect(block).toContain("Ad spend is $30/day");
+  });
+
+  it("builds the block without the note when the conflicts read fails", async () => {
+    const block = await buildBusinessContextBlock(BIZ, {
+      fetchConfig: vi.fn(async () => ({ identity_md: "Business: X", memory_md: "" })) as never,
+      fetchConflicts: vi.fn(async () => {
+        throw new Error("conflicts read failed");
+      }) as never
+    });
+    expect(block).toContain("# identity.md");
+    expect(block).not.toContain("Do not quote the business's price");
+  });
+
+  it("builds the block without the note when the conflicts read fails with a non-Error", async () => {
+    const block = await buildBusinessContextBlock(BIZ, {
+      fetchConfig: vi.fn(async () => ({ identity_md: "Business: X", memory_md: "" })) as never,
+      fetchConflicts: vi.fn(async () => {
+        throw 42;
+      }) as never
+    });
+    expect(block).toContain("# identity.md");
+    expect(block).not.toContain("Do not quote the business's price");
+  });
 });

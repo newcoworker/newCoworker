@@ -372,7 +372,13 @@ const SIDE_EFFECT_TOOLS: ReadonlySet<string> = new Set([
   "manage_employee",
   // Assigning a lead writes ownership, stamps the run, and stops offers.
   // A wrap-up failure must not fall through to a path that assigns again.
-  "claim_lead"
+  "claim_lead",
+  // A conflict confirmation rewrites every conflicting location through
+  // resolveConflict the moment the core returns ok. Unpinned, a wrap-up
+  // failure would bounce the turn to the worker fallback, which has no
+  // twin of this tool and would answer as though nothing had happened
+  // after the knowledge was already rewritten.
+  "resolve_knowledge_conflict"
 ]);
 
 /** Committed side effects + the user-facing facts a degraded wrap-up must carry. */
@@ -538,6 +544,14 @@ function sideEffectNote(name: ActionToolName, result: unknown): string {
     return typeof message === "string" && message.trim()
       ? message.trim()
       : "The lead was assigned.";
+  }
+  if (name === "resolve_knowledge_conflict") {
+    // The core's message already states what changed (or was undone) in
+    // plain English; the degraded wrap-up repeats it verbatim.
+    const message = (r as { message?: unknown }).message;
+    return typeof message === "string" && message.trim()
+      ? message.trim()
+      : "The conflict was resolved.";
   }
   if (name.startsWith("custom_table_")) {
     const table = typeof (r as { table?: unknown }).table === "string"

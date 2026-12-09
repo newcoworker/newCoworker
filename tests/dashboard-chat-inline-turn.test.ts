@@ -45,6 +45,7 @@ import { ownerMessageAsksToBookOrConfirmSlot } from "@/lib/dashboard-chat/bookin
 import { describeAiFlowDraft } from "@/lib/dashboard-chat/draft-summary";
 import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
+import { DASHBOARD_CHAT_TURN_BUDGET_MS } from "@/lib/dashboard-chat/inline-background";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const meter = vi.mocked(meterGeminiSpendForBusiness);
@@ -208,7 +209,8 @@ describe("runInlineChatTurn, plain turns", () => {
           custom_table_create: false,
           custom_table_update_schema: false,
           custom_table_delete: false,
-          custom_table_restore: false
+          custom_table_restore: false,
+          resolve_knowledge_conflict: false
         }
       }),
       { chatStep, runActionTool }
@@ -830,7 +832,8 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     custom_table_create: false,
     custom_table_update_schema: false,
     custom_table_delete: false,
-    custom_table_restore: false
+    custom_table_restore: false,
+    resolve_knowledge_conflict: false
   };
 
   it("declares gated action tools alongside the creation tools", async () => {
@@ -1816,6 +1819,67 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     }
   });
 
+  it("pins a conflict confirmation as a side effect, the degraded wrap-up keeps what changed", async () => {
+    // A confirmation rewrites knowledge the moment the core returns ok, so
+    // a wrap-up failure must not bounce the turn to the worker fallback
+    // (which has no twin of this tool) and answer as though nothing
+    // happened. The degraded reply repeats the core's message verbatim.
+    const runActionTool = vi.fn(async () => ({
+      ok: true,
+      resolved: true,
+      undone: false,
+      confirmedValue: "$150/week",
+      edits: [],
+      message: "Confirmed $150/week. 1 location updated."
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(
+        toolStep("resolve_knowledge_conflict", {
+          conflict_id: "22222222-2222-4222-8222-222222222222",
+          confirmed_value: "$150/week"
+        })
+      )
+      .mockRejectedValueOnce(new Error("gemini_http_500:wrap-up died"));
+    const res = await runInlineChatTurn(
+      baseArgs({ actionToolGates: { ...ALL_ON, resolve_knowledge_conflict: true } }),
+      { chatStep, runActionTool }
+    );
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.content).toContain("Confirmed $150/week. 1 location updated.");
+    }
+  });
+
+  it("falls back to the generic line when a conflict confirmation carries no message", async () => {
+    // The core returned ok but no message, so the degraded wrap-up cannot
+    // repeat it verbatim and uses the generic side-effect line instead.
+    const runActionTool = vi.fn(async () => ({
+      ok: true,
+      resolved: true,
+      undone: false,
+      confirmedValue: "$150/week",
+      edits: []
+    }));
+    const chatStep = vi
+      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+      .mockResolvedValueOnce(
+        toolStep("resolve_knowledge_conflict", {
+          conflict_id: "22222222-2222-4222-8222-222222222222",
+          confirmed_value: "$150/week"
+        })
+      )
+      .mockRejectedValueOnce(new Error("gemini_http_500:wrap-up died"));
+    const res = await runInlineChatTurn(
+      baseArgs({ actionToolGates: { ...ALL_ON, resolve_knowledge_conflict: true } }),
+      { chatStep, runActionTool }
+    );
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.content).toContain("The conflict was resolved.");
+    }
+  });
+
   it("a successful generate_image is side-effect pinned, the degraded wrap-up keeps the markdown", async () => {
     // The image is stored, metered, and burned a per-conversation slot the
     // moment the core returned ok, a worker rerun would bill again, and a
@@ -2263,135 +2327,199 @@ describe("runInlineChatTurn, action tools (send_sms + calendar)", () => {
     }
   });
 
-  it("stops starting new steps once budgetMs is exhausted, fails fast when nothing committed", async () => {
-    // Bugbot High (PR #687): a slow turn must not keep committing tools
-    // after the SMS worker's own timeout already fell back to Rowboat.
-    const runActionTool = vi.fn(async () => ({ ok: true, data: { slots: [] } }));
-    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => {
-      await new Promise((r) => setTimeout(r, 10));
-      return toolStep("calendar_find_slots", {});
+  // Turn-budget tests run on a mocked clock, never wall clock: the turn
+  // measures its budget with Date.now(), so advancing the fake clock is
+  // exactly what the production code observes, with no timing flake.
+  // The mocked tools spend time by advancing the clock themselves; a real
+  // setTimeout would never fire under fake timers.
+  describe("turn budget, mocked clock", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
     });
-    const res = await runInlineChatTurn(
-      baseArgs({ actionToolGates: ALL_ON, budgetMs: 5 }),
-      { chatStep, runActionTool }
-    );
-    expect(res).toEqual({ ok: false, error: "model_failed", detail: "budget_exhausted" });
-    // Only the first step ran; the second was refused by the budget check.
-    // The tool the late step asked for must not start either: the deadline
-    // already passed while the model was thinking.
-    expect(chatStep).toHaveBeenCalledTimes(1);
-    expect(runActionTool).not.toHaveBeenCalled();
-  });
 
-  it("fails the next model step when a read tool already spent the budget and nothing was committed", async () => {
-    // The tool itself starts with time left, so the per-tool check lets it
-    // finish. The following model step is the one that must stop, and with
-    // no draft and no committed side effect the turn fails fast.
-    const lookupKnowledge = vi.fn(async () => {
-      await new Promise((r) => setTimeout(r, 40));
-      return { ok: true as const, data: { answer: "We open at 9." } };
+    afterEach(() => {
+      vi.useRealTimers();
     });
-    const chatStep = vi.fn(async () =>
-      toolStep("business_knowledge_lookup", { question: "hours?" })
-    );
-    const res = await runInlineChatTurn(baseArgs({ budgetMs: 25 }), {
-      chatStep,
-      lookupKnowledge
-    });
-    expect(res).toEqual({ ok: false, error: "model_failed", detail: "budget_exhausted" });
-    expect(lookupKnowledge).toHaveBeenCalledTimes(1);
-    expect(chatStep).toHaveBeenCalledTimes(1);
-  });
 
-  it("budget exhaustion AFTER a committed side effect degrades to the honest ok:true line", async () => {
-    const runActionTool = vi.fn(async () => {
-      await new Promise((r) => setTimeout(r, 40));
-      return { ok: true, messageId: "m1", toE164: "+15145550118" };
-    });
-    const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
-      toolStep("send_sms", { toE164: "+15145550118", body: "hi" })
-    );
-    const res = await runInlineChatTurn(
-      baseArgs({ actionToolGates: ALL_ON, budgetMs: 25 }),
-      { chatStep, runActionTool }
-    );
-    expect(res.ok).toBe(true);
-    if (res.ok) expect(res.content).toContain("Text sent to +15145550118");
-    // The budget was gone before a summary retry, so the note is the reply.
-    expect(chatStep).toHaveBeenCalledTimes(1);
-    expect(runActionTool).toHaveBeenCalledTimes(1);
-  });
-
-  it("still retries the summary when the turn has time left", async () => {
-    const runActionTool = vi.fn(async () => ({ ok: true, messageId: "m1", toE164: "+15145550118" }));
-    const chatStep = vi
-      .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
-      .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145550118", body: "hi" }))
-      .mockResolvedValueOnce({ text: null, functionCalls: [], modelContent: null, usage: null })
-      .mockResolvedValueOnce({
-        text: "I texted them.",
-        functionCalls: [],
-        modelContent: null,
-        usage: null
-      });
-    const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON, budgetMs: 30_000 }), {
-      chatStep,
-      runActionTool
-    });
-    expect(res.ok).toBe(true);
-    if (res.ok) expect(res.content).toBe("I texted them.");
-    expect(chatStep).toHaveBeenCalledTimes(3);
-    expect(chatStep.mock.calls[2][0].tools).toEqual([]);
-  });
-
-  it("does not start a later tool once the budget is spent, and keeps a draft already produced", async () => {
-    const compileFlow = vi.fn(async () => {
-      await new Promise((r) => setTimeout(r, 40));
-      return { ok: true as const, definition: VALID_DEFINITION, warnings: ["check step 2"] };
-    });
-    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => ({
-      text: null,
-      functionCalls: [
-        { name: "create_aiflow", args: { description: "text every new lead" } },
-        { name: "create_agent", args: { name: "Helper", instructions: "Help.", output_format: "markdown" } }
-      ],
-      modelContent: { role: "model" as const, parts: [{ text: "" }] },
-      usage: { promptTokens: 10, outputTokens: 10 }
-    }));
-    const res = await runInlineChatTurn(baseArgs({ budgetMs: 25 }), { chatStep, compileFlow });
-    expect(res.ok).toBe(true);
-    if (res.ok) {
-      expect(res.drafts).toEqual([
-        { kind: "aiflow", definition: VALID_DEFINITION, warnings: ["check step 2"] }
-      ]);
-      expect(res.content).toContain("prepared a draft");
+    async function spendMs(ms: number): Promise<void> {
+      await vi.advanceTimersByTimeAsync(ms);
     }
-    expect(compileFlow).toHaveBeenCalledTimes(1);
-    expect(chatStep).toHaveBeenCalledTimes(1);
-  });
 
-  it("does not start a later tool after a committed side effect once the budget is spent", async () => {
-    const runActionTool = vi.fn(async () => {
-      await new Promise((r) => setTimeout(r, 40));
-      return { ok: true, messageId: "m1", toE164: "+15145550118" };
+    it("stops starting new steps once budgetMs is exhausted, fails fast when nothing committed", async () => {
+      // Bugbot High (PR #687): a slow turn must not keep committing tools
+      // after the SMS worker's own timeout already fell back to Rowboat.
+      const runActionTool = vi.fn(async () => ({ ok: true, data: { slots: [] } }));
+      const chatStep = vi.fn(async (_p: GeminiChatStepParams) => {
+        await spendMs(10);
+        return toolStep("calendar_find_slots", {});
+      });
+      const res = await runInlineChatTurn(
+        baseArgs({ actionToolGates: ALL_ON, budgetMs: 5 }),
+        { chatStep, runActionTool }
+      );
+      expect(res).toEqual({ ok: false, error: "model_failed", detail: "budget_exhausted" });
+      // Only the first step ran; the second was refused by the budget check.
+      // The tool the late step asked for must not start either: the deadline
+      // already passed while the model was thinking.
+      expect(chatStep).toHaveBeenCalledTimes(1);
+      expect(runActionTool).not.toHaveBeenCalled();
     });
-    const chatStep = vi.fn(async (_p: GeminiChatStepParams) => ({
-      text: null,
-      functionCalls: [
-        { name: "send_sms", args: { toE164: "+15145550118", body: "one" } },
-        { name: "send_sms", args: { toE164: "+15145550118", body: "two" } }
-      ],
-      modelContent: { role: "model" as const, parts: [{ text: "" }] },
-      usage: { promptTokens: 10, outputTokens: 10 }
-    }));
-    const res = await runInlineChatTurn(
-      baseArgs({ actionToolGates: ALL_ON, budgetMs: 25 }),
-      { chatStep, runActionTool }
-    );
-    expect(runActionTool).toHaveBeenCalledTimes(1);
-    expect(res.ok).toBe(true);
-    if (res.ok) expect(res.content).toContain("Text sent to +15145550118");
-    expect(chatStep).toHaveBeenCalledTimes(1);
+
+    it("fails the next model step when a read tool already spent the budget and nothing was committed", async () => {
+      // The tool itself starts with time left, so the per-tool check lets it
+      // finish. The following model step is the one that must stop, and with
+      // no draft and no committed side effect the turn fails fast.
+      const lookupKnowledge = vi.fn(async () => {
+        await spendMs(400);
+        return { ok: true as const, data: { answer: "We open at 9." } };
+      });
+      const chatStep = vi.fn(async () =>
+        toolStep("business_knowledge_lookup", { question: "hours?" })
+      );
+      const res = await runInlineChatTurn(baseArgs({ budgetMs: 200 }), {
+        chatStep,
+        lookupKnowledge
+      });
+      expect(res).toEqual({ ok: false, error: "model_failed", detail: "budget_exhausted" });
+      expect(lookupKnowledge).toHaveBeenCalledTimes(1);
+      expect(chatStep).toHaveBeenCalledTimes(1);
+    });
+
+    it("budget exhaustion AFTER a committed side effect degrades to the honest ok:true line", async () => {
+      const runActionTool = vi.fn(async () => {
+        await spendMs(400);
+        return { ok: true, messageId: "m1", toE164: "+15145550118" };
+      });
+      const chatStep = vi.fn(async (_p: GeminiChatStepParams) =>
+        toolStep("send_sms", { toE164: "+15145550118", body: "hi" })
+      );
+      const res = await runInlineChatTurn(
+        baseArgs({ actionToolGates: ALL_ON, budgetMs: 200 }),
+        { chatStep, runActionTool }
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) expect(res.content).toContain("Text sent to +15145550118");
+      // The budget was gone before a summary retry, so the note is the reply.
+      expect(chatStep).toHaveBeenCalledTimes(1);
+      expect(runActionTool).toHaveBeenCalledTimes(1);
+    });
+
+    it("still retries the summary when the turn has time left", async () => {
+      const runActionTool = vi.fn(async () => ({ ok: true, messageId: "m1", toE164: "+15145550118" }));
+      const chatStep = vi
+        .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+        .mockResolvedValueOnce(toolStep("send_sms", { toE164: "+15145550118", body: "hi" }))
+        .mockResolvedValueOnce({ text: null, functionCalls: [], modelContent: null, usage: null })
+        .mockResolvedValueOnce({
+          text: "I texted them.",
+          functionCalls: [],
+          modelContent: null,
+          usage: null
+        });
+      const res = await runInlineChatTurn(baseArgs({ actionToolGates: ALL_ON, budgetMs: 30_000 }), {
+        chatStep,
+        runActionTool
+      });
+      expect(res.ok).toBe(true);
+      if (res.ok) expect(res.content).toBe("I texted them.");
+      expect(chatStep).toHaveBeenCalledTimes(3);
+      expect(chatStep.mock.calls[2][0].tools).toEqual([]);
+    });
+
+    // The 25ms/40ms pair this replaced flaked under full-suite load, where
+    // setup alone could exceed 25ms before the first tool started. On the
+    // mocked clock the margins are exact instead of wide: the first tool
+    // starts, the budget expires during it, and the second tool never starts.
+    it("does not start a later tool once the budget is spent, and keeps a draft already produced", async () => {
+      const compileFlow = vi.fn(async () => {
+        await spendMs(400);
+        return { ok: true as const, definition: VALID_DEFINITION, warnings: ["check step 2"] };
+      });
+      const chatStep = vi.fn(async (_p: GeminiChatStepParams) => ({
+        text: null,
+        functionCalls: [
+          { name: "create_aiflow", args: { description: "text every new lead" } },
+          { name: "create_agent", args: { name: "Helper", instructions: "Help.", output_format: "markdown" } }
+        ],
+        modelContent: { role: "model" as const, parts: [{ text: "" }] },
+        usage: { promptTokens: 10, outputTokens: 10 }
+      }));
+      const res = await runInlineChatTurn(baseArgs({ budgetMs: 200 }), { chatStep, compileFlow });
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.drafts).toEqual([
+          { kind: "aiflow", definition: VALID_DEFINITION, warnings: ["check step 2"] }
+        ]);
+        expect(res.content).toContain("prepared a draft");
+      }
+      expect(compileFlow).toHaveBeenCalledTimes(1);
+      expect(chatStep).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not start a later tool after a committed side effect once the budget is spent", async () => {
+      const runActionTool = vi.fn(async () => {
+        await spendMs(400);
+        return { ok: true, messageId: "m1", toE164: "+15145550118" };
+      });
+      const chatStep = vi.fn(async (_p: GeminiChatStepParams) => ({
+        text: null,
+        functionCalls: [
+          { name: "send_sms", args: { toE164: "+15145550118", body: "one" } },
+          { name: "send_sms", args: { toE164: "+15145550118", body: "two" } }
+        ],
+        modelContent: { role: "model" as const, parts: [{ text: "" }] },
+        usage: { promptTokens: 10, outputTokens: 10 }
+      }));
+      const res = await runInlineChatTurn(
+        baseArgs({ actionToolGates: ALL_ON, budgetMs: 200 }),
+        { chatStep, runActionTool }
+      );
+      expect(runActionTool).toHaveBeenCalledTimes(1);
+      expect(res.ok).toBe(true);
+      if (res.ok) expect(res.content).toContain("Text sent to +15145550118");
+      expect(chatStep).toHaveBeenCalledTimes(1);
+    });
+
+    it("treats DASHBOARD_CHAT_TURN_BUDGET_MS as the whole-turn deadline", async () => {
+      // The chat route passes this constant as budgetMs, so the turn's
+      // deadline is exactly 240s from its start. The route-side spy for
+      // that pass lives in api-dashboard-chat-post-route.test.ts; this pins
+      // the turn side: a tool that spends just under the constant still
+      // leaves room for the wrap-up step.
+      expect(DASHBOARD_CHAT_TURN_BUDGET_MS).toBe(240_000);
+      const lookupKnowledge = vi.fn(async () => {
+        await spendMs(DASHBOARD_CHAT_TURN_BUDGET_MS - 1_000);
+        return { ok: true as const, data: { answer: "We open at 9." } };
+      });
+      const chatStep = vi
+        .fn<(p: GeminiChatStepParams) => Promise<GeminiChatStepResult>>()
+        .mockResolvedValueOnce(toolStep("business_knowledge_lookup", { question: "hours?" }))
+        .mockResolvedValueOnce(textStep("We open at 9."));
+      const res = await runInlineChatTurn(
+        baseArgs({ budgetMs: DASHBOARD_CHAT_TURN_BUDGET_MS }),
+        { chatStep, lookupKnowledge }
+      );
+      expect(res).toMatchObject({ ok: true, content: "We open at 9." });
+      expect(chatStep).toHaveBeenCalledTimes(2);
+      expect(lookupKnowledge).toHaveBeenCalledTimes(1);
+    });
+
+    it("refuses the next step once a tool has spent DASHBOARD_CHAT_TURN_BUDGET_MS", async () => {
+      const lookupKnowledge = vi.fn(async () => {
+        await spendMs(DASHBOARD_CHAT_TURN_BUDGET_MS);
+        return { ok: true as const, data: { answer: "We open at 9." } };
+      });
+      const chatStep = vi.fn(async () =>
+        toolStep("business_knowledge_lookup", { question: "hours?" })
+      );
+      const res = await runInlineChatTurn(
+        baseArgs({ budgetMs: DASHBOARD_CHAT_TURN_BUDGET_MS }),
+        { chatStep, lookupKnowledge }
+      );
+      expect(res).toEqual({ ok: false, error: "model_failed", detail: "budget_exhausted" });
+      expect(lookupKnowledge).toHaveBeenCalledTimes(1);
+      expect(chatStep).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("omits the creation tools when includeCreationTools is false (no builder UI on the surface)", async () => {

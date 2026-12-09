@@ -21,6 +21,8 @@
 import { buildCustomTablesDigestMd } from "@/lib/custom-tables/core";
 import { countRowsByTable, listCustomTables } from "@/lib/custom-tables/db";
 import { getBusinessConfig } from "@/lib/db/configs";
+import { formatHoldOffNote, redactContestedValues } from "@/lib/knowledge-contradictions/holdoff";
+import { listOpenConflicts, type KnowledgeConflictRow } from "@/lib/knowledge-contradictions/store";
 import { getTelnyxVoiceRouteForBusiness } from "@/lib/db/telnyx-routes";
 import { formatConnectedMailboxes, listCoworkerMailSenders } from "@/lib/email/coworker-send";
 import {
@@ -52,6 +54,8 @@ export type ContextBlockDeps = {
   /** Injectable for tests; production reads the owner's own tables. */
   fetchTables?: typeof listCustomTables;
   countRows?: typeof countRowsByTable;
+  /** Open knowledge conflicts, for the hold-off note. Production reads the store. */
+  fetchConflicts?: typeof listOpenConflicts;
   /** Injectable resolvers/reads (tests). */
   resolveCalendar?: typeof resolveCalendarConnection;
   resolveEmail?: typeof resolveEmailConnection;
@@ -188,9 +192,24 @@ export async function buildBusinessContextBlock(
   const fetchConfig = deps.fetchConfig ?? getBusinessConfig;
   const fetchTables = deps.fetchTables ?? listCustomTables;
   const countRows = deps.countRows ?? countRowsByTable;
+  /* c8 ignore next -- production default; tests inject */
+  const fetchConflicts = deps.fetchConflicts ?? listOpenConflicts;
   try {
     const config = await fetchConfig(businessId);
     if (!config) return null;
+    // Best-effort, like the tables digest: a conflicts read that fails
+    // must not cost the owner their identity and memory context.
+    let openConflicts: KnowledgeConflictRow[] = [];
+    let holdOffNote: string | null = null;
+    try {
+      openConflicts = await fetchConflicts(businessId);
+      holdOffNote = formatHoldOffNote(openConflicts);
+    } catch (err) {
+      logger.warn("owner chat: open conflicts read failed", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
     const clipHead = (s: string): string =>
       s.length > BUSINESS_CONTEXT_MAX_CHARS
         ? `${s.slice(0, BUSINESS_CONTEXT_MAX_CHARS)}\n… (truncated)`
@@ -199,11 +218,16 @@ export async function buildBusinessContextBlock(
       s.length > BUSINESS_CONTEXT_MAX_CHARS
         ? `… (older content truncated)\n${s.slice(-BUSINESS_CONTEXT_MAX_CHARS)}`
         : s;
-    const identity = (config.identity_md ?? "").trim();
+    // While a conflict is open, every disputed spelling in the owner's
+    // own docs reads [unconfirmed], so the model never sees the number
+    // it must not quote. The redaction runs before memoryForPrompt so
+    // the merged memory copy is redacted too.
+    const identity = redactContestedValues((config.identity_md ?? "").trim(), openConflicts);
+    const soul = redactContestedValues((config.soul_md ?? "").trim(), openConflicts);
     const memory = memoryForPrompt(
       identity,
-      (config.memory_md ?? "").trim(),
-      (config.soul_md ?? "").trim()
+      redactContestedValues((config.memory_md ?? "").trim(), openConflicts),
+      soul
     ).trim();
     // Best-effort: a tables read that fails must not cost the owner their
     // identity and memory context, which is the load-bearing half.
@@ -234,12 +258,18 @@ export async function buildBusinessContextBlock(
         });
       }
     }
-    if (!identity && !memory && !tablesMd) return null;
-    const parts = [
-      "YOUR BUSINESS CONFIGURATION (identity + memory, the owner's own data; quote from it freely):"
-    ];
+    if (!identity && !memory && !tablesMd && !holdOffNote) return null;
+    // With an open conflict the hold-off overrides the block: the
+    // "quote from it freely" line is dropped, and the note sits first,
+    // ahead of the identity and memory it constrains, so the model reads
+    // the override before any business fact.
+    const header = holdOffNote
+      ? "YOUR BUSINESS CONFIGURATION (identity + memory, the owner's own data. The UNCONFIRMED FACTS note below overrides this block: do not quote any fact it marks unconfirmed.):"
+      : "YOUR BUSINESS CONFIGURATION (identity + memory, the owner's own data; quote from it freely):";
+    const parts = [header];
+    if (holdOffNote) parts.push(holdOffNote);
     if (identity) parts.push(`# identity.md\n${clipHead(identity)}`);
-    if ((identity || (config.soul_md ?? "").trim()) && memory) parts.push(KNOWLEDGE_WINS_LINE);
+    if ((identity || soul) && memory) parts.push(KNOWLEDGE_WINS_LINE);
     if (memory) parts.push(`# memory.md\n${clipTail(memory)}`);
     if (tablesMd) parts.push(tablesMd);
     return parts.join("\n\n");

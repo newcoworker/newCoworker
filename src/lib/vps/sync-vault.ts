@@ -65,6 +65,11 @@ import {
 import { buildGraphProjectionFiles } from "@/lib/memory/graph-projection";
 import { packTar } from "@/lib/tar/pack";
 import { HostingerClient, DEFAULT_HOSTINGER_BASE_URL } from "@/lib/hostinger/client";
+import { formatHoldOffNote, redactContestedValues } from "@/lib/knowledge-contradictions/holdoff";
+import {
+  listOpenConflicts,
+  type KnowledgeConflictRow
+} from "@/lib/knowledge-contradictions/store";
 import { logger } from "@/lib/logger";
 
 export type VaultSyncOk = {
@@ -121,6 +126,8 @@ export type VaultSyncDeps = {
   ) => Promise<{ entities: MemoryEntityRow[]; facts: MemoryFactRow[] }>;
   /** Override the graph-mode inheritance resolution (tests). */
   resolveGraphMode?: typeof resolveMemoryGraphMode;
+  /** Override the open-conflicts lookup (tests). */
+  fetchConflicts?: (businessId: string) => Promise<KnowledgeConflictRow[]>;
 };
 
 /**
@@ -171,32 +178,58 @@ export const DEFAULT_AGENT_INSTRUCTIONS_FALLBACK =
 export function buildAgentInstructions(
   config: Pick<ConfigRow, "soul_md" | "identity_md" | "memory_md" | "website_md" | "profile_md">,
   documentsMd: string = "",
+  openConflictsOrOpts: KnowledgeConflictRow[] | { brand?: string | BrandIdentity | null } = [],
   opts: { brand?: string | BrandIdentity | null } = {}
 ): string {
   const trim = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
-  const brand = toBrandIdentity(opts.brand);
+  // The third argument accepts either the open-conflicts array (the vault
+  // sync call) or the brand options object (the brand-scoped callers);
+  // both shapes predate the merge, so both keep working. A fourth
+  // argument carries the brand options when the third is the conflicts
+  // array.
+  const openConflicts: KnowledgeConflictRow[] = Array.isArray(openConflictsOrOpts)
+    ? openConflictsOrOpts
+    : [];
+  const brandOpts: { brand?: string | BrandIdentity | null } = Array.isArray(openConflictsOrOpts)
+    ? opts
+    : openConflictsOrOpts;
+  // A BrandIdentity object (key plus display name) resolves through
+  // toBrandIdentity; a bare string still matches on the heading text.
+  const brand = toBrandIdentity(brandOpts.brand);
   const filter = (md: string): { filtered: string; dropped: boolean } => {
     const filtered = filterBrandSections(md, brand);
     return { filtered, dropped: filtered !== md };
   };
-  const identityPart = filter(trim(config.identity_md));
-  const profilePart = filter(trim(config.profile_md));
-  const soulPart = filter(trim(config.soul_md));
-  const websitePart = filter(trim(config.website_md));
-  const documentsPart = filter(trim(documentsMd));
+  // While a conflict is open, every disputed spelling reads
+  // [unconfirmed] in the instructions, so the customer-facing coworker
+  // never sees the number it must not quote. Resolved conflicts pass
+  // through untouched: their values are settled and quotable again.
+  // Brand filtering runs first (a dropped section needs no redaction),
+  // then redaction runs over the visible text.
+  const redact = (value: string): string => redactContestedValues(value, openConflicts);
+  const section = (md: unknown): { text: string; dropped: boolean } => {
+    const part = filter(trim(md));
+    return { text: redact(part.filtered), dropped: part.dropped };
+  };
+  const identityPart = section(config.identity_md);
+  const profilePart = section(config.profile_md);
+  const soulPart = section(config.soul_md);
+  const websitePart = section(config.website_md);
+  const documentsPart = section(documentsMd);
   // The stored memory.md file stays the owner's document. The instructions
   // string drops bullets that contradict the knowledge document or a
   // specific instruction in soul, which is what the coworker actually reads.
-  // memoryForPrompt sees the brand-filtered identity and soul, so a memory
-  // bullet is only dropped for a contradiction the agent can actually see.
-  const memoryRaw = memoryForPrompt(identityPart.filtered, trim(config.memory_md), soulPart.filtered).trim();
-  const memoryPart = filter(memoryRaw);
-  const identity = identityPart.filtered;
-  const profile = profilePart.filtered;
-  const soul = soulPart.filtered;
-  const website = websitePart.filtered;
-  const documents = documentsPart.filtered;
-  const memory = memoryPart.filtered;
+  // memoryForPrompt sees the brand-filtered, redacted identity and soul,
+  // so a memory bullet is only dropped for a contradiction the agent can
+  // actually see.
+  const memoryRaw = memoryForPrompt(identityPart.text, trim(config.memory_md), soulPart.text).trim();
+  const memoryPart = section(memoryRaw);
+  const identity = identityPart.text;
+  const profile = profilePart.text;
+  const soul = soulPart.text;
+  const website = websitePart.text;
+  const documents = documentsPart.text;
+  const memory = memoryPart.text;
   const droppedBrandSections =
     identityPart.dropped ||
     profilePart.dropped ||
@@ -206,6 +239,12 @@ export function buildAgentInstructions(
     memoryPart.dropped;
   const parts = [identity, profile, soul, website, documents, memory].filter((s) => s.length > 0);
   if ((identity || soul) && memory) parts.push(KNOWLEDGE_WINS_LINE);
+  // Open contradictions hold off quoting the disputed fact until the owner
+  // settles it. The note names the fact and where the disagreement lives,
+  // never the values themselves, so the model says it will confirm
+  // instead of guessing.
+  const holdOffNote = formatHoldOffNote(openConflicts);
+  if (holdOffNote) parts.push(holdOffNote);
   if (parts.length === 0) return DEFAULT_AGENT_INSTRUCTIONS_FALLBACK;
   if (!brand && droppedBrandSections) parts.push(BRAND_POLICY_GUARD_LINE);
   return parts.join("\n\n");
@@ -498,9 +537,10 @@ export async function syncVaultToVps(
       facts: await listActiveFactsForBusiness(bid)
     }));
   const resolveGraphMode = deps.resolveGraphMode ?? resolveMemoryGraphMode;
+  const fetchConflicts = deps.fetchConflicts ?? listOpenConflicts;
   /* c8 ignore stop */
 
-  const [biz, config, key, documents] = await Promise.all([
+  const [biz, config, key, documents, openConflicts] = await Promise.all([
     fetchBusiness(businessId),
     fetchConfig(businessId),
     fetchSshKey(businessId),
@@ -512,6 +552,15 @@ export async function syncVaultToVps(
         error: err instanceof Error ? err.message : String(err)
       });
       return [] as BusinessDocumentRow[];
+    }),
+    // Same for open conflicts: a failed read syncs without the hold-off
+    // note, and the next sync picks it up.
+    fetchConflicts(businessId).catch((err: unknown) => {
+      logger.warn("syncVaultToVps: open conflicts read failed; syncing without hold-off note", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return [] as KnowledgeConflictRow[];
     })
   ]);
 
@@ -549,7 +598,7 @@ export async function syncVaultToVps(
   if (!publicIp) return { ok: false, reason: "no_public_ip" };
 
   const documentsMd = buildDocumentsDigestMd(documents, now);
-  const instructions = buildAgentInstructions(config, documentsMd);
+  const instructions = buildAgentInstructions(config, documentsMd, openConflicts);
 
   // On-box knowledge-graph projection (graph tenants only, mode off keeps
   // the command byte-identical). A graph read failure must never block the

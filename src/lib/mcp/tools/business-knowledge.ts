@@ -17,10 +17,16 @@ import { z } from "zod";
 import { McpToolError, requireMcpBusinessRole, resolveMcpBusinessId } from "@/lib/mcp/auth";
 import { defineMcpTool, TOOL_BEHAVIOR } from "@/lib/mcp/tooling";
 import {
+  formatHoldOffNote,
+  redactContestedValues
+} from "@/lib/knowledge-contradictions/holdoff";
+import { listOpenConflicts } from "@/lib/knowledge-contradictions/store";
+import {
   KNOWLEDGE_SPLICE_MAX_CHARS,
   readBusinessKnowledge,
   updateBusinessKnowledgeCore
 } from "@/lib/knowledge-tools/identity-sections";
+import { logger } from "@/lib/logger";
 
 const SECTION_SHAPE = z.object({
   index: z.number(),
@@ -44,10 +50,11 @@ export const getBusinessKnowledgeTool = defineMcpTool({
   annotations: TOOL_BEHAVIOR.readLocal,
   outputSchema: z.object({
     sections: z.array(SECTION_SHAPE),
-    total_chars: z.number()
+    total_chars: z.number(),
+    hold_off_note: z.string().optional()
   }),
   description:
-    "Read the coworker's identity document (services, pricing, greetings, policies) split into its markdown sections, each with a stable index. Call this BEFORE update_business_knowledge so you edit the right section with its real current text. Owner only.",
+    "Read the coworker's identity document (services, pricing, greetings, policies) split into its markdown sections, each with a stable index. Call this BEFORE update_business_knowledge so you edit the right section with its real current text. Owner only. While a fact is in dispute, every disputed value in the sections reads [unconfirmed] and the output carries a hold_off_note naming the fact: never quote a [unconfirmed] value, say you will confirm it with the owner. A section showing [unconfirmed] is redacted, not the real text: never write it back through update_business_knowledge, which refuses content containing [unconfirmed]. Confirm the value with the owner first, then write the confirmed value.",
   schema: {
     business_id: z
       .string()
@@ -58,7 +65,33 @@ export const getBusinessKnowledgeTool = defineMcpTool({
   handler: async (args, auth) => {
     const businessId = await resolveMcpBusinessId(auth, args.business_id);
     await requireOwner(auth, businessId);
-    return await readBusinessKnowledge(businessId);
+    const read = await readBusinessKnowledge(businessId);
+    // The hold-off, same shape as buildBusinessContextBlock: while a
+    // conflict is open, every disputed value reads [unconfirmed] and the
+    // note rides along, so the model never sees the number it must not
+    // quote. The note itself never prints a contested value. Best-effort
+    // like the context block: a conflicts read that fails must not take
+    // down the knowledge read, it degrades to the unredacted sections.
+    // With no open conflict the output is byte-identical to before.
+    let conflicts: Awaited<ReturnType<typeof listOpenConflicts>> = [];
+    try {
+      conflicts = await listOpenConflicts(businessId);
+    } catch (err) {
+      logger.warn("mcp get_business_knowledge: open conflicts read failed", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return read;
+    }
+    const holdOffNote = formatHoldOffNote(conflicts);
+    if (!holdOffNote) return read;
+    let totalChars = read.total_chars;
+    const sections = read.sections.map((section) => {
+      const content = redactContestedValues(section.content, conflicts);
+      totalChars += content.length - section.content.length;
+      return { ...section, content };
+    });
+    return { sections, total_chars: totalChars, hold_off_note: holdOffNote };
   }
 });
 
@@ -75,7 +108,7 @@ export const updateBusinessKnowledgeTool = defineMcpTool({
     message: z.string().optional()
   }),
   description:
-    `Replace ONE section of the coworker's identity document, or append one new heading-led section. Whole-document rewrites are refused by design: call get_business_knowledge first, then target the section by heading or index. mode "replace" keeps the section's heading line and swaps its body; mode "append_section" adds new content that must start with its own markdown heading. Content is capped at ${KNOWLEDGE_SPLICE_MAX_CHARS} characters per edit. The live coworker picks the change up right away. Owner only. A replace that would REMOVE lines takes two calls: the first call (without confirm_removal) writes nothing and returns the exact removed lines with needs_confirmation true, show those lines to the owner and ask for an explicit yes, then call again with the same edit plus confirm_removal true. Only a clear yes applies it; a no, or anything ambiguous, means do not call again and nothing was changed. A pure add (append_section, or a replace that removes no line) applies on the first call and needs no confirmation.`,
+    `Replace ONE section of the coworker's identity document, or append one new heading-led section. Whole-document rewrites are refused by design: call get_business_knowledge first, then target the section by heading or index. mode "replace" keeps the section's heading line and swaps its body; mode "append_section" adds new content that must start with its own markdown heading. Content is capped at ${KNOWLEDGE_SPLICE_MAX_CHARS} characters per edit. Content containing [unconfirmed] is refused: that marker means the value is unsettled, confirm it with the owner first. The live coworker picks the change up right away. Owner only. A replace that would REMOVE lines takes two calls: the first call (without confirm_removal) writes nothing and returns the exact removed lines with needs_confirmation true, show those lines to the owner and ask for an explicit yes, then call again with the same edit plus confirm_removal true. Only a clear yes applies it; a no, or anything ambiguous, means do not call again and nothing was changed. A pure add (append_section, or a replace that removes no line) applies on the first call and needs no confirmation.`,
   schema: {
     business_id: z
       .string()

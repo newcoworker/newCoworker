@@ -27,6 +27,11 @@
  *   - POST /emails, a Resend /emails stand-in (the suite points the worker's
  *     RESEND_API_BASE here): records the send and answers with a fresh id,
  *     so a flow email's DELIVERED recipient/subject/body is assertable.
+ *   - POST /v<version>/<phone_number_id>/messages, a Meta Graph stand-in
+ *     for WhatsApp Cloud API template sends (the knowledge-contradiction
+ *     alert suite routes graph.facebook.com here with a fetch stub):
+ *     records the send and answers with a fresh wamid, so the owner-alert
+ *     template name, recipient, and body params are assertable end to end.
  *   - POST /api/internal/aiflow-email-poll / aiflow-calendar-poll, the
  *     worker kicks these fire-and-forget every tick once AIFLOW_PLATFORM_URL
  *     is set; answered 200 so the logs stay quiet.
@@ -55,12 +60,30 @@ export type RecordedResendSend = {
   body: { to?: string | string[]; from?: string; subject?: string; text?: string };
 };
 
+export type RecordedMetaWhatsAppSend = {
+  authorization: string | null;
+  phoneNumberId: string;
+  body: {
+    to?: string;
+    type?: string;
+    template?: {
+      name?: string;
+      language?: { code?: string };
+      components?: Array<{
+        type?: string;
+        parameters?: Array<{ type?: string; text?: string }>;
+      }>;
+    };
+  };
+};
+
 export type FakeApp = {
   port: number;
   precheckCalls: RecordedPrecheckCall[];
   bookingContextCalls: RecordedBookingContextCall[];
   telnyxSends: RecordedTelnyxSend[];
   resendSends: RecordedResendSend[];
+  metaWhatsAppSends: RecordedMetaWhatsAppSend[];
   /** Queue the NEXT precheck answer (FIFO). Pass calendarUnread to hold the send. */
   scriptPrecheck(booked: boolean, calendarUnread?: boolean): void;
   /** Queue an HTTP failure for the NEXT precheck call (FIFO, shared queue). */
@@ -114,6 +137,7 @@ async function openFakeApp(port: number, release: () => void): Promise<FakeApp> 
   const telnyxSends: RecordedTelnyxSend[] = [];
   const telnyxScripted: Array<{ status: number }> = [];
   const resendSends: RecordedResendSend[] = [];
+  const metaWhatsAppSends: RecordedMetaWhatsAppSend[] = [];
 
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -193,6 +217,21 @@ async function openFakeApp(port: number, release: () => void): Promise<FakeApp> 
         });
         return answer(200, { id: `fake-email-${resendSends.length}` });
       }
+      const metaMatch = req.url?.match(/^\/v\d+\.\d+\/([^/]+)\/messages$/);
+      if (metaMatch) {
+        let body: RecordedMetaWhatsAppSend["body"] = {};
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        } catch {
+          return answer(400, { error: { message: "bad json" } });
+        }
+        metaWhatsAppSends.push({
+          authorization: req.headers.authorization ?? null,
+          phoneNumberId: metaMatch[1] ?? "",
+          body
+        });
+        return answer(200, { messages: [{ id: `wamid.fake-${metaWhatsAppSends.length}` }] });
+      }
       // Poll kicks and anything else the worker fires at the platform.
       return answer(200, { ok: true, data: {} });
     });
@@ -211,6 +250,7 @@ async function openFakeApp(port: number, release: () => void): Promise<FakeApp> 
     bookingContextCalls,
     telnyxSends,
     resendSends,
+    metaWhatsAppSends,
     scriptPrecheck: (booked: boolean, calendarUnread = false) => {
       scripted.push({ booked, calendarUnread });
     },

@@ -90,6 +90,11 @@ import type { GeminiFunctionDeclaration } from "@/lib/gemini-chat";
 import { logger } from "@/lib/logger";
 import { OWNER_SURFACES } from "@/lib/owner-surfaces/registry";
 import { runClaimLead, type ClaimActor } from "@/lib/leads/claim-tool";
+import {
+  knowledgeConflictActorKey,
+  resolveKnowledgeConflictFromChat
+} from "@/lib/knowledge-contradictions/chat-resolve";
+import { listOpenConflicts } from "@/lib/knowledge-contradictions/store";
 
 /** Tool names as declared to the inline Gemini call (base keys, no prefix). */
 export const ACTION_TOOL_NAMES = [
@@ -122,7 +127,8 @@ export const ACTION_TOOL_NAMES = [
   "custom_table_create",
   "custom_table_update_schema",
   "custom_table_delete",
-  "custom_table_restore"
+  "custom_table_restore",
+  "resolve_knowledge_conflict"
 ] as const;
 
 export type ActionToolName = (typeof ACTION_TOOL_NAMES)[number];
@@ -247,6 +253,17 @@ export type ActionToolGates = {
   custom_table_update_schema: boolean;
   custom_table_delete: boolean;
   custom_table_restore: boolean;
+  /**
+   * Confirm a disputed business fact from chat ("it is $150/week").
+   * Rides the `update_business_knowledge` Settings toggle AND the
+   * caller's owner role, computed per turn by the chat route: a manager
+   * or staff speaker never even sees this tool declared, and the core
+   * refuses them again at call time. INLINE-ONLY by design: the Rowboat
+   * fallback carries no caller role, so it gets no dashboard_ twin (see
+   * chat-resolve.ts). The undo rides the same gate, a surface that can
+   * confirm a value must be able to take the confirmation back.
+   */
+  resolve_knowledge_conflict: boolean;
 };
 
 // Every clock time in an outbound body carries a named timezone (KYP/Ayanna
@@ -774,6 +791,37 @@ const MANAGE_EMPLOYEE_DECLARATION: GeminiFunctionDeclaration = {
   }
 };
 
+const RESOLVE_KNOWLEDGE_CONFLICT_DECLARATION: GeminiFunctionDeclaration = {
+  name: "resolve_knowledge_conflict",
+  description:
+    "Confirm the true value of a fact the business's records disagree about (an open knowledge conflict, shown in the UNCONFIRMED FACTS note and on the dashboard card). Use ONLY when the owner, in this conversation, settles such a fact (\"it is $150/week\", \"the price is $200/week\"). It rewrites every place that states the old value to the confirmed value, through the same path as the dashboard card, and the result names what changed. Pass conflict_id when the owner names the id from the dashboard card, otherwise pass fact as the fact label from the UNCONFIRMED FACTS note (e.g. \"price\", \"business hours (Saturday)\", or \"refund policy\"). Pass revert true when the owner says to undo a confirmation they just made (\"put that back\", \"undo the price fix\"), which puts every rewritten place back and re-opens the conflict. Owner only: the tool is never declared to a manager or staff speaker. After the tool returns, tell the owner exactly what it changed, reading the result's message.",
+  parameters: {
+    type: "object",
+    properties: {
+      conflict_id: {
+        type: "string",
+        description: "The conflict id from the dashboard card, when the owner names one."
+      },
+      fact: {
+        type: "string",
+        description:
+          "The fact label from the UNCONFIRMED FACTS note, e.g. \"price\", \"business hours (Saturday)\", or \"refund policy\". Use this when no conflict id was named."
+      },
+      confirmed_value: {
+        type: "string",
+        description:
+          "The true value as the owner stated it, e.g. \"$150/week\". Pick one of the values found, or type the current value. Omit when reverting."
+      },
+      revert: {
+        type: "boolean",
+        description:
+          "True ONLY to undo a confirmation: puts every rewritten place back and re-opens the conflict."
+      }
+    },
+    required: []
+  }
+};
+
 
 // ---------------------------------------------------------------------
 // Custom tables (the owner's own Tables page). Kept in lockstep with the
@@ -1023,7 +1071,8 @@ const DECLARATIONS: Record<ActionToolName, GeminiFunctionDeclaration> = {
   flag_contact_spam: FLAG_CONTACT_SPAM_DECLARATION,
   set_contact_reply_mode: SET_CONTACT_REPLY_MODE_DECLARATION,
   claim_lead: CLAIM_LEAD_DECLARATION,
-  manage_employee: MANAGE_EMPLOYEE_DECLARATION
+  manage_employee: MANAGE_EMPLOYEE_DECLARATION,
+  resolve_knowledge_conflict: RESOLVE_KNOWLEDGE_CONFLICT_DECLARATION
 };
 
 /**
@@ -1169,6 +1218,16 @@ const manageEmployeeArgsSchema = z.object({
   wholeTeamOffers: z.boolean().optional()
 });
 
+// Same shape as the dashboard card's POST body (conflictId,
+// confirmedValue, revert): the executor hands it straight to the shared
+// chat core, so the two doors cannot drift apart.
+const resolveKnowledgeConflictArgsSchema = z.object({
+  conflict_id: z.string().uuid().optional(),
+  fact: z.string().trim().max(200).optional(),
+  confirmed_value: z.string().max(200).optional(),
+  revert: z.boolean().optional()
+});
+
 // Same caps as the Rowboat dispatch's dashboardGenerateImageArgsSchema.
 const generateImageArgsSchema = z.object({
   prompt: z.string().min(1).max(2000),
@@ -1275,6 +1334,15 @@ export type ActionToolDeps = {
   claimCaller?: ClaimActor;
   /** Injectable claim core (tests). */
   claimLead?: typeof runClaimLead;
+  /**
+   * Injectable conflict-confirmation core (tests). The default is the
+   * shared chat core: the same resolveConflict path, rate limit, and
+   * undo as the dashboard card. The executor never rewrites anything
+   * itself.
+   */
+  resolveKnowledgeConflict?: typeof resolveKnowledgeConflictFromChat;
+  /** Injectable open-conflict list for fact matching (tests). */
+  listOpenConflicts?: typeof listOpenConflicts;
 };
 
 /**
@@ -1333,6 +1401,8 @@ export async function executeActionTool(
   const manageRoster = deps.manageRoster ?? manageEmployee;
   const undoAiFlowEdit = deps.undoFlowEdit ?? undoAiFlowEditTool;
   const claimLead = deps.claimLead ?? runClaimLead;
+  const resolveFromChat = deps.resolveKnowledgeConflict ?? resolveKnowledgeConflictFromChat;
+  const listConflicts = deps.listOpenConflicts ?? listOpenConflicts;
   /* c8 ignore stop */
 
   // Outbound-first recipients must exist as contacts (KYP/Ayanna, Jul 20
@@ -1827,6 +1897,49 @@ export async function executeActionTool(
         // Shared core: the same db helpers the Employees page writes through,
         // so the AI path and the page cannot drift. Never throws.
         return await manageRoster(businessId, parsed.data);
+      }
+      case "resolve_knowledge_conflict": {
+        const parsed = resolveKnowledgeConflictArgsSchema.safeParse(call.args);
+        if (!parsed.success) {
+          return { ok: false, message: `invalid_args:${parsed.error.issues[0]?.message}` };
+        }
+        // Owner-only, through the shared chat core: the same
+        // resolveConflict path, rate limit, and undo as the dashboard
+        // card. The speaker is the surface's verified caller, never the
+        // model: claimCaller carries the role, and the actor is the
+        // canonical key (their normalized email, or the flow-edit actor
+        // when the surface has no email), the same key the card
+        // computes, so both paths share one budget and one actor.
+        // A missing or non-owner speaker refuses here, before any read.
+        const result = await resolveFromChat(
+          {
+            businessId,
+            ...(parsed.data.conflict_id ? { conflictId: parsed.data.conflict_id } : {}),
+            ...(parsed.data.fact ? { fact: parsed.data.fact } : {}),
+            ...(parsed.data.confirmed_value !== undefined
+              ? { confirmedValue: parsed.data.confirmed_value }
+              : {}),
+            ...(parsed.data.revert === true ? { revert: true } : {}),
+            actor: knowledgeConflictActorKey(deps.claimCaller?.email, deps.flowEditActor),
+            role: deps.claimCaller?.role ?? null
+          },
+          { listConflicts }
+        );
+        if (!result.ok) {
+          return { ok: false, code: result.code, message: result.message };
+        }
+        return {
+          ok: true,
+          resolved: result.resolved,
+          undone: result.undone,
+          conflictId: result.conflictId,
+          ...(result.confirmedValue !== undefined
+            ? { confirmedValue: result.confirmedValue }
+            : {}),
+          edits: result.edits,
+          message: result.message,
+          note: `Tell the owner exactly what changed: ${result.message}`
+        };
       }
     }
   } catch (err) {
