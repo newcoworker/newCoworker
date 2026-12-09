@@ -15,6 +15,18 @@
  * resubscribe reuses the canceled row and clears the stamp in that write,
  * because cancel has already nulled the period cache the webhook compares.
  *
+ * That renewal-path clear is best effort, so the sweep does not depend on it.
+ * The stamp can outlive its term when something else advances the cached
+ * Stripe period first (the voice quota JIT refresh in
+ * `supabase/functions/_shared/voice_reserve.ts` rewrites the period cache
+ * without touching the stamp, and a later webhook then sees no advance), or
+ * when the previous period was nulled by a cancel before a paid reinstate.
+ * So the sweep treats a stamp as spent only for the term it was written in:
+ * a stamp earlier than the current prepaid period's start belongs to a
+ * previous term and no longer blocks (`contractTermNudgeStampSpent`). The
+ * claim is a compare-and-set on the stamp value that was read, so two
+ * overlapping passes still produce one email per term.
+ *
  * `contract_auto_renew` is NOT taken at face value. A term row can legitimately
  * point at a CANCELED Stripe subscription: when a Hostinger order fails-but-
  * charges, the recovery adopts the already-paid box and keeps the canceled
@@ -186,6 +198,35 @@ export function contractTermNudgeRenewalClear(
   return { contract_term_nudge_sent_at: null };
 }
 
+/**
+ * True when the row's nudge stamp was written during the CURRENT prepaid
+ * term, so it must keep blocking the nudge.
+ *
+ * A stamp written before the current Stripe period started belongs to an
+ * earlier term. This is the same boundary rule as
+ * `shouldClearContractTermNudgeForNewTerm`, applied at read time instead of
+ * relying on a renewal write having cleared the stamp:
+ * - no stamp: not spent;
+ * - current period is month-to-month (the rollover after a term we already
+ *   warned about), or has no readable start: spent, never re-armed;
+ * - otherwise spent only if the stamp is at or after the period start
+ *   (minus the one-hour boundary slack).
+ */
+function contractTermNudgeStampSpent(row: {
+  contract_term_nudge_sent_at?: string | null;
+  stripe_current_period_start?: string | null;
+  stripe_current_period_end?: string | null;
+}): boolean {
+  if (!row.contract_term_nudge_sent_at) return false;
+  if (!row.stripe_current_period_start || !row.stripe_current_period_end) return true;
+  const stamp = Date.parse(row.contract_term_nudge_sent_at);
+  const start = Date.parse(row.stripe_current_period_start);
+  const end = Date.parse(row.stripe_current_period_end);
+  if (!Number.isFinite(stamp) || !Number.isFinite(start) || !Number.isFinite(end)) return true;
+  if (end - start <= MONTHLY_PERIOD_MAX_MS) return true;
+  return stamp + TERM_BOUNDARY_SLACK_MS >= start;
+}
+
 /** Eligible when now is inside [periodEnd - 5 business days, periodEnd). */
 export function isContractTermNudgeDue(periodEndAt: string, now: Date): boolean {
   const periodEndMs = Date.parse(periodEndAt);
@@ -211,7 +252,7 @@ export function isContractTermNudgeCandidate(
   if (effectiveAutoRenew) return false;
   if (row.cancel_at_period_end) return false;
   if (row.billing_paused) return false;
-  if (row.contract_term_nudge_sent_at) return false;
+  if (contractTermNudgeStampSpent(row)) return false;
   if (row.tier !== "starter" && row.tier !== "standard") return false;
   if (!row.stripe_current_period_end) return false;
   if (isCommitmentElapsed(row, now)) return false;
@@ -224,18 +265,29 @@ async function loadCandidates(
 ): Promise<ContractTermNudgeCandidate[]> {
   const nowIso = now.toISOString();
   const scanEnd = new Date(now.getTime() + CONTRACT_TERM_NUDGE_SCAN_DAYS * 24 * 60 * 60 * 1000);
-  const { data, error } = await db
-    .from("subscriptions")
-    .select(COLUMNS)
-    .in("billing_period", ["annual", "biennial"])
-    .eq("status", "active")
-    .is("contract_term_nudge_sent_at", null)
-    .gt("stripe_current_period_end", nowIso)
-    .lte("stripe_current_period_end", scanEnd.toISOString())
-    .order("stripe_current_period_end", { ascending: true })
-    .limit(CONTRACT_TERM_NUDGE_BATCH_LIMIT);
-  if (error) throw new Error(`loadContractTermNudgeCandidates: ${error.message}`);
-  return (data ?? []) as unknown as ContractTermNudgeCandidate[];
+  // Stamped rows are loaded too: a stamp from a previous term must not hide
+  // this term's nudge. contractTermNudgeStampSpent decides per row. Because
+  // stamped rows now share the scan, read it in pages of
+  // CONTRACT_TERM_NUDGE_BATCH_LIMIT until a short page, so stamped rows with
+  // earlier period ends can never push an eligible row past a single limit.
+  const rows: ContractTermNudgeCandidate[] = [];
+  for (let from = 0; ; from += CONTRACT_TERM_NUDGE_BATCH_LIMIT) {
+    const { data, error } = await db
+      .from("subscriptions")
+      .select(COLUMNS)
+      .in("billing_period", ["annual", "biennial"])
+      .eq("status", "active")
+      .gt("stripe_current_period_end", nowIso)
+      .lte("stripe_current_period_end", scanEnd.toISOString())
+      .order("stripe_current_period_end", { ascending: true })
+      .order("id", { ascending: true })
+      .range(from, from + CONTRACT_TERM_NUDGE_BATCH_LIMIT - 1);
+    if (error) throw new Error(`loadContractTermNudgeCandidates: ${error.message}`);
+    const page = (data ?? []) as unknown as ContractTermNudgeCandidate[];
+    rows.push(...page);
+    if (page.length < CONTRACT_TERM_NUDGE_BATCH_LIMIT) break;
+  }
+  return rows;
 }
 
 /**
@@ -244,15 +296,24 @@ async function loadCandidates(
 export async function claimContractTermNudge(
   db: SupabaseClient,
   subscriptionId: string,
-  sentAt: Date
+  sentAt: Date,
+  /**
+   * The stamp value read for this row. The claim only lands if the column
+   * still holds exactly that value, so a previous term's stamp can be
+   * replaced while a concurrent pass that already re-stamped it wins alone.
+   * Defaults to null (claim only an unstamped row).
+   */
+  observedStamp: string | null = null
 ): Promise<boolean> {
-  const { data, error } = await db
+  const base = db
     .from("subscriptions")
     .update({ contract_term_nudge_sent_at: sentAt.toISOString() })
-    .eq("id", subscriptionId)
-    .is("contract_term_nudge_sent_at", null)
-    .select("id")
-    .maybeSingle();
+    .eq("id", subscriptionId);
+  const guarded =
+    observedStamp === null
+      ? base.is("contract_term_nudge_sent_at", null)
+      : base.eq("contract_term_nudge_sent_at", observedStamp);
+  const { data, error } = await guarded.select("id").maybeSingle();
   if (error) throw new Error(`claimContractTermNudge: ${error.message}`);
   return data !== null;
 }
@@ -318,14 +379,24 @@ export async function sweepContractTermNudges(
     return result;
   }
 
-  const rows = await withSignupPromos(loaded, db);
+  // Rows whose stamp was written in this term can never send today. Drop them
+  // before the signup-promo lookup, which sends one `.in()` over every
+  // business id, so stamped rows that share the paged scan cannot bloat it.
+  const actionable = loaded.filter(
+    (row) => !row.contract_term_nudge_sent_at || !contractTermNudgeStampSpent(row)
+  );
+  result.skipped += loaded.length - actionable.length;
+  const rows = await withSignupPromos(actionable, db);
 
   for (const row of rows) {
     try {
       // Check every condition EXCEPT auto-renew first, so the Stripe probe
       // below runs only for rows that would otherwise be emailed today.
       if (!isContractTermNudgeCandidate(row, now, false)) {
-        if (shouldRetireContractTermNudgeCandidate(row, now)) {
+        // Only an unstamped row needs retiring. A row stamped in an earlier
+        // term is already out of the way for this term, and rewriting it
+        // daily would only churn the row.
+        if (!row.contract_term_nudge_sent_at && shouldRetireContractTermNudgeCandidate(row, now)) {
           await claimContractTermNudge(db, row.id, now);
         }
         result.skipped += 1;
@@ -351,7 +422,7 @@ export async function sweepContractTermNudges(
         continue;
       }
 
-      const claimed = await claimContractTermNudge(db, row.id, now);
+      const claimed = await claimContractTermNudge(db, row.id, now, row.contract_term_nudge_sent_at);
       if (!claimed) {
         result.skipped += 1;
         continue;
