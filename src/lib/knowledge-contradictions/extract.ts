@@ -2239,15 +2239,17 @@ function normalizePriceLabel(raw: string): string | null {
 /** Noun phrase immediately after the amount: "$100/week management fee". */
 function followingPriceLabel(text: string, end: number): string | null {
   const after = text.slice(end, end + 40);
-  // A comma, a sentence end, or a conjunction starts a new clause
-  // ("$100/week, and we can start", "$100/week and we can start"),
+  // A comma, a sentence end, a line break, or a conjunction starts a
+  // new clause ("$100/week, and we can start", "$100/week\nCall us"),
   // not a product name. "$100/week management fee" has the name
-  // immediately after the amount. Cut the phrase at a later "and".
+  // immediately after the amount, on the same line. Cut the phrase
+  // at a later "and".
   if (/^\s*[,.;!?]/.test(after)) return null;
   if (/^\s*(?:and|or|but)\b/i.test(after)) return null;
-  const match = /^\s+([A-Za-z][A-Za-z0-9'/-]*(?:\s+[A-Za-z][A-Za-z0-9'/-]*){0,3})/.exec(after);
+  const match = /^(\s+)([A-Za-z][A-Za-z0-9'/-]*(?:[ \t]+[A-Za-z][A-Za-z0-9'/-]*){0,3})/.exec(after);
   if (!match) return null;
-  const phrase = (match[1] as string).split(/\s+(?:and|or|but)\b/i)[0] as string;
+  if ((match[1] as string).includes("\n")) return null;
+  const phrase = (match[2] as string).split(/\s+(?:and|or|but)\b/i)[0] as string;
   return normalizePriceLabel(phrase);
 }
 

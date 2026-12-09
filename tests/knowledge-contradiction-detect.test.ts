@@ -652,6 +652,21 @@ describe("knowledge-contradiction detect", () => {
     expect(conflicts[0]?.values.map((value) => value.displayValue)).toEqual(["$100/week", "$200/week"]);
   });
 
+  it("does not take the next line as the price label", () => {
+    const facts = extractFacts({
+      source: "identity",
+      location: "identity.md",
+      ref: { kind: "identity" },
+      text: "Management fee: $100/week\nCall us at (480) 555-0100."
+    });
+    expect(facts.find((fact) => fact.kind === "price")?.label).toBe("management fee");
+    const conflicts = detectConflicts([
+      source("Management fee: $100/week\nCall us at (480) 555-0100."),
+      source("Management fee: $200/week\nVisit the office.", "soul.md")
+    ]);
+    expect(conflicts).toHaveLength(1);
+  });
+
   it("labels a price from the words right after the amount", () => {
     const conflicts = detectConflicts([
       source("$100/week management fee."),
