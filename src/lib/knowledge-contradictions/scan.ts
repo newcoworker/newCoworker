@@ -352,7 +352,7 @@ type ScanBusinessDeps = {
   dryRun?: boolean;
 };
 
-export type KnowledgeConflictFinding = {
+type KnowledgeConflictFinding = {
   businessId: string;
   alertText: string;
   conflicts: Array<{
@@ -387,19 +387,16 @@ async function loadEntities(businessId: string): Promise<MemoryEntityRow[]> {
   }
 }
 
-async function loadContactSet(businessId: string, sinceIso: string): Promise<DetectContacts> {
+async function loadContactSet(businessId: string, _sinceIso: string): Promise<DetectContacts> {
   try {
     const db = await createSupabaseServiceClient();
     const business = await getBusiness(businessId, db);
-    const [entities, contactsRes, smsRes] = await Promise.all([
+    // Recent outbound recipients are added in gatherSources from the
+    // residency-routed outbound read. sms_outbound_log is purged from
+    // central for a vps tenant, so this helper does not query it.
+    const [entities, contactsRes] = await Promise.all([
       loadEntities(businessId),
-      db.from("contacts").select("customer_e164, alias_e164s").eq("business_id", businessId).limit(2000),
-      db
-        .from("sms_outbound_log")
-        .select("to_e164")
-        .eq("business_id", businessId)
-        .gte("created_at", sinceIso)
-        .limit(OUTBOUND_LIMIT)
+      db.from("contacts").select("customer_e164, alias_e164s").eq("business_id", businessId).limit(2000)
     ]);
     const phones: string[] = [];
     const addresses: string[] = [];
@@ -415,8 +412,6 @@ async function loadContactSet(businessId: string, sinceIso: string): Promise<Det
       if (row.customer_e164) phones.push(row.customer_e164);
       for (const alias of row.alias_e164s ?? []) phones.push(alias);
     }
-    const smsRows = (smsRes.data ?? []) as Array<{ to_e164?: string | null }>;
-    for (const row of smsRows) if (row.to_e164) phones.push(row.to_e164);
     return {
       phones,
       addresses,
@@ -707,7 +702,7 @@ function isBusinessEntity(entity: MemoryEntityRow | undefined, businessName: str
 }
 
 /** Phones and emails masked for a review log an operator can read. */
-export function maskReviewText(value: string): string {
+function maskReviewText(value: string): string {
   const emails = value.replace(/\b([A-Z0-9._%+-])[A-Z0-9._%+-]*@([A-Z0-9.-]+\.[A-Z]{2,})\b/gi, "$1***@$2");
   return emails.replace(/\+?\d[\d\s().-]{8,}\d/g, (phone) => {
     const digits = phone.replace(/\D/g, "");

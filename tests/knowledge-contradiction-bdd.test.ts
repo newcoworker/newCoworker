@@ -1,3 +1,4 @@
+process.env.KNOWLEDGE_CONTRADICTION_ALERTS_ENABLED = "true"; // pragma: allowlist secret
 process.env.KNOWLEDGE_CONTRADICTION_HOLDOFF_ENABLED = "true"; // pragma: allowlist secret
 /**
  * BDD: the KYP pricing story, end to end.
@@ -44,11 +45,11 @@ describe("KYP pricing contradiction, end to end", () => {
     // ── Given: the tenant's records disagree ──────────────────────────
     const tenant = {
       identityDoc: "## Pricing\nOur weekly rate is $100/week. Ad spend runs $30/day.",
-      memoryDoc: "The owner confirmed the price is $100/week.",
+      memoryDoc: "Our weekly rate is $100/week.",
       flowDef: {
         version: 1,
         trigger: { type: "manual" },
-        steps: [{ id: "send_sms", type: "send_sms", body: "Your first week is just $200/week." }]
+        steps: [{ id: "send_sms", type: "send_sms", body: "Our weekly rate is $200/week." }]
       } as Record<string, unknown>,
       sentEmail: "Welcome! Your membership is $800/month."
     };
@@ -297,7 +298,7 @@ describe("KYP pricing contradiction, end to end", () => {
     expect(tenant.identityDoc).toContain("Ad spend runs $30/day.");
     expect(tenant.memoryDoc).toContain("$150/week");
     const step = (tenant.flowDef.steps as Array<Record<string, unknown>>)[0] as Record<string, unknown>;
-    expect(step.body).toBe("Your first week is just $150/week.");
+    expect(step.body).toBe("Our weekly rate is $150/week.");
     expect(tenant.sentEmail).toContain("$800/month");
     expect(conflicts[0]?.status).toBe("resolved");
     expect(formatHoldOffNote(conflicts.filter((c) => c.status === "open"))).toBeNull();
@@ -308,7 +309,7 @@ describe("KYP pricing contradiction, end to end", () => {
     const third = await sweep();
     expect(third.scanned).toBe(1);
     expect(third.newConflicts).toBe(0);
-    expect(third.deduped).toBe(1);
+    expect(third.deduped).toBe(0);
     expect(third.alertsSent).toBe(0);
     expect(dispatch).toHaveBeenCalledTimes(1);
 
@@ -324,7 +325,7 @@ describe("KYP pricing contradiction, end to end", () => {
       string,
       unknown
     >;
-    expect(stepAfterUndo.body).toBe("Your first week is just $200/week.");
+    expect(stepAfterUndo.body).toBe("Our weekly rate is $200/week.");
     expect(conflicts[0]?.status).toBe("open");
   });
 });

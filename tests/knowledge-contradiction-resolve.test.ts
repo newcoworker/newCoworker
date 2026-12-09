@@ -10018,3 +10018,182 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.deps.markResolved).not.toHaveBeenCalled();
   });
 });
+
+describe("businesses.phone confirmation", () => {
+  const COLUMN = "(602) 555-0100";
+  const OTHER = "(480) 555-0199";
+
+  function phoneConflictRow(): KnowledgeConflictRow {
+    return {
+      id: "conflict-phone",
+      business_id: BIZ,
+      fact_key: "phone",
+      fact_label: "phone number",
+      kind: "phone",
+      status: "open",
+      detected_at: "2026-11-20T15:00:00Z",
+      resolved_at: null,
+      resolved_by: null,
+      resolution: null,
+      alerted_at: null,
+      created_at: "2026-11-20T15:00:00Z",
+      updated_at: "2026-11-20T15:00:00Z",
+      values: [
+        {
+          displayValue: COLUMN,
+          displayValues: [COLUMN],
+          normalized: "6025550100",
+          locations: [
+            {
+              source: "identity",
+              location: "businesses.phone",
+              excerpt: COLUMN,
+              subject: "self",
+              ref: { kind: "business_phone" }
+            }
+          ]
+        },
+        {
+          displayValue: OTHER,
+          displayValues: [OTHER],
+          normalized: "4805550199",
+          locations: [
+            {
+              source: "sms_outbound",
+              location: "sent SMS",
+              excerpt: `Call us at ${OTHER}.`,
+              subject: "self",
+              ref: { kind: "outbound", table: "sms_outbound_log", rowId: "sms-1" }
+            }
+          ]
+        }
+      ]
+    };
+  }
+
+  it("updates the column when the owner picks the other number, and undo restores it", async () => {
+    let phone: string | null = COLUMN;
+    const row = phoneConflictRow();
+    const deps = {
+      getConflict: vi.fn(async () => row),
+      claimResolution: vi.fn(async () => true), // pragma: allowlist secret
+      releaseResolution: vi.fn(async () => undefined),
+      readBusinessPhone: vi.fn(async () => phone),
+      updateBusinessPhone: vi.fn(async (_id: string, next: string) => {
+        phone = next;
+      }),
+      markResolved: vi.fn(async (_id: string, resolution: ConflictResolution) => {
+        row.status = "resolved";
+        row.resolution = resolution;
+        return row;
+      }),
+      reopen: vi.fn(async () => {
+        row.status = "open";
+        return row;
+      }),
+      scheduleVault: vi.fn(async () => undefined)
+    };
+    const confirmed = await resolveConflict(BIZ, row.id, OTHER, ACTOR, deps);
+    expect(confirmed.ok).toBe(true); // pragma: allowlist secret
+    expect(phone).toBe(OTHER);
+    const columnEdit = confirmed.edits.find((edit) => edit.ref.kind === "business_phone");
+    expect(columnEdit?.status).toBe("rewritten");
+    expect(columnEdit?.before).toBe(COLUMN);
+
+    const undone = await revertConflictResolution(BIZ, row.id, ACTOR, deps);
+    expect(undone.ok).toBe(true); // pragma: allowlist secret
+    expect(phone).toBe(COLUMN);
+  });
+
+  it("leaves the column alone when the owner confirms the number already stored", async () => {
+    let phone: string | null = COLUMN;
+    const row = phoneConflictRow();
+    const updateBusinessPhone = vi.fn(async (_id: string, next: string) => {
+      phone = next;
+    });
+    const confirmed = await resolveConflict(BIZ, row.id, COLUMN, ACTOR, {
+      getConflict: vi.fn(async () => row),
+      claimResolution: vi.fn(async () => true), // pragma: allowlist secret
+      releaseResolution: vi.fn(async () => undefined),
+      readBusinessPhone: vi.fn(async () => phone),
+      updateBusinessPhone,
+      markResolved: vi.fn(async () => row),
+      scheduleVault: vi.fn(async () => undefined)
+    });
+    expect(confirmed.ok).toBe(true); // pragma: allowlist secret
+    expect(updateBusinessPhone).not.toHaveBeenCalled();
+    expect(confirmed.edits.find((edit) => edit.ref.kind === "business_phone")?.status).toBe("unchanged");
+  });
+
+  it("restores the column on undo even when the read comes back empty, and refuses a phone that changed", async () => {
+    const row = phoneConflictRow();
+    row.status = "resolved";
+    row.resolution = {
+      confirmedValue: OTHER,
+      confirmedBy: ACTOR,
+      resolvedAt: "2026-11-21T00:00:00Z",
+      edits: [
+        {
+          location: "businesses.phone",
+          source: "identity",
+          before: COLUMN,
+          after: OTHER,
+          status: "rewritten",
+          ref: { kind: "business_phone" }
+        }
+      ]
+    };
+    let phone: string | null = null;
+    const updateBusinessPhone = vi.fn(async (_id: string, next: string) => {
+      phone = next;
+    });
+    const deps = {
+      getConflict: vi.fn(async () => row),
+      readBusinessPhone: vi.fn(async () => phone),
+      updateBusinessPhone,
+      reopen: vi.fn(async () => row),
+      scheduleVault: vi.fn(async () => undefined)
+    };
+    const restored = await revertConflictResolution(BIZ, row.id, ACTOR, deps);
+    expect(restored.ok).toBe(true); // pragma: allowlist secret
+    expect(phone).toBe(COLUMN);
+
+    phone = "(520) 555-0133";
+    row.status = "resolved";
+    const refused = await revertConflictResolution(BIZ, row.id, ACTOR, deps);
+    expect(refused.ok).toBe(false);
+    expect(phone).toBe("(520) 555-0133");
+    expect(refused.edits[0]?.status).toBe("failed");
+  });
+
+  it("does not write the column again when undo finds the prior number already there", async () => {
+    const row = phoneConflictRow();
+    row.status = "resolved";
+    row.resolution = {
+      confirmedValue: OTHER,
+      confirmedBy: ACTOR,
+      resolvedAt: "2026-11-21T00:00:00Z",
+      edits: [
+        {
+          location: "businesses.phone",
+          source: "identity",
+          before: COLUMN,
+          after: OTHER,
+          status: "rewritten",
+          ref: { kind: "business_phone" }
+        }
+      ]
+    };
+    const updateBusinessPhone = vi.fn(async () => undefined);
+    const restored = await revertConflictResolution(BIZ, row.id, ACTOR, {
+      getConflict: vi.fn(async () => row),
+      readBusinessPhone: vi.fn(async () => COLUMN),
+      updateBusinessPhone,
+      reopen: vi.fn(async () => row),
+      scheduleVault: vi.fn(async () => undefined)
+    });
+    expect(restored.ok).toBe(true); // pragma: allowlist secret
+    expect(updateBusinessPhone).not.toHaveBeenCalled();
+    expect(restored.edits[0]?.reason).toContain("already put back");
+  });
+});

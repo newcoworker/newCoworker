@@ -101,6 +101,14 @@ export type ConflictLocationRef =
       kind: "outbound";
       table: "sms_outbound_log" | "email_log";
       rowId: string;
+    }
+  | {
+      /**
+       * The businesses.phone column. Confirming writes that column.
+       * It is not a span inside identity.md, so the resolver must not
+       * search the document for the digits.
+       */
+      kind: "business_phone";
     };
 
 export type ConflictLocation = {
@@ -2213,7 +2221,8 @@ const PRICE_LABEL_STOP = new Set([
   "is", "are", "was", "were", "be", "been",
   "just", "only", "also", "about", "around", "approximately",
   "at", "of", "for", "to", "in", "on", "per",
-  "runs", "run", "costs", "cost", "priced", "confirmed", "billed", "equals"
+  "runs", "run", "costs", "cost", "priced", "confirmed", "billed", "equals",
+  "and", "or", "but"
 ]);
 
 /** Up to four content words, the product or plan a price is attached to. */
@@ -2230,13 +2239,16 @@ function normalizePriceLabel(raw: string): string | null {
 /** Noun phrase immediately after the amount: "$100/week management fee". */
 function followingPriceLabel(text: string, end: number): string | null {
   const after = text.slice(end, end + 40);
-  // A comma or sentence end starts a new clause ("$200/week, and we can
-  // start tomorrow"), not a product name. "$100/week management fee" has
-  // the name immediately after the amount.
+  // A comma, a sentence end, or a conjunction starts a new clause
+  // ("$100/week, and we can start", "$100/week and we can start"),
+  // not a product name. "$100/week management fee" has the name
+  // immediately after the amount. Cut the phrase at a later "and".
   if (/^\s*[,.;!?]/.test(after)) return null;
+  if (/^\s*(?:and|or|but)\b/i.test(after)) return null;
   const match = /^\s+([A-Za-z][A-Za-z0-9'/-]*(?:\s+[A-Za-z][A-Za-z0-9'/-]*){0,3})/.exec(after);
   if (!match) return null;
-  return normalizePriceLabel(match[1] ?? "");
+  const phrase = (match[1] ?? "").split(/\s+(?:and|or|but)\b/i)[0] ?? "";
+  return normalizePriceLabel(phrase);
 }
 
 /** Noun phrase in the same clause before the amount. */

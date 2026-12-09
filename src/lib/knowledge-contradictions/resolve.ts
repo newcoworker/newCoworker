@@ -18,6 +18,10 @@
  *                  not deleted.
  *   sent SMS/email - history. Never rewritten; reported as skipped so the
  *                  owner sees exactly what changed and what could not.
+ *   businesses.phone - the column itself, when the business line was
+ *                  not written in a document. Confirming a different
+ *                  number updates the column, and undo writes the prior
+ *                  number back.
  *
  * Every rewrite stores its before text in the resolution record, so the
  * undo (revertConflictResolution) can put it back through the same paths
@@ -26,6 +30,7 @@
  * owner made after confirming.
  */
 
+import { getBusiness, updateBusinessProfileFields } from "@/lib/db/businesses";
 import { getBusinessConfig, patchBusinessConfig } from "@/lib/db/configs";
 import { getAiFlow, updateAiFlow } from "@/lib/ai-flows/db";
 import { listActiveFacts } from "@/lib/memory/graph-db";
@@ -82,6 +87,10 @@ export type ResolveDeps = {
   claimResolution?: typeof claimConflictResolution;
   releaseResolution?: typeof releaseConflictResolution;
   scheduleVault?: typeof scheduleVaultSync;
+  /** Current businesses.phone, or null when the column is empty. */
+  readBusinessPhone?: (businessId: string) => Promise<string | null>;
+  /** Writes businesses.phone. The value is the owner's confirmed text. */
+  updateBusinessPhone?: (businessId: string, phone: string) => Promise<void>;
 };
 
 export type ResolveConflictResult = {
@@ -126,7 +135,11 @@ function resolveDeps(deps: ResolveDeps): ResolvedDeps {
     reopen: deps.reopen ?? reopenConflict,
     claimResolution: deps.claimResolution ?? claimConflictResolution,
     releaseResolution: deps.releaseResolution ?? releaseConflictResolution,
-    scheduleVault: deps.scheduleVault ?? scheduleVaultSync
+    scheduleVault: deps.scheduleVault ?? scheduleVaultSync,
+    readBusinessPhone:
+      deps.readBusinessPhone ?? (async (id) => (await getBusiness(id))?.phone ?? null),
+    updateBusinessPhone:
+      deps.updateBusinessPhone ?? ((id, phone) => updateBusinessProfileFields(id, { phone }))
   };
   /* c8 ignore stop */
 }
@@ -1675,6 +1688,40 @@ async function rewriteMemoryFactLocation(
   ];
 }
 
+/** Last 10 digits, so a leading 1 does not split the same line in two. */
+function phoneSame(a: string, b: string): boolean {
+  const digits = (value: string) => value.replace(/\D/g, "").slice(-10);
+  return digits(a) === digits(b);
+}
+
+/**
+ * The business line lives in businesses.phone, not in a document.
+ * Confirming a different number writes the column. Confirming the
+ * number already stored records the location as unchanged.
+ */
+async function rewriteBusinessPhone(
+  businessId: string,
+  location: ConflictLocation,
+  confirmedValue: string,
+  deps: ResolvedDeps
+): Promise<ConflictEditRecord[]> {
+  const before = (await deps.readBusinessPhone(businessId)) ?? location.excerpt;
+  if (phoneSame(before, confirmedValue)) {
+    return [unchangedEdit(location, "The business phone already matches the confirmed number.")];
+  }
+  await deps.updateBusinessPhone(businessId, confirmedValue);
+  return [
+    {
+      location: location.location,
+      source: location.source,
+      before,
+      after: confirmedValue,
+      status: "rewritten",
+      ref: location.ref
+    }
+  ];
+}
+
 async function rewriteLocation(
   businessId: string,
   location: ConflictLocation,
@@ -1755,6 +1802,8 @@ async function rewriteLocation(
           "Already sent, so it cannot be rewritten. It ages out of the scan in 14 days."
         )
       ];
+    case "business_phone":
+      return rewriteBusinessPhone(businessId, location, confirmedValue, deps);
   }
 }
 
@@ -2409,6 +2458,27 @@ async function revertEdit(
     }
     case "outbound":
       return { ...edit, status: "skipped", reason: "Already sent, so there is nothing to undo." };
+    case "business_phone": {
+      const current = await deps.readBusinessPhone(businessId);
+      if (current != null && phoneSame(current, edit.before)) {
+        return {
+          ...edit,
+          status: "rewritten",
+          before: edit.after,
+          after: edit.before,
+          reason: "This location was already put back, so there was nothing left to undo."
+        };
+      }
+      if (current != null && !phoneSame(current, edit.after)) {
+        return {
+          ...edit,
+          status: "failed",
+          reason: "The phone changed since the resolution, so the undo refused to touch it."
+        };
+      }
+      await deps.updateBusinessPhone(businessId, edit.before);
+      return { ...edit, status: "rewritten", before: edit.after, after: edit.before };
+    }
   }
 }
 

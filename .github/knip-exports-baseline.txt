@@ -13,6 +13,7 @@ src/components/dashboard/AnalyticsCards.tsx :: LeadSourceRowView
 src/components/dashboard/AnalyticsCards.tsx :: PeriodDeltaLine
 src/components/dashboard/CoworkerProvisioningProgress.tsx :: ProvisioningInitialSnapshot
 src/components/dashboard/IntakeQuestionsEditor.tsx :: MAX_INTAKE_QUESTIONS
+src/components/dashboard/KnowledgeConflictCard.tsx :: KnowledgeConflictCard
 src/components/dashboard/LeadDataGrid.tsx :: buildLeadsCsv
 src/components/dashboard/LeadDataGrid.tsx :: humanizeColumnKey
 src/components/dashboard/McpConnectorCard.tsx :: McpConnectorCardStatus
@@ -1328,6 +1329,7 @@ src/lib/notifications/dispatch.ts :: URGENT_ALERT_COOLDOWN_MAX
 src/lib/notifications/dispatch.ts :: URGENT_ALERT_COOLDOWN_WINDOW_MS
 src/lib/notifications/dispatch.ts :: URGENT_ALERT_DUPLICATE_SIMILARITY
 src/lib/notifications/dispatch.ts :: alertSummarySimilarity
+src/lib/notifications/dispatch.ts :: ownerAlertSentence
 src/lib/notifications/dispatch.ts :: reportFailedChannels
 src/lib/notifications/dispatch.ts :: resolveNotificationTargets
 src/lib/notifications/link-click-notify.ts :: LINK_CLICK_CONTACT_THROTTLE_MS

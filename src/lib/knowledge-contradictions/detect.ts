@@ -762,9 +762,9 @@ function phoneConflict(
               {
                 source: "identity" as const,
                 location: "businesses.phone",
-                excerpt: businessPhoneKey,
+                excerpt: businessPhoneRaw,
                 subject: "self",
-                ref: { kind: "identity" as const }
+                ref: { kind: "business_phone" as const }
               }
             ]
           }
@@ -944,7 +944,7 @@ export function conflictQuestion(conflict: DetectedConflict): string {
 }
 
 /** The one line under a digest that tells the owner how to answer. */
-export const KNOWLEDGE_CONFLICT_DIGEST_HINT =
+const KNOWLEDGE_CONFLICT_DIGEST_HINT =
   "Tap a card to pick the right value, or tell your AI in dashboard chat.";
 
 /** Dashboard anchor the digest links to. Scrolls to and expands the cards. */

@@ -1902,7 +1902,12 @@ describe("knowledge-contradiction scan", () => {
         stored.push("row");
         return { id: "conflict-1", business_id: BIZ, fact_key: "price", status: "open", values: [] };
       }),
-      hasPriorConflicts: vi.fn(async () => stored.length > 0)
+      hasPriorConflicts: vi.fn(async () => stored.length > 0),
+      // The file's earlier tests leave the residency mocks in place.
+      // Pin the preference and the digest cap so this case does not
+      // depend on that leftover client.
+      contradictionAlertsEnabled: vi.fn(async () => true), // pragma: allowlist secret
+      hasRecentDigest: vi.fn(async () => false)
     });
     const result = await sweep(deps);
     expect(result.alertsSent).toBe(1);

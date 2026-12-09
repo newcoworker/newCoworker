@@ -584,6 +584,60 @@ describe("notifications/dispatch", () => {
     expect((dashRow?.payload as Record<string, unknown>).reason).toBe("dashboard_alerts_disabled");
   });
 
+  it("sends a dashboard-only alert when the dashboard is on, and no other channel", async () => {
+    vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+      ...REACHABLE_PREFS
+    } as never);
+    await dispatchUrgentNotification({
+      businessId: BIZ,
+      summary: "Which is right?",
+      kind: "knowledge_conflict",
+      dashboardOnly: true // pragma: allowlist secret
+    });
+    expect(sendOwnerEmail).not.toHaveBeenCalled();
+    expect(sendTelnyxSms).not.toHaveBeenCalled();
+    const rows = vi.mocked(insertNotification).mock.calls.map((c) => c[0] as Record<string, unknown>);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.delivery_channel).toBe("dashboard");
+    expect(rows[0]?.status).toBe("sent");
+  });
+
+  it("rejects a dashboard-only alert when the dashboard is off, so the sweep does not stamp it sent", async () => {
+    vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+      ...REACHABLE_PREFS,
+      dashboard_alerts: false
+    } as never);
+    await expect(
+      dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "Which is right?",
+        kind: "knowledge_conflict",
+        dashboardOnly: true // pragma: allowlist secret
+      })
+    ).rejects.toThrow("dashboard_only_not_delivered:dashboard_alerts_disabled");
+    const dashRow = vi
+      .mocked(insertNotification)
+      .mock.calls.map((c) => c[0] as Record<string, unknown>)
+      .find((r) => r.delivery_channel === "dashboard");
+    expect(dashRow?.status).toBe("skipped");
+    expect(sendTelnyxSms).not.toHaveBeenCalled();
+  });
+
+  it("rejects a dashboard-only alert when the owner unsubscribed", async () => {
+    vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
+      ...REACHABLE_PREFS,
+      unsubscribed_at: "2026-05-01T00:00:00Z"
+    } as never);
+    await expect(
+      dispatchUrgentNotification({
+        businessId: BIZ,
+        summary: "Which is right?",
+        kind: "knowledge_conflict",
+        dashboardOnly: true // pragma: allowlist secret
+      })
+    ).rejects.toThrow("dashboard_only_not_delivered:unsubscribed");
+  });
+
   it("hard-skips ALL channels when unsubscribed_at is set, even if toggles are on", async () => {
     vi.mocked(getOrCreateNotificationPreferences).mockResolvedValue({
       ...PREFS_ON,

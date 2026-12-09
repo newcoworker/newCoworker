@@ -858,20 +858,24 @@ export async function dispatchUrgentNotification(
   if (input.dashboardOnly === true) { // pragma: allowlist secret
     if (targets.dashboardEnabled && !targets.unsubscribed) {
       results.push(await recordRow(input.businessId, "dashboard", "sent", summary, kind, payload));
-    } else {
-      results.push(
-        await recordRow(
-          input.businessId,
-          "dashboard",
-          "skipped",
-          summary,
-          kind,
-          payload,
-          targets.unsubscribed ? "unsubscribed" : "dashboard_alerts_disabled"
-        )
-      );
+      return { results };
     }
-    return { results };
+    const reason = targets.unsubscribed ? "unsubscribed" : "dashboard_alerts_disabled";
+    results.push(
+      await recordRow(
+        input.businessId,
+        "dashboard",
+        "skipped",
+        summary,
+        kind,
+        payload,
+        reason
+      )
+    );
+    // A skipped dashboard row was not delivered. Throwing keeps the
+    // sweep from stamping alerted_at, so a later run can still send
+    // SMS or email once this is no longer the first sweep.
+    throw new Error(`dashboard_only_not_delivered:${reason}`);
   }
 
   // 1) Dashboard channel, only suppressed if the toggle is off (or unsubscribed-from-all).

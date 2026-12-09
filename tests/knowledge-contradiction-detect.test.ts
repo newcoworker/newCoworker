@@ -641,6 +641,24 @@ describe("knowledge-contradiction detect", () => {
     expect(shown.join(" ")).not.toContain("5,000");
   });
 
+  it("keeps the product name when a clause follows the amount", () => {
+    const conflicts = detectConflicts([
+      source("Management fee is $100/week and we can start tomorrow."),
+      source("Management fee is $200/week.", "flow")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.values.map((value) => value.displayValue)).toEqual(["$100/week", "$200/week"]);
+  });
+
+  it("labels a price from the words right after the amount", () => {
+    const conflicts = detectConflicts([
+      source("$100/week management fee."),
+      source("$200/week management fee.", "flow")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.values.map((value) => value.displayValue)).toEqual(["$100/week", "$200/week"]);
+  });
+
   it("conflicts a businesses.phone line with a call-us number, and masks three prices", () => {
     const phone = detectConflicts(
       [
@@ -649,6 +667,11 @@ describe("knowledge-contradiction detect", () => {
       { businessPhone: "+1 (480) 555-0100" }
     );
     expect(phone).toHaveLength(1);
+    const column = phone[0]?.values.find((value) =>
+      value.locations.some((location) => location.location === "businesses.phone")
+    );
+    expect(column?.locations[0]?.ref).toEqual({ kind: "business_phone" });
+    expect(column?.locations[0]?.excerpt).toBe("+1 (480) 555-0100");
     expect(conflictQuestion(phone[0] as NonNullable<(typeof phone)[number]>)).toContain("***-***-");
 
     const prices = detectConflicts([
