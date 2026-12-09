@@ -62,7 +62,7 @@ ${NO_EM_DASH_PROMPT_LINE}`;
 const CLAIM_CALL_FORBIDDEN_WORDING =
   /\b(?:voice\s?mail|live[- ]transfers?|warm[- ]transfers?|missed (?:the )?(?:warm )?(?:hand-?off|transfer)|claim (?:was |is |has been )?confirmed|confirmed (?:the|a|our) claim)\b/i;
 
-export const CLAIM_CALL_SAFE_SUMMARY =
+const CLAIM_CALL_SAFE_SUMMARY =
   "The partner's automated line called about a referral. This was a robot call, not a live transfer, and nobody on the call confirmed the claim.";
 
 /** The summary to persist for a partner robot call: the model's, unless it used forbidden wording. */

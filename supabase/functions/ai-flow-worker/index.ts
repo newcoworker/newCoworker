@@ -325,6 +325,7 @@ import {
   lateHomeLightDetailsText,
   readContactRetryState,
   reconcileHomeLightPendingContact,
+  HOMELIGHT_CALL_ONLY_CLAIM_TEXT,
   seedHomeLightLeadFullName,
   shouldRefreshHomeLightContact,
   HOMELIGHT_LEAD_FULL_NAME_VAR,
@@ -17464,7 +17465,11 @@ async function remindOrOwnerFallback(
     });
     reminder = reconcileHomeLightPendingContact(reminder, scope.vars);
     const claimLine = homeLightReminderClaimLine(scope.vars);
-    if (claimLine) reminder = `${reminder}\n${claimLine}`;
+    // The details template can already carry the same call-only notice once
+    // its "Claim: claim message sent" line was rewritten; say it once.
+    if (claimLine && !reminder.includes(HOMELIGHT_CALL_ONLY_CLAIM_TEXT)) {
+      reminder = `${reminder}\n${claimLine}`;
+    }
     built.push({
       e164: phone,
       offerText: await decorateOwnerAlertText(supabase, run, reminder, { stamp: false }),

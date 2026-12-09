@@ -58,18 +58,18 @@ export function pageAlreadyClaimedByOwner(pageText: string, ownerName: string): 
 }
 
 /**
- * The portal itself shows the claim: the page names the owner as the
- * claimer, or the extraction read the claim as ours and the page no longer
- * offers "Call me to claim referral". An inbound call is never evidence.
+ * The portal itself shows the claim only when the page names this account's
+ * owner as the claimer. The extracted claim_state is NOT evidence: it can be
+ * the routing value an earlier inbound HomeLight robot call set, kept by a
+ * fillOnlyEmpty re-read of a page that shows no claim at all (a list, an
+ * error page, a referral another agent claimed). A call alone, and a stale
+ * value, never count as the portal confirming.
  */
 export function portalShowsClaim(args: {
-  claimState: string;
   pageText: string;
   ownerName: string;
 }): boolean {
-  if (pageAlreadyClaimedByOwner(args.pageText, args.ownerName)) return true;
-  const extracted = args.claimState.trim().toLowerCase() === HOMELIGHT_CLAIM_CONFIRMED;
-  return extracted && !/call me to claim referral/i.test(args.pageText);
+  return pageAlreadyClaimedByOwner(args.pageText, args.ownerName);
 }
 
 /**
@@ -85,7 +85,7 @@ export function confirmClaimState(args: {
   ownerName: string;
   inboundClaimCall: boolean;
 }): { state: string; reason: ClaimConfirmReason | null; portalConfirmed: boolean } {
-  const portalConfirmed = portalShowsClaim(args);
+  const portalConfirmed = portalShowsClaim({ pageText: args.pageText, ownerName: args.ownerName });
   if (args.inboundClaimCall) {
     return { state: HOMELIGHT_CLAIM_CONFIRMED, reason: "inbound_call", portalConfirmed };
   }

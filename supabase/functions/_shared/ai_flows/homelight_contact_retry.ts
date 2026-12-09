@@ -672,24 +672,6 @@ export function homeLightReminderClaimLine(vars: Record<string, unknown> | null 
 }
 
 /**
- * Flow-authored text shows `Claim: {{vars.claim_state}}`, which reads
- * "claim message sent" once HomeLight's robot call arrived. When the portal
- * has not confirmed, say that instead. Only a labeled Claim / Claim status
- * line holding exactly the routing value is rewritten.
- */
-export function reconcileHomeLightClaimStatus(
-  text: string | null | undefined,
-  vars: Record<string, unknown> | null | undefined
-): string {
-  if (typeof text !== "string" || text.length === 0) return text ?? "";
-  if (!homeLightClaimCallOnly(vars)) return text;
-  return text.replace(
-    /\b(claim(?: status)?): claim message sent\.?(?=[\s,;\n]|$)/gi,
-    (_match, label: string) => `${label}: ${HOMELIGHT_CALL_ONLY_CLAIM_TEXT}`
-  );
-}
-
-/**
  * While the HomeLight contact details are still missing (or the retry is
  * still running), an offer or reminder must say the details are pending
  * from HomeLight, never "none". Only the labeled Phone, Email, and Address
@@ -700,7 +682,16 @@ export function reconcileHomeLightPendingContact(
   vars: Record<string, unknown> | null | undefined
 ): string {
   if (typeof text !== "string" || text.length === 0) return text ?? "";
-  const claimed = reconcileHomeLightClaimStatus(text, vars);
+  // Flow-authored text shows `Claim: {{vars.claim_state}}`, which reads "claim
+  // message sent" once HomeLight's robot call arrived. When the portal has not
+  // confirmed, say that instead. Only a labeled Claim / Claim status line
+  // holding exactly the routing value is rewritten.
+  const claimed = homeLightClaimCallOnly(vars)
+    ? text.replace(
+        /\b(claim(?: status)?): claim message sent\.?(?=[\s,;\n]|$)/gi,
+        (_match, label: string) => `${label}: ${HOMELIGHT_CALL_ONLY_CLAIM_TEXT}`
+      )
+    : text;
   const missing = vars?.[HOMELIGHT_CONTACT_MISSING_VAR] === "yes";
   const retrying = !isEmptyExtracted(vars?.[HOMELIGHT_CONTACT_RETRY_STARTED_VAR]);
   if (!missing && !retrying) return claimed;

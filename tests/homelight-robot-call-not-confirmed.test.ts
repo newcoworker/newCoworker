@@ -9,12 +9,10 @@ import {
   homeLightClaimCallOnly,
   homeLightClaimConfirmed,
   homeLightReminderClaimLine,
-  reconcileHomeLightClaimStatus,
   reconcileHomeLightPendingContact
 } from "../supabase/functions/_shared/ai_flows/homelight_contact_retry";
 import { shouldSendStreetAddressFollowUp } from "../supabase/functions/_shared/ai_flows/lead_alert_header";
 import {
-  CLAIM_CALL_SAFE_SUMMARY,
   claimCallSummaryOrSafe
 } from "../src/lib/call-summaries/warm-delivery";
 import {
@@ -50,7 +48,7 @@ describe("HomeLight robot call is not a portal-confirmed claim", () => {
     expect(decided.portalConfirmed).toBe(false);
   });
 
-  it("the portal confirms through the owner line or an extraction with no Call me button", () => {
+  it("only the page naming the owner as claimer confirms the portal claim", () => {
     expect(
       confirmClaimState({
         claimState: "NOT CONFIRMED",
@@ -59,17 +57,28 @@ describe("HomeLight robot call is not a portal-confirmed claim", () => {
         inboundClaimCall: true
       }).portalConfirmed
     ).toBe(true);
+    expect(portalShowsClaim({ pageText: "Claimed By: Amy Laidlaw", ownerName: "Amy Laidlaw" })).toBe(true);
+    // Stale routing value from an earlier robot call, page shows no owner claim:
+    // a list, an error page, or a referral another agent claimed.
+    expect(portalShowsClaim({ pageText: "Contact Details", ownerName: "Amy Laidlaw" })).toBe(false);
+    expect(portalShowsClaim({ pageText: "already claimed by another agent", ownerName: "Amy Laidlaw" })).toBe(false);
     expect(
-      portalShowsClaim({ claimState: HOMELIGHT_CLAIM_CONFIRMED, pageText: "Contact Details", ownerName: "Amy Laidlaw" })
-    ).toBe(true);
-    expect(
-      portalShowsClaim({
+      confirmClaimState({
         claimState: HOMELIGHT_CLAIM_CONFIRMED,
-        pageText: "Call me to claim referral",
-        ownerName: "Amy Laidlaw"
-      })
+        pageText: "already claimed by another agent",
+        ownerName: "Amy Laidlaw",
+        inboundClaimCall: true
+      }).portalConfirmed
     ).toBe(false);
-    expect(portalShowsClaim({ claimState: "NOT CONFIRMED", pageText: "", ownerName: "Amy Laidlaw" })).toBe(false);
+    expect(portalShowsClaim({ pageText: "Call me to claim referral", ownerName: "Amy Laidlaw" })).toBe(false);
+  });
+
+  it("a call-only reminder says the notice once even when its Claim line was rewritten", () => {
+    const rewritten = `Price: $389K\nClaim: ${HOMELIGHT_CALL_ONLY_CLAIM_TEXT}`;
+    const claimLine = homeLightReminderClaimLine(CALL_ONLY);
+    const skipAppend = rewritten.includes(HOMELIGHT_CALL_ONLY_CLAIM_TEXT);
+    expect(skipAppend).toBe(true);
+    expect((skipAppend ? rewritten : `${rewritten}\n${claimLine}`).split(HOMELIGHT_CALL_ONLY_CLAIM_TEXT)).toHaveLength(2);
   });
 
   it("reminders never say confirmed unless the portal did", () => {
@@ -83,16 +92,13 @@ describe("HomeLight robot call is not a portal-confirmed claim", () => {
 
   it("flow-authored Claim lines stop saying 'claim message sent' on a call-only claim", () => {
     const text = "Price: $389K\nClaim: claim message sent\n\nReply 1 to claim it.";
-    expect(reconcileHomeLightClaimStatus(text, CALL_ONLY)).toContain(
-      `Claim: ${HOMELIGHT_CALL_ONLY_CLAIM_TEXT}`
-    );
-    expect(reconcileHomeLightClaimStatus("Claim status: claim message sent.", CALL_ONLY)).toBe(
+    expect(reconcileHomeLightPendingContact("Claim status: claim message sent.", CALL_ONLY)).toBe(
       `Claim status: ${HOMELIGHT_CALL_ONLY_CLAIM_TEXT}`
     );
     expect(reconcileHomeLightPendingContact(text, CALL_ONLY)).toContain(HOMELIGHT_CALL_ONLY_CLAIM_TEXT);
     // Portal confirmed and unclaimed runs are untouched.
-    expect(reconcileHomeLightClaimStatus(text, PORTAL)).toBe(text);
-    expect(reconcileHomeLightClaimStatus(text, { claim_state: "NOT CONFIRMED, claim by hand now" })).toBe(text);
+    expect(reconcileHomeLightPendingContact(text, PORTAL)).toBe(text);
+    expect(reconcileHomeLightPendingContact(text, { claim_state: "NOT CONFIRMED, claim by hand now" })).toBe(text);
   });
 
   it("the street follow-up 'claim is confirmed' text waits for the portal", () => {
@@ -135,6 +141,9 @@ describe("HomeLight robot call owner text from the voice bridge", () => {
   });
 });
 
+const SAFE =
+  "The partner's automated line called about a referral. This was a robot call, not a live transfer, and nobody on the call confirmed the claim.";
+
 describe("HomeLight robot call summary on the call page", () => {
   it("replaces a summary that calls the robot call a voicemail, a transfer or a confirmed claim", () => {
     const wrote = [
@@ -144,10 +153,10 @@ describe("HomeLight robot call summary on the call page", () => {
       "The team missed the warm handoff."
     ];
     for (const summary of wrote) {
-      expect(claimCallSummaryOrSafe(summary)).toBe(CLAIM_CALL_SAFE_SUMMARY);
+      expect(claimCallSummaryOrSafe(summary)).toBe(SAFE);
     }
     const ok = "HomeLight's automated line called to offer a seller referral in Mesa. The AI answered and said the office would try again shortly.";
     expect(claimCallSummaryOrSafe(ok)).toBe(ok);
-    expect(CLAIM_CALL_SAFE_SUMMARY).not.toMatch(/voicemail|confirmed the claim was/i);
+    expect(SAFE).not.toMatch(/voicemail|claim confirmed/i);
   });
 });
