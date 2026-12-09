@@ -3702,7 +3702,7 @@
       "sidebarResetSuccess": "Sidebar reset to the default layout.",
       "dangerPageBlurb": "Irreversible actions, read carefully",
       "dangerSessions": "Sessions",
-      "dangerSessionsBody": "Signs you out everywhere, including other devices.",
+      "dangerSessionsBody": "Signs you out everywhere, including other devices and connected apps.",
       "dangerSignOutAll": "Sign out of all sessions",
       "numberTitle": "Phone Number",
       "numberBlurbBasic": "Bring your existing business number",

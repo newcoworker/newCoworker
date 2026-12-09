@@ -38,7 +38,10 @@ export default function AdminLoginForm({
     const signOut = async () => {
       try {
         const supabase = getSupabaseBrowserClient();
-        await supabase.auth.signOut();
+        // This browser is not an admin session. `local` ends only that
+        // session. The default `global` would also revoke every other device
+        // and any Supabase Auth OAuth grant for the same login.
+        await supabase.auth.signOut({ scope: "local" });
       } catch {
         // ignore, may fail if no session exists
       }

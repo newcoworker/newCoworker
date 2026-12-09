@@ -18,15 +18,23 @@ export async function POST(request: NextRequest) {
   // into a redirect is how open-redirect and injected-message bugs start.
   // Only the HIPAA idle logout sets it (src/components/dashboard/HipaaIdleLogout.tsx).
   let reason: string | null = null;
+  // Supabase's default scope is `global`: it revokes every refresh token for
+  // this login, including other devices and OAuth grants issued by Supabase
+  // Auth's own OAuth server (the ChatGPT connection authorizes there).
+  // Ordinary sign-out, including HIPAA idle logout, ends only this browser.
+  // `global` is opt-in and whitelisted the same way as `reason`: only the
+  // danger-zone "Sign out of all sessions" button posts the exact value.
+  let scope: "local" | "global" = "local";
   try {
     const form = await request.formData();
     if (form.get("reason") === SESSION_TIMEOUT_ERROR) reason = SESSION_TIMEOUT_ERROR;
+    if (form.get("scope") === "global") scope = "global";
   } catch {
     // No form body (the plain sign-out button posts one, but a bare POST is
-    // still a valid sign-out): fall through with no reason.
+    // still a valid sign-out): fall through with no reason and local scope.
   }
 
-  await supabase.auth.signOut();
+  await supabase.auth.signOut({ scope });
 
   // Use the request's own origin so redirects work in both local and prod
   const origin = new URL(request.url).origin;

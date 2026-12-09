@@ -20,10 +20,12 @@ import { clearConfidentialBrowserStorage } from "@/lib/auth/clear-confidential-s
  * is the DOM plumbing around it.
  *
  * Signing out reuses the platform's canonical path rather than calling
- * supabase.auth.signOut() here: POSTing to /api/auth/signout revokes the
- * session server-side, clears the admin view-as cookie, and knows to send an
- * admin to /admin/login. Rolling a second sign-out would have quietly skipped
- * those. `reason` tells the login page why, and the route whitelists it.
+ * the Supabase client here: POSTing to /api/auth/signout revokes this
+ * browser's refresh token on the server (scope local, so other devices and
+ * connected apps stay signed in), clears the admin view-as cookie, and knows
+ * to send an admin to /admin/login. Rolling a second sign-out would have
+ * quietly skipped those. `reason` tells the login page why, and the route
+ * whitelists it. The form does not post scope, so the route stays local.
  */
 export function HipaaIdleLogout({ timeoutMs = HIPAA_IDLE_TIMEOUT_MS }: { timeoutMs?: number }) {
   const t = useTranslations("dashboard.idleLogout");

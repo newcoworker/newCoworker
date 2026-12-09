@@ -60,8 +60,11 @@ async function rejectAccountlessOAuthSignIn(ssr: SupabaseClient): Promise<string
     // route handler's cookie writes ride out on the redirect response, and if
     // the revoke call itself fails we still refuse and (when it is ours to
     // remove) delete the row, which invalidates the session anyway.
+    // `local` revokes only the refresh token this code exchange just created.
+    // The default `global` would also revoke every other token for the login,
+    // including OAuth grants from Supabase Auth's own OAuth server.
     try {
-      await ssr.auth.signOut();
+      await ssr.auth.signOut({ scope: "local" });
     } catch (e) {
       logger.error("auth callback: signOut failed while refusing sign-in", {
         userId: user.id,
