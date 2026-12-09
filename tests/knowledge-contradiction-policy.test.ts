@@ -975,4 +975,26 @@ describe("distinct offers are not contradictions", () => {
     ]);
     expect(conflicts).toHaveLength(1);
   });
+
+  it("drops a refund group with more than three rival claims", () => {
+    const claims = [
+      "full refund within 30 days",
+      "store credit only",
+      "exchanges only",
+      "no refunds"
+    ];
+    const conflicts = detectPolicyConflicts(
+      claims.map((statement, index) =>
+        policyFact({
+          kind: "refund",
+          statement,
+          normalized: normalize(statement),
+          source: index % 2 === 0 ? "identity" : "soul",
+          location: index % 2 === 0 ? "identity.md" : "soul.md",
+          ref: index % 2 === 0 ? { kind: "identity" } : { kind: "soul" }
+        })
+      )
+    );
+    expect(conflicts).toHaveLength(0);
+  });
 });

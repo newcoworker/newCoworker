@@ -685,6 +685,55 @@ describe("knowledge-contradiction detect", () => {
     );
   });
 
+  it("uses a nearby heading when the amount has no product words beside it", () => {
+    const facts = extractFacts({
+      source: "identity",
+      location: "identity.md",
+      ref: { kind: "identity" },
+      text: `## Weekly rate\n${"the ".repeat(30)}$100/week`
+    });
+    expect(facts.find((fact) => fact.kind === "price")?.label).toBe("weekly rate");
+  });
+
+  it("ignores a heading more than 200 characters before the amount", () => {
+    const facts = extractFacts({
+      source: "identity",
+      location: "identity.md",
+      ref: { kind: "identity" },
+      text: `## Weekly rate\n${"the ".repeat(80)}$100/week`
+    });
+    expect(facts.find((fact) => fact.kind === "price")?.label ?? null).toBeNull();
+  });
+
+  it("shares the first amount's label across a short comma list", () => {
+    const facts = extractFacts({
+      source: "identity",
+      location: "identity.md",
+      ref: { kind: "identity" },
+      text: "Management fee $100/week, $200/week"
+    }).filter((fact) => fact.kind === "price");
+    expect(facts.map((fact) => fact.label)).toEqual(["management fee", "management fee"]);
+  });
+
+  it("matches the identity phone to the business line", () => {
+    const conflicts = detectConflicts(
+      [
+        source("The line is (480) 555-0100."),
+        source("Call us at (480) 555-0199.", "soul.md")
+      ],
+      { businessPhone: "+14805550100" }
+    );
+    expect(conflicts).toHaveLength(1);
+  });
+
+  it("does not compare phones when the business line is unknown and identity states two", () => {
+    const conflicts = detectConflicts([
+      source("Reach (480) 555-0100 or (480) 555-0199."),
+      source("Call us at (520) 555-0133.", "soul.md")
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
   it("drops a group with more than three rival values", () => {
     const conflicts = detectConflicts([
       source("Plan is $100/week."),

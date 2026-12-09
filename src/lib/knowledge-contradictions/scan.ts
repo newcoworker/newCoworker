@@ -63,7 +63,6 @@ import {
   KNOWLEDGE_CONFLICTS_HREF,
   factValuesAgree,
   type ConflictSource,
-  type ConflictValue,
   type DetectContacts,
   type DetectedConflict
 } from "./detect";
@@ -71,7 +70,6 @@ import {
   knowledgeContradictionAlertsEnabled,
   knowledgeContradictionDryRunEnv
 } from "./flags";
-import { extractFacts } from "./extract";
 import {
   detectPolicyConflicts,
   extractPolicyFacts,
@@ -712,97 +710,6 @@ function maskReviewText(value: string): string {
 }
 
 /**
- * The confirmed value, in the comparable form the row itself stored:
- * the cluster it came from. A bare confirmed value ("9am-5pm", policy
- * text) never re-extracts to the row's fact key, so the stored cluster
- * is the form that works for every kind. But the owner may confirm a
- * typed-in value no stored cluster holds (BDD: $150/week, free text,
- * not a pick): then no stored cluster contains it, and the guard would
- * skip the row and re-open the settled conflict. Build the cluster
- * from the confirmed value itself in that case: a deterministic value
- * extracts to its comparable form, and a policy claim compares by its
- * lowercased statement, the form detection stores. The fact key is
- * never re-extracted: the guard already matched the row by its stored
- * fact key.
- */
-function confirmedCluster(row: KnowledgeConflictRow, confirmedValue: string): ConflictValue {
-  const stored = (row.values ?? []).find((value) => value.displayValues.includes(confirmedValue));
-  if (stored) return stored;
-  const extracted = extractFacts({
-    source: "identity",
-    location: "confirmed value",
-    ref: { kind: "identity" },
-    text: confirmedValue
-  })[0];
-  if (extracted) {
-    return {
-      displayValue: confirmedValue,
-      displayValues: [confirmedValue],
-      normalized: extracted.normalized,
-      rangeHigh: extracted.rangeHigh,
-      unit: extracted.unit,
-      locations: []
-    };
-  }
-  return {
-    displayValue: confirmedValue,
-    displayValues: [confirmedValue],
-    normalized: confirmedValue.toLowerCase().replace(/\s+/g, " ").replace(/[.?!]+$/g, "").trim(),
-    locations: []
-  };
-}
-
-/**
- * Whether this detected conflict is only the echo of one the owner
- * already settled. Sent messages are never rewritten, so the old value
- * stays in the 14-day window and keeps disagreeing with the confirmed
- * live value; that is not a new conflict. Outbound may still help
- * detect a FIRST conflict, but it must never form a new one against a
- * confirmed value: skip when some cluster still agrees with the
- * confirmed value and every cluster that disagrees with it is
- * outbound-only. A live value that moved on since the confirmation
- * keeps its disagreeing live cluster, so that case still alerts.
- */
-function conflictRehashesResolved(
-  conflict: DetectedConflict,
-  resolvedRows: KnowledgeConflictRow[]
-): boolean {
-  for (const row of resolvedRows) {
-    if (row.fact_key !== conflict.factKey || !row.resolution) continue;
-    const confirmed = confirmedCluster(row, row.resolution.confirmedValue);
-    let agrees = false;
-    let allDisagreeingOutboundOnly = true;
-    for (const value of conflict.values) {
-      if (
-        factValuesAgree(
-          {
-            kind: conflict.kind,
-            normalized: value.normalized,
-            rangeHigh: value.rangeHigh,
-            unit: value.unit
-          },
-          {
-            kind: row.kind,
-            normalized: confirmed.normalized,
-            rangeHigh: confirmed.rangeHigh,
-            unit: confirmed.unit
-          }
-        )
-      ) {
-        agrees = true;
-        continue;
-      }
-      if (!value.locations.every((loc) => OUTBOUND_SOURCES.has(loc.source))) {
-        allDisagreeingOutboundOnly = false;
-        break;
-      }
-    }
-    if (agrees && allDisagreeingOutboundOnly) return true;
-  }
-  return false;
-}
-
-/**
  * Claim, then send (round 6). The dispatch is gated by an atomic
  * claim on the row, so two runs can never send the same alert:
  *
@@ -1078,7 +985,6 @@ async function scanBusiness(
       finding
     };
   }
-  const resolvedRows = conflicts.length > 0 ? await resolved.listResolved(businessId) : [];
   // Read this BEFORE the insert loop. A count taken after the inserts
   // sees this run's own rows and treats a first sweep as a later one,
   // so the dashboard-only path never applies.
@@ -1129,10 +1035,6 @@ async function scanBusiness(
           });
         }
       }
-      continue;
-    }
-    if (conflictRehashesResolved(conflict, resolvedRows)) {
-      deduped += 1;
       continue;
     }
     const row: KnowledgeConflictRow = await resolved.insert(businessId, conflict);

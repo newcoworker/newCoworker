@@ -10220,6 +10220,24 @@ describe("businesses.phone confirmation", () => {
     expect(restored.edits[0]?.reason).toContain("already put back");
   });
 
+  it("uses the card excerpt when the column read is empty", async () => {
+    const row = phoneConflictRow();
+    const updateBusinessPhone = vi.fn(async () => undefined);
+    const confirmed = await resolveConflict(BIZ, row.id, OTHER, ACTOR, {
+      getConflict: vi.fn(async () => row),
+      claimResolution: vi.fn(async () => true), // pragma: allowlist secret
+      releaseResolution: vi.fn(async () => undefined),
+      readBusinessPhone: vi.fn(async () => null),
+      updateBusinessPhone,
+      markResolved: vi.fn(async () => row),
+      scheduleVault: vi.fn(async () => undefined)
+    });
+    expect(confirmed.ok).toBe(true); // pragma: allowlist secret
+    const edit = confirmed.edits.find((item) => item.ref.kind === "business_phone");
+    expect(edit?.before).toBe(COLUMN);
+    expect(updateBusinessPhone).toHaveBeenCalledWith(BIZ, "+14805550199");
+  });
+
   it("puts a free-form prior number back unchanged on undo", async () => {
     const prior = "5188192";
     let phone: string | null = prior;

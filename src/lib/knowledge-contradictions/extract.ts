@@ -2251,9 +2251,13 @@ function followingPriceLabel(text: string, end: number): string | null {
   return normalizePriceLabel(phrase);
 }
 
-/** Noun phrase in the same clause before the amount. */
-function precedingPriceLabel(text: string, start: number): string | null {
-  let chunk = text.slice(Math.max(0, start - 80), start);
+/**
+ * Noun phrase in the same clause before the amount. `floor` is the end
+ * of the previous amount, so this phrase does not reach back into that
+ * amount and steal its label. The list then inherits the previous label.
+ */
+function precedingPriceLabel(text: string, start: number, floor = 0): string | null {
+  let chunk = text.slice(Math.max(floor, start - 80), start);
   const cut = Math.max(
     chunk.lastIndexOf("."),
     chunk.lastIndexOf("\n"),
@@ -2288,7 +2292,10 @@ function priceLabelAt(
   end: number,
   previous: { end: number; label: string | null } | null
 ): string | null {
-  const own = followingPriceLabel(text, end) ?? precedingPriceLabel(text, start) ?? headingPriceLabel(text, start);
+  const own =
+    followingPriceLabel(text, end) ??
+    precedingPriceLabel(text, start, previous?.end ?? 0) ??
+    headingPriceLabel(text, start);
   if (own) return own;
   if (!previous?.label || start - previous.end > 40) return null;
   const gap = text.slice(previous.end, start);

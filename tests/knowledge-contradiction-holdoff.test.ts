@@ -613,6 +613,85 @@ describe("knowledge-contradiction holdoff", () => {
     ).toBe("Call (480) 555-0100 today.");
   });
 
+  it("protects the business phone and address, and still holds off a different one", () => {
+    const phone = row({
+      fact_key: "phone",
+      fact_label: "phone number",
+      kind: "phone",
+      values: [
+        {
+          displayValue: "1480555010012",
+          displayValues: ["1480555010012", "(480) 555-0100"],
+          normalized: "4805550100",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "(480) 555-0100", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "555",
+          displayValues: ["555", "(480) 555-0199"],
+          normalized: "4805550199",
+          locations: [
+            { source: "soul", location: "soul.md", excerpt: "(480) 555-0199", ref: { kind: "soul" } }
+          ]
+        }
+      ]
+    });
+    expect(formatHoldOffNote([phone], { businessPhone: "+1 480 555 0100" })).toBeNull();
+    const otherPhone = row({
+      ...phone,
+      id: "conflict-other-phone",
+      values: [
+        {
+          displayValue: "555",
+          displayValues: ["555"],
+          normalized: "555",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "555", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "(480) 555-0199",
+          displayValues: ["(480) 555-0199"],
+          normalized: "4805550199",
+          locations: [
+            { source: "soul", location: "soul.md", excerpt: "(480) 555-0199", ref: { kind: "soul" } }
+          ]
+        }
+      ]
+    });
+    expect(formatHoldOffNote([otherPhone], { businessPhone: "+14805550100" })).not.toBeNull();
+
+    const address = row({
+      fact_key: "address",
+      fact_label: "address",
+      kind: "address",
+      values: [
+        {
+          displayValue: "100 Main Street",
+          displayValues: ["100 Main Street", ""],
+          normalized: "100 main street",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "100 Main Street", ref: { kind: "identity" } }
+          ]
+        },
+        {
+          displayValue: "200 Oak Avenue",
+          displayValues: ["200 Oak Avenue"],
+          normalized: "200 oak avenue",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "200 Oak Avenue", ref: { kind: "memory" } }
+          ]
+        }
+      ]
+    });
+    expect(formatHoldOffNote([address], { businessAddress: "100 main street." })).toBeNull();
+    expect(formatHoldOffNote([address], { businessAddress: "9 Side Road" })).not.toBeNull();
+    expect(
+      redactContestedValues("Call (480) 555-0100 today.", [phone], { businessPhone: "+14805550100" })
+    ).toBe("Call (480) 555-0100 today.");
+  });
+
   it("does not hold off hours when only one side is owner-authored", () => {
     const hours = row({
       fact_key: "hours",
