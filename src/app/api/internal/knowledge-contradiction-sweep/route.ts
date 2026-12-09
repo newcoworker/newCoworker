@@ -21,6 +21,7 @@ import { errorResponse, successResponse } from "@/lib/api-response";
 import { withSweepRun } from "@/lib/cron/sweep-run";
 import { logger } from "@/lib/logger";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { knowledgeContradictionAlertsEnabled } from "@/lib/knowledge-contradictions/flags";
 import { scanAllBusinesses } from "@/lib/knowledge-contradictions/scan";
 
 // 150 matches the chain's reachable budget: Supabase 504s the Edge bridge
@@ -79,9 +80,20 @@ async function runSweep(request: Request): Promise<Response> {
   }
 
   const startedAt = Date.now();
+  let dryRun = false;
+  try {
+    const body = (await request.clone().json()) as { dryRun?: unknown };
+    dryRun = body?.dryRun === true; // pragma: allowlist secret
+  } catch {
+    dryRun = false;
+  }
+  if (!dryRun && !knowledgeContradictionAlertsEnabled()) {
+    logger.info("knowledge-contradiction-sweep: alerts disabled, skipping run");
+    return successResponse({ skipped: true, reason: "alerts_disabled", durationMs: Date.now() - startedAt }); // pragma: allowlist secret
+  }
   try {
     const resumeFrom = await readSweepResume();
-    const result = await scanAllBusinesses({ resumeFrom });
+    const result = await scanAllBusinesses({ resumeFrom, dryRun });
     const durationMs = Date.now() - startedAt;
     logger.info("knowledge-contradiction-sweep: summary", { ...result, durationMs });
     return successResponse({ ...result, durationMs });

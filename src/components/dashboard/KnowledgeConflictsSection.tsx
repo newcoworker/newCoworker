@@ -11,10 +11,7 @@ import { getTranslations } from "next-intl/server";
 import { logger } from "@/lib/logger";
 import { listOpenConflicts } from "@/lib/knowledge-contradictions/store";
 import { conflictQuestion } from "@/lib/knowledge-contradictions/detect";
-import {
-  KnowledgeConflictCard,
-  type KnowledgeConflictView
-} from "./KnowledgeConflictCard";
+import { KnowledgeConflictList, type KnowledgeConflictView } from "./KnowledgeConflictCard";
 
 export async function KnowledgeConflictsSection({
   businessId,
@@ -62,10 +59,9 @@ export async function KnowledgeConflictsSection({
       <div>
         <h2 className="text-lg font-bold text-parchment">{t("title")}</h2>
         <p className="mt-1 text-sm text-parchment/50">{t("subtitle")}</p>
+        <p className="mt-1 text-sm text-parchment/70">{t("hint")}</p>
       </div>
-      {conflicts.map((conflict) => (
-        <KnowledgeConflictCard key={conflict.id} conflict={conflict} />
-      ))}
+      <KnowledgeConflictList conflicts={conflicts} />
     </div>
   );
 }

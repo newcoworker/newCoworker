@@ -17,7 +17,7 @@ export const KYP_SOURCES: ConflictSource[] = [
   {
     source: "identity",
     location: "identity.md",
-    text: "## Pricing\nOur weekly rate is $100/week. No setup fee.",
+    text: "## Pricing\nOur management fee is $100/week. No setup fee.",
     ref: { kind: "identity" }
   },
   {
@@ -29,7 +29,7 @@ export const KYP_SOURCES: ConflictSource[] = [
   {
     source: "flow",
     location: "flow KYP Leads, step send_sms (send_sms)",
-    text: "Your first week is just $200/week, and we can start tomorrow.",
+    text: "Your management fee is $200/week, and we can start tomorrow.",
     ref: {
       kind: "flow",
       flowId: "b8cf86d6-0000-4000-8000-000000000000",
@@ -224,7 +224,7 @@ describe("knowledge-contradiction detect", () => {
   it("asks the owner the question in the brief's words", () => {
     const conflicts = detectConflicts(KYP_SOURCES);
     expect(conflictQuestion(conflicts[0] as NonNullable<(typeof conflicts)[number]>)).toBe(
-      "Your AI says $100/week and $200/week in different places. Which is current?"
+      "Your AI has price as $100/week in one place and $200/week in another. Which is right?"
     );
   });
 
@@ -395,7 +395,7 @@ describe("knowledge-contradiction detect", () => {
   it("still flags $100/week against $800/month", () => {
     const conflicts = detectConflicts([
       source("Our rate is $100/week."),
-      source("Billed at $800/month.", "flow")
+      source("Our rate is $800/month.", "flow")
     ]);
     expect(conflicts).toHaveLength(1);
     expect(conflicts[0]?.factKey).toBe("price");
@@ -414,7 +414,7 @@ describe("knowledge-contradiction detect", () => {
   it("keeps the weekly conflict when daily ad spend sits alongside it", () => {
     const conflicts = detectConflicts([
       source("Management fee is $100/week. Ad spend runs $30/day."),
-      source("Your first week is just $200/week.", "flow")
+      source("Management fee is $200/week.", "flow")
     ]);
     expect(conflicts).toHaveLength(1);
     expect(conflicts[0]?.factKey).toBe("price");
@@ -448,7 +448,7 @@ describe("knowledge-contradiction detect", () => {
       source("Open 9am-5pm."),
       source("Open 8am-6pm.", "soul.md"),
       source("Call (480) 555-1234."),
-      source("Call (480) 555-9999.", "soul.md"),
+      source("Call us at (480) 555-9999.", "soul.md"),
       source("Visit 123 Main Street."),
       source("Visit 456 Oak Avenue.", "soul.md")
     ]);
@@ -466,7 +466,7 @@ describe("knowledge-contradiction detect", () => {
   it("sorts conflicts by fact key", () => {
     const conflicts = detectConflicts([
       source("Open 9am-5pm. Call (480) 555-1234. Our rate is $100/week."),
-      source("Open 8am-6pm. Call (480) 555-9999. Our rate is $200/week.", "soul.md")
+      source("Open 8am-6pm. Call us at (480) 555-9999. Our rate is $200/week.", "soul.md")
     ]);
     expect(conflicts.map((c) => c.factKey)).toEqual(["hours", "phone", "price"]);
   });
@@ -548,6 +548,128 @@ describe("knowledge-contradiction detect", () => {
       source("Sundays 11am-3pm.", "memory.md")
     ]);
     expect(own.map((c) => c.factKey)).toEqual(["hours:sunday"]);
+  });
+
+  it("drops a price list and lead phones that are not the business line", () => {
+    const hqPrices = detectConflicts([
+      source(
+        "Jane's plan is $279/month. Bob's plan is $109/month. Sam's plan is $99/month. Also $100/month, $999/month, $20/month and $500/week."
+      )
+    ]);
+    expect(hqPrices).toHaveLength(0);
+
+    const hqPhones = detectConflicts([
+      source("The office line is (480) 555-0100."),
+      source("Owner cell (480) 555-0199.", "soul.md"),
+      source("Lead (480) 555-0102. Lead (480) 555-0103.", "memory.md")
+    ]);
+    expect(hqPhones).toHaveLength(0);
+
+    const session: ConflictSource[] = [
+      {
+        source: "flow",
+        location: "flow packs, step send_sms",
+        text: "$39.90 each / $59.85 each / $79.90 each / $119.85 each",
+        subject: "self",
+        ref: {
+          kind: "flow",
+          flowId: "flow-1",
+          flowName: "Packs",
+          stepId: "send_sms",
+          field: "body"
+        }
+      },
+      {
+        source: "memory_fact",
+        location: "partner doc",
+        text: "Partner rate is $100 per session.",
+        subject: "partner-org",
+        ref: {
+          kind: "memory_fact",
+          factId: "fact-1",
+          predicate: "session_price",
+          subjectEntityId: "partner-org"
+        }
+      }
+    ];
+    expect(detectConflicts(session)).toHaveLength(0);
+
+    const contactPhones = Array.from({ length: 30 }, (_, index) => `480555${String(1000 + index)}`);
+    const baPhones = detectConflicts(
+      [
+        source("Call (480) 555-0000."),
+        source(contactPhones.map((phone) => `Phone: ${phone}`).join("\n"), "memory.md")
+      ],
+      { phones: contactPhones }
+    );
+    expect(baPhones).toHaveLength(0);
+
+    const hours: ConflictSource[] = [
+      {
+        source: "memory",
+        location: "memory.md",
+        text: "Open 9am-6pm.",
+        subject: "self",
+        ref: { kind: "memory" }
+      },
+      {
+        source: "memory_fact",
+        location: "partner org doc",
+        text: "Open 7am-7pm.",
+        subject: "partner-org",
+        ref: {
+          kind: "memory_fact",
+          factId: "fact-hours",
+          predicate: "hours",
+          subjectEntityId: "partner-org"
+        }
+      }
+    ];
+    expect(detectConflicts(hours)).toHaveLength(0);
+  });
+
+  it("flags the same management fee in two owner sources and ignores ad-spend tiers", () => {
+    const conflicts = detectConflicts([
+      source("Management fee is $100/week. Ad-spend tiers $1,500, $2,500 and $5,000/month."),
+      source("Management fee is $200/week.", "flow")
+    ]);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.values).toHaveLength(2);
+    const shown = conflicts[0]?.values.map((value) => value.displayValue) ?? [];
+    expect(shown).toEqual(["$100/week", "$200/week"]);
+    expect(shown.join(" ")).not.toContain("1,500");
+    expect(shown.join(" ")).not.toContain("5,000");
+  });
+
+  it("conflicts a businesses.phone line with a call-us number, and masks three prices", () => {
+    const phone = detectConflicts(
+      [
+        source("Call us at (480) 555-0199.", "soul.md")
+      ],
+      { businessPhone: "+1 (480) 555-0100" }
+    );
+    expect(phone).toHaveLength(1);
+    expect(conflictQuestion(phone[0] as NonNullable<(typeof phone)[number]>)).toContain("***-***-");
+
+    const prices = detectConflicts([
+      source("Plan is $100/week."),
+      source("Plan is $200/week.", "soul.md"),
+      source("Plan is $300/week.", "memory.md")
+    ]);
+    expect(prices).toHaveLength(1);
+    expect(conflictQuestion(prices[0] as NonNullable<(typeof prices)[number]>)).toBe(
+      "Your AI has price as $100/week, $200/week or $300/week. Which is right?"
+    );
+  });
+
+  it("drops a group with more than three rival values", () => {
+    const conflicts = detectConflicts([
+      source("Plan is $100/week."),
+      source("Plan is $200/week.", "soul.md"),
+      source("Plan is $300/week.", "memory.md"),
+      source("Plan is $400/week.", "flow")
+    ]);
+    expect(conflicts).toHaveLength(0);
   });
 });
 

@@ -1,3 +1,4 @@
+process.env.KNOWLEDGE_CONTRADICTION_HOLDOFF_ENABLED = "true"; // pragma: allowlist secret
 /**
  * Unit tests for `lib/vps/sync-vault.ts`.
  *

@@ -20,6 +20,7 @@ import {
   formatHoldOffNote,
   redactContestedValues
 } from "@/lib/knowledge-contradictions/holdoff";
+import { getBusiness } from "@/lib/db/businesses";
 import { listOpenConflicts } from "@/lib/knowledge-contradictions/store";
 import {
   KNOWLEDGE_SPLICE_MAX_CHARS,
@@ -83,11 +84,16 @@ export const getBusinessKnowledgeTool = defineMcpTool({
       });
       return read;
     }
-    const holdOffNote = formatHoldOffNote(conflicts);
+    const business = await getBusiness(businessId).catch(() => null);
+    const holdOffContext = {
+      businessPhone: business?.phone ?? null,
+      businessAddress: business?.address ?? null
+    };
+    const holdOffNote = formatHoldOffNote(conflicts, holdOffContext);
     if (!holdOffNote) return read;
     let totalChars = read.total_chars;
     const sections = read.sections.map((section) => {
-      const content = redactContestedValues(section.content, conflicts);
+      const content = redactContestedValues(section.content, conflicts, holdOffContext);
       totalChars += content.length - section.content.length;
       return { ...section, content };
     });

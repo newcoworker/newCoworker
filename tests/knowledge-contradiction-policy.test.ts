@@ -42,6 +42,7 @@ function policyFact(overrides: Partial<PolicyFact> & { kind: PolicyFact["kind"] 
 
 describe("knowledge-contradiction policy extraction", () => {
   beforeEach(() => {
+    process.env.KNOWLEDGE_CONTRADICTION_ALERTS_ENABLED = "true"; // pragma: allowlist secret
     vi.clearAllMocks();
     delete process.env.GOOGLE_API_KEY;
     delete process.env.GEMINI_API_KEY;
@@ -430,7 +431,7 @@ describe("knowledge-contradiction policy detection", () => {
       policyFact({ kind: "promo", statement: "20% off first month" }),
       policyFact({
         kind: "promo",
-        statement: "no discounts",
+        statement: "10% off first month",
         source: "flow",
         location: "flow KYP Leads, step send_sms (send_sms)",
         ref: {
@@ -623,10 +624,8 @@ describe("knowledge-contradiction policy detection", () => {
   });
 
   it("round 6: an 'un' word whose remainder does not match is a different claim, not a flip", () => {
-    // "unavailable" starts with "un" but its remainder "available"
-    // is not in the other claim, so it never flips. The two claims
-    // still disagree (they state different things), just not by
-    // polarity: neither is a substring of the other.
+    // Distinct claims that are not a polarity flip and not different
+    // numbers for the same term are not a conflict.
     const conflicts = detectPolicyConflicts([
       policyFact({ kind: "refund", statement: "unavailable" }),
       policyFact({
@@ -910,5 +909,70 @@ describe("knowledge-contradiction policy scan gate", () => {
     expect(result.alertsSent).toBe(1);
     expect(insert).toHaveBeenCalledTimes(1);
     expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("distinct offers are not contradictions", () => {
+  it("gives the clinic, holiday, and coaching promos no conflict", () => {
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "promo", statement: "clinic 10-day trial", source: "identity", location: "identity.md" }),
+      policyFact({
+        kind: "promo",
+        statement: "$50 back holiday head start",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      }),
+      policyFact({
+        kind: "promo",
+        statement: "optional 10-day coaching trial",
+        source: "memory",
+        location: "memory.md",
+        ref: { kind: "memory" }
+      })
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("treats a token subset as agreement for an appraisal offer", () => {
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "promo", statement: "free appraisal" }),
+      policyFact({
+        kind: "promo",
+        statement: "free certified appraisal to all sellers",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      })
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("does not treat two different free services as rivals", () => {
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "promo", statement: "free in-person consultation" }),
+      policyFact({
+        kind: "promo",
+        statement: "free comprehensive skin analysis",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      })
+    ]);
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("still flags a refund polarity flip", () => {
+    const conflicts = detectPolicyConflicts([
+      policyFact({ kind: "refund", statement: "full refund within 30 days" }),
+      policyFact({
+        kind: "refund",
+        statement: "no refunds",
+        source: "soul",
+        location: "soul.md",
+        ref: { kind: "soul" }
+      })
+    ]);
+    expect(conflicts).toHaveLength(1);
   });
 });

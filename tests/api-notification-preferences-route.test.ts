@@ -108,6 +108,24 @@ describe("api/notifications/preferences route", () => {
     );
   });
 
+  it("POST passes knowledge_contradiction_alerts through, defaulting the stored row on", async () => {
+    const response = await POST(
+      new Request("http://localhost/api/notifications/preferences", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          businessId: PREFS.business_id,
+          knowledge_contradiction_alerts: false
+        })
+      })
+    );
+    expect(response.status).toBe(200);
+    expect(updateNotificationPreferences).toHaveBeenCalledWith(
+      PREFS.business_id,
+      expect.objectContaining({ knowledge_contradiction_alerts: false })
+    );
+  });
+
   it("(h) POST rejects a non-boolean opt_out_sms_alerts", async () => {
     const response = await POST(
       new Request("http://localhost/api/notifications/preferences", {

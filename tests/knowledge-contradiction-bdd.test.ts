@@ -1,3 +1,4 @@
+process.env.KNOWLEDGE_CONTRADICTION_HOLDOFF_ENABLED = "true"; // pragma: allowlist secret
 /**
  * BDD: the KYP pricing story, end to end.
  *

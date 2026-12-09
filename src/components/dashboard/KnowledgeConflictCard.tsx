@@ -10,7 +10,7 @@
  * summary; Undo puts the prior values back and re-opens the conflict.
  */
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslations } from "next-intl";
 import { Card } from "@/components/ui/Card";
 import type { ConflictValue } from "@/lib/knowledge-contradictions/detect";
@@ -31,7 +31,22 @@ type DoneState = {
   edits: ConflictEditRecord[];
 };
 
-export function KnowledgeConflictCard({ conflict }: { conflict: KnowledgeConflictView }) {
+export function KnowledgeConflictCard({
+  conflict,
+  open,
+  onOpenChange,
+  startClosed = false
+}: {
+  conflict: KnowledgeConflictView;
+  /** Controlled open state. Omitted cards stay open so a lone card still shows its choices. */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  /** Uncontrolled and collapsed, so a deep link can open the element itself. */
+  startClosed?: boolean;
+}) {
+  const [localOpen, setLocalOpen] = useState(!startClosed);
+  const controlled = open !== undefined && !startClosed;
+  const isOpen = controlled ? open : localOpen;
   const t = useTranslations("dashboard.home.knowledgeConflict");
   const [selected, setSelected] = useState<string | null>(null);
   const [customValue, setCustomValue] = useState("");
@@ -135,7 +150,16 @@ export function KnowledgeConflictCard({ conflict }: { conflict: KnowledgeConflic
 
   return (
     <Card>
-      <p className="text-sm font-semibold text-parchment">{conflict.question}</p>
+      <details
+        id={`knowledge-conflict-${conflict.id}`}
+        {...(startClosed ? {} : { open: isOpen })}
+        onToggle={(event) => {
+          const next = event.currentTarget.open;
+          if (onOpenChange) onOpenChange(next);
+          else setLocalOpen(next);
+        }}
+      >
+      <summary className="cursor-pointer text-sm font-semibold text-parchment">{conflict.question}</summary>
       <div className="mt-3 flex flex-wrap gap-2">
         {conflict.values.map((value) => (
           <button
@@ -193,6 +217,37 @@ export function KnowledgeConflictCard({ conflict }: { conflict: KnowledgeConflic
         {busy ? t("confirming") : t("confirm")}
       </button>
       {error && <p className="mt-2 text-xs text-red-400">{error}</p>}
+      </details>
     </Card>
+  );
+}
+
+/**
+ * The dashboard block the contradiction digest links to. A visit with
+ * ?knowledgeConflicts=1 or #knowledge-conflicts scrolls here and opens
+ * every card. Otherwise the questions stay collapsed until tapped.
+ */
+function contradictionLinkOpen(): boolean {
+  if (typeof window === "undefined") return false;
+  const params = new URLSearchParams(window.location.search);
+  return params.get("knowledgeConflicts") === "1" || window.location.hash === "#knowledge-conflicts";
+}
+
+export function KnowledgeConflictList({ conflicts }: { conflicts: KnowledgeConflictView[] }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const root = ref.current;
+    if (!root || !contradictionLinkOpen()) return;
+    root.querySelectorAll("details").forEach((node) => {
+      node.open = true; // pragma: allowlist secret
+    });
+    root.scrollIntoView({ block: "start" });
+  }, []);
+  return (
+    <div id="knowledge-conflicts" ref={ref} className="space-y-3">
+      {conflicts.map((conflict) => (
+        <KnowledgeConflictCard key={conflict.id} conflict={conflict} startClosed />
+      ))}
+    </div>
   );
 }

@@ -54,6 +54,7 @@ describe("db/notification-preferences", () => {
     // Opt-in by design: client-reply pages stay silent until the owner asks
     // (KYP, Jul 20 2026, enabled per tenant, never fleet-wide by default).
     expect(row.customer_reply_alerts).toBe(false);
+    expect(row.knowledge_contradiction_alerts).toBe(true); // pragma: allowlist secret
     expect(row.category_leads).toBe(true);
     expect(row.category_team).toBe(true);
     expect(row.category_system).toBe(true);
@@ -1033,6 +1034,7 @@ describe("db/notification-preferences", () => {
       customer_reply_alerts: false,
       unassigned_booking_alerts: false,
       opt_out_sms_alerts: false,
+      knowledge_contradiction_alerts: false,
       booking_alert_audience: "both",
       booking_alert_member_ids: ["member-1"],
       category_leads: false,

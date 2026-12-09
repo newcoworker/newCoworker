@@ -1,3 +1,4 @@
+process.env.KNOWLEDGE_CONTRADICTION_HOLDOFF_ENABLED = "true"; // pragma: allowlist secret
 /**
  * Tests for the Messenger/Instagram DM Gemini engine
  * (src/lib/messenger/engine.ts): history→contents mapping, the channel

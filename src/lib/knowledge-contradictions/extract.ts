@@ -111,6 +111,12 @@ export type ConflictLocation = {
   excerpt: string;
   /** Content hash of the excerpt, when the excerpt is a stored verbatim span. */
   spanHash?: string;
+  /**
+   * "self" for the business's own records (identity, soul, memory.md,
+   * flows, and facts about the business entity). Any other value is an
+   * entity id. Only "self" groups may alert.
+   */
+  subject?: string;
   ref: ConflictLocationRef;
 };
 
@@ -128,6 +134,13 @@ export type ExtractedFact = {
   rangeHigh?: number;
   /** The unit the amount was written in, for price facts; undefined otherwise. */
   unit?: MoneyUnit;
+  /**
+   * Product or plan label nearest the amount ("management fee"), when
+   * one is present. Prices with no label never form a conflict.
+   */
+  label?: string;
+  /** "self" or an entity id. See ConflictLocation.subject. */
+  subject?: string;
   source: FactSourceKind;
   location: string;
   excerpt: string;
@@ -2191,11 +2204,98 @@ function stripTemplatePlaceholders(text: string): string {
   return text.replace(/\{\{[^}]*\}\}/g, " ");
 }
 
+/**
+ * Words that sit next to a price but are not the product name:
+ * "our weekly rate is $100" labels as "weekly rate", not "our" or "is".
+ */
+const PRICE_LABEL_STOP = new Set([
+  "a", "an", "the", "our", "your", "their", "its", "my",
+  "is", "are", "was", "were", "be", "been",
+  "just", "only", "also", "about", "around", "approximately",
+  "at", "of", "for", "to", "in", "on", "per",
+  "runs", "run", "costs", "cost", "priced", "confirmed", "billed", "equals"
+]);
+
+/** Up to four content words, the product or plan a price is attached to. */
+function normalizePriceLabel(raw: string): string | null {
+  const words = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, " ")
+    .split(/\s+/)
+    .filter((word) => word !== "" && !PRICE_LABEL_STOP.has(word));
+  if (words.length === 0) return null;
+  return words.slice(-4).join(" ");
+}
+
+/** Noun phrase immediately after the amount: "$100/week management fee". */
+function followingPriceLabel(text: string, end: number): string | null {
+  const after = text.slice(end, end + 40);
+  // A comma or sentence end starts a new clause ("$200/week, and we can
+  // start tomorrow"), not a product name. "$100/week management fee" has
+  // the name immediately after the amount.
+  if (/^\s*[,.;!?]/.test(after)) return null;
+  const match = /^\s+([A-Za-z][A-Za-z0-9'/-]*(?:\s+[A-Za-z][A-Za-z0-9'/-]*){0,3})/.exec(after);
+  if (!match) return null;
+  return normalizePriceLabel(match[1] ?? "");
+}
+
+/** Noun phrase in the same clause before the amount. */
+function precedingPriceLabel(text: string, start: number): string | null {
+  let chunk = text.slice(Math.max(0, start - 80), start);
+  const cut = Math.max(
+    chunk.lastIndexOf("."),
+    chunk.lastIndexOf("\n"),
+    chunk.lastIndexOf(";"),
+    chunk.lastIndexOf("!"),
+    chunk.lastIndexOf("?")
+  );
+  if (cut >= 0) chunk = chunk.slice(cut + 1);
+  return normalizePriceLabel(chunk);
+}
+
+/** Markdown heading above the amount, when the clause itself has no label. */
+function headingPriceLabel(text: string, start: number): string | null {
+  const before = text.slice(0, start);
+  const matches = [...before.matchAll(/(?:^|\n)#{1,6}\s+([^\n]+)/g)];
+  const last = matches[matches.length - 1];
+  if (!last) return null;
+  const headingEnd = (last.index ?? 0) + last[0].length;
+  if (start - headingEnd > 200) return null;
+  return normalizePriceLabel(last[1] ?? "");
+}
+
+/**
+ * The product or plan this amount belongs to. A following noun phrase
+ * wins ("$100/week management fee"), then the clause before the amount,
+ * then a markdown heading. A list of amounts shares the label of the
+ * first one when the gap is only punctuation or "and"/"or".
+ */
+function priceLabelAt(
+  text: string,
+  start: number,
+  end: number,
+  previous: { end: number; label: string | null } | null
+): string | null {
+  const own = followingPriceLabel(text, end) ?? precedingPriceLabel(text, start) ?? headingPriceLabel(text, start);
+  if (own) return own;
+  if (!previous?.label || start - previous.end > 40) return null;
+  const gap = text.slice(previous.end, start);
+  if (!/^[\s,;:/&-]*(?:and|or)?[\s,;:/&-]*$/i.test(gap)) return null;
+  return previous.label;
+}
+
 export type ExtractInput = {
   source: FactSourceKind;
   location: string;
   ref: ConflictLocationRef;
   text: string;
+  /**
+   * "self" for identity, soul, memory.md, flows, and business-entity
+   * facts. Anything else is an entity id and cannot alert in v1.
+   * Omitted means "self", so a caller that has not been taught subjects
+   * keeps the previous grouping.
+   */
+  subject?: string;
 };
 
 /**
@@ -2236,9 +2336,11 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
   const base = {
     source: input.source,
     location: input.location,
-    ref: input.ref
+    ref: input.ref,
+    subject: input.subject ?? "self"
   };
 
+  let previousPrice: { end: number; label: string | null } | null = null;
   for (const match of text.matchAll(MONEY_RE)) {
     const low = Number((match[1] as string).replace(/,/g, ""));
     if (!Number.isFinite(low)) continue;
@@ -2254,6 +2356,11 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
         : monthlyEquivalent(highRaw, unit);
     const rangeHigh = highMonthly === undefined ? undefined : (highMonthly ?? highRaw);
     const display = match[0].trim().replace(/\s+/g, " ");
+    const matchStart = match.index ?? 0;
+    let matchEnd = matchStart + match[0].length;
+    while (matchEnd > matchStart && /\s/.test(text[matchEnd - 1] ?? "")) matchEnd -= 1;
+    const label = priceLabelAt(text, matchStart, matchEnd, previousPrice);
+    previousPrice = { end: matchEnd, label };
     push({
       kind: "price",
       factKey: priceFactKey(unit),
@@ -2261,6 +2368,7 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
       displayValue: display,
       normalized,
       ...(rangeHigh === undefined ? {} : { rangeHigh }),
+      ...(label ? { label } : {}),
       unit,
       excerpt: display,
       ...base

@@ -85,6 +85,9 @@ function mockSweepTable(rows: SweepRunRow[]) {
 
 describe("POST /api/internal/knowledge-contradiction-sweep", () => {
   beforeEach(() => {
+    process.env.KNOWLEDGE_CONTRADICTION_ALERTS_ENABLED = "true"; // pragma: allowlist secret
+  });
+  beforeEach(() => {
     vi.mocked(assertCronAuth).mockReset();
     vi.mocked(scanAllBusinesses).mockReset();
     vi.mocked(createSupabaseServiceClient).mockReset();
@@ -121,7 +124,7 @@ describe("POST /api/internal/knowledge-contradiction-sweep", () => {
     expect(body.data.scanned).toBe(3);
     expect(body.data.newConflicts).toBe(1);
     expect(typeof body.data.durationMs).toBe("number");
-    expect(vi.mocked(scanAllBusinesses)).toHaveBeenCalledWith({ resumeFrom: null });
+    expect(vi.mocked(scanAllBusinesses)).toHaveBeenCalledWith(expect.objectContaining({ resumeFrom: null }));
   });
 
   it("resumes from the previous partial run's position", async () => {
@@ -141,7 +144,7 @@ describe("POST /api/internal/knowledge-contradiction-sweep", () => {
     const res = await POST(request());
 
     expect(res.status).toBe(200);
-    expect(vi.mocked(scanAllBusinesses)).toHaveBeenCalledWith({ resumeFrom: "biz-d" });
+    expect(vi.mocked(scanAllBusinesses)).toHaveBeenCalledWith(expect.objectContaining({ resumeFrom: "biz-d" }));
   });
 
   it("skips the current run's own start row when reading the resume position", async () => {
@@ -185,7 +188,7 @@ describe("POST /api/internal/knowledge-contradiction-sweep", () => {
     const res = await POST(request());
 
     expect(res.status).toBe(200);
-    expect(vi.mocked(scanAllBusinesses)).toHaveBeenCalledWith({ resumeFrom });
+    expect(vi.mocked(scanAllBusinesses)).toHaveBeenCalledWith(expect.objectContaining({ resumeFrom }));
   });
 
   it("starts at the top when the last run completed fully", async () => {
@@ -205,7 +208,7 @@ describe("POST /api/internal/knowledge-contradiction-sweep", () => {
     const res = await POST(request());
 
     expect(res.status).toBe(200);
-    expect(vi.mocked(scanAllBusinesses)).toHaveBeenCalledWith({ resumeFrom: null });
+    expect(vi.mocked(scanAllBusinesses)).toHaveBeenCalledWith(expect.objectContaining({ resumeFrom: null }));
   });
 
   it("starts at the top when the resume read fails, and still runs the sweep", async () => {
@@ -225,7 +228,7 @@ describe("POST /api/internal/knowledge-contradiction-sweep", () => {
     const res = await POST(request());
 
     expect(res.status).toBe(200);
-    expect(vi.mocked(scanAllBusinesses)).toHaveBeenCalledWith({ resumeFrom: null });
+    expect(vi.mocked(scanAllBusinesses)).toHaveBeenCalledWith(expect.objectContaining({ resumeFrom: null }));
   });
 
   it("returns 500 when the sweep throws", async () => {

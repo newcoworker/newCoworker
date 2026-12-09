@@ -3,6 +3,8 @@ import {
   formatHoldOffNote,
   redactContestedValues
 } from "@/lib/knowledge-contradictions/holdoff";
+
+process.env.KNOWLEDGE_CONTRADICTION_HOLDOFF_ENABLED = "true"; // pragma: allowlist secret
 import type { KnowledgeConflictRow } from "@/lib/knowledge-contradictions/store";
 
 function row(overrides: Partial<KnowledgeConflictRow> = {}): KnowledgeConflictRow {
@@ -557,6 +559,96 @@ describe("knowledge-contradiction holdoff", () => {
     expect(note).toContain("UNCONFIRMED FACTS");
     expect(note?.split("\n")).toHaveLength(3);
     expect(formatHoldOffNote([])).toBeNull();
+  });
+
+  it("returns null and leaves text alone when the hold-off flag is off", () => {
+    delete process.env.KNOWLEDGE_CONTRADICTION_HOLDOFF_ENABLED;
+    expect(formatHoldOffNote([row()])).toBeNull();
+    expect(redactContestedValues("Our rate is $100/week.", [row()])).toBe("Our rate is $100/week.");
+    process.env.KNOWLEDGE_CONTRADICTION_HOLDOFF_ENABLED = "true"; // pragma: allowlist secret
+  });
+
+  it("does not redact the business phone, and skips a one-sided low-confidence conflict", () => {
+    const phone = row({
+      fact_key: "phone",
+      fact_label: "phone number",
+      kind: "phone",
+      values: [
+        {
+          displayValue: "(480) 555-0100",
+          displayValues: ["(480) 555-0100"],
+          normalized: "4805550100",
+          locations: [
+            {
+              source: "identity",
+              location: "identity.md",
+              excerpt: "(480) 555-0100",
+              ref: { kind: "identity" }
+            }
+          ]
+        },
+        {
+          displayValue: "(480) 555-0199",
+          displayValues: ["(480) 555-0199"],
+          normalized: "4805550199",
+          locations: [
+            {
+              source: "memory_fact",
+              location: "memory fact phone",
+              excerpt: "(480) 555-0199",
+              ref: {
+                kind: "memory_fact",
+                factId: "f",
+                predicate: "phone",
+                subjectEntityId: "e"
+              }
+            }
+          ]
+        }
+      ]
+    });
+    expect(formatHoldOffNote([phone], { businessPhone: "+14805550100" })).toBeNull();
+    expect(
+      redactContestedValues("Call (480) 555-0100 today.", [phone], { businessPhone: "+14805550100" })
+    ).toBe("Call (480) 555-0100 today.");
+  });
+
+  it("does not hold off hours when only one side is owner-authored", () => {
+    const hours = row({
+      fact_key: "hours",
+      fact_label: "business hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "9am-5pm", ref: { kind: "memory" } }
+          ]
+        },
+        {
+          displayValue: "7am-7pm",
+          displayValues: ["7am-7pm"],
+          normalized: "420-1140",
+          locations: [
+            {
+              source: "memory_fact",
+              location: "partner doc",
+              excerpt: "7am-7pm",
+              ref: {
+                kind: "memory_fact",
+                factId: "h",
+                predicate: "hours",
+                subjectEntityId: "partner"
+              }
+            }
+          ]
+        }
+      ]
+    });
+    expect(formatHoldOffNote([hours])).toBeNull();
+    expect(redactContestedValues("Open 9am-5pm.", [hours])).toBe("Open 9am-5pm.");
   });
 
 });

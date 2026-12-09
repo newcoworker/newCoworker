@@ -108,6 +108,7 @@ import { recordSystemLog } from "@/lib/db/system-logs";
 import {
   alertSummarySimilarity,
   dispatchUrgentNotification,
+  ownerAlertSentence,
   reportFailedChannels,
   resolveNotificationTargets,
   URGENT_ALERT_COOLDOWN_MAX,
@@ -3721,5 +3722,15 @@ describe("failed alert delivery reaches the admin System Errors card", () => {
       kind: "sms_team_notify"
     });
     expect(recordSystemLog).not.toHaveBeenCalled();
+  });
+});
+
+describe("owner alert punctuation", () => {
+  it("keeps a terminal question mark and collapses extra periods", () => {
+    expect(ownerAlertSentence("Which is right?")).toBe("Which is right?");
+    expect(ownerAlertSentence("All fine.")).toBe("All fine.");
+    expect(ownerAlertSentence("All fine...")).toBe("All fine.");
+    expect(ownerAlertSentence("Go now!")).toBe("Go now!");
+    expect(`New Coworker Alert: ${ownerAlertSentence("Which is right?")} Details: https://example.com`).not.toContain("?."); // pragma: allowlist secret
   });
 });

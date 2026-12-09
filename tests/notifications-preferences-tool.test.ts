@@ -61,6 +61,7 @@ describe("applyNotificationPreferenceToggles", () => {
         "teams_urgent",
         "telegram_urgent",
         "image_limit_alerts",
+        "knowledge_contradiction_alerts",
         "category_leads",
         "category_team",
         "category_system"

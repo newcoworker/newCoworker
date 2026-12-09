@@ -26,6 +26,13 @@ describe("notifications/display", () => {
       }
     });
 
+    it("opens a knowledge conflict alert on the dashboard cards", () => {
+      expect(notificationLink({ kind: "knowledge_conflict", payload: {} })).toEqual({
+        href: "/dashboard?knowledgeConflicts=1#knowledge-conflicts",
+        label: "Review conflicting facts"
+      });
+    });
+
     it("falls back to the bookings list when a booking alert carried no phone", () => {
       expect(notificationLink({ kind: "unassigned_booking", payload: {} })).toEqual({
         href: "/dashboard/bookings",

@@ -1,3 +1,4 @@
+process.env.KNOWLEDGE_CONTRADICTION_HOLDOFF_ENABLED = "true"; // pragma: allowlist secret
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   runWebchatGeminiTurn,

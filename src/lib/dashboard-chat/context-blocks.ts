@@ -21,6 +21,7 @@
 import { buildCustomTablesDigestMd } from "@/lib/custom-tables/core";
 import { countRowsByTable, listCustomTables } from "@/lib/custom-tables/db";
 import { getBusinessConfig } from "@/lib/db/configs";
+import { getBusiness } from "@/lib/db/businesses";
 import { formatHoldOffNote, redactContestedValues } from "@/lib/knowledge-contradictions/holdoff";
 import { listOpenConflicts, type KnowledgeConflictRow } from "@/lib/knowledge-contradictions/store";
 import { getTelnyxVoiceRouteForBusiness } from "@/lib/db/telnyx-routes";
@@ -201,9 +202,18 @@ export async function buildBusinessContextBlock(
     // must not cost the owner their identity and memory context.
     let openConflicts: KnowledgeConflictRow[] = [];
     let holdOffNote: string | null = null;
+    let holdOffContext: { businessPhone: string | null; businessAddress: string | null } = {
+      businessPhone: null,
+      businessAddress: null
+    };
     try {
       openConflicts = await fetchConflicts(businessId);
-      holdOffNote = formatHoldOffNote(openConflicts);
+      const business = await getBusiness(businessId).catch(() => null);
+      holdOffContext = {
+        businessPhone: business?.phone ?? null,
+        businessAddress: business?.address ?? null
+      };
+      holdOffNote = formatHoldOffNote(openConflicts, holdOffContext);
     } catch (err) {
       logger.warn("owner chat: open conflicts read failed", {
         businessId,
@@ -222,11 +232,11 @@ export async function buildBusinessContextBlock(
     // own docs reads [unconfirmed], so the model never sees the number
     // it must not quote. The redaction runs before memoryForPrompt so
     // the merged memory copy is redacted too.
-    const identity = redactContestedValues((config.identity_md ?? "").trim(), openConflicts);
-    const soul = redactContestedValues((config.soul_md ?? "").trim(), openConflicts);
+    const identity = redactContestedValues((config.identity_md ?? "").trim(), openConflicts, holdOffContext);
+    const soul = redactContestedValues((config.soul_md ?? "").trim(), openConflicts, holdOffContext);
     const memory = memoryForPrompt(
       identity,
-      redactContestedValues((config.memory_md ?? "").trim(), openConflicts),
+      redactContestedValues((config.memory_md ?? "").trim(), openConflicts, holdOffContext),
       soul
     ).trim();
     // Best-effort: a tables read that fails must not cost the owner their
