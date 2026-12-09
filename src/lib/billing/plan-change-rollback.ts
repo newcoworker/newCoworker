@@ -46,7 +46,7 @@ import {
 // The webhook route's maxDuration is 1800s (MIGRATION_ROUTE_BUDGET_MS in
 // orchestrate.ts); kept as a literal so this module does not pull in the
 // provisioning stack.
-export const PLAN_CHANGE_ABANDON_AFTER_MS = (1800 + 5 * 60) * 1000;
+const PLAN_CHANGE_ABANDON_AFTER_MS = (1800 + 5 * 60) * 1000;
 
 const VPS_SIZES = ["kvm1", "kvm2", "kvm4", "kvm8"] as const;
 type VpsSizeValue = (typeof VPS_SIZES)[number];
@@ -72,7 +72,8 @@ export type PlanChangeRollbackDeps = {
   ) => Promise<void>;
   stopVirtualMachine: (vmId: number) => Promise<unknown>;
   cancelStripeSubscription: (stripeSubscriptionId: string, businessId: string) => Promise<void>;
-  refundFirstCharge: (stripeSubscriptionId: string) => Promise<RefundOutcome>;
+  /** Defaults to refunding through the platform Stripe client. */
+  refundFirstCharge?: (stripeSubscriptionId: string) => Promise<RefundOutcome>;
   decrementLifetime: (profileId: string) => Promise<unknown>;
   notifyOps: (input: {
     businessId: string;
@@ -84,7 +85,7 @@ export type PlanChangeRollbackDeps = {
   }) => Promise<void>;
 };
 
-export type RefundOutcome =
+type RefundOutcome =
   | { kind: "refunded"; refundId: string; amountCents: number }
   | { kind: "nothing_to_refund"; reason: string };
 
@@ -142,7 +143,6 @@ async function defaultDeps(): Promise<PlanChangeRollbackDeps> {
     },
     stopVirtualMachine: (vmId) => hostinger.stopVirtualMachine(vmId),
     cancelStripeSubscription: orchestrator.cancelStripeSubscriptionSafely,
-    refundFirstCharge: (id) => refundFirstChargeOfSubscription(id),
     decrementLifetime: profiles.decrementLifetimeSubscriptionCount,
     notifyOps: (input) =>
       ops.sendOpsHardwareMigrationEmail({
@@ -176,12 +176,10 @@ async function chargeIdForInvoice(invoice: Stripe.Invoice, stripe: Stripe): Prom
  * old plan kept running on the old subscription. Idempotency-keyed by the
  * subscription id so a retried rollback never refunds twice.
  */
-export async function refundFirstChargeOfSubscription(
-  stripeSubscriptionId: string,
-  stripeClient?: Stripe
+async function refundFirstChargeOfSubscription(
+  stripeSubscriptionId: string
 ): Promise<RefundOutcome> {
-  /* c8 ignore next -- production default; tests pass a client */
-  const stripe = stripeClient ?? (await import("@/lib/stripe/client")).getStripe();
+  const stripe = (await import("@/lib/stripe/client")).getStripe();
   const sub = await stripe.subscriptions.retrieve(stripeSubscriptionId);
   const raw = sub.latest_invoice;
   const invoiceId = typeof raw === "string" ? raw : (raw?.id ?? null);
@@ -283,7 +281,8 @@ export async function rollBackUncommittedPlanChange(
 
   let refund: RefundOutcome | { kind: "refund_failed"; error: string };
   try {
-    refund = await deps.refundFirstCharge(row.stripe_subscription_id);
+    const refundFirstCharge = deps.refundFirstCharge ?? refundFirstChargeOfSubscription;
+    refund = await refundFirstCharge(row.stripe_subscription_id);
     notes.push(
       refund.kind === "refunded"
         ? `First charge refunded in full (${refund.refundId}, ${refund.amountCents} cents).`

@@ -1,13 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type Stripe from "stripe";
 
+const { getStripeMock } = vi.hoisted(() => ({ getStripeMock: vi.fn() }));
+vi.mock("@/lib/stripe/client", () => ({ getStripe: getStripeMock }));
+
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
 }));
 
 import {
-  PLAN_CHANGE_ABANDON_AFTER_MS,
-  refundFirstChargeOfSubscription,
   rollBackUncommittedPlanChange,
   sweepAbandonedPlanChanges,
   type PlanChangeRollbackDeps
@@ -288,7 +289,16 @@ describe("rollBackUncommittedPlanChange", () => {
   });
 });
 
-describe("refundFirstChargeOfSubscription", () => {
+/** Default (Stripe-backed) refund, reached through the rollback with no refund dep. */
+async function refundFirstChargeOfSubscription(id: string, stripe: Stripe) {
+  getStripeMock.mockReturnValue(stripe);
+  const deps = makeDeps({ refundFirstCharge: undefined });
+  const out = await rollBackUncommittedPlanChange({ stripeSubscriptionId: id, reason: "x" }, deps);
+  if (out.kind !== "rolled_back") throw new Error("expected a rollback");
+  return out.refund;
+}
+
+describe("default first-charge refund", () => {
   function stripeWith(opts: {
     latestInvoice?: unknown;
     invoice?: Partial<Stripe.Invoice> & Record<string, unknown>;
@@ -393,8 +403,8 @@ describe("sweepAbandonedPlanChanges", () => {
 
     const out = await sweepAbandonedPlanChanges({ list, rollback, nowMs: () => now });
 
-    expect(list).toHaveBeenCalledWith(new Date(now - PLAN_CHANGE_ABANDON_AFTER_MS).toISOString());
-    expect(PLAN_CHANGE_ABANDON_AFTER_MS).toBe(35 * 60 * 1000);
+    // 1800s webhook route budget plus 5 minutes.
+    expect(list).toHaveBeenCalledWith(new Date(now - 35 * 60 * 1000).toISOString());
     expect(rollback).toHaveBeenCalledWith({
       stripeSubscriptionId: "sub_a",
       reason: "changePlan run never committed (abandoned past the route budget, status pending)",

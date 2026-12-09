@@ -6,7 +6,6 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
   beginPlanChangeAttempt,
   claimPlanChangeRollback,
-  getPlanChangeAttempt,
   listStalePlanChangeAttempts,
   updatePlanChangeAttempt
 } from "@/lib/db/plan-change-attempts";
@@ -84,20 +83,17 @@ describe("db/plan-change-attempts", () => {
     );
   });
 
-  it("getPlanChangeAttempt reads one row, null, or throws", async () => {
-    const db = builder({ data: { status: "pending" }, error: null }, "maybeSingle");
-    await expect(getPlanChangeAttempt("sub_new", db as never)).resolves.toEqual({
-      status: "pending"
-    });
-    expect(db.eq).toHaveBeenCalledWith("stripe_subscription_id", "sub_new");
-    vi.mocked(createSupabaseServiceClient).mockResolvedValue(
-      builder({ data: null, error: null }, "maybeSingle") as never
-    );
-    await expect(getPlanChangeAttempt("sub_new")).resolves.toBeNull();
-    const bad = builder({ data: null, error: { message: "nope" } }, "maybeSingle");
-    await expect(getPlanChangeAttempt("sub_new", bad as never)).rejects.toThrow(
+  it("beginPlanChangeAttempt surfaces a failed duplicate lookup", async () => {
+    const db = builder({}, "maybeSingle");
+    db.maybeSingle = vi.fn(async () => ({ data: null, error: { message: "nope" } }));
+    db.select = vi
+      .fn()
+      .mockImplementationOnce(async () => ({ data: [], error: null }))
+      .mockImplementation(() => db);
+    await expect(beginPlanChangeAttempt(INPUT, db as never)).rejects.toThrow(
       "getPlanChangeAttempt: nope"
     );
+    expect(db.eq).toHaveBeenCalledWith("stripe_subscription_id", "sub_new");
   });
 
   it("updatePlanChangeAttempt patches with a fresh updated_at, and throws on error", async () => {

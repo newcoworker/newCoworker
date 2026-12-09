@@ -88,11 +88,10 @@ export async function beginPlanChangeAttempt(
   return { started: false, existing };
 }
 
-export async function getPlanChangeAttempt(
+async function getPlanChangeAttempt(
   stripeSubscriptionId: string,
-  client?: SupabaseClient
+  db: SupabaseClient
 ): Promise<PlanChangeAttemptRow | null> {
-  const db = client ?? (await createSupabaseServiceClient());
   const { data, error } = await db
     .from("plan_change_attempts")
     .select(COLUMNS)
