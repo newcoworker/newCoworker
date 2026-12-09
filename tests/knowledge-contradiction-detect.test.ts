@@ -1140,6 +1140,18 @@ describe("false phone and price patterns stay quiet", () => {
         source("Annual plan is $1201/yr.", "soul.md")
       ])
     ).toHaveLength(0);
+    expect(
+      detectConflicts([
+        source("Plan is $50/week."),
+        source("Plan is $50/month.", "soul.md")
+      ])
+    ).toHaveLength(1);
+    expect(
+      detectConflicts([
+        source("Drop-in is $40/visit."),
+        source("Drop-in is $41 each.", "soul.md")
+      ])
+    ).toHaveLength(0);
     const real = detectConflicts([
       source("Ignite program is $799."),
       source("Ignite program is $999.", "soul.md")

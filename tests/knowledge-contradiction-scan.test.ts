@@ -2238,7 +2238,7 @@ describe("knowledge-contradiction scan", () => {
       dryRun: true, // pragma: allowlist secret
       fetchBusiness: vi.fn().mockResolvedValue({ name: "Acme Gym", phone: "+14805559005" }),
       fetchConfig: vi.fn().mockResolvedValue({
-        identity_md: "Business phone: (480) 555-9005.",
+        identity_md: "Business phone: (480) 555-9005. Open 8am-4pm.",
         soul_md: "",
         memory_md: "Call us at (480) 555-2372.",
         website_md: "",
@@ -2252,7 +2252,8 @@ describe("knowledge-contradiction scan", () => {
         { id: "d", subject_entity_id: "round", predicate: "program_price", object_value: "$400", source: "document" },
         { id: "e", subject_entity_id: "round", predicate: "renewal_price", object_value: "$399", source: "website" },
         { id: "f", subject_entity_id: "pat", predicate: "hours", object_value: "Open 9am-5pm.", source: "document" },
-        { id: "g", subject_entity_id: "blank", predicate: "note", object_value: "blue", source: "document" },
+        { id: "ih", subject_entity_id: "ignite", predicate: "hours", object_value: "Open 9am-5pm.", source: "document" },
+        { id: "g", subject_entity_id: "blank", predicate: "setup_fee", object_value: "$7", source: "document" },
         { id: "h", subject_entity_id: "solo", predicate: "price", object_value: "Solo: $50", source: "document" }
       ]),
       fetchEntities: vi.fn().mockResolvedValue([

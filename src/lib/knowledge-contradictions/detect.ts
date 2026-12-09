@@ -673,9 +673,22 @@ function stickerDollars(value: ConflictValue): number | null {
   return value.normalized;
 }
 
-/** Every pair differs by a dollar or less. Detection drops these; agreement itself stays exact. */
+/** Week and month are different units here. $50/week is not $50/month. */
+function sameStickerUnit(a: MoneyUnit | undefined, b: MoneyUnit | undefined): boolean {
+  if ((a ?? null) === (b ?? null)) return true; // pragma: allowlist secret
+  const perOccurrence = a === "session" || a === "visit" || a === "each";
+  const other = b === "session" || b === "visit" || b === "each";
+  return perOccurrence && other;
+}
+
+/** Every pair differs by a dollar or less, in the same unit. Detection drops these; agreement itself stays exact. */
 function pricesWithinOneDollar(values: ConflictValue[]): boolean {
   const nums: number[] = [];
+  for (let i = 0; i < values.length; i += 1) {
+    for (let j = i + 1; j < values.length; j += 1) {
+      if (!sameStickerUnit(values[i]?.unit, values[j]?.unit)) return false;
+    }
+  }
   for (const value of values) {
     const amount = stickerDollars(value);
     // Price clusters always carry a numeric amount.

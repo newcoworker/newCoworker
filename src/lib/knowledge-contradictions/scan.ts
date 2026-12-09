@@ -652,7 +652,7 @@ async function gatherSources(
     if (SKIP_MEMORY_FACT_SOURCES.has(fact.source)) continue;
     const entity = entityById.get(fact.subject_entity_id);
     if (isSkippedSubject(entity)) continue;
-    const offering = isBusinessOffering(entity);
+    const offering = isOfferingPrice(entity, fact.predicate);
     const businessSubject = isBusinessEntity(entity, businessName) || offering;
     if (!businessSubject && !isBusinessFactPredicate(fact.predicate)) continue;
     // object_value only. source_text is the raw conversation or document
@@ -750,10 +750,21 @@ function isSkippedSubject(entity: MemoryEntityRow | undefined): boolean {
   return entity.kind === "person" || entity.kind === "place";
 }
 
-/** A service or product the business sells. Its name labels the prices. */
+/** A service or product the business sells. */
 function isBusinessOffering(entity: MemoryEntityRow | undefined): boolean {
   if (!entity) return false;
   return entity.kind === "service" || entity.kind === "product";
+}
+
+/**
+ * Only a price or fee on that service or product is the business's own
+ * fact, labeled with the offering's name. Hours, phones, and other
+ * notes stay on the entity and are not compared with the business.
+ */
+function isOfferingPrice(entity: MemoryEntityRow | undefined, predicate: string): boolean {
+  if (!isBusinessOffering(entity)) return false;
+  const name = predicate.toLowerCase();
+  return name.includes("price") || name.includes("fee");
 }
 
 function isBusinessEntity(entity: MemoryEntityRow | undefined, businessName: string): boolean {

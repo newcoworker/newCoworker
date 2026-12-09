@@ -2408,30 +2408,45 @@ function phoneLabelAt(text: string, start: number, end: number): string | null {
   return firstRolePhrase(window);
 }
 
-/** "(replacing Y)" and "Y will not work" mark Y stale. */
+/** Only punctuation and space, so the words attach to this number and not a later clause. */
+function tightGap(gap: string): boolean {
+  return /^[\s,.:;()-]*$/.test(gap);
+}
+
+/**
+ * "(replacing Y)" and "Y will not work" mark Y stale. The number has to
+ * sit against those words. "Call 555-0100 to replace the filter" and
+ * "the part will not work, call 555-0100" do not.
+ */
 function phoneMarkedStale(text: string, start: number, end: number): boolean {
   const { line, localStart, localEnd } = lineAround(text, start, end);
   const wont = /will\s+not\s+work|won'?t\s+work/i.exec(line);
-  if (wont && localEnd <= wont.index && !/\d/.test(line.slice(localEnd, wont.index))) {
+  if (wont && localEnd <= wont.index && tightGap(line.slice(localEnd, wont.index))) {
     return true; // pragma: allowlist secret
   }
   const replacing = /replac(?:e|es|ing)\b/gi;
   let match: RegExpExecArray | null;
   while ((match = replacing.exec(line)) !== null) {
-    const clauseStart = match.index + match[0].length;
-    const rest = line.slice(clauseStart);
-    const closeAt = rest.search(/[)\n]/);
-    const clauseEnd = clauseStart + (closeAt === -1 ? rest.length : closeAt);
-    if (localStart >= clauseStart && localStart < clauseEnd) return true; // pragma: allowlist secret
+    const after = line.slice(match.index + match[0].length, localStart);
+    if (localStart >= match.index + match[0].length && tightGap(after)) {
+      return true; // pragma: allowlist secret
+    }
   }
   return false;
 }
 
-/** The other number on a "replacing Y" line is the live replacement. */
-function phoneIsReplacement(text: string, start: number, stale: boolean): boolean {
+/** The number written immediately before "replacing Y" is the live replacement. */
+function phoneIsReplacement(text: string, start: number, end: number, stale: boolean): boolean {
   if (stale) return false;
-  const { line } = lineAround(text, start, start);
-  return /replac(?:e|es|ing)\b/i.test(line);
+  const { line, localEnd } = lineAround(text, start, end);
+  const replacing = /replac(?:e|es|ing)\b/gi;
+  let match: RegExpExecArray | null;
+  while ((match = replacing.exec(line)) !== null) {
+    if (localEnd <= match.index && tightGap(line.slice(localEnd, match.index))) {
+      return true; // pragma: allowlist secret
+    }
+  }
+  return false;
 }
 
 /**
@@ -2728,7 +2743,7 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     const stale = phoneMarkedStale(text, absStart, absEnd);
     const role =
       phoneLabelAt(text, absStart, absEnd) ??
-      (phoneIsReplacement(text, absStart, stale) ? "business line" : null);
+      (phoneIsReplacement(text, absStart, absEnd, stale) ? "business line" : null);
     push({
       kind: "phone",
       factKey: "phone",

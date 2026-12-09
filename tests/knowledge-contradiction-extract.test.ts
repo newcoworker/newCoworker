@@ -1893,7 +1893,10 @@ describe("price units, labels, and phone roles", () => {
           "(480) 555-8192 will NOT work in Hong Kong.",
           "(480) 555-8193 won't work.",
           "Use (480) 555-0607 (replacing (480) 555-8194).",
-          "Use (480) 555-0608 replacing 480-555-8195."
+          "Use (480) 555-0608 replacing 480-555-8195.",
+          "Call (480) 555-3333 to replace the filter.",
+          "Call (480) 555-5555 if the line will not work.",
+          "The old motor will not work, call (480) 555-4444."
         ].join("\n")
       )
     );
@@ -1911,6 +1914,11 @@ describe("price units, labels, and phone roles", () => {
     expect(phone("8194")?.stale).toBe(true); // pragma: allowlist secret
     expect(phone("8195")?.stale).toBe(true); // pragma: allowlist secret
     expect(phone("0608")?.label).toBe("business line");
+    expect(phone("3333")?.label).toBeUndefined();
+    expect(phone("3333")?.stale).toBeUndefined();
+    expect(phone("5555")?.stale).toBeUndefined();
+    expect(phone("4444")?.stale).toBeUndefined();
+    expect(phone("4444")?.label).toBeUndefined();
   });
 });
 
