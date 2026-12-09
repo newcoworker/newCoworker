@@ -19,10 +19,11 @@
   },
   "oauth_information" : {
     "usage" : "USER_OPERATION",
-    "development_redirect_uri" : "https://www.newcoworker.com/api/integrations/zoom/callback",
+    "development_redirect_uri" : "https://www.newcoworker.com/api/integrations/zoom/dev/callback",
     "production_redirect_uri" : "https://www.newcoworker.com/api/integrations/zoom/callback",
     "oauth_allow_list" : [
       "https://www.newcoworker.com/api/integrations/zoom/callback",
+      "https://www.newcoworker.com/api/integrations/zoom/dev/callback",
       "https://www.newcoworker.com/oauth-callback",
       "https://api.nango.dev/oauth/callback"
     ],

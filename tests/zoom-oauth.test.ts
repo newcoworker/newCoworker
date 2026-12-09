@@ -17,6 +17,8 @@ import {
   resolveZoomClientEnvFromClientId,
   revokeZoomToken,
   verifyZoomOAuthState,
+  ZOOM_DEVELOPMENT_CALLBACK_PATH,
+  ZOOM_PRODUCTION_CALLBACK_PATH,
   ZOOM_STATE_TTL_MS
 } from "@/lib/zoom/oauth";
 
@@ -86,15 +88,41 @@ describe("getZoomOAuthConfig", () => {
     }
   );
 
-  it("reads the development pair, on the SAME callback as production", () => {
+  it("reads the development pair, on its OWN callback separate from production", () => {
     withDevClient();
     expect(getZoomOAuthConfig("development")).toEqual({
       clientId: "zoom-dev-client-id",
       clientSecret: "zoom-dev-client-secret",
-      // Both clients register this one redirect, so the reviewer's round-trip
-      // lands on the route every tenant already uses.
-      redirectUri: "https://www.newcoworker.com/api/integrations/zoom/callback"
+      // Zoom's update review (Nov 9 2026) requires separate development and
+      // production redirect URLs, so the development client never lands on
+      // the route every tenant uses.
+      redirectUri: "https://www.newcoworker.com/api/integrations/zoom/dev/callback"
     });
+  });
+
+  it("maps each client env to its own callback path", () => {
+    withDevClient();
+    expect(getZoomOAuthConfig("production").redirectUri).toBe(
+      `https://www.newcoworker.com${ZOOM_PRODUCTION_CALLBACK_PATH}`
+    );
+    expect(getZoomOAuthConfig("development").redirectUri).toBe(
+      `https://www.newcoworker.com${ZOOM_DEVELOPMENT_CALLBACK_PATH}`
+    );
+    expect(ZOOM_PRODUCTION_CALLBACK_PATH).toBe("/api/integrations/zoom/callback");
+    expect(ZOOM_DEVELOPMENT_CALLBACK_PATH).toBe("/api/integrations/zoom/dev/callback");
+  });
+
+  it("exchanges a development code with the development redirect URI", async () => {
+    withDevClient();
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, { access_token: "at", refresh_token: "rt", expires_in: 60 })
+    );
+    await exchangeZoomAuthCode("c", "development");
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const params = new URLSearchParams(init.body as string);
+    expect(params.get("redirect_uri")).toBe(
+      "https://www.newcoworker.com/api/integrations/zoom/dev/callback"
+    );
   });
 
   it.each(["ZOOM_DEV_CLIENT_ID", "ZOOM_DEV_CLIENT_SECRET"])(
@@ -347,7 +375,7 @@ describe("buildZoomAuthorizeUrl", () => {
     const url = new URL(buildZoomAuthorizeUrl("the-state", "development"));
     expect(url.searchParams.get("client_id")).toBe("zoom-dev-client-id");
     expect(url.searchParams.get("redirect_uri")).toBe(
-      "https://www.newcoworker.com/api/integrations/zoom/callback"
+      "https://www.newcoworker.com/api/integrations/zoom/dev/callback"
     );
   });
 });

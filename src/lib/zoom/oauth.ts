@@ -10,7 +10,9 @@
  *
  * Credentials come from ZOOM_CLIENT_ID / ZOOM_CLIENT_SECRET (the published
  * "New Coworker OAuth" Marketplace app); the redirect URI is derived from
- * NEXT_PUBLIC_APP_URL so dev/prod each register their own callback.
+ * NEXT_PUBLIC_APP_URL. The production and development clients each register
+ * their own callback path (/api/integrations/zoom/callback and
+ * /api/integrations/zoom/dev/callback).
  *
  * DUAL CLIENT. The same Marketplace app carries two credential pairs, and a
  * pending UPDATE (a new scope, a new event subscription) exists only on the
@@ -59,6 +61,18 @@ export type ZoomOAuthConfig = {
   redirectUri: string;
 };
 
+/** Production callback path, registered on the Marketplace Production tab. */
+export const ZOOM_PRODUCTION_CALLBACK_PATH = "/api/integrations/zoom/callback";
+/** Development callback path, registered on the Marketplace Development tab. */
+export const ZOOM_DEVELOPMENT_CALLBACK_PATH = "/api/integrations/zoom/dev/callback";
+
+/** The callback path a client env's authorize redirect and code exchange use. */
+function zoomCallbackPath(clientEnv: ZoomClientEnv): string {
+  return clientEnv === "development"
+    ? ZOOM_DEVELOPMENT_CALLBACK_PATH
+    : ZOOM_PRODUCTION_CALLBACK_PATH;
+}
+
 /** Env-derived OAuth config; throws `not_configured` when incomplete. */
 export function getZoomOAuthConfig(clientEnv: ZoomClientEnv): ZoomOAuthConfig {
   const development = clientEnv === "development";
@@ -80,9 +94,11 @@ export function getZoomOAuthConfig(clientEnv: ZoomClientEnv): ZoomOAuthConfig {
   return {
     clientId,
     clientSecret,
-    // Both clients register the SAME callback, so the reviewer's round-trip
-    // lands on the same route every tenant uses.
-    redirectUri: `${appUrl.replace(/\/+$/, "")}/api/integrations/zoom/callback`
+    // Each client registers its OWN callback. Zoom's update review requires
+    // the development client to use a redirect URL separate from production
+    // (Nov 9 2026 reviewer note), so the reviewer's round-trip lands on
+    // /dev/callback and never on the route every tenant uses.
+    redirectUri: `${appUrl.replace(/\/+$/, "")}${zoomCallbackPath(clientEnv)}`
   };
 }
 
