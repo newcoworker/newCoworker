@@ -323,6 +323,9 @@ const MONEY_RE = new RegExp(
 const HOURS_RE =
   /(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*(?:-|to)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)/gi;
 
+// North American 3-3-4 numbers. A leading + with a country code other
+// than 1 is read by internationalPhones, so +852, +44, and +61 stay
+// whole instead of being chopped into a national fragment.
 const PHONE_RE = /(?:^|[^\d(])(\+?1?[-.\s(]*)(\d{3})[-.\s)]*(\d{3})[-.\s]*(\d{4})\b/g;
 
 const STREET_SUFFIX =
@@ -2458,6 +2461,124 @@ function phoneIsReplacement(text: string, start: number, end: number, stale: boo
   return false;
 }
 
+type IntlPhoneHit = { start: number; end: number; digits: string; display: string };
+
+type IntlPhoneScan = { phones: IntlPhoneHit[]; blocked: Array<{ start: number; end: number }> };
+
+/**
+ * E.164 written with a leading +: country code, then groups separated
+ * by spaces, hyphens, dots, slashes, or parentheses. 7 to 15 digits.
+ * A parenthesis after eight digits starts a different number
+ * ("+852 9123 0607 (480) 555-0100"), so it is not swallowed.
+ */
+function readInternationalPhone(text: string, plusAt: number): IntlPhoneHit | null {
+  let i = plusAt + 1;
+  let digits = "";
+  let end = i;
+  while (i < text.length && digits.length < 15) {
+    const ch = text[i] as string;
+    if (ch >= "0" && ch <= "9") {
+      digits += ch;
+      i += 1;
+      end = i;
+      continue;
+    }
+    const nextDigit = intlSeparatorEnd(text, i, digits.length);
+    if (nextDigit === null) break;
+    i = nextDigit;
+  }
+  if (digits.length < 7) return null;
+  const display = text.slice(plusAt, end).trim().replace(/\s+/g, " ");
+  return { start: plusAt, end, digits, display };
+}
+
+/**
+ * Index after the last extra digit of a run that is already 15 digits
+ * long, when another digit follows through a space, hyphen, dot, or
+ * slash. A cents suffix (".99") is not more of the number. Returns
+ * `end` when nothing continues the run.
+ */
+function endOfOverlongRun(text: string, i: number, end: number): number {
+  if (/^\.\d{2}(?!\d)/.test(text.slice(i))) return end;
+  let last = end;
+  while (i < text.length) {
+    const ch = text[i] as string;
+    if (ch >= "0" && ch <= "9") {
+      i += 1;
+      last = i;
+      continue;
+    }
+    const next = intlSeparatorEnd(text, i, 15);
+    if (next === null) break;
+    i = next;
+  }
+  return last;
+}
+
+/** Index of the digit after a short separator run, or null. */
+function intlSeparatorEnd(text: string, start: number, digitsSoFar: number): number | null {
+  let i = start;
+  while (i < text.length && i - start < 3 && /[\s()./-]/.test(text[i] as string)) {
+    if ((text[i] as string) === "(" && digitsSoFar >= 8) return null;
+    i += 1;
+  }
+  if (i === start) return null;
+  if (i >= text.length || !/\d/.test(text[i] as string)) return null;
+  return i;
+}
+
+function looksLikeCalendarDate(display: string): boolean {
+  const body = display.replace(/\s+/g, "");
+  if (/^\+(?:19|20)\d{2}[-/.](?:0?[1-9]|1[0-2])[-/.](?:0?[1-9]|[12]\d|3[01])$/.test(body)) {
+    return true; // pragma: allowlist secret
+  }
+  return /^\+(?:0?[1-9]|1[0-2])[-/.](?:0?[1-9]|[12]\d|3[01])[-/.](?:19|20)\d{2}$/.test(body);
+}
+
+/** A trailing cents suffix, or a dot-and-two-digits sitting right after the span. */
+function looksLikePrice(text: string, end: number, display: string): boolean {
+  if (/\.\d{2}$/.test(display)) return true; // pragma: allowlist secret
+  return /^\.\d{2}(?!\d)/.test(text.slice(end));
+}
+
+/** Order ids, invoice numbers, and prices sit next to these words. */
+function nonPhoneContext(text: string, plusAt: number): boolean {
+  const before = text.slice(Math.max(0, plusAt - 24), plusAt);
+  return /(?:\b(?:order|invoice|po|sku|id|price|cost|usd)|[$€£])\s*$/i.test(before);
+}
+
+/**
+ * International phones the NANP pattern cannot see. Country code 1
+ * stays with PHONE_RE, including when an extension is glued on
+ * ("+1 (480) 555-8192-123"): the longer hit must not cover the
+ * 10-digit line. A run past 15 digits, even with a space or hyphen
+ * before the extra digit, blocks the whole span so a 15-digit prefix
+ * and a North American fragment of an id are both dropped. Dates,
+ * prices, order ids, and runs shorter than 7 digits are not phones.
+ */
+function internationalPhones(text: string): IntlPhoneScan {
+  const phones: IntlPhoneHit[] = [];
+  const blocked: Array<{ start: number; end: number }> = [];
+  for (const mark of text.matchAll(/(?:^|[^\d])\+/g)) {
+    const plusAt = (mark.index as number) + mark[0].length - 1;
+    const hit = readInternationalPhone(text, plusAt);
+    if (!hit) continue;
+    // Country code 1 is NANP. PHONE_RE owns it, including an extension
+    // glued on with a hyphen or dot ("+1 (480) 555-8192-123"). Blocking
+    // that span would drop the 10-digit line.
+    if (hit.digits.startsWith("1")) continue;
+    const overlongEnd = hit.digits.length === 15 ? endOfOverlongRun(text, hit.end, hit.end) : hit.end;
+    if (overlongEnd > hit.end) {
+      blocked.push({ start: hit.start, end: overlongEnd });
+      continue;
+    }
+    if (looksLikeCalendarDate(hit.display) || looksLikePrice(text, hit.end, hit.display)) continue;
+    if (nonPhoneContext(text, plusAt)) continue;
+    phones.push(hit);
+  }
+  return { phones, blocked };
+}
+
 /**
  * Every comparable fact in one source text, in document order. The same
  * value twice in one source is one fact: a price repeated in a paragraph
@@ -2734,6 +2855,7 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     });
   }
 
+  const phoneHits: IntlPhoneHit[] = []
   for (const match of text.matchAll(PHONE_RE)) {
     // Groups are the country/prefix part, then area, exchange, subscriber.
     // The match also swallows one leading non-digit character (the
@@ -2747,19 +2869,39 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     const start = match[0][areaAt - 1] === "(" ? areaAt - 1 : areaAt;
     const display = match[0].slice(start).trim().replace(/\s+/g, " ");
     const matchAt = match.index as number;
-    const absStart = matchAt + start;
-    const absEnd = matchAt + match[0].length;
-    const stale = phoneMarkedStale(text, absStart, absEnd);
+    phoneHits.push({
+      start: matchAt + start,
+      end: matchAt + match[0].length,
+      digits,
+      display
+    });
+  }
+  const intl = internationalPhones(text);
+  for (const hit of intl.phones) phoneHits.push(hit);
+  phoneHits.sort((a, b) => a.start - b.start);
+  const keptPhones: IntlPhoneHit[] = [];
+  const overlaps = (start: number, end: number, spans: Array<{ start: number; end: number }>): boolean =>
+    spans.some((prior) => start < prior.end && prior.start < end);
+  for (const phone of phoneHits) {
+    // A fragment inside an international number, or inside an id longer
+    // than 15 digits, is the same span and is not a second phone.
+    if (overlaps(phone.start, phone.end, keptPhones) || overlaps(phone.start, phone.end, intl.blocked)) {
+      continue;
+    }
+    keptPhones.push(phone);
+  }
+  for (const phone of keptPhones) {
+    const stale = phoneMarkedStale(text, phone.start, phone.end);
     const role =
-      phoneLabelAt(text, absStart, absEnd) ??
-      (phoneIsReplacement(text, absStart, absEnd, stale) ? "business line" : null);
+      phoneLabelAt(text, phone.start, phone.end) ??
+      (phoneIsReplacement(text, phone.start, phone.end, stale) ? "business line" : null);
     push({
       kind: "phone",
       factKey: "phone",
       factLabel: "phone number",
-      displayValue: display,
-      normalized: digits,
-      excerpt: display,
+      displayValue: phone.display,
+      normalized: phone.digits,
+      excerpt: phone.display,
       ...(role ? { label: role } : {}),
       ...(stale ? { stale: true } : {}), // pragma: allowlist secret
       ...base

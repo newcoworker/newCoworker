@@ -14,7 +14,8 @@
  *   tsx debug/knowledge-contradiction-dry-run.ts --verbose
  *   tsx debug/knowledge-contradiction-dry-run.ts <businessId> --verbose
  *
- * --verbose also lists groups the detector dropped, and why.
+ * --verbose also lists groups the detector dropped, and why,
+ * including phones dropped because they belong to a contact.
  *
  * The alerts kill switch can stay off. This script forces dry-run mode
  * and turns the hold-off off for the process.

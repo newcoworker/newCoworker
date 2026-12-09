@@ -1927,6 +1927,82 @@ describe("price units, labels, and phone roles", () => {
     expect(phone("4444")?.stale).toBeUndefined();
     expect(phone("4444")?.label).toBeUndefined();
   });
+
+  it("reads a Hong Kong +852 number and leaves dates, prices, and ids alone", () => {
+    const kyp = extractFacts(
+      input("James's contact number is +852 9123 0607 (replacing +1 (480) 555-8192).")
+    ).filter((fact) => fact.kind === "phone");
+    expect(kyp).toHaveLength(2);
+    const hk = kyp.find((fact) => String(fact.normalized).startsWith("852"));
+    const old = kyp.find((fact) => String(fact.normalized).endsWith("8192"));
+    expect(hk?.normalized).toBe("85291230607");
+    expect(hk?.displayValue).toBe("+852 9123 0607");
+    expect(hk?.label).toBe("business line");
+    expect(hk?.stale).toBeUndefined();
+    expect(old?.normalized).toBe("4805558192");
+    expect(old?.stale).toBe(true); // pragma: allowlist secret
+    expect(old?.label).toBeUndefined();
+
+    const uk = extractFacts(input("Ring +44 20 7946 0958 for the desk."));
+    expect(uk.filter((fact) => fact.kind === "phone").map((fact) => fact.normalized)).toEqual([
+      "442079460958"
+    ]);
+    const au = extractFacts(input("The Sydney line is +61 2 1234 5678."));
+    expect(au.filter((fact) => fact.kind === "phone").map((fact) => fact.normalized)).toEqual([
+      "61212345678"
+    ]);
+    const paren = extractFacts(input("Also +852 (1234) 5678 and +852-1234-5678."));
+    expect(paren.filter((fact) => fact.kind === "phone").map((fact) => fact.normalized)).toEqual([
+      "85212345678"
+    ]);
+    const dotted = extractFacts(input("Dotted +44.20.7946.0958."));
+    expect(dotted.filter((fact) => fact.kind === "phone").map((fact) => fact.normalized)).toEqual([
+      "442079460958"
+    ]);
+
+    // +7 495 123 4567 contains a 3-3-4 fragment. That fragment is the same number.
+    const moscow = extractFacts(input("Moscow +7 495 123 4567 and the desk (480) 555-0100."));
+    expect(moscow.filter((fact) => fact.kind === "phone").map((fact) => fact.normalized).sort()).toEqual([
+      "4805550100",
+      "74951234567"
+    ]);
+
+    const junk = extractFacts(
+      input(
+        [
+          "Order +923456789012 shipped.",
+          "Closed +2024-12-09 and +12/09/2024.",
+          "Quoted +9234567.89 and +923456789012345.99.",
+          "Short +12345.",
+          "Long +1234567890123456.",
+          "Grouped +9234 5678 9012 3456 and +9234-5678-9012-3456.",
+          "Inner +9234 567 890 1234 56.",
+          "Split +9234 5678 9012 345 6.",
+          "Trailing +852-9123-0607-",
+          "Listed +61 412 345 678, next.",
+          "Call us at (480) 555-0100."
+        ].join(" ")
+      )
+    ).filter((fact) => fact.kind === "phone");
+    expect(junk.map((fact) => fact.normalized).sort()).toEqual([
+      "4805550100",
+      "61412345678",
+      "85291230607"
+    ]);
+
+    const extension = extractFacts(input("Dial +1 (480) 555-8192-123 today."));
+    expect(extension.filter((fact) => fact.kind === "phone").map((fact) => fact.normalized)).toEqual([
+      "4805558192"
+    ]);
+    const dottedExtension = extractFacts(input("Dial +1 480.555.8192.123 today."));
+    expect(
+      dottedExtension.filter((fact) => fact.kind === "phone").map((fact) => fact.normalized)
+    ).toEqual(["4805558192"]);
+    const full = extractFacts(input("Full +852 1234 5678 9012."));
+    expect(full.filter((fact) => fact.kind === "phone").map((fact) => fact.normalized)).toEqual([
+      "852123456789012"
+    ]);
+  });
 });
 
 describe("dayQualifiedExcerptSpans", () => {

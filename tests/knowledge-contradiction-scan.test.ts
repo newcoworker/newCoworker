@@ -2363,4 +2363,71 @@ describe("knowledge-contradiction scan", () => {
       expect.arrayContaining(["price list", "within one dollar", "more than 3 values"])
     );
   });
+
+  it("verbose dry run lists phones dropped as suppressed contacts", async () => {
+    const { deps } = kypDeps({
+      dryRun: true, // pragma: allowlist secret
+      verbose: true, // pragma: allowlist secret
+      fetchBusiness: vi.fn().mockResolvedValue({ name: "Acme Gym", phone: "+14805550100" }),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Business phone: (480) 555-0100.",
+        soul_md: "Call us at (480) 555-0199.",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchFacts: vi.fn().mockResolvedValue([]),
+      fetchEntities: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
+      fetchContacts: vi.fn().mockResolvedValue({
+        phones: ["+14805550199"],
+        businessPhone: "+14805550100"
+      })
+    });
+    const result = await sweep(deps);
+    const dropped = (result.findings ?? []).flatMap((finding) => finding.dropped ?? []);
+    expect(dropped).toEqual(
+      expect.arrayContaining([
+        { factKey: "phone", reason: "suppressed contact", value: "***-***-0199" }
+      ])
+    );
+    const phones = (result.findings ?? [])
+      .flatMap((finding) => finding.conflicts)
+      .filter((conflict) => conflict.kind === "phone");
+    expect(phones).toHaveLength(0);
+  });
+
+  it("masks a Hong Kong number in the dry-run review", async () => {
+    const { deps, insert } = kypDeps({
+      dryRun: true, // pragma: allowlist secret
+      fetchBusiness: vi.fn().mockResolvedValue({ name: "KYP", phone: "+14805558192" }),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Business phone: (480) 555-8192.",
+        soul_md: "",
+        memory_md: "James's contact number is +852 9123 0607 (replacing +1 (480) 555-8192).",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchFacts: vi.fn().mockResolvedValue([]),
+      fetchEntities: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
+      fetchContacts: vi.fn().mockResolvedValue({
+        phones: [],
+        businessPhone: "+14805558192"
+      })
+    });
+    const result = await sweep(deps);
+    expect(insert).not.toHaveBeenCalled();
+    const phones = (result.findings ?? [])
+      .flatMap((finding) => finding.conflicts)
+      .filter((conflict) => conflict.kind === "phone");
+    expect(phones).toHaveLength(1);
+    const shown = phones[0]?.values.join(" ");
+    expect(shown).toContain("***-***-0607");
+    expect(shown).toContain("***-***-8192");
+    expect(shown).not.toContain("8529123");
+    expect(shown).not.toContain("+852");
+  });
 });
