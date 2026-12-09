@@ -12,7 +12,7 @@
  * fails if the two outputs diverge.
  */
 
-import { HOMELIGHT_CLAIM_CONFIRMED } from "./homelight_claim.ts";
+import { HOMELIGHT_CLAIM_CONFIRMED, HOMELIGHT_PORTAL_CONFIRMED_VAR } from "./homelight_claim.ts";
 import {
   canonicalLeadSourceName,
   overridesFromVars
@@ -447,7 +447,12 @@ function claimIsConfirmed(vars: Record<string, unknown>): boolean {
   const agent = typeof vars.claimed_agent === "string" ? vars.claimed_agent.trim() : "";
   if (agent && !isSentinel(agent)) return true;
   const state = typeof vars.claim_state === "string" ? vars.claim_state.trim().toLowerCase() : "";
-  return state === HOMELIGHT_CLAIM_CONFIRMED;
+  // claim_state alone is also set by HomeLight's robot call arriving; only
+  // the portal showing the claim (claim_portal_confirmed) counts here.
+  return (
+    state === HOMELIGHT_CLAIM_CONFIRMED &&
+    String(vars[HOMELIGHT_PORTAL_CONFIRMED_VAR] ?? "").trim().toLowerCase() === "yes"
+  );
 }
 
 /**

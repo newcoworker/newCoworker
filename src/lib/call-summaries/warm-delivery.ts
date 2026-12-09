@@ -41,17 +41,34 @@ type Db = any;
  */
 const CLAIM_CALL_SUMMARY_INSTRUCTION = `You summarize one phone call between a business's AI phone assistant and a transfer partner's automated claim line.
 
-The caller was the partner's claim system, not the lead. The partner called to claim a referral for a lead: the AI answered the partner's claim call, the partner read the referral details, and the claim was confirmed or not. Do not describe the lead as the caller and do not say the lead called. Name the partner when the transcript states it.
+The caller was the partner's claim system, not the lead. The partner called to offer or claim a referral for a lead: the AI answered the partner's automated call and the partner read the referral details. This is a robot call. Never describe it as a live transfer, a missed handoff, or a voicemail, even when a recorded greeting or "not available" prompt is heard late in the call, and never say the claim was confirmed: a phone call cannot show that, only the partner's portal can. Say the partner's automated line called about the referral and what the AI said or did. Do not describe the lead as the caller and do not say the lead called. Name the partner when the transcript states it.
 
 Return STRICT JSON: {"summary": string, "sentiment": "positive"|"neutral"|"negative"|"mixed"}.
 
-summary: 1-3 plain sentences (max ~600 characters) a busy owner can skim: which partner called, which lead the referral was for, whether the claim was confirmed, and any follow-up still owed. No preamble, no speculation beyond the transcript.
+summary: 1-3 plain sentences (max ~600 characters) a busy owner can skim: which partner called, which lead the referral was for, and any follow-up still owed. No preamble, no speculation beyond the transcript.
 
 Every descriptive word must be traceable to something the caller actually said. Do not add attributes nobody stated. When the caller was vague, stay vague. When they contradicted an earlier statement, follow the later one. If you cannot point to the line that supports a detail, leave the detail out.
 
 sentiment: the CALLER's overall mood. An automated claim line has no mood, so "neutral" unless the transcript shows otherwise.
 
 ${NO_EM_DASH_PROMPT_LINE}`;
+
+/**
+ * Wording a partner robot call summary must never carry. The prompt asks
+ * the model not to, and this guard enforces it: the model still wrote
+ * "resulting in a voicemail message" for a HomeLight robot call (Amy
+ * Laidlaw Real Estate, Dec 8 2026).
+ */
+const CLAIM_CALL_FORBIDDEN_WORDING =
+  /\b(?:voice\s?mail|live[- ]transfers?|warm[- ]transfers?|missed (?:the )?(?:warm )?(?:hand-?off|transfer)|claim (?:was |is |has been )?confirmed|confirmed (?:the|a|our) claim)\b/i;
+
+const CLAIM_CALL_SAFE_SUMMARY =
+  "The partner's automated line called about a referral. This was a robot call, not a live transfer, and nobody on the call confirmed the claim.";
+
+/** The summary to persist for a partner robot call: the model's, unless it used forbidden wording. */
+export function claimCallSummaryOrSafe(summary: string): string {
+  return CLAIM_CALL_FORBIDDEN_WORDING.test(summary) ? CLAIM_CALL_SAFE_SUMMARY : summary;
+}
 
 /**
  * Whether the session captured any lead field: the bridge persists the
