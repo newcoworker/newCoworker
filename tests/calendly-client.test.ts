@@ -12,8 +12,10 @@ vi.mock("@/lib/logger", () => ({
 import {
   calendlyDirectRequest,
   verifyCalendlyToken,
-  CalendlyApiError
+  CalendlyApiError,
+  isCalendlyTransientFailure
 } from "@/lib/calendly/client";
+import { logger } from "@/lib/logger";
 
 const fetchMock = vi.fn();
 
@@ -66,12 +68,59 @@ describe("calendlyDirectRequest", () => {
     expect((init.headers as Record<string, string>)["Content-Type"]).toBe("application/json");
   });
 
-  it("returns null on 401/403 (revoked or wrong PAT)", async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse(401, {}));
-    expect(await calendlyDirectRequest("pat", { endpoint: "/users/me", method: "GET" })).toBeNull();
+  it("returns null on 401 and logs a redacted body", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      text: async () => JSON.stringify({ message: "bad pat-secret bearer abcdefghijklmnop" })
+    });
+    expect(
+      await calendlyDirectRequest("pat-secret", { endpoint: "/users/me", method: "GET" })
+    ).toBeNull();
+    const logged = vi.mocked(logger.warn).mock.calls.at(-1);
+    expect(logged?.[0]).toBe("calendly direct api call failed");
+    expect(logged?.[1]).toMatchObject({ endpoint: "/users/me", status: 401 });
+    const body = String((logged?.[1] as { body?: string }).body);
+    expect(body).not.toContain("pat-secret");
+    expect(body).not.toContain("abcdefghijklmnop");
+    expect(body.length).toBeLessThanOrEqual(300);
+
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      text: async () => {
+        throw new Error("stream died");
+      }
+    });
+    expect(await calendlyDirectRequest("", { endpoint: "/users/me", method: "GET" })).toBeNull();
+  });
+
+  it("returns null on a 403 only when the body says the token is revoked or invalid", async () => {
+    for (const message of [
+      "The access token is invalid",
+      "invalid token",
+      "The token was revoked"
+    ]) {
+      fetchMock.mockResolvedValueOnce(jsonResponse(403, { message }));
+      expect(
+        await calendlyDirectRequest("pat", { endpoint: "/users/me", method: "GET" })
+      ).toBeNull();
+    }
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(403, {
+        title: "Service unavailable",
+        message: "The request could not be authorized. Try again."
+      })
+    );
+    await expect(
+      calendlyDirectRequest("pat", { endpoint: "/users/me", method: "GET" })
+    ).rejects.toMatchObject({ code: "request_failed", status: 403 });
 
     fetchMock.mockResolvedValueOnce(jsonResponse(403, {}));
-    expect(await calendlyDirectRequest("pat", { endpoint: "/users/me", method: "GET" })).toBeNull();
+    await expect(
+      calendlyDirectRequest("pat", { endpoint: "/users/me", method: "GET" })
+    ).rejects.toMatchObject({ code: "request_failed", status: 403 });
   });
 
   it("throws request_failed on other non-2xx statuses, tolerating a failed body read", async () => {
@@ -93,18 +142,24 @@ describe("calendlyDirectRequest", () => {
     ).rejects.toMatchObject({ code: "request_failed", status: 502 });
   });
 
-  it("returns { data: null } for a non-JSON success body", async () => {
+  it("returns { data: null } for an empty 2xx and throws on a non-JSON 2xx", async () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       status: 204,
-      json: async () => {
-        throw new Error("empty");
-      },
       text: async () => ""
     } as never);
     expect(
-      await calendlyDirectRequest("pat", { endpoint: "/users/me", method: "GET" })
+      await calendlyDirectRequest("pat", { endpoint: "/webhook_subscriptions/WH", method: "DELETE" })
     ).toEqual({ data: null });
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true, // pragma: allowlist secret
+      status: 200,
+      text: async () => "<html>unavailable</html>"
+    } as never);
+    await expect(
+      calendlyDirectRequest("pat", { endpoint: "/users/me", method: "GET" })
+    ).rejects.toMatchObject({ code: "request_failed", status: 200 });
   });
 
   it("maps network failures and aborts to typed errors", async () => {
@@ -185,5 +240,27 @@ describe("CalendlyApiError", () => {
     expect(err.name).toBe("CalendlyApiError");
     expect(err.code).toBe("request_failed");
     expect(err.status).toBe(503);
+  });
+});
+
+describe("isCalendlyTransientFailure", () => {
+  it("is true for 5xx, timeout, and network errors only", () => { // pragma: allowlist secret
+    expect(isCalendlyTransientFailure(new Error("nope"))).toBe(false);
+    expect(isCalendlyTransientFailure(new CalendlyApiError("upstream_timeout", "slow"))).toBe(true); // pragma: allowlist secret
+    expect(
+      isCalendlyTransientFailure(new CalendlyApiError("upstream_unreachable", "down"))
+    ).toBe(true); // pragma: allowlist secret
+    expect(
+      isCalendlyTransientFailure(new CalendlyApiError("request_failed", "503", 503))
+    ).toBe(true); // pragma: allowlist secret
+    expect(
+      isCalendlyTransientFailure(new CalendlyApiError("request_failed", "403", 403))
+    ).toBe(false);
+    expect(isCalendlyTransientFailure(new CalendlyApiError("request_failed", "no status"))).toBe(
+      false
+    );
+    expect(
+      isCalendlyTransientFailure(new CalendlyApiError("request_failed", "weird", 600))
+    ).toBe(false);
   });
 });

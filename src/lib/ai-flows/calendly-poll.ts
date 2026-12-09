@@ -30,6 +30,7 @@
  */
 
 import { calendlyRequest, type CalendlyRequestConfig } from "@/lib/calendar-tools/calendly";
+import { isCalendlyTransientFailure } from "@/lib/calendly/client";
 import {
   getCalendlyConnectionUserUriById,
   setCalendlyConnectionUserUri
@@ -318,12 +319,71 @@ export type CalendlyPollDeps = {
 };
 
 /**
+ * The connected account's user URI, from the connection cache or GET /users/me.
+ * Throws `calendly_token_rejected` only when the transport returns null
+ * (401, or a 403 whose body says the token is revoked or invalid). A 2xx
+ * without resource.uri throws `calendly_user_uri_unavailable`, which is not
+ * an auth rejection. Shared by the calendar poll and the booking-goal sweep.
+ */
+export async function resolveCalendlyPollingUserUri(
+  businessId: string,
+  conn: ResolvedVoiceConnection,
+  deps: {
+    request: NonNullable<CalendlyPollDeps["request"]>;
+    getCachedUserUri: NonNullable<CalendlyPollDeps["getCachedUserUri"]>;
+    persistUserUri: NonNullable<CalendlyPollDeps["persistUserUri"]>;
+  }
+): Promise<string> {
+  const { request, getCachedUserUri, persistUserUri } = deps;
+  // The cache lives on the dashboard-PAT row (calendly_connections), keyed
+  // by conn.connectionId, a business can link several Calendly accounts,
+  // each caching its own URI. A conn carrying any other key (only possible
+  // via injected deps) has no row to cache on.
+  const cacheable = conn.providerConfigKey === CALENDLY_DIRECT_KEY && conn.connectionId.length > 0;
+  let userUri: string | null = null;
+  if (cacheable) {
+    try {
+      userUri = await getCachedUserUri(conn.connectionId);
+    } catch (err) {
+      // Cache read trouble degrades to the uncached probe, never fails the poll.
+      logger.warn("calendly poll: user-uri cache read failed", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  }
+  if (!userUri) {
+    const userRes = await request(businessId, conn, { endpoint: "/users/me", method: "GET" });
+    if (!userRes) throw new Error("calendly_token_rejected");
+    const resolved = (userRes.data as { resource?: { uri?: string } })?.resource?.uri;
+    if (typeof resolved !== "string" || resolved.length === 0) {
+      throw new Error("calendly_user_uri_unavailable");
+    }
+    userUri = resolved;
+    if (cacheable) {
+      try {
+        await persistUserUri(conn.connectionId, userUri);
+      } catch (err) {
+        // Best-effort: a failed cache write just means the next tick probes again.
+        logger.warn("calendly poll: user-uri cache write failed", {
+          businessId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    }
+  }
+  return userUri;
+}
+
+/**
  * List + normalize + due-filter + invitee-enrich this business's Calendly
  * candidate events for one poll tick. Throws `calendly_token_rejected` when
- * the transport refuses, Calendly answered 401/403 for a connection we
- * RESOLVED moments earlier, which is a rejected token (possibly a transient
- * upstream blip), not a missing connection; the caller's per-business
- * isolation turns that into a system log with escalation semantics.
+ * the transport returns null: Calendly answered 401, or a 403 whose body
+ * says the token is revoked or invalid, for a connection we RESOLVED
+ * moments earlier. That is a rejected token, not a missing connection. A
+ * 2xx without resource.uri is `calendly_user_uri_unavailable` and is not an
+ * auth rejection. The caller's per-business isolation turns a real rejection
+ * into a system log; needs_reauth waits for a sustained streak.
  *
  * The connected account's user URI is a constant per PAT, so it is CACHED on
  * the connection row (direct connections): only a cache miss pays the
@@ -351,47 +411,11 @@ export async function fetchCalendlyCandidateEvents(
   const persistUserUri = deps.persistUserUri ?? setCalendlyConnectionUserUri;
   const { businessId, conn, nowMs, windows } = args;
 
-  // The cache lives on the dashboard-PAT row (calendly_connections), keyed
-  // by conn.connectionId, a business can link several Calendly accounts,
-  // each caching its own URI. A conn carrying any other key (only possible
-  // via injected deps) has no row to cache on.
-  const cacheable = conn.providerConfigKey === CALENDLY_DIRECT_KEY && conn.connectionId.length > 0;
-  let userUri: string | null = null;
-  if (cacheable) {
-    try {
-      userUri = await getCachedUserUri(conn.connectionId);
-    } catch (err) {
-      // Cache read trouble degrades to the uncached probe, never fails the poll.
-      logger.warn("calendly poll: user-uri cache read failed", {
-        businessId,
-        error: err instanceof Error ? err.message : String(err)
-      });
-    }
-  }
-  if (!userUri) {
-    const userRes = await request(businessId, conn, { endpoint: "/users/me", method: "GET" });
-    if (!userRes) throw new Error("calendly_token_rejected");
-    const resolved = (userRes.data as { resource?: { uri?: string } })?.resource?.uri;
-    if (typeof resolved !== "string" || resolved.length === 0) {
-      throw new Error("calendly_token_rejected");
-    }
-    userUri = resolved;
-    if (cacheable) {
-      try {
-        await persistUserUri(conn.connectionId, userUri);
-      } catch (err) {
-        // Best-effort: a failed cache write just means the next tick probes again.
-        logger.warn("calendly poll: user-uri cache write failed", {
-          businessId,
-          error: err instanceof Error ? err.message : String(err)
-        });
-      }
-    }
-  }
-
-  // Narrowed for the listing closure: the block above either resolved a
-  // non-empty URI or threw.
-  const listUserUri: string = userUri;
+  const listUserUri = await resolveCalendlyPollingUserUri(businessId, conn, {
+    request,
+    getCachedUserUri,
+    persistUserUri
+  });
 
   const collected: CalendarEventInput[] = [];
   const seen = new Set<string>();
@@ -428,11 +452,15 @@ export async function fetchCalendlyCandidateEvents(
   // going; dedupe keys make the retry on the next tick benign. Only when
   // EVERY window failed and nothing was collected does the failure propagate
   // (with its specific detail), so the poller's business-level log says why.
+  // A transient (5xx, timeout, network) is kept even if a later window is a
+  // 401: the caller must clear the auth streak, not count a rejection.
   let windowFailure: unknown = null;
+  let transientFailure: unknown = null;
   const listSafely = async (label: string, params: Record<string, string>): Promise<void> => {
     try {
       await list(params);
     } catch (err) {
+      if (isCalendlyTransientFailure(err)) transientFailure = err;
       windowFailure = err;
       logger.warn("calendly poll: window listing failed", {
         businessId,
@@ -475,7 +503,8 @@ export async function fetchCalendlyCandidateEvents(
     });
   }
   if (collected.length === 0 && windowFailure !== null) {
-    throw windowFailure instanceof Error ? windowFailure : new Error(String(windowFailure));
+    const surfaced = transientFailure ?? windowFailure;
+    throw surfaced instanceof Error ? surfaced : new Error(String(surfaced));
   }
 
   // Soonest-starting first: the enrichment cap below walks this order, and

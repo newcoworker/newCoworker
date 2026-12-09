@@ -20,7 +20,10 @@ import { assertCronAuth } from "@/lib/cron-auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import { pollCalendarTriggers } from "@/lib/ai-flows/calendar-poll";
 import { sweepCalendlyBookingGoals } from "@/lib/ai-flows/calendly-booking-goals";
-import { processCalendlyReauthReminders } from "@/lib/calendly/reauth";
+import {
+  probeFlaggedCalendlyConnections,
+  processCalendlyReauthReminders
+} from "@/lib/calendly/reauth";
 import { processConnectionReauthReminders } from "@/lib/connections/reauth";
 import { handleObservedCancellation, sweepWaitlist } from "@/lib/calendar-tools/waitlist-fill";
 
@@ -53,6 +56,14 @@ export async function POST(request: Request): Promise<Response> {
       console.error("aiflow-calendar-poll booking-goal sweep", err);
       return null;
     });
+    // Flagged PATs are skipped by calendlyRequest, so this probe is the
+    // only caller that tries them. It runs before the reminder so a token
+    // that just recovered is not emailed as still broken. Every 15-30
+    // minutes per row (the gate is inside the probe).
+    const calendlyRecovery = await probeFlaggedCalendlyConnections().catch((err) => {
+      console.error("aiflow-calendar-poll calendly reauth probe", err);
+      return null;
+    });
     // Second (and final) Calendly reconnect email: independent of the
     // poll cadence gate so a skipped poll tick still sends the next-day
     // reminder while the dead token is being skipped.
@@ -71,6 +82,7 @@ export async function POST(request: Request): Promise<Response> {
       ...result,
       bookingGoals,
       waitlist,
+      calendlyRecovery,
       calendlyReauth,
       connectionReauth
     });

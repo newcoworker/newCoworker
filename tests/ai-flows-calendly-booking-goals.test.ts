@@ -15,7 +15,8 @@ vi.mock("@/lib/workspace/proxy", () => ({ workspaceProxyForBusiness: vi.fn() }))
 vi.mock("@/lib/voice-tools/connections", () => ({
   resolveCalendarConnection: vi.fn(),
   listCalendlyCalendarConnections: vi.fn(async () => []),
-  isWorkspaceCalendarProvider: (p: string) => p === "google" || p === "microsoft"
+  isWorkspaceCalendarProvider: (p: string) => p === "google" || p === "microsoft",
+  CALENDLY_DIRECT_KEY: "calendly-direct"
 }));
 vi.mock("@/lib/calendar-tools/shared-calendar", () => ({ getSharedCalendar: vi.fn() }));
 vi.mock("@/lib/ai-flows/db", () => ({ enqueueAiFlowRun: vi.fn() }));
@@ -49,6 +50,7 @@ import {
 } from "@/lib/ai-flows/booking-goal-fire";
 import { CALENDAR_CREATED_LOOKBACK_MINUTES } from "@/lib/ai-flows/calendar-poll";
 import { CALENDLY_POLL_PAGE_COUNT } from "@/lib/ai-flows/calendly-poll";
+import { CalendlyApiError } from "@/lib/calendly/client";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { logger } from "@/lib/logger";
@@ -147,7 +149,10 @@ function deps(overrides: Partial<BookingGoalSweepDeps> = {}): BookingGoalSweepDe
     applyGoal: vi.fn().mockResolvedValue({ jumpedRuns: 0 }),
     findByEmails: vi.fn().mockResolvedValue(new Map()),
     markNeedsReauth: vi.fn(async () => ({ flipped: true, emailed: false })),
+    noteTransient: vi.fn(async () => undefined),
     stampHealthy: vi.fn(async () => undefined),
+    getCachedUserUri: vi.fn().mockResolvedValue(null),
+    persistUserUri: vi.fn().mockResolvedValue(undefined),
     pauseState: vi.fn(async () => ({ pausedCopy: null, needingReauth: [] })),
     ...overrides
   };
@@ -394,23 +399,74 @@ describe("sweepCalendlyBookingGoals", () => {
     errSpy.mockRestore();
   });
 
-  it("treats a refused /users/me (or one without a uri) as a permanent token reject", async () => {
-    const { db } = fakeDb({
+  it("treats a refused /users/me as a token reject, and a 2xx without resource.uri as not one", async () => {
+    const refusedDb = fakeDb({
       ai_flows: [{ data: [goalFlowRow("f1")] }],
       ai_flow_runs: [{ data: [{ id: "run-1" }] }]
     });
     const markNeedsReauth = vi.fn(async () => ({ flipped: true, emailed: false }));
-    const d = deps({
-      request: vi.fn().mockResolvedValue({ data: { resource: {} } }),
+    const refused = deps({
+      request: vi.fn().mockResolvedValue(null),
       markNeedsReauth
     });
-    await sweepCalendlyBookingGoals(db, d);
+    await sweepCalendlyBookingGoals(refusedDb.db, refused);
     expect(markNeedsReauth).toHaveBeenCalledWith(CONN.connectionId);
     expect(recordSystemLog).toHaveBeenCalledWith(
       expect.objectContaining({
         businessId: BIZ,
         event: "ai_flow_booking_goal_sweep_failed",
         message: expect.stringContaining("calendly_token_rejected")
+      })
+    );
+
+    vi.mocked(recordSystemLog).mockClear();
+    const bareDb = fakeDb({
+      ai_flows: [{ data: [goalFlowRow("f1")] }],
+      ai_flow_runs: [{ data: [{ id: "run-1" }] }]
+    });
+    const bareMark = vi.fn(async () => ({ flipped: true, emailed: false })); // pragma: allowlist secret
+    const bare = deps({
+      request: vi.fn().mockResolvedValue({ data: { resource: {} } }),
+      markNeedsReauth: bareMark
+    });
+    await sweepCalendlyBookingGoals(bareDb.db, bare);
+    expect(bareMark).not.toHaveBeenCalled();
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "ai_flow_booking_goal_sweep_failed",
+        message: expect.stringContaining("calendly_user_uri_unavailable")
+      })
+    );
+  });
+
+  it("uses the cached user uri and does not require /users/me", async () => {
+    const { db } = fakeDb({
+      ai_flows: [{ data: [goalFlowRow("f1")] }],
+      ai_flow_runs: [{ data: [{ id: "run-1" }] }]
+    });
+    const request = vi.fn(async (_b: string, _c: unknown, config: { endpoint: string }) => {
+      if (config.endpoint === "/users/me") return { data: { resource: {} } };
+      return { data: { collection: [] } };
+    });
+    const markNeedsReauth = vi.fn(async () => ({ flipped: true, emailed: false })); // pragma: allowlist secret
+    const d = deps({
+      request: request as never,
+      markNeedsReauth,
+      getCachedUserUri: vi.fn().mockResolvedValue("https://api.calendly.com/users/CACHED")
+    });
+    await sweepCalendlyBookingGoals(db, d);
+    expect(markNeedsReauth).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalledWith(
+      BIZ,
+      expect.anything(),
+      expect.objectContaining({ endpoint: "/users/me" })
+    );
+    expect(request).toHaveBeenCalledWith(
+      BIZ,
+      expect.anything(),
+      expect.objectContaining({
+        endpoint: "/scheduled_events",
+        params: expect.objectContaining({ user: "https://api.calendly.com/users/CACHED" })
       })
     );
   });
@@ -480,17 +536,45 @@ describe("sweepCalendlyBookingGoals", () => {
       ai_flow_runs: [{ data: [{ id: "run-1" }] }]
     });
     const markNeedsReauth = vi.fn(async () => ({ flipped: true, emailed: false }));
+    const noteTransient = vi.fn(async () => undefined);
     const d = deps({
       request: vi.fn().mockRejectedValue(new Error("Calendly API timed out")),
-      markNeedsReauth
+      markNeedsReauth,
+      noteTransient
     });
     await sweepCalendlyBookingGoals(db, d);
     expect(markNeedsReauth).not.toHaveBeenCalled();
+    expect(noteTransient).not.toHaveBeenCalled();
     expect(recordSystemLog).toHaveBeenCalledWith(
       expect.objectContaining({
         event: "ai_flow_booking_goal_sweep_failed",
         message: expect.stringContaining("timed out")
       })
+    );
+  });
+
+  it("a Calendly 503 notes the transient failure and does not flip", async () => {
+    const { db } = fakeDb({
+      ai_flows: [{ data: [goalFlowRow("f1")] }],
+      ai_flow_runs: [{ data: [{ id: "run-1" }] }]
+    });
+    const markNeedsReauth = vi.fn(async () => ({ flipped: true, emailed: false })); // pragma: allowlist secret
+    const noteTransient = vi.fn(async () => {
+      throw new Error("note down");
+    });
+    const d = deps({
+      request: vi
+        .fn()
+        .mockRejectedValue(new CalendlyApiError("request_failed", "Calendly API failed (503)", 503)),
+      markNeedsReauth,
+      noteTransient
+    });
+    await sweepCalendlyBookingGoals(db, d);
+    expect(markNeedsReauth).not.toHaveBeenCalled();
+    expect(noteTransient).toHaveBeenCalledWith(CONN.connectionId);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "booking goal sweep: transient failure note failed",
+      expect.objectContaining({ connectionId: CONN.connectionId, error: "Error: note down" })
     );
   });
 
@@ -501,9 +585,7 @@ describe("sweepCalendlyBookingGoals", () => {
     });
     const request = vi.fn(
       async (_b: string, conn: { connectionId: string }, config: { endpoint: string }) => {
-        if (conn.connectionId === "cx-dead") {
-          return config.endpoint === "/users/me" ? { data: { resource: {} } } : null;
-        }
+        if (conn.connectionId === "cx-dead") return null;
         if (config.endpoint === "/users/me") return USER_RES;
         return { data: { collection: [] } };
       }

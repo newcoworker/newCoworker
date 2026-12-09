@@ -68,6 +68,7 @@ function chain(): Chain & PromiseLike<unknown> {
     select: vi.fn(() => c),
     update: vi.fn(() => c),
     eq: vi.fn(() => c),
+    is: vi.fn(() => c),
     lt: vi.fn(() => c),
     or: vi.fn(() => c),
     order: vi.fn(() => c),
@@ -134,7 +135,11 @@ describe("Calendly #1868 still holds", () => {
         last_healthy_at: "2026-09-16T12:01:00.000Z",
         reauth_email_count: 0,
         reauth_email_last_sent_at: null,
-        needs_reauth: false
+        needs_reauth: false,
+        auth_reject_count: 2,
+        auth_reject_first_at: new Date(NOW - 16 * 60 * 1000).toISOString(),
+        auth_reject_last_at: new Date(NOW - 8 * 60 * 1000).toISOString(),
+        transient_failure_at: null
       },
       error: null
     });

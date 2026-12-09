@@ -33,6 +33,7 @@ import {
   normalizeCalendlyEvent
 } from "@/lib/ai-flows/calendly-poll";
 import type { CalendarEventInput } from "@/lib/ai-flows/trigger-eval";
+import { CalendlyApiError } from "@/lib/calendly/client";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const CONN = {
@@ -389,7 +390,7 @@ describe("fetchCalendlyCandidateEvents", () => {
         },
         { request: emptyUser.fn }
       )
-    ).rejects.toThrow("calendly_token_rejected");
+    ).rejects.toThrow("calendly_user_uri_unavailable");
 
     const refuseListing = requestStub({ events: () => null });
     await expect(
@@ -423,6 +424,33 @@ describe("fetchCalendlyCandidateEvents", () => {
         { request: throwString.fn }
       )
     ).rejects.toThrow("calendly string blast");
+  });
+
+  it("prefers an earlier 503 over a later 401 when nothing was collected", async () => {
+    let lists = 0;
+    const fn = vi.fn(async (_biz: string, _conn: unknown, config: { endpoint: string }) => {
+      if (config.endpoint === "/users/me") return USER_RES;
+      lists += 1;
+      if (lists === 1) throw new CalendlyApiError("request_failed", "Calendly API failed (503)", 503);
+      return null;
+    });
+    await expect(
+      fetchCalendlyCandidateEvents(
+        {
+          businessId: BIZ,
+          conn: CONN,
+          nowMs: NOW,
+          windows: {
+            createdScan: true, // pragma: allowlist secret
+            startHorizonMinutes: 60,
+            endBackMinutes: null,
+            canceledScan: false
+          },
+          dueFilter: () => false
+        },
+        { request: fn }
+      )
+    ).rejects.toMatchObject({ code: "request_failed", status: 503 });
   });
 
   it("keeps earlier windows' events when a later window listing fails (per-window isolation)", async () => {
