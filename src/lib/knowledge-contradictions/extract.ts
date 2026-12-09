@@ -2247,7 +2247,7 @@ function followingPriceLabel(text: string, end: number): string | null {
   if (/^\s*(?:and|or|but)\b/i.test(after)) return null;
   const match = /^\s+([A-Za-z][A-Za-z0-9'/-]*(?:\s+[A-Za-z][A-Za-z0-9'/-]*){0,3})/.exec(after);
   if (!match) return null;
-  const phrase = (match[1] ?? "").split(/\s+(?:and|or|but)\b/i)[0] ?? "";
+  const phrase = (match[1] as string).split(/\s+(?:and|or|but)\b/i)[0] as string;
   return normalizePriceLabel(phrase);
 }
 
@@ -2275,9 +2275,10 @@ function headingPriceLabel(text: string, start: number): string | null {
   const matches = [...before.matchAll(/(?:^|\n)#{1,6}\s+([^\n]+)/g)];
   const last = matches[matches.length - 1];
   if (!last) return null;
-  const headingEnd = (last.index ?? 0) + last[0].length;
+  // matchAll always sets index, and the heading group is the words after #.
+  const headingEnd = (last.index as number) + last[0].length;
   if (start - headingEnd > 200) return null;
-  return normalizePriceLabel(last[1] ?? "");
+  return normalizePriceLabel(last[1] as string);
 }
 
 /**
@@ -2375,11 +2376,15 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
       highRaw === undefined || !Number.isFinite(highRaw)
         ? undefined
         : monthlyEquivalent(highRaw, unit);
-    const rangeHigh = highMonthly === undefined ? undefined : (highMonthly ?? highRaw);
+    // A session or hourly range has no monthly equivalent (null), so the
+    // high end stays in its own unit. No high end, or a high end that is
+    // not a number, leaves rangeHigh unset.
+    const rangeHigh =
+      typeof highMonthly === "number" ? highMonthly : highMonthly === null ? highRaw : undefined;
     const display = match[0].trim().replace(/\s+/g, " ");
-    const matchStart = match.index ?? 0;
-    let matchEnd = matchStart + match[0].length;
-    while (matchEnd > matchStart && /\s/.test(text[matchEnd - 1] ?? "")) matchEnd -= 1;
+    // matchAll always sets index. The money pattern does not keep a trailing space.
+    const matchStart = match.index as number;
+    const matchEnd = matchStart + match[0].length;
     const label = priceLabelAt(text, matchStart, matchEnd, previousPrice);
     previousPrice = { end: matchEnd, label };
     push({

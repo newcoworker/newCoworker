@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  conflictDigest,
   conflictQuestion,
   detectConflicts,
   factValuesAgree,
   groundingSentence,
-  type ConflictSource
+  type ConflictSource,
+  type DetectedConflict
 } from "@/lib/knowledge-contradictions/detect";
 import { extractFacts } from "@/lib/knowledge-contradictions/extract";
 
@@ -685,6 +687,18 @@ describe("knowledge-contradiction detect", () => {
     );
   });
 
+  it("keeps the high end of a per-session range in its own unit", () => {
+    const facts = extractFacts({
+      source: "identity",
+      location: "identity.md",
+      ref: { kind: "identity" },
+      text: "A visit is $10-$20 each."
+    });
+    const price = facts.find((fact) => fact.kind === "price");
+    expect(price?.unit).toBe("each");
+    expect(price?.rangeHigh).toBe(20);
+  });
+
   it("uses a nearby heading when the amount has no product words beside it", () => {
     const facts = extractFacts({
       source: "identity",
@@ -775,6 +789,89 @@ describe("knowledge-contradiction detect", () => {
       source("Plan is $400/week.", "flow")
     ]);
     expect(conflicts).toHaveLength(0);
+  });
+
+  it("keeps a single identity phone that is not the stored business line", () => {
+    const conflicts = detectConflicts(
+      [
+        source("The line is (480) 555-0100. The fax is (520) 555-0133."),
+        source("Call us at (480) 555-0199.", "soul.md")
+      ],
+      { businessPhone: "+15205550199" }
+    );
+    expect(conflicts).toHaveLength(1);
+  });
+
+  it("drops a phone group once it has more than three numbers", () => {
+    const conflicts = detectConflicts(
+      [
+        source("The line is (480) 555-0100."),
+        source("Call us at (480) 555-0199.", "soul.md"),
+        source("Call us at (520) 555-0133.", "memory.md"),
+        source("Call us at (602) 555-0144.", "flow")
+      ],
+      { businessPhone: "44480555010099" }
+    );
+    expect(conflicts).toHaveLength(0);
+  });
+
+  it("does not conflict two hour ranges written in one place", () => {
+    expect(detectConflicts([source("Open 9am-5pm. Open 8am-6pm.")])).toHaveLength(0);
+  });
+
+  it("ignores a number or a street written next to a lead label", () => {
+    expect(
+      detectConflicts([
+        source("Call us at (480) 555-0100."),
+        source("Phone: (480) 555-0199", "flow")
+      ])
+    ).toHaveLength(0);
+    expect(
+      detectConflicts([
+        source("Visit 100 Main Street today."),
+        source("Lead: 200 Oak Avenue today.", "flow")
+      ])
+    ).toHaveLength(0);
+  });
+
+  it("masks a short phone and an empty value list without inventing digits", () => {
+    const base = {
+      factKey: "phone",
+      factLabel: "phone number",
+      kind: "phone" as const,
+      values: [] as DetectedConflict["values"]
+    };
+    expect(conflictQuestion({ ...base, values: [] })).toContain("phone number");
+    expect(
+      conflictQuestion({
+        ...base,
+        values: [
+          {
+            displayValue: "12",
+            displayValues: ["12"],
+            normalized: "12",
+            locations: []
+          }
+        ]
+      })
+    ).toContain("12");
+    expect(conflictDigest([])).toContain("0 facts");
+  });
+});
+
+describe("factValuesAgree stopword and number edges", () => {
+  const policy = (normalized: string) => ({ kind: "policy" as const, normalized });
+
+  it("treats a stopword phrase as the same claim when it sits inside a longer one", () => {
+    expect(factValuesAgree(policy("the"), policy("see the cat"))).toBe(true); // pragma: allowlist secret
+  });
+
+  it("disagrees when the numbers differ and the other words do not match", () => {
+    expect(factValuesAgree(policy("save 10 dollars"), policy("save 20 pesos"))).toBe(false);
+  });
+
+  it("disagrees when the number is the same but the term is not", () => {
+    expect(factValuesAgree(policy("within 10 days"), policy("within 10 weeks"))).toBe(false);
   });
 });
 

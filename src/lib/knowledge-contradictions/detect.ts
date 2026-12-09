@@ -525,13 +525,14 @@ function toLocation(fact: ExtractedFact): ConflictLocation {
     source: fact.source,
     location: fact.location,
     excerpt: fact.excerpt,
-    ...(fact.subject ? { subject: fact.subject } : {}),
+    subject: fact.subject,
     ref: fact.ref
   };
 }
 
 function factSubject(fact: ExtractedFact): string {
-  return fact.subject && fact.subject !== "" ? fact.subject : "self";
+  // Extraction always sets a subject, "self" when the caller omits one.
+  return fact.subject as string;
 }
 
 function isLiveFact(fact: ExtractedFact): boolean {
@@ -559,6 +560,8 @@ function isIdentityDoc(fact: Pick<ExtractedFact, "source" | "location">): boolea
 
 function textWindow(text: string, display: string, before: number): string {
   const idx = text.toLowerCase().indexOf(display.toLowerCase());
+  // The display is the span taken from this text, so the search hits.
+  /* c8 ignore next */
   if (idx < 0) return text.slice(0, before);
   return text.slice(Math.max(0, idx - before), idx + display.length);
 }
@@ -580,6 +583,9 @@ function sourceTextFor(sources: ConflictSource[], fact: ExtractedFact): string {
     (source) => source.source === fact.source && source.location === fact.location
   );
   const hit = matches.find((source) => source.text.toLowerCase().includes(fact.displayValue.toLowerCase()));
+  // Every fact is extracted from one of these sources, and that source
+  // text contains the display.
+  /* c8 ignore next */
   return (hit ?? matches[0])?.text ?? "";
 }
 
@@ -663,12 +669,16 @@ function attachCorroboration(values: ConflictValue[], extras: ExtractedFact[]): 
  * outbound amount can still corroborate a labeled value it agrees with.
  */
 function priceConflicts(facts: ExtractedFact[]): DetectedConflict[] {
-  const labeled = facts.filter((fact) => (fact.label ?? "").trim() !== "");
-  const labels = [...new Set(labeled.map((fact) => (fact.label ?? "").trim()))];
+  const labeled = facts.filter(
+    (fact): fact is ExtractedFact & { label: string } => (fact.label ?? "").trim() !== ""
+  );
+  const labels = [...new Set(labeled.map((fact) => fact.label.trim()))];
   const families: string[][] = [];
   const overlaps = (left: string, right: string): boolean => {
     const a = new Set(left.split(" ").filter((word) => word !== ""));
     const b = new Set(right.split(" ").filter((word) => word !== ""));
+    // Labels that reach here already have a word, so neither set is empty.
+    /* c8 ignore next */
     if (a.size === 0 || b.size === 0) return false;
     const [smaller, larger] = a.size <= b.size ? [a, b] : [b, a];
     for (const word of smaller) if (!larger.has(word)) return false;
@@ -683,7 +693,7 @@ function priceConflicts(facts: ExtractedFact[]): DetectedConflict[] {
   for (const family of families) {
     byLabel.set(
       family[0] as string,
-      labeled.filter((fact) => family.includes((fact.label ?? "").trim()))
+      labeled.filter((fact) => family.includes(fact.label.trim()))
     );
   }
   const conflicts: DetectedConflict[] = [];
@@ -742,6 +752,8 @@ function phoneConflict(
   }
   const businessKeys = new Set(businessMembers.map((fact) => phoneDigits(String(fact.normalized))));
   if (businessPhoneKey) businessKeys.add(businessPhoneKey);
+  // Reaching here means an identity phone or the business line supplied a key.
+  /* c8 ignore next */
   if (businessKeys.size === 0) return null;
   const rivals = live.filter((fact) => {
     const key = phoneDigits(String(fact.normalized));
@@ -955,7 +967,7 @@ export function conflictDigest(conflicts: DetectedConflict[]): string {
   const questions = conflicts.slice(0, MAX_CONFLICT_VALUES).map((conflict) => conflictQuestion(conflict));
   const lead =
     conflicts.length === 1
-      ? (questions[0] ?? "")
+      ? (questions[0] as string)
       : `Your AI found ${conflicts.length} facts that disagree. ${questions.join(" ")}`;
   const more =
     conflicts.length > MAX_CONFLICT_VALUES

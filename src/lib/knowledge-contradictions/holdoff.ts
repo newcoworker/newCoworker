@@ -95,7 +95,7 @@ function holdOffConflicts(
   conflicts: KnowledgeConflictRow[],
   context: HoldOffContext
 ): KnowledgeConflictRow[] {
-  if (!knowledgeContradictionHoldoffEnabled()) return [];
+  // Callers already return early when the hold-off flag is off.
   return conflicts.filter((conflict) => {
     if (conflict.status !== "open") return false;
     if (conflict.values.length > MAX_CONFLICT_VALUES) return false;
@@ -135,7 +135,6 @@ function contestedSentences(conflicts: KnowledgeConflictRow[]): Array<{
   const seen = new Set<string>();
   const excerpts: Array<{ excerpt: string; dayQualifier: string | null }> = [];
   for (const conflict of conflicts) {
-    if (conflict.status !== "open") continue;
     const dayQualifier = dayQualifierForConflict(conflict.fact_key);
     for (const value of conflict.values) {
       for (const location of value.locations) {

@@ -976,6 +976,31 @@ describe("distinct offers are not contradictions", () => {
     expect(conflicts).toHaveLength(1);
   });
 
+  it("drops two refund claims that were written in the same place", () => {
+    expect(
+      detectPolicyConflicts([
+        policyFact({ kind: "refund", statement: "full refund within 30 days" }),
+        policyFact({ kind: "refund", statement: "no refunds", normalized: normalize("no refunds") })
+      ])
+    ).toHaveLength(0);
+  });
+
+  it("strips a non- prefix and keeps a promo with no leftover words on the plain key", () => {
+    expect(
+      detectPolicyConflicts([
+        policyFact({ kind: "promo", statement: "nonrefundable holiday special", normalized: "nonrefundable holiday special" }),
+        policyFact({
+          kind: "promo",
+          statement: "the and",
+          normalized: "the and",
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" }
+        })
+      ])
+    ).toHaveLength(0);
+  });
+
   it("drops a refund group with more than three rival claims", () => {
     const claims = [
       "full refund within 30 days",

@@ -561,6 +561,24 @@ describe("knowledge-contradiction holdoff", () => {
     expect(formatHoldOffNote([])).toBeNull();
   });
 
+  it("ignores an empty value list, a too-wide group, and a resolved row", () => {
+    expect(formatHoldOffNote([row({ values: [] })])).toBeNull();
+    const wide = row({
+      values: [1, 2, 3, 4].map((n) => ({
+        displayValue: `$${n}00/week`,
+        displayValues: [`$${n}00/week`],
+        normalized: n,
+        locations: [
+          { source: "identity" as const, location: "identity.md", excerpt: `$${n}00`, ref: { kind: "identity" as const } }
+        ]
+      }))
+    });
+    expect(formatHoldOffNote([wide])).toBeNull();
+    expect(redactContestedValues("Our rate is $100/week.", [row({ status: "resolved" })])).toBe(
+      "Our rate is $100/week."
+    );
+  });
+
   it("returns null and leaves text alone when the hold-off flag is off", () => {
     delete process.env.KNOWLEDGE_CONTRADICTION_HOLDOFF_ENABLED;
     expect(formatHoldOffNote([row()])).toBeNull();

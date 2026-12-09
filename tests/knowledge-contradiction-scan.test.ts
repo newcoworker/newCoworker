@@ -2012,6 +2012,144 @@ describe("knowledge-contradiction scan", () => {
     delete process.env.KNOWLEDGE_CONTRADICTION_DRY_RUN;
   });
 
+  it("reviews an empty tenant without storing anything", async () => {
+    const { deps, insert, dispatch } = kypDeps({
+      dryRun: true, // pragma: allowlist secret
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Hello there.",
+        soul_md: "",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] })
+    });
+    const result = await sweep(deps);
+    expect(result.newConflicts).toBe(0);
+    expect(insert).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(result.findings ?? []).toHaveLength(0);
+  });
+
+  it("reads every entity kind, masks phones in the review, and skips a recipient-only text", async () => {
+    const { deps, insert } = kypDeps({
+      dryRun: true, // pragma: allowlist secret
+      fetchBusiness: vi.fn().mockResolvedValue({ name: "Acme Gym" }),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Call us at (480) 555-0100. Our weekly rate is $100/week.",
+        soul_md: "Call us at (520) 555-0133. Our weekly rate is $200/week.",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchFacts: vi.fn().mockResolvedValue([
+        { id: "missing", subject_entity_id: "missing", predicate: "weekly_price", object_value: "Our weekly rate is $100/week.", source: "document" },
+        { id: "person", subject_entity_id: "person", predicate: "weekly_price", object_value: "Our weekly rate is $900/week.", source: "document" },
+        { id: "thing", subject_entity_id: "thing", predicate: "color", object_value: "blue", source: "document" },
+        { id: "fee", subject_entity_id: "other", predicate: "session_fee", object_value: "Fee is $10.", source: "document" },
+        { id: "hours", subject_entity_id: "other", predicate: "hours_note", object_value: "Open 9am-5pm.", source: "document" },
+        { id: "phone", subject_entity_id: "other", predicate: "phone_note", object_value: "Call (480) 555-0100.", source: "document" },
+        { id: "address", subject_entity_id: "other", predicate: "address_note", object_value: "100 Main Street.", source: "document" },
+        { id: "offer", subject_entity_id: "other", predicate: "offer_note", object_value: "We offer setup.", source: "document" },
+        { id: "named", subject_entity_id: "org", predicate: "color", object_value: "Our weekly rate is $150/week.", source: "document" }
+      ]),
+      fetchEntities: vi.fn().mockResolvedValue([
+        { id: "org", kind: "organization", source: "website", canonical_name: "Acme Gym", customer_e164: null, phones: [] },
+        { id: "other", kind: "organization", source: "website", canonical_name: "Other Co", customer_e164: null, phones: [] },
+        { id: "person", kind: "person", source: "customer", canonical_name: "Pat", customer_e164: "+14805550100", phones: [] },
+        { id: "thing", kind: "product", source: "note", canonical_name: "Widget", customer_e164: null, phones: [] }
+      ]),
+      fetchOutbound: vi.fn().mockResolvedValue({
+        sms: [
+          { id: "s1", body: "Hi", created_at: "2026-11-19T00:00:00Z", to_e164: "+14805550199" },
+          { id: "s2", body: "Hi again", created_at: "2026-11-19T00:00:00Z" }
+        ],
+        email: []
+      }),
+      extractPolicies: vi.fn().mockResolvedValue({
+        ok: true, // pragma: allowlist secret
+        facts: [
+          {
+            kind: "refund",
+            factKey: "policy:refund",
+            factLabel: "refund policy",
+            statement: "1 2 3 4 5 6 7 8 9",
+            normalized: "1 2 3 4 5 6 7 8 9",
+            confidence: "high",
+            source: "identity",
+            location: "identity.md",
+            excerpt: "1 2 3 4 5 6 7 8 9",
+            ref: { kind: "identity" }
+          },
+          {
+            kind: "refund",
+            factKey: "policy:refund",
+            factLabel: "refund policy",
+            statement: "no refunds",
+            normalized: "no refunds",
+            confidence: "high",
+            source: "soul",
+            location: "soul.md",
+            excerpt: "no refunds",
+            ref: { kind: "soul" }
+          }
+        ]
+      })
+    });
+    const named = await sweep(deps);
+    expect(insert).not.toHaveBeenCalled();
+    expect((named.findings ?? []).length).toBeGreaterThan(0);
+    const blankName = kypDeps({
+      dryRun: true, // pragma: allowlist secret
+      fetchBusiness: vi.fn().mockResolvedValue({ name: "" }),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "",
+        soul_md: "",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
+      fetchFacts: vi.fn().mockResolvedValue([
+        { id: "named", subject_entity_id: "org", predicate: "color", object_value: "blue", source: "document" }
+      ]),
+      fetchEntities: vi.fn().mockResolvedValue([
+        { id: "org", kind: "organization", source: "website", canonical_name: "Acme Gym", customer_e164: null, phones: [] }
+      ])
+    });
+    const blank = await sweep(blankName.deps);
+    expect(blank.newConflicts).toBe(0);
+  });
+
+  it("does not release a claim that was already dispatched when a later send fails", async () => {
+    const existing = kypOpenRow({ alerted_at: null, dispatched_at: "2026-11-20T15:00:00Z" });
+    const { deps, releaseDispatched } = kypDeps({
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Our weekly rate is $100/week. Open 9am-5pm.",
+        soul_md: "Our weekly rate is $200/week. Open 8am-6pm.",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
+      findMatching: vi.fn(async (_businessId: string, conflict: { kind: string }) =>
+        conflict.kind === "price" ? existing : null
+      ),
+      insert: vi.fn(async () => ({ id: "hours-1", business_id: BIZ, fact_key: "hours", status: "open", values: [] })),
+      dispatch: vi.fn().mockRejectedValue(new Error("dispatch down")),
+      contradictionAlertsEnabled: async () => true, // pragma: allowlist secret
+      hasRecentDigest: async () => false,
+      hasPriorConflicts: async () => true // pragma: allowlist secret
+    });
+    const result = await sweep(deps);
+    expect(result.alertsSent).toBe(0);
+    expect(releaseDispatched.mock.calls).toEqual([["hours-1"]]);
+  });
+
   it("records a dry run without inserting or dispatching", async () => {
     const { deps, dispatch, insert } = kypDeps({ dryRun: true }); // pragma: allowlist secret
     const result = await sweep(deps);

@@ -1162,6 +1162,7 @@ export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAll
     }
   }
   const queue = businesses.slice(startIndex);
+  const findings: KnowledgeConflictFinding[] = [];
   const result: ScanAllResult = {
     scanned: 0,
     newConflicts: 0,
@@ -1171,7 +1172,7 @@ export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAll
     partial: false,
     unscanned: [],
     resumeFrom: null,
-    findings: []
+    findings
   };
   let attempted = 0;
   while (attempted < queue.length) {
@@ -1199,8 +1200,7 @@ export async function scanAllBusinesses(deps: ScanAllDeps = {}): Promise<ScanAll
         result.deduped += outcome.value.deduped;
         result.alertsSent += outcome.value.alertsSent;
         if (outcome.value.finding && outcome.value.finding.conflicts.length > 0) {
-          result.findings = result.findings ?? [];
-          result.findings.push(outcome.value.finding);
+          findings.push(outcome.value.finding);
         }
       } else {
         const reason = outcome.reason;
