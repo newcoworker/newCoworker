@@ -20,6 +20,7 @@ import { normalizePhoneArg } from "@/lib/mcp/tools/read";
 import { connectorClientDisplayName } from "@/lib/mcp/connector-client-name";
 import { getMcpOAuthClient } from "@/lib/mcp/oauth-store";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 import { rateLimit } from "@/lib/rate-limit";
 import { applyOwnerCorrectionEffects } from "@/lib/sms/owner-manual-correction";
 
@@ -124,6 +125,26 @@ export const sendSmsTool = defineMcpTool({
     }
 
     const db = await createSupabaseServiceClient();
+    // Do-not-contact flag OR DNC tag, checked in the handler, not only
+    // inside the quiet-hours gate below: that gate returns early when quiet
+    // hours are off, so a tag-only contact would otherwise be texted. A
+    // lookup error fails closed, like an opt-out read failure.
+    const dnc = await checkDoNotContactByPhone(businessId, to, db);
+    if (!dnc.ok || dnc.blocked) {
+      return {
+        sent: false,
+        to,
+        message_id: null,
+        channel: "sms",
+        skipped: true,
+        reason: "do_not_contact",
+        detail: !dnc.ok
+          ? "Could not confirm the recipient is contactable, so the text was not sent."
+          : dnc.matchedBy === "tag"
+            ? "The recipient carries a Do Not Contact tag."
+            : "The recipient asked not to be contacted."
+      };
+    }
     // Quiet-hours hold (opt-in per business, default OFF): outside 9:00 AM
     // to 8:00 PM lead local the text is queued for 9:00 AM lead local, and
     // a confirmation the business's reminder flow already sends is skipped.
@@ -264,7 +285,12 @@ export const sendWhatsAppTool = defineMcpTool({
     sent: z.boolean(),
     to: z.string(),
     message_id: z.string().nullable(),
-    via: z.string().nullable()
+    via: z.string().nullable(),
+    /** A message skipped because the recipient asked not to be contacted. */
+    skipped: z.boolean().optional(),
+    reason: z.string().optional(),
+    /** Human-readable skip note for the model to relay. */
+    detail: z.string().optional()
   }),
   description:
     "Send a WhatsApp message to a customer from the business's connected WhatsApp Business number. Inside the recipient's 24-hour conversation window the text goes out as written; outside it, an approved template carries the message (Meta bills the business per template message). Fails with guidance when WhatsApp isn't connected." +
@@ -287,6 +313,26 @@ export const sendWhatsAppTool = defineMcpTool({
     const limiter = rateLimit(`mcp-whatsapp:${businessId}`, MCP_SMS_SEND_RATE);
     if (!limiter.success) {
       throw new McpToolError("WhatsApp rate limit exceeded, retry in a minute.");
+    }
+
+    // Same gate as send_sms: a flagged contact or a DNC tag is never
+    // messaged, and a lookup error fails closed.
+    const db = await createSupabaseServiceClient();
+    const dnc = await checkDoNotContactByPhone(businessId, to, db);
+    if (!dnc.ok || dnc.blocked) {
+      return {
+        sent: false,
+        to,
+        message_id: null,
+        via: null,
+        skipped: true,
+        reason: "do_not_contact",
+        detail: !dnc.ok
+          ? "Could not confirm the recipient is contactable, so the message was not sent."
+          : dnc.matchedBy === "tag"
+            ? "The recipient carries a Do Not Contact tag."
+            : "The recipient asked not to be contacted."
+      };
     }
 
     const { deliverWhatsApp } = await import("@/lib/whatsapp/deliver");
@@ -320,7 +366,8 @@ export const sendWhatsAppTool = defineMcpTool({
       );
     }
 
-    const db = await createSupabaseServiceClient();
+    // db was created above, before the do-not-contact gate, and is reused
+    // here so the post-send upsert never opens a second client.
     await upsertRecipientContact(businessId, to, "whatsapp", args.contact_name, db);
     await applyOwnerCorrectionEffects({ businessId, toE164: to, text: args.text });
 

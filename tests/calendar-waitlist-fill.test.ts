@@ -32,6 +32,10 @@ vi.mock("@/lib/calendar-tools/waitlist-resolve", () => ({
 vi.mock("@/lib/db/businesses", () => ({ getBusiness: vi.fn() }));
 vi.mock("@/lib/db/contact-language", () => ({ getContactLanguage: vi.fn() }));
 vi.mock("@/lib/sms/opt-outs", () => ({ checkSmsOptOut: vi.fn() }));
+vi.mock("@/lib/do-not-contact/guard", () => ({
+  checkDoNotContactByPhone: vi.fn(),
+  checkDoNotContactByEmail: vi.fn()
+}));
 vi.mock("@/lib/telnyx/messaging", () => ({
   getTelnyxMessagingForBusiness: vi.fn(),
   sendTelnyxSms: vi.fn()
@@ -72,6 +76,7 @@ import {
 import { getBusiness } from "@/lib/db/businesses";
 import { getContactLanguage } from "@/lib/db/contact-language";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messaging";
 import { logger } from "@/lib/logger";
 
@@ -158,6 +163,11 @@ beforeEach(() => {
   mockBusiness.mockResolvedValue({ name: "Acme Plumbing", timezone: "America/Phoenix" } as never);
   mockLanguage.mockResolvedValue({ preferred_language: null, language_source: null });
   mockOptOut.mockResolvedValue({ ok: true, optedOut: false } as never);
+  vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+    ok: true,
+    blocked: false,
+    matchedBy: null
+  });
   mockMessaging.mockResolvedValue({ fromE164: "+15550001111" } as never);
   mockSend.mockResolvedValue({ id: "msg-1", channel: "sms" } as never);
   mockMark.mockResolvedValue(true);
@@ -520,7 +530,6 @@ describe("offerFreedSlot", () => {
   it("offers the oldest candidate: verified slot, CAS hold with the owner's TTL, metered SMS, outbound log", async () => {
     const insert = logDb();
     expect(await offerFreedSlot(BIZ, SLOT)).toBe("offered");
-
     expect(mockMark).toHaveBeenCalledWith(
       "wl-1",
       {
@@ -566,6 +575,28 @@ describe("offerFreedSlot", () => {
     mockList.mockResolvedValue([entry({ current_booking_start_at: null })]);
     await offerFreedSlot(BIZ, SLOT);
     expect(mockSend.mock.calls[0][2]).toContain("book it for you");
+  });
+
+  it("does not text a tag-only do-not-contact candidate, and puts them back in line", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+      ok: true,
+      blocked: true,
+      matchedBy: "tag"
+    });
+    expect(await offerFreedSlot(BIZ, SLOT)).toBe("offer_failed");
+    expect(mockSend).not.toHaveBeenCalled();
+    // They never saw the offer: reverted with the slot memory cleared.
+    expect(mockRevert).toHaveBeenCalledWith(
+      "wl-1",
+      { clearLastOffered: true },
+      undefined
+    );
+  });
+
+  it("fails closed on a do-not-contact lookup error, rather than texting blind", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({ ok: false, error: "db down" });
+    expect(await offerFreedSlot(BIZ, SLOT)).toBe("offer_failed");
+    expect(mockSend).not.toHaveBeenCalled();
   });
 
   it("moves to the next candidate when the CAS is lost, and reverts + retries when the SMS fails", async () => {

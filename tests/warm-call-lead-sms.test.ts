@@ -238,6 +238,19 @@ describe("sendWarmCallLeadFollowUp", () => {
     expect(flagged.rpcs).not.toContain("voice_release_warm_lead_followup");
   });
 
+  it("keeps the claim when the lead is tag-only do-not-contact", async () => {
+    const tagged = harness({
+      tables: {
+        contacts: {
+          data: [{ do_not_contact: false, tags: ["Opted out", "Do Not Contact"] }],
+          error: null
+        }
+      }
+    });
+    expect((await sendWarmCallLeadFollowUp(tagged.db, args())).reason).toBe("do_not_contact");
+    expect(tagged.rpcs).not.toContain("voice_release_warm_lead_followup");
+  });
+
   it("releases the claim when an opt-out or do-not-contact lookup fails", async () => {
     const optThrow = harness({ rpc: { sms_is_opted_out: "throw" } });
     expect((await sendWarmCallLeadFollowUp(optThrow.db, args())).reason).toBe("opt_out_lookup_failed");

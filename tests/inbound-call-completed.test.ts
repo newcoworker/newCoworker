@@ -524,6 +524,10 @@ describe("handleInboundCallCompleted", () => {
       { over: { rpc: { data: true, error: null } }, reason: "opted_out" },
       { over: { rpc: { data: null, error: { message: "opt" } } }, reason: "exclusion_check_failed" },
       { over: { contact: contact({ do_not_contact: true }) }, reason: "do_not_contact" },
+      {
+        over: { contact: contact({ do_not_contact: false, tags: ["Do Not Contact"] }) },
+        reason: "do_not_contact"
+      },
       { over: { contact: contact({ never_auto_follow_up: true }) }, reason: "never_auto_follow_up" }
     ];
     for (const c of cases) {
@@ -537,6 +541,31 @@ describe("handleInboundCallCompleted", () => {
       expect(ensureCapturedContact).not.toHaveBeenCalled();
       vi.mocked(ensureCapturedContact).mockClear();
     }
+  });
+
+  it("enrolls a caller tagged Contacted, which is not a DNC tag", async () => {
+    // "Contacted" normalizes to "contacted", never "donotcontact", so the
+    // exclusion table above cannot carry this case: with no exclusion the
+    // handler proceeds, and the full script below enrolls the caller.
+    const script = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions({
+        contact: contact({ display_name: "Ada", email: "ada@example.com", tags: ["Contacted"] })
+      }),
+      contact({ display_name: "Ada", email: "ada@example.com", tags: ["Contacted"] }),
+      ok,
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result).toEqual({ action: "enrolled", reason: "enrolled", enqueued: 1 });
+    expect(script.taken()).toBe(17);
   });
 
   it("tags a short or undated call and does not enroll it", async () => {

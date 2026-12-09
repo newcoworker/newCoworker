@@ -52,6 +52,7 @@ import {
   type EmailCampaignRow
 } from "./db";
 import { selectCampaignAudience } from "./filter";
+import { tagsHaveDncTag } from "../../../supabase/functions/_shared/do_not_contact";
 import { campaignBodyBlocks, trackCampaignLinks } from "./links";
 import { appendCampaignOpenPixel, assignCampaignOpenCode, campaignOpenPixelUrl } from "./opens";
 
@@ -135,7 +136,7 @@ async function snapshotRecipients(
   // different set of eligible customers every campaign.
   const { data, error } = await db
     .from("contacts")
-    .select("id, email, tags")
+    .select("id, email, tags, do_not_contact")
     .eq("business_id", campaign.business_id)
     .eq("type", "customer")
     .not("email", "is", null)
@@ -144,9 +145,19 @@ async function snapshotRecipients(
     .limit(CAMPAIGN_AUDIENCE_SCAN_LIMIT);
   if (error) throw new Error(`snapshotRecipients: ${error.message}`);
   const emailable = (
-    (data as Array<{ id: string; email: string | null; tags: string[] | null }> | null) ?? []
-  ).filter((c): c is { id: string; email: string; tags: string[] | null } =>
-    Boolean(c.email && c.email.includes("@"))
+    (
+      data as Array<{
+        id: string;
+        email: string | null;
+        tags: string[] | null;
+        do_not_contact?: boolean | null;
+      }> | null
+    ) ?? []
+  ).filter(
+    (c): c is { id: string; email: string; tags: string[] | null } =>
+      Boolean(c.email && c.email.includes("@")) &&
+      c.do_not_contact !== true &&
+      !tagsHaveDncTag(c.tags)
   );
   // The audience rules and the de-dupe are the SHARED implementation the
   // composer previewed, so what goes out is the count the owner approved.
@@ -175,21 +186,46 @@ async function snapshotRecipients(
 
 /**
  * Contacts in this batch suppressed AFTER the snapshot (late one-click
- * unsubscribes). Fails open on a lookup error, the snapshot already
- * filtered, this is the last-mile re-check.
+ * unsubscribes, or a flag or DNC tag set after the snapshot). Fails open on
+ * a lookup error, the snapshot already filtered, this is the last-mile
+ * re-check.
  */
 async function suppressedContactIds(
   db: SupabaseClient,
   recipients: CampaignRecipientRow[]
-): Promise<Set<string>> {
+): Promise<{ unsubscribed: Set<string>; doNotContact: Set<string> }> {
   const ids = recipients.map((r) => r.contact_id);
-  const { data, error } = await db
-    .from("contacts")
-    .select("id")
-    .in("id", ids)
-    .not("marketing_unsubscribed_at", "is", null);
-  if (error) throw new Error(`suppressedContactIds: ${error.message}`);
-  return new Set(((data as Array<{ id: string }> | null) ?? []).map((r) => r.id));
+  // Two reads: the unsubscribed re-check keeps its SQL filter (the shape
+  // the existing tests pin), and the DNC half reads flag + tags, which
+  // cannot be filtered in SQL. A tag-only contact lands in doNotContact
+  // even when the same row also answers the unsubscribed read; the caller
+  // checks DNC first so the skip reason names the tag.
+  const [unsub, dnc] = await Promise.all([
+    db
+      .from("contacts")
+      .select("id")
+      .in("id", ids)
+      .not("marketing_unsubscribed_at", "is", null),
+    db.from("contacts").select("id, do_not_contact, tags").in("id", ids)
+  ]);
+  if (unsub.error) throw new Error(`suppressedContactIds: ${unsub.error.message}`);
+  if (dnc.error) throw new Error(`suppressedContactIds: ${dnc.error.message}`);
+  return {
+    unsubscribed: new Set(
+      ((unsub.data as Array<{ id: string }> | null) ?? []).map((r) => r.id)
+    ),
+    doNotContact: new Set(
+      (
+        (dnc.data as Array<{
+          id: string;
+          do_not_contact?: boolean | null;
+          tags?: string[] | null;
+        }> | null) ?? []
+      )
+        .filter((r) => r.do_not_contact === true || tagsHaveDncTag(r.tags))
+        .map((r) => r.id)
+    )
+  };
 }
 
 /** Derive the campaign's outcome counters from its recipient rows. */
@@ -373,7 +409,11 @@ export async function processCampaignSweep(
         // gets the campaign twice. A send failure downgrades the claim.
         const claimed = await claimRecipient(recipient.id, db);
         if (!claimed) continue;
-        if (suppressed.has(recipient.contact_id)) {
+        if (suppressed.doNotContact.has(recipient.contact_id)) {
+          await markRecipient(recipient.id, "skipped", "do_not_contact", db);
+          continue;
+        }
+        if (suppressed.unsubscribed.has(recipient.contact_id)) {
           await markRecipient(recipient.id, "skipped", "unsubscribed after scheduling", db);
           continue;
         }

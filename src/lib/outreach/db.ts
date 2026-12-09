@@ -15,6 +15,11 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { PG_UNIQUE_VIOLATION } from "@/lib/customer-memory/db";
 import { coerceDialableE164 } from "../../../supabase/functions/_shared/ai_flows/engine";
+import {
+  isContactDoNotContact,
+  isContactEmailDoNotContact,
+  tagsHaveDncTag
+} from "../../../supabase/functions/_shared/do_not_contact";
 import type { PlacesOpeningHours } from "./discover";
 import type { FollowupStamp } from "./followup";
 import { UNKNOWN_VERTICAL } from "./stats";
@@ -973,6 +978,8 @@ const UNSUBSCRIBED_EMAIL = "this email is already unsubscribed";
 const UNSUBSCRIBED_CONTACT = "this contact is already unsubscribed";
 const UNSUBSCRIBED_PHONE = "this phone is already unsubscribed";
 const UNSUBSCRIBED_UNCERTAIN = "could not confirm this contact is not unsubscribed";
+/** A contact whose flag is set or who carries a DNC tag. */
+const DO_NOT_CONTACT = "this contact asked not to be contacted";
 
 function confirmedBlock(detail: string): UnsubscribedBlock {
   return { blocked: true, uncertain: false, detail };
@@ -1038,6 +1045,15 @@ export async function unsubscribedProspectBlocks(
     } catch {
       return uncertainBlock();
     }
+    // The contact behind the address may carry the flag or a DNC tag even
+    // when no outreach row exists for it. A lookup error fails closed.
+    try {
+      if (await isContactEmailDoNotContact(client, businessId, email)) {
+        return confirmedBlock(DO_NOT_CONTACT);
+      }
+    } catch {
+      return uncertainBlock();
+    }
   }
 
   const contactId = identity.contactId?.trim() ?? "";
@@ -1052,6 +1068,24 @@ export async function unsubscribedProspectBlocks(
     if (error) return uncertainBlock();
     if (Array.isArray(data) && data.length > 0) {
       return confirmedBlock(UNSUBSCRIBED_CONTACT);
+    }
+    // Same flag-or-tag rule, by contact id. A lookup error fails closed.
+    const contactRes = await client
+      .from("contacts")
+      .select("do_not_contact, tags")
+      .eq("business_id", businessId)
+      .eq("id", contactId)
+      .maybeSingle();
+    if (contactRes.error) return uncertainBlock();
+    const contactRow = contactRes.data as {
+      do_not_contact?: boolean | null;
+      tags?: string[] | null;
+    } | null;
+    if (
+      contactRow?.do_not_contact === true ||
+      tagsHaveDncTag(contactRow?.tags ?? [])
+    ) {
+      return confirmedBlock(DO_NOT_CONTACT);
     }
   }
 
@@ -1074,6 +1108,20 @@ export async function unsubscribedProspectBlocks(
   }
   if (rows.length >= OUTREACH_SCAN_LIMIT) {
     return uncertainBlock();
+  }
+  // No unsubscribed row for this phone: the contact itself may still carry
+  // the flag or a DNC tag. A lookup error fails closed. The lookup takes
+  // E.164, so coerce the raw identity phone first; a value the dialer
+  // cannot coerce has no contact row to match.
+  const e164 = coerceDialableE164(phone);
+  if (e164) {
+    try {
+      if (await isContactDoNotContact(client, businessId, e164)) {
+        return confirmedBlock(DO_NOT_CONTACT);
+      }
+    } catch {
+      return uncertainBlock();
+    }
   }
   return NOT_BLOCKED;
 }

@@ -54,7 +54,20 @@ vi.mock("@/lib/mcp/text-quiet-gate", () => ({
 }));
 
 function mockDb() {
-  return { from: vi.fn(() => ({ insert: insertMock })) };
+  // The send handler reads contacts for the do-not-contact flag/tag
+  // before any Telnyx call; the mock answers no contact row, so the
+  // recipient is contactable and the quiet-hours behavior is exercised.
+  const contactsChain: any = {
+    select: () => contactsChain,
+    eq: () => contactsChain,
+    or: () => contactsChain,
+    limit: () => contactsChain,
+    then: (resolve: (value: unknown) => unknown) =>
+      Promise.resolve({ data: [], error: null }).then(resolve)
+  };
+  return {
+    from: vi.fn((table: string) => (table === "contacts" ? contactsChain : { insert: insertMock }))
+  };
 }
 
 const AUTH = { userId: "user-1", email: "owner@biz.com" };

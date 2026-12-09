@@ -32,6 +32,10 @@ vi.mock("@/lib/telnyx/messaging", () => ({
   sendTelnyxSms: vi.fn()
 }));
 vi.mock("@/lib/sms/opt-outs", () => ({ checkSmsOptOut: vi.fn() }));
+vi.mock("@/lib/do-not-contact/guard", () => ({
+  checkDoNotContactByPhone: vi.fn(),
+  checkDoNotContactByEmail: vi.fn()
+}));
 vi.mock("@/lib/email/owner-mailbox", () => ({ sendFromOwnerMailbox: vi.fn() }));
 vi.mock("@/lib/db/email-log", () => ({ recordOutboundAssistantEmail: vi.fn() }));
 vi.mock("@/lib/vps/sync-vault", () => ({ syncVaultToVpsAndLog: vi.fn(async () => {}) }));
@@ -57,6 +61,7 @@ import { getBusiness } from "@/lib/db/businesses";
 import { insertCoworkerLog } from "@/lib/db/logs";
 import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messaging";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { checkDoNotContactByEmail, checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 import { sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
 import { syncVaultToVpsAndLog } from "@/lib/vps/sync-vault";
@@ -126,6 +131,16 @@ beforeEach(() => {
   vi.mocked(getBusiness).mockResolvedValue({ name: "Clip Joint" } as never);
   vi.mocked(insertCoworkerLog).mockResolvedValue({} as never);
   optOut.mockResolvedValue({ ok: true, optedOut: false });
+  vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+    ok: true,
+    blocked: false,
+    matchedBy: null
+  });
+  vi.mocked(checkDoNotContactByEmail).mockResolvedValue({
+    ok: true,
+    blocked: false,
+    matchedBy: null
+  });
   vi.mocked(revokeDocumentShare).mockResolvedValue(1);
   vi.mocked(voidSignatureRequest).mockResolvedValue(1);
   vi.mocked(mintSignatureRequest).mockResolvedValue(MINTED_SIGNATURE);
@@ -244,6 +259,50 @@ describe("shareDocumentTool", () => {
     optOut.mockResolvedValue({ ok: true, optedOut: true });
     const res = await shareDocumentTool(BIZ, { documentRef: "price", phone: PHONE }, "sms");
     expect(res).toEqual({ ok: false, detail: "recipient_opted_out" });
+    expect(mint).not.toHaveBeenCalled();
+  });
+
+  it("refuses a tag-only do-not-contact recipient without minting a link", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+      ok: true,
+      blocked: true,
+      matchedBy: "tag"
+    });
+    const res = await shareDocumentTool(BIZ, { documentRef: "price", phone: PHONE }, "sms");
+    expect(res).toEqual({ ok: false, detail: "do_not_contact" });
+    expect(smsSend).not.toHaveBeenCalled();
+    expect(mint).not.toHaveBeenCalled();
+  });
+
+  it("refuses a tag-only do-not-contact email recipient without minting a link", async () => {
+    vi.mocked(checkDoNotContactByEmail).mockResolvedValue({
+      ok: true,
+      blocked: true,
+      matchedBy: "tag"
+    });
+    const res = await shareDocumentTool(
+      BIZ,
+      { documentRef: "price", email: "lead@example.com" },
+      "dashboard"
+    );
+    expect(res).toEqual({ ok: false, detail: "do_not_contact" });
+    expect(emailSend).not.toHaveBeenCalled();
+    expect(mint).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the do-not-contact lookup errors (phone and email)", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({ ok: false, error: "db down" });
+    const res = await shareDocumentTool(BIZ, { documentRef: "price", phone: PHONE }, "sms");
+    expect(res).toEqual({ ok: false, detail: "do_not_contact_check_failed" });
+    expect(mint).not.toHaveBeenCalled();
+
+    vi.mocked(checkDoNotContactByEmail).mockResolvedValue({ ok: false, error: "db down" });
+    const emailed = await shareDocumentTool(
+      BIZ,
+      { documentRef: "price", email: "lead@example.com" },
+      "dashboard"
+    );
+    expect(emailed).toEqual({ ok: false, detail: "do_not_contact_check_failed" });
     expect(mint).not.toHaveBeenCalled();
   });
 
@@ -393,6 +452,54 @@ describe("requestDocumentSignatureTool", () => {
     expect((await requestDocumentSignatureTool(BIZ, args, "dashboard")).detail).toBe(
       "recipient_opted_out"
     );
+    expect(mintSignatureRequest).not.toHaveBeenCalled();
+  });
+
+  it("refuses a tag-only do-not-contact signer before minting (phone and email)", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+      ok: true,
+      blocked: true,
+      matchedBy: "tag"
+    });
+    expect((await requestDocumentSignatureTool(BIZ, args, "dashboard")).detail).toBe(
+      "do_not_contact"
+    );
+    expect(mintSignatureRequest).not.toHaveBeenCalled();
+
+    vi.mocked(checkDoNotContactByEmail).mockResolvedValue({
+      ok: true,
+      blocked: true,
+      matchedBy: "tag"
+    });
+    expect(
+      (
+        await requestDocumentSignatureTool(
+          BIZ,
+          { documentRef: "price", signerName: "Jane Customer", email: "jane@example.com" },
+          "dashboard"
+        )
+      ).detail
+    ).toBe("do_not_contact");
+    expect(mintSignatureRequest).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the do-not-contact lookup errors (phone and email)", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({ ok: false, error: "db down" });
+    expect((await requestDocumentSignatureTool(BIZ, args, "dashboard")).detail).toBe(
+      "do_not_contact_check_failed"
+    );
+    expect(mintSignatureRequest).not.toHaveBeenCalled();
+
+    vi.mocked(checkDoNotContactByEmail).mockResolvedValue({ ok: false, error: "db down" });
+    expect(
+      (
+        await requestDocumentSignatureTool(
+          BIZ,
+          { documentRef: "price", signerName: "Jane Customer", email: "jane@example.com" },
+          "dashboard"
+        )
+      ).detail
+    ).toBe("do_not_contact_check_failed");
     expect(mintSignatureRequest).not.toHaveBeenCalled();
   });
 

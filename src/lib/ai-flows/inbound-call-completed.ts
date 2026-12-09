@@ -32,6 +32,7 @@ import {
   type InboundCallFacts
 } from "@/lib/ai-flows/inbound-call-eligibility";
 import { isPlaceholderLeadName } from "../../../supabase/functions/_shared/ai_flows/engine";
+import { tagsHaveDncTag } from "../../../supabase/functions/_shared/do_not_contact";
 import { isTestModeTrigger } from "../../../supabase/functions/_shared/ai_flows/test_mode";
 import {
   resolveFromMatchesRefValues,
@@ -312,7 +313,8 @@ async function loadExclusions(
     display_name?: string | null;
     email?: string | null;
   } | null;
-  none.doNotContact = contactRow?.do_not_contact === true;
+  none.doNotContact =
+    contactRow?.do_not_contact === true || tagsHaveDncTag(contactRow?.tags ?? []);
   none.neverAutoFollowUp = contactRow?.never_auto_follow_up === true;
 
   const opt = await checkSmsOptOut(businessId, phone, db);

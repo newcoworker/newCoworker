@@ -41,6 +41,7 @@ import {
   smsToolsAllowedForBusiness
 } from "@/lib/plans/sms-tools";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 import { getBusinessTimezone } from "@/lib/db/businesses";
 import { appendCustomerPinnedNote } from "@/lib/customer-tools/handlers";
 import { formatBookingStartLocal } from "@/lib/calendar-tools/handlers";
@@ -275,6 +276,29 @@ export async function scheduleTextTool(
       detail: "opted_out",
       message:
         "This person has opted out of texts from this business, so nothing can be queued " +
+        "for them. Do not promise them a reminder."
+    };
+  }
+
+  // Fail closed on the do-not-contact flag OR DNC tag, next to the opt-out
+  // check: a queued text to a contact who asked not to be contacted must
+  // never be written.
+  const dnc = await checkDoNotContactByPhone(businessId, args.phone, db);
+  if (!dnc.ok) {
+    return {
+      ok: false,
+      detail: "do_not_contact_unknown",
+      message:
+        "The do-not-contact list could not be checked, so nothing was queued. Do not promise " +
+        "a later text; offer to have someone from the team follow up."
+    };
+  }
+  if (dnc.blocked) {
+    return {
+      ok: false,
+      detail: "do_not_contact",
+      message:
+        "This person asked not to be contacted, so nothing can be queued " +
         "for them. Do not promise them a reminder."
     };
   }

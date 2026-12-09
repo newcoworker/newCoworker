@@ -29,6 +29,7 @@ import { getBusiness } from "@/lib/db/businesses";
 import { insertCoworkerLog } from "@/lib/db/logs";
 import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messaging";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { checkDoNotContactByEmail, checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 import { sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
 import { syncVaultToVpsAndLog } from "@/lib/vps/sync-vault";
@@ -141,6 +142,29 @@ export async function shareDocumentTool(
       return { ok: false, detail: "opt_out_check_failed" };
     }
     if (optOut.optedOut) return { ok: false, detail: "recipient_opted_out" };
+    // Do-not-contact flag OR DNC tag, same before-minting rule.
+    const dnc = await checkDoNotContactByPhone(businessId, args.phone);
+    if (!dnc.ok) {
+      logger.error("documents/tool: do-not-contact check failed; refusing (fail closed)", {
+        businessId,
+        error: dnc.error
+      });
+      return { ok: false, detail: "do_not_contact_check_failed" };
+    }
+    if (dnc.blocked) return { ok: false, detail: "do_not_contact" };
+  }
+  if (surface !== "webchat" && args.email) {
+    // An emailed link to a flagged contact or a DNC tag is the same
+    // outbound follow-up: refused before the link exists.
+    const dnc = await checkDoNotContactByEmail(businessId, args.email);
+    if (!dnc.ok) {
+      logger.error("documents/tool: do-not-contact check failed; refusing (fail closed)", {
+        businessId,
+        error: dnc.error
+      });
+      return { ok: false, detail: "do_not_contact_check_failed" };
+    }
+    if (dnc.blocked) return { ok: false, detail: "do_not_contact" };
   }
 
   const minted = await mintDocumentShare({
@@ -314,6 +338,29 @@ export async function requestDocumentSignatureTool(
       return { ok: false, detail: "opt_out_check_failed" };
     }
     if (optOut.optedOut) return { ok: false, detail: "recipient_opted_out" };
+    // Do-not-contact flag OR DNC tag, same before-minting rule.
+    const dnc = await checkDoNotContactByPhone(businessId, args.phone);
+    if (!dnc.ok) {
+      logger.error("documents/tool: signature do-not-contact check failed; refusing (fail closed)", {
+        businessId,
+        error: dnc.error
+      });
+      return { ok: false, detail: "do_not_contact_check_failed" };
+    }
+    if (dnc.blocked) return { ok: false, detail: "do_not_contact" };
+  }
+  if (args.email) {
+    // An emailed signing link to a flagged contact or a DNC tag is the
+    // same outbound follow-up: refused before the request exists.
+    const dnc = await checkDoNotContactByEmail(businessId, args.email);
+    if (!dnc.ok) {
+      logger.error("documents/tool: signature do-not-contact check failed; refusing (fail closed)", {
+        businessId,
+        error: dnc.error
+      });
+      return { ok: false, detail: "do_not_contact_check_failed" };
+    }
+    if (dnc.blocked) return { ok: false, detail: "do_not_contact" };
   }
 
   const minted = await mintSignatureRequest({

@@ -19,12 +19,24 @@ function ledger(answer: (filters: Filters, how: "one" | "list") => unknown) {
           filters[column] = value;
           return api;
         },
+        or: (expr: string) => {
+          filters.or = expr;
+          return api;
+        },
         not: (column: string, _op: string, value: unknown) => {
           filters[`not:${column}`] = String(value);
           return api;
         },
         limit: () => api,
-        maybeSingle: () => Promise.resolve({ data: answer(filters, "one"), error: null }),
+        maybeSingle: () => {
+          // An answer may return { __error } to model a read that comes
+          // back with an error instead of a row.
+          const out = answer(filters, "one") as { __error?: unknown } | null;
+          if (out && typeof out === "object" && typeof out.__error === "string") {
+            return Promise.resolve({ data: null, error: { message: out.__error } });
+          }
+          return Promise.resolve({ data: out, error: null });
+        },
         then: (resolve: (value: unknown) => unknown) =>
           Promise.resolve({ data: answer(filters, "list"), error: null }).then(resolve)
       };
@@ -66,6 +78,100 @@ describe("unsubscribedProspectBlocks", () => {
     expect(
       await unsubscribedProspectBlocks(BIZ, { contactId: " contact-1 " }, db)
     ).toEqual({ blocked: true, uncertain: false, detail: "this contact is already unsubscribed" });
+  });
+
+  it("blocks a tag-only do-not-contact contact by contact id", async () => {
+    const db = ledger((filters) => {
+      if (filters.contact_id) return null; // not on the outreach ledger
+      if (filters.id === "contact-1") {
+        return { do_not_contact: false, tags: ["Opted out", "Do Not Contact"] };
+      }
+      return null;
+    });
+    expect(await unsubscribedProspectBlocks(BIZ, { contactId: " contact-1 " }, db)).toEqual({
+      blocked: true,
+      uncertain: false,
+      detail: "this contact asked not to be contacted"
+    });
+  });
+
+  it("blocks a tag-only do-not-contact contact by email", async () => {
+    const db = ledger((_filters, how) => {
+      if (how === "one") return null; // not on the outreach ledger
+      return [{ do_not_contact: false, tags: ["Do Not Contact"] }];
+    });
+    expect(await unsubscribedProspectBlocks(BIZ, { email: "margarita@example.com" }, db)).toEqual({
+      blocked: true,
+      uncertain: false,
+      detail: "this contact asked not to be contacted"
+    });
+  });
+
+  it("blocks a tag-only do-not-contact contact by phone", async () => {
+    const db = ledger((filters) => {
+      if (filters["not:phone"] === "null") return []; // no unsubscribed rows
+      if (filters.business_id) return [{ do_not_contact: false, tags: ["dnc"] }];
+      return null;
+    });
+    expect(await unsubscribedProspectBlocks(BIZ, { phone: "(602) 555-0100" }, db)).toEqual({
+      blocked: true,
+      uncertain: false,
+      detail: "this contact asked not to be contacted"
+    });
+  });
+
+  it("fails closed when the email do-not-contact lookup throws", async () => {
+    const db = ledger((filters, how) => {
+      if (how === "one") return { status: "sent" }; // on the ledger, not unsubscribed
+      if (filters.or) throw new Error("dnc down"); // the DNC lookup reads with .or
+      return null;
+    });
+    expect(await unsubscribedProspectBlocks(BIZ, { email: "owner@acme.com" }, db)).toEqual({
+      blocked: true,
+      uncertain: true,
+      detail: "could not confirm this contact is not unsubscribed"
+    });
+  });
+
+  it("fails closed when the contact do-not-contact read errors", async () => {
+    const db = ledger((filters) => {
+      if (filters.contact_id) return null; // not on the outreach ledger
+      if (filters.id === "contact-1") return { __error: "down" };
+      return null;
+    });
+    expect(await unsubscribedProspectBlocks(BIZ, { contactId: "contact-1" }, db)).toEqual({
+      blocked: true,
+      uncertain: true,
+      detail: "could not confirm this contact is not unsubscribed"
+    });
+  });
+
+  it("fails closed when the phone do-not-contact lookup throws", async () => {
+    const db = ledger((filters) => {
+      if (filters["not:phone"] === "null") return []; // no unsubscribed rows
+      if (filters.or) throw new Error("dnc down"); // the DNC lookup reads with .or
+      return null;
+    });
+    expect(await unsubscribedProspectBlocks(BIZ, { phone: "+16025550100" }, db)).toEqual({
+      blocked: true,
+      uncertain: true,
+      detail: "could not confirm this contact is not unsubscribed"
+    });
+  });
+
+  it("allows a phone the dialer cannot coerce to E.164", async () => {
+    // Ten digits with a leading zero never coerce, so the phone scan runs
+    // (digits alone are enough to scan) but there is no E.164 value for
+    // the contact lookup to match.
+    const db = ledger((filters) => {
+      if (filters["not:phone"] === "null") return []; // no unsubscribed rows
+      return null;
+    });
+    expect(await unsubscribedProspectBlocks(BIZ, { phone: "0000000000" }, db)).toEqual({
+      blocked: false,
+      uncertain: false,
+      detail: null
+    });
   });
 
   it("blocks a phone whether it is stored raw or as E.164", async () => {
@@ -170,6 +276,10 @@ describe("unsubscribedProspectBlocks", () => {
               not: () => ({
                 limit: () => Promise.resolve({ data: null, error: null })
               })
+            }),
+            // The DNC lookup after the scan reads with an .or filter.
+            or: () => ({
+              limit: () => Promise.resolve({ data: null, error: null })
             })
           })
         })

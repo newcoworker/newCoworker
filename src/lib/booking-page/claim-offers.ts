@@ -20,6 +20,7 @@
 
 import type { TeamMemberRow } from "@/lib/db/employees";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messaging";
 import { logger } from "@/lib/logger";
@@ -99,6 +100,10 @@ export async function broadcastBookingClaim(
         // A member who texted STOP is off-limits like anyone else.
         const optOut = await checkSmsOptOut(businessId, phone);
         if (!optOut.ok || optOut.optedOut) continue;
+        // Same for the do-not-contact flag OR DNC tag. The per-member
+        // try/catch makes a lookup throw skip just this member, fail closed.
+        const dnc = await checkDoNotContactByPhone(businessId, phone, db);
+        if (!dnc.ok || dnc.blocked) continue;
         await sendTelnyxSms(config, phone, body, { meterBusinessId: businessId });
         texted.push(phone);
       } catch (err) {

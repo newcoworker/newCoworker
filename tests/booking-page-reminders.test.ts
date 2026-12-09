@@ -25,6 +25,10 @@ vi.mock("@/lib/telnyx/messaging", () => ({
   sendTelnyxSms: vi.fn()
 }));
 vi.mock("@/lib/sms/opt-outs", () => ({ checkSmsOptOut: vi.fn() }));
+vi.mock("@/lib/do-not-contact/guard", () => ({
+  checkDoNotContactByPhone: vi.fn(),
+  checkDoNotContactByEmail: vi.fn()
+}));
 vi.mock("@/lib/zoom/meetings", () => ({ getZoomJoinUrl: vi.fn() }));
 vi.mock("@/lib/db/contact-language", () => ({ getContactLanguage: vi.fn() }));
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() } }));
@@ -41,6 +45,7 @@ import { sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
 import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messaging";
 import { checkSmsOptOut } from "@/lib/sms/opt-outs";
+import { checkDoNotContactByEmail, checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 import { getZoomJoinUrl } from "@/lib/zoom/meetings";
 import { getContactLanguage } from "@/lib/db/contact-language";
 
@@ -117,6 +122,16 @@ beforeEach(() => {
   mockTelnyxConfig.mockResolvedValue({ fromE164: "+16026886672" } as never);
   mockSendSms.mockResolvedValue({ id: "sms-1", channel: "sms" } as never);
   mockOptOut.mockResolvedValue({ ok: true, optedOut: false } as never);
+  vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+    ok: true,
+    blocked: false,
+    matchedBy: null
+  });
+  vi.mocked(checkDoNotContactByEmail).mockResolvedValue({
+    ok: true,
+    blocked: false,
+    matchedBy: null
+  });
   mockJoinUrl.mockResolvedValue(null);
   mockLanguage.mockResolvedValue({ preferred_language: null, language_source: null } as never);
 });
@@ -175,6 +190,84 @@ describe("sweepBookingReminders", () => {
     expect(body).toContain("New Coworker");
     expect(body).toMatch(/MST/);
     expect(body).toContain("/book/manage/ncbm_");
+  });
+
+  it("skips both reminders for a tag-only do-not-contact attendee", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+      ok: true,
+      blocked: true,
+      matchedBy: "tag"
+    });
+    vi.mocked(checkDoNotContactByEmail).mockResolvedValue({
+      ok: true,
+      blocked: true,
+      matchedBy: "tag"
+    });
+    // 20 hours out: the email channel is due.
+    const email = await sweepBookingReminders(SITE, db([booking()]).client, NOW);
+    expect(email.emailsSent).toBe(0);
+    expect(mockSendEmail).not.toHaveBeenCalled();
+    // 90 minutes out, email already stamped: the SMS channel is due.
+    const sms = await sweepBookingReminders(
+      SITE,
+      db([
+        booking({
+          start_at: new Date(NOW + 90 * 60_000).toISOString(),
+          reminders_sent: { email: "x" }
+        })
+      ]).client,
+      NOW
+    );
+    expect(sms.textsSent).toBe(0);
+    expect(mockSendSms).not.toHaveBeenCalled();
+  });
+
+  it("skips the email reminder when only the booking's phone contact is do-not-contact", async () => {
+    vi.mocked(checkDoNotContactByPhone).mockResolvedValue({
+      ok: true,
+      blocked: true,
+      matchedBy: "tag"
+    });
+    const out = await sweepBookingReminders(SITE, db([booking()]).client, NOW);
+    expect(out.emailsSent).toBe(0);
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it("skips the SMS reminder when only the booking's email contact is do-not-contact", async () => {
+    vi.mocked(checkDoNotContactByEmail).mockResolvedValue({
+      ok: true,
+      blocked: true,
+      matchedBy: "flag"
+    });
+    const out = await sweepBookingReminders(
+      SITE,
+      db([
+        booking({
+          start_at: new Date(NOW + 90 * 60_000).toISOString(),
+          reminders_sent: { email: "x" }
+        })
+      ]).client,
+      NOW
+    );
+    expect(out.textsSent).toBe(0);
+    expect(mockSendSms).not.toHaveBeenCalled();
+  });
+
+  it("still texts a phone-only booking with no attendee email", async () => {
+    const out = await sweepBookingReminders(
+      SITE,
+      db([
+        booking({
+          attendee_email: null,
+          start_at: new Date(NOW + 90 * 60_000).toISOString(),
+          reminders_sent: { email: "x" }
+        })
+      ]).client,
+      NOW
+    );
+    expect(out.textsSent).toBe(1);
+    expect(mockSendSms).toHaveBeenCalledTimes(1);
+    expect(checkDoNotContactByEmail).not.toHaveBeenCalled();
   });
 
   it("never sends a channel twice (an existing stamp is respected)", async () => {
