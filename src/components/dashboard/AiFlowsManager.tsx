@@ -26,6 +26,7 @@ import {
   type StepCondition,
   type TriggerCondition
 } from "@/lib/ai-flows/schema";
+import { preservedDebugMax } from "@/lib/ai-flows/debug-roundtrip";
 import {
   defaultEnabledCallWindow,
   defaultEnabledOfferWindow,
@@ -232,8 +233,8 @@ type EditorState = {
   /** Kick the worker on enqueue instead of waiting for its next tick. */
   startImmediately: boolean;
   captureStepScreenshots: boolean;
-  /** Round-tripped so a tenant save does not strip an admin debug window. */
-  debugLevel?: "off" | "screens" | "max";
+  /** Round-tripped so a tenant save does not strip an existing admin max window. */
+  debugLevel?: "max";
   debugMaxUntil?: string;
   /** Cancel a contact's pending runs of this flow when they text back. */
   stopOnResponse: boolean;
@@ -547,8 +548,7 @@ function editorFromRow(row: AiFlowRow, businessTimezone?: string | null): Editor
     suppressDefaultReply: def.options?.suppressDefaultReply ?? false,
     startImmediately: def.options?.startImmediately ?? false,
     captureStepScreenshots: def.options?.captureStepScreenshots ?? false,
-    ...(def.options?.debugLevel ? { debugLevel: def.options.debugLevel } : {}),
-    ...(def.options?.debugMaxUntil ? { debugMaxUntil: def.options.debugMaxUntil } : {}),
+    ...preservedDebugMax(def.options),
     stopOnResponse: def.options?.stopOnResponse ?? false,
     pauseOnResponseDays: pauseOnResponseDaysOrNull(def.options?.pauseOnResponse),
     allowReentry: def.options?.allowReentry ?? true,
@@ -566,7 +566,8 @@ function editorFromRow(row: AiFlowRow, businessTimezone?: string | null): Editor
 }
 
 /** A NEW (unsaved) editor pre-loaded from a definition, used by AI generate
- *  and the "Adapt with AI" library hand-off. Starts disabled for review. */
+ *  and the "Adapt with AI" library hand-off. Starts disabled for review.
+ *  Does not copy debugLevel: a new flow has no admin window to preserve. */
 function editorFromDefinition(
   def: AiFlowDefinition,
   name: string,
@@ -579,8 +580,6 @@ function editorFromDefinition(
     suppressDefaultReply: def.options?.suppressDefaultReply ?? false,
     startImmediately: def.options?.startImmediately ?? false,
     captureStepScreenshots: def.options?.captureStepScreenshots ?? false,
-    ...(def.options?.debugLevel ? { debugLevel: def.options.debugLevel } : {}),
-    ...(def.options?.debugMaxUntil ? { debugMaxUntil: def.options.debugMaxUntil } : {}),
     stopOnResponse: def.options?.stopOnResponse ?? false,
     pauseOnResponseDays: pauseOnResponseDaysOrNull(def.options?.pauseOnResponse),
     allowReentry: def.options?.allowReentry ?? true,
@@ -1260,8 +1259,7 @@ function toDefinition(s: EditorState): AiFlowDefinition {
       suppressDefaultReply: s.suppressDefaultReply,
       startImmediately: s.startImmediately,
       captureStepScreenshots: s.captureStepScreenshots,
-      ...(s.debugLevel ? { debugLevel: s.debugLevel } : {}),
-      ...(s.debugMaxUntil ? { debugMaxUntil: s.debugMaxUntil } : {}),
+      ...preservedDebugMax(s),
       stopOnResponse: s.stopOnResponse,
       ...(s.pauseOnResponseDays ? { pauseOnResponse: { days: s.pauseOnResponseDays } } : {}),
       allowReentry: s.allowReentry,
@@ -2248,8 +2246,7 @@ export function AiFlowsManager({
         suppressDefaultReply: def.options?.suppressDefaultReply ?? false,
         startImmediately: def.options?.startImmediately ?? false,
         captureStepScreenshots: e?.captureStepScreenshots ?? def.options?.captureStepScreenshots ?? false,
-        ...(e?.debugLevel ? { debugLevel: e.debugLevel } : {}),
-        ...(e?.debugMaxUntil ? { debugMaxUntil: e.debugMaxUntil } : {}),
+        ...preservedDebugMax(e),
         stopOnResponse: def.options?.stopOnResponse ?? false,
         pauseOnResponseDays: pauseOnResponseDaysOrNull(def.options?.pauseOnResponse),
         allowReentry: def.options?.allowReentry ?? true,
