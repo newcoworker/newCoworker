@@ -831,7 +831,14 @@ export async function listLedgerBookingsPage(
     .not("event_id", "is", null)
     .gte("start_at", fromIso);
   if (options.to) q = q.lt("start_at", options.to);
-  const search = ilikeOrFilter(["attendee_key"], options.query);
+  // The ledger key is phone-first, then email, then name. A name search
+  // against only attendee_key misses a phone-keyed row whose name lives in
+  // attendee_name, and an email stored beside a phone key lives in
+  // attendee_email. calendar_list_bookings matches name, email, or phone.
+  const search = ilikeOrFilter(
+    ["attendee_key", "attendee_name", "attendee_email"],
+    options.query
+  );
   if (search) q = q.or(search);
   const cursor = decodeKeysetCursor(options.cursor);
   if (cursor) q = q.or(keysetOrFilter("start_at", cursor, "asc"));

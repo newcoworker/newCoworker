@@ -587,7 +587,12 @@ describe("listLedgerBookingsPage", () => {
       "start_at",
       "2026-12-31T00:00:00.000Z"
     ]);
-    expect(calls.filter((call) => call.method === "or")).toHaveLength(2);
+    const orCalls = calls.filter((call) => call.method === "or");
+    expect(orCalls).toHaveLength(2);
+    const searchOr = String(orCalls[0]?.args[0]);
+    expect(searchOr).toContain("attendee_key.ilike.");
+    expect(searchOr).toContain("attendee_name.ilike.");
+    expect(searchOr).toContain("attendee_email.ilike.");
     expect(calls.find((call) => call.method === "limit")?.args).toEqual([2]);
     expect(calls.find((call) => call.method === "not" && call.args[0] === "event_id")).toBeDefined();
   });
