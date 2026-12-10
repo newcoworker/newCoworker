@@ -376,6 +376,10 @@ describe("canonicalizePhoneConfirmation", () => {
     });
     expect(canonicalizePhoneConfirmation(row, "99 480-555-8192").ok).toBe(false);
     expect(canonicalizePhoneConfirmation(row, "44 480-555-8192").ok).toBe(false);
+    expect(canonicalizePhoneConfirmation(row, "+44 480-555-8192").ok).toBe(false);
+    expect(canonicalizePhoneConfirmation(row, "+99 480-555-8192").ok).toBe(false);
+    expect(canonicalizePhoneConfirmation(row, "480555819299").ok).toBe(false);
+    expect(canonicalizePhoneConfirmation(abroadRow, "4955551234").ok).toBe(false);
     expect(canonicalizePhoneConfirmation(row, "555-8192")).toEqual({
       ok: true, // pragma: allowlist secret
       value: KEPT
@@ -484,6 +488,52 @@ describe("resolveConflict phone fragments", () => {
       expect(harness.deps.updateKnowledge).not.toHaveBeenCalled();
       expect(harness.stored()).toBe(OTHER);
     }
+  });
+
+  it("does not overwrite the business line with a prefixed or shortened number", async () => {
+    const kept = depsFor(phoneRow(), OTHER);
+    const prefixed = await resolveConflict(
+      BIZ,
+      "conflict-phone",
+      "+44 480-555-8192",
+      "owner@example.com",
+      kept.deps
+    );
+    expect(prefixed.ok).toBe(false);
+    expect(kept.deps.updateBusinessPhone).not.toHaveBeenCalled();
+    expect(kept.stored()).toBe(OTHER);
+
+    const abroad = "+7 495 555 1234";
+    const abroadRow = phoneRow({
+      values: [
+        {
+          displayValue: abroad,
+          displayValues: [abroad],
+          normalized: "74955551234",
+          locations: [
+            {
+              source: "identity",
+              location: "businesses.phone",
+              excerpt: abroad,
+              subject: "self",
+              ref: { kind: "business_phone" }
+            }
+          ]
+        },
+        phoneRow().values[1]
+      ]
+    });
+    const tail = depsFor(abroadRow, OTHER);
+    const shortened = await resolveConflict(
+      BIZ,
+      abroadRow.id,
+      "4955551234",
+      "owner@example.com",
+      tail.deps
+    );
+    expect(shortened.ok).toBe(false);
+    expect(tail.deps.updateBusinessPhone).not.toHaveBeenCalled();
+    expect(tail.stored()).toBe(OTHER);
   });
 
   it("fails the business line when the stored number cannot be dialed", async () => {

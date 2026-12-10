@@ -43,6 +43,17 @@ function sameFullPhone(sideDigits: string, inputDigits: string): boolean {
   return sideDigits === inputDigits;
 }
 
+/**
+ * The reply is a stored number with digits added at one end, or a stored
+ * number with digits removed from one end. That is not a new phone: a
+ * leading + would otherwise coerce it and overwrite the business line.
+ */
+function extendsStoredSide(sideDigits: string, inputDigits: string): boolean {
+  const shorter = sideDigits.length <= inputDigits.length ? sideDigits : inputDigits;
+  const longer = shorter === sideDigits ? inputDigits : sideDigits;
+  return longer.startsWith(shorter) || longer.endsWith(shorter);
+}
+
 /** Phone punctuation only: digits, a mask star, or separators. No letters. */
 function isPhoneFragment(raw: string): boolean {
   return /^[\d\s().*+-]+$/.test(raw);
@@ -163,6 +174,9 @@ export function canonicalizePhoneConfirmation(
       digits.length >= 10 ? sides.filter((side) => sameFullPhone(side.digits, digits)) : [];
     const hit = uniqueSide(matches);
     if (hit) return hit;
+    if (digits.length >= 10 && sides.some((side) => extendsStoredSide(side.digits, digits))) {
+      return refuse;
+    }
     if (coerceOwnerPhoneToE164(raw)) return { ok: true, value: raw }; // pragma: allowlist secret
     return refuse;
   }
