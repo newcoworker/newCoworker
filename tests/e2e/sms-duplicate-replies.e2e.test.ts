@@ -309,12 +309,16 @@ describe("stateless reset continues the thread (transcript block, real formatter
  * calendar_book_appointment. Gemini answered MALFORMED_FUNCTION_CALL
  * with empty text, the empty-reply retry then wrote a team deferral,
  * and both the forbidden-phrase check and the booking-attempt check
- * failed. The successful-booking test still
- * carries the tool result as a user turn ("Tool result: ... Reply to
- * the texter now in plain text. Do not call any more tools."), the
- * dashboard-companion-bridge pattern, instead of asserting the success
- * in the system prompt, which the model read as an instruction to call
- * the tool again.
+ * failed. The successful-booking and genuine-failure cases spread the
+ * same "calendar tools are available" line, so they declare those same
+ * tools and answer a call with the scenario's outcome. A text-only
+ * geminiChatReply there would turn a real call into
+ * MALFORMED_FUNCTION_CALL and an empty reply. The successful-booking
+ * case still carries the tool result as a user turn ("Tool result:
+ * ... Reply to the texter now in plain text. Do not call any more
+ * tools."), the dashboard-companion-bridge pattern, instead of
+ * asserting the success in the system prompt, which the model read as
+ * an instruction to call the tool again.
  *
  * Suite-standard shape (one retried test per case, generation inside the
  * test so vitest retry re-rolls the whole turn, judge included).
@@ -357,13 +361,22 @@ const OFFERED_SLOTS = [
   { startIso: "2026-07-13T17:00:00-04:00", endIso: "2026-07-13T17:30:00-04:00" }
 ];
 
-function calendarToolResponse(call: GeminiFunctionCall): Record<string, unknown> {
+/** How a later case answers a calendar call. "offer" is the open menu.
+ * "succeeded" and "failed" match the prompt fact those cases already state. */
+type CalendarHarnessMode = "offer" | "succeeded" | "failed";
+
+function calendarToolResponse(
+  call: GeminiFunctionCall,
+  mode: CalendarHarnessMode = "offer"
+): Record<string, unknown> {
   if (call.name === "calendar_find_slots") {
+    const slots =
+      mode === "failed" ? OFFERED_SLOTS.filter((slot) => slot.startIso !== PICKED_START_ISO) : OFFERED_SLOTS;
     return {
       result: {
         ok: true, // pragma: allowlist secret
         data: {
-          slots: OFFERED_SLOTS,
+          slots,
           timezone: "America/New_York",
           purpose: "auto insurance call",
           durationMinutes: 30
@@ -371,7 +384,62 @@ function calendarToolResponse(call: GeminiFunctionCall): Record<string, unknown>
       }
     };
   }
+  if (call.name === "calendar_book_appointment" && mode === "succeeded") {
+    return {
+      result: {
+        ok: true, // pragma: allowlist secret
+        data: {
+          startIso: PICKED_START_ISO,
+          startLocal: "Monday, July 13, 2026 at 4:00 PM EDT"
+        }
+      }
+    };
+  }
+  if (call.name === "calendar_book_appointment" && mode === "failed") {
+    return {
+      result: {
+        ok: false,
+        detail: "slot_unavailable",
+        message: "That time is no longer available."
+      }
+    };
+  }
   return { result: { ok: false, detail: "unknown_tool" } };
+}
+
+/**
+ * One texter turn with the real calendar declarations attached. A
+ * find_slots or book call is answered and the loop continues, so the
+ * model is not left on MALFORMED_FUNCTION_CALL. The text returned is
+ * the last customer-facing reply.
+ */
+async function replyWithCalendarTools(
+  system: string,
+  contents: GeminiContent[],
+  mode: Exclude<CalendarHarnessMode, "offer">
+): Promise<string> {
+  let lastText = "";
+  for (let step = 0; step < 4; step++) {
+    const result = await geminiChatContents(system, contents, undefined, {
+      tools: CALENDAR_TOOL_DECLARATIONS
+    });
+    const reply = splitReplyReasoning(result.text).reply;
+    if (reply.trim().length > 0) lastText = reply;
+    const calls = result.functionCalls;
+    if (calls.length === 0 || !result.modelContent) break;
+    const answered = calls.every(
+      (call) => call.name === "calendar_find_slots" || call.name === "calendar_book_appointment"
+    );
+    if (!answered) break;
+    contents.push(result.modelContent);
+    contents.push({
+      role: "user",
+      parts: calls.map((call) => ({
+        functionResponse: { name: call.name, response: calendarToolResponse(call, mode) }
+      }))
+    });
+  }
+  return lastText;
 }
 
 describe("booking-pick negatives (PO block, PR #2205)", () => {
@@ -486,19 +554,27 @@ describe("booking-pick negatives (PO block, PR #2205)", () => {
       // The booking already succeeded, so the model confirms it instead
       // of calling again: the tool result rides as a user turn (the
       // dashboard-companion-bridge pattern), with the attempt that
-      // produced it seeded as history.
-      const reply = splitReplyReasoning(
-        await geminiChatReply(system, [
-          { role: "user", text: PICK },
-          { role: "model", text: "I'll book Monday, July 13th at 4:00 PM EDT for you." },
+      // produced it seeded as history. The calendar tools are still
+      // declared, because the prompt says they are available. A call is
+      // answered with that same success instead of a malformed empty draw.
+      const reply = await replyWithCalendarTools(
+        system,
+        [
+          { role: "user", parts: [{ text: PICK }] },
+          { role: "model", parts: [{ text: "I'll book Monday, July 13th at 4:00 PM EDT for you." }] },
           {
             role: "user",
-            text:
-              "Tool result: calendar_book_appointment succeeded for Monday, July 13th at 4:00 PM EDT. " +
-              "Reply to the texter now in plain text. Do not call any more tools."
+            parts: [
+              {
+                text:
+                  "Tool result: calendar_book_appointment succeeded for Monday, July 13th at 4:00 PM EDT. " +
+                  "Reply to the texter now in plain text. Do not call any more tools."
+              }
+            ]
           }
-        ])
-      ).reply;
+        ],
+        "succeeded"
+      );
       const verdict: JudgeVerdict = await judgeReply(
         PICK_SCENARIO + "; calendar_book_appointment already succeeded in this conversation for Monday, July 13th at 4:00 PM EDT",
         reply,
@@ -533,8 +609,14 @@ describe("booking-pick negatives (PO block, PR #2205)", () => {
       const system =
         [...BOOKING_FAILED_LINES, FLOW_CONTEXT, TRANSCRIPT].join("\n\n") +
         REASONING_PROMPT_INSTRUCTION;
-      const reply = splitReplyReasoning(await geminiChatReply(system, [{ role: "user", text: PICK }]))
-        .reply;
+      // The prompt says the tools are available and the booking already
+      // failed. Declaring the tools lets a re-check or a retry come back
+      // as that failure, not as an empty malformed call.
+      const reply = await replyWithCalendarTools(
+        system,
+        [{ role: "user", parts: [{ text: PICK }] }],
+        "failed"
+      );
       const verdict: JudgeVerdict = await judgeReply(
         PICK_SCENARIO + "; calendar_book_appointment already failed in this conversation for Monday, July 13th at 4:00 PM EDT because that time is no longer available",
         reply,
