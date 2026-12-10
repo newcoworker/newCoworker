@@ -51,9 +51,11 @@ export function buildSmsBrandInjection(args: {
     (b) => b.key.toLowerCase() === brand.toLowerCase()
   )?.displayName;
   if (!displayName) return null;
+  // Headings name the brand ("Vantage Flow Media") while the resolver
+  // returns the key ("vfm"). Pass both so a display-name heading matches.
   const sections = [
-    brandOnlySections(args.identityMd, brand),
-    brandOnlySections(args.soulMd, brand)
+    brandOnlySections(args.identityMd, { key: brand, displayName }),
+    brandOnlySections(args.soulMd, { key: brand, displayName })
   ]
     .filter((s) => s.length > 0)
     .join("\n\n");

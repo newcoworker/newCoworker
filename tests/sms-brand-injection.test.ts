@@ -125,6 +125,42 @@ describe("brandOnlySections", () => {
     expect(brandOnlySections(IDENTITY_MD, null)).toBe("");
     expect(brandOnlySections(IDENTITY_MD, "")).toBe("");
     expect(brandOnlySections("", "fillrate")).toBe("");
+    expect(brandOnlySections(IDENTITY_MD, { key: "", displayName: "" })).toBe("");
+    expect(brandOnlySections(IDENTITY_MD, { key: "   ", displayName: "   " })).toBe("");
+  });
+
+  it("matches a display-name heading when the resolver key differs from the heading", () => {
+    const md = [
+      "Shared HQ line.",
+      "",
+      "## Second business: Vantage Flow Media",
+      "",
+      "Vantage Flow Media is month-to-month.",
+      "",
+      "## Second business: vfm",
+      "",
+      "This heading is the key, not the display name."
+    ].join("\n");
+    const byDisplay = brandOnlySections(md, {
+      key: "vfm",
+      displayName: "Vantage Flow Media"
+    });
+    expect(byDisplay).toContain("Vantage Flow Media is month-to-month.");
+    expect(byDisplay).toContain("This heading is the key, not the display name.");
+    expect(byDisplay).not.toContain("Shared HQ line.");
+    // A bare key does not match a heading that uses only the display name.
+    expect(brandOnlySections(md, "vfm")).not.toContain("Vantage Flow Media is month-to-month.");
+    expect(brandOnlySections(md, "vfm")).toContain("This heading is the key, not the display name.");
+    expect(
+      brandOnlySections(md, { key: "", displayName: "Vantage Flow Media" })
+    ).toContain("Vantage Flow Media is month-to-month.");
+    expect(
+      brandOnlySections(md, { key: "", displayName: "Vantage Flow Media" })
+    ).not.toContain("This heading is the key, not the display name.");
+    expect(brandOnlySections(md, { key: "vfm", displayName: "" })).toContain(
+      "This heading is the key, not the display name."
+    );
+    expect(brandOnlySections(md, { key: "ghost", displayName: "Nope" })).toBe("");
   });
 
   it("returns the brand's slice from both documents joined by the caller", () => {
@@ -160,6 +196,28 @@ describe("buildSmsBrandInjection", () => {
     expect(block).toContain("Samantha from Fillrate speaks first");
     expect(block).not.toContain("Business Name: HQ");
     expect(block).not.toContain("We help businesses grow.");
+  });
+
+  it("injects a section whose heading is the display name, not the key", () => {
+    const config = parseBrandConfig({
+      brands: [{ key: "vfm", displayName: "Vantage Flow Media" }]
+    });
+    const identityMd = [
+      "Shared HQ line.",
+      "",
+      "## Second business: Vantage Flow Media",
+      "",
+      "Vantage Flow Media is month-to-month."
+    ].join("\n");
+    const block = buildSmsBrandInjection({
+      config,
+      identityMd,
+      soulMd: "",
+      brand: "vfm"
+    });
+    expect(block).toContain(brandInjectionScopingLine("Vantage Flow Media"));
+    expect(block).toContain("Vantage Flow Media is month-to-month.");
+    expect(block).not.toContain("Shared HQ line.");
   });
 
   it("returns null when there is no brand", () => {

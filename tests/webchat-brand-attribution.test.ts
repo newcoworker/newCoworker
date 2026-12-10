@@ -112,7 +112,7 @@ function makeDeps(overrides: Partial<WebchatGeminiTurnDeps> = {}) {
     fetchDocuments: vi.fn(async () => []),
     getSpendSnapshot: vi.fn(async () => SNAPSHOT_UNDER),
     chatStep: vi.fn(async () => textStep("Happy to help.")),
-    executeTool: vi.fn(async () => ({ ok: true, data: {} })), // pragma: allowlist secret // pragma: allowlist secret
+    executeTool: vi.fn(async () => ({ ok: true, data: {} })), // pragma: allowlist secret
     meter: vi.fn(async () => undefined),
     env: { GOOGLE_API_KEY: "k" },
     now: () => new Date("2026-07-14T16:00:00Z"),
@@ -152,6 +152,40 @@ describe("Webchat brand attribution", () => {
     expect(instruction).not.toContain("Fillrate books fit calls");
     expect(instruction).not.toContain("Second business: Fillrate");
     expect(instruction).toContain(BRAND_POLICY_GUARD_LINE);
+  });
+
+  it("a display-name heading matches when the resolved key differs from the heading", async () => {
+    const vfmConfig = parseBrandConfig({
+      brands: [
+        { key: "vfm", displayName: "Vantage Flow Media", tagMapping: { "vfm-lead": "vfm" } },
+        { key: "kyp", displayName: "KYP Ads" }
+      ]
+    })!;
+    const config: ConfigRow = {
+      ...CONFIG,
+      soul_md: [
+        "Shared soul.",
+        "",
+        "## Second business: Vantage Flow Media",
+        "",
+        "Vantage Flow Media is month-to-month.",
+        "",
+        "## Second business: KYP Ads",
+        "",
+        "KYP Ads runs the ads."
+      ].join("\n"),
+      identity_md: "Business Name: HQ"
+    };
+    const deps = makeDeps({
+      fetchConfig: vi.fn(async () => config),
+      fetchBrandConfig: vi.fn(async () => vfmConfig),
+      fetchContactBrandSignals: vi.fn(async () => ({ tags: ["vfm-lead"], leadSource: null }))
+    });
+    const instruction = await systemInstructionFor(deps);
+    expect(instruction).toContain("Vantage Flow Media is month-to-month.");
+    expect(instruction).not.toContain("KYP Ads runs the ads.");
+    expect(instruction).not.toContain(BRAND_POLICY_GUARD_LINE);
+    expect(deps.persistSessionBrand).toHaveBeenCalledWith(SESSION_ID, "vfm");
   });
 
   it("a Fillrate-tagged contact gets the Fillrate sections", async () => {

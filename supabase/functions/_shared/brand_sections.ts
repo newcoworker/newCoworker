@@ -34,6 +34,36 @@
  * src/lib counterpart and no knip-visible export to keep in step.
  */
 
+/** A brand as the resolver knows it: the canonical key plus the display name. */
+export type BrandIdentity = {
+  /** Canonical brand key, e.g. "vfm". Normalized to lowercase by the parser. */
+  key: string;
+  /** Display name, e.g. "Vantage Flow Media". */
+  displayName: string;
+};
+
+/**
+ * Normalize a brand argument to an identity, or null when it carries no
+ * usable brand (null, undefined, an empty string, or an identity with
+ * neither a key nor a display name). A bare string is its own key and
+ * display name, so existing string callers keep matching on the heading
+ * text. A half-empty identity borrows the other half, so a key-only or
+ * display-name-only identity still matches.
+ */
+export function toBrandIdentity(
+  brand: string | BrandIdentity | null | undefined
+): BrandIdentity | null {
+  if (typeof brand === "string") {
+    const key = brand.trim();
+    return key.length > 0 ? { key, displayName: key } : null;
+  }
+  if (!brand) return null;
+  const key = brand.key.trim();
+  const displayName = brand.displayName.trim();
+  if (key.length === 0 && displayName.length === 0) return null;
+  return { key: key || displayName, displayName: displayName || key };
+}
+
 /** A heading that marks a section as belonging to a named brand. */
 const BRAND_SECTION_HEADING_RE = /\bbusiness\s*:\s*(\S.*)$/i;
 
@@ -177,6 +207,13 @@ function normalizeBrand(name: string): string {
  * Return the markdown with brand-scoped sections filtered for a
  * conversation attributed to `brand` (null/empty = unknown).
  *
+ * `brand` is the resolved brand key, or the brand identity (key plus
+ * display name) when the caller has it. A section matches when its
+ * heading equals the brand key OR the brand's display name
+ * (case-insensitive): headings name the brand ("Vantage Flow Media")
+ * while the resolver returns the key ("vfm"), and comparing the key to
+ * the heading alone never matched.
+ *
  * - brand given: keep unbranded sections plus sections for that brand
  *   (case-insensitive); drop every other brand's sections.
  * - brand unknown: drop ALL brand-scoped sections (their policy facts
@@ -185,35 +222,54 @@ function normalizeBrand(name: string): string {
  * Kept sections are returned byte-for-byte, so a document with no brand
  * sections round-trips unchanged.
  */
-export function filterBrandSections(md: string, brand: string | null | undefined): string {
+export function filterBrandSections(
+  md: string,
+  brand: string | BrandIdentity | null | undefined
+): string {
   if (md.length === 0) return md;
-  const want = typeof brand === "string" ? normalizeBrand(brand) : "";
+  const identity = toBrandIdentity(brand);
   const sections = splitBrandSections(md);
   const kept = sections.filter((s) => {
     if (s.brand === null) return true; // pragma: allowlist secret
-    if (!want) return false;
-    return normalizeBrand(s.brand) === want;
+    if (!identity) return false;
+    const heading = normalizeBrand(s.brand);
+    return (
+      heading === normalizeBrand(identity.key) ||
+      heading === normalizeBrand(identity.displayName)
+    );
   });
   return kept.map((s) => s.content).join("\n");
 }
 
 /**
- * Only the sections tagged with `brand` (case-insensitive), joined.
- * The SMS worker injects exactly these into the customer preamble: the
- * unbranded sections already live in Rowboat's stored instructions, so
- * re-injecting them would duplicate the prompt. Empty when the document
- * has no section for this brand (the caller then injects nothing and the
- * turn proceeds brand-free). Mirror-only: the Node side never needs the
- * brand-only slice, so there is no src/lib counterpart.
+ * Only the sections tagged with `brand`, joined. The SMS worker injects
+ * exactly these into the customer preamble: the unbranded sections
+ * already live in Rowboat's stored instructions, so re-injecting them
+ * would duplicate the prompt. Empty when the document has no section
+ * for this brand (the caller then injects nothing and the turn proceeds
+ * brand-free). Mirror-only: the Node side never needs the brand-only
+ * slice, so there is no src/lib counterpart.
+ *
+ * `brand` is a key string or a brand identity. A heading matches the
+ * key or the display name, same rule as filterBrandSections, so a
+ * heading "Vantage Flow Media" matches the resolved key "vfm".
  */
-export function brandOnlySections(md: string, brand: string | null | undefined): string {
+export function brandOnlySections(
+  md: string,
+  brand: string | BrandIdentity | null | undefined
+): string {
   if (md.length === 0) return "";
-  const want = typeof brand === "string" ? normalizeBrand(brand) : "";
-  if (!want) return "";
+  const identity = toBrandIdentity(brand);
+  if (!identity) return "";
   const sections = splitBrandSections(md);
-  const kept = sections.filter(
-    (s) => s.brand !== null && normalizeBrand(s.brand) === want
-  );
+  const kept = sections.filter((s) => {
+    if (s.brand === null) return false;
+    const heading = normalizeBrand(s.brand);
+    return (
+      heading === normalizeBrand(identity.key) ||
+      heading === normalizeBrand(identity.displayName)
+    );
+  });
   return kept.map((s) => s.content).join("\n");
 }
 

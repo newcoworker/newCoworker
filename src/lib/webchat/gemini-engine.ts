@@ -63,6 +63,7 @@ import {
 } from "@/lib/db/contact-brand";
 import { resolveConversationBrand } from "@/lib/brand-resolver";
 import type { BrandConfig } from "@/lib/brand-config";
+import type { BrandIdentity } from "@/lib/brand-sections";
 import {
   getWebchatSessionById,
   updateWebchatSessionBrand,
@@ -264,6 +265,10 @@ export type WebchatGeminiTurnResult = {
  * inbound-number sources do not apply to webchat (no Meta page, flow
  * context, or inbound number on this surface). Never throws: any read
  * failure resolves to null (primary brand only, fail-closed).
+ *
+ * Returns the brand identity (key plus display name): section headings
+ * name the brand while the resolver returns the key, so the instructions
+ * need both strings to match.
  */
 async function resolveWebchatSessionBrand(args: {
   businessId: string;
@@ -273,7 +278,7 @@ async function resolveWebchatSessionBrand(args: {
     businessId: string,
     customerE164: string
   ) => Promise<ContactBrandSignals | null>;
-}): Promise<string | null> {
+}): Promise<BrandIdentity | null> {
   const sessionId = args.session?.id;
   try {
     if (!args.session) return null;
@@ -283,12 +288,18 @@ async function resolveWebchatSessionBrand(args: {
     const signals = phone
       ? await args.fetchContactBrandSignals(args.businessId, phone)
       : null;
-    return resolveConversationBrand({
+    const key = resolveConversationBrand({
       config,
       contactTags: signals?.tags ?? null,
       contactLeadSource: signals?.leadSource ?? null,
       storedBrand: args.session.brand ?? null
     });
+    if (!key) return null;
+    // Total: the resolver only returns a key the config defines, so the
+    // definition is always present; a miss would throw here, inside the
+    // try, and degrade to null rather than fail the turn.
+    const displayName = config.brands.find((b) => b.key === key)!.displayName;
+    return { key, displayName };
   } catch (err) {
     logger.warn("webchat gemini-engine: brand resolution failed; continuing without brand", {
       businessId: args.businessId,
@@ -547,9 +558,9 @@ export async function runWebchatGeminiTurn(
     fetchBrandConfig,
     fetchContactBrandSignals
   });
-  if (sessionBrand !== null && session && sessionBrand !== (session.brand ?? null)) {
+  if (sessionBrand !== null && session && sessionBrand.key !== (session.brand ?? null)) {
     try {
-      await persistSessionBrand(session.id, sessionBrand);
+      await persistSessionBrand(session.id, sessionBrand.key);
     } catch (err) {
       logger.warn("webchat gemini-engine: brand persist failed; continuing without", {
         businessId: args.businessId,

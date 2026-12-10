@@ -25,7 +25,8 @@ import { resolveConversationBrand as edgeResolveConversationBrand } from "../sup
 import {
   BRAND_POLICY_GUARD_LINE,
   filterBrandSections,
-  findUnbrandedPersonaNames
+  findUnbrandedPersonaNames,
+  type BrandIdentity
 } from "@/lib/brand-sections";
 import {
   BRAND_POLICY_GUARD_LINE as EDGE_BRAND_POLICY_GUARD_LINE,
@@ -265,14 +266,22 @@ const SECTION_DOCS = [
   ].join("\n")
 ];
 
-const SECTION_BRANDS: Array<string | null | undefined> = [
+const SECTION_BRANDS: Array<string | BrandIdentity | null | undefined> = [
   null,
   undefined,
   "",
+  "   ",
   "vfm",
   "VFM",
   "kyp",
-  "ghost"
+  "ghost",
+  // Identity: headings name the brand, the resolver returns the key.
+  { key: "vfm", displayName: "Vantage Flow Media" },
+  { key: "kyp", displayName: "KYP Ads" },
+  { key: "", displayName: "" },
+  { key: "vfm", displayName: "" },
+  { key: "", displayName: "Vantage Flow Media" },
+  { key: "   ", displayName: "   " }
 ];
 
 describe("brand edge lockstep", () => {
