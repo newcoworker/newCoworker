@@ -4445,3 +4445,129 @@ describe("resolveOfferWindow", () => {
     expect(resolveOfferWindow({ vars: {} }, window)?.timezone).toBe("");
   });
 });
+
+describe("clinic run location: a sheet-enqueued lead resolves on the clinic clock", () => {
+  // The worker loads trigger.clinic_location_id into scope.locationTimezone
+  // (the run location) when the step names no location of its own. These
+  // cases pin the planner side of that contract: a Mountain clinic resolves
+  // Mountain, an Eastern clinic stays Eastern, and a stored contact zone
+  // still wins over the clinic.
+  const businessTimezone = "America/New_York";
+  const denverScope: StepScope = { vars: {}, locationTimezone: "America/Denver", businessTimezone };
+  const easternScope: StepScope = {
+    vars: {},
+    locationTimezone: "America/New_York",
+    businessTimezone
+  };
+
+  it("resolves quiet hours to Mountain for a Weight Loss Champion lead", () => {
+    const step: FlowStep = {
+      id: "x",
+      type: "send_sms",
+      to: "+16025550100",
+      body: "hi",
+      quietHours: { timezone: "recipient", noSendAfter: "22:00", resumeAt: "08:30" }
+    };
+    const r = planStep(step, denverScope);
+    expect(r.ok && r.action.kind === "send_sms" ? r.action.quiet?.timezone : undefined).toBe(
+      "America/Denver"
+    );
+  });
+
+  it("keeps quiet hours Eastern for an Eastern clinic lead", () => {
+    const step: FlowStep = {
+      id: "x",
+      type: "send_sms",
+      to: "+16025550100",
+      body: "hi",
+      quietHours: { timezone: "recipient", noSendAfter: "22:00", resumeAt: "08:30" }
+    };
+    const r = planStep(step, easternScope);
+    expect(r.ok && r.action.kind === "send_sms" ? r.action.quiet?.timezone : undefined).toBe(
+      "America/New_York"
+    );
+  });
+
+  it("resolves the call window and the sleep wait to Mountain for a Denver clinic lead", () => {
+    const call = planStep(
+      {
+        id: "call",
+        type: "place_ai_call",
+        toVar: "lead_phone",
+        personaTemplate: "Hi",
+        callWindow: { timezone: "recipient", start: "09:00", end: "17:00" }
+      } as FlowStep,
+      { ...denverScope, vars: { lead_phone: "+16025550100" } }
+    );
+    expect(
+      call.ok && call.action.kind === "place_ai_call" ? call.action.callWindow?.timezone : undefined
+    ).toBe("America/Denver");
+    const sleep = planStep(
+      { id: "z2", type: "sleep", untilTime: "08:30", timezone: "recipient" } as FlowStep,
+      denverScope
+    );
+    expect(sleep.ok && sleep.action.kind === "sleep" ? sleep.action.timezone : undefined).toBe(
+      "America/Denver"
+    );
+  });
+
+  it("resolves a shared offer deadline to Mountain for a Denver clinic lead", () => {
+    const window = { timezone: "recipient", quietStart: "21:00", quietEnd: "08:30" };
+    expect(resolveOfferWindow(denverScope, window)?.timezone).toBe("America/Denver");
+    expect(resolveOfferWindow(easternScope, window)?.timezone).toBe("America/New_York");
+  });
+
+  it("still lets a stored contact zone win over the clinic location", () => {
+    const step: FlowStep = {
+      id: "x",
+      type: "send_sms",
+      to: "+16025550100",
+      body: "hi",
+      quietHours: { timezone: "recipient", noSendAfter: "22:00", resumeAt: "08:30" }
+    };
+    const r = planStep(step, { ...denverScope, contactTimezone: "America/Chicago" });
+    expect(r.ok && r.action.kind === "send_sms" ? r.action.quiet?.timezone : undefined).toBe(
+      "America/Chicago"
+    );
+  });
+
+  it("uses the business zone when a named location left the slot unset", () => {
+    // A named locationId whose row is missing, blank, or unreadable leaves
+    // locationTimezone unset. Quiet hours, the call window, and the sleep
+    // then use the business, not a clinic that was never written into the slot.
+    const quiet: FlowStep = {
+      id: "x",
+      type: "send_sms",
+      to: "+16025550100",
+      body: "hi",
+      quietHours: { timezone: "recipient", noSendAfter: "22:00", resumeAt: "08:30" }
+    };
+    const businessOnly: StepScope = { vars: {}, businessTimezone };
+    const quietPlan = planStep(quiet, businessOnly);
+    expect(
+      quietPlan.ok && quietPlan.action.kind === "send_sms"
+        ? quietPlan.action.quiet?.timezone
+        : undefined
+    ).toBe("America/New_York");
+    const call = planStep(
+      {
+        id: "call",
+        type: "place_ai_call",
+        toVar: "lead_phone",
+        personaTemplate: "Hi",
+        callWindow: { timezone: "recipient", start: "09:00", end: "17:00" }
+      } as FlowStep,
+      { ...businessOnly, vars: { lead_phone: "+16025550100" } }
+    );
+    expect(
+      call.ok && call.action.kind === "place_ai_call" ? call.action.callWindow?.timezone : undefined
+    ).toBe("America/New_York");
+    const sleep = planStep(
+      { id: "z2", type: "sleep", untilTime: "08:30", timezone: "recipient" } as FlowStep,
+      businessOnly
+    );
+    expect(sleep.ok && sleep.action.kind === "sleep" ? sleep.action.timezone : undefined).toBe(
+      "America/New_York"
+    );
+  });
+});
