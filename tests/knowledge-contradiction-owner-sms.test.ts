@@ -334,6 +334,20 @@ describe("canonicalizePhoneConfirmation", () => {
     expect(neither.ok).toBe(false);
     const notAPhone = canonicalizePhoneConfirmation(row, "123456789012");
     expect(notAPhone.ok).toBe(false);
+    for (const both of [
+      "(480) 555-8192 or (602) 555-0100",
+      "4805558192 6025550100",
+      "not 8192, keep 6025550100",
+      "1234567890123456"
+    ]) {
+      const refused = canonicalizePhoneConfirmation(row, both);
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) expect(refused.message).toContain("full number");
+    }
+    expect(canonicalizePhoneConfirmation(row, "(480) 555-8192")).toEqual({
+      ok: true, // pragma: allowlist secret
+      value: KEPT
+    });
     const twins = phoneRow({
       values: [
         phoneRow().values[0],
@@ -438,6 +452,35 @@ describe("resolveConflict phone fragments", () => {
       expect(harness.deps.updateKnowledge).not.toHaveBeenCalled();
       expect(harness.stored()).toBe(OTHER);
     }
+  });
+
+  it("fails the business line when the stored number cannot be dialed", async () => {
+    const intl = "85291230607";
+    const row = phoneRow({
+      values: [
+        {
+          displayValue: intl,
+          displayValues: [intl],
+          normalized: intl,
+          locations: [
+            {
+              source: "identity",
+              location: "businesses.phone",
+              excerpt: intl,
+              subject: "self",
+              ref: { kind: "business_phone" }
+            }
+          ]
+        },
+        phoneRow().values[1]
+      ]
+    });
+    const harness = depsFor(row, OTHER);
+    const result = await resolveConflict(BIZ, row.id, intl, "owner@example.com", harness.deps);
+    expect(result.ok).toBe(false);
+    expect(result.edits.find((edit) => edit.ref.kind === "business_phone")?.status).toBe("failed");
+    expect(harness.deps.updateBusinessPhone).not.toHaveBeenCalled();
+    expect(harness.stored()).toBe(OTHER);
   });
 });
 

@@ -26,13 +26,26 @@ function last10(value: string): string {
   return digitsOf(value).slice(-10);
 }
 
-function isFullPhone(raw: string, digits: string): boolean {
-  return digits.length >= 10 || coerceOwnerPhoneToE164(raw) !== null;
-}
-
-/** Phone punctuation only: digits, a mask star, or separators. */
+/** Phone punctuation only: digits, a mask star, or separators. No letters. */
 function isPhoneFragment(raw: string): boolean {
   return /^[\d\s().*+-]+$/.test(raw);
+}
+
+/**
+ * Digits of one phone, or null when the text is a sentence or names more
+ * than one number. Concatenating every digit would make "4805558192 or
+ * 6025550100" look like the number that happens to come last.
+ */
+function singlePhoneDigits(raw: string): string | null {
+  if (!isPhoneFragment(raw)) return null;
+  const groups = raw.match(/\d+/g) ?? [];
+  if (groups.length === 0) return null;
+  // Two runs of 7 or more digits are two numbers, even with no letters
+  // between them. A formatted line is 3-3-4, so none of its groups is that long.
+  if (groups.filter((group) => group.length >= 7).length > 1) return null;
+  const digits = groups.join("");
+  if (digits.length > 15) return null;
+  return digits;
 }
 
 function fullestStoredPhone(value: ConflictValue): { text: string; digits: string } {
@@ -81,7 +94,6 @@ export function canonicalizePhoneConfirmation(
 ): { ok: true; value: string } | { ok: false; message: string } { // pragma: allowlist secret
   if (conflict.kind !== "phone") return { ok: true, value: confirmedValue }; // pragma: allowlist secret
   const raw = confirmedValue.trim();
-  const digits = digitsOf(raw);
   const sides = conflict.values
     .map(fullestStoredPhone)
     .filter((side) => side.digits.length >= 10);
@@ -90,17 +102,20 @@ export function canonicalizePhoneConfirmation(
   // stored number to map a fragment onto.
   if (sides.length === 0) return { ok: true, value: confirmedValue }; // pragma: allowlist secret
   const refuse = { ok: false as const, message: REFUSE_MESSAGE };
+  const digits = singlePhoneDigits(raw);
+  if (digits === null) return refuse;
 
-  if (isFullPhone(raw, digits)) {
-    const key = last10(raw);
-    const matches = sides.filter((side) => last10(side.digits) === key);
+  if (digits.length >= 10 || coerceOwnerPhoneToE164(raw) !== null) {
+    const key = last10(digits);
+    const matches =
+      digits.length >= 10 ? sides.filter((side) => last10(side.digits) === key) : [];
     const hit = uniqueSide(matches);
     if (hit) return hit;
     if (coerceOwnerPhoneToE164(raw)) return { ok: true, value: raw }; // pragma: allowlist secret
     return refuse;
   }
 
-  if (isPhoneFragment(raw) && digits.length >= 4 && digits.length < 10) {
+  if (digits.length >= 4) {
     const matches = sides.filter((side) => side.digits.endsWith(digits));
     return uniqueSide(matches) ?? refuse;
   }
