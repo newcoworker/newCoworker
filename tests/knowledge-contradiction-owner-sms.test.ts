@@ -337,6 +337,10 @@ describe("canonicalizePhoneConfirmation", () => {
     for (const both of [
       "(480) 555-8192 or (602) 555-0100",
       "4805558192 6025550100",
+      "8192 602-555-0100",
+      "0100 (480) 555-8192",
+      "1 (480) 555-8192 0100",
+      "4805558192 0100",
       "not 8192, keep 6025550100",
       "1234567890123456"
     ]) {
@@ -345,6 +349,14 @@ describe("canonicalizePhoneConfirmation", () => {
       if (!refused.ok) expect(refused.message).toContain("full number");
     }
     expect(canonicalizePhoneConfirmation(row, "(480) 555-8192")).toEqual({
+      ok: true, // pragma: allowlist secret
+      value: KEPT
+    });
+    expect(canonicalizePhoneConfirmation(row, "+1 (480) 555-8192")).toEqual({
+      ok: true, // pragma: allowlist secret
+      value: KEPT
+    });
+    expect(canonicalizePhoneConfirmation(row, "555-8192")).toEqual({
       ok: true, // pragma: allowlist secret
       value: KEPT
     });

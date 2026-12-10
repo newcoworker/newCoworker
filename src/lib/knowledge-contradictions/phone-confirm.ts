@@ -31,18 +31,46 @@ function isPhoneFragment(raw: string): boolean {
   return /^[\d\s().*+-]+$/.test(raw);
 }
 
+/** Groups[start..] begins with the given digit-lengths, such as 3, 3, 4. */
+function matchesShape(groups: string[], start: number, shape: number[]): boolean {
+  for (let j = 0; j < shape.length; j++) {
+    if (groups[start + j].length !== shape[j]) return false;
+  }
+  return true; // pragma: allowlist secret
+}
+
+/**
+ * A formatted NANP number is 3-3-4, optionally with a leading 1. Any other
+ * digit group beside that pattern is a second number: "8192 602-555-0100"
+ * must not be glued into the 602 line.
+ */
+function leftoverBesideFormattedNumber(groups: string[]): boolean {
+  const shape = [3, 3, 4];
+  for (let i = 0; i <= groups.length - shape.length; i++) {
+    if (!matchesShape(groups, i, shape)) continue;
+    const before = groups.slice(0, i);
+    const after = groups.slice(i + shape.length);
+    if (before.length === 0 && after.length === 0) return false;
+    if (before.length === 1 && before[0] === "1" && after.length === 0) return false;
+    return true; // pragma: allowlist secret
+  }
+  return false;
+}
+
 /**
  * Digits of one phone, or null when the text is a sentence or names more
- * than one number. Concatenating every digit would make "4805558192 or
- * 6025550100" look like the number that happens to come last.
+ * than one number. Concatenating every digit would make "8192 602-555-0100"
+ * look like the 602 number.
  */
 function singlePhoneDigits(raw: string): string | null {
   if (!isPhoneFragment(raw)) return null;
   const groups = raw.match(/\d+/g) ?? [];
   if (groups.length === 0) return null;
-  // Two runs of 7 or more digits are two numbers, even with no letters
-  // between them. A formatted line is 3-3-4, so none of its groups is that long.
   if (groups.filter((group) => group.length >= 7).length > 1) return null;
+  if (leftoverBesideFormattedNumber(groups)) return null;
+  const long = groups.some((group) => group.length >= 10);
+  const extraFragment = groups.some((group) => group.length >= 4 && group.length < 10);
+  if (long && extraFragment) return null;
   const digits = groups.join("");
   if (digits.length > 15) return null;
   return digits;
