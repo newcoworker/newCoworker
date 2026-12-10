@@ -8,7 +8,7 @@ vi.mock("@/lib/mcp/auth", async (importOriginal) => {
     requireMcpBusinessRole: vi.fn(async () => "owner")
   };
 });
-vi.mock("@/lib/calendar-tools/booking-dedupe", () => ({
+vi.mock("@/lib/booking-page/db", () => ({
   getLedgerBookingById: vi.fn()
 }));
 vi.mock("@/lib/calendar-tools/reschedule", () => ({
@@ -21,7 +21,7 @@ vi.mock("@/lib/calendar-tools/handlers", () => ({
 }));
 
 import { requireMcpBusinessRole } from "@/lib/mcp/auth";
-import { getLedgerBookingById } from "@/lib/calendar-tools/booking-dedupe";
+import { getLedgerBookingById } from "@/lib/booking-page/db";
 import { formatBookingStartLocal, resolveToolTimezone } from "@/lib/calendar-tools/handlers";
 import {
   cancelCalendarAppointment,
@@ -43,11 +43,15 @@ const AUTH = { userId: "user-1", email: "owner@biz.com" };
 
 const ROW = {
   id: "bk-1",
-  attendeeKey: "phone:+14805551234",
-  attendeeName: "Ada Lovelace",
-  attendeeEmail: "ada@example.com",
-  startAt: "2026-12-10T15:00:00.000Z",
-  eventId: "evt-1"
+  attendee_key: "phone:+14805551234",
+  attendee_name: "Ada Lovelace",
+  attendee_email: "ada@example.com",
+  start_at: "2026-12-10T15:00:00.000Z",
+  event_id: "evt-1",
+  zoom_meeting_id: null,
+  meet_join_url: null,
+  attendance_status: null,
+  meeting_type_id: null
 };
 
 const ARGS = {
@@ -128,9 +132,9 @@ describe("calendar_reschedule_appointment", () => {
   it("derives phone and email from the attendee key when the row stores neither", async () => {
     vi.mocked(getLedgerBookingById).mockResolvedValue({
       ...ROW,
-      attendeeName: null,
-      attendeeEmail: null,
-      attendeeKey: "email:ada@example.com"
+      attendee_name: null,
+      attendee_email: null,
+      attendee_key: "email:ada@example.com"
     });
     vi.mocked(rescheduleCalendarAppointment).mockResolvedValue({
       ok: true,
@@ -150,9 +154,9 @@ describe("calendar_reschedule_appointment", () => {
   it("derives the attendee name from a name key when the row stores no name or email", async () => {
     vi.mocked(getLedgerBookingById).mockResolvedValue({
       ...ROW,
-      attendeeName: null,
-      attendeeEmail: null,
-      attendeeKey: "name:Ada Lovelace"
+      attendee_name: null,
+      attendee_email: null,
+      attendee_key: "name:Ada Lovelace"
     });
     vi.mocked(rescheduleCalendarAppointment).mockResolvedValue({
       ok: true, // pragma: allowlist secret

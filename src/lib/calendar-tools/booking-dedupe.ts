@@ -373,60 +373,6 @@ export async function findUpcomingBookingClaimByPhone(
 }
 
 /**
- * One confirmed ledger booking by its row id, business-scoped: the
- * bookingId the MCP list/get tools hand out. Null on no row or any read
- * error (callers treat a missing row as not found, never as another
- * business's booking).
- */
-export type LedgerBookingById = {
-  id: string;
-  attendeeKey: string;
-  attendeeName: string | null;
-  attendeeEmail: string | null;
-  startAt: string;
-  eventId: string;
-};
-
-export async function getLedgerBookingById(
-  businessId: string,
-  bookingId: string
-): Promise<LedgerBookingById | null> {
-  try {
-    const supabase = await createSupabaseServiceClient();
-    const { data, error } = await supabase
-      .from("calendar_booking_dedupe")
-      .select("id, attendee_key, attendee_name, attendee_email, start_at, event_id")
-      .eq("business_id", businessId)
-      .eq("id", bookingId)
-      .not("event_id", "is", null)
-      .maybeSingle();
-    if (error || !data) return null;
-    const row = data as {
-      id: string;
-      attendee_key: string;
-      attendee_name: string | null;
-      attendee_email: string | null;
-      start_at: string;
-      event_id: string;
-    };
-    return {
-      id: row.id,
-      attendeeKey: row.attendee_key,
-      attendeeName: row.attendee_name,
-      attendeeEmail: row.attendee_email,
-      startAt: row.start_at,
-      eventId: row.event_id
-    };
-  } catch (err) {
-    logger.warn("booking-dedupe: lookup by id threw", {
-      businessId,
-      error: err instanceof Error ? err.message : String(err)
-    });
-    return null;
-  }
-}
-
-/**
  * One confirmed ledger claim by row id, business-scoped, including the
  * fields reschedule and cancel need (event, Zoom, shared-calendar mirror).
  * Used when the caller already picked a bookingId: the next-upcoming lookup

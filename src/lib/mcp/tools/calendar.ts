@@ -186,12 +186,13 @@ export const calendarBookAppointmentTool = defineMcpTool({
 
 export const calendarTools = [calendarFindSlotsTool, calendarBookAppointmentTool];
 
-/** Attendee identity for the lifecycle cores, read off the ledger row. */
+/** Attendee identity for the lifecycle cores, read off the shared ledger row. */
 type LedgerRowForLifecycle = {
-  attendeeKey: string;
-  attendeeName: string | null;
-  attendeeEmail: string | null;
-  startAt: string;
+  id: string;
+  attendee_key: string;
+  attendee_name: string | null;
+  attendee_email: string | null;
+  start_at: string;
 };
 
 function attendeeFieldsFromRow(row: LedgerRowForLifecycle): {
@@ -199,15 +200,15 @@ function attendeeFieldsFromRow(row: LedgerRowForLifecycle): {
   attendeeEmail?: string;
   attendeePhone?: string;
 } {
-  const phone = row.attendeeKey.startsWith("phone:")
-    ? row.attendeeKey.slice("phone:".length)
+  const phone = row.attendee_key.startsWith("phone:")
+    ? row.attendee_key.slice("phone:".length)
     : undefined;
   const email =
-    row.attendeeEmail ??
-    (row.attendeeKey.startsWith("email:") ? row.attendeeKey.slice("email:".length) : undefined);
+    row.attendee_email ??
+    (row.attendee_key.startsWith("email:") ? row.attendee_key.slice("email:".length) : undefined);
   const name =
-    row.attendeeName ??
-    (row.attendeeKey.startsWith("name:") ? row.attendeeKey.slice("name:".length) : undefined);
+    row.attendee_name ??
+    (row.attendee_key.startsWith("name:") ? row.attendee_key.slice("name:".length) : undefined);
   return {
     ...(name ? { attendeeName: name } : {}),
     ...(email ? { attendeeEmail: email } : {}),
@@ -264,7 +265,7 @@ const calendarRescheduleAppointmentTool = defineMcpTool({
   handler: async (args, auth) => {
     const businessId = await resolveMcpBusinessId(auth, args.business_id);
     await requireMcpBusinessRole(auth, businessId, "operate_messages");
-    const { getLedgerBookingById } = await import("@/lib/calendar-tools/booking-dedupe");
+    const { getLedgerBookingById } = await import("@/lib/booking-page/db");
     const row = await getLedgerBookingById(businessId, args.bookingId);
     if (!row) {
       throw new McpToolError(
@@ -280,7 +281,7 @@ const calendarRescheduleAppointmentTool = defineMcpTool({
       newStartIso: args.newStartIso,
       newEndIso: args.newEndIso,
       ...attendeeFieldsFromRow(row),
-      appointmentStartIso: row.startAt,
+      appointmentStartIso: row.start_at,
       claimId: row.id,
       timezone
     });
@@ -337,7 +338,7 @@ const calendarCancelAppointmentTool = defineMcpTool({
   handler: async (args, auth) => {
     const businessId = await resolveMcpBusinessId(auth, args.business_id);
     await requireMcpBusinessRole(auth, businessId, "operate_messages");
-    const { getLedgerBookingById } = await import("@/lib/calendar-tools/booking-dedupe");
+    const { getLedgerBookingById } = await import("@/lib/booking-page/db");
     const row = await getLedgerBookingById(businessId, args.bookingId);
     if (!row) {
       throw new McpToolError(
@@ -351,7 +352,7 @@ const calendarCancelAppointmentTool = defineMcpTool({
     const timezone = await resolveToolTimezone(businessId, args.timezone);
     const result = await cancelCalendarAppointment(businessId, {
       ...attendeeFieldsFromRow(row),
-      appointmentStartIso: row.startAt,
+      appointmentStartIso: row.start_at,
       claimId: row.id
     });
     if (!result.ok) {
@@ -377,8 +378,8 @@ const calendarCancelAppointmentTool = defineMcpTool({
       canceled: coreCanceled(data),
       ...(stringField(data, "eventId") ? { eventId: stringField(data, "eventId") } : {}),
       ...(stringField(data, "provider") ? { provider: stringField(data, "provider") } : {}),
-      startIso: row.startAt,
-      startLocal: formatBookingStartLocal(row.startAt, timezone),
+      startIso: row.start_at,
+      startLocal: formatBookingStartLocal(row.start_at, timezone),
       timezone,
       ...(stringField(data, "bookingLink") ? { bookingLink: stringField(data, "bookingLink") } : {}),
       ...(typeof result.detail === "string" ? { detail: result.detail } : {})
