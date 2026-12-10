@@ -339,7 +339,9 @@ describe("canonicalizePhoneConfirmation", () => {
       "4805558192 6025550100",
       "8192 602-555-0100",
       "0100 (480) 555-8192",
+      "(480) 555-8192 0100",
       "1 (480) 555-8192 0100",
+      "012 480 555 8192",
       "4805558192 0100",
       "not 8192, keep 6025550100",
       "1234567890123456"
@@ -355,6 +357,22 @@ describe("canonicalizePhoneConfirmation", () => {
     expect(canonicalizePhoneConfirmation(row, "+1 (480) 555-8192")).toEqual({
       ok: true, // pragma: allowlist secret
       value: KEPT
+    });
+    const abroad = "+7 495 555 1234";
+    const abroadRow = phoneRow({
+      values: [
+        {
+          displayValue: abroad,
+          displayValues: [abroad],
+          normalized: "74955551234",
+          locations: phoneRow().values[0].locations
+        },
+        phoneRow().values[1]
+      ]
+    });
+    expect(canonicalizePhoneConfirmation(abroadRow, abroad)).toEqual({
+      ok: true, // pragma: allowlist secret
+      value: abroad
     });
     expect(canonicalizePhoneConfirmation(row, "555-8192")).toEqual({
       ok: true, // pragma: allowlist secret

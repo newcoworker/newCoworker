@@ -40,9 +40,17 @@ function matchesShape(groups: string[], start: number, shape: number[]): boolean
 }
 
 /**
- * A formatted NANP number is 3-3-4, optionally with a leading 1. Any other
- * digit group beside that pattern is a second number: "8192 602-555-0100"
- * must not be glued into the 602 line.
+ * A country calling code is 1 to 3 digits and does not start with 0.
+ * "44" in front of 3-3-4 is one number. "8192" in front of it is a second number.
+ */
+function isCountryCode(group: string): boolean {
+  return group.length <= 3 && !group.startsWith("0");
+}
+
+/**
+ * A formatted NANP number is 3-3-4. A single country code in front of that
+ * pattern, and nothing after it, is still one number. Any other extra group
+ * is a second number: "8192 602-555-0100" must not be glued into the 602 line.
  */
 function leftoverBesideFormattedNumber(groups: string[]): boolean {
   const shape = [3, 3, 4];
@@ -51,7 +59,7 @@ function leftoverBesideFormattedNumber(groups: string[]): boolean {
     const before = groups.slice(0, i);
     const after = groups.slice(i + shape.length);
     if (before.length === 0 && after.length === 0) return false;
-    if (before.length === 1 && before[0] === "1" && after.length === 0) return false;
+    if (before.length === 1 && isCountryCode(before[0]) && after.length === 0) return false;
     return true; // pragma: allowlist secret
   }
   return false;
