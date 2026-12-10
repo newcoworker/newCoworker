@@ -338,6 +338,83 @@ export type CalendlyLocatedEvent = {
   rescheduleUrl: string | null;
 };
 
+function calendlyHttpStatus(err: unknown): number | undefined {
+  if (typeof err !== "object" || err === null || !("status" in err)) return undefined;
+  const status = (err as { status?: unknown }).status;
+  return typeof status === "number" ? status : undefined;
+}
+
+function toLocatedEvent(
+  eventUri: string,
+  eventUuid: string,
+  match: { reschedule_url?: string }
+): CalendlyLocatedEvent {
+  return {
+    eventUri,
+    eventUuid,
+    rescheduleUrl:
+      typeof match.reschedule_url === "string" && match.reschedule_url.length > 0
+        ? match.reschedule_url
+        : null
+  };
+}
+
+/**
+ * A ledger bookingId already names the Calendly event. Read that event
+ * directly. The upcoming-events list is the wrong place: it is only the
+ * first page of future events, so a later page, an event that already
+ * started, or a name-only row (no phone and no email) would miss it.
+ */
+async function locateNamedCalendlyEvent(
+  businessId: string,
+  conn: ResolvedVoiceConnection,
+  eventUuid: string,
+  phoneDigits: string,
+  emailLc: string
+): Promise<{ event: CalendlyLocatedEvent } | "not_connected" | "not_found"> {
+  let eventRes: { data: unknown } | null;
+  try {
+    eventRes = await calendlyRequest(businessId, conn, {
+      endpoint: `/scheduled_events/${encodeURIComponent(eventUuid)}`,
+      method: "GET"
+    });
+  } catch (err) {
+    if (calendlyHttpStatus(err) === 404) return "not_found";
+    throw err;
+  }
+  if (!eventRes) return "not_connected";
+  const resource = (eventRes.data as { resource?: { uri?: string; status?: string } } | null)
+    ?.resource;
+  const uri = resource?.uri;
+  if (typeof uri !== "string" || uri.length === 0 || resource?.status === "canceled") {
+    return "not_found";
+  }
+  const inviteesRes = await calendlyRequest(businessId, conn, {
+    endpoint: `/scheduled_events/${encodeURIComponent(eventUuid)}/invitees`,
+    method: "GET",
+    params: { count: "10" }
+  });
+  if (!inviteesRes) return "not_connected";
+  const invitees = ((inviteesRes.data as InviteesBody)?.collection ?? []).filter(
+    (i) => !!i && i.status !== "canceled"
+  );
+  const phoneMatch =
+    phoneDigits.length > 0
+      ? invitees.find((i) => {
+          const inviteePhone =
+            typeof i.text_reminder_number === "string" ? digitsOf(i.text_reminder_number) : "";
+          return inviteePhone.length > 0 && phoneDigitsMatch(inviteePhone, phoneDigits);
+        })
+      : undefined;
+  const emailMatch =
+    emailLc.length > 0
+      ? invitees.find((i) => typeof i.email === "string" && i.email.toLowerCase() === emailLc)
+      : undefined;
+  const invitee = phoneMatch ?? emailMatch ?? invitees[0];
+  if (!invitee) return "not_found";
+  return { event: toLocatedEvent(uri, eventUuid, invitee) };
+}
+
 /**
  * The customer's next upcoming active event, matched by invitee SMS number
  * or email. When BOTH identities are supplied, a phone match is
@@ -345,6 +422,8 @@ export type CalendlyLocatedEvent = {
  * phone is the surface-verified identity (the number that texted us), while
  * the model-supplied email can be stale or shared, an OR across
  * earliest-first events would let the wrong booking win (Bugbot on PR #584).
+ * A caller that already named the event (eventUuid from a ledger bookingId)
+ * reads that event instead of this scan.
  * Returns:
  *   - `{ event }` on a match,
  *   - `"not_connected"` when the transport refuses,
@@ -357,6 +436,10 @@ export async function findCalendlyScheduledEvent(
 ): Promise<{ event: CalendlyLocatedEvent } | "not_connected" | "not_found"> {
   const phoneDigits = attendee.phone?.trim() ? digitsOf(attendee.phone) : "";
   const emailLc = attendee.email?.trim().toLowerCase() ?? "";
+  const namedUuid = attendee.eventUuid?.trim() ?? "";
+  if (namedUuid) {
+    return locateNamedCalendlyEvent(businessId, conn, namedUuid, phoneDigits, emailLc);
+  }
   if (!phoneDigits && !emailLc) return "not_found";
 
   const userUri = await resolveUserUri(businessId, conn);
@@ -382,14 +465,7 @@ export async function findCalendlyScheduledEvent(
     event: { uri: string },
     eventUuid: string,
     match: { reschedule_url?: string }
-  ): CalendlyLocatedEvent => ({
-    eventUri: event.uri,
-    eventUuid,
-    rescheduleUrl:
-      typeof match.reschedule_url === "string" && match.reschedule_url.length > 0
-        ? match.reschedule_url
-        : null
-  });
+  ): CalendlyLocatedEvent => toLocatedEvent(event.uri, eventUuid, match);
 
   // Earliest event with an email-only match, used ONLY if no event in the
   // whole scan matches the phone.
@@ -398,9 +474,6 @@ export async function findCalendlyScheduledEvent(
   for (const event of events) {
     const eventUuid = event.uri.slice(event.uri.lastIndexOf("/") + 1);
     if (!eventUuid) continue;
-    // A caller that already named the event (a ledger bookingId) must not
-    // land on an earlier booking for the same phone or email.
-    if (attendee.eventUuid && eventUuid !== attendee.eventUuid) continue;
     const inviteesRes = await calendlyRequest(businessId, conn, {
       endpoint: `/scheduled_events/${encodeURIComponent(eventUuid)}/invitees`,
       method: "GET",
