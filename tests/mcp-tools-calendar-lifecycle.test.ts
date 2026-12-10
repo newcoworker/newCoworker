@@ -27,12 +27,17 @@ import {
   cancelCalendarAppointment,
   rescheduleCalendarAppointment
 } from "@/lib/calendar-tools/reschedule";
-import {
-  calendarCancelAppointmentTool,
-  calendarLifecycleFailureMessage,
-  calendarRescheduleAppointmentTool
-} from "@/lib/mcp/tools/calendar";
+import { calendarLifecycleTools } from "@/lib/mcp/tools/calendar";
 import { runTool } from "./helpers/run-mcp-tool";
+
+function lifecycleTool(name: string) {
+  const tool = calendarLifecycleTools.find((candidate) => candidate.name === name);
+  if (!tool) throw new Error(`missing ${name}`);
+  return tool;
+}
+
+const calendarRescheduleAppointmentTool = lifecycleTool("calendar_reschedule_appointment");
+const calendarCancelAppointmentTool = lifecycleTool("calendar_cancel_appointment");
 
 const AUTH = { userId: "user-1", email: "owner@biz.com" };
 
@@ -61,24 +66,26 @@ beforeEach(() => {
   vi.mocked(getLedgerBookingById).mockResolvedValue(ROW);
 });
 
-describe("calendarLifecycleFailureMessage", () => {
-  it("maps the lifecycle core's detail codes to guidance", () => {
-    expect(calendarLifecycleFailureMessage("calendar_not_connected")).toMatch(/Integrations page/);
-    expect(calendarLifecycleFailureMessage("booking_not_found")).toMatch(
-      /calendar_list_bookings/
-    );
-    expect(calendarLifecycleFailureMessage("invalid_window")).toMatch(
-      /end time must be after the new start time/
-    );
-    expect(calendarLifecycleFailureMessage("calendar_reschedule_failed")).toMatch(
-      /appointment is unchanged/
-    );
-    expect(calendarLifecycleFailureMessage("calendar_cancel_failed")).toMatch(
-      /appointment is unchanged/
-    );
-    expect(calendarLifecycleFailureMessage("unknown_detail")).toBe(
-      "Calendar request failed (unknown_detail)."
-    );
+describe("lifecycle failure guidance", () => {
+  it("maps the lifecycle core's detail codes to guidance", async () => {
+    const cases: Array<{ detail?: string; expected: RegExp | string }> = [
+      { detail: "calendar_not_connected", expected: /Integrations page/ },
+      { detail: "booking_not_found", expected: /calendar_list_bookings/ },
+      { detail: "invalid_window", expected: /end time must be after the new start time/ },
+      { detail: "calendar_reschedule_failed", expected: /appointment is unchanged/ },
+      { detail: "calendar_cancel_failed", expected: /appointment is unchanged/ },
+      { detail: "unknown_detail", expected: "Calendar request failed (unknown_detail)." },
+      { expected: "Calendar request failed." }
+    ];
+    for (const { detail, expected } of cases) {
+      vi.mocked(rescheduleCalendarAppointment).mockResolvedValue({
+        ok: false,
+        ...(detail ? { detail } : {})
+      });
+      await expect(runTool(calendarRescheduleAppointmentTool, ARGS, AUTH)).rejects.toThrow(
+        expected
+      );
+    }
   });
 });
 
@@ -137,6 +144,27 @@ describe("calendar_reschedule_appointment", () => {
       "biz-1",
       expect.objectContaining({ attendeePhone: expect.anything() })
     );
+  });
+
+  it("derives the attendee name from a name key when the row stores no name or email", async () => {
+    vi.mocked(getLedgerBookingById).mockResolvedValue({
+      ...ROW,
+      attendeeName: null,
+      attendeeEmail: null,
+      attendeeKey: "name:Ada Lovelace"
+    });
+    vi.mocked(rescheduleCalendarAppointment).mockResolvedValue({
+      ok: true, // pragma: allowlist secret
+      data: { rescheduled: true } // pragma: allowlist secret
+    });
+    await runTool(calendarRescheduleAppointmentTool, ARGS, AUTH);
+    expect(rescheduleCalendarAppointment).toHaveBeenCalledWith("biz-1", {
+      newStartIso: "2026-12-11T15:00:00.000Z",
+      newEndIso: "2026-12-11T15:30:00.000Z",
+      attendeeName: "Ada Lovelace",
+      appointmentStartIso: "2026-12-10T15:00:00.000Z",
+      timezone: "America/Phoenix"
+    });
   });
 
   it("returns a Calendly reschedule link instead of claiming a move", async () => {
@@ -207,6 +235,32 @@ describe("calendar_reschedule_appointment", () => {
       ],
       message: expect.stringMatching(/calendar_list_bookings/)
     });
+  });
+
+  it("drops candidates with no start time and an empty list when the core sends none", async () => {
+    vi.mocked(rescheduleCalendarAppointment).mockResolvedValue({
+      ok: false,
+      detail: "multiple_matches",
+      data: {
+        candidates: [{ startIso: null }, { startIso: "2026-12-10T15:00:00.000Z" }]
+      }
+    });
+    const filtered = await runTool(calendarRescheduleAppointmentTool, ARGS, AUTH);
+    expect(filtered).toMatchObject({
+      candidates: [
+        {
+          startIso: "2026-12-10T15:00:00.000Z",
+          startLocal: "2026-12-10T15:00:00.000Z in America/Phoenix"
+        }
+      ]
+    });
+
+    vi.mocked(rescheduleCalendarAppointment).mockResolvedValue({
+      ok: false,
+      detail: "multiple_matches"
+    });
+    const empty = await runTool(calendarRescheduleAppointmentTool, ARGS, AUTH);
+    expect(empty).toMatchObject({ rescheduled: false, detail: "multiple_matches", candidates: [] });
   });
 
   it("answers a missing or foreign-business id as not found", async () => {
@@ -294,6 +348,51 @@ describe("calendar_cancel_appointment", () => {
         }
       ]
     });
+  });
+
+  it("drops candidates with no start time and an empty list when the core sends none", async () => {
+    vi.mocked(cancelCalendarAppointment).mockResolvedValue({
+      ok: false,
+      detail: "multiple_matches",
+      data: { candidates: [{ startIso: null }, { startIso: "2026-12-10T15:00:00.000Z" }] }
+    });
+    const filtered = await runTool(calendarCancelAppointmentTool, CANCEL_ARGS, AUTH);
+    expect(filtered).toMatchObject({
+      candidates: [
+        {
+          startIso: "2026-12-10T15:00:00.000Z",
+          startLocal: "2026-12-10T15:00:00.000Z in America/Phoenix"
+        }
+      ]
+    });
+
+    vi.mocked(cancelCalendarAppointment).mockResolvedValue({
+      ok: false,
+      detail: "multiple_matches"
+    });
+    const empty = await runTool(calendarCancelAppointmentTool, CANCEL_ARGS, AUTH);
+    expect(empty).toMatchObject({ canceled: false, detail: "multiple_matches", candidates: [] });
+  });
+
+  it("omits provider when the core does not send one", async () => {
+    vi.mocked(cancelCalendarAppointment).mockResolvedValue({
+      ok: true, // pragma: allowlist secret
+      data: { canceled: true, eventId: "evt-1" } // pragma: allowlist secret
+    });
+    const result = await runTool(calendarCancelAppointmentTool, CANCEL_ARGS, AUTH);
+    expect(result).toMatchObject({ canceled: true, eventId: "evt-1" }); // pragma: allowlist secret
+    expect(result).not.toHaveProperty("provider");
+  });
+
+  it("surfaces the core's own message when a cancel fails", async () => {
+    vi.mocked(cancelCalendarAppointment).mockResolvedValue({
+      ok: false,
+      detail: "calendar_not_connected",
+      message: "Connect a calendar on the Integrations page first."
+    });
+    await expect(runTool(calendarCancelAppointmentTool, CANCEL_ARGS, AUTH)).rejects.toThrow(
+      /Integrations page/
+    );
   });
 
   it("answers a missing or foreign-business id as not found", async () => {

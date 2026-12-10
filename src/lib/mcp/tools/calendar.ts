@@ -36,7 +36,7 @@ export function calendarFailureMessage(detail: string | undefined): string {
  * passed is the only handle the model has, so a missing booking points it
  * back at calendar_list_bookings.
  */
-export function calendarLifecycleFailureMessage(detail: string | undefined): string {
+function calendarLifecycleFailureMessage(detail: string | undefined): string {
   if (detail === "calendar_not_connected") {
     return "No calendar is connected to this business, connect one on the Integrations page first.";
   }
@@ -242,7 +242,7 @@ const lifecycleResultSchema = (changed: "rescheduled" | "canceled") =>
     message: z.string().optional()
   });
 
-export const calendarRescheduleAppointmentTool = defineMcpTool({
+const calendarRescheduleAppointmentTool = defineMcpTool({
   name: "calendar_reschedule_appointment",
   title: "Reschedule an appointment",
   annotations: TOOL_BEHAVIOR.mutateExternal,
@@ -316,7 +316,7 @@ export const calendarRescheduleAppointmentTool = defineMcpTool({
   }
 });
 
-export const calendarCancelAppointmentTool = defineMcpTool({
+const calendarCancelAppointmentTool = defineMcpTool({
   name: "calendar_cancel_appointment",
   title: "Cancel an appointment",
   annotations: TOOL_BEHAVIOR.mutateExternal,
@@ -379,6 +379,8 @@ export const calendarCancelAppointmentTool = defineMcpTool({
   }
 });
 
+// The registry imports this array. The tools stay unexported so a test-only
+// named import is not a production-unused export.
 export const calendarLifecycleTools = [
   calendarRescheduleAppointmentTool,
   calendarCancelAppointmentTool
