@@ -147,43 +147,63 @@ export async function capturePageJpeg(page, opts) {
  * Full outerHTML is one uncancelable page callback: Playwright does not abort
  * it once it has started, so a large document keeps the next action queued.
  * This walk stops after a fixed node count and a character cap, and it skips
- * long attribute values.
+ * long attribute values. Every element is closed. The uploader drops the body
+ * of a script, style, textarea, contenteditable, or selected option through
+ * the matching close tag, and an unclosed tag would swallow the rest of the page.
  */
 export function debugPageHtml(root, maxChars) {
   const cap = typeof maxChars === "number" && maxChars > 0 ? Math.floor(maxChars) : 0;
   if (!root || cap === 0) return "";
   const maxNodes = 2000;
+  const voidTags = {
+    area: 1, base: 1, br: 1, col: 1, embed: 1, hr: 1, img: 1,
+    input: 1, link: 1, meta: 1, param: 1, source: 1, track: 1, wbr: 1
+  };
   let out = "";
   let nodes = 0;
-  const stack = [root];
-  while (stack.length > 0 && out.length < cap && nodes < maxNodes) {
-    const current = stack.pop();
+
+  function write(node, reserved) {
+    const limit = cap - reserved;
+    if (!node || typeof node !== "object") return;
+    if (nodes >= maxNodes || out.length >= limit) return;
     nodes += 1;
-    if (!current || typeof current !== "object") continue;
-    if (current.nodeType === 3) {
-      const text = typeof current.textContent === "string" ? current.textContent : "";
-      out += text.slice(0, cap - out.length);
-      continue;
+    if (node.nodeType === 3) {
+      const text = typeof node.textContent === "string" ? node.textContent : "";
+      out += text.slice(0, limit - out.length);
+      return;
     }
-    if (current.nodeType !== 1) continue;
-    const tag = String(current.tagName || "div").toLowerCase();
-    out += "<" + tag;
-    const attrs = current.attributes;
+    if (node.nodeType !== 1) return;
+    const tag = String(node.tagName || "div").toLowerCase();
+    let open = "<" + tag;
+    const attrs = node.attributes;
     const count = attrs && typeof attrs.length === "number" ? attrs.length : 0;
-    for (let i = 0; i < count && out.length < cap; i++) {
+    for (let i = 0; i < count && open.length < limit - out.length; i++) {
       const attr = attrs[i];
       if (!attr || typeof attr.name !== "string") continue;
       const value = typeof attr.value === "string" ? attr.value : "";
       if (value.length > 80) continue;
       const safe = value.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
-      out += " " + attr.name + "=\"" + safe + "\"";
+      open += " " + attr.name + "=\"" + safe + "\"";
     }
-    if (out.length < cap) out += ">";
-    const kids = current.childNodes;
+    open += ">";
+    if (voidTags[tag]) {
+      if (open.length <= limit - out.length) out += open;
+      return;
+    }
+    const close = "</" + tag + ">";
+    if (open.length + close.length > limit - out.length) return;
+    out += open;
+    const kids = node.childNodes;
     const kidCount = kids && typeof kids.length === "number" ? kids.length : 0;
-    for (let i = kidCount - 1; i >= 0; i--) stack.push(kids[i]);
+    for (let i = 0; i < kidCount; i++) {
+      if (out.length + close.length >= limit) break;
+      write(kids[i], reserved + close.length);
+    }
+    out += close;
   }
-  return out.length > cap ? out.slice(0, cap) : out;
+
+  write(root, 0);
+  return out;
 }
 
 function debugFrameCost(frame) {

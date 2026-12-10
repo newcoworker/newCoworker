@@ -381,6 +381,40 @@ describe("click_text", () => {
     expect(html.length).toBeLessThanOrEqual(500);
     expect(html).not.toContain("x".repeat(200));
     expect(html.slice(0, 6)).toBe("<html>");
+    expect(html).toContain("</p>");
+  });
+
+  it("closes a head script so the page body survives redaction", () => {
+    const root = {
+      nodeType: 1,
+      tagName: "HTML",
+      attributes: [],
+      childNodes: [
+        {
+          nodeType: 1,
+          tagName: "HEAD",
+          attributes: [],
+          childNodes: [
+            {
+              nodeType: 1,
+              tagName: "SCRIPT",
+              attributes: [],
+              childNodes: [{ nodeType: 3, textContent: "var x = 1;" }]
+            }
+          ]
+        },
+        {
+          nodeType: 1,
+          tagName: "BODY",
+          attributes: [],
+          childNodes: [{ nodeType: 3, textContent: "Hello lead" }]
+        }
+      ]
+    };
+    const html = debugPageHtml(root, 5000);
+    expect(html).toContain("</script>");
+    expect(html.indexOf("</script>")).toBeLessThan(html.indexOf("Hello lead"));
+    expect(html).toContain("</body>");
   });
 
   it("stops capture after a frame that does not fit, and does not charge an aborted shot", async () => {
