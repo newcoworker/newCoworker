@@ -59,6 +59,14 @@ export type WebchatSessionRow = {
   visitor_phone: string | null;
   rowboat_conversation_id: string | null;
   rowboat_state: unknown | null;
+  /**
+   * Resolved brand key for this session (migration 20261206204942).
+   * Null = primary brand only. Written by the webchat engine after
+   * resolving; read back on later turns so the attribution stays
+   * consistent. Optional on the type for rows read before the column
+   * existed.
+   */
+  brand?: string | null;
   /** Passive metadata (src/lib/webchat/visitor-meta.ts). Never the IP. */
   visitor_meta?: unknown | null;
   last_seen_at: string;
@@ -315,6 +323,25 @@ export async function updateWebchatSessionContact(
     .update(patch)
     .eq("id", sessionId);
   if (error) throw new Error(`updateWebchatSessionContact: ${error.message}`);
+}
+
+/**
+ * Persist the resolved brand key on a webchat session so later turns
+ * read it back as the sticky fallback. Pass null to clear it back to
+ * the primary brand. (webchat_sessions has no updated_at column; the
+ * brand write carries no timestamp.)
+ */
+export async function updateWebchatSessionBrand(
+  sessionId: string,
+  brand: string | null,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("webchat_sessions")
+    .update({ brand })
+    .eq("id", sessionId);
+  if (error) throw new Error(`updateWebchatSessionBrand: ${error.message}`);
 }
 
 /** Session lookup by primary key, for tool-call sessionRef validation. */

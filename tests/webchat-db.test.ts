@@ -56,6 +56,7 @@ import {
   regenerateWidgetKey,
   serializeWebchatMessages,
   touchWebchatSession,
+  updateWebchatSessionBrand,
   updateWebchatSessionContact,
   updateWebchatSessionMeta,
   updateWidgetSettings,
@@ -256,6 +257,20 @@ describe("webchat_sessions accessors", () => {
     supabaseStub.from.mockReturnValueOnce(makeBuilder({ data: null, error: { message: "x" } }));
     await expect(updateWebchatSessionContact(SESSION, { phone: "+1555" })).rejects.toThrow(
       "updateWebchatSessionContact: x"
+    );
+  });
+
+  it("updateWebchatSessionBrand writes the brand and throws with context on error", async () => {
+    const builder = makeBuilder({ data: null, error: null });
+    supabaseStub.from.mockReturnValueOnce(builder);
+    await updateWebchatSessionBrand(SESSION, "fillrate");
+    expect((builder.update as ReturnType<typeof vi.fn>).mock.calls[0][0]).toEqual({
+      brand: "fillrate"
+    });
+
+    supabaseStub.from.mockReturnValueOnce(makeBuilder({ data: null, error: { message: "x" } }));
+    await expect(updateWebchatSessionBrand(SESSION, null)).rejects.toThrow(
+      "updateWebchatSessionBrand: x"
     );
   });
 
