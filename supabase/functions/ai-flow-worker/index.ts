@@ -66,6 +66,16 @@ import {
   recordWorkerPrecheckTimeout
 } from "../_shared/ai_flows/calendar_circuit.ts";
 import { geminiTextGenerationConfig } from "../_shared/gemini_thinking.ts";
+import {
+  deliverDebugMaxUploads,
+  nextDebugAttemptSeq,
+  planDebugMaxUploads,
+  readDebugActionCaptures,
+  resolveDebugLevel,
+  DEBUG_MAX_RUN_BYTE_CAP,
+  type DebugActionCapture,
+  type DebugLevel
+} from "../_shared/ai_flows/debug_capture.ts";
 import { rowboatProjectLabel, tenantHostLabel } from "../_shared/tenant_host.ts";
 import {
   resolveFlowEmailScreenshot,
@@ -788,10 +798,17 @@ class BrowseLoginError extends Error {}
 class RenderFailedError extends Error {
   screenshotBase64?: string;
   pageSource?: string;
-  constructor(message: string, screenshotBase64?: string, pageSource?: string) {
+  debugActions?: DebugActionCapture[];
+  constructor(
+    message: string,
+    screenshotBase64?: string,
+    pageSource?: string,
+    debugActions?: DebugActionCapture[]
+  ) {
     super(message);
     this.screenshotBase64 = screenshotBase64;
     this.pageSource = pageSource;
+    if (debugActions && debugActions.length > 0) this.debugActions = debugActions;
   }
 }
 /**
@@ -861,6 +878,23 @@ type Scope = {
   // for the dashboard run "investigate" view. Default off so most flows pay no
   // extra capture latency/storage; turned on for flows being debugged.
   captureScreenshots?: boolean;
+  /**
+   * Level resolved at claim. Capture sites re-check `definition.options`
+   * with `debugMaxActive`, so a run that started inside the window stops
+   * after `debugMaxUntil`.
+   */
+  debugLevel?: DebugLevel;
+  /** Bytes of debug-max objects already stored for this run. */
+  debugCaptureBytes?: number;
+  /**
+   * Monotonic capture folder. `attempt_count` is given back on defer, so it
+   * cannot name the folder.
+   */
+  debugAttemptSeq?: number;
+  /** Per-action captures waiting to be uploaded at the end of the step. */
+  debugFrames?: DebugActionCapture[];
+  /** Manifest summary merged onto the step result. Admin-only on read. */
+  pendingDebugMax?: Record<string, unknown>;
   // Flow-level business-hours gate (definition.timeWindow): communication steps
   // outside the window defer the run to the next open slot. Derived from the
   // definition each claim; never persisted in run.context (buildContext omits it).
@@ -1437,10 +1471,18 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   const flowHandlesCalled = flowHandlesCustomerCalled(def);
 
   const testMode = isTestModeTrigger(asRecord(run.context.trigger));
+  const debugLevel = resolveDebugLevel(def.options, Date.now());
+  const storedCaptureBytes = run.context.debugCaptureBytes;
+  const debugAttemptSeq = debugLevel === "max" ? nextDebugAttemptSeq(run.context.debugAttemptSeq) : undefined;
   const scope: Scope = {
     vars: asRecord(run.context.vars),
     trigger: asRecord(run.context.trigger),
-    captureScreenshots: def.options?.captureStepScreenshots === true,
+    // `screens` is the legacy one-shot path. `max` uses attempt folders and
+    // must not also write the overwriting step-N.jpg debug objects.
+    captureScreenshots: debugLevel === "screens",
+    debugLevel,
+    debugCaptureBytes: typeof storedCaptureBytes === "number" ? storedCaptureBytes : 0,
+    ...(debugAttemptSeq ? { debugAttemptSeq } : {}),
     dealsInLeadPhone: flowDealsInLeadPhone(def),
     // A test run must finish in seconds: its sends are simulated anyway, so
     // the business-hours gate (which would defer the run to the next open
@@ -1452,6 +1494,10 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // on the object buildContext persists.
   run.context.vars = scope.vars;
   if (testMode) scope.testMode = true;
+  if (scope.debugAttemptSeq) {
+    run.context.debugAttemptSeq = scope.debugAttemptSeq;
+    await persistDebugCounters(supabase, run, scope);
+  }
   // The owner's free-text answer to a modify-capable approval gate, so the
   // step we rewound to can act on it (a drafting run_agent reads it as
   // {{vars.approval_note}}). Reflected from context on every claim rather
@@ -2653,7 +2699,13 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       // earns error level on the attempt that will dead-letter. Same predicate
       // handleRunThrow uses a moment later to decide re-queue vs failRun; keep
       // the two in step.
-      const diag = e instanceof StepDiagnosticError ? e.result : undefined;
+      const diag = await mergeDebugMax(
+        supabase,
+        run,
+        scope,
+        index,
+        e instanceof StepDiagnosticError ? e.result : undefined
+      );
       const terminal = (run.error_retry_count ?? 0) >= MAX_ATTEMPTS;
       await recordStep(
         supabase,
@@ -2712,7 +2764,7 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         index,
         step,
         "failed",
-        outcome.result,
+        await mergeDebugMax(supabase, run, scope, index, outcome.result),
         outcome.error,
         true,
         level
@@ -3273,15 +3325,22 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     }
     if (outcome.kind === "defer") {
       const resumeIso = new Date(outcome.resumeAtMs).toISOString();
-      await recordStep(supabase, run, index, step, "pending", {
-        deferred_until: resumeIso,
-        reason: outcome.reason,
-        ...(outcome.detail ?? {}),
-        // A deferring step may attach diagnostics (the forEachLink
-        // list-page evidence and finalUrl); they ride on the pending step
-        // row so the investigate view can show them while the run waits.
-        ...(outcome.result ?? {})
-      });
+      await recordStep(
+        supabase,
+        run,
+        index,
+        step,
+        "pending",
+        await mergeDebugMax(supabase, run, scope, index, {
+          deferred_until: resumeIso,
+          reason: outcome.reason,
+          ...(outcome.detail ?? {}),
+          // A deferring step may attach diagnostics (the forEachLink
+          // list-page evidence and finalUrl); they ride on the pending step
+          // row so the investigate view can show them while the run waits.
+          ...(outcome.result ?? {})
+        })
+      );
       // Park the whole run until the resume time: the claim RPC skips queued
       // runs whose earliest_claim_at is in the future. Give back the attempt
       // the claim charged (same as the paused-business defer), waiting out
@@ -3318,7 +3377,14 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       });
       return;
     }
-    await recordStep(supabase, run, index, step, outcome.skipped ? "skipped" : "done", outcome.result);
+    await recordStep(
+      supabase,
+      run,
+      index,
+      step,
+      outcome.skipped ? "skipped" : "done",
+      await mergeDebugMax(supabase, run, scope, index, outcome.result)
+    );
     // Customer-called diversion, branch trigger: a branch that fell to
     // "else" while a var it reads holds the customer_called sentinel ends
     // the run here (owner alerted with the call summary, or parked until
@@ -7482,7 +7548,13 @@ async function browseStep(
     };
   }
 
-  let page: { finalUrl: string; text: string; html: string; screenshotBase64?: string };
+  let page: {
+    finalUrl: string;
+    text: string;
+    html: string;
+    screenshotBase64?: string;
+    debugActions?: DebugActionCapture[];
+  };
   try {
     page = await fetchPage(
       safe,
@@ -7491,7 +7563,8 @@ async function browseStep(
       // Capture when the step attaches a screenshot downstream OR the flow opted
       // into run-timeline visibility. The attach var below stays gated on the
       // step's own `screenshot` flag.
-      action.screenshot === true || scope.captureScreenshots === true
+      action.screenshot === true || scope.captureScreenshots === true,
+      debugMaxActive(scope) ? debugMaxBudgetBytes(scope) : 0
     );
   } catch (e) {
     // A render login failure is permanent (bad creds / MFA), not transient IO,
@@ -7501,10 +7574,18 @@ async function browseStep(
       return { kind: "fail", error: `browse: ${e.message}${which}` };
     }
     // A render_failed (timeout/interstitial) is transient and normally retries.
-    // But when the flow opted into step screenshots and the render captured the
-    // stuck page, store it and fail the step so the investigate view shows the
-    // failure instead of dropping the image into the silent retry path.
-    if (e instanceof RenderFailedError && scope.captureScreenshots && e.screenshotBase64) {
+    // But when the flow opted into step screenshots (or debug max) and the
+    // render captured the stuck page, store it and fail the step so the
+    // investigate view shows the failure instead of dropping the image into
+    // the silent retry path.
+    if (e instanceof RenderFailedError && debugMaxActive(scope) && e.debugActions) {
+      rememberDebugFrames(scope, e.debugActions);
+    }
+    if (
+      e instanceof RenderFailedError &&
+      (scope.captureScreenshots || debugMaxActive(scope)) &&
+      e.screenshotBase64
+    ) {
       const shotPath = await storeScreenshotBestEffort(supabase, run, index, e.screenshotBase64);
       const srcPath = await storeSourceBestEffort(supabase, run, index, e.pageSource);
       const diag: Record<string, unknown> = {};
@@ -7517,6 +7598,36 @@ async function browseStep(
       };
     }
     throw e;
+  }
+  if (debugMaxActive(scope)) {
+    const fromRender = page.debugActions ?? [];
+    // The normal screenshot is unmasked (an email attachment must stay sharp).
+    // Debug-max images come only from the renderer's masked frames. Page
+    // source is redacted at upload, so it is safe to keep here.
+    if (fromRender.length > 0) {
+      rememberDebugFrames(scope, fromRender);
+    } else if (page.html) {
+      rememberDebugFrames(scope, [
+        {
+          action: "navigate",
+          target: safe,
+          result: "ok",
+          after: { pageSource: page.html }
+        }
+      ]);
+    }
+    if (page.html) {
+      const source = { pageSource: page.html };
+      rememberDebugFrames(scope, [
+        {
+          action: "extract",
+          target: "page",
+          result: "ok",
+          before: source,
+          after: source
+        }
+      ]);
+    }
   }
   const pageText = page.text || htmlToText(page.html);
 
@@ -8767,6 +8878,7 @@ async function browseActionStepAttempt(
         // dashboard "investigate" view. Default off so other flows pay nothing.
         ...(action.screenshot ? { screenshot: true } : {}),
         ...(scope.captureScreenshots ? { debugScreenshots: true } : {}),
+        ...debugMaxRequest(scope),
         ...(action.forEachLink ? { forEachLink: action.forEachLink } : {}),
         // Forward the name filter even when it's an EMPTY array: a requested
         // filter that resolved to no names must update NOTHING, not every row.
@@ -8799,6 +8911,22 @@ async function browseActionStepAttempt(
       parsedBody = null;
     }
     const { error: errCode, detail } = renderErrorFields(parsedBody);
+    if (debugMaxActive(scope)) {
+      const frames = readDebugActionCaptures(parsedBody);
+      rememberDebugFrames(
+        scope,
+        frames.length > 0
+          ? frames
+          : [
+              {
+                action: "browse_action",
+                target: safe,
+                result: errCode ? "error" : "ok",
+                ...(detail ? { error: detail } : {})
+              }
+            ]
+      );
+    }
     if (errCode) {
       const kind = renderErrorKind(errCode);
       // Permanent setup/page errors: bad creds, missing platform config, or a
@@ -8986,9 +9114,9 @@ async function browseActionStepAttempt(
       }
       // render_failed / unknown → transient; carry the detail so the run log
       // shows WHY (e.g. a Playwright navigation timeout). When the flow opted into
-      // step screenshots and the render captured the stuck page, store it and fail
-      // the step so the investigate view shows the failure instead of dropping the
-      // image into the silent retry path.
+      // step screenshots (or debug max) and the render captured the stuck page,
+      // store it and fail the step so the investigate view shows the failure
+      // instead of dropping the image into the silent retry path.
       const why = [
         [errCode, detail].filter(Boolean).join(": "),
         readRenderDiagnostics(parsedBody)
@@ -8996,7 +9124,7 @@ async function browseActionStepAttempt(
         .filter(Boolean)
         .join(" | ");
       const failBase64 = readScreenshotBase64(parsedBody);
-      if (scope.captureScreenshots && failBase64) {
+      if ((scope.captureScreenshots || debugMaxActive(scope)) && failBase64) {
         const failShot = await storeScreenshotBestEffort(supabase, run, index, failBase64);
         const failSrc = await storeSourceBestEffort(supabase, run, index, readPageSource(parsedBody));
         const diag: Record<string, unknown> = {};
@@ -9023,6 +9151,14 @@ async function browseActionStepAttempt(
 
   const parsed = parseActionResponse(body, safe);
   if (!parsed) throw new Error("browse_action: render service returned an invalid body");
+  if (debugMaxActive(scope) && action.fields && action.fields.length > 0 && parsed.html) {
+    // Same rule as browse extract: do not copy the unmasked action screenshot
+    // into the debug-max objects. Masked images arrive on debugActions.
+    const frame = { pageSource: parsed.html };
+    rememberDebugFrames(scope, [
+      { action: "extract", target: "fields", result: "ok", before: frame, after: frame }
+    ]);
+  }
 
   // Loop-over-list: the response summarizes per-item outcomes instead of a
   // single page's action count. Handle it on its own terms and return early.
@@ -9431,6 +9567,157 @@ async function recallUrlStep(
   return { kind: "ok", result: { vars: { [action.saveAs]: url }, matched: url.length > 0 } };
 }
 
+/** True only while debug max is still inside its 3 day window. */
+function debugMaxActive(scope: Scope, nowMs = Date.now()): boolean {
+  return resolveDebugLevel(scope.definition?.options, nowMs) === "max";
+}
+
+function rememberDebugFrames(scope: Scope, frames: DebugActionCapture[]): void {
+  if (!debugMaxActive(scope) || frames.length === 0) return;
+  scope.debugFrames = [...(scope.debugFrames ?? []), ...frames];
+}
+
+function debugMaxBudgetBytes(scope: Scope): number {
+  const used = scope.debugCaptureBytes ?? 0;
+  return Math.max(0, DEBUG_MAX_RUN_BYTE_CAP - used);
+}
+
+function debugMaxRequest(scope: Scope): { debugMax: true; debugMaxBudget: number } | Record<string, never> {
+  if (!debugMaxActive(scope)) return {};
+  const debugMaxBudget = debugMaxBudgetBytes(scope);
+  if (debugMaxBudget <= 0) return {};
+  return { debugMax: true, debugMaxBudget };
+}
+
+/**
+ * Merge only the debug counters onto the row's current context, in one
+ * UPDATE. A read followed by a write would drop vars another writer stored
+ * between the two calls. The RPC keeps every other key.
+ */
+async function persistDebugCounters(supabase: Supabase, run: RunRow, scope: Scope): Promise<void> {
+  const bytes =
+    typeof scope.debugCaptureBytes === "number" && scope.debugCaptureBytes > 0
+      ? scope.debugCaptureBytes
+      : null;
+  const seq = typeof scope.debugAttemptSeq === "number" ? scope.debugAttemptSeq : null;
+  if (bytes === null && seq === null) return;
+  try {
+    const { error } = await supabase.rpc("merge_ai_flow_debug_counters", {
+      p_run_id: run.id,
+      p_debug_capture_bytes: bytes,
+      p_debug_attempt_seq: seq
+    });
+    if (error) console.error("debug counter write", error);
+  } catch (e) {
+    console.error("debug counter", e);
+  }
+}
+
+/**
+ * Upload this step's debug-max frames. A storage failure is logged and does
+ * not change the step outcome. Only bytes that actually landed count.
+ */
+async function flushDebugMax(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  index: number
+): Promise<void> {
+  const frames = scope.debugFrames ?? [];
+  scope.debugFrames = [];
+  if (!debugMaxActive(scope) || frames.length === 0) return;
+  const plan = planDebugMaxUploads({
+    businessId: run.business_id,
+    runId: run.id,
+    stepIndex: index,
+    attempt: scope.debugAttemptSeq ?? 1,
+    actions: frames,
+    usedBytes: scope.debugCaptureBytes ?? 0
+  });
+  const delivered = await deliverDebugMaxUploads({
+    uploads: plan.uploads,
+    actions: plan.actions,
+    manifestPath: plan.manifestPath,
+    priorBytes: scope.debugCaptureBytes ?? 0,
+    upload: async (file) => {
+      const copy = new Uint8Array(file.bytes.byteLength);
+      copy.set(file.bytes);
+      const { error: upErr } = await supabase.storage
+        .from(SCREENSHOT_BUCKET)
+        .upload(file.path, new Blob([copy]), {
+          contentType: file.contentType === "image/jpeg" ? "image/jpeg" : "text/plain; charset=utf-8",
+          upsert: false
+        });
+      if (upErr) {
+        console.error("debug max upload", upErr);
+        await systemLog(supabase, {
+          businessId: run.business_id,
+          source: "aiflow",
+          level: "warn",
+          event: "ai_flow_debug_capture_store_failed",
+          message: `debug max capture store failed: ${upErr.message}`,
+          payload: { run_id: run.id, flow_id: run.flow_id, step_index: index, path: file.path }
+        });
+        return false;
+      }
+      return true;
+    }
+  });
+  scope.debugCaptureBytes = delivered.usedBytes;
+  run.context.debugCaptureBytes = delivered.usedBytes;
+  if (typeof scope.debugAttemptSeq === "number") {
+    run.context.debugAttemptSeq = scope.debugAttemptSeq;
+  }
+  if (delivered.capped) {
+    await systemLog(supabase, {
+      businessId: run.business_id,
+      source: "aiflow",
+      level: "warn",
+      event: "ai_flow_debug_capture_capped",
+      message: "Debug max capture stopped: this run reached the 50 MB storage cap.",
+      payload: {
+        run_id: run.id,
+        flow_id: run.flow_id,
+        step_index: index,
+        used_bytes: delivered.usedBytes,
+        skipped: delivered.skipped
+      }
+    });
+  }
+  const listed = delivered.actions.filter((action) =>
+    Boolean(action.beforePath || action.afterPath || action.beforeSourcePath || action.afterSourcePath)
+  );
+  if (listed.length > 0 || delivered.manifestPath) {
+    scope.pendingDebugMax = {
+      ...(delivered.manifestPath ? { manifest_path: delivered.manifestPath } : {}),
+      capped: delivered.capped,
+      skipped: delivered.skipped,
+      actions: listed
+    };
+  }
+  await persistDebugCounters(supabase, run, scope);
+}
+
+async function mergeDebugMax(
+  supabase: Supabase,
+  run: RunRow,
+  scope: Scope,
+  index: number,
+  result?: Record<string, unknown>
+): Promise<Record<string, unknown> | undefined> {
+  try {
+    await flushDebugMax(supabase, run, scope, index);
+    const extra = scope.pendingDebugMax;
+    scope.pendingDebugMax = undefined;
+    if (!extra) return result;
+    return { ...(result ?? {}), debug_max: extra };
+  } catch (e) {
+    console.error("debug max merge", e);
+    scope.pendingDebugMax = undefined;
+    return result;
+  }
+}
+
 /**
  * Upload a captured screenshot to the private screenshots bucket and return its
  * storage path. Later steps consume it by path: send_email downloads it to
@@ -9692,8 +9979,15 @@ async function fetchViaRender(
   url: string,
   renderUrl: string,
   authCtx?: { businessId: string; auth: BrowseAuth },
-  screenshot = false
-): Promise<{ finalUrl: string; text: string; html: string; screenshotBase64?: string }> {
+  screenshot = false,
+  debugBudget = 0
+): Promise<{
+  finalUrl: string;
+  text: string;
+  html: string;
+  screenshotBase64?: string;
+  debugActions?: DebugActionCapture[];
+}> {
   const ctrl = new AbortController();
   // Render calls (multi-nav + login) get a much larger budget than a static GET.
   const timer = setTimeout(() => ctrl.abort(), RENDER_FETCH_TIMEOUT_MS);
@@ -9707,7 +10001,8 @@ async function fetchViaRender(
       body: JSON.stringify({
         url,
         ...(authCtx ? { businessId: authCtx.businessId, auth: authCtx.auth } : {}),
-        ...(screenshot ? { screenshot: true } : {})
+        ...(screenshot ? { screenshot: true } : {}),
+        ...(debugBudget > 0 ? { debugMax: true, debugMaxBudget: debugBudget } : {})
       }),
       signal: ctrl.signal
     });
@@ -9752,7 +10047,8 @@ async function fetchViaRender(
       throw new RenderFailedError(
         `render service error${why ? ` (${why})` : ""}`,
         readScreenshotBase64(body) ?? undefined,
-        readPageSource(body) ?? undefined
+        readPageSource(body) ?? undefined,
+        readDebugActionCaptures(body)
       );
     }
     if (!res.ok) {
@@ -9761,7 +10057,8 @@ async function fetchViaRender(
     }
     const parsed = parseRenderResponse(body, url);
     if (!parsed) throw new Error("render service returned an invalid body");
-    return parsed;
+    const debugActions = readDebugActionCaptures(body);
+    return debugActions.length > 0 ? { ...parsed, debugActions } : parsed;
   } finally {
     clearTimeout(timer);
   }
@@ -9816,11 +10113,18 @@ async function fetchPage(
   url: string,
   renderUrl: string | null,
   authCtx?: { businessId: string; auth: BrowseAuth },
-  screenshot = false
-): Promise<{ finalUrl: string; text: string; html: string; screenshotBase64?: string }> {
+  screenshot = false,
+  debugBudget = 0
+): Promise<{
+  finalUrl: string;
+  text: string;
+  html: string;
+  screenshotBase64?: string;
+  debugActions?: DebugActionCapture[];
+}> {
   if (renderUrl) {
     try {
-      return await fetchViaRender(url, renderUrl, authCtx, screenshot);
+      return await fetchViaRender(url, renderUrl, authCtx, screenshot, debugBudget);
     } catch (e) {
       // Credentialed browse can't fall back to a static fetch (no login),
       // so surface the error (incl. BrowseLoginError) to the caller.
@@ -20358,6 +20662,14 @@ function buildContext(
   routing?: Record<string, unknown>
 ): Record<string, unknown> {
   const ctx: Record<string, unknown> = { vars: scope.vars, trigger: scope.trigger };
+  if (typeof scope.debugCaptureBytes === "number" && scope.debugCaptureBytes > 0) {
+    ctx.debugCaptureBytes = scope.debugCaptureBytes;
+  }
+  if (typeof scope.debugAttemptSeq === "number") {
+    ctx.debugAttemptSeq = scope.debugAttemptSeq;
+  }
+  // A full replace of context still cannot move these two keys backwards:
+  // trg_ai_flow_runs_keep_debug_counters keeps greatest(old, new).
   if (Object.keys(approval).length > 0) ctx.approval = approval;
   if (routing && Object.keys(routing).length > 0) ctx.routing = routing;
   return ctx;

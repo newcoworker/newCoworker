@@ -122,6 +122,20 @@ describe("the worker records them, so every tenant's failure keeps the reason", 
     expect(worker.slice(Math.max(0, at - 400), at)).toContain("pageDiag");
   });
 
+  it("keeps the failure shot and source in max mode too, not just screens mode", () => {
+    // Bugbot: in max mode captureScreenshots is false, so a render failure
+    // dropped the failure screenshot and page source and the step just
+    // retried. Both failure stores must also fire on debugMaxActive.
+    expect(worker).toContain(
+      "(scope.captureScreenshots || debugMaxActive(scope)) &&\n      e.screenshotBase64"
+    );
+    expect(worker).toContain(
+      "if ((scope.captureScreenshots || debugMaxActive(scope)) && failBase64) {"
+    );
+    expect(worker).not.toContain("scope.captureScreenshots && e.screenshotBase64");
+    expect(worker).not.toContain("if (scope.captureScreenshots && failBase64)");
+  });
+
   it("bounds the stored string, which shares ai_flow_runs.last_error", () => {
     expect(worker).toMatch(/slice\(0, 600\)/);
   });

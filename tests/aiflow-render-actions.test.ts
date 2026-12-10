@@ -1,6 +1,12 @@
 import { readFileSync } from "node:fs";
 import { describe, it, expect, vi } from "vitest";
 import {
+  captureWithin,
+  capturePageJpeg,
+  debugPageHtml,
+  boundDebugCapture,
+  DEBUG_CAPTURE_TIMEOUT_MS,
+  performForEach,
   checkActions,
   failedActionResult,
   performActions,
@@ -117,7 +123,8 @@ function makeStubPage(script: LocatorScript): { page: unknown; run: StubRun } {
       const err = clickErrors.length > 0 ? clickErrors.shift() : undefined;
       if (err) throw err;
       run.clicks++;
-    }
+    },
+    fill: async () => {}
   };
 
   const page = {
@@ -258,8 +265,229 @@ describe("click_text", () => {
 
     const acted = await performActions(page, [{ kind: "click_text", target: "Accept", value: "" }]);
     expect(acted.completed).toBe(1);
+    expect(acted.captures).toBeUndefined();
     expect(typeof acted.actionStartedAt).toBe("string");
     expect(Number.isNaN(Date.parse(acted.actionStartedAt ?? ""))).toBe(false);
+  });
+
+  it("captures a before and after frame for every action without the typed value", async () => {
+    const { page } = makeStubPage({});
+    const shots: string[] = [];
+    const acted = await performActions(
+      page,
+      [
+        { kind: "fill_selector", target: "input[name=email]", value: "secret-token-value" },
+        { kind: "click_text", target: "Save", value: "" }
+      ],
+      {
+        capture: async () => {
+          shots.push("frame");
+          return { screenshotBase64: "abc", pageSource: "<p>page</p>" };
+        }
+      }
+    );
+    expect(acted.completed).toBe(2);
+    expect(shots).toHaveLength(4);
+    expect(acted.captures).toHaveLength(2);
+    const dumped = JSON.stringify(acted.captures);
+    expect(dumped).not.toContain("secret-token-value");
+    expect(dumped).toContain("input[name=email]");
+    expect(dumped).toContain("Save");
+    expect(acted.captures?.[0]?.before?.screenshotBase64).toBe("abc");
+    expect(acted.captures?.[1]?.result).toBe("ok");
+
+    const { page: broken } = makeStubPage({ clickErrors: [timeoutError()] });
+    const failed = await performActions(
+      broken,
+      [{ kind: "click_text", target: "Missing", value: "" }],
+      { capture: async () => ({ pageSource: "<p>stuck</p>" }) }
+    );
+    expect(failed.error).toBeTruthy();
+    expect(failed.captures).toHaveLength(1);
+    expect(failed.captures?.[0]?.result).toBe("error");
+    expect(failed.captures?.[0]?.after?.pageSource).toBe("<p>stuck</p>");
+
+    const { page: shaky } = makeStubPage({});
+    const survived = await performActions(
+      shaky,
+      [{ kind: "click_text", target: "Save", value: "" }],
+      {
+        capture: async () => {
+          throw new Error("shot failed");
+        }
+      }
+    );
+    expect(survived.completed).toBe(1);
+    expect(survived.error).toBeUndefined();
+    expect(survived.captures?.[0]?.before).toBeUndefined();
+
+    vi.useFakeTimers();
+    let signal: AbortSignal | undefined;
+    const hung = captureWithin((_page, next) => {
+      signal = next;
+      return new Promise(() => {});
+    }, {});
+    await vi.advanceTimersByTimeAsync(DEBUG_CAPTURE_TIMEOUT_MS);
+    await expect(hung).resolves.toBeNull();
+    expect(signal?.aborted).toBe(true); // pragma: allowlist secret
+    vi.useRealTimers();
+  });
+
+  it("does not run page JavaScript to measure a timed debug shot", async () => {
+    let evaluated = 0;
+    const shots: Array<{ timeout?: number; signal?: AbortSignal; clip?: { height: number } }> = [];
+    const ac = new AbortController();
+    const page = {
+      viewportSize: () => ({ width: 800, height: 600 }),
+      evaluate: async () => {
+        evaluated += 1;
+        return { width: 1, height: 1 };
+      },
+      locator: () => ({
+        evaluate: async () => {
+          evaluated += 1;
+          return { width: 1, height: 1 };
+        }
+      }),
+      screenshot: async (opts: { timeout?: number; signal?: AbortSignal; clip?: { height: number } }) => {
+        shots.push(opts);
+        return Buffer.from("jpeg-bytes");
+      }
+    };
+    await capturePageJpeg(page, {
+      quality: 40,
+      maxHeight: 4000,
+      timeoutMs: DEBUG_CAPTURE_TIMEOUT_MS,
+      signal: ac.signal
+    });
+    expect(evaluated).toBe(0);
+    expect(shots[0]?.clip?.height).toBe(600);
+    expect(shots[0]?.timeout).toBe(DEBUG_CAPTURE_TIMEOUT_MS);
+    expect(shots[0]?.signal).toBe(ac.signal);
+  });
+
+  it("stops a debug HTML snapshot after the node cap instead of walking the whole document", () => {
+    const kids = Array.from({ length: 50 }, (_, i) => ({
+      nodeType: 1,
+      tagName: "P",
+      attributes: [
+        { name: "id", value: "p" + i },
+        { name: "value", value: "x".repeat(200) }
+      ],
+      childNodes: [{ nodeType: 3, textContent: "word ".repeat(100) }]
+    }));
+    const root = { nodeType: 1, tagName: "HTML", attributes: [], childNodes: kids };
+    const html = debugPageHtml(root, 500);
+    expect(html.length).toBeLessThanOrEqual(500);
+    expect(html).not.toContain("x".repeat(200));
+    expect(html.slice(0, 6)).toBe("<html>");
+    expect(html).toContain("</p>");
+  });
+
+  it("closes a head script so the page body survives redaction", () => {
+    const root = {
+      nodeType: 1,
+      tagName: "HTML",
+      attributes: [],
+      childNodes: [
+        {
+          nodeType: 1,
+          tagName: "HEAD",
+          attributes: [],
+          childNodes: [
+            {
+              nodeType: 1,
+              tagName: "SCRIPT",
+              attributes: [],
+              childNodes: [{ nodeType: 3, textContent: "var x = 1;" }]
+            }
+          ]
+        },
+        {
+          nodeType: 1,
+          tagName: "BODY",
+          attributes: [],
+          childNodes: [{ nodeType: 3, textContent: "Hello lead" }]
+        }
+      ]
+    };
+    const html = debugPageHtml(root, 5000);
+    expect(html).toContain("</script>");
+    expect(html.indexOf("</script>")).toBeLessThan(html.indexOf("Hello lead"));
+    expect(html).toContain("</body>");
+  });
+
+  it("stops capture after a frame that does not fit, and does not charge an aborted shot", async () => {
+    let calls = 0;
+    const oversized = boundDebugCapture(async () => {
+      calls += 1;
+      return { screenshotBase64: "x".repeat(80), pageSource: "y".repeat(80) };
+    }, 40);
+    expect(await oversized({})).toBeNull();
+    expect(await oversized({})).toBeNull();
+    expect(calls).toBe(1);
+
+    const ac = new AbortController();
+    let late = 0;
+    const dropped = boundDebugCapture(async () => {
+      late += 1;
+      ac.abort();
+      return { pageSource: "<p>kept</p>" };
+    }, 10_000);
+    expect(await dropped({}, ac.signal)).toBeNull();
+    const kept = await dropped({});
+    expect(kept?.pageSource).toBe("<p>kept</p>");
+    expect(late).toBe(2);
+  });
+
+  it("records debug frames for setup actions when setup fails before the loop", async () => {
+    const { page } = makeStubPage({ clickErrors: [timeoutError()] });
+    const shots: string[] = [];
+    const out = await performForEach(
+      page,
+      "a.row",
+      [{ kind: "click_text", target: "Save", value: "" }],
+      null,
+      null,
+      {
+        setupActions: [{ kind: "click_text", target: "Open tab", value: "" }],
+        capture: async () => {
+          shots.push("frame");
+          return { pageSource: "<p>setup</p>" };
+        }
+      }
+    );
+    expect(out.errors[0]).toContain("forEach setup actions failed");
+    expect(shots).toHaveLength(2);
+    expect(out.captures).toHaveLength(1);
+    expect(out.captures?.[0]?.target).toBe("Open tab");
+    expect(out.captures?.[0]?.result).toBe("error");
+  });
+
+  it("masks a debug shot without changing the page, so the next normal shot is clear", async () => {
+    const shots: Array<{ mask?: unknown }> = [];
+    const page = {
+      evaluate: async (fn: () => unknown) => {
+        expect(fn.toString()).not.toContain("webkit-text-security");
+        expect(fn.toString()).not.toContain("blur");
+        return { width: 800, height: 600 };
+      },
+      locator: (selector: string) => ({ selector }),
+      screenshot: async (opts: { mask?: unknown }) => {
+        shots.push(opts);
+        return Buffer.from("jpeg-bytes");
+      }
+    };
+    const masked = await capturePageJpeg(page, { quality: 40, maxHeight: 4000, mask: true });
+    const plain = await capturePageJpeg(page, { quality: 40, maxHeight: 4000 });
+    expect(masked).toBe(Buffer.from("jpeg-bytes").toString("base64"));
+    expect(plain).toBe(masked);
+    const mask = shots[0]?.mask as Array<{ selector: string }> | undefined;
+    expect(mask?.[0]?.selector).toContain("input");
+    expect(mask?.[0]?.selector).toContain("textarea");
+    expect(mask?.[0]?.selector).toContain("select");
+    expect(mask?.[0]?.selector).toContain("[contenteditable]");
+    expect(shots[1]?.mask).toBeUndefined();
   });
 
   it("keeps the last click that landed", async () => {

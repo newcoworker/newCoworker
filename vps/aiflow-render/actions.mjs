@@ -83,6 +83,191 @@ export const WHILE_PRESENT_PROBE_MS = Number(process.env.AIFLOW_WHILE_PRESENT_PR
  * "honestly chunked" to "timed out halfway and then did it twice".
  */
 export const MAX_FOREACH_ITEMS = Number(process.env.AIFLOW_MAX_FOREACH_ITEMS ?? 6);
+/** Debug-max frames returned in one render response. Past this, capture stops. */
+export const DEBUG_MAX_RESPONSE_FRAMES = 16;
+/** About 10 MB of debug frames in one render response, on top of the run budget. */
+export const DEBUG_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+/**
+ * Playwright mask for a debug shot. It covers inputs (including a password
+ * shown as text), textareas, selects, and contenteditable regions. The mask
+ * is drawn on the image only. The page itself is not changed, so a later
+ * step screenshot or email screenshot stays sharp.
+ */
+const DEBUG_MASK_SELECTOR = "input, textarea, select, [contenteditable]";
+/**
+ * A hung screenshot must not stall the action it is observing.
+ * Passed to Playwright as the screenshot timeout so the in-flight shot is
+ * cancelled, not merely abandoned while the next action waits behind it.
+ */
+export const DEBUG_CAPTURE_TIMEOUT_MS = 3000;
+
+/**
+ * JPEG of the page. `mask` adds the debug overlay and does not write styles.
+ * Returns base64, or throws so the caller can treat a failed shot as null.
+ */
+export async function capturePageJpeg(page, opts) {
+  // A debug capture must not run page JavaScript to measure the document.
+  // Playwright's evaluate timeout only waits until the element is attached.
+  // Once the callback runs, it is not cancelled, so a layout read keeps the
+  // next action queued after captureWithin has already stopped waiting.
+  // The screenshot itself is a browser command and does honor timeout and signal.
+  const bounded = opts.timeoutMs > 0;
+  let size;
+  if (bounded) {
+    const viewport = typeof page.viewportSize === "function" ? page.viewportSize() : null;
+    size = {
+      width: viewport && viewport.width ? viewport.width : 1280,
+      height: viewport && viewport.height ? viewport.height : 720
+    };
+  } else {
+    size = await page.evaluate(() => ({
+      width: Math.min(document.documentElement.scrollWidth || 1280, 1920),
+      height: document.documentElement.scrollHeight || 720
+    }));
+  }
+  const buf = await page.screenshot({
+    type: "jpeg",
+    quality: opts.quality,
+    clip: {
+      x: 0,
+      y: 0,
+      width: Math.max(size.width || 0, 320),
+      height: Math.max(Math.min(size.height || 0, opts.maxHeight), 240)
+    },
+    ...(opts.mask ? { mask: [page.locator(DEBUG_MASK_SELECTOR)] } : {}),
+    ...(bounded ? { timeout: opts.timeoutMs } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {})
+  });
+  return buf.toString("base64");
+}
+
+/**
+ * A short HTML snapshot for debug max.
+ *
+ * Full outerHTML is one uncancelable page callback: Playwright does not abort
+ * it once it has started, so a large document keeps the next action queued.
+ * This walk stops after a fixed node count and a character cap, and it skips
+ * long attribute values. Every element is closed. The uploader drops the body
+ * of a script, style, textarea, contenteditable, or selected option through
+ * the matching close tag, and an unclosed tag would swallow the rest of the page.
+ */
+export function debugPageHtml(root, maxChars) {
+  const cap = typeof maxChars === "number" && maxChars > 0 ? Math.floor(maxChars) : 0;
+  if (!root || cap === 0) return "";
+  const maxNodes = 2000;
+  const voidTags = {
+    area: 1, base: 1, br: 1, col: 1, embed: 1, hr: 1, img: 1,
+    input: 1, link: 1, meta: 1, param: 1, source: 1, track: 1, wbr: 1
+  };
+  let out = "";
+  let nodes = 0;
+
+  function write(node, reserved) {
+    const limit = cap - reserved;
+    if (!node || typeof node !== "object") return;
+    if (nodes >= maxNodes || out.length >= limit) return;
+    nodes += 1;
+    if (node.nodeType === 3) {
+      const text = typeof node.textContent === "string" ? node.textContent : "";
+      out += text.slice(0, limit - out.length);
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const tag = String(node.tagName || "div").toLowerCase();
+    let open = "<" + tag;
+    const attrs = node.attributes;
+    const count = attrs && typeof attrs.length === "number" ? attrs.length : 0;
+    for (let i = 0; i < count && open.length < limit - out.length; i++) {
+      const attr = attrs[i];
+      if (!attr || typeof attr.name !== "string") continue;
+      const value = typeof attr.value === "string" ? attr.value : "";
+      if (value.length > 80) continue;
+      const safe = value.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+      open += " " + attr.name + "=\"" + safe + "\"";
+    }
+    open += ">";
+    if (voidTags[tag]) {
+      if (open.length <= limit - out.length) out += open;
+      return;
+    }
+    const close = "</" + tag + ">";
+    if (open.length + close.length > limit - out.length) return;
+    out += open;
+    const kids = node.childNodes;
+    const kidCount = kids && typeof kids.length === "number" ? kids.length : 0;
+    for (let i = 0; i < kidCount; i++) {
+      if (out.length + close.length >= limit) break;
+      write(kids[i], reserved + close.length);
+    }
+    out += close;
+  }
+
+  write(root, 0);
+  return out;
+}
+
+function debugFrameCost(frame) {
+  if (!frame || typeof frame !== "object") return 0;
+  const shot = typeof frame.screenshotBase64 === "string" ? frame.screenshotBase64.length : 0;
+  const html = typeof frame.pageSource === "string" ? frame.pageSource.length : 0;
+  return Math.ceil(shot * 0.75) + html;
+}
+
+/**
+ * One debug-max capture callback for a render response.
+ *
+ * Stops before taking another shot once the byte budget or the frame cap
+ * is used up. A frame that does not fit marks the budget exhausted, so later
+ * actions do not keep screenshotting a page they will throw away.
+ * An aborted signal (the caller timed the capture out) does not charge the
+ * budget: the discarded shot must not consume room a later action needs.
+ */
+export function boundDebugCapture(captureFrame, budgetBytes) {
+  const requested = Number.isFinite(budgetBytes) && budgetBytes > 0 ? budgetBytes : 0;
+  const ceiling = Math.min(requested, DEBUG_MAX_RESPONSE_BYTES);
+  let used = 0;
+  let frames = 0;
+  return async (page, signal) => {
+    if (signal?.aborted || frames >= DEBUG_MAX_RESPONSE_FRAMES || used >= ceiling) return null;
+    const frame = await captureFrame(page, signal);
+    if (signal?.aborted || !frame) return null;
+    const cost = debugFrameCost(frame);
+    if (cost <= 0) return null;
+    if (used + cost > ceiling) {
+      used = ceiling;
+      return null;
+    }
+    used += cost;
+    frames += 1;
+    return frame;
+  };
+}
+
+/**
+ * Run a debug capture without letting it fail or stall the action.
+ * A timeout or a throw becomes null. The action's own result is unchanged.
+ */
+
+export async function captureWithin(capture, page) {
+  if (typeof capture !== "function") return null;
+  const ac = new AbortController();
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => capture(page, ac.signal)),
+      new Promise((resolve) => {
+        timer = setTimeout(() => {
+          ac.abort();
+          resolve(null);
+        }, DEBUG_CAPTURE_TIMEOUT_MS);
+      })
+    ]);
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 /**
  * Slice a forEachLink href list to the per-pass cap, reporting the cut.
@@ -255,7 +440,7 @@ export const FOREACH_LINK_STEADY_POLL_MS = Number(
 export const FOREACH_LIST_WAIT_SLACK_MS = 25;
 
 /**
- * REDEPLOY MARKER — merging this file does NOT ship it.
+ * REDEPLOY MARKER: merging this file does NOT ship it.
  *
  * vps/aiflow-render runs as a per-tenant sidecar container built from a
  * manually redeployed tree, not from main: after this change merges, each
@@ -268,7 +453,7 @@ export const FOREACH_LIST_WAIT_SLACK_MS = 25;
  * edit cannot silently drop the reminder.
  */
 export const FOREACH_LIST_WAIT_REDEPLOY_NOTE =
-  "REDEPLOY REQUIRED: vps/aiflow-render ships on a manual per-tenant sidecar redeploy, not on merge — run `tsx debug/redeploy-aiflow-render.ts --business-id <uuid>` after merging (Amy Laidlaw: 621a5b0d-c2ad-449f-9d74-9d50e7b27fa3).";
+  "REDEPLOY REQUIRED: vps/aiflow-render ships on a manual per-tenant sidecar redeploy, not on merge. Run `tsx debug/redeploy-aiflow-render.ts --business-id <uuid>` after merging (Amy Laidlaw: 621a5b0d-c2ad-449f-9d74-9d50e7b27fa3).";
 
 /**
  * Wait for a forEachLink list to hydrate AND stop growing, under a single
@@ -408,7 +593,7 @@ export function formatForEachWaitNote(listWait, selector) {
   if (listWait.timedOut) {
     return (
       `forEachLink "${selector}": list wait timed out after ${waited} with ` +
-      `${rows} row(s) seen and the count still growing — snapshot may be partial`
+      `${rows} row(s) seen and the count still growing. Snapshot may be partial`
     );
   }
   return `forEachLink "${selector}": waited ${waited}, ${rows} row(s), count stable`;
@@ -519,7 +704,7 @@ async function waitForForEachDrawer(page, wantOpen, timeoutMs) {
  * href path: a weekly bulk update shouldn't stop because one lead's drawer
  * changed.
  */
-async function performForEachRowInPlace(page, forEachLink, row, actions) {
+async function performForEachRowInPlace(page, forEachLink, row, actions, opts = {}) {
   // Find, mark, and click the row in ONE synchronous evaluate: a list that
   // re-renders between a find and a click could hand the click to a different
   // row, and the mark is what keeps a re-rendered list from handing the same
@@ -567,7 +752,10 @@ async function performForEachRowInPlace(page, forEachLink, row, actions) {
       error: `forEachLink "${forEachLink}": update drawer did not open for "${row.text.slice(0, 80)}"`
     };
   }
-  const acted = await performActions(page, actions);
+  const acted = await performActions(page, actions, {
+    ...(opts.capture ? { capture: opts.capture } : {}),
+    ...(opts.referralId ? { referralId: opts.referralId } : {})
+  });
   // Return to the list for the next row: the drawer normally closes on "Save
   // update". If it lingers (an action sequence that never saved), dismiss it
   // so the next row's click does not land behind an open drawer. A stuck
@@ -585,8 +773,16 @@ async function performForEachRowInPlace(page, forEachLink, row, actions) {
     }
   }
   return acted.error
-    ? { completed: acted.completed, error: `${row.text.slice(0, 80)}: ${acted.error}` }
-    : { completed: acted.completed, error: null };
+    ? {
+        completed: acted.completed,
+        error: `${row.text.slice(0, 80)}: ${acted.error}`,
+        ...(Array.isArray(acted.captures) ? { captures: acted.captures } : {})
+      }
+    : {
+        completed: acted.completed,
+        error: null,
+        ...(Array.isArray(acted.captures) ? { captures: acted.captures } : {})
+      };
 }
 
 /**
@@ -605,15 +801,27 @@ async function performForEachRowInPlace(page, forEachLink, row, actions) {
  * the worker reads as fail_collect): reporting an empty list would close the
  * sweep as done while the tab never opened.
  *
+ * opts.capture (optional): a debug-max capture callback, threaded into the
+ * setup actions and the per-row performActions calls. The frames come back
+ * as `captures` on the return (omitted when empty), including when setup
+ * fails and the loop never starts. opts.referralId (optional) is likewise
+ * threaded through to performActions.
+ *
  * Moved here from server.mjs so the loop is importable and unit-testable
  * (server.mjs calls app.listen at import time and exports nothing).
  */
 export async function performForEach(page, forEachLink, actions, matchNames, listWait = null, opts = {}) {
+  const actionOpts = {
+    ...(opts.capture ? { capture: opts.capture } : {}),
+    ...(opts.referralId ? { referralId: opts.referralId } : {})
+  };
   const setupActions = Array.isArray(opts.setupActions) ? opts.setupActions : null;
   let setupCompleted = 0;
+  let setupCaptures = [];
   if (setupActions && setupActions.length > 0) {
-    const setup = await performActions(page, setupActions);
+    const setup = await performActions(page, setupActions, actionOpts);
     setupCompleted = setup.completed;
+    if (Array.isArray(setup.captures)) setupCaptures = setup.captures;
     if (setup.error) {
       return {
         items: 0,
@@ -630,7 +838,8 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
           empty: false
         },
         notes: [],
-        errors: [`forEach setup actions failed: ${setup.error}`.slice(0, 200)]
+        errors: [`forEach setup actions failed: ${setup.error}`.slice(0, 200)],
+        ...(setupCaptures.length ? { captures: setupCaptures } : {})
       };
     }
   }
@@ -700,7 +909,8 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
       actionsCompleted: setupCompleted,
       listWait,
       notes: [],
-      errors: [`forEachLink "${forEachLink}": ${String(e?.message ?? e)}`.slice(0, 200)]
+      errors: [`forEachLink "${forEachLink}": ${String(e?.message ?? e)}`.slice(0, 200)],
+      ...(setupCaptures.length ? { captures: setupCaptures } : {})
     };
   }
   // Report the TRUE match count and surface any overflow as failures so the
@@ -728,6 +938,7 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
   if (listWait.timedOut || totalMatched === 0) {
     notes.push(formatForEachWaitNote(listWait, forEachLink));
   }
+  const captures = [...setupCaptures];
   for (const row of rows) {
     if (row.href) {
       try {
@@ -738,7 +949,8 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
         errors.push(`goto ${row.href}: ${String(e?.message ?? e)}`.slice(0, 200));
         continue;
       }
-      const acted = await performActions(page, actions);
+      const acted = await performActions(page, actions, actionOpts);
+      if (Array.isArray(acted.captures)) captures.push(...acted.captures);
       actionsCompleted += acted.completed;
       if (acted.error) {
         failed++;
@@ -748,7 +960,8 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
       }
       continue;
     }
-    const inPlace = await performForEachRowInPlace(page, forEachLink, row, actions);
+    const inPlace = await performForEachRowInPlace(page, forEachLink, row, actions, actionOpts);
+    if (Array.isArray(inPlace.captures)) captures.push(...inPlace.captures);
     actionsCompleted += inPlace.completed;
     if (inPlace.error) {
       failed++;
@@ -765,7 +978,8 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
     actionsCompleted,
     listWait,
     notes,
-    errors: errors.slice(0, 20)
+    errors: errors.slice(0, 20),
+    ...(captures.length ? { captures } : {})
   };
 }
 
@@ -2332,6 +2546,7 @@ async function finishWithContactCard(page, actions, opts, result) {
       completed: actions.length,
       ...(result.recovery ? { recovery: result.recovery } : {}),
       ...(result.actionStartedAt ? { actionStartedAt: result.actionStartedAt } : {}),
+      ...(result.captures ? { captures: result.captures } : {}),
       contactCard: { via: card.via }
     };
   } catch {
@@ -2366,7 +2581,13 @@ export async function performActions(page, actions, opts = {}) {
     actionStartedAt = new Date().toISOString();
   };
   const clickOpts = { onDispatch };
-  for (const a of actions) {
+  const captures = [];
+  for (let i = 0; i < actions.length; i++) {
+    const a = actions[i];
+    const capturing = typeof opts.capture === "function";
+    const startedAt = capturing ? new Date().toISOString() : "";
+    const before = capturing ? await captureWithin(opts.capture, page) : null;
+    let actionError = null;
     try {
       try {
         await runAction(page, a, clickOpts);
@@ -2399,19 +2620,59 @@ export async function performActions(page, actions, opts = {}) {
       await page.waitForLoadState("networkidle", { timeout: NAV_TIMEOUT_MS }).catch(() => {});
       completed++;
     } catch (e) {
+      actionError = e;
+    }
+    const after = capturing ? await captureWithin(opts.capture, page) : null;
+    if (capturing) {
+      captures.push(
+        debugActionCapture(
+          a,
+          actionError ? "error" : "ok",
+          actionError ? condenseError(`${a.kind} "${a.target}": ${String(actionError?.message ?? actionError)}`) : "",
+          startedAt,
+          before,
+          after
+        )
+      );
+    }
+    if (actionError) {
       return finishWithContactCard(page, actions, opts, {
         completed,
         ...(recovery ? { recovery } : {}),
         ...(actionStartedAt ? { actionStartedAt } : {}),
-        error: condenseError(`${a.kind} "${a.target}": ${String(e?.message ?? e)}`)
+        ...(captures.length ? { captures } : {}),
+        error: condenseError(`${a.kind} "${a.target}": ${String(actionError?.message ?? actionError)}`)
       });
     }
   }
   return finishWithContactCard(page, actions, opts, {
     completed,
     ...(recovery ? { recovery } : {}),
-    ...(actionStartedAt ? { actionStartedAt } : {})
+    ...(actionStartedAt ? { actionStartedAt } : {}),
+    ...(captures.length ? { captures } : {})
   });
+}
+
+/**
+ * One debug-max record. The typed `value` (a fill or a select) is never
+ * copied. click_role's accessible name is the target, so it is kept as
+ * target text and redacted later by the worker.
+ */
+function debugActionCapture(action, result, error, startedAt, before, after) {
+  const named =
+    action.kind === "click_role"
+      ? `${action.target} ${typeof action.value === "string" ? action.value : ""}`.trim()
+      : action.target;
+  return {
+    action: action.kind,
+    ...(typeof named === "string" && named ? { target: named.slice(0, 200) } : {}),
+    result,
+    ...(error ? { error } : {}),
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    ...(before ? { before } : {}),
+    ...(after ? { after } : {})
+  };
 }
 
 /**
