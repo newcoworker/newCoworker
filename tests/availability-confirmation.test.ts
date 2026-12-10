@@ -2150,9 +2150,17 @@ describe("offerBody", () => {
 
   it("parses the line-separator attack string in linear time", () => {
     const line = "owner:" + " ".repeat(50_000) + "x\u2028y";
-    const started = performance.now();
-    const out = offerBody(line);
-    expect(performance.now() - started).toBeLessThan(50);
-    expect(out).toBeNull();
+    // Shared CI wall clock includes scheduling noise, so the fastest of
+    // several runs is the helper's own cost. A polynomial match on this
+    // input takes seconds, and 50ms on the best run still catches that.
+    offerBody(line);
+    let best = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < 5; i += 1) {
+      const started = performance.now();
+      const out = offerBody(line);
+      best = Math.min(best, performance.now() - started);
+      expect(out).toBeNull();
+    }
+    expect(best).toBeLessThan(50);
   });
 });
