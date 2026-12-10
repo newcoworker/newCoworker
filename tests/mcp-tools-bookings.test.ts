@@ -148,11 +148,37 @@ describe("calendar_list_bookings", () => {
   });
 
   it("derives phone and email from the attendee key, and skips the meeting lookup when no row names one", async () => {
-    const emailRow = { ...ROW, id: "bk-2", attendee_key: "email:ada@example.com", attendee_email: null, meeting_type_id: null };
-    const nameRow = { ...ROW, id: "bk-3", attendee_key: "name:ada lovelace", attendee_email: null, meeting_type_id: null };
-    vi.mocked(listLedgerBookingsPage).mockResolvedValue({ rows: [emailRow, nameRow], nextCursor: null });
+    const emailRow = {
+      ...ROW,
+      id: "bk-2",
+      attendee_key: "email:ada@example.com",
+      attendee_name: null,
+      attendee_email: null,
+      meeting_type_id: null
+    };
+    const nameRow = {
+      ...ROW,
+      id: "bk-3",
+      attendee_key: "name:ada lovelace",
+      attendee_name: null,
+      attendee_email: null,
+      meeting_type_id: null
+    };
+    const blankNameRow = {
+      ...ROW,
+      id: "bk-4",
+      attendee_key: "name:",
+      attendee_name: "  ",
+      attendee_email: null,
+      meeting_type_id: null
+    };
+    vi.mocked(listLedgerBookingsPage).mockResolvedValue({
+      rows: [emailRow, nameRow, blankNameRow],
+      nextCursor: null
+    });
     const result = (await runTool(calendarListBookingsTool, {}, AUTH)) as {
       bookings: Array<{
+        attendeeName: string | null;
         attendeePhone: string | null;
         attendeeEmail: string | null;
         meetingName: string | null;
@@ -160,14 +186,21 @@ describe("calendar_list_bookings", () => {
     };
     expect(listMeetingTypes).not.toHaveBeenCalled();
     expect(result.bookings[0]).toMatchObject({
+      attendeeName: null,
       attendeePhone: null,
       attendeeEmail: "ada@example.com",
       meetingName: null
     });
     expect(result.bookings[1]).toMatchObject({
+      attendeeName: "ada lovelace",
       attendeePhone: null,
       attendeeEmail: null,
       meetingName: null
+    });
+    expect(result.bookings[2]).toMatchObject({
+      attendeeName: null,
+      attendeePhone: null,
+      attendeeEmail: null
     });
   });
 

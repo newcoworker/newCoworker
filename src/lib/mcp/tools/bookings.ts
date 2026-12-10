@@ -44,6 +44,17 @@ function attendeeEmailOf(row: BookingRow): string | null {
   return row.attendee_key.slice("email:".length) || null;
 }
 
+/**
+ * The stored name wins. A booking with no phone or email keeps the name
+ * only in a `name:` key, and that column is null, so the key is the name.
+ */
+function attendeeNameOf(row: BookingRow): string | null {
+  const column = row.attendee_name?.trim();
+  if (column) return column;
+  if (!row.attendee_key.startsWith("name:")) return null;
+  return row.attendee_key.slice("name:".length).trim() || null;
+}
+
 /** Meeting-type names for the rows that carry one; no query when none do. */
 async function meetingNameMap(
   businessId: string,
@@ -66,7 +77,7 @@ function shapeBooking(
 ) {
   return {
     bookingId: row.id,
-    attendeeName: row.attendee_name,
+    attendeeName: attendeeNameOf(row),
     attendeeEmail: attendeeEmailOf(row),
     attendeePhone: attendeePhoneOf(row),
     startIso: row.start_at,
