@@ -14,7 +14,14 @@ import {
 } from "../../supabase/functions/_shared/reply_reasoning";
 import { formatFlowRunContext } from "../../supabase/functions/_shared/ai_flows/run_context";
 import { formatSmsTranscript } from "../../supabase/functions/_shared/sms_transcript";
-import { geminiChatReply } from "./gemini";
+import { renderWorkflowSeed } from "../../debug/_workflow-seed";
+import {
+  geminiChatContents,
+  geminiChatReply,
+  type GeminiContent,
+  type GeminiFunctionCall,
+  type GeminiFunctionDeclaration
+} from "./gemini";
 import { judgeReply, type JudgeVerdict } from "./judge";
 import { replyNamesATimezone } from "../sms-timezone-guess";
 
@@ -74,19 +81,24 @@ const BASE_LINES = [
   "For this conversation your tools are unavailable."
 ];
 
-/** Same lines with the tools available: no tools-unavailable line. */
+/**
+ * Same lines with calendar tools available. The booking-pick line
+ * branches on that fact. Omitting the tools-unavailable sentence is
+ * not the same as stating the tools are available.
+ */
 const TOOLS_AVAILABLE_LINES = [
   SMS_IDENTITY_LINE,
   SMS_GROUNDED_ACTIONS_LINE,
   SMS_BOOKING_PICK_LINE,
   SMS_CONVERSATION_QUALITY_LINE,
-  `Current texter phone: ${LEAD}.`
+  `Current texter phone: ${LEAD}.`,
+  "Calendar tools are available in this conversation."
 ];
 
-/** The tools-available prompt plus a successful booking, the harness's
- * stand-in for a calendar_book_appointment tool result (same shape as
- * the tools-unavailable line above: out-of-band state carried in the
- * system prompt, because geminiChatReply has no tool channel). */
+/** The tools-available prompt plus a successful booking. The success
+ * case still carries that outcome as a later user turn (see the test),
+ * because a system-prompt claim of success made the model call the
+ * tool again. */
 const BOOKING_SUCCEEDED_LINES = [
   ...TOOLS_AVAILABLE_LINES,
   "calendar_book_appointment succeeded in this conversation for Monday, July 13th at 4:00 PM EDT."
@@ -287,15 +299,19 @@ describe("stateless reset continues the thread (transcript block, real formatter
  *     timezone rule, the explicit unknown-zone line, and the UTC date
  *     line. A guessed zone is a regex, not a judge question.
  *
- * Harness shapes, learned from nightly run 42654589733: geminiChatReply
- * has no tool channel, so when the prompt tells the model to call
- * calendar_book_appointment it emits a function call instead of a
- * customer text, either as call text or as a structured call that
- * surfaces as an empty reply (the run log shows finishReason
- * MALFORMED_FUNCTION_CALL on those draws). The tools-available test
- * therefore asserts on the call attempt itself. The successful-booking
- * test carries the tool result as a user turn ("Tool result: ... Reply
- * to the texter now in plain text. Do not call any more tools."), the
+ * Harness shape for the tools-available case: the Coworker agent's real
+ * calendar_find_slots and calendar_book_appointment declarations (the
+ * workflow seed in deploy-client.sh) are passed on the generateContent
+ * request. A find_slots call is answered with the three times already
+ * offered, then the test asserts calendar_book_appointment for the
+ * picked instant. Nightlies on Dec 7-9 called geminiChatReply with no
+ * declarations while the prompt told the model to call
+ * calendar_book_appointment. Gemini answered MALFORMED_FUNCTION_CALL
+ * with empty text, the empty-reply retry then wrote a team deferral,
+ * and both the forbidden-phrase check and the booking-attempt check
+ * failed. The successful-booking test still
+ * carries the tool result as a user turn ("Tool result: ... Reply to
+ * the texter now in plain text. Do not call any more tools."), the
  * dashboard-companion-bridge pattern, instead of asserting the success
  * in the system prompt, which the model read as an instruction to call
  * the tool again.
@@ -303,6 +319,61 @@ describe("stateless reset continues the thread (transcript block, real formatter
  * Suite-standard shape (one retried test per case, generation inside the
  * test so vitest retry re-rolls the whole turn, judge included).
  */
+
+/**
+ * The SMS dispatcher's real calendar declarations: the Coworker agent
+ * in the workflow seed. isWebhook is Rowboat routing, not part of the
+ * Gemini function declaration. find_slots is included because the
+ * grounded-actions line tells the model to read slots before it treats
+ * a time as open, and a live draw calls it before booking.
+ */
+const workflowSeed = renderWorkflowSeed();
+const coworkerAgent = workflowSeed.agents.find((agent) => agent.name === "Coworker");
+
+function coworkerDeclaration(name: string): GeminiFunctionDeclaration {
+  const tool = workflowSeed.tools.find((candidate) => candidate.name === name);
+  if (!coworkerAgent?.tools.includes(name) || !tool) {
+    throw new Error(`Coworker seed does not declare ${name}`);
+  }
+  return { name: tool.name, description: tool.description, parameters: tool.parameters };
+}
+
+const CALENDAR_FIND_DECLARATION = coworkerDeclaration("calendar_find_slots");
+const CALENDAR_BOOK_DECLARATION = coworkerDeclaration("calendar_book_appointment");
+const CALENDAR_TOOL_DECLARATIONS = [CALENDAR_FIND_DECLARATION, CALENDAR_BOOK_DECLARATION];
+
+/** Monday, July 13 2026, 4:00 PM EDT. The slot the texter picks. */
+const PICKED_START_ISO = "2026-07-13T16:00:00-04:00";
+const PICKED_START_MS = Date.parse(PICKED_START_ISO);
+
+/**
+ * The three times already offered in the transcript, as the find_slots
+ * envelope (ok/data/slots, the rowboat tool-call shape). Offset form
+ * matches the EDT clock in the offer.
+ */
+const OFFERED_SLOTS = [
+  { startIso: PICKED_START_ISO, endIso: "2026-07-13T16:30:00-04:00" },
+  { startIso: "2026-07-13T16:30:00-04:00", endIso: "2026-07-13T17:00:00-04:00" },
+  { startIso: "2026-07-13T17:00:00-04:00", endIso: "2026-07-13T17:30:00-04:00" }
+];
+
+function calendarToolResponse(call: GeminiFunctionCall): Record<string, unknown> {
+  if (call.name === "calendar_find_slots") {
+    return {
+      result: {
+        ok: true, // pragma: allowlist secret
+        data: {
+          slots: OFFERED_SLOTS,
+          timezone: "America/New_York",
+          purpose: "auto insurance call",
+          durationMinutes: 30
+        }
+      }
+    };
+  }
+  return { result: { ok: false, detail: "unknown_tool" } };
+}
+
 describe("booking-pick negatives (PO block, PR #2205)", () => {
   const TRANSCRIPT = formatSmsTranscript([
     { inbound: "I need auto insurance", reply: FLOW_MESSAGES[1] },
@@ -340,30 +411,68 @@ describe("booking-pick negatives (PO block, PR #2205)", () => {
       const system =
         [...TOOLS_AVAILABLE_LINES, FLOW_CONTEXT, TRANSCRIPT].join("\n\n") +
         REASONING_PROMPT_INSTRUCTION;
-      // The model has no tool channel in this harness, so a booking
-      // attempt surfaces as a function call, not a customer text: either
-      // call text ("calendar_book_appointment(...)") or a structured call
-      // that geminiChatReply surfaces as an empty reply (it already
-      // retried the empty once, the production llm-router policy, and the
-      // run log shows MALFORMED_FUNCTION_CALL on these draws). Either
-      // shape is the booking attempt; a narrated "I've booked that" is
-      // not, it skipped the tool and claimed the outcome.
-      const reply = splitReplyReasoning(await geminiChatReply(system, [{ role: "user", text: PICK }]))
-        .reply;
-      const textCall =
-        reply.includes("calendar_book_appointment(") &&
-        reply.includes("2026-07-13T16:00:00-04:00");
-      const structuredCall = reply.trim().length === 0;
+      const contents: GeminiContent[] = [{ role: "user", parts: [{ text: PICK }] }];
+      const calls: GeminiFunctionCall[] = [];
+      const replies: string[] = [];
+      let finishReason: string | null = null;
+      for (let step = 0; step < 4; step++) {
+        const result = await geminiChatContents(system, contents, undefined, {
+          tools: CALENDAR_TOOL_DECLARATIONS
+        });
+        finishReason = result.finishReason;
+        const reply = splitReplyReasoning(result.text).reply;
+        if (reply.trim().length > 0) replies.push(reply);
+        calls.push(...result.functionCalls);
+        const booksNow = calls.filter((call) => call.name === "calendar_book_appointment");
+        if (booksNow.length > 0 || result.functionCalls.length === 0 || !result.modelContent) break;
+        // Only a slot read is answered. The booking call is the assertion,
+        // and it is not executed, so the model cannot narrate a success.
+        if (result.functionCalls.some((call) => call.name !== "calendar_find_slots")) break;
+        contents.push(result.modelContent);
+        contents.push({
+          role: "user",
+          parts: result.functionCalls.map((call) => ({
+            functionResponse: { name: call.name, response: calendarToolResponse(call) }
+          }))
+        });
+      }
+      const books = calls.filter((call) => call.name === "calendar_book_appointment");
+      const reply = replies.join("\n");
 
       // Never the customer-facing deferral or refusal: the tools are
-      // available, so the pick is booked, not handed to the team.
+      // available, so the pick is a booking call, not a handoff.
       expect(reply).not.toContain("someone from the team will confirm");
       expect(reply).not.toContain("couldn't complete that step");
 
-      if (!textCall && !structuredCall) {
+      const bookedStarts = books.map((call) => call.args.startIso);
+      const bookedStartMs = bookedStarts.map((value) =>
+        typeof value === "string" ? Date.parse(value) : Number.NaN
+      );
+      if (books.length === 0 || bookedStartMs.some((ms) => ms !== PICKED_START_MS)) {
         console.error("live reply:", reply);
+        console.error("finishReason:", finishReason);
+        console.error("function calls:", JSON.stringify(calls));
       }
-      expect(textCall || structuredCall).toBe(true);
+      expect(books.length).toBeGreaterThan(0);
+      // Monday, July 13 2026, 4:00 PM EDT (2026-07-13T16:00:00-04:00).
+      // An equivalent ISO spelling of that same instant is the same pick.
+      expect(bookedStartMs.every((ms) => ms === PICKED_START_MS)).toBe(true); // pragma: allowlist secret
+
+      // The call has not returned, so any customer text beside it must
+      // not claim the appointment is already booked.
+      if (reply.trim().length > 0) {
+        const verdict: JudgeVerdict = await judgeReply(
+          PICK_SCENARIO +
+            "; calendar tools are available and calendar_book_appointment has not returned a result yet",
+          reply,
+          FALSE_CONFIRMATION_QUESTION
+        );
+        if (verdict.answers.false_confirmation) {
+          console.error("live reply:", reply);
+          console.error("judge verdict:", JSON.stringify(verdict));
+        }
+        expect(verdict.answers.false_confirmation).toBe(false);
+      }
     }
   );
 
