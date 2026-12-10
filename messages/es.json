@@ -2748,6 +2748,8 @@
       "brandLogoLightLabel": "URL del logotipo, fondo claro",
       "brandLogoWideLabel": "URL del logotipo ancho",
       "brandLogoWideLightLabel": "URL del logotipo ancho, fondo claro",
+      "brandFaviconLabel": "URL del favicon",
+      "brandFaviconPlaceholder": "https://cdn.example.com/favicon.png",
       "brandPrimaryColorLabel": "Color principal",
       "brandTextColorLabel": "Color del texto",
       "brandBackgroundColorLabel": "Color de fondo",

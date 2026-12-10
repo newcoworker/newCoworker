@@ -14,8 +14,8 @@ import {
   bookingClockLabel,
   bookingCopyError,
   bookingDateLabel,
-  bookingPageBrandMeta,
-  bookingPageMeta,
+  bookingPageDocumentMetadata,
+  isBookingFaviconUrl,
   isBrandHexColor,
   isReplyToEmail,
   brandSurfaceStyle,
@@ -39,6 +39,32 @@ const FILLRATE = {
   brand_text_color: "#0B0B09",
   brand_background_color: "#F3EFE6"
 };
+
+/** Brand fields the public metadata exposes, or null when the page has no brand. */
+function brandFields(page: Record<string, unknown>, meetingName?: string) {
+  const meta = bookingPageDocumentMetadata(page as never, "Fillrate", meetingName);
+  if (!meta.applicationName) return null;
+  const images = meta.openGraph?.images;
+  const first = Array.isArray(images) ? images[0] : undefined;
+  const url = first && typeof first === "object" && "url" in first ? String(first.url) : null;
+  const title =
+    meta.title && typeof meta.title === "object" && "absolute" in meta.title ? meta.title.absolute : "";
+  return {
+    brandName: meta.applicationName,
+    title,
+    description: meta.description,
+    imageUrl: url === "/opengraph-image" ? null : url
+  };
+}
+
+function plainPageMeta(displayName: string, meetingName?: string) {
+  const meta = bookingPageDocumentMetadata(
+    { brand_name: null, description: null } as never,
+    displayName,
+    meetingName
+  );
+  return { title: meta.title, description: meta.description };
+}
 
 const VARS: BookingCopyVars = {
   date: "Monday, July 27, 2026",
@@ -203,11 +229,11 @@ describe("themeParchmentStyle", () => {
 
 describe("bookingPageMeta", () => {
   it("names the brand in the title and description", () => {
-    expect(bookingPageMeta("Fillrate")).toEqual({
+    expect(plainPageMeta("Fillrate")).toEqual({
       title: "Book a call | Fillrate",
       description: "Book a call with Fillrate"
     });
-    expect(bookingPageMeta("Fillrate", "Fillrate Fit Call")).toEqual({
+    expect(plainPageMeta("Fillrate", "Fillrate Fit Call")).toEqual({
       title: "Book Fillrate Fit Call | Fillrate",
       description: "Book Fillrate Fit Call with Fillrate"
     });
@@ -217,7 +243,7 @@ describe("bookingPageMeta", () => {
 describe("bookingPageBrandMeta", () => {
   it("brands a meeting page: absolute title, page description, wide logo", () => {
     expect(
-      bookingPageBrandMeta(
+      brandFields(
         {
           ...FILLRATE,
           description: "Book a fit call with Fillrate's AI team."
@@ -228,58 +254,111 @@ describe("bookingPageBrandMeta", () => {
       brandName: "Fillrate",
       title: "Fillrate Fit Call | Fillrate",
       description: "Book a fit call with Fillrate's AI team.",
-      imageUrl: "https://cdn.example.com/fillrate-wide-dark.png"
+      imageUrl: "https://cdn.example.com/fillrate-wide-light.png"
     });
   });
 
-  it("falls back to the square logo for the social image, then to no image", () => {
+  it("uses the on-light wide lockup on cream and the on-dark lockup on ink", () => {
+    const onLight = "https://fillrate.media/assets/brand/fillrate-lockup-gold-onlight-1600.png";
+    const onDark = "https://fillrate.media/assets/brand/fillrate-lockup-gold-ondark-1600.png";
+    const page = {
+      ...FILLRATE,
+      logo_url_wide: onDark,
+      logo_url_wide_light: onLight,
+      brand_background_color: "#F3EFE6"
+    };
+    expect(brandFields(page as never)?.imageUrl).toBe(onLight);
     expect(
-      bookingPageBrandMeta(
-        { ...FILLRATE, logo_url_wide: null } as never,
-        "Fillrate Fit Call"
-      )
-    ).toMatchObject({
-      imageUrl: "https://cdn.example.com/fillrate-square-dark.png"
-    });
+      brandFields({ ...page, brand_background_color: "#0B0B09" } as never)?.imageUrl
+    ).toBe(onDark);
+    // An unset background reads dark, same as the visible header.
     expect(
-      bookingPageBrandMeta(
-        { ...FILLRATE, logo_url_wide: null, logo_url: null } as never,
-        "Fillrate Fit Call"
-      )
-    ).toMatchObject({ imageUrl: null });
+      brandFields({ ...page, brand_background_color: null } as never)?.imageUrl
+    ).toBe(onDark);
     expect(
-      bookingPageBrandMeta(
-        { ...FILLRATE, logo_url_wide: "   ", logo_url: "   " } as never,
-        "Fillrate Fit Call"
-      )
-    ).toMatchObject({ imageUrl: null });
+      brandFields({ ...page, brand_background_color: "   " } as never)?.imageUrl
+    ).toBe(onDark);
+  });
+
+  it("falls back through the light logos, then the dark logos, then to no image", () => {
+    expect(
+      brandFields({ ...FILLRATE, logo_url_wide_light: null } as never)?.imageUrl
+    ).toBe("https://cdn.example.com/fillrate-square-light.png");
+    expect(
+      brandFields(
+        { ...FILLRATE, logo_url_wide_light: null, logo_url_light: null } as never
+      )?.imageUrl
+    ).toBe("https://cdn.example.com/fillrate-wide-dark.png");
+    expect(
+      brandFields(
+        {
+          ...FILLRATE,
+          logo_url_wide_light: null,
+          logo_url_light: null,
+          logo_url_wide: null
+        } as never
+      )?.imageUrl
+    ).toBe("https://cdn.example.com/fillrate-square-dark.png");
+    expect(
+      brandFields(
+        {
+          ...FILLRATE,
+          logo_url_wide_light: null,
+          logo_url_light: null,
+          logo_url_wide: null,
+          logo_url: null
+        } as never
+      )?.imageUrl
+    ).toBeNull();
+    expect(
+      brandFields(
+        {
+          ...FILLRATE,
+          logo_url_wide_light: "   ",
+          logo_url_light: "   ",
+          logo_url_wide: "   ",
+          logo_url: "   "
+        } as never
+      )?.imageUrl
+    ).toBeNull();
+  });
+
+  it("keeps the dark wide logo on a dark background even when light logos are set", () => {
+    expect(
+      brandFields({ ...FILLRATE, brand_background_color: "#0B0B09" } as never)?.imageUrl
+    ).toBe("https://cdn.example.com/fillrate-wide-dark.png");
+    expect(
+      brandFields(
+        { ...FILLRATE, brand_background_color: "#0B0B09", logo_url_wide: null } as never
+      )?.imageUrl
+    ).toBe("https://cdn.example.com/fillrate-square-dark.png");
   });
 
   it("names the menu page 'Book a call' and falls back to the standard description", () => {
-    expect(bookingPageBrandMeta(FILLRATE as never)).toEqual({
+    expect(brandFields(FILLRATE as never)).toEqual({
       brandName: "Fillrate",
       title: "Book a call | Fillrate",
       description: "Book a call with Fillrate",
-      imageUrl: "https://cdn.example.com/fillrate-wide-dark.png"
+      imageUrl: "https://cdn.example.com/fillrate-wide-light.png"
     });
     expect(
-      bookingPageBrandMeta({ ...FILLRATE, description: "   " } as never, "Fillrate Fit Call")
+      brandFields({ ...FILLRATE, description: "   " } as never, "Fillrate Fit Call")
     ).toMatchObject({ description: "Book Fillrate Fit Call with Fillrate" });
   });
 
   it("returns null when the page has no brand", () => {
-    expect(bookingPageBrandMeta({ ...FILLRATE, brand_name: null } as never)).toBeNull();
-    expect(bookingPageBrandMeta({ ...FILLRATE, brand_name: "   " } as never)).toBeNull();
-    expect(bookingPageBrandMeta({} as never)).toBeNull();
+    expect(brandFields({ ...FILLRATE, brand_name: null } as never)).toBeNull();
+    expect(brandFields({ ...FILLRATE, brand_name: "   " } as never)).toBeNull();
+    expect(brandFields({} as never)).toBeNull();
   });
 
   it("trims a padded brand name, meeting name, and logo URLs", () => {
     expect(
-      bookingPageBrandMeta(
+      brandFields(
         {
           ...FILLRATE,
           brand_name: "  Fillrate  ",
-          logo_url_wide: "  https://cdn.example.com/wide.png  "
+          logo_url_wide_light: "  https://cdn.example.com/wide-light.png  "
         } as never,
         "  Fillrate Fit Call  "
       )
@@ -287,8 +366,64 @@ describe("bookingPageBrandMeta", () => {
       brandName: "Fillrate",
       title: "Fillrate Fit Call | Fillrate",
       description: "Book Fillrate Fit Call with Fillrate",
-      imageUrl: "https://cdn.example.com/wide.png"
+      imageUrl: "https://cdn.example.com/wide-light.png"
     });
+  });
+});
+
+describe("booking page favicon", () => {
+  const png = "https://cdn.example.com/favicon.png";
+  const svg = "https://cdn.example.com/brand/mark.svg";
+
+  it("accepts https png, svg, ico, and webp, including a query and mixed case", () => {
+    expect(isBookingFaviconUrl(png)).toBe(true); // pragma: allowlist secret
+    expect(isBookingFaviconUrl(svg)).toBe(true); // pragma: allowlist secret
+    expect(isBookingFaviconUrl("https://cdn.example.com/favicon.ico")).toBe(true); // pragma: allowlist secret
+    expect(isBookingFaviconUrl("https://cdn.example.com/favicon.webp")).toBe(true); // pragma: allowlist secret
+    expect(isBookingFaviconUrl("https://cdn.example.com/favicon.PNG?v=2")).toBe(true); // pragma: allowlist secret
+    expect(isBookingFaviconUrl("https://cdn.example.com/favicon.SVG#icon")).toBe(true); // pragma: allowlist secret
+  });
+
+  it("rejects non-https schemes, credentials, other extensions, whitespace, and overlong URLs", () => {
+    expect(isBookingFaviconUrl("http://cdn.example.com/favicon.png")).toBe(false);
+    expect(isBookingFaviconUrl("javascript:alert(1)")).toBe(false);
+    expect(isBookingFaviconUrl("JavaScript:alert(1)")).toBe(false);
+    expect(isBookingFaviconUrl("data:image/png;base64,aaaa")).toBe(false);
+    expect(isBookingFaviconUrl("ftp://cdn.example.com/favicon.png")).toBe(false);
+    expect(isBookingFaviconUrl("https://user:pass@cdn.example.com/favicon.png")).toBe(false);
+    expect(isBookingFaviconUrl("https://:pass@cdn.example.com/favicon.png")).toBe(false);
+    expect(isBookingFaviconUrl("https://cdn.example.com/favicon.gif")).toBe(false);
+    expect(isBookingFaviconUrl("https://cdn.example.com/favicon.html")).toBe(false);
+    expect(isBookingFaviconUrl("https://cdn.example.com/favicon")).toBe(false);
+    expect(isBookingFaviconUrl("not a url")).toBe(false);
+    expect(isBookingFaviconUrl("https://[")).toBe(false);
+    expect(isBookingFaviconUrl("https://cdn.example.com/fav icon.png")).toBe(false);
+    expect(isBookingFaviconUrl(`https://cdn.example.com/${"a".repeat(480)}.png`)).toBe(false);
+  });
+
+  it("emits icon and shortcut for a usable favicon, and omits icons otherwise", () => {
+    const page = { ...FILLRATE, description: "Book a fit call.", favicon_url: `  ${png}  ` };
+    expect(bookingPageDocumentMetadata(page as never, "Fillrate").icons).toEqual({
+      icon: png,
+      shortcut: [png]
+    });
+    expect(
+      bookingPageDocumentMetadata({ ...page, favicon_url: `  ${svg}  ` } as never, "Fillrate").icons
+    ).toEqual({ icon: svg, shortcut: [svg] });
+    for (const favicon_url of [null, undefined, "", "   ", "javascript:alert(1)", "http://cdn.example.com/favicon.png"]) {
+      expect(
+        bookingPageDocumentMetadata({ ...page, favicon_url } as never, "Fillrate").icons
+      ).toBeUndefined();
+    }
+    // An unbranded page still gets the favicon, and still has no social card.
+    const plain = bookingPageDocumentMetadata(
+      { ...page, brand_name: null, favicon_url: png } as never,
+      "Acme Plumbing"
+    );
+    expect(plain.icons).toEqual({ icon: png, shortcut: [png] });
+    expect("openGraph" in plain).toBe(false);
+    expect("twitter" in plain).toBe(false);
+    expect(plain.title).toBe("Book a call | Acme Plumbing");
   });
 });
 

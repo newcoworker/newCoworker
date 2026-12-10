@@ -42,6 +42,7 @@ type PageRow = {
   logo_url_light: string | null;
   logo_url_wide: string | null;
   logo_url_wide_light: string | null;
+  favicon_url: string | null;
   hide_powered_by: boolean;
   brand_primary_color: string | null;
   brand_text_color: string | null;
@@ -85,6 +86,7 @@ export function BookingCapacityCard({
   const [logoUrlLight, setLogoUrlLight] = useState("");
   const [logoUrlWide, setLogoUrlWide] = useState("");
   const [logoUrlWideLight, setLogoUrlWideLight] = useState("");
+  const [faviconUrl, setFaviconUrl] = useState("");
   const [hidePoweredBy, setHidePoweredBy] = useState(false);
   const [primaryColor, setPrimaryColor] = useState("");
   const [textColor, setTextColor] = useState("");
@@ -99,6 +101,7 @@ export function BookingCapacityCard({
   const [secondLogoUrlLight, setSecondLogoUrlLight] = useState("");
   const [secondLogoUrlWide, setSecondLogoUrlWide] = useState("");
   const [secondLogoUrlWideLight, setSecondLogoUrlWideLight] = useState("");
+  const [secondFaviconUrl, setSecondFaviconUrl] = useState("");
   const [secondHidePoweredBy, setSecondHidePoweredBy] = useState(false);
   const [secondPrimaryColor, setSecondPrimaryColor] = useState("");
   const [secondTextColor, setSecondTextColor] = useState("");
@@ -135,6 +138,7 @@ export function BookingCapacityCard({
       setLogoUrlLight(primary?.logo_url_light ?? "");
       setLogoUrlWide(primary?.logo_url_wide ?? "");
       setLogoUrlWideLight(primary?.logo_url_wide_light ?? "");
+      setFaviconUrl(primary?.favicon_url ?? "");
       setHidePoweredBy(primary?.hide_powered_by ?? false);
       setPrimaryColor(primary?.brand_primary_color ?? "");
       setTextColor(primary?.brand_text_color ?? "");
@@ -148,6 +152,7 @@ export function BookingCapacityCard({
       setSecondLogoUrlLight(second?.logo_url_light ?? "");
       setSecondLogoUrlWide(second?.logo_url_wide ?? "");
       setSecondLogoUrlWideLight(second?.logo_url_wide_light ?? "");
+      setSecondFaviconUrl(second?.favicon_url ?? "");
       setSecondHidePoweredBy(second?.hide_powered_by ?? false);
       setSecondPrimaryColor(second?.brand_primary_color ?? "");
       setSecondTextColor(second?.brand_text_color ?? "");
@@ -601,6 +606,21 @@ export function BookingCapacityCard({
                 onChange={(e) => setLogoUrlWideLight(e.target.value)}
               />
             </div>
+            <div>
+              <label className={label} htmlFor="cap-favicon">
+                {t("brandFaviconLabel")}
+              </label>
+              <input
+                id="cap-favicon"
+                className={field}
+                maxLength={500}
+                type="url"
+                placeholder={t("brandFaviconPlaceholder")}
+                value={faviconUrl}
+                disabled={saving}
+                onChange={(e) => setFaviconUrl(e.target.value)}
+              />
+            </div>
           </div>
           <div className="mt-3 flex flex-wrap items-end gap-3">
             <div>
@@ -722,6 +742,7 @@ export function BookingCapacityCard({
                       logoUrlLight: logoUrlLight.trim() || null,
                       logoUrlWide: logoUrlWide.trim() || null,
                       logoUrlWideLight: logoUrlWideLight.trim() || null,
+                      faviconUrl: faviconUrl.trim() || null,
                       hidePoweredBy,
                       brandPrimaryColor: primaryColor.trim() || null,
                       brandTextColor: textColor.trim() || null,
@@ -814,6 +835,21 @@ export function BookingCapacityCard({
                     value={secondLogoUrlWideLight}
                     disabled={saving}
                     onChange={(e) => setSecondLogoUrlWideLight(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className={label} htmlFor="cap-second-favicon">
+                    {t("brandFaviconLabel")}
+                  </label>
+                  <input
+                    id="cap-second-favicon"
+                    className={field}
+                    maxLength={500}
+                    type="url"
+                    placeholder={t("brandFaviconPlaceholder")}
+                    value={secondFaviconUrl}
+                    disabled={saving}
+                    onChange={(e) => setSecondFaviconUrl(e.target.value)}
                   />
                 </div>
               </div>
@@ -937,6 +973,7 @@ export function BookingCapacityCard({
                           logoUrlLight: secondLogoUrlLight.trim() || null,
                           logoUrlWide: secondLogoUrlWide.trim() || null,
                           logoUrlWideLight: secondLogoUrlWideLight.trim() || null,
+                          faviconUrl: secondFaviconUrl.trim() || null,
                           hidePoweredBy: secondHidePoweredBy,
                           brandPrimaryColor: secondPrimaryColor.trim() || null,
                           brandTextColor: secondTextColor.trim() || null,

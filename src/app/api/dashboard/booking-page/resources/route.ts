@@ -108,6 +108,7 @@ export async function GET(request: Request) {
         logo_url_light: page.logo_url_light ?? null,
         logo_url_wide: page.logo_url_wide ?? null,
         logo_url_wide_light: page.logo_url_wide_light ?? null,
+        favicon_url: page.favicon_url ?? null,
         hide_powered_by: page.hide_powered_by ?? false,
         brand_primary_color: page.brand_primary_color ?? null,
         brand_text_color: page.brand_text_color ?? null,

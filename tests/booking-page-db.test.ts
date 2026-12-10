@@ -1436,6 +1436,16 @@ describe("per-page branding", () => {
     await expect(
       upsertBookingPage(BIZ, { logoUrlWide: "http://cdn.example.com/wide.png" })
     ).rejects.toThrow(/https/);
+    // A favicon must be https and end in png, svg, ico, or webp.
+    await expect(
+      upsertBookingPage(BIZ, { faviconUrl: "http://cdn.example.com/favicon.png" })
+    ).rejects.toThrow(/Favicon/);
+    await expect(
+      upsertBookingPage(BIZ, { faviconUrl: "javascript:alert(1)" })
+    ).rejects.toThrow(/Favicon/);
+    await expect(
+      upsertBookingPage(BIZ, { faviconUrl: "https://cdn.example.com/favicon.gif" })
+    ).rejects.toThrow(/\.png, \.svg, \.ico, or \.webp/);
   });
 
   it("stores colors, sender identity, custom copy, and logo variants", async () => {
@@ -1453,7 +1463,8 @@ describe("per-page branding", () => {
           reminder_text: "Reminder: {date} at {time}.",
           logo_url_light: "https://cdn.example.com/square-light.png",
           logo_url_wide: "https://cdn.example.com/wide-dark.png",
-          logo_url_wide_light: "https://cdn.example.com/wide-light.png"
+          logo_url_wide_light: "https://cdn.example.com/wide-light.png",
+          favicon_url: "https://cdn.example.com/favicon.svg"
         },
         error: null
       }
@@ -1470,7 +1481,8 @@ describe("per-page branding", () => {
         reminderText: "Reminder: {date} at {time}.",
         logoUrlLight: "https://cdn.example.com/square-light.png",
         logoUrlWide: "https://cdn.example.com/wide-dark.png",
-        logoUrlWideLight: "https://cdn.example.com/wide-light.png"
+        logoUrlWideLight: "https://cdn.example.com/wide-light.png",
+        faviconUrl: "  https://cdn.example.com/favicon.svg  "
       },
       saved.client
     );
@@ -1484,7 +1496,8 @@ describe("per-page branding", () => {
       reminder_text: "Reminder: {date} at {time}.",
       logo_url_light: "https://cdn.example.com/square-light.png",
       logo_url_wide: "https://cdn.example.com/wide-dark.png",
-      logo_url_wide_light: "https://cdn.example.com/wide-light.png"
+      logo_url_wide_light: "https://cdn.example.com/wide-light.png",
+      favicon_url: "https://cdn.example.com/favicon.svg"
     });
 
     // Blank values clear each field, never an error.
@@ -1504,7 +1517,8 @@ describe("per-page branding", () => {
         reminderText: "   ",
         logoUrlLight: "   ",
         logoUrlWide: "   ",
-        logoUrlWideLight: "   "
+        logoUrlWideLight: "   ",
+        faviconUrl: "   "
       },
       cleared.client
     );
@@ -1518,7 +1532,31 @@ describe("per-page branding", () => {
       reminder_text: null,
       logo_url_light: null,
       logo_url_wide: null,
-      logo_url_wide_light: null
+      logo_url_wide_light: null,
+      favicon_url: null
+    });
+
+    // Null clears the favicon the same way a blank string does, and a png
+    // is stored trimmed. This is the writer the dashboard PATCH calls.
+    const nulled = fakeDb([
+      { data: ROW, error: null },
+      { data: ROW, error: null }
+    ]);
+    await upsertBookingPage(BIZ, { faviconUrl: null }, nulled.client);
+    expect(nulled.calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      favicon_url: null
+    });
+    const png = fakeDb([
+      { data: ROW, error: null },
+      { data: ROW, error: null }
+    ]);
+    await upsertBookingPage(
+      BIZ,
+      { faviconUrl: "  https://cdn.example.com/favicon.png  " },
+      png.client
+    );
+    expect(png.calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      favicon_url: "https://cdn.example.com/favicon.png"
     });
   });
 

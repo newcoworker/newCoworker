@@ -231,7 +231,8 @@ describe("GET /api/dashboard/booking-page", () => {
           reminderText: "Reminder: {date} at {time}.",
           logoUrlLight: "https://cdn.example.com/square-light.png",
           logoUrlWide: "https://cdn.example.com/wide-dark.png",
-          logoUrlWideLight: "https://cdn.example.com/wide-light.png"
+          logoUrlWideLight: "https://cdn.example.com/wide-light.png",
+          faviconUrl: "https://cdn.example.com/favicon.png"
         })
       })
     );
@@ -246,7 +247,8 @@ describe("GET /api/dashboard/booking-page", () => {
       reminderText: "Reminder: {date} at {time}.",
       logoUrlLight: "https://cdn.example.com/square-light.png",
       logoUrlWide: "https://cdn.example.com/wide-dark.png",
-      logoUrlWideLight: "https://cdn.example.com/wide-light.png"
+      logoUrlWideLight: "https://cdn.example.com/wide-light.png",
+      faviconUrl: "https://cdn.example.com/favicon.png"
     });
   });
 
