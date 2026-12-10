@@ -333,11 +333,21 @@ describe("click_text", () => {
   });
 
   it("cancels a debug screenshot on the Playwright timeout so the page is released", async () => {
-    const shots: Array<{ timeout?: number }> = [];
+    const shots: Array<{ timeout?: number; signal?: AbortSignal }> = [];
+    const measures: Array<{ timeout?: number; signal?: AbortSignal }> = [];
+    const ac = new AbortController();
     const page = {
-      evaluate: async () => ({ width: 800, height: 600 }),
-      locator: (selector: string) => ({ selector }),
-      screenshot: async (opts: { timeout?: number }) => {
+      locator: () => ({
+        evaluate: async (
+          _fn: unknown,
+          _arg: unknown,
+          options?: { timeout?: number; signal?: AbortSignal }
+        ) => {
+          measures.push(options ?? {});
+          return { width: 800, height: 600 };
+        }
+      }),
+      screenshot: async (opts: { timeout?: number; signal?: AbortSignal }) => {
         shots.push(opts);
         return Buffer.from("jpeg-bytes");
       }
@@ -345,9 +355,13 @@ describe("click_text", () => {
     await capturePageJpeg(page, {
       quality: 40,
       maxHeight: 4000,
-      timeoutMs: DEBUG_CAPTURE_TIMEOUT_MS
+      timeoutMs: DEBUG_CAPTURE_TIMEOUT_MS,
+      signal: ac.signal
     });
+    expect(measures[0]?.timeout).toBe(DEBUG_CAPTURE_TIMEOUT_MS);
+    expect(measures[0]?.signal).toBe(ac.signal);
     expect(shots[0]?.timeout).toBe(DEBUG_CAPTURE_TIMEOUT_MS);
+    expect(shots[0]?.signal).toBe(ac.signal);
   });
 
   it("stops capture after a frame that does not fit, and does not charge an aborted shot", async () => {

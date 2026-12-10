@@ -668,9 +668,21 @@ async function captureScreenshot(page) {
  * paired with a debug screenshot so the dashboard can link "View page source"
  * for the exact page state the shot was taken on. Never throws.
  */
-async function capturePageSource(page) {
+async function capturePageSource(page, opts = {}) {
   try {
-    const html = await page.content();
+    // page.content() has no timeout. Debug captures pass one so a stuck page
+    // cannot hold the document read after the screenshot already finished.
+    const html =
+      opts.timeoutMs > 0
+        ? await page.locator("html").evaluate(
+            (el) => el.ownerDocument.documentElement.outerHTML,
+            undefined,
+            {
+              timeout: opts.timeoutMs,
+              ...(opts.signal ? { signal: opts.signal } : {})
+            }
+          )
+        : await page.content();
     return typeof html === "string" ? html.slice(0, SOURCE_MAX_CHARS) : null;
   } catch {
     return null;
@@ -681,13 +693,14 @@ async function capturePageSource(page) {
  * Debug-max JPEG. Filled fields and password inputs (including a field a
  * show-password toggle turned into text) are masked before the shot.
  */
-async function captureMaskedScreenshot(page) {
+async function captureMaskedScreenshot(page, signal) {
   try {
     return await capturePageJpeg(page, {
       quality: SCREENSHOT_QUALITY,
       maxHeight: SCREENSHOT_MAX_HEIGHT,
       mask: true, // pragma: allowlist secret
-      timeoutMs: DEBUG_CAPTURE_TIMEOUT_MS
+      timeoutMs: DEBUG_CAPTURE_TIMEOUT_MS,
+      signal
     });
   } catch {
     return null;
@@ -701,9 +714,12 @@ async function captureMaskedScreenshot(page) {
  */
 async function captureDebugFrame(page, signal) {
   if (signal?.aborted) return null;
-  const screenshotBase64 = await captureMaskedScreenshot(page);
+  const screenshotBase64 = await captureMaskedScreenshot(page, signal);
   if (signal?.aborted) return null;
-  const pageSource = await capturePageSource(page);
+  const pageSource = await capturePageSource(page, {
+    timeoutMs: DEBUG_CAPTURE_TIMEOUT_MS,
+    signal
+  });
   if (signal?.aborted || (!screenshotBase64 && !pageSource)) return null;
   return {
     ...(screenshotBase64 ? { screenshotBase64 } : {}),

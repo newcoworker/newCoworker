@@ -106,10 +106,21 @@ export const DEBUG_CAPTURE_TIMEOUT_MS = 3000;
  * Returns base64, or throws so the caller can treat a failed shot as null.
  */
 export async function capturePageJpeg(page, opts) {
-  const size = await page.evaluate(() => ({
+  // page.evaluate has no timeout. On a stuck page the size check would run
+  // forever, and the screenshot timeout below would never start, so the next
+  // action stays queued behind it. locator.evaluate accepts a timeout and an
+  // abort signal, and Playwright cancels that command when either fires.
+  const measure = () => ({
     width: Math.min(document.documentElement.scrollWidth || 1280, 1920),
     height: document.documentElement.scrollHeight || 720
-  }));
+  });
+  const bounded = opts.timeoutMs > 0;
+  const size = bounded
+    ? await page.locator("html").evaluate(measure, undefined, {
+        timeout: opts.timeoutMs,
+        ...(opts.signal ? { signal: opts.signal } : {})
+      })
+    : await page.evaluate(measure);
   const buf = await page.screenshot({
     type: "jpeg",
     quality: opts.quality,
@@ -120,7 +131,8 @@ export async function capturePageJpeg(page, opts) {
       height: Math.max(Math.min(size.height || 0, opts.maxHeight), 240)
     },
     ...(opts.mask ? { mask: [page.locator(DEBUG_MASK_SELECTOR)] } : {}),
-    ...(opts.timeoutMs > 0 ? { timeout: opts.timeoutMs } : {})
+    ...(bounded ? { timeout: opts.timeoutMs } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {})
   });
   return buf.toString("base64");
 }

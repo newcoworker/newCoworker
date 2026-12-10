@@ -45,7 +45,13 @@ export const DEBUG_MAX_RESPONSE_BYTES: number;
 export const DEBUG_CAPTURE_TIMEOUT_MS: number;
 export function capturePageJpeg(
   page: RenderPage,
-  opts: { quality: number; maxHeight: number; mask?: boolean; timeoutMs?: number }
+  opts: {
+    quality: number;
+    maxHeight: number;
+    mask?: boolean;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }
 ): Promise<string>;
 export function boundDebugCapture(
   captureFrame: (
