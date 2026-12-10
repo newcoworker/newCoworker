@@ -374,6 +374,8 @@ describe("canonicalizePhoneConfirmation", () => {
       ok: true, // pragma: allowlist secret
       value: abroad
     });
+    expect(canonicalizePhoneConfirmation(row, "99 480-555-8192").ok).toBe(false);
+    expect(canonicalizePhoneConfirmation(row, "44 480-555-8192").ok).toBe(false);
     expect(canonicalizePhoneConfirmation(row, "555-8192")).toEqual({
       ok: true, // pragma: allowlist secret
       value: KEPT

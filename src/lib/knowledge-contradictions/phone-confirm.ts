@@ -26,6 +26,23 @@ function last10(value: string): string {
   return digitsOf(value).slice(-10);
 }
 
+/** A US or Canada number: 10 digits, or 11 digits with the leading 1. */
+function isNanpDigits(digits: string): boolean {
+  return digits.length === 10 || (digits.length === 11 && digits.startsWith("1"));
+}
+
+/**
+ * Two NANP numbers agree on the last 10 digits. Any other number has to
+ * agree in full, so a short prefix such as 44 or 99 is not dropped before
+ * the comparison.
+ */
+function sameFullPhone(sideDigits: string, inputDigits: string): boolean {
+  if (isNanpDigits(sideDigits) && isNanpDigits(inputDigits)) {
+    return last10(sideDigits) === last10(inputDigits);
+  }
+  return sideDigits === inputDigits;
+}
+
 /** Phone punctuation only: digits, a mask star, or separators. No letters. */
 function isPhoneFragment(raw: string): boolean {
   return /^[\d\s().*+-]+$/.test(raw);
@@ -142,9 +159,8 @@ export function canonicalizePhoneConfirmation(
   if (digits === null) return refuse;
 
   if (digits.length >= 10 || coerceOwnerPhoneToE164(raw) !== null) {
-    const key = last10(digits);
     const matches =
-      digits.length >= 10 ? sides.filter((side) => last10(side.digits) === key) : [];
+      digits.length >= 10 ? sides.filter((side) => sameFullPhone(side.digits, digits)) : [];
     const hit = uniqueSide(matches);
     if (hit) return hit;
     if (coerceOwnerPhoneToE164(raw)) return { ok: true, value: raw }; // pragma: allowlist secret
