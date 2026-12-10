@@ -2577,6 +2577,12 @@ export const aiFlowDefinitionSchema = z.object({
       // before/at-failure pair when a browse_action breaks) for the run
       // "investigate" view. Default off so most flows pay no extra latency.
       captureStepScreenshots: z.boolean().optional(),
+      // off: no extra captures. screens: the per-step screenshot above.
+      // max: a before and after shot plus page source for every browser
+      // action. Only a verified platform admin can set max. The server
+      // stamps debugMaxUntil and the worker stops max captures after it.
+      debugLevel: z.enum(["off", "screens", "max"]).optional(),
+      debugMaxUntil: z.string().max(40).optional(),
       // GHL "stop on response": an inbound SMS from the lead cancels their
       // pending runs of this flow (the run whose wait_for_reply consumed the
       // reply is exempt). Default off.
@@ -4364,6 +4370,16 @@ function mendStepForIssue(step: Record<string, unknown>, issue: string): boolean
   return false;
 }
 
+function salvagedDebugOptions(
+  raw: Record<string, unknown>
+): { debugLevel?: "off" | "screens" | "max"; debugMaxUntil?: string } {
+  const level = raw.debugLevel;
+  const debugLevel = level === "off" || level === "screens" ? level : undefined;
+  return {
+    ...(debugLevel ? { debugLevel } : {})
+  };
+}
+
 /**
  * Best-effort salvage of an AI-authored definition that failed validation.
  *
@@ -4486,6 +4502,7 @@ export function salvageFlowDefinition(candidate: unknown): SalvagedFlow | null {
           // on an EDIT of a live flow too, so dropping it here would silently
           // un-mute a flow the owner muted, and the next daily summary would be
           // the noise they turned off.
+          ...salvagedDebugOptions(raw.options as Record<string, unknown>),
           hideFromDigest:
             (raw.options as Record<string, unknown>).hideFromDigest === true || undefined
         }

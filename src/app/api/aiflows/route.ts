@@ -15,6 +15,8 @@ import { validateShareDocumentSteps } from "@/lib/ai-flows/document-steps";
 import { validateRunAgentSteps } from "@/lib/ai-flows/agent-steps";
 import { validateMailboxConnectionSteps } from "@/lib/ai-flows/mailbox-steps";
 import { validateBrowseActionSteps } from "@/lib/ai-flows/browse-action-steps";
+import { readBrowserSessionAal } from "@/lib/mcp/browser-session";
+import { withoutDebugMax } from "../../../../supabase/functions/_shared/ai_flows/debug_capture";
 
 const businessIdSchema = z.string().uuid();
 
@@ -22,7 +24,9 @@ const createSchema = z.object({
   businessId: z.string().uuid(),
   name: z.string().min(1).max(120),
   enabled: z.boolean().optional(),
-  definition: z.unknown()
+  definition: z.unknown(),
+  /** Duplicate. Debug max is never copied onto the new flow. */
+  copy: z.boolean().optional()
 });
 
 export async function GET(request: Request) {
@@ -51,7 +55,11 @@ export async function POST(request: Request) {
     // non-expired document, run_agent steps a real, enabled agent, and
     // mailbox bindings a connected email mailbox (shape validation alone
     // can't know any of these).
-    const parsedDefinition = parseAiFlowDefinition(body.definition);
+    const sourceDefinition =
+      body.copy && body.definition && typeof body.definition === "object" && !Array.isArray(body.definition)
+        ? withoutDebugMax(body.definition as { options?: Record<string, unknown> })
+        : body.definition;
+    const parsedDefinition = parseAiFlowDefinition(sourceDefinition);
     const documentIssues = await validateShareDocumentSteps(body.businessId, parsedDefinition);
     const agentIssues = await validateRunAgentSteps(body.businessId, parsedDefinition);
     const mailboxIssues = await validateMailboxConnectionSteps(body.businessId, parsedDefinition);
@@ -64,8 +72,17 @@ export async function POST(request: Request) {
       businessId: body.businessId,
       name: body.name,
       enabled: body.enabled,
-      definition: body.definition,
-      createdBy: user.userId ?? null
+      definition: sourceDefinition,
+      createdBy: user.userId ?? null,
+      ...(body.copy
+        ? {}
+        : {
+            debugActor: {
+              email: user.email,
+              aal: await readBrowserSessionAal(),
+              isAdminFlag: user.isAdmin
+            }
+          })
     });
     // Advisory only, same as the PATCH route: the flow saves either way.
     const warnings = await senderIdentityWarningsForBusiness(body.businessId, row.definition);

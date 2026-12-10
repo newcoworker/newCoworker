@@ -238,6 +238,7 @@ describe("get_flow_schema", () => {
     expect(result.notes).toContain("guest_phone");
     expect(result.notes).toContain("get_business");
     expect(result.notes).toContain("Do not default them to America/Phoenix");
+    expect(result.notes).toContain("Never set options.debugLevel");
     expect(result.notes).toContain("America/New_York");
   });
 
@@ -268,7 +269,8 @@ describe("create_flow / update_flow / set_flow_enabled", () => {
       name: "Lead intake",
       enabled: false,
       definition: DEFINITION,
-      createdBy: "user-1"
+      createdBy: "user-1",
+      debugActor: { email: "owner@biz.com", aal: undefined }
     });
     expect(result).toEqual({
       created: true,
@@ -298,6 +300,13 @@ describe("create_flow / update_flow / set_flow_enabled", () => {
     expect(updateAiFlow).not.toHaveBeenCalled();
   });
 
+  it("rethrows an update failure that is not the debug max gate", async () => {
+    vi.mocked(updateAiFlow).mockRejectedValue(new Error("db down"));
+    await expect(
+      runTool(updateFlowTool, { flow_id: FLOW_ID, name: "Renamed" }, AUTH)
+    ).rejects.toThrow("db down");
+  });
+
   it("renames without re-validating a definition", async () => {
     vi.mocked(updateAiFlow).mockResolvedValue(FLOW_ROW as never);
     await runTool(updateFlowTool, { flow_id: FLOW_ID, name: "Renamed" }, AUTH);
@@ -325,7 +334,8 @@ describe("create_flow / update_flow / set_flow_enabled", () => {
       // Stamped so the definition history can say a connector made this
       // whole-definition replace, not the owner in the dashboard.
       editSource: "mcp",
-      editActor: "user-1"
+      editActor: "user-1",
+      debugActor: { email: "owner@biz.com", aal: undefined }
     });
     expect(result).toMatchObject({ updated: true, flow_id: FLOW_ID, warnings: [] });
   });

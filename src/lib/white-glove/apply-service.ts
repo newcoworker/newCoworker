@@ -24,6 +24,7 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { getBusiness, updateBusinessProfileFields } from "@/lib/db/businesses";
 import { getBusinessConfig, patchBusinessConfig } from "@/lib/db/configs";
 import { createAiFlow, getAiFlow, listAiFlows, updateAiFlow } from "@/lib/ai-flows/db";
+import { withoutDebugMax } from "../../../supabase/functions/_shared/ai_flows/debug_capture";
 import { refreshBusinessProfileMdAndLog } from "@/lib/business-profile/refresh";
 import { parseBusinessHours } from "@/lib/business-profile/profile";
 import {
@@ -232,13 +233,16 @@ async function performApplyWrites(args: {
 
   let flowId: string;
   let flowCreated = false;
+  const definition = withoutDebugMax(
+    plan.flow.definition as { options?: Record<string, unknown> }
+  );
   if (existingFlowId) {
     const updated = await updateAiFlow(
       {
         businessId: args.businessId,
         id: existingFlowId,
         name: plan.flow.name,
-        definition: plan.flow.definition,
+        definition,
         editSource: "white_glove",
         editActor: args.appliedBy ?? "white_glove"
       },
@@ -251,7 +255,7 @@ async function performApplyWrites(args: {
         businessId: args.businessId,
         name: plan.flow.name,
         enabled: false,
-        definition: plan.flow.definition,
+        definition,
         // Null or a real uuid only: created_by is a uuid column, so the
         // 'white_glove' fallback the old code wrote here was rejected by
         // Postgres after the vault write in step 1 already landed.

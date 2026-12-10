@@ -1210,6 +1210,11 @@ export function AiFlowView({
           failures) for the run investigate view.
         </p>
       )}
+      {definition.options?.debugLevel === "max" && (
+        <p className="text-xs text-parchment/50">
+          Debug max is on. Per-action captures are visible to a verified platform admin only.
+        </p>
+      )}
       {definition.options?.stopOnResponse && (
         <p className="text-xs text-parchment/50">
           Stops for a contact when they reply, their pending runs of this flow end

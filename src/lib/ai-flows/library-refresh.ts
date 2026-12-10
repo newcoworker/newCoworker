@@ -17,6 +17,7 @@
  * refresh Edge cron bridge). Idempotent: re-running reconciles the catalog.
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { withoutDebugMax } from "../../../supabase/functions/_shared/ai_flows/debug_capture";
 import { summarizeDefinition } from "@/lib/ai-flows/schema";
 import {
   containsLikelyPii,
@@ -278,7 +279,9 @@ export async function refreshAiFlowLibrary(client?: SupabaseClient): Promise<Lib
         summary: template.summary,
         category: LIBRARY_STARTER_CATEGORY,
         source: "starter",
-        scrubbedDefinition: template.definition as unknown as Record<string, unknown>,
+        scrubbedDefinition: withoutDebugMax(
+          template.definition as unknown as { options?: Record<string, unknown> }
+        ) as Record<string, unknown>,
         totalSuccessfulRuns: stats.totalSuccessfulRuns,
         totalRuns: stats.totalRuns,
         businessesUsing: stats.businessesUsing,

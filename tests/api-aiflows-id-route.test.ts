@@ -26,6 +26,11 @@ vi.mock("@/lib/db/businesses", () => ({
   getBusiness: vi.fn(async () => ({ name: "Acme Dental", owner_name: "Brian Lane" }))
 }));
 
+vi.mock("@/lib/mcp/browser-session", () => ({
+  readBrowserSessionAal: vi.fn(async () => null),
+  signedInMcpUser: vi.fn(async () => null)
+}));
+
 import { PATCH } from "@/app/api/aiflows/[id]/route";
 import { POST } from "@/app/api/aiflows/route";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";

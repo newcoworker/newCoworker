@@ -48,6 +48,7 @@ import {
   WHITE_GLOVE_BLOCK_START,
   INTAKE_FOLLOW_UP_FLOW_NAME
 } from "@/lib/white-glove/apply";
+import * as intakeApply from "@/lib/white-glove/apply";
 import { getBusiness, updateBusinessProfileFields } from "@/lib/db/businesses";
 import { getBusinessConfig, patchBusinessConfig } from "@/lib/db/configs";
 import { createAiFlow, getAiFlow, listAiFlows, updateAiFlow } from "@/lib/ai-flows/db";
@@ -213,6 +214,50 @@ describe("applyWhiteGloveIntake", () => {
       { businessId: BIZ_ID, flowId: FLOW_ID },
       expect.anything()
     );
+  });
+
+  it("drops debug max from the installed flow on create and on re-apply", async () => {
+    const real = intakeApply.buildIntakeApplyPlan;
+    const spy = vi.spyOn(intakeApply, "buildIntakeApplyPlan").mockImplementation((answers, meta) => {
+      const plan = real(answers, meta);
+      return {
+        ...plan,
+        flow: {
+          ...plan.flow,
+          definition: {
+            ...plan.flow.definition,
+            options: {
+              debugLevel: "max" as const,
+              debugMaxUntil: "2026-12-01T00:00:00.000Z",
+              captureStepScreenshots: true // pragma: allowlist secret
+            }
+          }
+        }
+      };
+    });
+
+    try {
+      await applyWhiteGloveIntake({ intakeId: INTAKE_ID, businessId: BIZ_ID });
+      const created = vi.mocked(createAiFlow).mock.calls[0][0].definition as {
+        options?: { debugLevel?: string; debugMaxUntil?: string; captureStepScreenshots?: boolean };
+      };
+      expect(created.options?.debugLevel).toBeUndefined();
+      expect(created.options?.debugMaxUntil).toBeUndefined();
+      expect(created.options?.captureStepScreenshots).toBe(true); // pragma: allowlist secret
+
+      vi.mocked(getWhiteGloveIntake).mockResolvedValue(
+        intakeRow({ business_id: BIZ_ID, applied_flow_id: FLOW_ID })
+      );
+      vi.mocked(getAiFlow).mockResolvedValue({ id: FLOW_ID, enabled: true } as never); // pragma: allowlist secret
+      await applyWhiteGloveIntake({ intakeId: INTAKE_ID, businessId: BIZ_ID });
+      const updated = vi.mocked(updateAiFlow).mock.calls[0][0].definition as {
+        options?: { debugLevel?: string; debugMaxUntil?: string };
+      };
+      expect(updated.options?.debugLevel).toBeUndefined();
+      expect(updated.options?.debugMaxUntil).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("re-apply: updates the installed flow in place and replaces its own block only", async () => {

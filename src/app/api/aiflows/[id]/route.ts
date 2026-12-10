@@ -16,6 +16,7 @@ import { validateShareDocumentSteps } from "@/lib/ai-flows/document-steps";
 import { validateRunAgentSteps } from "@/lib/ai-flows/agent-steps";
 import { validateBrowseActionSteps } from "@/lib/ai-flows/browse-action-steps";
 import { validateMailboxConnectionSteps } from "@/lib/ai-flows/mailbox-steps";
+import { readBrowserSessionAal } from "@/lib/mcp/browser-session";
 
 const idSchema = z.string().uuid();
 
@@ -97,7 +98,16 @@ export async function PATCH(request: Request, { params }: Ctx) {
       editActor: user.userId,
       // Only the disable path reads this, and it stamps the canceled runs,
       // not the flow's edit history.
-      ...(body.enabled === false ? { runCanceledBy: user.userId ?? null } : {})
+      ...(body.enabled === false ? { runCanceledBy: user.userId ?? null } : {}),
+      ...(body.definition !== undefined
+        ? {
+            debugActor: {
+              email: user.email,
+              aal: await readBrowserSessionAal(),
+              isAdminFlag: user.isAdmin
+            }
+          }
+        : {})
     });
     // Advisory only: a message that never says who it is from still saves.
     // The editor shows these next to the builder so the owner can fix the

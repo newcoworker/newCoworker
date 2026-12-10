@@ -29,6 +29,7 @@ import {
 import { isMcpConnectorPlatformAdmin } from "@/lib/mcp/admin-scope";
 import { defineMcpTool, TOOL_BEHAVIOR, withMcpImages } from "@/lib/mcp/tooling";
 import { rateLimit } from "@/lib/rate-limit";
+import { DebugMaxForbiddenError } from "../../../../supabase/functions/_shared/ai_flows/debug_capture";
 
 const businessIdField = z
   .string()
@@ -221,7 +222,7 @@ export const getFlowSchemaTool = defineMcpTool({
       notes:
         "A definition is { version: 1, trigger, steps: [...] }. Voice-channel triggers may only use the voice-only step types, and vice versa. create_flow/update_flow validate the definition and return precise issues when it is invalid. options.agentInvocable: true lets the TEXTING coworker enroll the customer it is currently texting with into this flow (owner opt-in per flow; default off). options.skipIfBooked defaults to true: lead-facing sends to a contact with an upcoming booking are skipped (or the run jumps to the appointment_booked goal). Set it false ONLY when the owner says the flow should still message people who already have an appointment booked, for example a Black Friday send to current clients. Templates render {{vars.<field>}} / {{trigger.<field>}}, and any string value holding a full name can be split in place: {{vars.lead_name.first}} is the greeting first name, {{vars.lead_name.last}} is the rest (empty for single-word values). A business-style label (LLC, Inc, Co, an ampersand, a single letter, an all-caps short brand, or a word such as Top, Best, Pro, Solutions, Group, or Services) renders both parts empty. route_to_team can pin dynamically with agentNameVar: the var's value (an extracted teammate name) is matched against the active roster at run time; empty/none leaves the step un-pinned and an unmatched name falls back to the owner. A calendar trigger may set connectionId (uuid of a connected Google/Microsoft account; omit it to keep the automatic account; never invent a uuid) and perGuest (true runs once per guest). Per-guest runs fill guest_email, guest_name, and guest_phone on both trigger and vars. guest_phone is an E.164 number or \"none\". Text when vars.guest_phone is not none; email vars.guest_email when it is none. Without perGuest, one run per event and those vars stay empty / none. Timezone fields (timeWindow, quietHours, offerWindow, a schedule or birthday trigger, callWindow, and a sleep untilTime) use the business timezone from get_business. Do not default them to America/Phoenix or to the caller's timezone. When the business has no timezone, use " +
         FLOW_TIMEZONE_LAST_RESORT +
-        ".",
+        ". Never set options.debugLevel or options.debugMaxUntil. Tenant screenshot capture is options.captureStepScreenshots. debugLevel max is refused unless a verified platform admin sets it, and it expires.",
       json_schema: jsonSchema
     };
   }
@@ -262,7 +263,8 @@ export const createFlowTool = defineMcpTool({
       // flow must not go live without an explicit enabled:true opt-in.
       enabled: args.enabled ?? false,
       definition: args.definition,
-      createdBy: auth.userId
+      createdBy: auth.userId,
+      debugActor: { email: auth.email, aal: auth.aal }
     });
     const { senderIdentityWarningsForBusiness } = await import(
       "@/lib/ai-flows/sender-identity"
@@ -291,7 +293,7 @@ export const updateFlowTool = defineMcpTool({
     warnings: z.array(z.string()).optional()
   }),
   description:
-    `Update an AiFlow's name and/or definition. ${FLOW_ACTIONS_NOTE} Saving only changes what the flow will do the next time it runs; it does not start a run. A supplied definition REPLACES the whole definition and is validated like create_flow (fetch the current one with get_flow first). \`warnings\` lists customer-facing sends whose text never says who they are from; add the business name or an identity variable such as {{vars.business_name}}.`,
+    `Update an AiFlow's name and/or definition. ${FLOW_ACTIONS_NOTE} Saving only changes what the flow will do the next time it runs; it does not start a run. A supplied definition REPLACES the whole definition and is validated like create_flow (fetch the current one with get_flow first). Do not set options.debugLevel to max or change options.debugMaxUntil: only a verified platform admin can, and a tenant save that copies an existing max window through unchanged is left as it is. \`warnings\` lists customer-facing sends whose text never says who they are from; add the business name or an identity variable such as {{vars.business_name}}.`,
   schema: {
     business_id: businessIdField,
     flow_id: z.string().uuid(),
@@ -308,16 +310,25 @@ export const updateFlowTool = defineMcpTool({
       await validateFlowDefinition(businessId, args.definition);
     }
     const { updateAiFlow } = await import("@/lib/ai-flows/db");
-    const row = await updateAiFlow({
-      businessId,
-      id: args.flow_id,
-      ...(args.name !== undefined ? { name: args.name } : {}),
-      ...(args.definition !== undefined ? { definition: args.definition } : {}),
-      // A whole-definition replace from an external client is exactly the
-      // edit the history exists for; stamp who made it.
-      editSource: "mcp",
-      editActor: auth.userId
-    });
+    let row;
+    try {
+      row = await updateAiFlow({
+        businessId,
+        id: args.flow_id,
+        ...(args.name !== undefined ? { name: args.name } : {}),
+        ...(args.definition !== undefined ? { definition: args.definition } : {}),
+        // A whole-definition replace from an external client is exactly the
+        // edit the history exists for; stamp who made it.
+        editSource: "mcp",
+        editActor: auth.userId,
+        ...(args.definition !== undefined
+          ? { debugActor: { email: auth.email, aal: auth.aal } }
+          : {})
+      });
+    } catch (err) {
+      if (err instanceof DebugMaxForbiddenError) throw new McpToolError(err.message);
+      throw err;
+    }
     const { senderIdentityWarningsForBusiness } = await import(
       "@/lib/ai-flows/sender-identity"
     );
