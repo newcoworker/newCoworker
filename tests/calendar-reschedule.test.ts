@@ -1781,6 +1781,27 @@ describe("Setmore link mode on move and cancel", () => {
     expect(vi.mocked(findUpcomingBookingClaim)).not.toHaveBeenCalled();
   });
 
+  it("a pinned claim keeps its stored dedupe key when the caller also passes an email", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(getLedgerClaimById).mockResolvedValue({
+      ...CLAIM,
+      attendeeKey: "name:ada lovelace"
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: {} } as never);
+    await rescheduleCalendarAppointment(BIZ, {
+      newStartIso: RESCHEDULE_ARGS.newStartIso,
+      newEndIso: RESCHEDULE_ARGS.newEndIso,
+      attendeeEmail: "other@example.com",
+      claimId: CLAIM.id
+    });
+    expect(vi.mocked(rescheduleBookingClaim)).toHaveBeenCalledWith(
+      BIZ,
+      "name:ada lovelace",
+      CLAIM.id,
+      RESCHEDULE_ARGS.newStartIso
+    );
+  });
+
   it("moves a connected Setmore appointment and skips the saved booking link", async () => {
     vi.mocked(resolveCalendarConnection).mockResolvedValue(SETMORE_CONN);
     vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });

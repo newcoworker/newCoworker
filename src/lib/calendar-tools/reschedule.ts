@@ -790,7 +790,9 @@ export async function rescheduleCalendarAppointment(
     if (located.claimId) {
       await rescheduleBookingClaim(
         businessId,
-        attendeeKey,
+        // A pinned ledger row keeps its stored key. Rebuilding from a side
+        // email would make a unique-index conflict delete someone else's claim.
+        explicitClaim?.attendeeKey ?? attendeeKey,
         located.claimId,
         startInstant.toISOString()
       );

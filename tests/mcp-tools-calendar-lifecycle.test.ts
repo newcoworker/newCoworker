@@ -151,6 +151,46 @@ describe("calendar_reschedule_appointment", () => {
     );
   });
 
+  it("keeps the ledger key when a stored email would point at someone else", async () => {
+    vi.mocked(getLedgerBookingById).mockResolvedValue({
+      ...ROW,
+      attendee_key: "name:Ada Lovelace",
+      attendee_name: null,
+      attendee_email: "other@example.com"
+    });
+    vi.mocked(rescheduleCalendarAppointment).mockResolvedValue({
+      ok: true, // pragma: allowlist secret
+      data: { provider: "google", rescheduled: true } // pragma: allowlist secret
+    });
+    await runTool(calendarRescheduleAppointmentTool, ARGS, AUTH);
+    expect(rescheduleCalendarAppointment).toHaveBeenCalledWith(
+      "biz-1",
+      expect.objectContaining({ attendeeName: "Ada Lovelace" })
+    );
+    expect(rescheduleCalendarAppointment).not.toHaveBeenCalledWith(
+      "biz-1",
+      expect.objectContaining({ attendeeEmail: expect.anything() })
+    );
+  });
+
+  it("uses the email stored in the key, not a different column email", async () => {
+    vi.mocked(getLedgerBookingById).mockResolvedValue({
+      ...ROW,
+      attendee_key: "email:ada@example.com",
+      attendee_name: null,
+      attendee_email: "other@example.com"
+    });
+    vi.mocked(rescheduleCalendarAppointment).mockResolvedValue({
+      ok: true, // pragma: allowlist secret
+      data: { provider: "google", rescheduled: true } // pragma: allowlist secret
+    });
+    await runTool(calendarRescheduleAppointmentTool, ARGS, AUTH);
+    expect(rescheduleCalendarAppointment).toHaveBeenCalledWith(
+      "biz-1",
+      expect.objectContaining({ attendeeEmail: "ada@example.com" })
+    );
+  });
+
   it("derives the attendee name from a name key when the row stores no name or email", async () => {
     vi.mocked(getLedgerBookingById).mockResolvedValue({
       ...ROW,
@@ -189,13 +229,12 @@ describe("calendar_reschedule_appointment", () => {
       rescheduled: false,
       eventId: "evt-cal",
       provider: "calendly",
-      startIso: "2026-12-11T15:00:00.000Z",
-      endIso: "2026-12-11T15:30:00.000Z",
-      startLocal: "2026-12-11T15:00:00.000Z in America/Phoenix",
       timezone: "America/Phoenix",
       rescheduleLink: "https://calendly.com/reschedule/abc",
       detail: "reschedule_link_created"
     });
+    expect(result).not.toHaveProperty("startLocal");
+    expect(result).not.toHaveProperty("startIso");
   });
 
   it("returns a Setmore booking-page link instead of claiming a move", async () => {
@@ -211,6 +250,8 @@ describe("calendar_reschedule_appointment", () => {
       bookingLink: "https://setmore.com/book/xyz",
       detail: "setmore_link_only"
     });
+    expect(result).not.toHaveProperty("startLocal");
+    expect(result).not.toHaveProperty("startIso");
   });
 
   it("returns multiple_matches candidates with local start times instead of guessing", async () => {

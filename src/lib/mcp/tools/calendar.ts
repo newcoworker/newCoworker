@@ -200,18 +200,19 @@ function attendeeFieldsFromRow(row: LedgerRowForLifecycle): {
   attendeeEmail?: string;
   attendeePhone?: string;
 } {
-  const phone = row.attendee_key.startsWith("phone:")
-    ? row.attendee_key.slice("phone:".length)
-    : undefined;
-  const email =
-    row.attendee_email ??
-    (row.attendee_key.startsWith("email:") ? row.attendee_key.slice("email:".length) : undefined);
-  const name =
-    row.attendee_name ??
-    (row.attendee_key.startsWith("name:") ? row.attendee_key.slice("name:".length) : undefined);
+  // The dedupe key is the stored attendee_key. A side column must not
+  // outrank it: bookingAttendeeKey prefers email over name, so a name-keyed
+  // row plus attendee_email would retarget a different person's claim.
+  const key = row.attendee_key;
+  const phone = key.startsWith("phone:") ? key.slice("phone:".length) : undefined;
+  const email = key.startsWith("email:") ? key.slice("email:".length) : undefined;
+  const nameFromKey = key.startsWith("name:") ? key.slice("name:".length) : undefined;
+  const name = nameFromKey || row.attendee_name || undefined;
   return {
     ...(name ? { attendeeName: name } : {}),
     ...(email ? { attendeeEmail: email } : {}),
+    // Phone wins the key, so the email column is safe extra contact info.
+    ...(phone && row.attendee_email ? { attendeeEmail: row.attendee_email } : {}),
     ...(phone ? { attendeePhone: phone } : {})
   };
 }
@@ -304,15 +305,18 @@ const calendarRescheduleAppointmentTool = defineMcpTool({
       throw new McpToolError(result.message ?? calendarLifecycleFailureMessage(result.detail));
     }
     const data = coreData(result);
-    const startIso = stringField(data, "startIso") ?? args.newStartIso;
-    const endIso = stringField(data, "endIso") ?? args.newEndIso;
+    const moved = data.rescheduled === true; // pragma: allowlist secret
+    // A link-only success (Calendly, saved Setmore page) does not move the
+    // appointment. Filling startLocal from the requested window would make
+    // the model read back a time that was never booked.
+    const startIso = stringField(data, "startIso") ?? (moved ? args.newStartIso : undefined);
+    const endIso = stringField(data, "endIso") ?? (moved ? args.newEndIso : undefined);
     return {
-      rescheduled: data.rescheduled === true,
+      rescheduled: moved,
       ...(stringField(data, "eventId") ? { eventId: stringField(data, "eventId") } : {}),
       ...(stringField(data, "provider") ? { provider: stringField(data, "provider") } : {}),
-      startIso,
-      endIso,
-      startLocal: formatBookingStartLocal(startIso, timezone),
+      ...(startIso ? { startIso, startLocal: formatBookingStartLocal(startIso, timezone) } : {}),
+      ...(endIso ? { endIso } : {}),
       timezone,
       ...(stringField(data, "rescheduleLink")
         ? { rescheduleLink: stringField(data, "rescheduleLink") }
