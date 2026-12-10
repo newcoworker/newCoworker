@@ -28,8 +28,14 @@ import { getLedgerBookingById, listLedgerBookingsPage } from "@/lib/booking-page
 import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import { listMeetingTypes } from "@/lib/booking-page/meeting-types";
 import { formatBookingStartLocal, resolveToolTimezone } from "@/lib/calendar-tools/handlers";
-import { calendarGetBookingTool, calendarListBookingsTool } from "@/lib/mcp/tools/bookings";
+import { bookingsTools } from "@/lib/mcp/tools/bookings";
 import { runTool } from "./helpers/run-mcp-tool";
+
+const calendarListBookingsTool = bookingsTools.find((tool) => tool.name === "calendar_list_bookings");
+const calendarGetBookingTool = bookingsTools.find((tool) => tool.name === "calendar_get_booking");
+if (!calendarListBookingsTool || !calendarGetBookingTool) {
+  throw new Error("calendar_list_bookings and calendar_get_booking must both be registered");
+}
 
 const AUTH = { userId: "user-1", email: "owner@biz.com" };
 
@@ -164,6 +170,60 @@ describe("calendar_list_bookings", () => {
       meetingName: null
     });
   });
+
+  it("accepts a from bound on its own", async () => {
+    vi.mocked(listLedgerBookingsPage).mockResolvedValue({ rows: [], nextCursor: null });
+    await runTool(calendarListBookingsTool, { from: "2026-12-08T00:00:00.000Z" }, AUTH);
+    expect(listLedgerBookingsPage).toHaveBeenCalledWith("biz-1", {
+      limit: undefined,
+      cursor: undefined,
+      query: undefined,
+      from: "2026-12-08T00:00:00.000Z",
+      to: null
+    });
+  });
+
+  it("leaves an empty key blank and a missing meeting type unnamed", async () => {
+    const phoneRow = {
+      ...ROW,
+      id: "bk-phone",
+      attendee_key: "phone:",
+      attendee_email: null,
+      meeting_type_id: "mt-missing"
+    };
+    const emailRow = {
+      ...ROW,
+      id: "bk-email",
+      attendee_key: "email:",
+      attendee_email: "",
+      meeting_type_id: "mt-1"
+    };
+    vi.mocked(listMeetingTypes).mockResolvedValue([
+      { id: "mt-1", name: "Discovery call" },
+      { id: "mt-other", name: "Other" }
+    ] as Awaited<ReturnType<typeof listMeetingTypes>>);
+    vi.mocked(listLedgerBookingsPage).mockResolvedValue({
+      rows: [phoneRow, emailRow],
+      nextCursor: null
+    });
+    const result = (await runTool(calendarListBookingsTool, {}, AUTH)) as {
+      bookings: Array<{
+        attendeePhone: string | null;
+        attendeeEmail: string | null;
+        meetingName: string | null;
+      }>;
+    };
+    expect(result.bookings[0]).toMatchObject({
+      attendeePhone: null,
+      attendeeEmail: null,
+      meetingName: null
+    });
+    expect(result.bookings[1]).toMatchObject({
+      attendeePhone: null,
+      attendeeEmail: null,
+      meetingName: "Discovery call"
+    });
+  });
 });
 
 describe("calendar_get_booking", () => {
@@ -192,5 +252,39 @@ describe("calendar_get_booking", () => {
       runTool(calendarGetBookingTool, { bookingId: "bk-other-business" }, AUTH)
     ).rejects.toThrow(/No booking with that id for this business/);
     expect(getLedgerBookingById).toHaveBeenCalledWith("biz-1", "bk-other-business");
+  });
+
+  it("reads platform and a null meeting name when nothing names the booking", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(null);
+    vi.mocked(getLedgerBookingById).mockResolvedValue({
+      ...ROW,
+      meeting_type_id: null,
+      attendee_email: null,
+      attendee_key: "name:ada"
+    });
+    const result = (await runTool(calendarGetBookingTool, { bookingId: "bk-1" }, AUTH)) as {
+      provider: string;
+      meetingName: string | null;
+      attendeeEmail: string | null;
+      attendeePhone: string | null;
+    };
+    expect(listMeetingTypes).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      provider: "platform",
+      meetingName: null,
+      attendeeEmail: null,
+      attendeePhone: null
+    });
+  });
+
+  it("leaves the meeting name null when the meeting type is not on the page", async () => {
+    vi.mocked(listMeetingTypes).mockResolvedValue([
+      { id: "mt-other", name: "Other" }
+    ] as Awaited<ReturnType<typeof listMeetingTypes>>);
+    vi.mocked(getLedgerBookingById).mockResolvedValue({ ...ROW, meeting_type_id: "mt-missing" });
+    const result = (await runTool(calendarGetBookingTool, { bookingId: "bk-1" }, AUTH)) as {
+      meetingName: string | null;
+    };
+    expect(result.meetingName).toBeNull();
   });
 });

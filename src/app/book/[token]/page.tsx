@@ -116,6 +116,7 @@ export default async function BookPage({
       style={menuStyle}
     >
       {context.headerLogoUrl ? (
+        /* eslint-disable-next-line @next/next/no-img-element -- tenant logos are arbitrary remote URLs, so next/image has no host list to optimize */
         <img
           src={context.headerLogoUrl}
           alt={context.displayName}

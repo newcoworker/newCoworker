@@ -101,7 +101,7 @@ function parseWindowBound(value: string | undefined, label: string): Date | null
   return parsed;
 }
 
-export const calendarListBookingsTool = defineMcpTool({
+const calendarListBookingsTool = defineMcpTool({
   name: "calendar_list_bookings",
   title: "List upcoming bookings",
   annotations: TOOL_BEHAVIOR.readLocal,
@@ -175,7 +175,7 @@ export const calendarListBookingsTool = defineMcpTool({
   }
 });
 
-export const calendarGetBookingTool = defineMcpTool({
+const calendarGetBookingTool = defineMcpTool({
   name: "calendar_get_booking",
   title: "Get a booking",
   annotations: TOOL_BEHAVIOR.readLocal,
