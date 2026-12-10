@@ -722,13 +722,23 @@ function makeDebugCapture(budgetBytes) {
 
 /**
  * Failure evidence for a render_failed body. Screens mode and an explicit
- * screenshot request already asked for it. Debug max does not set those
- * flags, but the worker still stores this shot when debug max is on, so
- * the stuck page is not dropped on the retry path.
+ * screenshot request already asked for an unmasked shot, and that path is
+ * unchanged. Debug max does not set those flags, but the worker still stores
+ * this shot when debug max is on, so the stuck page is not dropped on the
+ * retry path. That debug-max-only image is masked: a stuck login or form is
+ * the usual failure, and an unmasked shot would keep typed values. Page
+ * source stays off that path too. Masked HTML still rides on debugActions,
+ * which the worker redacts before upload.
  */
 async function failureEvidence(page, { wantScreenshot, wantDebug, debugCapture }) {
   if (!page || !(wantScreenshot || wantDebug || debugCapture)) return {};
-  const screenshotBase64 = await captureScreenshot(page);
+  const unmasked = wantScreenshot || wantDebug;
+  const screenshotBase64 = unmasked
+    ? await captureScreenshot(page)
+    : await captureMaskedScreenshot(page);
+  if (!unmasked) {
+    return screenshotBase64 ? { screenshotBase64 } : {};
+  }
   const pageSource = await capturePageSource(page);
   return {
     ...(screenshotBase64 ? { screenshotBase64 } : {}),

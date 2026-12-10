@@ -24,6 +24,12 @@ describe("worker and renderer wiring", () => {
     expect(renderer).toContain("mask: true");
     expect(renderer).toContain("boundDebugCapture");
     expect(renderer).toContain("wantScreenshot || wantDebug || debugCapture");
+    const failureEvidence = renderer.slice(
+      renderer.indexOf("async function failureEvidence"),
+      renderer.indexOf("async function openPage")
+    );
+    expect(failureEvidence).toContain("captureMaskedScreenshot");
+    expect(failureEvidence).toContain("if (!unmasked)");
     expect(actions).toContain("DEBUG_MAX_RESPONSE_BYTES");
     expect(actions).toContain("export function boundDebugCapture");
     expect(worker).not.toContain("screenshotBase64: page.screenshotBase64");
