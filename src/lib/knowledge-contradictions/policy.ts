@@ -404,14 +404,50 @@ function isAgentBehaviorGuardrail(text: string): boolean {
 }
 
 /**
+ * Commas, semicolons, and "and" / "but" start a new clause. A period
+ * already split the span in groundingSentence, so this is how a
+ * policy and a handoff share one sentence.
+ */
+function splitPolicyClauses(text: string): string[] {
+  return text
+    .split(/[,;]|\s+and\s+|\s+but\s+/i)
+    .map((part) => part.trim())
+    .filter((part) => part !== "");
+}
+
+/**
+ * A customer-facing term, as opposed to the word "refund" inside an
+ * instruction. "Escalate refund requests to the owner" has "refund"
+ * and is still only a handoff. "Full refund within 30 days" and
+ * "we do not offer refunds" state what the customer gets.
+ */
+function statesCustomerPolicyTerm(text: string): boolean {
+  const normalized = policyFilterText(text).replace(/-/g, "");
+  if (/\b(?:no refunds?|full refund|partial refund|nonrefundable)\b/.test(normalized)) return true; // pragma: allowlist secret
+  if (/\b(?:do not offer|don't offer|dont offer)\s+refunds?\b/.test(normalized)) return true; // pragma: allowlist secret
+  if (/\brefunds?\b[^.]{0,40}\bwithin\b|\bwithin\b[^.]{0,20}\b\d+\b[^.]{0,20}\brefunds?\b/.test(normalized)) return true; // pragma: allowlist secret
+  if (/\b(?:free cancellation|no cancellations?|satisfaction guaranteed|no guarantee)\b/.test(normalized)) return true; // pragma: allowlist secret
+  return false;
+}
+
+/** A guardrail with no customer-facing term in it. */
+function isPureGuardrail(text: string): boolean {
+  if (!isAgentBehaviorGuardrail(text)) return false;
+  if (statesCustomerPolicyTerm(text)) return false;
+  return true; // pragma: allowlist secret
+}
+
+/**
  * A promotional payout, not a refund of a purchase. Completion
  * rewards, cashback, challenge rewards, referral bonuses, rebates,
  * and gift cards stay out of the refund family. "$50 back" on its
  * own can be a refund ("you get $50 back"), so the amount has to sit
- * next to reward, completion, or challenge wording.
+ * next to reward, bonus, challenge, completion, promo, or referral.
+ * "complete" and "completely" do not count: "you get $50 back once
+ * the repair is completely finished" is the refund itself.
  */
 const PROMO_REWARD =
-  /\b(?:completion rewards?|challenge rewards?|referral bonuses|referral bonus|cashback|cash-back|cash back|gift cards?|rebates?)\b|\bcomplet\w+\b[^.]{0,40}\b(?:reward|bonus|challenge)\b|\b(?:reward|bonus)\b[^.]{0,40}\bcomplet\w+\b|\$\s*\d[\d,]*(?:\.\d+)?\s+back\b[^.]{0,50}\b(?:reward|bonus|complet\w+|challenge|promo|referral)\b/;
+  /\b(?:completion rewards?|challenge rewards?|referral bonuses|referral bonus|cashback|cash-back|cash back|gift cards?|rebates?)\b|\bcomplet\w+\b[^.]{0,40}\b(?:reward|bonus|challenge)\b|\b(?:reward|bonus)\b[^.]{0,40}\bcomplet\w+\b|\$\s*\d[\d,]*(?:\.\d+)?\s+back\b[^.]{0,50}\b(?:reward|bonus|completion|challenge|promo|referral)\b/;
 
 function isPromotionalReward(text: string): boolean {
   return PROMO_REWARD.test(policyFilterText(text));
@@ -432,10 +468,33 @@ function statesRefundEntitlement(text: string): boolean {
  * completion reward") keeps the refund and drops a claim that is
  * only the reward. The grounded sentence is the source of truth: a
  * model that renames "never offer or discuss refunds" to "no
- * refunds" still drops, because the sentence is the guardrail.
+ * refunds" still drops, because that sentence is only the
+ * guardrail. A policy clause beside a handoff stays: "full refund
+ * within 30 days; escalate refund requests to the owner" is the
+ * refund, and so is "full refund within 30 days if you hand off
+ * the receipt to the owner".
  */
+function dropGuardrailClaim(statement: string, span: string): boolean {
+  if (isPureGuardrail(statement)) return true; // pragma: allowlist secret
+  if (!isAgentBehaviorGuardrail(span)) return false;
+  // A separate clause that states the claim is the policy. The
+  // handoff or speech clause beside it does not erase the claim.
+  if (
+    splitPolicyClauses(span).some(
+      (clause) =>
+        !isAgentBehaviorGuardrail(clause) && groundingSentence(statement, clause) !== undefined
+    )
+  ) {
+    return false;
+  }
+  // One clause can state the policy and mention a handoff. Drop
+  // only when the span is nothing but the instruction.
+  if (!isPureGuardrail(span)) return false;
+  return true; // pragma: allowlist secret
+}
+
 function dropMisclassifiedPolicy(kind: PolicyKind, statement: string, span: string): boolean {
-  if (isAgentBehaviorGuardrail(statement) || isAgentBehaviorGuardrail(span)) return true; // pragma: allowlist secret
+  if (dropGuardrailClaim(statement, span)) return true; // pragma: allowlist secret
   if (kind !== "refund") return false;
   if (isPromotionalReward(span) && !statesRefundEntitlement(span)) return true; // pragma: allowlist secret
   if (isPromotionalReward(statement) && !statesRefundEntitlement(statement)) return true; // pragma: allowlist secret
