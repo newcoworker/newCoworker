@@ -29,6 +29,8 @@ describe("allMcpTools", () => {
       [
         "calendar_book_appointment",
         "calendar_find_slots",
+        "calendar_get_booking",
+        "calendar_list_bookings",
         // Meetings: bookable types on the Bookings page, not booked appointments.
         "list_meetings",
         "get_meeting",

@@ -226,6 +226,7 @@ export function ManageBookingPage({
     return (
       <div className={card} style={cardStyle}>
         {logoUrl ? (
+          /* eslint-disable-next-line @next/next/no-img-element -- tenant logos are arbitrary remote URLs, so next/image has no host list to optimize */
           <img
             src={logoUrl}
             alt={businessName}
@@ -259,6 +260,7 @@ export function ManageBookingPage({
   return (
     <div className={card} style={cardStyle}>
       {logoUrl ? (
+        /* eslint-disable-next-line @next/next/no-img-element -- tenant logos are arbitrary remote URLs, so next/image has no host list to optimize */
         <img
           src={logoUrl}
           alt={businessName}

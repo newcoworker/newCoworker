@@ -713,13 +713,15 @@ type UpcomingBookingRow = {
   meet_join_url: string | null;
   /** attended, no_show, unknown, or null when Zoom has not reported yet. */
   attendance_status: "attended" | "no_show" | "unknown" | null;
+  /** Booking-page meeting type the booking was made on, null for the rest. */
+  meeting_type_id: string | null;
 };
 
 /** How far back the Bookings page lists past appointments with attendance. */
 const RECENT_BOOKING_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
 const BOOKING_LIST_COLUMNS =
-  "id,attendee_key,attendee_name,attendee_email,start_at,event_id,zoom_meeting_id,meet_join_url,attendance_status";
+  "id,attendee_key,attendee_name,attendee_email,start_at,event_id,zoom_meeting_id,meet_join_url,attendance_status,meeting_type_id";
 
 /**
  * Upcoming bookings from the dedupe ledger (soonest first), the Bookings
@@ -800,6 +802,73 @@ export async function listRecentBookingsPage(
     rows: (data ?? []) as UpcomingBookingPage["rows"],
     nextCursor: null
   };
+}
+
+/**
+ * Ledger bookings in a caller window, soonest first, the MCP
+ * calendar_list_bookings read path. No `from` means upcoming (from now);
+ * a window is what a "what is booked next Tuesday" ask needs. Keyset
+ * pagination like listUpcomingBookingsPage: the cursor is `start_at|id`.
+ */
+export async function listLedgerBookingsPage(
+  businessId: string,
+  options: {
+    limit?: number;
+    cursor?: string | null;
+    query?: string | null;
+    from?: string | null;
+    to?: string | null;
+  } = {},
+  client?: SupabaseClient
+): Promise<UpcomingBookingPage> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const limit = Math.max(1, Math.min(options.limit ?? DASHBOARD_PAGE_SIZE, 100));
+  const fromIso = options.from ?? new Date().toISOString();
+  let q = db
+    .from("calendar_booking_dedupe")
+    .select(BOOKING_LIST_COLUMNS)
+    .eq("business_id", businessId)
+    .not("event_id", "is", null)
+    .gte("start_at", fromIso);
+  if (options.to) q = q.lt("start_at", options.to);
+  // The ledger key is phone-first, then email, then name. A name search
+  // against only attendee_key misses a phone-keyed row whose name lives in
+  // attendee_name, and an email stored beside a phone key lives in
+  // attendee_email. calendar_list_bookings matches name, email, or phone.
+  const search = ilikeOrFilter(
+    ["attendee_key", "attendee_name", "attendee_email"],
+    options.query
+  );
+  if (search) q = q.or(search);
+  const cursor = decodeKeysetCursor(options.cursor);
+  if (cursor) q = q.or(keysetOrFilter("start_at", cursor, "asc"));
+  const { data, error } = await q
+    .order("start_at", { ascending: true })
+    .order("id", { ascending: true })
+    .limit(limit + 1);
+  if (error) throw new Error(`listLedgerBookingsPage: ${error.message}`);
+  return sliceKeysetPage((data ?? []) as UpcomingBookingPage["rows"], limit, (row) => ({
+    at: row.start_at,
+    id: row.id
+  }));
+}
+
+/** One confirmed ledger booking by its row id, business-scoped, or null. */
+export async function getLedgerBookingById(
+  businessId: string,
+  bookingId: string,
+  client?: SupabaseClient
+): Promise<UpcomingBookingPage["rows"][number] | null> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("calendar_booking_dedupe")
+    .select(BOOKING_LIST_COLUMNS)
+    .eq("business_id", businessId)
+    .eq("id", bookingId)
+    .not("event_id", "is", null)
+    .maybeSingle();
+  if (error) throw new Error(`getLedgerBookingById: ${error.message}`);
+  return (data as unknown as UpcomingBookingPage["rows"][number] | null) ?? null;
 }
 
 export type PlatformBookingRecord =

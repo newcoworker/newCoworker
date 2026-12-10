@@ -20,7 +20,11 @@ import { listEmailLogPage } from "@/lib/db/email-log";
 import { listAiFlowRunsPage } from "@/lib/ai-flows/db";
 import { listWebchatSessionPage } from "@/lib/webchat/db";
 import { listMessengerConversationPage } from "@/lib/messenger/db";
-import { listUpcomingBookingsPage } from "@/lib/booking-page/db";
+import {
+  getLedgerBookingById,
+  listLedgerBookingsPage,
+  listUpcomingBookingsPage
+} from "@/lib/booking-page/db";
 import { encodeKeysetCursor } from "@/lib/dashboard/keyset";
 
 type Chain = {
@@ -31,7 +35,7 @@ type Chain = {
 function flex(result: { data: unknown; error: { message: string } | null }): Chain {
   const calls: Chain["calls"] = [];
   const api: Chain["api"] = {};
-  for (const method of ["select", "eq", "is", "not", "neq", "in", "contains", "or", "order", "gte"]) {
+  for (const method of ["select", "eq", "is", "not", "neq", "in", "contains", "or", "order", "gte", "lt"]) {
     api[method] = vi.fn((...args: unknown[]) => {
       calls.push({ method, args });
       return api;
@@ -39,6 +43,10 @@ function flex(result: { data: unknown; error: { message: string } | null }): Cha
   }
   api.limit = vi.fn((...args: unknown[]) => {
     calls.push({ method: "limit", args });
+    return Promise.resolve(result);
+  });
+  api.maybeSingle = vi.fn((...args: unknown[]) => {
+    calls.push({ method: "maybeSingle", args });
     return Promise.resolve(result);
   });
   return { api, calls };
@@ -529,6 +537,7 @@ describe("listUpcomingBookingsPage", () => {
     expect(selected).toContain("attendee_name");
     expect(selected).toContain("attendee_email");
     expect(selected).toContain("attendance_status");
+    expect(selected).toContain("meeting_type_id");
 
     const empty = scripted([{ data: null, error: null }]);
     await expect(listUpcomingBookingsPage("biz", { limit: 0 }, empty.db as never)).resolves.toEqual({
@@ -542,5 +551,122 @@ describe("listUpcomingBookingsPage", () => {
     const fallback = scripted([{ data: [], error: null }]);
     defaultClient.mockResolvedValueOnce(fallback.db);
     await expect(listUpcomingBookingsPage("biz")).resolves.toEqual({ rows: [], nextCursor: null });
+  });
+});
+
+describe("listLedgerBookingsPage", () => {
+  const row = {
+    id: "book-1",
+    attendee_key: "phone:+1555",
+    start_at: "2026-12-01T00:00:00.000Z",
+    meeting_type_id: "mt-1"
+  };
+
+  it("pages a window soonest first, with attendee search and a keyset cursor", async () => {
+    const { db, chains } = scripted([{ data: [row, { ...row, id: "book-2" }], error: null }]);
+    const page = await listLedgerBookingsPage(
+      "biz",
+      {
+        limit: 1,
+        query: "1555",
+        cursor: encodeKeysetCursor(row.start_at, "book-0"),
+        from: "2026-11-01T00:00:00.000Z",
+        to: "2026-12-31T00:00:00.000Z"
+      },
+      db as never
+    );
+    expect(page.rows).toEqual([row]);
+    expect(page.nextCursor).toBe(`${row.start_at}|book-1`);
+    const calls = chains[0]?.calls ?? [];
+    expect(calls.find((call) => call.method === "select")?.args[0]).toContain("meeting_type_id");
+    expect(calls.find((call) => call.method === "gte")?.args).toEqual([
+      "start_at",
+      "2026-11-01T00:00:00.000Z"
+    ]);
+    expect(calls.find((call) => call.method === "lt")?.args).toEqual([
+      "start_at",
+      "2026-12-31T00:00:00.000Z"
+    ]);
+    const orCalls = calls.filter((call) => call.method === "or");
+    expect(orCalls).toHaveLength(2);
+    const searchOr = String(orCalls[0]?.args[0]);
+    expect(searchOr).toContain("attendee_key.ilike.");
+    expect(searchOr).toContain("attendee_name.ilike.");
+    expect(searchOr).toContain("attendee_email.ilike.");
+    expect(calls.find((call) => call.method === "limit")?.args).toEqual([2]);
+    expect(calls.find((call) => call.method === "not" && call.args[0] === "event_id")).toBeDefined();
+  });
+
+  it("defaults to upcoming from now, clamps the limit, and reads an empty page", async () => {
+    const wide = scripted([{ data: [row], error: null }]);
+    const widePage = await listLedgerBookingsPage("biz", { limit: 500 }, wide.db as never);
+    expect(widePage).toEqual({ rows: [row], nextCursor: null });
+    expect(wide.chains[0]?.calls.find((call) => call.method === "limit")?.args).toEqual([101]);
+    expect(wide.chains[0]?.calls.some((call) => call.method === "lt")).toBe(false);
+    const gte = wide.chains[0]?.calls.find((call) => call.method === "gte")?.args[1];
+    expect(typeof gte).toBe("string");
+    expect(Math.abs(Date.parse(String(gte)) - Date.now())).toBeLessThan(5000);
+
+    const clamped = scripted([{ data: null, error: null }]);
+    await expect(listLedgerBookingsPage("biz", { limit: 0, from: null, to: null }, clamped.db as never)).resolves.toEqual({
+      rows: [],
+      nextCursor: null
+    });
+    expect(clamped.chains[0]?.calls.find((call) => call.method === "limit")?.args).toEqual([2]);
+
+    const blank = scripted([{ data: [], error: null }]);
+    await expect(
+      listLedgerBookingsPage("biz", { query: "   ", cursor: "not-a-cursor" }, blank.db as never)
+    ).resolves.toEqual({ rows: [], nextCursor: null });
+    expect(blank.chains[0]?.calls.some((call) => call.method === "or")).toBe(false);
+    expect(blank.chains[0]?.calls.find((call) => call.method === "limit")?.args).toEqual([41]);
+  });
+
+  it("throws the ledger error and falls back to the service client", async () => {
+    const broken = scripted([{ data: null, error: { message: "book down" } }]);
+    await expect(listLedgerBookingsPage("biz", {}, broken.db as never)).rejects.toThrow(
+      "listLedgerBookingsPage: book down"
+    );
+    const fallback = scripted([{ data: [], error: null }]);
+    defaultClient.mockResolvedValueOnce(fallback.db);
+    await expect(listLedgerBookingsPage("biz")).resolves.toEqual({ rows: [], nextCursor: null });
+    expect(defaultClient).toHaveBeenCalled();
+  });
+});
+
+describe("getLedgerBookingById", () => {
+  const row = {
+    id: "book-1",
+    attendee_key: "phone:+1555",
+    start_at: "2026-12-01T00:00:00.000Z",
+    meeting_type_id: null
+  };
+
+  it("returns one confirmed booking for this business", async () => {
+    const { db, chains } = scripted([{ data: row, error: null }]);
+    await expect(getLedgerBookingById("biz", "book-1", db as never)).resolves.toEqual(row);
+    const calls = chains[0]?.calls ?? [];
+    expect(calls.find((call) => call.method === "select")?.args[0]).toContain("meeting_type_id");
+    expect(calls.filter((call) => call.method === "eq").map((call) => call.args)).toEqual([
+      ["business_id", "biz"],
+      ["id", "book-1"]
+    ]);
+    expect(calls.find((call) => call.method === "not" && call.args[0] === "event_id")).toBeDefined();
+    expect(calls.find((call) => call.method === "maybeSingle")).toBeDefined();
+  });
+
+  it("returns null when the row is missing, throws on a read error, and uses the service client", async () => {
+    const missing = scripted([{ data: null, error: null }]);
+    await expect(getLedgerBookingById("biz", "missing", missing.db as never)).resolves.toBeNull();
+
+    const broken = scripted([{ data: null, error: { message: "book down" } }]);
+    await expect(getLedgerBookingById("biz", "book-1", broken.db as never)).rejects.toThrow(
+      "getLedgerBookingById: book down"
+    );
+
+    const fallback = scripted([{ data: row, error: null }]);
+    defaultClient.mockResolvedValueOnce(fallback.db);
+    await expect(getLedgerBookingById("biz", "book-1")).resolves.toEqual(row);
+    expect(defaultClient).toHaveBeenCalled();
   });
 });

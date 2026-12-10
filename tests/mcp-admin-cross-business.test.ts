@@ -439,6 +439,8 @@ const REQUIRED_CROSS_BUSINESS_TOOLS = [
   "update_contact",
   "calendar_find_slots",
   "calendar_book_appointment",
+  "calendar_list_bookings",
+  "calendar_get_booking",
   "list_meetings",
   "get_meeting",
   "create_meeting",

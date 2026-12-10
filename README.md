@@ -1128,7 +1128,7 @@ time an existing client must re-authorize.
   tools), `send_sms` (same metered
   Telnyx path as the dashboard/Zapier — logged to `sms_outbound_log` with
   `source: 'mcp'`), calendar find-slots/book (shared calendar core: Vagaro /
-  workspace proxy / Calendly / CalDAV), Meetings list/get/create/update/delete (the bookable meeting types on the Bookings page, the same cores as the dashboard Meetings card, not appointments already booked; payment and Square fields are read-only), contact create/update (fires the same
+  workspace proxy / Calendly / CalDAV), calendar list/get bookings (the dedupe ledger: platform bookings on every provider plus synced Vagaro/Calendly claims; Calendly link-completed bookings may be missing), Meetings list/get/create/update/delete (the bookable meeting types on the Bookings page, the same cores as the dashboard Meetings card, not appointments already booked; payment and Square fields are read-only), contact create/update (fires the same
   `contact_created` / `tag_changed` / `owner_assigned` automation hooks as
   dashboard edits), AiFlow CRUD + `trigger_flow` (definitions validated by
   `parseAiFlowDefinition` + binding checks; `get_flow_schema` returns the

@@ -366,6 +366,7 @@ export function PublicBookingPage({
     return (
       <div className={`${panel} mx-auto max-w-xl p-8 text-center`} style={panelStyle}>
         {logoUrl ? (
+          /* eslint-disable-next-line @next/next/no-img-element -- tenant logos are arbitrary remote URLs, so next/image has no host list to optimize */
           <img
             src={logoUrl}
             alt={businessName}
@@ -428,6 +429,7 @@ export function PublicBookingPage({
       {/* Left panel: business + event details */}
       <div className="border-b border-parchment/10 p-6 md:border-b-0 md:border-r">
         {logoUrl ? (
+          /* eslint-disable-next-line @next/next/no-img-element -- tenant logos are arbitrary remote URLs, so next/image has no host list to optimize */
           <img
             src={logoUrl}
             alt={businessName}

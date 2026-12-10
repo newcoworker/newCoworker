@@ -92,6 +92,24 @@ Both `/api/mcp` and `/api/mcp/chatgpt` advertise these tools from the same
 registry. A published ChatGPT app version does not show a new tool until that
 version is scanned, submitted, approved, and published.
 
+## Bookings
+
+`calendar_list_bookings` and `calendar_get_booking` read the appointments
+already on the books, from the `calendar_booking_dedupe` ledger (the same
+list the dashboard Bookings page shows). They are not the bookable meeting
+types; those stay on the Meetings tools. The ledger covers platform bookings
+on every provider plus synced external Vagaro/Calendly claims, without a
+provider API fan-out per call. A booking completed on a Calendly link may
+never have landed in the ledger, so an empty list does not prove nothing is
+booked there.
+
+Reads use the same `operate_messages` role as the other calendar tools. The
+bookingId a row carries is the handle for looking up, moving, or cancelling
+that booking.
+Both `/api/mcp` and `/api/mcp/chatgpt` advertise these tools from the same
+registry. A published ChatGPT app version does not show a new tool until that
+version is scanned, submitted, approved, and published.
+
 ---
 
 ## Held tool definitions (2026-12-08 scan)
