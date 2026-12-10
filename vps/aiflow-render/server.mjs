@@ -104,6 +104,7 @@ import {
   performActions,
   captureWithin,
   capturePageJpeg,
+  debugPageHtml,
   boundDebugCapture,
   DEBUG_CAPTURE_TIMEOUT_MS,
   performForEach,
@@ -670,18 +671,16 @@ async function captureScreenshot(page) {
  */
 async function capturePageSource(page, opts = {}) {
   try {
-    // page.content() has no timeout. Debug captures pass one so a stuck page
-    // cannot hold the document read after the screenshot already finished.
+    // Debug captures must not call outerHTML. That callback cannot be
+    // cancelled once it starts, so a large document keeps the next action
+    // queued. debugPageHtml stops after a fixed node count. The timeout and
+    // signal still only cover waiting until html is attached.
     const html =
       opts.timeoutMs > 0
-        ? await page.locator("html").evaluate(
-            (el) => el.ownerDocument.documentElement.outerHTML,
-            undefined,
-            {
-              timeout: opts.timeoutMs,
-              ...(opts.signal ? { signal: opts.signal } : {})
-            }
-          )
+        ? await page.locator("html").evaluate(debugPageHtml, SOURCE_MAX_CHARS, {
+            timeout: opts.timeoutMs,
+            ...(opts.signal ? { signal: opts.signal } : {})
+          })
         : await page.content();
     return typeof html === "string" ? html.slice(0, SOURCE_MAX_CHARS) : null;
   } catch {

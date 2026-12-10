@@ -3,6 +3,7 @@ import { describe, it, expect, vi } from "vitest";
 import {
   captureWithin,
   capturePageJpeg,
+  debugPageHtml,
   boundDebugCapture,
   DEBUG_CAPTURE_TIMEOUT_MS,
   performForEach,
@@ -332,22 +333,23 @@ describe("click_text", () => {
     vi.useRealTimers();
   });
 
-  it("cancels a debug screenshot on the Playwright timeout so the page is released", async () => {
-    const shots: Array<{ timeout?: number; signal?: AbortSignal }> = [];
-    const measures: Array<{ timeout?: number; signal?: AbortSignal }> = [];
+  it("does not run page JavaScript to measure a timed debug shot", async () => {
+    let evaluated = 0;
+    const shots: Array<{ timeout?: number; signal?: AbortSignal; clip?: { height: number } }> = [];
     const ac = new AbortController();
     const page = {
+      viewportSize: () => ({ width: 800, height: 600 }),
+      evaluate: async () => {
+        evaluated += 1;
+        return { width: 1, height: 1 };
+      },
       locator: () => ({
-        evaluate: async (
-          _fn: unknown,
-          _arg: unknown,
-          options?: { timeout?: number; signal?: AbortSignal }
-        ) => {
-          measures.push(options ?? {});
-          return { width: 800, height: 600 };
+        evaluate: async () => {
+          evaluated += 1;
+          return { width: 1, height: 1 };
         }
       }),
-      screenshot: async (opts: { timeout?: number; signal?: AbortSignal }) => {
+      screenshot: async (opts: { timeout?: number; signal?: AbortSignal; clip?: { height: number } }) => {
         shots.push(opts);
         return Buffer.from("jpeg-bytes");
       }
@@ -358,10 +360,27 @@ describe("click_text", () => {
       timeoutMs: DEBUG_CAPTURE_TIMEOUT_MS,
       signal: ac.signal
     });
-    expect(measures[0]?.timeout).toBe(DEBUG_CAPTURE_TIMEOUT_MS);
-    expect(measures[0]?.signal).toBe(ac.signal);
+    expect(evaluated).toBe(0);
+    expect(shots[0]?.clip?.height).toBe(600);
     expect(shots[0]?.timeout).toBe(DEBUG_CAPTURE_TIMEOUT_MS);
     expect(shots[0]?.signal).toBe(ac.signal);
+  });
+
+  it("stops a debug HTML snapshot after the node cap instead of walking the whole document", () => {
+    const kids = Array.from({ length: 50 }, (_, i) => ({
+      nodeType: 1,
+      tagName: "P",
+      attributes: [
+        { name: "id", value: "p" + i },
+        { name: "value", value: "x".repeat(200) }
+      ],
+      childNodes: [{ nodeType: 3, textContent: "word ".repeat(100) }]
+    }));
+    const root = { nodeType: 1, tagName: "HTML", attributes: [], childNodes: kids };
+    const html = debugPageHtml(root, 500);
+    expect(html.length).toBeLessThanOrEqual(500);
+    expect(html).not.toContain("x".repeat(200));
+    expect(html.slice(0, 6)).toBe("<html>");
   });
 
   it("stops capture after a frame that does not fit, and does not charge an aborted shot", async () => {

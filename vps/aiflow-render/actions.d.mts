@@ -43,6 +43,7 @@ export const MAX_FOREACH_ITEMS: number;
 export const DEBUG_MAX_RESPONSE_FRAMES: number;
 export const DEBUG_MAX_RESPONSE_BYTES: number;
 export const DEBUG_CAPTURE_TIMEOUT_MS: number;
+export function debugPageHtml(root: unknown, maxChars: number): string;
 export function capturePageJpeg(
   page: RenderPage,
   opts: {

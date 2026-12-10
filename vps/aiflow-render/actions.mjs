@@ -106,21 +106,25 @@ export const DEBUG_CAPTURE_TIMEOUT_MS = 3000;
  * Returns base64, or throws so the caller can treat a failed shot as null.
  */
 export async function capturePageJpeg(page, opts) {
-  // page.evaluate has no timeout. On a stuck page the size check would run
-  // forever, and the screenshot timeout below would never start, so the next
-  // action stays queued behind it. locator.evaluate accepts a timeout and an
-  // abort signal, and Playwright cancels that command when either fires.
-  const measure = () => ({
-    width: Math.min(document.documentElement.scrollWidth || 1280, 1920),
-    height: document.documentElement.scrollHeight || 720
-  });
+  // A debug capture must not run page JavaScript to measure the document.
+  // Playwright's evaluate timeout only waits until the element is attached.
+  // Once the callback runs, it is not cancelled, so a layout read keeps the
+  // next action queued after captureWithin has already stopped waiting.
+  // The screenshot itself is a browser command and does honor timeout and signal.
   const bounded = opts.timeoutMs > 0;
-  const size = bounded
-    ? await page.locator("html").evaluate(measure, undefined, {
-        timeout: opts.timeoutMs,
-        ...(opts.signal ? { signal: opts.signal } : {})
-      })
-    : await page.evaluate(measure);
+  let size;
+  if (bounded) {
+    const viewport = typeof page.viewportSize === "function" ? page.viewportSize() : null;
+    size = {
+      width: viewport && viewport.width ? viewport.width : 1280,
+      height: viewport && viewport.height ? viewport.height : 720
+    };
+  } else {
+    size = await page.evaluate(() => ({
+      width: Math.min(document.documentElement.scrollWidth || 1280, 1920),
+      height: document.documentElement.scrollHeight || 720
+    }));
+  }
   const buf = await page.screenshot({
     type: "jpeg",
     quality: opts.quality,
@@ -135,6 +139,51 @@ export async function capturePageJpeg(page, opts) {
     ...(opts.signal ? { signal: opts.signal } : {})
   });
   return buf.toString("base64");
+}
+
+/**
+ * A short HTML snapshot for debug max.
+ *
+ * Full outerHTML is one uncancelable page callback: Playwright does not abort
+ * it once it has started, so a large document keeps the next action queued.
+ * This walk stops after a fixed node count and a character cap, and it skips
+ * long attribute values.
+ */
+export function debugPageHtml(root, maxChars) {
+  const cap = typeof maxChars === "number" && maxChars > 0 ? Math.floor(maxChars) : 0;
+  if (!root || cap === 0) return "";
+  const maxNodes = 2000;
+  let out = "";
+  let nodes = 0;
+  const stack = [root];
+  while (stack.length > 0 && out.length < cap && nodes < maxNodes) {
+    const current = stack.pop();
+    nodes += 1;
+    if (!current || typeof current !== "object") continue;
+    if (current.nodeType === 3) {
+      const text = typeof current.textContent === "string" ? current.textContent : "";
+      out += text.slice(0, cap - out.length);
+      continue;
+    }
+    if (current.nodeType !== 1) continue;
+    const tag = String(current.tagName || "div").toLowerCase();
+    out += "<" + tag;
+    const attrs = current.attributes;
+    const count = attrs && typeof attrs.length === "number" ? attrs.length : 0;
+    for (let i = 0; i < count && out.length < cap; i++) {
+      const attr = attrs[i];
+      if (!attr || typeof attr.name !== "string") continue;
+      const value = typeof attr.value === "string" ? attr.value : "";
+      if (value.length > 80) continue;
+      const safe = value.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+      out += " " + attr.name + "=\"" + safe + "\"";
+    }
+    if (out.length < cap) out += ">";
+    const kids = current.childNodes;
+    const kidCount = kids && typeof kids.length === "number" ? kids.length : 0;
+    for (let i = kidCount - 1; i >= 0; i--) stack.push(kids[i]);
+  }
+  return out.length > cap ? out.slice(0, cap) : out;
 }
 
 function debugFrameCost(frame) {
