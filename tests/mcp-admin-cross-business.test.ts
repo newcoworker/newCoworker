@@ -386,6 +386,7 @@ import {
   listAiFlows,
   repaceFlowDrip
 } from "@/lib/ai-flows/db";
+import { applyDebugLevelWrite } from "../supabase/functions/_shared/ai_flows/debug_capture";
 import { listCustomerMemories } from "@/lib/customer-memory/db";
 import { runTool } from "./helpers/run-mcp-tool";
 
@@ -1097,6 +1098,48 @@ describe("only the verified platform admin crosses businesses", () => {
     await expect(resolveMcpBusinessId(admin, OTHER)).resolves.toBe(OTHER);
     vi.mocked(listAccessibleBusinesses).mockResolvedValue([]);
     await expect(resolveMcpBusinessId(admin)).rejects.toThrow(/no businesses/);
+  });
+});
+
+describe("debug max on update_flow", () => {
+  const NOW = Date.parse("2026-10-31T16:00:00.000Z");
+
+  it("refuses debugLevel max for every tier, role, and posture, including a fake admin flag", () => {
+    process.env.ADMIN_EMAIL = ADMIN;
+    for (const posture of CASES) {
+      const refused = applyDebugLevelWrite({
+        email: MEMBER,
+        aal: "aal2",
+        adminEmail: ADMIN,
+        isAdminFlag: true, // pragma: allowlist secret
+        stored: null,
+        incoming: { debugLevel: "max" },
+        nowMs: NOW
+      });
+      expect(refused.ok, `${posture.tier} ${posture.role} ${posture.subscriptionStatus}`).toBe(false);
+    }
+    expect(
+      applyDebugLevelWrite({
+        email: ADMIN,
+        aal: "aal1",
+        adminEmail: ADMIN,
+        isAdminFlag: true, // pragma: allowlist secret
+        stored: null,
+        incoming: { debugLevel: "max" },
+        nowMs: NOW
+      }).ok
+    ).toBe(false);
+    expect(
+      applyDebugLevelWrite({
+        email: ADMIN,
+        aal: "aal2",
+        adminEmail: ADMIN,
+        isAdminFlag: false,
+        stored: null,
+        incoming: { debugLevel: "max" },
+        nowMs: NOW
+      }).ok
+    ).toBe(true); // pragma: allowlist secret
   });
 });
 

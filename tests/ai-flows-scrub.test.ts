@@ -606,6 +606,21 @@ describe("scrubDefinition edge cases", () => {
     expect(steps[0].replyToGroup).toBe(false);
     expect(steps[0].to).toBe(OWNER_PHONE_PLACEHOLDER);
   });
+
+  it("drops debug max before a definition is published", () => {
+    const scrubbed = scrubDefinition({
+      ...({
+        version: 1,
+        trigger: { channel: "manual" },
+        steps: [{ id: "s1", type: "notify_owner", message: "hi" }],
+        options: { debugLevel: "max", debugMaxUntil: "2026-11-03T16:00:00.000Z", captureStepScreenshots: true } // pragma: allowlist secret
+      } as unknown as AiFlowDefinition)
+    });
+    const options = scrubbed.options as Record<string, unknown>;
+    expect(options.debugLevel).toBeUndefined();
+    expect(options.debugMaxUntil).toBeUndefined();
+    expect(options.captureStepScreenshots).toBe(true); // pragma: allowlist secret
+  });
 });
 
 describe("hasUnresolvedPlaceholders", () => {

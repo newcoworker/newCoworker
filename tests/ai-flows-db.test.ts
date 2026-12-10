@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as adminAal from "@/lib/auth/admin-aal";
 import { summarizeDripAnchor } from "../supabase/functions/_shared/ai_flows/drip_pacing";
 import {
   AI_FLOW_NAME_MAX,
@@ -494,6 +495,70 @@ describe("updateAiFlow", () => {
        
       updateAiFlow({ businessId: "biz-1", id: "flow-1", enabled: true }, db as any)
     ).rejects.toThrow("updateAiFlow: nope");
+  });
+
+  it("refuses debug max unless the caller is the platform admin at aal2", async () => {
+    process.env.ADMIN_EMAIL = "platform-admin@example.com";
+    const maxDef = {
+      ...VALID_DEF,
+      options: { debugLevel: "max" }
+    };
+    const created = makeDb({ single: FLOW_ROW });
+    await createAiFlow(
+      {
+        businessId: "biz-1",
+        name: "x",
+        definition: { ...maxDef, options: { debugLevel: "max", captureStepScreenshots: true } }, // pragma: allowlist secret
+        debugActor: { email: "owner@example.com", aal: "aal2", isAdminFlag: true } // pragma: allowlist secret
+      },
+      created.db as never
+    );
+    const dropped = created.builder.insert.mock.calls[0][0].definition.options;
+    expect(dropped.debugLevel).toBeUndefined();
+    expect(dropped.debugMaxUntil).toBeUndefined();
+    expect(dropped.captureStepScreenshots).toBe(true); // pragma: allowlist secret
+    const allowed = makeDb({ single: FLOW_ROW });
+    await createAiFlow(
+      {
+        businessId: "biz-1",
+        name: "x",
+        definition: maxDef,
+        debugActor: { email: "platform-admin@example.com", aal: "aal2", isAdminFlag: false }
+      },
+      allowed.db as never
+    );
+    const written = allowed.builder.insert.mock.calls[0][0].definition.options;
+    expect(written.debugLevel).toBe("max");
+    expect(Date.parse(written.debugMaxUntil)).toBeGreaterThan(Date.now());
+  });
+
+  it("keeps a stored debug max window when a tenant save omits it, and refuses a longer one", async () => {
+    process.env.ADMIN_EMAIL = "platform-admin@example.com";
+    const until = "2026-11-02T16:00:00.000Z";
+    const stored = {
+      ...FLOW_ROW,
+      definition: { ...VALID_DEF, options: { debugLevel: "max", debugMaxUntil: until, captureStepScreenshots: true } } // pragma: allowlist secret
+    };
+    const { db, builder } = makeDb({ single: FLOW_ROW, maybe: stored });
+    await updateAiFlow(
+      { businessId: "biz-1", id: "flow-1", definition: VALID_DEF, debugActor: { email: "owner@example.com", aal: "aal1", isAdminFlag: true } }, // pragma: allowlist secret
+      db as never
+    );
+    expect(builder.update.mock.calls[0][0].definition.options).toMatchObject({
+      debugLevel: "max",
+      debugMaxUntil: until
+    });
+    await expect(
+      updateAiFlow(
+        {
+          businessId: "biz-1",
+          id: "flow-1",
+          definition: { ...VALID_DEF, options: { debugLevel: "max", debugMaxUntil: "2026-12-01T00:00:00.000Z" } },
+          debugActor: { email: "owner@example.com", aal: "aal2" }
+        },
+        db as never
+      )
+    ).rejects.toThrow(/verified platform admin/);
   });
 });
 
@@ -1135,6 +1200,97 @@ describe("listAiFlowRunSteps screenshot signing", () => {
     expect(out[2].screenshot_before_url).toBeUndefined();
     expect(out[2].source_url).toBeUndefined();
     expect(out[2].source_before_url).toBeUndefined();
+  });
+
+  it("hides debug max paths from a tenant and signs them for a platform admin", async () => {
+    const maxPath = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3/4a3b03f4-1111-4111-8111-111111111111/step-1/attempt-2/action-0-before.jpg";
+    const manifest = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3/4a3b03f4-1111-4111-8111-111111111111/step-1/attempt-2/manifest.json";
+    const step = {
+      ...STEP_ROW,
+      result: {
+        screenshot_path: maxPath,
+        debug_max: {
+          manifest_path: manifest,
+          actions: [
+            { action: "click_text", beforePath: maxPath, afterPath: "" },
+            { action: "click_text", afterSourcePath: `${maxPath}.missing` }
+          ]
+        }
+      }
+    };
+    const hidden = makeDb({
+      array: [step],
+      signed: [{ path: maxPath, signedUrl: "https://signed/max" }]
+    });
+    const tenant = await listAiFlowRunSteps("biz-1", "run-1", hidden.db as never);
+    expect(tenant[0].result).not.toHaveProperty("debug_max");
+    expect(tenant[0].screenshot_url).toBeUndefined();
+    expect(hidden.createSignedUrls).not.toHaveBeenCalled();
+
+    const shown = makeDb({
+      array: [step],
+      signed: [
+        { path: maxPath, signedUrl: "https://signed/max" },
+        { path: manifest, signedUrl: "https://signed/manifest" }
+      ]
+    });
+    process.env.ADMIN_EMAIL = "platform-admin@example.com";
+    const mfa = vi.spyOn(adminAal, "hasAdminMfa");
+    const admin = await listAiFlowRunSteps("biz-1", "run-1", shown.db as never, {
+      viewerEmail: "platform-admin@example.com",
+      viewerAal: "aal2"
+    });
+    const refused = await listAiFlowRunSteps("biz-1", "run-1", shown.db as never, {
+      viewerEmail: "owner@example.com",
+      viewerAal: "aal2"
+    });
+    expect(refused[0].result).not.toHaveProperty("debug_max");
+    expect(admin[0].result).toHaveProperty("debug_max");
+    expect(admin[0].debug_max_urls?.[maxPath]).toBe("https://signed/max");
+    expect(admin[0].debug_max_urls?.[manifest]).toBe("https://signed/manifest");
+    expect(admin[0].screenshot_url).toBe("https://signed/max");
+    expect(mfa).toHaveBeenCalledWith("platform-admin@example.com", "aal2");
+    expect(mfa).toHaveBeenCalledWith("owner@example.com", "aal2");
+    mfa.mockRestore();
+  });
+
+  it("reads debug max from the hidden column and still hides it from a tenant", async () => {
+    const manifest =
+      "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3/4a3b03f4-1111-4111-8111-111111111111/step-1/attempt-2/manifest.json";
+    const hidden = {
+      ...STEP_ROW,
+      result: null,
+      debug_capture: { manifest_path: manifest, actions: [{ action: "click_text" }] }
+    };
+    const merged = {
+      ...STEP_ROW,
+      result: { ok: true }, // pragma: allowlist secret
+      debug_capture: { manifest_path: manifest }
+    };
+    const skipped = { ...STEP_ROW, result: { ok: true }, debug_capture: [] }; // pragma: allowlist secret
+    const junk = { ...STEP_ROW, result: { ok: true }, debug_capture: 1 }; // pragma: allowlist secret
+    const listed = { ...STEP_ROW, result: [], debug_capture: { manifest_path: manifest } };
+    process.env.ADMIN_EMAIL = "platform-admin@example.com";
+    const { db } = makeDb({
+      array: [hidden, merged, skipped, junk, listed],
+      signed: [{ path: manifest, signedUrl: "https://signed/manifest" }]
+    });
+    const tenant = await listAiFlowRunSteps("biz-1", "run-1", db as never);
+    expect(tenant[0].result).not.toHaveProperty("debug_max");
+    expect(tenant[0]).not.toHaveProperty("debug_capture");
+    expect(tenant[1].result).toEqual({ ok: true }); // pragma: allowlist secret
+    expect(tenant[2].result).toEqual({ ok: true }); // pragma: allowlist secret
+    expect(tenant[3].result).toEqual({ ok: true }); // pragma: allowlist secret
+    expect(tenant[4].result).not.toHaveProperty("debug_max");
+    const admin = await listAiFlowRunSteps("biz-1", "run-1", db as never, {
+      viewerEmail: "platform-admin@example.com",
+      viewerAal: "aal2"
+    });
+    expect(admin[0].result).toMatchObject({ debug_max: { manifest_path: manifest } });
+    expect(admin[0]).not.toHaveProperty("debug_capture");
+    expect(admin[0].debug_max_urls?.[manifest]).toBe("https://signed/manifest");
+    expect(admin[1].result).toMatchObject({ ok: true, debug_max: { manifest_path: manifest } }); // pragma: allowlist secret
+    expect(admin[4].result).toEqual({ debug_max: { manifest_path: manifest } });
   });
 
   it("skips entries missing a path or signedUrl; signs only the before shot when the main fails", async () => {

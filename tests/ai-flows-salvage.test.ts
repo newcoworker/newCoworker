@@ -207,6 +207,31 @@ describe("salvageFlowDefinition: step salvage (zod level)", () => {
     });
   });
 
+  it("drops debug max through a repair and keeps screens", () => {
+    const kept = salvageFlowDefinition({
+      ...VALID,
+      options: { debugLevel: "max", debugMaxUntil: "  2026-11-03T16:00:00.000Z  ", captureStepScreenshots: true } // pragma: allowlist secret
+    });
+    expect(kept!.definition.options?.debugLevel).toBeUndefined();
+    expect(kept!.definition.options?.debugMaxUntil).toBeUndefined();
+    expect(kept!.definition.options?.captureStepScreenshots).toBe(true); // pragma: allowlist secret
+    const off = salvageFlowDefinition({ ...VALID, options: { debugLevel: "off" } });
+    expect(off!.definition.options?.debugLevel).toBe("off");
+    const screens = salvageFlowDefinition({
+      ...VALID,
+      options: { debugLevel: "screens", debugMaxUntil: 12 }
+    });
+    expect(screens!.definition.options?.debugLevel).toBe("screens");
+    expect(screens!.definition.options?.debugMaxUntil).toBeUndefined();
+    const dropped = salvageFlowDefinition({
+      ...VALID,
+      options: { debugLevel: "loud", debugMaxUntil: "   ", captureStepScreenshots: true } // pragma: allowlist secret
+    });
+    expect(dropped!.definition.options?.debugLevel).toBeUndefined();
+    expect(dropped!.definition.options?.debugMaxUntil).toBeUndefined();
+    expect(dropped!.definition.options?.captureStepScreenshots).toBe(true); // pragma: allowlist secret
+  });
+
   it("keeps starAlerts through a repair so a voice flow's framing survives", () => {
     const kept = salvageFlowDefinition({ ...VALID, options: { starAlerts: true } });
     expect(kept!.definition.options?.starAlerts).toBe(true);

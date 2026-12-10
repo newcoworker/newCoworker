@@ -232,6 +232,9 @@ type EditorState = {
   /** Kick the worker on enqueue instead of waiting for its next tick. */
   startImmediately: boolean;
   captureStepScreenshots: boolean;
+  /** Round-tripped so a tenant save does not strip an admin debug window. */
+  debugLevel?: "off" | "screens" | "max";
+  debugMaxUntil?: string;
   /** Cancel a contact's pending runs of this flow when they text back. */
   stopOnResponse: boolean;
   /** Pause a contact's follow-up for N days when they reply, then resume (null = off). */
@@ -544,6 +547,8 @@ function editorFromRow(row: AiFlowRow, businessTimezone?: string | null): Editor
     suppressDefaultReply: def.options?.suppressDefaultReply ?? false,
     startImmediately: def.options?.startImmediately ?? false,
     captureStepScreenshots: def.options?.captureStepScreenshots ?? false,
+    ...(def.options?.debugLevel ? { debugLevel: def.options.debugLevel } : {}),
+    ...(def.options?.debugMaxUntil ? { debugMaxUntil: def.options.debugMaxUntil } : {}),
     stopOnResponse: def.options?.stopOnResponse ?? false,
     pauseOnResponseDays: pauseOnResponseDaysOrNull(def.options?.pauseOnResponse),
     allowReentry: def.options?.allowReentry ?? true,
@@ -574,6 +579,8 @@ function editorFromDefinition(
     suppressDefaultReply: def.options?.suppressDefaultReply ?? false,
     startImmediately: def.options?.startImmediately ?? false,
     captureStepScreenshots: def.options?.captureStepScreenshots ?? false,
+    ...(def.options?.debugLevel ? { debugLevel: def.options.debugLevel } : {}),
+    ...(def.options?.debugMaxUntil ? { debugMaxUntil: def.options.debugMaxUntil } : {}),
     stopOnResponse: def.options?.stopOnResponse ?? false,
     pauseOnResponseDays: pauseOnResponseDaysOrNull(def.options?.pauseOnResponse),
     allowReentry: def.options?.allowReentry ?? true,
@@ -1253,6 +1260,8 @@ function toDefinition(s: EditorState): AiFlowDefinition {
       suppressDefaultReply: s.suppressDefaultReply,
       startImmediately: s.startImmediately,
       captureStepScreenshots: s.captureStepScreenshots,
+      ...(s.debugLevel ? { debugLevel: s.debugLevel } : {}),
+      ...(s.debugMaxUntil ? { debugMaxUntil: s.debugMaxUntil } : {}),
       stopOnResponse: s.stopOnResponse,
       ...(s.pauseOnResponseDays ? { pauseOnResponse: { days: s.pauseOnResponseDays } } : {}),
       allowReentry: s.allowReentry,
@@ -2074,6 +2083,7 @@ export function AiFlowsManager({
           businessId,
           name: `${row.name} (copy)`.slice(0, 120),
           enabled: false,
+          copy: true, // pragma: allowlist secret
           definition: row.definition
         })
       });
@@ -2238,6 +2248,8 @@ export function AiFlowsManager({
         suppressDefaultReply: def.options?.suppressDefaultReply ?? false,
         startImmediately: def.options?.startImmediately ?? false,
         captureStepScreenshots: e?.captureStepScreenshots ?? def.options?.captureStepScreenshots ?? false,
+        ...(e?.debugLevel ? { debugLevel: e.debugLevel } : {}),
+        ...(e?.debugMaxUntil ? { debugMaxUntil: e.debugMaxUntil } : {}),
         stopOnResponse: def.options?.stopOnResponse ?? false,
         pauseOnResponseDays: pauseOnResponseDaysOrNull(def.options?.pauseOnResponse),
         allowReentry: def.options?.allowReentry ?? true,
@@ -3621,6 +3633,12 @@ export function AiFlowsManager({
             />
             Capture screenshots of each browser step (for debugging failures)
           </label>
+          {editor.debugLevel === "max" && (
+            <p className="pl-6 text-[11px] text-parchment/40">
+              Debug max is on. Only a verified platform admin can turn it on. This save keeps
+              that window as it is.
+            </p>
+          )}
           <div>
             <label className="flex items-center gap-2 text-sm text-parchment/70">
               <input

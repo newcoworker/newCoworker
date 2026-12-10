@@ -15,6 +15,7 @@
  * coverage gate and both the refresh job and the duplicate route can share it.
  */
 import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
+import { withoutDebugMax } from "../../../supabase/functions/_shared/ai_flows/debug_capture";
 import { trimEdgeChars } from "../../../supabase/functions/_shared/text_trim";
 
 /** Placeholder a scrubbed literal phone becomes; refilled on duplicate. */
@@ -289,7 +290,7 @@ export function scrubDefinition(
   };
   fixupSteps(scrubbed.steps as Record<string, unknown>[]);
 
-  return scrubbed;
+  return withoutDebugMax(scrubbed as { options?: Record<string, unknown> }) as Record<string, unknown>;
 }
 
 // Phone-like run: a digit, then 7+ phone characters, then a digit (>= 9 digits

@@ -33,6 +33,17 @@ import {
   type AiFlowDefinition,
   parseAiFlowDefinition
 } from "@/lib/ai-flows/schema";
+import { hasAdminMfa } from "@/lib/auth/admin-aal";
+import {
+  applyDebugLevelWrite,
+  debugMaxPathsFromResult,
+  DebugMaxForbiddenError,
+  isDebugMaxStoragePath,
+  stripDebugMaxResult,
+  withDebugLevelDecision,
+  withoutDebugMax,
+  type DebugLevelActor
+} from "../../../supabase/functions/_shared/ai_flows/debug_capture";
 import { softDeleteContentRows } from "@/lib/residency/row-delete";
 import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
 import { reentryBlocked } from "../../../supabase/functions/_shared/ai_flows/reentry";
@@ -144,6 +155,12 @@ export type AiFlowRunStepRow = {
   source_url?: string | null;
   /** Signed URL for the page source paired with `screenshot_before_url`. */
   source_before_url?: string | null;
+  /**
+   * Signed URLs for debug-max captures, keyed by storage path. Present only
+   * when a verified platform admin asked for them. Tenants never receive
+   * the `debug_max` payload or these URLs.
+   */
+  debug_max_urls?: Record<string, string>;
 };
 
 /** Private bucket the ai-flow-worker writes browse screenshots into. */
@@ -196,7 +213,7 @@ export const FLOW_COLS_FOR_TEST = FLOW_COLS;
 const RUN_COLS =
   "id,flow_id,business_id,status,context,current_step,attempt_count,error_retry_count,earliest_claim_at,last_error,claimed_at,dedupe_key,awaiting_agent_e164,respond_by_at,created_at,updated_at";
 const STEP_COLS =
-  "id,run_id,business_id,step_index,step_type,status,result,error,created_at,updated_at";
+  "id,run_id,business_id,step_index,step_type,status,result,debug_capture,error,created_at,updated_at";
 
 function normalizeName(name: string): string {
   const trimmed = name.trim();
@@ -376,14 +393,41 @@ export type CreateAiFlowInput = {
   enabled?: boolean;
   definition: unknown;
   createdBy?: string | null;
+  /**
+   * Who is writing debug level. Omitted means not a platform admin, so
+   * debug max is refused. `isAdminFlag` is ignored by the gate.
+   */
+  debugActor?: DebugLevelActor;
 };
+
+function definitionWithDebugGate(
+  definition: AiFlowDefinition,
+  stored: { debugLevel?: string; debugMaxUntil?: string; captureStepScreenshots?: boolean } | null,
+  actor: DebugLevelActor | undefined
+): AiFlowDefinition {
+  const decision = applyDebugLevelWrite({
+    email: actor?.email,
+    aal: actor?.aal,
+    adminEmail: process.env.ADMIN_EMAIL,
+    isAdminFlag: actor?.isAdminFlag,
+    stored,
+    incoming: definition.options ?? null,
+    nowMs: Date.now()
+  });
+  if (!decision.ok) throw new DebugMaxForbiddenError();
+  return withDebugLevelDecision(definition, decision) as AiFlowDefinition;
+}
 
 export async function createAiFlow(
   input: CreateAiFlowInput,
   client?: SupabaseClient
 ): Promise<AiFlowRow> {
   const name = normalizeName(input.name);
-  const definition = parseAiFlowDefinition(input.definition);
+  const parsed = parseAiFlowDefinition(input.definition);
+  const maySetMax = hasAdminMfa(input.debugActor?.email, input.debugActor?.aal);
+  const definition = maySetMax
+    ? definitionWithDebugGate(parsed, null, input.debugActor)
+    : (withoutDebugMax(parsed) as AiFlowDefinition);
   const db = await resolveDb(client);
   const { data, error } = await db
     .from("ai_flows")
@@ -432,6 +476,8 @@ export type UpdateAiFlowInput = {
    * attribution). Null when the caller has no user id.
    */
   runCanceledBy?: string | null;
+  /** See CreateAiFlowInput.debugActor. */
+  debugActor?: DebugLevelActor;
 };
 
 export async function updateAiFlow(
@@ -441,8 +487,15 @@ export async function updateAiFlow(
   const patch: Record<string, unknown> = {};
   if (input.name !== undefined) patch.name = normalizeName(input.name);
   if (input.enabled !== undefined) patch.enabled = input.enabled;
+  const db = await resolveDb(client);
   if (input.definition !== undefined) {
-    patch.definition = parseAiFlowDefinition(input.definition);
+    const parsed = parseAiFlowDefinition(input.definition);
+    const existing = await getAiFlow(input.businessId, input.id, db);
+    patch.definition = definitionWithDebugGate(
+      parsed,
+      existing?.definition.options ?? null,
+      input.debugActor
+    );
   }
   if (Object.keys(patch).length === 0) {
     throw new Error("updateAiFlow: nothing to update");
@@ -468,7 +521,6 @@ export async function updateAiFlow(
   // that already happened, so the emptiness check above runs first.
   if (input.editSource !== undefined) patch.edit_source = input.editSource;
   if (input.editActor !== undefined) patch.edit_actor = input.editActor;
-  const db = await resolveDb(client);
   const { data, error } = await db
     .from("ai_flows")
     .update(patch)
@@ -773,7 +825,8 @@ export async function getAiFlowRun(
 export async function listAiFlowRunSteps(
   businessId: string,
   runId: string,
-  client?: SupabaseClient
+  client?: SupabaseClient,
+  options?: { viewerEmail?: string | null; viewerAal?: string | null }
 ): Promise<AiFlowRunStepRow[]> {
   const db = await resolveDb(client);
   const { data, error } = await db
@@ -783,8 +836,25 @@ export async function listAiFlowRunSteps(
     .eq("run_id", runId)
     .order("step_index", { ascending: true });
   if (error) throw new Error(`listAiFlowRunSteps: ${error.message}`);
-  const steps = (data ?? []) as AiFlowRunStepRow[];
-  return await attachScreenshotUrls(db, steps);
+  const steps = ((data ?? []) as Array<AiFlowRunStepRow & { debug_capture?: unknown }>).map(
+    (step) => {
+      const { debug_capture: capture, ...rest } = step;
+      if (!capture || typeof capture !== "object" || Array.isArray(capture)) return rest;
+      const result =
+        rest.result && typeof rest.result === "object" && !Array.isArray(rest.result)
+          ? { ...rest.result }
+          : {};
+      return { ...rest, result: { ...result, debug_max: capture } };
+    }
+  );
+  const includeDebugMax = hasAdminMfa(options?.viewerEmail, options?.viewerAal);
+  const visible = includeDebugMax
+    ? steps
+    : steps.map((step) => ({
+        ...step,
+        result: stripDebugMaxResult(step.result)
+      }));
+  return await attachScreenshotUrls(db, visible, includeDebugMax);
 }
 
 /**
@@ -864,7 +934,8 @@ async function presentScreenshotPaths(
  */
 async function attachScreenshotUrls(
   db: SupabaseClient,
-  steps: AiFlowRunStepRow[]
+  steps: AiFlowRunStepRow[],
+  includeDebugMax = false
 ): Promise<AiFlowRunStepRow[]> {
   type PathKey =
     | "screenshot_path"
@@ -879,9 +950,15 @@ async function attachScreenshotUrls(
   ];
   const pathOf = (s: AiFlowRunStepRow, key: PathKey) =>
     typeof s.result?.[key] === "string" ? (s.result[key] as string) : "";
-  const paths = steps.flatMap((s) =>
-    allKeys.map((k) => pathOf(s, k)).filter((p): p is string => p.length > 0)
+  const screenPaths = steps.flatMap((s) =>
+    allKeys
+      .map((k) => pathOf(s, k))
+      .filter((p): p is string => p.length > 0 && (includeDebugMax || !isDebugMaxStoragePath(p)))
   );
+  const maxPaths = includeDebugMax
+    ? steps.flatMap((s) => debugMaxPathsFromResult(s.result).filter((p) => isDebugMaxStoragePath(p)))
+    : [];
+  const paths = [...screenPaths, ...maxPaths];
   if (paths.length === 0) return steps;
   const present = await presentScreenshotPaths(db, paths);
   const live = present === null ? paths : paths.filter((p) => present.has(p));
@@ -892,13 +969,23 @@ async function attachScreenshotUrls(
     const beforeUrl = signedByPath.get(pathOf(s, "screenshot_before_path"));
     const sourceUrl = signedByPath.get(pathOf(s, "source_path"));
     const sourceBeforeUrl = signedByPath.get(pathOf(s, "source_before_path"));
-    if (!mainUrl && !beforeUrl && !sourceUrl && !sourceBeforeUrl) return s;
+    const debugUrls: Record<string, string> = {};
+    if (includeDebugMax) {
+      for (const path of debugMaxPathsFromResult(s.result)) {
+        const url = signedByPath.get(path);
+        if (url) debugUrls[path] = url;
+      }
+    }
+    if (!mainUrl && !beforeUrl && !sourceUrl && !sourceBeforeUrl && Object.keys(debugUrls).length === 0) {
+      return s;
+    }
     return {
       ...s,
       ...(mainUrl ? { screenshot_url: mainUrl } : {}),
       ...(beforeUrl ? { screenshot_before_url: beforeUrl } : {}),
       ...(sourceUrl ? { source_url: sourceUrl } : {}),
-      ...(sourceBeforeUrl ? { source_before_url: sourceBeforeUrl } : {})
+      ...(sourceBeforeUrl ? { source_before_url: sourceBeforeUrl } : {}),
+      ...(Object.keys(debugUrls).length > 0 ? { debug_max_urls: debugUrls } : {})
     };
   });
 }

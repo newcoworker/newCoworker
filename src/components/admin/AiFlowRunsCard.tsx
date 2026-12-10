@@ -4,6 +4,8 @@ import {
   listAiFlowRunSteps,
   type AiFlowRunStepRow
 } from "@/lib/ai-flows/db";
+import { getAuthUser } from "@/lib/auth";
+import { readBrowserSessionAal } from "@/lib/mcp/browser-session";
 import { Card } from "@/components/ui/Card";
 import { Badge } from "@/components/ui/Badge";
 import { LocalTime } from "@/components/LocalTime";
@@ -31,6 +33,8 @@ function runBadgeVariant(
  * without leaving the page.
  */
 export async function AiFlowRunsCard({ businessId }: { businessId: string }) {
+  const viewer = await getAuthUser();
+  const viewerAal = await readBrowserSessionAal();
   const [flows, runs] = await Promise.all([
     listAiFlows(businessId),
     listAiFlowRuns(businessId, { limit: RUN_LIMIT })
@@ -49,11 +53,28 @@ export async function AiFlowRunsCard({ businessId }: { businessId: string }) {
   const problemRuns = runs
     .filter((r) => r.status === "failed" || isRelevantError(r))
     .slice(0, MAX_RUNS_WITH_STEPS);
+  const detailRuns = [...problemRuns];
+  if (
+    detailRuns.length < MAX_RUNS_WITH_STEPS &&
+    runs[0] &&
+    !detailRuns.some((run) => run.id === runs[0].id)
+  ) {
+    detailRuns.push(runs[0]);
+  }
   const stepsByRun = new Map<string, AiFlowRunStepRow[]>(
     await Promise.all(
-      problemRuns.map(
+      detailRuns.map(
         async (r) =>
-          [r.id, await listAiFlowRunSteps(businessId, r.id)] as [string, AiFlowRunStepRow[]]
+          [
+            r.id,
+            await listAiFlowRunSteps(businessId, r.id, undefined, {
+              viewerEmail: viewer?.email,
+              viewerAal
+            })
+          ] as [
+            string,
+            AiFlowRunStepRow[]
+          ]
       )
     )
   );
@@ -118,6 +139,9 @@ export async function AiFlowRunsCard({ businessId }: { businessId: string }) {
                     {s.error ? `: ${s.error}` : " failed"}
                   </p>
                 ))}
+                {(steps ?? []).map((s) => (
+                  <DebugMaxLinks key={`${s.id}-debug`} step={s} />
+                ))}
                 {steps && steps.length > 0 && (
                   <details className="text-xs">
                     <summary className="cursor-pointer text-parchment/35 hover:text-parchment/50">
@@ -152,5 +176,58 @@ export async function AiFlowRunsCard({ businessId }: { businessId: string }) {
         </ul>
       )}
     </Card>
+  );
+}
+
+function DebugMaxLinks({ step }: { step: AiFlowRunStepRow }) {
+  const urls = step.debug_max_urls;
+  const raw = step.result?.debug_max;
+  if (!urls || !raw || typeof raw !== "object") return null;
+  const record = raw as { capped?: boolean; actions?: unknown };
+  const actions = Array.isArray(record.actions) ? record.actions : [];
+  if (actions.length === 0 && !record.capped) return null;
+  return (
+    <ul className="space-y-0.5 pl-2 text-[11px] text-parchment/55">
+      {record.capped && <li>Debug max capture stopped: this run reached the 50 MB storage cap.</li>}
+      {actions.map((action, i) => {
+        if (!action || typeof action !== "object") return null;
+        const row = action as {
+          action?: string;
+          target?: string;
+          result?: string;
+          beforePath?: string;
+          afterPath?: string;
+          beforeSourcePath?: string;
+          afterSourcePath?: string;
+        };
+        const links = [
+          ["before", row.beforePath],
+          ["after", row.afterPath],
+          ["before html", row.beforeSourcePath],
+          ["after html", row.afterSourcePath]
+        ].filter((pair): pair is [string, string] => typeof pair[1] === "string" && Boolean(urls[pair[1]]));
+        if (links.length === 0) return null;
+        return (
+          <li key={`${step.id}-${i}`}>
+            <span className="font-mono text-parchment/70">
+              {row.action ?? "action"}
+              {row.target ? ` ${row.target}` : ""}
+              {row.result ? ` (${row.result})` : ""}
+            </span>
+            {links.map(([label, path]) => (
+              <a
+                key={path}
+                href={urls[path]}
+                target="_blank"
+                rel="noreferrer"
+                className="ml-2 underline"
+              >
+                {label}
+              </a>
+            ))}
+          </li>
+        );
+      })}
+    </ul>
   );
 }
