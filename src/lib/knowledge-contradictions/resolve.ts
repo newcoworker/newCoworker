@@ -632,9 +632,20 @@ function clauseCarriesValue(clause: string, excerpt: string, confirmed: string):
  * at the end of the sentence. "replacing +1 (480) 555-8192" counts.
  * "Previously we offered free estimates. Call (480) 555-0199" does not.
  */
+/** A period between digits is a decimal or a dotted number, not a new sentence. */
+function endsSentence(text: string, index: number): boolean {
+  const ch = text[index] as string;
+  if (ch === ".") {
+    const before = text.charAt(index - 1);
+    const after = text.charAt(index + 1);
+    if (before >= "0" && before <= "9" && after >= "0" && after <= "9") return false;
+  }
+  return /[.!?\n]/.test(ch);
+}
+
 function adjacentBareValueEnd(text: string, keywordEnd: number): number | null {
   let limit = keywordEnd;
-  while (limit < text.length && !/[.!?\n]/.test(text[limit] as string)) limit += 1;
+  while (limit < text.length && !endsSentence(text, limit)) limit += 1;
   const window = text.slice(keywordEnd, limit);
   const adjacent = /^[\s,]*(?:(?:with|by)\b\s*)?(?:\+?1[\s-]*)?$/i;
   for (const fact of supersessionFacts(window)) {

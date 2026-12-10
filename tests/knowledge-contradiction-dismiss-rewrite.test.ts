@@ -429,6 +429,69 @@ describe("replacement clause rewrite", () => {
     expect(box.state.memoryDoc).not.toContain("8192");
   });
 
+  it("does not leave leftover cents when a bare clause names a decimal price", async () => {
+    const sentence = "Weekly fee is $200/week replacing $100.50/week.";
+    const prices = extractFacts({
+      source: "memory",
+      location: "memory.md",
+      text: sentence,
+      ref: { kind: "memory" }
+    }).filter((fact) => fact.kind === "price");
+    const kept = prices.find((fact) => fact.displayValue.includes("200"));
+    const old = prices.find((fact) => fact.displayValue.includes("100"));
+    expect(old?.displayValue).toContain("100.50");
+    const conflict = row({
+      values: prices.map((fact) => ({
+        displayValue: fact.displayValue,
+        displayValues: [fact.displayValue],
+        normalized: fact.normalized,
+        locations: [
+          {
+            source: "memory" as const,
+            location: "memory.md",
+            excerpt: fact.excerpt,
+            ref: { kind: "memory" as const }
+          }
+        ]
+      }))
+    });
+    const box = harness({ conflict, memory: sentence });
+    const result = await resolveConflict(BIZ, "conflict-1", kept?.displayValue ?? "", ACTOR, box.deps);
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    expect(box.state.memoryDoc).toBe("Weekly fee is $200/week.");
+    expect(box.state.memoryDoc).not.toContain("100.50");
+    expect(box.state.memoryDoc).not.toContain(".50");
+  });
+
+  it("does not leave a dotted phone fragment after a bare replacing clause", async () => {
+    const sentence = "The line is 602-555-0100 replacing 480.555.0199.";
+    const phones = phonesIn(sentence);
+    const kept = phones.find((fact) => String(fact.normalized).endsWith("0100"));
+    const old = phones.find((fact) => String(fact.normalized).endsWith("0199"));
+    expect(old?.displayValue).toContain("480.555.0199");
+    const conflict = row({
+      values: phones.map((fact) => ({
+        displayValue: fact.displayValue,
+        displayValues: [fact.displayValue],
+        normalized: fact.normalized,
+        locations: [
+          {
+            source: "memory" as const,
+            location: "memory.md",
+            excerpt: fact.excerpt,
+            ref: { kind: "memory" as const }
+          }
+        ]
+      }))
+    });
+    const box = harness({ conflict, memory: sentence });
+    const result = await resolveConflict(BIZ, "conflict-1", kept?.displayValue ?? "", ACTOR, box.deps);
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    expect(box.state.memoryDoc).toBe("The line is 602-555-0100.");
+    expect(box.state.memoryDoc).not.toContain("0199");
+    expect(box.state.memoryDoc).not.toContain(".555");
+  });
+
   it("does not throw when a replacing parenthesis never closes", async () => {
     const sentence = "Call (480) 555-0199 (replacing +852";
     const conflict = row({
