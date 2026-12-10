@@ -22,7 +22,12 @@ describe("worker and renderer wiring", () => {
     expect(renderer).toContain("debugMaxBudget");
     expect(renderer).toContain("capturePageJpeg");
     expect(renderer).toContain("mask: true");
-    expect(renderer).toContain("DEBUG_MAX_RESPONSE_BYTES");
+    expect(renderer).toContain("boundDebugCapture");
+    expect(renderer).toContain("wantScreenshot || wantDebug || debugCapture");
+    expect(actions).toContain("DEBUG_MAX_RESPONSE_BYTES");
+    expect(actions).toContain("export function boundDebugCapture");
+    expect(worker).not.toContain("screenshotBase64: page.screenshotBase64");
+    expect(worker).not.toContain("screenshotBase64: parsed.screenshotBase64");
     expect(renderer).not.toContain("maskFilledFields");
     expect(renderer).toContain("captureWithin");
     expect(actions).toContain("const DEBUG_MASK_SELECTOR");

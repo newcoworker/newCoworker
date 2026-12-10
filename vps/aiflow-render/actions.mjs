@@ -94,8 +94,12 @@ export const DEBUG_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
  * step screenshot or email screenshot stays sharp.
  */
 const DEBUG_MASK_SELECTOR = "input, textarea, select, [contenteditable]";
-/** A hung screenshot must not stall the action it is observing. */
-const DEBUG_CAPTURE_TIMEOUT_MS = 3000;
+/**
+ * A hung screenshot must not stall the action it is observing.
+ * Passed to Playwright as the screenshot timeout so the in-flight shot is
+ * cancelled, not merely abandoned while the next action waits behind it.
+ */
+export const DEBUG_CAPTURE_TIMEOUT_MS = 3000;
 
 /**
  * JPEG of the page. `mask` adds the debug overlay and does not write styles.
@@ -115,9 +119,47 @@ export async function capturePageJpeg(page, opts) {
       width: Math.max(size.width || 0, 320),
       height: Math.max(Math.min(size.height || 0, opts.maxHeight), 240)
     },
-    ...(opts.mask ? { mask: [page.locator(DEBUG_MASK_SELECTOR)] } : {})
+    ...(opts.mask ? { mask: [page.locator(DEBUG_MASK_SELECTOR)] } : {}),
+    ...(opts.timeoutMs > 0 ? { timeout: opts.timeoutMs } : {})
   });
   return buf.toString("base64");
+}
+
+function debugFrameCost(frame) {
+  if (!frame || typeof frame !== "object") return 0;
+  const shot = typeof frame.screenshotBase64 === "string" ? frame.screenshotBase64.length : 0;
+  const html = typeof frame.pageSource === "string" ? frame.pageSource.length : 0;
+  return Math.ceil(shot * 0.75) + html;
+}
+
+/**
+ * One debug-max capture callback for a render response.
+ *
+ * Stops before taking another shot once the byte budget or the frame cap
+ * is used up. A frame that does not fit marks the budget exhausted, so later
+ * actions do not keep screenshotting a page they will throw away.
+ * An aborted signal (the caller timed the capture out) does not charge the
+ * budget: the discarded shot must not consume room a later action needs.
+ */
+export function boundDebugCapture(captureFrame, budgetBytes) {
+  const requested = Number.isFinite(budgetBytes) && budgetBytes > 0 ? budgetBytes : 0;
+  const ceiling = Math.min(requested, DEBUG_MAX_RESPONSE_BYTES);
+  let used = 0;
+  let frames = 0;
+  return async (page, signal) => {
+    if (signal?.aborted || frames >= DEBUG_MAX_RESPONSE_FRAMES || used >= ceiling) return null;
+    const frame = await captureFrame(page, signal);
+    if (signal?.aborted || !frame) return null;
+    const cost = debugFrameCost(frame);
+    if (cost <= 0) return null;
+    if (used + cost > ceiling) {
+      used = ceiling;
+      return null;
+    }
+    used += cost;
+    frames += 1;
+    return frame;
+  };
 }
 
 /**
@@ -127,12 +169,16 @@ export async function capturePageJpeg(page, opts) {
 
 export async function captureWithin(capture, page) {
   if (typeof capture !== "function") return null;
+  const ac = new AbortController();
   let timer;
   try {
     return await Promise.race([
-      Promise.resolve().then(() => capture(page)),
+      Promise.resolve().then(() => capture(page, ac.signal)),
       new Promise((resolve) => {
-        timer = setTimeout(() => resolve(null), DEBUG_CAPTURE_TIMEOUT_MS);
+        timer = setTimeout(() => {
+          ac.abort();
+          resolve(null);
+        }, DEBUG_CAPTURE_TIMEOUT_MS);
       })
     ]);
   } catch {
@@ -313,7 +359,7 @@ export const FOREACH_LINK_STEADY_POLL_MS = Number(
 export const FOREACH_LIST_WAIT_SLACK_MS = 25;
 
 /**
- * REDEPLOY MARKER — merging this file does NOT ship it.
+ * REDEPLOY MARKER: merging this file does NOT ship it.
  *
  * vps/aiflow-render runs as a per-tenant sidecar container built from a
  * manually redeployed tree, not from main: after this change merges, each
@@ -326,7 +372,7 @@ export const FOREACH_LIST_WAIT_SLACK_MS = 25;
  * edit cannot silently drop the reminder.
  */
 export const FOREACH_LIST_WAIT_REDEPLOY_NOTE =
-  "REDEPLOY REQUIRED: vps/aiflow-render ships on a manual per-tenant sidecar redeploy, not on merge — run `tsx debug/redeploy-aiflow-render.ts --business-id <uuid>` after merging (Amy Laidlaw: 621a5b0d-c2ad-449f-9d74-9d50e7b27fa3).";
+  "REDEPLOY REQUIRED: vps/aiflow-render ships on a manual per-tenant sidecar redeploy, not on merge. Run `tsx debug/redeploy-aiflow-render.ts --business-id <uuid>` after merging (Amy Laidlaw: 621a5b0d-c2ad-449f-9d74-9d50e7b27fa3).";
 
 /**
  * Wait for a forEachLink list to hydrate AND stop growing, under a single
@@ -466,7 +512,7 @@ export function formatForEachWaitNote(listWait, selector) {
   if (listWait.timedOut) {
     return (
       `forEachLink "${selector}": list wait timed out after ${waited} with ` +
-      `${rows} row(s) seen and the count still growing — snapshot may be partial`
+      `${rows} row(s) seen and the count still growing. Snapshot may be partial`
     );
   }
   return `forEachLink "${selector}": waited ${waited}, ${rows} row(s), count stable`;
@@ -675,19 +721,26 @@ async function performForEachRowInPlace(page, forEachLink, row, actions, opts = 
  * sweep as done while the tab never opened.
  *
  * opts.capture (optional): a debug-max capture callback, threaded into the
- * per-row performActions calls; the frames come back as `captures` on the
- * return (omitted when empty), same as performActions. opts.referralId
- * (optional) is likewise threaded through to performActions.
+ * setup actions and the per-row performActions calls. The frames come back
+ * as `captures` on the return (omitted when empty), including when setup
+ * fails and the loop never starts. opts.referralId (optional) is likewise
+ * threaded through to performActions.
  *
  * Moved here from server.mjs so the loop is importable and unit-testable
  * (server.mjs calls app.listen at import time and exports nothing).
  */
 export async function performForEach(page, forEachLink, actions, matchNames, listWait = null, opts = {}) {
+  const actionOpts = {
+    ...(opts.capture ? { capture: opts.capture } : {}),
+    ...(opts.referralId ? { referralId: opts.referralId } : {})
+  };
   const setupActions = Array.isArray(opts.setupActions) ? opts.setupActions : null;
   let setupCompleted = 0;
+  let setupCaptures = [];
   if (setupActions && setupActions.length > 0) {
-    const setup = await performActions(page, setupActions);
+    const setup = await performActions(page, setupActions, actionOpts);
     setupCompleted = setup.completed;
+    if (Array.isArray(setup.captures)) setupCaptures = setup.captures;
     if (setup.error) {
       return {
         items: 0,
@@ -704,7 +757,8 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
           empty: false
         },
         notes: [],
-        errors: [`forEach setup actions failed: ${setup.error}`.slice(0, 200)]
+        errors: [`forEach setup actions failed: ${setup.error}`.slice(0, 200)],
+        ...(setupCaptures.length ? { captures: setupCaptures } : {})
       };
     }
   }
@@ -774,7 +828,8 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
       actionsCompleted: setupCompleted,
       listWait,
       notes: [],
-      errors: [`forEachLink "${forEachLink}": ${String(e?.message ?? e)}`.slice(0, 200)]
+      errors: [`forEachLink "${forEachLink}": ${String(e?.message ?? e)}`.slice(0, 200)],
+      ...(setupCaptures.length ? { captures: setupCaptures } : {})
     };
   }
   // Report the TRUE match count and surface any overflow as failures so the
@@ -802,11 +857,7 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
   if (listWait.timedOut || totalMatched === 0) {
     notes.push(formatForEachWaitNote(listWait, forEachLink));
   }
-  const captures = [];
-  const actionOpts = {
-    ...(opts.capture ? { capture: opts.capture } : {}),
-    ...(opts.referralId ? { referralId: opts.referralId } : {})
-  };
+  const captures = [...setupCaptures];
   for (const row of rows) {
     if (row.href) {
       try {

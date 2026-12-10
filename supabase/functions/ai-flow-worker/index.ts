@@ -7601,37 +7601,33 @@ async function browseStep(
   }
   if (debugMaxActive(scope)) {
     const fromRender = page.debugActions ?? [];
-    rememberDebugFrames(
-      scope,
-      fromRender.length > 0
-        ? fromRender
-        : [
-            {
-              action: "navigate",
-              target: safe,
-              result: "ok",
-              after: {
-                ...(page.screenshotBase64 ? { screenshotBase64: page.screenshotBase64 } : {}),
-                ...(page.html ? { pageSource: page.html } : {})
-              }
-            }
-          ]
-    );
-    rememberDebugFrames(scope, [
-      {
-        action: "extract",
-        target: "page",
-        result: "ok",
-        before: {
-          ...(page.screenshotBase64 ? { screenshotBase64: page.screenshotBase64 } : {}),
-          ...(page.html ? { pageSource: page.html } : {})
-        },
-        after: {
-          ...(page.screenshotBase64 ? { screenshotBase64: page.screenshotBase64 } : {}),
-          ...(page.html ? { pageSource: page.html } : {})
+    // The normal screenshot is unmasked (an email attachment must stay sharp).
+    // Debug-max images come only from the renderer's masked frames. Page
+    // source is redacted at upload, so it is safe to keep here.
+    if (fromRender.length > 0) {
+      rememberDebugFrames(scope, fromRender);
+    } else if (page.html) {
+      rememberDebugFrames(scope, [
+        {
+          action: "navigate",
+          target: safe,
+          result: "ok",
+          after: { pageSource: page.html }
         }
-      }
-    ]);
+      ]);
+    }
+    if (page.html) {
+      const source = { pageSource: page.html };
+      rememberDebugFrames(scope, [
+        {
+          action: "extract",
+          target: "page",
+          result: "ok",
+          before: source,
+          after: source
+        }
+      ]);
+    }
   }
   const pageText = page.text || htmlToText(page.html);
 
@@ -9155,16 +9151,13 @@ async function browseActionStepAttempt(
 
   const parsed = parseActionResponse(body, safe);
   if (!parsed) throw new Error("browse_action: render service returned an invalid body");
-  if (debugMaxActive(scope) && action.fields && action.fields.length > 0) {
-    const frame = {
-      ...(parsed.html ? { pageSource: parsed.html } : {}),
-      ...(parsed.screenshotBase64 ? { screenshotBase64: parsed.screenshotBase64 } : {})
-    };
-    if (frame.pageSource || frame.screenshotBase64) {
-      rememberDebugFrames(scope, [
-        { action: "extract", target: "fields", result: "ok", before: frame, after: frame }
-      ]);
-    }
+  if (debugMaxActive(scope) && action.fields && action.fields.length > 0 && parsed.html) {
+    // Same rule as browse extract: do not copy the unmasked action screenshot
+    // into the debug-max objects. Masked images arrive on debugActions.
+    const frame = { pageSource: parsed.html };
+    rememberDebugFrames(scope, [
+      { action: "extract", target: "fields", result: "ok", before: frame, after: frame }
+    ]);
   }
 
   // Loop-over-list: the response summarizes per-item outcomes instead of a

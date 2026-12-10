@@ -3,6 +3,9 @@ import { describe, it, expect, vi } from "vitest";
 import {
   captureWithin,
   capturePageJpeg,
+  boundDebugCapture,
+  DEBUG_CAPTURE_TIMEOUT_MS,
+  performForEach,
   checkActions,
   failedActionResult,
   performActions,
@@ -318,10 +321,80 @@ describe("click_text", () => {
     expect(survived.captures?.[0]?.before).toBeUndefined();
 
     vi.useFakeTimers();
-    const hung = captureWithin(() => new Promise(() => {}), {});
-    await vi.advanceTimersByTimeAsync(3000);
+    let signal: AbortSignal | undefined;
+    const hung = captureWithin((_page, next) => {
+      signal = next;
+      return new Promise(() => {});
+    }, {});
+    await vi.advanceTimersByTimeAsync(DEBUG_CAPTURE_TIMEOUT_MS);
     await expect(hung).resolves.toBeNull();
+    expect(signal?.aborted).toBe(true); // pragma: allowlist secret
     vi.useRealTimers();
+  });
+
+  it("cancels a debug screenshot on the Playwright timeout so the page is released", async () => {
+    const shots: Array<{ timeout?: number }> = [];
+    const page = {
+      evaluate: async () => ({ width: 800, height: 600 }),
+      locator: (selector: string) => ({ selector }),
+      screenshot: async (opts: { timeout?: number }) => {
+        shots.push(opts);
+        return Buffer.from("jpeg-bytes");
+      }
+    };
+    await capturePageJpeg(page, {
+      quality: 40,
+      maxHeight: 4000,
+      timeoutMs: DEBUG_CAPTURE_TIMEOUT_MS
+    });
+    expect(shots[0]?.timeout).toBe(DEBUG_CAPTURE_TIMEOUT_MS);
+  });
+
+  it("stops capture after a frame that does not fit, and does not charge an aborted shot", async () => {
+    let calls = 0;
+    const oversized = boundDebugCapture(async () => {
+      calls += 1;
+      return { screenshotBase64: "x".repeat(80), pageSource: "y".repeat(80) };
+    }, 40);
+    expect(await oversized({})).toBeNull();
+    expect(await oversized({})).toBeNull();
+    expect(calls).toBe(1);
+
+    const ac = new AbortController();
+    let late = 0;
+    const dropped = boundDebugCapture(async () => {
+      late += 1;
+      ac.abort();
+      return { pageSource: "<p>kept</p>" };
+    }, 10_000);
+    expect(await dropped({}, ac.signal)).toBeNull();
+    const kept = await dropped({});
+    expect(kept?.pageSource).toBe("<p>kept</p>");
+    expect(late).toBe(2);
+  });
+
+  it("records debug frames for setup actions when setup fails before the loop", async () => {
+    const { page } = makeStubPage({ clickErrors: [timeoutError()] });
+    const shots: string[] = [];
+    const out = await performForEach(
+      page,
+      "a.row",
+      [{ kind: "click_text", target: "Save", value: "" }],
+      null,
+      null,
+      {
+        setupActions: [{ kind: "click_text", target: "Open tab", value: "" }],
+        capture: async () => {
+          shots.push("frame");
+          return { pageSource: "<p>setup</p>" };
+        }
+      }
+    );
+    expect(out.errors[0]).toContain("forEach setup actions failed");
+    expect(shots).toHaveLength(2);
+    expect(out.captures).toHaveLength(1);
+    expect(out.captures?.[0]?.target).toBe("Open tab");
+    expect(out.captures?.[0]?.result).toBe("error");
   });
 
   it("masks a debug shot without changing the page, so the next normal shot is clear", async () => {

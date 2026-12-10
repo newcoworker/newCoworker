@@ -104,7 +104,8 @@ import {
   performActions,
   captureWithin,
   capturePageJpeg,
-  DEBUG_MAX_RESPONSE_BYTES,
+  boundDebugCapture,
+  DEBUG_CAPTURE_TIMEOUT_MS,
   performForEach,
   referralIdFromRequest,
   settlePage,
@@ -113,8 +114,7 @@ import {
   formatForEachWaitNote,
   checkActions,
   dismissBlockingOverlays,
-  dismissReferralExchangeAnnouncements,
-  DEBUG_MAX_RESPONSE_FRAMES
+  dismissReferralExchangeAnnouncements
 } from "./actions.mjs";
 // Same reasoning for the login form: see the Clever 2026-08-17 incident in
 // login.mjs for why the submit control needs an enabled check and a blur, and
@@ -686,17 +686,25 @@ async function captureMaskedScreenshot(page) {
     return await capturePageJpeg(page, {
       quality: SCREENSHOT_QUALITY,
       maxHeight: SCREENSHOT_MAX_HEIGHT,
-      mask: true
+      mask: true, // pragma: allowlist secret
+      timeoutMs: DEBUG_CAPTURE_TIMEOUT_MS
     });
   } catch {
     return null;
   }
 }
 
-/** One debug-max frame. Screenshot and HTML only: no cookies, no headers. */
-async function captureDebugFrame(page) {
+/**
+ * One debug-max frame. Screenshot and HTML only: no cookies, no headers.
+ * A timed-out caller aborts the signal; skip the HTML read so it does not
+ * start after the shot was already discarded.
+ */
+async function captureDebugFrame(page, signal) {
+  if (signal?.aborted) return null;
   const screenshotBase64 = await captureMaskedScreenshot(page);
+  if (signal?.aborted) return null;
   const pageSource = await capturePageSource(page);
+  if (signal?.aborted || (!screenshotBase64 && !pageSource)) return null;
   return {
     ...(screenshotBase64 ? { screenshotBase64 } : {}),
     ...(pageSource ? { pageSource } : {})
@@ -704,23 +712,27 @@ async function captureDebugFrame(page) {
 }
 
 /**
- * Shared capture callback for one render response. Stops when the byte
- * budget or the frame cap is exhausted so the JSON body stays bounded.
+ * Shared capture callback for one render response. The byte budget and the
+ * frame cap live in boundDebugCapture, which also refuses to charge a shot
+ * the caller already aborted.
  */
 function makeDebugCapture(budgetBytes) {
-  const ceiling = Math.min(budgetBytes, DEBUG_MAX_RESPONSE_BYTES);
-  let used = 0;
-  let frames = 0;
-  return async (page) => {
-    if (frames >= DEBUG_MAX_RESPONSE_FRAMES || used >= ceiling) return null;
-    const frame = await captureDebugFrame(page);
-    const cost =
-      Math.ceil(((frame.screenshotBase64 && frame.screenshotBase64.length) || 0) * 0.75) +
-      ((frame.pageSource && frame.pageSource.length) || 0);
-    if (cost <= 0 || used + cost > ceiling) return null;
-    used += cost;
-    frames += 1;
-    return frame;
+  return boundDebugCapture((page, signal) => captureDebugFrame(page, signal), budgetBytes);
+}
+
+/**
+ * Failure evidence for a render_failed body. Screens mode and an explicit
+ * screenshot request already asked for it. Debug max does not set those
+ * flags, but the worker still stores this shot when debug max is on, so
+ * the stuck page is not dropped on the retry path.
+ */
+async function failureEvidence(page, { wantScreenshot, wantDebug, debugCapture }) {
+  if (!page || !(wantScreenshot || wantDebug || debugCapture)) return {};
+  const screenshotBase64 = await captureScreenshot(page);
+  const pageSource = await capturePageSource(page);
+  return {
+    ...(screenshotBase64 ? { screenshotBase64 } : {}),
+    ...(pageSource ? { pageSource } : {})
   };
 }
 
@@ -1171,14 +1183,12 @@ const renderHandler = async (req, res) => {
       });
     } catch (e) {
       console.error(`[render] render_failed (unauthenticated) for ${safe}: ${String(e).slice(0, 300)}`);
-      const screenshotBase64 = page && (wantScreenshot || wantDebug) ? await captureScreenshot(page) : null;
-      const pageSource = page && (wantScreenshot || wantDebug) ? await capturePageSource(page) : null;
+      const evidence = await failureEvidence(page, { wantScreenshot, wantDebug, debugCapture });
       return res.status(200).json({
         ...(page && summarizeDiagnostics(page.__diag) ? { diagnostics: summarizeDiagnostics(page.__diag) } : {}),
         error: "render_failed",
         detail: String(e).slice(0, 300),
-        ...(screenshotBase64 ? { screenshotBase64 } : {}),
-        ...(pageSource ? { pageSource } : {}),
+        ...evidence,
         ...(Array.isArray(e?.debugFrames) && e.debugFrames.length ? { debugActions: e.debugFrames } : {})
       });
     } finally {
@@ -1284,8 +1294,9 @@ const renderHandler = async (req, res) => {
     console.error(`[render] render_failed (authenticated ${key}) for ${safe}: ${String(e).slice(0, 300)}`);
     // Best-effort diagnostic screenshot of whatever the page got stuck on so the
     // owner can see the failure state (a timeout, an unexpected interstitial).
-    const screenshotBase64 = page && (wantScreenshot || wantDebug) ? await captureScreenshot(page) : null;
-    const pageSource = page && (wantScreenshot || wantDebug) ? await capturePageSource(page) : null;
+    // Debug max is included: it does not set screenshot or debugScreenshots,
+    // and without this shot the worker retries and drops the stuck page.
+    const evidence = await failureEvidence(page, { wantScreenshot, wantDebug, debugCapture });
     return res.status(200).json({
       error: "render_failed",
       detail: String(e).slice(0, 300),
@@ -1293,8 +1304,7 @@ const renderHandler = async (req, res) => {
         ? { diagnostics: summarizeDiagnostics(page.__diag) }
         : {}),
       ...(Array.isArray(e?.debugFrames) && e.debugFrames.length ? { debugActions: e.debugFrames } : {}),
-      ...(screenshotBase64 ? { screenshotBase64 } : {}),
-      ...(pageSource ? { pageSource } : {})
+      ...evidence
     });
   } finally {
     if (page) await page.close().catch(() => {});
