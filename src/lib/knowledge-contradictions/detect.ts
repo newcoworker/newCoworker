@@ -1155,7 +1155,7 @@ function joinedValues(values: string[]): string {
  * The owner-facing question for one conflict. At most three values,
  * phones masked to the last four digits.
  */
-export function conflictQuestion(conflict: DetectedConflict): string {
+function conflictQuestion(conflict: DetectedConflict): string {
   const shown = conflict.values.slice(0, MAX_CONFLICT_VALUES).map((value) =>
     conflict.kind === "phone" ? maskPhoneDisplay(value.displayValue) : value.displayValue
   );

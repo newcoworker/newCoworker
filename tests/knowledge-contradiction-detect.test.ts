@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   conflictDigest,
-  conflictQuestion,
   ownerConflictQuestion,
   contactPhonesFromEntities,
   detectConflicts,
@@ -228,7 +227,7 @@ describe("knowledge-contradiction detect", () => {
 
   it("asks the owner the question in the brief's words", () => {
     const conflicts = detectConflicts(KYP_SOURCES);
-    expect(conflictQuestion(conflicts[0] as NonNullable<(typeof conflicts)[number]>)).toBe(
+    expect(conflictDigest([conflicts[0] as NonNullable<(typeof conflicts)[number]>])).toContain(
       "Your AI has price as $100/week in one place and $200/week in another. Which is right?"
     );
   });
@@ -692,7 +691,7 @@ describe("knowledge-contradiction detect", () => {
     );
     expect(column?.locations[0]?.ref).toEqual({ kind: "business_phone" });
     expect(column?.locations[0]?.excerpt).toBe("+1 (480) 555-0100");
-    expect(conflictQuestion(phone[0] as NonNullable<(typeof phone)[number]>)).toContain("***-***-");
+    expect(conflictDigest([phone[0] as NonNullable<(typeof phone)[number]>])).toContain("***-***-");
 
     const prices = detectConflicts([
       source("Plan is $100/week."),
@@ -700,7 +699,7 @@ describe("knowledge-contradiction detect", () => {
       source("Plan is $300/week.", "memory.md")
     ]);
     expect(prices).toHaveLength(1);
-    expect(conflictQuestion(prices[0] as NonNullable<(typeof prices)[number]>)).toBe(
+    expect(conflictDigest([prices[0] as NonNullable<(typeof prices)[number]>])).toContain(
       "Your AI has price as $100/week, $200/week or $300/week. Which is right?"
     );
   });
@@ -871,19 +870,21 @@ describe("knowledge-contradiction detect", () => {
       kind: "phone" as const,
       values: [] as DetectedConflict["values"]
     };
-    expect(conflictQuestion({ ...base, values: [] })).toContain("phone number");
+    expect(conflictDigest([{ ...base, values: [] }])).toContain("phone number");
     expect(
-      conflictQuestion({
-        ...base,
-        values: [
-          {
-            displayValue: "12",
-            displayValues: ["12"],
-            normalized: "12",
-            locations: []
-          }
-        ]
-      })
+      conflictDigest([
+        {
+          ...base,
+          values: [
+            {
+              displayValue: "12",
+              displayValues: ["12"],
+              normalized: "12",
+              locations: []
+            }
+          ]
+        }
+      ])
     ).toContain("12");
     expect(conflictDigest([])).toContain("0 facts");
   });
@@ -1026,12 +1027,9 @@ describe("missed business-phone conflicts", () => {
     const phones = conflicts.filter((conflict) => conflict.kind === "phone");
     expect(phones).toHaveLength(1);
     expect(phoneLast4s(conflicts)).toEqual(["0607", "8192"]);
-    const question = conflictQuestion(phones[0] as DetectedConflict);
-    expect(question).toContain("***-***-0607");
-    expect(question).toContain("***-***-8192");
-    expect(question).not.toContain("852");
-    expect(question).not.toContain("9123");
     const digest = conflictDigest([phones[0] as DetectedConflict]);
+    expect(digest).toContain("***-***-0607");
+    expect(digest).toContain("***-***-8192");
     expect(digest).not.toContain("852");
     expect(digest).not.toContain("9123");
     const heading = ownerConflictQuestion(phones[0] as DetectedConflict);
