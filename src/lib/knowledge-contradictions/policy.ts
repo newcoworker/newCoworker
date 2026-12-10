@@ -29,6 +29,14 @@
  *     Dropping keeps the gate airtight; the next daily scan re-runs
  *     extraction from scratch, so a later high-confidence read of the
  *     same disagreement still surfaces it.
+ *   - A conversation rule is not a customer-facing policy, and a
+ *     promotional reward is not a refund. Code drops both after the
+ *     model replies, so a mislabel cannot become a conflict: "never
+ *     offer or discuss refunds", "don't mention refunds", and
+ *     "escalate refund requests to the owner" are coworker
+ *     instructions, and "$50 back completion reward" is a promo.
+ *     "No refunds" beside "full refund within 30 days" still
+ *     conflicts. "We do not offer refunds" stays a refund policy.
  *
  * The model call follows the repo's established structured-output
  * pattern (geminiGenerateTextDetailed with responseMimeType
@@ -313,6 +321,20 @@ const POLICY_SYSTEM_PROMPT = [
   "  different facts, not a policy disagreement.",
   "- A refund statement and a promotion are different families: extract",
   "  both, never compare them.",
+  "- An instruction to the AI coworker about what it may say is NOT a",
+  "  customer-facing policy. Do not extract it. These are not refund",
+  "  policies: \"never offer or discuss refunds\", \"don't mention refunds\",",
+  "  \"escalate refund requests to the owner\". \"No refunds\" and",
+  "  \"we do not offer refunds\" ARE refund policies: they state what",
+  "  the customer gets, so extract them.",
+  "- A promotional reward is NOT a refund policy. Do not label it",
+  "  refund. Completion rewards, cashback promos, challenge rewards,",
+  "  referral bonuses, rebates, and gift cards are promotions when the",
+  "  text offers them (for example \"$50 back completion reward\") and",
+  "  the sentence does not state a refund. A sentence that states a",
+  "  refund, including a refund paid as a gift card, is a refund policy.",
+  "  A refund policy says whether purchase money comes back, such as",
+  "  \"no refunds\" or \"full refund within 30 days\".",
   "- confidence is high only when the text states the claim plainly and",
   "  completely. When the wording is vague, hedged, or could mean two",
   "  things, use medium or low. When unsure whether a claim exists at",
@@ -346,6 +368,137 @@ function isPolicyKind(value: string): value is PolicyKind {
 
 function isPolicyConfidence(value: string): value is PolicyConfidence {
   return POLICY_CONFIDENCES.has(value);
+}
+
+/**
+ * Fold the text the filter compares: lowercase, curly apostrophes
+ * (iOS and macOS) to the ASCII one, whitespace collapsed. The same
+ * folds grounding uses, so a guardrail the model copied and the
+ * sentence it was copied from compare the same way.
+ */
+function policyFilterText(text: string): string {
+  return text.toLowerCase().replace(/[‘’]/g, "'").replace(/\s+/g, " ");
+}
+
+/**
+ * A speech instruction to the coworker, immediately after the
+ * "never" / "don't" / "do not". The verb has to sit next to that
+ * word: "never offer or discuss refunds" and "don't mention refunds"
+ * are rules about what the coworker may say. "We do not offer
+ * refunds" is a policy, and a later "mention" in the same sentence
+ * ("we do not offer refunds to customers who mention a change of
+ * mind") must not pull the policy down with it.
+ */
+const BEHAVIOR_SPEECH =
+  /\b(?:never|do not|don't|dont|must not|should not|cannot|can't|cant|avoid|refrain(?:\s+from)?|not allowed to|not to)\s+(?:(?:ever|also|just)\s+)?(?:offer or discuss|discuss\w*|mention\w*|talk about|bring up)\b/;
+
+/** "Escalate refund requests to the owner": a handoff, not a policy. */
+const BEHAVIOR_ESCALATION =
+  /\b(?:escalat\w*|hand off|hand-off|handoff)\b[^.]{0,80}\b(?:owner|manager|human|staff)\b/;
+
+function isAgentBehaviorGuardrail(text: string): boolean {
+  const normalized = policyFilterText(text);
+  if (BEHAVIOR_SPEECH.test(normalized)) return true; // pragma: allowlist secret
+  if (BEHAVIOR_ESCALATION.test(normalized)) return true; // pragma: allowlist secret
+  return false;
+}
+
+/**
+ * Commas, semicolons, and "and" / "but" start a new clause. A period
+ * already split the span in groundingSentence, so this is how a
+ * policy and a handoff share one sentence.
+ */
+function splitPolicyClauses(text: string): string[] {
+  return text
+    .split(/[,;]|\s+and\s+|\s+but\s+/i)
+    .map((part) => part.trim())
+    .filter((part) => part !== "");
+}
+
+/**
+ * A customer-facing term, as opposed to the word "refund" inside an
+ * instruction. "Escalate refund requests to the owner" has "refund"
+ * and is still only a handoff. "Full refund within 30 days" and
+ * "we do not offer refunds" state what the customer gets.
+ */
+function statesCustomerPolicyTerm(text: string): boolean {
+  const normalized = policyFilterText(text).replace(/-/g, "");
+  if (/\b(?:no refunds?|full refund|partial refund|nonrefundable)\b/.test(normalized)) return true; // pragma: allowlist secret
+  if (/\b(?:do not offer|don't offer|dont offer)\s+refunds?\b/.test(normalized)) return true; // pragma: allowlist secret
+  if (/\brefunds?\b[^.]{0,40}\bwithin\b|\bwithin\b[^.]{0,20}\b\d+\b[^.]{0,20}\brefunds?\b/.test(normalized)) return true; // pragma: allowlist secret
+  if (/\b(?:free cancellation|no cancellations?|satisfaction guaranteed|no guarantee)\b/.test(normalized)) return true; // pragma: allowlist secret
+  return false;
+}
+
+/** A guardrail with no customer-facing term in it. */
+function isPureGuardrail(text: string): boolean {
+  if (!isAgentBehaviorGuardrail(text)) return false;
+  if (statesCustomerPolicyTerm(text)) return false;
+  return true; // pragma: allowlist secret
+}
+
+/**
+ * A promotional payout, not a refund of a purchase. Completion
+ * rewards, cashback, challenge rewards, referral bonuses, rebates,
+ * and gift cards stay out of the refund family. "$50 back" on its
+ * own can be a refund ("you get $50 back"), so the amount has to sit
+ * next to reward, bonus, challenge, completion, promo, or referral.
+ * "complete" and "completely" do not count: "you get $50 back once
+ * the repair is completely finished" is the refund itself.
+ */
+const PROMO_REWARD =
+  /\b(?:completion rewards?|challenge rewards?|referral bonuses|referral bonus|cashback|cash-back|cash back|gift cards?|rebates?)\b|\bcomplet\w+\b[^.]{0,40}\b(?:reward|bonus|challenge)\b|\b(?:reward|bonus)\b[^.]{0,40}\bcomplet\w+\b|\$\s*\d[\d,]*(?:\.\d+)?\s+back\b[^.]{0,50}\b(?:reward|bonus|completion|challenge|promo|referral)\b/;
+
+function isPromotionalReward(text: string): boolean {
+  return PROMO_REWARD.test(policyFilterText(text));
+}
+
+/** The sentence states a refund entitlement, not merely "back". */
+function statesRefundEntitlement(text: string): boolean {
+  const normalized = policyFilterText(text).replace(/-/g, "");
+  return /\b(?:refunds?|refunded|refundable|nonrefundable)\b/.test(normalized);
+}
+
+/**
+ * Whether the model labeled something as a policy that is not one.
+ * Guardrails drop for every kind. Promotional rewards drop only from
+ * the refund family, so a real promotion can still be a promo fact.
+ * A reward sentence that also states a refund ("refunds are issued
+ * as a gift card", "full refund within 30 days, plus a $50
+ * completion reward") keeps the refund and drops a claim that is
+ * only the reward. The grounded sentence is the source of truth: a
+ * model that renames "never offer or discuss refunds" to "no
+ * refunds" still drops, because that sentence is only the
+ * guardrail. A policy clause beside a handoff stays: "full refund
+ * within 30 days; escalate refund requests to the owner" is the
+ * refund, and so is "full refund within 30 days if you hand off
+ * the receipt to the owner". A speech rule rewritten as "no
+ * refunds" still drops when that claim only grounds in the
+ * instruction, even if another clause in the same sentence states
+ * a real refund.
+ */
+function dropGuardrailClaim(statement: string, span: string): boolean {
+  if (isPureGuardrail(statement)) return true; // pragma: allowlist secret
+  if (!isAgentBehaviorGuardrail(span)) return false;
+  // Keep the claim only when it grounds in a clause that states the
+  // policy. A pure instruction does not count, including when a
+  // different clause of the same sentence states a real refund.
+  // A single clause can do both: "full refund within 30 days if you
+  // hand off the receipt to the owner" states the policy and names
+  // a handoff, so it is not a pure instruction.
+  const groundsInPolicy = splitPolicyClauses(span).some((clause) => {
+    if (groundingSentence(statement, clause) === undefined) return false;
+    return !isPureGuardrail(clause);
+  });
+  return !groundsInPolicy;
+}
+
+function dropMisclassifiedPolicy(kind: PolicyKind, statement: string, span: string): boolean {
+  if (dropGuardrailClaim(statement, span)) return true; // pragma: allowlist secret
+  if (kind !== "refund") return false;
+  if (isPromotionalReward(span) && !statesRefundEntitlement(span)) return true; // pragma: allowlist secret
+  if (isPromotionalReward(statement) && !statesRefundEntitlement(statement)) return true; // pragma: allowlist secret
+  return false;
 }
 
 /**
@@ -425,6 +578,9 @@ export async function extractPolicyFacts(
 
   // The clamps. A fact survives only when its kind, statement,
   // confidence, and source all check out in code, not just in prose.
+  // A conversation rule, or a promotional reward the model labeled as
+  // a refund, is dropped here too. The prompt asks the model to skip
+  // them, and this filter makes that skip deterministic.
   const facts: PolicyFact[] = [];
   const seen = new Set<string>();
   for (const rawFact of parsed.facts) {
@@ -444,6 +600,7 @@ export async function extractPolicyFacts(
     // unresolvable row.
     const span = groundingSentence(statement, source.text);
     if (!span) continue;
+    if (dropMisclassifiedPolicy(rawFact.kind, statement, span)) continue;
     // Dedupe per source: the same claim stated by two sources is two
     // locations of one conflict, and dropping the second leaves a
     // live spot the resolve never rewrites. A claim repeated within

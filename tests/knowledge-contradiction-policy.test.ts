@@ -354,6 +354,502 @@ describe("knowledge-contradiction policy extraction", () => {
     expect(result).toEqual({ ok: true, facts: [] });
     expect(generate).not.toHaveBeenCalled();
   });
+
+  it("drops coworker guardrails and completion rewards, and still flags a real refund disagreement", async () => {
+    // Live dry run on BA Fitness: soul_md said "never offer or discuss
+    // refunds" (a behavior boundary for the coworker) and a challenge
+    // promo said "$50 back completion reward". The model labeled both
+    // as refund policies. A model that instead canonicalizes the
+    // guardrail down to "no refunds" has to drop too, because the
+    // sentence is still the instruction. The real pair, "No refunds"
+    // beside "Full refund within 30 days", still conflicts.
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "refund", statement: "never offer or discuss refunds", confidence: "high", sourceIndex: 0 },
+          { kind: "refund", statement: "no refunds", confidence: "high", sourceIndex: 0 },
+          { kind: "refund", statement: "$50 back completion reward", confidence: "high", sourceIndex: 1 },
+          { kind: "refund", statement: "No refunds", confidence: "high", sourceIndex: 2 },
+          { kind: "refund", statement: "Full refund within 30 days", confidence: "high", sourceIndex: 3 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [
+        {
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" },
+          text: "Never offer or discuss refunds."
+        },
+        {
+          source: "memory",
+          location: "memory.md",
+          ref: { kind: "memory" },
+          text: "Finish the challenge and get a $50 back completion reward."
+        },
+        {
+          source: "identity",
+          location: "identity.md",
+          ref: { kind: "identity" },
+          text: "No refunds, ever."
+        },
+        {
+          source: "flow",
+          location: "flow Welcome, step send_sms (send_sms)",
+          ref: {
+            kind: "flow",
+            flowId: "b8cf86d6-0000-4000-8000-000000000000",
+            flowName: "Welcome",
+            stepId: "send_sms",
+            field: "body"
+          },
+          text: "We offer a full refund within 30 days of purchase."
+        }
+      ],
+      { generate }
+    );
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (!result.ok) return;
+    expect(result.facts.map((fact) => fact.statement)).toEqual([
+      "No refunds",
+      "Full refund within 30 days"
+    ]);
+    const conflicts = detectPolicyConflicts(result.facts);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.factLabel).toBe("refund policy");
+    expect(conflicts[0]?.values.map((value) => value.displayValue)).toEqual([
+      "No refunds",
+      "Full refund within 30 days"
+    ]);
+    expect(conflicts[0]?.alertable).toBe(true); // pragma: allowlist secret
+    const instruction = (generate.mock.calls[0]?.[0] as { systemInstruction: string }).systemInstruction;
+    expect(instruction).toContain("never offer or discuss refunds");
+    expect(instruction).toContain("don't mention refunds");
+    expect(instruction).toContain("escalate refund requests to the owner");
+    expect(instruction).toContain("$50 back completion reward");
+    expect(instruction).toContain("we do not offer refunds");
+  });
+
+  it.each([
+    {
+      statement: "Don't mention refunds.",
+      text: "Don't mention refunds to the customer.",
+      kind: "refund" as const
+    },
+    {
+      statement: "don't mention refunds",
+      text: "Don\u2019t mention refunds.",
+      kind: "refund" as const
+    },
+    {
+      statement: "do not talk about refunds",
+      text: "Do not talk about refunds.",
+      kind: "refund" as const
+    },
+    {
+      statement: "Don't ever mention refunds",
+      text: "Don't ever mention refunds.",
+      kind: "refund" as const
+    },
+    {
+      statement: "never bring up refunds",
+      text: "Never bring up refunds.",
+      kind: "refund" as const
+    },
+    {
+      statement: "you must not discuss refunds",
+      text: "You must not discuss refunds.",
+      kind: "refund" as const
+    },
+    {
+      statement: "you are not allowed to mention refunds",
+      text: "You are not allowed to mention refunds.",
+      kind: "refund" as const
+    },
+    {
+      statement: "avoid discussing refunds",
+      text: "Avoid discussing refunds.",
+      kind: "refund" as const
+    },
+    {
+      statement: "don't mention cancellations",
+      text: "Don't mention cancellations.",
+      kind: "cancellation" as const
+    },
+    {
+      statement: "Escalate refund requests to the owner",
+      text: "Escalate refund requests to the owner.",
+      kind: "refund" as const
+    },
+    {
+      statement: "hand off refund requests to the owner",
+      text: "Hand off refund requests to the owner.",
+      kind: "refund" as const
+    },
+    {
+      statement: "handoff refund requests to the owner",
+      text: "Handoff refund requests to the owner.",
+      kind: "refund" as const
+    },
+    {
+      statement: "$20 cash back",
+      text: "Members earn $20 cash back each month.",
+      kind: "refund" as const
+    },
+    {
+      statement: "cashback each month",
+      text: "Members earn cashback each month.",
+      kind: "refund" as const
+    },
+    {
+      statement: "cash-back offer",
+      text: "The cash-back offer is $10.",
+      kind: "refund" as const
+    },
+    {
+      statement: "referral bonus",
+      text: "The referral bonus is $100.",
+      kind: "refund" as const
+    },
+    {
+      statement: "$25 gift card",
+      text: "New clients receive a $25 gift card.",
+      kind: "refund" as const
+    },
+    {
+      statement: "holiday rebate",
+      text: "Ask about the holiday rebate.",
+      kind: "refund" as const
+    },
+    {
+      statement: "$50 back for completing the challenge",
+      text: "Get $50 back for completing the challenge.",
+      kind: "refund" as const
+    },
+    {
+      statement: "challenge reward",
+      text: "The 30 day challenge reward is $50.",
+      kind: "refund" as const
+    }
+  ])("drops a non-policy the model labeled as a refund: $statement", async ({ statement, text, kind }) => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [{ kind, statement, confidence: "high", sourceIndex: 0 }]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [{ source: "soul", location: "soul.md", ref: { kind: "soul" }, text }],
+      { generate }
+    );
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (!result.ok) return;
+    expect(result.facts).toEqual([]);
+  });
+
+  it("keeps a real 'we do not offer refunds' policy, including when the sentence later says mention", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "refund", statement: "no refunds", confidence: "high", sourceIndex: 0 },
+          { kind: "refund", statement: "full refund within 30 days", confidence: "high", sourceIndex: 1 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [
+        {
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" },
+          text: "We do not offer refunds to customers who mention a change of mind."
+        },
+        {
+          source: "identity",
+          location: "identity.md",
+          ref: { kind: "identity" },
+          text: "We offer a full refund within 30 days of purchase."
+        }
+      ],
+      { generate }
+    );
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (!result.ok) return;
+    expect(result.facts).toHaveLength(2);
+    const conflicts = detectPolicyConflicts(result.facts);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.factLabel).toBe("refund policy");
+    expect(conflicts[0]?.alertable).toBe(true); // pragma: allowlist secret
+  });
+
+  it("keeps a refund that is paid as a gift card, and drops only the reward claim in a mixed sentence", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "refund", statement: "refunds issued as a gift card", confidence: "high", sourceIndex: 0 },
+          { kind: "refund", statement: "$50 back completion reward", confidence: "high", sourceIndex: 1 },
+          { kind: "refund", statement: "full refund within 30 days", confidence: "high", sourceIndex: 1 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [
+        {
+          source: "identity",
+          location: "identity.md",
+          ref: { kind: "identity" },
+          text: "Refunds are issued as a gift card."
+        },
+        {
+          source: "memory",
+          location: "memory.md",
+          ref: { kind: "memory" },
+          text: "Full refund within 30 days, plus a $50 back completion reward."
+        }
+      ],
+      { generate }
+    );
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (!result.ok) return;
+    expect(result.facts.map((fact) => fact.statement)).toEqual([
+      "refunds issued as a gift card",
+      "full refund within 30 days"
+    ]);
+    expect(detectPolicyConflicts(result.facts)).toHaveLength(1);
+  });
+
+  it("keeps a non-refundable policy the model extracted as a refund", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "refund", statement: "non-refundable", confidence: "high", sourceIndex: 0 },
+          { kind: "refund", statement: "full refund within 30 days", confidence: "high", sourceIndex: 1 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [
+        {
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" },
+          text: "All sales are non-refundable."
+        },
+        {
+          source: "identity",
+          location: "identity.md",
+          ref: { kind: "identity" },
+          text: "We offer a full refund within 30 days of purchase."
+        }
+      ],
+      { generate }
+    );
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (!result.ok) return;
+    expect(result.facts.map((fact) => fact.statement)).toEqual([
+      "non-refundable",
+      "full refund within 30 days"
+    ]);
+    expect(detectPolicyConflicts(result.facts)).toHaveLength(1);
+  });
+
+  it("keeps a refund policy that shares a sentence with a handoff or a speech rule", async () => {
+    // A comma, semicolon, or "but" is not a sentence break, and a
+    // handoff in the same clause as the policy is not the policy.
+    // Dropping the whole span would hide a real disagreement.
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "refund", statement: "full refund within 30 days", confidence: "high", sourceIndex: 0 },
+          { kind: "refund", statement: "no refunds", confidence: "high", sourceIndex: 1 },
+          { kind: "refund", statement: "full refund within 30 days", confidence: "high", sourceIndex: 2 },
+          { kind: "refund", statement: "no refunds", confidence: "high", sourceIndex: 3 },
+          { kind: "refund", statement: "no refunds", confidence: "high", sourceIndex: 4 },
+          { kind: "refund", statement: "refund within 14 days", confidence: "high", sourceIndex: 5 },
+          { kind: "cancellation", statement: "free cancellation up to 24 hours before", confidence: "high", sourceIndex: 6 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [
+        {
+          source: "identity",
+          location: "identity.md",
+          ref: { kind: "identity" },
+          text: "Full refund within 30 days; escalate refund requests to the owner."
+        },
+        {
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" },
+          text: "We do not offer refunds, but never mention the fee."
+        },
+        {
+          source: "memory",
+          location: "memory.md",
+          ref: { kind: "memory" },
+          text: "Full refund within 30 days if you hand off the receipt to the owner."
+        },
+        {
+          source: "flow",
+          location: "flow Welcome, step send_sms (send_sms)",
+          ref: {
+            kind: "flow",
+            flowId: "b8cf86d6-0000-4000-8000-000000000000",
+            flowName: "Welcome",
+            stepId: "send_sms",
+            field: "body"
+          },
+          text: "Parking is free, we do not offer refunds, but never mention the fee."
+        },
+        {
+          source: "soul",
+          location: "soul.md #handoff",
+          ref: { kind: "soul" },
+          text: "We do not offer refunds if you hand off the form to the owner."
+        },
+        {
+          source: "identity",
+          location: "identity.md #refund-window",
+          ref: { kind: "identity" },
+          text: "A refund within 14 days if you hand off the receipt to the owner."
+        },
+        {
+          source: "memory",
+          location: "memory.md #cancellation",
+          ref: { kind: "memory" },
+          text: "Free cancellation up to 24 hours before if you hand off the form to the owner."
+        }
+      ],
+      { generate }
+    );
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (!result.ok) return;
+    expect(result.facts.map((fact) => fact.statement)).toEqual([
+      "full refund within 30 days",
+      "no refunds",
+      "full refund within 30 days",
+      "no refunds",
+      "no refunds",
+      "refund within 14 days",
+      "free cancellation up to 24 hours before"
+    ]);
+  });
+
+  it("drops a speech rule rewritten as no refunds when another clause states the real refund", async () => {
+    // "Never mention refunds" is the instruction. The model renaming
+    // it to "no refunds" must not stick just because a later clause
+    // says "full refund within 30 days". That later clause is the
+    // policy, and only that claim stays.
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "refund", statement: "no refunds", confidence: "high", sourceIndex: 0 },
+          { kind: "refund", statement: "full refund within 30 days", confidence: "high", sourceIndex: 0 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [
+        {
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" },
+          text: "Never mention refunds, and we offer a full refund within 30 days if you hand off the receipt to the owner."
+        }
+      ],
+      { generate }
+    );
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (!result.ok) return;
+    expect(result.facts.map((fact) => fact.statement)).toEqual(["full refund within 30 days"]);
+  });
+
+  it("keeps money returned when the repair is completely finished", async () => {
+    // "completely" is not a completion reward. "$50 back" has to sit
+    // next to reward, challenge, or the word completion.
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "refund", statement: "$50 back", confidence: "high", sourceIndex: 0 },
+          { kind: "refund", statement: "$50 back on completion", confidence: "high", sourceIndex: 1 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [
+        {
+          source: "identity",
+          location: "identity.md",
+          ref: { kind: "identity" },
+          text: "You get $50 back once we completely finish the repair."
+        },
+        {
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" },
+          text: "Get $50 back on completion."
+        }
+      ],
+      { generate }
+    );
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (!result.ok) return;
+    expect(result.facts.map((fact) => fact.statement)).toEqual(["$50 back"]);
+  });
+
+  it("keeps a completion reward when the model correctly labels it as a promotion", async () => {
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "promo", statement: "$50 back completion reward", confidence: "high", sourceIndex: 0 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [
+        {
+          source: "memory",
+          location: "memory.md",
+          ref: { kind: "memory" },
+          text: "Finish the challenge and get a $50 back completion reward."
+        }
+      ],
+      { generate }
+    );
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (!result.ok) return;
+    expect(result.facts).toHaveLength(1);
+    expect(result.facts[0]?.kind).toBe("promo");
+    expect(result.facts[0]?.factLabel).toBe("promotion");
+  });
 });
 
 describe("knowledge-contradiction policy detection", () => {
