@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  locationSlotForStep,
   resolveRunLocationTimezone,
+  stepNamesLocation,
   type RunLocationSupabase
 } from "../supabase/functions/_shared/ai_flows/run_location";
 
@@ -161,5 +163,30 @@ describe("resolveRunLocationTimezone", () => {
     await expect(
       resolveRunLocationTimezone(throwing, BUSINESS_ID, { clinic_location_id: WLC_DENVER_ID })
     ).resolves.toBeUndefined();
+  });
+});
+
+describe("locationSlotForStep", () => {
+  const clinic = "America/Denver";
+  const named = stepNamesLocation({ locationId: " loc-phoenix " });
+  const unnamed = stepNamesLocation({});
+
+  it("uses the clinic when the step names no location", () => {
+    expect(named).not.toBe(unnamed);
+    expect(unnamed).toBe(stepNamesLocation({ locationId: "  " }));
+    expect(unnamed).toBe(stepNamesLocation({ locationId: 42 }));
+    expect(locationSlotForStep(unnamed, undefined, clinic)).toBe(clinic);
+  });
+
+  it("keeps a resolved step location ahead of the clinic", () => {
+    expect(named).toBe(stepNamesLocation({ locationId: "loc-phoenix" }));
+    expect(locationSlotForStep(named, "America/Phoenix", clinic)).toBe("America/Phoenix");
+  });
+
+  it("does not use the clinic when a named location cannot be resolved", () => {
+    // Missing row, blank zone, or a read failure: the slot stays unset so
+    // the business zone decides. The clinic must not fill that gap.
+    expect(locationSlotForStep(named, undefined, clinic)).toBeUndefined();
+    expect(locationSlotForStep(unnamed, undefined, undefined)).toBeUndefined();
   });
 });

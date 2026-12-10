@@ -374,7 +374,11 @@ import {
   persistInferredContactTimezone,
   type ContactTimezonePersistContext
 } from "../_shared/ai_flows/contact_timezone.ts";
-import { resolveRunLocationTimezone } from "../_shared/ai_flows/run_location.ts";
+import {
+  locationSlotForStep,
+  resolveRunLocationTimezone,
+  stepNamesLocation
+} from "../_shared/ai_flows/run_location.ts";
 import { matchRosterName } from "../_shared/ai_flows/roster_match.ts";
 import {
   persistDetectedContactLanguage,
@@ -906,16 +910,19 @@ type Scope = {
   /**
    * IANA zone from the CURRENT step's business_locations row (step.locationId),
    * loaded per step in runStep and cached below. A step that names no location
-   * uses the run location instead, so one step's own location never leaks into
+   * uses the run location instead. A named location that cannot be read stays
+   * unset, so the business zone decides and the clinic does not fill in. The
+   * value is recomputed every step, so one step's location never leaks into
    * the next. Derived only; buildContext omits it.
    */
   locationTimezone?: string;
   /**
    * IANA zone from the RUN's own location (trigger.clinic_location_id), loaded
-   * once per claim. The location-slot default: a step that names its own
-   * locationId uses that instead; a step without one resolves against this,
-   * then the business. A sheet-enqueued clinic lead resolves on the clinic's
-   * clock this way. Derived only; buildContext omits it.
+   * once per claim. The location-slot default when the step names no
+   * locationId of its own. A named location that cannot be read does not
+   * fall back here; the business zone decides. A sheet-enqueued clinic lead
+   * with no step location resolves on the clinic's clock this way. Derived
+   * only; buildContext omits it.
    */
   runLocationTimezone?: string;
   /**
@@ -5225,12 +5232,16 @@ async function runStep(
     return { kind: "ok", skipped: true, result: { skipped: "when_unmet", when: step.when } };
   }
   // The step's own location clock, loaded (and memoized per claim) before any
-  // window below reads it. A step without a location falls back to the run
-  // location (trigger clinic), so a clinic lead still resolves on the clinic's
-  // clock; the value is recomputed every step, so one step's clock never leaks
-  // into the next step's windows.
-  scope.locationTimezone =
-    (await stepLocationTimezone(supabase, run, scope, step)) ?? scope.runLocationTimezone;
+  // window below reads it. A step without a location uses the run location
+  // (trigger clinic). A step that names a location keeps that row's zone,
+  // and a missing, blank, or unreadable row stays unset so the business
+  // zone decides: the clinic must not stand in for a location the step
+  // asked for. Recomputed every step, so one step's clock never leaks.
+  scope.locationTimezone = locationSlotForStep(
+    stepNamesLocation(step),
+    await stepLocationTimezone(supabase, run, scope, step),
+    scope.runLocationTimezone
+  );
   // Flow-level time window (definition.timeWindow): a communication step
   // outside the window defers the whole run to the next open slot, the same
   // earliest_claim_at mechanics as send_sms quiet hours, which still apply on
@@ -5727,7 +5738,9 @@ function calendarReminderZone(scope: Scope, explicit?: string): string | undefin
  * The current step's business_locations zone, when the step names a location.
  * One read per location id per claim (memoized on the scope); a missing row,
  * a blank zone, or a read failure all answer undefined so resolution falls
- * through to the business zone instead of failing the step.
+ * through to the business zone instead of failing the step. Callers must
+ * not replace that undefined with the run location: the clinic is only for
+ * a step that named no location at all.
  */
 async function stepLocationTimezone(
   supabase: Supabase,
@@ -5735,9 +5748,8 @@ async function stepLocationTimezone(
   scope: Scope,
   step: FlowStep
 ): Promise<string | undefined> {
-  const locationId =
-    "locationId" in step && typeof step.locationId === "string" ? step.locationId.trim() : "";
-  if (!locationId) return undefined;
+  if (!stepNamesLocation(step)) return undefined;
+  const locationId = (step as { locationId: string }).locationId.trim();
   const cache = (scope.locationTimezoneCache ??= new Map<string, string | null>());
   if (!cache.has(locationId)) {
     try {

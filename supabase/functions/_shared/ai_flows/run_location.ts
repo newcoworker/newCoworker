@@ -5,8 +5,11 @@
  * poller and the push webhook stamp it from clinic_sheet_targets, which points
  * at the clinic's business_locations row. That row's zone is the location step
  * of the run's clock (contact first, then this, then the business). A step
- * that names its own locationId still wins over the run location; a step
- * without one resolves against this, then the business.
+ * that names its own locationId still wins over the run location. If that
+ * row is missing, blank, or unreadable, the slot stays unset and the
+ * business zone decides: the clinic is not a stand-in for a location the
+ * step asked for. A step without a locationId resolves against this, then
+ * the business.
  *
  * The row is the trust anchor, never the trigger's `clinic_timezone` string:
  * the trigger is webhook input and any caller could send a valid-looking zone.
@@ -23,6 +26,30 @@ type LocationRowQuery = {
 export type RunLocationSupabase = {
   from(table: string): { select(columns: string): LocationRowQuery };
 };
+
+/** Whether the step names its own business_locations row. */
+export function stepNamesLocation(step: object): boolean {
+  if (!("locationId" in step)) return false;
+  const locationId = (step as { locationId?: unknown }).locationId;
+  return typeof locationId === "string" && locationId.trim() !== "";
+}
+
+/**
+ * Location slot for one step.
+ *
+ * No locationId: the run location (the clinic), then the business. A named
+ * locationId: only that row's zone. Undefined means the read failed or the
+ * zone was blank, and the business zone decides. The clinic must not fill
+ * in for a location the step named and we could not read.
+ */
+export function locationSlotForStep(
+  namedLocation: boolean,
+  stepZone: string | undefined,
+  runLocationTimezone: string | undefined
+): string | undefined {
+  if (namedLocation) return stepZone;
+  return runLocationTimezone;
+}
 
 export async function resolveRunLocationTimezone(
   db: RunLocationSupabase,

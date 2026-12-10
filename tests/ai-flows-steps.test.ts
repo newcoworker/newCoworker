@@ -4530,4 +4530,44 @@ describe("clinic run location: a sheet-enqueued lead resolves on the clinic cloc
       "America/Chicago"
     );
   });
+
+  it("uses the business zone when a named location left the slot unset", () => {
+    // A named locationId whose row is missing, blank, or unreadable leaves
+    // locationTimezone unset. Quiet hours, the call window, and the sleep
+    // then use the business, not a clinic that was never written into the slot.
+    const quiet: FlowStep = {
+      id: "x",
+      type: "send_sms",
+      to: "+16025550100",
+      body: "hi",
+      quietHours: { timezone: "recipient", noSendAfter: "22:00", resumeAt: "08:30" }
+    };
+    const businessOnly: StepScope = { vars: {}, businessTimezone };
+    const quietPlan = planStep(quiet, businessOnly);
+    expect(
+      quietPlan.ok && quietPlan.action.kind === "send_sms"
+        ? quietPlan.action.quiet?.timezone
+        : undefined
+    ).toBe("America/New_York");
+    const call = planStep(
+      {
+        id: "call",
+        type: "place_ai_call",
+        toVar: "lead_phone",
+        personaTemplate: "Hi",
+        callWindow: { timezone: "recipient", start: "09:00", end: "17:00" }
+      } as FlowStep,
+      { ...businessOnly, vars: { lead_phone: "+16025550100" } }
+    );
+    expect(
+      call.ok && call.action.kind === "place_ai_call" ? call.action.callWindow?.timezone : undefined
+    ).toBe("America/New_York");
+    const sleep = planStep(
+      { id: "z2", type: "sleep", untilTime: "08:30", timezone: "recipient" } as FlowStep,
+      businessOnly
+    );
+    expect(sleep.ok && sleep.action.kind === "sleep" ? sleep.action.timezone : undefined).toBe(
+      "America/New_York"
+    );
+  });
 });
