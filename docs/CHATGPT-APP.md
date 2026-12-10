@@ -103,12 +103,23 @@ provider API fan-out per call. A booking completed on a Calendly link may
 never have landed in the ledger, so an empty list does not prove nothing is
 booked there.
 
-Reads use the same `operate_messages` role as the other calendar tools. The
-bookingId a row carries is the handle for looking up, moving, or cancelling
-that booking.
-Both `/api/mcp` and `/api/mcp/chatgpt` advertise these tools from the same
-registry. A published ChatGPT app version does not show a new tool until that
-version is scanned, submitted, approved, and published.
+`calendar_reschedule_appointment` and `calendar_cancel_appointment` move and
+cancel those appointments by the bookingId the list and get tools hand out.
+Both reuse the lifecycle cores the dashboard and voice tools share, so
+provider resolution and booking semantics come free: Google and Microsoft 365
+move and cancel in place, Vagaro, Acuity Scheduling, Cal, a connected Setmore
+account, and CalDAV resolve from the ledger only, Calendly cancels through
+its API but reschedule returns the invitee's own reschedule link, and a saved
+Setmore booking page returns a link for the customer instead of a change. A
+booking the ledger cannot find answers as not found, and no calendar
+connected answers as not connected; neither invents a success.
+
+Reads and changes use the same `operate_messages` role as the other calendar
+tools. List and get are bridged into dashboard chat. Reschedule and cancel
+are excluded from that bridge: the inline calendar lifecycle tools carry the
+same names. Both `/api/mcp` and `/api/mcp/chatgpt` advertise these tools from
+the same registry. A published ChatGPT app version does not show a new tool
+until that version is scanned, submitted, approved, and published.
 
 ---
 

@@ -28,9 +28,11 @@ describe("allMcpTools", () => {
     expect([...names].sort()).toEqual(
       [
         "calendar_book_appointment",
+        "calendar_cancel_appointment",
         "calendar_find_slots",
         "calendar_get_booking",
         "calendar_list_bookings",
+        "calendar_reschedule_appointment",
         // Meetings: bookable types on the Bookings page, not booked appointments.
         "list_meetings",
         "get_meeting",

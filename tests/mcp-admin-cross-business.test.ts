@@ -441,6 +441,8 @@ const REQUIRED_CROSS_BUSINESS_TOOLS = [
   "calendar_book_appointment",
   "calendar_list_bookings",
   "calendar_get_booking",
+  "calendar_reschedule_appointment",
+  "calendar_cancel_appointment",
   "list_meetings",
   "get_meeting",
   "create_meeting",

@@ -590,6 +590,7 @@ describe("findCalendlyScheduledEvent", () => {
     expect(await findCalendlyScheduledEvent(BIZ, CONN, { phone: "  ", email: "" })).toBe(
       "not_found"
     );
+    expect(await findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "  " })).toBe("not_found");
     expect(vi.mocked(calendlyDirectRequest)).not.toHaveBeenCalled();
   });
 
@@ -623,6 +624,194 @@ describe("findCalendlyScheduledEvent", () => {
       sort: "start_time:asc"
     });
     expect(Date.parse(listCall.params.min_start_time)).toBe(NOW);
+  });
+
+  it("reads a named event directly, even with no phone or email", async () => {
+    const EV2_URI = "https://api.calendly.com/scheduled_events/EV2";
+    vi.mocked(calendlyDirectRequest)
+      .mockResolvedValueOnce({ data: { resource: { uri: EV2_URI, status: "active" } } } as never)
+      .mockResolvedValueOnce(
+        inviteesResponse([null as never, { email: "ada@example.com", status: "active" }])
+      );
+    const found = await findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV2" });
+    expect(found).toEqual({
+      event: { eventUri: EV2_URI, eventUuid: "EV2", rescheduleUrl: null }
+    });
+    const eventCall = vi.mocked(calendlyDirectRequest).mock.calls[0][1] as { endpoint: string };
+    expect(eventCall.endpoint).toBe("/scheduled_events/EV2");
+    expect(vi.mocked(calendlyDirectRequest).mock.calls.some((c) => {
+      const req = c[1] as { endpoint?: string };
+      return req.endpoint === "/scheduled_events";
+    })).toBe(false);
+  });
+
+  it("prefers the invitee whose phone matches the named event", async () => {
+    const EV2_URI = "https://api.calendly.com/scheduled_events/EV2";
+    vi.mocked(calendlyDirectRequest)
+      .mockResolvedValueOnce({ data: { resource: { uri: EV2_URI, status: "active" } } } as never)
+      .mockResolvedValueOnce(
+        inviteesResponse([
+          { email: "other@example.com", reschedule_url: "https://calendly.com/reschedulings/other" },
+          MATCHING_INVITEE
+        ])
+      );
+    const found = await findCalendlyScheduledEvent(BIZ, CONN, {
+      phone: PHONE,
+      eventUuid: "EV2"
+    });
+    expect(found).toEqual({
+      event: { eventUri: EV2_URI, eventUuid: "EV2", rescheduleUrl: RESCHEDULE_URL }
+    });
+  });
+
+  it("does not hand back another invitee's link when the phone and email miss", async () => {
+    const EV2_URI = "https://api.calendly.com/scheduled_events/EV2";
+    vi.mocked(calendlyDirectRequest)
+      .mockResolvedValueOnce({ data: { resource: { uri: EV2_URI, status: "active" } } } as never)
+      .mockResolvedValueOnce(
+        inviteesResponse([
+          {
+            email: "other@example.com",
+            text_reminder_number: "+15550001111",
+            reschedule_url: "https://calendly.com/reschedulings/other"
+          }
+        ])
+      );
+    expect(
+      await findCalendlyScheduledEvent(BIZ, CONN, {
+        phone: PHONE,
+        email: "ada@example.com",
+        eventUuid: "EV2"
+      })
+    ).toBe("not_found");
+
+    vi.mocked(calendlyDirectRequest)
+      .mockResolvedValueOnce({ data: { resource: { uri: EV2_URI, status: "active" } } } as never)
+      .mockResolvedValueOnce(
+        inviteesResponse([
+          { email: "other@example.com", reschedule_url: "https://calendly.com/reschedulings/other" }
+        ])
+      );
+    expect(
+      await findCalendlyScheduledEvent(BIZ, CONN, { email: "ada@example.com", eventUuid: "EV2" })
+    ).toBe("not_found");
+  });
+
+  it("uses the email match on a named event when the phone does not match", async () => {
+    const EV2_URI = "https://api.calendly.com/scheduled_events/EV2";
+    vi.mocked(calendlyDirectRequest)
+      .mockResolvedValueOnce({ data: { resource: { uri: EV2_URI, status: "active" } } } as never)
+      .mockResolvedValueOnce(
+        inviteesResponse([
+          { email: "someone@example.com", text_reminder_number: "+15550001111" },
+          { email: "Joe@Acme.com", reschedule_url: RESCHEDULE_URL }
+        ])
+      );
+    const found = await findCalendlyScheduledEvent(BIZ, CONN, {
+      phone: PHONE,
+      email: "joe@acme.com",
+      eventUuid: "EV2"
+    });
+    expect(found).toEqual({
+      event: { eventUri: EV2_URI, eventUuid: "EV2", rescheduleUrl: RESCHEDULE_URL }
+    });
+  });
+
+  it("a named event that Calendly does not have, or that is already canceled, is not found", async () => {
+    vi.mocked(calendlyDirectRequest).mockRejectedValueOnce(
+      Object.assign(new Error("missing"), { status: 404 })
+    );
+    expect(
+      await findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV9" })
+    ).toBe("not_found");
+
+    vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({
+      data: { resource: { uri: EVENT_URI, status: "canceled" } }
+    } as never);
+    expect(
+      await findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV1" })
+    ).toBe("not_found");
+
+    vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({
+      data: { resource: { status: "active" } }
+    } as never);
+    expect(
+      await findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV1" })
+    ).toBe("not_found");
+
+    vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({
+      data: { resource: { uri: "", status: "active" } }
+    } as never);
+    expect(
+      await findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV1" })
+    ).toBe("not_found");
+
+    vi.mocked(calendlyDirectRequest).mockResolvedValueOnce({ data: null } as never);
+    expect(
+      await findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV1" })
+    ).toBe("not_found");
+
+    vi.mocked(calendlyDirectRequest)
+      .mockResolvedValueOnce({ data: { resource: { uri: EVENT_URI, status: "active" } } } as never)
+      .mockResolvedValueOnce(inviteesResponse([{ status: "canceled" }]));
+    expect(
+      await findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV1" })
+    ).toBe("not_found");
+
+    vi.mocked(calendlyDirectRequest)
+      .mockResolvedValueOnce({ data: { resource: { uri: EVENT_URI, status: "active" } } } as never)
+      .mockResolvedValueOnce({ data: {} } as never);
+    expect(
+      await findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV1" })
+    ).toBe("not_found");
+
+    vi.mocked(calendlyDirectRequest)
+      .mockResolvedValueOnce({ data: { resource: { uri: EVENT_URI, status: "active" } } } as never)
+      .mockResolvedValueOnce({ data: null } as never);
+    expect(
+      await findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV1" })
+    ).toBe("not_found");
+  });
+
+  it("a refused read of a named event is not connected, and other failures propagate", async () => {
+    vi.mocked(calendlyDirectRequest).mockResolvedValueOnce(null as never);
+    expect(
+      await findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV1" })
+    ).toBe("not_connected");
+
+    vi.mocked(calendlyDirectRequest)
+      .mockResolvedValueOnce({ data: { resource: { uri: EVENT_URI, status: "active" } } } as never)
+      .mockResolvedValueOnce(null as never);
+    expect(
+      await findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV1" })
+    ).toBe("not_connected");
+
+    vi.mocked(calendlyDirectRequest).mockRejectedValueOnce(
+      Object.assign(new Error("boom"), { status: 500 })
+    );
+    await expect(
+      findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV1" })
+    ).rejects.toThrow(/boom/);
+
+    vi.mocked(calendlyDirectRequest).mockRejectedValueOnce(new Error("plain"));
+    await expect(
+      findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV1" })
+    ).rejects.toThrow(/plain/);
+
+    vi.mocked(calendlyDirectRequest).mockRejectedValueOnce("nope");
+    await expect(
+      findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV1" })
+    ).rejects.toBe("nope");
+
+    vi.mocked(calendlyDirectRequest).mockRejectedValueOnce(null);
+    await expect(
+      findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV1" })
+    ).rejects.toBeNull();
+
+    vi.mocked(calendlyDirectRequest).mockRejectedValueOnce({ status: "404" });
+    await expect(
+      findCalendlyScheduledEvent(BIZ, CONN, { eventUuid: "EV1" })
+    ).rejects.toEqual({ status: "404" });
   });
 
   it("matches an invitee by SMS number digits (formatting-insensitive)", async () => {

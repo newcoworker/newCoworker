@@ -9,6 +9,7 @@ import {
   findUpcomingBookingClaim,
   findUpcomingBookingClaimByPhone,
   findZoomMeetingIdByEvent,
+  getLedgerClaimById,
   recordExternalBookingClaim,
   rescheduleBookingClaim
 } from "@/lib/calendar-tools/booking-dedupe";
@@ -113,6 +114,12 @@ export type RescheduleAppointmentArgs = {
    * falls through to the provider search rather than moving the wrong one.
    */
   appointmentStartIso?: string;
+  /**
+   * Ledger row the caller already resolved (the MCP bookingId). When set,
+   * that row is the only appointment this call may change. A missing row
+   * is not found. The next-upcoming lookup must not fill in.
+   */
+  claimId?: string;
   timezone?: string;
 };
 
@@ -122,6 +129,8 @@ export type CancelAppointmentArgs = {
   attendeePhone?: string;
   /** Same disambiguation contract as reschedule (see above). */
   appointmentStartIso?: string;
+  /** Same pinned-row contract as reschedule (see claimId above). */
+  claimId?: string;
 };
 
 type LocatedEvent = {
@@ -573,13 +582,20 @@ export async function rescheduleCalendarAppointment(
     const phone = (args.attendeePhone ?? fallbackPhone ?? "").trim();
     const marker = phone || (args.attendeeEmail ?? "").trim();
     const attendeeKey = bookingAttendeeKey(phone, args.attendeeEmail, args.attendeeName);
+    // A caller that already named a ledger row (MCP bookingId) may only
+    // change that row. Missing means not found, never "the next one".
+    const explicitClaim = args.claimId
+      ? await getLedgerClaimById(businessId, args.claimId)
+      : undefined;
+    if (args.claimId && !explicitClaim) return { ok: false, detail: "booking_not_found" };
 
     if (conn.provider === "calendly") {
       // No event mutation on our side: the invitee moves the SAME event
       // through their reschedule link, and Calendly emails the update.
       return createCalendlyRescheduleLink(businessId, conn, {
         phone,
-        email: args.attendeeEmail ?? null
+        email: args.attendeeEmail ?? null,
+        ...(explicitClaim ? { eventUuid: explicitClaim.eventId } : {})
       });
     }
 
@@ -590,7 +606,7 @@ export async function rescheduleCalendarAppointment(
       conn.provider === "setmore" ||
       conn.provider === "caldav"
     ) {
-      const claim = await findLedgerOnlyClaim(businessId, attendeeKey, phone);
+      const claim = explicitClaim ?? (await findLedgerOnlyClaim(businessId, attendeeKey, phone));
       if (!claim) return { ok: false, detail: "booking_not_found" };
       const nextStart = new Date(args.newStartIso);
       const nextEnd = new Date(args.newEndIso);
@@ -697,16 +713,26 @@ export async function rescheduleCalendarAppointment(
       return moved;
     }
 
-    const outcome = await locateUpcomingAppointment(
-      businessId,
-      conn,
-      attendeeKey,
-      { marker, name: args.attendeeName ?? "" },
-      args.appointmentStartIso
-    );
-    if (outcome.kind === "ambiguous") return multipleMatchesResult(outcome.candidates);
-    if (outcome.kind === "none") return { ok: false, detail: "booking_not_found" };
-    const located = outcome.event;
+    let located: LocatedEvent;
+    if (explicitClaim) {
+      located = {
+        eventId: explicitClaim.eventId,
+        claimId: explicitClaim.id,
+        zoomMeetingId: explicitClaim.zoomMeetingId,
+        startAt: explicitClaim.startAt
+      };
+    } else {
+      const outcome = await locateUpcomingAppointment(
+        businessId,
+        conn,
+        attendeeKey,
+        { marker, name: args.attendeeName ?? "" },
+        args.appointmentStartIso
+      );
+      if (outcome.kind === "ambiguous") return multipleMatchesResult(outcome.candidates);
+      if (outcome.kind === "none") return { ok: false, detail: "booking_not_found" };
+      located = outcome.event;
+    }
 
     const eventTimezone = await resolveToolTimezone(businessId, args.timezone);
     const startInstant = new Date(args.newStartIso);
@@ -764,7 +790,9 @@ export async function rescheduleCalendarAppointment(
     if (located.claimId) {
       await rescheduleBookingClaim(
         businessId,
-        attendeeKey,
+        // A pinned ledger row keeps its stored key. Rebuilding from a side
+        // email would make a unique-index conflict delete someone else's claim.
+        explicitClaim?.attendeeKey ?? attendeeKey,
         located.claimId,
         startInstant.toISOString()
       );
@@ -853,13 +881,18 @@ export async function cancelCalendarAppointment(
     const phone = (args.attendeePhone ?? fallbackPhone ?? "").trim();
     const marker = phone || (args.attendeeEmail ?? "").trim();
     const attendeeKey = bookingAttendeeKey(phone, args.attendeeEmail, args.attendeeName);
+    const explicitClaim = args.claimId
+      ? await getLedgerClaimById(businessId, args.claimId)
+      : undefined;
+    if (args.claimId && !explicitClaim) return { ok: false, detail: "booking_not_found" };
 
     if (conn.provider === "calendly") {
       // Located + canceled through Calendly's own API (no ledger rows exist
       // for link-completed bookings).
       const calendlyCanceled = await cancelCalendlyAppointment(businessId, conn, {
         phone,
-        email: args.attendeeEmail ?? null
+        email: args.attendeeEmail ?? null,
+        ...(explicitClaim ? { eventUuid: explicitClaim.eventId } : {})
       });
       if (calendlyCanceled.ok) {
         // No freed-slot offer here: the locate step never learns the event's
@@ -880,7 +913,7 @@ export async function cancelCalendarAppointment(
       conn.provider === "setmore" ||
       conn.provider === "caldav"
     ) {
-      const claim = await findLedgerOnlyClaim(businessId, attendeeKey, phone);
+      const claim = explicitClaim ?? (await findLedgerOnlyClaim(businessId, attendeeKey, phone));
       if (!claim) return { ok: false, detail: "booking_not_found" };
       let canceled: CalendarToolResult;
       switch (conn.provider) {
@@ -946,16 +979,26 @@ export async function cancelCalendarAppointment(
       return canceled;
     }
 
-    const outcome = await locateUpcomingAppointment(
-      businessId,
-      conn,
-      attendeeKey,
-      { marker, name: args.attendeeName ?? "" },
-      args.appointmentStartIso
-    );
-    if (outcome.kind === "ambiguous") return multipleMatchesResult(outcome.candidates);
-    if (outcome.kind === "none") return { ok: false, detail: "booking_not_found" };
-    const located = outcome.event;
+    let located: LocatedEvent;
+    if (explicitClaim) {
+      located = {
+        eventId: explicitClaim.eventId,
+        claimId: explicitClaim.id,
+        zoomMeetingId: explicitClaim.zoomMeetingId,
+        startAt: explicitClaim.startAt
+      };
+    } else {
+      const outcome = await locateUpcomingAppointment(
+        businessId,
+        conn,
+        attendeeKey,
+        { marker, name: args.attendeeName ?? "" },
+        args.appointmentStartIso
+      );
+      if (outcome.kind === "ambiguous") return multipleMatchesResult(outcome.candidates);
+      if (outcome.kind === "none") return { ok: false, detail: "booking_not_found" };
+      located = outcome.event;
+    }
 
     if (conn.provider === "google") {
       const deleted = await mutateGoogleEvent(businessId, conn, located.eventId, "DELETE");

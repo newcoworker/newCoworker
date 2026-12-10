@@ -375,6 +375,18 @@ re-annotated without this file being updated in the same PR.
 - **Open World: False** It reads the business's own ledger row in our database, same as the list tool.
 - **Destructive: False** No booking is created, moved, or cancelled. It is a lookup.
 
+### `calendar_reschedule_appointment`
+
+- **Read Only: False** It moves a real appointment on the connected calendar, so it is a write.
+- **Open World: True** The move is written to the business's third-party calendar provider and the provider sends the attendee an updated invitation.
+- **Destructive: True** It replaces the appointment's existing start and end with new ones. With Calendly, or a saved Setmore booking page, it moves nothing and returns a link for the customer instead.
+
+### `calendar_cancel_appointment`
+
+- **Read Only: False** It deletes a real appointment on the connected calendar, so it is a write.
+- **Open World: True** The deletion is written to the business's third-party calendar provider and the provider sends one cancellation.
+- **Destructive: True** It deletes the appointment. A cancelled appointment cannot be undone. With a saved Setmore booking page, it cancels nothing and returns a link for the customer instead.
+
 ### `create_contact`
 
 - **Read Only: False** It inserts a new contact into the business's CRM.

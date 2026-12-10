@@ -157,6 +157,8 @@ export const MCP_BRIDGE_EXCLUDED: Readonly<Record<string, string>> = {
   send_whatsapp: "exact name collision: the inline action tool is connection-aware and carries the owner-surface guidance",
   calendar_find_slots: "exact name collision with the inline calendar lifecycle",
   calendar_book_appointment: "exact name collision with the inline calendar lifecycle",
+  calendar_reschedule_appointment: "exact name collision with the inline calendar lifecycle",
+  calendar_cancel_appointment: "exact name collision with the inline calendar lifecycle",
   create_agent: "exact name collision: the inline draft tool hands the owner a review card; the MCP tool persists directly",
   update_notification_preferences: "exact name collision: the inline action tool already composes the manage_settings role gate",
   list_flows: "capability duplicate of inline list_aiflows (same core); two list tools is the model-confusion trap",

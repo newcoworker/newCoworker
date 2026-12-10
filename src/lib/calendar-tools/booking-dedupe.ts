@@ -373,6 +373,54 @@ export async function findUpcomingBookingClaimByPhone(
 }
 
 /**
+ * One confirmed ledger claim by row id, business-scoped, including the
+ * fields reschedule and cancel need (event, Zoom, shared-calendar mirror).
+ * Used when the caller already picked a bookingId: the next-upcoming lookup
+ * must not substitute a different appointment. Null on no row or any read
+ * error.
+ */
+export async function getLedgerClaimById(
+  businessId: string,
+  claimId: string
+): Promise<UpcomingBookingClaim | null> {
+  try {
+    const supabase = await createSupabaseServiceClient();
+    const { data, error } = await supabase
+      .from("calendar_booking_dedupe")
+      .select(
+        "id, event_id, start_at, zoom_meeting_id, shared_calendar_event_id, attendee_key"
+      )
+      .eq("business_id", businessId)
+      .eq("id", claimId)
+      .not("event_id", "is", null)
+      .maybeSingle();
+    if (error || !data) return null;
+    const row = data as {
+      id: string;
+      event_id: string;
+      start_at: string;
+      zoom_meeting_id: string | null;
+      shared_calendar_event_id: string | null;
+      attendee_key: string;
+    };
+    return {
+      id: row.id,
+      eventId: row.event_id,
+      startAt: row.start_at,
+      zoomMeetingId: row.zoom_meeting_id ?? null,
+      sharedCalendarEventId: row.shared_calendar_event_id ?? null,
+      attendeeKey: row.attendee_key
+    };
+  } catch (err) {
+    logger.warn("booking-dedupe: claim lookup by id threw", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return null;
+  }
+}
+
+/**
  * Move a confirmed claim to its rescheduled start so the slot ledger keeps
  * matching the provider event.
  *

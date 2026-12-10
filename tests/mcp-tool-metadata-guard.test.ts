@@ -111,6 +111,8 @@ describe("MCP tool metadata", () => {
       "place_call",
       "calendar_find_slots",
       "calendar_book_appointment",
+      "calendar_reschedule_appointment",
+      "calendar_cancel_appointment",
       "trigger_flow",
       "run_flow",
       "create_contact",
