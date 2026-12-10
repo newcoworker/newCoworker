@@ -97,6 +97,8 @@ function holdOffConflicts(
 ): KnowledgeConflictRow[] {
   // Callers already return early when the hold-off flag is off.
   return conflicts.filter((conflict) => {
+    // Resolved and dismissed conflicts are settled. A dismissal must
+    // not hold the fact off: the owner said both values may be quoted.
     if (conflict.status !== "open") return false;
     if (conflict.values.length > MAX_CONFLICT_VALUES) return false;
     if (!bothSidesOwnerAuthored(conflict)) return false;

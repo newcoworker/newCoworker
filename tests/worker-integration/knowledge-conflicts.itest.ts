@@ -97,6 +97,34 @@ describe("knowledge_conflicts table", () => {
     expect(read?.[0]?.id).toBe(data.id);
   });
 
+  it("accepts a dismissed status and rejects an unknown one", async () => {
+    const biz = await seedBusiness(db, "Knowledge conflicts dismissed status");
+    const { data, error } = await db
+      .from("knowledge_conflicts")
+      .insert({
+        business_id: biz,
+        fact_key: "price",
+        fact_label: "price",
+        kind: "price",
+        values: CONFLICT_VALUES,
+        status: "dismissed"
+      })
+      .select()
+      .single();
+    expect(error).toBeNull();
+    expect(data.status).toBe("dismissed");
+    const { error: bad } = await db.from("knowledge_conflicts").insert({
+      business_id: biz,
+      fact_key: "price",
+      fact_label: "price",
+      kind: "price",
+      values: CONFLICT_VALUES,
+      status: "ignored"
+    });
+    expect(bad).not.toBeNull();
+    expect(bad?.message).toMatch(/check constraint|violates check/i);
+  });
+
   it("rejects an unknown kind through the check constraint", async () => {
     const biz = await seedBusiness(db, "Knowledge conflicts kind check");
     const { error } = await db.from("knowledge_conflicts").insert({

@@ -1155,10 +1155,24 @@ function joinedValues(values: string[]): string {
  * The owner-facing question for one conflict. At most three values,
  * phones masked to the last four digits.
  */
-export function conflictQuestion(conflict: DetectedConflict): string {
+function conflictQuestion(conflict: DetectedConflict): string {
   const shown = conflict.values.slice(0, MAX_CONFLICT_VALUES).map((value) =>
     conflict.kind === "phone" ? maskPhoneDisplay(value.displayValue) : value.displayValue
   );
+  return `Your AI has ${conflict.factLabel} as ${joinedValues(shown)}. Which is right?`;
+}
+
+/**
+ * The dashboard card heading. Only the owner sees this card, so the
+ * choices stay written out: a masked international number and a US
+ * number can share the same last four digits, and the owner has to
+ * tell them apart. Alerts, digests, and review logs keep
+ * conflictQuestion, which masks phones to the last four digits.
+ */
+export function ownerConflictQuestion(conflict: DetectedConflict): string {
+  const shown = conflict.values
+    .slice(0, MAX_CONFLICT_VALUES)
+    .map((value) => value.displayValue);
   return `Your AI has ${conflict.factLabel} as ${joinedValues(shown)}. Which is right?`;
 }
 

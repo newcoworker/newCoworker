@@ -1844,10 +1844,42 @@ describe("resolve_knowledge_conflict", () => {
     const props = Object.keys(
       (decl?.parameters as { properties: Record<string, unknown> }).properties
     );
-    expect(props).toEqual(["conflict_id", "fact", "confirmed_value", "revert"]);
+    expect(props).toEqual(["conflict_id", "fact", "confirmed_value", "revert", "dismiss"]);
+    expect(decl?.description).toMatch(/dismiss true/); // pragma: allowlist secret
+    expect(decl?.description).toMatch(/both values are right/);
 
     const gatedOff = actionToolDeclarations({ ...ALL_ON, resolve_knowledge_conflict: false });
     expect(gatedOff.map((d) => d.name)).not.toContain("resolve_knowledge_conflict");
+  });
+
+  it("forwards a dismissal without a confirmed value", async () => {
+    const core = vi.fn(async () => ({
+      ok: true as const, // pragma: allowlist secret
+      resolved: false,
+      undone: false,
+      dismissed: true, // pragma: allowlist secret
+      conflictId: CONFLICT_ID,
+      edits: [],
+      message: "Dismissed. Both values stay as written, and nothing was changed."
+    }));
+    const res = (await executeActionTool(
+      BIZ,
+      { name: "resolve_knowledge_conflict", args: { conflict_id: CONFLICT_ID, dismiss: true } }, // pragma: allowlist secret
+      { resolveKnowledgeConflict: core as never, claimCaller: ownerCaller as never }
+    )) as { ok: boolean; dismissed?: boolean; message?: string };
+    expect(core).toHaveBeenCalledWith(
+      {
+        businessId: BIZ,
+        conflictId: CONFLICT_ID,
+        dismiss: true, // pragma: allowlist secret
+        actor: "owner@example.com",
+        role: "owner"
+      },
+      expect.anything()
+    );
+    expect(res.ok).toBe(true); // pragma: allowlist secret
+    expect(res.dismissed).toBe(true); // pragma: allowlist secret
+    expect(res.message).toContain("Dismissed");
   });
 
   it("passes the verified speaker's role and actor to the shared core", async () => {

@@ -577,6 +577,10 @@ describe("knowledge-contradiction holdoff", () => {
     expect(redactContestedValues("Our rate is $100/week.", [row({ status: "resolved" })])).toBe(
       "Our rate is $100/week."
     );
+    expect(formatHoldOffNote([row({ status: "dismissed" })])).toBeNull();
+    expect(redactContestedValues("Our rate is $100/week.", [row({ status: "dismissed" })])).toBe(
+      "Our rate is $100/week."
+    );
   });
 
   it("returns null and leaves text alone when the hold-off flag is off", () => {

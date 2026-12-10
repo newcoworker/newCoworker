@@ -3125,12 +3125,14 @@
         "otherValue": "Or type the current value",
         "confirm": "Confirm this value",
         "confirming": "Confirming...",
+        "bothRight": "Both are right",
+        "dismissing": "Dismissing...",
         "undo": "Undo",
         "undoing": "Undoing..."
       },
       "knowledgeConflictHeading": {
         "title": "Your coworker found conflicting facts",
-        "subtitle": "Your AI has seen different values for the same fact. Pick the current one and it will fix every place that says otherwise.",
+        "subtitle": "Your AI has seen different values for the same fact. Pick the current one and it will fix every place that says otherwise, or choose Both are right when each value should stay.",
         "hint": "Tap a card to pick the right value, or tell your AI in dashboard chat."
       }
     },

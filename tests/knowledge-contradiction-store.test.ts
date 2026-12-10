@@ -13,7 +13,9 @@ import {
   insertConflict,
   listOpenConflicts,
   listResolvedConflicts,
+  listSettledConflicts,
   markConflictAlerted,
+  markConflictDismissed,
   markConflictResolved,
   mergeConflictLocations,
   releaseConflictDispatch,
@@ -282,8 +284,21 @@ describe("knowledge-contradiction store", () => {
     });
     expect(resolved.status).toBe("resolved");
     expect(await listResolvedConflicts(BIZ)).toHaveLength(1);
+    expect(await listSettledConflicts(BIZ)).toHaveLength(1);
     const reopened = await reopenConflict(inserted.id);
     expect(reopened.status).toBe("open");
+    expect(await claimConflictResolution(inserted.id, "owner-3")).toBe(true); // pragma: allowlist secret
+    const dismissed = await markConflictDismissed(inserted.id, {
+      confirmedValue: "",
+      confirmedBy: "owner-3",
+      edits: [],
+      resolvedAt: "2026-11-20T17:00:00Z",
+      dismissed: true // pragma: allowlist secret
+    });
+    expect(dismissed.status).toBe("dismissed");
+    expect((await listSettledConflicts(BIZ)).map((item) => item.status)).toEqual(["dismissed"]);
+    const openedAgain = await reopenConflict(inserted.id);
+    expect(openedAgain.status).toBe("open");
     // McKN: the location merge reads the same service client when no
     // client is injected.
     const withNewLocation = detected();
@@ -1150,6 +1165,50 @@ describe("knowledge-contradiction store", () => {
     expect(updated).toBeNull();
   });
 
+  it("suppresses a dismissed conflict with the same values and opens a new one when a value is new", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(await claimConflictResolution(row.id, "owner-1", db as never)).toBe(true); // pragma: allowlist secret
+    const dismissed = await markConflictDismissed(
+      row.id,
+      {
+        confirmedValue: "",
+        confirmedBy: "owner-1",
+        edits: [],
+        resolvedAt: "2026-11-20T16:00:00Z",
+        dismissed: true // pragma: allowlist secret
+      },
+      db as never
+    );
+    expect(dismissed.status).toBe("dismissed");
+    expect(dismissed.resolution?.dismissed).toBe(true); // pragma: allowlist secret
+    expect(dismissed.resolution_claimed_by).toBeNull();
+    const same = await findMatchingConflict(BIZ, detected(), db as never);
+    expect(same?.id).toBe(row.id);
+    expect(same?.status).toBe("dismissed");
+    expect(conflictNeedsValueUpdate(same as KnowledgeConflictRow, detected())).toBe(false);
+    const extra = detected();
+    extra.values = [
+      ...extra.values,
+      {
+        displayValue: "$300/week",
+        displayValues: ["$300/week"],
+        normalized: (300 * 52) / 12,
+        locations: []
+      }
+    ];
+    expect(await findMatchingConflict(BIZ, extra, db as never)).toBeNull();
+    expect(conflictNeedsValueUpdate(dismissed, extra)).toBe(false);
+    const settled = await listSettledConflicts(BIZ, db as never);
+    expect(settled.map((item) => item.id)).toEqual([row.id]);
+    const reopened = await reopenConflict(row.id, db as never);
+    expect(reopened.status).toBe("open");
+    expect(reopened.resolution).toBeNull();
+    expect(await listSettledConflicts(BIZ, db as never)).toEqual([]);
+    db.nullDataNext = true; // pragma: allowlist secret
+    expect(await listSettledConflicts(BIZ, db as never)).toEqual([]);
+  });
+
   it("throws a readable error when every query fails", async () => {
     const db = new FakeDb();
     const failing = new Error("boom");
@@ -1189,6 +1248,16 @@ describe("knowledge-contradiction store", () => {
         db as never
       )
     ).rejects.toThrow("markConflictResolved: boom");
+    db.failNext = failing;
+    await expect(listSettledConflicts(BIZ, db as never)).rejects.toThrow("listSettledConflicts: boom");
+    db.failNext = failing;
+    await expect(
+      markConflictDismissed(
+        "x",
+        { confirmedValue: "", confirmedBy: "o", edits: [], resolvedAt: "2026-11-20T16:00:00Z", dismissed: true }, // pragma: allowlist secret
+        db as never
+      )
+    ).rejects.toThrow("markConflictDismissed: boom");
     db.failNext = failing;
     await expect(reopenConflict("x", db as never)).rejects.toThrow("reopenConflict: boom");
     db.failNext = failing;

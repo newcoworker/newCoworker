@@ -1084,6 +1084,14 @@ async function scanBusiness(
     const existing = await resolved.findMatching(businessId, conflict);
     if (existing) {
       deduped += 1;
+      // A resolved row was rewritten. A dismissed row was left as
+      // written. Either way the same value set stays suppressed: no
+      // merge, no refresh, no alert. A genuinely new value does not
+      // exact-match, so findMatching returns null and the insert
+      // below opens a new conflict.
+      if (existing.status === "dismissed" || existing.status === "resolved") {
+        continue;
+      }
       if (existing.status === "open" && !conflictNeedsValueUpdate(existing, conflict)) {
         // The same disagreement (or a subset of it): fold any locations
         // this sweep found into the stored row, so the card names every

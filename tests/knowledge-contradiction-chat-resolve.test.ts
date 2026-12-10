@@ -305,6 +305,7 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
     const chain = {
       select: () => chain,
       eq: () => chain,
+      in: () => chain,
       order: async () => ({ data: [], error: null })
     };
     const db = { from: vi.fn(() => chain) };
@@ -365,6 +366,119 @@ describe("resolveKnowledgeConflictFromChat: the card's resolve path", () => {
     expect(ambiguous.ok).toBe(false);
     expect(ambiguous).toMatchObject({ code: "validation" });
     expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("dismisses an open conflict by fact and undoes the newest dismissal", async () => {
+    const dismiss = vi.fn(async () => ({
+      ok: true, // pragma: allowlist secret
+      conflictId: CONFLICT_ID,
+      edits: [],
+      message: "Dismissed. Both values stay as written, and nothing was changed."
+    }));
+    const dismissed = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "price",
+        dismiss: true, // pragma: allowlist secret
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        dismiss: dismiss as never,
+        listConflicts: vi.fn(async () => [openRow()]) as never
+      }
+    );
+    expect(dismissed.ok).toBe(true); // pragma: allowlist secret
+    expect(dismissed).toMatchObject({ dismissed: true, resolved: false, undone: false }); // pragma: allowlist secret
+    expect(dismiss).toHaveBeenCalledWith(BIZ, CONFLICT_ID, ACTOR, undefined);
+
+    const revert = vi.fn(async () => ({
+      ok: true, // pragma: allowlist secret
+      conflictId: "44444444-4444-4444-8444-444444444444",
+      edits: [],
+      message: "Undone. Nothing was rewritten. The conflict is open again."
+    }));
+    const undone = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        fact: "price",
+        revert: true, // pragma: allowlist secret
+        actor: ACTOR,
+        role: "owner"
+      },
+      {
+        revert: revert as never,
+        listSettledConflicts: vi.fn(async () => [
+          openRow({
+            id: "33333333-3333-4333-8333-333333333333",
+            status: "resolved",
+            resolved_at: "2026-11-20T16:00:00Z"
+          }),
+          openRow({
+            id: "44444444-4444-4444-8444-444444444444",
+            status: "dismissed",
+            resolved_at: "2026-11-22T16:00:00Z"
+          })
+        ]) as never
+      }
+    );
+    expect(revert).toHaveBeenCalledWith(
+      BIZ,
+      "44444444-4444-4444-8444-444444444444",
+      ACTOR,
+      undefined
+    );
+    expect(undone.ok).toBe(true); // pragma: allowlist secret
+  });
+
+  it("returns the dismissal failure when the dismiss path refuses", async () => {
+    const dismiss = vi.fn(async () => ({
+      ok: false,
+      conflictId: CONFLICT_ID,
+      edits: [],
+      message: "That conflict was already dismissed."
+    }));
+    const result = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        conflictId: CONFLICT_ID,
+        dismiss: true, // pragma: allowlist secret
+        actor: ACTOR,
+        role: "owner"
+      },
+      { dismiss: dismiss as never }
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.message).toBe("That conflict was already dismissed.");
+  });
+
+  it("refuses to dismiss and confirm, or dismiss and undo, in one turn", async () => {
+    const dismiss = vi.fn();
+    const both = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        conflictId: CONFLICT_ID,
+        dismiss: true, // pragma: allowlist secret
+        confirmedValue: "$150/week",
+        actor: ACTOR,
+        role: "owner"
+      },
+      { dismiss: dismiss as never }
+    );
+    expect(both.ok).toBe(false);
+    const undo = await resolveKnowledgeConflictFromChat(
+      {
+        businessId: BIZ,
+        conflictId: CONFLICT_ID,
+        dismiss: true, // pragma: allowlist secret
+        revert: true, // pragma: allowlist secret
+        actor: ACTOR,
+        role: "owner"
+      },
+      { dismiss: dismiss as never }
+    );
+    expect(undo.ok).toBe(false);
+    expect(dismiss).not.toHaveBeenCalled();
   });
 
   it("undoes the most recently resolved conflict when the same fact was settled more than once", async () => {
