@@ -120,6 +120,7 @@ import {
   ownerAlertNumbers,
   type StaffMatcher
 } from "../_shared/ai_flows/staff_numbers.ts";
+import { ownerKnowledgeConflictPreemptsDigit } from "../_shared/knowledge_conflict_reply.ts";
 import {
   applyPastedContactIdentity,
   saveLeadOnFirstSight
@@ -4569,7 +4570,20 @@ serve(async (req: Request) => {
       // the digit against the option list stored on the pending run (gates
       // offer up to 4 options today, approve / skip / bypass quiet hours /
       // cancel-last). Anything unmatched falls through to the customer path.
+      // A bare 1-9 right after a knowledge-conflict text is the owner
+      // settling that alert ("1" meaning the first side), not a lead
+      // claim. The conflict text has to be the newest prompt: a lead
+      // offer or approval sent after it still owns the digit. Day-1
+      // alerts are dashboard-only, so they never take this branch.
+      let knowledgeConflictOwnsDigit = false;
       if (/^[1-9]$/.test(offerReplyBody)) {
+        knowledgeConflictOwnsDigit = await ownerKnowledgeConflictPreemptsDigit(
+          supabase,
+          businessId,
+          from
+        );
+      }
+      if (/^[1-9]$/.test(offerReplyBody) && !knowledgeConflictOwnsDigit) {
         // AiFlow agent/owner acks must reply from the business's OWN number (the
         // per-tenant DID the worker also sends prompts from), NOT the global
         // TELNYX_SMS_FROM_E164, otherwise the ack lands in a separate thread
@@ -5309,9 +5323,10 @@ serve(async (req: Request) => {
       // would AI-chat with the owner and auto-create a customer profile for
       // their cell. Checked against ALL owner-configured numbers, the Safe
       // Mode forward cell, the notification alert phone, and the onboarding
-      // phone, the same set `resolveContactNames` labels as "owner" on the
-      // dashboard, so gate behavior and labeling can't disagree. The gate's
-      // owner-forward is a no-op when sender === forward number.
+      // phone, plus TELNYX_OWNER_PHONE when that env fallback is the number
+      // dispatchUrgentNotification would actually text (no coercible alert
+      // phone on the business). The gate's owner-forward is a no-op when
+      // sender === forward number.
       //
       // This check runs even when the roster matched: owner > employee, same
       // precedence `resolveContactNames` applies. An owner whose cell is also
@@ -5320,33 +5335,16 @@ serve(async (req: Request) => {
       // (a roster-shadowed owner could otherwise never answer a "what would
       // you like me to say?" prompt).
       {
-        const [fwdRes, prefsRes] = await Promise.all([
-          supabase
-            .from("business_telnyx_settings")
-            .select("forward_to_e164")
-            .eq("business_id", businessId)
-            .maybeSingle(),
-          supabase
-            .from("notification_preferences")
-            .select("phone_number")
-            .eq("business_id", businessId)
-            .maybeSingle()
-        ]);
-        if (fwdRes.error || prefsRes.error) {
-          console.error("owner number lookup", fwdRes.error ?? prefsRes.error);
+        const ownerCheck = await ownerAlertNumbers(supabase, businessId);
+        if (ownerCheck.readFailed) {
+          console.error("owner number lookup", "read failed");
           return new Response(
             JSON.stringify({ ok: false, error: "team_lookup_failed" }),
             { status: 503, headers: { "Content-Type": "application/json" } }
           );
         }
-        const ownerNumbers = [
-          (fwdRes.data as { forward_to_e164?: string | null } | null)
-            ?.forward_to_e164,
-          (prefsRes.data as { phone_number?: string | null } | null)
-            ?.phone_number,
-          biz?.phone
-        ].map((n) => normalizeE164(n ?? ""));
-        if (ownerNumbers.some((n) => n && from === n)) {
+        const sender = normalizeE164(from) ?? "";
+        if (sender && ownerCheck.numbers.includes(sender)) {
           // Keep the roster name when it exists (it's usually more specific
           // than the generic owner_name), but the KIND is owner.
           teamMember = {

@@ -1223,7 +1223,10 @@ export async function handleDashboardChatPost(
       // blind ("are you connected to Calendly?" guesses, invented policy).
       // Deliberately NOT added to inputMessages: the worker prompt already
       // has it agent-side, and duplicating it would balloon CPU prefill.
-      const rawBusinessContext = await buildBusinessContextBlock(body.businessId, {}, { includeCustomTables: true });
+      const rawBusinessContext = await buildBusinessContextBlock(body.businessId, {}, {
+        includeCustomTables: true, // pragma: allowlist secret
+        includeOwnerConflictBrief: true // pragma: allowlist secret
+      });
       const leadFacts = await loadRecentLeadFactsBlock(body.businessId).catch(() => null);
       const businessContextBlock = leadFacts
         ? rawBusinessContext

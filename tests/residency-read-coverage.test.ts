@@ -166,6 +166,10 @@ const PURGED_READ_ENGINE_CENTRAL: Record<SiteKey, string> = {
     "repage dedupe over NEEDS_HUMAN_REPAGE_HOURS = 24, inside the keep-window",
   "supabase/functions/_shared/owner_notify_fallback.ts::sendOwnerNotifyFallback::notifications":
     "fallback notify dedupe for the notification being sent now",
+  "supabase/functions/_shared/knowledge_conflict_reply.ts::readLatestKnowledgeConflictAlert::notifications":
+    "the newest knowledge_conflict SMS, so a bare 1 or 2 from the owner settles the alert instead of claiming a lead. The central from() runs only when edgeIsVpsReadMode is false: a vps tenant is read with edgeReadMovedRowsOrNull on the same filters (kind, channel sms, status sent). A failed box read is unreadable and the digit stays with the offer handler, so a missing box never looks like there was no conflict alert. The supabase-mode branch is the copy the purge has not deleted",
+  "supabase/functions/_shared/knowledge_conflict_reply.ts::readLatestOwnerPromptAtMs::sms_owner_reply_prompts":
+    "the newest owner-reply prompt timestamp, compared with the conflict text so a newer approval still owns the digit. Central from() only when edgeIsVpsReadMode is false. A vps tenant is read with edgeReadMovedRowsOrNull. A failed box read is unreadable and the digit stays with the offer handler. Same timestamp-only posture as the reply-binding prompt read, whose answering write is central",
   "supabase/functions/_shared/owner_alert_call_summary.ts::loadCallsForOwnerAlert::voice_call_transcripts":
     "owner-alert call summary for an inbound call inside CALL_ALERT_LOOKBACK_MS (6 hours), which is inside the 72h purge keep floor. The voice bridge and the summarize endpoint write the transcript and summary centrally. A box read races the journal and comes back empty for a call that just ended, so the owner would get the missing-summary sentence instead of what the caller said. Same read-after-write posture as inbound-call-completed loadTranscript",
   "supabase/functions/_shared/owner_alert_call_summary.ts::loadCallsForOwnerAlert::voice_call_transcript_turns":

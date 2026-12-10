@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import {
   businessSelfNumbers,
   isBusinessOwnerPhone,
@@ -294,6 +294,22 @@ describe("loadStaffMatcher", () => {
  * rule so there is no fourth hand-rolled copy to go wrong.
  */
 describe("ownerAlertNumbers", () => {
+  const prevFallback = process.env.TELNYX_OWNER_PHONE;
+  beforeEach(() => {
+    delete process.env.TELNYX_OWNER_PHONE;
+  });
+  afterAll(() => {
+    if (prevFallback === undefined) delete process.env.TELNYX_OWNER_PHONE;
+    else process.env.TELNYX_OWNER_PHONE = prevFallback;
+  });
+
+  const emptyDb = () =>
+    makeDb({
+      business_telnyx_settings: [{ data: null, error: null }],
+      notification_preferences: [{ data: { phone_number: null }, error: null }],
+      businesses: [{ data: { phone: null }, error: null }]
+    });
+
   it("collects the forward cell, the alert phone and the business phone", async () => {
     const db = makeDb({
       business_telnyx_settings: [{ data: { forward_to_e164: "+16025550122" }, error: null }],
@@ -353,9 +369,69 @@ describe("ownerAlertNumbers", () => {
       readFailed: true
     });
   });
+
+  it("adds TELNYX_OWNER_PHONE only when the alert phone does not coerce", async () => {
+    process.env.TELNYX_OWNER_PHONE = "+16025550888";
+    const added = await ownerAlertNumbers(emptyDb(), BIZ);
+    expect(added).toEqual({ numbers: ["+16025550888"], readFailed: false });
+
+    const kept = await ownerAlertNumbers(
+      makeDb({
+        business_telnyx_settings: [{ data: null, error: null }],
+        notification_preferences: [{ data: { phone_number: "+16025550122" }, error: null }],
+        businesses: [{ data: { phone: null }, error: null }]
+      }),
+      BIZ
+    );
+    expect(kept.numbers).toEqual(["+16025550122"]);
+
+    process.env.TELNYX_OWNER_PHONE = "not a phone";
+    const junk = await ownerAlertNumbers(emptyDb(), BIZ);
+    expect(junk.numbers).toEqual([]);
+  });
+
+  it("reads the fallback from Deno.env on the edge, and from nowhere when node has no env", async () => {
+    const g = globalThis as {
+      Deno?: { env: { get(name: string): string | undefined } };
+      process?: { env?: NodeJS.ProcessEnv };
+    };
+    const prevDeno = g.Deno;
+    const prevProcess = g.process;
+    g.Deno = {
+      env: {
+        get: (name) => (name === "TELNYX_OWNER_PHONE" ? "+16025550777" : undefined)
+      }
+    };
+    process.env.TELNYX_OWNER_PHONE = "+16025550100";
+    try {
+      const fromDeno = await ownerAlertNumbers(emptyDb(), BIZ);
+      expect(fromDeno.numbers).toEqual(["+16025550777"]);
+    } finally {
+      if (prevDeno === undefined) delete g.Deno;
+      else g.Deno = prevDeno;
+    }
+
+    delete g.Deno;
+    g.process = {} as NodeJS.Process;
+    try {
+      const missing = await ownerAlertNumbers(emptyDb(), BIZ);
+      expect(missing.numbers).toEqual([]);
+    } finally {
+      g.process = prevProcess;
+    }
+  });
 });
 
 describe("isBusinessOwnerPhone", () => {
+  const prevFallback = process.env.TELNYX_OWNER_PHONE;
+  beforeEach(() => {
+    delete process.env.TELNYX_OWNER_PHONE;
+  });
+  afterAll(() => {
+    if (prevFallback === undefined) delete process.env.TELNYX_OWNER_PHONE;
+    else process.env.TELNYX_OWNER_PHONE = prevFallback;
+  });
+
   const ownerDb = () =>
     makeDb({
       business_telnyx_settings: [{ data: { forward_to_e164: "+16025550122" }, error: null }],

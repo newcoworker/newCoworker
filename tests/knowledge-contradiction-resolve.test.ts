@@ -10146,9 +10146,10 @@ describe("businesses.phone confirmation", () => {
       scheduleVault: vi.fn(async () => undefined)
     });
     expect(confirmed.ok).toBe(false);
+    expect(confirmed.message).toContain("full number");
+    expect(confirmed.edits).toEqual([]);
     expect(updateBusinessPhone).not.toHaveBeenCalled();
     expect(phone).toBe(COLUMN);
-    expect(confirmed.edits.find((edit) => edit.ref.kind === "business_phone")?.status).toBe("failed");
   });
 
   it("restores the column on undo even when the read comes back empty, and refuses a phone that changed", async () => {

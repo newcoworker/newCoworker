@@ -19,6 +19,26 @@ import { isSelfPhone } from "./extracted_contact.ts";
 import { contactKeyEmail } from "../contact_key.ts";
 import { normalizeE164 } from "../normalize_e164.ts";
 
+/**
+ * TELNYX_OWNER_PHONE, the platform fallback dispatchUrgentNotification
+ * texts when notification_preferences.phone_number does not coerce.
+ * Deno on the edge, process.env under Vitest.
+ */
+function runtimeEnv(name: string): string | undefined {
+  const g = globalThis as {
+    Deno?: { env: { get(name: string): string | undefined } };
+    process?: { env?: Record<string, string | undefined> };
+  };
+  if (g.Deno) return g.Deno.env.get(name);
+  const nodeEnv = g.process?.env;
+  if (!nodeEnv) return undefined;
+  return nodeEnv[name];
+}
+
+function platformOwnerFallbackPhone(): string | null {
+  return normalizeE164(runtimeEnv("TELNYX_OWNER_PHONE") ?? "");
+}
+
 // Minimal structural client (matches the _shared convention).
 // deno-lint-ignore no-explicit-any
 type AnyClient = any;
@@ -225,16 +245,27 @@ export async function ownerAlertNumbers(
     console.error("owner number lookup", fwdRes.error ?? prefsRes.error ?? bizRes.error);
     return { numbers: [], readFailed: true };
   }
+  const prefsRaw = (prefsRes.data as { phone_number?: string | null } | null)?.phone_number;
   const raw = [
     (fwdRes.data as { forward_to_e164?: string | null } | null)?.forward_to_e164,
-    (prefsRes.data as { phone_number?: string | null } | null)?.phone_number,
+    prefsRaw,
     (bizRes.data as { phone?: string | null } | null)?.phone
   ];
   // Normalized on the way out: two of the three are free-form owner-typed
   // fields, so "(602) 555-0122" and "+16025550122" are the same person and a
   // raw string compare would say otherwise.
-  const numbers = [...new Set(raw.map((n) => normalizeE164(n ?? "")).filter((n): n is string => Boolean(n)))];
-  return { numbers, readFailed: false };
+  const numbers = [
+    ...new Set(raw.map((n) => normalizeE164(n ?? "")).filter((n): n is string => Boolean(n)))
+  ];
+  // dispatchUrgentNotification texts TELNYX_OWNER_PHONE only when the stored
+  // alert phone does not coerce (prefsPhone ?? fallback). Add that same
+  // number here, and only then, so the platform phone is the owner for a
+  // business that has no alert phone and not for every tenant that does.
+  if (!normalizeE164(prefsRaw ?? "")) {
+    const fallback = platformOwnerFallbackPhone();
+    if (fallback) numbers.push(fallback);
+  }
+  return { numbers: [...new Set(numbers)], readFailed: false };
 }
 
 /**

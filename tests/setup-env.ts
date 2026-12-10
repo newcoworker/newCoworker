@@ -109,6 +109,9 @@ const LIVE_CREDENTIAL_ENV_VARS = [
   "ADMIN_PASSWORD",
   // Not credentials, but sourced-.env values that flip env-dependent
   // branches (`?? default` arms) and make a local run diverge from CI.
+  // Owner-number resolution treats this as the alert phone when a business
+  // has none, so a sourced .env would mark that number as the owner.
+  "TELNYX_OWNER_PHONE",
   "NEXT_PUBLIC_APP_URL",
   "GEMINI_SUMMARY_MODEL",
   "GEMINI_ROWBOAT_MODEL"

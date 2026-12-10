@@ -32,6 +32,7 @@
 
 import { getBusiness, updateBusinessProfileFields } from "@/lib/db/businesses";
 import { coerceOwnerPhoneToE164 } from "@/lib/phone/e164";
+import { canonicalizePhoneConfirmation } from "./phone-confirm";
 import { getBusinessConfig, patchBusinessConfig } from "@/lib/db/configs";
 import { getAiFlow, updateAiFlow } from "@/lib/ai-flows/db";
 import { listActiveFacts } from "@/lib/memory/graph-db";
@@ -2125,7 +2126,7 @@ export async function resolveConflict(
   if (!checked.ok) {
     return { ok: false, conflictId, confirmedValue: confirmedValueRaw.trim(), edits: [], message: checked.message };
   }
-  const confirmedValue = checked.value;
+  let confirmedValue = checked.value;
   const conflict = await resolved.getConflict(businessId, conflictId);
   if (!conflict) {
     return { ok: false, conflictId, confirmedValue, edits: [], message: "That conflict no longer exists." };
@@ -2136,6 +2137,15 @@ export async function resolveConflict(
   if (conflict.status !== "open") {
     return { ok: false, conflictId, confirmedValue, edits: [], message: "That conflict was already resolved." };
   }
+  // A masked digest ("***-***-8192") or a last-four reply ("8192") is the
+  // full stored number when it matches exactly one side. A fragment that
+  // matches neither side, or both, is refused before the claim so the
+  // knowledge text is never rewritten to those digits.
+  const mappedPhone = canonicalizePhoneConfirmation(conflict, confirmedValue);
+  if (!mappedPhone.ok) {
+    return { ok: false, conflictId, confirmedValue, edits: [], message: mappedPhone.message };
+  }
+  confirmedValue = mappedPhone.value;
   // Round 11 (o0QC): claim the row before rewriting anything, so two
   // confirms overlapping each other cannot rewrite the same locations
   // twice. A lost claim means another confirm holds it, or the row

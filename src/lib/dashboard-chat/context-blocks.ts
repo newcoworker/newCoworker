@@ -23,6 +23,7 @@ import { countRowsByTable, listCustomTables } from "@/lib/custom-tables/db";
 import { getBusinessConfig } from "@/lib/db/configs";
 import { getBusiness } from "@/lib/db/businesses";
 import { formatHoldOffNote, redactContestedValues } from "@/lib/knowledge-contradictions/holdoff";
+import { formatOwnerOpenConflictsNote } from "@/lib/knowledge-contradictions/owner-brief";
 import { listOpenConflicts, type KnowledgeConflictRow } from "@/lib/knowledge-contradictions/store";
 import { getTelnyxVoiceRouteForBusiness } from "@/lib/db/telnyx-routes";
 import { formatConnectedMailboxes, listCoworkerMailSenders } from "@/lib/email/coworker-send";
@@ -187,7 +188,7 @@ export const BUSINESS_CONTEXT_MAX_CHARS = 12_000;
 export async function buildBusinessContextBlock(
   businessId: string,
   deps: ContextBlockDeps = {},
-  options: { includeCustomTables?: boolean } = {}
+  options: { includeCustomTables?: boolean; includeOwnerConflictBrief?: boolean } = {}
 ): Promise<string | null> {
   /* c8 ignore next 2 -- production defaults; tests inject */
   const fetchConfig = deps.fetchConfig ?? getBusinessConfig;
@@ -202,6 +203,7 @@ export async function buildBusinessContextBlock(
     // must not cost the owner their identity and memory context.
     let openConflicts: KnowledgeConflictRow[] = [];
     let holdOffNote: string | null = null;
+    let ownerConflictNote: string | null = null;
     let holdOffContext: { businessPhone: string | null; businessAddress: string | null } = {
       businessPhone: null,
       businessAddress: null
@@ -214,6 +216,13 @@ export async function buildBusinessContextBlock(
         businessAddress: business?.address ?? null
       };
       holdOffNote = formatHoldOffNote(openConflicts, holdOffContext);
+      // Owner surfaces only. The hold-off note stays null while its flag
+      // is off, which is production. This brief still names every open
+      // conflict, with the full phone numbers the digest masked, so the
+      // owner can settle it. The email coworker does not opt in.
+      if (options.includeOwnerConflictBrief) {
+        ownerConflictNote = formatOwnerOpenConflictsNote(openConflicts);
+      }
     } catch (err) {
       logger.warn("owner chat: open conflicts read failed", {
         businessId,
@@ -268,7 +277,7 @@ export async function buildBusinessContextBlock(
         });
       }
     }
-    if (!identity && !memory && !tablesMd && !holdOffNote) return null;
+    if (!identity && !memory && !tablesMd && !holdOffNote && !ownerConflictNote) return null;
     // With an open conflict the hold-off overrides the block: the
     // "quote from it freely" line is dropped, and the note sits first,
     // ahead of the identity and memory it constrains, so the model reads
@@ -278,6 +287,7 @@ export async function buildBusinessContextBlock(
       : "YOUR BUSINESS CONFIGURATION (identity + memory, the owner's own data; quote from it freely):";
     const parts = [header];
     if (holdOffNote) parts.push(holdOffNote);
+    if (ownerConflictNote) parts.push(ownerConflictNote);
     if (identity) parts.push(`# identity.md\n${clipHead(identity)}`);
     if ((identity || soul) && memory) parts.push(KNOWLEDGE_WINS_LINE);
     if (memory) parts.push(`# memory.md\n${clipTail(memory)}`);
