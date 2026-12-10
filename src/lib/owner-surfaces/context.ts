@@ -193,7 +193,10 @@ export async function loadOwnerSurfaceContext(
     await Promise.all([
       fetchToolStates(businessId, surface.toolGateAgentKey, OWNER_SURFACE_SETTING_KEYS),
       buildIntegrations(businessId),
-      buildContextBlock(businessId, {}, { includeCustomTables: true }),
+      buildContextBlock(businessId, {}, {
+        includeCustomTables: true, // pragma: allowlist secret
+        includeOwnerConflictBrief: true // pragma: allowlist secret
+      }),
       buildBookingLink(businessId),
       fetchWhatsAppConnection(businessId).catch(() => null),
       // The read fails OPEN: quality over fuse on a transient blip.
