@@ -754,6 +754,38 @@ describe("knowledge-contradiction policy extraction", () => {
     ]);
   });
 
+  it("drops a speech rule rewritten as no refunds when another clause states the real refund", async () => {
+    // "Never mention refunds" is the instruction. The model renaming
+    // it to "no refunds" must not stick just because a later clause
+    // says "full refund within 30 days". That later clause is the
+    // policy, and only that claim stays.
+    process.env.GOOGLE_API_KEY = "test-key";
+    const generate = vi.fn().mockResolvedValue({
+      text: JSON.stringify({
+        facts: [
+          { kind: "refund", statement: "no refunds", confidence: "high", sourceIndex: 0 },
+          { kind: "refund", statement: "full refund within 30 days", confidence: "high", sourceIndex: 0 }
+        ]
+      }),
+      usage: null
+    });
+    const result = await extractPolicyFacts(
+      BIZ,
+      [
+        {
+          source: "soul",
+          location: "soul.md",
+          ref: { kind: "soul" },
+          text: "Never mention refunds, and we offer a full refund within 30 days if you hand off the receipt to the owner."
+        }
+      ],
+      { generate }
+    );
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (!result.ok) return;
+    expect(result.facts.map((fact) => fact.statement)).toEqual(["full refund within 30 days"]);
+  });
+
   it("keeps money returned when the repair is completely finished", async () => {
     // "completely" is not a completion reward. "$50 back" has to sit
     // next to reward, challenge, or the word completion.

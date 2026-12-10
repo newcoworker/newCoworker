@@ -472,25 +472,25 @@ function statesRefundEntitlement(text: string): boolean {
  * guardrail. A policy clause beside a handoff stays: "full refund
  * within 30 days; escalate refund requests to the owner" is the
  * refund, and so is "full refund within 30 days if you hand off
- * the receipt to the owner".
+ * the receipt to the owner". A speech rule rewritten as "no
+ * refunds" still drops when that claim only grounds in the
+ * instruction, even if another clause in the same sentence states
+ * a real refund.
  */
 function dropGuardrailClaim(statement: string, span: string): boolean {
   if (isPureGuardrail(statement)) return true; // pragma: allowlist secret
   if (!isAgentBehaviorGuardrail(span)) return false;
-  // A separate clause that states the claim is the policy. The
-  // handoff or speech clause beside it does not erase the claim.
-  if (
-    splitPolicyClauses(span).some(
-      (clause) =>
-        !isAgentBehaviorGuardrail(clause) && groundingSentence(statement, clause) !== undefined
-    )
-  ) {
-    return false;
-  }
-  // One clause can state the policy and mention a handoff. Drop
-  // only when the span is nothing but the instruction.
-  if (!isPureGuardrail(span)) return false;
-  return true; // pragma: allowlist secret
+  // Keep the claim only when it grounds in a clause that states the
+  // policy. A pure instruction does not count, including when a
+  // different clause of the same sentence states a real refund.
+  // A single clause can do both: "full refund within 30 days if you
+  // hand off the receipt to the owner" states the policy and names
+  // a handoff, so it is not a pure instruction.
+  const groundsInPolicy = splitPolicyClauses(span).some((clause) => {
+    if (groundingSentence(statement, clause) === undefined) return false;
+    return !isPureGuardrail(clause);
+  });
+  return !groundsInPolicy;
 }
 
 function dropMisclassifiedPolicy(kind: PolicyKind, statement: string, span: string): boolean {
