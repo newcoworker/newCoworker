@@ -410,7 +410,11 @@ async function locateNamedCalendlyEvent(
     emailLc.length > 0
       ? invitees.find((i) => typeof i.email === "string" && i.email.toLowerCase() === emailLc)
       : undefined;
-  const invitee = phoneMatch ?? emailMatch ?? invitees[0];
+  // The first invitee is only safe when the booking named nobody: a name-only
+  // ledger row has no phone or email to match. A supplied identity that
+  // matches nobody must not receive another invitee's reschedule link.
+  const identified = phoneDigits.length > 0 || emailLc.length > 0;
+  const invitee = phoneMatch ?? emailMatch ?? (identified ? undefined : invitees[0]);
   if (!invitee) return "not_found";
   return { event: toLocatedEvent(uri, eventUuid, invitee) };
 }

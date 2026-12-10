@@ -664,6 +664,39 @@ describe("findCalendlyScheduledEvent", () => {
     });
   });
 
+  it("does not hand back another invitee's link when the phone and email miss", async () => {
+    const EV2_URI = "https://api.calendly.com/scheduled_events/EV2";
+    vi.mocked(calendlyDirectRequest)
+      .mockResolvedValueOnce({ data: { resource: { uri: EV2_URI, status: "active" } } } as never)
+      .mockResolvedValueOnce(
+        inviteesResponse([
+          {
+            email: "other@example.com",
+            text_reminder_number: "+15550001111",
+            reschedule_url: "https://calendly.com/reschedulings/other"
+          }
+        ])
+      );
+    expect(
+      await findCalendlyScheduledEvent(BIZ, CONN, {
+        phone: PHONE,
+        email: "ada@example.com",
+        eventUuid: "EV2"
+      })
+    ).toBe("not_found");
+
+    vi.mocked(calendlyDirectRequest)
+      .mockResolvedValueOnce({ data: { resource: { uri: EV2_URI, status: "active" } } } as never)
+      .mockResolvedValueOnce(
+        inviteesResponse([
+          { email: "other@example.com", reschedule_url: "https://calendly.com/reschedulings/other" }
+        ])
+      );
+    expect(
+      await findCalendlyScheduledEvent(BIZ, CONN, { email: "ada@example.com", eventUuid: "EV2" })
+    ).toBe("not_found");
+  });
+
   it("uses the email match on a named event when the phone does not match", async () => {
     const EV2_URI = "https://api.calendly.com/scheduled_events/EV2";
     vi.mocked(calendlyDirectRequest)
