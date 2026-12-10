@@ -224,6 +224,11 @@ function stringField(data: Record<string, unknown>, key: string): string | undef
   return typeof data[key] === "string" ? (data[key] as string) : undefined;
 }
 
+/** Setmore's cancel result uses the British key. Other cores use canceled. */
+function coreCanceled(data: Record<string, unknown>): boolean {
+  return data.canceled === true || data.cancelled === true; // pragma: allowlist secret
+}
+
 const lifecycleResultSchema = (changed: "rescheduled" | "canceled") =>
   z.looseObject({
     [changed]: z.boolean(),
@@ -276,6 +281,7 @@ const calendarRescheduleAppointmentTool = defineMcpTool({
       newEndIso: args.newEndIso,
       ...attendeeFieldsFromRow(row),
       appointmentStartIso: row.startAt,
+      claimId: row.id,
       timezone
     });
     if (!result.ok) {
@@ -345,7 +351,8 @@ const calendarCancelAppointmentTool = defineMcpTool({
     const timezone = await resolveToolTimezone(businessId, args.timezone);
     const result = await cancelCalendarAppointment(businessId, {
       ...attendeeFieldsFromRow(row),
-      appointmentStartIso: row.startAt
+      appointmentStartIso: row.startAt,
+      claimId: row.id
     });
     if (!result.ok) {
       if (result.detail === "multiple_matches") {
@@ -367,7 +374,7 @@ const calendarCancelAppointmentTool = defineMcpTool({
     }
     const data = coreData(result);
     return {
-      canceled: data.canceled === true,
+      canceled: coreCanceled(data),
       ...(stringField(data, "eventId") ? { eventId: stringField(data, "eventId") } : {}),
       ...(stringField(data, "provider") ? { provider: stringField(data, "provider") } : {}),
       startIso: row.startAt,

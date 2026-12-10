@@ -110,6 +110,7 @@ describe("calendar_reschedule_appointment", () => {
       attendeeEmail: "ada@example.com",
       attendeePhone: "+14805551234",
       appointmentStartIso: "2026-12-10T15:00:00.000Z",
+      claimId: "bk-1",
       timezone: "America/Phoenix"
     });
     expect(requireMcpBusinessRole).toHaveBeenCalledWith(AUTH, "biz-1", "operate_messages");
@@ -163,6 +164,7 @@ describe("calendar_reschedule_appointment", () => {
       newEndIso: "2026-12-11T15:30:00.000Z",
       attendeeName: "Ada Lovelace",
       appointmentStartIso: "2026-12-10T15:00:00.000Z",
+      claimId: "bk-1",
       timezone: "America/Phoenix"
     });
   });
@@ -303,7 +305,8 @@ describe("calendar_cancel_appointment", () => {
       attendeeName: "Ada Lovelace",
       attendeeEmail: "ada@example.com",
       attendeePhone: "+14805551234",
-      appointmentStartIso: "2026-12-10T15:00:00.000Z"
+      appointmentStartIso: "2026-12-10T15:00:00.000Z",
+      claimId: "bk-1"
     });
     expect(result).toEqual({
       canceled: true,
@@ -372,6 +375,19 @@ describe("calendar_cancel_appointment", () => {
     });
     const empty = await runTool(calendarCancelAppointmentTool, CANCEL_ARGS, AUTH);
     expect(empty).toMatchObject({ canceled: false, detail: "multiple_matches", candidates: [] });
+  });
+
+  it("treats a Setmore cancelled flag as a successful cancel", async () => {
+    vi.mocked(cancelCalendarAppointment).mockResolvedValue({
+      ok: true, // pragma: allowlist secret
+      data: { eventId: "evt-set", provider: "setmore", cancelled: true } // pragma: allowlist secret
+    });
+    const result = await runTool(calendarCancelAppointmentTool, CANCEL_ARGS, AUTH);
+    expect(result).toMatchObject({
+      canceled: true, // pragma: allowlist secret
+      eventId: "evt-set",
+      provider: "setmore"
+    });
   });
 
   it("omits provider when the core does not send one", async () => {

@@ -353,7 +353,7 @@ export type CalendlyLocatedEvent = {
 export async function findCalendlyScheduledEvent(
   businessId: string,
   conn: ResolvedVoiceConnection,
-  attendee: { phone?: string | null; email?: string | null }
+  attendee: { phone?: string | null; email?: string | null; eventUuid?: string | null }
 ): Promise<{ event: CalendlyLocatedEvent } | "not_connected" | "not_found"> {
   const phoneDigits = attendee.phone?.trim() ? digitsOf(attendee.phone) : "";
   const emailLc = attendee.email?.trim().toLowerCase() ?? "";
@@ -398,6 +398,9 @@ export async function findCalendlyScheduledEvent(
   for (const event of events) {
     const eventUuid = event.uri.slice(event.uri.lastIndexOf("/") + 1);
     if (!eventUuid) continue;
+    // A caller that already named the event (a ledger bookingId) must not
+    // land on an earlier booking for the same phone or email.
+    if (attendee.eventUuid && eventUuid !== attendee.eventUuid) continue;
     const inviteesRes = await calendlyRequest(businessId, conn, {
       endpoint: `/scheduled_events/${encodeURIComponent(eventUuid)}/invitees`,
       method: "GET",
@@ -435,7 +438,7 @@ export async function findCalendlyScheduledEvent(
 export async function cancelCalendlyAppointment(
   businessId: string,
   conn: ResolvedVoiceConnection,
-  attendee: { phone?: string | null; email?: string | null }
+  attendee: { phone?: string | null; email?: string | null; eventUuid?: string | null }
 ): Promise<CalendarToolResult> {
   const located = await findCalendlyScheduledEvent(businessId, conn, attendee);
   if (located === "not_connected") return { ok: false, detail: "calendar_not_connected" };
@@ -467,7 +470,7 @@ export async function cancelCalendlyAppointment(
 export async function createCalendlyRescheduleLink(
   businessId: string,
   conn: ResolvedVoiceConnection,
-  attendee: { phone?: string | null; email?: string | null }
+  attendee: { phone?: string | null; email?: string | null; eventUuid?: string | null }
 ): Promise<CalendarToolResult> {
   const located = await findCalendlyScheduledEvent(businessId, conn, attendee);
   if (located === "not_connected") return { ok: false, detail: "calendar_not_connected" };

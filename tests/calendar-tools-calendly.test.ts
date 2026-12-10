@@ -625,6 +625,26 @@ describe("findCalendlyScheduledEvent", () => {
     expect(Date.parse(listCall.params.min_start_time)).toBe(NOW);
   });
 
+  it("a known event uuid skips earlier bookings for the same phone", async () => {
+    const EV2_URI = "https://api.calendly.com/scheduled_events/EV2";
+    mockUserAndEvents([{ uri: EVENT_URI }, { uri: EV2_URI }]);
+    vi.mocked(calendlyDirectRequest).mockResolvedValueOnce(inviteesResponse([MATCHING_INVITEE]));
+    const found = await findCalendlyScheduledEvent(BIZ, CONN, {
+      phone: PHONE,
+      eventUuid: "EV2"
+    });
+    expect(found).toEqual({
+      event: { eventUri: EV2_URI, eventUuid: "EV2", rescheduleUrl: RESCHEDULE_URL }
+    });
+  });
+
+  it("a known event uuid that is not in the scan is not found", async () => {
+    mockUserAndEvents([{ uri: EVENT_URI }]);
+    expect(
+      await findCalendlyScheduledEvent(BIZ, CONN, { phone: PHONE, eventUuid: "EV9" })
+    ).toBe("not_found");
+  });
+
   it("matches an invitee by SMS number digits (formatting-insensitive)", async () => {
     mockUserAndEvents([{ uri: EVENT_URI }]);
     vi.mocked(calendlyDirectRequest).mockResolvedValueOnce(

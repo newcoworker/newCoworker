@@ -20,6 +20,7 @@ import {
   findUpcomingBookingClaim,
   findUpcomingBookingClaimByPhone,
   getLedgerBookingById,
+  getLedgerClaimById,
   findZoomMeetingIdByEvent,
   recordExternalBookingClaim,
   releaseBookingDedupe,
@@ -878,6 +879,77 @@ describe("findBookingByZoomMeetingId (who a recorded meeting was with)", () => {
 
     vi.mocked(createSupabaseServiceClient).mockRejectedValue("raw string");
     expect(await findBookingByZoomMeetingId(BIZ, ZOOM_ID)).toBeNull();
+  });
+});
+
+describe("getLedgerClaimById", () => {
+  it("returns the claim fields a reschedule or cancel needs", async () => {
+    const calls = scriptClient([
+      {
+        data: {
+          id: "bk-1",
+          event_id: "evt-1",
+          start_at: START,
+          zoom_meeting_id: "zm-1",
+          shared_calendar_event_id: "mirror-1",
+          attendee_key: KEY
+        },
+        error: null
+      }
+    ]);
+    expect(await getLedgerClaimById(BIZ, "bk-1")).toEqual({
+      id: "bk-1",
+      eventId: "evt-1",
+      startAt: START,
+      zoomMeetingId: "zm-1",
+      sharedCalendarEventId: "mirror-1",
+      attendeeKey: KEY
+    });
+    expect(calls.find((c) => c.name === "eq" && c.args[0] === "business_id")?.args).toEqual([
+      "business_id",
+      BIZ
+    ]);
+    expect(calls.find((c) => c.name === "eq" && c.args[0] === "id")?.args).toEqual(["id", "bk-1"]);
+  });
+
+  it("normalizes a missing zoom meeting and mirror to null", async () => {
+    scriptClient([
+      {
+        data: {
+          id: "bk-2",
+          event_id: "evt-2",
+          start_at: START,
+          attendee_key: KEY
+        },
+        error: null
+      }
+    ]);
+    expect(await getLedgerClaimById(BIZ, "bk-2")).toMatchObject({
+      zoomMeetingId: null,
+      sharedCalendarEventId: null
+    });
+  });
+
+  it("returns null on no row, a read error, or a client blow-up", async () => {
+    scriptClient([{ data: null, error: null }]);
+    expect(await getLedgerClaimById(BIZ, "bk-1")).toBeNull();
+
+    scriptClient([{ data: null, error: { message: "boom" } }]);
+    expect(await getLedgerClaimById(BIZ, "bk-1")).toBeNull();
+
+    vi.mocked(createSupabaseServiceClient).mockRejectedValue(new Error("no env"));
+    expect(await getLedgerClaimById(BIZ, "bk-1")).toBeNull();
+    expect(logger.warn).toHaveBeenCalledWith(
+      "booking-dedupe: claim lookup by id threw",
+      expect.objectContaining({ businessId: BIZ, error: "no env" })
+    );
+
+    vi.mocked(createSupabaseServiceClient).mockRejectedValue("raw string");
+    expect(await getLedgerClaimById(BIZ, "bk-1")).toBeNull();
+    expect(logger.warn).toHaveBeenCalledWith(
+      "booking-dedupe: claim lookup by id threw",
+      expect.objectContaining({ error: "raw string" })
+    );
   });
 });
 

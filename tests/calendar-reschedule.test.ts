@@ -9,6 +9,7 @@ vi.mock("@/lib/calendar-tools/booking-dedupe", () => ({
   bookingAttendeeKey: vi.fn(() => "phone:+15485773546"),
   findUpcomingBookingClaim: vi.fn(),
   findUpcomingBookingClaimByPhone: vi.fn(),
+  getLedgerClaimById: vi.fn(),
   findZoomMeetingIdByEvent: vi.fn(),
   rescheduleBookingClaim: vi.fn(),
   deleteBookingClaim: vi.fn(),
@@ -91,6 +92,7 @@ import {
   findUpcomingBookingClaim,
   findUpcomingBookingClaimByPhone,
   findZoomMeetingIdByEvent,
+  getLedgerClaimById,
   recordExternalBookingClaim,
   rescheduleBookingClaim
 } from "@/lib/calendar-tools/booking-dedupe";
@@ -1701,6 +1703,84 @@ describe("Setmore link mode on move and cancel", () => {
     expect(vi.mocked(readSetmoreLinkMode)).not.toHaveBeenCalled();
   });
 
+  it("a claimId moves that ledger row, not the attendee's next appointment", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(SETMORE_CONN);
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue({
+      ...CLAIM,
+      id: "claim-sooner",
+      eventId: "evt-sooner"
+    });
+    vi.mocked(getLedgerClaimById).mockResolvedValue({
+      ...CLAIM,
+      id: "claim-later",
+      eventId: "evt-later",
+      startAt: "2026-07-20T20:00:00Z"
+    });
+    const moved = {
+      ok: true, // pragma: allowlist secret
+      data: { eventId: "evt-later", provider: "setmore", rescheduled: true } // pragma: allowlist secret
+    };
+    vi.mocked(rescheduleSetmoreAppointmentForBusiness).mockResolvedValue(moved as never);
+    expect(
+      await rescheduleCalendarAppointment(BIZ, { ...RESCHEDULE_ARGS, claimId: "claim-later" })
+    ).toBe(moved);
+    expect(vi.mocked(rescheduleSetmoreAppointmentForBusiness)).toHaveBeenCalledWith(
+      BIZ,
+      "evt-later",
+      RESCHEDULE_ARGS.newStartIso,
+      RESCHEDULE_ARGS.newEndIso
+    );
+    expect(vi.mocked(findUpcomingBookingClaim)).not.toHaveBeenCalled();
+    expect(vi.mocked(rescheduleBookingClaim)).toHaveBeenCalledWith(
+      BIZ,
+      "phone:+15485773546",
+      "claim-later",
+      "2026-07-15T20:00:00.000Z"
+    );
+  });
+
+  it("a missing claimId is not found and does not touch another booking", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(SETMORE_CONN);
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue(CLAIM);
+    vi.mocked(getLedgerClaimById).mockResolvedValue(null);
+    const result = await rescheduleCalendarAppointment(BIZ, {
+      ...RESCHEDULE_ARGS,
+      claimId: "missing"
+    });
+    expect(result).toMatchObject({ ok: false, detail: "booking_not_found" });
+    expect(vi.mocked(rescheduleSetmoreAppointmentForBusiness)).not.toHaveBeenCalled();
+    expect(vi.mocked(findUpcomingBookingClaim)).not.toHaveBeenCalled();
+  });
+
+  it("a claimId patches that Google event instead of the next upcoming one", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue({
+      ...CLAIM,
+      id: "claim-sooner",
+      eventId: "evt-sooner"
+    });
+    vi.mocked(getLedgerClaimById).mockResolvedValue({
+      ...CLAIM,
+      id: "claim-later",
+      eventId: "evt-later"
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: {} } as never);
+    const result = await rescheduleCalendarAppointment(BIZ, {
+      ...RESCHEDULE_ARGS,
+      claimId: "claim-later"
+    });
+    expect(result).toMatchObject({
+      ok: true, // pragma: allowlist secret
+      data: { eventId: "evt-later", provider: "google" }
+    });
+    const [, , config] = vi.mocked(workspaceProxyForBusiness).mock.calls[0];
+    expect(config).toMatchObject({
+      endpoint: "/calendar/v3/calendars/primary/events/evt-later",
+      method: "PATCH"
+    });
+    expect(vi.mocked(findUpcomingBookingClaim)).not.toHaveBeenCalled();
+  });
+
   it("moves a connected Setmore appointment and skips the saved booking link", async () => {
     vi.mocked(resolveCalendarConnection).mockResolvedValue(SETMORE_CONN);
     vi.mocked(readSetmoreLinkMode).mockResolvedValue({ url: "https://setmore.com/book/scar" });
@@ -1724,6 +1804,111 @@ describe("Setmore link mode on move and cancel", () => {
     const result = await rescheduleCalendarAppointment(BIZ, RESCHEDULE_ARGS);
     expect(result).toMatchObject({ ok: false, detail: "booking_not_found" });
     expect(vi.mocked(rescheduleSetmoreAppointmentForBusiness)).not.toHaveBeenCalled();
+  });
+
+  it("a claimId cancels that ledger row, not the attendee's next appointment", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(SETMORE_CONN);
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue({
+      ...CLAIM,
+      id: "claim-sooner",
+      eventId: "evt-sooner"
+    });
+    vi.mocked(getLedgerClaimById).mockResolvedValue({
+      ...CLAIM,
+      id: "claim-later",
+      eventId: "evt-later"
+    });
+    const canceled = {
+      ok: true, // pragma: allowlist secret
+      data: { eventId: "evt-later", provider: "setmore", cancelled: true } // pragma: allowlist secret
+    };
+    vi.mocked(cancelSetmoreAppointmentForBusiness).mockResolvedValue(canceled as never);
+    expect(
+      await cancelCalendarAppointment(BIZ, { attendeePhone: PHONE, claimId: "claim-later" })
+    ).toBe(canceled);
+    expect(vi.mocked(cancelSetmoreAppointmentForBusiness)).toHaveBeenCalledWith(BIZ, "evt-later");
+    expect(vi.mocked(findUpcomingBookingClaim)).not.toHaveBeenCalled();
+  });
+
+  it("a missing claimId on cancel is not found", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue(CLAIM);
+    vi.mocked(getLedgerClaimById).mockResolvedValue(null);
+    const result = await cancelCalendarAppointment(BIZ, {
+      attendeePhone: PHONE,
+      claimId: "missing"
+    });
+    expect(result).toMatchObject({ ok: false, detail: "booking_not_found" });
+    expect(vi.mocked(workspaceProxyForBusiness)).not.toHaveBeenCalled();
+  });
+
+  it("a claimId deletes that Google event instead of the next upcoming one", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue({
+      ...CLAIM,
+      id: "claim-sooner",
+      eventId: "evt-sooner"
+    });
+    vi.mocked(getLedgerClaimById).mockResolvedValue({
+      ...CLAIM,
+      id: "claim-later",
+      eventId: "evt-later"
+    });
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: {} } as never);
+    const result = await cancelCalendarAppointment(BIZ, {
+      attendeePhone: PHONE,
+      claimId: "claim-later"
+    });
+    expect(result).toMatchObject({
+      ok: true, // pragma: allowlist secret
+      data: { eventId: "evt-later", provider: "google", canceled: true } // pragma: allowlist secret
+    });
+    const [, , config] = vi.mocked(workspaceProxyForBusiness).mock.calls[0];
+    expect(config).toMatchObject({
+      endpoint: "/calendar/v3/calendars/primary/events/evt-later",
+      method: "DELETE"
+    });
+    expect(vi.mocked(findUpcomingBookingClaim)).not.toHaveBeenCalled();
+    expect(vi.mocked(deleteBookingClaim)).toHaveBeenCalledWith("claim-later");
+  });
+
+  it("a claimId tells Calendly which event to reschedule", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(CALENDLY_CONN);
+    vi.mocked(getLedgerClaimById).mockResolvedValue({
+      ...CLAIM,
+      id: "claim-cal",
+      eventId: "EV-PINNED"
+    });
+    vi.mocked(createCalendlyRescheduleLink).mockResolvedValue({
+      ok: true, // pragma: allowlist secret
+      detail: "reschedule_link_created",
+      data: { rescheduleLink: "https://calendly.com/reschedulings/pinned" }
+    } as never);
+    await rescheduleCalendarAppointment(BIZ, { ...RESCHEDULE_ARGS, claimId: "claim-cal" });
+    expect(vi.mocked(createCalendlyRescheduleLink)).toHaveBeenCalledWith(BIZ, CALENDLY_CONN, {
+      phone: PHONE,
+      email: null,
+      eventUuid: "EV-PINNED"
+    });
+  });
+
+  it("a claimId tells Calendly which event to cancel", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(CALENDLY_CONN);
+    vi.mocked(getLedgerClaimById).mockResolvedValue({
+      ...CLAIM,
+      id: "claim-cal",
+      eventId: "EV-PINNED"
+    });
+    vi.mocked(cancelCalendlyAppointment).mockResolvedValue({
+      ok: true, // pragma: allowlist secret
+      data: { eventId: "EV-PINNED", provider: "calendly", canceled: true } // pragma: allowlist secret
+    } as never);
+    await cancelCalendarAppointment(BIZ, { attendeePhone: PHONE, claimId: "claim-cal" });
+    expect(vi.mocked(cancelCalendlyAppointment)).toHaveBeenCalledWith(BIZ, CALENDLY_CONN, {
+      phone: PHONE,
+      email: null,
+      eventUuid: "EV-PINNED"
+    });
   });
 
   it("cancels a connected Setmore appointment and skips the saved booking link", async () => {
