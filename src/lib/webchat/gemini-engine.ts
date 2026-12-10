@@ -64,6 +64,7 @@ import {
 import { resolveConversationBrand } from "@/lib/brand-resolver";
 import type { BrandConfig } from "@/lib/brand-config";
 import type { BrandIdentity } from "@/lib/brand-sections";
+import { coerceOwnerPhoneToE164 } from "@/lib/phone/e164";
 import {
   getWebchatSessionById,
   updateWebchatSessionBrand,
@@ -266,6 +267,12 @@ export type WebchatGeminiTurnResult = {
  * context, or inbound number on this surface). Never throws: any read
  * failure resolves to null (primary brand only, fail-closed).
  *
+ * The visitor phone is stored as typed (pre-chat or captured). It is
+ * coerced to E.164 before the contact lookup, and the lookup is skipped
+ * when it cannot be coerced, so a filter-injection-shaped value never
+ * reaches the contact read and a typed number like 602-555-0199 still
+ * matches the stored E.164 row.
+ *
  * Returns the brand identity (key plus display name): section headings
  * name the brand while the resolver returns the key, so the instructions
  * need both strings to match.
@@ -284,7 +291,7 @@ async function resolveWebchatSessionBrand(args: {
     if (!args.session) return null;
     const config = await args.fetchBrandConfig(args.businessId);
     if (!config) return null;
-    const phone = args.session.visitor_phone?.trim() || null;
+    const phone = coerceOwnerPhoneToE164(args.session.visitor_phone);
     const signals = phone
       ? await args.fetchContactBrandSignals(args.businessId, phone)
       : null;

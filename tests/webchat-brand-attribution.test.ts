@@ -188,6 +188,37 @@ describe("Webchat brand attribution", () => {
     expect(deps.persistSessionBrand).toHaveBeenCalledWith(SESSION_ID, "vfm");
   });
 
+  it("coerces a typed visitor phone to E.164 before the contact lookup", async () => {
+    const fetchContactBrandSignals = vi.fn(async () => ({
+      tags: ["fillrate-lead"],
+      leadSource: null
+    }));
+    const deps = makeDeps({
+      fetchContactBrandSignals,
+      fetchSession: vi.fn(async () => session({ visitor_phone: "(602) 555-0199" }))
+    });
+    const instruction = await systemInstructionFor(deps);
+    expect(fetchContactBrandSignals).toHaveBeenCalledWith(BIZ, "+16025550199");
+    expect(instruction).toContain("Samantha from Fillrate");
+    expect(deps.persistSessionBrand).toHaveBeenCalledWith(SESSION_ID, "fillrate");
+  });
+
+  it("skips the contact lookup when the visitor phone cannot be coerced", async () => {
+    const fetchContactBrandSignals = vi.fn(async () => ({
+      tags: ["fillrate-lead"],
+      leadSource: null
+    }));
+    const deps = makeDeps({
+      fetchContactBrandSignals,
+      fetchSession: vi.fn(async () => session({ visitor_phone: "not a phone, or(id.eq.1)" }))
+    });
+    const instruction = await systemInstructionFor(deps);
+    expect(fetchContactBrandSignals).not.toHaveBeenCalled();
+    expect(instruction).not.toContain("Samantha from Fillrate");
+    expect(instruction).toContain(BRAND_POLICY_GUARD_LINE);
+    expect(deps.persistSessionBrand).not.toHaveBeenCalled();
+  });
+
   it("a Fillrate-tagged contact gets the Fillrate sections", async () => {
     const deps = makeDeps({
       fetchContactBrandSignals: vi.fn(async () => ({ tags: ["fillrate-lead"], leadSource: null }))
