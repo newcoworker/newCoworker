@@ -2748,6 +2748,8 @@
       "brandLogoLightLabel": "Logo URL, light background",
       "brandLogoWideLabel": "Wide logo URL",
       "brandLogoWideLightLabel": "Wide logo URL, light background",
+      "brandFaviconLabel": "Favicon URL",
+      "brandFaviconPlaceholder": "https://cdn.example.com/favicon.png",
       "brandPrimaryColorLabel": "Primary color",
       "brandTextColorLabel": "Text color",
       "brandBackgroundColorLabel": "Background color",

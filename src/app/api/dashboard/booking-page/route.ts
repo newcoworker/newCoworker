@@ -79,6 +79,7 @@ const patchSchema = z.object({
   logoUrlLight: z.string().max(500).nullable().optional(),
   logoUrlWide: z.string().max(500).nullable().optional(),
   logoUrlWideLight: z.string().max(500).nullable().optional(),
+  faviconUrl: z.string().max(500).nullable().optional(),
   /** When set, the patch targets that page (the second brand page), not the primary. */
   pageId: z.string().uuid().optional()
 });

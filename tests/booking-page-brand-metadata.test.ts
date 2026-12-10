@@ -3,8 +3,10 @@
  * [token]/[typeSlug] meeting page carry the page's own brand in the
  * document title (absolute, so the root layout template never appends New
  * Coworker), openGraph/twitter, applicationName and appleWebApp.title,
- * with the wide logo (else the square logo) as the social image. Pages
- * without a brand keep exactly today's metadata.
+ * with the wide logo for the page background as the social image (the
+ * light lockup on a light background). A set favicon_url replaces the
+ * platform icons. Pages without a brand keep exactly today's metadata,
+ * except a favicon when one is set.
  *
  * The routes' generateMetadata is called directly with a mocked context,
  * matching tests/onboard-metadata.test.ts. The default exports are never
@@ -293,6 +295,118 @@ describe("booking page brand metadata", () => {
       mockGetContext.mockResolvedValue({ ok: false, detail: "not_found" } as never);
       const meta = await menuMetadata({ params: Promise.resolve({ token: "fillrate" }) });
       expect(meta).toEqual({ title: "t:metaTitle", robots: { index: false } });
+    });
+  });
+
+  describe("light-background social image and favicon", () => {
+    const onLight = "https://fillrate.media/assets/brand/fillrate-lockup-gold-onlight-1600.png";
+    const onDark = "https://fillrate.media/assets/brand/fillrate-lockup-gold-ondark-1600.png";
+
+    function lightPage(extra: Record<string, unknown> = {}) {
+      return contextFor({
+        ...BRANDED_PAGE,
+        brand_background_color: "#F3EFE6",
+        logo_url_light: "https://cdn.example.com/fillrate-square-light.png",
+        logo_url_wide: onDark,
+        logo_url_wide_light: onLight,
+        ...extra
+      });
+    }
+
+    it("uses the on-light lockup for og:image and twitter:image on a cream page", async () => {
+      mockGetContext.mockResolvedValue(lightPage());
+      const meeting = await typeMetadata({
+        params: Promise.resolve({ token: "fillrate", typeSlug: "fit-call" })
+      });
+      expect(meeting.openGraph).toMatchObject({
+        images: [{ url: onLight, alt: "Fillrate" }]
+      });
+      expect(meeting.twitter).toMatchObject({ images: [onLight] });
+      const menu = await menuMetadata({ params: Promise.resolve({ token: "fillrate" }) });
+      expect(menu.openGraph).toMatchObject({
+        images: [{ url: onLight, alt: "Fillrate" }]
+      });
+      expect(menu.twitter).toMatchObject({ images: [onLight] });
+    });
+
+    it("keeps the on-dark lockup when the background is dark", async () => {
+      mockGetContext.mockResolvedValue(
+        lightPage({ brand_background_color: "#0B0B09" })
+      );
+      const meeting = await typeMetadata({
+        params: Promise.resolve({ token: "fillrate", typeSlug: "fit-call" })
+      });
+      expect(meeting.openGraph).toMatchObject({
+        images: [{ url: onDark, alt: "Fillrate" }]
+      });
+      expect(meeting.twitter).toMatchObject({ images: [onDark] });
+      const menu = await menuMetadata({ params: Promise.resolve({ token: "fillrate" }) });
+      expect(menu.twitter).toMatchObject({ images: [onDark] });
+    });
+
+    it("falls back to the dark lockup on a light page when light logos are unset", async () => {
+      mockGetContext.mockResolvedValue(
+        lightPage({ logo_url_wide_light: null, logo_url_light: null })
+      );
+      const meeting = await typeMetadata({
+        params: Promise.resolve({ token: "fillrate", typeSlug: "fit-call" })
+      });
+      expect(meeting.openGraph).toMatchObject({
+        images: [{ url: onDark, alt: "Fillrate" }]
+      });
+      expect(meeting.twitter).toMatchObject({ images: [onDark] });
+    });
+
+    it("emits a custom favicon on both routes when favicon_url is set", async () => {
+      const svg = "https://cdn.example.com/fillrate.svg";
+      const png = "  https://cdn.example.com/mark.png  ";
+      mockGetContext.mockResolvedValue(lightPage({ favicon_url: `  ${svg}  ` }));
+      const meeting = await typeMetadata({
+        params: Promise.resolve({ token: "fillrate", typeSlug: "fit-call" })
+      });
+      expect(meeting.icons).toEqual({ icon: svg, shortcut: [svg] });
+      const menu = await menuMetadata({ params: Promise.resolve({ token: "fillrate" }) });
+      expect(menu.icons).toEqual({ icon: svg, shortcut: [svg] });
+
+      mockGetContext.mockResolvedValue(contextFor({ ...UNBRANDED_PAGE, favicon_url: png }));
+      const plainMeeting = await typeMetadata({
+        params: Promise.resolve({ token: "acme", typeSlug: "fit-call" })
+      });
+      expect(plainMeeting.icons).toEqual({
+        icon: "https://cdn.example.com/mark.png",
+        shortcut: ["https://cdn.example.com/mark.png"]
+      });
+      expect(plainMeeting.title).toBe("Book Fillrate Fit Call | Acme Plumbing");
+      const plainMenu = await menuMetadata({ params: Promise.resolve({ token: "acme" }) });
+      expect(plainMenu.icons).toEqual({
+        icon: "https://cdn.example.com/mark.png",
+        shortcut: ["https://cdn.example.com/mark.png"]
+      });
+      expect(plainMenu.openGraph).toBeUndefined();
+    });
+
+    it("keeps the platform icons when favicon_url is unset, blank, or unsafe", async () => {
+      for (const favicon_url of [
+        null,
+        "",
+        "   ",
+        "http://cdn.example.com/favicon.png",
+        "javascript:alert(1)"
+      ]) {
+        mockGetContext.mockResolvedValue(contextFor({ ...BRANDED_PAGE, favicon_url }));
+        const meeting = await typeMetadata({
+          params: Promise.resolve({ token: "fillrate", typeSlug: "fit-call" })
+        });
+        expect(meeting.icons).toBeUndefined();
+        const menu = await menuMetadata({ params: Promise.resolve({ token: "fillrate" }) });
+        expect(menu.icons).toBeUndefined();
+      }
+      mockGetContext.mockResolvedValue(contextFor(UNBRANDED_PAGE));
+      expect(
+        (await typeMetadata({ params: Promise.resolve({ token: "acme", typeSlug: "fit-call" }) }))
+          .icons
+      ).toBeUndefined();
+      expect((await menuMetadata({ params: Promise.resolve({ token: "acme" }) })).icons).toBeUndefined();
     });
   });
 });

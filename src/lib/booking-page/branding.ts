@@ -8,6 +8,7 @@
  * palette, the hardcoded copy.
  */
 
+import type { Metadata } from "next";
 import type { CSSProperties } from "react";
 
 import type { BookingPageRow } from "@/lib/booking-page/db";
@@ -140,7 +141,7 @@ export function pageLogoUrl(
 }
 
 /** Document title and description for a public page, branded per page. */
-export function bookingPageMeta(
+function bookingPageMeta(
   displayName: string,
   meetingName?: string | null
 ): { title: string; description: string } {
@@ -152,7 +153,7 @@ export function bookingPageMeta(
 }
 
 /** Branded document metadata for a public booking page. */
-export type BookingPageBrandMeta = {
+type BookingPageBrandMeta = {
   brandName: string;
   title: string;
   description: string;
@@ -203,12 +204,24 @@ export const DEFAULT_TWITTER_IMAGES: string[] = ["/twitter-image"];
  * template must not append New Coworker): "<meeting name> | <brand>" on a
  * meeting page, "Book a call | <brand>" on the menu. Description is the
  * page's own when set, else the usual "Book ... with ..." line. The
- * social image is logo_url_wide, else logo_url, else null (the caller
- * falls back to the site default images when null). A blank brand reads as unset, like
- * bookingPageDisplayName.
+ * social image is the wide logo for the page background, the same choice
+ * the visible header makes. A light background uses logo_url_wide_light,
+ * then logo_url_light, then logo_url_wide, then logo_url. A dark or unset
+ * background uses logo_url_wide, then logo_url. Null means the caller
+ * falls back to the site default images. A blank brand reads as unset,
+ * like bookingPageDisplayName.
  */
-export function bookingPageBrandMeta(
-  page: Pick<BookingPageRow, "brand_name" | "logo_url" | "logo_url_wide" | "description">,
+function bookingPageBrandMeta(
+  page: Pick<
+    BookingPageRow,
+    | "brand_name"
+    | "description"
+    | "logo_url"
+    | "logo_url_light"
+    | "logo_url_wide"
+    | "logo_url_wide_light"
+    | "brand_background_color"
+  >,
   meetingName?: string | null
 ): BookingPageBrandMeta | null {
   const brandName = page.brand_name?.trim();
@@ -217,8 +230,105 @@ export function bookingPageBrandMeta(
   const title = meeting ? `${meeting} | ${brandName}` : `Book a call | ${brandName}`;
   const what = meeting ?? "a call";
   const description = page.description?.trim() || `Book ${what} with ${brandName}`;
-  const imageUrl = page.logo_url_wide?.trim() || page.logo_url?.trim() || null;
+  const imageUrl = pageLogoUrl(page, "wide", themeForBackground(page.brand_background_color));
   return { brandName, title, description, imageUrl };
+}
+
+const FAVICON_EXTENSION_RE = /\.(png|svg|ico|webp)$/i;
+
+/**
+ * A public booking-page favicon: https, no embedded credentials, at most
+ * 500 characters, and a path ending in .png, .svg, .ico, or .webp. A
+ * query string or fragment is fine. Blank is not checked here; a blank
+ * value clears the column.
+ */
+export function isBookingFaviconUrl(value: string): boolean {
+  if (value.length > 500 || /\s/.test(value)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
+  if (parsed.username !== "" || parsed.password !== "") return false;
+  return FAVICON_EXTENSION_RE.test(parsed.pathname);
+}
+
+/**
+ * Tab icons for a public booking page. A usable favicon replaces the
+ * platform set, because Next.js replaces the icons key instead of
+ * merging it. Null, blank, or a URL that fails isBookingFaviconUrl
+ * returns undefined so the root layout's /logo-32.png set stays.
+ * Module-private: bookingPageDocumentMetadata is the only caller.
+ */
+function bookingPageIcons(
+  faviconUrl: string | null | undefined
+): { icon: string; shortcut: string[] } | undefined {
+  const url = faviconUrl?.trim();
+  if (!url || !isBookingFaviconUrl(url)) return undefined;
+  return { icon: url, shortcut: [url] };
+}
+
+/**
+ * Document metadata for /book/<page> and /book/<page>/<event>. A branded
+ * page carries an absolute title, the brand as the site and app name,
+ * and the background-matched logo as the social image. A page with no
+ * brand keeps the usual "Book ... | <display name>" title and leaves
+ * openGraph and twitter to the root layout. Either way, a usable
+ * favicon_url replaces the platform icons; an unset one does not, so
+ * the root layout's icons stay.
+ */
+export function bookingPageDocumentMetadata(
+  page: Pick<
+    BookingPageRow,
+    | "brand_name"
+    | "description"
+    | "logo_url"
+    | "logo_url_light"
+    | "logo_url_wide"
+    | "logo_url_wide_light"
+    | "brand_background_color"
+    | "favicon_url"
+  >,
+  displayName: string,
+  meetingName?: string | null
+): Metadata {
+  const icons = bookingPageIcons(page.favicon_url);
+  const brand = bookingPageBrandMeta(page, meetingName);
+  const iconMeta = icons ? { icons } : {};
+  if (brand) {
+    return {
+      title: { absolute: brand.title },
+      description: brand.description,
+      applicationName: brand.brandName,
+      appleWebApp: { ...SITE_METADATA.appleWebApp, title: brand.brandName },
+      openGraph: {
+        type: SITE_METADATA.openGraphType,
+        title: brand.title,
+        description: brand.description,
+        siteName: brand.brandName,
+        images: brand.imageUrl
+          ? [{ url: brand.imageUrl, alt: brand.brandName }]
+          : DEFAULT_OPEN_GRAPH_IMAGES
+      },
+      twitter: {
+        card: SITE_METADATA.twitterCard,
+        title: brand.title,
+        description: brand.description,
+        images: brand.imageUrl ? [brand.imageUrl] : DEFAULT_TWITTER_IMAGES
+      },
+      ...iconMeta,
+      robots: { index: false }
+    };
+  }
+  const meta = bookingPageMeta(displayName, meetingName);
+  return {
+    title: meta.title,
+    description: meta.description,
+    ...iconMeta,
+    robots: { index: false }
+  };
 }
 
 /** The placeholders owner-written copy may use. Module-private: the only

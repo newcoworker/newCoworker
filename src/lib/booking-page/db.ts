@@ -9,7 +9,12 @@
  * free/busy.
  */
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
-import { bookingCopyError, isBrandHexColor, isReplyToEmail } from "@/lib/booking-page/branding";
+import {
+  bookingCopyError,
+  isBookingFaviconUrl,
+  isBrandHexColor,
+  isReplyToEmail
+} from "@/lib/booking-page/branding";
 import { mintBookingPageToken, parseBookingPageSlug } from "@/lib/booking-page/keys";
 import { parseIntakeQuestions } from "@/lib/booking-page/intake";
 import {
@@ -77,6 +82,11 @@ export type BookingPageRow = {
   logo_url_wide?: string | null;
   /** Wide logo for a light background; falls back toward logo_url. */
   logo_url_wide_light?: string | null;
+  /**
+   * Public https favicon (.png, .svg, .ico, or .webp). Null keeps the
+   * platform icons.
+   */
+  favicon_url?: string | null;
   /** Hide the "Powered by New Coworker" footer when the page has its own brand. */
   hide_powered_by?: boolean;
   /** #RRGGBB brand colors; null = today's palette. */
@@ -111,7 +121,7 @@ const ALL_COLUMNS =
   "send_confirmation_email,reminders_enabled,reminder_email_hours,reminder_sms_hours," +
   "assignment_mode,employee_id,notify_assignee,intake_questions," +
   "payment_required,payment_amount_cents,payment_currency,payment_kind," +
-  "is_primary,brand_name,logo_url,logo_url_light,logo_url_wide,logo_url_wide_light," +
+  "is_primary,brand_name,logo_url,logo_url_light,logo_url_wide,logo_url_wide_light,favicon_url," +
   "hide_powered_by,brand_primary_color,brand_text_color,brand_background_color," +
   "sender_display_name,reply_to_email,confirmation_text,reminder_text,created_at,updated_at";
 
@@ -201,6 +211,8 @@ export type BookingPageSettingsPatch = {
   logoUrlWide?: string | null;
   /** Wide logo for a light background. Null or blank clears it. */
   logoUrlWideLight?: string | null;
+  /** Public favicon URL. Null or blank clears it (platform icons return). */
+  faviconUrl?: string | null;
   /** Hide the "Powered by New Coworker" footer on this page. */
   hidePoweredBy?: boolean;
   /** #RRGGBB brand colors. Null or blank clears each one. */
@@ -279,6 +291,14 @@ function validatePatch(patch: BookingPageSettingsPatch): void {
           "Logo must be a public https URL of 500 characters or fewer"
         );
       }
+    }
+  }
+  if (patch.faviconUrl !== undefined && patch.faviconUrl !== null) {
+    const trimmed = patch.faviconUrl.trim();
+    if (trimmed !== "" && !isBookingFaviconUrl(trimmed)) {
+      throw new BookingPageValidationError(
+        "Favicon must be an https URL ending in .png, .svg, .ico, or .webp, 500 characters or fewer"
+      );
     }
   }
   for (const color of [patch.brandPrimaryColor, patch.brandTextColor, patch.brandBackgroundColor]) {
@@ -431,6 +451,9 @@ function patchColumns(patch: BookingPageSettingsPatch): Record<string, unknown> 
     ...(patch.logoUrlWideLight === undefined
       ? {}
       : { logo_url_wide_light: patch.logoUrlWideLight?.trim() || null }),
+    ...(patch.faviconUrl === undefined
+      ? {}
+      : { favicon_url: patch.faviconUrl?.trim() || null }),
     ...(patch.hidePoweredBy === undefined ? {} : { hide_powered_by: patch.hidePoweredBy }),
     ...(patch.brandPrimaryColor === undefined
       ? {}
