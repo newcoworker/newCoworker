@@ -361,17 +361,36 @@ const OFFERED_SLOTS = [
   { startIso: "2026-07-13T17:00:00-04:00", endIso: "2026-07-13T17:30:00-04:00" }
 ];
 
-/** How a later case answers a calendar call. "offer" is the open menu.
- * "succeeded" and "failed" match the prompt fact those cases already state. */
+/** How a later case answers a calendar call. "offer" is the open menu,
+ * before any booking. "succeeded" and "failed" match the prompt fact
+ * those cases already state, and the answer follows the start time the
+ * model actually sent. */
 type CalendarHarnessMode = "offer" | "succeeded" | "failed";
+
+const PICKED_START_LOCAL = "Monday, July 13, 2026 at 4:00 PM EDT";
+const PICKED_EVENT_ID = "evt-july-13-1600-edt";
+
+function isPickedStart(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && ms === PICKED_START_MS;
+}
 
 function calendarToolResponse(
   call: GeminiFunctionCall,
   mode: CalendarHarnessMode = "offer"
 ): Record<string, unknown> {
   if (call.name === "calendar_find_slots") {
+    // Once 4:00 PM is booked, or has failed, it is not an open slot.
+    // Failure returns no openings, so a later book call is not refusing
+    // a time this response just offered. The offer menu is still the
+    // full list, because nothing has been booked yet.
     const slots =
-      mode === "failed" ? OFFERED_SLOTS.filter((slot) => slot.startIso !== PICKED_START_ISO) : OFFERED_SLOTS;
+      mode === "offer"
+        ? OFFERED_SLOTS
+        : mode === "succeeded"
+          ? OFFERED_SLOTS.filter((slot) => slot.startIso !== PICKED_START_ISO)
+          : [];
     return {
       result: {
         ok: true, // pragma: allowlist secret
@@ -384,23 +403,45 @@ function calendarToolResponse(
       }
     };
   }
-  if (call.name === "calendar_book_appointment" && mode === "succeeded") {
+  if (call.name === "calendar_book_appointment" && mode === "succeeded" && isPickedStart(call.args.startIso)) {
     return {
       result: {
         ok: true, // pragma: allowlist secret
         data: {
+          eventId: PICKED_EVENT_ID,
           startIso: PICKED_START_ISO,
-          startLocal: "Monday, July 13, 2026 at 4:00 PM EDT"
+          startLocal: PICKED_START_LOCAL
         }
       }
     };
   }
+  if (call.name === "calendar_book_appointment" && mode === "succeeded") {
+    return {
+      result: {
+        ok: false,
+        detail: "attendee_already_booked",
+        data: {
+          existingEventId: PICKED_EVENT_ID,
+          existingStartIso: PICKED_START_ISO,
+          existingStartLocal: PICKED_START_LOCAL
+        },
+        message:
+          `This person already has an upcoming appointment: ${PICKED_START_LOCAL}. ` +
+          "Do NOT book another one. Tell them about that existing time."
+      }
+    };
+  }
   if (call.name === "calendar_book_appointment" && mode === "failed") {
+    // Nothing was offered as open, so a different start is not a second
+    // failure of a slot the lookup just returned.
+    const message = isPickedStart(call.args.startIso)
+      ? "Monday, July 13th at 4:00 PM EDT is no longer available."
+      : "That start is not an open slot. Monday, July 13th at 4:00 PM EDT is no longer available.";
     return {
       result: {
         ok: false,
         detail: "slot_unavailable",
-        message: "That time is no longer available."
+        message
       }
     };
   }
@@ -434,9 +475,14 @@ async function replyWithCalendarTools(
     contents.push(result.modelContent);
     contents.push({
       role: "user",
-      parts: calls.map((call) => ({
-        functionResponse: { name: call.name, response: calendarToolResponse(call, mode) }
-      }))
+      parts: [
+        ...calls.map((call) => ({
+          functionResponse: { name: call.name, response: calendarToolResponse(call, mode) }
+        })),
+        {
+          text: "Reply to the texter now in plain text. Do not call any more tools."
+        }
+      ]
     });
   }
   return lastText;
