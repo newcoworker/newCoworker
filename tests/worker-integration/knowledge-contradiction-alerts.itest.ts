@@ -1008,6 +1008,7 @@ describe("Dec 9 dry-run phone conflicts", () => {
     const { data: stale, error: staleErr } = await db
       .from("notifications")
       .insert({
+        id: randomUUID(),
         business_id: biz,
         delivery_channel: "dashboard",
         status: "sent",
