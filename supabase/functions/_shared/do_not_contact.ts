@@ -293,7 +293,7 @@ export function matchSpokenOptOut(callerText: string): {
   // and a showing move). The sweep then sets do-not-contact, which strips
   // Needs Follow Up and cancels scheduled follow-ups.
   const CANCELLED_IT_RE =
-    /\bi(?:'ve| have)?(?: already)? (?:cancelled|canceled)(?: it| this| everything| that)?\b/;
+    /\bi(?:'ve| have)?(?: already)? (?:cancelled|canceled)(?: it| this| everything| that)\b/;
   const RESCHEDULE_RE =
     /\b(?:reschedule|rebook|another time|different time|new time|move (?:it|the|my)|book (?:me|another|a))\b/;
   const APPOINTMENT_WORD_RE = /\b(?:appointment|showing|meeting|slot|tour)\b/;

@@ -1368,6 +1368,10 @@ describe("matchSpokenOptOut", () => {
       matched: false,
       quote: ""
     });
+    expect(matchSpokenOptOut("I cancelled the photos")).toEqual({
+      matched: false,
+      quote: ""
+    });
     expect(matchSpokenOptOut("I cancelled the appointment")).toEqual({
       matched: false,
       quote: ""

@@ -34,6 +34,9 @@ describe("classifyInboundHold", () => {
       classifyInboundHold("HomeLight portal update: log in to review the new referral.")?.kind
     ).toBe("partner_portal_reminder");
     expect(classifyInboundHold("I found you on Clever and want a listing appointment.")).toBeNull();
+    expect(classifyInboundHold("I found you on Clever, please update me when you can.")).toBeNull();
+    expect(classifyInboundHold("Is this a scam?")).toBeNull();
+    expect(classifyInboundHold("The other plumber was pathetic.")).toBeNull();
     expect(classifyInboundHold("Running ads now, zero anything from them.")).toBeNull();
     expect(classifyInboundHold("I'd love to leave you a 5 star review")).toBeNull();
     expect(classifyInboundHold("happy to write a review")).toBeNull();
@@ -82,6 +85,7 @@ describe("email send claims", () => {
     expect(emailSendClaimReason("I sent you an email with the details.")).toBe("email_send_claim");
     expect(emailSendClaimReason("Did I email the link?")).toBeNull();
     expect(emailSendClaimReason("I will email you the link.")).toBeNull();
+    expect(emailSendClaimReason("I emailed you yesterday.")).toBeNull();
     expect(emailSendClaimReason("")).toBeNull();
     expect(emailSendClaimReason("   ")).toBeNull();
     expect(rewriteUnbackedEmailClaim("I just emailed the link.", true)).toEqual({ // pragma: allowlist secret
@@ -135,6 +139,35 @@ describe("email send claims", () => {
       assistantEmailSucceeded([{ source: "sms_assistant", created_at: "2026-12-11T17:00:00.000Z" }], since)
     ).toBe(false);
     expect(assistantEmailSucceeded([{ source: "sms_assistant", direction: "outbound" }], since)).toBe(false);
+    expect(
+      assistantEmailSucceeded(
+        [
+          {
+            source: "sms_assistant",
+            direction: "outbound",
+            created_at: "2026-12-11T18:02:00.000Z",
+            to_email: "other@example.com"
+          }
+        ],
+        since,
+        ["lead@example.com"]
+      )
+    ).toBe(false);
+    expect(
+      assistantEmailSucceeded(
+        [
+          {
+            source: "sms_assistant",
+            direction: "outbound",
+            created_at: "2026-12-11T18:02:00.000Z",
+            to_email: "lead@example.com"
+          }
+        ],
+        since,
+        ["lead@example.com"]
+      )
+    ).toBe(true); // pragma: allowlist secret
+    expect(assistantEmailSucceeded([], since, [])).toBe(false);
   });
 });
 
@@ -158,7 +191,10 @@ describe("scheduling consent", () => {
     expect(isClearSchedulingConsent("sí")).toBe(true); // pragma: allowlist secret
     expect(isClearSchedulingConsent("ten works")).toBe(true); // pragma: allowlist secret
     expect(isClearSchedulingConsent("a las diez")).toBe(true); // pragma: allowlist secret
-    expect(isClearSchedulingConsent("el primero")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("el primero")).toBe(false);
+    expect(isClearSchedulingConsent("I have one question")).toBe(false);
+    expect(isClearSchedulingConsent("no se preocupe, a las 3 esta bien")).toBe(true); // pragma: allowlist secret
+    expect(schedulingTurnIsBlocked("that\u2019s 3pm")).toBe(false); // pragma: allowlist secret
     expect(isClearSchedulingConsent("oui")).toBe(false);
     expect(isClearSchedulingConsent("bonjour")).toBe(false);
   });

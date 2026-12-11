@@ -1096,10 +1096,16 @@ function assistantAwaitsAnswer(latest: string | null): boolean {
  * Whether an assistant email went out during this job. A failed read is
  * not a send: the reply must not claim one.
  */
+function emailsMentioned(text: string): string[] {
+  const found = text.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? [];
+  return [...new Set(found.map((email) => email.toLowerCase()))];
+}
+
 async function assistantEmailSentSince(
   supabase: SupabaseClient<any, any, any>,
   businessId: string,
-  sinceMs: number
+  sinceMs: number,
+  toEmails: readonly string[]
 ): Promise<boolean> {
   try {
     const sinceIso = new Date(sinceMs).toISOString();
@@ -1107,12 +1113,13 @@ async function assistantEmailSentSince(
       source?: string | null;
       direction?: string | null;
       created_at?: string | null;
+      to_email?: string | null;
     };
     const vpsRead = await edgeIsVpsReadMode(supabase, businessId);
     const rows = vpsRead
       ? await edgeReadMovedRowsOrNull<EmailRow>(supabase, businessId, {
           table: "email_log",
-          columns: ["source", "direction", "created_at"],
+          columns: ["source", "direction", "created_at", "to_email"],
           filters: [
             { column: "business_id", op: "eq", value: businessId },
             { column: "direction", op: "eq", value: "outbound" },
@@ -1125,7 +1132,7 @@ async function assistantEmailSentSince(
           (
             await supabase
               .from("email_log")
-              .select("source, direction, created_at")
+              .select("source, direction, created_at, to_email")
               .eq("business_id", businessId)
               .eq("direction", "outbound")
               .gte("created_at", sinceIso)
@@ -1133,7 +1140,7 @@ async function assistantEmailSentSince(
               .limit(8)
           ).data as EmailRow[] | null
         );
-    return assistantEmailSucceeded(rows, sinceMs);
+    return assistantEmailSucceeded(rows, sinceMs, toEmails);
   } catch (err) {
     console.error("assistant email lookup", err);
     return false;
@@ -4396,7 +4403,12 @@ serve(async (req: Request) => {
         leadAskedForCallThisTurn: leadAskedForCall(userText),
         personNames,
         emailSentThisTurn: emailSendClaimReason(reply)
-          ? await assistantEmailSentSince(supabase, job.business_id, jobStartedAt)
+          ? await assistantEmailSentSince(
+              supabase,
+              job.business_id,
+              jobStartedAt,
+              emailsMentioned(`${userText}\n${reply}`)
+            )
           : undefined
       });
       if (!guarded.ok) {

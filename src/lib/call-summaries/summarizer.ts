@@ -42,7 +42,7 @@ import { logger } from "@/lib/logger";
 import { NO_EM_DASH_PROMPT_LINE } from "../../../supabase/functions/_shared/sms_prompt_lines";
 import {
   PARTNER_STAFF_SUMMARY_INSTRUCTION,
-  partnerStaffSelfId,
+  partnerStaffFromTranscript,
   partnerStaffSummaryOrSafe
 } from "../../../supabase/functions/_shared/conversation_guards";
 import {
@@ -461,7 +461,7 @@ export async function summarizeCallTranscript(
   // warm one, which would frame the summary as two people on a call.
   const claimInstruction = await claimSummaryInstructionFor(db, callControlId);
   const warmInstruction = await warmSummaryInstructionFor(db, callControlId);
-  const staffCaller = partnerStaffSelfId(transcriptText);
+  const staffCaller = partnerStaffFromTranscript(transcriptText);
   const direction = row.direction === "outbound" ? "outbound" : "inbound";
   // The default path is direction-aware (an outbound call is one the
   // business placed) and mailbox-aware (a greeting is machine audio, never

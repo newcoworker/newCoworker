@@ -217,6 +217,19 @@ describe("api/voice/tools/capture route", () => {
     expect(linkCustomerEmail).not.toHaveBeenCalled();
   });
 
+  it("still pages the owner when partner staff is marked urgent", async () => {
+    const r = await POST(
+      req({
+        businessId: BIZ,
+        callerE164: "+16025550100",
+        args: { name: "Dana", reason: "I'm with clever", urgency: "high" }
+      })
+    );
+    expect(r.status).toBe(200);
+    expect(ensureCapturedContact).not.toHaveBeenCalled();
+    expect(dispatchUrgentNotification).toHaveBeenCalled();
+  });
+
   it("promotes the number the caller asked to be reached at (coerced) to a contact", async () => {
     const r = await POST(
       req({

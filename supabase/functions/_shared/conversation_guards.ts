@@ -25,15 +25,14 @@ const REVIEW_THREAT_RE =
   /\b(?:bad|negative|terrible|horrible|discouraging|awful|one[- ]star|1[- ]star)\s+reviews?\b/i;
 
 const SERVICE_ANGER_RE =
-  /\b(?:pathetic|disgusting|outrageous|unacceptable|furious|livid|rip-?off|scam|worst (?:service|experience)|never (?:use|using) you again|waste of (?:my )?money)\b/i;
+  /\b(?:your|the) service (?:was|is) (?:pathetic|disgusting|outrageous|unacceptable)\b|\bthis is (?:a scam|a rip-?off|pathetic|outrageous|unacceptable)\b|\b(?:you|your (?:company|team)) (?:are|were|is|was) (?:pathetic|a scam|a rip-?off)\b|\b(?:furious|livid) (?:with|at) you\b|\bworst (?:service|experience)\b|\bnever (?:use|using) you again\b|\bwaste of (?:my )?money\b/i;
 
 /**
  * Automated partner-portal reminder. Needs the partner name AND a reminder
  * or portal-update cue, so "I found you on Clever" stays a normal lead text.
  */
 const PORTAL_PARTNER_RE = /\b(?:clever|listwithclever|home\s*light)\b/i;
-const PORTAL_CUE_RE =
-  /\b(?:reminder|portal|log\s*in|login|action required|please update|update your|status update)\b/i;
+const PORTAL_CUE_RE = /\b(?:portal|log\s*in|login)\b/i;
 
 /** No auto-reply. The owner is alerted instead. Null when the text is ordinary. */
 export function classifyInboundHold(text: string): InboundHold | null {
@@ -120,10 +119,10 @@ export function partnerStaffFromTranscript(transcript: string): PartnerStaffHit 
 }
 
 const EMAIL_CLAIM_RES: RegExp[] = [
-  /\bi (?:just |have |'ve |already )?(?:emailed|e-mailed)\b/i,
-  /\bi (?:just |have |'ve |already )?sent (?:you |them )?(?:an |the )?emails?\b/i,
-  /\b(?:the |that )?emails? (?:has been |was |is )?sent\b/i,
-  /\bemailed (?:you |them )?(?:the |a )?link\b/i,
+  /\bi just (?:emailed|e-mailed|sent)\b/i,
+  /\bi (?:have|'ve) (?:just )?(?:emailed|e-mailed)\b/i,
+  /\bi (?:emailed|e-mailed) (?:you |them )?(?:the |a )?link\b/i,
+  /\bi sent (?:you |them )(?:an |the )?emails?\b/i,
   /\bsent (?:you |them )?the link (?:by |via |in |to your )?emails?\b/i
 ];
 
@@ -168,6 +167,7 @@ export type AssistantEmailRow = {
   source?: string | null;
   direction?: string | null;
   created_at?: string | null;
+  to_email?: string | null;
 };
 
 const ASSISTANT_EMAIL_SOURCES = new Set(["sms_assistant", "voice_assistant"]);
@@ -175,19 +175,26 @@ const ASSISTANT_EMAIL_SOURCES = new Set(["sms_assistant", "voice_assistant"]);
 /** Set when a row shows an assistant email that went out at or after `sinceMs`. */
 export function assistantEmailSucceeded(
   rows: AssistantEmailRow[] | null,
-  sinceMs: number
+  sinceMs: number,
+  toEmails?: readonly string[]
 ): boolean {
   if (!rows) return false;
+  if (toEmails && toEmails.length === 0) return false;
+  const allowed = toEmails ? new Set(toEmails.map((email) => email.toLowerCase())) : null;
   return rows.some((row) => {
     if (row.direction && row.direction !== "outbound") return false;
     if (!row.source || !ASSISTANT_EMAIL_SOURCES.has(row.source)) return false;
+    if (allowed) {
+      const to = typeof row.to_email === "string" ? row.to_email.trim().toLowerCase() : "";
+      if (!to || !allowed.has(to)) return false;
+    }
     const at = Date.parse(row.created_at ?? "");
     return Number.isFinite(at) && at >= sinceMs;
   });
 }
 
 const CONFUSION_RE =
-  /\b(?:huh|what do you mean|i don'?t understand|i do not understand|no entiendo|no entend[ií]|come again|pardon|sorry what|repeat that|say that again|no s[eé])\b/i;
+  /\b(?:huh|what do you mean|i don'?t understand|i do not understand|no entiendo|no entend[ií]|come again|pardon|sorry what|repeat that|say that again|no s[eé](?:\s+que\b|$))\b/i;
 
 const FILLER_ONLY_RE = /^(?:uh+|um+|er+|ah+|mm+|hmm+|mhm+|mm-?hmm|uh-?huh|hello|hi|hey)[.!?]*$/i;
 
@@ -207,8 +214,8 @@ const CLEAR_ACCEPT_RE =
 const CLEAR_ACCEPT_YES_RE =
   /^(?:yes|yeah|yep|yup|si|sí|sure|ok|okay|claro)(?:[, ]+(?:please|book it|that works|that one|do it|go ahead|that'?s fine))+[.!?]?$/i;
 
-const TIME_OR_ORDINAL_RE =
-  /\b(?:\d{1,2}(?::[0-5]\d)?(?:\s*(?:a\.?m\.?|p\.?m\.?))?|ten|eleven|twelve|one|two|three|four|five|six|seven|eight|nine|diez|once|doce|primero|primera|segundo|segunda|tercero|tercera|a las|works|first|second|third|1st|2nd|3rd)\b/i;
+const CLEAR_TIME_AGREEMENT_RE =
+  /\b(?:\d{1,2}(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)|(?:at|a las)\s+(?:\d{1,2}|diez|once|doce|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)\b|(?:ten|eleven|twelve|two|three|four|five|six|seven|eight|nine|diez|once|doce)\b[^.?\n]{0,24}\b(?:works|ok|okay|yes|si|sí|bien|perfecto))\b/i;
 
 /**
  * Confused, filler, or non-Latin speech. The booking matcher must not
@@ -233,7 +240,7 @@ export function isClearSchedulingConsent(text: string): boolean {
   if (!trimmed || schedulingTurnIsBlocked(trimmed)) return false;
   const normalized = trimmed.toLowerCase().replace(/\s+/g, " ");
   if (CLEAR_ACCEPT_RE.test(normalized) || CLEAR_ACCEPT_YES_RE.test(normalized)) return true; // pragma: allowlist secret
-  return TIME_OR_ORDINAL_RE.test(normalized);
+  return CLEAR_TIME_AGREEMENT_RE.test(normalized);
 }
 
 const CALLBACK_PROMISE_RE =

@@ -1324,6 +1324,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   /** send_follow_up_email returned ok on this call. */
   let emailSentThisCall = false;
   let emailClaimCuesSent = 0;
+  let consentCuesSent = 0;
   const EMAIL_CLAIM_CUE =
     "[Coordinator, speak aloud] You just said you emailed something, but send_follow_up_email did not succeed on this call. Do not say you emailed it. Say plainly it did not send.";
   const CONSENT_CUE =
@@ -2468,8 +2469,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             } catch (err) {
               console.error("gemini-bridge: telnyx clear failed", err);
             }
-            if (!modelAudioMuted && emailClaimCuesSent < GUARD_MAX_CUES) {
-              emailClaimCuesSent++;
+            if (!modelAudioMuted && consentCuesSent < GUARD_MAX_CUES) {
+              consentCuesSent++;
               try {
                 session.sendRealtimeInput({ text: CONSENT_CUE });
               } catch (err) {

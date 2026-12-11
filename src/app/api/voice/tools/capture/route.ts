@@ -123,7 +123,25 @@ export async function POST(request: Request) {
       [args.name, args.reason, args.notes].filter((part) => typeof part === "string").join("\n")
     );
     // Clever / HomeLight staff identifying themselves are not a new lead.
+    // A high-urgency capture still pages the owner. The contact row is not created.
     if (staff) {
+      if (args.urgency === "high") {
+        try {
+          const summary = args.reason
+            ? `Urgent call: ${args.reason}`.slice(0, 200)
+            : "Urgent caller request";
+          await dispatchUrgentNotification({
+            businessId: envelope.businessId,
+            summary,
+            kind: "voice_capture",
+            payload: { logId, ...logPayload, partnerStaff: staff.partner }
+          });
+        } catch (err) {
+          logger.warn("voice-tools/capture: staff notification dispatch failed", {
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
       return voiceToolResponse({
         ok: true, // pragma: allowlist secret
         data: { logId, partnerStaff: staff.partner },

@@ -52,6 +52,7 @@ describe("availability confirmation guard", () => {
   it("treats a promised callback at a clock as a time confirmation", () => {
     expect(replyNeedsAvailabilityCheck("The owner will call you at 3pm.", "ok")).toBe(true); // pragma: allowlist secret
     expect(replyNeedsAvailabilityCheck("I will call you later.", "ok")).toBe(false);
+    expect(replyNeedsAvailabilityCheck("The owner will not call you at 3pm.", "ok")).toBe(false);
   });
 
   it("keeps the voice-bridge copy identical aside from the timezone import", () => {
