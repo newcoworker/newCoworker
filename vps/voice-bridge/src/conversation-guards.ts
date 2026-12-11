@@ -64,7 +64,7 @@ const STAFF_PERSON = `${STAFF_NAME}(?:\\s+${STAFF_NAME})?`;
 const STAFF_HELLO = "(?:(?:hi|hello|hey)[,.]?\\s+)?";
 
 const PARTNER_STAFF_RULES: Array<{ partner: "Clever" | "HomeLight"; re: RegExp }> = [
-  { partner: "Clever", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?clever(?!')\b(?!\s*[.!]?[\s,]*\b(?:they|who|that)\b(?!['\u2019]))/i },
+  { partner: "Clever", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?clever(?!')\b(?!\s*[.!]?[\s,]*\b(?:they|who|that(?!['\u2019]s))\b)/i },
   { partner: "Clever", re: /\bi work\s+for\s+(?:the\s+)?clever(?!')\b/i },
   { partner: "Clever", re: /\bcalling\s+(?:on behalf of|from)\s+(?:the\s+)?clever(?!')\b/i },
   { partner: "Clever", re: /\bi(?:'m| am)\s+(?:a|the)\s+clever\s+(?:partner|staff|representative|rep)\b/i },
@@ -82,7 +82,7 @@ const PARTNER_STAFF_RULES: Array<{ partner: "Clever" | "HomeLight"; re: RegExp }
       "i"
     )
   },
-  { partner: "HomeLight", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?home\s*light(?!')\b(?!\s*[.!]?[\s,]*\b(?:they|who|that)\b(?!['\u2019]))/i },
+  { partner: "HomeLight", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?home\s*light(?!')\b(?!\s*[.!]?[\s,]*\b(?:they|who|that(?!['\u2019]s))\b)/i },
   { partner: "HomeLight", re: /\bi work\s+for\s+(?:the\s+)?home\s*light(?!')\b/i },
   {
     partner: "HomeLight",
@@ -316,9 +316,10 @@ export function schedulingTurnIsBlocked(text: string): boolean {
 const SCHEDULING_DENIAL_RE =
   /\b(?:not|don'?t|do not|doesn'?t|does not|didn'?t|did not|can'?t|cannot|won'?t|will not|isn'?t|is not|never|nope|nah|no one)\b|\bno[,.]/i;
 
-// A leading "okay" or "yes" does not make a counter-proposal a yes.
-const SCHEDULING_PROPOSAL_RE =
-  /\b(?:how about|what about|can we|instead|busy|rather|can you\s+(?:call|do))\b/i;
+// These move the time. They win over "3pm works, but how about 5".
+const SCHEDULING_COUNTER_RE = /\b(?:how about|what about|instead|busy|rather)\b/i;
+// "can we book it" can follow a settled time. It only blocks when no time was settled.
+const SCHEDULING_PROPOSAL_RE = /\b(?:can we|can you\s+(?:call|do))\b/i;
 
 /**
  * Clear agreement to a time: an English or Spanish yes, a turn that is only
@@ -332,7 +333,7 @@ export function isClearSchedulingConsent(text: string): boolean {
   const normalized = trimmed.toLowerCase().replace(/\s+/g, " ");
   if (normalized.endsWith("?")) return false;
   if (CLEAR_ACCEPT_RE.test(normalized) || CLEAR_ACCEPT_YES_RE.test(normalized)) return true; // pragma: allowlist secret
-  if (SCHEDULING_DENIAL_RE.test(normalized)) return false;
+  if (SCHEDULING_DENIAL_RE.test(normalized) || SCHEDULING_COUNTER_RE.test(normalized)) return false;
   if (
     STRONG_TIME_YES_RE.test(normalized) ||
     NUMBER_THEN_ACCEPT_RE.test(normalized) ||
