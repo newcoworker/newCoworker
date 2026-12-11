@@ -41,6 +41,10 @@ describe("classifyInboundHold", () => {
     expect(classifyInboundHold("I'd love to leave you a 5 star review")).toBeNull();
     expect(classifyInboundHold("happy to write a review")).toBeNull();
     expect(classifyInboundHold("how do I leave a review?")).toBeNull();
+    expect(classifyInboundHold("I will leave a bad Google review")).toMatchObject({ kind: "complaint" });
+    expect(classifyInboundHold("This deserves a negative Yelp review.")).toMatchObject({ kind: "complaint" });
+    expect(classifyInboundHold("Expect a poor review from me.")).toMatchObject({ kind: "complaint" });
+    expect(classifyInboundHold("I will leave a zero-star review.")).toMatchObject({ kind: "complaint" });
   });
 });
 
@@ -57,6 +61,10 @@ describe("partner staff", () => {
     expect(partnerStaffSelfId("I am working with Clever")).toBeNull();
     expect(partnerStaffSelfId("I'm a homeowner with HomeLight")).toBeNull();
     expect(partnerStaffSelfId("I work with Clever")).toBeNull();
+    expect(partnerStaffSelfId("I'm Dana from Clever")?.partner).toBe("Clever");
+    expect(partnerStaffSelfId("I am Dana Smith from HomeLight")?.partner).toBe("HomeLight");
+    expect(partnerStaffSelfId("Yeah. This is Dana Smith from Clever")?.partner).toBe("Clever");
+    expect(partnerStaffFromTranscript("Caller: This is Dana from Clever")?.partner).toBe("Clever");
   });
 
   it("reads caller lines and ignores the assistant", () => {
@@ -86,6 +94,9 @@ describe("email send claims", () => {
     expect(emailSendClaimReason("Did I email the link?")).toBeNull();
     expect(emailSendClaimReason("I will email you the link.")).toBeNull();
     expect(emailSendClaimReason("I emailed you yesterday.")).toBeNull();
+    expect(emailSendClaimReason("I've emailed you the link.")).toBe("email_send_claim");
+    expect(emailSendClaimReason("I've sent you an email.")).toBe("email_send_claim");
+    expect(emailSendClaimReason("I've emailed you yesterday.")).toBeNull();
     expect(emailSendClaimReason("")).toBeNull();
     expect(emailSendClaimReason("   ")).toBeNull();
     expect(rewriteUnbackedEmailClaim("I just emailed the link.", true)).toEqual({ // pragma: allowlist secret
@@ -194,6 +205,11 @@ describe("scheduling consent", () => {
     expect(isClearSchedulingConsent("el primero")).toBe(false);
     expect(isClearSchedulingConsent("I have one question")).toBe(false);
     expect(isClearSchedulingConsent("no se preocupe, a las 3 esta bien")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("no, I can't do 3pm")).toBe(false);
+    expect(isClearSchedulingConsent("that doesn't work at 3")).toBe(false);
+    expect(isClearSchedulingConsent("no one is free at 5")).toBe(false);
+    expect(isClearSchedulingConsent("does 3pm work?")).toBe(false);
+    expect(isClearSchedulingConsent("3pm works")).toBe(true); // pragma: allowlist secret
     expect(schedulingTurnIsBlocked("that\u2019s 3pm")).toBe(false); // pragma: allowlist secret
     expect(isClearSchedulingConsent("oui")).toBe(false);
     expect(isClearSchedulingConsent("bonjour")).toBe(false);

@@ -22,7 +22,7 @@ export type InboundHold = {
  * review".
  */
 const REVIEW_THREAT_RE =
-  /\b(?:bad|negative|terrible|horrible|discouraging|awful|one[- ]star|1[- ]star)\s+reviews?\b/i;
+  /\b(?:bad|negative|terrible|horrible|discouraging|awful|poor|zero[- ]star|one[- ]star|1[- ]star)\b(?:\s+[a-z0-9'-]+){0,3}\s+reviews?\b/i;
 
 const SERVICE_ANGER_RE =
   /\b(?:your|the) service (?:was|is) (?:pathetic|disgusting|outrageous|unacceptable)\b|\bthis is (?:a scam|a rip-?off|pathetic|outrageous|unacceptable)\b|\b(?:you|your (?:company|team)) (?:are|were|is|was) (?:pathetic|a scam|a rip-?off)\b|\b(?:furious|livid) (?:with|at) you\b|\bworst (?:service|experience)\b|\bnever (?:use|using) you again\b|\bwaste of (?:my )?money\b/i;
@@ -58,7 +58,9 @@ export type PartnerStaffHit = {
   quote: string;
 };
 
-const STAFF_NAME = "[A-Za-z][A-Za-z'-]{0,30}";
+const STAFF_NAME =
+  "(?!(?:a|an|the|seller|homeowner|agent|working|calling|just|not)\\b)[A-Za-z][A-Za-z'-]{1,30}";
+const STAFF_PERSON = `${STAFF_NAME}(?:\\s+${STAFF_NAME})?`;
 const STAFF_HELLO = "(?:(?:hi|hello|hey)[,.]?\\s+)?";
 
 const PARTNER_STAFF_RULES: Array<{ partner: "Clever" | "HomeLight"; re: RegExp }> = [
@@ -69,7 +71,14 @@ const PARTNER_STAFF_RULES: Array<{ partner: "Clever" | "HomeLight"; re: RegExp }
   {
     partner: "Clever",
     re: new RegExp(
-      `^${STAFF_HELLO}this is\\s+${STAFF_NAME}\\s+(?:from|with)\\s+(?:the\\s+)?clever(?!')\\b`,
+      `\\bi(?:'m| am)\\s+${STAFF_PERSON}\\s+from\\s+(?:the\\s+)?clever(?!')\\b`,
+      "i"
+    )
+  },
+  {
+    partner: "Clever",
+    re: new RegExp(
+      `\\b${STAFF_HELLO}this is\\s+${STAFF_PERSON}\\s+(?:from|with)\\s+(?:the\\s+)?clever(?!')\\b`,
       "i"
     )
   },
@@ -83,7 +92,14 @@ const PARTNER_STAFF_RULES: Array<{ partner: "Clever" | "HomeLight"; re: RegExp }
   {
     partner: "HomeLight",
     re: new RegExp(
-      `^${STAFF_HELLO}this is\\s+${STAFF_NAME}\\s+(?:from|with)\\s+(?:the\\s+)?home\\s*light(?!')\\b`,
+      `\\bi(?:'m| am)\\s+${STAFF_PERSON}\\s+from\\s+(?:the\\s+)?home\\s*light(?!')\\b`,
+      "i"
+    )
+  },
+  {
+    partner: "HomeLight",
+    re: new RegExp(
+      `\\b${STAFF_HELLO}this is\\s+${STAFF_PERSON}\\s+(?:from|with)\\s+(?:the\\s+)?home\\s*light(?!')\\b`,
       "i"
     )
   }
@@ -119,11 +135,11 @@ export function partnerStaffFromTranscript(transcript: string): PartnerStaffHit 
 }
 
 const EMAIL_CLAIM_RES: RegExp[] = [
-  /\bi just (?:emailed|e-mailed|sent)\b/i,
-  /\bi (?:have|'ve) (?:just )?(?:emailed|e-mailed)\b/i,
-  /\bi (?:emailed|e-mailed) (?:you |them )?(?:the |a )?link\b/i,
-  /\bi sent (?:you |them )(?:an |the )?emails?\b/i,
-  /\bsent (?:you |them )?the link (?:by |via |in |to your )?emails?\b/i
+  /\bi(?:'ve)?\s+just\s+(?:emailed|e-mailed|sent)\b/i,
+  /\bi(?:'ve|\s+have)(?:\s+just)?\s+(?:emailed|e-mailed)\b(?![^.?\n]{0,40}\b(?:yesterday|earlier|before|last|previously)\b)/i,
+  /\bi(?:'ve)?\s+(?:emailed|e-mailed)\s+(?:you\s+|them\s+)?(?:the\s+|a\s+)?link\b/i,
+  /\bi(?:'ve)?\s+sent\s+(?:you\s+|them\s+)(?:an\s+|the\s+)?emails?\b/i,
+  /\bsent\s+(?:you\s+|them\s+)?the\s+link\s+(?:by\s+|via\s+|in\s+|to\s+your\s+)?emails?\b/i
 ];
 
 export const UNBACKED_EMAIL_SENTENCE = "I was not able to email that.";
@@ -231,15 +247,21 @@ export function schedulingTurnIsBlocked(text: string): boolean {
   return false;
 }
 
+const SCHEDULING_DENIAL_RE =
+  /\b(?:not|don'?t|do not|doesn'?t|does not|didn'?t|did not|can'?t|cannot|won'?t|will not|isn'?t|is not|never|nope|nah|no one)\b|\bno[,.]/i;
+
 /**
- * Clear agreement to a time: an English or Spanish yes, an ordinal, or a
- * named clock. Confused, filler, and non-Latin replies are never agreement.
+ * Clear agreement to a time: an English or Spanish yes, or a named clock.
+ * A question, a refusal, confused speech, filler, and non-Latin replies
+ * are never agreement.
  */
 export function isClearSchedulingConsent(text: string): boolean {
   const trimmed = foldSpeech(text).trim();
   if (!trimmed || schedulingTurnIsBlocked(trimmed)) return false;
   const normalized = trimmed.toLowerCase().replace(/\s+/g, " ");
+  if (normalized.endsWith("?")) return false;
   if (CLEAR_ACCEPT_RE.test(normalized) || CLEAR_ACCEPT_YES_RE.test(normalized)) return true; // pragma: allowlist secret
+  if (SCHEDULING_DENIAL_RE.test(normalized)) return false;
   return CLEAR_TIME_AGREEMENT_RE.test(normalized);
 }
 
