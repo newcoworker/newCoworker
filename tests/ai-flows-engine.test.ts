@@ -643,6 +643,24 @@ describe("renderTemplate", () => {
   it("collapseEmpty is OFF by default (every non-message caller unchanged)", () => {
     expect(renderTemplate("Hi {{vars.lead_name}}!", { vars: { lead_name: "" } })).toBe("Hi !");
   });
+  it("collapseEmpty drops a leading comma and a leftover double space when the first name is empty", () => {
+    const empty = { vars: { first_name: "", lead_first_name: null } };
+    expect(
+      renderTemplate("{{first_name}}, closing your file today.", empty, { collapseEmpty: true }) // pragma: allowlist secret
+    ).toBe("closing your file today.");
+    expect(
+      renderTemplate("{{vars.lead_first_name}}, closing your file today.", empty, { collapseEmpty: true }) // pragma: allowlist secret
+    ).toBe("closing your file today.");
+    expect(
+      renderTemplate("Hello {{first_name}}  there.", empty, { collapseEmpty: true }) // pragma: allowlist secret
+    ).toBe("Hello there.");
+    expect(
+      renderTemplate("Note:\n{{first_name}}, closing your file.", empty, { collapseEmpty: true }) // pragma: allowlist secret
+    ).toBe("Note: closing your file.");
+    expect(
+      renderTemplate("{{first_name}}, closing your file today.", { first_name: "Pat" }, { collapseEmpty: true }) // pragma: allowlist secret
+    ).toBe("Pat, closing your file today.");
+  });
 });
 
 describe("hasUnresolvedPlaceholders", () => {

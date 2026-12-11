@@ -16,6 +16,8 @@
  * out, and a new "1pm works" becomes the choice.
  */
 
+import { schedulingTurnIsBlocked } from "../../../supabase/functions/_shared/conversation_guards";
+
 export type OfferedSlot = {
   id: string;
   startIso: string;
@@ -427,6 +429,9 @@ function matchCallerTurn(
 ): TurnMatch {
   const normalized = normalizeUtterance(text);
   if (isQuestion(normalized)) return { kind: "none", negatedIds: [] };
+  // Confused, filler, or non-Latin speech is not a choice, even when a
+  // clock word survived the transcript.
+  if (schedulingTurnIsBlocked(normalized)) return { kind: "none", negatedIds: [] };
   const zone = zoneFromText(normalized) ?? timeZone;
   const positives: OfferedSlot[] = [];
   const negatedIds: string[] = [];

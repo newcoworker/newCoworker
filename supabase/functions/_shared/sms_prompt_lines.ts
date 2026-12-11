@@ -160,8 +160,10 @@ export const SMS_GROUNDED_ACTIONS_LINE =
   "mention invites. When the texter asks you to email them the calendar, " +
   "call send_email to the exact address they gave with the full booking " +
   "page URL in the body, and only say it was sent when send_email " +
-  "returns ok. If send_email fails or is unavailable, say plainly it did " +
-  "not send and give them the full booking page URL in the text instead. " +
+  "returns ok. Never say you emailed, just emailed, or sent an email " +
+  "unless send_email returned ok in this conversation. If send_email " +
+  "fails or is unavailable, say plainly it did not send and give them " +
+  "the full booking page URL in the text instead. " +
   "Take the weekday straight from the current date/time line, never guess " +
   "it. Never invent or guess email addresses, phone " +
   "numbers, times, or confirmation details; if you need one, ask for " +

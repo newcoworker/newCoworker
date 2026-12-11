@@ -264,6 +264,20 @@ export function resolvePlaceholder(scope: Record<string, unknown>, path: string)
   return spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
 }
 
+/**
+ * After an emptied placeholder, drop a comma that would now lead the text
+ * or a line ("{{first_name}}, closing your file" must not become
+ * ", closing your file") and collapse the double spaces an emptied
+ * placeholder leaves behind. Only called when a placeholder actually
+ * rendered empty, so a filled template keeps its spacing.
+ */
+function tidyEmptiedPlaceholder(rendered: string): string {
+  return rendered
+    .replace(/(^|\n)[ \t]*,[ \t]*/g, "$1")
+    .replace(/([:;])[ \t]*,[ \t]*/g, "$1 ")
+    .replace(/[ \t]{2,}/g, " ");
+}
+
 /** A placeholder's scalar string value, or "" for missing/object/null. */
 function placeholderValue(scope: Record<string, unknown>, path: string): string {
   const v = resolvePlaceholder(scope, path);
@@ -301,11 +315,15 @@ export function renderTemplate(
   // A variable value (a seller note that says "no phone") is not rewritten,
   // and a template that does not use those claims is unchanged.
   const source = reconcileNoPhoneClaim(template, vars);
+  let emptied = false;
   const rendered = !opts?.collapseEmpty
     ? source.replace(PLACEHOLDER_RE, (_full, path: string) => placeholderValue(active, path))
     : source.replace(PLACEHOLDER_WITH_WS_RE, (_full, ws: string, prep: string, path: string) => {
         const value = placeholderValue(active, path);
-        if (value === "") return "";
+        if (value === "") {
+          emptied = true; // pragma: allowlist secret
+          return "";
+        }
         // A sentinel location ("the area", "unknown", ...) drops the whole
         // prepositional phrase ("your move in {{vars.lead_city}}" reads
         // "your move"), but a bare sentinel with no preposition ("Details:
@@ -320,7 +338,8 @@ export function renderTemplate(
         }
         return ws + prep + value;
       });
-  return clock ? applyCoupleOfHours(rendered, clock.phrase) : rendered;
+  const tidied = opts?.collapseEmpty && emptied ? tidyEmptiedPlaceholder(rendered) : rendered;
+  return clock ? applyCoupleOfHours(tidied, clock.phrase) : tidied;
 }
 
 /**

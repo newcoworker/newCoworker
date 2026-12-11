@@ -1409,6 +1409,22 @@ describe("composeIntakeLeadSms: AI-first claim callback", () => {
     expect(text).not.toContain("Transferred via");
   });
 
+  it("does not file a caller who is with Clever as a missed warm handoff", () => {
+    const text = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: { name: "Dana", phone: "+15551112222" },
+      transferFromE164: "+14155550107",
+      transcript: "AI: Who is calling?\nClient: I'm with clever.",
+      maxChars: 3000
+    });
+    expect(text).toContain("Clever partner staff called");
+    expect(text).toContain("This is not a new lead");
+    expect(text).toContain("Outcome: partner staff, not a lead");
+    expect(text).not.toContain("missed the warm handoff");
+    expect(text).not.toContain("Name: Dana");
+    expect(text).not.toContain("Transferred via");
+  });
+
   it("keeps an ordinary live transfer from the same line unchanged", () => {
     const text = composeIntakeLeadSms({
       businessName: "Amy Laidlaw Real Estate",

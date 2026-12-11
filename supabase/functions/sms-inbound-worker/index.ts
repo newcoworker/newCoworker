@@ -54,7 +54,12 @@ import {
   loadFlowRunContextDetailed
 } from "../_shared/ai_flows/run_context.ts";
 import { reportAgreedCallback as reportAgreedCallbackShared } from "../_shared/ai_flows/agreed_callback_report.ts";
-import { loadContactTimeline, loadOwnerManualContext, loadOwnerOfferLines } from "../_shared/contact_context.ts";
+import { loadContactTimeline, loadOwnerManualPromptParts, loadOwnerOfferLines } from "../_shared/contact_context.ts";
+import {
+  assistantEmailSucceeded,
+  classifyInboundHold,
+  emailSendClaimReason
+} from "../_shared/conversation_guards.ts";
 import {
   directHandlingTurnLine,
   guardLeadPricingReply,
@@ -1085,6 +1090,63 @@ function assistantMessageStandsAlone(latest: string | null): boolean {
  */
 function assistantAwaitsAnswer(latest: string | null): boolean {
   return latest !== null && assistantMessageInvitesReply(latest);
+}
+
+/**
+ * Whether an assistant email went out during this job. A failed read is
+ * not a send: the reply must not claim one. When the turn names addresses,
+ * the send must be to one of them. When it names none, any assistant send
+ * in the window counts.
+ */
+function emailsMentioned(text: string): string[] {
+  const found = text.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? [];
+  return [...new Set(found.map((email) => email.toLowerCase()))];
+}
+
+async function assistantEmailSentSince(
+  supabase: SupabaseClient<any, any, any>,
+  businessId: string,
+  sinceMs: number,
+  toEmails?: readonly string[]
+): Promise<boolean> {
+  try {
+    const sinceIso = new Date(sinceMs).toISOString();
+    type EmailRow = {
+      source?: string | null;
+      direction?: string | null;
+      created_at?: string | null;
+      to_email?: string | null;
+    };
+    const vpsRead = await edgeIsVpsReadMode(supabase, businessId);
+    const rows = vpsRead
+      ? await edgeReadMovedRowsOrNull<EmailRow>(supabase, businessId, {
+          table: "email_log",
+          columns: ["source", "direction", "created_at", "to_email"],
+          filters: [
+            { column: "business_id", op: "eq", value: businessId },
+            { column: "direction", op: "eq", value: "outbound" },
+            { column: "created_at", op: "gte", value: sinceIso }
+          ],
+          order: [{ column: "created_at", ascending: false }],
+          limit: 8
+        })
+      : (
+          (
+            await supabase
+              .from("email_log")
+              .select("source, direction, created_at, to_email")
+              .eq("business_id", businessId)
+              .eq("direction", "outbound")
+              .gte("created_at", sinceIso)
+              .order("created_at", { ascending: false })
+              .limit(8)
+          ).data as EmailRow[] | null
+        );
+    return assistantEmailSucceeded(rows, sinceMs, toEmails);
+  } catch (err) {
+    console.error("assistant email lookup", err);
+    return false;
+  }
 }
 
 async function clearJobReplyCache(
@@ -2156,6 +2218,49 @@ serve(async (req: Request) => {
       continue;
     }
 
+    // Angry complaints and partner-portal reminders get no AI reply and no
+    // emoji. The owner is paged so a person handles it.
+    const inboundHold = !job.staff_kind ? classifyInboundHold(userText) : null;
+    if (inboundHold && fromE164) {
+      await escalateToHuman(supabase, {
+        businessId: job.business_id,
+        contactE164: fromE164,
+        reason: inboundHold.reason,
+        intent: inboundHold.kind,
+        inboundPreview: userText.slice(0, 300),
+        notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
+        bearer: serviceKey
+      });
+      await supabase.rpc("complete_sms_inbound_job", {
+        p_job_id: job.id,
+        p_status: "done",
+        p_telnyx_outbound_message_id: null,
+        p_rowboat_conversation_id: null,
+        p_last_error: inboundHold.kind
+      });
+      await clearJobReplyCache(supabase, job.id);
+      const { error: holdStampErr } = await supabase
+        .from("sms_inbound_jobs")
+        .update({ customer_e164: fromE164 })
+        .eq("id", job.id)
+        .is("customer_e164", null);
+      if (holdStampErr) console.error("hold-for-owner customer_e164 stamp", holdStampErr);
+      const { error: holdMemErr } = await supabase.rpc("record_customer_interaction", {
+        p_business_id: job.business_id,
+        p_customer_e164: fromE164,
+        p_channel: "sms",
+        p_display_name: null
+      });
+      if (holdMemErr) console.error("record_customer_interaction (hold for owner)", holdMemErr);
+      await telemetryRecord(supabase, "sms_worker_held_for_owner", {
+        job_id: job.id,
+        business_id: job.business_id,
+        kind: inboundHold.kind
+      });
+      processed += 1;
+      continue;
+    }
+
     // AiFlow suppression: a matched flow with options.suppressDefaultReply owns
     // the response to this inbound (either a newly queued run, or a parked
     // wait_for_reply whose flow set that flag), so skip the normal Coworker
@@ -3088,10 +3193,14 @@ serve(async (req: Request) => {
       // skip the full timeline, so this short block is what keeps a manual
       // correction visible on the next lead reply. Cached re-sends never
       // start a model turn.
-      const ownerManualContext =
+      const ownerManualParts =
         cachedResend || !fromE164
-          ? null
-          : await loadOwnerManualContext(supabase, job.business_id, fromE164);
+          ? { block: null, userTurnNote: null }
+          : await loadOwnerManualPromptParts(supabase, job.business_id, fromE164);
+      const ownerManualContext = ownerManualParts.block;
+      if (ownerManualParts.userTurnNote) {
+        flowAnswerNote = [flowAnswerNote, ownerManualParts.userTurnNote].filter(Boolean).join(" ");
+      }
       // The texter's E.164 is ALWAYS stated, even on first contact with no
       // memory row: the Rowboat tool webhook (/api/rowboat/tool-call) has no
       // caller context, so the customer tools require an explicit `phone`
@@ -4294,7 +4403,18 @@ serve(async (req: Request) => {
         // this reply answers. The Joseph case ("No response?") asks
         // for no call, so it still has no backing and stays refused.
         leadAskedForCallThisTurn: leadAskedForCall(userText),
-        personNames
+        personNames,
+        emailSentThisTurn: emailSendClaimReason(reply)
+          ? await (async () => {
+              const mentioned = emailsMentioned(`${userText}\n${reply}`);
+              return assistantEmailSentSince(
+                supabase,
+                job.business_id,
+                jobStartedAt,
+                mentioned.length > 0 ? mentioned : undefined
+              );
+            })()
+          : undefined
       });
       if (!guarded.ok) {
         const isPresenceClaim = guarded.reason === "physical_presence_claim";

@@ -18,6 +18,7 @@ import {
 } from "@/lib/customer-memory/capture-contact";
 import { coerceOwnerPhoneToE164 } from "@/lib/phone/e164";
 import { logger } from "@/lib/logger";
+import { partnerStaffSelfId } from "../../../../../../supabase/functions/_shared/conversation_guards";
 
 /** Structural E.164 guard, only link the profile when we have a real number. */
 const E164_RE = /^\+[1-9]\d{6,14}$/;
@@ -118,6 +119,36 @@ export async function POST(request: Request) {
         : null;
     const contactE164 = coerceOwnerPhoneToE164(args.phone) ?? trustedCallerE164;
     let emailInvalid = false;
+    const staff = partnerStaffSelfId(
+      [args.name, args.reason, args.notes].filter((part) => typeof part === "string").join("\n")
+    );
+    // Clever / HomeLight staff identifying themselves are not a new lead.
+    // A high-urgency capture still pages the owner. The contact row is not created.
+    if (staff) {
+      if (args.urgency === "high") {
+        try {
+          const summary = args.reason
+            ? `Urgent call: ${args.reason}`.slice(0, 200)
+            : "Urgent caller request";
+          await dispatchUrgentNotification({
+            businessId: envelope.businessId,
+            summary,
+            kind: "voice_capture",
+            payload: { logId, ...logPayload, partnerStaff: staff.partner }
+          });
+        } catch (err) {
+          logger.warn("voice-tools/capture: staff notification dispatch failed", {
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
+      return voiceToolResponse({
+        ok: true, // pragma: allowlist secret
+        data: { logId, partnerStaff: staff.partner },
+        message:
+          "This caller is partner staff, not a lead. Do not file them as a new lead and do not describe a missed warm handoff."
+      });
+    }
     if (contactE164) {
       const captured = await ensureCapturedContact(envelope.businessId, {
         e164: contactE164,

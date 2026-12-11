@@ -39,7 +39,11 @@ import {
   edgeIsVpsReadMode,
   edgeReadMovedRowsOrNull
 } from "./residency.ts";
-import { formatOwnerManualContext, isOwnerManualSmsSource } from "./owner_manual_context.ts";
+import {
+  formatOwnerManualContext,
+  isOwnerManualSmsSource,
+  ownerManualUserTurnNote
+} from "./owner_manual_context.ts";
 
 /** How far back an interaction still counts as recent context. */
 export const CONTACT_TIMELINE_LOOKBACK_HOURS = 72;
@@ -416,13 +420,26 @@ export async function loadOwnerManualContext(
   businessId: string,
   contactE164: string
 ): Promise<string | null> {
+  const parts = await loadOwnerManualPromptParts(supabase, businessId, contactE164);
+  return parts.block;
+}
+
+/** Preamble block plus the user-turn note, from one lookup. */
+export async function loadOwnerManualPromptParts(
+  supabase: AnyClient,
+  businessId: string,
+  contactE164: string
+): Promise<{ block: string | null; userTurnNote: string | null }> {
   try {
     const picked = await loadOwnerManualRows(supabase, businessId, contactE164);
-    if (!picked) return null;
-    return formatOwnerManualContext(picked);
+    if (!picked) return { block: null, userTurnNote: null };
+    return {
+      block: formatOwnerManualContext(picked),
+      userTurnNote: ownerManualUserTurnNote(picked)
+    };
   } catch (err) {
     console.error("contact_context: owner manual lookup", err);
-    return null;
+    return { block: null, userTurnNote: null };
   }
 }
 

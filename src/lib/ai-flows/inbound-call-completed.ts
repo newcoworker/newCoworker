@@ -32,6 +32,7 @@ import {
   type InboundCallFacts
 } from "@/lib/ai-flows/inbound-call-eligibility";
 import { isPlaceholderLeadName } from "../../../supabase/functions/_shared/ai_flows/engine";
+import { partnerStaffSelfId } from "../../../supabase/functions/_shared/conversation_guards";
 import { tagsHaveDncTag } from "../../../supabase/functions/_shared/do_not_contact";
 import { isTestModeTrigger } from "../../../supabase/functions/_shared/ai_flows/test_mode";
 import {
@@ -495,6 +496,11 @@ export async function handleInboundCallCompleted(
   } catch (err) {
     console.error("inbound-call-completed: turns", errText(err));
     return skipped("turns_unreadable");
+  }
+
+  // Partner staff ("I'm with clever") are not a new lead and do not enroll.
+  if (partnerStaffSelfId(turns.join("\n"))) {
+    return skipped("partner_staff");
   }
 
   const facts: InboundCallFacts = {

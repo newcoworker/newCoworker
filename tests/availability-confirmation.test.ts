@@ -49,6 +49,12 @@ describe("availability confirmation guard", () => {
     await runAvailabilityProviderMatrix();
   });
 
+  it("treats a promised callback at a clock as a time confirmation", () => {
+    expect(replyNeedsAvailabilityCheck("The owner will call you at 3pm.", "ok")).toBe(true); // pragma: allowlist secret
+    expect(replyNeedsAvailabilityCheck("I will call you later.", "ok")).toBe(false);
+    expect(replyNeedsAvailabilityCheck("The owner will not call you at 3pm.", "ok")).toBe(false);
+  });
+
   it("keeps the voice-bridge copy identical aside from the timezone import", () => {
     const canonical = readFileSync("supabase/functions/_shared/availability_confirmation.ts", "utf8");
     const bridge = readFileSync("vps/voice-bridge/src/availability-confirmation.ts", "utf8");

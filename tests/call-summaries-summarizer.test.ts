@@ -520,6 +520,40 @@ describe("summarizeCallTranscript", () => {
     });
   });
 
+  it("does not summarize partner staff as a missed warm handoff", async () => {
+    const generate = generateOk(
+      JSON.stringify({
+        summary: "New lead, the team missed the warm handoff.",
+        sentiment: "neutral"
+      })
+    );
+    const { db, updates } = makeDb({
+      turns: {
+        data: [
+          { role: "caller", content: "I'm with clever." },
+          { role: "assistant", content: "Thanks for calling." }
+        ],
+        error: null
+      }
+    });
+    const result = await summarizeCallTranscript(BIZ, TID, {
+      client: db,
+      generate,
+      meter: meterMock
+    });
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (result.ok) {
+      expect(result.summary).toBe(
+        "Partner staff called. This was not a new lead and not a missed warm handoff."
+      );
+    }
+    expect(updates[1]).toMatchObject({
+      summary: "Partner staff called. This was not a new lead and not a missed warm handoff."
+    });
+    const spy = generate as unknown as { mock: { calls: Array<[{ systemInstruction?: string }]> } };
+    expect(spy.mock.calls[0]?.[0]?.systemInstruction ?? "").toContain("partner staff");
+  });
+
   it("persists summary + sentiment and meters the spend on success", async () => {
     const generate = generateOk();
     const { db, updates } = makeDb({});

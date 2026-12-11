@@ -188,6 +188,17 @@ beforeEach(() => {
 });
 
 describe("handleInboundCallCompleted", () => {
+  it("does not create a lead when the caller is Clever or HomeLight staff", async () => {
+    const script = makeDb([transcript(), turns(["I'm with clever"])]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result).toEqual({ action: "skipped", reason: "partner_staff", enqueued: 0 });
+    expect(ensureCapturedContact).not.toHaveBeenCalled();
+  });
+
   it("enrolls an eligible caller, tags an existing contact, and skips a second door", async () => {
     const script = makeDb([
       transcript(),

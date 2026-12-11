@@ -3,6 +3,7 @@ import {
   formatOwnerManualContext,
   isOwnerCorrection,
   isOwnerManualSmsSource,
+  ownerManualUserTurnNote,
   postOwnerManualCorrection
 } from "../supabase/functions/_shared/owner_manual_context";
 
@@ -37,7 +38,18 @@ describe("owner manual context", () => {
       { at: "2026-10-26T17:00:00Z", body: "first" }
     ]);
     expect(block).toContain("OWNER MESSAGES ALREADY SENT");
+    expect(block).toContain("Owner (human) sent: first");
+    expect(block).toContain("booking");
     expect(block?.indexOf("first")).toBeLessThan(block?.indexOf("second") ?? 0);
+    expect(ownerManualUserTurnNote([])).toBeNull();
+    expect(ownerManualUserTurnNote([{ at: "", body: "no time" }])).toBeNull();
+    const note = ownerManualUserTurnNote([
+      { at: "2026-10-26T17:00:00Z", body: "I'm going to release the 11:30 slot" },
+      { at: "2026-10-26T18:00:00Z", body: "later note" }
+    ]);
+    expect(note).toContain("The owner (a human)");
+    expect(note).toContain("later note");
+    expect(note).toContain("all set");
   });
 
   it("skips a post that is not a correction or has no platform", async () => {

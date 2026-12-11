@@ -41,6 +41,11 @@ import { logger } from "@/lib/logger";
 // missing it entirely.
 import { NO_EM_DASH_PROMPT_LINE } from "../../../supabase/functions/_shared/sms_prompt_lines";
 import {
+  PARTNER_STAFF_SUMMARY_INSTRUCTION,
+  partnerStaffFromTranscript,
+  partnerStaffSummaryOrSafe
+} from "../../../supabase/functions/_shared/conversation_guards";
+import {
   claimCallSummaryOrSafe,
   claimSummaryInstructionFor,
   deliverWarmCallSummary,
@@ -456,16 +461,20 @@ export async function summarizeCallTranscript(
   // warm one, which would frame the summary as two people on a call.
   const claimInstruction = await claimSummaryInstructionFor(db, callControlId);
   const warmInstruction = await warmSummaryInstructionFor(db, callControlId);
+  const staffCaller = partnerStaffFromTranscript(transcriptText);
   const direction = row.direction === "outbound" ? "outbound" : "inbound";
   // The default path is direction-aware (an outbound call is one the
   // business placed) and mailbox-aware (a greeting is machine audio, never
   // the lead calling back). The claim and warm instructions already frame
-  // their calls, so they take no direction or mailbox framing.
+  // their calls, so they take no direction or mailbox framing. Partner
+  // staff who name themselves beat the warm and default frames, and yield
+  // to a robot claim call, which is already not a lead.
   let systemInstruction =
     claimInstruction ??
+    (staffCaller ? `${PARTNER_STAFF_SUMMARY_INSTRUCTION}\n\n${NO_EM_DASH_PROMPT_LINE}` : null) ??
     warmInstruction ??
     (direction === "outbound" ? OUTBOUND_CALL_SUMMARY_INSTRUCTION : SYSTEM_INSTRUCTION);
-  if (isMailbox && !claimInstruction && !warmInstruction) {
+  if (isMailbox && !claimInstruction && !staffCaller && !warmInstruction) {
     systemInstruction = `${systemInstruction}\n\n${MAILBOX_CALL_SUMMARY_ADDENDUM}`;
   }
   const userText = `Call transcript:\n${clampTranscriptText(transcriptText)}`;
@@ -546,7 +555,11 @@ export async function summarizeCallTranscript(
       : parsed.summary;
   // A partner robot call is never a voicemail, a live transfer, or a
   // confirmed claim on the call page, whatever the model wrote.
-  const summary = claimInstruction ? claimCallSummaryOrSafe(guardedSummary) : guardedSummary;
+  const summary = claimInstruction
+    ? claimCallSummaryOrSafe(guardedSummary)
+    : staffCaller
+      ? partnerStaffSummaryOrSafe(guardedSummary)
+      : guardedSummary;
 
   const { error: writeErr } = await db
     .from("voice_call_transcripts")
