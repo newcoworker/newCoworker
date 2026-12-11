@@ -1094,7 +1094,9 @@ function assistantAwaitsAnswer(latest: string | null): boolean {
 
 /**
  * Whether an assistant email went out during this job. A failed read is
- * not a send: the reply must not claim one.
+ * not a send: the reply must not claim one. When the turn names addresses,
+ * the send must be to one of them. When it names none, any assistant send
+ * in the window counts.
  */
 function emailsMentioned(text: string): string[] {
   const found = text.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) ?? [];
@@ -1105,7 +1107,7 @@ async function assistantEmailSentSince(
   supabase: SupabaseClient<any, any, any>,
   businessId: string,
   sinceMs: number,
-  toEmails: readonly string[]
+  toEmails?: readonly string[]
 ): Promise<boolean> {
   try {
     const sinceIso = new Date(sinceMs).toISOString();
@@ -4403,12 +4405,15 @@ serve(async (req: Request) => {
         leadAskedForCallThisTurn: leadAskedForCall(userText),
         personNames,
         emailSentThisTurn: emailSendClaimReason(reply)
-          ? await assistantEmailSentSince(
-              supabase,
-              job.business_id,
-              jobStartedAt,
-              emailsMentioned(`${userText}\n${reply}`)
-            )
+          ? await (async () => {
+              const mentioned = emailsMentioned(`${userText}\n${reply}`);
+              return assistantEmailSentSince(
+                supabase,
+                job.business_id,
+                jobStartedAt,
+                mentioned.length > 0 ? mentioned : undefined
+              );
+            })()
           : undefined
       });
       if (!guarded.ok) {

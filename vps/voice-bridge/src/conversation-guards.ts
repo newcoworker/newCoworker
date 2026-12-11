@@ -135,7 +135,8 @@ export function partnerStaffFromTranscript(transcript: string): PartnerStaffHit 
 }
 
 const EMAIL_CLAIM_RES: RegExp[] = [
-  /\bi(?:'ve)?\s+just\s+(?:emailed|e-mailed|sent)\b/i,
+  /\bi(?:'ve)?\s+just\s+(?:emailed|e-mailed)\b/i,
+  /\bi(?:'ve)?\s+just\s+sent\s+(?:you\s+|them\s+)?(?:an\s+|a\s+|the\s+)?e-?mails?\b/i,
   /\bi(?:'ve|\s+have)(?:\s+just)?\s+(?:emailed|e-mailed)\b(?![^.?\n]{0,40}\b(?:yesterday|earlier|before|last|previously)\b)/i,
   /\bi(?:'ve)?\s+(?:emailed|e-mailed)\s+(?:you\s+|them\s+)?(?:the\s+|a\s+)?link\b/i,
   /\bi(?:'ve)?\s+sent\s+(?:you\s+|them\s+)(?:an\s+|the\s+)?emails?\b/i,
@@ -188,15 +189,21 @@ export type AssistantEmailRow = {
 
 const ASSISTANT_EMAIL_SOURCES = new Set(["sms_assistant", "voice_assistant"]);
 
-/** Set when a row shows an assistant email that went out at or after `sinceMs`. */
+/**
+ * Set when a row shows an assistant email that went out at or after `sinceMs`.
+ * An omitted or empty address list does not filter. A non-empty list requires
+ * `to_email` to be one of those addresses.
+ */
 export function assistantEmailSucceeded(
   rows: AssistantEmailRow[] | null,
   sinceMs: number,
   toEmails?: readonly string[]
 ): boolean {
   if (!rows) return false;
-  if (toEmails && toEmails.length === 0) return false;
-  const allowed = toEmails ? new Set(toEmails.map((email) => email.toLowerCase())) : null;
+  const allowed =
+    toEmails && toEmails.length > 0
+      ? new Set(toEmails.map((email) => email.toLowerCase()))
+      : null;
   return rows.some((row) => {
     if (row.direction && row.direction !== "outbound") return false;
     if (!row.source || !ASSISTANT_EMAIL_SOURCES.has(row.source)) return false;
@@ -210,7 +217,11 @@ export function assistantEmailSucceeded(
 }
 
 const CONFUSION_RE =
-  /\b(?:huh|what do you mean|i don'?t understand|i do not understand|no entiendo|no entend[ií]|come again|pardon|sorry what|repeat that|say that again|no s[eé](?:\s+que\b|$))\b/i;
+  /\b(?:huh|what do you mean|i don'?t understand|i do not understand|no entiendo|no entend[ií]|come again|pardon|sorry what|repeat that|say that again)\b/i;
+
+// "no sé" is uncertainty. The accent is not a word character in a non-unicode
+// boundary, so this check uses the unicode flag and does not consume the comma.
+const NO_SE_RE = /\bno s[eé](?=\s*,|\s+que\b|$)/iu;
 
 const FILLER_ONLY_RE = /^(?:uh+|um+|er+|ah+|mm+|hmm+|mhm+|mm-?hmm|uh-?huh|hello|hi|hey)[.!?]*$/i;
 
@@ -231,7 +242,7 @@ const CLEAR_ACCEPT_YES_RE =
   /^(?:yes|yeah|yep|yup|si|sí|sure|ok|okay|claro)(?:[, ]+(?:please|book it|that works|that one|do it|go ahead|that'?s fine))+[.!?]?$/i;
 
 const CLEAR_TIME_AGREEMENT_RE =
-  /\b(?:\d{1,2}(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)|(?:at|a las)\s+(?:\d{1,2}|diez|once|doce|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)\b|(?:ten|eleven|twelve|two|three|four|five|six|seven|eight|nine|diez|once|doce)\b[^.?\n]{0,24}\b(?:works|ok|okay|yes|si|sí|bien|perfecto))\b/i;
+  /\b(?:\d{1,2}(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)|(?:at|a las)\s+(?:\d{1,2}|diez|once|doce|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)\b|(?:\d{1,2}(?::[0-5]\d)?|ten|eleven|twelve|two|three|four|five|six|seven|eight|nine|diez|once|doce)\b[^.?\n]{0,16}\b(?:works|ok|okay|yes|si|sí|bien|perfecto))\b/i;
 
 /**
  * Confused, filler, or non-Latin speech. The booking matcher must not
@@ -243,7 +254,7 @@ export function schedulingTurnIsBlocked(text: string): boolean {
   if (NON_LATIN_LETTER_RE.test(trimmed)) return true; // pragma: allowlist secret
   const normalized = trimmed.toLowerCase().replace(/\s+/g, " ");
   if (FILLER_ONLY_RE.test(normalized)) return true; // pragma: allowlist secret
-  if (CONFUSION_RE.test(normalized)) return true; // pragma: allowlist secret
+  if (CONFUSION_RE.test(normalized) || NO_SE_RE.test(normalized)) return true; // pragma: allowlist secret
   return false;
 }
 

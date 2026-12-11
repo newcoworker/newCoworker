@@ -97,6 +97,9 @@ describe("email send claims", () => {
     expect(emailSendClaimReason("I've emailed you the link.")).toBe("email_send_claim");
     expect(emailSendClaimReason("I've sent you an email.")).toBe("email_send_claim");
     expect(emailSendClaimReason("I've emailed you yesterday.")).toBeNull();
+    expect(emailSendClaimReason("I just sent you a text.")).toBeNull();
+    expect(emailSendClaimReason("I just sent the details over.")).toBeNull();
+    expect(emailSendClaimReason("I just sent you an email.")).toBe("email_send_claim");
     expect(emailSendClaimReason("")).toBeNull();
     expect(emailSendClaimReason("   ")).toBeNull();
     expect(rewriteUnbackedEmailClaim("I just emailed the link.", true)).toEqual({ // pragma: allowlist secret
@@ -179,6 +182,20 @@ describe("email send claims", () => {
       )
     ).toBe(true); // pragma: allowlist secret
     expect(assistantEmailSucceeded([], since, [])).toBe(false);
+    expect(
+      assistantEmailSucceeded(
+        [
+          {
+            source: "sms_assistant",
+            direction: "outbound",
+            created_at: "2026-12-11T18:02:00.000Z",
+            to_email: "lead@example.com"
+          }
+        ],
+        since,
+        []
+      )
+    ).toBe(true); // pragma: allowlist secret
   });
 });
 
@@ -210,6 +227,10 @@ describe("scheduling consent", () => {
     expect(isClearSchedulingConsent("no one is free at 5")).toBe(false);
     expect(isClearSchedulingConsent("does 3pm work?")).toBe(false);
     expect(isClearSchedulingConsent("3pm works")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("3 works")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("10:00 works")).toBe(true); // pragma: allowlist secret
+    expect(schedulingTurnIsBlocked("no sé, 3pm")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("no sé, 3pm")).toBe(false);
     expect(schedulingTurnIsBlocked("that\u2019s 3pm")).toBe(false); // pragma: allowlist secret
     expect(isClearSchedulingConsent("oui")).toBe(false);
     expect(isClearSchedulingConsent("bonjour")).toBe(false);
