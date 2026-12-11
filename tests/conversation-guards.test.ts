@@ -239,6 +239,9 @@ describe("scheduling consent", () => {
     expect(isClearSchedulingConsent("how about 5pm")).toBe(false);
     expect(isClearSchedulingConsent("can you call at 5pm")).toBe(false);
     expect(isClearSchedulingConsent("I'm busy at 3")).toBe(false);
+    expect(isClearSchedulingConsent("okay how about 5pm")).toBe(false);
+    expect(isClearSchedulingConsent("ok, can we do 5pm instead")).toBe(false);
+    expect(isClearSchedulingConsent("yes I'm busy at 3")).toBe(false);
     expect(isClearSchedulingConsent("yes, I have 2 kids")).toBe(false);
     expect(isClearSchedulingConsent("yes I need 3 quotes")).toBe(false);
     expect(isClearSchedulingConsent("yes, I have two kids")).toBe(false);

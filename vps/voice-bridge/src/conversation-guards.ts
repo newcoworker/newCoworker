@@ -311,6 +311,10 @@ export function schedulingTurnIsBlocked(text: string): boolean {
 const SCHEDULING_DENIAL_RE =
   /\b(?:not|don'?t|do not|doesn'?t|does not|didn'?t|did not|can'?t|cannot|won'?t|will not|isn'?t|is not|never|nope|nah|no one)\b|\bno[,.]/i;
 
+// A leading "okay" or "yes" does not make a counter-proposal a yes.
+const SCHEDULING_PROPOSAL_RE =
+  /\b(?:how about|what about|can we|instead|busy|rather|can you\s+(?:call|do))\b/i;
+
 /**
  * Clear agreement to a time: an English or Spanish yes, a turn that is only
  * a time, or a time sitting next to an agreement word. A question, a
@@ -323,7 +327,7 @@ export function isClearSchedulingConsent(text: string): boolean {
   const normalized = trimmed.toLowerCase().replace(/\s+/g, " ");
   if (normalized.endsWith("?")) return false;
   if (CLEAR_ACCEPT_RE.test(normalized) || CLEAR_ACCEPT_YES_RE.test(normalized)) return true; // pragma: allowlist secret
-  if (SCHEDULING_DENIAL_RE.test(normalized)) return false;
+  if (SCHEDULING_DENIAL_RE.test(normalized) || SCHEDULING_PROPOSAL_RE.test(normalized)) return false;
   return (
     TIME_WITH_ACCEPT_RE.test(normalized) ||
     BARE_NUMBER_ACCEPT_RE.test(normalized) ||
