@@ -251,10 +251,12 @@ const NAMED_HOUR =
 
 // A clock next to an agreement word, in either order. A bare "5pm" or "at 3"
 // inside a longer sentence is not enough: "how about 5pm" and "busy at 3"
-// are not a yes.
+// are not a yes. Letter lookarounds, not \b: \b does not see "í" in "sí".
+const WORD_BEFORE = "(?<![\\p{L}\\p{N}_])";
+const WORD_AFTER = "(?![\\p{L}\\p{N}_])";
 const TIME_WITH_ACCEPT_RE = new RegExp(
-  `\\b(?:(?:${TIME_ACCEPT_WORD})\\b[^.?\\n]{0,16}\\b(?:\\d{1,2}(?::[0-5]\\d)?\\s*(?:a\\.?m\\.?|p\\.?m\\.?)?|(?:at|a las)\\s+\\d{1,2}|${NAMED_HOUR})|(?:\\d{1,2}(?::[0-5]\\d)?\\s*(?:a\\.?m\\.?|p\\.?m\\.?)?|(?:at|a las)\\s+(?:\\d{1,2}|${NAMED_HOUR})|${NAMED_HOUR})\\b[^.?\\n]{0,16}\\b(?:${TIME_ACCEPT_WORD}))\\b`,
-  "i"
+  `${WORD_BEFORE}(?:(?:${TIME_ACCEPT_WORD})${WORD_AFTER}[^.?\\n]{0,16}${WORD_BEFORE}(?:\\d{1,2}(?::[0-5]\\d)?\\s*(?:a\\.?m\\.?|p\\.?m\\.?)?|(?:at|a las)\\s+\\d{1,2}|${NAMED_HOUR})|(?:\\d{1,2}(?::[0-5]\\d)?\\s*(?:a\\.?m\\.?|p\\.?m\\.?)?|(?:at|a las)\\s+(?:\\d{1,2}|${NAMED_HOUR})|${NAMED_HOUR})${WORD_AFTER}[^.?\\n]{0,16}${WORD_BEFORE}(?:${TIME_ACCEPT_WORD}))${WORD_AFTER}`,
+  "iu"
 );
 
 // The whole turn is a time, such as "3pm", "at 3", or "a las diez".
