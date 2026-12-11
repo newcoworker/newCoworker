@@ -35,6 +35,9 @@ describe("classifyInboundHold", () => {
     ).toBe("partner_portal_reminder");
     expect(classifyInboundHold("I found you on Clever and want a listing appointment.")).toBeNull();
     expect(classifyInboundHold("Running ads now, zero anything from them.")).toBeNull();
+    expect(classifyInboundHold("I'd love to leave you a 5 star review")).toBeNull();
+    expect(classifyInboundHold("happy to write a review")).toBeNull();
+    expect(classifyInboundHold("how do I leave a review?")).toBeNull();
   });
 });
 
@@ -44,9 +47,13 @@ describe("partner staff", () => {
     expect(partnerStaffSelfId("I'm with clever")?.partner).toBe("Clever");
     expect(partnerStaffSelfId("This is Dana from Clever")?.partner).toBe("Clever");
     expect(partnerStaffSelfId("calling from Clever")?.partner).toBe("Clever");
-    expect(partnerStaffSelfId("I work at HomeLight")?.partner).toBe("HomeLight");
+    expect(partnerStaffSelfId("I work for HomeLight")?.partner).toBe("HomeLight");
     expect(partnerStaffSelfId("I'm with Home Light")?.partner).toBe("HomeLight");
     expect(partnerStaffSelfId("I found you on Clever")).toBeNull();
+    expect(partnerStaffSelfId("I'm a seller from Clever")).toBeNull();
+    expect(partnerStaffSelfId("I am working with Clever")).toBeNull();
+    expect(partnerStaffSelfId("I'm a homeowner with HomeLight")).toBeNull();
+    expect(partnerStaffSelfId("I work with Clever")).toBeNull();
   });
 
   it("reads caller lines and ignores the assistant", () => {
@@ -138,6 +145,9 @@ describe("scheduling consent", () => {
     expect(schedulingTurnIsBlocked("什么意思")).toBe(true); // pragma: allowlist secret
     expect(schedulingTurnIsBlocked("I don't understand")).toBe(true); // pragma: allowlist secret
     expect(schedulingTurnIsBlocked("yes, 3pm works")).toBe(false);
+    expect(schedulingTurnIsBlocked("Yes, that\u2019s fine")).toBe(false);
+    expect(schedulingTurnIsBlocked("3\u20134pm works")).toBe(false);
+    expect(isClearSchedulingConsent("Yes, that\u2019s fine")).toBe(true); // pragma: allowlist secret
   });
 
   it("treats a clear English or Spanish yes, or a named time, as agreement", () => {

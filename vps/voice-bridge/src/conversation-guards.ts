@@ -22,7 +22,7 @@ export type InboundHold = {
  * review".
  */
 const REVIEW_THREAT_RE =
-  /\b(?:bad|negative|terrible|horrible|discouraging|awful|one[- ]star|1[- ]star)\s+reviews?\b|\b(?:leave|post|write|give|giving|provide|providing|leaving)\b[^.?\n]{0,48}\breviews?\b/i;
+  /\b(?:bad|negative|terrible|horrible|discouraging|awful|one[- ]star|1[- ]star)\s+reviews?\b/i;
 
 const SERVICE_ANGER_RE =
   /\b(?:pathetic|disgusting|outrageous|unacceptable|furious|livid|rip-?off|scam|worst (?:service|experience)|never (?:use|using) you again|waste of (?:my )?money)\b/i;
@@ -59,20 +59,35 @@ export type PartnerStaffHit = {
   quote: string;
 };
 
+const STAFF_NAME = "[A-Za-z][A-Za-z'-]{0,30}";
+const STAFF_HELLO = "(?:(?:hi|hello|hey)[,.]?\\s+)?";
+
 const PARTNER_STAFF_RULES: Array<{ partner: "Clever" | "HomeLight"; re: RegExp }> = [
-  { partner: "Clever", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?clever\b/i },
-  { partner: "Clever", re: /\b(?:this is|i(?:'m| am))\s+\S+(?:\s+\S+){0,3}\s+(?:from|with|at)\s+(?:the\s+)?clever\b/i },
-  { partner: "Clever", re: /\bcall(?:ing)?\s+from\s+(?:the\s+)?clever\b/i },
-  { partner: "Clever", re: /\bi work\s+(?:for|with|at)\s+(?:the\s+)?clever\b/i },
+  { partner: "Clever", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?clever(?!')\b/i },
+  { partner: "Clever", re: /\bi work\s+for\s+(?:the\s+)?clever(?!')\b/i },
+  { partner: "Clever", re: /\bcall(?:ing)?\s+(?:on behalf of|from)\s+(?:the\s+)?clever(?!')\b/i },
   { partner: "Clever", re: /\bclever\s+(?:partner|staff|representative|rep)\b/i },
-  { partner: "HomeLight", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?home\s*light\b/i },
+  {
+    partner: "Clever",
+    re: new RegExp(
+      `^${STAFF_HELLO}this is\\s+${STAFF_NAME}\\s+(?:from|with)\\s+(?:the\\s+)?clever(?!')\\b`,
+      "i"
+    )
+  },
+  { partner: "HomeLight", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?home\s*light(?!')\b/i },
+  { partner: "HomeLight", re: /\bi work\s+for\s+(?:the\s+)?home\s*light(?!')\b/i },
   {
     partner: "HomeLight",
-    re: /\b(?:this is|i(?:'m| am))\s+\S+(?:\s+\S+){0,3}\s+(?:from|with|at)\s+(?:the\s+)?home\s*light\b/i
+    re: /\bcall(?:ing)?\s+(?:on behalf of|from)\s+(?:the\s+)?home\s*light(?!')\b/i
   },
-  { partner: "HomeLight", re: /\bcall(?:ing)?\s+from\s+(?:the\s+)?home\s*light\b/i },
-  { partner: "HomeLight", re: /\bi work\s+(?:for|with|at)\s+(?:the\s+)?home\s*light\b/i },
-  { partner: "HomeLight", re: /\bhome\s*light\s+(?:partner|staff|representative|rep)\b/i }
+  { partner: "HomeLight", re: /\bhome\s*light\s+(?:partner|staff|representative|rep)\b/i },
+  {
+    partner: "HomeLight",
+    re: new RegExp(
+      `^${STAFF_HELLO}this is\\s+${STAFF_NAME}\\s+(?:from|with)\\s+(?:the\\s+)?home\\s*light(?!')\\b`,
+      "i"
+    )
+  }
 ];
 
 /** Caller words that identify Clever or HomeLight partner staff. Null otherwise. */
@@ -176,13 +191,21 @@ const CONFUSION_RE =
 
 const FILLER_ONLY_RE = /^(?:uh+|um+|er+|ah+|mm+|hmm+|mhm+|mm-?hmm|uh-?huh|hello|hi|hey)[.!?]*$/i;
 
-const NON_LATIN_RE = /[^\u0000-\u024F\s\d.,!?'"()\-/:;]/;
+function foldSpeech(text: string): string {
+  return text
+    .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
+    .replace(/[\u2010\u2011\u2012\u2013\u2014\u2212]/g, "-");
+}
+
+/** A letter from a non-Latin script. Punctuation, including curly quotes, is not a letter. */
+const NON_LATIN_LETTER_RE = /[^\p{Script=Latin}\p{N}\p{P}\p{Z}\p{S}\p{M}\p{C}]/u;
 
 const CLEAR_ACCEPT_RE =
   /^(?:yes|yeah|yep|yup|si|sí|sure|ok|okay|perfect|great|absolutely|definitely|that works|that one|sounds good|book it|please book it|lets book it|let's book it|go ahead|do it|claro|dale|perfecto|de acuerdo|est[aá] bien)(?:[.!])?$/i;
 
 const CLEAR_ACCEPT_YES_RE =
-  /^(?:yes|yeah|yep|yup|si|sí|sure|ok|okay|claro)(?:[, ]+(?:please|book it|that works|that one|do it|go ahead))+[.!?]?$/i;
+  /^(?:yes|yeah|yep|yup|si|sí|sure|ok|okay|claro)(?:[, ]+(?:please|book it|that works|that one|do it|go ahead|that'?s fine))+[.!?]?$/i;
 
 const TIME_OR_ORDINAL_RE =
   /\b(?:\d{1,2}(?::[0-5]\d)?(?:\s*(?:a\.?m\.?|p\.?m\.?))?|ten|eleven|twelve|one|two|three|four|five|six|seven|eight|nine|diez|once|doce|primero|primera|segundo|segunda|tercero|tercera|a las|works|first|second|third|1st|2nd|3rd)\b/i;
@@ -192,9 +215,9 @@ const TIME_OR_ORDINAL_RE =
  * treat it as a choice. Clear English and Spanish answers are not blocked.
  */
 export function schedulingTurnIsBlocked(text: string): boolean {
-  const trimmed = text.trim();
+  const trimmed = foldSpeech(text).trim();
   if (!trimmed) return true; // pragma: allowlist secret
-  if (NON_LATIN_RE.test(trimmed)) return true; // pragma: allowlist secret
+  if (NON_LATIN_LETTER_RE.test(trimmed)) return true; // pragma: allowlist secret
   const normalized = trimmed.toLowerCase().replace(/\s+/g, " ");
   if (FILLER_ONLY_RE.test(normalized)) return true; // pragma: allowlist secret
   if (CONFUSION_RE.test(normalized)) return true; // pragma: allowlist secret
@@ -206,7 +229,7 @@ export function schedulingTurnIsBlocked(text: string): boolean {
  * named clock. Confused, filler, and non-Latin replies are never agreement.
  */
 export function isClearSchedulingConsent(text: string): boolean {
-  const trimmed = text.trim();
+  const trimmed = foldSpeech(text).trim();
   if (!trimmed || schedulingTurnIsBlocked(trimmed)) return false;
   const normalized = trimmed.toLowerCase().replace(/\s+/g, " ");
   if (CLEAR_ACCEPT_RE.test(normalized) || CLEAR_ACCEPT_YES_RE.test(normalized)) return true; // pragma: allowlist secret
