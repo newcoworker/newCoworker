@@ -187,6 +187,20 @@ describe("email send claims", () => {
             source: "sms_assistant",
             direction: "outbound",
             created_at: "2026-12-11T18:02:00.000Z",
+            to_email: null
+          }
+        ],
+        since,
+        ["lead@example.com"]
+      )
+    ).toBe(false);
+    expect(
+      assistantEmailSucceeded(
+        [
+          {
+            source: "sms_assistant",
+            direction: "outbound",
+            created_at: "2026-12-11T18:02:00.000Z",
             to_email: "lead@example.com"
           }
         ],
