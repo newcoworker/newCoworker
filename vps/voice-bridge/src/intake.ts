@@ -4,6 +4,7 @@
  * below) so the root Vitest suite can import and test them without pulling
  * the @google/genai-coupled bridge module.
  */
+import { partnerStaffFromTranscript } from "./conversation-guards.js";
 import { currentDateTimeLine } from "./datetime-line.js";
 import {
   applyStandardLeadHeader,
@@ -2693,7 +2694,12 @@ export function composeIntakeLeadSms(input: {
   phoneIsCallback?: boolean;
 }): string {
   const outbound = input.callDirection === "outbound";
-  const claim = !outbound && input.claimCall ? input.claimCall : undefined;
+  // A person who says they are with Clever or HomeLight is partner staff,
+  // even when the model captured a name. That is not a new lead and not a
+  // missed warm handoff. Robot claim calls stay on the claim path.
+  const staff = !outbound ? partnerStaffFromTranscript(input.transcript) : null;
+  const claim = !outbound && !staff && input.claimCall ? input.claimCall : undefined;
+  const hideLead = Boolean(claim || staff);
   // A transfer that reached the client's mailbox has no lead to hand over, so
   // the standard inbound header ("I captured this on the call") describes a
   // conversation that did not happen. Measured 2026-08-28: 5 of the 8
@@ -2713,7 +2719,9 @@ export function composeIntakeLeadSms(input: {
     reachedMachine && !claim
   );
   const lines: string[] = [
-    claim
+    staff
+      ? `${input.businessName}: ${staff.partner} partner staff called. This is not a new lead, and there was no missed warm handoff.`
+      : claim
       ? `${input.businessName}: ${claim.partnerName} claim call for ${claim.leadLabel}. Our AI answered ${claim.partnerName}'s claim call.`
       : outbound
         ? INTAKE_OUTBOUND_SUMMARY_TITLE
@@ -2724,14 +2732,16 @@ export function composeIntakeLeadSms(input: {
   if (claim) {
     lines.push(claimConfirmationLine(claim.confirmed));
   }
-  const booking = !claim && !outbound ? input.callbackBooking : undefined;
+  const booking = !hideLead && !outbound ? input.callbackBooking : undefined;
   if (booking && booking.startLocal.trim()) {
     const who = booking.withName?.trim();
     lines.push(
       `Callback booked: ${booking.startLocal.trim()}${who ? ` (phone call back with ${who})` : ""}`
     );
   }
-  if (claim) {
+  if (staff) {
+    lines.push("Outcome: partner staff, not a lead");
+  } else if (claim) {
     // A partner claim call is the partner's robot, not a lead and not a
     // transfer. Even when the robot connected the AI to the seller's
     // mailbox, the owner reads one honest line, never a voicemail outcome.
@@ -2828,7 +2838,7 @@ export function composeIntakeLeadSms(input: {
   // The captured callback_phone renders through this block, never also
   // as a raw generic line, so the number appears exactly once.
   const showTransferBlock =
-    !claim && input.transferFailed === true && (input.callerTurns ?? 0) > 0;
+    !hideLead && input.transferFailed === true && (input.callerTurns ?? 0) > 0; // pragma: allowlist secret
   // The forward path keeps the number in "phone"; it stands in for
   // callback_phone only when the model did not record one separately.
   const phoneAsCallback =
@@ -2839,7 +2849,7 @@ export function composeIntakeLeadSms(input: {
   const transferLead: CapturedLead = phoneAsCallback
     ? { ...input.lead, callback_phone: input.lead.phone ?? "" }
     : input.lead;
-  const capturedLines = claim
+  const capturedLines = hideLead
     ? []
     : renderedCapturedFieldLines(
         input.lead,
@@ -2882,7 +2892,7 @@ export function composeIntakeLeadSms(input: {
   }
   // The transfer partner's line is the caller on a claim call, not a
   // transfer to label, so the line stays out there too.
-  if (!claim && input.transferFromE164 && input.transferFromE164.trim()) {
+  if (!hideLead && input.transferFromE164 && input.transferFromE164.trim()) {
     lines.push(`Transferred via: ${input.transferFromE164.trim()}`);
   }
   if (labeledTranscript.trim()) {

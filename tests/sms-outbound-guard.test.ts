@@ -178,6 +178,33 @@ describe("guardLeadOutboundSms", () => {
     expect(out).toEqual({ ok: false, reason: "dangling_word" });
   });
 
+  it("rewrites an email claim when this turn did not send one", async () => {
+    const claimed = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+15551212000",
+      body: "I just emailed the link.",
+      emailSentThisTurn: false
+    });
+    expect(claimed.ok).toBe(true); // pragma: allowlist secret
+    if (claimed.ok) expect(claimed.text.startsWith("I was not able to email that.")).toBe(true); // pragma: allowlist secret
+    const sent = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+15551212000",
+      body: "I just emailed the link.",
+      emailSentThisTurn: true // pragma: allowlist secret
+    });
+    expect(sent.ok).toBe(true); // pragma: allowlist secret
+    if (sent.ok) expect(sent.text.startsWith("I just emailed the link.")).toBe(true); // pragma: allowlist secret
+    const plain = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+15551212000",
+      body: "See you tomorrow.",
+      emailSentThisTurn: false
+    });
+    expect(plain.ok).toBe(true); // pragma: allowlist secret
+    if (plain.ok) expect(plain.text.startsWith("See you tomorrow.")).toBe(true); // pragma: allowlist secret
+  });
+
   it("appends the footer when the thread has no earlier instruction", async () => {
     const out = await guardLeadOutboundSms(db({}), {
       businessId: biz,

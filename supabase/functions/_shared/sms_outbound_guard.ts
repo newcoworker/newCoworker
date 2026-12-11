@@ -23,6 +23,7 @@ import {
 
 export { bodyHasOptOutInstruction };
 import { edgeIsVpsReadMode, edgeReadMovedRowsOrNull } from "./residency.ts";
+import { rewriteUnbackedEmailClaim } from "./conversation_guards.ts";
 import { e164LookupValues } from "./normalize_e164.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -903,8 +904,18 @@ export async function guardLeadOutboundSms(
     leadAskedForCallThisTurn?: boolean;
     /** Owner and team first names, so a named visit claim is caught. */
     personNames?: string[];
+    /**
+     * Whether send_email (or the voice email tool) succeeded on this
+     * turn. False rewrites "I just emailed" to an honest sentence.
+     * Undefined leaves flow templates alone.
+     */
+    emailSentThisTurn?: boolean;
   }
 ): Promise<GuardedLeadSms> {
+  if (args.emailSentThisTurn === false) {
+    const rewritten = rewriteUnbackedEmailClaim(args.body, false);
+    if (rewritten.rewritten) args = { ...args, body: rewritten.text };
+  }
   const reason = smsBodyIncompleteReason(args.body);
   if (reason) return { ok: false, reason };
   // A physical-presence claim with no upcoming booking is definitionally

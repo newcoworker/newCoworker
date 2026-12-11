@@ -264,6 +264,24 @@ describe("reviewDoNotContact", () => {
     );
   });
 
+  it("stores a clear reason when the caller said they cancelled", async () => {
+    const classify = vi.fn();
+    const result = await reviewDoNotContact(
+      {
+        source: "voice_call",
+        businessId: BIZ,
+        phoneE164: PHONE,
+        text: "I cancelled it",
+        spokenQuote: "I cancelled it",
+        sourceId: "call-2"
+      },
+      { classify, client: freshContact("Pat Example") }
+    );
+    expect(classify).not.toHaveBeenCalled();
+    expect(result.reason).toBe("flagged");
+    expect(dispatchUrgentNotification).toHaveBeenCalled();
+  });
+
   it("ignores a spoken quote on a non-voice source and still classifies", async () => {
     // spokenQuote is a sweep marker: an SMS that carries one still runs
     // the intent classifier instead of skipping to an apply.

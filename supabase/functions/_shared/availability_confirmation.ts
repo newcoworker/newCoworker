@@ -352,6 +352,11 @@ function sentenceAffirms(sentence: string, namedClock: boolean): boolean {
   ) {
     return true;
   }
+  // A promised callback at a clock ("the owner will call you at 3") is a
+  // time confirmation: it needs a verified slot, the same as "that time works".
+  if (/\b(?:will|going to|'ll)\b/i.test(trimmed) && /\bcall\b/i.test(trimmed) && hasClock(trimmed)) {
+    return true; // pragma: allowlist secret
+  }
   if (DENIAL_RE.test(trimmed)) return false;
   return false;
 }

@@ -238,7 +238,9 @@ export async function reviewDoNotContact(
     // call. The flag is applied and the owner notified exactly as on the
     // model path below.
     quote = clipQuote(input.spokenQuote);
-    reason = "spoken opt-out on call";
+    reason = /\b(?:cancelled|canceled)\b/i.test(quote)
+      ? "caller said they cancelled on a voice call"
+      : "spoken opt-out on call";
   } else if (input.source === "sms_stop") {
     // A bare carrier keyword ("STOP", "Stop.") flags without a model call.
     // Anything else runs the intent classifier first: Daniel P Milton

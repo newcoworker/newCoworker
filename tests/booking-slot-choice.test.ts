@@ -164,6 +164,22 @@ describe("decideBookedSlot", () => {
     expect(decideBookedSlot(events, { startIso: ONE.startIso }, NOW).allow).toBe(false);
   });
 
+  it("does not treat an unclear or non-English reply as a booking choice", () => {
+    expect(
+      decideBookedSlot([offer([TEN], 1), caller("uh", 2)], { startIso: TEN.startIso }, NOW).allow
+    ).toBe(false);
+    expect(
+      decideBookedSlot([offer([TEN], 1), caller("什么", 2)], { startIso: TEN.startIso }, NOW).allow
+    ).toBe(false);
+    expect(
+      decideBookedSlot(
+        [offer([TEN], 1), caller("I don't understand, 3pm", 2)],
+        { startIso: TEN.startIso },
+        NOW
+      ).allow
+    ).toBe(false);
+  });
+
   it("accepts a bare yes only when one slot was offered", () => {
     expect(
       decideBookedSlot([offer([TEN], 1), caller("yes please", 2)], { startIso: TEN.startIso }, NOW)

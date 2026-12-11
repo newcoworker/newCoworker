@@ -1,0 +1,271 @@
+/**
+ * Pure guards for the Dec 11 conversation-effectiveness audit.
+ *
+ * No I/O. The SMS worker, the voice bridge (lockstep copy), the booking
+ * slot chooser, and the call summarizer all call these. The voice-bridge
+ * file vps/voice-bridge/src/conversation-guards.ts is the same text: the
+ * bridge cannot import this module.
+ */
+
+export type InboundHoldKind = "complaint" | "partner_portal_reminder";
+
+export type InboundHold = {
+  kind: InboundHoldKind;
+  /** Short reason stored on the job and sent to the owner alert. */
+  reason: string;
+};
+
+/**
+ * Angry complaint: a bad-review threat, or strong anger at the service.
+ * Mild disappointment ("the ads are not working") is not a hold. The
+ * example is "the service was pathetic. I will provide a very discouraging
+ * review".
+ */
+const REVIEW_THREAT_RE =
+  /\b(?:bad|negative|terrible|horrible|discouraging|awful|one[- ]star|1[- ]star)\s+reviews?\b|\b(?:leave|post|write|give|giving|provide|providing|leaving)\b[^.?\n]{0,48}\breviews?\b/i;
+
+const SERVICE_ANGER_RE =
+  /\b(?:pathetic|disgusting|outrageous|unacceptable|furious|livid|rip-?off|scam|worst (?:service|experience)|never (?:use|using) you again|waste of (?:my )?money)\b/i;
+
+/**
+ * Automated partner-portal reminder. Needs the partner name AND a reminder
+ * or portal-update cue, so "I found you on Clever" stays a normal lead text.
+ */
+const PORTAL_PARTNER_RE = /\b(?:clever|listwithclever|home\s*light)\b/i;
+const PORTAL_CUE_RE =
+  /\b(?:reminder|portal|log\s*in|login|action required|please update|update your|status update)\b/i;
+
+/** No auto-reply. The owner is alerted instead. Null when the text is ordinary. */
+export function classifyInboundHold(text: string): InboundHold | null {
+  const raw = text.trim();
+  if (!raw) return null;
+  if (PORTAL_PARTNER_RE.test(raw) && PORTAL_CUE_RE.test(raw)) {
+    return {
+      kind: "partner_portal_reminder",
+      reason: "Partner portal reminder. A person should update the portal. No auto-reply was sent."
+    };
+  }
+  if (REVIEW_THREAT_RE.test(raw) || SERVICE_ANGER_RE.test(raw)) {
+    return {
+      kind: "complaint",
+      reason: "Angry customer complaint. A person should reply. No auto-reply was sent."
+    };
+  }
+  return null;
+}
+
+export type PartnerStaffHit = {
+  partner: "Clever" | "HomeLight";
+  quote: string;
+};
+
+const PARTNER_STAFF_RULES: Array<{ partner: "Clever" | "HomeLight"; re: RegExp }> = [
+  { partner: "Clever", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?clever\b/i },
+  { partner: "Clever", re: /\b(?:this is|i(?:'m| am))\s+\S+(?:\s+\S+){0,3}\s+(?:from|with|at)\s+(?:the\s+)?clever\b/i },
+  { partner: "Clever", re: /\bcall(?:ing)?\s+from\s+(?:the\s+)?clever\b/i },
+  { partner: "Clever", re: /\bi work\s+(?:for|with|at)\s+(?:the\s+)?clever\b/i },
+  { partner: "Clever", re: /\bclever\s+(?:partner|staff|representative|rep)\b/i },
+  { partner: "HomeLight", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?home\s*light\b/i },
+  {
+    partner: "HomeLight",
+    re: /\b(?:this is|i(?:'m| am))\s+\S+(?:\s+\S+){0,3}\s+(?:from|with|at)\s+(?:the\s+)?home\s*light\b/i
+  },
+  { partner: "HomeLight", re: /\bcall(?:ing)?\s+from\s+(?:the\s+)?home\s*light\b/i },
+  { partner: "HomeLight", re: /\bi work\s+(?:for|with|at)\s+(?:the\s+)?home\s*light\b/i },
+  { partner: "HomeLight", re: /\bhome\s*light\s+(?:partner|staff|representative|rep)\b/i }
+];
+
+/** Caller words that identify Clever or HomeLight partner staff. Null otherwise. */
+export function partnerStaffSelfId(text: string): PartnerStaffHit | null {
+  const raw = text.trim();
+  if (!raw) return null;
+  for (const rule of PARTNER_STAFF_RULES) {
+    const match = rule.re.exec(raw);
+    if (!match || match.index === undefined) continue;
+    const start = Math.max(0, match.index - 40);
+    const end = Math.min(raw.length, match.index + match[0].length + 40);
+    return { partner: rule.partner, quote: raw.slice(start, end).trim() };
+  }
+  return null;
+}
+
+/**
+ * Caller lines from an intake transcript ("Client:" / "Caller:"). When the
+ * text has no labels, the whole transcript is the caller.
+ */
+export function partnerStaffFromTranscript(transcript: string): PartnerStaffHit | null {
+  const caller = transcript
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => /^(?:client|caller)\s*:/i.test(line))
+    .map((line) => line.replace(/^(?:client|caller)\s*:/i, "").trim())
+    .filter((line) => line.length > 0)
+    .join("\n");
+  return partnerStaffSelfId(caller.length > 0 ? caller : transcript);
+}
+
+const EMAIL_CLAIM_RES: RegExp[] = [
+  /\bi (?:just |have |'ve |already )?(?:emailed|e-mailed)\b/i,
+  /\bi (?:just |have |'ve |already )?sent (?:you |them )?(?:an |the )?emails?\b/i,
+  /\b(?:the |that )?emails? (?:has been |was |is )?sent\b/i,
+  /\bemailed (?:you |them )?(?:the |a )?link\b/i,
+  /\bsent (?:you |them )?the link (?:by |via |in |to your )?emails?\b/i
+];
+
+export const UNBACKED_EMAIL_SENTENCE = "I was not able to email that.";
+
+function sentencesOf(body: string): string[] {
+  const parts = body
+    .split(/(?<=[.!?])\s+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  return parts.length > 0 ? parts : [body.trim()].filter((part) => part.length > 0);
+}
+
+function sentenceClaimsEmail(sentence: string): boolean {
+  const trimmed = sentence.trim();
+  if (!trimmed || trimmed.endsWith("?")) return false;
+  return EMAIL_CLAIM_RES.some((pattern) => pattern.test(trimmed));
+}
+
+/** "email_send_claim" when the text says an email already went out. */
+export function emailSendClaimReason(body: string): "email_send_claim" | null {
+  return sentencesOf(body).some(sentenceClaimsEmail) ? "email_send_claim" : null;
+}
+
+/**
+ * Replace past-tense "I emailed" sentences when no send succeeded. A
+ * question and a future "I will email" stay. `emailSucceeded` true leaves // pragma: allowlist secret
+ * the text unchanged.
+ */
+export function rewriteUnbackedEmailClaim(
+  body: string,
+  emailSucceeded: boolean
+): { text: string; rewritten: boolean } {
+  if (emailSucceeded || !emailSendClaimReason(body)) return { text: body, rewritten: false };
+  const next = sentencesOf(body)
+    .map((sentence) => (sentenceClaimsEmail(sentence) ? UNBACKED_EMAIL_SENTENCE : sentence))
+    .join(" ");
+  return { text: next, rewritten: true }; // pragma: allowlist secret
+}
+
+export type AssistantEmailRow = {
+  source?: string | null;
+  direction?: string | null;
+  created_at?: string | null;
+};
+
+const ASSISTANT_EMAIL_SOURCES = new Set(["sms_assistant", "voice_assistant"]);
+
+/** Set when a row shows an assistant email that went out at or after `sinceMs`. */
+export function assistantEmailSucceeded(
+  rows: AssistantEmailRow[] | null,
+  sinceMs: number
+): boolean {
+  if (!rows) return false;
+  return rows.some((row) => {
+    if (row.direction && row.direction !== "outbound") return false;
+    if (!row.source || !ASSISTANT_EMAIL_SOURCES.has(row.source)) return false;
+    const at = Date.parse(row.created_at ?? "");
+    return Number.isFinite(at) && at >= sinceMs;
+  });
+}
+
+const CONFUSION_RE =
+  /\b(?:huh|what do you mean|i don'?t understand|i do not understand|no entiendo|no entend[ií]|come again|pardon|sorry what|repeat that|say that again|no s[eé])\b/i;
+
+const FILLER_ONLY_RE = /^(?:uh+|um+|er+|ah+|mm+|hmm+|mhm+|mm-?hmm|uh-?huh|hello|hi|hey)[.!?]*$/i;
+
+const NON_LATIN_RE = /[^\u0000-\u024F\s\d.,!?'"()\-/:;]/;
+
+const CLEAR_ACCEPT_RE =
+  /^(?:yes|yeah|yep|yup|si|sí|sure|ok|okay|perfect|great|absolutely|definitely|that works|that one|sounds good|book it|please book it|lets book it|let's book it|go ahead|do it|claro|dale|perfecto|de acuerdo|est[aá] bien)(?:[.!])?$/i;
+
+const CLEAR_ACCEPT_YES_RE =
+  /^(?:yes|yeah|yep|yup|si|sí|sure|ok|okay|claro)(?:[, ]+(?:please|book it|that works|that one|do it|go ahead))+[.!?]?$/i;
+
+const TIME_OR_ORDINAL_RE =
+  /\b(?:\d{1,2}(?::[0-5]\d)?(?:\s*(?:a\.?m\.?|p\.?m\.?))?|ten|eleven|twelve|one|two|three|four|five|six|seven|eight|nine|diez|once|doce|primero|primera|segundo|segunda|tercero|tercera|a las|works|first|second|third|1st|2nd|3rd)\b/i;
+
+/**
+ * Confused, filler, or non-Latin speech. The booking matcher must not
+ * treat it as a choice. Clear English and Spanish answers are not blocked.
+ */
+export function schedulingTurnIsBlocked(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true; // pragma: allowlist secret
+  if (NON_LATIN_RE.test(trimmed)) return true; // pragma: allowlist secret
+  const normalized = trimmed.toLowerCase().replace(/\s+/g, " ");
+  if (FILLER_ONLY_RE.test(normalized)) return true; // pragma: allowlist secret
+  if (CONFUSION_RE.test(normalized)) return true; // pragma: allowlist secret
+  return false;
+}
+
+/**
+ * Clear agreement to a time: an English or Spanish yes, an ordinal, or a
+ * named clock. Confused, filler, and non-Latin replies are never agreement.
+ */
+export function isClearSchedulingConsent(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || schedulingTurnIsBlocked(trimmed)) return false;
+  const normalized = trimmed.toLowerCase().replace(/\s+/g, " ");
+  if (CLEAR_ACCEPT_RE.test(normalized) || CLEAR_ACCEPT_YES_RE.test(normalized)) return true; // pragma: allowlist secret
+  return TIME_OR_ORDINAL_RE.test(normalized);
+}
+
+const CALLBACK_PROMISE_RE =
+  /\b(?:will|going to|'ll)\b[^.!?\n]{0,48}\bcall\b/i;
+
+const CLOCK_IN_TEXT_RE =
+  /\b\d{1,2}(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?|am|pm)\b|\b(?:at|by)\s+\d{1,2}\b/i;
+
+/** The assistant promised a person will call at a specific clock time. */
+export function promisesSpecificCallback(assistantText: string): boolean {
+  const parts = assistantText.split(/(?<=[.!?])\s+|\n+/);
+  return parts.some((part) => {
+    const sentence = part.trim();
+    if (!sentence || sentence.endsWith("?")) return false;
+    return CALLBACK_PROMISE_RE.test(sentence) && CLOCK_IN_TEXT_RE.test(sentence);
+  });
+}
+
+/**
+ * A specific callback promise without a clear English or Spanish agreement
+ * anywhere in the caller's turns. `callerText` is those turns, one per line
+ * or as one string.
+ */
+export function callbackPromiseWithoutClearConsent(
+  assistantText: string,
+  callerText: string
+): boolean {
+  if (!promisesSpecificCallback(assistantText)) return false;
+  const turns = callerText
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const pool = turns.length > 0 ? turns : [callerText.trim()];
+  return !pool.some((turn) => isClearSchedulingConsent(turn));
+}
+
+export const PARTNER_STAFF_SAFE_SUMMARY =
+  "Partner staff called. This was not a new lead and not a missed warm handoff.";
+
+const PARTNER_STAFF_FORBIDDEN_SUMMARY =
+  /\b(?:missed (?:the )?(?:warm )?(?:hand-?off|handoff)|new lead|live[- ]transfer lead)\b/i;
+
+/** The call-page summary for a partner-staff caller: the model's, unless it calls them a lead. */
+export function partnerStaffSummaryOrSafe(summary: string): string {
+  const trimmed = summary.trim();
+  if (!trimmed || PARTNER_STAFF_FORBIDDEN_SUMMARY.test(trimmed)) return PARTNER_STAFF_SAFE_SUMMARY;
+  return trimmed;
+}
+
+export const PARTNER_STAFF_SUMMARY_INSTRUCTION = `You summarize one phone call. The caller identified themselves as Clever or HomeLight partner staff, not as a homeowner or a new lead.
+
+Never describe this as a new lead, a missed warm handoff, or a live transfer of a seller. Say which partner they are with and what they asked. Do not invent a lead name from the staff person's own name.
+
+Return STRICT JSON: {"summary": string, "sentiment": "positive"|"neutral"|"negative"|"mixed"}.
+
+summary: 1-3 plain sentences (max ~600 characters). No preamble.
+
+sentiment: the caller's overall mood, or "neutral" when it is unclear.`;

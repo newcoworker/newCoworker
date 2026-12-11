@@ -202,6 +202,21 @@ describe("api/voice/tools/capture route", () => {
     expect(ensureCapturedContact).not.toHaveBeenCalled();
   });
 
+  it("does not create a contact when the caller is partner staff", async () => {
+    const r = await POST(
+      req({
+        businessId: BIZ,
+        callerE164: "+16025550100",
+        args: { name: "Dana", phone: "5551234567", reason: "I'm with clever" }
+      })
+    );
+    expect(r.status).toBe(200);
+    const body = await r.json();
+    expect(body.data.partnerStaff).toBe("Clever");
+    expect(ensureCapturedContact).not.toHaveBeenCalled();
+    expect(linkCustomerEmail).not.toHaveBeenCalled();
+  });
+
   it("promotes the number the caller asked to be reached at (coerced) to a contact", async () => {
     const r = await POST(
       req({

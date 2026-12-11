@@ -54,6 +54,10 @@ import {
   recordVerifiedSlots
 } from "./availability-confirmation.js";
 import {
+  callbackPromiseWithoutClearConsent,
+  emailSendClaimReason
+} from "./conversation-guards.js";
+import {
   VOICEMAIL_DETERMINISTIC_END_CALL_REPLY,
   VOICEMAIL_DETERMINISTIC_TOOL_REPLY,
   VOICEMAIL_END_CALL_HOLD_MS,
@@ -1317,6 +1321,13 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   /** Starts calendar_find_slots or a successful book actually returned. */
   const verifiedAvailability: string[] = [];
   let availabilityCuesSent = 0;
+  /** send_follow_up_email returned ok on this call. */
+  let emailSentThisCall = false;
+  let emailClaimCuesSent = 0;
+  const EMAIL_CLAIM_CUE =
+    "[Coordinator, speak aloud] You just said you emailed something, but send_follow_up_email did not succeed on this call. Do not say you emailed it. Say plainly it did not send.";
+  const CONSENT_CUE =
+    "[Coordinator, speak aloud] You just promised a call at a specific time. Do not do that unless the caller clearly agreed in English or Spanish and the calendar already confirmed that slot on this call. If they sounded confused or you could not understand them, ask them to repeat the time. Do not promise the owner will call at a time.";
   if (numberGuard && opts.numberGuard) {
     for (const t of opts.numberGuard.seedTexts) numberGuard.allowText(t);
     for (const n of opts.numberGuard.seedNumbers) numberGuard.allowNumber(n);
@@ -2444,6 +2455,46 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             )
           ) {
             handleAvailabilityViolation();
+          } else if (
+            callbackPromiseWithoutClearConsent(
+              transcriptFrame.assistantText,
+              callerSpeech.turns().join("\n")
+            )
+          ) {
+            suppressTurnAudio = true; // pragma: allowlist secret
+            try {
+              const clearSock = openMediaSocket();
+              if (clearSock) clearSock.send(telnyxClearMessage());
+            } catch (err) {
+              console.error("gemini-bridge: telnyx clear failed", err);
+            }
+            if (!modelAudioMuted && emailClaimCuesSent < GUARD_MAX_CUES) {
+              emailClaimCuesSent++;
+              try {
+                session.sendRealtimeInput({ text: CONSENT_CUE });
+              } catch (err) {
+                console.error("gemini-bridge: consent cue failed", err);
+              }
+            }
+          } else if (
+            emailSendClaimReason(transcriptFrame.assistantText) &&
+            !emailSentThisCall
+          ) {
+            suppressTurnAudio = true; // pragma: allowlist secret
+            try {
+              const clearSock = openMediaSocket();
+              if (clearSock) clearSock.send(telnyxClearMessage());
+            } catch (err) {
+              console.error("gemini-bridge: telnyx clear failed", err);
+            }
+            if (!modelAudioMuted && emailClaimCuesSent < GUARD_MAX_CUES) {
+              emailClaimCuesSent++;
+              try {
+                session.sendRealtimeInput({ text: EMAIL_CLAIM_CUE });
+              } catch (err) {
+                console.error("gemini-bridge: email-claim cue failed", err);
+              }
+            }
           }
         }
         const audioChunks = extractModelAudioParts(message);
@@ -3483,6 +3534,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               ? bookingSlots.noteOffer(result)
               : result;
           recordVerifiedSlots(name, args, result, verifiedAvailability);
+          if (name === "send_follow_up_email" && result.ok === true) { // pragma: allowlist secret
+            emailSentThisCall = true; // pragma: allowlist secret
+          }
           sendToolResponse(call.id, name, shown);
         })();
         continue;

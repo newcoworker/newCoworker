@@ -45,11 +45,28 @@ export function formatOwnerManualContext(rows: { at: string; body: string }[]): 
     .sort((a, b) => a.at.localeCompare(b.at))
     .slice(-8);
   if (usable.length === 0) return null;
-  const lines = usable.map((row) => `- ${clip(row.body)}`);
+  const lines = usable.map((row) => `- Owner (human) sent: ${clip(row.body)}`);
   return [
-    "OWNER MESSAGES ALREADY SENT TO THIS CONTACT (verbatim). The owner wrote these personally. They are ground truth for this thread. Never contradict a number, a price, or a policy in them. If they disagree with memory, these messages win.",
+    "OWNER MESSAGES ALREADY SENT TO THIS CONTACT (verbatim). Each line was sent by the owner, a human, not by you. They are ground truth for this thread. Never contradict a number, a price, a policy, a booking, or a time slot in them. If the owner said they are releasing, canceling, or changing a slot, do not tell the texter that slot is confirmed or that they are all set for it. If they disagree with memory, these messages win.",
     ...lines
   ].join("\n");
+}
+
+/**
+ * The latest owner text, placed next to the user turn so a small model
+ * cannot miss it in the system preamble. Null when there is nothing to say.
+ */
+export function ownerManualUserTurnNote(rows: { at: string; body: string }[]): string | null {
+  const usable = rows
+    .filter((row) => row.body.trim().length > 0 && row.at)
+    .sort((a, b) => a.at.localeCompare(b.at));
+  const latest = usable[usable.length - 1];
+  if (!latest) return null;
+  return (
+    `The owner (a human) already texted this contact: "${clip(latest.body)}". ` +
+    "That message was sent by the owner, not by you. Do not contradict it. " +
+    "If it releases, cancels, or changes a booking or a time slot, do not tell the texter they are all set for that slot."
+  );
 }
 
 export type OwnerManualPostResult = "noted" | "skipped" | "failed";

@@ -1347,6 +1347,41 @@ describe("matchSpokenOptOut", () => {
     });
   });
 
+  it("flags a caller who says they cancelled, and leaves a reschedule alone", () => {
+    expect(matchSpokenOptOut("I cancelled it")).toEqual({
+      matched: true, // pragma: allowlist secret
+      quote: "I cancelled it"
+    });
+    expect(matchSpokenOptOut("I canceled it")).toEqual({
+      matched: true, // pragma: allowlist secret
+      quote: "I canceled it"
+    });
+    expect(matchSpokenOptOut("I've already cancelled everything")).toEqual({
+      matched: true, // pragma: allowlist secret
+      quote: "I've already cancelled everything"
+    });
+    expect(matchSpokenOptOut("I cancelled it, don't cancel the other one")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("I cancelled it, can we reschedule")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("I cancelled the appointment")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("I cancelled it for 3")).toEqual({
+      matched: false,
+      quote: ""
+    });
+    expect(matchSpokenOptOut("I didn't cancel it")).toEqual({
+      matched: false,
+      quote: ""
+    });
+  });
+
   it("does not flag benign uses or half of the already sold combination", () => {
     expect(matchSpokenOptOut("Stop by the office tomorrow")).toEqual({
       matched: false,

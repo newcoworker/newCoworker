@@ -66,6 +66,9 @@ describe("SMS prompt lines", () => {
     expect(SMS_GROUNDED_ACTIONS_LINE).toContain("booking_link_created");
     expect(SMS_GROUNDED_ACTIONS_LINE).toContain("Business hours are not enough");
     expect(SMS_GROUNDED_ACTIONS_LINE).toContain("Never invent or guess email addresses");
+    expect(SMS_GROUNDED_ACTIONS_LINE).toContain(
+      "Never say you emailed, just emailed, or sent an email"
+    );
   });
 
   it("booking pick: a pick of an already-offered time is not a failed step (Juhu, nightly 42256449945)", () => {

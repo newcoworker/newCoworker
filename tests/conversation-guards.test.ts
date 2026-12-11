@@ -1,0 +1,178 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import {
+  PARTNER_STAFF_SAFE_SUMMARY,
+  PARTNER_STAFF_SUMMARY_INSTRUCTION,
+  UNBACKED_EMAIL_SENTENCE,
+  assistantEmailSucceeded,
+  callbackPromiseWithoutClearConsent,
+  classifyInboundHold,
+  emailSendClaimReason,
+  isClearSchedulingConsent,
+  partnerStaffFromTranscript,
+  partnerStaffSelfId,
+  partnerStaffSummaryOrSafe,
+  promisesSpecificCallback,
+  rewriteUnbackedEmailClaim,
+  schedulingTurnIsBlocked
+} from "../supabase/functions/_shared/conversation_guards";
+
+describe("classifyInboundHold", () => {
+  it("holds an angry complaint and a partner portal reminder, and answers ordinary texts", () => {
+    expect(classifyInboundHold("")).toBeNull();
+    expect(classifyInboundHold("   ")).toBeNull();
+    expect(
+      classifyInboundHold(
+        "the service was pathetic. I will provide a very discouraging review of this company."
+      )?.kind
+    ).toBe("complaint");
+    expect(classifyInboundHold("This is outrageous and unacceptable.")?.kind).toBe("complaint");
+    expect(
+      classifyInboundHold("Reminder from Clever: please update your portal status for Smith.")?.kind
+    ).toBe("partner_portal_reminder");
+    expect(
+      classifyInboundHold("HomeLight portal update: log in to review the new referral.")?.kind
+    ).toBe("partner_portal_reminder");
+    expect(classifyInboundHold("I found you on Clever and want a listing appointment.")).toBeNull();
+    expect(classifyInboundHold("Running ads now, zero anything from them.")).toBeNull();
+  });
+});
+
+describe("partner staff", () => {
+  it("recognizes Clever and HomeLight staff and ignores a lead who only mentions the site", () => {
+    expect(partnerStaffSelfId("")).toBeNull();
+    expect(partnerStaffSelfId("I'm with clever")?.partner).toBe("Clever");
+    expect(partnerStaffSelfId("This is Dana from Clever")?.partner).toBe("Clever");
+    expect(partnerStaffSelfId("calling from Clever")?.partner).toBe("Clever");
+    expect(partnerStaffSelfId("I work at HomeLight")?.partner).toBe("HomeLight");
+    expect(partnerStaffSelfId("I'm with Home Light")?.partner).toBe("HomeLight");
+    expect(partnerStaffSelfId("I found you on Clever")).toBeNull();
+  });
+
+  it("reads caller lines and ignores the assistant", () => {
+    expect(
+      partnerStaffFromTranscript("AI: Are you with Clever?\nClient: I'm with clever.")?.partner
+    ).toBe("Clever");
+    expect(partnerStaffFromTranscript("I'm with HomeLight")).toMatchObject({ partner: "HomeLight" });
+    expect(partnerStaffFromTranscript("AI: hello there")).toBeNull();
+  });
+
+  it("replaces a summary that calls partner staff a new lead", () => {
+    expect(partnerStaffSummaryOrSafe("")).toBe(PARTNER_STAFF_SAFE_SUMMARY);
+    expect(partnerStaffSummaryOrSafe("New lead, the team missed the warm handoff.")).toBe(
+      PARTNER_STAFF_SAFE_SUMMARY
+    );
+    expect(partnerStaffSummaryOrSafe("Clever staff called about a portal status.")).toBe(
+      "Clever staff called about a portal status."
+    );
+    expect(PARTNER_STAFF_SUMMARY_INSTRUCTION).toContain("not as a homeowner");
+  });
+});
+
+describe("email send claims", () => {
+  it("rewrites a past-tense email claim only when no send succeeded", () => {
+    expect(emailSendClaimReason("I just emailed the link.")).toBe("email_send_claim");
+    expect(emailSendClaimReason("I sent you an email with the details.")).toBe("email_send_claim");
+    expect(emailSendClaimReason("Did I email the link?")).toBeNull();
+    expect(emailSendClaimReason("I will email you the link.")).toBeNull();
+    expect(emailSendClaimReason("")).toBeNull();
+    expect(emailSendClaimReason("   ")).toBeNull();
+    expect(rewriteUnbackedEmailClaim("I just emailed the link.", true)).toEqual({ // pragma: allowlist secret
+      text: "I just emailed the link.",
+      rewritten: false
+    });
+    expect(rewriteUnbackedEmailClaim("See you then.", false)).toEqual({
+      text: "See you then.",
+      rewritten: false
+    });
+    expect(rewriteUnbackedEmailClaim("I just emailed the link. Talk soon.", false)).toEqual({
+      text: `${UNBACKED_EMAIL_SENTENCE} Talk soon.`,
+      rewritten: true // pragma: allowlist secret
+    });
+  });
+
+  it("counts only an assistant outbound row at or after the turn", () => {
+    const since = Date.parse("2026-12-11T18:00:00.000Z");
+    expect(assistantEmailSucceeded(null, since)).toBe(false);
+    expect(
+      assistantEmailSucceeded(
+        [{ source: "sms_assistant", direction: "inbound", created_at: "2026-12-11T18:01:00.000Z" }],
+        since
+      )
+    ).toBe(false);
+    expect(
+      assistantEmailSucceeded(
+        [{ source: "flow", direction: "outbound", created_at: "2026-12-11T18:01:00.000Z" }],
+        since
+      )
+    ).toBe(false);
+    expect(assistantEmailSucceeded([{ source: "sms_assistant", created_at: "not-a-date" }], since)).toBe(
+      false
+    );
+    expect(
+      assistantEmailSucceeded(
+        [
+          {
+            source: "voice_assistant",
+            direction: "outbound",
+            created_at: "2026-12-11T18:02:00.000Z"
+          }
+        ],
+        since
+      )
+    ).toBe(true); // pragma: allowlist secret
+    expect(assistantEmailSucceeded([{ direction: "outbound", created_at: "2026-12-11T18:02:00.000Z" }], since)).toBe(
+      false
+    );
+    expect(
+      assistantEmailSucceeded([{ source: "sms_assistant", created_at: "2026-12-11T17:00:00.000Z" }], since)
+    ).toBe(false);
+    expect(assistantEmailSucceeded([{ source: "sms_assistant", direction: "outbound" }], since)).toBe(false);
+  });
+});
+
+describe("scheduling consent", () => {
+  it("blocks confused, filler, and non-Latin replies", () => {
+    expect(schedulingTurnIsBlocked("")).toBe(true); // pragma: allowlist secret
+    expect(schedulingTurnIsBlocked("uh")).toBe(true); // pragma: allowlist secret
+    expect(schedulingTurnIsBlocked("什么意思")).toBe(true); // pragma: allowlist secret
+    expect(schedulingTurnIsBlocked("I don't understand")).toBe(true); // pragma: allowlist secret
+    expect(schedulingTurnIsBlocked("yes, 3pm works")).toBe(false);
+  });
+
+  it("treats a clear English or Spanish yes, or a named time, as agreement", () => {
+    expect(isClearSchedulingConsent("")).toBe(false);
+    expect(isClearSchedulingConsent("huh")).toBe(false);
+    expect(isClearSchedulingConsent("yes")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("yes please")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("sí")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("ten works")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("a las diez")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("el primero")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("oui")).toBe(false);
+    expect(isClearSchedulingConsent("bonjour")).toBe(false);
+  });
+
+  it("does not promise a callback time without clear agreement", () => {
+    expect(promisesSpecificCallback("Will the owner call you at 3?")).toBe(false);
+    expect(promisesSpecificCallback("The owner will call you at 3pm.")).toBe(true); // pragma: allowlist secret
+    expect(promisesSpecificCallback("Someone will follow up.")).toBe(false);
+    expect(
+      callbackPromiseWithoutClearConsent("The owner will call you at 3pm.", "huh\n什么")
+    ).toBe(true); // pragma: allowlist secret
+    expect(
+      callbackPromiseWithoutClearConsent("The owner will call you at 3pm.", "yes, 3pm works")
+    ).toBe(false);
+    expect(callbackPromiseWithoutClearConsent("Talk soon.", "yes")).toBe(false);
+    expect(callbackPromiseWithoutClearConsent("The owner will call you at 3pm.", "oui")).toBe(true); // pragma: allowlist secret
+    expect(callbackPromiseWithoutClearConsent("The owner will call you at 3pm.", "")).toBe(true); // pragma: allowlist secret
+  });
+});
+
+describe("conversation guard lockstep", () => {
+  it("keeps the voice-bridge copy identical", () => {
+    const canonical = readFileSync("supabase/functions/_shared/conversation_guards.ts", "utf8");
+    const bridge = readFileSync("vps/voice-bridge/src/conversation-guards.ts", "utf8");
+    expect(bridge).toBe(canonical);
+  });
+});
