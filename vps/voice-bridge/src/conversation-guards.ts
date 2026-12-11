@@ -245,8 +245,23 @@ const CLEAR_ACCEPT_RE =
 const CLEAR_ACCEPT_YES_RE =
   /^(?:yes|yeah|yep|yup|si|sí|sure|ok|okay|claro)(?:[, ]+(?:please|book it|that works|that one|do it|go ahead|that'?s fine))+[.!?]?$/i;
 
-const CLEAR_TIME_AGREEMENT_RE =
-  /\b(?:\d{1,2}(?::[0-5]\d)?\s*(?:a\.?m\.?|p\.?m\.?)|(?:at|a las)\s+(?:\d{1,2}|diez|once|doce|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)\b|(?:\d{1,2}(?::[0-5]\d)?|ten|eleven|twelve|two|three|four|five|six|seven|eight|nine|diez|once|doce)\b[^.?\n]{0,16}\b(?:works|ok|okay|yes|si|sí|bien|perfecto))\b/i;
+const TIME_ACCEPT_WORD = "works|ok|okay|yes|si|sí|bien|perfecto|fine|free";
+const NAMED_HOUR =
+  "ten|eleven|twelve|two|three|four|five|six|seven|eight|nine|diez|once|doce|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve";
+
+// A clock next to an agreement word, in either order. A bare "5pm" or "at 3"
+// inside a longer sentence is not enough: "how about 5pm" and "busy at 3"
+// are not a yes.
+const TIME_WITH_ACCEPT_RE = new RegExp(
+  `\\b(?:(?:${TIME_ACCEPT_WORD})\\b[^.?\\n]{0,16}\\b(?:\\d{1,2}(?::[0-5]\\d)?\\s*(?:a\\.?m\\.?|p\\.?m\\.?)?|(?:at|a las)\\s+\\d{1,2}|${NAMED_HOUR})|(?:\\d{1,2}(?::[0-5]\\d)?\\s*(?:a\\.?m\\.?|p\\.?m\\.?)?|(?:at|a las)\\s+(?:\\d{1,2}|${NAMED_HOUR})|${NAMED_HOUR})\\b[^.?\\n]{0,16}\\b(?:${TIME_ACCEPT_WORD}))\\b`,
+  "i"
+);
+
+// The whole turn is a time, such as "3pm", "at 3", or "a las diez".
+const BARE_TIME_TURN_RE = new RegExp(
+  `^(?:(?:at|a las)\\s+(?:\\d{1,2}|${NAMED_HOUR})|\\d{1,2}(?::[0-5]\\d)?\\s*(?:a\\.?m\\.?|p\\.?m\\.?))$`,
+  "i"
+);
 
 /**
  * Confused, filler, or non-Latin speech. The booking matcher must not
@@ -266,9 +281,10 @@ const SCHEDULING_DENIAL_RE =
   /\b(?:not|don'?t|do not|doesn'?t|does not|didn'?t|did not|can'?t|cannot|won'?t|will not|isn'?t|is not|never|nope|nah|no one)\b|\bno[,.]/i;
 
 /**
- * Clear agreement to a time: an English or Spanish yes, or a named clock.
- * A question, a refusal, confused speech, filler, and non-Latin replies
- * are never agreement.
+ * Clear agreement to a time: an English or Spanish yes, a turn that is only
+ * a time, or a time sitting next to an agreement word. A question, a
+ * refusal, a counter-proposal, "busy at 3", confused speech, filler, and
+ * non-Latin replies are never agreement.
  */
 export function isClearSchedulingConsent(text: string): boolean {
   const trimmed = foldSpeech(text).trim();
@@ -277,7 +293,7 @@ export function isClearSchedulingConsent(text: string): boolean {
   if (normalized.endsWith("?")) return false;
   if (CLEAR_ACCEPT_RE.test(normalized) || CLEAR_ACCEPT_YES_RE.test(normalized)) return true; // pragma: allowlist secret
   if (SCHEDULING_DENIAL_RE.test(normalized)) return false;
-  return CLEAR_TIME_AGREEMENT_RE.test(normalized);
+  return TIME_WITH_ACCEPT_RE.test(normalized) || BARE_TIME_TURN_RE.test(normalized);
 }
 
 const CALLBACK_PROMISE_RE =
