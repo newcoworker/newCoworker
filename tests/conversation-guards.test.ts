@@ -99,6 +99,8 @@ describe("email send claims", () => {
     expect(emailSendClaimReason("I've emailed you yesterday.")).toBeNull();
     expect(emailSendClaimReason("I've emailed the last confirmation.")).toBe("email_send_claim");
     expect(emailSendClaimReason("I've emailed you last week.")).toBeNull();
+    expect(emailSendClaimReason("I've emailed you last Friday.")).toBeNull();
+    expect(emailSendClaimReason("I've emailed you last weekend.")).toBeNull();
     expect(emailSendClaimReason("I just sent you a text.")).toBeNull();
     expect(emailSendClaimReason("I just sent you the booking link.")).toBeNull();
     expect(emailSendClaimReason("I just sent the details over.")).toBeNull();
@@ -246,6 +248,11 @@ describe("scheduling consent", () => {
     expect(isClearSchedulingConsent("si, a las 3")).toBe(true); // pragma: allowlist secret
     expect(isClearSchedulingConsent("I'm free at 3")).toBe(true); // pragma: allowlist secret
     expect(isClearSchedulingConsent("3 works")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("3 is fine")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("3 is ok")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("3 still works")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("yes, 3")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("3 o'clock works")).toBe(true); // pragma: allowlist secret
     expect(isClearSchedulingConsent("10:00 works")).toBe(true); // pragma: allowlist secret
     expect(schedulingTurnIsBlocked("no sé, 3pm")).toBe(true); // pragma: allowlist secret
     expect(isClearSchedulingConsent("no sé, 3pm")).toBe(false);

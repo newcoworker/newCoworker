@@ -137,7 +137,7 @@ export function partnerStaffFromTranscript(transcript: string): PartnerStaffHit 
 const EMAIL_CLAIM_RES: RegExp[] = [
   /\bi(?:'ve)?\s+just\s+(?:emailed|e-mailed)\b/i,
   /\bi(?:'ve)?\s+just\s+sent\s+(?:you\s+|them\s+)?(?:an\s+|a\s+|the\s+)?e-?mails?\b/i,
-  /\bi(?:'ve|\s+have)(?:\s+just)?\s+(?:emailed|e-mailed)\b(?![^.?\n]{0,40}\b(?:yesterday|earlier|before|previously|last\s+(?:week|time|night|month|year))\b)/i,
+  /\bi(?:'ve|\s+have)(?:\s+just)?\s+(?:emailed|e-mailed)\b(?![^.?\n]{0,40}\b(?:yesterday|earlier|before|previously|last\s+(?:week|weekend|time|night|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b)/i,
   /\bi(?:'ve)?\s+(?:emailed|e-mailed)\s+(?:you\s+|them\s+)?(?:the\s+|a\s+)?link\b/i,
   /\bi(?:'ve)?\s+sent\s+(?:you\s+|them\s+)(?:an\s+|the\s+)?emails?\b/i,
   /\bsent\s+(?:you\s+|them\s+)?the\s+link\s+(?:by\s+|via\s+|in\s+|to\s+your\s+)?emails?\b/i
@@ -268,6 +268,17 @@ const BARE_NUMBER_ACCEPT_RE = new RegExp(
   `${WORD_BEFORE}(?:(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER}\\s+\\d{1,2}${WORD_AFTER}|\\d{1,2}${WORD_AFTER}\\s+(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER})`,
   "iu"
 );
+// "3 is fine", "3 still works", and "3 o'clock works". The words between the
+// number and the agreement are only is, still, sounds, or o'clock, so
+// "2 kids is fine" does not match.
+const NUMBER_THEN_ACCEPT_RE = new RegExp(
+  `${WORD_BEFORE}\\d{1,2}(?:\\s+o'?clock)?(?:\\s+(?:is|still|sounds))?\\s+(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER}`,
+  "iu"
+);
+// The whole reply is a yes plus a bare hour: "yes, 3". A longer sentence
+// such as "yes, I have 2 kids" is not this.
+const YES_BARE_HOUR_RE = /^(?:yes|yeah|yep|yup|si|sí|ok|okay),?\s+\d{1,2}(?:\s+o'?clock)?(?:\s+please)?$/i;
+
 const BARE_HOUR_ACCEPT_RE = new RegExp(
   `${WORD_BEFORE}(?:(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER}\\s*,?\\s+(?:${SAFE_HOUR})${WORD_AFTER}|(?:${SAFE_HOUR})${WORD_AFTER}\\s*,?\\s+(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER})`,
   "iu"
@@ -313,6 +324,8 @@ export function isClearSchedulingConsent(text: string): boolean {
     TIME_WITH_ACCEPT_RE.test(normalized) ||
     BARE_NUMBER_ACCEPT_RE.test(normalized) ||
     BARE_HOUR_ACCEPT_RE.test(normalized) ||
+    NUMBER_THEN_ACCEPT_RE.test(normalized) ||
+    YES_BARE_HOUR_RE.test(normalized) ||
     BARE_TIME_TURN_RE.test(normalized)
   );
 }
