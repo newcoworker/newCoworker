@@ -137,7 +137,7 @@ export function partnerStaffFromTranscript(transcript: string): PartnerStaffHit 
 const EMAIL_CLAIM_RES: RegExp[] = [
   /\bi(?:'ve)?\s+just\s+(?:emailed|e-mailed)\b/i,
   /\bi(?:'ve)?\s+just\s+sent\s+(?:you\s+|them\s+)?(?:an\s+|a\s+|the\s+)?e-?mails?\b/i,
-  /\bi(?:'ve|\s+have)(?:\s+just)?\s+(?:emailed|e-mailed)\b(?![^.?\n]{0,40}\b(?:yesterday|earlier|before|last|previously)\b)/i,
+  /\bi(?:'ve|\s+have)(?:\s+just)?\s+(?:emailed|e-mailed)\b(?![^.?\n]{0,40}\b(?:yesterday|earlier|before|previously|last\s+(?:week|time|night|month|year))\b)/i,
   /\bi(?:'ve)?\s+(?:emailed|e-mailed)\s+(?:you\s+|them\s+)?(?:the\s+|a\s+)?link\b/i,
   /\bi(?:'ve)?\s+sent\s+(?:you\s+|them\s+)(?:an\s+|the\s+)?emails?\b/i,
   /\bsent\s+(?:you\s+|them\s+)?the\s+link\s+(?:by\s+|via\s+|in\s+|to\s+your\s+)?emails?\b/i
@@ -254,8 +254,15 @@ const NAMED_HOUR =
 // are not a yes. Letter lookarounds, not \b: \b does not see "í" in "sí".
 const WORD_BEFORE = "(?<![\\p{L}\\p{N}_])";
 const WORD_AFTER = "(?![\\p{L}\\p{N}_])";
+// A digit counts as a clock only with am/pm, a colon time, "at", or "a las".
+// A bare "3" counts only when the next or previous word is works, ok, or fine.
+const CLOCK_TOKEN = `\\d{1,2}(?::[0-5]\\d)?\\s*(?:a\\.?m\\.?|p\\.?m\\.?)|\\d{1,2}:[0-5]\\d|(?:at|a las)\\s+(?:\\d{1,2}|${NAMED_HOUR})|${NAMED_HOUR}`;
 const TIME_WITH_ACCEPT_RE = new RegExp(
-  `${WORD_BEFORE}(?:(?:${TIME_ACCEPT_WORD})${WORD_AFTER}[^.?\\n]{0,16}${WORD_BEFORE}(?:\\d{1,2}(?::[0-5]\\d)?\\s*(?:a\\.?m\\.?|p\\.?m\\.?)?|(?:at|a las)\\s+\\d{1,2}|${NAMED_HOUR})|(?:\\d{1,2}(?::[0-5]\\d)?\\s*(?:a\\.?m\\.?|p\\.?m\\.?)?|(?:at|a las)\\s+(?:\\d{1,2}|${NAMED_HOUR})|${NAMED_HOUR})${WORD_AFTER}[^.?\\n]{0,16}${WORD_BEFORE}(?:${TIME_ACCEPT_WORD}))${WORD_AFTER}`,
+  `${WORD_BEFORE}(?:(?:${TIME_ACCEPT_WORD})${WORD_AFTER}[^.?\\n]{0,16}${WORD_BEFORE}(?:${CLOCK_TOKEN})|(?:${CLOCK_TOKEN})${WORD_AFTER}[^.?\\n]{0,16}${WORD_BEFORE}(?:${TIME_ACCEPT_WORD}))${WORD_AFTER}`,
+  "iu"
+);
+const BARE_NUMBER_ACCEPT_RE = new RegExp(
+  `${WORD_BEFORE}(?:(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER}\\s+\\d{1,2}${WORD_AFTER}|\\d{1,2}${WORD_AFTER}\\s+(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER})`,
   "iu"
 );
 
@@ -295,7 +302,11 @@ export function isClearSchedulingConsent(text: string): boolean {
   if (normalized.endsWith("?")) return false;
   if (CLEAR_ACCEPT_RE.test(normalized) || CLEAR_ACCEPT_YES_RE.test(normalized)) return true; // pragma: allowlist secret
   if (SCHEDULING_DENIAL_RE.test(normalized)) return false;
-  return TIME_WITH_ACCEPT_RE.test(normalized) || BARE_TIME_TURN_RE.test(normalized);
+  return (
+    TIME_WITH_ACCEPT_RE.test(normalized) ||
+    BARE_NUMBER_ACCEPT_RE.test(normalized) ||
+    BARE_TIME_TURN_RE.test(normalized)
+  );
 }
 
 const CALLBACK_PROMISE_RE =

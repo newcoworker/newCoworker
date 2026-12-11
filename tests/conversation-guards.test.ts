@@ -97,6 +97,8 @@ describe("email send claims", () => {
     expect(emailSendClaimReason("I've emailed you the link.")).toBe("email_send_claim");
     expect(emailSendClaimReason("I've sent you an email.")).toBe("email_send_claim");
     expect(emailSendClaimReason("I've emailed you yesterday.")).toBeNull();
+    expect(emailSendClaimReason("I've emailed the last confirmation.")).toBe("email_send_claim");
+    expect(emailSendClaimReason("I've emailed you last week.")).toBeNull();
     expect(emailSendClaimReason("I just sent you a text.")).toBeNull();
     expect(emailSendClaimReason("I just sent you the booking link.")).toBeNull();
     expect(emailSendClaimReason("I just sent the details over.")).toBeNull();
@@ -230,6 +232,8 @@ describe("scheduling consent", () => {
     expect(isClearSchedulingConsent("how about 5pm")).toBe(false);
     expect(isClearSchedulingConsent("can you call at 5pm")).toBe(false);
     expect(isClearSchedulingConsent("I'm busy at 3")).toBe(false);
+    expect(isClearSchedulingConsent("yes, I have 2 kids")).toBe(false);
+    expect(isClearSchedulingConsent("yes I need 3 quotes")).toBe(false);
     expect(isClearSchedulingConsent("3pm works")).toBe(true); // pragma: allowlist secret
     expect(isClearSchedulingConsent("3pm")).toBe(true); // pragma: allowlist secret
     expect(isClearSchedulingConsent("yes, 3pm")).toBe(true); // pragma: allowlist secret
