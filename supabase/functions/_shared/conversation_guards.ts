@@ -217,11 +217,15 @@ export function assistantEmailSucceeded(
 }
 
 const CONFUSION_RE =
-  /\b(?:huh|what do you mean|i don'?t understand|i do not understand|no entiendo|no entend[ií]|come again|pardon|sorry what|repeat that|say that again)\b/i;
+  /\b(?:huh|what do you mean|i don'?t understand|i do not understand|no entiendo|no entend[ií]|come again|pardon|sorry what|repeat that|say that again)\b/iu;
 
 // "no sé" is uncertainty. The accent is not a word character in a non-unicode
 // boundary, so this check uses the unicode flag and does not consume the comma.
 const NO_SE_RE = /\bno s[eé](?=\s*,|\s+que\b|$)/iu;
+
+// "no entendí" ends on an accent. A plain \b does not see that letter, even
+// with the unicode flag, so the boundary is a letter lookaround.
+const NO_ENTENDI_RE = /(?<![\p{L}\p{N}_])no entend[ií](?![\p{L}\p{N}_])/iu;
 
 const FILLER_ONLY_RE = /^(?:uh+|um+|er+|ah+|mm+|hmm+|mhm+|mm-?hmm|uh-?huh|hello|hi|hey)[.!?]*$/i;
 
@@ -254,7 +258,7 @@ export function schedulingTurnIsBlocked(text: string): boolean {
   if (NON_LATIN_LETTER_RE.test(trimmed)) return true; // pragma: allowlist secret
   const normalized = trimmed.toLowerCase().replace(/\s+/g, " ");
   if (FILLER_ONLY_RE.test(normalized)) return true; // pragma: allowlist secret
-  if (CONFUSION_RE.test(normalized) || NO_SE_RE.test(normalized)) return true; // pragma: allowlist secret
+  if (CONFUSION_RE.test(normalized) || NO_SE_RE.test(normalized) || NO_ENTENDI_RE.test(normalized)) return true; // pragma: allowlist secret
   return false;
 }
 
