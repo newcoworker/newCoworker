@@ -64,7 +64,7 @@ const STAFF_PERSON = `${STAFF_NAME}(?:\\s+${STAFF_NAME})?`;
 const STAFF_HELLO = "(?:(?:hi|hello|hey)[,.]?\\s+)?";
 
 const PARTNER_STAFF_RULES: Array<{ partner: "Clever" | "HomeLight"; re: RegExp }> = [
-  { partner: "Clever", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?clever(?!')\b(?!\s*[.!]?[\s,]*\b(?:they|who|that)\b)/i },
+  { partner: "Clever", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?clever(?!')\b(?!\s*[.!]?[\s,]*\b(?:they|who|that)\b(?!['\u2019]))/i },
   { partner: "Clever", re: /\bi work\s+for\s+(?:the\s+)?clever(?!')\b/i },
   { partner: "Clever", re: /\bcalling\s+(?:on behalf of|from)\s+(?:the\s+)?clever(?!')\b/i },
   { partner: "Clever", re: /\bi(?:'m| am)\s+(?:a|the)\s+clever\s+(?:partner|staff|representative|rep)\b/i },
@@ -82,7 +82,7 @@ const PARTNER_STAFF_RULES: Array<{ partner: "Clever" | "HomeLight"; re: RegExp }
       "i"
     )
   },
-  { partner: "HomeLight", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?home\s*light(?!')\b(?!\s*[.!]?[\s,]*\b(?:they|who|that)\b)/i },
+  { partner: "HomeLight", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?home\s*light(?!')\b(?!\s*[.!]?[\s,]*\b(?:they|who|that)\b(?!['\u2019]))/i },
   { partner: "HomeLight", re: /\bi work\s+for\s+(?:the\s+)?home\s*light(?!')\b/i },
   {
     partner: "HomeLight",
@@ -272,6 +272,11 @@ const BARE_NUMBER_ACCEPT_RE = new RegExp(
 // The words between the hour and the agreement are only is, still, sounds,
 // or o'clock, so "2 kids is fine" does not match.
 const HOUR_TOKEN = `\\d{1,2}|${SAFE_HOUR}`;
+// "3pm works" still counts when the same turn also says "can we book it".
+const STRONG_TIME_YES_RE = new RegExp(
+  `${WORD_BEFORE}(?:${CLOCK_TOKEN}|${HOUR_TOKEN})(?:\\s+o'?clock)?(?:\\s+(?:is|still|sounds))?\\s+(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER}`,
+  "iu"
+);
 const NUMBER_THEN_ACCEPT_RE = new RegExp(
   `${WORD_BEFORE}(?:${HOUR_TOKEN})(?:\\s+o'?clock)?(?:\\s+(?:is|still|sounds))?\\s+(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER}`,
   "iu"
@@ -327,12 +332,18 @@ export function isClearSchedulingConsent(text: string): boolean {
   const normalized = trimmed.toLowerCase().replace(/\s+/g, " ");
   if (normalized.endsWith("?")) return false;
   if (CLEAR_ACCEPT_RE.test(normalized) || CLEAR_ACCEPT_YES_RE.test(normalized)) return true; // pragma: allowlist secret
-  if (SCHEDULING_DENIAL_RE.test(normalized) || SCHEDULING_PROPOSAL_RE.test(normalized)) return false;
+  if (SCHEDULING_DENIAL_RE.test(normalized)) return false;
+  if (
+    STRONG_TIME_YES_RE.test(normalized) ||
+    NUMBER_THEN_ACCEPT_RE.test(normalized) ||
+    BARE_NUMBER_ACCEPT_RE.test(normalized) ||
+    BARE_HOUR_ACCEPT_RE.test(normalized)
+  ) {
+    return true; // pragma: allowlist secret
+  }
+  if (SCHEDULING_PROPOSAL_RE.test(normalized)) return false;
   return (
     TIME_WITH_ACCEPT_RE.test(normalized) ||
-    BARE_NUMBER_ACCEPT_RE.test(normalized) ||
-    BARE_HOUR_ACCEPT_RE.test(normalized) ||
-    NUMBER_THEN_ACCEPT_RE.test(normalized) ||
     YES_BARE_HOUR_RE.test(normalized) ||
     BARE_TIME_TURN_RE.test(normalized)
   );

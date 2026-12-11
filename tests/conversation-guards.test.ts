@@ -69,6 +69,8 @@ describe("partner staff", () => {
     expect(partnerStaffSelfId("I got a call from Clever, they said you'd reach out")).toBeNull();
     expect(partnerStaffSelfId("the Clever rep told me to call you")).toBeNull();
     expect(partnerStaffSelfId("I'm with Clever, they told me to call you")).toBeNull();
+    expect(partnerStaffSelfId("I'm with Clever, that's my team")?.partner).toBe("Clever");
+    expect(partnerStaffSelfId("I'm with HomeLight, they're sending the file")?.partner).toBe("HomeLight");
     expect(partnerStaffSelfId("a call from HomeLight")).toBeNull();
   });
 
@@ -242,6 +244,8 @@ describe("scheduling consent", () => {
     expect(isClearSchedulingConsent("okay how about 5pm")).toBe(false);
     expect(isClearSchedulingConsent("ok, can we do 5pm instead")).toBe(false);
     expect(isClearSchedulingConsent("yes I'm busy at 3")).toBe(false);
+    expect(isClearSchedulingConsent("3pm works, can we book it")).toBe(true); // pragma: allowlist secret
+    expect(isClearSchedulingConsent("3pm works, can you call me")).toBe(true); // pragma: allowlist secret
     expect(isClearSchedulingConsent("yes, I have 2 kids")).toBe(false);
     expect(isClearSchedulingConsent("yes I need 3 quotes")).toBe(false);
     expect(isClearSchedulingConsent("yes, I have two kids")).toBe(false);
