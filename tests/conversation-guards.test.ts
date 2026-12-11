@@ -234,6 +234,10 @@ describe("scheduling consent", () => {
     expect(isClearSchedulingConsent("I'm busy at 3")).toBe(false);
     expect(isClearSchedulingConsent("yes, I have 2 kids")).toBe(false);
     expect(isClearSchedulingConsent("yes I need 3 quotes")).toBe(false);
+    expect(isClearSchedulingConsent("yes, I have two kids")).toBe(false);
+    expect(isClearSchedulingConsent("okay, once I get home")).toBe(false);
+    expect(isClearSchedulingConsent("sí, una pregunta")).toBe(false);
+    expect(isClearSchedulingConsent("at once")).toBe(false);
     expect(isClearSchedulingConsent("3pm works")).toBe(true); // pragma: allowlist secret
     expect(isClearSchedulingConsent("3pm")).toBe(true); // pragma: allowlist secret
     expect(isClearSchedulingConsent("yes, 3pm")).toBe(true); // pragma: allowlist secret

@@ -246,8 +246,11 @@ const CLEAR_ACCEPT_YES_RE =
   /^(?:yes|yeah|yep|yup|si|sí|sure|ok|okay|claro)(?:[, ]+(?:please|book it|that works|that one|do it|go ahead|that'?s fine))+[.!?]?$/i;
 
 const TIME_ACCEPT_WORD = "works|ok|okay|yes|si|sí|bien|perfecto|fine|free";
-const NAMED_HOUR =
-  "ten|eleven|twelve|two|three|four|five|six|seven|eight|nine|diez|once|doce|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve";
+const EN_HOUR = "ten|eleven|twelve|two|three|four|five|six|seven|eight|nine";
+const ES_HOUR = "diez|once|doce|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve";
+// "once" is also the English word, and "una" is the Spanish article. They
+// count only after "a las", not as a bare hour next to "yes" or "okay".
+const SAFE_HOUR = `${EN_HOUR}|diez|doce|dos|tres|cuatro|cinco|seis|siete|ocho|nueve`;
 
 // A clock next to an agreement word, in either order. A bare "5pm" or "at 3"
 // inside a longer sentence is not enough: "how about 5pm" and "busy at 3"
@@ -256,7 +259,7 @@ const WORD_BEFORE = "(?<![\\p{L}\\p{N}_])";
 const WORD_AFTER = "(?![\\p{L}\\p{N}_])";
 // A digit counts as a clock only with am/pm, a colon time, "at", or "a las".
 // A bare "3" counts only when the next or previous word is works, ok, or fine.
-const CLOCK_TOKEN = `\\d{1,2}(?::[0-5]\\d)?\\s*(?:a\\.?m\\.?|p\\.?m\\.?)|\\d{1,2}:[0-5]\\d|(?:at|a las)\\s+(?:\\d{1,2}|${NAMED_HOUR})|${NAMED_HOUR}`;
+const CLOCK_TOKEN = `\\d{1,2}(?::[0-5]\\d)?\\s*(?:a\\.?m\\.?|p\\.?m\\.?)|\\d{1,2}:[0-5]\\d|at\\s+(?:\\d{1,2}|${EN_HOUR})|a las\\s+(?:\\d{1,2}|${ES_HOUR})`;
 const TIME_WITH_ACCEPT_RE = new RegExp(
   `${WORD_BEFORE}(?:(?:${TIME_ACCEPT_WORD})${WORD_AFTER}[^.?\\n]{0,16}${WORD_BEFORE}(?:${CLOCK_TOKEN})|(?:${CLOCK_TOKEN})${WORD_AFTER}[^.?\\n]{0,16}${WORD_BEFORE}(?:${TIME_ACCEPT_WORD}))${WORD_AFTER}`,
   "iu"
@@ -265,10 +268,14 @@ const BARE_NUMBER_ACCEPT_RE = new RegExp(
   `${WORD_BEFORE}(?:(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER}\\s+\\d{1,2}${WORD_AFTER}|\\d{1,2}${WORD_AFTER}\\s+(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER})`,
   "iu"
 );
+const BARE_HOUR_ACCEPT_RE = new RegExp(
+  `${WORD_BEFORE}(?:(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER}\\s*,?\\s+(?:${SAFE_HOUR})${WORD_AFTER}|(?:${SAFE_HOUR})${WORD_AFTER}\\s*,?\\s+(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER})`,
+  "iu"
+);
 
 // The whole turn is a time, such as "3pm", "at 3", or "a las diez".
 const BARE_TIME_TURN_RE = new RegExp(
-  `^(?:(?:at|a las)\\s+(?:\\d{1,2}|${NAMED_HOUR})|\\d{1,2}(?::[0-5]\\d)?\\s*(?:a\\.?m\\.?|p\\.?m\\.?))$`,
+  `^(?:at\\s+(?:\\d{1,2}|${EN_HOUR})|a las\\s+(?:\\d{1,2}|${ES_HOUR})|\\d{1,2}(?::[0-5]\\d)?\\s*(?:a\\.?m\\.?|p\\.?m\\.?))$`,
   "i"
 );
 
@@ -305,6 +312,7 @@ export function isClearSchedulingConsent(text: string): boolean {
   return (
     TIME_WITH_ACCEPT_RE.test(normalized) ||
     BARE_NUMBER_ACCEPT_RE.test(normalized) ||
+    BARE_HOUR_ACCEPT_RE.test(normalized) ||
     BARE_TIME_TURN_RE.test(normalized)
   );
 }
