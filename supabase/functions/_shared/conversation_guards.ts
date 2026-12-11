@@ -268,16 +268,20 @@ const BARE_NUMBER_ACCEPT_RE = new RegExp(
   `${WORD_BEFORE}(?:(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER}\\s+\\d{1,2}${WORD_AFTER}|\\d{1,2}${WORD_AFTER}\\s+(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER})`,
   "iu"
 );
-// "3 is fine", "3 still works", and "3 o'clock works". The words between the
-// number and the agreement are only is, still, sounds, or o'clock, so
-// "2 kids is fine" does not match.
+// "3 is fine", "ten is fine", "3 still works", and "three o'clock works".
+// The words between the hour and the agreement are only is, still, sounds,
+// or o'clock, so "2 kids is fine" does not match.
+const HOUR_TOKEN = `\\d{1,2}|${SAFE_HOUR}`;
 const NUMBER_THEN_ACCEPT_RE = new RegExp(
-  `${WORD_BEFORE}\\d{1,2}(?:\\s+o'?clock)?(?:\\s+(?:is|still|sounds))?\\s+(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER}`,
+  `${WORD_BEFORE}(?:${HOUR_TOKEN})(?:\\s+o'?clock)?(?:\\s+(?:is|still|sounds))?\\s+(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER}`,
   "iu"
 );
-// The whole reply is a yes plus a bare hour: "yes, 3". A longer sentence
-// such as "yes, I have 2 kids" is not this.
-const YES_BARE_HOUR_RE = /^(?:yes|yeah|yep|yup|si|sí|ok|okay),?\s+\d{1,2}(?:\s+o'?clock)?(?:\s+please)?$/i;
+// The whole reply is a yes plus a bare hour: "yes, 3." or "sí, diez".
+// A longer sentence such as "yes, I have 2 kids" is not this.
+const YES_BARE_HOUR_RE = new RegExp(
+  `^(?:yes|yeah|yep|yup|si|sí|ok|okay),?\\s+(?:${HOUR_TOKEN})(?:\\s+o'?clock)?(?:\\s+please)?[.!]?\\s*$`,
+  "iu"
+);
 
 const BARE_HOUR_ACCEPT_RE = new RegExp(
   `${WORD_BEFORE}(?:(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER}\\s*,?\\s+(?:${SAFE_HOUR})${WORD_AFTER}|(?:${SAFE_HOUR})${WORD_AFTER}\\s*,?\\s+(?:works|ok|okay|fine|bien|perfecto)${WORD_AFTER})`,
