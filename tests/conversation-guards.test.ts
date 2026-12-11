@@ -65,6 +65,11 @@ describe("partner staff", () => {
     expect(partnerStaffSelfId("I am Dana Smith from HomeLight")?.partner).toBe("HomeLight");
     expect(partnerStaffSelfId("Yeah. This is Dana Smith from Clever")?.partner).toBe("Clever");
     expect(partnerStaffFromTranscript("Caller: This is Dana from Clever")?.partner).toBe("Clever");
+    expect(partnerStaffSelfId("I'm a Clever rep")?.partner).toBe("Clever");
+    expect(partnerStaffSelfId("I got a call from Clever, they said you'd reach out")).toBeNull();
+    expect(partnerStaffSelfId("the Clever rep told me to call you")).toBeNull();
+    expect(partnerStaffSelfId("I'm with Clever, they told me to call you")).toBeNull();
+    expect(partnerStaffSelfId("a call from HomeLight")).toBeNull();
   });
 
   it("reads caller lines and ignores the assistant", () => {

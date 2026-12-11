@@ -64,10 +64,10 @@ const STAFF_PERSON = `${STAFF_NAME}(?:\\s+${STAFF_NAME})?`;
 const STAFF_HELLO = "(?:(?:hi|hello|hey)[,.]?\\s+)?";
 
 const PARTNER_STAFF_RULES: Array<{ partner: "Clever" | "HomeLight"; re: RegExp }> = [
-  { partner: "Clever", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?clever(?!')\b/i },
+  { partner: "Clever", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?clever(?!')\b(?!\s*[.!]?[\s,]*\b(?:they|who|that)\b)/i },
   { partner: "Clever", re: /\bi work\s+for\s+(?:the\s+)?clever(?!')\b/i },
-  { partner: "Clever", re: /\bcall(?:ing)?\s+(?:on behalf of|from)\s+(?:the\s+)?clever(?!')\b/i },
-  { partner: "Clever", re: /\bclever\s+(?:partner|staff|representative|rep)\b/i },
+  { partner: "Clever", re: /\bcalling\s+(?:on behalf of|from)\s+(?:the\s+)?clever(?!')\b/i },
+  { partner: "Clever", re: /\bi(?:'m| am)\s+(?:a|the)\s+clever\s+(?:partner|staff|representative|rep)\b/i },
   {
     partner: "Clever",
     re: new RegExp(
@@ -82,13 +82,13 @@ const PARTNER_STAFF_RULES: Array<{ partner: "Clever" | "HomeLight"; re: RegExp }
       "i"
     )
   },
-  { partner: "HomeLight", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?home\s*light(?!')\b/i },
+  { partner: "HomeLight", re: /\bi(?:'m| am)\s+with\s+(?:the\s+)?home\s*light(?!')\b(?!\s*[.!]?[\s,]*\b(?:they|who|that)\b)/i },
   { partner: "HomeLight", re: /\bi work\s+for\s+(?:the\s+)?home\s*light(?!')\b/i },
   {
     partner: "HomeLight",
-    re: /\bcall(?:ing)?\s+(?:on behalf of|from)\s+(?:the\s+)?home\s*light(?!')\b/i
+    re: /\bcalling\s+(?:on behalf of|from)\s+(?:the\s+)?home\s*light(?!')\b/i
   },
-  { partner: "HomeLight", re: /\bhome\s*light\s+(?:partner|staff|representative|rep)\b/i },
+  { partner: "HomeLight", re: /\bi(?:'m| am)\s+(?:a|the)\s+home\s*light\s+(?:partner|staff|representative|rep)\b/i },
   {
     partner: "HomeLight",
     re: new RegExp(
