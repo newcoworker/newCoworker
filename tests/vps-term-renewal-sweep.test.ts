@@ -832,7 +832,9 @@ describe("runTermRenewalSweep", () => {
     expect(deps.markProvisioningJobOutcome).toHaveBeenCalledWith(
       BIZ,
       "failed",
-      expect.stringContaining("purchase failed")
+      expect.stringContaining("purchase failed"),
+      undefined,
+      { onlyInFlightPurpose: "term_renewal" }
     );
   });
 
@@ -881,6 +883,8 @@ describe("runTermRenewalSweep", () => {
     expect(deps.markProvisioningJobOutcome).not.toHaveBeenCalledWith(
       BIZ,
       "failed",
+      expect.anything(),
+      undefined,
       expect.anything()
     );
     // One purchase total: the tick-1 call yielded (no purchase ran) and
@@ -1143,7 +1147,9 @@ describe("runTermRenewalSweep", () => {
     expect(deps.markProvisioningJobOutcome).toHaveBeenCalledWith(
       BIZ,
       "failed",
-      expect.stringContaining("refusing cutover")
+      expect.stringContaining("refusing cutover"),
+      undefined,
+      { onlyInFlightPurpose: "term_renewal" }
     );
     expect(deps.hostinger.stopVirtualMachine).not.toHaveBeenCalled();
   });
@@ -2187,6 +2193,7 @@ function makeMigrationStore() {
     phase: string;
     percent: number;
     status: "thinking" | "success" | "error";
+    updatedAt?: string;
   }> = [];
   const recordProgress = vi.fn(
     async (params: {
@@ -2226,7 +2233,10 @@ function makeMigrationStore() {
     if (!row) return null;
     return {
       percent: row.percent,
-      updatedAt: "2026-07-20T12:00:00.000Z",
+      // One second after NOW. A migration whose budget start is NOW then
+      // treats the row as its own progress. A stale signup row sets an
+      // earlier updatedAt instead.
+      updatedAt: row.updatedAt ?? "2026-07-20T12:00:01.000Z",
       phase: row.phase,
       logStatus: row.status
     };
@@ -2244,6 +2254,7 @@ function makeMigrationStore() {
       phase: string;
       percent: number;
       status: "thinking" | "success" | "error";
+      updatedAt?: string;
     }) {
       provisioningRows.push(row);
     }
@@ -3217,7 +3228,9 @@ describe("resumeMigration", () => {
     expect(deps.markProvisioningJobOutcome).toHaveBeenCalledWith(
       BIZ,
       "failed",
-      expect.stringContaining("no deploy-complete box could be verified")
+      expect.stringContaining("no deploy-complete box could be verified"),
+      undefined,
+      { onlyInFlightPurpose: "term_renewal" }
     );
   });
 
@@ -3242,8 +3255,185 @@ describe("resumeMigration", () => {
     expect(deps.markProvisioningJobOutcome).toHaveBeenCalledWith(
       BIZ,
       "failed",
-      expect.stringContaining("deploy resume failed")
+      expect.stringContaining("deploy resume failed"),
+      undefined,
+      { onlyInFlightPurpose: "term_renewal" }
     );
+  });
+
+  it("a fresh start ignores a stale signup complete row and buys a box", async () => {
+    // JBB Healthcare, Dec 12 2026: kvm2 to kvm2 term renewal. The newest
+    // provisioning row was the Nov 12 signup alert at 100% success, written
+    // before this migration. That must not read as deploy-complete.
+    const store = makeMigrationStore();
+    store.seedProvisioningRow({
+      phase: "ops_new_signup_alert_sent",
+      percent: 100,
+      status: "success",
+      updatedAt: "2026-06-01T00:00:00.000Z"
+    });
+    const deps = resumeDeps(store);
+    const result = await migrateTenantToFreshBox(
+      {
+        businessId: BIZ,
+        vpsSize: "kvm2",
+        fromSize: "kvm2",
+        economicsDetail: "kvm2 to kvm2 term renewal",
+        purpose: "term_renewal",
+        requestedBy: "term-renewal-sweep",
+        hostingerTerm: "2y",
+        paidThroughAt: "2027-07-21T12:00:00.000Z",
+        budgetStartedAtMs: NOW.getTime()
+      },
+      deps
+    );
+    if (!result.ok) throw new Error(result.detail);
+    expect(result.detail).not.toMatch(/no deploy-complete box could be verified/);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledTimes(1);
+    expect(deps.backupBusinessData).toHaveBeenCalledTimes(1);
+    expect(deps.enqueueProvisioningJob).toHaveBeenCalledWith(
+      expect.objectContaining({ businessId: BIZ, purpose: "term_renewal" })
+    );
+    expect(deps.markProvisioningJobOutcome).not.toHaveBeenCalledWith(
+      BIZ,
+      "failed",
+      expect.anything(),
+      undefined,
+      expect.anything()
+    );
+  });
+
+  it("a row stamped at the budget start, or with a bad timestamp, is not this migration", async () => {
+    const atStart = makeMigrationStore();
+    atStart.seedProvisioningRow({
+      phase: "complete",
+      percent: 100,
+      status: "success",
+      updatedAt: NOW.toISOString()
+    });
+    const atStartDeps = resumeDeps(atStart);
+    const atStartResult = await migrateTenantToFreshBox(
+      {
+        businessId: BIZ,
+        vpsSize: "kvm2",
+        fromSize: "kvm2",
+        economicsDetail: "kvm2 to kvm2 term renewal",
+        purpose: "term_renewal",
+        requestedBy: "term-renewal-sweep",
+        hostingerTerm: "2y",
+        paidThroughAt: null,
+        budgetStartedAtMs: NOW.getTime()
+      },
+      atStartDeps
+    );
+    if (!atStartResult.ok) throw new Error(atStartResult.detail);
+    expect(atStartDeps.orchestrateProvisioning).toHaveBeenCalledTimes(1);
+
+    const badStamp = makeMigrationStore();
+    badStamp.seedProvisioningRow({
+      phase: "complete",
+      percent: 100,
+      status: "success",
+      updatedAt: "not-a-timestamp"
+    });
+    const badDeps = resumeDeps(badStamp);
+    const badResult = await migrateTenantToFreshBox(
+      {
+        businessId: BIZ,
+        vpsSize: "kvm2",
+        fromSize: "kvm2",
+        economicsDetail: "kvm2 to kvm2 term renewal",
+        purpose: "term_renewal",
+        requestedBy: "term-renewal-sweep",
+        hostingerTerm: "2y",
+        paidThroughAt: null,
+        budgetStartedAtMs: NOW.getTime()
+      },
+      badDeps
+    );
+    if (!badResult.ok) throw new Error(badResult.detail);
+    expect(badDeps.orchestrateProvisioning).toHaveBeenCalledTimes(1);
+  });
+
+  it("a fresh start does not resume a mid-deploy row from before the migration", async () => {
+    const store = makeMigrationStore();
+    store.seedProvisioningRow({
+      phase: "remote_deploy_starting",
+      percent: 55,
+      status: "thinking",
+      updatedAt: "2026-06-01T00:00:00.000Z"
+    });
+    const resumeDeploy = vi.fn(async () => ({
+      vpsId: "1900001",
+      hostingerBillingSubscriptionId: "hbs-new"
+    }));
+    const deps = resumeDeps(store, { resumeMigrationDeploy: resumeDeploy });
+    const result = await migrateTenantToFreshBox(
+      {
+        businessId: BIZ,
+        vpsSize: "kvm2",
+        fromSize: "kvm2",
+        economicsDetail: "kvm2 to kvm2 term renewal",
+        purpose: "term_renewal",
+        requestedBy: "term-renewal-sweep",
+        hostingerTerm: "2y",
+        paidThroughAt: null,
+        budgetStartedAtMs: NOW.getTime()
+      },
+      deps
+    );
+    if (!result.ok) throw new Error(result.detail);
+    expect(resumeDeploy).not.toHaveBeenCalled();
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledTimes(1);
+  });
+
+  it("a resume still recovers deploy progress written after the migration started", async () => {
+    const store = makeMigrationStore();
+    const started = NOW.getTime() - 10 * 60 * 1000;
+    store.seedProvisioningRow({
+      phase: "deploy_client_complete",
+      percent: 100,
+      status: "success",
+      updatedAt: new Date(started + 60_000).toISOString()
+    });
+    store.seedMigrationRow({
+      phase: "migration_deploy",
+      percent: 25,
+      status: "error",
+      updatedAt: new Date(started + 30_000).toISOString(),
+      detail: migrationState({ budgetStartedAtMs: started })
+    });
+    const deps = resumeDeps(store);
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    if (!result.ok) throw new Error(result.detail);
+    expect(deps.orchestrateProvisioning).not.toHaveBeenCalled();
+    expect(deps.restoreBusinessData).toHaveBeenCalledTimes(1);
+    expect(deps.hostinger.disableBillingAutoRenewal).toHaveBeenCalledWith("hbs-old");
+  });
+
+  it("a resume ignores a signup row from before the migration and continues deploy", async () => {
+    const store = makeMigrationStore();
+    const started = NOW.getTime() - 10 * 60 * 1000;
+    store.seedProvisioningRow({
+      phase: "ops_new_signup_alert_sent",
+      percent: 100,
+      status: "success",
+      updatedAt: new Date(started - 24 * 60 * 60 * 1000).toISOString()
+    });
+    store.seedMigrationRow({
+      phase: "migration_deploy_waiting",
+      percent: 25,
+      status: "thinking",
+      updatedAt: new Date(started + 1_000).toISOString(),
+      detail: migrationState({ budgetStartedAtMs: started, waitingVmId: null })
+    });
+    const deps = resumeDeps(store, {
+      tryRecoverDeployCompleteNewBox: vi.fn(async () => null)
+    });
+    const result = await resumeMigration({ businessId: BIZ, purpose: "term_renewal" }, deps);
+    expect(deps.orchestrateProvisioning).toHaveBeenCalledTimes(1);
+    expect(result.detail).not.toMatch(/no deploy-complete box could be verified/);
+    expect(result.terminal).toBe(false);
   });
 
   it("no owner email means the restore decision email is skipped, not sent", async () => {
@@ -3608,7 +3798,9 @@ describe("resumeMigration", () => {
     expect(deps.markProvisioningJobOutcome).toHaveBeenCalledWith(
       BIZ,
       "failed",
-      expect.stringContaining("tarball: unknown")
+      expect.stringContaining("tarball: unknown"),
+      undefined,
+      { onlyInFlightPurpose: "term_renewal" }
     );
   });
 
