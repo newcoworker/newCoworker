@@ -231,15 +231,24 @@ export async function getProvisioningJob(
   );
 }
 
-/** Terminal outcome for the business's job row. Best-effort at call sites. */
+/**
+ * Terminal outcome for the business's job row. Best-effort at call sites.
+ *
+ * `onlyInFlightPurpose` limits the write to a job of that purpose that is
+ * still queued or running. `business_id` is the primary key, so until a
+ * migration enqueues, the only row is the original signup. A term-renewal
+ * failure before that enqueue must not rewrite the finished signup row
+ * (status `succeeded`) to `failed`.
+ */
 export async function markProvisioningJobOutcome(
   businessId: string,
   outcome: "succeeded" | "failed",
   lastError?: string,
-  client?: SupabaseClient
+  client?: SupabaseClient,
+  options?: { onlyInFlightPurpose?: ProvisioningJobPurpose }
 ): Promise<void> {
   const db = client ?? (await createSupabaseServiceClient());
-  const { error } = await db
+  const query = db
     .from("provisioning_jobs")
     .update({
       status: outcome,
@@ -248,6 +257,11 @@ export async function markProvisioningJobOutcome(
       updated_at: new Date().toISOString()
     })
     .eq("business_id", businessId);
+  const { error } = options?.onlyInFlightPurpose
+    ? await query
+        .eq("purpose", options.onlyInFlightPurpose)
+        .in("status", ["queued", "running"])
+    : await query;
   if (error) throw new Error(`markProvisioningJobOutcome: ${error.message}`);
 }
 

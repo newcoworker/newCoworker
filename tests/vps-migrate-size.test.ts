@@ -532,6 +532,14 @@ describe("migrateBusinessVpsSize, provision + pin", () => {
     });
     const out = await migrateBusinessVpsSize(input, deps);
     expect(out.ok).toBe(true);
+    expect(deps.tryRecoverDeployCompleteNewBox).toHaveBeenCalledWith(
+      expect.objectContaining({
+        businessId: BIZ,
+        oldVmId: 1800985,
+        progressNotBeforeMs: expect.any(Number)
+      }),
+      expect.anything()
+    );
     expect(deps.restoreBusinessData).toHaveBeenCalled();
     expect(deps.updateBusinessVpsSize).toHaveBeenCalledWith(BIZ, "kvm4");
     expect(deps.hostinger.stopVirtualMachine).toHaveBeenCalledWith(1800985);

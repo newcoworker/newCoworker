@@ -45,9 +45,14 @@ function errMsg(err: unknown): string {
 
 /**
  * Returns the new VM when it differs from the old one and looks deploy-complete.
+ *
+ * `progressNotBeforeMs` drops provisioning rows written at or before that
+ * instant. A fresh term renewal passes the migration's budget start so the
+ * original signup's `complete` / `ops_new_signup_alert_sent` row cannot
+ * count as this migration's deploy. SSH and docker probes still apply.
  */
 export async function tryRecoverDeployCompleteNewBox(
-  input: { businessId: string; oldVmId: number },
+  input: { businessId: string; oldVmId: number; progressNotBeforeMs?: number },
   deps: DeployCompleteProbeDeps
 ): Promise<RecoverableNewBox | null> {
   let biz: { hostinger_vps_id: string | null } | null;
@@ -71,10 +76,15 @@ export async function tryRecoverDeployCompleteNewBox(
   let progressOk = false;
   try {
     const latest = await deps.getLatestProvisioningStatus(input.businessId);
+    const updatedAtMs = latest ? Date.parse(latest.updatedAt) : Number.NaN;
+    const progressStale =
+      input.progressNotBeforeMs != null &&
+      !(Number.isFinite(updatedAtMs) && updatedAtMs > input.progressNotBeforeMs);
     progressOk =
-      latest?.phase === "deploy_client_complete" ||
-      latest?.phase === "complete" ||
-      latest?.percent === 100;
+      !progressStale &&
+      (latest?.phase === "deploy_client_complete" ||
+        latest?.phase === "complete" ||
+        latest?.percent === 100);
   } catch (err) {
     /* c8 ignore next 6 -- best-effort probe logging */
     logger.warn("cutover recovery: progress lookup failed", {

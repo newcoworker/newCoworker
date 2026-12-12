@@ -667,7 +667,9 @@ describe("term-renewal retry", () => {
     expect(deps.markProvisioningJobOutcome).toHaveBeenCalledWith(
       BIZ,
       "failed",
-      expect.stringContaining("Payment failed")
+      expect.stringContaining("Payment failed"),
+      undefined,
+      { onlyInFlightPurpose: "term_renewal" }
     );
     expect(deps.markProvisioningJobOutcome).not.toHaveBeenCalledWith(BIZ, "succeeded");
     expectOnlyTenant(deps, BIZ);

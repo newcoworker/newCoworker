@@ -452,7 +452,7 @@ export async function migrateBusinessVpsSize(
           }
         }));
     const recovered = await recover(
-      { businessId, oldVmId },
+      { businessId, oldVmId, progressNotBeforeMs: migrationStartedAt },
       {
         getBusiness: deps.getBusiness,
         getLatestProvisioningStatus,

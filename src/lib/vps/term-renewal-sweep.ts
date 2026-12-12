@@ -46,7 +46,8 @@ import {
   getLatestMigrationStatus,
   getLatestProvisioningStatus,
   recordProvisioningProgress,
-  type LatestMigrationStatus
+  type LatestMigrationStatus,
+  type LatestProvisioningStatus
 } from "@/lib/provisioning/progress";
 import { remainingDeployDeadlineMs } from "@/lib/provisioning/orchestrate";
 import {
@@ -449,6 +450,24 @@ function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/**
+ * A provisioning row belongs to this migration only when it was written
+ * strictly after the migration's budget start.
+ *
+ * On a fresh start the newest `coworker_logs` row is usually the original
+ * signup (`ops_new_signup_alert_sent` at 100% success). Reading that as
+ * deploy-complete aborts the migration before any box is bought. A resume
+ * keeps the original budget start, so rows the orchestrator wrote during
+ * this attempt are strictly newer and still count.
+ */
+function provisioningProgressBelongsToMigration(
+  latest: NonNullable<LatestProvisioningStatus>,
+  migrationStartedAtMs: number
+): boolean {
+  const updatedAtMs = Date.parse(latest.updatedAt);
+  return Number.isFinite(updatedAtMs) && updatedAtMs > migrationStartedAtMs;
+}
+
 /** True for a Hostinger blip a second GET can ride out. Not a 4xx. */
 function isRetryableHostingerVmLookup(err: unknown): boolean {
   if (isHostingerFlakeError(err)) return true;
@@ -514,11 +533,17 @@ async function defaultGetLastTermPurchaseAt(businessId: string): Promise<Date | 
 async function markMigrationJobFailed(
   deps: Pick<TermRenewalSweepDeps, "markProvisioningJobOutcome">,
   businessId: string,
-  message: string
+  message: string,
+  purpose: ProvisioningJobPurpose
 ): Promise<void> {
   /* c8 ignore next -- production ledger default; tests inject */
   const mark = deps.markProvisioningJobOutcome ?? markProvisioningJobOutcome;
-  await mark(businessId, "failed", message).catch((err: unknown) => {
+  // Scope the write to this migration's in-flight job. A failure before
+  // enqueue must leave the completed signup row (purpose signup, status
+  // succeeded) untouched: that row is the only one until enqueue replaces it.
+  await mark(businessId, "failed", message, undefined, {
+    onlyInFlightPurpose: purpose
+  }).catch((err: unknown) => {
     logger.warn("term-renewal sweep: markProvisioningJobOutcome(failed) failed", {
       businessId,
       error: err instanceof Error ? err.message : String(err)
@@ -1445,10 +1470,10 @@ async function migrateTenantToFreshBoxBody(
   } | null> => {
     if (oldVmId === null) return null;
     return recover(
-      { businessId, oldVmId },
+      { businessId, oldVmId, progressNotBeforeMs: state.budgetStartedAtMs },
       {
         getBusiness: deps.getBusiness,
-        getLatestProvisioningStatus,
+        getLatestProvisioningStatus: getProvisioningStatus,
         getVirtualMachine: (id) => readVirtualMachine(deps.hostinger, id, vmLookupRetryDelaysMs),
         getActiveVpsSshKey: deps.getActiveVpsSshKey
       }
@@ -1601,12 +1626,22 @@ async function migrateTenantToFreshBoxBody(
         error: errMsg(err)
       });
     }
-    const deployComplete =
-      latest?.phase === "complete" ||
-      latest?.phase === "deploy_client_complete" ||
-      (latest?.percent === 100 && latest.logStatus !== "error");
-    const midDeploy =
-      latest != null && latest.logStatus !== "error" && latest.percent >= 40 && latest.percent < 100;
+    // Signup and earlier-migration rows are not this attempt's progress.
+    // Only a row strictly newer than the budget start can mean deploy
+    // already finished, or that a detached deploy can be resumed in place.
+    let deployComplete = false;
+    let midDeploy = false;
+    if (
+      latest != null &&
+      provisioningProgressBelongsToMigration(latest, state.budgetStartedAtMs)
+    ) {
+      deployComplete =
+        latest.phase === "complete" ||
+        latest.phase === "deploy_client_complete" ||
+        (latest.percent === 100 && latest.logStatus !== "error");
+      midDeploy =
+        latest.logStatus !== "error" && latest.percent >= 40 && latest.percent < 100;
+    }
 
     const finishDeploy = async (box: {
       vpsId: string;
@@ -1623,7 +1658,7 @@ async function migrateTenantToFreshBoxBody(
           `refusing cutover: the new box ${box.vpsId} is the tenant's current box ${oldVmId}; ` +
           "old box left running + renewing";
         await notify("failed", detail);
-        await markMigrationJobFailed(deps, businessId, detail);
+        await markMigrationJobFailed(deps, businessId, detail, input.purpose);
         return phaseFailed(state, detail, true);
       }
       const newVmIp = await resolveVmIp(newVmId);
@@ -1632,7 +1667,7 @@ async function migrateTenantToFreshBoxBody(
           `cannot resolve new VM ${newVmId} IP: restore manually (tarball: ${state.backupPath ?? "unknown"}); ` +
           "old box left running + renewing";
         await notify("failed", detail);
-        await markMigrationJobFailed(deps, businessId, detail);
+        await markMigrationJobFailed(deps, businessId, detail, input.purpose);
         return phaseFailed(state, detail, true);
       }
       let newBillingId: string | null = box.hostingerBillingSubscriptionId;
@@ -1672,7 +1707,7 @@ async function migrateTenantToFreshBoxBody(
         "deploy progress shows complete but no deploy-complete box could be verified; " +
         "old box left running + renewing";
       await notify("failed", detail);
-      await markMigrationJobFailed(deps, businessId, detail);
+      await markMigrationJobFailed(deps, businessId, detail, input.purpose);
       return phaseFailed(state, detail, true);
     }
 
@@ -1685,7 +1720,7 @@ async function migrateTenantToFreshBoxBody(
       } catch (err) {
         const detail = `deploy resume failed: ${errMsg(err)}: old box untouched and still renewing`;
         await notify("failed", detail);
-        await markMigrationJobFailed(deps, businessId, detail);
+        await markMigrationJobFailed(deps, businessId, detail, input.purpose);
         return phaseFailed(state, detail, true);
       }
     }
@@ -1855,7 +1890,7 @@ async function migrateTenantToFreshBoxBody(
       }
       const detail = `provisioning failed: ${errMsg(err)}: old box untouched and still renewing`;
       await notify("failed", detail);
-      await markMigrationJobFailed(deps, businessId, detail);
+      await markMigrationJobFailed(deps, businessId, detail, input.purpose);
       return phaseFailed(state, detail, true);
     }
 
@@ -1881,7 +1916,7 @@ async function migrateTenantToFreshBoxBody(
       const recovered = await recoverProbe();
       if (recovered) return finishDeploy(recovered);
       await notify("failed", detail);
-      await markMigrationJobFailed(deps, businessId, detail);
+      await markMigrationJobFailed(deps, businessId, detail, input.purpose);
       return phaseFailed(state, detail, true);
     }
     // orchestrate returns a normal result on a failed deploy (it records
@@ -1894,7 +1929,7 @@ async function migrateTenantToFreshBoxBody(
         `deploy failed on new box ${jobOut.vpsId}: old box left running + renewing; ` +
         "new box left for the stuck-alert path";
       await notify("failed", detail);
-      await markMigrationJobFailed(deps, businessId, detail);
+      await markMigrationJobFailed(deps, businessId, detail, input.purpose);
       return phaseFailed(state, detail, true);
     }
     return finishDeploy({

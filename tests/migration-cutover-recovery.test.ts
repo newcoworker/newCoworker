@@ -243,4 +243,91 @@ describe("tryRecoverDeployCompleteNewBox", () => {
     );
     expect(out2).toBeNull();
   });
+
+  it("ignores a signup complete row at or before the migration start", async () => {
+    const started = Date.parse("2026-12-12T11:00:00.000Z");
+    const signup = {
+      percent: 100,
+      phase: "ops_new_signup_alert_sent",
+      updatedAt: "2026-11-12T11:00:00.000Z",
+      logStatus: "success" as const
+    };
+    const deps = {
+      getBusiness: async () => ({ hostinger_vps_id: "200" }),
+      getLatestProvisioningStatus: async () => signup,
+      getVirtualMachine: async () => ({
+        ipv4: [{ address: "9.9.9.9" }],
+        subscription_id: "hbs-new"
+      })
+    };
+    const stale = await tryRecoverDeployCompleteNewBox(
+      { businessId: "biz-1", oldVmId: 100, progressNotBeforeMs: started },
+      deps
+    );
+    expect(stale).toBeNull();
+
+    const equal = await tryRecoverDeployCompleteNewBox(
+      { businessId: "biz-1", oldVmId: 100, progressNotBeforeMs: started },
+      {
+        ...deps,
+        getLatestProvisioningStatus: async () => ({
+          ...signup,
+          updatedAt: new Date(started).toISOString()
+        })
+      }
+    );
+    expect(equal).toBeNull();
+
+    const unreadable = await tryRecoverDeployCompleteNewBox(
+      { businessId: "biz-1", oldVmId: 100, progressNotBeforeMs: started },
+      {
+        ...deps,
+        getLatestProvisioningStatus: async () => ({
+          ...signup,
+          updatedAt: "not-a-timestamp"
+        })
+      }
+    );
+    expect(unreadable).toBeNull();
+  });
+
+  it("still recovers a complete row written after the migration start", async () => {
+    const started = Date.parse("2026-12-12T11:00:00.000Z");
+    const out = await tryRecoverDeployCompleteNewBox(
+      { businessId: "biz-1", oldVmId: 100, progressNotBeforeMs: started },
+      {
+        getBusiness: async () => ({ hostinger_vps_id: "200" }),
+        getLatestProvisioningStatus: async () => ({
+          percent: 100,
+          phase: "deploy_client_complete",
+          updatedAt: "2026-12-12T11:05:00.000Z",
+          logStatus: "success"
+        }),
+        getVirtualMachine: async () => ({
+          ipv4: [{ address: "9.9.9.9" }],
+          subscription_id: "hbs-new"
+        })
+      }
+    );
+    expect(out).toEqual({
+      vpsId: "200",
+      hostingerBillingSubscriptionId: "hbs-new"
+    });
+  });
+
+  it("a cutoff does not treat a missing progress row as deploy-complete", async () => {
+    const out = await tryRecoverDeployCompleteNewBox(
+      {
+        businessId: "biz-1",
+        oldVmId: 100,
+        progressNotBeforeMs: Date.parse("2026-12-12T11:00:00.000Z")
+      },
+      {
+        getBusiness: async () => ({ hostinger_vps_id: "200" }),
+        getLatestProvisioningStatus: async () => null,
+        getVirtualMachine: async () => ({ ipv4: [{ address: "9.9.9.9" }] })
+      }
+    );
+    expect(out).toBeNull();
+  });
 });

@@ -170,6 +170,21 @@ describe("markProvisioningJobOutcome", () => {
       "markProvisioningJobOutcome: x"
     );
   });
+
+  it("a migration failure updates only that purpose while it is still in flight", async () => {
+    // The signup row shares the business_id primary key. Filtering on
+    // purpose and on queued/running leaves a finished signup (succeeded)
+    // untouched when the migration fails before it enqueues.
+    const builder = makeBuilder({ error: null });
+    supabaseStub.from.mockReturnValueOnce(builder);
+    await markProvisioningJobOutcome(BIZ, "failed", "deploy not verified", undefined, {
+      onlyInFlightPurpose: "term_renewal"
+    });
+    expect(builder.eq).toHaveBeenCalledWith("business_id", BIZ);
+    expect(builder.eq).toHaveBeenCalledWith("purpose", "term_renewal");
+    expect(builder.in).toHaveBeenCalledWith("status", ["queued", "running"]);
+    expect((builder.update as ReturnType<typeof vi.fn>).mock.calls[0][0].status).toBe("failed");
+  });
 });
 
 describe("getLastTermRenewalEnqueuedAt", () => {
