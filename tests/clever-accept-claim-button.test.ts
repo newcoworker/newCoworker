@@ -5,6 +5,10 @@ import {
   DEFAULT_ACCEPT_ACTIONS
 } from "../scripts/oneshot/seed-clever-lead-accept-aiflow";
 import { clickAttemptTargets } from "../vps/aiflow-render/actions.mjs";
+import {
+  CLEVER_BRIEFING_CONTINUE,
+  CLEVER_BRIEFING_INTRO
+} from "../supabase/functions/_shared/ai_flows/clever_accept_briefing";
 
 /**
  * The "Clever Lead - Accept" seed must carry the "Claim this referral"
@@ -27,18 +31,17 @@ const OPTS = {
 };
 
 describe("seed-clever-lead-accept-aiflow", () => {
-  it("accepts via 'Accept' with 'Claim this referral' as the only alternate", () => {
-    expect(DEFAULT_ACCEPT_ACTIONS).toHaveLength(2);
-    expect(DEFAULT_ACCEPT_ACTIONS[0]).toEqual({
-      kind: "click_text",
-      target: "Accept",
-      alternateTargets: ["Claim this referral"]
-    });
-    // The Next loop is untouched.
-    expect(DEFAULT_ACCEPT_ACTIONS[1]).toEqual({
-      kind: "click_text_while_present",
-      target: "Next"
-    });
+  it("accepts via 'Accept', then walks Next, Continue, and the intro button", () => {
+    expect(DEFAULT_ACCEPT_ACTIONS).toEqual([
+      {
+        kind: "click_text",
+        target: "Accept",
+        alternateTargets: ["Claim this referral"]
+      },
+      { kind: "click_text_while_present", target: "Next" },
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE },
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO }
+    ]);
   });
 
   it("builds a definition that passes flow schema validation", () => {
@@ -47,12 +50,8 @@ describe("seed-clever-lead-accept-aiflow", () => {
     expect(accept).toBeDefined();
     expect(accept?.type).toBe("browse_action");
     const actions = (accept as { actions: unknown[] }).actions;
-    expect(actions).toHaveLength(2);
-    expect(actions[0]).toEqual({
-      kind: "click_text",
-      target: "Accept",
-      alternateTargets: ["Claim this referral"]
-    });
+    expect(actions).toEqual(DEFAULT_ACCEPT_ACTIONS);
+    expect((accept as { expectText?: string }).expectText).toBe("You just accepted");
   });
 
   it("clickAttemptTargets tries 'Accept' then 'Claim this referral'", () => {

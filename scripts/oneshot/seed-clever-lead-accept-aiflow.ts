@@ -67,6 +67,10 @@ import {
   summarizeDefinition,
   AiFlowValidationError
 } from "@/lib/ai-flows/schema";
+import {
+  CLEVER_BRIEFING_CONTINUE,
+  CLEVER_BRIEFING_INTRO
+} from "../../supabase/functions/_shared/ai_flows/clever_accept_briefing.ts";
 
 type Args = { apply: boolean; enable: boolean; force: boolean; businessId: string | null };
 
@@ -88,15 +92,20 @@ function parseArgs(argv: readonly string[]): Args {
 
 const DEFAULT_BUSINESS_ID = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 
-// The accept wizard: click "Accept", then keep clicking "Next" until the button
-// is gone (the count varies per lead). Clever Offers invitations now show a
-// primary button "Claim this referral" instead of "Accept", so the first action
-// tries "Accept" and then "Claim this referral" as an alternate target. If the
-// final confirm button is a fixed label, append a click_text for it via
-// AIFLOW_CLEVER_ACCEPT_ACTIONS_JSON during the live test.
+// The accept wizard: click "Accept" (or "Claim this referral"), then walk
+// whatever confirm buttons the page still shows.
+//
+// "Next" is the old portal wizard. Since 2026-12-13 a reserved lead opens a
+// three-step briefing instead: "Continue" twice, then "I agree, introduce me",
+// which sends the client introduction and reveals the contact card. Each
+// while-present click stops as soon as its label is gone, and a label that
+// never appears is a zero-click success, so a deal that skips the briefing
+// (or still uses Next) is not failed for the buttons it does not have.
 export const DEFAULT_ACCEPT_ACTIONS = [
   { kind: "click_text", target: "Accept", alternateTargets: ["Claim this referral"] },
-  { kind: "click_text_while_present", target: "Next" }
+  { kind: "click_text_while_present", target: "Next" },
+  { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE },
+  { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO }
 ];
 
 function parseActionsEnv(name: string, fallback: unknown): unknown {
@@ -178,10 +187,11 @@ export function buildDefinition(opts: {
         // the run gracefully (this step "skipped", run "done") instead of
         // dead-lettering it. Match a distinctive substring of that banner.
         skipWhenText: opts.skipWhenText,
-        // Read the details in the SAME pass, off the screen the claim leaves.
-        // expectText holds the read until that screen is up (it appears a
-        // moment after the click); "You just accepted" is on the new portal's
-        // claimed screen and the old portal's confirmation.
+        // Read the details in the SAME pass, off the contact card the briefing
+        // leaves. expectText holds the read until that card is up. "You just
+        // accepted" is that heading, on the current portal and the old one.
+        // The reserved-lead briefing ("Lead is now reserved") is not success:
+        // the contact card is not on it, and the introduction has not been sent.
         fields: LEAD_DETAIL_FIELDS,
         expectText: "You just accepted",
         screenshot: true
