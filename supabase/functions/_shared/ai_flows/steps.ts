@@ -28,6 +28,7 @@ import { resolveNotificationMessage } from "./extract_recovery.ts";
 import { applyStandardLeadHeader } from "./lead_alert_header.ts";
 import { classifyNotifyOwnerForBatch } from "./notify_batch.ts";
 import { withUntextableSmsNote } from "./untextable_sms.ts";
+import { withCleverAcceptBriefing } from "./clever_accept_briefing.ts";
 import { emailContactKey } from "../contact_key.ts";
 import { isPlausibleEmail } from "../email_shape.ts";
 import { normalizeIanaTimezone, resolveTimezone } from "../timezone.ts";
@@ -2358,7 +2359,17 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       // on a portal list whose rows carry no hrefs (HomeLight's referral
       // dashboard), where forEachLink cannot reach and a search-box fill
       // races the list re-render.
-      const renderedActions = renderBrowseActionItems(step.actions, scope, "");
+      // Clever's accept heading is still "You just accepted", but since
+      // 2026-12-13 that card sits behind a Continue / "I agree, introduce me"
+      // briefing. The stored actions may predate that page. Adding the clicks
+      // here means a run reaches the contact card even when the saved
+      // definition still only loops on Next. Labels that are not on the page
+      // are zero-click successes, so a deal that skips the briefing is unchanged.
+      const renderedActions = renderBrowseActionItems(
+        withCleverAcceptBriefing(step, step.actions),
+        scope,
+        ""
+      );
       if (!renderedActions.ok) return renderedActions;
       const actions = renderedActions.actions;
       // Pre-loop setup for a forEachLink sweep: same rendering as the main

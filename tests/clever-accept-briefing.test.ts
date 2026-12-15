@@ -1,0 +1,213 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { planStep, type StepScope } from "../supabase/functions/_shared/ai_flows/steps";
+import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
+import {
+  CLEVER_ACCEPT_MARKER,
+  CLEVER_BRIEFING_CONTINUE,
+  CLEVER_BRIEFING_INTRO,
+  withCleverAcceptBriefing
+} from "../supabase/functions/_shared/ai_flows/clever_accept_briefing";
+
+/**
+ * Clever's accept click now stops on "Lead is now reserved" (step 1 of 3,
+ * button "Continue"). The contact card, and the heading "You just accepted",
+ * appear only after "I agree, introduce me". These tests pin the clicks the
+ * planner adds, and the cases it must leave alone.
+ */
+
+const SCOPE: StepScope = { vars: { lead_url: "https://agents.example.com/c2c/invitation/1" } };
+
+const CLAIM_CLICK = {
+  kind: "click_text" as const,
+  target: "Accept",
+  alternateTargets: ["Claim this referral"]
+};
+const NEXT = { kind: "click_text_while_present" as const, target: "Next" };
+
+function acceptStep(extra: Record<string, unknown> = {}): FlowStep {
+  return {
+    id: "accept",
+    type: "browse_action",
+    urlVar: "lead_url",
+    expectText: "You just accepted",
+    actions: [CLAIM_CLICK, NEXT],
+    ...extra
+  } as FlowStep;
+}
+
+describe("withCleverAcceptBriefing", () => {
+  it("inserts Continue and the intro click after Next", () => {
+    const actions = [CLAIM_CLICK, NEXT, { kind: "click_text", target: "Later" }];
+    expect(
+      withCleverAcceptBriefing({ type: "browse_action", expectText: "You just accepted" }, actions)
+    ).toEqual([
+      CLAIM_CLICK,
+      NEXT,
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE },
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO },
+      { kind: "click_text", target: "Later" }
+    ]);
+  });
+
+  it("appends the briefing clicks when the page has no Next loop", () => {
+    expect(
+      withCleverAcceptBriefing(
+        { type: "browse_action", continueWhenText: "You just accepted your referral" },
+        [CLAIM_CLICK]
+      )
+    ).toEqual([
+      CLAIM_CLICK,
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE },
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO }
+    ]);
+  });
+
+  it("reads the marker from a continueWhenText list and ignores non-strings", () => {
+    const actions = [NEXT];
+    expect(
+      withCleverAcceptBriefing(
+        {
+          type: "browse_action",
+          continueWhenText: ["still reserved", 12, "You just accepted"] as unknown as string[]
+        },
+        actions
+      ).map((action) => action.target)
+    ).toEqual(["Next", CLEVER_BRIEFING_CONTINUE, CLEVER_BRIEFING_INTRO]);
+  });
+
+  it("inserts only the intro click after an existing Continue", () => {
+    const actions = [
+      NEXT,
+      { kind: "click_text_while_present", target: "  continue " },
+      { kind: "click_text", target: "Later" }
+    ];
+    expect(
+      withCleverAcceptBriefing({ type: "browse_action", expectText: " YOU JUST ACCEPTED " }, actions)
+    ).toEqual([
+      NEXT,
+      { kind: "click_text_while_present", target: "  continue " },
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO },
+      { kind: "click_text", target: "Later" }
+    ]);
+  });
+
+  it("inserts only Continue when the intro click is already there", () => {
+    const actions = [
+      { kind: "click_text_while_present", target: "I AGREE, INTRODUCE ME" },
+      NEXT
+    ];
+    expect(
+      withCleverAcceptBriefing({ type: "browse_action", expectText: "You just accepted" }, actions)
+    ).toEqual([
+      { kind: "click_text_while_present", target: "I AGREE, INTRODUCE ME" },
+      NEXT,
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE }
+    ]);
+  });
+
+  it("returns the same action list when both briefing clicks are already present", () => {
+    const actions = [
+      NEXT,
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE },
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO }
+    ];
+    expect(
+      withCleverAcceptBriefing({ type: "browse_action", expectText: "You just accepted" }, actions)
+    ).toBe(actions);
+  });
+
+  it("leaves an empty action list able to grow the briefing clicks", () => {
+    expect(
+      withCleverAcceptBriefing({ type: "browse_action", expectText: "You just accepted" }, [])
+    ).toEqual([
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE },
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO }
+    ]);
+  });
+
+  it("does not touch a browse step whose success text is not the accept heading", () => {
+    const actions = [NEXT];
+    expect(
+      withCleverAcceptBriefing({ type: "browse_action", expectText: "Update saved" }, actions)
+    ).toBe(actions);
+    expect(withCleverAcceptBriefing({ type: "browse_action" }, actions)).toBe(actions);
+  });
+
+  it("does not touch a list loop, or a step that is not a browse", () => {
+    const actions = [NEXT];
+    expect(
+      withCleverAcceptBriefing(
+        { type: "browse_action", expectText: "You just accepted", forEachLink: ".row a" },
+        actions
+      )
+    ).toBe(actions);
+    expect(
+      withCleverAcceptBriefing({ type: "browse_extract", expectText: "You just accepted" }, actions)
+    ).toBe(actions);
+  });
+});
+
+describe("planStep Clever accept briefing", () => {
+  it("plans the briefing clicks and still proves success with the contact-card heading", () => {
+    const planned = planStep(acceptStep(), SCOPE);
+    if (!planned.ok || planned.action.kind !== "browse_action") throw new Error("expected browse");
+    expect(planned.action.actions).toEqual([
+      { ...CLAIM_CLICK, value: "" },
+      { ...NEXT, value: "" },
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE, value: "" },
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO, value: "" }
+    ]);
+    expect(planned.action.expectText).toBe("You just accepted");
+    expect(planned.action.expectText?.toLowerCase()).toContain(CLEVER_ACCEPT_MARKER);
+  });
+
+  it("does not duplicate briefing clicks the definition already stored", () => {
+    const planned = planStep(
+      acceptStep({
+        actions: [
+          CLAIM_CLICK,
+          NEXT,
+          { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE },
+          { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO }
+        ]
+      }),
+      SCOPE
+    );
+    if (!planned.ok || planned.action.kind !== "browse_action") throw new Error("expected browse");
+    expect(planned.action.actions).toHaveLength(4);
+  });
+
+  it("does not add the briefing to a Next loop with a different proof", () => {
+    const planned = planStep(
+      {
+        id: "update",
+        type: "browse_action",
+        urlVar: "lead_url",
+        expectText: "Update saved",
+        actions: [NEXT]
+      } as FlowStep,
+      SCOPE
+    );
+    if (!planned.ok || planned.action.kind !== "browse_action") throw new Error("expected browse");
+    expect(planned.action.actions).toEqual([{ ...NEXT, value: "" }]);
+  });
+});
+
+describe("the migration writes the same briefing clicks", () => {
+  const sql = readFileSync(
+    new URL(
+      "../supabase/migrations/20261215110504_clever_accept_briefing_clicks.sql",
+      import.meta.url
+    ),
+    "utf8"
+  );
+
+  it("names both buttons, the accept heading, and drops the helper", () => {
+    expect(sql).toContain(CLEVER_BRIEFING_CONTINUE);
+    expect(sql).toContain(CLEVER_BRIEFING_INTRO);
+    expect(sql.toLowerCase()).toContain(CLEVER_ACCEPT_MARKER);
+    expect(sql).toContain("drop function public.patch_clever_accept_briefing(jsonb)");
+    expect(sql).toContain("-- grants: none (patch_clever_accept_briefing):");
+  });
+});
