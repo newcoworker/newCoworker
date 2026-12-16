@@ -348,13 +348,9 @@ function outputStrings(output: Record<string, string>): Record<string, string> |
 }
 
 async function trimTraces(db: CompiledScriptDb, flowId: string, hash: string): Promise<void> {
-  // Rows from an older definition must not crowd out the samples that prove
-  // the current one, and they must not keep lead text after that definition
-  // is no longer the one being compiled.
-  await read(
-    db.from("ai_flow_compile_traces").delete().eq("flow_id", flowId).neq("definition_hash", hash),
-    "trim-other-hashes"
-  );
+  // Trim only this definition. A run still holding the previous definition
+  // must not erase samples already collected for the edited one. Each hash
+  // keeps its own window, so one hash cannot crowd the other out either.
   const rows = await read(
     db
       .from("ai_flow_compile_traces")

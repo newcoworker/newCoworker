@@ -1716,6 +1716,28 @@ describe("compiled script store", () => {
     expect(db.rows("ai_flow_compile_traces")).toHaveLength(0);
   });
 
+  it("does not let a stale definition erase traces for the edited flow", async () => {
+    const db = memoryDb();
+    const cache: CompileCache = {};
+    await sample(db, cache, "Ada Lovelace", PHONES[0]);
+    const current = cache.hash;
+    const staleDefinition = extractDefinition();
+    staleDefinition.steps[0].id = "s_old";
+    await recordCompiledSample(db, {}, {
+      businessId: "biz",
+      flowId: "flow",
+      runId: "stale",
+      definition: staleDefinition,
+      stepId: "s_old",
+      stepType: "extract_text",
+      sourceText: lead("Stale Run", PHONES[1]),
+      output: { lead_name: "Stale Run", lead_phone: PHONES[1] },
+      phoneCountry: "US",
+      llmMs: 10
+    });
+    expect(db.rows("ai_flow_compile_traces").some((row) => row.definition_hash === current)).toBe(true); // pragma: allowlist secret
+  });
+
   it("trims the trace log and skips a non-string output row while compiling", async () => {
     const db = memoryDb();
     const cache: CompileCache = {};
@@ -1738,7 +1760,7 @@ describe("compiled script store", () => {
     }
     await sample(db, cache, "Kept Person", "+15552014567");
     const kept = db.rows("ai_flow_compile_traces");
-    expect(kept.some((row) => row.definition_hash === OTHER_HASH)).toBe(false);
+    expect(kept.some((row) => row.definition_hash === OTHER_HASH)).toBe(true); // pragma: allowlist secret
     expect(kept.some((row) => row.source_text === lead("Kept Person", "+15552014567"))).toBe(true); // pragma: allowlist secret
     db.rows("ai_flow_compile_traces").push({
       id: "bad",
