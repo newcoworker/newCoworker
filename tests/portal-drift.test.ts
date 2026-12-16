@@ -445,6 +445,26 @@ describe("runPortalDriftSweep", () => {
     spy.mockRestore();
   });
 
+  it("does not store a new baseline when the previous snapshot cannot be read", async () => {
+    const db = makeDb({
+      watches: { data: [presentRow(watch({ portalKey: "history" }))], error: null },
+      previous: { data: null, error: { message: "previous failed" } }
+    });
+    const result = await runPortalDriftSweep(db, {
+      ...deps,
+      fetchImpl: okFetch({ labels: labels("Continue"), finalUrl: "https://portal.example.com/lead/1" }) as typeof fetch
+    });
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (result.ok) {
+      expect(result.snapshotted).toBe(0);
+      expect(result.skipped).toBe(1);
+      expect(result.drifted).toEqual([]);
+      expect(result.errors).toContain("history: previous failed");
+    }
+    expect(db.inserts.some((row) => row.table === "browse_portal_snapshots")).toBe(false);
+    expect(db.inserts.some((row) => row.table === "system_logs")).toBe(true);
+  });
+
   it("records a failed read, a bad snapshot write, and a touch failure", async () => {
     const quietFail = makeDb({ watches: { data: [presentRow(watch({ portalKey: "quiet" }))], error: null } });
     const quietFailResult = await runPortalDriftSweep(quietFail, {
@@ -569,7 +589,7 @@ describe("runPortalDriftSweep", () => {
     for (const previous of [
       { data: { nope: true }, error: null }, // pragma: allowlist secret
       { data: [], error: null },
-      { data: [], error: { message: "previous failed" } },
+      { data: [], error: null },
       { data: [null], error: null },
       { data: [{ structure_hash: "" }], error: null },
       { data: [{ structure_hash: 12, labels: [] }], error: null },

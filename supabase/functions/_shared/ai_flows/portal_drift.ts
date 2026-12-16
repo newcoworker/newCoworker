@@ -259,27 +259,40 @@ async function loadWatches(db: PortalDriftDb): Promise<{ watches: PortalWatch[];
   return { watches, error: "" };
 }
 
-async function loadPrevious(
-  db: PortalDriftDb,
-  watchId: string
-): Promise<{ hash: string; labels: PortalLabel[]; drifted: boolean; detail: string } | null> {
+type PreviousLoad =
+  | { ok: false; error: string }
+  | {
+      ok: true;
+      row: { hash: string; labels: PortalLabel[]; drifted: boolean; detail: string } | null;
+    };
+
+/**
+ * The latest snapshot, or null when this watch has never been read.
+ * A query error is not the same thing: treating it as "no history" would
+ * store today's page as the baseline and hide a real label change.
+ */
+async function loadPrevious(db: PortalDriftDb, watchId: string): Promise<PreviousLoad> {
   const { data, error } = await db
     .from("browse_portal_snapshots")
     .select("structure_hash, labels, drifted, drift_detail")
     .eq("watch_id", watchId)
     .order("created_at", { ascending: false })
     .limit(1);
-  if (error || !Array.isArray(data) || data.length === 0) return null;
+  if (error) return { ok: false, error: error.message };
+  if (!Array.isArray(data) || data.length === 0) return { ok: true, row: null };
   const row = data[0];
-  if (!row || typeof row !== "object") return null;
+  if (!row || typeof row !== "object") return { ok: true, row: null };
   const rec = row as Record<string, unknown>;
   const hash = typeof rec.structure_hash === "string" ? rec.structure_hash : "";
-  if (!hash) return null;
+  if (!hash) return { ok: true, row: null };
   return {
-    hash,
-    labels: parseLabels(rec.labels),
-    drifted: rec.drifted === true, // pragma: allowlist secret
-    detail: typeof rec.drift_detail === "string" ? rec.drift_detail : ""
+    ok: true,
+    row: {
+      hash,
+      labels: parseLabels(rec.labels),
+      drifted: rec.drifted === true, // pragma: allowlist secret
+      detail: typeof rec.drift_detail === "string" ? rec.drift_detail : ""
+    }
   };
 }
 
@@ -433,20 +446,34 @@ export async function runPortalDriftSweep(
       continue;
     }
     const previous = await loadPrevious(db, watch.id);
+    if (!previous.ok) {
+      skipped += 1;
+      errors.push(`${watch.portalKey}: ${previous.error}`);
+      await systemLog(db, {
+        businessId: watch.businessId,
+        source: "aiflow",
+        level: "warn",
+        event: "portal_drift_history_failed",
+        message: `Portal history read failed for ${watch.portalKey}: ${previous.error}`,
+        payload: { watch_id: watch.id, portal_key: watch.portalKey }
+      });
+      continue;
+    }
+    const prior = previous.row;
     const diff = diffPortalSnapshot(
-      previous ? previous.hash : null,
+      prior ? prior.hash : null,
       shot.labels,
-      previous ? previous.labels : null,
+      prior ? prior.labels : null,
       watch.expectedLabels
     );
     snapshotted += 1;
     if (!diff.changed) {
-      if (watch.alertPending && previous?.drifted) {
+      if (watch.alertPending && prior?.drifted) {
         drifted.push({
           businessId: watch.businessId,
           portalKey: watch.portalKey,
           watchId: watch.id,
-          detail: previous.detail || "the page changed and the dashboard note was not sent"
+          detail: prior.detail || "the page changed and the dashboard note was not sent"
         });
       } else {
         unchanged += 1;
