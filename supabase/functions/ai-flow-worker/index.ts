@@ -10474,7 +10474,7 @@ async function extractFieldsOrRecover(
   const cache = compiledCacheOf(scope);
   // A proven plan answers this step without a model call. A miss, a schema
   // change, or a database error falls through to Gemini.
-  if (step && scope.definition) {
+  if (!scope.testMode && step && scope.definition) {
     try {
       const compiled = await applyCompiledExtraction(compiledDb(supabase), cache, {
         businessId: run.business_id,
@@ -10499,7 +10499,7 @@ async function extractFieldsOrRecover(
     { modelRan, trigger: scope.trigger, sourceText: pageText },
     () => extractFields(supabase, run, fields, pageText, EMPTY_EXTRACT_RETRY_HINT)
   );
-  if (modelRan && step && scope.definition) {
+  if (modelRan && !scope.testMode && step && scope.definition) {
     const output: Record<string, string> = {};
     for (const field of fields) {
       output[field.name] = postProcessExtractedField(field.name, recovered.values[field.name] ?? "", pageText, {
@@ -10806,7 +10806,7 @@ async function classifyStep(
   const step = scope.compiledStep;
   const cache = compiledCacheOf(scope);
   let compiledHit = false;
-  if (step && scope.definition) {
+  if (!scope.testMode && step && scope.definition) {
     try {
       const compiled = await applyCompiledClassify(compiledDb(supabase), cache, {
         businessId: run.business_id,
@@ -10844,7 +10844,7 @@ async function classifyStep(
       throw e;
     }
     parsed = text === null ? CLASSIFY_UNCLEAR : parseClassifyChoice(text, action.categories);
-    if (text !== null && step && scope.definition) {
+    if (text !== null && !scope.testMode && step && scope.definition) {
       try {
         await recordCompiledSample(compiledDb(supabase), cache, {
           businessId: run.business_id,

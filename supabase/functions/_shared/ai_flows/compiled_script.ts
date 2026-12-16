@@ -449,7 +449,18 @@ function learnField(
       }
     }
     if (label) {
-      return { kind: "after_label", label, valueKind, absentValue, absentObserved };
+      const binding: CompiledFieldBinding = {
+        kind: "after_label",
+        label,
+        valueKind,
+        absentValue,
+        absentObserved
+      };
+      // Replay every sample, including ones with a missing label. A missing
+      // label is the absent value, never a scan of the rest of the page.
+      if (traces.every((trace) => previewBinding(binding, name, trace.source, country) === trace.output[name])) {
+        return binding;
+      }
     }
   }
 
@@ -508,8 +519,11 @@ function previewBinding(
   country: PhoneCountryPin
 ): string {
   if (binding.kind === "after_label") {
-    const captured = readLabel(source, binding.label) || "";
-    return finishValue(materialize(binding, fieldName, captured, source, country), binding.absentValue);
+    const captured = readLabel(source, binding.label) ?? "";
+    // A blank label is empty. Do not scan the rest of the page for a phone
+    // or email that belongs to someone else.
+    if (!captured.trim()) return binding.absentValue;
+    return finishValue(materialize(binding, fieldName, captured, captured, country), binding.absentValue);
   }
   const scanned = materialize(binding, fieldName, "", source, country);
   return finishValue(scanned, binding.absentValue);
@@ -632,6 +646,9 @@ function compileClassify(meta: ClassifyMeta, traces: CompileTrace[]): CompiledCl
     keys.add(sourceKey(trace.sourceText));
   }
   if (kept < MIN_PROVEN_TRACES || keys.size < MIN_DISTINCT_SOURCES || grouped.size < 2) return null;
+  // Every declared category has to have been seen. A plan that never met one
+  // category would still hit its needle on a later message and skip the model.
+  if (grouped.size !== meta.categories.length) return null;
   const rules: CompiledClassifyRule[] = [];
   for (const [categoryValue, sources] of grouped) {
     const category = meta.categories.find((item) => item.value === categoryValue);

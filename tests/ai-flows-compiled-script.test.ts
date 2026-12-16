@@ -351,6 +351,56 @@ describe("compileDeterministicScript", () => {
     expect(result.ok).toBe(false);
   });
 
+  it("refuses a classify plan while a declared category has never been seen", () => {
+    const definition = classifyDefinition();
+    const step = definition.steps[0];
+    if (step.type !== "classify") throw new Error("expected classify");
+    step.categories = [
+      ...step.categories,
+      { value: "wants_email", description: "asks for email" }
+    ];
+    const result = compileDeterministicScript({
+      definition,
+      definitionHash: HASH,
+      phoneCountry: "unset",
+      traces: classifyTraces()
+    });
+    expect(result.ok).toBe(false);
+  });
+
+  it("refuses a labeled plan that does not replay an empty sample", async () => {
+    const definition = extractDefinition();
+    const result = compileDeterministicScript({
+      definition,
+      definitionHash: await hashFlowDefinition(definition),
+      phoneCountry: "US",
+      traces: [
+        ...extractTraces(),
+        {
+          stepId: "s_extract",
+          stepType: "extract_text",
+          sourceText: "Name: Extra Person\nPhone: +15552019999",
+          output: { lead_name: "", lead_phone: "" }
+        }
+      ]
+    });
+    expect(result).toEqual({ ok: false, reason: "no_compilable_step" });
+  });
+
+  it("does not fill a blank labeled phone from elsewhere on the page", async () => {
+    const script = await compiledExtract();
+    const ran = executeCompiledStep(script, {
+      definitionHash: script.definitionHash,
+      stepId: "s_extract",
+      stepType: "extract_text",
+      sourceText: "Name: Ada Lovelace\nPhone:\nAlso reach +15552019999",
+      phoneCountry: "US",
+      fields: [{ name: "lead_name" }, { name: "lead_phone" }]
+    });
+    expect(ran.outcome).toBe("fallback");
+    if (ran.outcome === "hit") expect(ran.vars.lead_phone).not.toBe("+15552019999");
+  });
+
   it("refuses unstable, thin, or unsafe training sets", () => {
     expect(
       compileDeterministicScript({
@@ -1318,6 +1368,15 @@ describe("compiled script store", () => {
   it("compiles after repeated model samples, then runs the plan and invalidates it", async () => {
     const db = memoryDb();
     const cache: CompileCache = {};
+    db.rows("ai_flow_compile_traces").push({
+      id: "old-trace",
+      flow_id: "flow",
+      definition_hash: OTHER_HASH,
+      source_text: "Name: Old Lead\nPhone: +15552014567",
+      output: { lead_name: "Old Lead" },
+      stale: false,
+      created_at: "2026-01-01T00:00:00.000Z"
+    });
     db.rows("ai_flow_compiled_scripts").push({
       id: "old",
       flow_id: "flow",
@@ -1342,6 +1401,7 @@ describe("compiled script store", () => {
     expect(active).toBeTruthy();
     expect(scripts.find((row) => row.id === "old")?.status).toBe("invalidated");
     expect(scripts.find((row) => row.id === "old")?.invalidated_reason).toBe("definition_changed");
+    expect(db.rows("ai_flow_compile_traces").some((row) => row.id === "old-trace")).toBe(false);
 
     const hit = await applyCompiledExtraction(db, cache, {
       businessId: "biz",
@@ -1396,7 +1456,23 @@ describe("compiled script store", () => {
       expect(missed.hit).toBe(false);
     }
     expect(active?.status).toBe("invalidated");
-    expect(db.rows("ai_flow_compile_traces").every((row) => row.stale === true)).toBe(true); // pragma: allowlist secret
+    expect(db.rows("ai_flow_compile_traces")).toHaveLength(0);
+    const invalidated = db
+      .rows("ai_flow_compiled_scripts")
+      .find((row) => row.definition_hash !== OTHER_HASH);
+    if (invalidated) invalidated.status = "invalidated";
+    if (cache.row) cache.row = { ...cache.row, status: "active" };
+    await applyCompiledExtraction(db, cache, {
+      businessId: "biz",
+      flowId: "flow",
+      definition,
+      stepId: "s_extract",
+      stepType: "extract_text",
+      sourceText: lead("Katherine Johnson", "+15552011122"),
+      fields: [{ name: "lead_name" }, { name: "lead_phone" }],
+      phoneCountry: "US"
+    });
+    expect(invalidated?.status).toBe("invalidated");
 
     const fresh: CompileCache = {};
     await sample(db, fresh, "Ignored", "+15552019999");
@@ -1541,6 +1617,7 @@ describe("worker wiring", () => {
     expect(worker).toContain("applyCompiledExtraction");
     expect(worker).toContain("applyCompiledClassify");
     expect(worker).toContain("recordCompiledSample");
+    expect(worker).toContain("!scope.testMode && step && scope.definition");
     for (const source of [plan, io]) {
       expect(source).not.toMatch(/\beval\s*\(/);
       expect(source).not.toContain("new Function");

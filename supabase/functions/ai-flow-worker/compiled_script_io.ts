@@ -31,22 +31,19 @@ export type CompileCache = {
   othersInvalidated?: boolean;
 };
 
-const SCRIPTS = "ai_flow_compiled_scripts";
-const TRACES = "ai_flow_compile_traces";
 const TRACE_KEEP = 40;
 
 type QueryResult = { data: unknown; error: { message: string } | null };
 
 export type CompiledScriptDb = {
-  from(table: string): {
-    select(columns: string): DbFilter;
-    insert(row: Record<string, unknown>): DbFilter;
-    update(patch: Record<string, unknown>): DbFilter;
-    delete(): DbFilter;
-  };
+  from(table: string): DbFilter;
 };
 
 type DbFilter = {
+  select(columns: string): DbFilter;
+  insert(row: Record<string, unknown>): DbFilter;
+  update(patch: Record<string, unknown>): DbFilter;
+  delete(): DbFilter;
   eq(column: string, value: unknown): DbFilter;
   neq(column: string, value: unknown): DbFilter;
   in(column: string, values: unknown[]): DbFilter;
@@ -149,9 +146,13 @@ function storedFrom(row: Record<string, unknown>): StoredRow | null {
   };
 }
 
-function patchFrom(state: ScriptCounterState, extra: Record<string, unknown> = {}): Record<string, unknown> {
+function patchFrom(
+  state: ScriptCounterState,
+  extra: Record<string, unknown>,
+  writeStatus: boolean
+): Record<string, unknown> {
   return {
-    status: state.status,
+    ...(writeStatus ? { status: state.status } : {}),
     hit_count: state.hitCount,
     fallback_count: state.fallbackCount,
     tokens_saved: state.tokensSaved,
@@ -180,7 +181,7 @@ async function loadRow(db: CompiledScriptDb, cache: Cache, flowId: string, hash:
   if (!cache.othersInvalidated) {
     const invalidated = await read(
       db
-        .from(SCRIPTS)
+        .from("ai_flow_compiled_scripts")
         .update({
           status: "invalidated",
           invalidated_reason: "definition_changed",
@@ -188,15 +189,19 @@ async function loadRow(db: CompiledScriptDb, cache: Cache, flowId: string, hash:
         })
         .eq("flow_id", flowId)
         .eq("status", "active")
-        .neq("definition_hash", hash),
+        .neq("definition_hash", hash)
+        .select("definition_hash"),
       "invalidate-other"
     );
     if (invalidated === null) return null;
+    for (const row of invalidated) {
+      if (typeof row.definition_hash === "string") await deleteTraces(db, flowId, row.definition_hash);
+    }
     cache.othersInvalidated = true; // pragma: allowlist secret
   }
   const rows = await read(
     db
-      .from(SCRIPTS)
+      .from("ai_flow_compiled_scripts")
       .select(
         "id, script, status, hit_count, fallback_count, tokens_saved, latency_saved_ms, llm_latency_ms_total, llm_latency_samples, last_fallback_reason, invalidated_reason, invalidated_at"
       )
@@ -215,13 +220,21 @@ async function writeState(
   db: CompiledScriptDb,
   row: StoredRow,
   state: ScriptCounterState,
-  extra: Record<string, unknown> = {}
+  extra: Record<string, unknown>,
+  writeStatus: boolean,
+  onlyIfActive: boolean
 ): Promise<boolean> {
-  const updated = await read(
-    db.from(SCRIPTS).update(patchFrom(state, extra)).eq("id", row.id),
-    "update"
-  );
+  let filter = db
+    .from("ai_flow_compiled_scripts")
+    .update(patchFrom(state, extra, writeStatus))
+    .eq("id", row.id);
+  if (onlyIfActive) filter = filter.eq("status", "active");
+  const updated = await read(filter.select("id"), "update");
   if (updated === null) return false;
+  if (updated.length === 0) {
+    if (onlyIfActive) row.status = "invalidated";
+    return false;
+  }
   row.status = state.status;
   row.hitCount = state.hitCount;
   row.fallbackCount = state.fallbackCount;
@@ -238,10 +251,10 @@ async function writeState(
   return true; // pragma: allowlist secret
 }
 
-async function staleTraces(db: CompiledScriptDb, flowId: string, hash: string): Promise<void> {
+async function deleteTraces(db: CompiledScriptDb, flowId: string, hash: string): Promise<void> {
   await read(
-    db.from(TRACES).update({ stale: true }).eq("flow_id", flowId).eq("definition_hash", hash).eq("stale", false), // pragma: allowlist secret
-    "stale-traces"
+    db.from("ai_flow_compile_traces").delete().eq("flow_id", flowId).eq("definition_hash", hash),
+    "delete-traces"
   );
 }
 
@@ -280,7 +293,7 @@ async function applyCompiled(
       Date.now() - started
     );
     const next = applyScriptEvent(row, { type: "hit", tokensSaved: result.estimatedTokensSaved, latencySavedMs });
-    await writeState(db, row, next);
+    await writeState(db, row, next, {}, false, true); // pragma: allowlist secret
     return { hit: true, vars: result.vars }; // pragma: allowlist secret
   }
   const next = applyScriptEvent(row, { type: "fallback", reason: result.reason });
@@ -288,8 +301,8 @@ async function applyCompiled(
     next.status === "invalidated"
       ? { invalidated_at: new Date().toISOString() }
       : {};
-  const wrote = await writeState(db, row, next, extra);
-  if (wrote && next.status === "invalidated") await staleTraces(db, args.flowId, hash);
+  const wrote = await writeState(db, row, next, extra, next.status === "invalidated", true); // pragma: allowlist secret
+  if (wrote && next.status === "invalidated") await deleteTraces(db, args.flowId, hash);
   return { hit: false };
 }
 
@@ -334,13 +347,12 @@ function outputStrings(output: Record<string, string>): Record<string, string> |
   return clean;
 }
 
-async function trimTraces(db: CompiledScriptDb, flowId: string, hash: string): Promise<void> {
+async function trimTraces(db: CompiledScriptDb, flowId: string): Promise<void> {
   const rows = await read(
     db
-      .from(TRACES)
+      .from("ai_flow_compile_traces")
       .select("id")
       .eq("flow_id", flowId)
-      .eq("definition_hash", hash)
       .order("created_at", { ascending: false })
       .limit(TRACE_KEEP + 10),
     "trim-list"
@@ -348,7 +360,7 @@ async function trimTraces(db: CompiledScriptDb, flowId: string, hash: string): P
   if (!rows || rows.length <= TRACE_KEEP) return;
   const extra = rows.slice(TRACE_KEEP).map((row) => row.id).filter((id): id is string => typeof id === "string");
   if (extra.length === 0) return;
-  await read(db.from(TRACES).delete().in("id", extra), "trim-delete");
+  await read(db.from("ai_flow_compile_traces").delete().in("id", extra), "trim-delete");
 }
 
 async function maybeCompile(
@@ -360,7 +372,7 @@ async function maybeCompile(
   if (cache.row?.status === "active") return;
   const rows = await read(
     db
-      .from(TRACES)
+      .from("ai_flow_compile_traces")
       .select("step_id, step_type, source_text, output")
       .eq("flow_id", sample.flowId)
       .eq("definition_hash", hash)
@@ -418,7 +430,7 @@ async function maybeCompile(
     invalidatedReason: null
   };
   const scriptPatch = {
-    ...patchFrom(reset),
+    ...patchFrom(reset, {}, true), // pragma: allowlist secret
     script: compiled.script,
     invalidated_at: null,
     definition_hash: hash,
@@ -426,14 +438,18 @@ async function maybeCompile(
     flow_id: sample.flowId
   };
   if (cache.row) {
-    const wrote = await writeState(db, cache.row, reset, {
-      script: compiled.script,
-      invalidated_at: null
-    });
+    const wrote = await writeState(
+      db,
+      cache.row,
+      reset,
+      { script: compiled.script, invalidated_at: null },
+      true, // pragma: allowlist secret
+      false
+    );
     if (wrote) cache.row.script = compiled.script;
     return;
   }
-  const inserted = await read(db.from(SCRIPTS).insert(scriptPatch), "insert-script");
+  const inserted = await read(db.from("ai_flow_compiled_scripts").insert(scriptPatch), "insert-script");
   if (inserted === null) return;
   cache.loaded = false;
   await loadRow(db, cache, sample.flowId, hash);
@@ -455,7 +471,7 @@ export async function recordCompiledSample(
     if (!hash) return;
     await loadRow(db, state, sample.flowId, hash);
     const inserted = await read(
-      db.from(TRACES).insert({
+      db.from("ai_flow_compile_traces").insert({
         business_id: sample.businessId,
         flow_id: sample.flowId,
         run_id: sample.runId,
@@ -469,10 +485,10 @@ export async function recordCompiledSample(
       "insert-trace"
     );
     if (inserted === null) return;
-    await trimTraces(db, sample.flowId, hash);
-    if (state.row) {
+    await trimTraces(db, sample.flowId);
+    if (state.row && state.row.status === "active") {
       const next = applyScriptEvent(state.row, { type: "llm_sample", llmMs: sample.llmMs });
-      await writeState(db, state.row, next);
+      await writeState(db, state.row, next, {}, false, true); // pragma: allowlist secret
     }
     await maybeCompile(db, state, sample, hash);
   } catch (err) {
