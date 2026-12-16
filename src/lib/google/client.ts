@@ -58,6 +58,22 @@ import { providerCallBlocked, recordProviderSignal } from "@/lib/connections/hea
  * into an error: invalid_grant has to return null, and a live access token
  * has to be handed out.
  */
+/** The scopes on a fresh grant. A reconnect must update health immediately. */
+export async function recordGoogleGrantHealth(
+  businessId: string,
+  connectionId: string,
+  grantedScope: string | null
+): Promise<void> {
+  const missing = missingGoogleWorkspaceScopes(grantedScope);
+  await noteGoogleHealth({
+    businessId,
+    connectionId,
+    status: missing.length > 0 ? "missing_scope" : "healthy",
+    detail: missing.length > 0 ? missing.join(" ") : null,
+    notify: missing.length > 0
+  });
+}
+
 async function noteGoogleHealth(signal: {
   businessId: string;
   connectionId: string;
@@ -167,15 +183,7 @@ async function refreshAndPersist(row: WorkspaceConnectionSecrets): Promise<strin
       });
     });
     if (row.businessId) {
-      const missing = missingGoogleWorkspaceScopes(tokens.grantedScope);
-      await noteGoogleHealth({
-        provider: "google",
-        businessId: row.businessId,
-        connectionId: row.id,
-        status: missing.length > 0 ? "missing_scope" : "healthy",
-        detail: missing.length > 0 ? missing.join(" ") : null,
-        notify: missing.length > 0
-      });
+      await recordGoogleGrantHealth(row.businessId, row.id, tokens.grantedScope);
     }
   }
   return tokens.accessToken;

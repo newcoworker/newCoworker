@@ -244,17 +244,30 @@ export async function recordProviderSignal(
     httpStatus: input.httpStatus,
     detail: input.detail
   });
+  const willSendReauth =
+    input.notify !== false &&
+    transition.reauthNotice.emit &&
+    transition.memory.status === "missing_scope";
+  const willSendOutage = input.notify !== false && transition.outageNotice.emit;
+  // Keep the previous notice stamp until the email actually goes out. A
+  // failed send must be retried, and a premature stamp also quiets the
+  // paused-sweep warning for a day.
+  const initialMemory = { ...transition.memory };
+  if (willSendReauth) {
+    initialMemory.lastNoticeAt =
+      previous?.status === transition.memory.status ? previous.lastNoticeAt : null;
+  }
+  if (willSendOutage) {
+    initialMemory.lastOutageNoticeAt =
+      previous?.status === "degraded" ? previous.lastOutageNoticeAt : null;
+  }
+  const identity = {
+    businessId: input.businessId,
+    provider: input.provider,
+    connectionId: input.connectionId
+  };
   try {
-    await upsert(
-      writeFromMemory(
-        {
-          businessId: input.businessId,
-          provider: input.provider,
-          connectionId: input.connectionId
-        },
-        transition.memory
-      )
-    );
+    await upsert(writeFromMemory(identity, initialMemory));
   } catch (err) {
     logger.warn("connection health write failed", {
       provider: input.provider,
@@ -277,18 +290,27 @@ export async function recordProviderSignal(
   }
 
   let notified = false;
-  if (input.notify !== false) {
-    if (transition.reauthNotice.emit && transition.memory.status === "missing_scope") {
-      notified = await sendHealthEmail(input, "missing_scope", links.reconnectPath, deps);
-    }
-    if (transition.outageNotice.emit) {
-      const sent = await sendHealthEmail(
-        input,
-        "outage",
-        providerIntegrationsPath(input.provider),
-        deps
-      );
-      if (sent) notified = true; // pragma: allowlist secret
+  if (willSendReauth) {
+    notified = await sendHealthEmail(input, "missing_scope", links.reconnectPath, deps);
+  }
+  if (willSendOutage) {
+    const sent = await sendHealthEmail(
+      input,
+      "outage",
+      providerIntegrationsPath(input.provider),
+      deps
+    );
+    if (sent) notified = sent;
+  }
+  if (notified) {
+    try {
+      await upsert(writeFromMemory(identity, transition.memory));
+    } catch (err) {
+      logger.warn("connection health notice stamp failed", {
+        provider: input.provider,
+        connectionId: input.connectionId,
+        error: String(err)
+      });
     }
   }
   return {
@@ -298,6 +320,49 @@ export async function recordProviderSignal(
     notified,
     ...links
   };
+}
+
+/**
+ * Remember that the paused-sweep warning was written. Called only after the
+ * log succeeds, so a failed write is retried on the next tick instead of
+ * staying quiet for a day.
+ */
+export async function commitPausedReauthNotice(
+  input: {
+    provider: ConnectionHealthProvider;
+    businessId: string;
+    connectionIds: string[];
+  },
+  deps: HealthMonitorDeps = {}
+): Promise<void> {
+  const nowMs = (deps.now ?? Date.now)();
+  try {
+    const get = deps.get ?? getIntegrationConnectionHealth;
+    const upsert = deps.upsert ?? upsertIntegrationConnectionHealth;
+    const stamped = new Date(nowMs).toISOString();
+    for (const id of input.connectionIds) {
+      const row = await get(input.provider, id);
+      await upsert({
+        business_id: input.businessId,
+        provider: input.provider,
+        connection_id: id,
+        status: row?.status === "missing_scope" ? "missing_scope" : "needs_reauth",
+        http_status: row?.http_status ?? null,
+        fail_count: 0,
+        backoff_until: null,
+        degraded_since: null,
+        last_notice_at: stamped,
+        last_outage_notice_at: row?.last_outage_notice_at ?? null,
+        detail: row?.detail ?? null
+      });
+    }
+  } catch (err) {
+    logger.warn("connection health pause stamp failed", {
+      provider: input.provider,
+      businessId: input.businessId,
+      error: String(err)
+    });
+  }
 }
 
 /**
@@ -319,33 +384,13 @@ export async function gatePausedReauthNotice(
   const nowMs = (deps.now ?? Date.now)();
   try {
     const get = deps.get ?? getIntegrationConnectionHealth;
-    const upsert = deps.upsert ?? upsertIntegrationConnectionHealth;
-    const found = new Map<string, IntegrationConnectionHealthRow | null>();
     const notices: (string | null)[] = [];
     for (const id of input.connectionIds) {
       const row = await get(input.provider, id);
-      found.set(id, row);
       notices.push(row?.last_notice_at ?? null);
     }
     if (pausedReauthNoticesSuppressed(notices, nowMs)) {
       return { emit: false, ...links };
-    }
-    const stamped = new Date(nowMs).toISOString();
-    for (const id of input.connectionIds) {
-      const row = found.get(id) ?? null;
-      await upsert({
-        business_id: input.businessId,
-        provider: input.provider,
-        connection_id: id,
-        status: row?.status === "missing_scope" ? "missing_scope" : "needs_reauth",
-        http_status: row?.http_status ?? null,
-        fail_count: 0,
-        backoff_until: null,
-        degraded_since: null,
-        last_notice_at: stamped,
-        last_outage_notice_at: row?.last_outage_notice_at ?? null,
-        detail: row?.detail ?? null
-      });
     }
     return { emit: true, ...links }; // pragma: allowlist secret // pragma: allowlist secret
   } catch (err) {

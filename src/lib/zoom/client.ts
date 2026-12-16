@@ -200,7 +200,9 @@ export type ZoomApiRequestSpec = {
   data?: unknown;
 };
 
-type ZoomApiCallResult = { data: unknown } | { rejected: 401 | 403 };
+type ZoomApiCallResult =
+  | { data: unknown }
+  | { rejected: 401 | 403; health: "needs_reauth" | "degraded" | "missing_scope" | "healthy" | "other" };
 
 async function callZoomApi(
   accessToken: string,
@@ -247,9 +249,10 @@ async function callZoomApi(
     );
   }
   if (res.status === 401 || res.status === 403) {
-    // 401 is a dead grant. A non-scope 403 is a permission, plan, or resource
-    // denial: still "not connected" to the caller, but not a reconnect.
-    return { rejected: res.status };
+    // 401, and a 403 whose body says the token was revoked, need a reconnect.
+    // Any other 403 is a permission, plan, or resource denial: still "not
+    // connected" to the caller, and not a health change.
+    return { rejected: res.status, health: failureClass };
   }
   if (!res.ok) {
     if (failureClass !== "degraded") {
@@ -299,6 +302,19 @@ type ZoomHealthSignal = {
  * or a finished API call: the new Zoom refresh token is already the only one
  * that works, and creating a meeting is not idempotent.
  */
+/** A finished Zoom reconnect clears a stale missing-permission or outage row. */
+export async function recordZoomReconnectHealth(
+  businessId: string,
+  connectionId: string
+): Promise<void> {
+  await noteZoomHealth({
+    businessId,
+    connectionId,
+    status: "healthy",
+    notify: false
+  });
+}
+
 async function noteZoomHealth(signal: ZoomHealthSignal): Promise<void> {
   try {
     await recordProviderSignal({
@@ -374,10 +390,10 @@ export async function zoomRequestForBusiness(
   // 403 is not, and a success on one endpoint must not clear a missing
   // permission that belongs to a different scope.
   if ("rejected" in result) {
-    if (result.rejected === 401) {
+    if (result.health === "needs_reauth") {
       await noteZoomRequestHealth(businessId, {
         status: "needs_reauth",
-        httpStatus: 401,
+        httpStatus: result.rejected,
         notify: false
       });
     }

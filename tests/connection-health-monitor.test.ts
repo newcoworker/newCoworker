@@ -16,6 +16,7 @@ vi.mock("@/lib/notifications/dispatch", () => ({
 
 import { logger } from "@/lib/logger";
 import {
+  commitPausedReauthNotice,
   gatePausedReauthNotice,
   providerCallBlocked,
   recordProviderSignal,
@@ -320,6 +321,43 @@ describe("recordProviderSignal", () => {
     );
   });
 
+  it("leaves the notice unstamped when the email does not send", async () => {
+    const since = new Date(T0 - 6 * 60 * 60_000).toISOString();
+    const upsert = vi.fn(async () => undefined);
+    const dispatch = vi.fn(async () => ({ results: [] }));
+    const missed = await recordProviderSignal(
+      {
+        provider: "google",
+        businessId: BIZ,
+        connectionId: CONN,
+        status: "degraded"
+      },
+      deps({
+        get: async () =>
+          row({ provider: "google", status: "degraded", fail_count: 4, degraded_since: since }),
+        upsert,
+        dispatch: dispatch as never
+      })
+    );
+    expect(missed.notified).toBe(false);
+    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(upsert.mock.calls[0][0].last_outage_notice_at).toBeNull();
+
+    dispatch.mockResolvedValue({ results: [{ channel: "email" }] });
+    upsert.mockClear();
+    const sent = await recordProviderSignal(
+      {
+        provider: "zoom",
+        businessId: BIZ,
+        connectionId: CONN,
+        status: "missing_scope"
+      },
+      deps({ get: async () => null, upsert, dispatch: dispatch as never })
+    );
+    expect(sent.notified).toBe(upsert.mock.calls.length > 1);
+    expect(upsert.mock.calls.at(-1)?.[0].last_notice_at).toBe(new Date(T0).toISOString());
+  });
+
   it("sends one missing-permission note with the reconnect link, and stamps without sending when notify is off", async () => {
     const upsert = vi.fn(async () => undefined);
     const dispatch = vi.fn(async (_note: SentNote) => ({ results: [{ channel: "email" }] }));
@@ -414,6 +452,11 @@ describe("gatePausedReauthNotice", () => {
     expect(first.emit).toBe(true); // pragma: allowlist secret
     expect(first.reconnectPath).toBe(`/dashboard/integrations/calendly?reconnect=${CONN}`);
     expect(first.reconnectUrl).toContain(first.reconnectPath);
+    expect(upsert).not.toHaveBeenCalled();
+    await commitPausedReauthNotice(
+      { provider: "calendly", businessId: BIZ, connectionIds: [CONN, "33333333-3333-4333-8333-333333333333"] },
+      deps({ get, upsert })
+    );
     expect(upsert).toHaveBeenCalledTimes(2);
     expect(upsert).toHaveBeenCalledWith(
       expect.objectContaining({ connection_id: CONN, status: "needs_reauth", last_notice_at: new Date(T0).toISOString() })
@@ -453,6 +496,21 @@ describe("gatePausedReauthNotice", () => {
       })
     );
     expect(stamped.emit).toBe(true); // pragma: allowlist secret
+    expect(upsert).not.toHaveBeenCalled();
+    await commitPausedReauthNotice(
+      { provider: "zoom", businessId: BIZ, connectionIds: [CONN] },
+      deps({
+        get: async () =>
+          row({
+            provider: "zoom",
+            status: "missing_scope",
+            detail: "scope",
+            http_status: 403,
+            last_outage_notice_at: "2026-12-01T00:00:00.000Z"
+          }),
+        upsert
+      })
+    );
     expect(upsert).toHaveBeenCalledWith(
       expect.objectContaining({
         status: "missing_scope",

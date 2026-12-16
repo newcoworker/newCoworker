@@ -85,6 +85,7 @@ import {
   transientStatusFromMessage
 } from "@/lib/connections/health";
 import {
+  commitPausedReauthNotice,
   gatePausedReauthNotice,
   providerCallBlocked,
   recordProviderSignal
@@ -475,6 +476,11 @@ export async function sweepCalendlyBookingGoals(
                 reconnect_path: gate.reconnectPath || reconnectPath,
                 reconnect_url: gate.reconnectUrl || reconnectUrl
               }
+            });
+            await commitPausedReauthNotice({
+              provider: "calendly",
+              businessId,
+              connectionIds: ids
             });
           }
         }

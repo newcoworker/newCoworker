@@ -49,6 +49,7 @@ vi.mock("@/lib/connections/health-monitor", () => ({
     reconnectPath: "/dashboard/integrations/calendly?reconnect=cx",
     reconnectUrl: "https://example.com/dashboard/integrations/calendly?reconnect=cx"
   })),
+  commitPausedReauthNotice: vi.fn(async () => undefined),
   gatePausedReauthNotice: vi.fn(async () => ({
     emit: true, // pragma: allowlist secret
     reconnectPath: "/dashboard/integrations/calendly?reconnect=cx-dead",

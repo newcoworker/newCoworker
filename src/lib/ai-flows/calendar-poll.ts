@@ -88,6 +88,7 @@ import {
   transientStatusFromMessage
 } from "@/lib/connections/health";
 import {
+  commitPausedReauthNotice,
   gatePausedReauthNotice,
   providerCallBlocked,
   recordProviderSignal
@@ -801,6 +802,11 @@ async function logCalendlyPollPaused(businessId: string): Promise<boolean> {
       reconnect_path: gate.reconnectPath || reconnectPath,
       reconnect_url: gate.reconnectUrl || reconnectUrl
     }
+  });
+  await commitPausedReauthNotice({
+    provider: "calendly",
+    businessId,
+    connectionIds: ids
   });
   return true;
 }

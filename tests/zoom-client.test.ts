@@ -706,6 +706,18 @@ describe("zoom connection health", () => {
     );
   });
 
+  it("records a revoked Zoom token reported as 403", async () => {
+    getZoomConnection.mockResolvedValue(row());
+    providerCallBlocked.mockResolvedValue(false);
+    fetchMock.mockResolvedValueOnce(jsonResponse(403, { message: "Access token is revoked" }));
+    await expect(
+      zoomRequestForBusiness(BIZ, { endpoint: "/users/me", method: "GET" })
+    ).resolves.toBeNull();
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "needs_reauth", httpStatus: 403, notify: false })
+    );
+  });
+
   it("does not treat a non-scope Zoom 403 as a dead grant", async () => {
     getZoomConnection.mockResolvedValue(row());
     providerCallBlocked.mockResolvedValue(false);
