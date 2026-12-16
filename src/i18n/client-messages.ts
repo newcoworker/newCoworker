@@ -100,6 +100,7 @@ export const SECTION_CLIENT_MESSAGES = {
       // (it pushed the dashboard subset over the one-third catalog cap).
       "dashboard.home.overCap",
       "dashboard.humanHandoff",
+      "dashboard.connectionHealth",
       "dashboard.integrationsCalendly",
       "dashboard.integrationsGoogleMeet",
       "dashboard.integrationsMcp",

@@ -33,6 +33,15 @@ import {
 } from "@/lib/zoom/oauth";
 import { markConnectionNeedsReauth, stampConnectionHealthy } from "@/lib/connections/reauth";
 import { noteZoomTokenScopes } from "@/lib/bookings/attendance";
+import {
+  ZOOM_PAST_PARTICIPANT_SCOPE,
+  zoomTokenLacksPastParticipantScope
+} from "@/lib/bookings/attendance-core";
+import {
+  classifyProviderSignal,
+  isTransientProviderStatus
+} from "@/lib/connections/health";
+import { providerCallBlocked, recordProviderSignal } from "@/lib/connections/health-monitor";
 
 /** Refresh when less than this much validity remains. */
 export const ZOOM_TOKEN_REFRESH_MARGIN_MS = 60_000;
@@ -41,7 +50,11 @@ export const ZOOM_API_TIMEOUT_MS = 15_000;
 
 export class ZoomApiError extends Error {
   constructor(
-    public readonly code: "request_failed" | "upstream_timeout" | "upstream_unreachable",
+    public readonly code:
+      | "request_failed"
+      | "upstream_timeout"
+      | "upstream_unreachable"
+      | "missing_scope",
     message: string,
     public readonly status?: number
   ) {
@@ -86,7 +99,28 @@ async function refreshAndPersist(
         connectionId: row.id
       });
       await markConnectionNeedsReauth("zoom_connections", row.id);
+      await noteZoomHealth({
+        provider: "zoom",
+        businessId,
+        connectionId: row.id,
+        status: "needs_reauth",
+        notify: false
+      });
       return null;
+    }
+    if (
+      err instanceof ZoomOAuthError &&
+      (err.code === "upstream_timeout" ||
+        err.code === "upstream_unreachable" ||
+        isTransientProviderStatus(err.status))
+    ) {
+      await noteZoomHealth({
+        provider: "zoom",
+        businessId,
+        connectionId: row.id,
+        status: "degraded",
+        httpStatus: err.status ?? null
+      });
     }
     throw err;
   }
@@ -116,6 +150,15 @@ async function refreshAndPersist(
         error: String(err)
       });
     });
+    await noteZoomHealth({
+      provider: "zoom",
+      businessId,
+      connectionId: row.id,
+      status: "healthy",
+      notify: false,
+      // A refresh does not prove a missing Zoom scope was added.
+      preserveMissingScope: true // pragma: allowlist secret
+    });
   }
   return tokens.accessToken;
 }
@@ -131,6 +174,9 @@ export async function getZoomAccessToken(
 ): Promise<string | null> {
   const row = await getZoomConnection(businessId);
   if (!row || !row.is_active || row.needs_reauth) return null;
+  if (await providerCallBlocked("zoom", row.id)) {
+    throw new ZoomApiError("request_failed", "Zoom API skipped during provider backoff", 503);
+  }
   // A wiped pair (Zoom-side deauthorization) is not a usable connection,
   // even if the row was later force-reactivated: never send an empty bearer.
   if (row.accessToken.length === 0 || row.refreshToken.length === 0) return null;
@@ -158,14 +204,14 @@ export type ZoomApiRequestSpec = {
   data?: unknown;
 };
 
-/**
- * Authenticated JSON call with the resolver-compatible contract described
- * in the module doc. 204s resolve to `{ data: null }`.
- */
-export async function zoomApiRequest(
+type ZoomApiCallResult =
+  | { data: unknown }
+  | { rejected: 401 | 403; health: "needs_reauth" | "degraded" | "missing_scope" | "healthy" | "other" };
+
+async function callZoomApi(
   accessToken: string,
   req: ZoomApiRequestSpec
-): Promise<{ data: unknown } | null> {
+): Promise<ZoomApiCallResult> {
   const url = new URL(`${ZOOM_API_BASE_URL}${req.endpoint}`);
   for (const [k, v] of Object.entries(req.params ?? {})) {
     url.searchParams.set(k, v);
@@ -195,17 +241,31 @@ export async function zoomApiRequest(
     clearTimeout(timeout);
   }
 
+  const failureText = res.ok ? "" : await res.text().catch(() => "");
+  const failureClass = res.ok
+    ? "other"
+    : classifyProviderSignal({ httpStatus: res.status, body: failureText });
+  if (failureClass === "missing_scope") {
+    throw new ZoomApiError(
+      "missing_scope",
+      `Zoom API ${req.method} ${req.endpoint} is missing a scope (${res.status})`,
+      res.status
+    );
+  }
   if (res.status === 401 || res.status === 403) {
-    // Revoked / insufficient token: "not connected" semantics.
-    return null;
+    // 401, and a 403 whose body says the token was revoked, need a reconnect.
+    // Any other 403 is a permission, plan, or resource denial: still "not
+    // connected" to the caller, and not a health change.
+    return { rejected: res.status, health: failureClass };
   }
   if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    logger.warn("zoom direct api call failed", {
-      endpoint: req.endpoint,
-      status: res.status,
-      body: text.slice(0, 300)
-    });
+    if (failureClass !== "degraded") {
+      logger.warn("zoom direct api call failed", {
+        endpoint: req.endpoint,
+        status: res.status,
+        body: failureText.slice(0, 300)
+      });
+    }
     throw new ZoomApiError(
       "request_failed",
       `Zoom API ${req.method} ${req.endpoint} failed (${res.status})`,
@@ -214,6 +274,104 @@ export async function zoomApiRequest(
   }
   if (res.status === 204) return { data: null };
   return { data: await res.json().catch(() => null) };
+}
+
+/**
+ * Authenticated JSON call with the resolver-compatible contract described
+ * in the module doc. 204s resolve to `{ data: null }`. 401 and a non-scope
+ * 403 resolve to null.
+ */
+export async function zoomApiRequest(
+  accessToken: string,
+  req: ZoomApiRequestSpec
+): Promise<{ data: unknown } | null> {
+  const result = await callZoomApi(accessToken, req);
+  if ("rejected" in result) return null;
+  return result;
+}
+
+type ZoomHealthSignal = {
+  businessId: string;
+  connectionId: string;
+  status: "healthy" | "degraded" | "needs_reauth" | "missing_scope";
+  httpStatus?: number | null;
+  detail?: string | null;
+  notify?: boolean;
+  preserveMissingScope?: boolean;
+  provider?: "zoom";
+};
+
+/**
+ * Health rows are advisory. A write failure must not hide a finished refresh
+ * or a finished API call: the new Zoom refresh token is already the only one
+ * that works, and creating a meeting is not idempotent.
+ */
+/**
+ * A finished Zoom reconnect. A listed scope that still omits the attendance
+ * permission stays missing. A blank scope string is not proof it was added.
+ */
+export async function recordZoomReconnectHealth(
+  businessId: string,
+  connectionId: string,
+  scope: string | null | undefined
+): Promise<void> {
+  if (zoomTokenLacksPastParticipantScope(scope)) {
+    await noteZoomHealth({
+      businessId,
+      connectionId,
+      status: "missing_scope",
+      detail: ZOOM_PAST_PARTICIPANT_SCOPE,
+      notify: false
+    });
+    return;
+  }
+  const blank = typeof scope !== "string" || scope.trim().length === 0;
+  await noteZoomHealth({
+    businessId,
+    connectionId,
+    status: "healthy",
+    notify: false,
+    preserveMissingScope: blank
+  });
+}
+
+async function noteZoomHealth(signal: ZoomHealthSignal): Promise<void> {
+  try {
+    await recordProviderSignal({
+      provider: "zoom",
+      businessId: signal.businessId,
+      connectionId: signal.connectionId,
+      status: signal.status,
+      httpStatus: signal.httpStatus,
+      detail: signal.detail,
+      notify: signal.notify,
+      preserveMissingScope: signal.preserveMissingScope
+    });
+  } catch (err) {
+    logger.warn("zoom connection health note failed", {
+      businessId: signal.businessId,
+      connectionId: signal.connectionId,
+      status: signal.status,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+}
+
+async function noteZoomRequestHealth(
+  businessId: string,
+  signal: Omit<ZoomHealthSignal, "businessId" | "connectionId" | "provider">
+): Promise<void> {
+  try {
+    const row = await getZoomConnection(businessId);
+    if (!row) return;
+    await noteZoomHealth({ ...signal, businessId, connectionId: row.id });
+  } catch (err) {
+    logger.warn("zoom connection health note failed", {
+      businessId,
+      status: signal.status,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
 }
 
 /**
@@ -226,7 +384,47 @@ export async function zoomRequestForBusiness(
 ): Promise<{ data: unknown } | null> {
   const accessToken = await getZoomAccessToken(businessId);
   if (accessToken === null) return null;
-  return zoomApiRequest(accessToken, req);
+  let result: ZoomApiCallResult;
+  try {
+    result = await callZoomApi(accessToken, req);
+  } catch (err) {
+    if (err instanceof ZoomApiError && err.code === "missing_scope") {
+      await noteZoomRequestHealth(businessId, {
+        status: "missing_scope",
+        httpStatus: err.status,
+        detail: "missing scope"
+      });
+      return null;
+    }
+    if (err instanceof ZoomApiError && isTransientProviderStatus(err.status)) {
+      await noteZoomRequestHealth(businessId, {
+        status: "degraded",
+        httpStatus: err.status
+      });
+    }
+    throw err;
+  }
+  // A 503 writes degraded. A later 2xx has to clear it, or the dashboard
+  // stays on "Provider outage" and an old degraded_since makes the next
+  // blip look like a six-hour outage. A 401 is a dead grant. A non-scope
+  // 403 is not, and a success on one endpoint must not clear a missing
+  // permission that belongs to a different scope.
+  if ("rejected" in result) {
+    if (result.health === "needs_reauth") {
+      await noteZoomRequestHealth(businessId, {
+        status: "needs_reauth",
+        httpStatus: result.rejected,
+        notify: false
+      });
+    }
+    return null;
+  }
+  await noteZoomRequestHealth(businessId, {
+    status: "healthy",
+    notify: false,
+    preserveMissingScope: true // pragma: allowlist secret
+  });
+  return result;
 }
 
 export type ZoomIdentityBackfillDeps = {

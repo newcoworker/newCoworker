@@ -20,6 +20,8 @@ import {
   connectionReconnectPath,
   type ConnectionReauthProviderLabel
 } from "@/lib/connections/reauth-copy";
+import { oneClickReconnectPath } from "@/lib/connections/health";
+import { siteUrl } from "@/lib/marketing/site-url";
 
 export type ConnectionReauthEmailInput = {
   provider: ConnectionReauthProviderLabel;
@@ -28,6 +30,11 @@ export type ConnectionReauthEmailInput = {
   slug: string;
   lastHealthyLabel?: string | null;
   locale?: AppLocale;
+  /**
+   * When set for Zoom or Google, the button and the SMS link start OAuth
+   * directly. Other providers keep the integrations deep link.
+   */
+  businessId?: string;
 };
 
 export type ConnectionReauthEmailCopy = {
@@ -52,6 +59,15 @@ export function buildConnectionReauthEmail(
     pausedWork
   };
   const lastHealthy = input.lastHealthyLabel?.trim() || null;
+  const ctaPath =
+    input.businessId && (input.slug === "zoom" || input.slug === "google")
+      ? oneClickReconnectPath({
+          provider: input.slug,
+          businessId: input.businessId,
+          connectionId: input.connectionId
+        })
+      : connectionReconnectPath(input.slug, input.connectionId);
+  const sms = fmtEmail(copy.sms, vars);
 
   return {
     subject: fmtEmail(copy.subject, vars),
@@ -64,9 +80,9 @@ export function buildConnectionReauthEmail(
     ]
       .filter((b): b is string => typeof b === "string" && b.length > 0)
       .join("\n\n"),
-    smsBody: fmtEmail(copy.sms, vars),
+    smsBody: ctaPath.startsWith("/api/integrations/") ? `${sms} ${siteUrl(ctaPath)}` : sms,
     ctaLabel: fmtEmail(copy.cta, vars),
-    ctaPath: connectionReconnectPath(input.slug, input.connectionId),
+    ctaPath,
     summaryLine: fmtEmail(copy.summary, vars)
   };
 }

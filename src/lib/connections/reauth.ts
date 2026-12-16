@@ -25,6 +25,7 @@ import {
   type ConnectionReauthProviderLabel,
   type ConnectionReauthTable
 } from "@/lib/connections/reauth-copy";
+import { reconnectNoticeLinks } from "@/lib/connections/health";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -140,7 +141,8 @@ async function sendReauthEmail(
     accountLabel: labels.accountLabel,
     connectionId: row.id,
     slug: labels.slug,
-    lastHealthyLabel
+    lastHealthyLabel,
+    businessId: row.business_id
   });
   try {
     const result = await dispatch({
@@ -163,6 +165,7 @@ async function sendReauthEmail(
           connectionId: row.id,
           slug: labels.slug,
           lastHealthyLabel,
+          businessId: row.business_id,
           locale
         });
         return {
@@ -258,6 +261,11 @@ export async function markConnectionNeedsReauth(
   const flagged = updated as unknown as ReauthEmailRow;
   const labels = labelsForReauthRow(table, flagged);
 
+  const { path: reconnectPath, url: reconnectUrl } = reconnectNoticeLinks({
+    slug: labels.slug,
+    businessId: flagged.business_id,
+    connectionId: flagged.id
+  });
   await recordSystemLog({
     businessId: flagged.business_id,
     source: "aiflow",
@@ -267,7 +275,9 @@ export async function markConnectionNeedsReauth(
     payload: {
       connection_id: flagged.id,
       table,
-      provider: labels.provider
+      provider: labels.provider,
+      reconnect_path: reconnectPath,
+      reconnect_url: reconnectUrl
     }
   });
 

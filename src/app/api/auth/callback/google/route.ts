@@ -57,6 +57,7 @@ import {
   revokeGoogleToken,
   verifyGoogleOAuthState
 } from "@/lib/google/oauth";
+import { recordGoogleGrantHealth } from "@/lib/google/client";
 import {
   findDuplicateRow,
   findReconnectTarget,
@@ -293,6 +294,7 @@ export async function GET(request: Request) {
         // An unlabeled adoption is a judgement call, so leave a trail.
         matchedBy
       });
+      await recordGoogleGrantHealth(verified.businessId, existing.id, directTokens.scope);
     } else {
       // A genuinely new account does consume a seat. Re-check here rather than
       // trusting the pre-consent check: the tenant may have connected something
@@ -335,6 +337,7 @@ export async function GET(request: Request) {
           keptRowId: duplicateOf.id,
           discardedRowId: inserted.id
         });
+        await recordGoogleGrantHealth(verified.businessId, duplicateOf.id, directTokens.scope);
         return dashboardRedirect(request, { workspace: "connected" });
       }
 
@@ -358,6 +361,7 @@ export async function GET(request: Request) {
           error: workspaceConnectionCapMessage(settlement.state)
         });
       }
+      await recordGoogleGrantHealth(verified.businessId, inserted.id, directTokens.scope);
     }
 
     return dashboardRedirect(request, { workspace: "connected" });

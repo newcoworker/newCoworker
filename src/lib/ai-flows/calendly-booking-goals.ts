@@ -63,7 +63,7 @@ import {
 import { CALENDAR_CREATED_LOOKBACK_MINUTES } from "@/lib/ai-flows/calendar-poll";
 import { ensureCalendlyWebhookSubscription } from "@/lib/calendly/webhook-subscriptions";
 import { findContactsByEmails } from "@/lib/db/contact-emails";
-import { recordSystemLog } from "@/lib/db/system-logs";
+import { recordSystemLog, tryRecordSystemLog } from "@/lib/db/system-logs";
 import { logger } from "@/lib/logger";
 import {
   bookingPhoneE164,
@@ -78,6 +78,18 @@ import {
 import type { FlowStep } from "../../../supabase/functions/_shared/ai_flows/types";
 import { isCalendlyTokenRejected } from "@/lib/calendly/reauth-copy";
 import { isCalendlyTransientFailure } from "@/lib/calendly/client";
+import {
+  isTransientProviderMessage,
+  oneClickReconnectPath,
+  oneClickReconnectUrl,
+  transientStatusFromMessage
+} from "@/lib/connections/health";
+import {
+  commitPausedReauthNotice,
+  gatePausedReauthNotice,
+  providerCallBlocked,
+  recordProviderSignal
+} from "@/lib/connections/health-monitor";
 import {
   markCalendlyConnectionNeedsReauth,
   noteCalendlyTransientFailure,
@@ -435,14 +447,44 @@ export async function sweepCalendlyBookingGoals(
       if (allConns.length === 0) {
         const pause = await pauseState(businessId);
         if (pause.pausedCopy) {
-          await recordSystemLog({
+          const ids = pause.needingReauth.map((r) => r.id);
+          const connectionId = ids[0] ?? businessId;
+          const reconnectPath = oneClickReconnectPath({
+            provider: "calendly",
             businessId,
-            source: "aiflow",
-            level: "warn",
-            event: BOOKING_SWEEP_PAUSED_REAUTH_EVENT,
-            message: pause.pausedCopy,
-            payload: { connection_ids: pause.needingReauth.map((r) => r.id) }
+            connectionId
           });
+          const reconnectUrl = oneClickReconnectUrl({
+            provider: "calendly",
+            businessId,
+            connectionId
+          });
+          const gate = await gatePausedReauthNotice({
+            provider: "calendly",
+            businessId,
+            connectionIds: ids
+          });
+          if (gate.emit) {
+            const logged = await tryRecordSystemLog({
+              businessId,
+              source: "aiflow",
+              level: "warn",
+              event: BOOKING_SWEEP_PAUSED_REAUTH_EVENT,
+              message: pause.pausedCopy,
+              payload: {
+                connection_ids: ids,
+                reconnect_path: gate.reconnectPath || reconnectPath,
+                reconnect_url: gate.reconnectUrl || reconnectUrl
+              }
+            });
+            if (logged) {
+              await commitPausedReauthNotice({
+                provider: "calendly",
+                businessId,
+                connectionIds: ids
+              });
+            }
+          }
         }
         continue;
       }
@@ -456,6 +498,7 @@ export async function sweepCalendlyBookingGoals(
       let firstAccountError: unknown = null;
       let bookingsSeen = 0;
       for (const sweepConn of sweepConns) {
+      if (await providerCallBlocked("calendly", sweepConn.connectionId)) continue;
       try {
         // Opportunistic real-time upgrade: businesses on a paid Calendly plan
         // get an invitee.created webhook subscription (seconds instead of the
@@ -527,6 +570,13 @@ export async function sweepCalendlyBookingGoals(
             error: String(err)
           });
         });
+        await recordProviderSignal({
+          provider: "calendly",
+          businessId,
+          connectionId: sweepConn.connectionId,
+          status: "healthy",
+          notify: false
+        });
         if (bookings.length === 0) continue;
 
         // Invitee identities across this business's fresh bookings. The cap
@@ -569,9 +619,12 @@ export async function sweepCalendlyBookingGoals(
       } catch (err) {
         // One account failing (revoked PAT, Calendly 5xx) must not
         // starve the other accounts' bookings; the business-level
-        // failure log still fires when EVERY account failed.
-        firstAccountError ??= err;
+        // failure log still fires when EVERY account failed. A transient
+        // 502/503/504/429 is recorded and then swallowed so it does not
+        // become a failure row on every tick.
+        const message = err instanceof Error ? err.message : String(err);
         if (isCalendlyTokenRejected(err)) {
+          firstAccountError ??= err;
           await markNeedsReauth(sweepConn.connectionId).catch((markErr) => {
             logger.warn("booking goal sweep: needs_reauth flip failed", {
               businessId,
@@ -579,20 +632,49 @@ export async function sweepCalendlyBookingGoals(
               error: String(markErr)
             });
           });
-        } else if (isCalendlyTransientFailure(err)) {
-          await noteTransient(sweepConn.connectionId).catch((noteErr) => {
-            logger.warn("booking goal sweep: transient failure note failed", {
+          logger.warn("booking goal sweep: account read failed", {
+            businessId,
+            connectionId: sweepConn.connectionId,
+            error: message
+          });
+        } else if (isCalendlyTransientFailure(err) || isTransientProviderMessage(message)) {
+          if (isCalendlyTransientFailure(err)) {
+            await noteTransient(sweepConn.connectionId).catch((noteErr) => {
+              logger.warn("booking goal sweep: transient failure note failed", {
+                businessId,
+                connectionId: sweepConn.connectionId,
+                error: String(noteErr)
+              });
+            });
+          }
+          const httpStatus =
+            err instanceof Error && "status" in err && typeof err.status === "number"
+              ? err.status
+              : transientStatusFromMessage(message);
+          const decision = await recordProviderSignal({
+            provider: "calendly",
+            businessId,
+            connectionId: sweepConn.connectionId,
+            status: "degraded",
+            httpStatus,
+            notify: true // pragma: allowlist secret
+          });
+          if (!decision.quiet) {
+            firstAccountError ??= err;
+            logger.warn("booking goal sweep: account read failed", {
               businessId,
               connectionId: sweepConn.connectionId,
-              error: String(noteErr)
+              error: message
             });
+          }
+        } else {
+          firstAccountError ??= err;
+          logger.warn("booking goal sweep: account read failed", {
+            businessId,
+            connectionId: sweepConn.connectionId,
+            error: message
           });
         }
-        logger.warn("booking goal sweep: account read failed", {
-          businessId,
-          connectionId: sweepConn.connectionId,
-          error: err instanceof Error ? err.message : String(err)
-        });
       }
       }
       if (accountsSucceeded === 0 && firstAccountError !== null) {

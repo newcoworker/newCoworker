@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
+import type { ConnectionHealthStatus } from "@/lib/connections/health";
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
 
@@ -12,6 +13,7 @@ type WorkspaceConnectionClient = {
   createdAt: string;
   metadata: Record<string, unknown>;
   needsReauth?: boolean;
+  healthStatus?: ConnectionHealthStatus | null;
 };
 
 type WorkspaceConnectionCapClient = {
@@ -116,6 +118,7 @@ export function WorkspaceConnectionList({
   reconnectHref
 }: Props) {
   const t = useTranslations("dashboard.integrationsWorkspace");
+  const tHealth = useTranslations("dashboard.connectionHealth");
   const [disconnectingId, setDisconnectingId] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const atCap = cap.max !== null && cap.used >= cap.max;
@@ -161,6 +164,8 @@ export function WorkspaceConnectionList({
             const primary = connectionPrimaryLabel(c, sameN);
             const provider = providerLabel(c.providerConfigKey);
             const needsReauth = c.needsReauth === true;
+            const missingPermission = !needsReauth && c.healthStatus === "missing_scope";
+            const providerOutage = !needsReauth && !missingPermission && c.healthStatus === "degraded";
             return (
               <li
                 key={c.id}
@@ -172,10 +177,17 @@ export function WorkspaceConnectionList({
                     {primary === provider ? "" : `· ${provider} `}·{" "}
                     {new Date(c.createdAt).toLocaleDateString()}
                   </span>
-                  {needsReauth ? (
+                  {needsReauth || missingPermission || providerOutage ? (
                     <span className="ml-2">
-                      <Badge variant="high_load" className="whitespace-nowrap">
-                        Needs reconnect
+                      <Badge
+                        variant={providerOutage ? "pending" : "high_load"}
+                        className="whitespace-nowrap"
+                      >
+                        {needsReauth
+                          ? "Needs reconnect"
+                          : missingPermission
+                            ? tHealth("statusMissingPermission")
+                            : tHealth("statusOutage")}
                       </Badge>
                     </span>
                   ) : (
@@ -185,9 +197,19 @@ export function WorkspaceConnectionList({
                       </Badge>
                     </span>
                   )}
+                  {missingPermission ? (
+                    <span className="text-spark-orange text-[11px] block">
+                      {tHealth("missingHint", { provider: "Google" })}
+                    </span>
+                  ) : null}
+                  {providerOutage ? (
+                    <span className="text-spark-orange text-[11px] block">
+                      {tHealth("outageHint", { provider: "Google" })}
+                    </span>
+                  ) : null}
                 </span>
                 <span className="flex gap-2 shrink-0">
-                  {needsReauth && reconnectHref ? (
+                  {(needsReauth || missingPermission) && reconnectHref ? (
                     <Button
                       type="button"
                       variant="secondary"

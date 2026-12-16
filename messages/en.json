@@ -2998,6 +2998,12 @@
       "primary": "primary",
       "lastCheck": "Last successful check: {when}"
     },
+    "connectionHealth": {
+      "statusOutage": "Provider outage",
+      "statusMissingPermission": "Missing permission",
+      "outageHint": "{provider} is having trouble. We will keep retrying on our own. You do not need to reconnect.",
+      "missingHint": "{provider} is missing a permission. Reconnect once to grant it."
+    },
     "calendlyReauth": {
       "title": "Calendly needs a reconnect",
       "reconnect": "Reconnect",
@@ -4586,6 +4592,22 @@
       "cta": "Reconnect {provider}",
       "summary": "{provider} needs to be reconnected: {account}",
       "sms": "New Coworker Alert: {account}'s {provider} needs to be reconnected. Open Integrations to reconnect it."
+    },
+    "connectionHealth": {
+      "missingSubject": "{provider} is missing a permission",
+      "missingHeading": "{provider} is missing a permission",
+      "missingIntro": "{account}'s {provider} connection is missing a permission it needs.",
+      "missingAction": "Reconnect once so {provider} can grant it. The new grant is saved on the same connection.",
+      "missingCta": "Reconnect {provider}",
+      "missingSummary": "{provider} is missing a permission: {account}",
+      "missingSms": "Alert: {account}'s {provider} is missing a permission. Reconnect it here:",
+      "outageSubject": "{provider} is having trouble",
+      "outageHeading": "{provider} is having trouble",
+      "outageIntro": "{provider} has been returning errors for {account}. This is a provider outage, not a disconnected account.",
+      "outageAction": "Nothing for you to reconnect. We are retrying on our own and will resume as soon as {provider} recovers.",
+      "outageCta": "View integrations",
+      "outageSummary": "{provider} is having trouble. We are retrying.",
+      "outageSms": "Alert: {provider} is having trouble for {account}. We are retrying on our own. You do not need to reconnect."
     },
     "ncSignoff": "- The NewCoworker Team\nnewcoworker.com | 602.313.1823 (our AI coworker answers)",
     "questionsReply": "Questions? Just reply to this email.",

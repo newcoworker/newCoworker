@@ -12,7 +12,10 @@ vi.mock("@/lib/voice-tools/connections", () => ({
 }));
 vi.mock("@/lib/calendar-tools/shared-calendar", () => ({ getSharedCalendar: vi.fn() }));
 vi.mock("@/lib/ai-flows/db", () => ({ enqueueAiFlowRun: vi.fn() }));
-vi.mock("@/lib/db/system-logs", () => ({ recordSystemLog: vi.fn() }));
+vi.mock("@/lib/db/system-logs", () => {
+  const recordSystemLog = vi.fn(async () => true); // pragma: allowlist secret
+  return { recordSystemLog, tryRecordSystemLog: recordSystemLog };
+});
 vi.mock("@/lib/notifications/dispatch", () => ({ dispatchUrgentNotification: vi.fn() }));
 vi.mock("@/lib/ai-flows/calendly-poll", () => ({
   fetchCalendlyCandidateEvents: vi.fn()
@@ -38,6 +41,23 @@ vi.mock("@/lib/connections/reauth", async (importOriginal) => {
 });
 vi.mock("@/lib/db/calendly-connections", () => ({
   calendlyCalendarPauseState: vi.fn(async () => ({ pausedCopy: null, needingReauth: [] }))
+}));
+vi.mock("@/lib/connections/health-monitor", () => ({
+  providerCallBlocked: vi.fn(async () => false),
+  recordProviderSignal: vi.fn(async () => ({
+    status: "degraded",
+    quiet: true, // pragma: allowlist secret
+    announce: false,
+    notified: false,
+    reconnectPath: "/dashboard/integrations/calendly?reconnect=cx",
+    reconnectUrl: "https://example.com/dashboard/integrations/calendly?reconnect=cx"
+  })),
+  commitPausedReauthNotice: vi.fn(async () => undefined),
+  gatePausedReauthNotice: vi.fn(async () => ({
+    emit: true, // pragma: allowlist secret
+    reconnectPath: "/dashboard/integrations/calendly?reconnect=cx-dead",
+    reconnectUrl: "https://example.com/dashboard/integrations/calendly?reconnect=cx-dead"
+  }))
 }));
 vi.mock("@/lib/ai-flows/calendar-account", () => ({
   resolvePinnedCalendarAccount: vi.fn(),
@@ -77,7 +97,7 @@ import {
 } from "@/lib/voice-tools/connections";
 import { getSharedCalendar } from "@/lib/calendar-tools/shared-calendar";
 import { enqueueAiFlowRun } from "@/lib/ai-flows/db";
-import { recordSystemLog } from "@/lib/db/system-logs";
+import { recordSystemLog, tryRecordSystemLog } from "@/lib/db/system-logs";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
 import { fetchCalendlyCandidateEvents } from "@/lib/ai-flows/calendly-poll";
 import { fetchVagaroCandidateEvents } from "@/lib/ai-flows/vagaro-poll";
@@ -93,6 +113,12 @@ import {
   stampConnectionHealthy
 } from "@/lib/connections/reauth";
 import { calendlyCalendarPauseState } from "@/lib/db/calendly-connections";
+import {
+  commitPausedReauthNotice,
+  gatePausedReauthNotice,
+  providerCallBlocked,
+  recordProviderSignal
+} from "@/lib/connections/health-monitor";
 import {
   listBusinessAccountEmails,
   resolvePinnedCalendarAccount
@@ -1274,6 +1300,22 @@ describe("pollCalendarTriggers", () => {
     );
   });
 
+  it("does not remember a paused Calendly warning when the log row is not stored", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "calendly",
+      providerConfigKey: "calendly-direct",
+      connectionId: "cx-dead"
+    } as never);
+    vi.mocked(listCalendlyCalendarConnections).mockResolvedValue([]);
+    vi.mocked(calendlyCalendarPauseState).mockResolvedValue({
+      pausedCopy: "Paused until Calendly is reconnected.",
+      needingReauth: [{ id: "cx-dead" }] as never
+    });
+    vi.mocked(tryRecordSystemLog).mockResolvedValueOnce(false);
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(commitPausedReauthNotice).not.toHaveBeenCalled();
+  });
+
   it("Calendly: calendar_not_connected becomes a paused log when every PAT needs reconnect", async () => {
     vi.mocked(resolveCalendarConnection).mockResolvedValue(null);
     vi.mocked(calendlyCalendarPauseState).mockResolvedValue({
@@ -1324,6 +1366,135 @@ describe("pollCalendarTriggers", () => {
     await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
     expect(markCalendlyConnectionNeedsReauth).not.toHaveBeenCalled();
     expect(noteCalendlyTransientFailure).not.toHaveBeenCalled();
+  });
+
+  it("Calendly: a paused log is skipped when the reconnect notice was already sent", async () => {
+    vi.mocked(gatePausedReauthNotice).mockResolvedValueOnce({
+      emit: false,
+      reconnectPath: "/dashboard/integrations/calendly?reconnect=cx-dead",
+      reconnectUrl: "https://example.com/dashboard/integrations/calendly?reconnect=cx-dead"
+    });
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(calendlyConn("cx-dead") as never);
+    vi.mocked(listCalendlyCalendarConnections).mockResolvedValue([] as never);
+    vi.mocked(calendlyCalendarPauseState).mockResolvedValue({
+      pausedCopy: "Paused until Calendly is reconnected.",
+      needingReauth: [{ id: "cx-dead" }] as never
+    });
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(recordSystemLog).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: "ai_flow_calendar_poll_paused_reauth" })
+    );
+  });
+
+  it("Calendly: the first paused log carries the one-click reconnect URL", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(calendlyConn("cx-dead") as never);
+    vi.mocked(listCalendlyCalendarConnections).mockResolvedValue([] as never);
+    vi.mocked(calendlyCalendarPauseState).mockResolvedValue({
+      pausedCopy: "Paused until Calendly is reconnected.",
+      needingReauth: [{ id: "cx-dead" }] as never
+    });
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "ai_flow_calendar_poll_paused_reauth",
+        payload: expect.objectContaining({
+          reconnect_url: "https://example.com/dashboard/integrations/calendly?reconnect=cx-dead"
+        })
+      })
+    );
+
+    vi.mocked(gatePausedReauthNotice).mockResolvedValueOnce({
+      emit: true, // pragma: allowlist secret
+      reconnectPath: "",
+      reconnectUrl: ""
+    });
+    vi.mocked(calendlyCalendarPauseState).mockResolvedValue({
+      pausedCopy: "Paused until Calendly is reconnected.",
+      needingReauth: []
+    });
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "ai_flow_calendar_poll_paused_reauth",
+        payload: expect.objectContaining({
+          reconnect_path: expect.stringContaining("/dashboard/integrations/calendly")
+        })
+      })
+    );
+  });
+
+  it("Calendly: a 503 is quiet and a backoff skips the provider call", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(calendlyConn() as never);
+    vi.mocked(listCalendlyCalendarConnections).mockResolvedValue([calendlyConn()] as never);
+    vi.mocked(providerCallBlocked).mockResolvedValueOnce(true); // pragma: allowlist secret // pragma: allowlist secret
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(fetchCalendlyCandidateEvents).not.toHaveBeenCalled();
+    expect(recordSystemLog).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: "ai_flow_calendar_poll_failed" })
+    );
+
+    vi.mocked(providerCallBlocked).mockResolvedValue(false);
+    vi.mocked(recordProviderSignal).mockResolvedValueOnce({
+      status: "degraded",
+      quiet: false,
+      announce: false,
+      notified: false,
+      reconnectPath: "/p",
+      reconnectUrl: "https://example.com/p"
+    });
+    vi.mocked(fetchCalendlyCandidateEvents).mockRejectedValue(
+      new CalendlyApiError("request_failed", "Calendly API failed (503)", 503)
+    );
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "ai_flow_calendar_poll_failed" })
+    );
+
+    vi.mocked(noteCalendlyTransientFailure).mockClear();
+    vi.mocked(fetchCalendlyCandidateEvents).mockRejectedValueOnce(
+      new Error("Provider request timed out")
+    );
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(noteCalendlyTransientFailure).not.toHaveBeenCalled();
+  });
+
+  it("Google: a 503 is recorded and does not become a poll failure, and backoff skips the fetch", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(googleConn as never);
+    vi.mocked(providerCallBlocked).mockResolvedValueOnce(true); // pragma: allowlist secret
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(workspaceProxyForBusiness).not.toHaveBeenCalled();
+
+    vi.mocked(providerCallBlocked).mockResolvedValue(false);
+    vi.mocked(workspaceProxyForBusiness).mockRejectedValue(
+      new Error("Provider request failed (503)")
+    );
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: "google", status: "degraded", httpStatus: 503 })
+    );
+    expect(recordProviderSignal).not.toHaveBeenCalledWith(
+      expect.objectContaining({ provider: "google", status: "healthy" })
+    );
+    expect(recordSystemLog).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: "ai_flow_calendar_poll_failed" })
+    );
+
+    vi.mocked(recordProviderSignal).mockResolvedValueOnce({
+      status: "degraded",
+      quiet: false,
+      announce: false,
+      notified: false,
+      reconnectPath: "/p",
+      reconnectUrl: "https://example.com/p"
+    });
+    vi.mocked(workspaceProxyForBusiness).mockRejectedValueOnce(new Error("Provider unreachable"));
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "ai_flow_calendar_poll_failed",
+        message: expect.stringContaining("Provider unreachable")
+      })
+    );
   });
 
   it("Calendly: a 503 notes the transient failure and a note error does not stop the tick", async () => {
@@ -1806,6 +1977,13 @@ describe("pollCalendarTriggers", () => {
         payload: { calendars: ["shared"] }
       })
     );
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: "google",
+        status: "healthy",
+        preserveMissingScope: true // pragma: allowlist secret
+      })
+    );
   });
 
   it("aggregates BOTH sources failing into a single failure row per poll", async () => {
@@ -1823,6 +2001,9 @@ describe("pollCalendarTriggers", () => {
       message: expect.stringContaining("both calendars"),
       payload: { calendars: ["primary", "shared"] }
     });
+    expect(recordProviderSignal).not.toHaveBeenCalledWith(
+      expect.objectContaining({ provider: "google", status: "healthy" })
+    );
   });
 
   it("stringifies a non-Error per-calendar fetch failure", async () => {

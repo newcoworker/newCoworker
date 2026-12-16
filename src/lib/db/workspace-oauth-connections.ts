@@ -227,6 +227,9 @@ export type WorkspaceConnectionSecrets = {
   needsReauth: boolean;
   /** Fence value for the optimistic-concurrency guard on token rotation. */
   updatedAt: string;
+  /** Present when the row select included it. Health recording needs it. */
+  businessId?: string | null;
+  providerConfigKey?: string | null;
 };
 
 export type WorkspaceDirectTokens = {
@@ -261,7 +264,7 @@ export async function getWorkspaceConnectionSecrets(
   const { data, error } = await db
     .from("workspace_oauth_connections")
     .select(
-      "id, transport, is_active, needs_reauth, access_token_encrypted, refresh_token_encrypted, token_expires_at, updated_at"
+      "id, business_id, provider_config_key, transport, is_active, needs_reauth, access_token_encrypted, refresh_token_encrypted, token_expires_at, updated_at"
     )
     .eq("id", id)
     .maybeSingle();
@@ -270,6 +273,8 @@ export async function getWorkspaceConnectionSecrets(
   if (!data) return null;
   const row = data as {
     id: string;
+    business_id?: string | null;
+    provider_config_key?: string | null;
     transport: string;
     is_active: boolean;
     needs_reauth?: boolean;
@@ -291,7 +296,10 @@ export async function getWorkspaceConnectionSecrets(
     tokenExpiresAt: row.token_expires_at,
     isActive: row.is_active,
     needsReauth: row.needs_reauth === true,
-    updatedAt: row.updated_at
+    updatedAt: row.updated_at,
+    businessId: typeof row.business_id === "string" ? row.business_id : null,
+    providerConfigKey:
+      typeof row.provider_config_key === "string" ? row.provider_config_key : null
   };
 }
 

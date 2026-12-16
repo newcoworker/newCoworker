@@ -23,6 +23,7 @@ import {
   type ZoomClientEnv
 } from "@/lib/zoom/oauth";
 import { noteZoomTokenScopes } from "@/lib/bookings/attendance";
+import { recordZoomReconnectHealth } from "@/lib/zoom/client";
 import { logger } from "@/lib/logger";
 
 function dashboardRedirect(request: Request, params: Record<string, string>) {
@@ -93,7 +94,7 @@ export async function handleZoomOAuthCallback(request: Request, route: ZoomCallb
       });
     }
 
-    await upsertZoomConnection({
+    const saved = await upsertZoomConnection({
       businessId: verified.businessId,
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
@@ -103,6 +104,9 @@ export async function handleZoomOAuthCallback(request: Request, route: ZoomCallb
       accountName: profile?.displayName ?? null,
       clientEnv: verified.clientEnv
     });
+    if (saved?.id) {
+      await recordZoomReconnectHealth(verified.businessId, saved.id, tokens.scope);
+    }
 
     try {
       await noteZoomTokenScopes(verified.businessId, tokens.scope);
