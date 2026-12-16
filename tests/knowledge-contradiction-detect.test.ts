@@ -1532,7 +1532,7 @@ describe("phone and fact scoping", () => {
     const kin = detectConflicts(
       [
         source("Business Phone: +17807076365."),
-        source("Kingsley Moyo 7808003760", "memory.md"),
+        source("### Team & handoffs\nKingsley Moyo 7808003760", "memory.md"),
         {
           source: "memory_fact",
           location: "memory fact phone",
@@ -1561,6 +1561,30 @@ describe("phone and fact scoping", () => {
       { businessPhone: "+17808003760" }
     );
     expect(kin.filter((conflict) => conflict.kind === "phone")).toHaveLength(0);
+
+    // A staff line that is also a contact still explains the column.
+    const staffContact = detectConflicts(
+      [
+        source("Business phone: (480) 555-0100."),
+        source("Coach Brett business line: (480) 555-0199.", "memory.md")
+      ],
+      { businessPhone: "+14805550199", phones: ["+14805550199"] }
+    );
+    expect(staffContact.filter((conflict) => conflict.kind === "phone")).toHaveLength(0);
+
+    // A business name beside the stored line is not a person, so the
+    // column still disagrees with a different business phone.
+    const businessName = detectConflicts(
+      [source("BA Fitness (612) 888-9005."), source("Business phone: (218) 770-2372.", "soul.md")],
+      { businessPhone: "+16128889005" }
+    );
+    expect(phoneLast4s(businessName)).toEqual(["2372", "9005"]);
+
+    const sharedLine = detectConflicts([
+      source("Coach Brett business line: (612) 888-9005. Business phone: (218) 770-2372."),
+      source("Business phone: (480) 555-0100.", "soul.md")
+    ]);
+    expect(phoneLast4s(sharedLine)).toEqual(["0100", "2372"]);
   });
 
   it("still flags two claims about the main business line", () => {
@@ -1634,6 +1658,11 @@ describe("phone and fact scoping", () => {
     ]);
     expect(samePlace).toHaveLength(1);
     expect(samePlace[0]?.factKey).toBe("hours@downtown");
+    const twoPlaces = detectConflicts([
+      source("Downtown location open 9am-5pm, uptown location open 10am-6pm."),
+      source("Uptown location open 8am-4pm.", "soul.md")
+    ]);
+    expect(twoPlaces.map((conflict) => conflict.factKey)).toEqual(["hours@uptown"]);
     // "business office" is not a separate place, so it still conflicts with plain hours.
     const office = detectConflicts([
       source("At the business office open 9am-5pm."),

@@ -390,15 +390,7 @@ type ScanBusinessResult = {
 
 /* c8 ignore start -- production IO; tests inject these deps */
 async function loadEntities(businessId: string): Promise<MemoryEntityRow[]> {
-  try {
-    return await listMemoryEntities(businessId);
-  } catch (err) {
-    logger.warn("knowledge-contradiction-sweep: entity read failed", {
-      businessId,
-      error: err instanceof Error ? err.message : String(err)
-    });
-    return [];
-  }
+  return listMemoryEntities(businessId);
 }
 
 async function loadContactSet(businessId: string, _sinceIso: string): Promise<DetectContacts> {
@@ -618,19 +610,31 @@ function isOwnOwnerAlert(text: string): boolean {
 async function gatherSources(
   businessId: string,
   deps: ReturnType<typeof resolveScanDeps>
-): Promise<{ sources: ConflictSource[]; contacts: DetectContacts }> {
+): Promise<{ sources: ConflictSource[]; contacts: DetectContacts; entityReadFailed: boolean }> {
   const sinceIso = new Date(
     deps.now().getTime() - OUTBOUND_WINDOW_DAYS * 24 * 60 * 60 * 1000
   ).toISOString();
-  const [config, facts, entities, business, flows, outbound, contacts] = await Promise.all([
+  const entityLoad = deps.fetchEntities(businessId).then(
+    (rows) => ({ rows, failed: false }),
+    (err: unknown) => {
+      logger.warn("knowledge-contradiction-sweep: entity read failed", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return { rows: [] as MemoryEntityRow[], failed: true }; // pragma: allowlist secret
+    }
+  );
+  const [config, facts, loadedEntities, business, flows, outbound, contacts] = await Promise.all([
     deps.fetchConfig(businessId),
     deps.fetchFacts(businessId),
-    deps.fetchEntities(businessId),
+    entityLoad,
     deps.fetchBusiness(businessId),
     deps.fetchFlows(businessId),
     deps.fetchOutbound(businessId, sinceIso),
     deps.fetchContacts(businessId, sinceIso)
   ]);
+  const entities = loadedEntities.rows;
+  const entityReadFailed = loadedEntities.failed;
   const entityById = new Map(entities.map((entity) => [entity.id, entity]));
   const businessName = business?.name ?? "";
   const contactSet: DetectContacts = {
@@ -739,7 +743,7 @@ async function gatherSources(
       subject: "self"
     });
   }
-  return { sources, contacts: contactSet };
+  return { sources, contacts: contactSet, entityReadFailed };
 }
 
 /**
@@ -751,8 +755,13 @@ async function gatherSources(
 async function retireUndetectedPhoneConflicts(
   businessId: string,
   detected: DetectedConflict[],
-  deps: ReturnType<typeof resolveScanDeps>
+  deps: ReturnType<typeof resolveScanDeps>,
+  entityReadFailed: boolean
 ): Promise<void> {
+  // A failed entity read drops business phone facts off "self", so a
+  // real conflict can vanish for this run. Leave open rows alone.
+  // A later successful scan must still be able to see them.
+  if (entityReadFailed) return;
   let open: KnowledgeConflictRow[] = [];
   try {
     open = await deps.listOpen(businessId);
@@ -1198,7 +1207,7 @@ async function scanBusiness(
     digest.push({ conflict, rowId: row.id, alreadyDispatched: false });
   }
   const alertsSent = (await sendConflictDigest(businessId, digest, resolved, hadPrior)) ? 1 : 0;
-  await retireUndetectedPhoneConflicts(businessId, conflicts, resolved);
+  await retireUndetectedPhoneConflicts(businessId, conflicts, resolved, gathered.entityReadFailed);
   return {
     businessId,
     sourcesScanned: sources.length,

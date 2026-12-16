@@ -683,8 +683,17 @@ function isOwnerNumber(fact: ExtractedFact, businessPhone: string | null | undef
   if (
     label.includes("personal") ||
     label.includes("business") ||
+    label.includes("staff") ||
+    label.includes("team") ||
+    label.includes("location") ||
+    label.includes("branch") ||
+    label.includes("lead") ||
+    label.includes("caller") ||
+    label.includes("cell") ||
+    label.includes("mobile") ||
     label.includes("'s number") ||
-    label.includes("'s line")
+    label.includes("'s line") ||
+    label.includes("'s phone")
   ) {
     return true; // pragma: allowlist secret
   }

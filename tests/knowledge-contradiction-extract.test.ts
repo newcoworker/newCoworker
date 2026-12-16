@@ -2033,8 +2033,23 @@ describe("dayQualifiedExcerptSpans", () => {
     expect(monday.find((fact) => fact.kind === "hours")?.factKey ?? "").not.toContain("@");
     const coach = extractFacts(input("Coach Brett business line: (612) 888-9005."));
     expect(coach.find((fact) => fact.kind === "phone")?.label).toBe("staff line");
-    const team = extractFacts(input("Kingsley Moyo 7808003760"));
+    const team = extractFacts(input("### Team & handoffs\nKingsley Moyo 7808003760"));
     expect(team.find((fact) => fact.kind === "phone")?.label).toBe("kingsley moyo's number");
+    const bareName = extractFacts(input("BA Fitness 6128889005"));
+    expect(bareName.find((fact) => fact.kind === "phone")?.label).toBeUndefined();
+    const teamVerb = extractFacts(input("### Team & handoffs\nReach (480) 555-0100"));
+    expect(teamVerb.find((fact) => fact.kind === "phone")?.label).toBeUndefined();
+    const teamBlocked = extractFacts(input("### Staff\nMain Desk (480) 555-1114"));
+    expect(teamBlocked.find((fact) => fact.kind === "phone")?.label).toBeUndefined();
+    const sameLine = extractFacts(
+      input("Coach Brett business line: (612) 888-9005. Business phone: (218) 770-2372.")
+    ).filter((fact) => fact.kind === "phone");
+    expect(sameLine.find((fact) => fact.displayValue.includes("9005"))?.label).toBe("staff line");
+    expect(sameLine.find((fact) => fact.displayValue.includes("2372"))?.label).toBe("business line");
+    const places = extractFacts(
+      input("Downtown location open 9am-5pm, uptown location open 10am-6pm.")
+    ).filter((fact) => fact.kind === "hours");
+    expect(places.map((fact) => fact.factKey).sort()).toEqual(["hours@downtown", "hours@uptown"]);
     const cell = extractFacts(input("Owner cell: (218) 770-2372."));
     expect(cell.find((fact) => fact.kind === "phone")?.label).toBe("personal line");
     const branch = extractFacts(input("Second location phone: (520) 555-0166."));

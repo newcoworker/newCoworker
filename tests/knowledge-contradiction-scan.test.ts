@@ -2527,6 +2527,46 @@ describe("knowledge-contradiction scan", () => {
     await sweep(deps);
     expect(retireFalsePositive).toHaveBeenCalledWith("phone-row");
     expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+
+    const blocked = vi.fn();
+    const { deps: failedEntities } = kypDeps({
+      fetchBusiness: vi.fn().mockResolvedValue({ name: "BA Fitness", phone: "+16128889005" }),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Business phone: (612) 888-9005.",
+        soul_md: "",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchFacts: vi.fn().mockResolvedValue([]),
+      fetchEntities: vi.fn().mockRejectedValue(new Error("entities down")),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
+      fetchContacts: vi.fn().mockResolvedValue({ phones: [], businessPhone: "+16128889005" }),
+      listOpen: vi.fn().mockResolvedValue([openRow]),
+      retireFalsePositive: blocked
+    });
+    await sweep(failedEntities);
+    expect(blocked).not.toHaveBeenCalled();
+
+    const blockedString = vi.fn();
+    const { deps: failedString } = kypDeps({
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Business phone: (612) 888-9005.",
+        soul_md: "",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchEntities: vi.fn().mockRejectedValue("entities down"),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
+      fetchContacts: vi.fn().mockResolvedValue({ phones: [] }),
+      listOpen: vi.fn().mockResolvedValue([openRow]),
+      retireFalsePositive: blockedString
+    });
+    await sweep(failedString);
+    expect(blockedString).not.toHaveBeenCalled();
   });
 
   it("keeps an open phone conflict the scan still detects", async () => {

@@ -1426,13 +1426,18 @@ function sentenceSpan(text: string, start: number, end: number): { start: number
 function hoursPlaceToken(text: string, at: number): string | null {
   const span = sentenceSpan(text, at, at);
   const sentence = text.slice(span.start, span.end);
+  // Only the clause that holds this range. A sentence that names two
+  // places ("downtown ..., uptown ...") must not stamp both ranges
+  // with the first place.
+  const local = Math.max(0, at - span.start);
+  const clause = clauseContaining(sentence, local);
   const named =
     /\b(?:at|for)\s+(?:the\s+|our\s+)?([a-z0-9]+(?:\s+[a-z0-9]+){0,2})\s+(?:location|studio|branch|office|shop|gym)\b/i.exec(
-      sentence
+      clause
     );
   const short =
     /\b(downtown|uptown|north|south|east|west|second|satellite)\s+(?:location|studio|branch|office)\b/i.exec(
-      sentence
+      clause
     );
   const raw = (named?.[1] ?? short?.[1] ?? "").toLowerCase().trim();
   if (raw === "") return null;
@@ -1446,6 +1451,24 @@ function hoursPlaceToken(text: string, at: number): string | null {
     return null;
   }
   return token;
+}
+
+/** The comma, "and", or semicolon clause that contains `local`. */
+function clauseContaining(sentence: string, local: number): string {
+  const parts = sentence.split(/,|\band\b|;/i);
+  let cursor = 0;
+  for (const part of parts) {
+    const start = sentence.indexOf(part, cursor);
+    // split() parts are slices of the sentence, so the search hits.
+    /* c8 ignore next */
+    if (start < 0) continue;
+    const end = start + part.length;
+    if (local >= start && local <= end) return part;
+    cursor = end;
+  }
+  // local is inside the sentence, so a clause contains it.
+  /* c8 ignore next */
+  return sentence;
 }
 
 /**
@@ -2450,22 +2473,39 @@ function labelFromRole(match: RegExpExecArray): string {
   return "business line";
 }
 
-/** A capitalized name sitting immediately before a business-line phrase. */
-function personBeforeBusinessPhrase(line: string): boolean {
+/**
+ * A capitalized name immediately before the business-line phrase in
+ * this window. The window is only the text for this number, so an
+ * earlier "Coach Brett business line" does not relabel the main line
+ * later on the same line.
+ */
+function personBeforeBusinessPhrase(window: string): boolean {
   const roleRe = /\bbusiness\s+(?:number|line|phone)\b/i;
-  const match = roleRe.exec(line);
+  const match = roleRe.exec(window);
   if (!match) return false;
-  const before = line.slice(0, match.index).replace(/[\s:;|/-]+$/g, "");
+  const before = window.slice(0, match.index).replace(/[\s:;|/-]+$/g, "");
   const name = /([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})$/.exec(before);
   if (!name) return false;
   return !(name[1] as string).split(/\s+/).some((part) => PHONE_NAME_BLOCK.has(part));
 }
 
+/** A team, staff, handoff, or roster heading above `start`. */
+function teamHeadingBefore(text: string, start: number): boolean {
+  const headings = [...text.slice(0, start).matchAll(/(?:^|\n)#{1,6}\s+([^\n]+)/g)];
+  const last = headings[headings.length - 1];
+  if (!last) return false;
+  return /\b(?:team|staff|handoffs?|roster)\b/i.test(last[1] as string);
+}
+
 /**
- * "Kingsley Moyo 7808003760": a person, not the main line. One
- * capitalized word is not enough ("Reach 555-0100" is a verb).
+ * "Kingsley Moyo 7808003760" under a team heading: a person, not the
+ * main line. One capitalized word is not enough ("Reach 555-0100" is
+ * a verb). Two title-case words outside a team heading are a business
+ * name, not a person, so they do not clear the stored business line.
  */
-function nameBesidePhone(line: string, localStart: number): string | null {
+function nameBesidePhone(text: string, start: number): string | null {
+  if (!teamHeadingBefore(text, start)) return null;
+  const { line, localStart } = lineAround(text, start, start);
   const before = textSincePreviousPhone(line, localStart).replace(/[\s:;|/-]+$/g, "");
   const match = /(?:^|[\s,;(])([A-Z][a-z]+\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)$/.exec(before);
   if (!match) return null;
@@ -2506,18 +2546,21 @@ function firstRolePhrase(window: string): string | null {
  */
 function phoneLabelAt(text: string, start: number, end: number): string | null {
   const { line, localStart, localEnd } = lineAround(text, start, end);
-  const before = lastRolePhrase(textSincePreviousPhone(line, localStart));
+  const sincePrev = textSincePreviousPhone(line, localStart);
+  const before = lastRolePhrase(sincePrev);
   let label = before;
+  let roleWindow = sincePrev;
   if (!label) {
     const after = line.slice(localEnd);
     const nextPhone = /\d{3}[-.\s)]*\d{3}[-.\s]*\d{4}/.exec(after);
     const window = nextPhone ? after.slice(0, nextPhone.index) : after.slice(0, 48);
     label = firstRolePhrase(window);
+    roleWindow = window;
   }
   // "Coach Brett business line" is Brett's line. "The business line" is the main line.
-  if (label === "business line" && personBeforeBusinessPhrase(line)) return "staff line";
+  if (label === "business line" && personBeforeBusinessPhrase(roleWindow)) return "staff line";
   if (label) return label;
-  return nameBesidePhone(line, localStart);
+  return nameBesidePhone(text, start);
 }
 
 /** Only punctuation and space, so the words attach to this number and not a later clause. */
@@ -2811,9 +2854,11 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
       const spanKey = `${span.start}-${span.end}`;
       const start = toMinutes(match[1] as string, match[2], match[3] as string);
       const end = toMinutes(match[4] as string, match[5], match[6] as string);
+      const place = hoursPlaceToken(text, matchStart);
+      const dayKey = canonicalHoursKey(days);
       const list = bySentence.get(spanKey) ?? [];
       list.push({
-        key: canonicalHoursKey(days),
+        key: place ? `${dayKey}@${place}` : dayKey,
         normalized: `${start}-${end}`,
         excerpt: match[0].trim().replace(/\s+/g, " "),
         days,
