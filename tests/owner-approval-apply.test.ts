@@ -5,7 +5,7 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
-import { answerOwnerApprovalReply, delegatedTaskStatus, flowRunStatusForDecision } from "@/lib/owner-approvals/apply-reply";
+import { answerOwnerApprovalReply } from "@/lib/owner-approvals/apply-reply";
 
 type Result = { data: unknown; error: { code?: string; message?: string } | null };
 
@@ -75,18 +75,6 @@ function dbFor(runs: Result, tasks: Result, extra: Record<string, Result[]> = {}
     ...extra
   });
 }
-
-describe("decision status helpers", () => {
-  it("maps approve to queued and everything else on a task to rejected", () => {
-    expect(delegatedTaskStatus("approve")).toBe("queued");
-    expect(delegatedTaskStatus("bypass_quiet_hours")).toBe("queued");
-    expect(delegatedTaskStatus("deny")).toBe("rejected");
-    expect(delegatedTaskStatus("skip")).toBe("rejected");
-    expect(flowRunStatusForDecision("deny")).toBe("canceled");
-    expect(flowRunStatusForDecision("approve")).toBe("queued");
-    expect(flowRunStatusForDecision("skip")).toBe("queued");
-  });
-});
 
 describe("answerOwnerApprovalReply", () => {
   it("uses the service client when the caller does not pass one", async () => {

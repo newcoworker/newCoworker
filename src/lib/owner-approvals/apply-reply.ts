@@ -9,6 +9,8 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
   approvalReplyAck,
+  delegatedTaskStatus,
+  flowRunStatusForDecision,
   looksLikeApprovalCommand,
   openApprovalGates,
   resolveOwnerApprovalReply,
@@ -32,15 +34,6 @@ type TaskRow = {
   created_at?: unknown;
   expires_at?: unknown;
 };
-
-export function delegatedTaskStatus(decision: string): "queued" | "rejected" {
-  if (decision === "approve" || decision === "bypass_quiet_hours") return "queued";
-  return "rejected";
-}
-
-export function flowRunStatusForDecision(decision: string): "queued" | "canceled" {
-  return decision === "deny" ? "canceled" : "queued";
-}
 
 function taskGate(row: TaskRow, nowMs: number): OpenApproval | null {
   if (typeof row.id !== "string" || !row.id) return null;

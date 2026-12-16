@@ -190,6 +190,8 @@ import {
   APPROVAL_SMS_TTL_MS
 } from "../_shared/ai_flows/reply_binding.ts";
 import {
+  delegatedTaskStatus,
+  flowRunStatusForDecision,
   looksLikeApprovalCommand,
   openApprovalGates,
   resolveOwnerApprovalReply,
@@ -3741,7 +3743,7 @@ async function settleOwnerApprovalReply(
   const decidedAt = new Date(args.nowMs).toISOString();
   const decidedBy = `sms:${args.from}`;
   if (resolution.gateKind === "email_task") {
-    const status = resolution.decision === "approve" || resolution.decision === "bypass_quiet_hours" ? "queued" : "rejected";
+    const status = delegatedTaskStatus(resolution.decision);
     const updated = await supabase
       .from("owner_delegated_tasks")
       .update({ status, decided_at: decidedAt, decided_by: decidedBy })
@@ -3778,7 +3780,7 @@ async function settleOwnerApprovalReply(
   const updated = await supabase
     .from("ai_flow_runs")
     .update({
-      status: resolution.decision === "deny" ? "canceled" : "queued",
+      status: flowRunStatusForDecision(resolution.decision),
       context: {
         ...(flow?.context ?? {}),
         approval: {

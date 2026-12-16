@@ -451,6 +451,17 @@ export function authorizedSenderRole(
   return null;
 }
 
+/** Approve and bypass queue the task. Any other decision rejects it. */
+export function delegatedTaskStatus(decision: string): "queued" | "rejected" {
+  if (decision === "approve" || decision === "bypass_quiet_hours") return "queued";
+  return "rejected";
+}
+
+/** Deny cancels the run. Every other decision queues it again. */
+export function flowRunStatusForDecision(decision: string): "queued" | "canceled" {
+  return decision === "deny" ? "canceled" : "queued";
+}
+
 export function ownerHandoffDisposition(args: {
   role: string | null | undefined;
   hasAlwaysAllow: boolean;

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   alwaysAllowScopeAllowed,
+  delegatedTaskStatus,
+  flowRunStatusForDecision,
   approvalChoiceText,
   approvalDisambiguationText,
   approvalReplyAck,
@@ -203,6 +205,18 @@ describe("approval copy", () => {
     expect(approvalReplyAck("approve", "email to Eli", false)).toBe("Approved: email to Eli");
     expect(approvalReplyAck("approve", "email to Eli", true)).toContain("always allow this from now on"); // pragma: allowlist secret
     expect(approvalReplyAck("skip", "email to Eli", true)).toContain("Skipped:"); // pragma: allowlist secret
+  });
+});
+
+describe("decision status helpers", () => {
+  it("queues an approval and rejects or cancels everything else", () => {
+    expect(delegatedTaskStatus("approve")).toBe("queued");
+    expect(delegatedTaskStatus("bypass_quiet_hours")).toBe("queued");
+    expect(delegatedTaskStatus("deny")).toBe("rejected");
+    expect(delegatedTaskStatus("skip")).toBe("rejected");
+    expect(flowRunStatusForDecision("deny")).toBe("canceled");
+    expect(flowRunStatusForDecision("approve")).toBe("queued");
+    expect(flowRunStatusForDecision("skip")).toBe("queued");
   });
 });
 
