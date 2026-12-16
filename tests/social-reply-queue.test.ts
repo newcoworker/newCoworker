@@ -79,6 +79,26 @@ describe("SocialReplyQueue", () => {
     await unmount(root!);
   });
 
+  it("switches a failed post to the check-the-post action without a reload", async () => {
+    fetchMock.mockResolvedValueOnce(new Response("no", { status: 409 }));
+    await render("en");
+    const post = [...document.querySelectorAll("button")].find((button) => button.textContent === "Post reply");
+    if (!post) throw new Error("post button missing");
+    await click(post);
+    const again = [...document.querySelectorAll("button")].find(
+      (button) => button.textContent === "I checked the post. Send again."
+    );
+    if (!again) throw new Error("confirm button missing");
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, data: {} }), { status: 200 })); // pragma: allowlist secret
+    await click(again);
+    const call = fetchMock.mock.calls.filter((entry) => (entry[1] as RequestInit | undefined)?.method === "POST").at(-1);
+    expect(JSON.parse(String(call?.[1] && (call[1] as RequestInit).body))).toMatchObject({
+      action: "approve",
+      confirmUncertain: true // pragma: allowlist secret
+    });
+    await unmount(root!);
+  });
+
   it("asks the owner to check the post before sending a failed reply again", async () => {
     await render("en", [{ ...DRAFT, status: "failed", last_error: "The send may have reached Meta." }]);
     expect(document.body.textContent).toContain("The send may have reached Meta.");

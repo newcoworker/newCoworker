@@ -118,6 +118,12 @@ export function SocialReplyQueue({
     }
   }
 
+  function markNeedsConfirm(id: string) {
+    setDrafts((current) =>
+      current.map((draft) => (draft.id === id ? { ...draft, status: "failed" } : draft))
+    );
+  }
+
   async function act(id: string, action: "approve" | "dismiss", confirmUncertain = false) {
     setRowError(null);
     setBusyId(id);
@@ -135,11 +141,13 @@ export function SocialReplyQueue({
         })
       });
       if (!res.ok) {
+        if (action === "approve") markNeedsConfirm(id);
         setRowError(action === "approve" ? copy.postFailed : copy.dismissFailed);
         return;
       }
       setDrafts((current) => current.filter((draft) => draft.id !== id));
     } catch {
+      if (action === "approve") markNeedsConfirm(id);
       setRowError(action === "approve" ? copy.postFailed : copy.dismissFailed);
     } finally {
       setBusyId(null);
