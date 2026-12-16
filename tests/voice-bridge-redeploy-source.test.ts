@@ -202,6 +202,27 @@ describe("buildVoiceBridgeRemoteScript", () => {
     expect(script).not.toContain("github.com");
     expect(script).not.toContain("/opt/newcoworker-repo");
     expect(script).not.toContain("&&");
+    expect(script).toContain("planPreservedLiveModelEnv");
+    expect(script).toContain('"$current_model" = "gemini-3.8-live"');
+    expect(script).toContain('next_model="gemini-live-1"');
+    expect(script).toContain("ENTERPRISE_LIVE_MODEL=''");
+  });
+
+  it("embeds an enterprise live pin and refuses a value that could break the script", () => {
+    const script = buildVoiceBridgeRemoteScript({
+      commit: COMMIT,
+      archiveBase64,
+      enterpriseLiveModel: "gemini-3.8-live"
+    });
+    expect(script).toContain("ENTERPRISE_LIVE_MODEL='gemini-3.8-live'");
+    expect(script).toContain('"$ENTERPRISE_LIVE_MODEL" = "gemini-3.8-live"');
+    expect(() =>
+      buildVoiceBridgeRemoteScript({
+        commit: COMMIT,
+        archiveBase64,
+        enterpriseLiveModel: "gemini-live-1'; touch /tmp/x"
+      })
+    ).toThrow(/refusing to embed/);
   });
 
   it("rejects a commit or archive that could break out of the remote script", () => {

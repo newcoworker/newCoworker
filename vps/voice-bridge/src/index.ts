@@ -2485,7 +2485,10 @@ async function bootGeminiCall(args: {
       }
       const warnBeforeMs = readPositiveMs("GEMINI_LIVE_SESSION_WARN_BEFORE_MS", 60 * 1000);
       const finalNudgeBeforeMs = readPositiveMs("GEMINI_LIVE_SESSION_FINAL_NUDGE_MS", 15 * 1000);
-      const resolvedLive = resolveGeminiLiveModel(process.env.GEMINI_LIVE_MODEL);
+      const resolvedLive = resolveGeminiLiveModel(
+        process.env.GEMINI_LIVE_MODEL,
+        process.env.GEMINI_LIVE_KEEP_MODEL
+      );
       if (resolvedLive.rejected) {
         console.warn("voice-bridge: ignoring incompatible GEMINI_LIVE_MODEL", {
           callControlId,

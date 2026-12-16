@@ -2509,6 +2509,17 @@ if [[ -f "${VOICE_BRIDGE_DEST}/docker-compose.yml" ]]; then
     fi
     effective_sms_reload_secret="${VOICE_BRIDGE_SMS_RELOAD_SECRET:-${prev_sms_reload_secret:-}}"
 
+    # Voice-bridge redeploy preserves this .env, so a baked gemini-3.8-live
+    # line (the previous script default) would keep the old model. The bridge
+    # migrates that value to gemini-live-1 unless KEEP is 1. KEEP is 1 only
+    # when this full deploy was asked for gemini-3.8-live on purpose.
+    requested_gemini_live_model="${GEMINI_LIVE_MODEL:-}"
+    if [ "$requested_gemini_live_model" = "gemini-3.8-live" ]; then
+      effective_gemini_live_keep_model=1
+    else
+      effective_gemini_live_keep_model="${GEMINI_LIVE_KEEP_MODEL:-}"
+    fi
+
     cat > .env <<VBENV_EOF
 STREAM_URL_SIGNING_SECRET=${STREAM_URL_SIGNING_SECRET:-}
 SUPABASE_URL=${SUPABASE_URL:-}
@@ -2517,6 +2528,10 @@ BUSINESS_ID=${BUSINESS_ID:-}
 BRIDGE_MEDIA_WSS_ORIGIN=${effective_bridge_media_wss_origin:-}
 GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
 GEMINI_LIVE_MODEL=${GEMINI_LIVE_MODEL:-gemini-live-1}
+# 1 = honor GEMINI_LIVE_MODEL even when it is the previous fleet default.
+# A voice-bridge redeploy does not rewrite this file, so a baked
+# gemini-3.8-live line without this flag migrates in the bridge.
+GEMINI_LIVE_KEEP_MODEL=${effective_gemini_live_keep_model}
 # Optional prebuilt Gemini Live voice (enterprise voice picker, set from
 # businesses.enterprise_models by the orchestrator). Blank = model default.
 VOICE_NAME=${VOICE_NAME:-}

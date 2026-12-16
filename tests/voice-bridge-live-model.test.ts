@@ -9,8 +9,10 @@ import {
   GEMINI_LIVE_MODEL_DEFAULT,
   GEMINI_LIVE_MODEL_FALLBACK,
   LIVE1_OMITTED_SETUP_KEYS,
+  liveConnectCloseIsCommitted,
   liveConnectExtras,
   liveThinkingAllowsBlockingTools,
+  planPreservedLiveModelEnv,
   resolveGeminiLiveModel
 } from "../vps/voice-bridge/src/live-model";
 import {
@@ -34,12 +36,18 @@ describe("resolveGeminiLiveModel", () => {
     expect(GEMINI_LIVE_MODEL_FALLBACK).toBe("gemini-3.8-live");
   });
 
-  it("honors an explicit rollback to 3.8-live with no forward bounce", () => {
+  it("migrates a baked gemini-3.8-live env, and keeps it only when asked", () => {
     expect(resolveGeminiLiveModel("gemini-3.8-live")).toEqual({
+      model: "gemini-live-1",
+      fallback: "gemini-3.8-live",
+      rejected: null
+    });
+    expect(resolveGeminiLiveModel("gemini-3.8-live", "1")).toEqual({
       model: "gemini-3.8-live",
       fallback: null,
       rejected: null
     });
+    expect(resolveGeminiLiveModel("gemini-live-1", "1").fallback).toBe("gemini-3.8-live");
   });
 
   it("honors another explicit live id and still falls back to 3.8-live", () => {
@@ -122,9 +130,68 @@ describe("voice bridge wiring", () => {
     expect(bridge).toContain("liveConnectExtras(model)");
     expect(bridge).toContain("ThinkingLevel.MINIMAL");
     expect(bridge).toContain("buildLiveSpeechConfig");
-    expect(index).toContain("resolveGeminiLiveModel(process.env.GEMINI_LIVE_MODEL)");
+    expect(index).toContain("process.env.GEMINI_LIVE_KEEP_MODEL");
+    expect(index).toContain("resolveGeminiLiveModel(");
+    expect(bridge).toContain("liveConnectCloseIsCommitted");
+    expect(bridge).toContain("committedAttempt = mine");
+    const onerror = bridge.slice(bridge.indexOf("onerror:"), bridge.indexOf("onclose:"));
+    expect(onerror.indexOf("liveConnectCloseIsCommitted")).toBeGreaterThan(-1);
+    expect(onerror.indexOf("liveConnectCloseIsCommitted")).toBeLessThan(
+      onerror.indexOf("transcriptRecorder.finalize")
+    );
+    const onclose = bridge.slice(bridge.indexOf("onclose:"), bridge.indexOf("session = opened.session"));
+    expect(onclose.indexOf("liveConnectCloseIsCommitted")).toBeLessThan(onclose.indexOf("ended ="));
+    expect(onclose.indexOf("liveConnectCloseIsCommitted")).toBeLessThan(onclose.indexOf("onLiveClose"));
+    const deploy = readFileSync(join(root, "vps/scripts/deploy-client.sh"), "utf8");
+    expect(deploy).toContain('requested_gemini_live_model" = "gemini-3.8-live"');
+    expect(deploy).toContain("GEMINI_LIVE_KEEP_MODEL=${effective_gemini_live_keep_model}");
     expect(index).toContain("fallbackModel: resolvedLive.fallback");
     expect(index).toContain("geminiLiveModel = bridge.model");
+  });
+});
+
+describe("planPreservedLiveModelEnv", () => {
+  it("migrates a baked gemini-3.8-live line and a blank line to Live 1", () => {
+    expect(
+      planPreservedLiveModelEnv({ currentModel: "gemini-3.8-live", keepModel: "", enterpriseLiveModel: "" })
+    ).toEqual({ model: "gemini-live-1", keep: false });
+    expect(planPreservedLiveModelEnv({ currentModel: "", keepModel: null })).toEqual({
+      model: "gemini-live-1",
+      keep: false
+    });
+  });
+
+  it("keeps an intentional rollback and an enterprise pin of the old default", () => {
+    expect(
+      planPreservedLiveModelEnv({ currentModel: "gemini-3.8-live", keepModel: "1" })
+    ).toEqual({ model: "gemini-3.8-live", keep: true }); // pragma: allowlist secret
+    expect(
+      planPreservedLiveModelEnv({
+        currentModel: "gemini-live-1",
+        enterpriseLiveModel: "gemini-3.8-live"
+      })
+    ).toEqual({ model: "gemini-3.8-live", keep: true }); // pragma: allowlist secret
+    expect(
+      planPreservedLiveModelEnv({
+        currentModel: "gemini-3.8-live",
+        enterpriseLiveModel: "gemini-4-live"
+      })
+    ).toEqual({ model: "gemini-4-live", keep: false });
+  });
+
+  it("leaves a non-default model that was written on the box", () => {
+    expect(planPreservedLiveModelEnv({ currentModel: "gemini-4-live" })).toEqual({
+      model: "gemini-4-live",
+      keep: false
+    });
+  });
+});
+
+describe("liveConnectCloseIsCommitted", () => {
+  it("ignores a close that arrives before connect resolves", () => {
+    expect(liveConnectCloseIsCommitted(1, 1, 0)).toBe(false);
+    expect(liveConnectCloseIsCommitted(1, 1, 1)).toBe(true); // pragma: allowlist secret
+    expect(liveConnectCloseIsCommitted(1, 2, 1)).toBe(false);
   });
 });
 

@@ -84,6 +84,7 @@ import {
   buildLiveSpeechConfig,
   connectGeminiLiveWithFallback,
   firstAudioLatencyMs,
+  liveConnectCloseIsCommitted,
   liveConnectExtras
 } from "./live-model.js";
 import { createBookingSlotLog } from "./booking-slot-log.js";
@@ -2308,6 +2309,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // must not mark the call ended, or the fallback session would ignore
   // every message. Callbacks from an older attempt no-op.
   let liveAttempt = 0;
+  // Set only after that attempt's connect() promise resolves. onclose can
+  // run before the promise rejects; those closes must not end the call.
+  let committedAttempt = 0;
   const opened = await connectGeminiLiveWithFallback({
     model: opts.model,
     fallbackModel: opts.fallbackModel ?? null,
@@ -2321,9 +2325,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       });
       emitDiag("voice_bridge_gemini_model_fallback", { from, to, message });
     },
-    connect: (model) => {
+    connect: async (model) => {
       const mine = ++liveAttempt;
-      return ai.live.connect({
+      const session = await ai.live.connect({
         model,
         config: {
           responseModalities: [Modality.AUDIO],
@@ -2591,6 +2595,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       },
       onerror: (e: ErrorEvent) => {
         if (mine !== liveAttempt) return;
+        if (!liveConnectCloseIsCommitted(mine, liveAttempt, committedAttempt)) return;
         console.error("gemini-bridge: Live API error", {
           callControlId: opts.callControlId,
           message: e.message ?? String(e),
@@ -2606,6 +2611,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       },
       onclose: (e?: CloseEvent) => {
         if (mine !== liveAttempt) return;
+        if (!liveConnectCloseIsCommitted(mine, liveAttempt, committedAttempt)) return;
         // Always log; previously this was silent and masked upstream session
         // drops (quota / model rejects / config error) as "silence after
         // ringback" because the bridge looked healthy from the Telnyx side.
@@ -2646,6 +2652,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       }
     }
     });
+      if (mine === liveAttempt) committedAttempt = mine;
+      return session;
     }
   });
   session = opened.session;

@@ -61,18 +61,63 @@ export function isIncompatibleLiveModel(model: string): boolean {
   );
 }
 
+export type PreservedLiveModelEnv = {
+  model: string;
+  /** Set only when the box must stay on the previous fleet default. */
+  keep: boolean;
+};
+
+/**
+ * What to write back into a preserved voice-bridge `.env` on redeploy.
+ *
+ * `redeploy-voice-bridge.ts` copies code and leaves `.env` in place, so
+ * every box deployed before this cutover still has
+ * `GEMINI_LIVE_MODEL=gemini-3.8-live` from the old script default.
+ * That string is not a pin. An enterprise `geminiLiveModel` (or a
+ * `GEMINI_LIVE_KEEP_MODEL=1` already on the box) is.
+ *
+ * A pin of the legacy id sets `keep`, because the bridge otherwise
+ * migrates that id to Live 1. Any other explicit id is left as written.
+ */
+export function planPreservedLiveModelEnv(input: {
+  currentModel: string | null | undefined;
+  keepModel?: string | null;
+  enterpriseLiveModel?: string | null;
+}): PreservedLiveModelEnv {
+  const enterprise = (input.enterpriseLiveModel ?? "").trim();
+  if (enterprise) {
+    return { model: enterprise, keep: enterprise === GEMINI_LIVE_MODEL_FALLBACK };
+  }
+  const keep = (input.keepModel ?? "").trim() === "1";
+  const current = (input.currentModel ?? "").trim();
+  if (keep) {
+    return { model: current || GEMINI_LIVE_MODEL_DEFAULT, keep };
+  }
+  if (!current || current === GEMINI_LIVE_MODEL_FALLBACK) {
+    return { model: GEMINI_LIVE_MODEL_DEFAULT, keep: false };
+  }
+  return { model: current, keep: false };
+}
+
 export function isGeminiLive1(model: string): boolean {
   return model.trim().toLowerCase() === GEMINI_LIVE_MODEL_DEFAULT;
 }
 
 /**
- * Blank env uses Live 1 and falls back to 3.8-live. An explicit 3.8 pin
- * is a rollback and does not bounce forward. Any other explicit live id
- * is honored, and still falls back to 3.8-live if connect throws.
- * Incompatible ids are not attempted.
+ * Blank env uses Live 1 and falls back to 3.8-live. The previous fleet
+ * default (`gemini-3.8-live`) is treated the same way: voice-bridge
+ * redeploy preserves `.env`, so that string is still on every box that
+ * was deployed before this cutover. It is not a deliberate rollback.
+ * Pass keepModel `"1"` (`GEMINI_LIVE_KEEP_MODEL`) to honor that string.
+ * Any other explicit live id is honored, and still falls back to
+ * 3.8-live if connect throws. Incompatible ids are not attempted.
  */
-export function resolveGeminiLiveModel(envValue: string | undefined | null): ResolvedLiveModel {
+export function resolveGeminiLiveModel(
+  envValue: string | undefined | null,
+  keepModel?: string | null
+): ResolvedLiveModel {
   const raw = (envValue ?? "").trim();
+  const keep = (keepModel ?? "").trim() === "1";
   if (!raw || isIncompatibleLiveModel(raw)) {
     return {
       model: GEMINI_LIVE_MODEL_DEFAULT,
@@ -82,6 +127,13 @@ export function resolveGeminiLiveModel(envValue: string | undefined | null): Res
   }
   if (raw === GEMINI_LIVE_MODEL_DEFAULT) {
     return { model: raw, fallback: GEMINI_LIVE_MODEL_FALLBACK, rejected: null };
+  }
+  if (raw === GEMINI_LIVE_MODEL_FALLBACK && !keep) {
+    return {
+      model: GEMINI_LIVE_MODEL_DEFAULT,
+      fallback: GEMINI_LIVE_MODEL_FALLBACK,
+      rejected: null
+    };
   }
   if (raw === GEMINI_LIVE_MODEL_FALLBACK) {
     return { model: raw, fallback: null, rejected: null };
@@ -132,6 +184,20 @@ export function firstAudioLatencyMs(
   const delta = firstAudioAtMs - setupCompleteAtMs;
   if (delta < 0) return null;
   return delta;
+}
+
+/**
+ * Close and error side effects (ended, onLiveClose, transcript finalize)
+ * belong to the attempt whose `live.connect` promise already resolved.
+ * The SDK can emit onclose before that promise rejects. Acting on that
+ * close marks the call ended before the fallback attempt starts.
+ */
+export function liveConnectCloseIsCommitted(
+  mine: number,
+  liveAttempt: number,
+  committedAttempt: number
+): boolean {
+  return mine === liveAttempt && committedAttempt === mine;
 }
 
 /**
