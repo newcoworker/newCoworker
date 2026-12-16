@@ -387,11 +387,21 @@ describe("unknown email tasks", () => {
     expect(unlabeled.kind).toBe("ask");
     if (unlabeled.kind === "ask") expect(unlabeled.text).toContain("a pending action");
     const blocked = [gate({ id: "call", actionLabel: "call to Eli", actionKind: "place_ai_call", alwaysAllowEligible: false })];
-    const refused = approvalWhenTasksUnknown("always allow", blocked);
-    expect(refused.kind).toBe("refuse_always");
-    if (refused.kind === "refuse_always") expect(refused.text).toContain("can't always allow");
+    const bareAllow = approvalWhenTasksUnknown("always allow", blocked);
+    expect(bareAllow.kind).toBe("ask");
+    if (bareAllow.kind === "ask") {
+      expect(bareAllow.text).toContain("action name");
+      expect(bareAllow.text).not.toContain("1 yes");
+      expect(bareAllow.text).not.toContain("can't always allow");
+    }
     const namedRefusal = approvalWhenTasksUnknown("always allow call to Eli", blocked);
     expect(namedRefusal.kind).toBe("refuse_always");
+    const vague = approvalWhenTasksUnknown("yes email", [
+      gate({ id: "a", actionLabel: "email to Eli" }),
+      gate({ id: "b", actionLabel: "email to Ana" })
+    ]);
+    expect(vague.kind).toBe("ask");
+    if (vague.kind === "ask") expect(vague.text).not.toContain("1 yes");
     const skipAsk = approvalWhenTasksUnknown("skip call to Eli", [
       gate({ id: "call", actionLabel: "call to Eli", options: ["approve", "cancel"], alwaysAllowEligible: false })
     ]);
