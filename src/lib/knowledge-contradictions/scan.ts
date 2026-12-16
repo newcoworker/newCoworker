@@ -390,7 +390,18 @@ type ScanBusinessResult = {
 
 /* c8 ignore start -- production IO; tests inject these deps */
 async function loadEntities(businessId: string): Promise<MemoryEntityRow[]> {
-  return listMemoryEntities(businessId);
+  try {
+    return await listMemoryEntities(businessId);
+  } catch (err) {
+    // The contact list must still load. A failed entity read drops
+    // organization phones from the contact set, but customer rows in
+    // the contacts table stay, so a lead number is still suppressed.
+    logger.warn("knowledge-contradiction-sweep: entity read failed", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return [];
+  }
 }
 
 async function loadContactSet(businessId: string, _sinceIso: string): Promise<DetectContacts> {
@@ -523,7 +534,10 @@ function resolveScanDeps(deps: ScanBusinessDeps): Required<
     client: deps.client,
     fetchConfig: deps.fetchConfig ?? getBusinessConfig,
     fetchFacts: deps.fetchFacts ?? listActiveFactsForBusiness,
-    fetchEntities: deps.fetchEntities ?? loadEntities,
+    // listMemoryEntities throws on failure. gatherSources records that
+    // and skips phone-conflict retirement. loadEntities swallows the
+    // same failure for the contact list, so customer phones stay suppressed.
+    fetchEntities: deps.fetchEntities ?? listMemoryEntities,
     fetchBusiness:
       deps.fetchBusiness ??
       (async (id: string) => {

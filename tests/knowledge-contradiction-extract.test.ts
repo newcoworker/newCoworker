@@ -2050,6 +2050,22 @@ describe("dayQualifiedExcerptSpans", () => {
       input("Downtown location open 9am-5pm, uptown location open 10am-6pm.")
     ).filter((fact) => fact.kind === "hours");
     expect(places.map((fact) => fact.factKey).sort()).toEqual(["hours@downtown", "hours@uptown"]);
+    expect(
+      extractFacts(input("Downtown location, open 9am-5pm.")).find((fact) => fact.kind === "hours")?.factKey
+    ).toBe("hours@downtown");
+    expect(
+      extractFacts(input("Open 9am-5pm at the north studio.")).find((fact) => fact.kind === "hours")?.factKey
+    ).toBe("hours@north");
+    expect(
+      extractFacts(input("Downtown location and uptown location, open 9am-5pm.")).find(
+        (fact) => fact.kind === "hours"
+      )?.factKey
+    ).toBe("hours");
+    expect(
+      extractFacts(input("Open 9am-5pm at the downtown location and the uptown location.")).find(
+        (fact) => fact.kind === "hours"
+      )?.factKey
+    ).toBe("hours");
     const cell = extractFacts(input("Owner cell: (218) 770-2372."));
     expect(cell.find((fact) => fact.kind === "phone")?.label).toBe("personal line");
     const branch = extractFacts(input("Second location phone: (520) 555-0166."));

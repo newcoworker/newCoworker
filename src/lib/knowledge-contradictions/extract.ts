@@ -1418,33 +1418,18 @@ function sentenceSpan(text: string, start: number, end: number): { start: number
   return { start: sentenceStart, end: sentenceEnd };
 }
 
-/**
- * Place named in the same sentence as an hours range, so downtown
- * hours are not the same fact as uptown hours. "business office" and
- * a day name are not places. Empty when the sentence names none.
- */
-function hoursPlaceToken(text: string, at: number): string | null {
-  const span = sentenceSpan(text, at, at);
-  const sentence = text.slice(span.start, span.end);
-  // Only the clause that holds this range. A sentence that names two
-  // places ("downtown ..., uptown ...") must not stamp both ranges
-  // with the first place.
-  const local = Math.max(0, at - span.start);
-  const clause = clauseContaining(sentence, local);
-  const named =
-    /\b(?:at|for)\s+(?:the\s+|our\s+)?([a-z0-9]+(?:\s+[a-z0-9]+){0,2})\s+(?:location|studio|branch|office|shop|gym)\b/i.exec(
-      clause
-    );
-  const short =
-    /\b(downtown|uptown|north|south|east|west|second|satellite)\s+(?:location|studio|branch|office)\b/i.exec(
-      clause
-    );
-  const raw = (named?.[1] ?? short?.[1] ?? "").toLowerCase().trim();
-  if (raw === "") return null;
+const NAMED_PLACE_RE =
+  /\b(?:at|for)\s+(?:the\s+|our\s+)?([a-z0-9]+(?:\s+[a-z0-9]+){0,2})\s+(?:location|studio|branch|office|shop|gym)\b/gi;
+const SHORT_PLACE_RE =
+  /\b(downtown|uptown|north|south|east|west|second|satellite)\s+(?:location|studio|branch|office)\b/gi;
+
+function placeTokenFrom(raw: string): string | null {
   const skip = new Set(["business", "main", "our", "the", "front", "same", "this", "open", "new"]);
   const token = raw
+    .toLowerCase()
+    .trim()
     .split(/\s+/)
-    .filter((word) => !skip.has(word))
+    .filter((word) => word !== "" && !skip.has(word))
     .join("-");
   if (token === "" || token.length > 40) return null;
   if (/^(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekday|weekend)\b/.test(token)) {
@@ -1453,22 +1438,49 @@ function hoursPlaceToken(text: string, at: number): string | null {
   return token;
 }
 
-/** The comma, "and", or semicolon clause that contains `local`. */
-function clauseContaining(sentence: string, local: number): string {
-  const parts = sentence.split(/,|\band\b|;/i);
-  let cursor = 0;
-  for (const part of parts) {
-    const start = sentence.indexOf(part, cursor);
-    // split() parts are slices of the sentence, so the search hits.
-    /* c8 ignore next */
-    if (start < 0) continue;
-    const end = start + part.length;
-    if (local >= start && local <= end) return part;
-    cursor = end;
+/** Places in one sentence, overlapping spellings of the same place collapsed. */
+function placesIn(sentence: string): Array<{ index: number; end: number; token: string }> {
+  const found: Array<{ index: number; end: number; token: string }> = [];
+  for (const pattern of [NAMED_PLACE_RE, SHORT_PLACE_RE]) {
+    const re = new RegExp(pattern.source, "gi");
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(sentence)) !== null) {
+      const token = placeTokenFrom(match[1] as string);
+      if (!token) continue;
+      const index = match.index;
+      const end = index + match[0].length;
+      if (found.some((prior) => prior.token === token && index < prior.end && prior.index < end)) continue;
+      found.push({ index, end, token });
+    }
   }
-  // local is inside the sentence, so a clause contains it.
-  /* c8 ignore next */
-  return sentence;
+  found.sort((a, b) => a.index - b.index);
+  return found;
+}
+
+/**
+ * Place for the hours range at `at`. The place may sit earlier in the
+ * sentence ("Downtown, open 9am-5pm"). Two ranges keep the place that
+ * sits between them ("downtown 9am-5pm, uptown 10am-6pm"). Two places
+ * for one range name nothing: the hours stay generic.
+ */
+function hoursPlaceToken(text: string, at: number): string | null {
+  const span = sentenceSpan(text, at, at);
+  const sentence = text.slice(span.start, span.end);
+  const local = Math.max(0, at - span.start);
+  const places = placesIn(sentence);
+  if (places.length === 0) return null;
+  const rangeRe = new RegExp(HOURS_RE.source, "gi");
+  const rangeStarts: number[] = [];
+  let rangeMatch: RegExpExecArray | null;
+  while ((rangeMatch = rangeRe.exec(sentence)) !== null) rangeStarts.push(rangeMatch.index as number);
+  const previous = rangeStarts.filter((index) => index < local).pop() ?? -1;
+  const next = rangeStarts.find((index) => index > local) ?? sentence.length + 1;
+  const between = places.filter((place) => place.index > previous && place.index <= local);
+  const after = places.filter((place) => place.index > local && place.index < next);
+  if (between.length === 1) return (between[0] as { token: string }).token;
+  if (between.length > 1) return null;
+  if (after.length === 1) return (after[0] as { token: string }).token;
+  return null;
 }
 
 /**
