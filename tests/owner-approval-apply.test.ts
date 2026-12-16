@@ -97,15 +97,40 @@ describe("answerOwnerApprovalReply", () => {
     expect(await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, runsDown as never)).toBeNull();
   });
 
-  it("still answers a flow when the task lookup errors", async () => {
-    const tasksDown = mockDb({
+  it("asks instead of approving when the task lookup fails", async () => {
+    const writes: { table: string; op: string; row: unknown }[] = [];
+    const tasksDown = mockDb(
+      {
+        ai_flow_runs: [{ data: [flowRow("run-1")], error: null }],
+        owner_delegated_tasks: [{ data: null, error: { message: "down" } }]
+      },
+      writes
+    );
+    const text = await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, tasksDown as never);
+    expect(text).toContain("couldn't check email tasks");
+    expect(writes).toEqual([]);
+  });
+
+  it("still approves a named flow, or any flow when the task table is missing", async () => {
+    const named = mockDb({
       ai_flow_runs: [
         { data: [flowRow("run-1")], error: null },
         { data: [{ id: "run-1" }], error: null }
       ],
       owner_delegated_tasks: [{ data: null, error: { message: "down" } }]
     });
-    expect(await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, tasksDown as never)).toBe(
+    expect(
+      await answerOwnerApprovalReply({ businessId: "biz", reply: "yes email to Eli", decidedBy: "dash" }, named as never)
+    ).toBe("Approved: email to Eli");
+
+    const missing = mockDb({
+      ai_flow_runs: [
+        { data: [flowRow("run-1")], error: null },
+        { data: [{ id: "run-1" }], error: null }
+      ],
+      owner_delegated_tasks: [{ data: null, error: { code: "42P01", message: "does not exist" } }]
+    });
+    expect(await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, missing as never)).toBe(
       "Approved: email to Eli"
     );
   });

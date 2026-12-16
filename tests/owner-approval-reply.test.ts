@@ -7,6 +7,8 @@ import {
   approvalChoiceText,
   approvalDisambiguationText,
   approvalReplyAck,
+  approvalWhenTasksUnknown,
+  taskTableMissing,
   authorizedSenderRole,
   bareEmailAddress,
   emailSenderAuthenticated,
@@ -336,6 +338,30 @@ describe("openApprovalGates", () => {
       gate({ id: "a", promptedAtMs: NOW })
     ]);
     expect(tied.map((row) => row.id)).toEqual(["a", "a", "b"]);
+  });
+});
+
+describe("unknown email tasks", () => {
+  it("treats a missing table as no waiting tasks", () => {
+    expect(taskTableMissing(null)).toBe(false);
+    expect(taskTableMissing(undefined)).toBe(false);
+    expect(taskTableMissing({ code: "42P01" })).toBe(true); // pragma: allowlist secret
+    expect(taskTableMissing({ code: "PGRST205", message: null })).toBe(true); // pragma: allowlist secret
+    expect(taskTableMissing({ message: "relation does not exist" })).toBe(true); // pragma: allowlist secret
+    expect(taskTableMissing({ message: "not in the schema cache" })).toBe(true); // pragma: allowlist secret
+    expect(taskTableMissing({ code: "57014", message: "timeout" })).toBe(false);
+    expect(taskTableMissing({})).toBe(false);
+  });
+
+  it("asks on a bare yes and still accepts a named action", () => {
+    const one = [gate({ id: "run-1" })];
+    expect(approvalWhenTasksUnknown("yes", one).kind).toBe("ask");
+    expect(approvalWhenTasksUnknown("yes email to Eli", one)).toMatchObject({ kind: "decide", id: "run-1" });
+    expect(approvalWhenTasksUnknown("yes something else", one).kind).toBe("none");
+    expect(approvalWhenTasksUnknown("hello", one).kind).toBe("none");
+    expect(approvalWhenTasksUnknown("yes", []).kind).toBe("none");
+    const ask = approvalWhenTasksUnknown("yes", [gate({ id: "a" }), gate({ id: "b", actionLabel: "text to Ana" })]);
+    expect(ask.kind).toBe("ask");
   });
 });
 

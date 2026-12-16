@@ -12,10 +12,12 @@ import {
   approvalReplyAck,
   delegatedTaskStatus,
   flowRunStatusForDecision,
+  approvalWhenTasksUnknown,
   looksLikeApprovalCommand,
   openApprovalGates,
   resolveOwnerApprovalReply,
   sortApprovalsNewestFirst,
+  taskTableMissing,
   type OpenApproval
 } from "../../../supabase/functions/_shared/ai_flows/owner_approval_reply";
 import {
@@ -152,7 +154,10 @@ export async function answerOwnerApprovalReply(
     }
   }
 
-  const resolution = resolveOwnerApprovalReply(args.reply, sortApprovalsNewestFirst([...flowGates, ...taskGates]));
+  const tasksUnknown = Boolean(tasks.error) && !taskTableMissing(tasks.error);
+  const resolution = tasksUnknown
+    ? approvalWhenTasksUnknown(args.reply, sortApprovalsNewestFirst(flowGates))
+    : resolveOwnerApprovalReply(args.reply, sortApprovalsNewestFirst([...flowGates, ...taskGates]));
   if (resolution.kind === "none") return null;
   if (resolution.kind === "ask" || resolution.kind === "refuse_always") return resolution.text;
 

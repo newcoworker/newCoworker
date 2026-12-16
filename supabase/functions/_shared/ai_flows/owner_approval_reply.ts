@@ -325,6 +325,31 @@ export function resolveOwnerApprovalReply(
   return decideGate(gate, option, parsed.alwaysAllow);
 }
 
+/** The task table is not created yet, so no email task can be waiting. */
+export function taskTableMissing(error: { code?: string | null; message?: string | null } | null | undefined): boolean {
+  if (!error) return false;
+  const code = (error.code ?? "").toLowerCase();
+  if (code === "42p01" || code === "pgrst205") return true; // pragma: allowlist secret
+  const message = (error.message ?? "").toLowerCase();
+  return message.includes("does not exist") || message.includes("schema cache");
+}
+
+const TASKS_UNKNOWN_TEXT =
+  "I couldn't check email tasks, so I didn't run anything. Reply with the action name.";
+
+/**
+ * The email-task read failed for a reason other than a missing table.
+ * A bare yes must not approve the only flow we can see, because a task may
+ * be waiting too. A reply that names one loaded action still decides that one.
+ */
+export function approvalWhenTasksUnknown(raw: string, gates: readonly OpenApproval[]): ApprovalReplyResolution {
+  const parsed = parseApprovalCommand(raw);
+  if (!parsed || gates.length === 0) return { kind: "none" };
+  const named = resolveOwnerApprovalReply(raw, gates);
+  if (named.kind === "decide" && !parsed.remainder) return { kind: "ask", text: TASKS_UNKNOWN_TEXT };
+  return named;
+}
+
 export function approvalReplyAck(decision: string, actionLabel: string, alwaysAllow: boolean): string {
   const base = approvalDecisionAck(decision, actionLabel);
   if (alwaysAllow && decision === "approve") {

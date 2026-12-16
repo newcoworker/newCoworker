@@ -192,11 +192,13 @@ import {
 import {
   delegatedTaskStatus,
   flowRunStatusForDecision,
+  approvalWhenTasksUnknown,
   looksLikeApprovalCommand,
   parseApprovalCommand,
   openApprovalGates,
   resolveOwnerApprovalReply,
   sortApprovalsNewestFirst,
+  taskTableMissing,
   type OpenApproval
 } from "../_shared/ai_flows/owner_approval_reply.ts";
 import type {
@@ -3711,10 +3713,10 @@ async function settleOwnerApprovalReply(
     });
     taskBody.set(row.id, typeof row.body === "string" ? row.body : "");
   }
-  const resolution = resolveOwnerApprovalReply(
-    args.reply,
-    sortApprovalsNewestFirst([...flowGates, ...taskGates])
-  );
+  const tasksUnknown = Boolean(taskQuery.error) && !taskTableMissing(taskQuery.error);
+  const resolution = tasksUnknown
+    ? approvalWhenTasksUnknown(args.reply, sortApprovalsNewestFirst(flowGates))
+    : resolveOwnerApprovalReply(args.reply, sortApprovalsNewestFirst([...flowGates, ...taskGates]));
   if (resolution.kind === "none") return { kind: "none" };
   if (resolution.kind === "ask" || resolution.kind === "refuse_always") {
     return {
