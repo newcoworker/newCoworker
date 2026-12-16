@@ -97,7 +97,8 @@ export function approvalSmsInstruction(
     parts.length === 1
       ? `Reply ${parts[0]}.`
       : `Reply ${parts.slice(0, -1).join(", ")}, or ${parts[parts.length - 1]}.`;
-  return opts.allowModify ? `${numbered} Or just tell me what to change.` : numbered;
+  const withWords = `${numbered} You can also reply yes, no, skip, or cancel.`;
+  return opts.allowModify ? `${withWords} Or just tell me what to change.` : withWords;
 }
 
 /**

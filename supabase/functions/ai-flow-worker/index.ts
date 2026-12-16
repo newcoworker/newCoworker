@@ -475,6 +475,10 @@ import {
   buildApprovalGateOptions
 } from "../_shared/ai_flows/approval_options.ts";
 import { approvalActionLabel, approvalParkStamps } from "../_shared/ai_flows/reply_binding.ts";
+import {
+  alwaysAllowScopeAllowed,
+  pickAlwaysAllowRule
+} from "../_shared/ai_flows/owner_approval_reply.ts";
 import { sendCapAlertOnce, smsCapPeriodKey } from "../_shared/cap_alerts.ts";
 import { retrySmsReserveAfterAutoReload } from "../_shared/sms_cap_recovery.ts";
 import { sendAiflowFailureAlert } from "../_shared/aiflow_failure_alert.ts";
@@ -2823,6 +2827,23 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       return;
     }
     if (outcome.kind === "pause") {
+      if (step.type === "approval_gate") {
+        const alwaysAllowRuleId = await matchingAlwaysAllowForGate(supabase, run, flat, index);
+        if (alwaysAllowRuleId) {
+          approval.decision = "approve";
+          approval.consumed = true; // pragma: allowlist secret
+          approval.decided_by = `always_allow:${alwaysAllowRuleId}`;
+          approval.decided_at = new Date().toISOString();
+          approval.note = null;
+          await recordStep(supabase, run, index, step, "done", {
+            approved: true, // pragma: allowlist secret
+            always_allow_rule_id: alwaysAllowRuleId
+          });
+          index += 1;
+          stampResumeMarker(index);
+          continue;
+        }
+      }
       await recordStep(supabase, run, index, step, "pending");
       // Dynamic reply options for THIS gate, persisted on the run so the
       // inbound webhook and dashboard render/parse exactly what was offered:
@@ -2951,6 +2972,8 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         leadName: leadLabelFromVars(scope.vars),
         guardedTypes
       });
+      approval.action_kinds = guardedTypes;
+      approval.flow_id = run.flow_id;
       stampResumeMarker(index);
       const parked = await updateRun(supabase, run.id, {
         status: "awaiting_approval",
@@ -16576,6 +16599,36 @@ async function placeAiCallStep(
   setOutcome("failed", failReason);
   appendActionTaken(scope, `AI call failed (${failReason})`);
   return { kind: "ok", result: { outcome: "failed", reason: failReason } };
+}
+
+async function matchingAlwaysAllowForGate(
+  supabase: Supabase,
+  run: RunRow,
+  flat: { step: FlowStep }[],
+  index: number
+): Promise<string | null> {
+  const step = flat[index]?.step;
+  if (!step || step.type !== "approval_gate") return null;
+  const guardCount = Math.max(1, step.guardsNextSteps ?? 1);
+  const kinds = flat.slice(index + 1, index + 1 + guardCount).map((entry) => entry.step.type);
+  if (!alwaysAllowScopeAllowed(kinds)) return null;
+  try {
+    const { data, error } = await supabase
+      .from("owner_always_allow_rules")
+      .select("id, action_kind, flow_id, revoked_at")
+      .eq("business_id", run.business_id)
+      .is("revoked_at", null)
+      .limit(50);
+    if (error || !data) return null;
+    const match = pickAlwaysAllowRule(data as { id: string; action_kind: string; flow_id: string | null; revoked_at: string | null }[], {
+      actionKind: kinds[0],
+      flowId: run.flow_id
+    });
+    return match?.id ?? null;
+  } catch (err) {
+    console.warn("always allow lookup failed", err instanceof Error ? err.message : String(err));
+    return null;
+  }
 }
 
 function approvalStep(

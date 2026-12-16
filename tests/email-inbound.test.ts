@@ -34,6 +34,21 @@ vi.mock("@/lib/customer-memory/db", () => ({
   recordInteractionAndIncrement: (...a: unknown[]) => recordInteractionAndIncrement(...a)
 }));
 
+const handoffMock = vi.fn();
+vi.mock("@/lib/owner-approvals/email-handoff", () => ({
+  hasOwnerHandoffHeaders: (payload: {
+    ccAddresses?: unknown;
+    toAddresses?: unknown;
+    inReplyTo?: unknown;
+    references?: unknown;
+  }) =>
+    payload.ccAddresses !== undefined ||
+    payload.toAddresses !== undefined ||
+    payload.inReplyTo !== undefined ||
+    payload.references !== undefined,
+  ingestOwnerDelegatedEmail: (...args: unknown[]) => handoffMock(...args)
+}));
+
 import { processInboundTenantEmail } from "@/lib/email/inbound";
 
 /** A db whose ai_flows query resolves to the given flow rows (or error). */
@@ -72,9 +87,39 @@ beforeEach(() => {
   findCustomerByEmail.mockResolvedValue(null);
   recordInteractionAndIncrement.mockReset();
   recordInteractionAndIncrement.mockResolvedValue(undefined);
+  handoffMock.mockReset();
 });
 
 describe("processInboundTenantEmail", () => {
+  it("turns an authorized owner CC into a task and does not start a customer flow", async () => {
+    resolveBusinessByAddress.mockResolvedValue("biz-1");
+    handoffMock.mockResolvedValue({ handled: true, status: "needs_approval", taskId: "task-1", duplicate: false }); // pragma: allowlist secret
+    const db = flowsDb({ data: [], error: null });
+    const res = await processInboundTenantEmail(
+      { ...PAYLOAD, ccAddresses: ["coworker@example.com"] },
+      db as never
+    );
+    expect(res).toEqual({ matched: true, businessId: "biz-1", enqueued: 0, ownerTask: "needs_approval" }); // pragma: allowlist secret
+    expect(enqueueAiFlowRun).not.toHaveBeenCalled();
+    expect(recordTenantMailboxInbound).toHaveBeenCalled();
+  });
+
+  it("keeps a stranger's CC on the customer path", async () => {
+    resolveBusinessByAddress.mockResolvedValue("biz-1");
+    handoffMock.mockResolvedValue({ handled: false });
+    const db = flowsDb({
+      data: [{ id: "flow-any", definition: { trigger: { channel: "tenant_email" } } }],
+      error: null
+    });
+    enqueueAiFlowRun.mockResolvedValue({ id: "run-1" });
+    const res = await processInboundTenantEmail(
+      { ...PAYLOAD, ccAddresses: ["someone@example.com"] },
+      db as never
+    );
+    expect(res).toEqual({ matched: true, businessId: "biz-1", enqueued: 1 }); // pragma: allowlist secret
+    expect(enqueueAiFlowRun).toHaveBeenCalled();
+  });
+
   it("returns matched:false for an unknown recipient (no logging)", async () => {
     resolveBusinessByAddress.mockResolvedValue(null);
     const res = await processInboundTenantEmail(PAYLOAD, flowsDb({ data: [], error: null }) as never);

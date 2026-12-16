@@ -1304,7 +1304,8 @@ export async function handleDashboardChatPost(
           .filter((content) => content.trim().length > 0),
         // Stops the tool loop before maxDuration. The route turns a
         // budget miss into a stored reply instead of dying at 300s.
-        budgetMs: DASHBOARD_CHAT_TURN_BUDGET_MS
+        budgetMs: DASHBOARD_CHAT_TURN_BUDGET_MS,
+        answerApprovals: true // pragma: allowlist secret
       });
       const raced = await raceInlineTurn(turnPromise, DASHBOARD_CHAT_INLINE_SYNC_MS);
 

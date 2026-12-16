@@ -173,9 +173,6 @@ import {
   type StaleOfferCandidate
 } from "../_shared/ai_flows/stale_offer.ts";
 import {
-  APPROVAL_OPTION_DECISIONS,
-  approvalOptionForReply,
-  parseStoredApprovalOptions,
   parseStoredRedraftStepIndex,
   approvalModifyForReply
 } from "../_shared/ai_flows/approval_options.ts";
@@ -183,13 +180,22 @@ import {
   ambiguousOffersYieldToApproval,
   approvalDecisionAck,
   approvalPromptAtMs,
+  approvalSmsEligible,
   claimYieldsToNewerApproval,
   lookupLatestReplyPromptAtMs,
   offerReplyPromptAtMs,
   pickApprovalSmsRun,
   timeOf,
-  warmCallClaimAck
+  warmCallClaimAck,
+  APPROVAL_SMS_TTL_MS
 } from "../_shared/ai_flows/reply_binding.ts";
+import {
+  looksLikeApprovalCommand,
+  openApprovalGates,
+  resolveOwnerApprovalReply,
+  sortApprovalsNewestFirst,
+  type OpenApproval
+} from "../_shared/ai_flows/owner_approval_reply.ts";
 import type {
   AiFlowDefinition,
   CorrelationMessage
@@ -3616,6 +3622,225 @@ function complianceReplyLocale(bodyNorm: string): EdgeLocale {
   return isSpanishComplianceKeyword(bodyNorm) ? "es" : "en";
 }
 
+// Structural client: the handler's typed client and this helper both fit.
+// deno-lint-ignore no-explicit-any
+type SmsApprovalDb = any;
+
+type SmsApprovalRow = {
+  id: string;
+  context: Record<string, unknown> | null;
+  updated_at?: string | null;
+};
+
+type SmsApprovalSettlement =
+  | { kind: "none" }
+  | { kind: "failed"; error: unknown }
+  | {
+      kind: "handled";
+      /** Set when a gate was decided. Absent for an ask or a refused always-allow. */
+      decision: string | null;
+      actionLabel: string;
+      applied: boolean;
+      /** Extra sentence after approvalDecisionAck. Empty for asks and plain decisions. */
+      suffix: string;
+      /** Ask or refusal text. Unused when decision is set. */
+      text: string;
+      runId: string | null;
+    };
+
+/**
+ * Bind an owner SMS to one open approval. Several open gates never execute:
+ * the owner has to name which one. Writes the decision when it is unambiguous.
+ */
+async function settleOwnerApprovalReply(
+  supabase: SmsApprovalDb,
+  args: {
+    businessId: string;
+    from: string;
+    reply: string;
+    flowRows: SmsApprovalRow[];
+    newerOtherAtMs: number | null;
+    nowMs: number;
+  }
+): Promise<SmsApprovalSettlement> {
+  if (!looksLikeApprovalCommand(args.reply)) return { kind: "none" };
+  // A newer "what should I say?" prompt outranks an older gate, same as the
+  // modify path. Offers and waits are already in newerOtherAtMs.
+  let newerOtherAtMs = args.newerOtherAtMs;
+  const prompt = await supabase
+    .from("sms_owner_reply_prompts")
+    .select("created_at")
+    .eq("business_id", args.businessId)
+    .is("answered_at", null)
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (!prompt.error) {
+    const createdAt = (prompt.data as { created_at?: unknown } | null)?.created_at;
+    if (typeof createdAt === "string" && isPromptFresh(createdAt, args.nowMs)) {
+      const at = timeOf(createdAt);
+      if (at != null && (newerOtherAtMs == null || at > newerOtherAtMs)) newerOtherAtMs = at;
+    }
+  }
+  const taskQuery = await supabase
+    .from("owner_delegated_tasks")
+    .select("id, subject, body, action_label, created_at, expires_at")
+    .eq("business_id", args.businessId)
+    .eq("status", "needs_approval")
+    .order("created_at", { ascending: false })
+    .limit(10);
+  if (taskQuery.error) return { kind: "none" };
+  const flowGates = openApprovalGates(args.flowRows, newerOtherAtMs, args.nowMs);
+  const taskGates: OpenApproval[] = [];
+  const taskBody = new Map<string, string>();
+  for (const row of (taskQuery.data ?? []) as Array<Record<string, unknown>>) {
+    if (typeof row.id !== "string" || !row.id) continue;
+    const created = timeOf(row.created_at);
+    const expires = timeOf(row.expires_at) ?? (created != null ? created + APPROVAL_SMS_TTL_MS : null);
+    if (
+      !approvalSmsEligible({
+        expiresAt: expires,
+        promptedAt: row.created_at,
+        parkedAt: row.created_at,
+        latestPromptAtMs: newerOtherAtMs,
+        nowMs: args.nowMs
+      })
+    ) {
+      continue;
+    }
+    const subject = typeof row.subject === "string" ? row.subject.trim() : "";
+    const label = typeof row.action_label === "string" ? row.action_label.trim() : "";
+    taskGates.push({
+      id: row.id,
+      kind: "email_task",
+      actionLabel: label || subject || "email task",
+      options: ["approve", "cancel"],
+      alwaysAllowEligible: true, // pragma: allowlist secret
+      actionKind: "owner_email_task",
+      flowId: null,
+      promptedAtMs: created
+    });
+    taskBody.set(row.id, typeof row.body === "string" ? row.body : "");
+  }
+  const resolution = resolveOwnerApprovalReply(
+    args.reply,
+    sortApprovalsNewestFirst([...flowGates, ...taskGates])
+  );
+  if (resolution.kind === "none") return { kind: "none" };
+  if (resolution.kind === "ask" || resolution.kind === "refuse_always") {
+    return {
+      kind: "handled",
+      decision: null,
+      actionLabel: "",
+      applied: true, // pragma: allowlist secret
+      suffix: "",
+      text: resolution.text,
+      runId: null
+    };
+  }
+  const decidedAt = new Date(args.nowMs).toISOString();
+  const decidedBy = `sms:${args.from}`;
+  if (resolution.gateKind === "email_task") {
+    const status = resolution.decision === "approve" || resolution.decision === "bypass_quiet_hours" ? "queued" : "rejected";
+    const updated = await supabase
+      .from("owner_delegated_tasks")
+      .update({ status, decided_at: decidedAt, decided_by: decidedBy })
+      .eq("business_id", args.businessId)
+      .eq("id", resolution.id)
+      .eq("status", "needs_approval")
+      .select("id");
+    if (updated.error) return { kind: "failed", error: updated.error };
+    const applied = (updated.data ?? []).length > 0;
+    if (applied && status === "queued") {
+      const title = (resolution.actionLabel || "Email task").slice(0, 200);
+      const todo = await supabase
+        .from("todos")
+        .insert({
+          business_id: args.businessId,
+          title,
+          details: (taskBody.get(resolution.id) ?? "").slice(0, 2000),
+          created_by: null
+        })
+        .select("id")
+        .single();
+      const todoId = (todo.data as { id?: unknown } | null)?.id;
+      if (!todo.error && typeof todoId === "string") {
+        await supabase
+          .from("owner_delegated_tasks")
+          .update({ todo_id: todoId })
+          .eq("id", resolution.id)
+          .eq("business_id", args.businessId);
+      }
+    }
+    return finishSmsDecision(supabase, args.businessId, resolution, applied, decidedBy);
+  }
+  const flow = args.flowRows.find((row) => row.id === resolution.id);
+  const updated = await supabase
+    .from("ai_flow_runs")
+    .update({
+      status: resolution.decision === "deny" ? "canceled" : "queued",
+      context: {
+        ...(flow?.context ?? {}),
+        approval: {
+          decision: resolution.decision,
+          decided_by: decidedBy,
+          note: null,
+          decided_at: decidedAt
+        }
+      },
+      claimed_at: null,
+      updated_at: decidedAt
+    })
+    .eq("id", resolution.id)
+    .eq("status", "awaiting_approval")
+    .select("id");
+  if (updated.error) return { kind: "failed", error: updated.error };
+  return finishSmsDecision(supabase, args.businessId, resolution, (updated.data ?? []).length > 0, decidedBy);
+}
+
+async function finishSmsDecision(
+  supabase: SmsApprovalDb,
+  businessId: string,
+  resolution: {
+    decision: string;
+    actionLabel: string;
+    alwaysAllow: boolean;
+    actionKind: string;
+    flowId: string | null;
+    id: string;
+  },
+  applied: boolean,
+  decidedBy: string
+): Promise<SmsApprovalSettlement> {
+  let suffix = "";
+  if (applied && resolution.alwaysAllow) {
+    const granted = await supabase.from("owner_always_allow_rules").insert({
+      business_id: businessId,
+      action_kind: resolution.actionKind,
+      flow_id: resolution.flowId,
+      label: (resolution.actionLabel || resolution.actionKind || "Routine action").slice(0, 200),
+      created_by: decidedBy
+    });
+    const duplicate =
+      granted.error?.code === "23505" ||
+      (granted.error?.message ?? "").toLowerCase().includes("duplicate");
+    if (granted.error && !duplicate) {
+      suffix = " I couldn't save the always-allow rule.";
+    } else {
+      suffix = " I'll always allow this from now on. You can turn that off in Coworker settings.";
+    }
+  }
+  return {
+    kind: "handled",
+    decision: resolution.decision,
+    actionLabel: resolution.actionLabel,
+    applied,
+    suffix,
+    text: "",
+    runId: resolution.id
+  };
+}
+
 serve(async (req: Request) => {
   if (req.method !== "POST") {
     return new Response("Method not allowed", { status: 405 });
@@ -4647,6 +4872,7 @@ serve(async (req: Request) => {
           updated_at?: string | null;
         };
         let pendingApproval: PendingApproval | null | undefined;
+        let cachedApprovalRows: PendingApproval[] | null = null;
         const loadPendingApproval = async (): Promise<PendingApproval | null> => {
           if (pendingApproval !== undefined) return pendingApproval;
           pendingApproval = null;
@@ -4664,12 +4890,13 @@ serve(async (req: Request) => {
             console.error("ai_flow_runs approval sms lookup", apprErr);
             return pendingApproval;
           }
+          cachedApprovalRows = (apprRows ?? []) as PendingApproval[];
           const latestPrompt = await lookupLatestReplyPromptAtMs(supabase, businessId, from, {
             countOwnerPrompts: true
           });
           if (latestPrompt.ok !== true) return pendingApproval;
           pendingApproval = pickApprovalSmsRun(
-            (apprRows ?? []) as PendingApproval[],
+            cachedApprovalRows,
             latestPrompt.atMs,
             Date.now()
           );
@@ -5038,91 +5265,75 @@ serve(async (req: Request) => {
           const ownerForward = normalizeE164(bizSettings?.forward_to_e164 ?? "");
           if (ownerForward && from === ownerForward) {
             const appr = await loadPendingApproval();
-            const approvalCtx =
-              appr?.context?.approval && typeof appr.context.approval === "object"
-                ? (appr.context.approval as Record<string, unknown>)
-                : null;
-            const offered = parseStoredApprovalOptions(approvalCtx?.options);
-            const option = appr ? approvalOptionForReply(offered, offerReplyBody) : null;
-            if (appr && option) {
-              const decision = APPROVAL_OPTION_DECISIONS[option];
-              // Replace context.approval wholesale (dropping any stale `consumed`
-              // flag left by an earlier gate) so the worker resumes past THIS gate,
-              // exactly what decideAiFlowApproval does for the dashboard path.
-              // approve/skip/bypass re-queue the run (the worker consumes the
-              // decision at the gate); deny cancels the whole run.
-              const nextContext = {
-                ...(appr.context ?? {}),
-                approval: {
-                  decision,
-                  decided_by: `sms:${from}`,
-                  note: null,
-                  decided_at: new Date().toISOString()
-                }
-              };
-              const { data: updatedRows, error: decideErr } = await supabase
-                .from("ai_flow_runs")
-                .update({
-                  status: decision === "deny" ? "canceled" : "queued",
-                  context: nextContext,
-                  claimed_at: null,
-                  updated_at: new Date().toISOString()
-                })
-                .eq("id", appr.id)
-                .eq("status", "awaiting_approval")
-                .select("id");
-              if (decideErr) {
-                console.error("ai_flow_runs approve from owner sms", decideErr);
+            const newerOther = await lookupLatestReplyPromptAtMs(supabase, businessId, from, {
+              countOwnerPrompts: false
+            });
+            if (newerOther.ok && cachedApprovalRows) {
+              const settled = await settleOwnerApprovalReply(supabase, {
+                businessId,
+                from,
+                reply: offerReplyBody,
+                flowRows: cachedApprovalRows,
+                newerOtherAtMs: newerOther.atMs,
+                nowMs: Date.now()
+              });
+              if (settled.kind === "failed") {
+                console.error("ai_flow_runs approve from owner sms", settled.error);
                 return new Response(
                   JSON.stringify({ ok: false, error: "approval_resume_failed" }),
                   { status: 503, headers: { "Content-Type": "application/json" } }
                 );
               }
-              // An owner's approval reply is NEVER a customer message: short-circuit
-              // regardless of whether the guarded update raced the dashboard.
-              const applied = (updatedRows ?? []).length > 0;
-              const actionLabel =
-                typeof approvalCtx?.action_label === "string" ? approvalCtx.action_label : "";
-              const ack = !applied
-                ? "That request was already handled, no change made."
-                : approvalDecisionAck(decision, actionLabel);
-              let ackSent: string | null = null;
-              if (canAck) {
-                const send = await sendQuotaReservedSms(supabase, businessId, {
-                  apiKey: telnyxApiKey,
-                  messagingProfileId: ackProfile,
-                  fromE164: ackFrom,
-                  toE164: from,
-                  text: ack,
-                  idempotencyKey: `${eventId}:approval-ack`
-                }, { surface: "approval_ack" });
-                if (!send.ok) {
-                  console.error("approval ack reply", send.status, send.body.slice(0, 300));
-                } else {
-                  ackSent = ack;
+              if (settled.kind === "handled") {
+                const ack = settled.decision
+                  ? settled.applied
+                    ? approvalDecisionAck(settled.decision, settled.actionLabel) + settled.suffix
+                    : "That request was already handled, no change made."
+                  : settled.text;
+                let ackSent: string | null = null;
+                if (canAck) {
+                  const send = await sendQuotaReservedSms(supabase, businessId, {
+                    apiKey: telnyxApiKey,
+                    messagingProfileId: ackProfile,
+                    fromE164: ackFrom,
+                    toE164: from,
+                    text: ack,
+                    idempotencyKey: `${eventId}:approval-ack`
+                  }, { surface: "approval_ack" });
+                  if (!send.ok) {
+                    console.error("approval ack reply", send.status, send.body.slice(0, 300));
+                  } else {
+                    ackSent = ack;
+                  }
                 }
+                await persistOfferReplyJob({
+                  supabase,
+                  businessId,
+                  eventId,
+                  envelope,
+                  from,
+                  staffKind: "owner",
+                  ackSent
+                });
+                await telemetryRecord(supabase, "ai_flow_approval_sms_reply", {
+                  business_id: businessId,
+                  run_id: settled.runId,
+                  event_id: eventId,
+                  decision: settled.applied && settled.decision ? settled.decision : "noop"
+                });
+                return new Response(
+                  JSON.stringify({
+                    ok: true, // pragma: allowlist secret
+                    approval: settled.applied && settled.decision ? settled.decision : settled.decision ? "noop" : "ask"
+                  }),
+                  { status: 200, headers: { "Content-Type": "application/json" } }
+                );
               }
-              // Make the owner's approval reply (+ our ack) visible in Texts.
-              await persistOfferReplyJob({
-                supabase,
-                businessId,
-                eventId,
-                envelope,
-                from,
-                staffKind: "owner",
-                ackSent
-              });
-              await telemetryRecord(supabase, "ai_flow_approval_sms_reply", {
-                business_id: businessId,
-                run_id: appr.id,
-                event_id: eventId,
-                decision: applied ? decision : "noop"
-              });
-              return new Response(
-                JSON.stringify({ ok: true, approval: applied ? decision : "noop" }),
-                { status: 200, headers: { "Content-Type": "application/json" } }
-              );
             }
+            const approvalCtx =
+              appr?.context?.approval && typeof appr.context.approval === "object"
+                ? (appr.context.approval as Record<string, unknown>)
+                : null;
 
             // Not a digit: a modify-capable gate also takes the answer an
             // owner actually sends ("shorter, drop the second paragraph").
@@ -5490,6 +5701,90 @@ serve(async (req: Request) => {
         );
       }
       return new Response(JSON.stringify({ ok: true, skip: "team_member" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    };
+
+    const tryOwnerApprovalWords = async (): Promise<Response | null> => {
+      const body = inboundSmsBody(payload).trim();
+      if (!looksLikeApprovalCommand(body) || !businessId || !from) return null;
+      const { data: settingsRow } = await supabase
+        .from("business_telnyx_settings")
+        .select("forward_to_e164, telnyx_messaging_profile_id, telnyx_sms_from_e164")
+        .eq("business_id", businessId)
+        .maybeSingle();
+      const settings = settingsRow as {
+        forward_to_e164?: string | null;
+        telnyx_messaging_profile_id?: string | null;
+        telnyx_sms_from_e164?: string | null;
+      } | null;
+      const ownerForward = normalizeE164(settings?.forward_to_e164 ?? "");
+      if (!ownerForward || from !== ownerForward) return null;
+      const { data: apprRows, error: apprErr } = await supabase
+        .from("ai_flow_runs")
+        .select("id, context, updated_at")
+        .eq("business_id", businessId)
+        .eq("status", "awaiting_approval")
+        .order("updated_at", { ascending: false })
+        .limit(10);
+      if (apprErr) return null;
+      const newerOther = await lookupLatestReplyPromptAtMs(supabase, businessId, from, {
+        countOwnerPrompts: false
+      });
+      if (!newerOther.ok) return null;
+      const settled = await settleOwnerApprovalReply(supabase, {
+        businessId,
+        from,
+        reply: body,
+        flowRows: (apprRows ?? []) as SmsApprovalRow[],
+        newerOtherAtMs: newerOther.atMs,
+        nowMs: Date.now()
+      });
+      if (settled.kind === "failed") {
+        return new Response(JSON.stringify({ ok: false, error: "approval_resume_failed" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (settled.kind !== "handled") return null;
+      const ack = settled.decision
+        ? settled.applied
+          ? approvalDecisionAck(settled.decision, settled.actionLabel) + settled.suffix
+          : "That request was already handled, no change made."
+        : settled.text;
+      const ackProfile =
+        (settings?.telnyx_messaging_profile_id && settings.telnyx_messaging_profile_id.trim()) ||
+        messagingProfileId;
+      const ackFrom =
+        (settings?.telnyx_sms_from_e164 && settings.telnyx_sms_from_e164.trim()) || to || smsFromE164;
+      let ackSent: string | null = null;
+      if (telnyxApiKey && ackProfile && from) {
+        const send = await sendQuotaReservedSms(
+          supabase,
+          businessId,
+          {
+            apiKey: telnyxApiKey,
+            messagingProfileId: ackProfile,
+            fromE164: ackFrom,
+            toE164: from,
+            text: ack,
+            idempotencyKey: `${eventId}:approval-words`
+          },
+          { surface: "approval_ack" }
+        );
+        if (send.ok) ackSent = ack;
+      }
+      await persistOfferReplyJob({
+        supabase,
+        businessId,
+        eventId,
+        envelope,
+        from,
+        staffKind: "owner",
+        ackSent
+      });
+      return new Response(JSON.stringify({ ok: true, approval: settled.decision ?? "ask" }), { // pragma: allowlist secret
         status: 200,
         headers: { "Content-Type": "application/json" }
       });
@@ -5895,6 +6190,8 @@ serve(async (req: Request) => {
         // forward_owner contact) must still be answerable, otherwise the
         // owner's reply would just be forwarded back to themselves.
         {
+          const approvedWords = await tryOwnerApprovalWords();
+          if (approvedWords) return approvedWords;
           const relayed = await tryOwnerReplyRelay();
           if (relayed) return relayed;
         }
@@ -6136,6 +6433,8 @@ serve(async (req: Request) => {
     // Owner reply relay, normal path (the Safe Mode branch above runs the
     // same relay before its staff gate).
     {
+      const approvedWords = await tryOwnerApprovalWords();
+      if (approvedWords) return approvedWords;
       const relayed = await tryOwnerReplyRelay();
       if (relayed) return relayed;
     }

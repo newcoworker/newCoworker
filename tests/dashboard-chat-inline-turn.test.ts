@@ -29,6 +29,9 @@ vi.mock("@/lib/db/system-logs", () => ({
 vi.mock("@/lib/dashboard-chat/known-claim-phones", () => ({
   resolveKnownClaimPhones: vi.fn(async () => [])
 }));
+vi.mock("@/lib/owner-approvals/apply-reply", () => ({
+  answerOwnerApprovalReply: vi.fn(async () => "Approved: email to Eli")
+}));
 
 import { meterGeminiSpendForBusiness } from "@/lib/billing/ai-spend-meter";
 import { logger } from "@/lib/logger";
@@ -46,6 +49,7 @@ import { describeAiFlowDraft } from "@/lib/dashboard-chat/draft-summary";
 import type { AiFlowDefinition } from "@/lib/ai-flows/schema";
 import { parseAiFlowDefinition } from "@/lib/ai-flows/schema";
 import { DASHBOARD_CHAT_TURN_BUDGET_MS } from "@/lib/dashboard-chat/inline-background";
+import { answerOwnerApprovalReply } from "@/lib/owner-approvals/apply-reply";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const meter = vi.mocked(meterGeminiSpendForBusiness);
@@ -101,6 +105,33 @@ function baseArgs(overrides: Partial<Parameters<typeof runInlineChatTurn>[0]> = 
     ...overrides
   };
 }
+
+describe("owner approval replies", () => {
+  it("answers yes before the model, and leaves other messages alone", async () => {
+    const chatStep = vi.fn(async () => textStep("model"));
+    const answered = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] yes", answerApprovals: true }), // pragma: allowlist secret
+      { chatStep }
+    );
+    expect(answered).toEqual({ ok: true, content: "Approved: email to Eli", drafts: [] }); // pragma: allowlist secret
+    expect(chatStep).not.toHaveBeenCalled();
+    expect(answerOwnerApprovalReply).toHaveBeenCalled();
+
+    const injected = vi.fn(async () => null);
+    const passed = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] yes", answerApprovals: true }), // pragma: allowlist secret
+      { chatStep, answerOwnerApproval: injected }
+    );
+    expect(injected).toHaveBeenCalled();
+    expect(passed).toMatchObject({ ok: true, content: "model" }); // pragma: allowlist secret
+
+    const held = await runInlineChatTurn(
+      baseArgs({ userMessage: "[Dashboard] hello there", answerApprovals: true }), // pragma: allowlist secret
+      { chatStep, answerOwnerApproval: vi.fn(async () => "should not run") }
+    );
+    expect(held).toMatchObject({ ok: true, content: "model" }); // pragma: allowlist secret
+  });
+});
 
 describe("buildAttachmentParts", () => {
   it("inlines text formats (NUL-stripped, clipped) with the filename", () => {

@@ -1,0 +1,357 @@
+import { describe, expect, it } from "vitest";
+import {
+  alwaysAllowScopeAllowed,
+  approvalChoiceText,
+  approvalDisambiguationText,
+  approvalReplyAck,
+  authorizedSenderRole,
+  bareEmailAddress,
+  emailThreadKey,
+  looksLikeApprovalCommand,
+  openApprovalGates,
+  ownerCommandText,
+  ownerEmailSource,
+  ownerHandoffDisposition,
+  parseApprovalCommand,
+  pickAlwaysAllowRule,
+  refuseAlwaysText,
+  resolveOwnerApprovalReply,
+  sortApprovalsNewestFirst,
+  type OpenApproval
+} from "../supabase/functions/_shared/ai_flows/owner_approval_reply";
+
+const NOW = Date.parse("2026-12-16T12:00:00.000Z");
+const RECENT = "2026-12-16T11:00:00.000Z";
+
+function gate(partial: Partial<OpenApproval> & Pick<OpenApproval, "id">): OpenApproval {
+  return {
+    kind: "flow",
+    actionLabel: "email to Eli (contact form)",
+    options: ["approve", "skip", "cancel"],
+    alwaysAllowEligible: true, // pragma: allowlist secret
+    actionKind: "send_email",
+    flowId: "flow-1",
+    promptedAtMs: NOW,
+    ...partial
+  };
+}
+
+describe("parseApprovalCommand", () => {
+  it("reads yes, no, skip, cancel, digits, and always allow", () => {
+    expect(parseApprovalCommand("  YES please ")).toMatchObject({ optionWord: "approve", remainder: "" });
+    expect(parseApprovalCommand("y")).toMatchObject({ optionWord: "approve" });
+    expect(parseApprovalCommand("yeah")).toMatchObject({ optionWord: "approve" });
+    expect(parseApprovalCommand("yep")).toMatchObject({ optionWord: "approve" });
+    expect(parseApprovalCommand("approved")).toMatchObject({ optionWord: "approve" });
+    expect(parseApprovalCommand("*\"yes\"*")).toMatchObject({ optionWord: "approve" });
+    expect(parseApprovalCommand("[Dashboard] yes\r\nmore")).toMatchObject({ optionWord: "approve" });
+    expect(parseApprovalCommand("no")).toMatchObject({ optionWord: "cancel" });
+    expect(parseApprovalCommand("nope")).toMatchObject({ optionWord: "cancel" });
+    expect(parseApprovalCommand("nah")).toMatchObject({ optionWord: "cancel" });
+    expect(parseApprovalCommand("cancel")).toMatchObject({ optionWord: "cancel" });
+    expect(parseApprovalCommand("stop")).toMatchObject({ optionWord: "cancel" });
+    expect(parseApprovalCommand("reject")).toMatchObject({ optionWord: "cancel" });
+    expect(parseApprovalCommand("deny")).toMatchObject({ optionWord: "cancel" });
+    expect(parseApprovalCommand("skip it")).toMatchObject({ optionWord: "skip", remainder: "" });
+    expect(parseApprovalCommand("yes, Eli please")).toMatchObject({
+      optionWord: "approve",
+      remainder: "eli"
+    });
+    expect(parseApprovalCommand("2")).toMatchObject({ digit: 2, optionWord: null });
+    expect(parseApprovalCommand("2 skip")).toMatchObject({ digit: 2, optionWord: "skip" });
+    expect(parseApprovalCommand("always allow")).toMatchObject({
+      alwaysAllow: true, // pragma: allowlist secret
+      optionWord: "approve"
+    });
+    expect(parseApprovalCommand("always approve")).toMatchObject({ alwaysAllow: true }); // pragma: allowlist secret
+    expect(parseApprovalCommand("yes always")).toMatchObject({ alwaysAllow: true }); // pragma: allowlist secret
+    expect(parseApprovalCommand("always allow please")).toMatchObject({
+      alwaysAllow: true, // pragma: allowlist secret
+      optionWord: "approve",
+      remainder: ""
+    });
+    expect(parseApprovalCommand("always allow the email to Eli")).toMatchObject({
+      alwaysAllow: true, // pragma: allowlist secret
+      remainder: "the email to eli"
+    });
+    expect(parseApprovalCommand("always allow skip")).toMatchObject({
+      alwaysAllow: true, // pragma: allowlist secret
+      optionWord: "skip"
+    });
+  });
+
+  it("ignores ordinary prose, claims, and empty text", () => {
+    expect(parseApprovalCommand("")).toBeNull();
+    expect(parseApprovalCommand("   ")).toBeNull();
+    expect(parseApprovalCommand("...")).toBeNull();
+    expect(parseApprovalCommand("0")).toBeNull();
+    expect(parseApprovalCommand("please")).toBeNull();
+    expect(parseApprovalCommand("hello")).toBeNull();
+    expect(parseApprovalCommand("yesterday")).toBeNull();
+    expect(parseApprovalCommand("1 fred")).toBeNull();
+    expect(parseApprovalCommand("1, Fred Stewart")).toBeNull();
+    expect(looksLikeApprovalCommand("yes")).toBe(true); // pragma: allowlist secret
+    expect(looksLikeApprovalCommand("hello")).toBe(false);
+    expect(ownerCommandText("[SMS from owner] yes")).toBe("yes");
+  });
+});
+
+describe("resolveOwnerApprovalReply", () => {
+  const eli = gate({ id: "eli", actionLabel: "email to Eli (contact form)" });
+  const ana = gate({
+    id: "ana",
+    actionLabel: "text to Ana (follow up)",
+    actionKind: "send_sms",
+    flowId: "flow-2"
+  });
+
+  it("approves, skips, or cancels the only open gate", () => {
+    expect(resolveOwnerApprovalReply("yes", [eli])).toMatchObject({
+      kind: "decide",
+      id: "eli",
+      decision: "approve",
+      alwaysAllow: false
+    });
+    expect(resolveOwnerApprovalReply("skip", [eli])).toMatchObject({ decision: "skip" });
+    expect(resolveOwnerApprovalReply("no", [eli])).toMatchObject({ decision: "deny", option: "cancel" });
+    expect(resolveOwnerApprovalReply("2", [eli])).toMatchObject({ decision: "skip" });
+    expect(resolveOwnerApprovalReply("1 yes", [eli])).toMatchObject({ decision: "approve" });
+    expect(resolveOwnerApprovalReply("2 skip", [eli])).toMatchObject({ decision: "skip" });
+  });
+
+  it("does not execute when several gates are open until one is named", () => {
+    const asked = resolveOwnerApprovalReply("yes", [eli, ana]);
+    expect(asked.kind).toBe("ask");
+    if (asked.kind === "ask") {
+      expect(asked.text).toContain("email to Eli");
+      expect(asked.text).toContain("text to Ana");
+      expect(asked.text).toContain("1 yes");
+    }
+    expect(resolveOwnerApprovalReply("1", [eli, ana]).kind).toBe("ask");
+    expect(resolveOwnerApprovalReply("yes eli", [eli, ana])).toMatchObject({ kind: "decide", id: "eli" });
+    expect(resolveOwnerApprovalReply("1 yes", [eli, ana])).toMatchObject({ kind: "decide", id: "eli" });
+    expect(resolveOwnerApprovalReply("2 no", [eli, ana])).toMatchObject({
+      kind: "decide",
+      id: "ana",
+      decision: "deny"
+    });
+    expect(resolveOwnerApprovalReply("9 yes", [eli, ana]).kind).toBe("ask");
+    expect(resolveOwnerApprovalReply("yes to", [eli, ana]).kind).toBe("ask");
+    expect(resolveOwnerApprovalReply("yes pat", [eli, ana]).kind).toBe("ask");
+  });
+
+  it("leaves a single gate alone when the extra words are not its label", () => {
+    expect(resolveOwnerApprovalReply("yes make it shorter", [eli])).toEqual({ kind: "none" });
+    expect(resolveOwnerApprovalReply("hello", [eli])).toEqual({ kind: "none" });
+    expect(resolveOwnerApprovalReply("yes", [])).toEqual({ kind: "none" });
+    expect(resolveOwnerApprovalReply("9", [eli])).toEqual({ kind: "none" });
+  });
+
+  it("asks instead of guessing when the digit and the word disagree", () => {
+    expect(resolveOwnerApprovalReply("1 no", [eli]).kind).toBe("ask");
+    const emailTask = gate({
+      id: "task",
+      kind: "email_task",
+      options: ["approve", "cancel"],
+      actionKind: "owner_email_task",
+      actionLabel: "Email task"
+    });
+    expect(resolveOwnerApprovalReply("skip", [emailTask]).kind).toBe("ask");
+    expect(resolveOwnerApprovalReply("2 skip", [eli, emailTask]).kind).toBe("ask");
+    expect(resolveOwnerApprovalReply("yes", [gate({ id: "odd", options: ["skip", "cancel"] })]).kind).toBe("ask");
+    expect(resolveOwnerApprovalReply("no", [gate({ id: "noskip", options: ["approve", "skip"] })]).kind).toBe("ask");
+    expect(resolveOwnerApprovalReply("9 yes", [eli]).kind).toBe("ask");
+    expect(resolveOwnerApprovalReply("1 skip", [gate({ id: "noskip2", options: ["approve", "cancel"] })]).kind).toBe(
+      "ask"
+    );
+  });
+
+  it("grants always allow only for an eligible approve", () => {
+    expect(resolveOwnerApprovalReply("always allow", [eli])).toMatchObject({
+      kind: "decide",
+      decision: "approve",
+      alwaysAllow: true // pragma: allowlist secret
+    });
+    const blocked = gate({
+      id: "call",
+      alwaysAllowEligible: false,
+      actionKind: "place_ai_call",
+      actionLabel: "call to Eli"
+    });
+    const refused = resolveOwnerApprovalReply("always allow", [blocked]);
+    expect(refused.kind).toBe("refuse_always");
+    if (refused.kind === "refuse_always") expect(refused.text).toContain("call to Eli");
+    expect(resolveOwnerApprovalReply("always allow skip", [eli]).kind).toBe("ask");
+    expect(resolveOwnerApprovalReply("yes email to Eli (contact form)", [eli, ana])).toMatchObject({
+      id: "eli"
+    });
+  });
+
+  it("matches an accent-folded label", () => {
+    const jose = gate({ id: "jose", actionLabel: "email to José" });
+    expect(resolveOwnerApprovalReply("yes jose", [jose, ana])).toMatchObject({ id: "jose" });
+  });
+});
+
+describe("approval copy", () => {
+  it("names the action and the always-allow sentence", () => {
+    expect(approvalDisambiguationText(["", "  hi "])).toContain("1. a pending action");
+    expect(approvalChoiceText("")).toContain("that action");
+    expect(approvalChoiceText("email to Eli")).toContain("email to Eli");
+    expect(refuseAlwaysText("")).toContain("that action");
+    expect(refuseAlwaysText("a charge")).toContain("a charge");
+    expect(approvalReplyAck("approve", "email to Eli", false)).toBe("Approved: email to Eli");
+    expect(approvalReplyAck("approve", "email to Eli", true)).toContain("always allow this from now on"); // pragma: allowlist secret
+    expect(approvalReplyAck("skip", "email to Eli", true)).toContain("Skipped:"); // pragma: allowlist secret
+  });
+});
+
+describe("always allow matching", () => {
+  it("allows one routine kind and blocks destructive or mixed scopes", () => {
+    expect(alwaysAllowScopeAllowed([])).toBe(false);
+    expect(alwaysAllowScopeAllowed(["  "])).toBe(false);
+    expect(alwaysAllowScopeAllowed(["send_email", "send_sms"])).toBe(false);
+    expect(alwaysAllowScopeAllowed(["send_email", "send_email"])).toBe(true); // pragma: allowlist secret
+    expect(alwaysAllowScopeAllowed(["send_sms"])).toBe(true); // pragma: allowlist secret
+    expect(alwaysAllowScopeAllowed(["send_whatsapp"])).toBe(true); // pragma: allowlist secret
+    expect(alwaysAllowScopeAllowed(["notify_owner"])).toBe(true); // pragma: allowlist secret
+    expect(alwaysAllowScopeAllowed(["notify_lead_owner"])).toBe(true); // pragma: allowlist secret
+    expect(alwaysAllowScopeAllowed(["owner_email_task"])).toBe(true); // pragma: allowlist secret
+    expect(alwaysAllowScopeAllowed(["http_call"])).toBe(false);
+    expect(alwaysAllowScopeAllowed(["delete_contact"])).toBe(false);
+    expect(alwaysAllowScopeAllowed(["billing_charge"])).toBe(false);
+  });
+
+  it("prefers the flow-specific rule and ignores revoked ones", () => {
+    const rules = [
+      { id: "revoked", action_kind: "send_email", flow_id: "flow-1", revoked_at: "2026-01-01T00:00:00.000Z" },
+      { id: "blank", action_kind: "send_email", flow_id: "flow-1", revoked_at: "  " },
+      { id: "specific", action_kind: "Send_Email", flow_id: "flow-1", revoked_at: null },
+      { id: "global", action_kind: "send_email", flow_id: null, revoked_at: "" },
+      { id: "other", action_kind: "send_sms", flow_id: null }
+    ];
+    expect(pickAlwaysAllowRule(rules, { actionKind: "send_email", flowId: "flow-1" })?.id).toBe("blank");
+    expect(pickAlwaysAllowRule(rules, { actionKind: "send_email", flowId: "flow-9" })?.id).toBe("global");
+    expect(pickAlwaysAllowRule(rules, { actionKind: "send_email", flowId: null })?.id).toBe("global");
+    expect(pickAlwaysAllowRule(rules, { actionKind: "place_ai_call", flowId: null })).toBeNull();
+    expect(
+      pickAlwaysAllowRule([{ id: "only", action_kind: "send_sms", flow_id: "flow-2" }], {
+        actionKind: "send_sms",
+        flowId: "flow-9"
+      })
+    ).toBeNull();
+  });
+});
+
+describe("openApprovalGates", () => {
+  it("keeps unexpired gates and drops ones blocked by a newer non-approval prompt", () => {
+    const rows = openApprovalGates(
+      [
+        {
+          id: "fresh",
+          updated_at: RECENT,
+          context: {
+            approval: {
+              prompted_at: RECENT,
+              expires_at: "2026-12-17T11:00:00.000Z",
+              action_label: "email to Eli",
+              action_kinds: ["send_email", 12, " "],
+              flow_id: "flow-1",
+              options: ["approve", "skip", "cancel"]
+            }
+          }
+        },
+        {
+          id: "old",
+          updated_at: "2026-12-01T00:00:00.000Z",
+          context: { approval: { prompted_at: "2026-12-01T00:00:00.000Z", expires_at: "2026-12-02T00:00:00.000Z" } }
+        },
+        {
+          id: "legacy",
+          updated_at: RECENT,
+          context: null
+        },
+        {
+          id: "mixed",
+          updated_at: RECENT,
+          context: {
+            approval: ["not-an-object"]
+          }
+        }
+      ],
+      null,
+      NOW
+    );
+    expect(rows.map((row) => row.id)).toEqual(["fresh", "legacy", "mixed"]);
+    expect(rows[0]).toMatchObject({
+      alwaysAllowEligible: true, // pragma: allowlist secret
+      actionKind: "send_email",
+      flowId: "flow-1",
+      actionLabel: "email to Eli"
+    });
+    expect(rows[1].alwaysAllowEligible).toBe(false);
+    expect(rows[1].actionKind).toBe("");
+
+    const blocked = openApprovalGates(
+      [
+        {
+          id: "fresh",
+          updated_at: RECENT,
+          context: { approval: { prompted_at: RECENT, expires_at: "2026-12-17T11:00:00.000Z", action_kinds: ["send_email", "send_sms"] } }
+        }
+      ],
+      Date.parse("2026-12-16T11:30:00.000Z"),
+      NOW
+    );
+    expect(blocked).toEqual([]);
+  });
+
+  it("sorts newest first, including a missing clock", () => {
+    const sorted = sortApprovalsNewestFirst([
+      gate({ id: "old", promptedAtMs: NOW - 1000 }),
+      gate({ id: "none", promptedAtMs: null }),
+      gate({ id: "new", promptedAtMs: NOW })
+    ]);
+    expect(sorted.map((row) => row.id)).toEqual(["new", "old", "none"]);
+  });
+});
+
+describe("owner email handoff helpers", () => {
+  it("classifies the sender, the source, and the thread", () => {
+    expect(bareEmailAddress("Ada <Ada@Example.com>")).toBe("ada@example.com");
+    expect(bareEmailAddress("ada@example.com")).toBe("ada@example.com");
+    expect(ownerEmailSource({ coworkerAddress: "", ccAddresses: [] })).toBe("email_to");
+    expect(
+      ownerEmailSource({
+        coworkerAddress: "coworker@example.com",
+        ccAddresses: ["Coworker <coworker@example.com>"]
+      })
+    ).toBe("email_cc");
+    expect(ownerEmailSource({ coworkerAddress: "coworker@example.com", ccAddresses: ["other@example.com"] })).toBe(
+      "email_to"
+    );
+    expect(emailThreadKey({ messageId: "<m>", references: "<root@x> <mid@x>", inReplyTo: "<irt>" })).toBe("<root@x>");
+    expect(emailThreadKey({ messageId: "<m>", references: "  ", inReplyTo: "<irt>" })).toBe("<irt>");
+    expect(emailThreadKey({ messageId: "  bare  " })).toBe("bare");
+    expect(emailThreadKey({ messageId: "x".repeat(250) })).toHaveLength(200);
+    expect(emailThreadKey({ messageId: "   ", references: null, inReplyTo: null })).toBe("");
+    expect(authorizedSenderRole("owner")).toBe("owner");
+    expect(authorizedSenderRole("manager")).toBe("manager");
+    expect(authorizedSenderRole("staff")).toBe("staff");
+    expect(authorizedSenderRole("revoked")).toBeNull();
+    expect(authorizedSenderRole(null)).toBeNull();
+    expect(authorizedSenderRole(undefined)).toBeNull();
+    expect(ownerHandoffDisposition({ role: null, hasAlwaysAllow: true })).toEqual({ // pragma: allowlist secret
+      handled: false,
+      reason: "not_authorized"
+    });
+    expect(ownerHandoffDisposition({ role: "staff", hasAlwaysAllow: false })).toEqual({
+      handled: true, // pragma: allowlist secret
+      status: "needs_approval"
+    });
+    expect(ownerHandoffDisposition({ role: "owner", hasAlwaysAllow: true })).toEqual({ // pragma: allowlist secret
+      handled: true, // pragma: allowlist secret
+      status: "queued"
+    });
+  });
+});
