@@ -72,7 +72,7 @@ import { CALENDAR_CREATED_LOOKBACK_MINUTES } from "@/lib/ai-flows/calendar-poll"
 import { CALENDLY_POLL_PAGE_COUNT } from "@/lib/ai-flows/calendly-poll";
 import { CalendlyApiError } from "@/lib/calendly/client";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
-import { recordSystemLog } from "@/lib/db/system-logs";
+import { recordSystemLog, tryRecordSystemLog } from "@/lib/db/system-logs";
 import { logger } from "@/lib/logger";
 import {
   commitPausedReauthNotice,
@@ -601,7 +601,7 @@ describe("sweepCalendlyBookingGoals", () => {
       expect.objectContaining({ event: "ai_flow_booking_goal_sweep_paused_reauth" })
     );
 
-    vi.mocked(recordSystemLog).mockResolvedValueOnce(false);
+    vi.mocked(tryRecordSystemLog).mockResolvedValueOnce(false);
     vi.mocked(gatePausedReauthNotice).mockResolvedValueOnce({
       emit: true, // pragma: allowlist secret
       reconnectPath: "/dashboard/integrations/calendly?reconnect=cx-1",

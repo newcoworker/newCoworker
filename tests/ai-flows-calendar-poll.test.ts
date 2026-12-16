@@ -97,7 +97,7 @@ import {
 } from "@/lib/voice-tools/connections";
 import { getSharedCalendar } from "@/lib/calendar-tools/shared-calendar";
 import { enqueueAiFlowRun } from "@/lib/ai-flows/db";
-import { recordSystemLog } from "@/lib/db/system-logs";
+import { recordSystemLog, tryRecordSystemLog } from "@/lib/db/system-logs";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
 import { fetchCalendlyCandidateEvents } from "@/lib/ai-flows/calendly-poll";
 import { fetchVagaroCandidateEvents } from "@/lib/ai-flows/vagaro-poll";
@@ -1311,7 +1311,7 @@ describe("pollCalendarTriggers", () => {
       pausedCopy: "Paused until Calendly is reconnected.",
       needingReauth: [{ id: "cx-dead" }] as never
     });
-    vi.mocked(recordSystemLog).mockResolvedValueOnce(false);
+    vi.mocked(tryRecordSystemLog).mockResolvedValueOnce(false);
     await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
     expect(commitPausedReauthNotice).not.toHaveBeenCalled();
   });
