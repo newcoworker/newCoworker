@@ -192,6 +192,7 @@ import {
 import {
   delegatedTaskStatus,
   flowRunStatusForDecision,
+  TODO_FILE_FAILED_NOTE,
   approvalWhenTasksUnknown,
   looksLikeApprovalCommand,
   parseApprovalCommand,
@@ -3742,6 +3743,7 @@ async function settleOwnerApprovalReply(
       .select("id");
     if (updated.error) return { kind: "failed", error: updated.error };
     const applied = (updated.data ?? []).length > 0;
+    let todoNote = "";
     if (applied && status === "queued") {
       const title = (resolution.actionLabel || "Email task").slice(0, 200);
       const todo = await supabase
@@ -3755,15 +3757,22 @@ async function settleOwnerApprovalReply(
         .select("id")
         .single();
       const todoId = (todo.data as { id?: unknown } | null)?.id;
-      if (!todo.error && typeof todoId === "string") {
-        await supabase
+      if (todo.error || typeof todoId !== "string") {
+        console.error("owner email task to-do", todo.error ?? "missing id");
+        todoNote = TODO_FILE_FAILED_NOTE;
+      } else {
+        const linked = await supabase
           .from("owner_delegated_tasks")
           .update({ todo_id: todoId })
           .eq("id", resolution.id)
           .eq("business_id", args.businessId);
+        if (linked.error) {
+          console.error("owner email task to-do link", linked.error);
+          todoNote = TODO_FILE_FAILED_NOTE;
+        }
       }
     }
-    return finishSmsDecision(supabase, args.businessId, resolution, applied, decidedBy);
+    return finishSmsDecision(supabase, args.businessId, resolution, applied, decidedBy, todoNote);
   }
   const flow = args.flowRows.find((row) => row.id === resolution.id);
   const updated = await supabase
@@ -3801,9 +3810,10 @@ async function finishSmsDecision(
     id: string;
   },
   applied: boolean,
-  decidedBy: string
+  decidedBy: string,
+  todoNote = ""
 ): Promise<SmsApprovalSettlement> {
-  let suffix = "";
+  let suffix = todoNote;
   if (applied && resolution.alwaysAllow) {
     const granted = await supabase.from("owner_always_allow_rules").insert({
       business_id: businessId,
@@ -3816,9 +3826,9 @@ async function finishSmsDecision(
       granted.error?.code === "23505" ||
       (granted.error?.message ?? "").toLowerCase().includes("duplicate");
     if (granted.error && !duplicate) {
-      suffix = " I couldn't save the always-allow rule.";
+      suffix = `${todoNote} I couldn't save the always-allow rule.`;
     } else {
-      suffix = " I'll always allow this from now on. You can turn that off in Coworker settings.";
+      suffix = `${todoNote} I'll always allow this from now on. You can turn that off in Coworker settings.`;
     }
   }
   return {

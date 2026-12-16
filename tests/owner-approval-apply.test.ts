@@ -285,7 +285,9 @@ describe("answerOwnerApprovalReply", () => {
       ],
       todos: [{ data: null, error: { message: "down" } }]
     });
-    expect(await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, todoFailed as never)).toContain("Approved:");
+    expect(await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, todoFailed as never)).toContain(
+      "couldn't file the to-do"
+    );
 
     const todoBlank = mockDb({
       ai_flow_runs: [{ data: [], error: null }],
@@ -295,7 +297,22 @@ describe("answerOwnerApprovalReply", () => {
       ],
       todos: [{ data: { id: 4 }, error: null }]
     });
-    expect(await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, todoBlank as never)).toContain("Approved:");
+    expect(await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, todoBlank as never)).toContain(
+      "couldn't file the to-do"
+    );
+
+    const linkFailed = mockDb({
+      ai_flow_runs: [{ data: [], error: null }],
+      owner_delegated_tasks: [
+        { data: [taskRow("task-1")], error: null },
+        { data: [{ id: "task-1" }], error: null },
+        { data: null, error: { message: "link" } }
+      ],
+      todos: [{ data: { id: "todo-1" }, error: null }]
+    });
+    expect(await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, linkFailed as never)).toContain(
+      "couldn't file the to-do"
+    );
   });
 
   it("reports a failed or raced email task, and a rule that did not save", async () => {

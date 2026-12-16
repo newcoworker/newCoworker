@@ -12,6 +12,7 @@ import {
   approvalReplyAck,
   delegatedTaskStatus,
   flowRunStatusForDecision,
+  TODO_FILE_FAILED_NOTE,
   approvalWhenTasksUnknown,
   looksLikeApprovalCommand,
   openApprovalGates,
@@ -73,7 +74,7 @@ async function attachTodo(
   taskId: string,
   title: string,
   details: string
-): Promise<void> {
+): Promise<boolean> {
   const inserted = await db
     .from("todos")
     .insert({
@@ -85,8 +86,28 @@ async function attachTodo(
     .select("id")
     .single();
   const todoId = (inserted.data as { id?: unknown } | null)?.id;
-  if (inserted.error || typeof todoId !== "string") return;
-  await db.from("owner_delegated_tasks").update({ todo_id: todoId }).eq("id", taskId).eq("business_id", businessId);
+  if (inserted.error || typeof todoId !== "string") {
+    logger.warn("owner email task to-do failed", {
+      businessId,
+      taskId,
+      error: inserted.error?.message ?? "missing id"
+    });
+    return false;
+  }
+  const linked = await db
+    .from("owner_delegated_tasks")
+    .update({ todo_id: todoId })
+    .eq("id", taskId)
+    .eq("business_id", businessId);
+  if (linked.error) {
+    logger.warn("owner email task to-do link failed", {
+      businessId,
+      taskId,
+      error: linked.error.message
+    });
+    return false;
+  }
+  return true; // pragma: allowlist secret
 }
 
 /**
@@ -175,14 +196,16 @@ export async function answerOwnerApprovalReply(
     if (!Array.isArray(updated.data) || updated.data.length === 0) {
       return "That request was already handled, no change made.";
     }
+    let todoNote = "";
     if (status === "queued") {
       const task = taskById.get(resolution.id);
       const subject = task && typeof task.subject === "string" ? task.subject : "";
       const body = task && typeof task.body === "string" ? task.body : "";
-      await attachTodo(db, args.businessId, resolution.id, subject || resolution.actionLabel, body);
+      const filed = await attachTodo(db, args.businessId, resolution.id, subject || resolution.actionLabel, body);
+      if (!filed) todoNote = TODO_FILE_FAILED_NOTE;
     }
     const ack = approvalReplyAck(resolution.decision, resolution.actionLabel, false);
-    if (!resolution.alwaysAllow) return ack;
+    if (!resolution.alwaysAllow) return ack + todoNote;
     const granted = await grantAlwaysAllowRule(
       {
         businessId: args.businessId,
@@ -193,8 +216,8 @@ export async function answerOwnerApprovalReply(
       },
       db
     );
-    if (!granted.ok) return `${ack} I couldn't save the always-allow rule.`;
-    return approvalReplyAck(resolution.decision, resolution.actionLabel, true); // pragma: allowlist secret
+    if (!granted.ok) return `${ack}${todoNote} I couldn't save the always-allow rule.`;
+    return approvalReplyAck(resolution.decision, resolution.actionLabel, true) + todoNote; // pragma: allowlist secret
   }
 
   const current = flowById.get(resolution.id);

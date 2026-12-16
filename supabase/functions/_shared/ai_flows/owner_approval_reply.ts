@@ -337,6 +337,9 @@ export function taskTableMissing(error: { code?: string | null; message?: string
 const TASKS_UNKNOWN_TEXT =
   "I couldn't check email tasks, so I didn't run anything. Reply with the action name.";
 
+/** Spoken after the approval when the task was accepted but the to-do row was not stored. */
+export const TODO_FILE_FAILED_NOTE = " I approved it, but I couldn't file the to-do.";
+
 /**
  * The email-task read failed for a reason other than a missing table.
  * A bare yes must not approve the only flow we can see, because a task may
