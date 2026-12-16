@@ -74,11 +74,21 @@ vi.mock("@/lib/ai-flows/webhook-events", () => ({
     processWebhookFlowEventMock(businessId, event)
 }));
 
+const recordSocialCommentDraftMock = vi.fn(async (_event?: unknown, _connection?: unknown) => undefined);
+const recordSocialReviewDraftMock = vi.fn(async (_event?: unknown, _connection?: unknown) => undefined);
+vi.mock("@/lib/social/engagement-runtime", () => ({
+  recordSocialCommentDraft: (event: unknown, connection: unknown) =>
+    recordSocialCommentDraftMock(event, connection),
+  recordSocialReviewDraft: (event: unknown, connection: unknown) =>
+    recordSocialReviewDraftMock(event, connection)
+}));
+
 import {
   INSTAGRAM_COMMENT_FLOW_SOURCE,
   MESSENGER_ATTACHMENT_PLACEHOLDER,
   parseMetaWebhookBody,
   processMetaCommentEvent,
+  processMetaReviewEvent,
   processMetaLeadgenEvent,
   processMetaMessageEvent,
   processMetaWebhookEvents,
@@ -111,6 +121,8 @@ beforeEach(() => {
   deleteMessengerMessageMock.mockReset().mockResolvedValue(undefined);
   listMessengerMessagesMock.mockReset().mockResolvedValue([]);
   processWebhookFlowEventMock.mockReset();
+  recordSocialCommentDraftMock.mockReset().mockResolvedValue(undefined);
+  recordSocialReviewDraftMock.mockReset().mockResolvedValue(undefined);
 });
 
 describe("parseMetaWebhookBody", () => {
@@ -128,7 +140,8 @@ describe("parseMetaWebhookBody", () => {
       echoes: [],
       referrals: [],
       templateStatuses: [],
-      messageStatuses: []
+      messageStatuses: [],
+      reviews: []
     };
     expect(parseMetaWebhookBody({ object: "permissions", entry: [] })).toEqual(empty);
     // A feed change with an empty value is not a comment: no item, no verb.
@@ -805,6 +818,7 @@ describe("processMetaWebhookEvents", () => {
     insertMessengerJobMock.mockResolvedValue({ id: "job-9" });
 
     const result = await processMetaWebhookEvents({
+      reviews: [],
       messageStatuses: [],
       echoes: [],
       referrals: [],
@@ -850,6 +864,7 @@ describe("processMetaWebhookEvents", () => {
   it("counts rate-limited message events separately (route flips to 429)", async () => {
     rateLimitMock.mockReturnValue({ success: false });
     const result = await processMetaWebhookEvents({
+      reviews: [],
       messageStatuses: [],
       echoes: [],
       referrals: [],
@@ -1071,6 +1086,197 @@ describe("processMetaCommentEvent: Facebook", () => {
     getActiveMetaConnectionByPageIdMock.mockResolvedValue(null);
     expect(await processMetaCommentEvent(FB_EVENT)).toBe(false);
     expect(processWebhookFlowEventMock).not.toHaveBeenCalled();
+    expect(recordSocialCommentDraftMock).not.toHaveBeenCalled();
+  });
+
+  it("still drafts a reply when the flow enqueue fails", async () => {
+    getActiveMetaConnectionByPageIdMock.mockResolvedValue({
+      ...CONN,
+      id: "conn-1"
+    });
+    processWebhookFlowEventMock.mockRejectedValue(new Error("enqueue down"));
+    expect(await processMetaCommentEvent(FB_EVENT)).toBe(false);
+    expect(recordSocialCommentDraftMock).toHaveBeenCalledWith(
+      expect.objectContaining({ platform: "facebook", externalId: FB_EVENT.commentId }),
+      { id: "conn-1", business_id: BIZ }
+    );
+  });
+});
+
+describe("processMetaReviewEvent", () => {
+  const REVIEW = {
+    platform: "facebook" as const,
+    accountId: "p1",
+    reviewId: "story-1",
+    text: "Loved it",
+    fromId: "777",
+    fromName: "Jane",
+    rating: 5,
+    recommendation: "POSITIVE"
+  };
+
+  it("parses a new Page rating and skips edits, removals, and the Page itself", () => {
+    const parsed = parseMetaWebhookBody({
+      object: "page",
+      entry: [
+        {
+          id: "p1",
+          changes: [
+            {
+              field: "ratings",
+              value: {
+                verb: "add",
+                open_graph_story_id: 9001,
+                review_text: " Loved it ",
+                reviewer_name: "Jane",
+                reviewer_id: "777",
+                rating: "5",
+                recommendation_type: "POSITIVE"
+              }
+            },
+            {
+              field: "ratings",
+              value: {
+                open_graph_story_id: "9004",
+                rating: 4,
+                reviewer: { id: 888, name: "Sam" }
+              }
+            },
+            {
+              field: "ratings",
+              value: { open_graph_story_id: "9006", rating: "  " }
+            },
+            {
+              field: "ratings",
+              value: { open_graph_story_id: "9007", rating: 4.5 }
+            },
+            { field: "ratings", value: { verb: "edit", open_graph_story_id: "9002" } },
+            { field: "ratings", value: { verb: "remove", open_graph_story_id: "9005" } },
+            { field: "ratings", value: { verb: "add", open_graph_story_id: "9003", reviewer_id: "p1" } },
+            { field: "ratings", value: { verb: "add", item: "comment", open_graph_story_id: "9010", comment_id: "c-9" } },
+            { field: "ratings", value: { verb: "add", open_graph_story_id: "9011", comment_id: 42 } },
+            { field: "ratings", value: { verb: "add", open_graph_story_id: "9012", comment_id: "  " } },
+            { field: "ratings", value: { verb: "add", open_graph_story_id: "9013", comment_id: "c-real" } },
+            { field: "ratings", value: { verb: "add" } },
+            { field: "ratings", value: { open_graph_story_id: { bad: 1 } } }
+          ]
+        },
+        { changes: [{ field: "ratings", value: { open_graph_story_id: "9009" } }] }
+      ]
+    });
+    expect(parsed?.reviews).toEqual([
+      {
+        platform: "facebook",
+        accountId: "p1",
+        reviewId: "9001",
+        text: "Loved it",
+        fromId: "777",
+        fromName: "Jane",
+        rating: 5,
+        recommendation: "POSITIVE"
+      },
+      {
+        platform: "facebook",
+        accountId: "p1",
+        reviewId: "9004",
+        text: "",
+        fromId: "888",
+        fromName: "Sam",
+        rating: 4,
+        recommendation: null
+      },
+      {
+        platform: "facebook",
+        accountId: "p1",
+        reviewId: "9006",
+        text: "",
+        fromId: "",
+        fromName: "",
+        rating: null,
+        recommendation: null
+      },
+      {
+        platform: "facebook",
+        accountId: "p1",
+        reviewId: "9007",
+        text: "",
+        fromId: "",
+        fromName: "",
+        rating: null,
+        recommendation: null
+      },
+      {
+        platform: "facebook",
+        accountId: "p1",
+        reviewId: "9012",
+        text: "",
+        fromId: "",
+        fromName: "",
+        rating: null,
+        recommendation: null
+      }
+    ]);
+  });
+
+  it("counts a connected review in the delivery batch", async () => {
+    getActiveMetaConnectionByPageIdMock.mockResolvedValue({
+      id: "conn-9",
+      business_id: BIZ,
+      page_id: "p1"
+    });
+    const result = await processMetaWebhookEvents({
+      leadgen: [],
+      messages: [],
+      comments: [],
+      reviews: [REVIEW],
+      echoes: [],
+      referrals: [],
+      templateStatuses: [],
+      messageStatuses: []
+    });
+    expect(result.handled).toBe(1);
+    recordSocialReviewDraftMock.mockResolvedValueOnce(undefined);
+    getActiveMetaConnectionByPageIdMock.mockResolvedValueOnce(null);
+    const missed = await processMetaWebhookEvents({
+      leadgen: [],
+      messages: [],
+      comments: [],
+      reviews: [REVIEW],
+      echoes: [],
+      referrals: [],
+      templateStatuses: [],
+      messageStatuses: []
+    });
+    expect(missed.handled).toBe(0);
+  });
+
+  it("drafts a reply when the Page is connected", async () => {
+    getActiveMetaConnectionByPageIdMock.mockResolvedValue({
+      id: "conn-9",
+      business_id: BIZ,
+      page_id: "p1"
+    });
+    expect(await processMetaReviewEvent(REVIEW)).toBe(true); // pragma: allowlist secret
+    expect(recordSocialReviewDraftMock).toHaveBeenCalledWith(
+      expect.objectContaining({ externalId: "story-1", rating: 5 }),
+      { id: "conn-9", business_id: BIZ }
+    );
+  });
+
+  it("acknowledges an unconnected Page, a rate limit, and a lookup failure", async () => {
+    rateLimitMock.mockReturnValueOnce({ success: false });
+    expect(await processMetaReviewEvent(REVIEW)).toBe(false);
+    expect(getActiveMetaConnectionByPageIdMock).not.toHaveBeenCalled();
+
+    getActiveMetaConnectionByPageIdMock.mockResolvedValueOnce(null);
+    expect(await processMetaReviewEvent(REVIEW)).toBe(false);
+    expect(recordSocialReviewDraftMock).not.toHaveBeenCalled();
+
+    getActiveMetaConnectionByPageIdMock.mockRejectedValueOnce(new Error("db down"));
+    expect(await processMetaReviewEvent(REVIEW)).toBe(false);
+
+    getActiveMetaConnectionByPageIdMock.mockRejectedValueOnce("lookup string throw");
+    expect(await processMetaReviewEvent(REVIEW)).toBe(false);
   });
 });
 
@@ -1515,6 +1721,7 @@ describe("processMetaWebhookEvents: the new families are dispatched", () => {
     vi.mocked(extras.processMetaTemplateStatusEvent).mockResolvedValue(true);
 
     const result = await processMetaWebhookEvents({
+      reviews: [],
       messageStatuses: [],
       leadgen: [],
       messages: [],
@@ -1558,6 +1765,7 @@ describe("processMetaWebhookEvents: the new families are dispatched", () => {
     vi.mocked(extras.processMetaTemplateStatusEvent).mockResolvedValue(false);
 
     const result = await processMetaWebhookEvents({
+      reviews: [],
       messageStatuses: [],
       leadgen: [],
       messages: [],
@@ -1705,6 +1913,7 @@ describe("processMetaWebhookEvents: delivery receipts reach their handler", () =
     });
 
     const result = await processMetaWebhookEvents({
+      reviews: [],
       leadgen: [],
       messages: [],
       comments: [],

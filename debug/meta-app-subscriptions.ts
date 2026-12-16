@@ -46,6 +46,7 @@ const WANTED: Record<string, string[]> = {
     "messages", // Messenger DMs
     "messaging_postbacks", // button taps
     "feed", // comments on the Page's own posts
+    "ratings", // Page recommendations and star reviews
     "messaging_referrals", // Click-to-Messenger ad attribution
     "message_echoes" // a human replying in Meta's Page Inbox
   ],

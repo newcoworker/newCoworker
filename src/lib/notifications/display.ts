@@ -152,6 +152,10 @@ export function notificationLink(n: NotificationLike): NotificationLink {
     return { href: "/dashboard/emails", label: "Open Emails" };
   }
 
+  if (kind === "social_reply_draft") {
+    return { href: "/dashboard/marketing#social-replies", label: "Review reply" };
+  }
+
   // A bounced email to a contact: land on the person (phone and any other
   // address live there), matching the email and push CTA. The generic
   // contactE164 branch would open their text thread instead. Payload key is

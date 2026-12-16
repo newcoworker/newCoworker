@@ -269,6 +269,8 @@ const EXEMPT: Record<string, string> = {
   enterprise_deals: "deal records about the tenant",
   onboarding_drafts: "the buyer's own onboarding answers (account scope)",
   social_posts: "owner marketing content",
+  social_engagement_replies:
+    "public Facebook and Instagram comments and Facebook Page reviews, plus the drafted reply. The commenter is a Meta id and display name, not a phone or email, so the contact erasure sweep has nothing to match. Rows cascade when the business is deleted",
   sessions: "legacy channel session ledger: channel + timestamps only",
   tenant_mailboxes: "the tenant's own mailbox provisioning",
   todos:

@@ -48,6 +48,7 @@ const CONTENT_SURFACE_INVENTORY: Record<string, (keyof typeof KG_SOURCES)[]> = {
   "identity markdown (onboarding)": ["identity"],
   "assistant replies (all channels)": ["assistant_replies"],
   "marketing social posts": ["social_posts"],
+  "facebook and instagram comment and review replies": ["social_comment_replies"],
   "platform blog": ["platform_blog"],
   "authored contact notes (team log)": ["contact_notes"],
   "owner-defined custom tables (Tables)": ["custom_tables"]

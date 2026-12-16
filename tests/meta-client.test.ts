@@ -41,6 +41,7 @@ import {
   getTokenUserId,
   getUserProfile,
   replyToFacebookComment,
+  graphRead,
   replyToInstagramComment,
   sendInstagramPrivateReply,
   INSTAGRAM_COMMENT_MAX_LENGTH,
@@ -227,6 +228,7 @@ describe("buildMetaLoginUrl", () => {
     // the permission can never be granted, so the feature would be dead.
     expect(url.searchParams.get("scope")).toContain("instagram_manage_comments");
     expect(url.searchParams.get("scope")).toContain("pages_manage_posts");
+    expect(url.searchParams.get("scope")).toContain("pages_manage_engagement");
   });
 });
 
@@ -402,6 +404,7 @@ describe("subscribePageToLeadgen", () => {
     // `feed` is what carries Facebook Page comments; losing it silently kills
     // every facebook_comment flow.
     expect(META_PAGE_SUBSCRIBED_FIELDS).toContain("feed");
+    expect(META_PAGE_SUBSCRIBED_FIELDS).toContain("ratings");
 
     fetchMock.mockResolvedValueOnce(jsonResponse(200, { success: false }));
     await expect(subscribePageToLeadgen("1202310049632520", "page-tok")).rejects.toThrow(
@@ -1392,5 +1395,18 @@ describe("pageTokenGrantsPermission", () => {
     delete process.env.META_APP_ID;
     fetchMock.mockResolvedValueOnce(jsonResponse(400, { error: { message: "no edge", code: 100 } }));
     await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(null);
+  });
+});
+
+describe("graphRead", () => {
+  it("GETs the path with the given query params", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { data: [] }));
+    await expect(graphRead("/123/feed", { fields: "id", access_token: "page-tok" })).resolves.toEqual({
+      data: []
+    });
+    const url = new URL(fetchMock.mock.calls[0][0] as string);
+    expect(url.pathname).toBe("/v25.0/123/feed");
+    expect(url.searchParams.get("fields")).toBe("id");
+    expect(url.searchParams.get("access_token")).toBe("page-tok");
   });
 });
