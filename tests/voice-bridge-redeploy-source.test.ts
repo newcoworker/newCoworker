@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -204,6 +205,8 @@ describe("buildVoiceBridgeRemoteScript", () => {
     expect(script).not.toContain("&&");
     expect(script).toContain("planPreservedLiveModelEnv");
     expect(script).toContain('"$current_model" = "gemini-3.8-live"');
+    expect(script).toContain('"$current_model" = "gemini-3.1-flash-live-preview"'); // pragma: allowlist secret
+    expect(script).toContain('"$current_keep" = "1"');
     expect(script).not.toContain('"$keep_model" = "1"');
     expect(script).toContain('next_model="gemini-live-1"');
     expect(script).toContain("ENTERPRISE_LIVE_MODEL=''");
@@ -217,6 +220,7 @@ describe("buildVoiceBridgeRemoteScript", () => {
     });
     expect(script).toContain("ENTERPRISE_LIVE_MODEL='gemini-3.8-live'");
     expect(script).toContain('"$ENTERPRISE_LIVE_MODEL" = "gemini-3.8-live"');
+    expect(script).toContain('"$ENTERPRISE_LIVE_MODEL" = "gemini-3.1-flash-live-preview"'); // pragma: allowlist secret
     expect(() =>
       buildVoiceBridgeRemoteScript({
         commit: COMMIT,
@@ -224,6 +228,59 @@ describe("buildVoiceBridgeRemoteScript", () => {
         enterpriseLiveModel: "gemini-live-1'; touch /tmp/x"
       })
     ).toThrow(/refusing to embed/);
+  });
+
+  it("migrates a baked preview id in the shell, and keeps it when KEEP=1 or an enterprise pin is set", () => {
+    const full = buildVoiceBridgeRemoteScript({ commit: COMMIT, archiveBase64 });
+    const start = full.indexOf('current_model=""');
+    const end = full.indexOf('echo "GEMINI_LIVE_MODEL=');
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const shell = full.slice(start, end);
+    expect(shell).toContain("current_keep=");
+    expect(shell).not.toContain("&&");
+
+    function migrated(
+      envBody: string,
+      enterprise = ""
+    ): { model: string; keep: string; text: string } {
+      const dir = mkdtempSync(join(tmpdir(), "live-model-env-"));
+      const envFile = join(dir, ".env");
+      writeFileSync(envFile, envBody);
+      execFileSync("bash", ["-c", `set -euo pipefail\n${shell}\n`], {
+        env: { ...process.env, ENV_FILE: envFile, ENTERPRISE_LIVE_MODEL: enterprise }
+      });
+      const text = readFileSync(envFile, "utf8");
+      const read = (key: string) => {
+        const line = text
+          .split("\n")
+          .filter((row) => row.startsWith(`${key}=`))
+          .at(-1);
+        return line ? line.slice(key.length + 1) : "";
+      };
+      return { model: read("GEMINI_LIVE_MODEL"), keep: read("GEMINI_LIVE_KEEP_MODEL"), text };
+    }
+
+    const bakedPreview = migrated(
+      "STREAM_URL_SIGNING_SECRET=kept\nGEMINI_LIVE_MODEL=gemini-3.1-flash-live-preview\n" // pragma: allowlist secret
+    );
+    expect(bakedPreview).toMatchObject({ model: "gemini-live-1", keep: "" });
+    expect(bakedPreview.text).toContain("STREAM_URL_SIGNING_SECRET=kept");
+    expect(
+      migrated(
+        'GEMINI_LIVE_MODEL="gemini-3.1-flash-live-preview"\nGEMINI_LIVE_KEEP_MODEL=1\n' // pragma: allowlist secret
+      )
+    ).toMatchObject({ model: "gemini-3.1-flash-live-preview", keep: "1" }); // pragma: allowlist secret
+    expect(
+      migrated("GEMINI_LIVE_MODEL=gemini-3.8-live\nGEMINI_LIVE_KEEP_MODEL=1\n")
+    ).toMatchObject({ model: "gemini-live-1", keep: "" });
+    expect(
+      migrated("GEMINI_LIVE_MODEL=gemini-live-1\n", "gemini-3.1-flash-live-preview") // pragma: allowlist secret
+    ).toMatchObject({ model: "gemini-3.1-flash-live-preview", keep: "1" }); // pragma: allowlist secret
+    expect(migrated("GEMINI_LIVE_MODEL=gemini-4-live\n")).toMatchObject({
+      model: "gemini-4-live",
+      keep: ""
+    });
   });
 
   it("rejects a commit or archive that could break out of the remote script", () => {

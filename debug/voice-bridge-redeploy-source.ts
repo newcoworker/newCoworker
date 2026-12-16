@@ -16,6 +16,11 @@
  */
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import {
+  GEMINI_LIVE_MODEL_DEFAULT,
+  GEMINI_LIVE_MODEL_FALLBACK,
+  GEMINI_LIVE_MODEL_LEGACY_PREVIEW
+} from "../vps/voice-bridge/src/live-model.ts";
 
 /** The ref the old on-box fetch requested. Still the default. */
 const DEFAULT_VOICE_BRIDGE_REF = "origin/main";
@@ -184,6 +189,78 @@ function assertArchiveBase64(archiveBase64: string): void {
  * statement so `set -e` stops on the first failure (an `&&` list would not).
  */
 /** Model ids this script may embed into the remote bash. Empty means no pin. */
+function bashLiveModelEquals(bashVar: string, modelId: string): string {
+  if (!/^gemini-[a-z0-9][a-z0-9.-]*$/.test(modelId)) {
+    throw new Error(`refusing to embed live model id ${JSON.stringify(modelId)}`);
+  }
+  return `[ ${bashVar} = "${modelId}" ]`;
+}
+
+/**
+ * Bash that rewrites a preserved voice-bridge `.env`. Lockstep with
+ * `planPreservedLiveModelEnv`: an enterprise pin wins, a baked
+ * `gemini-3.8-live` migrates even when KEEP=1 is leftover, and a baked
+ * `gemini-3.1-flash-live-preview` migrates unless KEEP=1 or that pin // pragma: allowlist secret
+ * says to keep it. Reads `ENV_FILE` and `ENTERPRISE_LIVE_MODEL`.
+ */
+function preservedLiveModelMigrationShell(): string {
+  const enterpriseRetired = [
+    bashLiveModelEquals('"$ENTERPRISE_LIVE_MODEL"', GEMINI_LIVE_MODEL_FALLBACK),
+    bashLiveModelEquals('"$ENTERPRISE_LIVE_MODEL"', GEMINI_LIVE_MODEL_LEGACY_PREVIEW)
+  ].join(" || ");
+  const currentFallback = bashLiveModelEquals('"$current_model"', GEMINI_LIVE_MODEL_FALLBACK);
+  const currentPreview = bashLiveModelEquals('"$current_model"', GEMINI_LIVE_MODEL_LEGACY_PREVIEW);
+  return `current_model=""
+current_keep=""
+if grep -qE '^GEMINI_LIVE_MODEL=' "$ENV_FILE"; then
+  current_model=$(grep -E '^GEMINI_LIVE_MODEL=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d "\\"'")
+fi
+if grep -qE '^GEMINI_LIVE_KEEP_MODEL=' "$ENV_FILE"; then
+  current_keep=$(grep -E '^GEMINI_LIVE_KEEP_MODEL=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d "\\"'")
+fi
+next_model="$current_model"
+next_keep=""
+if [ -n "$ENTERPRISE_LIVE_MODEL" ]; then
+  next_model="$ENTERPRISE_LIVE_MODEL"
+  if ${enterpriseRetired}; then
+    next_keep=1
+  fi
+elif [ -z "$current_model" ]; then
+  next_model="${GEMINI_LIVE_MODEL_DEFAULT}"
+elif ${currentFallback}; then
+  next_model="${GEMINI_LIVE_MODEL_DEFAULT}"
+elif ${currentPreview}; then
+  if [ "$current_keep" = "1" ]; then
+    next_keep=1
+  else
+    next_model="${GEMINI_LIVE_MODEL_DEFAULT}"
+  fi
+fi
+rewrite_env_key() {
+  key="$1"
+  value="$2"
+  file="$3"
+  tmp=$(mktemp)
+  awk -v key="$key" -v value="$value" '
+    BEGIN { found = 0 }
+    index($0, key "=") == 1 {
+      if (found == 0) {
+        print key "=" value
+        found = 1
+      }
+      next
+    }
+    { print }
+    END {
+      if (found == 0) print key "=" value
+    }
+  ' "$file" > "$tmp"
+  mv "$tmp" "$file"
+}
+rewrite_env_key GEMINI_LIVE_MODEL "$next_model" "$ENV_FILE"
+rewrite_env_key GEMINI_LIVE_KEEP_MODEL "$next_keep" "$ENV_FILE"`;
+}
+
 export function shellSingleQuoteLiveModel(value: string): string {
   if (value === "") return "''";
   if (!/^gemini-[a-z0-9][a-z0-9.-]*$/.test(value)) {
@@ -197,9 +274,10 @@ export function buildVoiceBridgeRemoteScript(source: {
   archiveBase64: string;
   /**
    * Enterprise `geminiLiveModel` for this box, or "". The remote script
-   * migrates a baked `gemini-3.8-live` to `gemini-live-1` unless this pin
-   * or `GEMINI_LIVE_KEEP_MODEL=1` says to keep the current id.
-   * Lockstep with `planPreservedLiveModelEnv`.
+   * migrates a baked `gemini-3.8-live` or `gemini-3.1-flash-live-preview` // pragma: allowlist secret
+   * to `gemini-live-1`. This pin wins. `GEMINI_LIVE_KEEP_MODEL=1` keeps
+   * the preview id and does not keep `gemini-3.8-live`. Lockstep with
+   * `planPreservedLiveModelEnv`.
    */
   enterpriseLiveModel?: string;
 }): string {
@@ -236,45 +314,7 @@ rsync -a --delete --exclude .env --exclude node_modules --exclude dist "$SRC/" "
 echo "== migrate preserved GEMINI_LIVE_MODEL (planPreservedLiveModelEnv) =="
 ENV_FILE="$DEST/.env"
 ENTERPRISE_LIVE_MODEL=${enterpriseLiveModel}
-current_model=""
-if grep -qE '^GEMINI_LIVE_MODEL=' "$ENV_FILE"; then
-  current_model=$(grep -E '^GEMINI_LIVE_MODEL=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d "\\"'")
-fi
-next_model="$current_model"
-next_keep=""
-if [ -n "$ENTERPRISE_LIVE_MODEL" ]; then
-  next_model="$ENTERPRISE_LIVE_MODEL"
-  if [ "$ENTERPRISE_LIVE_MODEL" = "gemini-3.8-live" ]; then
-    next_keep=1
-  fi
-elif [ -z "$current_model" ]; then
-  next_model="gemini-live-1"
-elif [ "$current_model" = "gemini-3.8-live" ]; then
-  next_model="gemini-live-1"
-fi
-rewrite_env_key() {
-  key="$1"
-  value="$2"
-  file="$3"
-  tmp=$(mktemp)
-  awk -v key="$key" -v value="$value" '
-    BEGIN { found = 0 }
-    index($0, key "=") == 1 {
-      if (found == 0) {
-        print key "=" value
-        found = 1
-      }
-      next
-    }
-    { print }
-    END {
-      if (found == 0) print key "=" value
-    }
-  ' "$file" > "$tmp"
-  mv "$tmp" "$file"
-}
-rewrite_env_key GEMINI_LIVE_MODEL "$next_model" "$ENV_FILE"
-rewrite_env_key GEMINI_LIVE_KEEP_MODEL "$next_keep" "$ENV_FILE"
+${preservedLiveModelMigrationShell()}
 echo "GEMINI_LIVE_MODEL=$next_model GEMINI_LIVE_KEEP_MODEL=\${next_keep:-<empty>}"
 echo "== verify contacts-aware bridge code landed =="
 if ! grep -q '${CONTACTS_MARKER}' "$DEST/src/index.ts"; then

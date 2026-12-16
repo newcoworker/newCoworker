@@ -51,6 +51,24 @@ describe("resolveGeminiLiveModel", () => {
     expect(resolveGeminiLiveModel("gemini-live-1", "1").fallback).toBe("gemini-3.8-live");
   });
 
+  it("migrates a baked gemini-3.1-flash-live-preview env, and keeps it only when asked", () => { // pragma: allowlist secret
+    expect(resolveGeminiLiveModel("gemini-3.1-flash-live-preview")).toEqual({ // pragma: allowlist secret
+      model: "gemini-live-1",
+      fallback: "gemini-3.8-live",
+      rejected: null
+    });
+    expect(resolveGeminiLiveModel("  gemini-3.1-flash-live-preview  ", "0")).toEqual({ // pragma: allowlist secret
+      model: "gemini-live-1",
+      fallback: "gemini-3.8-live",
+      rejected: null
+    });
+    expect(resolveGeminiLiveModel("gemini-3.1-flash-live-preview", "1")).toEqual({ // pragma: allowlist secret
+      model: "gemini-3.1-flash-live-preview", // pragma: allowlist secret
+      fallback: "gemini-3.8-live",
+      rejected: null
+    });
+  });
+
   it("honors another explicit live id and still falls back to 3.8-live", () => {
     expect(resolveGeminiLiveModel("gemini-4-live")).toEqual({
       model: "gemini-4-live",
@@ -81,6 +99,7 @@ describe("Live 1 session setup", () => {
       thinkingConfig: { thinkingLevel: "MINIMAL" }
     });
     expect(liveConnectExtras("gemini-3.8-live")).toEqual({});
+    expect(liveConnectExtras("gemini-3.1-flash-live-preview")).toEqual({}); // pragma: allowlist secret
     expect(liveConnectExtras("gemini-4-live")).toEqual({});
     expect(firstAudioLatencyMs(1_000, 1_180)).toBe(180);
     expect(firstAudioLatencyMs(1_000, 999)).toBeNull();
@@ -145,6 +164,7 @@ describe("voice bridge wiring", () => {
     expect(onclose.indexOf("liveConnectCloseIsCommitted")).toBeLessThan(onclose.indexOf("onLiveClose"));
     const deploy = readFileSync(join(root, "vps/scripts/deploy-client.sh"), "utf8");
     expect(deploy).toContain('"${GEMINI_LIVE_MODEL:-}" = "gemini-3.8-live"');
+    expect(deploy).toContain('"${GEMINI_LIVE_MODEL:-}" = "gemini-3.1-flash-live-preview"'); // pragma: allowlist secret
     expect(deploy).toContain("GEMINI_LIVE_MODEL=\"\"");
     expect(deploy).not.toContain("effective_gemini_live_keep_model=1");
     expect(deploy).toContain("GEMINI_LIVE_KEEP_MODEL=${effective_gemini_live_keep_model}");
@@ -192,6 +212,36 @@ describe("planPreservedLiveModelEnv", () => {
       keep: false
     });
   });
+
+  it("migrates a baked gemini-3.1-flash-live-preview line unless keep or an enterprise pin says otherwise", () => { // pragma: allowlist secret
+    expect(
+      planPreservedLiveModelEnv({
+        currentModel: "gemini-3.1-flash-live-preview", // pragma: allowlist secret
+        keepModel: "",
+        enterpriseLiveModel: ""
+      })
+    ).toEqual({ model: "gemini-live-1", keep: false });
+    expect(
+      planPreservedLiveModelEnv({
+        currentModel: "gemini-3.1-flash-live-preview", // pragma: allowlist secret
+        keepModel: "1",
+        enterpriseLiveModel: ""
+      })
+    ).toEqual({ model: "gemini-3.1-flash-live-preview", keep: true }); // pragma: allowlist secret
+    expect(
+      planPreservedLiveModelEnv({
+        currentModel: "gemini-live-1",
+        enterpriseLiveModel: "gemini-3.1-flash-live-preview" // pragma: allowlist secret
+      })
+    ).toEqual({ model: "gemini-3.1-flash-live-preview", keep: true }); // pragma: allowlist secret
+    expect(
+      planPreservedLiveModelEnv({
+        currentModel: "gemini-3.1-flash-live-preview", // pragma: allowlist secret
+        keepModel: "1",
+        enterpriseLiveModel: "gemini-4-live"
+      })
+    ).toEqual({ model: "gemini-4-live", keep: false });
+  });
 });
 
 describe("deployLiveModelEnv", () => {
@@ -213,6 +263,14 @@ describe("deployLiveModelEnv", () => {
     expect(deployLiveModelEnv({ envLiveModel: "gemini-live-1" })).toEqual({
       model: "gemini-live-1",
       keepModel: ""
+    });
+    expect(deployLiveModelEnv({ envLiveModel: "gemini-3.1-flash-live-preview" })).toEqual({ // pragma: allowlist secret
+      model: "",
+      keepModel: ""
+    });
+    expect(deployLiveModelEnv({ enterpriseLiveModel: "gemini-3.1-flash-live-preview" })).toEqual({ // pragma: allowlist secret
+      model: "gemini-3.1-flash-live-preview", // pragma: allowlist secret
+      keepModel: "1"
     });
   });
 });
