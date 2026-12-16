@@ -169,6 +169,10 @@ describe("notifications/display", () => {
       expect(
         notificationLink({ kind: "email_coworker_handoff", payload: { thread_id: "abc" } })
       ).toEqual({ href: "/dashboard/emails", label: "Open Emails" });
+      expect(notificationLink({ kind: "social_reply_draft", payload: {} })).toEqual({
+        href: "/dashboard/marketing#social-replies",
+        label: "Review reply"
+      });
     });
 
     it("opens the contact for a bounced customer email, not Activity or their thread", () => {

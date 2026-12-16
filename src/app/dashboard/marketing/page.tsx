@@ -25,6 +25,11 @@ import {
 import { FacebookPublishToggle } from "@/components/dashboard/FacebookPublishToggle";
 import { InstagramPublishToggle } from "@/components/dashboard/InstagramPublishToggle";
 import { SocialPostsManager } from "@/components/dashboard/SocialPostsManager";
+import { SocialReplyQueue, type SocialReplyQueueItem } from "@/components/dashboard/SocialReplyQueue";
+import {
+  isSocialReplyAutoPositive,
+  listPendingSocialReplies
+} from "@/lib/db/social-replies";
 import { ProspectingPanel } from "@/components/dashboard/ProspectingPanel";
 import { marketingAutomationAllowedForTier } from "@/lib/plans/marketing-automation";
 
@@ -105,6 +110,31 @@ function socialCalendarExtras(
 
 export default async function MarketingPage() {
   const t = await getTranslations("dashboard.pages");
+  const replyCopy = await getTranslations("dashboard.socialReplies");
+  const socialReplyCopy = {
+    title: replyCopy("title"),
+    hint: replyCopy("hint"),
+    autoTitle: replyCopy("autoTitle"),
+    autoHint: replyCopy("autoHint"),
+    saveFailed: replyCopy("saveFailed"),
+    empty: replyCopy("empty"),
+    approve: replyCopy("approve"),
+    dismiss: replyCopy("dismiss"),
+    commentLabel: replyCopy("commentLabel"),
+    reviewLabel: replyCopy("reviewLabel"),
+    facebook: replyCopy("facebook"),
+    instagram: replyCopy("instagram"),
+    draftLabel: replyCopy("draftLabel"),
+    postFailed: replyCopy("postFailed"),
+    dismissFailed: replyCopy("dismissFailed"),
+    reasonPositive: replyCopy("reasonPositive"),
+    reasonQuestion: replyCopy("reasonQuestion"),
+    reasonComplaint: replyCopy("reasonComplaint"),
+    reasonNegative: replyCopy("reasonNegative"),
+    reasonSensitive: replyCopy("reasonSensitive"),
+    reasonAmbiguous: replyCopy("reasonAmbiguous"),
+    reasonEmpty: replyCopy("reasonEmpty")
+  };
   const user = await getAuthUser();
   if (!user?.email) redirect("/login?redirectTo=/dashboard/marketing");
 
@@ -139,6 +169,25 @@ export default async function MarketingPage() {
       facebookPublishEnabled = flags.facebook_publish_enabled === true;
       instagramPublishEnabled = flags.instagram_publish_enabled === true;
     }
+  }
+  // Separate read: a missing column or table (preview before the migration)
+  // must not blank the publish switches above. Unreadable means draft-only
+  // and an empty queue.
+  let socialReplyAutoPositive = false;
+  let socialReplyDrafts: SocialReplyQueueItem[] = [];
+  if (business) {
+    socialReplyAutoPositive = await isSocialReplyAutoPositive(business.id, db).catch(() => false);
+    const pending = await listPendingSocialReplies(business.id, db).catch(() => []);
+    socialReplyDrafts = pending.map((row) => ({
+      id: row.id,
+      platform: row.platform,
+      kind: row.kind,
+      author_name: row.author_name,
+      body: row.body,
+      draft_text: row.draft_text,
+      classification: row.classification,
+      last_error: row.last_error
+    }));
   }
   const marketingAllowed = marketingAutomationAllowedForTier(
     (business as { tier?: string | null } | null)?.tier
@@ -310,6 +359,12 @@ export default async function MarketingPage() {
               initialEnabled={facebookPublishEnabled}
             />
           </div>
+          <SocialReplyQueue
+            businessId={business.id}
+            initialAutoPositive={socialReplyAutoPositive}
+            initialDrafts={socialReplyDrafts}
+            copy={socialReplyCopy}
+          />
           <SocialPostsManager
             businessId={business.id}
             igConnected={igConnected}

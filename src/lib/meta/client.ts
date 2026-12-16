@@ -48,6 +48,11 @@ export const META_LOGIN_SCOPES = [
   // and omits it for everyone else. The social sweep reads the stored Page
   // token at publish time and fails only the Facebook row when it is absent.
   "pages_manage_posts",
+  // Public replies on Facebook comments and Page reviews. App Review may
+  // not have approved this scope yet: Meta grants it to people with a role
+  // on the app and omits it for everyone else. A missing grant leaves the
+  // draft in the owner queue instead of posting.
+  "pages_manage_engagement",
   "pages_messaging",
   "instagram_basic",
   "instagram_manage_messages",
@@ -346,6 +351,14 @@ async function graphRequest(
   return res.json().catch(() => null);
 }
 
+/** GET a Graph path. Callers build the path with graphPathId. */
+export async function graphRead(
+  path: string,
+  params: Record<string, string>
+): Promise<unknown> {
+  return graphRequest(path, params);
+}
+
 /* ------------------------------------------------------------------ */
 /* OAuth token exchanges                                               */
 /* ------------------------------------------------------------------ */
@@ -487,6 +500,10 @@ export const META_PAGE_SUBSCRIBED_FIELDS = [
   // connected before this shipped need re-subscribing:
   // debug/meta-resubscribe-pages.ts.
   "feed",
+  // Page recommendations (star ratings and positive/negative reviews).
+  // Pages connected before this shipped need re-subscribing:
+  // debug/meta-resubscribe-pages.ts.
+  "ratings",
   // Click-to-Messenger / m.me?ref= attribution. Without it we cannot say
   // which ad produced a conversation, on a lead-ads-first product.
   "messaging_referrals",

@@ -51,6 +51,10 @@ import { metaDmAutoReplyEnabled } from "@/lib/meta/dm-auto-reply";
 import { rateLimit } from "@/lib/rate-limit";
 import { logger } from "@/lib/logger";
 import {
+  recordSocialCommentDraft,
+  recordSocialReviewDraft
+} from "@/lib/social/engagement-runtime";
+import {
   processMetaEchoEvent,
   processMetaReferralEvent,
   processMetaTemplateStatusEvent,
@@ -241,6 +245,19 @@ function leadgenFormId(value: object): string | null {
 
 export type CommentPlatform = "instagram" | "facebook";
 
+export type MetaReviewEvent = {
+  /** Facebook Page ratings only. Instagram has no review object. */
+  platform: "facebook";
+  accountId: string;
+  /** open_graph_story_id: the node a public reply is posted on. */
+  reviewId: string;
+  text: string;
+  fromId: string;
+  fromName: string;
+  rating: number | null;
+  recommendation: string | null;
+};
+
 export type MetaCommentEvent = {
   /**
    * Which surface the comment is on. The two arrive in COMPLETELY different
@@ -303,6 +320,30 @@ const feedChangeValueSchema = z
       .object({
         id: z.union([z.string(), z.number()]).optional(),
         // Facebook says "name"; Instagram says "username".
+        name: z.string().optional()
+      })
+      .passthrough()
+      .optional()
+  })
+  .passthrough();
+
+/**
+ * Facebook Page ratings change (object "page", field "ratings").
+ * open_graph_story_id is the node a public reply is posted on. verb
+ * distinguishes add from edit and remove so an edit does not draft again.
+ */
+const ratingChangeValueSchema = z
+  .object({
+    verb: z.string().optional(),
+    open_graph_story_id: z.union([z.string(), z.number()]).optional(),
+    review_text: z.string().optional(),
+    reviewer_id: z.union([z.string(), z.number()]).optional(),
+    reviewer_name: z.string().optional(),
+    rating: z.union([z.string(), z.number()]).optional(),
+    recommendation_type: z.string().optional(),
+    reviewer: z
+      .object({
+        id: z.union([z.string(), z.number()]).optional(),
         name: z.string().optional()
       })
       .passthrough()
@@ -395,6 +436,8 @@ export type MetaWebhookEvents = {
   leadgen: MetaLeadgenEvent[];
   messages: MetaMessageEvent[];
   comments: MetaCommentEvent[];
+  /** Facebook Page ratings. */
+  reviews: MetaReviewEvent[];
   /** Page-side sends we did not make: a human took the thread. */
   echoes: MetaEchoEvent[];
   referrals: MetaReferralEvent[];
@@ -421,6 +464,7 @@ export function parseMetaWebhookBody(json: unknown): MetaWebhookEvents | null {
     leadgen: [],
     messages: [],
     comments: [],
+    reviews: [],
     echoes: [],
     referrals: [],
     templateStatuses: [],
@@ -533,6 +577,33 @@ export function parseMetaWebhookBody(json: unknown): MetaWebhookEvents | null {
             pageId,
             leadgenId,
             formId: leadgenFormId(change.value)
+          });
+          continue;
+        }
+        if (change.field === "ratings") {
+          const review = ratingChangeValueSchema.safeParse(change.value);
+          if (!review.success) continue;
+          const verb = review.data.verb;
+          if (verb && verb !== "add") continue;
+          const reviewId = String(review.data.open_graph_story_id ?? "");
+          const fromId = String(review.data.reviewer_id ?? review.data.reviewer?.id ?? "");
+          if (!entryId || !reviewId || (fromId && fromId === entryId)) continue;
+          const ratingRaw = review.data.rating;
+          const ratingNumber =
+            typeof ratingRaw === "number"
+              ? ratingRaw
+              : typeof ratingRaw === "string" && ratingRaw.trim() !== ""
+                ? Number(ratingRaw)
+                : Number.NaN;
+          events.reviews.push({
+            platform: "facebook",
+            accountId: entryId,
+            reviewId,
+            text: review.data.review_text?.trim() ?? "",
+            fromId,
+            fromName: (review.data.reviewer_name ?? review.data.reviewer?.name ?? "").trim(),
+            rating: Number.isInteger(ratingNumber) ? ratingNumber : null,
+            recommendation: review.data.recommendation_type?.trim() || null
           });
           continue;
         }
@@ -728,6 +799,7 @@ export async function processMetaCommentEvent(event: MetaCommentEvent): Promise<
     return false;
   }
 
+  let flowOk = false;
   try {
     const result = await processWebhookFlowEvent(connection.business_id, {
       source: isInstagram ? INSTAGRAM_COMMENT_FLOW_SOURCE : FACEBOOK_COMMENT_FLOW_SOURCE,
@@ -755,7 +827,7 @@ export async function processMetaCommentEvent(event: MetaCommentEvent): Promise<
       enqueued: result.enqueued,
       flowsMatched: result.flowsMatched
     });
-    return true;
+    flowOk = true; // pragma: allowlist secret
   } catch (err) {
     logger.warn("meta comment processing failed", {
       businessId: connection.business_id,
@@ -764,8 +836,55 @@ export async function processMetaCommentEvent(event: MetaCommentEvent): Promise<
       commentId,
       error: err instanceof Error ? err.message : String(err)
     });
+  }
+  await recordSocialCommentDraft(
+    {
+      platform,
+      externalId: commentId,
+      parentId: event.mediaId,
+      body: event.text,
+      authorId: event.fromId,
+      authorName: event.fromUsername
+    },
+    { id: connection.id, business_id: connection.business_id }
+  );
+  return flowOk;
+}
+
+/**
+ * Draft a reply for one Facebook Page review. Never throws. Returns
+ * true when the Page is connected and the draft attempt finished // pragma: allowlist secret
+ * (the recorder swallows its own errors).
+ */
+export async function processMetaReviewEvent(event: MetaReviewEvent): Promise<boolean> {
+  const limiter = rateLimit(`meta-webhook-review:${event.accountId}`, META_WEBHOOK_RATE);
+  if (!limiter.success) {
+    logger.warn("meta review webhook rate limited", { accountId: event.accountId });
     return false;
   }
+  const connection = await getActiveMetaConnectionByPageId(event.accountId).catch((err) => {
+    logger.warn("meta review connection lookup failed", {
+      accountId: event.accountId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return null;
+  });
+  if (!connection) {
+    logger.warn("meta review for unconnected page", { accountId: event.accountId });
+    return false;
+  }
+  await recordSocialReviewDraft(
+    {
+      externalId: event.reviewId,
+      body: event.text,
+      authorId: event.fromId,
+      authorName: event.fromName,
+      rating: event.rating,
+      recommendation: event.recommendation
+    },
+    { id: connection.id, business_id: connection.business_id }
+  );
+  return true; // pragma: allowlist secret
 }
 
 /**
@@ -1005,6 +1124,9 @@ export async function processMetaWebhookEvents(events: MetaWebhookEvents): Promi
   }
   for (const event of events.comments) {
     if (await processMetaCommentEvent(event)) handled += 1;
+  }
+  for (const event of events.reviews) {
+    if (await processMetaReviewEvent(event)) handled += 1;
   }
   let messagesEnqueued = 0;
   let messagesRateLimited = 0;

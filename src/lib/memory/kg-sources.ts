@@ -96,6 +96,14 @@ export const KG_SOURCES = {
     status: "exempt",
     reason: "Derivative of ingested identity/website content; no novel facts."
   },
+  /** Public comment and review replies. The draft is assistant text, and
+   * the inbound comment is not a fact the business stated. Identity and
+   * soul, which the draft reads, are already ingested. */
+  social_comment_replies: {
+    status: "exempt",
+    reason:
+      "Public replies are drafted from identity and soul, which are already ingested. Inbound comment text is not tenant knowledge."
+  },
   /** Platform blog: HQ marketing content, not tenant knowledge. */
   platform_blog: { status: "exempt", reason: "Platform content, not tenant knowledge." },
   /** Authored contact notes (contact_notes): the team's running log on a
