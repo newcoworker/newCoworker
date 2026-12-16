@@ -1692,6 +1692,9 @@ export async function pollCalendarTriggers(
         // Held until every bucket has run. The escalation lookback counts
         // rows as consecutive failing polls, so this poll writes one row.
         const sourceFailures: Array<{ source: CalendarSource; message: string }> = [];
+        // A quiet 503 must not look like "no failures" after the loop, or
+        // the healthy stamp below would wipe the backoff on the same tick.
+        let quietFailures = 0;
         for (const [source, target] of targets) {
         const collected: CalendarEventInput[] = [];
         const seenIds = new Set<string>();
@@ -1759,7 +1762,10 @@ export async function pollCalendarTriggers(
               httpStatus: transientStatusFromMessage(message),
               notify: true // pragma: allowlist secret
             });
-            if (decision.quiet) continue;
+            if (decision.quiet) {
+              quietFailures += 1;
+              continue;
+            }
           }
           sourceFailures.push({ source, message });
         }
@@ -1784,7 +1790,12 @@ export async function pollCalendarTriggers(
           bucketSourceFailures = sourceFailures;
           bucketSourceTargets = targets.size;
         }
-        if (conn.provider === "google" && targets.size > 0 && sourceFailures.length === 0) {
+        if (
+          conn.provider === "google" &&
+          targets.size > 0 &&
+          sourceFailures.length === 0 &&
+          quietFailures === 0
+        ) {
           await recordProviderSignal({
             provider: "google",
             businessId,
@@ -1793,7 +1804,9 @@ export async function pollCalendarTriggers(
             notify: false
           });
         }
-        if (targets.size > 0 && sourceFailures.length < targets.size) bucketPolled = true;
+        if (targets.size > 0 && sourceFailures.length + quietFailures < targets.size) {
+          bucketPolled = true; // pragma: allowlist secret
+        }
       }
 
       // Freed-slot hook: every DUE cancellation observed this tick vacates

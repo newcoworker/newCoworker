@@ -1451,6 +1451,9 @@ describe("pollCalendarTriggers", () => {
     expect(recordProviderSignal).toHaveBeenCalledWith(
       expect.objectContaining({ provider: "google", status: "degraded", httpStatus: 503 })
     );
+    expect(recordProviderSignal).not.toHaveBeenCalledWith(
+      expect.objectContaining({ provider: "google", status: "healthy" })
+    );
     expect(recordSystemLog).not.toHaveBeenCalledWith(
       expect.objectContaining({ event: "ai_flow_calendar_poll_failed" })
     );

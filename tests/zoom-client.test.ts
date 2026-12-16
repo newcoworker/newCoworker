@@ -654,6 +654,26 @@ describe("zoom connection health", () => {
     );
   });
 
+  it("records a rejected Zoom token as needing reconnect, not as healthy", async () => {
+    getZoomConnection.mockResolvedValue(row());
+    providerCallBlocked.mockResolvedValue(false);
+    fetchMock.mockResolvedValueOnce(jsonResponse(401, {}));
+    await expect(
+      zoomRequestForBusiness(BIZ, { endpoint: "/users/me", method: "GET" })
+    ).resolves.toBeNull();
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: "zoom",
+        connectionId: "zc-1",
+        status: "needs_reauth",
+        notify: false
+      })
+    );
+    expect(recordProviderSignal).not.toHaveBeenCalledWith(
+      expect.objectContaining({ status: "healthy" })
+    );
+  });
+
   it("clears a degraded Zoom connection after a successful API call", async () => {
     getZoomConnection.mockResolvedValue(row());
     providerCallBlocked.mockResolvedValue(false);
