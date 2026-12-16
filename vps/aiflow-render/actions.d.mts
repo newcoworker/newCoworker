@@ -217,9 +217,26 @@ export function contactCardBlock(
 /** How long the contact-card download listener stays open. Appear wait plus click. */
 export const CONTACT_CARD_DOWNLOAD_MS: number;
 
+/** A heal report the sidecar attaches when a control or expected line was missing. */
+export interface BrowseHealReport {
+  decision: string;
+  failure?: string;
+  reason: string;
+  configuredTarget?: string;
+  healedTarget: string;
+  confidence?: string;
+  destructive?: boolean;
+  applied: boolean;
+  suggestionFrom?: string;
+  suggestionTo?: string;
+  controls?: Array<{ role: string; name: string }>;
+}
+
 /** How far a click sequence got, plus when the last click landed. */
 export interface ActionRunResult {
   completed: number;
+  /** Present when a missing control or expected line was recovered or handed off. */
+  heals?: BrowseHealReport[];
   /** ISO time of the last click that landed. Absent when no click landed. */
   actionStartedAt?: string;
   /** Set when a referrals row click was recovered inside this request. */
@@ -246,12 +263,33 @@ export interface ActionRunResult {
     after?: { screenshotBase64?: string; pageSource?: string };
   }>;
 }
+export function readInteractiveControls(
+  page: RenderPage
+): Promise<Array<{ role: string; name: string }>>;
+export function readHealPageText(page: RenderPage): Promise<string>;
+export function clickHealControl(
+  page: RenderPage,
+  name: string,
+  onDispatch?: () => void
+): Promise<void>;
+export function tryHealFailedAction(
+  page: RenderPage,
+  action: unknown,
+  error: unknown,
+  opts?: { expectText?: string; healClicks?: number; onDispatch?: () => void; vision?: unknown }
+): Promise<{ recovered: boolean; clicked: boolean; report: BrowseHealReport | null }>;
+export function recoverExpectText(
+  page: RenderPage,
+  opts?: { expectText?: string; actions?: unknown; healClicks?: number; onDispatch?: () => void; vision?: unknown }
+): Promise<{ ok: boolean; report: BrowseHealReport }>;
 export function failedActionResult(acted: ActionRunResult, error: string): ActionRunResult;
 export function performActions(
   page: RenderPage,
   actions: readonly RenderAction[],
   opts?: {
     referralId?: string;
+    /** Postcondition text. A miss can be treated as already done. */
+    expectText?: string;
     capture?: (
       page: RenderPage,
       signal?: AbortSignal

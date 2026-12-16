@@ -372,8 +372,8 @@ describe("browse heal inside the render session", () => {
     );
     expect(healed.recovered).toBe(true); // pragma: allowlist secret
     expect(healed.clicked).toBe(true); // pragma: allowlist secret
-    expect(healed.report.decision).toBe("retried");
-    expect(healed.report.applied).toBe(true); // pragma: allowlist secret
+    expect(healed.report?.decision).toBe("retried");
+    expect(healed.report?.applied).toBe(true); // pragma: allowlist secret
     expect(clicked).toEqual(["Continue"]);
   });
 
@@ -390,7 +390,7 @@ describe("browse heal inside the render session", () => {
     );
     expect(healed.recovered).toBe(true); // pragma: allowlist secret
     expect(healed.clicked).toBe(false);
-    expect(healed.report.decision).toBe("already_done");
+    expect(healed.report?.decision).toBe("already_done");
     expect(clicks()).toBe(0);
   });
 
@@ -406,8 +406,8 @@ describe("browse heal inside the render session", () => {
       new Error("no matching control on the page")
     );
     expect(healed.recovered).toBe(false);
-    expect(healed.report.decision).toBe("handoff");
-    expect(healed.report.reason).toContain("did not accept the click");
+    expect(healed.report?.decision).toBe("handoff");
+    expect(healed.report?.reason).toContain("did not accept the click");
 
     const ignored = await tryHealFailedAction(
       page,
@@ -429,7 +429,7 @@ describe("browse heal inside the render session", () => {
       healClicks: 0
     });
     expect(recovered.ok).toBe(true); // pragma: allowlist secret
-    expect(recovered.report.decision).toBe("retried");
+    expect(recovered.report?.decision).toBe("retried");
 
     const stuck = healPage({
       text: "Lead is now reserved",
@@ -440,8 +440,8 @@ describe("browse heal inside the render session", () => {
       actions: [{ kind: "click_text", target: "Next" }]
     });
     expect(failed.ok).toBe(false);
-    expect(failed.report.decision).toBe("handoff");
-    expect(failed.report.applied).toBe(true); // pragma: allowlist secret
+    expect(failed.report?.decision).toBe("handoff");
+    expect(failed.report?.applied).toBe(true); // pragma: allowlist secret
 
     const refused = healPage({
       text: "Lead is now reserved",
@@ -453,7 +453,7 @@ describe("browse heal inside the render session", () => {
       actions: [{ kind: "click_text", target: "Next" }]
     });
     expect(blocked.ok).toBe(false);
-    expect(blocked.report.reason).toContain("did not accept the click");
+    expect(blocked.report?.reason).toContain("did not accept the click");
   });
 
   it("counts a healed click as a completed action inside performActions", async () => {
