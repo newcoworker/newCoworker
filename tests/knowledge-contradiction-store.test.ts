@@ -8,6 +8,7 @@ import {
   claimConflictDispatch,
   claimConflictResolution,
   conflictNeedsValueUpdate,
+  detectedConflictMatchesRow,
   findMatchingConflict,
   getConflictById,
   insertConflict,
@@ -21,6 +22,7 @@ import {
   releaseConflictDispatch,
   releaseConflictResolution,
   reopenConflict,
+  retireFalsePositiveConflict,
   updateConflictValues,
   type KnowledgeConflictRow
 } from "@/lib/knowledge-contradictions/store";
@@ -319,6 +321,10 @@ describe("knowledge-contradiction store", () => {
     ];
     const merged = await mergeConflictLocations(reopened, withNewLocation);
     expect(merged.values[0].locations).toHaveLength(2);
+    const retired = await retireFalsePositiveConflict(inserted.id);
+    expect(retired?.status).toBe("dismissed");
+    expect(retired?.resolved_by).toBe("system:knowledge-contradiction");
+    expect(retired?.resolution?.dismissed).toBe(true); // pragma: allowlist secret
     expect(vi.mocked(createSupabaseServiceClient).mock.calls.length).toBeGreaterThan(0);
   });
 
@@ -1264,5 +1270,22 @@ describe("knowledge-contradiction store", () => {
     await expect(updateConflictValues("x", detected().values, db as never)).rejects.toThrow(
       "updateConflictValues: boom"
     );
+    db.failNext = failing;
+    await expect(retireFalsePositiveConflict("x", db as never)).rejects.toThrow(
+      "retireFalsePositiveConflict: boom"
+    );
+  });
+
+  it("retires an open formatting conflict and misses a row that is already settled", async () => {
+    const db = new FakeDb();
+    const row = await insertConflict(BIZ, detected(), db as never);
+    expect(detectedConflictMatchesRow(row, detected())).toBe(true); // pragma: allowlist secret
+    const other = detected();
+    other.factKey = "phone";
+    other.kind = "phone";
+    expect(detectedConflictMatchesRow(row, other)).toBe(false);
+    const retired = await retireFalsePositiveConflict(row.id, db as never);
+    expect(retired?.status).toBe("dismissed");
+    expect(await retireFalsePositiveConflict(row.id, db as never)).toBeNull();
   });
 });

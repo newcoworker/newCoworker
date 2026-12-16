@@ -1389,7 +1389,9 @@ function dayQualifiersIn(text: string): Set<string> {
  */
 export function dayQualifierForConflict(factKey: string): string | null {
   if (!factKey.startsWith("hours:")) return null;
-  return factKey.slice("hours:".length);
+  // A location suffix ("hours:weekday@downtown") is not part of the day.
+  const qualifier = factKey.slice("hours:".length).split("@")[0] as string;
+  return qualifier === "" ? null : qualifier;
 }
 
 /**
@@ -1414,6 +1416,193 @@ function sentenceSpan(text: string, start: number, end: number): { start: number
     }
   }
   return { start: sentenceStart, end: sentenceEnd };
+}
+
+const NAMED_PLACE_RE =
+  /\b(?:at|for)\s+(?:the\s+|our\s+)?([a-z0-9]+(?:\s+[a-z0-9]+){0,2})\s+(?:location|studio|branch|office|shop|gym)\b/gi;
+const SHORT_PLACE_RE =
+  /\b(downtown|uptown|north|south|east|west|second|satellite)\s+(?:location|studio|branch|office)\b/gi;
+
+function placeTokenFrom(raw: string): string | null {
+  const skip = new Set(["business", "main", "our", "the", "front", "same", "this", "open", "new"]);
+  const token = raw
+    .toLowerCase()
+    .trim()
+    .split(/\s+/)
+    .filter((word) => word !== "" && !skip.has(word))
+    .join("-");
+  if (token === "" || token.length > 40) return null;
+  if (/^(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekday|weekend)\b/.test(token)) {
+    return null;
+  }
+  return token;
+}
+
+/**
+ * Places in one clause. A longer phrase wins when it overlaps a shorter
+ * one ("at the east downtown location" is one place, not also downtown).
+ */
+function placesIn(
+  sentence: string,
+  patterns: RegExp[] = [NAMED_PLACE_RE, SHORT_PLACE_RE]
+): Array<{ index: number; end: number; token: string }> {
+  const found: Array<{ index: number; end: number; token: string }> = [];
+  for (const pattern of patterns) {
+    const re = new RegExp(pattern.source, "gi");
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(sentence)) !== null) {
+      const token = placeTokenFrom(match[1] as string);
+      if (!token) continue;
+      const index = match.index;
+      found.push({ index, end: index + match[0].length, token });
+    }
+  }
+  found.sort((a, b) => b.end - b.index - (a.end - a.index));
+  const kept: Array<{ index: number; end: number; token: string }> = [];
+  for (const place of found) {
+    if (kept.some((prior) => place.index < prior.end && prior.index < place.end)) continue;
+    kept.push(place);
+  }
+  kept.sort((a, b) => a.index - b.index);
+  return kept;
+}
+
+type HourClause = { start: number; end: number; text: string };
+
+function clauseHasHours(text: string): boolean {
+  return new RegExp(HOURS_RE.source, "i").test(text);
+}
+
+/**
+ * Comma and semicolon always split. "and" splits only when both sides
+ * state hours ("downtown 9am-5pm and uptown 10am-6pm"). "downtown and
+ * uptown, open 9am-5pm" stays one place list, so it is not one location.
+ */
+function hourClauses(sentence: string): HourClause[] {
+  const clauses: HourClause[] = [];
+  const breaks = /[,;]/g;
+  let start = 0;
+  let match: RegExpExecArray | null;
+  while ((match = breaks.exec(sentence)) !== null) {
+    clauses.push(...splitAndRanges({ start, end: match.index, text: sentence.slice(start, match.index) }));
+    start = match.index + match[0].length;
+  }
+  clauses.push(...splitAndRanges({ start, end: sentence.length, text: sentence.slice(start) }));
+  return clauses;
+}
+
+function splitAndRanges(clause: HourClause): HourClause[] {
+  const parts = clause.text.split(/\band\b/i);
+  if (parts.length < 2 || !parts.every((part) => clauseHasHours(part))) return [clause];
+  const pieces: HourClause[] = [];
+  let cursor = 0;
+  for (const part of parts) {
+    const local = clause.text.indexOf(part, cursor);
+    pieces.push({ start: clause.start + local, end: clause.start + local + part.length, text: part });
+    cursor = local + part.length;
+  }
+  return pieces;
+}
+
+/**
+ * Place for the hours range at `at`. The place in the same clause wins,
+ * whether it is written before the range ("Downtown open 9am-5pm") or
+ * after it ("9am-5pm at the north studio"). A place in the previous
+ * clause is used only when that clause has no hours of its own
+ * ("Downtown, open 9am-5pm"). A place after an earlier range stays with
+ * that range. Two places for one range name nothing.
+ */
+function hoursPlaceToken(text: string, at: number): string | null {
+  const span = sentenceSpan(text, at, at);
+  const sentence = text.slice(span.start, span.end);
+  const local = Math.max(0, at - span.start);
+  const clauses = hourClauses(sentence);
+  let clauseIndex = clauses.findIndex((clause) => local >= clause.start && local <= clause.end);
+  // The last clause runs through the end of the sentence, so local is inside one.
+  /* c8 ignore next */
+  if (clauseIndex < 0) clauseIndex = clauses.length - 1;
+  const clause = clauses[clauseIndex] as HourClause;
+  const own = placesIn(clause.text);
+  if (own.length === 1) return (own[0] as { token: string }).token;
+  if (own.length > 1) return null;
+  const next = clauses[clauseIndex + 1];
+  // "9am-5pm, at the downtown location" is an explicit attachment, so it
+  // wins over a place merely mentioned earlier. A bare later mention
+  // ("the north studio is nearby") does not.
+  if (next && !clauseHasHours(next.text)) {
+    const trailing = explicitPlace(next.text);
+    if (trailing) return trailing;
+  }
+  return placeNamedBefore(clauses, clauseIndex);
+}
+
+/**
+ * One "at" or "for" place that the clause is about. Words before the
+ * place ("parking is at the north studio") are a separate note. Words
+ * after it stay with this place, including a schedule note ("by
+ * appointment", "daily") or a short modifier ("only", "(main)").
+ * Another place after it is not one location.
+ */
+function explicitPlace(text: string): string | null {
+  const places = placesIn(text, [NAMED_PLACE_RE]);
+  if (places.length !== 1) return null;
+  const place = places[0] as { index: number; end: number; token: string };
+  const before = text.slice(0, place.index).replace(/[^a-z0-9]+/gi, " ").trim();
+  if (before !== "" && !/^(?:and|or)$/i.test(before)) return null;
+  if (placesIn(text.slice(place.end)).length > 0) return null;
+  return place.token;
+}
+
+/** One place in `text`, or null when it names none or more than one. */
+function onePlace(text: string): string | null {
+  const places = placesIn(text);
+  if (places.length !== 1) return null;
+  return (places[0] as { token: string }).token;
+}
+
+/** A single place written before the hours in `text`. A place after the hours belongs only to that range. */
+function leadingPlace(text: string): string | null {
+  const places = placesIn(text);
+  if (places.length !== 1) return null;
+  const hours = new RegExp(HOURS_RE.source, "i").exec(text);
+  // Caller only passes a clause that already contains hours.
+  /* c8 ignore next */
+  if (!hours) return null;
+  if ((places[0] as { index: number }).index < (hours.index as number)) {
+    return (places[0] as { token: string }).token;
+  }
+  return null;
+}
+
+/**
+ * The place that leads this hours clause: the previous place-only
+ * clause, or the place on an earlier "and" partner ("at the north
+ * studio, 9am-5pm and 10am-6pm"). A place that only follows an earlier
+ * range stays with that range.
+ */
+function placeNamedBefore(clauses: HourClause[], clauseIndex: number): string | null {
+  if (clauseIndex === 0) return null;
+  const previous = clauses[clauseIndex - 1] as HourClause;
+  if (!clauseHasHours(previous.text)) {
+    const beforePrevious = clauseIndex >= 2 ? (clauses[clauseIndex - 2] as HourClause) : undefined;
+    if (beforePrevious && clauseHasHours(beforePrevious.text) && placesIn(beforePrevious.text).length === 0) {
+      return null;
+    }
+    return onePlace(previous.text);
+  }
+  // Share only a place written before the earlier range. A place after
+  // that range ("9am-5pm at the north studio, 10am-6pm") stays with it.
+  const shared = leadingPlace(previous.text);
+  if (shared) return shared;
+  if (clauseIndex < 2) return null;
+  const lead = clauses[clauseIndex - 2] as HourClause;
+  if (clauseHasHours(lead.text)) return null;
+  // A place-only clause that trails an earlier range ("9am-5pm, at the
+  // north studio, 10am-6pm, Saturday 11am-3pm") is not a lead-in for
+  // the range after that.
+  const beforeLead = clauseIndex >= 3 ? (clauses[clauseIndex - 3] as HourClause) : undefined;
+  if (beforeLead && clauseHasHours(beforeLead.text) && placesIn(beforeLead.text).length === 0) return null;
+  return onePlace(lead.text);
 }
 
 /**
@@ -2371,14 +2560,108 @@ function lineAround(
 }
 
 const PHONE_ROLE_RE =
-  /([A-Za-z][A-Za-z'’-]*)'s\s+(personal\s+)?(?:number|line|phone)\b|(personal|business)\s+(?:number|line|phone)\b/gi;
+  /([A-Za-z][A-Za-z'’-]*)'s\s+(?:(personal|business|contact|cell|mobile|direct)\s+)?(?:number|line|phone|cell|mobile)\b|(personal|business|cell|mobile|owner)\s+(?:number|line|phone|cell)\b|(?:secondary|second|other)\s+location(?:\s+(?:phone|line|number))?|(?:branch|location)\s+(?:phone|line|number)\b|(?:staff|team)\s+(?:phone|line|number|cell)\b|(?:lead|caller)\s+(?:phone|line|number)\b/gi;
+
+/** Words that look like a name but name the line, not a person. */
+const PHONE_NAME_BLOCK = new Set([
+  "Call",
+  "Text",
+  "Phone",
+  "Business",
+  "Office",
+  "Main",
+  "Our",
+  "The",
+  "Use",
+  "Ring",
+  "Dial",
+  "Number",
+  "Line",
+  "Contact",
+  "Owner",
+  "Staff",
+  "Team",
+  "Cell",
+  "Mobile",
+  "Primary",
+  "New",
+  "Old",
+  "This",
+  "Your"
+]);
 
 function labelFromRole(match: RegExpExecArray): string {
-  if (match[2] || (match[3] ?? "").toLowerCase() === "personal") return "personal line";
-  if ((match[3] ?? "").toLowerCase() === "business") return "business line";
-  const name = (match[1] as string).trim();
-  if (/^business$/i.test(name)) return "business line";
-  return `${name.toLowerCase()}'s number`;
+  const text = match[0].toLowerCase();
+  if (/'s\b/.test(text)) {
+    const name = (match[1] as string).trim();
+    if (/^business$/i.test(name) && !/\b(?:personal|contact|cell|mobile|direct)\b/.test(text)) {
+      return "business line";
+    }
+    if (/\bpersonal\b/.test(text)) return "personal line";
+    return `${name.toLowerCase()}'s number`;
+  }
+  if (/\b(?:personal|cell|mobile|owner)\b/.test(text) && !/\bbusiness\b/.test(text)) return "personal line";
+  if (/\b(?:staff|team)\b/.test(text)) return "staff line";
+  if (/\b(?:lead|caller)\b/.test(text)) return "lead phone";
+  if (/\b(?:location|branch)\b/.test(text)) return "location phone";
+  return "business line";
+}
+
+/**
+ * A titled person immediately before the business-line phrase in this
+ * window ("Coach Brett business line"). One modifier ("Current business
+ * line") or a business name ("Acme Plumbing business line") is still
+ * the main line. The window is only the text for this number, so an
+ * earlier staff line does not relabel the main line later on the same line.
+ */
+function personBeforeBusinessPhrase(window: string): boolean {
+  const roleRe = /\bbusiness\s+(?:number|line|phone)\b/i;
+  const match = roleRe.exec(window);
+  if (!match) return false;
+  const before = window.slice(0, match.index).replace(/[\s:;|/-]+$/g, "");
+  // "Dr. Smith" and "Head Coach Brett". The title may carry a period
+  // and need not be the first word.
+  // The title and the name after it. A word before the title ("New Coach Brett")
+  // is not part of the match, so a blocked prefix does not hide the person.
+  const name = /((?:Coach|Dr|Mr|Mrs|Ms|Miss|Prof)\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)$/.exec(before);
+  if (!name) return false;
+  const parts = (name[1] as string).replace(/\./g, "").split(/\s+/);
+  return !parts.some((part) => PHONE_NAME_BLOCK.has(part));
+}
+
+/** A team, staff, handoff, or roster heading above `start`. */
+function teamHeadingBefore(text: string, start: number): boolean {
+  const headings = [...text.slice(0, start).matchAll(/(?:^|\n)#{1,6}\s+([^\n]+)/g)];
+  const last = headings[headings.length - 1];
+  if (!last) return false;
+  return /\b(?:team|staff|handoffs?|roster)\b/i.test(last[1] as string);
+}
+
+/**
+ * "Kingsley Moyo 7808003760" under a team heading: a person, not the
+ * main line. One capitalized word is not enough ("Reach 555-0100" is
+ * a verb). Two title-case words outside a team heading are a business
+ * name, not a person, so they do not clear the stored business line.
+ */
+function nameBesidePhone(text: string, start: number): string | null {
+  if (!teamHeadingBefore(text, start)) return null;
+  const { line, localStart } = lineAround(text, start, start);
+  const before = textSincePreviousPhone(line, localStart).replace(/[\s:;|/-]+$/g, "");
+  const match = /(?:^|[\s,;(])([A-Z][a-z]+\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)$/.exec(before);
+  if (!match) return null;
+  const parts = (match[1] as string).split(/\s+/);
+  if (parts.some((part) => PHONE_NAME_BLOCK.has(part))) return null;
+  return `${(match[1] as string).toLowerCase()}'s number`;
+}
+
+/** Text after the previous phone on this line, so a role phrase does not stick to the next number. */
+function textSincePreviousPhone(line: string, localStart: number): string {
+  const before = line.slice(0, localStart);
+  const re = /\d{3}[-.\s)]*\d{3}[-.\s]*\d{4}|\+\d[\d\s().-]{6,}\d/g;
+  let end = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(before)) !== null) end = match.index + match[0].length;
+  return before.slice(end);
 }
 
 /** Last role phrase in `window`, the one nearest a phone that follows it. */
@@ -2403,12 +2686,21 @@ function firstRolePhrase(window: string): string | null {
  */
 function phoneLabelAt(text: string, start: number, end: number): string | null {
   const { line, localStart, localEnd } = lineAround(text, start, end);
-  const before = lastRolePhrase(line.slice(0, localStart));
-  if (before) return before;
-  const after = line.slice(localEnd);
-  const nextPhone = /\d{3}[-.\s)]*\d{3}[-.\s]*\d{4}/.exec(after);
-  const window = nextPhone ? after.slice(0, nextPhone.index) : after.slice(0, 48);
-  return firstRolePhrase(window);
+  const sincePrev = textSincePreviousPhone(line, localStart);
+  const before = lastRolePhrase(sincePrev);
+  let label = before;
+  let roleWindow = sincePrev;
+  if (!label) {
+    const after = line.slice(localEnd);
+    const nextPhone = /\d{3}[-.\s)]*\d{3}[-.\s]*\d{4}/.exec(after);
+    const window = nextPhone ? after.slice(0, nextPhone.index) : after.slice(0, 48);
+    label = firstRolePhrase(window);
+    roleWindow = window;
+  }
+  // "Coach Brett business line" is Brett's line. "The business line" is the main line.
+  if (label === "business line" && personBeforeBusinessPhrase(roleWindow)) return "staff line";
+  if (label) return label;
+  return nameBesidePhone(text, start);
 }
 
 /** Only punctuation and space, so the words attach to this number and not a later clause. */
@@ -2702,9 +2994,11 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
       const spanKey = `${span.start}-${span.end}`;
       const start = toMinutes(match[1] as string, match[2], match[3] as string);
       const end = toMinutes(match[4] as string, match[5], match[6] as string);
+      const place = hoursPlaceToken(text, matchStart);
+      const dayKey = canonicalHoursKey(days);
       const list = bySentence.get(spanKey) ?? [];
       list.push({
-        key: canonicalHoursKey(days),
+        key: place ? `${dayKey}@${place}` : dayKey,
         normalized: `${start}-${end}`,
         excerpt: match[0].trim().replace(/\s+/g, " "),
         days,
@@ -2823,8 +3117,8 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     );
     if (skipped) continue;
     if (ambiguous && days.size > 0) continue;
-    const factKey = canonicalHoursKey(days);
-    const qualifier = factKey === "hours" ? null : factKey.slice("hours:".length);
+    const baseKey = canonicalHoursKey(days);
+    const qualifier = baseKey === "hours" ? null : baseKey.slice("hours:".length);
     // Round 21 (blocker 1, general guard): a day key is emitted
     // only when the rewrite can pin it to exactly one sentence span
     // for this excerpt. Several sentences stating the same day's
@@ -2833,6 +3127,9 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     if (qualifier !== null && daySentenceSpans(text, display, qualifier).length !== 1) {
       continue;
     }
+    const place = hoursPlaceToken(text, matchStart);
+    const factKey = place ? `${baseKey}@${place}` : baseKey;
+    const placeLabel = place ? ` at ${place.replace(/-/g, " ")}` : "";
     push({
       kind: "hours",
       factKey,
@@ -2840,14 +3137,15 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
       // "business hours", so the UNCONFIRMED FACTS note showed the
       // same label twice and the chat tool's fact match refused as
       // ambiguous. Unqualified hours keep the bare label. A
-      // multi-day qualifier capitalizes each day in turn.
+      // multi-day qualifier capitalizes each day in turn. A place
+      // suffix keeps that location's hours off every other location.
       factLabel:
         qualifier === null
-          ? "business hours"
+          ? `business hours${placeLabel}`
           : `business hours (${qualifier
               .split("+")
               .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-              .join("+")})`,
+              .join("+")})${placeLabel}`,
       displayValue: display,
       normalized: `${start}-${end}`,
       excerpt: display,

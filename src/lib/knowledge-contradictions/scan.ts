@@ -65,6 +65,7 @@ import {
   KNOWLEDGE_CONFLICTS_HREF,
   factValuesAgree,
   contactPhonesFromEntities,
+  isBusinessOwnOrganization,
   type ConflictSource,
   type DetectContacts,
   type DetectedConflict,
@@ -84,12 +85,15 @@ import {
 import {
   claimConflictDispatch,
   conflictNeedsValueUpdate,
+  detectedConflictMatchesRow,
   findMatchingConflict,
   insertConflict,
+  listOpenConflicts,
   listResolvedConflicts,
   markConflictAlerted,
   mergeConflictLocations,
   releaseConflictDispatch,
+  retireFalsePositiveConflict,
   updateConflictValues,
   type KnowledgeConflictRow
 } from "./store";
@@ -350,6 +354,10 @@ type ScanBusinessDeps = {
   hasRecentDigest?: (businessId: string, now: Date) => Promise<boolean>;
   /** Whether this tenant already has any knowledge_conflicts row. */
   hasPriorConflicts?: (businessId: string) => Promise<boolean>;
+  /** Open rows, so a phone conflict the detector no longer emits can be retired. */
+  listOpen?: typeof listOpenConflicts;
+  /** Dismiss an open row the detector no longer emits. */
+  retireFalsePositive?: typeof retireFalsePositiveConflict;
   /** Review mode: detect and record, never store, hold off, or alert. */
   dryRun?: boolean;
   /** Review mode: include groups the detector dropped, and why. */
@@ -385,6 +393,9 @@ async function loadEntities(businessId: string): Promise<MemoryEntityRow[]> {
   try {
     return await listMemoryEntities(businessId);
   } catch (err) {
+    // The contact list must still load. A failed entity read drops
+    // organization phones from the contact set, but customer rows in
+    // the contacts table stay, so a lead number is still suppressed.
     logger.warn("knowledge-contradiction-sweep: entity read failed", {
       businessId,
       error: err instanceof Error ? err.message : String(err)
@@ -484,6 +495,18 @@ async function readRecentDigest(businessId: string, now: Date): Promise<boolean>
   }
 }
 
+async function readOpenConflicts(businessId: string): Promise<KnowledgeConflictRow[]> {
+  try {
+    return await listOpenConflicts(businessId);
+  } catch (err) {
+    logger.warn("knowledge-contradiction-sweep: open-conflict read failed, not retiring", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return [];
+  }
+}
+
 async function readPriorConflicts(businessId: string): Promise<boolean> {
   try {
     const db = await createSupabaseServiceClient();
@@ -511,7 +534,10 @@ function resolveScanDeps(deps: ScanBusinessDeps): Required<
     client: deps.client,
     fetchConfig: deps.fetchConfig ?? getBusinessConfig,
     fetchFacts: deps.fetchFacts ?? listActiveFactsForBusiness,
-    fetchEntities: deps.fetchEntities ?? loadEntities,
+    // listMemoryEntities throws on failure. gatherSources records that
+    // and skips phone-conflict retirement. loadEntities swallows the
+    // same failure for the contact list, so customer phones stay suppressed.
+    fetchEntities: deps.fetchEntities ?? listMemoryEntities,
     fetchBusiness:
       deps.fetchBusiness ??
       (async (id: string) => {
@@ -546,6 +572,8 @@ function resolveScanDeps(deps: ScanBusinessDeps): Required<
     contradictionAlertsEnabled: deps.contradictionAlertsEnabled ?? readOwnerWantsContradictionAlerts,
     hasRecentDigest: deps.hasRecentDigest ?? readRecentDigest,
     hasPriorConflicts: deps.hasPriorConflicts ?? readPriorConflicts,
+    listOpen: deps.listOpen ?? readOpenConflicts,
+    retireFalsePositive: deps.retireFalsePositive ?? retireFalsePositiveConflict,
     dryRun: deps.dryRun === true, // pragma: allowlist secret
     verbose: Boolean(deps.verbose)
   };
@@ -596,19 +624,31 @@ function isOwnOwnerAlert(text: string): boolean {
 async function gatherSources(
   businessId: string,
   deps: ReturnType<typeof resolveScanDeps>
-): Promise<{ sources: ConflictSource[]; contacts: DetectContacts }> {
+): Promise<{ sources: ConflictSource[]; contacts: DetectContacts; entityReadFailed: boolean }> {
   const sinceIso = new Date(
     deps.now().getTime() - OUTBOUND_WINDOW_DAYS * 24 * 60 * 60 * 1000
   ).toISOString();
-  const [config, facts, entities, business, flows, outbound, contacts] = await Promise.all([
+  const entityLoad = deps.fetchEntities(businessId).then(
+    (rows) => ({ rows, failed: false }),
+    (err: unknown) => {
+      logger.warn("knowledge-contradiction-sweep: entity read failed", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return { rows: [] as MemoryEntityRow[], failed: true }; // pragma: allowlist secret
+    }
+  );
+  const [config, facts, loadedEntities, business, flows, outbound, contacts] = await Promise.all([
     deps.fetchConfig(businessId),
     deps.fetchFacts(businessId),
-    deps.fetchEntities(businessId),
+    entityLoad,
     deps.fetchBusiness(businessId),
     deps.fetchFlows(businessId),
     deps.fetchOutbound(businessId, sinceIso),
     deps.fetchContacts(businessId, sinceIso)
   ]);
+  const entities = loadedEntities.rows;
+  const entityReadFailed = loadedEntities.failed;
   const entityById = new Map(entities.map((entity) => [entity.id, entity]));
   const businessName = business?.name ?? "";
   const contactSet: DetectContacts = {
@@ -717,7 +757,49 @@ async function gatherSources(
       subject: "self"
     });
   }
-  return { sources, contacts: contactSet };
+  return { sources, contacts: contactSet, entityReadFailed };
+}
+
+/**
+ * An open phone row this scan did not detect again is a formatting
+ * duplicate or a cross-role false positive. Dismiss it so the owner
+ * card and the hold-off stop quoting a disagreement that is not one.
+ * A real disagreement is still in `detected` and is left open.
+ */
+async function retireUndetectedPhoneConflicts(
+  businessId: string,
+  detected: DetectedConflict[],
+  deps: ReturnType<typeof resolveScanDeps>,
+  entityReadFailed: boolean
+): Promise<void> {
+  // A failed entity read drops business phone facts off "self", so a
+  // real conflict can vanish for this run. Leave open rows alone.
+  // A later successful scan must still be able to see them.
+  if (entityReadFailed) return;
+  let open: KnowledgeConflictRow[] = [];
+  try {
+    open = await deps.listOpen(businessId);
+  } catch (err) {
+    logger.warn("knowledge-contradiction-sweep: open-conflict read failed, not retiring", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return;
+  }
+  for (const row of open) {
+    if (row.kind !== "phone" || row.status !== "open") continue;
+    if (detected.some((conflict) => detectedConflictMatchesRow(row, conflict))) continue;
+    try {
+      const retired = await deps.retireFalsePositive(row.id);
+      if (retired) deps.scheduleVault(businessId);
+    } catch (err) {
+      logger.warn("knowledge-contradiction-sweep: could not retire phone conflict", {
+        businessId,
+        conflictId: row.id,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  }
 }
 
 /** Sources that are history, never live knowledge: sent SMS and email. */
@@ -769,10 +851,7 @@ function isOfferingPrice(entity: MemoryEntityRow | undefined, predicate: string)
 
 function isBusinessEntity(entity: MemoryEntityRow | undefined, businessName: string): boolean {
   if (!entity || isSkippedSubject(entity)) return false;
-  if (entity.kind !== "organization") return false;
-  if (entity.source === "business_profile") return true; // pragma: allowlist secret
-  const name = businessName.trim().toLowerCase();
-  return name !== "" && entity.canonical_name.trim().toLowerCase() === name;
+  return isBusinessOwnOrganization(entity, businessName);
 }
 
 /** Phones and emails masked for a review log an operator can read. */
@@ -1142,6 +1221,7 @@ async function scanBusiness(
     digest.push({ conflict, rowId: row.id, alreadyDispatched: false });
   }
   const alertsSent = (await sendConflictDigest(businessId, digest, resolved, hadPrior)) ? 1 : 0;
+  await retireUndetectedPhoneConflicts(businessId, conflicts, resolved, gathered.entityReadFailed);
   return {
     businessId,
     sourcesScanned: sources.length,

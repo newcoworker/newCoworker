@@ -1011,7 +1011,7 @@ describe("missed business-phone conflicts", () => {
     expect(phoneLast4s(conflicts)).toEqual(["0607", "8192"]);
   });
 
-  it("flags KYP: a Hong Kong +852 number replaces the +1 line", () => {
+  it("does not flag a person's contact number that replaces their own line", () => {
     const conflicts = detectConflicts(
       [
         source("Business phone: (480) 555-8192."),
@@ -1019,6 +1019,22 @@ describe("missed business-phone conflicts", () => {
           source: "memory",
           location: "memory.md",
           text: "James's contact number is +852 9123 0607 (replacing +1 (480) 555-8192).",
+          ref: { kind: "memory" }
+        }
+      ],
+      { businessPhone: "+14805558192" }
+    );
+    expect(conflicts.filter((conflict) => conflict.kind === "phone")).toHaveLength(0);
+  });
+
+  it("flags an unnamed number that replaces the business line", () => {
+    const conflicts = detectConflicts(
+      [
+        source("Business phone: (480) 555-8192."),
+        {
+          source: "memory",
+          location: "memory.md",
+          text: "The contact number is +852 9123 0607 (replacing +1 (480) 555-8192).",
           ref: { kind: "memory" }
         }
       ],
@@ -1130,7 +1146,8 @@ describe("missed business-phone conflicts", () => {
       }
     ];
     const phones = contactPhonesFromEntities(entities, "AURA Studio");
-    expect(phones).not.toContain("+14805555926");
+    // A differently named profile organization is another brand, not the business.
+    expect(phones).toContain("+14805555926");
     expect(phones).not.toContain("+14805555927");
     expect(phones).toEqual(
       expect.arrayContaining([
@@ -1437,5 +1454,220 @@ describe("false phone and price patterns stay quiet", () => {
     expect(drops.map((drop) => drop.reason)).toEqual(
       expect.arrayContaining(["price list", "within one dollar", "more than 3 values"])
     );
+  });
+});
+
+describe("phone and fact scoping", () => {
+  it("treats formatting variants of one NANP number as the same line", () => {
+    expect(
+      factValuesAgree(
+        { kind: "phone", normalized: "+1 (612) 888-9005" },
+        { kind: "phone", normalized: "612-888-9005" }
+      )
+    ).toBe(true); // pragma: allowlist secret
+    expect(
+      factValuesAgree(
+        { kind: "phone", normalized: "16128889005" },
+        { kind: "phone", normalized: "6128889005" }
+      )
+    ).toBe(true); // pragma: allowlist secret
+    expect(
+      factValuesAgree(
+        { kind: "phone", normalized: "+85260100607" },
+        { kind: "phone", normalized: "852 6010 0607" }
+      )
+    ).toBe(true); // pragma: allowlist secret
+    expect(
+      factValuesAgree(
+        { kind: "phone", normalized: "2187702372" },
+        { kind: "phone", normalized: "612-888-9005" }
+      )
+    ).toBe(false);
+    expect(factValuesAgree({ kind: "phone", normalized: "12" }, { kind: "phone", normalized: "12" })).toBe(
+      true // pragma: allowlist secret
+    );
+    expect(factValuesAgree({ kind: "phone", normalized: "12" }, { kind: "phone", normalized: "13" })).toBe(
+      false
+    );
+
+    const conflicts = detectConflicts([
+      source("Business phone: (612) 888-9005."),
+      source("Call us at 612-888-9005.", "soul.md"),
+      source("The line is +1 612 888 9005.", "memory.md")
+    ]);
+    expect(conflicts.filter((conflict) => conflict.kind === "phone")).toHaveLength(0);
+  });
+
+  it("does not pit an owner cell, a staff line, a lead, or another location against the main line", () => {
+    const quiet = detectConflicts(
+      [
+        source("Business phone: (612) 888-9005."),
+        source(
+          "Personal line: 218-770-2372.\nCoach Brett business line: 612-888-9005.\nSarah's cell is (480) 555-0144.\nSecond location line is (520) 555-0166.",
+          "memory.md"
+        ),
+        source("Lead line is (602) 555-0177.", "flow")
+      ],
+      { businessPhone: "+16128889005" }
+    );
+    expect(quiet.filter((conflict) => conflict.kind === "phone")).toHaveLength(0);
+
+    // Identity stored the owner's cell in Business Phone, and memory
+    // names that number as the personal line. The other number is a
+    // coach's line, which is also what the column holds.
+    const ba = detectConflicts(
+      [
+        source("Business Phone: +12187702372."),
+        source(
+          "Personal line: 218-770-2372.\nCoach Brett business line: 612-888-9005.",
+          "memory.md"
+        )
+      ],
+      { businessPhone: "+16128889005" }
+    );
+    expect(ba.filter((conflict) => conflict.kind === "phone")).toHaveLength(0);
+
+    // A team handoff number that also sits on a bare phone fact is not
+    // a second main line, even when the column copied it.
+    const kin = detectConflicts(
+      [
+        source("Business Phone: +17807076365."),
+        source("### Team & handoffs\nKingsley Moyo 7808003760", "memory.md"),
+        {
+          source: "memory_fact",
+          location: "memory fact phone",
+          text: "(780) 800-3760",
+          subject: "self",
+          ref: {
+            kind: "memory_fact",
+            factId: "kin-direct",
+            predicate: "phone",
+            subjectEntityId: "kin"
+          }
+        },
+        {
+          source: "memory_fact",
+          location: "memory fact business_phone",
+          text: "+17807076365",
+          subject: "self",
+          ref: {
+            kind: "memory_fact",
+            factId: "kin-main",
+            predicate: "business_phone",
+            subjectEntityId: "kin"
+          }
+        }
+      ],
+      { businessPhone: "+17808003760" }
+    );
+    expect(kin.filter((conflict) => conflict.kind === "phone")).toHaveLength(0);
+
+    // A staff line that is also a contact still explains the column.
+    const staffContact = detectConflicts(
+      [
+        source("Business phone: (480) 555-0100."),
+        source("Coach Brett business line: (480) 555-0199.", "memory.md")
+      ],
+      { businessPhone: "+14805550199", phones: ["+14805550199"] }
+    );
+    expect(staffContact.filter((conflict) => conflict.kind === "phone")).toHaveLength(0);
+
+    // A business name beside the stored line is not a person, so the
+    // column still disagrees with a different business phone.
+    const businessName = detectConflicts(
+      [source("BA Fitness (612) 888-9005."), source("Business phone: (218) 770-2372.", "soul.md")],
+      { businessPhone: "+16128889005" }
+    );
+    expect(phoneLast4s(businessName)).toEqual(["2372", "9005"]);
+
+    const sharedLine = detectConflicts([
+      source("Coach Brett business line: (612) 888-9005. Business phone: (218) 770-2372."),
+      source("Business phone: (480) 555-0100.", "soul.md")
+    ]);
+    expect(phoneLast4s(sharedLine)).toEqual(["0100", "2372"]);
+  });
+
+  it("still flags two claims about the main business line", () => {
+    const column = detectConflicts(
+      [source("Business phone: (480) 555-6365.")],
+      { businessPhone: "+14805553760" }
+    );
+    expect(phoneLast4s(column)).toEqual(["3760", "6365"]);
+
+    const callUs = detectConflicts([
+      source("Call us at (480) 555-0100."),
+      source("Call us at (480) 555-0199.", "soul.md")
+    ]);
+    expect(phoneLast4s(callUs)).toEqual(["0100", "0199"]);
+
+    const replaced = detectConflicts([
+      source("Business phone: (480) 555-8192."),
+      source("Use (480) 555-0607 (replacing (480) 555-8192).", "memory.md")
+    ]);
+    expect(phoneLast4s(replaced)).toEqual(["0607", "8192"]);
+  });
+
+  it("does not group prices for different services, and still flags one service", () => {
+    expect(
+      detectConflicts([
+        source("Massage is $80."),
+        source("Facial is $120.", "soul.md")
+      ])
+    ).toHaveLength(0);
+    expect(
+      detectConflicts([
+        source("The fee is $100."),
+        source("Management fee is $200.", "soul.md")
+      ])
+    ).toHaveLength(0);
+    expect(
+      detectConflicts([
+        source("10-session package is $400."),
+        source("20-session package is $700.", "soul.md")
+      ])
+    ).toHaveLength(0);
+    const same = detectConflicts([
+      source("Massage is $80."),
+      source("Massage is $120.", "soul.md")
+    ]);
+    expect(same).toHaveLength(1);
+    expect(same[0]?.values.map((value) => value.displayValue)).toEqual(["$80", "$120"]);
+    const specific = detectConflicts([
+      source("Management fee is $100."),
+      source("Monthly management fee is $200.", "soul.md")
+    ]);
+    expect(specific).toHaveLength(1);
+  });
+
+  it("does not group hours for different locations, and still flags one location", () => {
+    expect(
+      detectConflicts([
+        source("Downtown location open 9am-5pm."),
+        source("Uptown location open 10am-6pm.", "soul.md")
+      ])
+    ).toHaveLength(0);
+    expect(
+      detectConflicts([
+        source("Saturday hours at the north studio are 9am-1pm."),
+        source("Saturday hours at the south studio are 10am-2pm.", "soul.md")
+      ])
+    ).toHaveLength(0);
+    const samePlace = detectConflicts([
+      source("Downtown location open 9am-5pm."),
+      source("Downtown location open 10am-6pm.", "soul.md")
+    ]);
+    expect(samePlace).toHaveLength(1);
+    expect(samePlace[0]?.factKey).toBe("hours@downtown");
+    const twoPlaces = detectConflicts([
+      source("Downtown location open 9am-5pm, uptown location open 10am-6pm."),
+      source("Uptown location open 8am-4pm.", "soul.md")
+    ]);
+    expect(twoPlaces.map((conflict) => conflict.factKey)).toEqual(["hours@uptown"]);
+    // "business office" is not a separate place, so it still conflicts with plain hours.
+    const office = detectConflicts([
+      source("At the business office open 9am-5pm."),
+      source("Open 10am-6pm.", "soul.md")
+    ]);
+    expect(office.map((conflict) => conflict.factKey)).toEqual(["hours"]);
   });
 });
