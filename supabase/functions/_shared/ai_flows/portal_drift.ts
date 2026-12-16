@@ -484,6 +484,8 @@ export async function runPortalDriftSweep(
         message: `Portal history read failed for ${watch.portalKey}: ${previous.error}`,
         payload: { watch_id: watch.id, portal_key: watch.portalKey }
       });
+      const touchError = await touchWatch(db, watch.id, nowIso);
+      if (touchError) errors.push(`${watch.portalKey}: ${touchError}`);
       continue;
     }
     const prior = previous.row;
@@ -531,6 +533,8 @@ export async function runPortalDriftSweep(
     });
     if (inserted.error) {
       errors.push(`${watch.portalKey}: ${inserted.error.message}`);
+      const touchError = await touchWatch(db, watch.id, nowIso);
+      if (touchError) errors.push(`${watch.portalKey}: ${touchError}`);
       continue;
     }
     const touchError = await touchWatch(db, watch.id, nowIso, diff.drifted);

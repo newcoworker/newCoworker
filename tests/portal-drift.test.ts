@@ -534,6 +534,19 @@ describe("runPortalDriftSweep", () => {
     }
     expect(db.inserts.some((row) => row.table === "browse_portal_snapshots")).toBe(false);
     expect(db.inserts.some((row) => row.table === "system_logs")).toBe(true); // pragma: allowlist secret
+    expect(db.updates.some((row) => row.includes("last_snapshot_at"))).toBe(true); // pragma: allowlist secret
+
+    const stuck = makeDb({
+      watches: { data: [presentRow(watch({ portalKey: "history" }))], error: null },
+      previous: { data: null, error: { message: "previous failed" } },
+      updateError: "history touch failed"
+    });
+    const stuckResult = await runPortalDriftSweep(stuck, {
+      ...deps,
+      fetchImpl: okFetch({ labels: labels("Continue"), finalUrl: "https://portal.example.com/lead/1" }) as typeof fetch
+    });
+    expect(stuckResult.ok).toBe(true); // pragma: allowlist secret
+    if (stuckResult.ok) expect(stuckResult.errors).toContain("history: history touch failed");
   });
 
   it("records a failed read, a bad snapshot write, and a touch failure", async () => {
@@ -570,6 +583,19 @@ describe("runPortalDriftSweep", () => {
     });
     expect(insertResult.ok).toBe(true); // pragma: allowlist secret
     if (insertResult.ok) expect(insertResult.errors).toContain("base: snapshot insert failed");
+    expect(insertFailed.updates.some((row) => row.includes("last_snapshot_at"))).toBe(true); // pragma: allowlist secret
+
+    const insertTouch = makeDb({
+      watches: { data: [presentRow(watch({ portalKey: "base" }))], error: null },
+      insertError: "snapshot insert failed",
+      updateError: "insert touch failed"
+    });
+    const insertTouchResult = await runPortalDriftSweep(insertTouch, {
+      ...deps,
+      fetchImpl: okFetch({ labels: labels("Accept"), finalUrl: "https://portal.example.com/a" }) as typeof fetch
+    });
+    expect(insertTouchResult.ok).toBe(true); // pragma: allowlist secret
+    if (insertTouchResult.ok) expect(insertTouchResult.errors).toContain("base: insert touch failed");
 
     const touch = makeDb({
       watches: { data: [presentRow(watch({ portalKey: "same" }))], error: null },
