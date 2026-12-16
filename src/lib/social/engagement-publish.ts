@@ -100,22 +100,30 @@ export async function publishSocialEngagementReply(
 
   // A throw before the Graph call returns the row to the queue. A throw
   // after the send stamp does not: the outcome is unknown.
+  // Release is attempted once. A second release can match a newer claim
+  // that started after the first write committed and then threw.
+  let released = false;
+  const giveBack = async (message: string): Promise<void> => {
+    if (released) return;
+    released = true; // pragma: allowlist secret
+    await deps.release(businessId, id, message);
+  };
   try {
     if (claimed.platform === "instagram" && claimed.kind === "review") {
-      await deps.release(businessId, id, "invalid_target");
+      await giveBack("invalid_target");
       return { ok: false, reason: "invalid_target" };
     }
     if (!GRAPH_PATH_ID_PATTERN.test(claimed.external_id)) {
-      await deps.release(businessId, id, "invalid_target");
+      await giveBack("invalid_target");
       return { ok: false, reason: "invalid_target" };
     }
     if (!claimed.meta_connection_id) {
-      await deps.release(businessId, id, "no_token");
+      await giveBack("no_token");
       return { ok: false, reason: "no_token" };
     }
     const token = await deps.loadToken(claimed.meta_connection_id);
     if (!token) {
-      await deps.release(businessId, id, "no_token");
+      await giveBack("no_token");
       return { ok: false, reason: "no_token" };
     }
     await deps.markSendStarted(businessId, id);
@@ -168,12 +176,12 @@ export async function publishSocialEngagementReply(
         return { ok: false, reason: "send_failed" };
       }
       const reason = isMetaPermissionDenied(err) ? "permission" : "send_failed";
-      await deps.release(businessId, id, message);
+      await giveBack(message);
       return { ok: false, reason };
     }
   } catch (err) {
     try {
-      await deps.release(businessId, id, clipError(err));
+      await giveBack(clipError(err));
     } catch {
       // The caller still hears that nothing new should be assumed posted.
     }

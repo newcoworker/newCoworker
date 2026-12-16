@@ -323,7 +323,21 @@ describe("publishSocialEngagementReply", () => {
       reason: "send_failed"
     });
     expect(releaseDown.send).not.toHaveBeenCalled();
-    expect(releaseDown.release).toHaveBeenCalledTimes(2);
+    expect(releaseDown.release).toHaveBeenCalledTimes(1);
+
+    const definiteRelease = deps({
+      send: vi.fn(async () => {
+        throw new MetaApiError("request_failed", "rejected", 400, 100);
+      }),
+      release: vi.fn(async () => {
+        throw new Error("release down");
+      })
+    });
+    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, definiteRelease)).resolves.toEqual({
+      ok: false,
+      reason: "send_failed"
+    });
+    expect(definiteRelease.release).toHaveBeenCalledTimes(1);
   });
 
   it("stores the Graph id when the status write fails, and holds the row if that also fails", async () => {
