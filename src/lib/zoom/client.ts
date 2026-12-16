@@ -269,6 +269,41 @@ export async function zoomApiRequest(
 }
 
 /**
+ * Health rows are advisory. A lookup or write failure must not turn a
+ * finished Zoom call into an error: creating a meeting is not idempotent,
+ * and a thrown bookkeeping error would also hide the original API error.
+ */
+async function noteZoomRequestHealth(
+  businessId: string,
+  signal: {
+    status: "healthy" | "degraded" | "needs_reauth" | "missing_scope";
+    httpStatus?: number;
+    detail?: string;
+    notify?: boolean;
+  }
+): Promise<void> {
+  try {
+    const row = await getZoomConnection(businessId);
+    if (!row) return;
+    await recordProviderSignal({
+      provider: "zoom",
+      businessId,
+      connectionId: row.id,
+      status: signal.status,
+      httpStatus: signal.httpStatus,
+      detail: signal.detail,
+      notify: signal.notify
+    });
+  } catch (err) {
+    logger.warn("zoom connection health note failed", {
+      businessId,
+      status: signal.status,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+}
+
+/**
  * Convenience: resolve the business's token (refreshing as needed) and make
  * the call. Null when the business has no usable direct connection.
  */
@@ -278,56 +313,40 @@ export async function zoomRequestForBusiness(
 ): Promise<{ data: unknown } | null> {
   const accessToken = await getZoomAccessToken(businessId);
   if (accessToken === null) return null;
+  let result: { data: unknown } | null;
   try {
-    const result = await zoomApiRequest(accessToken, req);
-    // A 503 writes degraded. A later 2xx has to clear it, or the dashboard
-    // stays on "Provider outage" and an old degraded_since makes the next
-    // blip look like a six-hour outage. null is a 401 or a non-scope 403:
-    // the token was rejected, so that must not be stored as healthy.
-    const row = await getZoomConnection(businessId);
-    if (row && result !== null) {
-      await recordProviderSignal({
-        provider: "zoom",
-        businessId,
-        connectionId: row.id,
-        status: "healthy",
-        notify: false
-      });
-    } else if (row && result === null) {
-      await recordProviderSignal({
-        provider: "zoom",
-        businessId,
-        connectionId: row.id,
-        status: "needs_reauth",
-        httpStatus: 401,
-        notify: false
-      });
-    }
-    return result;
+    result = await zoomApiRequest(accessToken, req);
   } catch (err) {
-    const row = await getZoomConnection(businessId);
-    if (row && err instanceof ZoomApiError && err.code === "missing_scope") {
-      await recordProviderSignal({
-        provider: "zoom",
-        businessId,
-        connectionId: row.id,
+    if (err instanceof ZoomApiError && err.code === "missing_scope") {
+      await noteZoomRequestHealth(businessId, {
         status: "missing_scope",
         httpStatus: err.status,
         detail: "missing scope"
       });
       return null;
     }
-    if (row && err instanceof ZoomApiError && isTransientProviderStatus(err.status)) {
-      await recordProviderSignal({
-        provider: "zoom",
-        businessId,
-        connectionId: row.id,
+    if (err instanceof ZoomApiError && isTransientProviderStatus(err.status)) {
+      await noteZoomRequestHealth(businessId, {
         status: "degraded",
         httpStatus: err.status
       });
     }
     throw err;
   }
+  // A 503 writes degraded. A later 2xx has to clear it, or the dashboard
+  // stays on "Provider outage" and an old degraded_since makes the next
+  // blip look like a six-hour outage. null is a 401 or a non-scope 403:
+  // the token was rejected, so that must not be stored as healthy.
+  if (result !== null) {
+    await noteZoomRequestHealth(businessId, { status: "healthy", notify: false });
+  } else {
+    await noteZoomRequestHealth(businessId, {
+      status: "needs_reauth",
+      httpStatus: 401,
+      notify: false
+    });
+  }
+  return result;
 }
 
 export type ZoomIdentityBackfillDeps = {
