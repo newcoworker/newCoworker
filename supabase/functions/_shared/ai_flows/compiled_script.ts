@@ -499,8 +499,14 @@ function labelThatExplains(
   for (const line of source.split("\n")) {
     const parsed = parseLabeledLine(line);
     if (!parsed) continue;
+    // A blank label does not explain the value. Scanning the rest of the page
+    // from here would hide a later label that actually holds it.
+    if (!parsed.value.trim()) continue;
     const binding = { kind: "after_label" as const, valueKind };
-    const produced = finishValue(materialize(binding, fieldName, parsed.value, source, country), "");
+    const produced = finishValue(
+      materialize(binding, fieldName, parsed.value, parsed.value, country),
+      ""
+    );
     if (produced === expected) return parsed.label;
   }
   return null;
@@ -529,12 +535,36 @@ function previewBinding(
   return finishValue(scanned, binding.absentValue);
 }
 
-// A single owner word is not safe once the lead negates it. "don't call"
-// still contains "call", so the model has to decide.
-function hasNegation(text: string): boolean {
-  const lower = text.toLowerCase();
-  if (lower.includes("n't")) return true; // pragma: allowlist secret
-  return /\b(?:not|no|never|dont|cannot|cant)\b/.test(lower);
+const NEGATION_WORD = /^(?:not|no|never|dont|cannot|cant)$/;
+
+function wordIsNegation(word: string): boolean {
+  const clean = word.toLowerCase().replace(/[^a-z']/g, "");
+  if (clean.includes("n't")) return true; // pragma: allowlist secret
+  return NEGATION_WORD.test(clean);
+}
+
+// Negation counts only in the few words before the matched word. "don't call"
+// is negated. "not bulk mail" earlier in the thread is not.
+function needleIsNegated(haystack: string, needle: string): boolean {
+  const text = haystack.toLowerCase();
+  const want = needle.toLowerCase();
+  let from = 0;
+  let at = text.indexOf(want, from);
+  while (at >= 0) {
+    const before = at === 0 ? " " : text[at - 1];
+    const afterIndex = at + want.length;
+    const after = afterIndex >= text.length ? " " : text[afterIndex];
+    if (!/[a-z]/i.test(before) && !/[a-z]/i.test(after)) {
+      const prefix = text.slice(0, at);
+      const parts = prefix.split(/[.!?\n]/);
+      const clause = parts[parts.length - 1] || "";
+      const words = clause.trim().split(/\s+/).filter(Boolean).slice(-4);
+      if (words.some((word) => wordIsNegation(word))) return true; // pragma: allowlist secret
+    }
+    from = at + 1;
+    at = text.indexOf(want, from);
+  }
+  return false;
 }
 
 function containsNeedle(haystack: string, needle: string): boolean {
@@ -572,6 +602,7 @@ function bestNeedle(
 ): string | null {
   const candidates = ownerNeedles(category).sort((a, b) => b.length - a.length || a.localeCompare(b));
   for (const needle of candidates) {
+    if (wordIsNegation(needle)) continue;
     if (!positive.every((source) => containsNeedle(source, needle))) continue;
     let seenElsewhere = false;
     for (const [other, sources] of byCategory) {
@@ -662,6 +693,9 @@ function compileClassify(meta: ClassifyMeta, traces: CompileTrace[]): CompiledCl
     const category = meta.categories.find((item) => item.value === categoryValue);
     const needle = bestNeedle(category as { value: string; description?: string }, sources, grouped);
     if (!needle) return null;
+    // The live guard would fall back on every one of these samples, then
+    // three fallbacks would throw the plan away. Do not save it.
+    if (sources.some((source) => needleIsNegated(source, needle))) return null;
     rules.push({ category: categoryValue, contains: needle });
   }
   const plan: CompiledClassifyPlan = {
@@ -669,7 +703,7 @@ function compileClassify(meta: ClassifyMeta, traces: CompileTrace[]): CompiledCl
     stepType: "classify",
     saveAs: meta.saveAs,
     rules
-  };
+  }
   const categories = meta.categories.map((category) => category.value);
   const checks: { source: string; expected: string | null }[] = [];
   for (const [categoryValue, sources] of grouped) {
@@ -888,10 +922,16 @@ export function executeCompiledStep(raw: unknown, request: ExecuteRequest): Comp
       const categories = (request.categories ?? []).map((category) => category.value);
       const ran = runClassify(plan, request.sourceText, categories);
       // Replay still sees the keyword hit, so a plan whose needle matches a
-      // text the model left unclear is rejected. A live hit on negated wording
-      // ("don't call") is not trusted and goes back to the model.
-      if (ran.outcome === "hit" && hasNegation(request.sourceText)) {
-        return { outcome: "fallback", reason: "negated_classify" };
+      // text the model left unclear is rejected. A live hit is sent back to
+      // the model only when the negation sits on the matched word itself.
+      if (ran.outcome === "hit") {
+        const category = ran.vars[plan.saveAs];
+        for (const rule of plan.rules) {
+          if (rule.category !== category) continue;
+          if (needleIsNegated(request.sourceText, rule.contains)) {
+            return { outcome: "fallback", reason: "negated_classify" };
+          }
+        }
       }
       return ran;
     }

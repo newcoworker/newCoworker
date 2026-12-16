@@ -382,6 +382,113 @@ describe("compileDeterministicScript", () => {
       outcome: "hit",
       vars: { intent: "wants_call" }
     });
+    expect(executeCompiledStep(result.script, { ...request, sourceText: "call me tomorrow" })).toMatchObject({
+      outcome: "hit",
+      vars: { intent: "wants_call" }
+    });
+    expect(executeCompiledStep(result.script, { ...request, sourceText: "please call" })).toMatchObject({
+      outcome: "hit",
+      vars: { intent: "wants_call" }
+    });
+    expect(
+      executeCompiledStep(result.script, {
+        ...request,
+        sourceText: "not bulk mail\nPlease recall and call me"
+      })
+    ).toMatchObject({ outcome: "hit", vars: { intent: "wants_call" } });
+  });
+
+  it("does not use a negation word as a classify needle", () => {
+    const definition = classifyDefinition();
+    const step = definition.steps[0];
+    if (step.type !== "classify") throw new Error("expected classify");
+    step.categories = [
+      { value: "wants_call", description: "asks for a call" },
+      { value: "not_interested", description: "says stop and never" }
+    ];
+    const result = compileDeterministicScript({
+      definition,
+      definitionHash: HASH,
+      phoneCountry: "unset",
+      traces: classifyTraces()
+    });
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (!result.ok) return;
+    const ran = executeCompiledStep(result.script, {
+      definitionHash: HASH,
+      stepId: "s_classify",
+      stepType: "classify",
+      sourceText: "Please stop texting",
+      phoneCountry: "unset",
+      categories: [
+        { value: "wants_call" },
+        { value: "not_interested" }
+      ],
+      saveAs: "intent"
+    });
+    expect(ran).toMatchObject({ outcome: "hit", vars: { intent: "not_interested" } });
+  });
+
+  it("does not save a classify plan that would fall back on its own proof", () => {
+    const result = compileDeterministicScript({
+      definition: classifyDefinition(),
+      definitionHash: HASH,
+      phoneCountry: "unset",
+      traces: [
+        {
+          stepId: "s_classify",
+          stepType: "classify",
+          sourceText: "never call me tomorrow",
+          output: { intent: "wants_call" }
+        },
+        {
+          stepId: "s_classify",
+          stepType: "classify",
+          sourceText: "never call later today",
+          output: { intent: "wants_call" }
+        },
+        {
+          stepId: "s_classify",
+          stepType: "classify",
+          sourceText: "Please stop texting",
+          output: { intent: "not_interested" }
+        },
+        {
+          stepId: "s_classify",
+          stepType: "classify",
+          sourceText: "I said stop now",
+          output: { intent: "not_interested" }
+        }
+      ]
+    });
+    expect(result.ok).toBe(false);
+  });
+
+  it("keeps a later phone label when an earlier label is blank", async () => {
+    const definition = extractDefinition();
+    const definitionHash = await hashFlowDefinition(definition);
+    const result = compileDeterministicScript({
+      definition,
+      definitionHash,
+      phoneCountry: "US",
+      traces: NAMES.map((name, index) => ({
+        stepId: "s_extract",
+        stepType: "extract_text",
+        sourceText: `Name: ${name}\nPhone:\nMobile: ${PHONES[index]}`,
+        output: { lead_name: name, lead_phone: PHONES[index] }
+      }))
+    });
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (!result.ok) throw new Error(result.reason);
+    const ran = executeCompiledStep(result.script, {
+      definitionHash,
+      stepId: "s_extract",
+      stepType: "extract_text",
+      sourceText: "Name: Ada Lovelace\nPhone: +15552019999\nMobile: +15552014567",
+      phoneCountry: "US",
+      fields: [{ name: "lead_name" }, { name: "lead_phone" }]
+    });
+    expect(ran).toMatchObject({ outcome: "hit", vars: { lead_name: "Ada Lovelace", lead_phone: "+15552014567" } });
   });
 
   it("refuses a classify plan while a declared category has never been seen", () => {
@@ -1616,6 +1723,23 @@ describe("compiled script store", () => {
       await sample(db, cache, `Person ${i}`, `+1555201${String(i).padStart(4, "0")}`);
     }
     expect(db.rows("ai_flow_compile_traces").length).toBeLessThanOrEqual(50);
+    for (let i = 0; i < 45; i += 1) {
+      db.rows("ai_flow_compile_traces").push({
+        id: `other-${i}`,
+        flow_id: "flow",
+        definition_hash: OTHER_HASH,
+        step_id: "s_extract",
+        step_type: "extract_text",
+        source_text: lead(`Other ${i}`, PHONES[0]),
+        output: { lead_name: `Other ${i}`, lead_phone: PHONES[0] },
+        stale: false,
+        created_at: `2026-12-31T00:00:${String(i).padStart(2, "0")}.000Z`
+      });
+    }
+    await sample(db, cache, "Kept Person", "+15552014567");
+    const kept = db.rows("ai_flow_compile_traces");
+    expect(kept.some((row) => row.definition_hash === OTHER_HASH)).toBe(false);
+    expect(kept.some((row) => row.source_text === lead("Kept Person", "+15552014567"))).toBe(true); // pragma: allowlist secret
     db.rows("ai_flow_compile_traces").push({
       id: "bad",
       flow_id: "flow",

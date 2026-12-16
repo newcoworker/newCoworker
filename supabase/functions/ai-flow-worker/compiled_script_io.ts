@@ -347,12 +347,20 @@ function outputStrings(output: Record<string, string>): Record<string, string> |
   return clean;
 }
 
-async function trimTraces(db: CompiledScriptDb, flowId: string): Promise<void> {
+async function trimTraces(db: CompiledScriptDb, flowId: string, hash: string): Promise<void> {
+  // Rows from an older definition must not crowd out the samples that prove
+  // the current one, and they must not keep lead text after that definition
+  // is no longer the one being compiled.
+  await read(
+    db.from("ai_flow_compile_traces").delete().eq("flow_id", flowId).neq("definition_hash", hash),
+    "trim-other-hashes"
+  );
   const rows = await read(
     db
       .from("ai_flow_compile_traces")
       .select("id")
       .eq("flow_id", flowId)
+      .eq("definition_hash", hash)
       .order("created_at", { ascending: false })
       .limit(TRACE_KEEP + 10),
     "trim-list"
@@ -485,7 +493,7 @@ export async function recordCompiledSample(
       "insert-trace"
     );
     if (inserted === null) return;
-    await trimTraces(db, sample.flowId);
+    await trimTraces(db, sample.flowId, hash);
     if (state.row && state.row.status === "active") {
       const next = applyScriptEvent(state.row, { type: "llm_sample", llmMs: sample.llmMs });
       await writeState(db, state.row, next, {}, false, true); // pragma: allowlist secret
