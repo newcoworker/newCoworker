@@ -115,7 +115,10 @@ import {
   formatForEachWaitNote,
   checkActions,
   dismissBlockingOverlays,
-  dismissReferralExchangeAnnouncements
+  dismissReferralExchangeAnnouncements,
+  readInteractiveControls,
+  readHealPageText,
+  recoverExpectText
 } from "./actions.mjs";
 // Same reasoning for the login form: see the Clever 2026-08-17 incident in
 // login.mjs for why the submit control needs an enabled check and a blur, and
@@ -829,6 +832,21 @@ async function respondWithActionChecks(page, res, actions, wantShot) {
 }
 
 /**
+ * READ-ONLY portal snapshot. Collects interactive control labels and returns.
+ * A drift check must not click, fill, or submit.
+ */
+async function respondWithSnapshot(page, res) {
+  const labels = await readInteractiveControls(page);
+  const text = await readHealPageText(page);
+  return res.json({
+    ...(summarizeDiagnostics(page.__diag) ? { diagnostics: summarizeDiagnostics(page.__diag) } : {}),
+    finalUrl: page.url(),
+    labels,
+    text: text.slice(0, 2000)
+  });
+}
+
+/**
  * Respond for ACTION mode: run the sequence and reply with how far it got.
  * Returns true (response sent). An action failure is reported as
  * `action_failed` so the worker fails the run permanently instead of retrying
@@ -932,7 +950,7 @@ async function respondWithActions(
   // Page source paired with the before-shot, so the dashboard can link the exact
   // markup the automation was about to act on. Debug-only, like the before-shot.
   const beforeSource = wantDebug ? await capturePageSource(page) : null;
-  let acted = await performActions(page, actions, actionOpts);
+  let acted = await performActions(page, actions, { ...actionOpts, expectText });
   const debugActions = [...navigateFrames, ...(acted.captures ?? [])];
   // The actions all completed; now hold the step to its declared postcondition.
   // A miss is reported exactly like an action failure so the worker's existing
@@ -940,12 +958,29 @@ async function respondWithActions(
   // applies unchanged.
   const expectWaitMs = expectTimeoutMs > 0 ? expectTimeoutMs : undefined;
   if (!acted.error && expectText && !(await waitForExpectedText(page, expectText, expectWaitMs))) {
-    acted = failedActionResult(
-      acted,
-      condenseError(
-        `expect_text "${expectText}": the page never showed it after the actions completed`
-      )
-    );
+    const priorHeals = Array.isArray(acted.heals) ? acted.heals : [];
+    let recovered = null;
+    try {
+      recovered = await recoverExpectText(page, {
+        expectText,
+        actions,
+        healClicks: priorHeals.filter((item) => item && item.applied && item.decision === "retried").length
+      });
+    } catch {
+      recovered = null;
+    }
+    if (recovered?.ok) {
+      acted = { ...acted, heals: [...priorHeals, recovered.report] };
+    } else {
+      acted = failedActionResult(
+        acted,
+        condenseError(
+          `expect_text "${expectText}": the page never showed it after the actions completed`
+        )
+      );
+      const report = recovered?.report;
+      acted.heals = report ? [...priorHeals, report] : priorHeals;
+    }
   }
   if (acted.error) {
     console.error(`[render] action_failed after ${acted.completed} actions: ${acted.error}`);
@@ -973,7 +1008,8 @@ async function respondWithActions(
       ...(pageSource ? { pageSource } : {}),
       ...(beforeBase64 ? { screenshotBeforeBase64: beforeBase64 } : {}),
       ...(beforeSource ? { pageSourceBefore: beforeSource } : {}),
-      ...(debugActions.length ? { debugActions } : {})
+      ...(debugActions.length ? { debugActions } : {}),
+      ...(Array.isArray(acted.heals) && acted.heals.length ? { heals: acted.heals } : {})
     });
   }
   // Return the post-action page text/html alongside the count so the worker can
@@ -1007,7 +1043,8 @@ async function respondWithActions(
     text,
     html,
     ...(screenshotBase64 ? { screenshotBase64 } : {}),
-    ...(debugActions.length ? { debugActions } : {})
+    ...(debugActions.length ? { debugActions } : {}),
+    ...(Array.isArray(acted.heals) && acted.heals.length ? { heals: acted.heals } : {})
   });
 }
 
@@ -1092,6 +1129,9 @@ const renderHandler = async (req, res) => {
   // one mode that already lives inside a single ~100s response, and the answer
   // for row 1 is the answer for every row.
   const checkOnly = req.body?.checkOnly === true;
+  // READ-ONLY structure snapshot for the portal drift sweep. Refuses any
+  // field that would click. A snapshot never shares a request with actions.
+  const snapshotOnly = req.body?.snapshot === true; // pragma: allowlist secret
   // forEachLink loops `actions` over every matching list row; it therefore
   // REQUIRES an actions array. Bound the selector length defensively.
   const forEachRaw = req.body?.forEachLink;
@@ -1161,6 +1201,9 @@ const renderHandler = async (req, res) => {
   if (expectText && (forEachLink || !actions)) {
     return res.status(400).json({ error: "invalid_expect_text" });
   }
+  if (snapshotOnly && (actions || forEachLink || checkOnly || expectText)) {
+    return res.status(400).json({ error: "invalid_snapshot" });
+  }
   // Optional. An older caller omits it and the service keeps its 10s default.
   // A bad value is dropped, not rejected.
   const expectTimeoutRaw = Number(req.body?.expectTimeoutMs);
@@ -1185,6 +1228,7 @@ const renderHandler = async (req, res) => {
       pageDiagnostics = attachDiagnostics(page);
       page.__diag = pageDiagnostics;
       const navigateFrames = await openPage(page, safe, debugCapture);
+      if (snapshotOnly) return await respondWithSnapshot(page, res);
       if (actions)
         return checkOnly
           ? await respondWithActionChecks(page, res, actions, wantScreenshot || wantDebug)
@@ -1290,6 +1334,8 @@ const renderHandler = async (req, res) => {
 
     // ACTION mode runs after any login. An action failure does NOT poison the
     // session, the login is still good; only the page/selectors disagreed.
+    // A drift snapshot is the same logged-in page, and it does not click.
+    if (snapshotOnly) return await respondWithSnapshot(page, res);
     if (actions)
       return checkOnly
         ? await respondWithActionChecks(page, res, actions, wantScreenshot || wantDebug)

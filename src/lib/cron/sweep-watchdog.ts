@@ -95,6 +95,8 @@ export const SWEEP_EXPECTATIONS: Record<
   // Every fifteen minutes. Setmore's own feed can lag much longer than this.
   "setmore-ical-sweep": { maxGapMinutes: 60, schedule: "*/15 * * * *" },
   "portal-update-sweep": { maxGapMinutes: 60, schedule: "*/15 * * * *" },
+  // Daily at 13:25 UTC, before the workday's first portal leads.
+  "portal-drift-sweep": { maxGapMinutes: 1500, schedule: "25 13 * * *" },
   // Hourly.
   "aiflow-library-refresh": { maxGapMinutes: 150, schedule: "7 * * * *" },
   // Daily.
