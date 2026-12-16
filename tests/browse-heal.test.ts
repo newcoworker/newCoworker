@@ -182,6 +182,13 @@ describe("browse heal decisions", () => {
     expect(classifyControlMatch("Continue", "Cannot continue", "synonym").kind).toBe("suggestion");
     expect(classifyControlMatch("Accept", "Never accept", "synonym").kind).toBe("suggestion");
     expect(classifyControlMatch("Do not accept", "Do not accept", "synonym").kind).toBe("click");
+    expect(classifyControlMatch("Gordon Taylor", "Gordon Taylor details", "synonym").kind).toBe(
+      "click"
+    );
+    expect(classifyControlMatch("Gordon Taylor", "Don't Gordon Taylor", "synonym").kind).toBe(
+      "suggestion"
+    );
+    expect(classifyControlMatch("Try again", "You can try again", "synonym").kind).toBe("click");
 
     const negated = decideBrowseHeal({
       failure: "missing_control",

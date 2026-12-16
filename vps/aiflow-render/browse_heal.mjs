@@ -267,16 +267,29 @@ const NEGATION_PAIRS = [
   "couldn t"
 ];
 
-/** The candidate adds a "not" / "don't" / "can't" the wanted label does not have. */
+function adjacentPairs(words) {
+  const pairs = new Set();
+  for (let i = 0; i < words.length - 1; i++) pairs.add(`${words[i]} ${words[i + 1]}`);
+  return pairs;
+}
+
+/**
+ * The candidate adds a "not" / "don't" / "can't" the wanted label does not
+ * have. Contractions are adjacent words ("don" then "t"), not a substring,
+ * so "Gordon Taylor" and "You can try" are not negations.
+ */
 function addsNegation(want, got) {
-  const wantWords = new Set(wordsOf(want));
+  const wantWords = wordsOf(want);
   const gotWords = wordsOf(got);
-  if (gotWords.some((word) => NEGATION_WORDS.has(word) && !wantWords.has(word))) {
+  const wantSet = new Set(wantWords);
+  if (gotWords.some((word) => NEGATION_WORDS.has(word) && !wantSet.has(word))) {
     return true; // pragma: allowlist secret
   }
-  const wantText = wordsOf(want).join(" ");
-  const gotText = gotWords.join(" ");
-  return NEGATION_PAIRS.some((pair) => gotText.includes(pair) && !wantText.includes(pair));
+  const wantPairs = adjacentPairs(wantWords);
+  for (const pair of adjacentPairs(gotWords)) {
+    if (NEGATION_PAIRS.includes(pair) && !wantPairs.has(pair)) return true; // pragma: allowlist secret
+  }
+  return false;
 }
 
 function phraseContains(hay, needle) {
