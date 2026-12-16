@@ -1517,6 +1517,7 @@ describe("compiled script store", () => {
       stale: false,
       created_at: "2026-01-01T00:00:00.000Z"
     });
+    db.rows("ai_flows").push({ id: "flow", definition });
     db.rows("ai_flow_compiled_scripts").push({
       id: "old",
       flow_id: "flow",
@@ -1714,6 +1715,42 @@ describe("compiled script store", () => {
       llmMs: 10
     });
     expect(db.rows("ai_flow_compile_traces")).toHaveLength(0);
+  });
+
+  it("does not let an older run invalidate the plan for the edited flow", async () => {
+    const db = memoryDb();
+    const edited = extractDefinition();
+    edited.steps[0].id = "s_edited";
+    const editedHash = await hashFlowDefinition(edited);
+    db.rows("ai_flows").push({ id: "flow", definition: edited });
+    db.rows("ai_flow_compiled_scripts").push({
+      id: "edited-plan",
+      flow_id: "flow",
+      definition_hash: editedHash,
+      status: "active",
+      script: { version: 1 },
+      hit_count: 0,
+      fallback_count: 0,
+      tokens_saved: 0,
+      latency_saved_ms: 0,
+      llm_latency_ms_total: 0,
+      llm_latency_samples: 0,
+      last_fallback_reason: null,
+      invalidated_reason: null,
+      invalidated_at: null
+    });
+    db.rows("ai_flow_compile_traces").push({
+      id: "edited-trace",
+      flow_id: "flow",
+      definition_hash: editedHash,
+      source_text: lead("Edited Lead", PHONES[0]),
+      output: { lead_name: "Edited Lead", lead_phone: PHONES[0] },
+      stale: false,
+      created_at: "2026-02-01T00:00:00.000Z"
+    });
+    await sample(db, {}, "Ada Lovelace", PHONES[1]);
+    expect(db.rows("ai_flow_compiled_scripts").find((row) => row.id === "edited-plan")?.status).toBe("active");
+    expect(db.rows("ai_flow_compile_traces").some((row) => row.id === "edited-trace")).toBe(true); // pragma: allowlist secret
   });
 
   it("does not let a stale definition erase traces for the edited flow", async () => {

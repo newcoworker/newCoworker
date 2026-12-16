@@ -176,26 +176,52 @@ async function definitionHash(cache: Cache, definition: unknown): Promise<string
   }
 }
 
+async function callerIsCurrentDefinition(
+  db: CompiledScriptDb,
+  flowId: string,
+  hash: string
+): Promise<boolean | null> {
+  const rows = await read(
+    db.from("ai_flows").select("definition").eq("id", flowId).limit(1),
+    "flow-definition"
+  );
+  if (rows === null) return null;
+  if (!rows[0]) return false;
+  try {
+    return (await hashFlowDefinition(rows[0].definition)) === hash;
+  } catch (err) {
+    console.error("compiled-script flow hash", err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
 async function loadRow(db: CompiledScriptDb, cache: Cache, flowId: string, hash: string): Promise<StoredRow | null> {
   if (cache.loaded) return cache.row ?? null;
   if (!cache.othersInvalidated) {
-    const invalidated = await read(
-      db
-        .from("ai_flow_compiled_scripts")
-        .update({
-          status: "invalidated",
-          invalidated_reason: "definition_changed",
-          invalidated_at: new Date().toISOString()
-        })
-        .eq("flow_id", flowId)
-        .eq("status", "active")
-        .neq("definition_hash", hash)
-        .select("definition_hash"),
-      "invalidate-other"
-    );
-    if (invalidated === null) return null;
-    for (const row of invalidated) {
-      if (typeof row.definition_hash === "string") await deleteTraces(db, flowId, row.definition_hash);
+    // Only the run whose definition is the one stored on the flow may retire
+    // another plan. An in-flight run of the previous definition must not
+    // invalidate the plan compiled after the edit, or delete its traces.
+    const current = await callerIsCurrentDefinition(db, flowId, hash);
+    if (current === null) return null;
+    if (current) {
+      const invalidated = await read(
+        db
+          .from("ai_flow_compiled_scripts")
+          .update({
+            status: "invalidated",
+            invalidated_reason: "definition_changed",
+            invalidated_at: new Date().toISOString()
+          })
+          .eq("flow_id", flowId)
+          .eq("status", "active")
+          .neq("definition_hash", hash)
+          .select("definition_hash"),
+        "invalidate-other"
+      );
+      if (invalidated === null) return null;
+      for (const row of invalidated) {
+        if (typeof row.definition_hash === "string") await deleteTraces(db, flowId, row.definition_hash);
+      }
     }
     cache.othersInvalidated = true; // pragma: allowlist secret
   }

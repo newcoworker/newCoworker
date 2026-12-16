@@ -6,8 +6,10 @@
 -- checks. It is not source code and it is never eval'd.
 --
 -- ai_flow_compiled_scripts: one plan per flow definition hash. A definition
--- edit is a new hash, and the previous plan is marked invalidated. Repeated
--- fallbacks invalidate the plan so the next runs use the model again.
+-- edit is a new hash. Only a run whose definition matches the flow row
+-- invalidates the previous plan, so an in-flight run of the old definition
+-- cannot wipe the new one. Repeated fallbacks invalidate the plan so the
+-- next runs use the model again.
 --
 -- ai_flow_compile_traces: recent model results used to prove a plan. Lead
 -- text lives here, so end-user erasure deletes matching rows. `stale` drops
