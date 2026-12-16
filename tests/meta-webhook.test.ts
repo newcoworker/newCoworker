@@ -1153,6 +1153,10 @@ describe("processMetaReviewEvent", () => {
             { field: "ratings", value: { verb: "edit", open_graph_story_id: "9002" } },
             { field: "ratings", value: { verb: "remove", open_graph_story_id: "9005" } },
             { field: "ratings", value: { verb: "add", open_graph_story_id: "9003", reviewer_id: "p1" } },
+            { field: "ratings", value: { verb: "add", item: "comment", open_graph_story_id: "9010", comment_id: "c-9" } },
+            { field: "ratings", value: { verb: "add", open_graph_story_id: "9011", comment_id: 42 } },
+            { field: "ratings", value: { verb: "add", open_graph_story_id: "9012", comment_id: "  " } },
+            { field: "ratings", value: { verb: "add", open_graph_story_id: "9013", comment_id: "c-real" } },
             { field: "ratings", value: { verb: "add" } },
             { field: "ratings", value: { open_graph_story_id: { bad: 1 } } }
           ]
@@ -1195,6 +1199,16 @@ describe("processMetaReviewEvent", () => {
         platform: "facebook",
         accountId: "p1",
         reviewId: "9007",
+        text: "",
+        fromId: "",
+        fromName: "",
+        rating: null,
+        recommendation: null
+      },
+      {
+        platform: "facebook",
+        accountId: "p1",
+        reviewId: "9012",
         text: "",
         fromId: "",
         fromName: "",

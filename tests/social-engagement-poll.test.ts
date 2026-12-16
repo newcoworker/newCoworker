@@ -207,5 +207,84 @@ describe("engagement poll parsers", () => {
       { id: "71", parent: null, name: "solo" }
     ]);
     expect(engagementsFromFacebookRatings({ data: [{ open_graph_story_id: "1", rating: true }] })[0]?.rating).toBeNull(); // pragma: allowlist secret
+
+    expect(
+      engagementsFromFacebookFeed(
+        {
+          data: [
+            {
+              id: "post",
+              comments: {
+                data: [
+                  {
+                    id: "80",
+                    message: "Thanks",
+                    from: { id: "9", name: "Jane" },
+                    comments: { data: [{ from: { id: "10" } }] }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "10"
+      )
+    ).toEqual([]);
+
+    expect(
+      engagementsFromFacebookFeed(
+        {
+          data: [
+            {
+              id: "post",
+              comments: {
+                data: [
+                  {
+                    id: "82",
+                    message: "hi",
+                    from: { id: "9" },
+                    comments: { data: [{ from: { id: "other" } }, {}] }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "10"
+      ).map((item) => item.externalId)
+    ).toEqual(["82"]);
+
+    expect(
+      engagementsFromInstagramMedia(
+        {
+          data: [
+            {
+              id: "m",
+              comments: {
+                data: [
+                  {
+                    id: "81",
+                    text: "wow",
+                    from: { id: "3" },
+                    replies: { data: [{ from: { id: "ig" } }] }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "ig"
+      )
+    ).toEqual([]);
+
+    expect(
+      engagementsFromFacebookRatings({
+        data: [
+          { comment_id: "c-1", open_graph_story: { id: "story" }, review_text: "hi" },
+          { open_graph_story: { id: 900 }, review_text: "Loved", rating: 5, recommendation_type: "POSITIVE" },
+          { open_graph_story: { id: "" }, review_text: "no id" }
+        ]
+      }).map((item) => item.externalId)
+    ).toEqual(["900"]);
   });
 });

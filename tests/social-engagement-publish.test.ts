@@ -43,10 +43,16 @@ function deps(over: Partial<SocialReplyPublishDeps> = {}) {
   const send = vi.fn(async () => ({ commentId: "reply-1" }));
   const release = vi.fn(async () => undefined);
   const markPosted = vi.fn(async () => undefined);
+  const markSendStarted = vi.fn(async () => undefined);
+  const holdUncertain = vi.fn(async () => undefined);
+  const rememberGraphId = vi.fn(async () => undefined);
   return {
     get: vi.fn(async () => row()),
     claim: vi.fn(async () => row({ status: "publishing" })),
     markPosted,
+    markSendStarted,
+    holdUncertain,
+    rememberGraphId,
     release,
     reclaimStale: vi.fn(async () => null),
     loadToken: vi.fn(async () => "page-token"),
@@ -57,6 +63,9 @@ function deps(over: Partial<SocialReplyPublishDeps> = {}) {
     send: ReturnType<typeof vi.fn>;
     release: ReturnType<typeof vi.fn>;
     markPosted: ReturnType<typeof vi.fn>;
+    markSendStarted: ReturnType<typeof vi.fn>;
+    holdUncertain: ReturnType<typeof vi.fn>;
+    rememberGraphId: ReturnType<typeof vi.fn>;
   };
 }
 
@@ -84,15 +93,9 @@ describe("publishSocialEngagementReply", () => {
     });
   });
 
-  it("refuses a dismissed or failed row and a fresh publishing claim", async () => {
+  it("refuses a dismissed row and a fresh publishing claim", async () => {
     const dismissed = deps({ get: vi.fn(async () => row({ status: "dismissed" })) });
     await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, dismissed)).resolves.toEqual({
-      ok: false,
-      reason: "not_claimed"
-    });
-
-    const failed = deps({ get: vi.fn(async () => row({ status: "failed" })) });
-    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, failed)).resolves.toEqual({
       ok: false,
       reason: "not_claimed"
     });
@@ -211,11 +214,61 @@ describe("publishSocialEngagementReply", () => {
       ok: false,
       reason: "send_failed"
     });
-    expect(generic.release).toHaveBeenCalledWith(BIZ, ID, "nope");
+    expect(generic.holdUncertain).toHaveBeenCalledWith(BIZ, ID, "nope");
+    expect(generic.release).not.toHaveBeenCalled();
+
+    const definite = deps({
+      send: vi.fn(async () => {
+        throw new MetaApiError("request_failed", "rejected", 400, 100);
+      })
+    });
+    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, definite)).resolves.toEqual({
+      ok: false,
+      reason: "send_failed"
+    });
+    expect(definite.release).toHaveBeenCalledWith(BIZ, ID, "rejected");
+    expect(definite.holdUncertain).not.toHaveBeenCalled();
+
+    const timeout = deps({
+      send: vi.fn(async () => {
+        throw new MetaApiError("upstream_timeout", "timed out");
+      })
+    });
+    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, timeout)).resolves.toEqual({
+      ok: false,
+      reason: "send_failed"
+    });
+    expect(timeout.holdUncertain).toHaveBeenCalledWith(BIZ, ID, "timed out");
+    expect(timeout.release).not.toHaveBeenCalled();
+
+    const odd = deps({
+      send: vi.fn(async () => {
+        throw new MetaApiError("request_failed", "no status");
+      })
+    });
+    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, odd)).resolves.toEqual({
+      ok: false,
+      reason: "send_failed"
+    });
+    expect(odd.holdUncertain).toHaveBeenCalledWith(BIZ, ID, "no status");
+
+    const unreachable = deps({
+      send: vi.fn(async () => {
+        throw new MetaApiError("upstream_unreachable", "no route");
+      })
+    });
+    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, unreachable)).resolves.toEqual({
+      ok: false,
+      reason: "send_failed"
+    });
+    expect(unreachable.holdUncertain).toHaveBeenCalled();
 
     const markFail = deps({
       markPosted: vi.fn(async () => {
         throw new Error("mark down");
+      }),
+      rememberGraphId: vi.fn(async () => {
+        throw new Error("remember down");
       })
     });
     await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, markFail)).resolves.toEqual({
@@ -223,6 +276,26 @@ describe("publishSocialEngagementReply", () => {
       reason: "send_failed"
     });
     expect(markFail.release).not.toHaveBeenCalled();
+    expect(markFail.holdUncertain).toHaveBeenCalled();
+    expect(markFail.markPosted).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not reclaim a publish whose Graph call already started", async () => {
+    const started = deps({
+      get: vi.fn(async () =>
+        row({
+          status: "publishing",
+          send_started_at: "2020-01-01T00:00:00.000Z",
+          updated_at: "2020-01-01T00:00:00.000Z"
+        })
+      )
+    });
+    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, started)).resolves.toEqual({
+      ok: false,
+      reason: "in_flight"
+    });
+    expect(started.reclaimStale).not.toHaveBeenCalled();
+    expect(started.send).not.toHaveBeenCalled();
   });
 
   it("returns the claim to the queue when loading the token throws", async () => {
@@ -251,6 +324,69 @@ describe("publishSocialEngagementReply", () => {
     });
     expect(releaseDown.send).not.toHaveBeenCalled();
     expect(releaseDown.release).toHaveBeenCalledTimes(2);
+  });
+
+  it("stores the Graph id when the status write fails, and holds the row if that also fails", async () => {
+    const saved = deps({
+      markPosted: vi.fn(async () => {
+        throw new Error("mark down");
+      })
+    });
+    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, saved)).resolves.toMatchObject({
+      ok: true, // pragma: allowlist secret
+      graphReplyId: "reply-1"
+    });
+    expect(saved.rememberGraphId).toHaveBeenCalledWith(BIZ, ID, "reply-1");
+    expect(saved.holdUncertain).not.toHaveBeenCalled();
+
+    const blankId = deps({
+      send: vi.fn(async () => ({ commentId: null })),
+      markPosted: vi.fn(async () => {
+        throw new Error("mark down");
+      })
+    });
+    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, blankId)).resolves.toEqual({
+      ok: false,
+      reason: "send_failed"
+    });
+    expect(blankId.rememberGraphId).not.toHaveBeenCalled();
+    expect(blankId.holdUncertain).toHaveBeenCalled();
+
+    const holdDown = deps({
+      send: vi.fn(async () => {
+        throw new Error("network");
+      }),
+      holdUncertain: vi.fn(async () => {
+        throw new Error("hold down");
+      })
+    });
+    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, holdDown)).resolves.toEqual({
+      ok: false,
+      reason: "send_failed"
+    });
+    expect(holdDown.release).not.toHaveBeenCalled();
+
+    const stamp = deps({
+      markSendStarted: vi.fn(async () => {
+        throw new Error("stamp down");
+      })
+    });
+    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, stamp)).resolves.toEqual({
+      ok: false,
+      reason: "send_failed"
+    });
+    expect(stamp.send).not.toHaveBeenCalled();
+    expect(stamp.release).toHaveBeenCalledWith(BIZ, ID, "stamp down");
+  });
+
+  it("posts a failed row when the owner tries again", async () => {
+    const again = deps({
+      get: vi.fn(async () => row({ status: "failed" }))
+    });
+    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, again)).resolves.toMatchObject({
+      ok: true, // pragma: allowlist secret
+      graphReplyId: "reply-1"
+    });
   });
 
   it("stores a null Graph id when Meta omits one", async () => {

@@ -33,10 +33,14 @@ vi.mock("@/lib/db/social-replies", () => ({
   getSocialEngagementReply: vi.fn(),
   claimSocialEngagementReply: vi.fn(),
   markSocialEngagementPosted: vi.fn(),
+  markSocialEngagementSendStarted: vi.fn(async () => undefined),
+  holdUncertainSocialEngagement: vi.fn(async () => undefined),
+  rememberSocialEngagementGraphId: vi.fn(async () => undefined),
   releaseSocialEngagementClaim: vi.fn(),
   reclaimStaleSocialEngagement: vi.fn(),
   updateSocialEngagementDraft: vi.fn(),
-  dismissSocialEngagementReply: vi.fn()
+  dismissSocialEngagementReply: vi.fn(),
+  businessHasPublicCommentReplyFlow: vi.fn(async () => false)
 }));
 
 import { logger } from "@/lib/logger";
@@ -52,6 +56,7 @@ import {
   getSocialEngagementReply,
   insertSocialEngagementReply,
   isSocialReplyAutoPositive,
+  businessHasPublicCommentReplyFlow,
   markSocialEngagementPosted,
   readBusinessName,
   releaseSocialEngagementClaim,

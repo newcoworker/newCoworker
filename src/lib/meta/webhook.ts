@@ -335,6 +335,8 @@ const feedChangeValueSchema = z
 const ratingChangeValueSchema = z
   .object({
     verb: z.string().optional(),
+    item: z.string().optional(),
+    comment_id: z.union([z.string(), z.number()]).optional(),
     open_graph_story_id: z.union([z.string(), z.number()]).optional(),
     review_text: z.string().optional(),
     reviewer_id: z.union([z.string(), z.number()]).optional(),
@@ -585,6 +587,15 @@ export function parseMetaWebhookBody(json: unknown): MetaWebhookEvents | null {
           if (!review.success) continue;
           const verb = review.data.verb;
           if (verb && verb !== "add") continue;
+          // A comment on the review reuses the story id. It is not a new review.
+          if (review.data.item === "comment") continue;
+          const commentOnReview = review.data.comment_id;
+          if (
+            (typeof commentOnReview === "string" && commentOnReview.trim() !== "") ||
+            typeof commentOnReview === "number"
+          ) {
+            continue;
+          }
           const reviewId = String(review.data.open_graph_story_id ?? "");
           const fromId = String(review.data.reviewer_id ?? review.data.reviewer?.id ?? "");
           if (!entryId || !reviewId || (fromId && fromId === entryId)) continue;

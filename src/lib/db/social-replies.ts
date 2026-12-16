@@ -1,4 +1,6 @@
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
+import { SOCIAL_REPLY_PUBLISH_STALE_MS } from "@/lib/social/engagement-publish";
+import { definitionPostsPublicCommentReply } from "@/lib/social/engagement-policy";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -30,6 +32,8 @@ export type SocialReplyRow = {
   graph_reply_id: string | null;
   last_error: string | null;
   published_at: string | null;
+  /** Null until the Graph reply call is about to start. */
+  send_started_at?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -187,7 +191,7 @@ export async function listPendingSocialReplies(
     .from("social_engagement_replies")
     .select()
     .eq("business_id", businessId)
-    .eq("status", "pending_review")
+    .in("status", ["pending_review", "failed"])
     .order("created_at", { ascending: false })
     .limit(50);
   if (error) throw new Error(`listPendingSocialReplies: ${error.message}`);
@@ -203,10 +207,10 @@ export async function claimSocialEngagementReply(
   const db = client ?? (await createSupabaseServiceClient());
   const { data, error } = await db
     .from("social_engagement_replies")
-    .update({ status: "publishing" })
+    .update({ status: "publishing", send_started_at: null })
     .eq("id", id)
     .eq("business_id", businessId)
-    .eq("status", "pending_review")
+    .in("status", ["pending_review", "failed"])
     .is("graph_reply_id", null)
     .select()
     .maybeSingle();
@@ -249,7 +253,12 @@ export async function releaseSocialEngagementClaim(
   const db = client ?? (await createSupabaseServiceClient());
   const { data, error } = await db
     .from("social_engagement_replies")
-    .update({ status: "pending_review", last_error: lastError, auto_posted: false })
+    .update({
+      status: "pending_review",
+      last_error: lastError,
+      auto_posted: false,
+      send_started_at: null
+    })
     .eq("id", id)
     .eq("business_id", businessId)
     .eq("status", "publishing")
@@ -277,6 +286,7 @@ export async function reclaimStaleSocialEngagement(
     .eq("business_id", businessId)
     .eq("status", "publishing")
     .is("graph_reply_id", null)
+    .is("send_started_at", null)
     .lt("updated_at", olderThanIso)
     .select()
     .maybeSingle();
@@ -295,7 +305,7 @@ export async function dismissSocialEngagementReply(
     .update({ status: "dismissed" })
     .eq("id", id)
     .eq("business_id", businessId)
-    .eq("status", "pending_review")
+    .in("status", ["pending_review", "failed"])
     .select()
     .maybeSingle();
   if (error) throw new Error(`dismissSocialEngagementReply: ${error.message}`);
@@ -314,9 +324,157 @@ export async function updateSocialEngagementDraft(
     .update({ draft_text: draftText })
     .eq("id", id)
     .eq("business_id", businessId)
-    .eq("status", "pending_review")
+    .in("status", ["pending_review", "failed"])
     .select()
     .maybeSingle();
   if (error) throw new Error(`updateSocialEngagementDraft: ${error.message}`);
   return (data as SocialReplyRow | null) ?? null;
+}
+
+export const UNCERTAIN_SOCIAL_SEND_ERROR =
+  "The send may have reached Meta. Confirm the reply is not already on the post before trying again.";
+
+async function throwOnUpdateError(
+  result: PromiseLike<{ error: { message: string } | null }>,
+  label: string
+): Promise<void> {
+  const { error } = await result;
+  if (error) throw new Error(`${label}: ${error.message}`);
+}
+
+/**
+ * Bring crashed publishes back into the owner queue. A send that never
+ * started can be tried again. A send that started, with no stored Graph
+ * id, becomes failed so a person confirms before another post.
+ */
+export async function recoverStuckSocialReplies(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const olderThan = new Date(Date.now() - SOCIAL_REPLY_PUBLISH_STALE_MS).toISOString();
+  await throwOnUpdateError(
+    db
+      .from("social_engagement_replies")
+      .update({ status: "posted" })
+      .eq("business_id", businessId)
+      .eq("status", "publishing")
+      .not("graph_reply_id", "is", null),
+    "recoverStuckSocialReplies(posted)"
+  );
+  await throwOnUpdateError(
+    db
+      .from("social_engagement_replies")
+      .update({ status: "failed", last_error: UNCERTAIN_SOCIAL_SEND_ERROR })
+      .eq("business_id", businessId)
+      .eq("status", "publishing")
+      .not("send_started_at", "is", null)
+      .is("graph_reply_id", null)
+      .lt("updated_at", olderThan),
+    "recoverStuckSocialReplies(uncertain)"
+  );
+  await throwOnUpdateError(
+    db
+      .from("social_engagement_replies")
+      .update({ status: "pending_review" })
+      .eq("business_id", businessId)
+      .eq("status", "publishing")
+      .is("send_started_at", null)
+      .is("graph_reply_id", null)
+      .lt("updated_at", olderThan),
+    "recoverStuckSocialReplies(retry)"
+  );
+}
+
+/** Pending drafts plus failed sends the owner still has to decide. */
+export async function listSocialReplyQueue(
+  businessId: string,
+  client?: SupabaseClient
+): Promise<SocialReplyRow[]> {
+  await recoverStuckSocialReplies(businessId, client);
+  return listPendingSocialReplies(businessId, client);
+}
+
+export async function markSocialEngagementSendStarted(
+  businessId: string,
+  id: string,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("social_engagement_replies")
+    .update({ send_started_at: new Date().toISOString() })
+    .eq("id", id)
+    .eq("business_id", businessId)
+    .eq("status", "publishing")
+    .is("send_started_at", null)
+    .select()
+    .maybeSingle();
+  if (error) throw new Error(`markSocialEngagementSendStarted: ${error.message}`);
+  if (!data) throw new Error("markSocialEngagementSendStarted: not claimed");
+}
+
+export async function holdUncertainSocialEngagement(
+  businessId: string,
+  id: string,
+  lastError: string,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("social_engagement_replies")
+    .update({ status: "failed", last_error: lastError })
+    .eq("id", id)
+    .eq("business_id", businessId)
+    .eq("status", "publishing")
+    .select()
+    .maybeSingle();
+  if (error) throw new Error(`holdUncertainSocialEngagement: ${error.message}`);
+  if (!data) throw new Error("holdUncertainSocialEngagement: not publishing");
+}
+
+export async function rememberSocialEngagementGraphId(
+  businessId: string,
+  id: string,
+  graphReplyId: string,
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("social_engagement_replies")
+    .update({
+      status: "posted",
+      graph_reply_id: graphReplyId,
+      published_at: new Date().toISOString(),
+      last_error: null
+    })
+    .eq("id", id)
+    .eq("business_id", businessId)
+    .select()
+    .maybeSingle();
+  if (error) throw new Error(`rememberSocialEngagementGraphId: ${error.message}`);
+  if (!data) throw new Error("rememberSocialEngagementGraphId: missing");
+}
+
+/**
+ * Whether an enabled flow will post a public reply on this comment surface.
+ * A read error answers yes, so auto-post does not race that flow.
+ */
+export async function businessHasPublicCommentReplyFlow(
+  businessId: string,
+  platform: "facebook" | "instagram",
+  client?: SupabaseClient
+): Promise<boolean> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const source = platform === "instagram" ? "instagram_comment" : "facebook_comment";
+  const { data, error } = await db
+    .from("ai_flows")
+    .select("definition")
+    .eq("business_id", businessId)
+    .eq("enabled", true); // pragma: allowlist secret
+  if (error || !data) return true; // pragma: allowlist secret
+  for (const row of data as { definition?: unknown }[]) {
+    if (definitionPostsPublicCommentReply(row.definition, source)) return true; // pragma: allowlist secret
+  }
+  return false;
 }

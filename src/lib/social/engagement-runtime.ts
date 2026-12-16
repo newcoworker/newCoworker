@@ -2,15 +2,19 @@ import { getBusinessConfig } from "@/lib/db/configs";
 import { getMetaConnectionById, listMetaConnections } from "@/lib/db/meta-connections";
 import { insertNotification } from "@/lib/db/notifications";
 import {
+  businessHasPublicCommentReplyFlow,
   claimSocialEngagementReply,
   dismissSocialEngagementReply,
   getSocialEngagementReply,
+  holdUncertainSocialEngagement,
   insertSocialEngagementReply,
   isSocialReplyAutoPositive,
   markSocialEngagementPosted,
+  markSocialEngagementSendStarted,
   readBusinessName,
   reclaimStaleSocialEngagement,
   releaseSocialEngagementClaim,
+  rememberSocialEngagementGraphId,
   updateSocialEngagementDraft,
   type SocialReplyRow
 } from "@/lib/db/social-replies";
@@ -130,6 +134,9 @@ function publishDeps(): SocialReplyPublishDeps {
     get: getSocialEngagementReply,
     claim: claimSocialEngagementReply,
     markPosted: markSocialEngagementPosted,
+    markSendStarted: markSocialEngagementSendStarted,
+    holdUncertain: holdUncertainSocialEngagement,
+    rememberGraphId: rememberSocialEngagementGraphId,
     release: releaseSocialEngagementClaim,
     reclaimStale: reclaimStaleSocialEngagement,
     loadToken,
@@ -143,7 +150,8 @@ async function ingest(input: InboundEngagement): Promise<IngestResult> {
     voice: loadVoice,
     insert: insertSocialEngagementReply,
     publish: (businessId, id, auto) => publishSocialEngagementReply(businessId, id, { auto }, publishDeps()),
-    notify: notifyDraft
+    notify: notifyDraft,
+    blocksAutoPost: async (item) => businessHasPublicCommentReplyFlow(item.businessId, item.platform)
   });
 }
 

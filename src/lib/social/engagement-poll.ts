@@ -1,9 +1,11 @@
 import { graphPathId } from "@/lib/meta/client";
 
-export const FACEBOOK_FEED_FIELDS = "id,comments.limit(25){id,message,from}";
-export const INSTAGRAM_MEDIA_FIELDS = "id,comments.limit(25){id,text,username,from}";
+export const FACEBOOK_FEED_FIELDS =
+  "id,comments.limit(25){id,message,from,comments.limit(5){from}}";
+export const INSTAGRAM_MEDIA_FIELDS =
+  "id,comments.limit(25){id,text,username,from,replies.limit(5){from}}";
 export const FACEBOOK_RATINGS_FIELDS =
-  "review_text,recommendation_type,rating,reviewer,open_graph_story_id";
+  "review_text,recommendation_type,rating,reviewer,open_graph_story{id}";
 
 export type PolledEngagement = {
   platform: "facebook" | "instagram";
@@ -30,11 +32,26 @@ function dataArray(payload: unknown): unknown[] {
   return Array.isArray(data) ? data : [];
 }
 
-function nestedComments(post: unknown): unknown[] {
+function nestedList(post: unknown, field: "comments" | "replies"): unknown[] {
   const row = asRecord(post);
-  const comments = asRecord(row?.comments);
-  const data = comments?.data;
+  const nested = asRecord(row?.[field]);
+  const data = nested?.data;
   return Array.isArray(data) ? data : [];
+}
+
+function pageAlreadyReplied(comment: Record<string, unknown>, ownId: string): boolean {
+  if (!ownId) return false;
+  for (const reply of [...nestedList(comment, "comments"), ...nestedList(comment, "replies")]) {
+    const who = person(asRecord(reply)?.from);
+    if (who.id === ownId) return true; // pragma: allowlist secret
+  }
+  return false;
+}
+
+function storyId(row: Record<string, unknown>): string {
+  const direct = idOf(row.open_graph_story_id);
+  if (direct) return direct;
+  return idOf(asRecord(row.open_graph_story)?.id);
 }
 
 function textOf(value: unknown): string {
@@ -77,6 +94,7 @@ function pushComment(
   if (!externalId) return;
   const who = person(row.from);
   if (ownId && who.id === ownId) return;
+  if (pageAlreadyReplied(row, ownId)) return;
   const username = textOf(row.username);
   items.push({
     platform,
@@ -96,7 +114,7 @@ export function engagementsFromFacebookFeed(payload: unknown, pageId: string): P
   const items: PolledEngagement[] = [];
   for (const post of dataArray(payload)) {
     const parentId = idOf(asRecord(post)?.id);
-    for (const comment of nestedComments(post)) {
+    for (const comment of nestedList(post, "comments")) {
       pushComment(items, "facebook", pageId, parentId, comment, "message");
     }
   }
@@ -111,7 +129,7 @@ export function engagementsFromInstagramMedia(
   const items: PolledEngagement[] = [];
   for (const media of dataArray(payload)) {
     const parentId = idOf(asRecord(media)?.id);
-    for (const comment of nestedComments(media)) {
+    for (const comment of nestedList(media, "comments")) {
       pushComment(items, "instagram", igAccountId, parentId, comment, "text");
     }
   }
@@ -124,7 +142,8 @@ export function engagementsFromFacebookRatings(payload: unknown): PolledEngageme
   for (const review of dataArray(payload)) {
     const row = asRecord(review);
     if (!row) continue;
-    const externalId = idOf(row.open_graph_story_id);
+    if (idOf(row.comment_id)) continue;
+    const externalId = storyId(row);
     if (!externalId) continue;
     const who = person(row.reviewer);
     const recommendation = textOf(row.recommendation_type);

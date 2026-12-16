@@ -6,16 +6,22 @@ vi.mock("@/lib/supabase/server", () => ({
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
+  businessHasPublicCommentReplyFlow,
   claimSocialEngagementReply,
   dismissSocialEngagementReply,
   getSocialEngagementReply,
+  holdUncertainSocialEngagement,
   insertSocialEngagementReply,
   isSocialReplyAutoPositive,
   listPendingSocialReplies,
+  listSocialReplyQueue,
   markSocialEngagementPosted,
+  markSocialEngagementSendStarted,
   readBusinessName,
   reclaimStaleSocialEngagement,
   releaseSocialEngagementClaim,
+  rememberSocialEngagementGraphId,
+  recoverStuckSocialReplies,
   updateSocialEngagementDraft,
   updateSocialReplyAutoPositive
 } from "@/lib/db/social-replies";
@@ -28,7 +34,7 @@ function client() {
   const calls: Array<{ name: string; args: unknown[] }> = [];
   const exec = () => Promise.resolve(queue.shift() ?? { data: null, error: null });
   const self: Record<string, unknown> = {};
-  for (const name of ["select", "eq", "is", "lt", "order", "limit", "update", "insert"]) {
+  for (const name of ["select", "eq", "is", "in", "not", "lt", "order", "limit", "update", "insert"]) {
     self[name] = vi.fn((...args: unknown[]) => {
       calls.push({ name, args });
       return self;
@@ -212,9 +218,10 @@ describe("social engagement reply rows", () => {
     const listed = client();
     listed.queue.push({ data: [{ id: ID }], error: null });
     await expect(listPendingSocialReplies(BIZ, listed.db)).resolves.toEqual([{ id: ID }]);
-    expect(listed.calls.find((call) => call.name === "eq" && call.args[0] === "status")?.args[1]).toBe(
-      "pending_review"
-    );
+    expect(listed.calls.find((call) => call.name === "in" && call.args[0] === "status")?.args[1]).toEqual([
+      "pending_review",
+      "failed"
+    ]);
     const listFail = client();
     listFail.queue.push({ data: null, error: { message: "list down" } });
     await expect(listPendingSocialReplies(BIZ, listFail.db)).rejects.toThrow("listPendingSocialReplies: list down");
@@ -329,5 +336,113 @@ describe("social engagement reply rows", () => {
     editFallback.queue.push({ data: { id: ID }, error: null });
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(editFallback.db);
     await updateSocialEngagementDraft(BIZ, ID, "Hi");
+  });
+
+  it("recovers stuck publishes and reads comment flows", async () => {
+    const recovered = client();
+    recovered.queue.push(
+      { data: null, error: null },
+      { data: null, error: null },
+      { data: null, error: null },
+      { data: [{ id: ID, status: "failed" }], error: null }
+    );
+    await expect(listSocialReplyQueue(BIZ, recovered.db)).resolves.toEqual([{ id: ID, status: "failed" }]);
+    expect(recovered.from).toHaveBeenCalledWith("social_engagement_replies");
+
+    const recoverFail = client();
+    recoverFail.queue.push({ data: null, error: { message: "recover down" } });
+    await expect(recoverStuckSocialReplies(BIZ, recoverFail.db)).rejects.toThrow(
+      "recoverStuckSocialReplies(posted): recover down"
+    );
+
+    const started = client();
+    started.queue.push({ data: { id: ID }, error: null });
+    await markSocialEngagementSendStarted(BIZ, ID, started.db);
+    const startMiss = client();
+    startMiss.queue.push({ data: null, error: null });
+    await expect(markSocialEngagementSendStarted(BIZ, ID, startMiss.db)).rejects.toThrow("not claimed");
+    const startFail = client();
+    startFail.queue.push({ data: null, error: { message: "start down" } });
+    await expect(markSocialEngagementSendStarted(BIZ, ID, startFail.db)).rejects.toThrow(
+      "markSocialEngagementSendStarted: start down"
+    );
+
+    const held = client();
+    held.queue.push({ data: { id: ID }, error: null });
+    await holdUncertainSocialEngagement(BIZ, ID, "maybe posted", held.db);
+    const holdMiss = client();
+    holdMiss.queue.push({ data: null, error: null });
+    await expect(holdUncertainSocialEngagement(BIZ, ID, "x", holdMiss.db)).rejects.toThrow("not publishing");
+    const holdFail = client();
+    holdFail.queue.push({ data: null, error: { message: "hold down" } });
+    await expect(holdUncertainSocialEngagement(BIZ, ID, "x", holdFail.db)).rejects.toThrow(
+      "holdUncertainSocialEngagement: hold down"
+    );
+
+    const remembered = client();
+    remembered.queue.push({ data: { id: ID }, error: null });
+    await rememberSocialEngagementGraphId(BIZ, ID, "g-9", remembered.db);
+    const rememberMiss = client();
+    rememberMiss.queue.push({ data: null, error: null });
+    await expect(rememberSocialEngagementGraphId(BIZ, ID, "g", rememberMiss.db)).rejects.toThrow("missing");
+    const rememberFail = client();
+    rememberFail.queue.push({ data: null, error: { message: "remember down" } });
+    await expect(rememberSocialEngagementGraphId(BIZ, ID, "g", rememberFail.db)).rejects.toThrow(
+      "rememberSocialEngagementGraphId: remember down"
+    );
+
+    const flows = client();
+    flows.queue.push({
+      data: [
+        {
+          definition: {
+            trigger: { source: "facebook_comment" },
+            steps: [{ type: "reply_to_comment", replyMode: "public" }]
+          }
+        },
+        { definition: { trigger: { source: "instagram_comment" }, steps: [] } }
+      ],
+      error: null
+    });
+    await expect(businessHasPublicCommentReplyFlow(BIZ, "facebook", flows.db)).resolves.toBe(true); // pragma: allowlist secret
+    const none = client();
+    none.queue.push({ data: [], error: null });
+    await expect(businessHasPublicCommentReplyFlow(BIZ, "instagram", none.db)).resolves.toBe(false);
+    const unreadable = client();
+    unreadable.queue.push({ data: null, error: { message: "flows down" } });
+    await expect(businessHasPublicCommentReplyFlow(BIZ, "facebook", unreadable.db)).resolves.toBe(true); // pragma: allowlist secret
+    const missing = client();
+    missing.queue.push({ data: null, error: null });
+    await expect(businessHasPublicCommentReplyFlow(BIZ, "instagram", missing.db)).resolves.toBe(true); // pragma: allowlist secret
+
+    const skip = client();
+    skip.queue.push({
+      data: [{ definition: { trigger: { source: "instagram_comment" }, steps: [] } }],
+      error: null
+    });
+    await expect(businessHasPublicCommentReplyFlow(BIZ, "facebook", skip.db)).resolves.toBe(false);
+
+    const fallback = client();
+    fallback.queue.push(
+      { data: { id: ID }, error: null },
+      { data: null, error: null },
+      { data: null, error: null },
+      { data: null, error: null },
+      { data: { id: ID }, error: null },
+      { data: { id: ID }, error: null },
+      { data: null, error: null },
+      { data: null, error: null },
+      { data: null, error: null },
+      { data: [], error: null },
+      { data: [{ definition: null }], error: null }
+    );
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(fallback.db);
+    await markSocialEngagementSendStarted(BIZ, ID);
+    await recoverStuckSocialReplies(BIZ);
+    await holdUncertainSocialEngagement(BIZ, ID, "maybe");
+    await rememberSocialEngagementGraphId(BIZ, ID, "g-1");
+    await listSocialReplyQueue(BIZ);
+    await expect(businessHasPublicCommentReplyFlow(BIZ, "facebook")).resolves.toBe(false);
+    expect(createSupabaseServiceClient).toHaveBeenCalled();
   });
 });

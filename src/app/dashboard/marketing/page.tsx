@@ -28,7 +28,7 @@ import { SocialPostsManager } from "@/components/dashboard/SocialPostsManager";
 import { SocialReplyQueue, type SocialReplyQueueItem } from "@/components/dashboard/SocialReplyQueue";
 import {
   isSocialReplyAutoPositive,
-  listPendingSocialReplies
+  listSocialReplyQueue
 } from "@/lib/db/social-replies";
 import { ProspectingPanel } from "@/components/dashboard/ProspectingPanel";
 import { marketingAutomationAllowedForTier } from "@/lib/plans/marketing-automation";
@@ -177,7 +177,7 @@ export default async function MarketingPage() {
   let socialReplyDrafts: SocialReplyQueueItem[] = [];
   if (business) {
     socialReplyAutoPositive = await isSocialReplyAutoPositive(business.id, db).catch(() => false);
-    const pending = await listPendingSocialReplies(business.id, db).catch(() => []);
+    const pending = await listSocialReplyQueue(business.id, db).catch(() => []);
     socialReplyDrafts = pending.map((row) => ({
       id: row.id,
       platform: row.platform,

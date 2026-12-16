@@ -48,6 +48,12 @@ export type IngestDeps = {
   }) => Promise<{ row: SocialReplyRow; duplicate: boolean }>;
   publish: (businessId: string, id: string, auto: boolean) => Promise<SocialReplyPublishOutcome>;
   notify: (row: SocialReplyRow) => Promise<void>;
+  /**
+   * When set, a true result keeps the draft in the owner queue even if the // pragma: allowlist secret
+   * praise switch is on. Used so an existing public comment flow is not
+   * raced by an automatic reply.
+   */
+  blocksAutoPost?: (input: InboundEngagement) => Promise<boolean>;
 };
 
 export type IngestResult =
@@ -99,7 +105,17 @@ export async function ingestSocialEngagement(
   });
   if (inserted.duplicate) return { outcome: "duplicate", id: inserted.row.id };
 
-  const disposition = socialReplyDisposition(classified.classification, autoPositive);
+  let blockAuto = false;
+  if (deps.blocksAutoPost && input.kind === "comment") {
+    try {
+      blockAuto = await deps.blocksAutoPost(input);
+    } catch {
+      blockAuto = true; // pragma: allowlist secret
+    }
+  }
+  const disposition = blockAuto
+    ? "owner_review"
+    : socialReplyDisposition(classified.classification, autoPositive);
   if (disposition === "auto_post") {
     const published = await deps.publish(input.businessId, inserted.row.id, true); // pragma: allowlist secret
     if (published.ok) return { outcome: "posted", id: inserted.row.id };

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   classifySocialEngagement,
+  definitionPostsPublicCommentReply,
   draftSocialReply,
   normalizeReviewRating,
   socialReplyDisposition,
@@ -276,5 +277,32 @@ describe("draftSocialReply", () => {
     expect(
       draft("positive_simple", { soulMd: "Be warm.\nSign-off: Oak " + String.fromCharCode(0x2013) + " team" })
     ).toContain("Oak, team");
+  });
+});
+
+describe("definitionPostsPublicCommentReply", () => {
+  it("matches only a public reply step on the same comment source", () => {
+    const flow = {
+      trigger: { source: "instagram_comment" },
+      steps: [
+        { type: "reply_to_comment", replyMode: "public", body: "Thanks" },
+        { type: "send_sms", body: "no" }
+      ]
+    };
+    expect(definitionPostsPublicCommentReply(flow, "instagram_comment")).toBe(true); // pragma: allowlist secret
+    expect(definitionPostsPublicCommentReply(flow, "facebook_comment")).toBe(false);
+    expect(
+      definitionPostsPublicCommentReply(
+        { trigger: { source: "instagram_comment" }, steps: [{ type: "reply_to_comment", replyMode: "private" }] },
+        "instagram_comment"
+      )
+    ).toBe(false);
+    expect(definitionPostsPublicCommentReply(null, "instagram_comment")).toBe(false);
+    expect(
+      definitionPostsPublicCommentReply(
+        { trigger: { source: "facebook_comment" }, steps: [{ type: "reply_to_comment" }] },
+        "facebook_comment"
+      )
+    ).toBe(true); // pragma: allowlist secret
   });
 });

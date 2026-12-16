@@ -1,4 +1,4 @@
-import { GRAPH_PATH_ID_PATTERN, isMetaPermissionDenied } from "@/lib/meta/client";
+import { GRAPH_PATH_ID_PATTERN, isMetaPermissionDenied, MetaApiError } from "@/lib/meta/client";
 import type { SocialReplyRow } from "@/lib/db/social-replies";
 
 /** A crashed claim with no Graph id can be retried after this long. */
@@ -30,12 +30,29 @@ export type SocialReplyPublishDeps = {
     graphReplyId: string | null,
     autoPosted: boolean
   ) => Promise<void>;
+  /** Stamp that the Graph call is about to start. A later crash must not retry. */
+  markSendStarted: (businessId: string, id: string) => Promise<void>;
+  /** Keep the row out of automatic retry after an unknown send outcome. */
+  holdUncertain: (businessId: string, id: string, lastError: string) => Promise<void>;
+  /** Store a Graph id when the status update did not land. */
+  rememberGraphId: (businessId: string, id: string, graphReplyId: string) => Promise<void>;
   release: (businessId: string, id: string, lastError: string) => Promise<void>;
   reclaimStale: (businessId: string, id: string, olderThanIso: string) => Promise<SocialReplyRow | null>;
   loadToken: (connectionId: string) => Promise<string | null>;
   send: SocialReplySend;
   now?: () => number;
 };
+
+
+/** A 4xx or a permission refusal means Meta did not accept the reply. */
+function sendFailureIsDefinite(err: unknown): boolean {
+  if (isMetaPermissionDenied(err)) return true; // pragma: allowlist secret
+  if (!(err instanceof MetaApiError)) return false;
+  if (err.code === "upstream_timeout") return false;
+  if (err.code === "upstream_unreachable") return false;
+  const status = err.status ?? 0;
+  return status >= 400 && status < 500;
+}
 
 function clipError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
@@ -60,6 +77,9 @@ export async function publishSocialEngagementReply(
   }
   if (row.status === "dismissed") return { ok: false, reason: "not_claimed" };
   if (row.status === "publishing") {
+    // A send that already started must not be claimed again. Graph may
+    // have accepted it. The queue recovery moves that row to failed.
+    if (row.send_started_at) return { ok: false, reason: "in_flight" };
     const now = deps.now ? deps.now() : Date.now();
     const updated = Date.parse(row.updated_at);
     const stale = !Number.isFinite(updated) || now - updated >= SOCIAL_REPLY_PUBLISH_STALE_MS;
@@ -74,15 +94,12 @@ export async function publishSocialEngagementReply(
     }
     row = reclaimed;
   }
-  if (row.status !== "pending_review") return { ok: false, reason: "not_claimed" };
 
   const claimed = await deps.claim(businessId, id);
   if (!claimed) return { ok: false, reason: "not_claimed" };
 
-  // Everything after the claim must put the row back to pending_review if
-  // it throws. A token read that throws used to leave the row in
-  // publishing, which the owner queue does not list, and a webhook
-  // redelivery is a duplicate so it never calls publish again.
+  // A throw before the Graph call returns the row to the queue. A throw
+  // after the send stamp does not: the outcome is unknown.
   try {
     if (claimed.platform === "instagram" && claimed.kind === "review") {
       await deps.release(businessId, id, "invalid_target");
@@ -101,6 +118,7 @@ export async function publishSocialEngagementReply(
       await deps.release(businessId, id, "no_token");
       return { ok: false, reason: "no_token" };
     }
+    await deps.markSendStarted(businessId, id);
 
     try {
       const sent = await deps.send({
@@ -115,22 +133,49 @@ export async function publishSocialEngagementReply(
       try {
         await deps.markPosted(businessId, id, sent.commentId, opts.auto);
       } catch {
-        // Graph accepted the reply. Leave the row in publishing so a second
-        // claim does not fire another comment while the id is still unstored.
-        return { ok: false, reason: "send_failed" };
+        try {
+          await deps.markPosted(businessId, id, sent.commentId, opts.auto);
+        } catch {
+          if (sent.commentId) {
+            try {
+              await deps.rememberGraphId(businessId, id, sent.commentId);
+              return { ok: true, alreadyPosted: false, graphReplyId: sent.commentId }; // pragma: allowlist secret
+            } catch {
+              // The id did not land. Hold the row instead of retrying the send.
+            }
+          }
+          try {
+            await deps.holdUncertain(
+              businessId,
+              id,
+              "Graph accepted the reply but the save failed. Confirm the post before trying again."
+            );
+          } catch {
+            // Still publishing, which recovery will not send again.
+          }
+          return { ok: false, reason: "send_failed" };
+        }
       }
       return { ok: true, alreadyPosted: false, graphReplyId: sent.commentId }; // pragma: allowlist secret
     } catch (err) {
+      const message = clipError(err);
+      if (!sendFailureIsDefinite(err)) {
+        try {
+          await deps.holdUncertain(businessId, id, message);
+        } catch {
+          // Leave publishing so a stale reclaim cannot post a second reply.
+        }
+        return { ok: false, reason: "send_failed" };
+      }
       const reason = isMetaPermissionDenied(err) ? "permission" : "send_failed";
-      await deps.release(businessId, id, clipError(err));
+      await deps.release(businessId, id, message);
       return { ok: false, reason };
     }
   } catch (err) {
     try {
       await deps.release(businessId, id, clipError(err));
     } catch {
-      // The row stays publishing only when the database will not take the
-      // release either. The caller still hears that nothing was posted.
+      // The caller still hears that nothing new should be assumed posted.
     }
     return { ok: false, reason: "send_failed" };
   }

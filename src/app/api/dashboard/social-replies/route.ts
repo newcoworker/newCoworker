@@ -16,7 +16,7 @@ import { requireBusinessRole } from "@/lib/auth";
 import { errorResponse, handleRouteError, successResponse } from "@/lib/api-response";
 import {
   isSocialReplyAutoPositive,
-  listPendingSocialReplies,
+  listSocialReplyQueue,
   updateSocialReplyAutoPositive
 } from "@/lib/db/social-replies";
 import { approveSocialReply, dismissSocialReply } from "@/lib/social/engagement-runtime";
@@ -45,7 +45,7 @@ export async function GET(request: Request) {
     await requireBusinessRole(businessId, "manage_settings");
     const [autoPositive, drafts] = await Promise.all([
       isSocialReplyAutoPositive(businessId),
-      listPendingSocialReplies(businessId)
+      listSocialReplyQueue(businessId)
     ]);
     return successResponse({ autoPositive, drafts });
   } catch (err) {

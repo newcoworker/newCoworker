@@ -607,3 +607,32 @@ export function draftSocialReply(input: {
   }
   return cleanCopiedLine(sentence);
 }
+
+/**
+ * An enabled flow posts a public reply on this comment surface when its
+ * definition names that trigger source and a reply_to_comment step that is
+ * not private. Missing replyMode counts as public, so an old row cannot
+ * slip past the check.
+ */
+export function definitionPostsPublicCommentReply(
+  definition: unknown,
+  source: "facebook_comment" | "instagram_comment"
+): boolean {
+  let hasSource = false;
+  let hasPublicReply = false;
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    const record = node as Record<string, unknown>;
+    if (record.source === source) hasSource = true; // pragma: allowlist secret
+    if (record.type === "reply_to_comment" && record.replyMode !== "private") {
+      hasPublicReply = true; // pragma: allowlist secret
+    }
+    for (const value of Object.values(record)) walk(value);
+  };
+  walk(definition);
+  return hasSource && hasPublicReply;
+}

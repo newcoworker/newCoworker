@@ -128,6 +128,37 @@ describe("ingestSocialEngagement", () => {
     expect(notify).not.toHaveBeenCalled();
   });
 
+  it("does not auto-post when a public comment flow would also reply", async () => {
+    const blocked = harness({
+      autoPositive: vi.fn(async () => true), // pragma: allowlist secret
+      blocksAutoPost: vi.fn(async () => true) // pragma: allowlist secret
+    });
+    await expect(ingestSocialEngagement(inbound(), blocked.deps)).resolves.toMatchObject({
+      outcome: "queued"
+    });
+    expect(blocked.publish).not.toHaveBeenCalled();
+
+    const broken = harness({
+      autoPositive: vi.fn(async () => true), // pragma: allowlist secret
+      blocksAutoPost: vi.fn(async () => {
+        throw new Error("flows down");
+      })
+    });
+    await expect(ingestSocialEngagement(inbound(), broken.deps)).resolves.toMatchObject({
+      outcome: "queued"
+    });
+    expect(broken.publish).not.toHaveBeenCalled();
+
+    const review = harness({
+      autoPositive: vi.fn(async () => true), // pragma: allowlist secret
+      blocksAutoPost: vi.fn(async () => true) // pragma: allowlist secret
+    });
+    await expect(
+      ingestSocialEngagement(inbound({ kind: "review", platform: "facebook", body: "", rating: 5 }), review.deps)
+    ).resolves.toMatchObject({ outcome: "posted" });
+    expect(review.deps.blocksAutoPost).not.toHaveBeenCalled();
+  });
+
   it("stores a null rating when the review stars are not 1 through 5", async () => {
     const { deps, insert } = harness();
     await ingestSocialEngagement(inbound({ kind: "review", platform: "facebook", rating: 9, body: "" }), deps);

@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/auth", () => ({ requireBusinessRole: vi.fn() }));
 vi.mock("@/lib/db/social-replies", () => ({
   isSocialReplyAutoPositive: vi.fn(),
-  listPendingSocialReplies: vi.fn(),
+  listSocialReplyQueue: vi.fn(),
   updateSocialReplyAutoPositive: vi.fn()
 }));
 vi.mock("@/lib/social/engagement-runtime", () => ({
@@ -15,7 +15,7 @@ import { GET, POST, PUT } from "@/app/api/dashboard/social-replies/route";
 import { requireBusinessRole } from "@/lib/auth";
 import {
   isSocialReplyAutoPositive,
-  listPendingSocialReplies,
+  listSocialReplyQueue,
   updateSocialReplyAutoPositive
 } from "@/lib/db/social-replies";
 import { approveSocialReply, dismissSocialReply } from "@/lib/social/engagement-runtime";
@@ -31,7 +31,7 @@ beforeEach(() => {
 describe("dashboard social replies route", () => {
   it("lists pending drafts for the business", async () => {
     vi.mocked(isSocialReplyAutoPositive).mockResolvedValue(false);
-    vi.mocked(listPendingSocialReplies).mockResolvedValue([{ id: ID }] as never);
+    vi.mocked(listSocialReplyQueue).mockResolvedValue([{ id: ID }] as never);
     const res = await GET(new Request(`http://localhost/api/dashboard/social-replies?businessId=${BIZ}`));
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -43,7 +43,7 @@ describe("dashboard social replies route", () => {
   it("rejects a missing business id", async () => {
     const res = await GET(new Request("http://localhost/api/dashboard/social-replies"));
     expect(res.status).toBe(400);
-    expect(listPendingSocialReplies).not.toHaveBeenCalled();
+    expect(listSocialReplyQueue).not.toHaveBeenCalled();
   });
 
   it("saves the auto-praise switch", async () => {
