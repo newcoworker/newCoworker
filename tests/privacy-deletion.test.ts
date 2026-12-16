@@ -290,6 +290,7 @@ describe("deleteEndUserData, central-only tenants", () => {
       "memory_facts",
       "coworker_logs",
       "ai_flow_runs",
+      "ai_flow_compile_traces",
       "lead_submissions",
       "booking_waitlist",
       "setmore_busy_blocks",
@@ -977,6 +978,31 @@ describe("deleteEndUserData, expanded coverage stores", () => {
     expect(byTable.ai_flow_runs).toEqual({ table: "ai_flow_runs", central: 4, box: null });
   });
 
+  it("ai_flow_compile_traces: source text and extracted output both match", async () => {
+    const db = makeCentralDb({
+      "ai_flow_compile_traces#1": {
+        data: [
+          { id: "t-phone", source_text: `call ${E164}`, output: { note: "empty" } },
+          { id: "t-mail", source_text: "hello", output: { lead_email: "person@example.com" } },
+          { id: "t-none", source_text: "nothing", output: { note: "clear" } },
+          { id: "t-null", source_text: null, output: {} }
+        ],
+        error: null
+      },
+      "ai_flow_compile_traces#2": {
+        data: [{ id: "t-phone" }, { id: "t-mail" }],
+        error: null
+      }
+    });
+    const res = await deleteEndUserData(BIZ, { e164: E164, email: EMAIL }, { client: db as never });
+    const byTable = Object.fromEntries(res.tables.map((t) => [t.table, t]));
+    expect(byTable.ai_flow_compile_traces).toEqual({
+      table: "ai_flow_compile_traces",
+      central: 2,
+      box: null
+    });
+  });
+
   it("lead_submissions: indexed deletes plus the residual fields scan", async () => {
     const db = makeCentralDb({
       "lead_submissions#1": { data: [{ id: "s-p" }], error: null },
@@ -1237,6 +1263,14 @@ describe("deleteEndUserData, expanded coverage stores", () => {
         "ai_flow_runs#2": ERR
       },
       /ai_flow_runs: boom/
+    ],
+    [
+      "ai_flow_compile_traces",
+      {
+        "ai_flow_compile_traces#1": { data: [{ id: "t1", source_text: E164, output: {} }], error: null },
+        "ai_flow_compile_traces#2": ERR
+      },
+      /ai_flow_compile_traces: boom/
     ],
     [
       "lead_submissions",

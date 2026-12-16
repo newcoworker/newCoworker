@@ -222,6 +222,13 @@ import {
   type PhoneCountry,
   type RoutedAgent
 } from "../_shared/ai_flows/engine.ts";
+import {
+  applyCompiledClassify,
+  applyCompiledExtraction,
+  recordCompiledSample,
+  type CompileCache,
+  type PhoneCountryPin
+} from "./compiled_script_io.ts";
 import { businessDefaultPhoneCountry } from "../_shared/business_country.ts";
 import { callRowboatChatOnce } from "../_shared/sms_rowboat.ts";
 import { resolveRowboatBearerForBusiness } from "../_shared/gateway_token.ts";
@@ -994,6 +1001,15 @@ type Scope = {
    * The HomeLight contact retry uses it to find the referral email step.
    */
   definition?: AiFlowDefinition;
+  /**
+   * Step in flight for the compiled-script fast path. Derived only.
+   * buildContext omits it.
+   */
+  compiledStep?: { id: string; type: string };
+  /**
+   * Saved deterministic plan for this claim. Derived only. buildContext omits it.
+   */
+  compiledCache?: CompileCache;
 };
 
 serve(async (req: Request): Promise<Response> => {
@@ -1504,7 +1520,8 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     // the business-hours gate (which would defer the run to the next open
     // slot) is skipped entirely.
     ...(def.timeWindow && !testMode ? { timeWindow: def.timeWindow } : {}),
-    definition: def
+    definition: def,
+    compiledCache: {}
   };
   // asRecord copied the vars. Alert stamps and the follow-up have to land
   // on the object buildContext persists.
@@ -5566,6 +5583,7 @@ async function runStep(
     return { kind: "fail", error: plan.error };
   }
   const action = plan.action;
+  scope.compiledStep = { id: step.id, type: step.type };
 
   switch (action.kind) {
     case "set_vars":
@@ -10429,6 +10447,21 @@ async function extractFields(
  * The self-name retry stays on extractFields: it already has its own hint
  * and must not map the raw lead over a name it is trying to correct.
  */
+function compiledDb(supabase: Supabase): Parameters<typeof applyCompiledExtraction>[0] {
+  return supabase as unknown as Parameters<typeof applyCompiledExtraction>[0];
+}
+
+function compiledPhoneCountry(scope: Scope): PhoneCountryPin {
+  if (scope.phoneCountry === "MX") return "MX";
+  if (scope.phoneCountry === "US") return "US";
+  return "unset";
+}
+
+function compiledCacheOf(scope: Scope): CompileCache {
+  if (!scope.compiledCache) scope.compiledCache = {};
+  return scope.compiledCache;
+}
+
 async function extractFieldsOrRecover(
   supabase: Supabase,
   run: RunRow,
@@ -10437,6 +10470,28 @@ async function extractFieldsOrRecover(
   pageText: string
 ): Promise<Record<string, string>> {
   const modelRan = (Deno.env.get("GOOGLE_API_KEY") ?? "").trim().length > 0;
+  const step = scope.compiledStep;
+  const cache = compiledCacheOf(scope);
+  // A proven plan answers this step without a model call. A miss, a schema
+  // change, or a database error falls through to Gemini.
+  if (step && scope.definition) {
+    try {
+      const compiled = await applyCompiledExtraction(compiledDb(supabase), cache, {
+        businessId: run.business_id,
+        flowId: run.flow_id,
+        definition: scope.definition,
+        stepId: step.id,
+        stepType: step.type,
+        sourceText: pageText,
+        fields,
+        phoneCountry: compiledPhoneCountry(scope)
+      });
+      if (compiled.hit) return compiled.values;
+    } catch (err) {
+      console.error("compiled extract failed open", err instanceof Error ? err.message : err);
+    }
+  }
+  const started = Date.now();
   const first = await extractFields(supabase, run, fields, pageText);
   const recovered = await recoverEmptyExtraction(
     fields,
@@ -10444,6 +10499,30 @@ async function extractFieldsOrRecover(
     { modelRan, trigger: scope.trigger, sourceText: pageText },
     () => extractFields(supabase, run, fields, pageText, EMPTY_EXTRACT_RETRY_HINT)
   );
+  if (modelRan && step && scope.definition) {
+    const output: Record<string, string> = {};
+    for (const field of fields) {
+      output[field.name] = postProcessExtractedField(field.name, recovered.values[field.name] ?? "", pageText, {
+        defaultCountry: scope.phoneCountry
+      });
+    }
+    try {
+      await recordCompiledSample(compiledDb(supabase), cache, {
+        businessId: run.business_id,
+        flowId: run.flow_id,
+        runId: run.id,
+        definition: scope.definition,
+        stepId: step.id,
+        stepType: step.type,
+        sourceText: pageText,
+        output,
+        phoneCountry: compiledPhoneCountry(scope),
+        llmMs: Date.now() - started
+      });
+    } catch (err) {
+      console.error("compiled extract sample failed", err instanceof Error ? err.message : err);
+    }
+  }
   if (recovered.filled.length > 0) {
     appendActionTaken(
       scope,
@@ -10723,21 +10802,67 @@ async function classifyStep(
       };
     }
   }
-  let text: string | null;
-  try {
-    text = await geminiJsonForPrompt(
-      supabase,
-      run,
-      buildClassifyPrompt(action.categories, action.text, action.question),
-      "classify"
-    );
-  } catch (e) {
-    // An exhausted shared AI budget is a permanent, owner-actionable state
-    // for this period, fail the run instead of retrying into the cap.
-    if (e instanceof SpendCapError) return { kind: "fail", error: `classify: ${e.message}` };
-    throw e;
+  let parsed = CLASSIFY_UNCLEAR;
+  const step = scope.compiledStep;
+  const cache = compiledCacheOf(scope);
+  let compiledHit = false;
+  if (step && scope.definition) {
+    try {
+      const compiled = await applyCompiledClassify(compiledDb(supabase), cache, {
+        businessId: run.business_id,
+        flowId: run.flow_id,
+        definition: scope.definition,
+        stepId: step.id,
+        stepType: step.type,
+        sourceText: action.text,
+        categories: action.categories,
+        saveAs: action.saveAs,
+        phoneCountry: compiledPhoneCountry(scope)
+      });
+      if (compiled.hit) {
+        compiledHit = true; // pragma: allowlist secret
+        parsed = compiled.category;
+      }
+    } catch (err) {
+      console.error("compiled classify failed open", err instanceof Error ? err.message : err);
+    }
   }
-  const parsed = text === null ? CLASSIFY_UNCLEAR : parseClassifyChoice(text, action.categories);
+  if (!compiledHit) {
+    let text: string | null;
+    const started = Date.now();
+    try {
+      text = await geminiJsonForPrompt(
+        supabase,
+        run,
+        buildClassifyPrompt(action.categories, action.text, action.question),
+        "classify"
+      );
+    } catch (e) {
+      // An exhausted shared AI budget is a permanent, owner-actionable state
+      // for this period, fail the run instead of retrying into the cap.
+      if (e instanceof SpendCapError) return { kind: "fail", error: `classify: ${e.message}` };
+      throw e;
+    }
+    parsed = text === null ? CLASSIFY_UNCLEAR : parseClassifyChoice(text, action.categories);
+    if (text !== null && step && scope.definition) {
+      try {
+        await recordCompiledSample(compiledDb(supabase), cache, {
+          businessId: run.business_id,
+          flowId: run.flow_id,
+          runId: run.id,
+          definition: scope.definition,
+          stepId: step.id,
+          stepType: step.type,
+          sourceText: action.text,
+          output: { [action.saveAs]: parsed },
+          phoneCountry: compiledPhoneCountry(scope),
+          llmMs: Date.now() - started
+        });
+      } catch (err) {
+        console.error("compiled classify sample failed", err instanceof Error ? err.message : err);
+      }
+    }
+  }
   const choice = choiceAfterOutreachReplyGuard(parsed, action.categories, action.text);
   scope.vars[action.saveAs] = choice;
   const platformIntent = await recordFlowPlatformIntent(

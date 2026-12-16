@@ -201,6 +201,8 @@ const EXEMPT: Record<string, string> = {
     "The owner's own standing instruction for how their alerts should read (lead type, address, and the extra fields they named). Not an end-customer record. The row cascades when the business is deleted.",
   ai_flow_library_downloads: "library install ledger",
   ai_flows: "flow definitions authored by the owner",
+  ai_flow_compiled_scripts:
+    "deterministic plans for a flow definition: step ids, portal field labels, and owner-authored classify words. No end-customer columns. Rows cascade with the flow and the business",
   aiflow_url_memory: "flow URL fetch cache keyed by URL",
   api_keys: "tenant API credentials",
   acuity_appointment_state: "provider appointment ids + timestamps only",
