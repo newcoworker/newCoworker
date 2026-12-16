@@ -2509,12 +2509,17 @@ if [[ -f "${VOICE_BRIDGE_DEST}/docker-compose.yml" ]]; then
     fi
     effective_sms_reload_secret="${VOICE_BRIDGE_SMS_RELOAD_SECRET:-${prev_sms_reload_secret:-}}"
 
-    # gemini-3.8-live is the previous script default. A stale laptop env or
-    # .env.example still exporting it is not a pin. Blank it so the default
-    # below writes gemini-live-1. KEEP stays whatever the orchestrator
-    # passed: 1 only when the enterprise geminiLiveModel is that legacy id.
-    if [ "${GEMINI_LIVE_MODEL:-}" = "gemini-3.8-live" ] && [ "${GEMINI_LIVE_KEEP_MODEL:-}" != "1" ]; then
-      GEMINI_LIVE_MODEL=""
+    # gemini-3.8-live is the previous script default.
+    # gemini-3.1-flash-live-preview is the pre-Sep-22 default still baked # pragma: allowlist secret
+    # on boxes that never received 3.8-live. A stale laptop env or
+    # .env.example still exporting either id is not a pin. Blank it so
+    # the default below writes gemini-live-1. KEEP stays whatever the
+    # orchestrator passed: 1 only when the enterprise geminiLiveModel is
+    # one of those retired ids.
+    if [ "${GEMINI_LIVE_MODEL:-}" = "gemini-3.8-live" ] || [ "${GEMINI_LIVE_MODEL:-}" = "gemini-3.1-flash-live-preview" ]; then # pragma: allowlist secret
+      if [ "${GEMINI_LIVE_KEEP_MODEL:-}" != "1" ]; then
+        GEMINI_LIVE_MODEL=""
+      fi
     fi
     effective_gemini_live_keep_model="${GEMINI_LIVE_KEEP_MODEL:-}"
 
@@ -2526,9 +2531,9 @@ BUSINESS_ID=${BUSINESS_ID:-}
 BRIDGE_MEDIA_WSS_ORIGIN=${effective_bridge_media_wss_origin:-}
 GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
 GEMINI_LIVE_MODEL=${GEMINI_LIVE_MODEL:-gemini-live-1}
-# 1 = honor GEMINI_LIVE_MODEL even when it is the previous fleet default.
-# A voice-bridge redeploy does not rewrite this file, so a baked
-# gemini-3.8-live line without this flag migrates in the bridge.
+# 1 = honor GEMINI_LIVE_MODEL even when it is a retired fleet default
+# (gemini-3.8-live or gemini-3.1-flash-live-preview). The bridge migrates # pragma: allowlist secret
+# either id when this flag is unset.
 GEMINI_LIVE_KEEP_MODEL=${effective_gemini_live_keep_model}
 # Optional prebuilt Gemini Live voice (enterprise voice picker, set from
 # businesses.enterprise_models by the orchestrator). Blank = model default.

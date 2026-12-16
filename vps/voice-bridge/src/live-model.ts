@@ -22,12 +22,33 @@
  * - `languageCode` stays unset so a caller can switch language mid-call.
  *   The system prompt and ASR hints carry multilingual behavior.
  * - `gemini-3.8-live` rejects `thinkingLevel`. Send no extras for it.
+ *   The retired preview id below rejects it too.
  */
 
 export const GEMINI_LIVE_MODEL_DEFAULT = "gemini-live-1"; // pragma: allowlist secret
 
 /** Previous production model. Used when Live 1 refuses the session. */
 export const GEMINI_LIVE_MODEL_FALLBACK = "gemini-3.8-live"; // pragma: allowlist secret
+
+/**
+ * Pre-Sep-22 voice-bridge default. Voice-bridge-only redeploys preserve
+ * `.env`, so boxes that never received `gemini-3.8-live` still have this
+ * id baked in. It is not a pin.
+ */
+export const GEMINI_LIVE_MODEL_LEGACY_PREVIEW = "gemini-3.1-flash-live-preview"; // pragma: allowlist secret
+
+/**
+ * Fleet defaults the bridge migrates to Live 1. The fallback id is also
+ * the connect fallback. The preview id is only a baked env value.
+ */
+const GEMINI_LIVE_RETIRED_DEFAULTS = [
+  GEMINI_LIVE_MODEL_FALLBACK,
+  GEMINI_LIVE_MODEL_LEGACY_PREVIEW
+] as const;
+
+function isRetiredGeminiLiveDefault(model: string): boolean {
+  return (GEMINI_LIVE_RETIRED_DEFAULTS as readonly string[]).includes(model.trim());
+}
 
 /** Setup keys Live 1 rejects or that would fight the phone session. */
 export const LIVE1_OMITTED_SETUP_KEYS = [
@@ -71,14 +92,25 @@ export type PreservedLiveModelEnv = {
  * What to write back into a preserved voice-bridge `.env` on redeploy.
  *
  * `redeploy-voice-bridge.ts` copies code and leaves `.env` in place, so
- * every box deployed before this cutover still has
- * `GEMINI_LIVE_MODEL=gemini-3.8-live` from the old script default.
- * That string is not a pin. Only an enterprise `geminiLiveModel` is.
- * A leftover `GEMINI_LIVE_KEEP_MODEL=1` from a pin that was later
- * cleared must not freeze the tenant on the old default.
+ * a box can still have `GEMINI_LIVE_MODEL=gemini-3.8-live` from the
+ * previous script default, or `gemini-3.1-flash-live-preview` from the // pragma: allowlist secret
+ * pre-Sep-22 default that voice-bridge-only redeploys never replaced.
+ * Neither string is a pin by itself. An enterprise `geminiLiveModel` is.
  *
- * A pin of the legacy id sets `keep`, because the bridge otherwise
- * migrates that id to Live 1. Any other explicit id is left as written.
+ * A leftover `GEMINI_LIVE_KEEP_MODEL=1` next to `gemini-3.8-live` is
+ * ignored. That flag is written only by an enterprise pin of that id,
+ * and this function runs with the pin gone, so clearing the pin
+ * migrates the tenant. The same flag next to
+ * `gemini-3.1-flash-live-preview` is kept: that id was never the one // pragma: allowlist secret
+ * the pin's keep flag was built to clear, so `KEEP=1` there is an
+ * explicit stay-put. An enterprise pin of either retired id sets
+ * `keep`, because the bridge otherwise migrates that id to Live 1.
+ * Clearing an enterprise pin of the preview id leaves that flag in
+ * the file, so the next redeploy still keeps the preview until the
+ * flag is cleared or another pin is set. Clearing a pin of
+ * `gemini-3.8-live` does migrate, because leftover KEEP on that id
+ * is ignored. Any other explicit id is left as written, with keep
+ * cleared.
  */
 export function planPreservedLiveModelEnv(input: {
   currentModel: string | null | undefined;
@@ -87,14 +119,14 @@ export function planPreservedLiveModelEnv(input: {
 }): PreservedLiveModelEnv {
   const enterprise = (input.enterpriseLiveModel ?? "").trim();
   if (enterprise) {
-    return { model: enterprise, keep: enterprise === GEMINI_LIVE_MODEL_FALLBACK };
+    return { model: enterprise, keep: isRetiredGeminiLiveDefault(enterprise) };
   }
   const current = (input.currentModel ?? "").trim();
-  // keepModel is ignored here on purpose. The bridge still honors KEEP
-  // until the next redeploy, and this function is that redeploy: with
-  // the enterprise pin gone, the legacy id migrates and KEEP is cleared.
-  void input.keepModel;
-  if (!current || current === GEMINI_LIVE_MODEL_FALLBACK) {
+  const keep = (input.keepModel ?? "").trim() === "1";
+  if (current === GEMINI_LIVE_MODEL_LEGACY_PREVIEW && keep) {
+    return { model: current, keep: true }; // pragma: allowlist secret
+  }
+  if (!current || isRetiredGeminiLiveDefault(current)) {
     return { model: GEMINI_LIVE_MODEL_DEFAULT, keep: false };
   }
   return { model: current, keep: false };
@@ -103,10 +135,10 @@ export function planPreservedLiveModelEnv(input: {
 /**
  * Env pair a full deploy should pass into deploy-client.sh.
  *
- * An enterprise pin wins. A pin of the previous fleet default also sets
- * keep, so the bridge does not migrate it. `envLiveModel` equal to that
- * previous default is the stale laptop or `.env.example` value, not a
- * pin, so it is dropped and the script default (`gemini-live-1`) applies.
+ * An enterprise pin wins. A pin of a retired fleet default also sets
+ * keep, so the bridge does not migrate it. `envLiveModel` equal to one
+ * of those retired ids is the stale laptop or `.env.example` value, not
+ * a pin, so it is dropped and the script default (`gemini-live-1`) applies.
  */
 export function deployLiveModelEnv(input: {
   enterpriseLiveModel?: string | null;
@@ -116,11 +148,11 @@ export function deployLiveModelEnv(input: {
   if (enterprise) {
     return {
       model: enterprise,
-      keepModel: enterprise === GEMINI_LIVE_MODEL_FALLBACK ? "1" : ""
+      keepModel: isRetiredGeminiLiveDefault(enterprise) ? "1" : ""
     };
   }
   const envModel = (input.envLiveModel ?? "").trim();
-  if (!envModel || envModel === GEMINI_LIVE_MODEL_FALLBACK) {
+  if (!envModel || isRetiredGeminiLiveDefault(envModel)) {
     return { model: "", keepModel: "" };
   }
   return { model: envModel, keepModel: "" };
@@ -131,13 +163,17 @@ export function isGeminiLive1(model: string): boolean {
 }
 
 /**
- * Blank env uses Live 1 and falls back to 3.8-live. The previous fleet
- * default (`gemini-3.8-live`) is treated the same way: voice-bridge
- * redeploy preserves `.env`, so that string is still on every box that
- * was deployed before this cutover. It is not a deliberate rollback.
- * Pass keepModel `"1"` (`GEMINI_LIVE_KEEP_MODEL`) to honor that string.
- * Any other explicit live id is honored, and still falls back to
- * 3.8-live if connect throws. Incompatible ids are not attempted.
+ * Blank env uses Live 1 and falls back to 3.8-live. A retired fleet
+ * default (`gemini-3.8-live`, or the pre-Sep-22
+ * `gemini-3.1-flash-live-preview`) is treated the same way: voice-bridge // pragma: allowlist secret
+ * redeploy preserves `.env`, so those strings are still on boxes that
+ * were deployed before the Live 1 cutover. They are not a deliberate
+ * rollback. Pass keepModel `"1"` (`GEMINI_LIVE_KEEP_MODEL`) to honor
+ * that string. A kept preview id still falls back to 3.8-live if
+ * connect throws. A kept 3.8-live does not, because that is already
+ * the fallback. Any other explicit live id is honored, and still
+ * falls back to 3.8-live if connect throws. Incompatible ids are
+ * not attempted.
  */
 export function resolveGeminiLiveModel(
   envValue: string | undefined | null,
@@ -155,7 +191,7 @@ export function resolveGeminiLiveModel(
   if (raw === GEMINI_LIVE_MODEL_DEFAULT) {
     return { model: raw, fallback: GEMINI_LIVE_MODEL_FALLBACK, rejected: null };
   }
-  if (raw === GEMINI_LIVE_MODEL_FALLBACK && !keep) {
+  if (isRetiredGeminiLiveDefault(raw) && !keep) {
     return {
       model: GEMINI_LIVE_MODEL_DEFAULT,
       fallback: GEMINI_LIVE_MODEL_FALLBACK,

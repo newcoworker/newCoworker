@@ -13,10 +13,13 @@
  *   - copies that archive onto the box over SSH stdin and rsyncs it into
  *     /opt/voice-bridge (excluding .env, node_modules, dist), so the existing
  *     STREAM_URL_SIGNING_SECRET / SUPABASE_* / etc. are preserved,
- *   - rewrites GEMINI_LIVE_MODEL when it is still the previous fleet
- *     default (gemini-3.8-live) or blank. An enterprise geminiLiveModel
- *     wins. A leftover GEMINI_LIVE_KEEP_MODEL does not, so clearing the
- *     pin migrates the tenant on the next redeploy,
+ *   - rewrites GEMINI_LIVE_MODEL when it is still a retired fleet
+ *     default (gemini-3.8-live, or the pre-Sep-22
+ *     gemini-3.1-flash-live-preview) or blank. An enterprise // pragma: allowlist secret
+ *     geminiLiveModel wins. A leftover GEMINI_LIVE_KEEP_MODEL does not
+ *     keep gemini-3.8-live, so clearing that pin migrates the tenant on
+ *     the next redeploy. GEMINI_LIVE_KEEP_MODEL=1 does keep
+ *     gemini-3.1-flash-live-preview, // pragma: allowlist secret
  *   - verifies the contacts-aware bridge code landed (reads the unified
  *     `contacts` table, not the retired `customer_memories`), and
  *   - rebuilds ONLY the voice-bridge container, then health-checks :8090.
@@ -244,7 +247,7 @@ async function redeployOne(key: NonNullable<KeyRow>): Promise<(typeof results)[n
     return { businessId, status: "failed", note: `enterprise-models: ${errText(err)}` };
   }
   console.log(
-    `Live pin : ${enterpriseLiveModel || "(none; a baked gemini-3.8-live migrates to gemini-live-1)"}`
+    `Live pin : ${enterpriseLiveModel || "(none; a baked gemini-3.8-live or gemini-3.1-flash-live-preview migrates to gemini-live-1)"}` // pragma: allowlist secret
   );
   const remoteScript = buildVoiceBridgeRemoteScript({
     commit: source.commit,

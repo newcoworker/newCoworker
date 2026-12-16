@@ -1666,7 +1666,7 @@ describe("provisioning/orchestrate", () => {
 
   it("deploy command forwards voice-bridge env when set", async () => {
     process.env.GOOGLE_API_KEY = "sk-live-abc";
-    process.env.GEMINI_LIVE_MODEL = "gemini-3.1-flash-live-preview";
+    process.env.GEMINI_LIVE_MODEL = "gemini-3.2-flash-live-preview";
     process.env.GEMINI_LIVE_ENABLED = "false";
     // VOICE_TRANSCRIPTION_ENABLED is set here so the populated branch of
     // its `?? ""` nullish-coalescing is exercised; the other deploy-env
@@ -1687,7 +1687,7 @@ describe("provisioning/orchestrate", () => {
     );
     const cmd = deployCallArg(remoteExec).command;
     expectDeployHasEnv(cmd, "GOOGLE_API_KEY", "sk-live-abc");
-    expectDeployHasEnv(cmd, "GEMINI_LIVE_MODEL", "gemini-3.1-flash-live-preview");
+    expectDeployHasEnv(cmd, "GEMINI_LIVE_MODEL", "gemini-3.2-flash-live-preview");
     expectDeployHasEnv(cmd, "GEMINI_LIVE_ENABLED", "false");
     expectDeployHasEnv(cmd, "VOICE_TRANSCRIPTION_ENABLED", "true");
     expectDeployHasEnv(cmd, "GEMINI_LIVE_SESSION_MAX_MS", "300000");
