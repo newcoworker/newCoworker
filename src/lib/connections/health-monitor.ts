@@ -173,7 +173,7 @@ async function sendHealthEmail(
         })
       }
     });
-    return result.results.length > 0;
+    return result.results.some((row) => row.status === "sent" || row.status === "queued");
   } catch (err) {
     logger.warn("connection health notice failed", {
       provider: input.provider,
@@ -304,7 +304,28 @@ export async function recordProviderSignal(
   }
   if (notified) {
     try {
-      await upsert(writeFromMemory(identity, transition.memory));
+      // Re-read so a reconnect that landed while the email was sending is
+      // not overwritten with the older degraded or missing-scope snapshot.
+      const latest = await get(input.provider, input.connectionId);
+      if (latest && latest.status !== transition.memory.status) {
+        return {
+          status: transition.memory.status,
+          quiet: transition.memory.status === "degraded",
+          announce: transition.announceDegraded,
+          notified,
+          ...links
+        };
+      }
+      const base = latest ? memoryFromRow(latest) : transition.memory;
+      await upsert(
+        writeFromMemory(identity, {
+          ...base,
+          lastNoticeAt: willSendReauth ? transition.memory.lastNoticeAt : base.lastNoticeAt,
+          lastOutageNoticeAt: willSendOutage
+            ? transition.memory.lastOutageNoticeAt
+            : base.lastOutageNoticeAt
+        })
+      );
     } catch (err) {
       logger.warn("connection health notice stamp failed", {
         provider: input.provider,

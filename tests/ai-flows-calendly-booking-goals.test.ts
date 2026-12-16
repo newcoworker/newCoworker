@@ -21,7 +21,10 @@ vi.mock("@/lib/voice-tools/connections", () => ({
 vi.mock("@/lib/calendar-tools/shared-calendar", () => ({ getSharedCalendar: vi.fn() }));
 vi.mock("@/lib/ai-flows/db", () => ({ enqueueAiFlowRun: vi.fn() }));
 vi.mock("@/lib/calendar-tools/calendly", () => ({ calendlyRequest: vi.fn() }));
-vi.mock("@/lib/db/system-logs", () => ({ recordSystemLog: vi.fn() }));
+vi.mock("@/lib/db/system-logs", () => {
+  const recordSystemLog = vi.fn(async () => true); // pragma: allowlist secret
+  return { recordSystemLog, tryRecordSystemLog: recordSystemLog };
+});
 vi.mock("@/lib/connections/health-monitor", () => ({
   providerCallBlocked: vi.fn(async () => false),
   recordProviderSignal: vi.fn(async () => ({

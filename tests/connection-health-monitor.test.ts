@@ -231,7 +231,9 @@ describe("recordProviderSignal", () => {
 
   it("backs off quietly on the first 503 and does not email", async () => {
     const upsert = vi.fn(async () => undefined);
-    const dispatch = vi.fn(async (_note: SentNote) => ({ results: [{ channel: "email" }] }));
+    const dispatch = vi.fn(async (_note: SentNote) => ({
+      results: [{ channel: "email", status: "sent" as const }]
+    }));
     const result = await recordProviderSignal(
       {
         provider: "calendly",
@@ -258,7 +260,9 @@ describe("recordProviderSignal", () => {
   it("emails once when the outage has lasted six hours, and survives a failed send", async () => {
     const since = new Date(T0 - 6 * 60 * 60_000).toISOString();
     const upsert = vi.fn(async () => undefined);
-    const dispatch = vi.fn(async (_note: SentNote) => ({ results: [{ channel: "dashboard" }] }));
+    const dispatch = vi.fn(async (_note: SentNote) => ({
+      results: [{ channel: "dashboard", status: "sent" as const }]
+    }));
     const sent = await recordProviderSignal(
       {
         provider: "google",
@@ -323,8 +327,10 @@ describe("recordProviderSignal", () => {
 
   it("leaves the notice unstamped when the email does not send", async () => {
     const since = new Date(T0 - 6 * 60 * 60_000).toISOString();
-    const upsert = vi.fn(async () => undefined);
-    const dispatch = vi.fn(async () => ({ results: [] }));
+    const upsert = vi.fn(async (_row: { last_outage_notice_at: string | null; last_notice_at: string | null; status: string }) => undefined);
+    const dispatch = vi.fn(async (_note: SentNote) => ({
+      results: [] as Array<{ channel: string; status: "sent" | "failed" | "skipped" | "queued" }>
+    }));
     const missed = await recordProviderSignal(
       {
         provider: "google",
@@ -341,9 +347,28 @@ describe("recordProviderSignal", () => {
     );
     expect(missed.notified).toBe(false);
     expect(upsert).toHaveBeenCalledTimes(1);
-    expect(upsert.mock.calls[0][0].last_outage_notice_at).toBeNull();
+    expect(upsert.mock.calls[0]?.[0]?.last_outage_notice_at).toBeNull();
 
-    dispatch.mockResolvedValue({ results: [{ channel: "email" }] });
+    dispatch.mockResolvedValue({ results: [{ channel: "email", status: "failed" }] });
+    upsert.mockClear();
+    const failed = await recordProviderSignal(
+      {
+        provider: "google",
+        businessId: BIZ,
+        connectionId: CONN,
+        status: "degraded"
+      },
+      deps({
+        get: async () =>
+          row({ provider: "google", status: "degraded", fail_count: 4, degraded_since: since }),
+        upsert,
+        dispatch: dispatch as never
+      })
+    );
+    expect(failed.notified).toBe(false);
+    expect(upsert).toHaveBeenCalledTimes(1);
+
+    dispatch.mockResolvedValue({ results: [{ channel: "email", status: "sent" }] });
     upsert.mockClear();
     const sent = await recordProviderSignal(
       {
@@ -355,12 +380,33 @@ describe("recordProviderSignal", () => {
       deps({ get: async () => null, upsert, dispatch: dispatch as never })
     );
     expect(sent.notified).toBe(upsert.mock.calls.length > 1);
-    expect(upsert.mock.calls.at(-1)?.[0].last_notice_at).toBe(new Date(T0).toISOString());
+    expect(upsert.mock.calls.at(-1)?.[0]?.last_notice_at).toBe(new Date(T0).toISOString());
+
+    const raced = vi.fn<NonNullable<HealthMonitorDeps["get"]>>();
+    raced
+      .mockResolvedValueOnce(
+        row({ provider: "google", status: "degraded", fail_count: 4, degraded_since: since })
+      )
+      .mockResolvedValueOnce(row({ provider: "google", status: "healthy" }));
+    upsert.mockClear();
+    await recordProviderSignal(
+      {
+        provider: "google",
+        businessId: BIZ,
+        connectionId: CONN,
+        status: "degraded"
+      },
+      deps({ get: raced, upsert, dispatch: dispatch as never })
+    );
+    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(upsert.mock.calls[0]?.[0]?.status).toBe("degraded");
   });
 
   it("sends one missing-permission note with the reconnect link, and stamps without sending when notify is off", async () => {
     const upsert = vi.fn(async () => undefined);
-    const dispatch = vi.fn(async (_note: SentNote) => ({ results: [{ channel: "email" }] }));
+    const dispatch = vi.fn(async (_note: SentNote) => ({
+      results: [{ channel: "email", status: "sent" as const }]
+    }));
     const sent = await recordProviderSignal(
       {
         provider: "zoom",

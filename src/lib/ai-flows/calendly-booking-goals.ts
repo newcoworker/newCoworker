@@ -63,7 +63,7 @@ import {
 import { CALENDAR_CREATED_LOOKBACK_MINUTES } from "@/lib/ai-flows/calendar-poll";
 import { ensureCalendlyWebhookSubscription } from "@/lib/calendly/webhook-subscriptions";
 import { findContactsByEmails } from "@/lib/db/contact-emails";
-import { recordSystemLog } from "@/lib/db/system-logs";
+import { recordSystemLog, tryRecordSystemLog } from "@/lib/db/system-logs";
 import { logger } from "@/lib/logger";
 import {
   bookingPhoneE164,
@@ -465,7 +465,7 @@ export async function sweepCalendlyBookingGoals(
             connectionIds: ids
           });
           if (gate.emit) {
-            await recordSystemLog({
+            const logged = await tryRecordSystemLog({
               businessId,
               source: "aiflow",
               level: "warn",
@@ -477,11 +477,13 @@ export async function sweepCalendlyBookingGoals(
                 reconnect_url: gate.reconnectUrl || reconnectUrl
               }
             });
-            await commitPausedReauthNotice({
-              provider: "calendly",
-              businessId,
-              connectionIds: ids
-            });
+            if (logged) {
+              await commitPausedReauthNotice({
+                provider: "calendly",
+                businessId,
+                connectionIds: ids
+              });
+            }
           }
         }
         continue;

@@ -105,7 +105,7 @@ export async function handleZoomOAuthCallback(request: Request, route: ZoomCallb
       clientEnv: verified.clientEnv
     });
     if (saved?.id) {
-      await recordZoomReconnectHealth(verified.businessId, saved.id);
+      await recordZoomReconnectHealth(verified.businessId, saved.id, tokens.scope);
     }
 
     try {

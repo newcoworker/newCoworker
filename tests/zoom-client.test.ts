@@ -59,6 +59,7 @@ import {
   getZoomAccessToken,
   resetZoomRefreshStateForTests,
   zoomApiRequest,
+  recordZoomReconnectHealth,
   zoomRequestForBusiness,
   ZOOM_TOKEN_REFRESH_MARGIN_MS
 } from "@/lib/zoom/client";
@@ -703,6 +704,32 @@ describe("zoom connection health", () => {
     );
     expect(recordProviderSignal).not.toHaveBeenCalledWith(
       expect.objectContaining({ status: "healthy" })
+    );
+  });
+
+  it("records the Zoom grant from a reconnect instead of always clearing a missing permission", async () => {
+    await recordZoomReconnectHealth(BIZ, "zc-1", "meeting:read");
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: "missing_scope",
+        detail: "meeting:read:list_past_participants",
+        notify: false
+      })
+    );
+    recordProviderSignal.mockClear();
+    await recordZoomReconnectHealth(BIZ, "zc-1", null);
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "healthy", preserveMissingScope: true // pragma: allowlist secret
+      })
+    );
+    recordProviderSignal.mockClear();
+    await recordZoomReconnectHealth(
+      BIZ,
+      "zc-1",
+      "meeting:read meeting:read:list_past_participants"
+    );
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "healthy", preserveMissingScope: false })
     );
   });
 

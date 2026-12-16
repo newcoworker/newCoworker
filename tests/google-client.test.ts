@@ -405,7 +405,8 @@ describe("getGoogleAccessToken", () => {
     });
     await getGoogleAccessToken(ROW, NOW);
     expect(recordProviderSignal).toHaveBeenCalledWith(
-      expect.objectContaining({ status: "healthy", notify: false })
+      expect.objectContaining({ status: "healthy", notify: false, preserveMissingScope: true // pragma: allowlist secret
+      })
     );
   });
 

@@ -34,6 +34,10 @@ import {
 import { markConnectionNeedsReauth, stampConnectionHealthy } from "@/lib/connections/reauth";
 import { noteZoomTokenScopes } from "@/lib/bookings/attendance";
 import {
+  ZOOM_PAST_PARTICIPANT_SCOPE,
+  zoomTokenLacksPastParticipantScope
+} from "@/lib/bookings/attendance-core";
+import {
   classifyProviderSignal,
   isTransientProviderStatus
 } from "@/lib/connections/health";
@@ -302,16 +306,32 @@ type ZoomHealthSignal = {
  * or a finished API call: the new Zoom refresh token is already the only one
  * that works, and creating a meeting is not idempotent.
  */
-/** A finished Zoom reconnect clears a stale missing-permission or outage row. */
+/**
+ * A finished Zoom reconnect. A listed scope that still omits the attendance
+ * permission stays missing. A blank scope string is not proof it was added.
+ */
 export async function recordZoomReconnectHealth(
   businessId: string,
-  connectionId: string
+  connectionId: string,
+  scope: string | null | undefined
 ): Promise<void> {
+  if (zoomTokenLacksPastParticipantScope(scope)) {
+    await noteZoomHealth({
+      businessId,
+      connectionId,
+      status: "missing_scope",
+      detail: ZOOM_PAST_PARTICIPANT_SCOPE,
+      notify: false
+    });
+    return;
+  }
+  const blank = typeof scope !== "string" || scope.trim().length === 0;
   await noteZoomHealth({
     businessId,
     connectionId,
     status: "healthy",
-    notify: false
+    notify: false,
+    preserveMissingScope: blank
   });
 }
 

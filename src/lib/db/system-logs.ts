@@ -175,14 +175,11 @@ export async function recordFailure(
   return level;
 }
 
-/**
- * Fire-and-forget insert that also mirrors to the console logger. Never
- * throws and never rejects, so it is safe in any hot path / catch block.
- */
-export async function recordSystemLog(
+/** Same insert as recordSystemLog, plus whether the row was stored. */
+export async function tryRecordSystemLog(
   input: SystemLogInput,
   client?: SupabaseClient
-): Promise<void> {
+): Promise<boolean> {
   const consoleCtx = {
     businessId: input.businessId ?? undefined,
     source: input.source,
@@ -192,12 +189,25 @@ export async function recordSystemLog(
   logger[input.level](input.message ?? input.event, consoleCtx);
   try {
     await insertSystemLog(input, client);
+    return true; // pragma: allowlist secret
   } catch (e) {
     logger.warn("recordSystemLog: persist failed", {
       event: input.event,
       error: e instanceof Error ? e.message : String(e)
     });
+    return false;
   }
+}
+
+/**
+ * Fire-and-forget insert that also mirrors to the console logger. Never
+ * throws and never rejects, so it is safe in any hot path / catch block.
+ */
+export async function recordSystemLog(
+  input: SystemLogInput,
+  client?: SupabaseClient
+): Promise<void> {
+  await tryRecordSystemLog(input, client);
 }
 
 export type ListSystemLogsOptions = {

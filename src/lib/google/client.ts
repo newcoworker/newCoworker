@@ -64,13 +64,16 @@ export async function recordGoogleGrantHealth(
   connectionId: string,
   grantedScope: string | null
 ): Promise<void> {
-  const missing = missingGoogleWorkspaceScopes(grantedScope);
+  const blank = typeof grantedScope !== "string" || grantedScope.trim().length === 0;
+  const missing = blank ? [] : missingGoogleWorkspaceScopes(grantedScope);
   await noteGoogleHealth({
     businessId,
     connectionId,
     status: missing.length > 0 ? "missing_scope" : "healthy",
     detail: missing.length > 0 ? missing.join(" ") : null,
-    notify: missing.length > 0
+    notify: missing.length > 0,
+    // An omitted scope is not proof the missing permission was granted.
+    preserveMissingScope: blank
   });
 }
 
@@ -81,6 +84,7 @@ async function noteGoogleHealth(signal: {
   httpStatus?: number | null;
   detail?: string | null;
   notify?: boolean;
+  preserveMissingScope?: boolean;
   provider?: "google";
 }): Promise<void> {
   try {
@@ -91,7 +95,8 @@ async function noteGoogleHealth(signal: {
       status: signal.status,
       httpStatus: signal.httpStatus,
       detail: signal.detail,
-      notify: signal.notify
+      notify: signal.notify,
+      preserveMissingScope: signal.preserveMissingScope
     });
   } catch (err) {
     logger.warn("google connection health note failed", {

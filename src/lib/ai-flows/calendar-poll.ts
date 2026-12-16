@@ -65,7 +65,7 @@ import {
   evaluateTriggerConditions,
   type CalendarEventInput
 } from "@/lib/ai-flows/trigger-eval";
-import { recordSystemLog } from "@/lib/db/system-logs";
+import { recordSystemLog, tryRecordSystemLog } from "@/lib/db/system-logs";
 import { logger } from "@/lib/logger";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
 import { calendlyCalendarPauseState } from "@/lib/db/calendly-connections";
@@ -791,7 +791,7 @@ async function logCalendlyPollPaused(businessId: string): Promise<boolean> {
     connectionIds: ids
   });
   if (!gate.emit) return true; // pragma: allowlist secret
-  await recordSystemLog({
+  const logged = await tryRecordSystemLog({
     businessId,
     source: "aiflow",
     level: "warn",
@@ -803,11 +803,13 @@ async function logCalendlyPollPaused(businessId: string): Promise<boolean> {
       reconnect_url: gate.reconnectUrl || reconnectUrl
     }
   });
-  await commitPausedReauthNotice({
-    provider: "calendly",
-    businessId,
-    connectionIds: ids
-  });
+  if (logged) {
+    await commitPausedReauthNotice({
+      provider: "calendly",
+      businessId,
+      connectionIds: ids
+    });
+  }
   return true;
 }
 
