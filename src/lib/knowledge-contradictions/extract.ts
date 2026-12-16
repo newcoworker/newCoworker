@@ -1522,6 +1522,10 @@ function hoursPlaceToken(text: string, at: number): string | null {
   const own = placesIn(clause.text);
   if (own.length === 1) return (own[0] as { token: string }).token;
   if (own.length > 1) return null;
+  // A place named before these hours wins. A later mention of another
+  // place does not replace it ("Downtown, open 9am-5pm, the north studio is nearby").
+  const earlier = placeNamedBefore(clauses, clauseIndex);
+  if (earlier) return earlier;
   const next = clauses[clauseIndex + 1];
   // "9am-5pm, at the north studio": the place sits in the next clause
   // and that clause has no hours of its own.
@@ -1529,18 +1533,54 @@ function hoursPlaceToken(text: string, at: number): string | null {
     const trailing = placesIn(next.text);
     if (trailing.length === 1) return (trailing[0] as { token: string }).token;
   }
+  return null;
+}
+
+/** One place in `text`, or null when it names none or more than one. */
+function onePlace(text: string): string | null {
+  const places = placesIn(text);
+  if (places.length !== 1) return null;
+  return (places[0] as { token: string }).token;
+}
+
+/** A single place written before the hours in `text`. A place after the hours belongs only to that range. */
+function leadingPlace(text: string): string | null {
+  const places = placesIn(text);
+  if (places.length !== 1) return null;
+  const hours = new RegExp(HOURS_RE.source, "i").exec(text);
+  // Caller only passes a clause that already contains hours.
+  /* c8 ignore next */
+  if (!hours) return null;
+  if ((places[0] as { index: number }).index < (hours.index as number)) {
+    return (places[0] as { token: string }).token;
+  }
+  return null;
+}
+
+/**
+ * The place that leads this hours clause: the previous place-only
+ * clause, or the place on an earlier "and" partner ("at the north
+ * studio, 9am-5pm and 10am-6pm"). A place that only follows an earlier
+ * range stays with that range.
+ */
+function placeNamedBefore(clauses: HourClause[], clauseIndex: number): string | null {
   if (clauseIndex === 0) return null;
   const previous = clauses[clauseIndex - 1] as HourClause;
-  if (clauseHasHours(previous.text)) return null;
-  // That place-only clause already belongs to an earlier range
-  // ("9am-5pm, at the north studio, 10am-6pm").
-  const beforePrevious = clauseIndex >= 2 ? (clauses[clauseIndex - 2] as HourClause) : undefined;
-  if (beforePrevious && clauseHasHours(beforePrevious.text) && placesIn(beforePrevious.text).length === 0) {
-    return null;
+  if (!clauseHasHours(previous.text)) {
+    const beforePrevious = clauseIndex >= 2 ? (clauses[clauseIndex - 2] as HourClause) : undefined;
+    if (beforePrevious && clauseHasHours(beforePrevious.text) && placesIn(beforePrevious.text).length === 0) {
+      return null;
+    }
+    return onePlace(previous.text);
   }
-  const inherited = placesIn(previous.text);
-  if (inherited.length === 1) return (inherited[0] as { token: string }).token;
-  return null;
+  // Share only a place written before the earlier range. A place after
+  // that range ("9am-5pm at the north studio, 10am-6pm") stays with it.
+  const shared = leadingPlace(previous.text);
+  if (shared) return shared;
+  if (clauseIndex < 2) return null;
+  const lead = clauses[clauseIndex - 2] as HourClause;
+  if (clauseHasHours(lead.text)) return null;
+  return onePlace(lead.text);
 }
 
 /**
@@ -2559,10 +2599,9 @@ function personBeforeBusinessPhrase(window: string): boolean {
   const before = window.slice(0, match.index).replace(/[\s:;|/-]+$/g, "");
   // "Dr. Smith" and "Head Coach Brett". The title may carry a period
   // and need not be the first word.
-  const name =
-    /((?:[A-Z][a-z]+\s+){0,2}(?:Coach|Dr|Mr|Mrs|Ms|Miss|Prof)\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)$/.exec(
-      before
-    );
+  // The title and the name after it. A word before the title ("New Coach Brett")
+  // is not part of the match, so a blocked prefix does not hide the person.
+  const name = /((?:Coach|Dr|Mr|Mrs|Ms|Miss|Prof)\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)$/.exec(before);
   if (!name) return false;
   const parts = (name[1] as string).replace(/\./g, "").split(/\s+/);
   return !parts.some((part) => PHONE_NAME_BLOCK.has(part));
