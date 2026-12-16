@@ -141,6 +141,11 @@ describe("package.json overrides vs direct dependencies", () => {
     // brace-expansion <5.0.12 and undici <6.29.1, which is what blocks the
     // open Dependabot PRs. Root brace-expansion 1.x is outside that range.
     // undici 6.29.0 is still inside GHSA-xjj6-f33q-929c (fixed in 6.29.1).
+    // zapier-platform-cli 19.4.0 removed Yeoman, and with it the socks and
+    // node-gyp chains that pulled ip-address and undici into zapier/, so
+    // neither resolves there any more and their zapier overrides were
+    // dropped. A package absent from a lockfile counts as safe; the floor
+    // is still enforced wherever the package does resolve.
     const floors: { dir: string; name: string; floor: string }[] = [
       { dir: "zapier", name: "ip-address", floor: "10.7.1" },
       { dir: "vps/aiflow-render", name: "ip-address", floor: "10.7.1" },
@@ -148,13 +153,15 @@ describe("package.json overrides vs direct dependencies", () => {
       { dir: "zapier", name: "brace-expansion", floor: "5.0.12" }
     ];
     const behind: string[] = [];
+    let resolved = 0;
     for (const { dir, name, floor } of floors) {
       const versions = lockedVersions(join(ROOT, dir, "package-lock.json"), name);
-      expect(versions.length, `${dir} lockfile has no ${name}`).toBeGreaterThan(0);
+      resolved += versions.length;
       for (const version of versions) {
         if (!versionAtLeast(version, floor)) behind.push(`${dir} ${name}@${version} < ${floor}`);
       }
     }
+    expect(resolved, "no floor entry resolves anywhere; this test is vacuous").toBeGreaterThan(0);
     for (const dir of [".", "zapier"]) {
       const lockPath = dir === "." ? join(ROOT, "package-lock.json") : join(ROOT, dir, "package-lock.json");
       for (const version of lockedVersions(lockPath, "brace-expansion")) {
@@ -187,7 +194,10 @@ describe("package.json overrides vs direct dependencies", () => {
     // clears the two medium advisories that still include 11.0.7), ws
     // GHSA-37g9-w4hg-h9qr (>=8.0.0 <8.23.0). Root audit omits dev, but the
     // same copies sit in the root dev tree (eslint, happy-dom) and the
-    // floors apply there too.
+    // floors apply there too. The zapier cross-spawn copy left with the
+    // Yeoman tree in zapier-platform-cli 19.4.0; a package absent from a
+    // lockfile counts as safe, and the floor is still enforced wherever
+    // the package does resolve.
     const floors: { dir: string; name: string; floor: string }[] = [
       { dir: ".", name: "cross-spawn", floor: "7.1.0" },
       { dir: ".", name: "minimatch", floor: "11.0.8" },
@@ -198,14 +208,16 @@ describe("package.json overrides vs direct dependencies", () => {
       { dir: "vps/voice-bridge", name: "ws", floor: "8.23.0" }
     ];
     const behind: string[] = [];
+    let resolved = 0;
     for (const { dir, name, floor } of floors) {
       const lockPath = dir === "." ? join(ROOT, "package-lock.json") : join(ROOT, dir, "package-lock.json");
       const versions = lockedVersions(lockPath, name);
-      expect(versions.length, `${dir} lockfile has no ${name}`).toBeGreaterThan(0);
+      resolved += versions.length;
       for (const version of versions) {
         if (!versionAtLeast(version, floor)) behind.push(`${dir} ${name}@${version} < ${floor}`);
       }
     }
+    expect(resolved, "no floor entry resolves anywhere; this test is vacuous").toBeGreaterThan(0);
     const zapier = loadPkg(join(ROOT, "zapier/package.json"));
     const rootPkg = loadPkg(join(ROOT, "package.json"));
     const email = loadPkg(join(ROOT, "cloudflare/email-worker/package.json"));
@@ -221,8 +233,12 @@ describe("package.json overrides vs direct dependencies", () => {
     // are fixed in 8.0.0. GHSA-ph3c-p786-j4rp is fixed in 7.5.24, which
     // is still inside the rest. GHSA-7c32-79xj-j3jp is fixed in 8.0.2.
     // npm audit is still high at 8.0.0 and 8.0.1, and clean at 8.0.2.
-    // No other lockfile resolves tar. The exact pin stops a regen from
-    // floating into a later major.
+    // zapier-platform-cli 19.4.0 removed Yeoman, and with it the pacote
+    // and node-gyp parents, so no lockfile resolves tar any more and the
+    // zapier exact pin was dropped with the other dead overrides. The
+    // assertion stays: any tar copy that reappears in any lockfile must
+    // be exactly 8.0.2, which forces the pin back before a vulnerable
+    // or later-major copy can land.
     const locks: string[] = [];
     function walk(dir: string): void {
       for (const name of readdirSync(dir)) {
@@ -237,16 +253,12 @@ describe("package.json overrides vs direct dependencies", () => {
     }
     walk(ROOT);
     const behind: string[] = [];
-    const seen: string[] = [];
     for (const lockPath of locks) {
       const rel = lockPath.slice(ROOT.length + 1);
       for (const version of lockedVersions(lockPath, "tar")) {
-        seen.push(`${rel}@${version}`);
         if (version !== "8.0.2") behind.push(`${rel} tar@${version} is not the pinned 8.0.2`);
       }
     }
-    expect(seen.length, `a lockfile must resolve tar, or this floor is untested (saw ${seen.join(", ")})`).toBeGreaterThan(0);
-    expect(loadPkg(join(ROOT, "zapier/package.json")).overrides?.tar).toBe("8.0.2");
     expect(behind, behind.join("\n")).toEqual([]);
   });
 
