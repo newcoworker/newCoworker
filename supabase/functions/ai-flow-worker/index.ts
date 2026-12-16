@@ -279,6 +279,7 @@ import {
   isPartnerLeadClaimStep,
   sendClaimByHandAlert
 } from "../_shared/ai_flows/claim_failure_alert.ts";
+import { healsFromRenderBody, persistBrowseHeals } from "../_shared/ai_flows/browse_heal.ts";
 import {
   findRecentReferralRun,
   flowReferralOptions,
@@ -9062,11 +9063,28 @@ async function browseActionStepAttempt(
         // when can skip the wait or text the owner. Warn, not error: the run
         // is not dying, and error-level is reserved for terminal failures.
         const actionError = detail || "a page action failed";
+        const heals = healsFromRenderBody(parsedBody);
         const actionVerdict = classifyBrowseActionFailure(
           [readPageSource(parsedBody)],
           actionError,
           action
         );
+        if (heals.length > 0) diag.heals = heals;
+        await persistBrowseHeals(supabase, {
+          businessId: run.business_id,
+          flowId: run.flow_id,
+          runId: run.id,
+          stepId,
+          heals,
+          testMode: scope.testMode === true, // pragma: allowlist secret
+          notifyHandoff:
+            actionVerdict === "none" &&
+            !isPartnerLeadClaimStep({
+              id: stepId,
+              type: "browse_action",
+              actions: action.actions
+            })
+        });
         if (actionVerdict !== "none") {
           const ending = actionVerdict === "end_run";
           const missing = actionVerdict === "missing_control_continue";
@@ -9560,6 +9578,17 @@ async function browseActionStepAttempt(
     });
   }
 
+  const heals = healsFromRenderBody(body);
+  await persistBrowseHeals(supabase, {
+    businessId: run.business_id,
+    flowId: run.flow_id,
+    runId: run.id,
+    stepId,
+    heals,
+    testMode: scope.testMode === true, // pragma: allowlist secret
+    notifyHandoff: false
+  });
+
   return {
     kind: "ok",
     result: {
@@ -9567,7 +9596,8 @@ async function browseActionStepAttempt(
       actionsCompleted: parsed.actionsCompleted,
       ...(extractedVars ? { vars: extractedVars } : {}),
       ...(screenshotPath ? { screenshot_path: screenshotPath } : {}),
-      ...(sourcePath ? { source_path: sourcePath } : {})
+      ...(sourcePath ? { source_path: sourcePath } : {}),
+      ...(heals.length > 0 ? { heals } : {})
     }
   };
 }

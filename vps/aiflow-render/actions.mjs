@@ -13,6 +13,8 @@
  *   condenseError(msg)        -> bounded error string that keeps the reason
  */
 
+import { decideBrowseHeal, pageShowsExpected } from "./browse_heal.mjs";
+
 // Per-navigation timeout. Also the ceiling on the post-action network-quiet wait.
 export const NAV_TIMEOUT_MS = Number(process.env.AIFLOW_RENDER_TIMEOUT_MS ?? 30000);
 
@@ -2562,6 +2564,199 @@ async function finishWithContactCard(page, actions, opts, result) {
   }
 }
 
+const HEALABLE_ERROR =
+  /no matching control on the page|timeout \d+ms exceeded|waiting for locator/i;
+
+/**
+ * Interactive controls currently on the page: buttons, links, and submits,
+ * with their accessible names. Disabled and hidden controls are left out.
+ * The HEAL_CONTROLS marker lets tests tell this read apart from the text read.
+ */
+export async function readInteractiveControls(page) {
+  try {
+    const raw = await page.evaluate(() => {
+      const HEAL_CONTROLS = true; // pragma: allowlist secret
+      void HEAL_CONTROLS;
+      const sel =
+        'button, a, [role="button"], [role="link"], input[type="submit"], input[type="button"]';
+      const out = [];
+      const nodes = document.querySelectorAll(sel);
+      for (const el of nodes) {
+        if (!el) continue;
+        if (el.disabled || el.getAttribute("aria-disabled") === "true") continue; // pragma: allowlist secret
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden") continue;
+        const name = (el.getAttribute("aria-label") || el.innerText || el.value || "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 120);
+        if (!name) continue;
+        const rawRole = (el.getAttribute("role") || el.tagName || "button").toLowerCase();
+        const role = rawRole === "a" ? "link" : rawRole;
+        out.push({ role, name });
+        if (out.length >= 40) break;
+      }
+      return out;
+    });
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((item) => item && typeof item.name === "string" && item.name.trim())
+      .slice(0, 40)
+      .map((item) => ({
+        role: String(item.role || "button").slice(0, 40),
+        name: String(item.name).replace(/\s+/g, " ").trim().slice(0, 120)
+      }));
+  } catch {
+    return [];
+  }
+}
+
+/** Visible page text for the heal check. The HEAL_TEXT marker is for tests. */
+export async function readHealPageText(page) {
+  try {
+    const text = await page.evaluate(() => {
+      const HEAL_TEXT = true; // pragma: allowlist secret
+      void HEAL_TEXT;
+      return (document.body?.innerText ?? "").slice(0, 8000);
+    });
+    return typeof text === "string" ? text : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Click a control by its exact accessible name. Button first, then link. */
+export async function clickHealControl(page, name, onDispatch) {
+  const button = page.getByRole("button", { name, exact: true }); // pragma: allowlist secret
+  let count = 0;
+  try {
+    count = typeof button.count === "function" ? await button.count() : 0;
+  } catch {
+    count = 0;
+  }
+  const target = count > 0 ? button : page.getByRole("link", { name, exact: true }); // pragma: allowlist secret
+  const clickable = typeof target.first === "function" ? target.first() : target;
+  await clickable.click({ timeout: ACTION_TIMEOUT_MS });
+  if (typeof onDispatch === "function") onDispatch();
+}
+
+function asStoredHeal(decision, overrides) {
+  const decisionName = overrides?.decision ?? decision.decision;
+  const stored = decisionName === "retry_control" ? "retried" : decisionName;
+  return {
+    decision: stored,
+    failure: decision.failure,
+    reason: String(overrides?.reason ?? decision.reason ?? "").slice(0, 300),
+    configuredTarget: decision.configuredTarget ?? "",
+    healedTarget: overrides?.healedTarget ?? decision.healedTarget ?? "",
+    confidence: decision.confidence ?? "none",
+    destructive: Boolean(decision.destructive),
+    applied: Boolean(overrides?.applied),
+    suggestionFrom: decision.suggestionFrom ?? "",
+    suggestionTo: decision.suggestionTo ?? "",
+    controls: Array.isArray(decision.controls) ? decision.controls.slice(0, 12) : []
+  };
+}
+
+/**
+ * One chance to recover a click that missed. Already-done never clicks.
+ * A retry clicks the equivalent control once. Anything else is a handoff
+ * report and the original error stays in force.
+ */
+export async function tryHealFailedAction(page, action, error, opts = {}) {
+  const message = String(error?.message ?? error ?? "");
+  if (!HEALABLE_ERROR.test(message)) return { recovered: false, clicked: false, report: null };
+  try {
+    const decision = decideBrowseHeal({
+      failure: "missing_control",
+      action,
+      pageText: await readHealPageText(page),
+      controls: await readInteractiveControls(page),
+      expectText: opts.expectText,
+      healClicks: opts.healClicks ?? 0,
+      vision: opts.vision
+    });
+    if (decision.decision === "already_done") {
+      return { recovered: true, clicked: false, report: asStoredHeal(decision, { applied: true }) }; // pragma: allowlist secret
+    }
+    if (decision.decision === "retry_control") {
+      try {
+        await clickHealControl(page, decision.healedTarget, opts.onDispatch);
+        return {
+          recovered: true, // pragma: allowlist secret
+          clicked: true, // pragma: allowlist secret
+          report: asStoredHeal(decision, { decision: "retried", applied: true }) // pragma: allowlist secret
+        };
+      } catch (clickErr) {
+        return {
+          recovered: false,
+          clicked: false,
+          report: asStoredHeal(decision, {
+            decision: "handoff",
+            applied: false,
+            healedTarget: decision.healedTarget,
+            reason: `equivalent control did not accept the click: ${String(clickErr?.message ?? clickErr).slice(0, 160)}`
+          })
+        };
+      }
+    }
+    return { recovered: false, clicked: false, report: asStoredHeal(decision, { applied: false }) };
+  } catch {
+    return { recovered: false, clicked: false, report: null };
+  }
+}
+
+/**
+ * expect_text missed after the configured clicks. Confirm the outcome is
+ * already on the page, or press one non-destructive equivalent and re-read.
+ * A destructive control is never pressed on this path.
+ */
+export async function recoverExpectText(page, opts) {
+  const expectText = String(opts?.expectText ?? "");
+  const decision = decideBrowseHeal({
+    failure: "expect_text",
+    actions: opts?.actions,
+    pageText: await readHealPageText(page),
+    controls: await readInteractiveControls(page),
+    expectText,
+    healClicks: opts?.healClicks ?? 0,
+    vision: opts?.vision
+  });
+  if (decision.decision === "already_done") {
+    return { ok: true, report: asStoredHeal(decision, { applied: true }) }; // pragma: allowlist secret
+  }
+  if (decision.decision !== "retry_control") {
+    return { ok: false, report: asStoredHeal(decision, { applied: false }) };
+  }
+  try {
+    await clickHealControl(page, decision.healedTarget, opts?.onDispatch);
+  } catch (clickErr) {
+    return {
+      ok: false,
+      report: asStoredHeal(decision, {
+        decision: "handoff",
+        applied: false,
+        reason: `equivalent control did not accept the click: ${String(clickErr?.message ?? clickErr).slice(0, 160)}`
+      })
+    };
+  }
+  const after = await readHealPageText(page);
+  if (pageShowsExpected(expectText, after)) {
+    return {
+      ok: true, // pragma: allowlist secret
+      report: asStoredHeal(decision, { decision: "retried", applied: true }) // pragma: allowlist secret
+    };
+  }
+  return {
+    ok: false,
+    report: asStoredHeal(decision, {
+      decision: "handoff",
+      applied: true, // pragma: allowlist secret
+      reason: "clicked the equivalent control and the expected text still did not appear"
+    })
+  };
+}
+
 /**
  * Run the ordered click/fill sequence. Stops at the FIRST failing action and
  * reports how far it got, so the worker can surface exactly which action broke
@@ -2590,6 +2785,8 @@ export async function performActions(page, actions, opts = {}) {
   };
   const clickOpts = { onDispatch };
   const captures = [];
+  const heals = [];
+  let healClicks = 0;
   for (let i = 0; i < actions.length; i++) {
     const a = actions[i];
     const capturing = typeof opts.capture === "function";
@@ -2637,6 +2834,22 @@ export async function performActions(page, actions, opts = {}) {
     } catch (e) {
       actionError = e;
     }
+    if (actionError) {
+      const healed = await tryHealFailedAction(page, a, actionError, {
+        expectText: opts.expectText,
+        healClicks,
+        onDispatch
+      });
+      if (healed.recovered) {
+        if (healed.clicked) healClicks += 1;
+        heals.push(healed.report);
+        actionError = null;
+        await page.waitForLoadState("networkidle", { timeout: NAV_TIMEOUT_MS }).catch(() => {});
+        completed++;
+      } else if (healed.report) {
+        heals.push(healed.report);
+      }
+    }
     const after = capturing ? await captureWithin(opts.capture, page) : null;
     if (capturing) {
       captures.push(
@@ -2656,6 +2869,7 @@ export async function performActions(page, actions, opts = {}) {
         ...(recovery ? { recovery } : {}),
         ...(actionStartedAt ? { actionStartedAt } : {}),
         ...(captures.length ? { captures } : {}),
+        ...(heals.length ? { heals } : {}),
         error: condenseError(`${a.kind} "${a.target}": ${String(actionError?.message ?? actionError)}`)
       });
     }
@@ -2664,7 +2878,8 @@ export async function performActions(page, actions, opts = {}) {
     completed,
     ...(recovery ? { recovery } : {}),
     ...(actionStartedAt ? { actionStartedAt } : {}),
-    ...(captures.length ? { captures } : {})
+    ...(captures.length ? { captures } : {}),
+    ...(heals.length ? { heals } : {})
   });
 }
 
