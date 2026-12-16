@@ -2066,6 +2066,22 @@ describe("dayQualifiedExcerptSpans", () => {
         (fact) => fact.kind === "hours"
       )?.factKey
     ).toBe("hours");
+    expect(
+      extractFacts(input("Downtown location, open 9am-5pm at the north studio.")).find(
+        (fact) => fact.kind === "hours"
+      )?.factKey
+    ).toBe("hours@north");
+    const trailing = extractFacts(input("Open 9am-5pm at the north studio, 10am-6pm.")).filter(
+      (fact) => fact.kind === "hours"
+    );
+    expect(trailing.map((fact) => `${fact.factKey}:${fact.displayValue}`).sort()).toEqual([
+      "hours:10am-6pm",
+      "hours@north:9am-5pm"
+    ]);
+    expect(
+      extractFacts(input("Open 9am-5pm at the east downtown location.")).find((fact) => fact.kind === "hours")
+        ?.factKey
+    ).toBe("hours@east-downtown");
     const cell = extractFacts(input("Owner cell: (218) 770-2372."));
     expect(cell.find((fact) => fact.kind === "phone")?.label).toBe("personal line");
     const branch = extractFacts(input("Second location phone: (520) 555-0166."));

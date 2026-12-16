@@ -1438,7 +1438,10 @@ function placeTokenFrom(raw: string): string | null {
   return token;
 }
 
-/** Places in one sentence, overlapping spellings of the same place collapsed. */
+/**
+ * Places in one clause. A longer phrase wins when it overlaps a shorter
+ * one ("at the east downtown location" is one place, not also downtown).
+ */
 function placesIn(sentence: string): Array<{ index: number; end: number; token: string }> {
   const found: Array<{ index: number; end: number; token: string }> = [];
   for (const pattern of [NAMED_PLACE_RE, SHORT_PLACE_RE]) {
@@ -1448,38 +1451,59 @@ function placesIn(sentence: string): Array<{ index: number; end: number; token: 
       const token = placeTokenFrom(match[1] as string);
       if (!token) continue;
       const index = match.index;
-      const end = index + match[0].length;
-      if (found.some((prior) => prior.token === token && index < prior.end && prior.index < end)) continue;
-      found.push({ index, end, token });
+      found.push({ index, end: index + match[0].length, token });
     }
   }
-  found.sort((a, b) => a.index - b.index);
-  return found;
+  found.sort((a, b) => b.end - b.index - (a.end - a.index));
+  const kept: Array<{ index: number; end: number; token: string }> = [];
+  for (const place of found) {
+    if (kept.some((prior) => place.index < prior.end && prior.index < place.end)) continue;
+    kept.push(place);
+  }
+  kept.sort((a, b) => a.index - b.index);
+  return kept;
+}
+
+/** Comma and semicolon clauses. "and" stays inside a clause so two places joined by "and" stay ambiguous. */
+function hourClauses(sentence: string): Array<{ start: number; end: number; text: string }> {
+  const clauses: Array<{ start: number; end: number; text: string }> = [];
+  const breaks = /[,;]/g;
+  let start = 0;
+  let match: RegExpExecArray | null;
+  while ((match = breaks.exec(sentence)) !== null) {
+    clauses.push({ start, end: match.index, text: sentence.slice(start, match.index) });
+    start = match.index + match[0].length;
+  }
+  clauses.push({ start, end: sentence.length, text: sentence.slice(start) });
+  return clauses;
 }
 
 /**
- * Place for the hours range at `at`. The place may sit earlier in the
- * sentence ("Downtown, open 9am-5pm"). Two ranges keep the place that
- * sits between them ("downtown 9am-5pm, uptown 10am-6pm"). Two places
- * for one range name nothing: the hours stay generic.
+ * Place for the hours range at `at`. The place in the same clause wins,
+ * whether it is written before the range ("Downtown open 9am-5pm") or
+ * after it ("9am-5pm at the north studio"). A place in the previous
+ * clause is used only when that clause has no hours of its own
+ * ("Downtown, open 9am-5pm"). A place after an earlier range stays with
+ * that range. Two places for one range name nothing.
  */
 function hoursPlaceToken(text: string, at: number): string | null {
   const span = sentenceSpan(text, at, at);
   const sentence = text.slice(span.start, span.end);
   const local = Math.max(0, at - span.start);
-  const places = placesIn(sentence);
-  if (places.length === 0) return null;
-  const rangeRe = new RegExp(HOURS_RE.source, "gi");
-  const rangeStarts: number[] = [];
-  let rangeMatch: RegExpExecArray | null;
-  while ((rangeMatch = rangeRe.exec(sentence)) !== null) rangeStarts.push(rangeMatch.index as number);
-  const previous = rangeStarts.filter((index) => index < local).pop() ?? -1;
-  const next = rangeStarts.find((index) => index > local) ?? sentence.length + 1;
-  const between = places.filter((place) => place.index > previous && place.index <= local);
-  const after = places.filter((place) => place.index > local && place.index < next);
-  if (between.length === 1) return (between[0] as { token: string }).token;
-  if (between.length > 1) return null;
-  if (after.length === 1) return (after[0] as { token: string }).token;
+  const clauses = hourClauses(sentence);
+  let clauseIndex = clauses.findIndex((clause) => local >= clause.start && local <= clause.end);
+  // The last clause runs through the end of the sentence, so local is inside one.
+  /* c8 ignore next */
+  if (clauseIndex < 0) clauseIndex = clauses.length - 1;
+  const clause = clauses[clauseIndex] as { start: number; end: number; text: string };
+  const own = placesIn(clause.text);
+  if (own.length === 1) return (own[0] as { token: string }).token;
+  if (own.length > 1) return null;
+  if (clauseIndex === 0) return null;
+  const previous = clauses[clauseIndex - 1] as { text: string };
+  if (new RegExp(HOURS_RE.source, "i").test(previous.text)) return null;
+  const inherited = placesIn(previous.text);
+  if (inherited.length === 1) return (inherited[0] as { token: string }).token;
   return null;
 }
 
