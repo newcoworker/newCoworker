@@ -2033,6 +2033,16 @@ describe("dayQualifiedExcerptSpans", () => {
     expect(monday.find((fact) => fact.kind === "hours")?.factKey ?? "").not.toContain("@");
     const coach = extractFacts(input("Coach Brett business line: (612) 888-9005."));
     expect(coach.find((fact) => fact.kind === "phone")?.label).toBe("staff line");
+    expect(
+      extractFacts(input("Current business line: (480) 555-0100.")).find((fact) => fact.kind === "phone")?.label
+    ).toBe("business line");
+    expect(
+      extractFacts(input("Acme Plumbing business line: (480) 555-0101.")).find((fact) => fact.kind === "phone")
+        ?.label
+    ).toBe("business line");
+    expect(
+      extractFacts(input("Coach Main business line: (480) 555-0102.")).find((fact) => fact.kind === "phone")?.label
+    ).toBe("business line");
     const team = extractFacts(input("### Team & handoffs\nKingsley Moyo 7808003760"));
     expect(team.find((fact) => fact.kind === "phone")?.label).toBe("kingsley moyo's number");
     const bareName = extractFacts(input("BA Fitness 6128889005"));

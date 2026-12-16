@@ -2509,20 +2509,26 @@ function labelFromRole(match: RegExpExecArray): string {
   return "business line";
 }
 
+/** A courtesy title that marks the words before "business line" as a person. */
+const PERSON_TITLE = /^(?:Coach|Dr|Mr|Mrs|Ms|Miss|Prof)$/;
+
 /**
- * A capitalized name immediately before the business-line phrase in
- * this window. The window is only the text for this number, so an
- * earlier "Coach Brett business line" does not relabel the main line
- * later on the same line.
+ * A titled person immediately before the business-line phrase in this
+ * window ("Coach Brett business line"). One modifier ("Current business
+ * line") or a business name ("Acme Plumbing business line") is still
+ * the main line. The window is only the text for this number, so an
+ * earlier staff line does not relabel the main line later on the same line.
  */
 function personBeforeBusinessPhrase(window: string): boolean {
   const roleRe = /\bbusiness\s+(?:number|line|phone)\b/i;
   const match = roleRe.exec(window);
   if (!match) return false;
   const before = window.slice(0, match.index).replace(/[\s:;|/-]+$/g, "");
-  const name = /([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})$/.exec(before);
+  const name = /([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})$/.exec(before);
   if (!name) return false;
-  return !(name[1] as string).split(/\s+/).some((part) => PHONE_NAME_BLOCK.has(part));
+  const parts = (name[1] as string).split(/\s+/);
+  if (!PERSON_TITLE.test(parts[0] as string)) return false;
+  return !parts.some((part) => PHONE_NAME_BLOCK.has(part));
 }
 
 /** A team, staff, handoff, or roster heading above `start`. */
