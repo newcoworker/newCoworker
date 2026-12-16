@@ -1225,6 +1225,36 @@ export async function deleteEndUserData(
     results.push({ table: "ai_flow_runs", central, box: null });
   }
 
+  // ── ai_flow_compile_traces (model samples used to prove a compiled plan) ─
+  // The source text and the extracted output can name the person. Runs are
+  // deleted above, but a trace keeps its text after the run id is cleared,
+  // so this scan is what actually erases it.
+  {
+    const ids = await pageMatchIds(
+      "ai_flow_compile_traces",
+      (offset, limit) =>
+        db
+          .from("ai_flow_compile_traces")
+          .select("id, source_text, output")
+          .eq("business_id", businessId)
+          .order("id", { ascending: true }) // pragma: allowlist secret
+          .range(offset, offset + limit - 1),
+      (row) => jsonValueMatches(row.source_text) || jsonValueMatches(row.output)
+    );
+    let central = 0;
+    if (ids.length > 0) {
+      const { data, error } = await db
+        .from("ai_flow_compile_traces")
+        .delete()
+        .eq("business_id", businessId)
+        .in("id", ids)
+        .select("id");
+      if (error) throw new EndUserDeletionError(`ai_flow_compile_traces: ${error.message}`);
+      central = count(data);
+    }
+    results.push({ table: "ai_flow_compile_traces", central, box: null });
+  }
+
   // ── lead_submissions (webhook lead events) ──────────────────────────────
   // Indexed deletes on the extracted identifiers first, then a paged
   // residual scan of the raw fields jsonb: extraction is best-effort, and a
