@@ -9,7 +9,7 @@ import { defaultLocale } from "@/i18n/routing";
 import { emailMessagesForLocale, fmtEmail } from "@/lib/i18n/email-copy";
 import { siteUrl } from "@/lib/marketing/site-url";
 
-export type ConnectionHealthEmailKind = "missing_scope" | "outage";
+type ConnectionHealthEmailKind = "missing_scope" | "outage";
 
 export type ConnectionHealthEmailInput = {
   kind: ConnectionHealthEmailKind;

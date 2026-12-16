@@ -47,7 +47,7 @@ export type HealthMemory = {
   detail: string | null;
 };
 
-export type NoticeDecision = {
+type NoticeDecision = {
   emit: boolean;
   reason: "first" | "reminder" | "suppressed" | "not_actionable";
 };

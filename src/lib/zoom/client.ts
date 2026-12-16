@@ -279,7 +279,22 @@ export async function zoomRequestForBusiness(
   const accessToken = await getZoomAccessToken(businessId);
   if (accessToken === null) return null;
   try {
-    return await zoomApiRequest(accessToken, req);
+    const result = await zoomApiRequest(accessToken, req);
+    // A 503 writes degraded. A later success has to clear it, or the
+    // dashboard stays on "Provider outage" and an old degraded_since makes
+    // the next blip look like a six-hour outage. Already-healthy rows are
+    // a no-op inside recordProviderSignal (one read, no write).
+    const row = await getZoomConnection(businessId);
+    if (row) {
+      await recordProviderSignal({
+        provider: "zoom",
+        businessId,
+        connectionId: row.id,
+        status: "healthy",
+        notify: false
+      });
+    }
+    return result;
   } catch (err) {
     const row = await getZoomConnection(businessId);
     if (row && err instanceof ZoomApiError && err.code === "missing_scope") {

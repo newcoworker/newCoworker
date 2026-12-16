@@ -654,6 +654,23 @@ describe("zoom connection health", () => {
     );
   });
 
+  it("clears a degraded Zoom connection after a successful API call", async () => {
+    getZoomConnection.mockResolvedValue(row());
+    providerCallBlocked.mockResolvedValue(false);
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "zu-1" }));
+    await expect(
+      zoomRequestForBusiness(BIZ, { endpoint: "/users/me", method: "GET" })
+    ).resolves.toEqual({ data: { id: "zu-1" } });
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: "zoom",
+        connectionId: "zc-1",
+        status: "healthy",
+        notify: false
+      })
+    );
+  });
+
   it("skips the API during backoff and records degraded, missing scope, and a healthy refresh", async () => {
     getZoomConnection.mockResolvedValue(row());
     providerCallBlocked.mockResolvedValueOnce(true); // pragma: allowlist secret

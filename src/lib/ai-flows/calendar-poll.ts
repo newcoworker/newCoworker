@@ -1784,6 +1784,15 @@ export async function pollCalendarTriggers(
           bucketSourceFailures = sourceFailures;
           bucketSourceTargets = targets.size;
         }
+        if (conn.provider === "google" && targets.size > 0 && sourceFailures.length === 0) {
+          await recordProviderSignal({
+            provider: "google",
+            businessId,
+            connectionId: conn.connectionId,
+            status: "healthy",
+            notify: false
+          });
+        }
         if (targets.size > 0 && sourceFailures.length < targets.size) bucketPolled = true;
       }
 

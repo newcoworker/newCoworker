@@ -1024,9 +1024,7 @@ src/lib/google/oauth.ts :: GOOGLE_TOKEN_URL
 src/lib/google/oauth.ts :: GOOGLE_WORKSPACE_SCOPES
 src/lib/google/oauth.ts :: GoogleOAuthConfig
 src/lib/google/oauth.ts :: getGoogleOAuthConfig
-src/lib/google/workspace-scopes.ts :: GOOGLE_VERIFIED_SCOPES
 src/lib/google/workspace-scopes.ts :: GoogleWorkspaceScope
-src/lib/google/workspace-scopes.ts :: googleGrantCovers
 src/lib/hipaa/access-log.ts :: PHI_RESOURCES
 src/lib/hipaa/access-log.ts :: PhiAccessAction
 src/lib/hipaa/access-log.ts :: PhiResource
