@@ -119,9 +119,14 @@ describe("the bridge always asks for a voice", () => {
       join(ROOT, "vps/voice-bridge/src/gemini-telnyx-bridge.ts"),
       "utf8"
     );
+    const liveModel = readFileSync(join(ROOT, "vps/voice-bridge/src/live-model.ts"), "utf8");
     expect(src).toContain("const voiceName = resolveVoiceName({");
     expect(src).not.toContain('const voiceName = (process.env.VOICE_NAME ?? "").trim()');
-    expect(src).toContain(
+    // The shape moved into buildLiveSpeechConfig so Live 1 can omit
+    // languageCode. The bridge still sends it on every connect.
+    expect(src).toContain("const speechConfig = buildLiveSpeechConfig(voiceName)");
+    expect(src).toContain("...(speechConfig as Record<string, unknown>)");
+    expect(liveModel).toContain(
       "speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } }"
     );
   });
