@@ -186,10 +186,18 @@ export function looksLikeApprovalCommand(raw: string): boolean {
 /**
  * "1 please" is the same decision as "1". The SMS digit block only matches a
  * bare 1-9, so a courtesy word has to come off before that block runs.
- * A name, a yes/no, or a two-digit reply stays as written.
+ * A second line, a comma note ("1, now"), a name, or a yes/no stays as written.
  */
 export function bareApprovalDigit(raw: string): string | null {
-  const tokens = ownerCommandText(raw).toLowerCase().split(" ").map(cleanToken).filter(Boolean);
+  const lines = raw
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length !== 1) return null;
+  const line = unwrap(lines[0].replace(CHANNEL_MARKER_RE, "")).replace(/\s+/g, " ").trim();
+  if (!line || line.includes(",")) return null;
+  const tokens = line.toLowerCase().split(" ").map(cleanToken).filter(Boolean);
   const lead = tokens[0] ?? "";
   if (!/^[1-9]$/.test(lead)) return null;
   if (stripCourtesy(tokens.slice(1)).length > 0) return null;
@@ -416,7 +424,12 @@ export function openApprovalGates(
 }
 
 export function sortApprovalsNewestFirst(gates: readonly OpenApproval[]): OpenApproval[] {
-  return [...gates].sort((a, b) => (b.promptedAtMs ?? 0) - (a.promptedAtMs ?? 0));
+  return [...gates].sort((a, b) => {
+    const byTime = (b.promptedAtMs ?? 0) - (a.promptedAtMs ?? 0);
+    // Same clock would otherwise swap between reads, so "1 yes" could hit
+    // a different gate than the one numbered 1 in the ask.
+    return byTime !== 0 ? byTime : a.id.localeCompare(b.id);
+  });
 }
 
 /**

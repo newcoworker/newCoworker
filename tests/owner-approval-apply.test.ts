@@ -92,11 +92,22 @@ describe("answerOwnerApprovalReply", () => {
     expect(db.from).not.toHaveBeenCalled();
   });
 
-  it("fails closed when a lookup errors", async () => {
+  it("fails closed when the flow lookup errors", async () => {
     const runsDown = dbFor({ data: null, error: { message: "down" } }, { data: [], error: null });
     expect(await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, runsDown as never)).toBeNull();
-    const tasksDown = dbFor({ data: [], error: null }, { data: null, error: { message: "down" } });
-    expect(await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, tasksDown as never)).toBeNull();
+  });
+
+  it("still answers a flow when the task lookup errors", async () => {
+    const tasksDown = mockDb({
+      ai_flow_runs: [
+        { data: [flowRow("run-1")], error: null },
+        { data: [{ id: "run-1" }], error: null }
+      ],
+      owner_delegated_tasks: [{ data: null, error: { message: "down" } }]
+    });
+    expect(await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, tasksDown as never)).toBe(
+      "Approved: email to Eli"
+    );
   });
 
   it("returns null when nothing is open, including an expired task", async () => {

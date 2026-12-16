@@ -6,6 +6,7 @@
  * null so the caller can treat the text as an ordinary message.
  */
 
+import { logger } from "@/lib/logger";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
   approvalReplyAck,
@@ -114,7 +115,15 @@ export async function answerOwnerApprovalReply(
       .order("created_at", { ascending: false })
       .limit(10)
   ]);
-  if (runs.error || tasks.error) return null;
+  if (runs.error) return null;
+  // The task table is new. A lookup failure must not block a flow approval
+  // the owner already answered.
+  if (tasks.error) {
+    logger.warn("owner delegated task lookup failed", {
+      businessId: args.businessId,
+      error: tasks.error.message
+    });
+  }
 
   const flowGates = openApprovalGates(
     (Array.isArray(runs.data) ? runs.data : []) as {

@@ -3675,11 +3675,14 @@ async function settleOwnerApprovalReply(
     .eq("status", "needs_approval")
     .order("created_at", { ascending: false })
     .limit(10);
-  if (taskQuery.error) return { kind: "none" };
+  // A task-table miss must not swallow a flow approval the owner already
+  // answered. The flow rows were loaded before this query.
+  if (taskQuery.error) console.error("owner delegated tasks lookup", taskQuery.error);
   const flowGates = openApprovalGates(args.flowRows, newerOtherAtMs, args.nowMs);
   const taskGates: OpenApproval[] = [];
   const taskBody = new Map<string, string>();
-  for (const row of (taskQuery.data ?? []) as Array<Record<string, unknown>>) {
+  const taskRows = taskQuery.error ? [] : ((taskQuery.data ?? []) as Array<Record<string, unknown>>);
+  for (const row of taskRows) {
     if (typeof row.id !== "string" || !row.id) continue;
     const created = timeOf(row.created_at);
     const expires = timeOf(row.expires_at) ?? (created != null ? created + APPROVAL_SMS_TTL_MS : null);

@@ -330,6 +330,12 @@ describe("openApprovalGates", () => {
       gate({ id: "new", promptedAtMs: NOW })
     ]);
     expect(sorted.map((row) => row.id)).toEqual(["new", "old", "none"]);
+    const tied = sortApprovalsNewestFirst([
+      gate({ id: "b", promptedAtMs: NOW }),
+      gate({ id: "a", promptedAtMs: NOW }),
+      gate({ id: "a", promptedAtMs: NOW })
+    ]);
+    expect(tied.map((row) => row.id)).toEqual(["a", "a", "b"]);
   });
 });
 
@@ -347,6 +353,11 @@ describe("courtesy digits", () => {
     expect(bareApprovalDigit("1 Kimberly")).toBeNull();
     expect(bareApprovalDigit("yes please")).toBeNull();
     expect(bareApprovalDigit("always allow")).toBeNull();
+    expect(bareApprovalDigit("1\nI'll call them at noon")).toBeNull();
+    expect(bareApprovalDigit("1, please")).toBeNull();
+    expect(bareApprovalDigit("1, now")).toBeNull();
+    expect(bareApprovalDigit("...")).toBeNull();
+    expect(bareApprovalDigit('"')).toBeNull();
   });
 });
 
