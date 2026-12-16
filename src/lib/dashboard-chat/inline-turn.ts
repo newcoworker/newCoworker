@@ -72,6 +72,8 @@ import {
 import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
 import { describeAiFlowDraft } from "@/lib/dashboard-chat/draft-summary";
 import { ownerMessageAsksToBookOrConfirmSlot } from "@/lib/dashboard-chat/booking-ask";
+import { looksLikeApprovalCommand } from "../../../supabase/functions/_shared/ai_flows/owner_approval_reply";
+import { answerOwnerApprovalReply } from "@/lib/owner-approvals/apply-reply";
 import {
   groundUncommittedClaims,
   phoneCandidates,
@@ -302,6 +304,8 @@ export type InlineTurnDeps = {
    * only when this list matches. Omitted uses the live roster.
    */
   listClaimRoster?: typeof listActiveClaimRoster;
+  /** Dashboard approval replies. Omitted uses the live writer. */
+  answerOwnerApproval?: (reply: string) => Promise<string | null>;
 };
 
 /**
@@ -981,6 +985,12 @@ export async function runInlineChatTurn(
      * them to name the lead. Do not include the message being answered.
      */
     claimPriorTexts?: readonly string[];
+    /**
+     * Dashboard chat only. A yes / no / skip / always-allow reply answers a
+     * held approval before the model sees it. Other surfaces leave this off
+     * so a customer's "yes" cannot approve the owner's gate.
+     */
+    answerApprovals?: boolean;
   },
   deps: InlineTurnDeps = {}
 ): Promise<InlineTurnResult> {
@@ -1004,6 +1014,19 @@ export async function runInlineChatTurn(
       calendarSearchAudience,
       claimCaller: args.claimCaller
     });
+
+  if (args.answerApprovals && looksLikeApprovalCommand(args.userMessage)) {
+    const answer =
+      deps.answerOwnerApproval ??
+      ((reply: string) =>
+        answerOwnerApprovalReply({
+          businessId: args.businessId,
+          reply,
+          decidedBy: "dashboard_chat"
+        }));
+    const text = await answer(args.userMessage);
+    if (text) return { ok: true, content: text, drafts: [] }; // pragma: allowlist secret
+  }
 
   if (args.claimCaller) {
     const parsed = parseOwnerClaimCommand(args.userMessage);

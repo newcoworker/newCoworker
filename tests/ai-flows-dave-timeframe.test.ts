@@ -62,13 +62,23 @@ describe("parseClaimWithTimeframe", () => {
       digit: "1",
       timeframe: "Kimberly"
     });
+    expect(parseClaimWithTimeframe("1, please")).toEqual({ digit: "1", timeframe: "please" });
+    expect(parseClaimWithTimeframe("1, now")).toEqual({ digit: "1", timeframe: "now" });
   });
 });
 
 describe("normalizeOfferReply", () => {
   it("is a no-op on a plain digit or comma'd reply", () => {
     expect(normalizeOfferReply("1")).toBe("1");
+    expect(normalizeOfferReply("1 please")).toBe("1");
+    expect(normalizeOfferReply("*1 please*")).toBe("1");
+    expect(normalizeOfferReply("2 thanks")).toBe("2");
+    expect(normalizeOfferReply("10 please")).toBe("10 please");
     expect(normalizeOfferReply("1, Kimberly")).toBe("1, Kimberly");
+    expect(normalizeOfferReply("1, please")).toBe("1, please");
+    expect(normalizeOfferReply("1, now")).toBe("1, now");
+    expect(normalizeOfferReply("1\nI'll call them at noon")).toBe("1\nI'll call them at noon");
+    expect(normalizeOfferReply("1 yes")).toBe("1 yes");
     expect(normalizeOfferReply("86")).toBe("86");
   });
   it("strips matched asterisk pairs, leftover leading/trailing stars, and wrapping quotes", () => {

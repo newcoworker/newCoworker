@@ -148,7 +148,7 @@ describe("the gate says what it accepts", () => {
     const opts: ApprovalGateOption[] = ["approve", "skip", "cancel"];
     expect(approvalSmsInstruction(opts)).toBe(
       "Reply 1 to approve, 2 to skip just this step and let the rest of the workflow finish, " +
-        "or 3 to stop the whole workflow."
+        "or 3 to stop the whole workflow. You can also reply yes, no, skip, or cancel."
     );
     expect(approvalSmsInstruction(opts, { allowModify: true })).toContain(
       "Or just tell me what to change."

@@ -35,6 +35,10 @@ import {
   pauseRunsOnEmailResponse,
   stopRunsOnEmailResponse
 } from "../../../supabase/functions/_shared/ai_flows/response_stop";
+import {
+  hasOwnerHandoffHeaders,
+  ingestOwnerDelegatedEmail
+} from "@/lib/owner-approvals/email-handoff";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -69,11 +73,22 @@ export type InboundEmailPayload = {
    * `path` is the object key; `size` is bytes. Absent when the mail had none.
    */
   attachments?: { filename: string; mimeType: string; size: number; path: string }[];
+  /** Header Cc addresses. Present (even empty) when the email worker sent them. */
+  ccAddresses?: string[];
+  /** Header To addresses, besides the envelope recipient. */
+  toAddresses?: string[];
+  inReplyTo?: string | null;
+  references?: string | null;
 };
 
 export type InboundEmailResult =
   | { matched: false }
-  | { matched: true; businessId: string; enqueued: number };
+  | {
+      matched: true; // pragma: allowlist secret
+      businessId: string;
+      enqueued: number;
+      ownerTask?: "queued" | "needs_approval";
+    };
 
 /** "Display Name <user@host>" → "user@host" (bare addresses pass through). */
 function bareEmail(raw: string): string {
@@ -178,6 +193,8 @@ export async function processInboundTenantEmail(
   );
   // A person who emails back stops a parked follow-up the same way a text
   // does. Best-effort: a lookup failure must not drop the inbound mail.
+  // This runs before an owner-task return too: a reply from the owner or a
+  // teammate still stops or pauses follow-ups addressed to that sender.
   await stopRunsOnEmailResponse(db, businessId, fromEmail);
   // ... and pauses a pause-on-response follow-up for its pause days. The
   // email_log row id rides along as the pause trigger, so the backstop
@@ -191,6 +208,12 @@ export async function processInboundTenantEmail(
     Date.now(),
     emailLogId ?? undefined
   );
+  if (hasOwnerHandoffHeaders(payload)) {
+    const handoff = await ingestOwnerDelegatedEmail(businessId, payload, db);
+    if (handoff.handled) {
+      return { matched: true, businessId, enqueued: 0, ownerTask: handoff.status }; // pragma: allowlist secret
+    }
+  }
   // First image attachment → {{trigger.image}} (an `email-attachments:<path>`
   // ref the AiFlow worker can resolve as a generate_image edit source).
   const firstImage = ownAttachments.find((a) =>

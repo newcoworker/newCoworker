@@ -7,6 +7,7 @@
  * tested under vitest without booting the Deno HTTP server, and so the worker
  * and webhook share one definition of the cap.
  */
+import { bareApprovalDigit } from "./owner_approval_reply.ts";
 import { normalizeLeadName } from "./offer_identity.ts";
 
 /** Cap the comma'd free text so a reply can't bloat the owner's notice. */
@@ -45,7 +46,8 @@ export function normalizeOfferReply(body: string): string {
   // Leftover unpaired stars: "*1, Kimberly" (no closing star) and "1*".
   t = t.replace(/^\*+(?=\d)/, "");
   t = t.replace(/\*+$/, "");
-  return t.trim();
+  t = t.trim();
+  return bareApprovalDigit(t) ?? t;
 }
 
 /**

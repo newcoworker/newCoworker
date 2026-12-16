@@ -118,6 +118,22 @@ interface ForwardableEmailMessage {
   forward(rcptTo: string, headers?: Headers): Promise<void>;
 }
 
+function headerAddresses(list: { address?: string }[] | undefined): string[] {
+  const out: string[] = [];
+  for (const item of list ?? []) {
+    if (typeof item?.address !== "string") continue;
+    const trimmed = item.address.trim().slice(0, 320);
+    if (!trimmed) continue;
+    out.push(trimmed);
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
+function capHeader(value: string | undefined, max: number): string {
+  return (value ?? "").trim().slice(0, max);
+}
+
 function domainOf(address: string): string {
   const at = address.lastIndexOf("@");
   return at >= 0 ? address.slice(at + 1).trim().toLowerCase() : "";
@@ -173,7 +189,14 @@ export default {
       text,
       ...(html && html.length <= MAX_HTML_CHARS ? { html } : {}),
       messageId,
-      attachments
+      attachments,
+      // Always sent, even when empty, so the app can tell an owner CC from a
+      // customer email. A missing field is an older worker.
+      ccAddresses: headerAddresses(email.cc),
+      toAddresses: headerAddresses(email.to),
+      inReplyTo: capHeader(email.inReplyTo, 998),
+      references: capHeader(email.references, 4000),
+      authenticationResults: capHeader(message.headers.get("authentication-results") ?? "", 4000)
     };
 
     const res = await fetch(env.APP_INBOUND_URL, {

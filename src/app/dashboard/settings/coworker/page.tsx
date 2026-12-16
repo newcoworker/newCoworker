@@ -3,6 +3,8 @@ import { CoworkerStaffModeManager } from "@/components/dashboard/CoworkerStaffMo
 import { CoworkerToolsManager } from "@/components/dashboard/CoworkerToolsManager";
 import { CustomerLanguageSettings } from "@/components/dashboard/CustomerLanguageSettings";
 import { FlowSafetySettings } from "@/components/dashboard/FlowSafetySettings";
+import { AlwaysAllowRulesCard } from "@/components/dashboard/AlwaysAllowRulesCard";
+import { listActiveAlwaysAllowRules } from "@/lib/owner-approvals/rules";
 import { MailboxSettings } from "@/components/dashboard/MailboxSettings";
 import { resolveAgentTools } from "@/lib/db/agent-tool-settings";
 import { listStaffModes } from "@/lib/owner-surfaces/staff-mode";
@@ -26,6 +28,7 @@ export default async function CoworkerSettingsPage() {
   // for a tenant should see (and be able to configure) the same mailbox the
   // owner's own visit would have reserved, not an empty card.
   const mailbox = business ? await ensureTenantMailbox(business.id) : null;
+  const alwaysAllow = business ? await listActiveAlwaysAllowRules(business.id) : [];
 
   return (
     <SettingsPageShell
@@ -64,6 +67,18 @@ export default async function CoworkerSettingsPage() {
           // tenant's value while saves target the newly active business.
           key={business.id}
           initialLanguage={business.default_customer_language === "es" ? "es" : "en"}
+        />
+      )}
+
+      {business && (
+        <AlwaysAllowRulesCard
+          key={business.id}
+          businessId={business.id}
+          initialRules={alwaysAllow.map((rule) => ({
+            id: rule.id,
+            actionKind: rule.actionKind,
+            label: rule.label
+          }))}
         />
       )}
 
