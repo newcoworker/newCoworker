@@ -356,14 +356,15 @@ export const TODO_FILE_FAILED_NOTE = " I approved it, but I couldn't file the to
 /**
  * The email-task read failed for a reason other than a missing table.
  * A bare yes must not approve the only flow we can see, because a task may
- * be waiting too. A reply that names one loaded action still decides that one.
+ * be waiting too. A reply that names one loaded action keeps that answer,
+ * including a refusal such as always-allow on an action that stays gated.
  */
 export function approvalWhenTasksUnknown(raw: string, gates: readonly OpenApproval[]): ApprovalReplyResolution {
   const parsed = parseApprovalCommand(raw);
   if (!parsed || gates.length === 0) return { kind: "none" };
   const named = resolveOwnerApprovalReply(raw, gates);
-  if (named.kind === "decide" && parsed.remainder) return named;
-  if (named.kind === "none") return named;
+  if (named.kind === "none" || named.kind === "refuse_always") return named;
+  if (parsed.remainder && (named.kind === "decide" || named.kind === "ask")) return named;
   return { kind: "ask", text: tasksUnknownAsk(gates) };
 }
 

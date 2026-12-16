@@ -386,6 +386,17 @@ describe("unknown email tasks", () => {
     const unlabeled = approvalWhenTasksUnknown("yes", [gate({ id: "c", actionLabel: "  " })]);
     expect(unlabeled.kind).toBe("ask");
     if (unlabeled.kind === "ask") expect(unlabeled.text).toContain("a pending action");
+    const blocked = [gate({ id: "call", actionLabel: "call to Eli", actionKind: "place_ai_call", alwaysAllowEligible: false })];
+    const refused = approvalWhenTasksUnknown("always allow", blocked);
+    expect(refused.kind).toBe("refuse_always");
+    if (refused.kind === "refuse_always") expect(refused.text).toContain("can't always allow");
+    const namedRefusal = approvalWhenTasksUnknown("always allow call to Eli", blocked);
+    expect(namedRefusal.kind).toBe("refuse_always");
+    const skipAsk = approvalWhenTasksUnknown("skip call to Eli", [
+      gate({ id: "call", actionLabel: "call to Eli", options: ["approve", "cancel"], alwaysAllowEligible: false })
+    ]);
+    expect(skipAsk.kind).toBe("ask");
+    if (skipAsk.kind === "ask") expect(skipAsk.text).toContain("Reply yes to approve");
   });
 });
 
