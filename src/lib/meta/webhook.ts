@@ -245,7 +245,7 @@ function leadgenFormId(value: object): string | null {
 
 export type CommentPlatform = "instagram" | "facebook";
 
-export type MetaReviewEvent = {
+type MetaReviewEvent = {
   /** Facebook Page ratings only. Instagram has no review object. */
   platform: "facebook";
   accountId: string;

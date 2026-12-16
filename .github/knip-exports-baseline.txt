@@ -19,6 +19,7 @@ src/components/dashboard/LeadDataGrid.tsx :: humanizeColumnKey
 src/components/dashboard/McpConnectorCard.tsx :: McpConnectorCardStatus
 src/components/dashboard/PhoneNumberCard.tsx :: resolveSmsCampaignCopy
 src/components/dashboard/RequestDocumentsAction.tsx :: AWAITING_DOCUMENTS_TAG
+src/components/dashboard/SocialReplyQueue.tsx :: SocialReplyCopy
 src/components/dashboard/UsagePacks.tsx :: UsagePackItem
 src/components/dashboard/aiflow-labels.ts :: friendlyTriggerLabel
 src/components/dashboard/sms-source-label.ts :: SMS_SOURCE_LABEL
@@ -867,7 +868,6 @@ src/lib/db/integrations.ts :: toPublicIntegrationRow
 src/lib/db/integrations.ts :: upsertIntegration
 src/lib/db/logs.ts :: getRecentLogsAll
 src/lib/db/meta-connections.ts :: MetaConnectionStatus
-src/lib/db/meta-connections.ts :: listMetaConnections
 src/lib/db/meta-connections.ts :: setMetaConnectionUserId
 src/lib/db/meta-connections.ts :: toPublicMetaConnection
 src/lib/db/notification-preferences.ts :: initialNotificationPreferenceContactsFromSeeds
@@ -888,6 +888,7 @@ src/lib/db/sms-links.ts :: SmsLinkRow
 src/lib/db/sms-links.ts :: listClickEventsForLink
 src/lib/db/sms-links.ts :: listSmsLinksByOutboundLogIds
 src/lib/db/sms-links.ts :: listSmsLinksForFlow
+src/lib/db/social-replies.ts :: listPendingSocialReplies
 src/lib/db/subscription-refunds.ts :: listRefundsForSubscription
 src/lib/db/subscriptions.ts :: isCheckoutBlockingSubscription
 src/lib/db/subscriptions.ts :: subscriptionPeriodCacheFromStripe
@@ -1287,7 +1288,6 @@ src/lib/meta/client.ts :: WhatsAppStockTemplateName
 src/lib/meta/client.ts :: flattenLeadFields
 src/lib/meta/client.ts :: getTokenUserId
 src/lib/meta/client.ts :: getUserName
-src/lib/meta/client.ts :: graphPathId
 src/lib/meta/tier-cap.ts :: countConnectedMetaPages
 src/lib/meta/tier-cap.ts :: countLiveMetaPages
 src/lib/meta/tier-cap.ts :: metaAddAllowed
@@ -1303,6 +1303,7 @@ src/lib/meta/webhook.ts :: MetaMessageEvent
 src/lib/meta/webhook.ts :: processMetaCommentEvent
 src/lib/meta/webhook.ts :: processMetaLeadgenEvent
 src/lib/meta/webhook.ts :: processMetaMessageEvent
+src/lib/meta/webhook.ts :: processMetaReviewEvent
 src/lib/microsoft/client.ts :: MICROSOFT_TOKEN_REFRESH_MARGIN_MS
 src/lib/microsoft/client.ts :: resetMicrosoftRefreshStateForTests
 src/lib/microsoft/oauth.ts :: MICROSOFT_OAUTH_BASE_URL
@@ -1576,6 +1577,13 @@ src/lib/sms/destination-rates.ts :: SMS_DIAL_CODES
 src/lib/sms/replay.ts :: MAX_REPLAY_SMS
 src/lib/sms/replay.ts :: ReplaySmsOutcome
 src/lib/sms/segment-info.ts :: MMS_TEXT_UNITS
+src/lib/social/engagement-policy.ts :: socialReplyTone
+src/lib/social/engagement-poll.ts :: FACEBOOK_FEED_FIELDS
+src/lib/social/engagement-poll.ts :: FACEBOOK_RATINGS_FIELDS
+src/lib/social/engagement-poll.ts :: INSTAGRAM_MEDIA_FIELDS
+src/lib/social/engagement-poll.ts :: engagementsFromFacebookFeed
+src/lib/social/engagement-poll.ts :: engagementsFromFacebookRatings
+src/lib/social/engagement-poll.ts :: engagementsFromInstagramMedia
 src/lib/social/publish.ts :: CONTAINER_READY_ATTEMPTS
 src/lib/social/publish.ts :: CONTAINER_READY_DELAY_MS
 src/lib/social/publish.ts :: SOCIAL_PUBLISH_RESUME_GRACE_MINUTES

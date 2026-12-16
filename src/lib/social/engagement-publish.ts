@@ -11,7 +11,7 @@ export type SocialReplyPublishOutcome =
       reason: "not_found" | "not_claimed" | "in_flight" | "no_token" | "invalid_target" | "permission" | "send_failed";
     };
 
-export type SocialReplySend = (args: {
+type SocialReplySend = (args: {
   businessId: string;
   connectionId: string;
   platform: "facebook" | "instagram";

@@ -4,7 +4,7 @@ import { definitionPostsPublicCommentReply } from "@/lib/social/engagement-polic
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
-export type SocialReplyStatus =
+type SocialReplyStatus =
   | "pending_review"
   | "publishing"
   | "posted"
@@ -331,7 +331,7 @@ export async function updateSocialEngagementDraft(
   return (data as SocialReplyRow | null) ?? null;
 }
 
-export const UNCERTAIN_SOCIAL_SEND_ERROR =
+const UNCERTAIN_SOCIAL_SEND_ERROR =
   "The send may have reached Meta. Confirm the reply is not already on the post before trying again.";
 
 async function throwOnUpdateError(
@@ -347,7 +347,7 @@ async function throwOnUpdateError(
  * started can be tried again. A send that started, with no stored Graph
  * id, becomes failed so a person confirms before another post.
  */
-export async function recoverStuckSocialReplies(
+async function recoverStuckSocialReplies(
   businessId: string,
   client?: SupabaseClient
 ): Promise<void> {

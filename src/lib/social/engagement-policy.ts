@@ -15,7 +15,7 @@
 
 import { normalizeEmojiIntensity, type EmojiIntensity } from "@/lib/emoji-intensity";
 
-export const SOCIAL_REPLY_CLASSIFICATIONS = [
+const SOCIAL_REPLY_CLASSIFICATIONS = [
   "positive_simple",
   "question",
   "complaint",

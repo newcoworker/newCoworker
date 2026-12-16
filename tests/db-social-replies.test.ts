@@ -21,7 +21,6 @@ import {
   reclaimStaleSocialEngagement,
   releaseSocialEngagementClaim,
   rememberSocialEngagementGraphId,
-  recoverStuckSocialReplies,
   updateSocialEngagementDraft,
   updateSocialReplyAutoPositive
 } from "@/lib/db/social-replies";
@@ -351,7 +350,7 @@ describe("social engagement reply rows", () => {
 
     const recoverFail = client();
     recoverFail.queue.push({ data: null, error: { message: "recover down" } });
-    await expect(recoverStuckSocialReplies(BIZ, recoverFail.db)).rejects.toThrow(
+    await expect(listSocialReplyQueue(BIZ, recoverFail.db)).rejects.toThrow(
       "recoverStuckSocialReplies(posted): recover down"
     );
 
@@ -425,9 +424,6 @@ describe("social engagement reply rows", () => {
     const fallback = client();
     fallback.queue.push(
       { data: { id: ID }, error: null },
-      { data: null, error: null },
-      { data: null, error: null },
-      { data: null, error: null },
       { data: { id: ID }, error: null },
       { data: { id: ID }, error: null },
       { data: null, error: null },
@@ -438,7 +434,6 @@ describe("social engagement reply rows", () => {
     );
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(fallback.db);
     await markSocialEngagementSendStarted(BIZ, ID);
-    await recoverStuckSocialReplies(BIZ);
     await holdUncertainSocialEngagement(BIZ, ID, "maybe");
     await rememberSocialEngagementGraphId(BIZ, ID, "g-1");
     await listSocialReplyQueue(BIZ);

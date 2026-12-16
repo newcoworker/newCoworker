@@ -129,6 +129,3 @@ export async function ingestSocialEngagement(
   await deps.notify(inserted.row);
   return { outcome: "queued", id: inserted.row.id };
 }
-
-export { socialReplyQueueSummary, publishSocialEngagementReply };
-export type { SocialReplyPublishDeps };
