@@ -1537,16 +1537,17 @@ function hoursPlaceToken(text: string, at: number): string | null {
 }
 
 /**
- * One "at" or "for" place, and only when the clause is that phrase.
- * "at the downtown location" attaches. "parking is at the north studio"
- * is a separate note and does not replace the place named before the hours.
+ * One "at" or "for" place that the clause is about. Words before the
+ * place ("parking is at the north studio") are a separate note. A
+ * parenthetical or modifier after the place ("at the north studio (main)",
+ * "at the north studio only") is still the attachment.
  */
 function explicitPlace(text: string): string | null {
   const places = placesIn(text, [NAMED_PLACE_RE]);
   if (places.length !== 1) return null;
   const place = places[0] as { index: number; end: number; token: string };
-  const rest = `${text.slice(0, place.index)}${text.slice(place.end)}`.replace(/[^a-z0-9]+/gi, " ").trim();
-  if (rest !== "") return null;
+  const before = text.slice(0, place.index).replace(/[^a-z0-9]+/gi, " ").trim();
+  if (before !== "" && !/^(?:and|or)$/i.test(before)) return null;
   return place.token;
 }
 
