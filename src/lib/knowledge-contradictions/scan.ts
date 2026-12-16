@@ -65,6 +65,7 @@ import {
   KNOWLEDGE_CONFLICTS_HREF,
   factValuesAgree,
   contactPhonesFromEntities,
+  isBusinessOwnOrganization,
   type ConflictSource,
   type DetectContacts,
   type DetectedConflict,
@@ -84,12 +85,15 @@ import {
 import {
   claimConflictDispatch,
   conflictNeedsValueUpdate,
+  detectedConflictMatchesRow,
   findMatchingConflict,
   insertConflict,
+  listOpenConflicts,
   listResolvedConflicts,
   markConflictAlerted,
   mergeConflictLocations,
   releaseConflictDispatch,
+  retireFalsePositiveConflict,
   updateConflictValues,
   type KnowledgeConflictRow
 } from "./store";
@@ -350,6 +354,10 @@ type ScanBusinessDeps = {
   hasRecentDigest?: (businessId: string, now: Date) => Promise<boolean>;
   /** Whether this tenant already has any knowledge_conflicts row. */
   hasPriorConflicts?: (businessId: string) => Promise<boolean>;
+  /** Open rows, so a phone conflict the detector no longer emits can be retired. */
+  listOpen?: typeof listOpenConflicts;
+  /** Dismiss an open row the detector no longer emits. */
+  retireFalsePositive?: typeof retireFalsePositiveConflict;
   /** Review mode: detect and record, never store, hold off, or alert. */
   dryRun?: boolean;
   /** Review mode: include groups the detector dropped, and why. */
@@ -484,6 +492,18 @@ async function readRecentDigest(businessId: string, now: Date): Promise<boolean>
   }
 }
 
+async function readOpenConflicts(businessId: string): Promise<KnowledgeConflictRow[]> {
+  try {
+    return await listOpenConflicts(businessId);
+  } catch (err) {
+    logger.warn("knowledge-contradiction-sweep: open-conflict read failed, not retiring", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return [];
+  }
+}
+
 async function readPriorConflicts(businessId: string): Promise<boolean> {
   try {
     const db = await createSupabaseServiceClient();
@@ -546,6 +566,8 @@ function resolveScanDeps(deps: ScanBusinessDeps): Required<
     contradictionAlertsEnabled: deps.contradictionAlertsEnabled ?? readOwnerWantsContradictionAlerts,
     hasRecentDigest: deps.hasRecentDigest ?? readRecentDigest,
     hasPriorConflicts: deps.hasPriorConflicts ?? readPriorConflicts,
+    listOpen: deps.listOpen ?? readOpenConflicts,
+    retireFalsePositive: deps.retireFalsePositive ?? retireFalsePositiveConflict,
     dryRun: deps.dryRun === true, // pragma: allowlist secret
     verbose: Boolean(deps.verbose)
   };
@@ -720,6 +742,43 @@ async function gatherSources(
   return { sources, contacts: contactSet };
 }
 
+/**
+ * An open phone row this scan did not detect again is a formatting
+ * duplicate or a cross-role false positive. Dismiss it so the owner
+ * card and the hold-off stop quoting a disagreement that is not one.
+ * A real disagreement is still in `detected` and is left open.
+ */
+async function retireUndetectedPhoneConflicts(
+  businessId: string,
+  detected: DetectedConflict[],
+  deps: ReturnType<typeof resolveScanDeps>
+): Promise<void> {
+  let open: KnowledgeConflictRow[] = [];
+  try {
+    open = await deps.listOpen(businessId);
+  } catch (err) {
+    logger.warn("knowledge-contradiction-sweep: open-conflict read failed, not retiring", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return;
+  }
+  for (const row of open) {
+    if (row.kind !== "phone" || row.status !== "open") continue;
+    if (detected.some((conflict) => detectedConflictMatchesRow(row, conflict))) continue;
+    try {
+      const retired = await deps.retireFalsePositive(row.id);
+      if (retired) deps.scheduleVault(businessId);
+    } catch (err) {
+      logger.warn("knowledge-contradiction-sweep: could not retire phone conflict", {
+        businessId,
+        conflictId: row.id,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  }
+}
+
 /** Sources that are history, never live knowledge: sent SMS and email. */
 const OUTBOUND_SOURCES = new Set(["sms_outbound", "email_outbound"]);
 
@@ -769,10 +828,7 @@ function isOfferingPrice(entity: MemoryEntityRow | undefined, predicate: string)
 
 function isBusinessEntity(entity: MemoryEntityRow | undefined, businessName: string): boolean {
   if (!entity || isSkippedSubject(entity)) return false;
-  if (entity.kind !== "organization") return false;
-  if (entity.source === "business_profile") return true; // pragma: allowlist secret
-  const name = businessName.trim().toLowerCase();
-  return name !== "" && entity.canonical_name.trim().toLowerCase() === name;
+  return isBusinessOwnOrganization(entity, businessName);
 }
 
 /** Phones and emails masked for a review log an operator can read. */
@@ -1142,6 +1198,7 @@ async function scanBusiness(
     digest.push({ conflict, rowId: row.id, alreadyDispatched: false });
   }
   const alertsSent = (await sendConflictDigest(businessId, digest, resolved, hadPrior)) ? 1 : 0;
+  await retireUndetectedPhoneConflicts(businessId, conflicts, resolved);
   return {
     businessId,
     sourcesScanned: sources.length,

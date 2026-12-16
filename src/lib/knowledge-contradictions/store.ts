@@ -244,6 +244,54 @@ export async function listSettledConflicts(
  * this is new. Matching is pairwise by value agreement, never by
  * anchor signature.
  */
+/** Whether this open row is the same disagreement the scan just detected. */
+export function detectedConflictMatchesRow(
+  row: KnowledgeConflictRow,
+  detected: DetectedConflict
+): boolean {
+  return matchConflictRow(row, detected) !== "none";
+}
+
+/**
+ * Dismiss an open conflict the detector no longer emits: a formatting
+ * duplicate, or two numbers that are different roles rather than two
+ * claims about one line. Nothing in the knowledge text is rewritten.
+ * Returns null when the row was already settled.
+ */
+export async function retireFalsePositiveConflict(
+  conflictId: string,
+  client?: SupabaseClient
+): Promise<KnowledgeConflictRow | null> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const now = new Date().toISOString();
+  const resolution: ConflictResolution = {
+    confirmedValue: "",
+    confirmedBy: "system:knowledge-contradiction",
+    edits: [],
+    resolvedAt: now,
+    dismissed: true // pragma: allowlist secret
+  };
+  const { data, error } = await db
+    .from("knowledge_conflicts")
+    .update({
+      status: "dismissed",
+      resolved_at: now,
+      resolved_by: resolution.confirmedBy,
+      resolution,
+      updated_at: now
+    })
+    .eq("id", conflictId)
+    .eq("status", "open")
+    .select()
+    .maybeSingle();
+  if (error) throw new Error(`retireFalsePositiveConflict: ${error.message}`);
+  if (data === null) {
+    logger.warn("knowledge-contradiction: retire missed, row already settled", { conflictId });
+    return null;
+  }
+  return data as KnowledgeConflictRow;
+}
+
 export async function findMatchingConflict(
   businessId: string,
   detected: DetectedConflict,

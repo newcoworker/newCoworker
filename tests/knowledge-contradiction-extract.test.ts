@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   collapsedExcerptSpans,
   dayQualifiedExcerptSpans,
+  dayQualifierForConflict,
   daySegmentOccurrenceKinds,
   daySentenceSpans,
   extractFacts,
@@ -1937,7 +1938,7 @@ describe("price units, labels, and phone roles", () => {
     const old = kyp.find((fact) => String(fact.normalized).endsWith("8192"));
     expect(hk?.normalized).toBe("85291230607");
     expect(hk?.displayValue).toBe("+852 9123 0607");
-    expect(hk?.label).toBe("business line");
+    expect(hk?.label).toBe("james's number");
     expect(hk?.stale).toBeUndefined();
     expect(old?.normalized).toBe("4805558192");
     expect(old?.stale).toBe(true); // pragma: allowlist secret
@@ -2016,5 +2017,39 @@ describe("dayQualifiedExcerptSpans", () => {
     expect(
       dayQualifiedExcerptSpans("Hours: Mon-Fri 9  AM to 5 PM.", "9 AM to 5 PM", "saturday")
     ).toEqual([]);
+  });
+
+  it("keys hours by location and keeps the day qualifier without the place", () => {
+    const downtown = extractFacts(input("Downtown location open 9am-5pm."));
+    expect(downtown.find((fact) => fact.kind === "hours")?.factKey).toBe("hours@downtown");
+    const saturday = extractFacts(input("Saturday hours at the north studio are 9am-1pm."));
+    expect(saturday.find((fact) => fact.kind === "hours")?.factKey).toBe("hours:saturday@north");
+    expect(dayQualifierForConflict("hours:saturday@north")).toBe("saturday");
+    expect(dayQualifierForConflict("hours:weekday")).toBe("weekday");
+    expect(dayQualifierForConflict("hours:")).toBeNull();
+    expect(dayQualifierForConflict("hours:@downtown")).toBeNull();
+    expect(dayQualifierForConflict("hours@downtown")).toBeNull();
+    const monday = extractFacts(input("Open at the monday studio 9am-5pm."));
+    expect(monday.find((fact) => fact.kind === "hours")?.factKey ?? "").not.toContain("@");
+    const coach = extractFacts(input("Coach Brett business line: (612) 888-9005."));
+    expect(coach.find((fact) => fact.kind === "phone")?.label).toBe("staff line");
+    const team = extractFacts(input("Kingsley Moyo 7808003760"));
+    expect(team.find((fact) => fact.kind === "phone")?.label).toBe("kingsley moyo's number");
+    const cell = extractFacts(input("Owner cell: (218) 770-2372."));
+    expect(cell.find((fact) => fact.kind === "phone")?.label).toBe("personal line");
+    const branch = extractFacts(input("Second location phone: (520) 555-0166."));
+    expect(branch.find((fact) => fact.kind === "phone")?.label).toBe("location phone");
+    expect(extractFacts(input("Staff phone: (480) 555-1111.")).find((fact) => fact.kind === "phone")?.label).toBe(
+      "staff line"
+    );
+    expect(extractFacts(input("Team line: (480) 555-1112.")).find((fact) => fact.kind === "phone")?.label).toBe(
+      "staff line"
+    );
+    expect(extractFacts(input("Caller phone: (480) 555-1113.")).find((fact) => fact.kind === "phone")?.label).toBe(
+      "lead phone"
+    );
+    expect(
+      extractFacts(input("Main Desk (480) 555-1114.")).find((fact) => fact.kind === "phone")?.label
+    ).toBeUndefined();
   });
 });

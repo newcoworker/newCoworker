@@ -2421,7 +2421,7 @@ describe("knowledge-contradiction scan", () => {
       fetchConfig: vi.fn().mockResolvedValue({
         identity_md: "Business phone: (480) 555-8192.",
         soul_md: "",
-        memory_md: "James's contact number is +852 9123 0607 (replacing +1 (480) 555-8192).",
+        memory_md: "The contact number is +852 9123 0607 (replacing +1 (480) 555-8192).",
         website_md: "",
         profile_md: ""
       }),
@@ -2445,5 +2445,205 @@ describe("knowledge-contradiction scan", () => {
     expect(shown).toContain("***-***-8192");
     expect(shown).not.toContain("8529123");
     expect(shown).not.toContain("+852");
+  });
+
+  it("does not store a person's contact number as a business-line conflict", async () => {
+    const { deps, insert } = kypDeps({
+      fetchBusiness: vi.fn().mockResolvedValue({ name: "KYP", phone: "+14805558192" }),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Business phone: (480) 555-8192.",
+        soul_md: "",
+        memory_md: "James's contact number is +852 9123 0607 (replacing +1 (480) 555-8192).",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchFacts: vi.fn().mockResolvedValue([]),
+      fetchEntities: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
+      fetchContacts: vi.fn().mockResolvedValue({ phones: [], businessPhone: "+14805558192" }),
+      listOpen: vi.fn().mockResolvedValue([])
+    });
+    const result = await sweep(deps);
+    expect(result.newConflicts).toBe(0);
+    const phoneInserts = insert.mock.calls.filter((call) => (call[1] as { kind: string }).kind === "phone");
+    expect(phoneInserts).toHaveLength(0);
+  });
+
+  it("retires an open phone conflict the scan no longer detects", async () => {
+    const retireFalsePositive = vi.fn().mockImplementation(async (id: string) =>
+      id === "already-settled" ? null : { id, status: "dismissed" }
+    );
+    const openRow = {
+      id: "phone-row",
+      business_id: BIZ,
+      fact_key: "phone",
+      fact_label: "phone number",
+      kind: "phone" as const,
+      status: "open" as const,
+      values: [
+        {
+          displayValue: "2187702372",
+          displayValues: ["2187702372"],
+          normalized: "2187702372",
+          locations: []
+        },
+        {
+          displayValue: "612-888-9005",
+          displayValues: ["612-888-9005"],
+          normalized: "6128889005",
+          locations: []
+        }
+      ],
+      detected_at: "2026-12-10T00:00:00Z",
+      resolved_at: null,
+      resolved_by: null,
+      resolution: null,
+      alerted_at: "2026-12-10T00:00:00Z",
+      dispatched_at: null
+    };
+    const { deps } = kypDeps({
+      fetchBusiness: vi.fn().mockResolvedValue({ name: "BA Fitness", phone: "+16128889005" }),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Business phone: (612) 888-9005.",
+        soul_md: "",
+        memory_md: "Personal line: 218-770-2372.",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchFacts: vi.fn().mockResolvedValue([]),
+      fetchEntities: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
+      fetchContacts: vi.fn().mockResolvedValue({ phones: [], businessPhone: "+16128889005" }),
+      listOpen: vi.fn().mockResolvedValue([
+        openRow,
+        { ...openRow, id: "price-row", kind: "price", fact_key: "price" },
+        { ...openRow, id: "settled-phone", status: "dismissed" },
+        { ...openRow, id: "already-settled" }
+      ]),
+      retireFalsePositive
+    });
+    await sweep(deps);
+    expect(retireFalsePositive).toHaveBeenCalledWith("phone-row");
+    expect(deps.scheduleVault).toHaveBeenCalledWith(BIZ);
+  });
+
+  it("keeps an open phone conflict the scan still detects", async () => {
+    const retireFalsePositive = vi.fn();
+    const { deps } = kypDeps({
+      fetchBusiness: vi.fn().mockResolvedValue({ name: "Maple", phone: "+14805553760" }),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Business phone: (480) 555-6365.",
+        soul_md: "",
+        memory_md: "",
+        website_md: "",
+        profile_md: ""
+      }),
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchFacts: vi.fn().mockResolvedValue([]),
+      fetchEntities: vi.fn().mockResolvedValue([]),
+      fetchOutbound: vi.fn().mockResolvedValue({ sms: [], email: [] }),
+      fetchContacts: vi.fn().mockResolvedValue({ phones: [], businessPhone: "+14805553760" }),
+      findMatching: vi.fn().mockResolvedValue({
+        id: "live-phone",
+        status: "open",
+        fact_key: "phone",
+        kind: "phone",
+        values: [
+          { displayValue: "(480) 555-6365", displayValues: ["(480) 555-6365"], normalized: "4805556365", locations: [] },
+          { displayValue: "+14805553760", displayValues: ["+14805553760"], normalized: "4805553760", locations: [] }
+        ],
+        alerted_at: "2026-12-10T00:00:00Z",
+        dispatched_at: "2026-12-10T00:00:00Z"
+      }),
+      listOpen: vi.fn().mockResolvedValue([
+        {
+          id: "live-phone",
+          business_id: BIZ,
+          fact_key: "phone",
+          fact_label: "phone number",
+          kind: "phone",
+          status: "open",
+          values: [
+            { displayValue: "(480) 555-6365", displayValues: ["(480) 555-6365"], normalized: "4805556365", locations: [] },
+            { displayValue: "+14805553760", displayValues: ["+14805553760"], normalized: "4805553760", locations: [] }
+          ],
+          detected_at: "2026-12-10T00:00:00Z",
+          alerted_at: "2026-12-10T00:00:00Z",
+          dispatched_at: "2026-12-10T00:00:00Z"
+        }
+      ]),
+      retireFalsePositive
+    });
+    await sweep(deps);
+    expect(retireFalsePositive).not.toHaveBeenCalled();
+  });
+
+  it("logs and continues when retiring a phone conflict fails", async () => {
+    const { deps } = kypDeps({
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Our weekly rate is $100/week.",
+        soul_md: "",
+        memory_md: "Our weekly rate is $100/week.",
+        website_md: "",
+        profile_md: ""
+      }),
+      listOpen: vi.fn().mockRejectedValue(new Error("list down")),
+      retireFalsePositive: vi.fn()
+    });
+    const result = await sweep(deps);
+    expect(result.errors).toEqual([]);
+    const { deps: again } = kypDeps({
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Our weekly rate is $100/week.",
+        soul_md: "",
+        memory_md: "Our weekly rate is $100/week.",
+        website_md: "",
+        profile_md: ""
+      }),
+      listOpen: vi.fn().mockResolvedValue([
+        {
+          id: "phone-row",
+          kind: "phone",
+          status: "open",
+          fact_key: "phone",
+          values: []
+        }
+      ]),
+      retireFalsePositive: vi.fn().mockRejectedValue(new Error("write down"))
+    });
+    const second = await sweep(again);
+    expect(second.errors).toEqual([]);
+    const { deps: stringThrows } = kypDeps({
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Our weekly rate is $100/week.",
+        soul_md: "",
+        memory_md: "Our weekly rate is $100/week.",
+        website_md: "",
+        profile_md: ""
+      }),
+      listOpen: vi.fn().mockRejectedValue("list down"),
+      retireFalsePositive: vi.fn()
+    });
+    expect((await sweep(stringThrows)).errors).toEqual([]);
+    const { deps: writeString } = kypDeps({
+      fetchFlows: vi.fn().mockResolvedValue([]),
+      fetchConfig: vi.fn().mockResolvedValue({
+        identity_md: "Our weekly rate is $100/week.",
+        soul_md: "",
+        memory_md: "Our weekly rate is $100/week.",
+        website_md: "",
+        profile_md: ""
+      }),
+      listOpen: vi.fn().mockResolvedValue([
+        { id: "phone-row", kind: "phone", status: "open", fact_key: "phone", values: [] }
+      ]),
+      retireFalsePositive: vi.fn().mockRejectedValue("write down")
+    });
+    expect((await sweep(writeString)).errors).toEqual([]);
   });
 });

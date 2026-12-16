@@ -1389,7 +1389,9 @@ function dayQualifiersIn(text: string): Set<string> {
  */
 export function dayQualifierForConflict(factKey: string): string | null {
   if (!factKey.startsWith("hours:")) return null;
-  return factKey.slice("hours:".length);
+  // A location suffix ("hours:weekday@downtown") is not part of the day.
+  const qualifier = factKey.slice("hours:".length).split("@")[0] as string;
+  return qualifier === "" ? null : qualifier;
 }
 
 /**
@@ -1414,6 +1416,36 @@ function sentenceSpan(text: string, start: number, end: number): { start: number
     }
   }
   return { start: sentenceStart, end: sentenceEnd };
+}
+
+/**
+ * Place named in the same sentence as an hours range, so downtown
+ * hours are not the same fact as uptown hours. "business office" and
+ * a day name are not places. Empty when the sentence names none.
+ */
+function hoursPlaceToken(text: string, at: number): string | null {
+  const span = sentenceSpan(text, at, at);
+  const sentence = text.slice(span.start, span.end);
+  const named =
+    /\b(?:at|for)\s+(?:the\s+|our\s+)?([a-z0-9]+(?:\s+[a-z0-9]+){0,2})\s+(?:location|studio|branch|office|shop|gym)\b/i.exec(
+      sentence
+    );
+  const short =
+    /\b(downtown|uptown|north|south|east|west|second|satellite)\s+(?:location|studio|branch|office)\b/i.exec(
+      sentence
+    );
+  const raw = (named?.[1] ?? short?.[1] ?? "").toLowerCase().trim();
+  if (raw === "") return null;
+  const skip = new Set(["business", "main", "our", "the", "front", "same", "this", "open", "new"]);
+  const token = raw
+    .split(/\s+/)
+    .filter((word) => !skip.has(word))
+    .join("-");
+  if (token === "" || token.length > 40) return null;
+  if (/^(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekday|weekend)\b/.test(token)) {
+    return null;
+  }
+  return token;
 }
 
 /**
@@ -2371,14 +2403,85 @@ function lineAround(
 }
 
 const PHONE_ROLE_RE =
-  /([A-Za-z][A-Za-z'’-]*)'s\s+(personal\s+)?(?:number|line|phone)\b|(personal|business)\s+(?:number|line|phone)\b/gi;
+  /([A-Za-z][A-Za-z'’-]*)'s\s+(?:(personal|business|contact|cell|mobile|direct)\s+)?(?:number|line|phone|cell|mobile)\b|(personal|business|cell|mobile|owner)\s+(?:number|line|phone|cell)\b|(?:secondary|second|other)\s+location(?:\s+(?:phone|line|number))?|(?:branch|location)\s+(?:phone|line|number)\b|(?:staff|team)\s+(?:phone|line|number|cell)\b|(?:lead|caller)\s+(?:phone|line|number)\b/gi;
+
+/** Words that look like a name but name the line, not a person. */
+const PHONE_NAME_BLOCK = new Set([
+  "Call",
+  "Text",
+  "Phone",
+  "Business",
+  "Office",
+  "Main",
+  "Our",
+  "The",
+  "Use",
+  "Ring",
+  "Dial",
+  "Number",
+  "Line",
+  "Contact",
+  "Owner",
+  "Staff",
+  "Team",
+  "Cell",
+  "Mobile",
+  "Primary",
+  "New",
+  "Old",
+  "This",
+  "Your"
+]);
 
 function labelFromRole(match: RegExpExecArray): string {
-  if (match[2] || (match[3] ?? "").toLowerCase() === "personal") return "personal line";
-  if ((match[3] ?? "").toLowerCase() === "business") return "business line";
-  const name = (match[1] as string).trim();
-  if (/^business$/i.test(name)) return "business line";
-  return `${name.toLowerCase()}'s number`;
+  const text = match[0].toLowerCase();
+  if (/'s\b/.test(text)) {
+    const name = (match[1] as string).trim();
+    if (/^business$/i.test(name) && !/\b(?:personal|contact|cell|mobile|direct)\b/.test(text)) {
+      return "business line";
+    }
+    if (/\bpersonal\b/.test(text)) return "personal line";
+    return `${name.toLowerCase()}'s number`;
+  }
+  if (/\b(?:personal|cell|mobile|owner)\b/.test(text) && !/\bbusiness\b/.test(text)) return "personal line";
+  if (/\b(?:staff|team)\b/.test(text)) return "staff line";
+  if (/\b(?:lead|caller)\b/.test(text)) return "lead phone";
+  if (/\b(?:location|branch)\b/.test(text)) return "location phone";
+  return "business line";
+}
+
+/** A capitalized name sitting immediately before a business-line phrase. */
+function personBeforeBusinessPhrase(line: string): boolean {
+  const roleRe = /\bbusiness\s+(?:number|line|phone)\b/i;
+  const match = roleRe.exec(line);
+  if (!match) return false;
+  const before = line.slice(0, match.index).replace(/[\s:;|/-]+$/g, "");
+  const name = /([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})$/.exec(before);
+  if (!name) return false;
+  return !(name[1] as string).split(/\s+/).some((part) => PHONE_NAME_BLOCK.has(part));
+}
+
+/**
+ * "Kingsley Moyo 7808003760": a person, not the main line. One
+ * capitalized word is not enough ("Reach 555-0100" is a verb).
+ */
+function nameBesidePhone(line: string, localStart: number): string | null {
+  const before = textSincePreviousPhone(line, localStart).replace(/[\s:;|/-]+$/g, "");
+  const match = /(?:^|[\s,;(])([A-Z][a-z]+\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)$/.exec(before);
+  if (!match) return null;
+  const parts = (match[1] as string).split(/\s+/);
+  if (parts.some((part) => PHONE_NAME_BLOCK.has(part))) return null;
+  return `${(match[1] as string).toLowerCase()}'s number`;
+}
+
+/** Text after the previous phone on this line, so a role phrase does not stick to the next number. */
+function textSincePreviousPhone(line: string, localStart: number): string {
+  const before = line.slice(0, localStart);
+  const re = /\d{3}[-.\s)]*\d{3}[-.\s]*\d{4}|\+\d[\d\s().-]{6,}\d/g;
+  let end = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(before)) !== null) end = match.index + match[0].length;
+  return before.slice(end);
 }
 
 /** Last role phrase in `window`, the one nearest a phone that follows it. */
@@ -2403,12 +2506,18 @@ function firstRolePhrase(window: string): string | null {
  */
 function phoneLabelAt(text: string, start: number, end: number): string | null {
   const { line, localStart, localEnd } = lineAround(text, start, end);
-  const before = lastRolePhrase(line.slice(0, localStart));
-  if (before) return before;
-  const after = line.slice(localEnd);
-  const nextPhone = /\d{3}[-.\s)]*\d{3}[-.\s]*\d{4}/.exec(after);
-  const window = nextPhone ? after.slice(0, nextPhone.index) : after.slice(0, 48);
-  return firstRolePhrase(window);
+  const before = lastRolePhrase(textSincePreviousPhone(line, localStart));
+  let label = before;
+  if (!label) {
+    const after = line.slice(localEnd);
+    const nextPhone = /\d{3}[-.\s)]*\d{3}[-.\s]*\d{4}/.exec(after);
+    const window = nextPhone ? after.slice(0, nextPhone.index) : after.slice(0, 48);
+    label = firstRolePhrase(window);
+  }
+  // "Coach Brett business line" is Brett's line. "The business line" is the main line.
+  if (label === "business line" && personBeforeBusinessPhrase(line)) return "staff line";
+  if (label) return label;
+  return nameBesidePhone(line, localStart);
 }
 
 /** Only punctuation and space, so the words attach to this number and not a later clause. */
@@ -2823,8 +2932,8 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     );
     if (skipped) continue;
     if (ambiguous && days.size > 0) continue;
-    const factKey = canonicalHoursKey(days);
-    const qualifier = factKey === "hours" ? null : factKey.slice("hours:".length);
+    const baseKey = canonicalHoursKey(days);
+    const qualifier = baseKey === "hours" ? null : baseKey.slice("hours:".length);
     // Round 21 (blocker 1, general guard): a day key is emitted
     // only when the rewrite can pin it to exactly one sentence span
     // for this excerpt. Several sentences stating the same day's
@@ -2833,6 +2942,9 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
     if (qualifier !== null && daySentenceSpans(text, display, qualifier).length !== 1) {
       continue;
     }
+    const place = hoursPlaceToken(text, matchStart);
+    const factKey = place ? `${baseKey}@${place}` : baseKey;
+    const placeLabel = place ? ` at ${place.replace(/-/g, " ")}` : "";
     push({
       kind: "hours",
       factKey,
@@ -2840,14 +2952,15 @@ export function extractFacts(input: ExtractInput): ExtractedFact[] {
       // "business hours", so the UNCONFIRMED FACTS note showed the
       // same label twice and the chat tool's fact match refused as
       // ambiguous. Unqualified hours keep the bare label. A
-      // multi-day qualifier capitalizes each day in turn.
+      // multi-day qualifier capitalizes each day in turn. A place
+      // suffix keeps that location's hours off every other location.
       factLabel:
         qualifier === null
-          ? "business hours"
+          ? `business hours${placeLabel}`
           : `business hours (${qualifier
               .split("+")
               .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-              .join("+")})`,
+              .join("+")})${placeLabel}`,
       displayValue: display,
       normalized: `${start}-${end}`,
       excerpt: display,

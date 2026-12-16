@@ -84,7 +84,23 @@ export function factValuesAgree(
   if (a.kind === "policy" && typeof a.normalized === "string" && typeof b.normalized === "string") {
     return policyClaimsAgree(a.normalized, b.normalized);
   }
+  if (a.kind === "phone" && b.kind === "phone") {
+    return samePhoneLine(String(a.normalized), String(b.normalized));
+  }
   return a.normalized === b.normalized;
+}
+
+/**
+ * Two phone spellings of one line. NANP +1 and the 10-digit national
+ * number are the same line. A longer international number stays whole,
+ * so +852 does not collapse onto a national number that shares its tail.
+ * Shorter fragments compare as written.
+ */
+function samePhoneLine(a: string, b: string): boolean {
+  const left = phoneDigits(a);
+  const right = phoneDigits(b);
+  if (left.length >= 7 && right.length >= 7) return left === right;
+  return a === b;
 }
 
 /**
@@ -547,16 +563,23 @@ export function contactPhonesFromEntities(
   return phones;
 }
 
-function isBusinessOwnOrganization(entity: ContactPhoneEntity, businessName: string): boolean {
+export function isBusinessOwnOrganization(entity: ContactPhoneEntity, businessName: string): boolean {
   if (entity.kind !== "organization") return false;
-  // Same rule as isBusinessEntity: a customer_e164 is a customer, even
-  // when the organization name matches the business or the row came
-  // from the business profile. Those phones stay in the contact set.
+  // A customer_e164 is a customer, even when the organization name
+  // matches the business or the row came from the business profile.
+  // Those phones stay in the contact set.
   if (entity.customer_e164) return false;
-  if ((entity.source ?? "") === "business_profile") return true; // pragma: allowlist secret
   const name = businessName.trim().toLowerCase();
-  if (name === "") return false;
-  return (entity.canonical_name ?? "").trim().toLowerCase() === name;
+  const canonical = (entity.canonical_name ?? "").trim().toLowerCase();
+  if (name !== "" && canonical === name) return true; // pragma: allowlist secret
+  // A profile row with no name of its own, or a profile row we cannot
+  // match because the business name is blank, is the business. A
+  // differently named profile organization is another brand: its phone
+  // is not the main line.
+  if ((entity.source ?? "") === "business_profile" && (canonical === "" || name === "")) {
+    return true; // pragma: allowlist secret
+  }
+  return false;
 }
 
 function valuesAgree(a: ExtractedFact, b: ExtractedFact): boolean {
@@ -814,13 +837,38 @@ function priceConflicts(facts: ExtractedFact[], drops?: DetectionDrop[]): Detect
   const labels = [...new Set(labeled.map((fact) => fact.label.trim()))];
   const families: string[][] = [];
   const overlaps = (left: string, right: string): boolean => {
-    const a = new Set(left.split(" ").filter((word) => word !== ""));
-    const b = new Set(right.split(" ").filter((word) => word !== ""));
-    // Labels that reach here already have a word, so neither set is empty.
+    const a = left.split(" ").filter((word) => word !== "");
+    const b = right.split(" ").filter((word) => word !== "");
+    // Labels that reach here already have a word, so neither list is empty.
     /* c8 ignore next */
-    if (a.size === 0 || b.size === 0) return false;
-    const [smaller, larger] = a.size <= b.size ? [a, b] : [b, a];
-    for (const word of smaller) if (!larger.has(word)) return false;
+    if (a.length === 0 || b.length === 0) return false;
+    const [smaller, larger] = a.length <= b.length ? [a, b] : [b, a];
+    const largerSet = new Set(larger);
+    for (const word of smaller) if (!largerSet.has(word)) return false;
+    // "fee" is not "management fee". A shared distinctive word still merges.
+    const genericPriceWords = new Set([
+      "fee",
+      "rate",
+      "price",
+      "plan",
+      "package",
+      "program",
+      "service",
+      "class",
+      "session",
+      "membership",
+      "offer",
+      "cost"
+    ]);
+    const distinctive = smaller.filter((word) => !genericPriceWords.has(word));
+    if (distinctive.length === 0) {
+      // "rate" still matches "weekly rate". "fee" does not match "management fee".
+      const modifiers = new Set(["weekly", "monthly", "daily", "annual", "yearly", "hourly"]);
+      const extras = larger.filter(
+        (word) => !smaller.includes(word) && !genericPriceWords.has(word) && !modifiers.has(word)
+      );
+      return extras.length === 0;
+    }
     return true; // pragma: allowlist secret
   };
   for (const label of labels) {
@@ -874,26 +922,74 @@ function priceConflicts(facts: ExtractedFact[], drops?: DetectionDrop[]): Detect
   return conflicts;
 }
 
-type PhoneRole = "business" | "personal" | "named" | "stale" | "other";
+type PhoneRole = "business" | "personal" | "named" | "staff" | "location" | "lead" | "stale" | "other";
 
 /**
- * How this phone relates to the business line. A personal line or
- * "X's number" is the owner's own number. A stale number is one the
- * line says will not work or is being replaced. An unlabeled identity
- * phone, a "business line" label, or a phone memory fact is the
+ * How this phone relates to the business line. A personal line, a
+ * staff or team number, a lead, a secondary location, or "X's number"
+ * is not the main line. A stale number is one the line says will not
+ * work or is being replaced. An unlabeled identity phone, a "business
+ * line" label with no person's name, or a phone memory fact is the
  * business line.
  */
 function phoneRole(fact: ExtractedFact): PhoneRole {
   const label = (fact.label ?? "").toLowerCase();
-  if (label.includes("personal")) return "personal";
-  if (label.includes("'s number") || label.includes("'s line")) return "named";
+  if (
+    label.includes("personal") ||
+    label.includes("cell") ||
+    label.includes("mobile") ||
+    label.includes("owner")
+  ) {
+    return "personal";
+  }
+  if (label.includes("staff") || label.includes("team")) return "staff";
+  if (label.includes("lead") || label.includes("caller")) return "lead";
+  if (label.includes("location") || label.includes("branch")) return "location";
+  if (label.includes("'s number") || label.includes("'s line") || label.includes("'s phone")) {
+    return "named";
+  }
   if (fact.stale) return "stale";
   if (label.includes("business")) return "business";
   // "memory fact phone" and "memory fact business_phone" name the
-  // business line. Any other memory-fact location that says phone does too.
+  // business line. Any other memory-fact location that says phone does too,
+  // unless a person label on the same digits explains it (see effectiveRole).
   if (isBusinessMemoryPhone(fact)) return "business";
   if (fact.source === "memory_fact" && /phone/i.test(fact.location)) return "business";
   return "other";
+}
+
+function nonBusinessRole(role: PhoneRole): boolean {
+  return role === "personal" || role === "named" || role === "staff" || role === "location" || role === "lead";
+}
+
+/** Exactly `memory fact phone`, not `memory fact business_phone`. */
+function isBareMemoryPhone(fact: ExtractedFact): boolean {
+  return fact.source === "memory_fact" && /^memory fact phone$/i.test(fact.location.trim());
+}
+
+function factPhoneKey(fact: ExtractedFact): string {
+  return phoneDigits(String(fact.normalized));
+}
+
+function numberHasPersonRole(facts: ExtractedFact[], key: string): boolean {
+  return facts.some((fact) => {
+    if (factPhoneKey(fact) !== key) return false;
+    const role = phoneRole(fact);
+    return role === "personal" || role === "named" || role === "staff" || role === "lead";
+  });
+}
+
+/**
+ * A bare `phone` predicate is not the main line when the same digits
+ * are also someone's personal, staff, or lead number. `business_phone`
+ * and an explicit business-line label still are.
+ */
+function effectiveRole(fact: ExtractedFact, facts: ExtractedFact[]): PhoneRole {
+  const role = phoneRole(fact);
+  if (role === "business" && isBareMemoryPhone(fact) && numberHasPersonRole(facts, factPhoneKey(fact))) {
+    return "named";
+  }
+  return role;
 }
 
 /** One unlabeled phone in identity.md is the business line. Several are a list. */
@@ -924,27 +1020,37 @@ function phoneConflict(
   const businessPhoneKey = businessPhoneRaw ? phoneDigits(businessPhoneRaw) : "";
   const live = facts.filter(isLiveFact);
   let canonical = businessPhoneKey.length >= 10 ? businessPhoneKey : "";
+  // The stored column is someone's cell, a staff line, or a lead, and
+  // nothing else calls that number the main line. It is not a second
+  // claim about the business phone.
+  if (
+    canonical &&
+    numberHasPersonRole(live, canonical) &&
+    !live.some((fact) => factPhoneKey(fact) === canonical && effectiveRole(fact, live) === "business")
+  ) {
+    canonical = "";
+  }
   const unlabeledIdentity = soleIdentityKey(live);
   if (!canonical) {
     const labeled = new Set(
       live
-        .filter((fact) => isIdentityDoc(fact) && phoneRole(fact) === "business")
-        .map((fact) => phoneDigits(String(fact.normalized)))
+        .filter((fact) => isIdentityDoc(fact) && effectiveRole(fact, live) === "business")
+        .map((fact) => factPhoneKey(fact))
     );
     if (labeled.size === 1) canonical = [...labeled][0] as string;
     else if (labeled.size === 0 && unlabeledIdentity) canonical = unlabeledIdentity;
     else return null;
   }
   const members = live.filter((fact) => {
-    if (phoneDigits(String(fact.normalized)) !== canonical) return false;
-    const role = phoneRole(fact);
-    return role !== "personal" && role !== "named" && role !== "stale";
+    if (factPhoneKey(fact) !== canonical) return false;
+    const role = effectiveRole(fact, live);
+    return !nonBusinessRole(role) && role !== "stale";
   });
   const rivals = live.filter((fact) => {
-    const key = phoneDigits(String(fact.normalized));
+    const key = factPhoneKey(fact);
     if (!key || key === canonical) return false;
-    const role = phoneRole(fact);
-    if (role === "personal" || role === "named") return false;
+    const role = effectiveRole(fact, live);
+    if (nonBusinessRole(role)) return false;
     if (role === "business" || role === "stale") return true; // pragma: allowlist secret
     if (unlabeledIdentity && isIdentityDoc(fact) && key === unlabeledIdentity) return true; // pragma: allowlist secret
     return statesCallOrTextUs(sourceTextFor(sources, fact), fact.displayValue);
