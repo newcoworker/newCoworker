@@ -2592,9 +2592,16 @@ async function waitForHealOutcome(page, expectText) {
   const needles = expectedOutcomeNeedles(expectText);
   if (needles.length === 0) return false;
   try {
+    // Same normalization as normalizeLabel: punctuation becomes a space.
+    // The needles are already normalized, so "Referral-claimed" matches
+    // "referral claimed". This reads the whole visible page. The later
+    // text read is capped, and a confirmation past that cap must still count.
     await page.waitForFunction(
       (list) => {
-        const hay = (document.body?.innerText ?? "").toLowerCase();
+        const hay = (document.body?.innerText ?? "")
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, " ")
+          .replace(/\s+/g, " ");
         return list.some((needle) => hay.includes(needle));
       },
       needles,

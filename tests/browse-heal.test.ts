@@ -552,7 +552,7 @@ describe("browse heal inside the render session", () => {
       needles = arg;
       const previous = (globalThis as { document?: unknown }).document;
       (globalThis as { document?: unknown }).document = {
-        body: { innerText: "Referral claimed. Here is the phone." }
+        body: { innerText: "Referral-claimed! Here is the phone." }
       };
       try {
         if (!fn(arg)) throw new Error("timeout");
