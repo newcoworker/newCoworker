@@ -240,21 +240,12 @@ current_model=""
 if grep -qE '^GEMINI_LIVE_MODEL=' "$ENV_FILE"; then
   current_model=$(grep -E '^GEMINI_LIVE_MODEL=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d "\\"'")
 fi
-keep_model=""
-if grep -qE '^GEMINI_LIVE_KEEP_MODEL=' "$ENV_FILE"; then
-  keep_model=$(grep -E '^GEMINI_LIVE_KEEP_MODEL=' "$ENV_FILE" | tail -n 1 | cut -d= -f2-)
-fi
 next_model="$current_model"
 next_keep=""
 if [ -n "$ENTERPRISE_LIVE_MODEL" ]; then
   next_model="$ENTERPRISE_LIVE_MODEL"
   if [ "$ENTERPRISE_LIVE_MODEL" = "gemini-3.8-live" ]; then
     next_keep=1
-  fi
-elif [ "$keep_model" = "1" ]; then
-  next_keep=1
-  if [ -z "$next_model" ]; then
-    next_model="gemini-live-1"
   fi
 elif [ -z "$current_model" ]; then
   next_model="gemini-live-1"

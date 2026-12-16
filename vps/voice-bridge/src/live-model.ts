@@ -73,8 +73,9 @@ export type PreservedLiveModelEnv = {
  * `redeploy-voice-bridge.ts` copies code and leaves `.env` in place, so
  * every box deployed before this cutover still has
  * `GEMINI_LIVE_MODEL=gemini-3.8-live` from the old script default.
- * That string is not a pin. An enterprise `geminiLiveModel` (or a
- * `GEMINI_LIVE_KEEP_MODEL=1` already on the box) is.
+ * That string is not a pin. Only an enterprise `geminiLiveModel` is.
+ * A leftover `GEMINI_LIVE_KEEP_MODEL=1` from a pin that was later
+ * cleared must not freeze the tenant on the old default.
  *
  * A pin of the legacy id sets `keep`, because the bridge otherwise
  * migrates that id to Live 1. Any other explicit id is left as written.
@@ -88,15 +89,41 @@ export function planPreservedLiveModelEnv(input: {
   if (enterprise) {
     return { model: enterprise, keep: enterprise === GEMINI_LIVE_MODEL_FALLBACK };
   }
-  const keep = (input.keepModel ?? "").trim() === "1";
   const current = (input.currentModel ?? "").trim();
-  if (keep) {
-    return { model: current || GEMINI_LIVE_MODEL_DEFAULT, keep };
-  }
+  // keepModel is ignored here on purpose. The bridge still honors KEEP
+  // until the next redeploy, and this function is that redeploy: with
+  // the enterprise pin gone, the legacy id migrates and KEEP is cleared.
+  void input.keepModel;
   if (!current || current === GEMINI_LIVE_MODEL_FALLBACK) {
     return { model: GEMINI_LIVE_MODEL_DEFAULT, keep: false };
   }
   return { model: current, keep: false };
+}
+
+/**
+ * Env pair a full deploy should pass into deploy-client.sh.
+ *
+ * An enterprise pin wins. A pin of the previous fleet default also sets
+ * keep, so the bridge does not migrate it. `envLiveModel` equal to that
+ * previous default is the stale laptop or `.env.example` value, not a
+ * pin, so it is dropped and the script default (`gemini-live-1`) applies.
+ */
+export function deployLiveModelEnv(input: {
+  enterpriseLiveModel?: string | null;
+  envLiveModel?: string | null;
+}): { model: string; keepModel: string } {
+  const enterprise = (input.enterpriseLiveModel ?? "").trim();
+  if (enterprise) {
+    return {
+      model: enterprise,
+      keepModel: enterprise === GEMINI_LIVE_MODEL_FALLBACK ? "1" : ""
+    };
+  }
+  const envModel = (input.envLiveModel ?? "").trim();
+  if (!envModel || envModel === GEMINI_LIVE_MODEL_FALLBACK) {
+    return { model: "", keepModel: "" };
+  }
+  return { model: envModel, keepModel: "" };
 }
 
 export function isGeminiLive1(model: string): boolean {

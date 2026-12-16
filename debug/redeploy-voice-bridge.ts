@@ -14,8 +14,9 @@
  *     /opt/voice-bridge (excluding .env, node_modules, dist), so the existing
  *     STREAM_URL_SIGNING_SECRET / SUPABASE_* / etc. are preserved,
  *   - rewrites GEMINI_LIVE_MODEL when it is still the previous fleet
- *     default (gemini-3.8-live) or blank, unless this tenant's enterprise
- *     geminiLiveModel or GEMINI_LIVE_KEEP_MODEL=1 pins something else,
+ *     default (gemini-3.8-live) or blank. An enterprise geminiLiveModel
+ *     wins. A leftover GEMINI_LIVE_KEEP_MODEL does not, so clearing the
+ *     pin migrates the tenant on the next redeploy,
  *   - verifies the contacts-aware bridge code landed (reads the unified
  *     `contacts` table, not the retired `customer_memories`), and
  *   - rebuilds ONLY the voice-bridge container, then health-checks :8090.

@@ -204,6 +204,7 @@ describe("buildVoiceBridgeRemoteScript", () => {
     expect(script).not.toContain("&&");
     expect(script).toContain("planPreservedLiveModelEnv");
     expect(script).toContain('"$current_model" = "gemini-3.8-live"');
+    expect(script).not.toContain('"$keep_model" = "1"');
     expect(script).toContain('next_model="gemini-live-1"');
     expect(script).toContain("ENTERPRISE_LIVE_MODEL=''");
   });

@@ -12,6 +12,7 @@ import {
   liveConnectCloseIsCommitted,
   liveConnectExtras,
   liveThinkingAllowsBlockingTools,
+  deployLiveModelEnv,
   planPreservedLiveModelEnv,
   resolveGeminiLiveModel
 } from "../vps/voice-bridge/src/live-model";
@@ -143,7 +144,9 @@ describe("voice bridge wiring", () => {
     expect(onclose.indexOf("liveConnectCloseIsCommitted")).toBeLessThan(onclose.indexOf("ended ="));
     expect(onclose.indexOf("liveConnectCloseIsCommitted")).toBeLessThan(onclose.indexOf("onLiveClose"));
     const deploy = readFileSync(join(root, "vps/scripts/deploy-client.sh"), "utf8");
-    expect(deploy).toContain('requested_gemini_live_model" = "gemini-3.8-live"');
+    expect(deploy).toContain('"${GEMINI_LIVE_MODEL:-}" = "gemini-3.8-live"');
+    expect(deploy).toContain("GEMINI_LIVE_MODEL=\"\"");
+    expect(deploy).not.toContain("effective_gemini_live_keep_model=1");
     expect(deploy).toContain("GEMINI_LIVE_KEEP_MODEL=${effective_gemini_live_keep_model}");
     expect(index).toContain("fallbackModel: resolvedLive.fallback");
     expect(index).toContain("geminiLiveModel = bridge.model");
@@ -161,10 +164,14 @@ describe("planPreservedLiveModelEnv", () => {
     });
   });
 
-  it("keeps an intentional rollback and an enterprise pin of the old default", () => {
+  it("does not let a leftover keep flag freeze the old default after the pin is cleared", () => {
     expect(
-      planPreservedLiveModelEnv({ currentModel: "gemini-3.8-live", keepModel: "1" })
-    ).toEqual({ model: "gemini-3.8-live", keep: true }); // pragma: allowlist secret
+      planPreservedLiveModelEnv({
+        currentModel: "gemini-3.8-live",
+        keepModel: "1",
+        enterpriseLiveModel: ""
+      })
+    ).toEqual({ model: "gemini-live-1", keep: false });
     expect(
       planPreservedLiveModelEnv({
         currentModel: "gemini-live-1",
@@ -183,6 +190,29 @@ describe("planPreservedLiveModelEnv", () => {
     expect(planPreservedLiveModelEnv({ currentModel: "gemini-4-live" })).toEqual({
       model: "gemini-4-live",
       keep: false
+    });
+  });
+});
+
+describe("deployLiveModelEnv", () => {
+  it("drops a stale gemini-3.8-live env and keeps only an enterprise pin of that id", () => {
+    expect(deployLiveModelEnv({ envLiveModel: "gemini-3.8-live" })).toEqual({
+      model: "",
+      keepModel: ""
+    });
+    expect(deployLiveModelEnv({ enterpriseLiveModel: "gemini-3.8-live" })).toEqual({
+      model: "gemini-3.8-live",
+      keepModel: "1"
+    });
+    expect(
+      deployLiveModelEnv({
+        enterpriseLiveModel: "gemini-4-live",
+        envLiveModel: "gemini-3.8-live"
+      })
+    ).toEqual({ model: "gemini-4-live", keepModel: "" });
+    expect(deployLiveModelEnv({ envLiveModel: "gemini-live-1" })).toEqual({
+      model: "gemini-live-1",
+      keepModel: ""
     });
   });
 });

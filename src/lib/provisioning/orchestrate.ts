@@ -87,6 +87,7 @@ import {
   type ComplianceModule
 } from "@/lib/compliance/module";
 import { parseEnterpriseModels } from "@/lib/plans/enterprise-models";
+import { deployLiveModelEnv } from "../../../vps/voice-bridge/src/live-model";
 import { upsertBusinessConfig, getBusinessConfig } from "@/lib/db/configs";
 import { logger } from "@/lib/logger";
 import { readFileSync } from "fs";
@@ -3391,6 +3392,10 @@ async function runOrchestrator(
         )
       : null;
   const bashQuote = deps?.quoteEnv ?? quoteShellEnvValue;
+  const liveDeploy = deployLiveModelEnv({
+    enterpriseLiveModel: modelOverrides?.geminiLiveModel,
+    envLiveModel: process.env.GEMINI_LIVE_MODEL
+  });
   const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";
   const progressUrl = `${appUrl.replace(/\/$/, "")}/api/provisioning/progress`;
   // Bind the progress token to the per-tenant gateway token (when no explicit
@@ -3416,7 +3421,8 @@ async function runOrchestrator(
     ["STREAM_URL_SIGNING_SECRET", process.env.STREAM_URL_SIGNING_SECRET ?? ""],
     ["BRIDGE_MEDIA_WSS_ORIGIN", bridgeMediaWssOrigin],
     ["GOOGLE_API_KEY", process.env.GOOGLE_API_KEY ?? ""],
-    ["GEMINI_LIVE_MODEL", modelOverrides?.geminiLiveModel ?? process.env.GEMINI_LIVE_MODEL ?? ""],
+    ["GEMINI_LIVE_MODEL", liveDeploy.model],
+    ["GEMINI_LIVE_KEEP_MODEL", liveDeploy.keepModel],
     // Prebuilt Gemini Live voice. This is now only a per-BOX ops override: the
     // tenant's own choice lives in `business_telnyx_settings.voice_name` and is
     // read per call by the bridge, so it needs no redeploy. Blank falls through

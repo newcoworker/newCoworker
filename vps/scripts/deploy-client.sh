@@ -2509,16 +2509,14 @@ if [[ -f "${VOICE_BRIDGE_DEST}/docker-compose.yml" ]]; then
     fi
     effective_sms_reload_secret="${VOICE_BRIDGE_SMS_RELOAD_SECRET:-${prev_sms_reload_secret:-}}"
 
-    # Voice-bridge redeploy preserves this .env, so a baked gemini-3.8-live
-    # line (the previous script default) would keep the old model. The bridge
-    # migrates that value to gemini-live-1 unless KEEP is 1. KEEP is 1 only
-    # when this full deploy was asked for gemini-3.8-live on purpose.
-    requested_gemini_live_model="${GEMINI_LIVE_MODEL:-}"
-    if [ "$requested_gemini_live_model" = "gemini-3.8-live" ]; then
-      effective_gemini_live_keep_model=1
-    else
-      effective_gemini_live_keep_model="${GEMINI_LIVE_KEEP_MODEL:-}"
+    # gemini-3.8-live is the previous script default. A stale laptop env or
+    # .env.example still exporting it is not a pin. Blank it so the default
+    # below writes gemini-live-1. KEEP stays whatever the orchestrator
+    # passed: 1 only when the enterprise geminiLiveModel is that legacy id.
+    if [ "${GEMINI_LIVE_MODEL:-}" = "gemini-3.8-live" ] && [ "${GEMINI_LIVE_KEEP_MODEL:-}" != "1" ]; then
+      GEMINI_LIVE_MODEL=""
     fi
+    effective_gemini_live_keep_model="${GEMINI_LIVE_KEEP_MODEL:-}"
 
     cat > .env <<VBENV_EOF
 STREAM_URL_SIGNING_SECRET=${STREAM_URL_SIGNING_SECRET:-}
