@@ -674,6 +674,16 @@ describe("zoom connection health", () => {
     );
   });
 
+  it("does not treat a non-scope Zoom 403 as a dead grant", async () => {
+    getZoomConnection.mockResolvedValue(row());
+    providerCallBlocked.mockResolvedValue(false);
+    fetchMock.mockResolvedValueOnce(jsonResponse(403, { message: "You cannot access this meeting" }));
+    await expect(
+      zoomRequestForBusiness(BIZ, { endpoint: "/meetings/1", method: "GET" })
+    ).resolves.toBeNull();
+    expect(recordProviderSignal).not.toHaveBeenCalled();
+  });
+
   it("still returns a successful Zoom call when the health note fails", async () => {
     getZoomConnection.mockResolvedValue(row());
     recordProviderSignal.mockRejectedValueOnce(new Error("health write failed"));
@@ -712,7 +722,8 @@ describe("zoom connection health", () => {
         provider: "zoom",
         connectionId: "zc-1",
         status: "healthy",
-        notify: false
+        notify: false,
+        preserveMissingScope: true // pragma: allowlist secret
       })
     );
   });

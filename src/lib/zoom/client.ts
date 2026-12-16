@@ -151,7 +151,9 @@ async function refreshAndPersist(
       businessId,
       connectionId: row.id,
       status: "healthy",
-      notify: false
+      notify: false,
+      // A refresh does not prove a missing Zoom scope was added.
+      preserveMissingScope: true // pragma: allowlist secret
     });
   }
   return tokens.accessToken;
@@ -198,14 +200,12 @@ export type ZoomApiRequestSpec = {
   data?: unknown;
 };
 
-/**
- * Authenticated JSON call with the resolver-compatible contract described
- * in the module doc. 204s resolve to `{ data: null }`.
- */
-export async function zoomApiRequest(
+type ZoomApiCallResult = { data: unknown } | { rejected: 401 | 403 };
+
+async function callZoomApi(
   accessToken: string,
   req: ZoomApiRequestSpec
-): Promise<{ data: unknown } | null> {
+): Promise<ZoomApiCallResult> {
   const url = new URL(`${ZOOM_API_BASE_URL}${req.endpoint}`);
   for (const [k, v] of Object.entries(req.params ?? {})) {
     url.searchParams.set(k, v);
@@ -247,8 +247,9 @@ export async function zoomApiRequest(
     );
   }
   if (res.status === 401 || res.status === 403) {
-    // Revoked token: "not connected" semantics. A missing scope already threw.
-    return null;
+    // 401 is a dead grant. A non-scope 403 is a permission, plan, or resource
+    // denial: still "not connected" to the caller, but not a reconnect.
+    return { rejected: res.status };
   }
   if (!res.ok) {
     if (failureClass !== "degraded") {
@@ -269,6 +270,20 @@ export async function zoomApiRequest(
 }
 
 /**
+ * Authenticated JSON call with the resolver-compatible contract described
+ * in the module doc. 204s resolve to `{ data: null }`. 401 and a non-scope
+ * 403 resolve to null.
+ */
+export async function zoomApiRequest(
+  accessToken: string,
+  req: ZoomApiRequestSpec
+): Promise<{ data: unknown } | null> {
+  const result = await callZoomApi(accessToken, req);
+  if ("rejected" in result) return null;
+  return result;
+}
+
+/**
  * Health rows are advisory. A lookup or write failure must not turn a
  * finished Zoom call into an error: creating a meeting is not idempotent,
  * and a thrown bookkeeping error would also hide the original API error.
@@ -280,6 +295,7 @@ async function noteZoomRequestHealth(
     httpStatus?: number;
     detail?: string;
     notify?: boolean;
+    preserveMissingScope?: boolean;
   }
 ): Promise<void> {
   try {
@@ -292,7 +308,8 @@ async function noteZoomRequestHealth(
       status: signal.status,
       httpStatus: signal.httpStatus,
       detail: signal.detail,
-      notify: signal.notify
+      notify: signal.notify,
+      preserveMissingScope: signal.preserveMissingScope
     });
   } catch (err) {
     logger.warn("zoom connection health note failed", {
@@ -313,9 +330,9 @@ export async function zoomRequestForBusiness(
 ): Promise<{ data: unknown } | null> {
   const accessToken = await getZoomAccessToken(businessId);
   if (accessToken === null) return null;
-  let result: { data: unknown } | null;
+  let result: ZoomApiCallResult;
   try {
-    result = await zoomApiRequest(accessToken, req);
+    result = await callZoomApi(accessToken, req);
   } catch (err) {
     if (err instanceof ZoomApiError && err.code === "missing_scope") {
       await noteZoomRequestHealth(businessId, {
@@ -335,17 +352,24 @@ export async function zoomRequestForBusiness(
   }
   // A 503 writes degraded. A later 2xx has to clear it, or the dashboard
   // stays on "Provider outage" and an old degraded_since makes the next
-  // blip look like a six-hour outage. null is a 401 or a non-scope 403:
-  // the token was rejected, so that must not be stored as healthy.
-  if (result !== null) {
-    await noteZoomRequestHealth(businessId, { status: "healthy", notify: false });
-  } else {
-    await noteZoomRequestHealth(businessId, {
-      status: "needs_reauth",
-      httpStatus: 401,
-      notify: false
-    });
+  // blip look like a six-hour outage. A 401 is a dead grant. A non-scope
+  // 403 is not, and a success on one endpoint must not clear a missing
+  // permission that belongs to a different scope.
+  if ("rejected" in result) {
+    if (result.rejected === 401) {
+      await noteZoomRequestHealth(businessId, {
+        status: "needs_reauth",
+        httpStatus: 401,
+        notify: false
+      });
+    }
+    return null;
   }
+  await noteZoomRequestHealth(businessId, {
+    status: "healthy",
+    notify: false,
+    preserveMissingScope: true // pragma: allowlist secret
+  });
   return result;
 }
 

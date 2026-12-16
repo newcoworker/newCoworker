@@ -1790,18 +1790,19 @@ export async function pollCalendarTriggers(
           bucketSourceFailures = sourceFailures;
           bucketSourceTargets = targets.size;
         }
-        if (
-          conn.provider === "google" &&
-          targets.size > 0 &&
-          sourceFailures.length === 0 &&
-          quietFailures === 0
-        ) {
+        // One successful read clears a provider outage. A deleted shared
+        // calendar is not an outage, so it must not keep the badge up.
+        // A quiet 503 on any calendar means Google is still down. A missing
+        // Gmail scope is a different problem and stays put.
+        const reachedGoogle = targets.size - sourceFailures.length - quietFailures > 0;
+        if (conn.provider === "google" && reachedGoogle && quietFailures === 0) {
           await recordProviderSignal({
             provider: "google",
             businessId,
             connectionId: conn.connectionId,
             status: "healthy",
-            notify: false
+            notify: false,
+            preserveMissingScope: true // pragma: allowlist secret
           });
         }
         if (targets.size > 0 && sourceFailures.length + quietFailures < targets.size) {

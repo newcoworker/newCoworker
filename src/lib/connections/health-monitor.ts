@@ -56,6 +56,13 @@ export type RecordProviderSignalInput = {
    * row is still stamped so later sweeps stay quiet.
    */
   notify?: boolean;
+  /**
+   * An incidental success (one calendar read, one Zoom endpoint) proves the
+   * provider is reachable. It must not clear a missing permission: that gap
+   * can be a different scope, and wiping the notice stamp would email the
+   * owner again the next time the failing call runs.
+   */
+  preserveMissingScope?: boolean;
 };
 
 export type RecordProviderSignalResult = {
@@ -221,6 +228,13 @@ export async function recordProviderSignal(
   }
   if (input.status === "healthy" && previous?.status === "healthy") {
     return quietResult("healthy", links);
+  }
+  if (
+    input.status === "healthy" &&
+    input.preserveMissingScope &&
+    previous?.status === "missing_scope"
+  ) {
+    return quietResult("missing_scope", links);
   }
 
   const transition = transitionHealth({

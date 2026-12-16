@@ -162,6 +162,72 @@ describe("recordProviderSignal", () => {
     );
   });
 
+  it("keeps a missing permission when an unrelated call succeeds, and still clears an outage", async () => {
+    const upsert = vi.fn(async () => undefined);
+    const kept = await recordProviderSignal(
+      {
+        provider: "google",
+        businessId: BIZ,
+        connectionId: CONN,
+        status: "healthy",
+        notify: false,
+        preserveMissingScope: true // pragma: allowlist secret
+      },
+      deps({
+        get: async () =>
+          row({
+            provider: "google",
+            status: "missing_scope",
+            last_notice_at: new Date(T0).toISOString(),
+            detail: "gmail.modify"
+          }),
+        upsert
+      })
+    );
+    expect(kept.status).toBe("missing_scope");
+    expect(upsert).not.toHaveBeenCalled();
+
+    const cleared = await recordProviderSignal(
+      {
+        provider: "google",
+        businessId: BIZ,
+        connectionId: CONN,
+        status: "healthy",
+        notify: false,
+        preserveMissingScope: true // pragma: allowlist secret
+      },
+      deps({
+        get: async () =>
+          row({
+            provider: "google",
+            status: "degraded",
+            fail_count: 3,
+            backoff_until: new Date(T0 + 60_000).toISOString(),
+            degraded_since: new Date(T0 - 60_000).toISOString()
+          }),
+        upsert
+      })
+    );
+    expect(cleared.status).toBe("healthy");
+    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({ status: "healthy", fail_count: 0 }));
+
+    upsert.mockClear();
+    await recordProviderSignal(
+      {
+        provider: "google",
+        businessId: BIZ,
+        connectionId: CONN,
+        status: "healthy",
+        notify: false
+      },
+      deps({
+        get: async () => row({ provider: "google", status: "missing_scope" }),
+        upsert
+      })
+    );
+    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({ status: "healthy" }));
+  });
+
   it("backs off quietly on the first 503 and does not email", async () => {
     const upsert = vi.fn(async () => undefined);
     const dispatch = vi.fn(async (_note: SentNote) => ({ results: [{ channel: "email" }] }));

@@ -1956,6 +1956,13 @@ describe("pollCalendarTriggers", () => {
         payload: { calendars: ["shared"] }
       })
     );
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: "google",
+        status: "healthy",
+        preserveMissingScope: true // pragma: allowlist secret
+      })
+    );
   });
 
   it("aggregates BOTH sources failing into a single failure row per poll", async () => {
@@ -1973,6 +1980,9 @@ describe("pollCalendarTriggers", () => {
       message: expect.stringContaining("both calendars"),
       payload: { calendars: ["primary", "shared"] }
     });
+    expect(recordProviderSignal).not.toHaveBeenCalledWith(
+      expect.objectContaining({ provider: "google", status: "healthy" })
+    );
   });
 
   it("stringifies a non-Error per-calendar fetch failure", async () => {
