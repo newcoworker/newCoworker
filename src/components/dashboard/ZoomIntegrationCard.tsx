@@ -25,6 +25,7 @@
 
 import { useState } from "react";
 import { useTranslations } from "next-intl";
+import type { ConnectionHealthStatus } from "@/lib/connections/health";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
@@ -47,14 +48,16 @@ type ZoomConnection = {
 type Props = {
   businessId: string;
   initialConnection: ZoomConnection | null;
+  healthStatus?: ConnectionHealthStatus | null;
 };
 
 /** Public listing for the approved "New Coworker OAuth" Marketplace app. */
 const ZOOM_MARKETPLACE_LISTING_URL =
   "https://marketplace.zoom.us/apps/il8znyqrQ1y7GdkFnZ11dg";
 
-export function ZoomIntegrationCard({ businessId, initialConnection }: Props) {
+export function ZoomIntegrationCard({ businessId, initialConnection, healthStatus = null }: Props) {
   const t = useTranslations("dashboard.integrationsZoom");
+  const tHealth = useTranslations("dashboard.connectionHealth");
   const [connection, setConnection] = useState<ZoomConnection | null>(initialConnection);
   const [banner, setBanner] = useState<string | null>(null);
   const [removing, setRemoving] = useState(false);
@@ -68,7 +71,10 @@ export function ZoomIntegrationCard({ businessId, initialConnection }: Props) {
 
   const connectHref = `/api/integrations/zoom/connect?businessId=${encodeURIComponent(businessId)}`;
   const needsReauth = !!connection && connection.needs_reauth === true;
-  const connectedAndActive = !!connection && connection.is_active && !needsReauth;
+  const missingPermission = !!connection && !needsReauth && healthStatus === "missing_scope";
+  const providerOutage =
+    !!connection && connection.is_active && !needsReauth && !missingPermission && healthStatus === "degraded";
+  const connectedAndActive = !!connection && connection.is_active && !needsReauth && !missingPermission && !providerOutage;
   const [togglingAutoImport, setTogglingAutoImport] = useState(false);
 
   function startConnect() {
@@ -183,16 +189,28 @@ export function ZoomIntegrationCard({ businessId, initialConnection }: Props) {
         <Badge
           className="whitespace-nowrap"
           variant={
-            needsReauth ? "high_load" : connectedAndActive ? "success" : connection ? "pending" : "neutral"
+            needsReauth || missingPermission
+              ? "high_load"
+              : providerOutage
+                ? "pending"
+                : connectedAndActive
+                  ? "success"
+                  : connection
+                    ? "pending"
+                    : "neutral"
           }
         >
           {needsReauth
             ? "Needs reconnect"
-            : connectedAndActive
-              ? "Connected"
-              : connection
-                ? "Needs reconnect"
-                : "Not connected"}
+            : missingPermission
+              ? tHealth("statusMissingPermission")
+              : providerOutage
+                ? tHealth("statusOutage")
+                : connectedAndActive
+                  ? "Connected"
+                  : connection
+                    ? "Needs reconnect"
+                    : "Not connected"}
         </Badge>
       </div>
 
@@ -214,12 +232,16 @@ export function ZoomIntegrationCard({ businessId, initialConnection }: Props) {
             ) : (
               "Zoom account connected."
             )}
-            {!connection.is_active || needsReauth ? (
+            {!connection.is_active || needsReauth || missingPermission || providerOutage ? (
               <span className="text-spark-orange">
                 {" "}
                 {needsReauth
                   ? "Zoom needs to be reconnected. Meetings and transcripts for this account are paused."
-                  : "Access was revoked or expired, reconnect to resume."}
+                  : missingPermission
+                    ? tHealth("missingHint", { provider: "Zoom" })
+                    : providerOutage
+                      ? tHealth("outageHint", { provider: "Zoom" })
+                      : "Access was revoked or expired, reconnect to resume."}
               </span>
             ) : null}
           </div>
@@ -292,7 +314,7 @@ export function ZoomIntegrationCard({ businessId, initialConnection }: Props) {
             </div>
           ) : null}
           <div className="flex gap-2">
-            {!connection.is_active || needsReauth ? (
+            {!connection.is_active || needsReauth || missingPermission ? (
               <Button type="button" variant="secondary" size="sm" onClick={startConnect}>
                 Reconnect
               </Button>

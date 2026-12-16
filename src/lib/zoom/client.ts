@@ -33,6 +33,11 @@ import {
 } from "@/lib/zoom/oauth";
 import { markConnectionNeedsReauth, stampConnectionHealthy } from "@/lib/connections/reauth";
 import { noteZoomTokenScopes } from "@/lib/bookings/attendance";
+import {
+  classifyProviderSignal,
+  isTransientProviderStatus
+} from "@/lib/connections/health";
+import { providerCallBlocked, recordProviderSignal } from "@/lib/connections/health-monitor";
 
 /** Refresh when less than this much validity remains. */
 export const ZOOM_TOKEN_REFRESH_MARGIN_MS = 60_000;
@@ -41,7 +46,11 @@ export const ZOOM_API_TIMEOUT_MS = 15_000;
 
 export class ZoomApiError extends Error {
   constructor(
-    public readonly code: "request_failed" | "upstream_timeout" | "upstream_unreachable",
+    public readonly code:
+      | "request_failed"
+      | "upstream_timeout"
+      | "upstream_unreachable"
+      | "missing_scope",
     message: string,
     public readonly status?: number
   ) {
@@ -86,7 +95,28 @@ async function refreshAndPersist(
         connectionId: row.id
       });
       await markConnectionNeedsReauth("zoom_connections", row.id);
+      await recordProviderSignal({
+        provider: "zoom",
+        businessId,
+        connectionId: row.id,
+        status: "needs_reauth",
+        notify: false
+      });
       return null;
+    }
+    if (
+      err instanceof ZoomOAuthError &&
+      (err.code === "upstream_timeout" ||
+        err.code === "upstream_unreachable" ||
+        isTransientProviderStatus(err.status))
+    ) {
+      await recordProviderSignal({
+        provider: "zoom",
+        businessId,
+        connectionId: row.id,
+        status: "degraded",
+        httpStatus: err.status ?? null
+      });
     }
     throw err;
   }
@@ -116,6 +146,13 @@ async function refreshAndPersist(
         error: String(err)
       });
     });
+    await recordProviderSignal({
+      provider: "zoom",
+      businessId,
+      connectionId: row.id,
+      status: "healthy",
+      notify: false
+    });
   }
   return tokens.accessToken;
 }
@@ -131,6 +168,9 @@ export async function getZoomAccessToken(
 ): Promise<string | null> {
   const row = await getZoomConnection(businessId);
   if (!row || !row.is_active || row.needs_reauth) return null;
+  if (await providerCallBlocked("zoom", row.id)) {
+    throw new ZoomApiError("request_failed", "Zoom API skipped during provider backoff", 503);
+  }
   // A wiped pair (Zoom-side deauthorization) is not a usable connection,
   // even if the row was later force-reactivated: never send an empty bearer.
   if (row.accessToken.length === 0 || row.refreshToken.length === 0) return null;
@@ -195,17 +235,29 @@ export async function zoomApiRequest(
     clearTimeout(timeout);
   }
 
+  const failureText = res.ok ? "" : await res.text().catch(() => "");
+  const failureClass = res.ok
+    ? "other"
+    : classifyProviderSignal({ httpStatus: res.status, body: failureText });
+  if (failureClass === "missing_scope") {
+    throw new ZoomApiError(
+      "missing_scope",
+      `Zoom API ${req.method} ${req.endpoint} is missing a scope (${res.status})`,
+      res.status
+    );
+  }
   if (res.status === 401 || res.status === 403) {
-    // Revoked / insufficient token: "not connected" semantics.
+    // Revoked token: "not connected" semantics. A missing scope already threw.
     return null;
   }
   if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    logger.warn("zoom direct api call failed", {
-      endpoint: req.endpoint,
-      status: res.status,
-      body: text.slice(0, 300)
-    });
+    if (failureClass !== "degraded") {
+      logger.warn("zoom direct api call failed", {
+        endpoint: req.endpoint,
+        status: res.status,
+        body: failureText.slice(0, 300)
+      });
+    }
     throw new ZoomApiError(
       "request_failed",
       `Zoom API ${req.method} ${req.endpoint} failed (${res.status})`,
@@ -226,7 +278,32 @@ export async function zoomRequestForBusiness(
 ): Promise<{ data: unknown } | null> {
   const accessToken = await getZoomAccessToken(businessId);
   if (accessToken === null) return null;
-  return zoomApiRequest(accessToken, req);
+  try {
+    return await zoomApiRequest(accessToken, req);
+  } catch (err) {
+    const row = await getZoomConnection(businessId);
+    if (row && err instanceof ZoomApiError && err.code === "missing_scope") {
+      await recordProviderSignal({
+        provider: "zoom",
+        businessId,
+        connectionId: row.id,
+        status: "missing_scope",
+        httpStatus: err.status,
+        detail: "missing scope"
+      });
+      return null;
+    }
+    if (row && err instanceof ZoomApiError && isTransientProviderStatus(err.status)) {
+      await recordProviderSignal({
+        provider: "zoom",
+        businessId,
+        connectionId: row.id,
+        status: "degraded",
+        httpStatus: err.status
+      });
+    }
+    throw err;
+  }
 }
 
 export type ZoomIdentityBackfillDeps = {

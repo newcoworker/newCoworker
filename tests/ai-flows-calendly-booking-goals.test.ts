@@ -22,6 +22,22 @@ vi.mock("@/lib/calendar-tools/shared-calendar", () => ({ getSharedCalendar: vi.f
 vi.mock("@/lib/ai-flows/db", () => ({ enqueueAiFlowRun: vi.fn() }));
 vi.mock("@/lib/calendar-tools/calendly", () => ({ calendlyRequest: vi.fn() }));
 vi.mock("@/lib/db/system-logs", () => ({ recordSystemLog: vi.fn() }));
+vi.mock("@/lib/connections/health-monitor", () => ({
+  providerCallBlocked: vi.fn(async () => false),
+  recordProviderSignal: vi.fn(async () => ({
+    status: "degraded",
+    quiet: true, // pragma: allowlist secret
+    announce: false,
+    notified: false,
+    reconnectPath: "/dashboard/integrations/calendly?reconnect=cx-1",
+    reconnectUrl: "https://example.com/dashboard/integrations/calendly?reconnect=cx-1"
+  })),
+  gatePausedReauthNotice: vi.fn(async () => ({
+    emit: true, // pragma: allowlist secret
+    reconnectPath: "/dashboard/integrations/calendly?reconnect=cx-1",
+    reconnectUrl: "https://example.com/dashboard/integrations/calendly?reconnect=cx-1"
+  }))
+}));
 vi.mock("@/lib/db/contact-emails", () => ({ findContactsByEmails: vi.fn() }));
 vi.mock("@/lib/calendly/webhook-subscriptions", () => ({
   ensureCalendlyWebhookSubscription: vi
@@ -54,6 +70,11 @@ import { CalendlyApiError } from "@/lib/calendly/client";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { logger } from "@/lib/logger";
+import {
+  gatePausedReauthNotice,
+  providerCallBlocked,
+  recordProviderSignal
+} from "@/lib/connections/health-monitor";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const BIZ2 = "22222222-2222-4222-8222-222222222222";
@@ -550,6 +571,130 @@ describe("sweepCalendlyBookingGoals", () => {
         event: "ai_flow_booking_goal_sweep_failed",
         message: expect.stringContaining("timed out")
       })
+    );
+  });
+
+  it("suppresses a repeat paused warning and puts the reconnect URL on the one that sends", async () => {
+    const pauseState = vi.fn(async () => ({
+      pausedCopy: "Paused until Calendly is reconnected.",
+      needingReauth: [{ id: "cx-1" }]
+    }));
+    vi.mocked(gatePausedReauthNotice).mockResolvedValueOnce({
+      emit: false,
+      reconnectPath: "/dashboard/integrations/calendly?reconnect=cx-1",
+      reconnectUrl: "https://example.com/dashboard/integrations/calendly?reconnect=cx-1"
+    });
+    const hidden = fakeDb({
+      ai_flows: [{ data: [goalFlowRow("f1")] }],
+      ai_flow_runs: [{ data: [{ id: "run-1" }] }]
+    });
+    await sweepCalendlyBookingGoals(
+      hidden.db,
+      deps({ listConnections: vi.fn().mockResolvedValue([]), pauseState: pauseState as never })
+    );
+    expect(recordSystemLog).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: "ai_flow_booking_goal_sweep_paused_reauth" })
+    );
+
+    vi.mocked(gatePausedReauthNotice).mockResolvedValueOnce({
+      emit: true, // pragma: allowlist secret // pragma: allowlist secret
+      reconnectPath: "/dashboard/integrations/calendly?reconnect=cx-1",
+      reconnectUrl: "https://example.com/dashboard/integrations/calendly?reconnect=cx-1"
+    });
+    const shown = fakeDb({
+      ai_flows: [{ data: [goalFlowRow("f1")] }],
+      ai_flow_runs: [{ data: [{ id: "run-1" }] }]
+    });
+    await sweepCalendlyBookingGoals(
+      shown.db,
+      deps({ listConnections: vi.fn().mockResolvedValue([]), pauseState: pauseState as never })
+    );
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "ai_flow_booking_goal_sweep_paused_reauth",
+        payload: expect.objectContaining({
+          reconnect_url: "https://example.com/dashboard/integrations/calendly?reconnect=cx-1"
+        })
+      })
+    );
+
+    vi.mocked(gatePausedReauthNotice).mockResolvedValueOnce({
+      emit: true, // pragma: allowlist secret
+      reconnectPath: "",
+      reconnectUrl: ""
+    });
+    const fallback = fakeDb({
+      ai_flows: [{ data: [goalFlowRow("f1")] }],
+      ai_flow_runs: [{ data: [{ id: "run-1" }] }]
+    });
+    await sweepCalendlyBookingGoals(
+      fallback.db,
+      deps({
+        listConnections: vi.fn().mockResolvedValue([]),
+        pauseState: vi.fn(async () => ({
+          pausedCopy: "Paused until Calendly is reconnected.",
+          needingReauth: []
+        })) as never
+      })
+    );
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({
+          reconnect_path: expect.stringContaining("/dashboard/integrations/calendly")
+        })
+      })
+    );
+  });
+
+  it("skips a Calendly call during backoff and stays quiet on a 503", async () => {
+    const { db } = fakeDb({
+      ai_flows: [{ data: [goalFlowRow("f1")] }],
+      ai_flow_runs: [{ data: [{ id: "run-1" }] }]
+    });
+    const request = vi.fn();
+    vi.mocked(providerCallBlocked).mockResolvedValueOnce(true); // pragma: allowlist secret
+    const d = deps({ request });
+    await sweepCalendlyBookingGoals(db, d);
+    expect(request).not.toHaveBeenCalled();
+
+    vi.mocked(providerCallBlocked).mockResolvedValue(false);
+    const second = fakeDb({
+      ai_flows: [{ data: [goalFlowRow("f1")] }],
+      ai_flow_runs: [{ data: [{ id: "run-1" }] }]
+    });
+    const noisy = deps({
+      request: vi
+        .fn()
+        .mockRejectedValue(new CalendlyApiError("request_failed", "Calendly API failed (503)", 503))
+    });
+    await sweepCalendlyBookingGoals(second.db, noisy);
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: "calendly", status: "degraded", httpStatus: 503 })
+    );
+    expect(recordSystemLog).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: "ai_flow_booking_goal_sweep_failed" })
+    );
+
+    vi.mocked(recordProviderSignal).mockResolvedValueOnce({
+      status: "degraded",
+      quiet: false,
+      announce: false,
+      notified: false,
+      reconnectPath: "/p",
+      reconnectUrl: "https://example.com/p"
+    });
+    const third = fakeDb({
+      ai_flows: [{ data: [goalFlowRow("f1")] }],
+      ai_flow_runs: [{ data: [{ id: "run-1" }] }]
+    });
+    await sweepCalendlyBookingGoals(
+      third.db,
+      deps({
+        request: vi.fn().mockRejectedValue(new Error("Provider request failed (503)"))
+      })
+    );
+    expect(recordSystemLog).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "ai_flow_booking_goal_sweep_failed" })
     );
   });
 

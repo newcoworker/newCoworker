@@ -81,6 +81,17 @@ import {
   stampConnectionHealthy
 } from "@/lib/connections/reauth";
 import { isPermanentConnectionAuthError, connectionPausedUntilCopy } from "@/lib/connections/reauth-copy";
+import {
+  isTransientProviderMessage,
+  oneClickReconnectPath,
+  oneClickReconnectUrl,
+  transientStatusFromMessage
+} from "@/lib/connections/health";
+import {
+  gatePausedReauthNotice,
+  providerCallBlocked,
+  recordProviderSignal
+} from "@/lib/connections/health-monitor";
 import type { TriggerCondition } from "@/lib/ai-flows/schema";
 import {
   resolveFromMatchesRefValues,
@@ -761,13 +772,35 @@ function calendarPollFailureLog(
 async function logCalendlyPollPaused(businessId: string): Promise<boolean> {
   const pause = await calendlyCalendarPauseState(businessId);
   if (!pause.pausedCopy) return false;
+  const ids = pause.needingReauth.map((r) => r.id);
+  const connectionId = ids[0] ?? businessId;
+  const reconnectPath = oneClickReconnectPath({
+    provider: "calendly",
+    businessId,
+    connectionId
+  });
+  const reconnectUrl = oneClickReconnectUrl({
+    provider: "calendly",
+    businessId,
+    connectionId
+  });
+  const gate = await gatePausedReauthNotice({
+    provider: "calendly",
+    businessId,
+    connectionIds: ids
+  });
+  if (!gate.emit) return true; // pragma: allowlist secret
   await recordSystemLog({
     businessId,
     source: "aiflow",
     level: "warn",
     event: CALENDAR_POLL_PAUSED_REAUTH_EVENT,
     message: pause.pausedCopy,
-    payload: { connection_ids: pause.needingReauth.map((r) => r.id) }
+    payload: {
+      connection_ids: ids,
+      reconnect_path: gate.reconnectPath || reconnectPath,
+      reconnect_url: gate.reconnectUrl || reconnectUrl
+    }
   });
   return true;
 }
@@ -1356,6 +1389,7 @@ export async function pollCalendarTriggers(
           let firstError: unknown = null;
           let succeeded = 0;
           for (const pollConn of conns) {
+            if (await providerCallBlocked("calendly", pollConn.connectionId)) continue;
             try {
               const fetched = await fetchCalendlyCandidateEvents({
                 businessId,
@@ -1389,8 +1423,9 @@ export async function pollCalendarTriggers(
                 unioned.push(ev);
               }
             } catch (err) {
-              firstError ??= err;
+              const message = err instanceof Error ? err.message : String(err);
               if (isCalendlyTokenRejected(err)) {
+                firstError ??= err;
                 await markCalendlyConnectionNeedsReauth(pollConn.connectionId).catch((markErr) => {
                   logger.warn("calendar poll: needs_reauth flip failed", {
                     businessId,
@@ -1398,20 +1433,49 @@ export async function pollCalendarTriggers(
                     error: String(markErr)
                   });
                 });
-              } else if (isCalendlyTransientFailure(err)) {
-                await noteCalendlyTransientFailure(pollConn.connectionId).catch((noteErr) => {
-                  logger.warn("calendar poll: transient failure note failed", {
+                logger.warn("calendar poll: calendly account read failed", {
+                  businessId,
+                  connectionId: pollConn.connectionId,
+                  error: message
+                });
+              } else if (isCalendlyTransientFailure(err) || isTransientProviderMessage(message)) {
+                if (isCalendlyTransientFailure(err)) {
+                  await noteCalendlyTransientFailure(pollConn.connectionId).catch((noteErr) => {
+                    logger.warn("calendar poll: transient failure note failed", {
+                      businessId,
+                      connectionId: pollConn.connectionId,
+                      error: String(noteErr)
+                    });
+                  });
+                }
+                const httpStatus =
+                  err instanceof Error && "status" in err && typeof err.status === "number"
+                    ? err.status
+                    : transientStatusFromMessage(message);
+                const decision = await recordProviderSignal({
+                  provider: "calendly",
+                  businessId,
+                  connectionId: pollConn.connectionId,
+                  status: "degraded",
+                  httpStatus,
+                  notify: true // pragma: allowlist secret // pragma: allowlist secret
+                });
+                if (!decision.quiet) {
+                  firstError ??= err;
+                  logger.warn("calendar poll: calendly account read failed", {
                     businessId,
                     connectionId: pollConn.connectionId,
-                    error: String(noteErr)
+                    error: message
                   });
+                }
+              } else {
+                firstError ??= err;
+                logger.warn("calendar poll: calendly account read failed", {
+                  businessId,
+                  connectionId: pollConn.connectionId,
+                  error: message
                 });
               }
-              logger.warn("calendar poll: calendly account read failed", {
-                businessId,
-                connectionId: pollConn.connectionId,
-                error: err instanceof Error ? err.message : String(err)
-              });
             }
           }
           if (succeeded === 0 && firstError !== null) throw firstError;
@@ -1587,6 +1651,12 @@ export async function pollCalendarTriggers(
         anyBucketSucceeded = true;
         continue;
       } else {
+        if (
+          conn.provider === "google" &&
+          (await providerCallBlocked("google", conn.connectionId))
+        ) {
+          continue;
+        }
         const link: WorkspaceLink = {
           connectionId: conn.connectionId,
           providerConfigKey: conn.providerConfigKey
@@ -1679,10 +1749,19 @@ export async function pollCalendarTriggers(
             overflowed ||= fetched.overflowed;
           }
         } catch (err) {
-          sourceFailures.push({
-            source,
-            message: err instanceof Error ? err.message : String(err)
-          });
+          const message = err instanceof Error ? err.message : String(err);
+          if (conn.provider === "google" && isTransientProviderMessage(message)) {
+            const decision = await recordProviderSignal({
+              provider: "google",
+              businessId,
+              connectionId: conn.connectionId,
+              status: "degraded",
+              httpStatus: transientStatusFromMessage(message),
+              notify: true // pragma: allowlist secret
+            });
+            if (decision.quiet) continue;
+          }
+          sourceFailures.push({ source, message });
         }
         if (overflowed) {
           // A full page means this poll may not have covered every candidate

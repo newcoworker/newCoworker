@@ -309,7 +309,9 @@ describe("db/workspace-oauth-connections direct rows", () => {
         tokenExpiresAt: "2026-08-11T10:00:00Z",
         isActive: true,
         needsReauth: false,
-        updatedAt: "2026-08-01T00:00:00Z"
+        updatedAt: "2026-08-01T00:00:00Z",
+        businessId: null,
+        providerConfigKey: null
       });
     });
 
@@ -356,6 +358,23 @@ describe("db/workspace-oauth-connections direct rows", () => {
       vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
       const row = await getWorkspaceConnectionSecrets(ROW_ID);
       expect(row?.isActive).toBe(false);
+    });
+
+    it("keeps the business id and provider key for connection health", async () => {
+      const db = {
+        ...mockDb(),
+        maybeSingle: vi.fn().mockResolvedValue({
+          data: storedRow({
+            business_id: "11111111-1111-4111-8111-111111111111",
+            provider_config_key: "google"
+          }),
+          error: null
+        })
+      };
+      vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+      const row = await getWorkspaceConnectionSecrets(ROW_ID);
+      expect(row?.businessId).toBe("11111111-1111-4111-8111-111111111111");
+      expect(row?.providerConfigKey).toBe("google");
     });
 
     it("reports needs_reauth without hiding the row, so the token manager can skip it", async () => {

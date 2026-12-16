@@ -2973,6 +2973,12 @@
       "primary": "principal",
       "lastCheck": "Última revisión correcta: {when}"
     },
+    "connectionHealth": {
+      "statusOutage": "Fallo del proveedor",
+      "statusMissingPermission": "Falta un permiso",
+      "outageHint": "{provider} está fallando. Seguiremos reintentando por nuestra cuenta. No hace falta reconectar.",
+      "missingHint": "{provider} no tiene un permiso. Reconéctalo una vez para concederlo."
+    },
     "calendlyReauth": {
       "title": "Calendly necesita reconectarse",
       "reconnect": "Reconectar",
@@ -4561,6 +4567,22 @@
       "cta": "Reconectar {provider}",
       "summary": "{provider} necesita reconectarse: {account}",
       "sms": "Alerta de New Coworker: {provider} de {account} necesita reconectarse. Ábrelo en Integraciones para reconectarlo."
+    },
+    "connectionHealth": {
+      "missingSubject": "A {provider} le falta un permiso",
+      "missingHeading": "A {provider} le falta un permiso",
+      "missingIntro": "A la conexión de {provider} de {account} le falta un permiso que necesita.",
+      "missingAction": "Reconéctala una vez para que {provider} pueda concederlo. El acceso nuevo se guarda en la misma conexión.",
+      "missingCta": "Reconectar {provider}",
+      "missingSummary": "A {provider} le falta un permiso: {account}",
+      "missingSms": "Alerta: {provider} de {account} le falta un permiso. Reconéctalo aquí:",
+      "outageSubject": "{provider} está fallando",
+      "outageHeading": "{provider} está fallando",
+      "outageIntro": "{provider} lleva un rato devolviendo errores para {account}. Es un fallo del proveedor, no una cuenta desconectada.",
+      "outageAction": "No tienes que reconectar nada. Estamos reintentando por nuestra cuenta y seguiremos en cuanto {provider} se recupere.",
+      "outageCta": "Ver integraciones",
+      "outageSummary": "{provider} está fallando. Estamos reintentando.",
+      "outageSms": "Alerta: {provider} está fallando para {account}. Estamos reintentando por nuestra cuenta. No hace falta reconectar."
     },
     "ncSignoff": "- El equipo de NewCoworker\nnewcoworker.com | 602.313.1823 (contesta nuestro coworker de IA)",
     "questionsReply": "¿Preguntas? Solo responde a este correo.",

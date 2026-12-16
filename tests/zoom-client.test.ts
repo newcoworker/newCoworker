@@ -25,6 +25,20 @@ vi.mock("@/lib/connections/reauth", () => ({
   markConnectionNeedsReauth: (...args: unknown[]) => markNeedsReauth(...args),
   stampConnectionHealthy: (...args: unknown[]) => stampHealthy(...args)
 }));
+const providerCallBlocked = vi.fn(async (_provider: string, _connectionId: string) => false);
+const recordProviderSignal = vi.fn(async (_input: unknown) => ({
+  status: "healthy",
+  quiet: true, // pragma: allowlist secret
+  announce: false,
+  notified: false,
+  reconnectPath: "/api/integrations/zoom/connect?businessId=b",
+  reconnectUrl: "https://example.com/api/integrations/zoom/connect?businessId=b"
+}));
+vi.mock("@/lib/connections/health-monitor", () => ({
+  providerCallBlocked: (provider: string, connectionId: string) =>
+    providerCallBlocked(provider, connectionId),
+  recordProviderSignal: (input: unknown) => recordProviderSignal(input)
+}));
 
 const noteZoomTokenScopes = vi.fn();
 vi.mock("@/lib/bookings/attendance", () => ({
@@ -98,6 +112,17 @@ beforeEach(() => {
   stampHealthy.mockReset();
   stampHealthy.mockResolvedValue(undefined);
   resetZoomRefreshStateForTests();
+  providerCallBlocked.mockReset();
+  providerCallBlocked.mockResolvedValue(false);
+  recordProviderSignal.mockReset();
+  recordProviderSignal.mockResolvedValue({
+    status: "healthy",
+    quiet: true, // pragma: allowlist secret
+    announce: false,
+    notified: false,
+    reconnectPath: "/api/integrations/zoom/connect?businessId=b",
+    reconnectUrl: "https://example.com/api/integrations/zoom/connect?businessId=b"
+  });
   vi.stubGlobal("fetch", fetchMock);
 });
 
@@ -188,7 +213,7 @@ describe("getZoomAccessToken", () => {
     };
     expiring();
     refreshZoomTokens.mockResolvedValueOnce(tokens);
-    updateZoomTokens.mockResolvedValueOnce(true);
+    updateZoomTokens.mockResolvedValueOnce(true); // pragma: allowlist secret
     expect(await getZoomAccessToken(BIZ, NOW)).toBe("new-access");
     expect(noteZoomTokenScopes).toHaveBeenCalledWith(BIZ, "meeting:read:list_meetings");
     expect(updateZoomTokens).toHaveBeenCalledWith(BIZ, tokens, "2026-07-01T00:00:00Z");
@@ -599,5 +624,121 @@ describe("backfillZoomIdentityIfMissing", () => {
       persistIdentity: vi.fn().mockRejectedValue("string down")
     });
     expect(await backfillZoomIdentityIfMissing(BIZ, throwingString)).toBe(false);
+  });
+});
+
+describe("zoom connection health", () => {
+  it("throws missing_scope instead of returning null, and stays quiet on 503", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(403, { message: "Invalid access token, does not contain scopes: meeting:read." })
+    );
+    await expect(
+      zoomApiRequest("at", { endpoint: "/users/me", method: "GET" })
+    ).rejects.toMatchObject({ code: "missing_scope", status: 403 });
+
+    vi.mocked(logger.warn).mockClear();
+    fetchMock.mockResolvedValueOnce(jsonResponse(503, { message: "unavailable" }));
+    await expect(
+      zoomApiRequest("at", { endpoint: "/users/me", method: "GET" })
+    ).rejects.toMatchObject({ code: "request_failed", status: 503 });
+    expect(logger.warn).not.toHaveBeenCalled();
+
+    vi.mocked(logger.warn).mockClear();
+    fetchMock.mockResolvedValueOnce(jsonResponse(400, { message: "bad request" }));
+    await expect(
+      zoomApiRequest("at", { endpoint: "/users/me", method: "GET" })
+    ).rejects.toMatchObject({ status: 400 });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "zoom direct api call failed",
+      expect.objectContaining({ status: 400 })
+    );
+  });
+
+  it("skips the API during backoff and records degraded, missing scope, and a healthy refresh", async () => {
+    getZoomConnection.mockResolvedValue(row());
+    providerCallBlocked.mockResolvedValueOnce(true); // pragma: allowlist secret
+    await expect(
+      zoomRequestForBusiness(BIZ, { endpoint: "/users/me", method: "GET" })
+    ).rejects.toThrow(/backoff/);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    providerCallBlocked.mockResolvedValue(false);
+    fetchMock.mockResolvedValueOnce(jsonResponse(503, {}));
+    await expect(
+      zoomRequestForBusiness(BIZ, { endpoint: "/users/me", method: "GET" })
+    ).rejects.toMatchObject({ status: 503 });
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: "zoom", status: "degraded", httpStatus: 503 })
+    );
+
+    recordProviderSignal.mockClear();
+    fetchMock.mockResolvedValueOnce(jsonResponse(403, { message: "missing required scope" }));
+    await expect(
+      zoomRequestForBusiness(BIZ, { endpoint: "/users/me", method: "GET" })
+    ).resolves.toBeNull();
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "missing_scope" })
+    );
+
+    recordProviderSignal.mockClear();
+    getZoomConnection.mockResolvedValue(row({ token_expires_at: new Date(NOW).toISOString() }));
+    refreshZoomTokens.mockResolvedValueOnce({
+      accessToken: "new-access",
+      refreshToken: "new-refresh",
+      expiresAt: new Date(NOW + 3_600_000),
+      scope: "meeting:read"
+    });
+    updateZoomTokens.mockResolvedValueOnce(true); // pragma: allowlist secret
+    await expect(getZoomAccessToken(BIZ, NOW)).resolves.toBe("new-access");
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "healthy", notify: false })
+    );
+
+    recordProviderSignal.mockClear();
+    refreshZoomTokens.mockRejectedValueOnce(new ZoomOAuthError("invalid_grant", "revoked", 400));
+    getZoomConnection.mockResolvedValue(row({ token_expires_at: new Date(NOW).toISOString() }));
+    await expect(getZoomAccessToken(BIZ, NOW)).resolves.toBeNull();
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "needs_reauth", notify: false })
+    );
+
+    recordProviderSignal.mockClear();
+    refreshZoomTokens.mockRejectedValueOnce(
+      new ZoomOAuthError("request_failed", "Zoom token endpoint failed (503)", 503)
+    );
+    await expect(getZoomAccessToken(BIZ, NOW)).rejects.toThrow(/503/);
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "degraded", httpStatus: 503 })
+    );
+
+    recordProviderSignal.mockClear();
+    refreshZoomTokens.mockRejectedValueOnce(new ZoomOAuthError("upstream_timeout", "timed out"));
+    await expect(getZoomAccessToken(BIZ, NOW)).rejects.toThrow(/timed out/);
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "degraded" })
+    );
+
+    recordProviderSignal.mockClear();
+    refreshZoomTokens.mockRejectedValueOnce(
+      new ZoomOAuthError("upstream_unreachable", "unreachable")
+    );
+    await expect(getZoomAccessToken(BIZ, NOW)).rejects.toThrow(/unreachable/);
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "degraded" })
+    );
+
+    recordProviderSignal.mockClear();
+    refreshZoomTokens.mockRejectedValueOnce(new Error("zoom refresh blew up"));
+    await expect(getZoomAccessToken(BIZ, NOW)).rejects.toThrow(/blew up/);
+    expect(recordProviderSignal).not.toHaveBeenCalled();
+  });
+
+  it("does not record a provider failure when the connection row disappeared", async () => {
+    getZoomConnection.mockResolvedValueOnce(row()).mockResolvedValueOnce(null);
+    fetchMock.mockResolvedValueOnce(jsonResponse(503, {}));
+    await expect(
+      zoomRequestForBusiness(BIZ, { endpoint: "/users/me", method: "GET" })
+    ).rejects.toMatchObject({ status: 503 });
+    expect(recordProviderSignal).not.toHaveBeenCalled();
   });
 });

@@ -29,6 +29,7 @@ import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
 import { formatCalendlyLastHealthy } from "@/lib/calendly/reauth-copy";
+import type { ConnectionHealthStatus } from "@/lib/connections/health";
 
 type CalendlyConnection = {
   id: string;
@@ -49,6 +50,7 @@ type Props = {
   initialConnections: CalendlyConnection[];
   /** Deep-link target from ?reconnect=<id>; opens the paste-token form on that row. */
   reconnectConnectionId?: string | null;
+  healthByConnectionId?: Record<string, ConnectionHealthStatus>;
 };
 
 const inputClass =
@@ -62,9 +64,11 @@ function accountLabel(connection: CalendlyConnection): string {
 export function CalendlyIntegrationCard({
   businessId,
   initialConnections,
-  reconnectConnectionId = null
+  reconnectConnectionId = null,
+  healthByConnectionId = {}
 }: Props) {
   const t = useTranslations("dashboard.integrationsCalendly");
+  const tHealth = useTranslations("dashboard.connectionHealth");
   const [connections, setConnections] = useState<CalendlyConnection[]>(initialConnections);
   const [accessToken, setAccessToken] = useState("");
   const [showForm, setShowForm] = useState(
@@ -222,6 +226,10 @@ export function CalendlyIntegrationCard({
         <ul className="space-y-3 mt-4">
           {connections.map((connection, index) => {
             const needsReauth = connection.needs_reauth === true;
+            const health = healthByConnectionId[connection.id] ?? null;
+            const missingPermission = !needsReauth && health === "missing_scope";
+            const providerOutage =
+              !needsReauth && !missingPermission && connection.is_active && health === "degraded";
             return (
               <li
                 key={connection.id}
@@ -238,13 +246,27 @@ export function CalendlyIntegrationCard({
                   {index === 0 ? (
                     <span className="text-parchment/40"> · {t("primary")}</span>
                   ) : null}
-                  {needsReauth ? (
+                  {needsReauth || missingPermission || providerOutage ? (
                     <>
                       <span className="ml-2">
-                        <Badge variant="high_load" className="whitespace-nowrap">
-                          {t("statusNeedsReconnect")}
+                        <Badge
+                          variant={providerOutage ? "pending" : "high_load"}
+                          className="whitespace-nowrap"
+                        >
+                          {needsReauth
+                            ? t("statusNeedsReconnect")
+                            : missingPermission
+                              ? tHealth("statusMissingPermission")
+                              : tHealth("statusOutage")}
                         </Badge>
                       </span>
+                      {missingPermission || providerOutage ? (
+                        <div className="mt-1 text-[11px] text-parchment/40">
+                          {missingPermission
+                            ? tHealth("missingHint", { provider: "Calendly" })
+                            : tHealth("outageHint", { provider: "Calendly" })}
+                        </div>
+                      ) : null}
                       {formatCalendlyLastHealthy(connection.last_healthy_at) ? (
                         <div className="mt-1 text-[11px] text-parchment/40">
                           {t("lastCheck", {
@@ -264,7 +286,7 @@ export function CalendlyIntegrationCard({
                   )}
                 </div>
                 <div className="flex gap-2 shrink-0">
-                  {needsReauth ? (
+                  {needsReauth || missingPermission ? (
                     <Button
                       type="button"
                       variant="secondary"

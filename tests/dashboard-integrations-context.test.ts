@@ -36,6 +36,12 @@ vi.mock("@/lib/db/slack-connections", () => ({ getPublicSlackConnection: vi.fn()
 vi.mock("@/lib/db/coworker-connections", () => ({ getPublicCoworkerConnection: vi.fn() }));
 vi.mock("@/lib/db/api-keys", () => ({ listApiKeys: vi.fn() }));
 vi.mock("@/lib/db/webhook-subscriptions", () => ({ listWebhookSubscriptions: vi.fn() }));
+vi.mock("@/lib/db/integration-connection-health", () => ({
+  listIntegrationConnectionHealth: vi.fn(async () => [])
+}));
+vi.mock("@/lib/logger", () => ({
+  logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+}));
 vi.mock("@/lib/mcp/connector-status", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/mcp/connector-status")>()),
   getMcpConnectorStatusForBusiness: vi.fn()
@@ -71,6 +77,8 @@ import {
   getMcpConnectorStatusForBusiness,
   MCP_STALE_MS
 } from "@/lib/mcp/connector-status";
+import { listIntegrationConnectionHealth } from "@/lib/db/integration-connection-health";
+import { logger } from "@/lib/logger";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const USER = { userId: "u1", email: "o@o.com", isAdmin: false };
@@ -139,6 +147,8 @@ describe("loadIntegrationsContext", () => {
   it("loads every connection for an owner with an active business", async () => {
     const ctx = await loadIntegrationsContext("/dashboard/integrations");
     expect(ctx.businessId).toBe(BIZ);
+    expect(ctx.connectionHealth).toEqual([]);
+    expect(listIntegrationConnectionHealth).toHaveBeenCalledWith(BIZ);
     expect(ctx.canManageApiKeys).toBe(true);
     // No tier on the row → conservative starter cap (1).
     expect(ctx.workspaceConnectionCap).toEqual({ used: 0, max: 1, atCap: false });
@@ -276,6 +286,16 @@ describe("loadIntegrationsContext", () => {
     expect(ctx.metaTier).toBe("enterprise");
   });
 
+  it("keeps the integrations page up when connection health cannot be read", async () => {
+    vi.mocked(listIntegrationConnectionHealth).mockRejectedValueOnce(new Error("health down"));
+    const ctx = await loadIntegrationsContext("/dashboard/integrations");
+    expect(ctx.connectionHealth).toEqual([]);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "integrations: connection health read failed",
+      expect.objectContaining({ businessId: BIZ })
+    );
+  });
+
   it("returns an empty context when the login can manage no business", async () => {
     vi.mocked(resolveActiveBusinessContext).mockResolvedValue({
       businessId: BIZ,
@@ -350,6 +370,33 @@ describe("computeIntegrationStatuses", () => {
       baseCtx({ slackConnection: { is_active: true, has_bot_token: false } as never })
     );
     expect(wipedToken.slack.state).toBe("attention");
+  });
+
+  it("surfaces provider outage and missing permission without hiding a dead grant", () => {
+    const degraded = computeIntegrationStatuses(
+      baseCtx({
+        zoomConnection: { id: "z1", is_active: true, needs_reauth: false } as never, // pragma: allowlist secret
+        calendlyConnections: [{ id: "c1", is_active: true, needs_reauth: false }] as never, // pragma: allowlist secret
+        workspaceConnections: [{ id: "g1", provider_config_key: "google" }] as never,
+        connectionHealth: [
+          { provider: "zoom", connection_id: "z1", status: "degraded" },
+          { provider: "calendly", connection_id: "c1", status: "missing_scope" },
+          { provider: "google", connection_id: "g1", status: "degraded" },
+          { provider: "google", connection_id: "other", status: "needs_reauth" }
+        ] as never
+      })
+    );
+    expect(degraded.zoom).toEqual({ state: "attention", label: "Provider outage" });
+    expect(degraded.calendly).toEqual({ state: "attention", label: "Missing permission" });
+    expect(degraded.google).toEqual({ state: "attention", label: "Provider outage" });
+
+    const deadGrant = computeIntegrationStatuses(
+      baseCtx({
+        zoomConnection: { id: "z1", is_active: true, needs_reauth: true } as never, // pragma: allowlist secret
+        connectionHealth: [{ provider: "zoom", connection_id: "z1", status: "degraded" }] as never
+      })
+    );
+    expect(deadGrant.zoom).toEqual({ state: "attention", label: "Needs reconnect" });
   });
 
   it("reports everything disconnected on an empty context", () => {

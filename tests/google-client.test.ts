@@ -24,6 +24,20 @@ vi.mock("@/lib/connections/reauth", () => ({
   markConnectionNeedsReauth: vi.fn(),
   stampConnectionHealthy: vi.fn()
 }));
+const providerCallBlocked = vi.fn(async (_provider: string, _connectionId: string) => false);
+const recordProviderSignal = vi.fn(async (_input: unknown) => ({
+  status: "healthy",
+  quiet: true, // pragma: allowlist secret
+  announce: false,
+  notified: false,
+  reconnectPath: "/api/integrations/google/connect?businessId=b",
+  reconnectUrl: "https://example.com/api/integrations/google/connect?businessId=b"
+}));
+vi.mock("@/lib/connections/health-monitor", () => ({
+  providerCallBlocked: (provider: string, connectionId: string) =>
+    providerCallBlocked(provider, connectionId),
+  recordProviderSignal: (input: unknown) => recordProviderSignal(input)
+}));
 vi.mock("@/lib/google/oauth", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/google/oauth")>();
   return { ...actual, refreshGoogleTokens: vi.fn() };
@@ -66,6 +80,17 @@ beforeEach(() => {
   vi.mocked(stampConnectionHealthy).mockReset();
   vi.mocked(stampConnectionHealthy).mockResolvedValue(undefined);
   resetGoogleRefreshStateForTests();
+  providerCallBlocked.mockReset();
+  providerCallBlocked.mockResolvedValue(false);
+  recordProviderSignal.mockReset();
+  recordProviderSignal.mockResolvedValue({
+    status: "healthy",
+    quiet: true, // pragma: allowlist secret
+    announce: false,
+    notified: false,
+    reconnectPath: "/api/integrations/google/connect?businessId=b",
+    reconnectUrl: "https://example.com/api/integrations/google/connect?businessId=b"
+  });
 });
 
 describe("getGoogleAccessToken", () => {
@@ -85,7 +110,7 @@ describe("getGoogleAccessToken", () => {
       expiresAt: new Date(NOW + 3_600_000),
       grantedScope: "openid"
     });
-    vi.mocked(updateWorkspaceConnectionAccessToken).mockResolvedValue(true);
+    vi.mocked(updateWorkspaceConnectionAccessToken).mockResolvedValue(true); // pragma: allowlist secret
     await expect(getGoogleAccessToken(ROW, NOW)).resolves.toBe("at-fresh");
     expect(refreshGoogleTokens).toHaveBeenCalledWith("rt-stored");
     expect(stampConnectionHealthy).toHaveBeenCalledWith("workspace_oauth_connections", ROW);
@@ -263,5 +288,124 @@ describe("getGoogleAccessToken", () => {
     await getGoogleAccessToken(ROW, NOW);
     await getGoogleAccessToken(ROW, NOW);
     expect(refreshGoogleTokens).toHaveBeenCalledTimes(2);
+  });
+
+  const BIZ = "11111111-1111-4111-8111-111111111111";
+  const FULL_SCOPE = [
+    "https://www.googleapis.com/auth/calendar.events",
+    "https://www.googleapis.com/auth/gmail.modify"
+  ].join(" ");
+
+  it("skips the refresh while the provider is in backoff", async () => {
+    vi.mocked(getWorkspaceConnectionSecrets).mockResolvedValue(
+      secrets({ businessId: BIZ, tokenExpiresAt: new Date(NOW).toISOString() }) as never
+    );
+    providerCallBlocked.mockResolvedValue(true); // pragma: allowlist secret
+    await expect(getGoogleAccessToken(ROW, NOW)).rejects.toThrow(/backoff/);
+    expect(refreshGoogleTokens).not.toHaveBeenCalled();
+  });
+
+  it("records needs_reauth without a second email, and degraded on a 503", async () => {
+    vi.mocked(getWorkspaceConnectionSecrets).mockResolvedValue(
+      secrets({ businessId: BIZ, tokenExpiresAt: new Date(NOW).toISOString() }) as never
+    );
+    vi.mocked(refreshGoogleTokens).mockRejectedValueOnce(
+      new GoogleOAuthError("invalid_grant", "revoked", 400)
+    );
+    await expect(getGoogleAccessToken(ROW, NOW)).resolves.toBeNull();
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "needs_reauth", notify: false, businessId: BIZ })
+    );
+
+    recordProviderSignal.mockClear();
+    vi.mocked(refreshGoogleTokens).mockRejectedValueOnce(
+      new GoogleOAuthError("invalid_grant", "revoked")
+    );
+    await expect(getGoogleAccessToken(ROW, NOW)).resolves.toBeNull();
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "needs_reauth", httpStatus: null })
+    );
+
+    recordProviderSignal.mockClear();
+    vi.mocked(markConnectionNeedsReauth).mockClear();
+    vi.mocked(refreshGoogleTokens).mockRejectedValueOnce(
+      new GoogleOAuthError("request_failed", "Google token endpoint failed (503)", 503)
+    );
+    await expect(getGoogleAccessToken(ROW, NOW)).rejects.toThrow(/503/);
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "degraded", httpStatus: 503 })
+    );
+    expect(markConnectionNeedsReauth).not.toHaveBeenCalled();
+  });
+
+  it("does not record invalid_client as a dead grant", async () => {
+    vi.mocked(getWorkspaceConnectionSecrets).mockResolvedValue(
+      secrets({ businessId: BIZ, tokenExpiresAt: new Date(NOW).toISOString() }) as never
+    );
+    vi.mocked(refreshGoogleTokens).mockRejectedValue(
+      new GoogleOAuthError("request_failed", "invalid_client", 401)
+    );
+    await expect(getGoogleAccessToken(ROW, NOW)).rejects.toThrow(/invalid_client/);
+    expect(recordProviderSignal).not.toHaveBeenCalled();
+    expect(markConnectionNeedsReauth).not.toHaveBeenCalled();
+
+    recordProviderSignal.mockClear();
+    vi.mocked(refreshGoogleTokens).mockRejectedValueOnce(
+      new GoogleOAuthError("upstream_timeout", "Google token endpoint timed out")
+    );
+    await expect(getGoogleAccessToken(ROW, NOW)).rejects.toThrow(/timed out/);
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "degraded", httpStatus: null })
+    );
+
+    recordProviderSignal.mockClear();
+    vi.mocked(refreshGoogleTokens).mockRejectedValueOnce(
+      new GoogleOAuthError("upstream_unreachable", "Google token endpoint unreachable")
+    );
+    await expect(getGoogleAccessToken(ROW, NOW)).rejects.toThrow(/unreachable/);
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "degraded" })
+    );
+  });
+
+  it("records a missing Google permission, and healthy when the grant is complete or the scope was omitted", async () => {
+    vi.mocked(getWorkspaceConnectionSecrets).mockResolvedValue(
+      secrets({ businessId: BIZ, tokenExpiresAt: new Date(NOW).toISOString() }) as never
+    );
+    vi.mocked(updateWorkspaceConnectionAccessToken).mockResolvedValue(true); // pragma: allowlist secret
+    vi.mocked(refreshGoogleTokens).mockResolvedValue({
+      accessToken: "at-fresh",
+      refreshToken: null,
+      expiresAt: new Date(NOW + 3_600_000),
+      grantedScope: "openid"
+    });
+    await getGoogleAccessToken(ROW, NOW);
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "missing_scope", notify: true }) // pragma: allowlist secret
+    );
+
+    recordProviderSignal.mockClear();
+    vi.mocked(refreshGoogleTokens).mockResolvedValue({
+      accessToken: "at-fresh",
+      refreshToken: null,
+      expiresAt: new Date(NOW + 3_600_000),
+      grantedScope: FULL_SCOPE
+    });
+    await getGoogleAccessToken(ROW, NOW);
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "healthy", notify: false, detail: null })
+    );
+
+    recordProviderSignal.mockClear();
+    vi.mocked(refreshGoogleTokens).mockResolvedValue({
+      accessToken: "at-fresh",
+      refreshToken: null,
+      expiresAt: new Date(NOW + 3_600_000),
+      grantedScope: null
+    });
+    await getGoogleAccessToken(ROW, NOW);
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "healthy", notify: false })
+    );
   });
 });

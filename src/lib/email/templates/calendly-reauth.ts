@@ -14,6 +14,7 @@ import type { AppLocale } from "@/i18n/routing";
 import { defaultLocale } from "@/i18n/routing";
 import { emailMessagesForLocale, fmtEmail } from "@/lib/i18n/email-copy";
 import { calendlyReconnectPath } from "@/lib/calendly/reauth-copy";
+import { siteUrl } from "@/lib/marketing/site-url";
 
 export type CalendlyReauthEmailInput = {
   /** Display name or email of the rejected Calendly account. */
@@ -46,6 +47,7 @@ export function buildCalendlyReauthEmail(
   const copy = emailMessagesForLocale(locale).calendlyReauth;
   const vars = { account: input.accountLabel };
   const lastHealthy = input.lastHealthyLabel?.trim() || null;
+  const ctaPath = calendlyReconnectPath(input.connectionId);
 
   return {
     subject: copy.subject,
@@ -58,9 +60,9 @@ export function buildCalendlyReauthEmail(
     ]
       .filter((b): b is string => typeof b === "string" && b.length > 0)
       .join("\n\n"),
-    smsBody: fmtEmail(copy.sms, vars),
+    smsBody: `${fmtEmail(copy.sms, vars)} ${siteUrl(ctaPath)}`,
     ctaLabel: copy.cta,
-    ctaPath: calendlyReconnectPath(input.connectionId),
+    ctaPath,
     summaryLine: fmtEmail(copy.summary, vars)
   };
 }

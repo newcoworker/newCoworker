@@ -45,6 +45,13 @@ import {
 } from "@/lib/mcp/connector-status";
 import { groupByWorkspaceFamily } from "@/lib/integrations/workspace-families";
 import type { IntegrationSlug, IntegrationStatus } from "@/lib/integrations/registry";
+import { listIntegrationConnectionHealth } from "@/lib/db/integration-connection-health";
+import type { IntegrationConnectionHealthRow } from "@/lib/db/integration-connection-health";
+import {
+  healthStatusesFor,
+  overlayIntegrationStatus
+} from "@/lib/connections/health";
+import { logger } from "@/lib/logger";
 
 export type IntegrationsContext = {
   businessId: string | null;
@@ -100,6 +107,8 @@ export type IntegrationsContext = {
    * tile, and a teammate's real connection showed for nobody but them.
    */
   mcpConnectorStatuses: Record<"claude" | "chatgpt", McpConnectorStatus | null>;
+  /** Zoom, Calendly, and Google health rows. Empty when the read fails. */
+  connectionHealth: IntegrationConnectionHealthRow[];
 };
 
 /**
@@ -189,7 +198,16 @@ export async function loadIntegrationsContext(
       chatgpt: businessId
         ? await getMcpConnectorStatusForBusiness(businessId, "chatgpt").catch(() => null)
         : null
-    }
+    },
+    connectionHealth: businessId
+      ? await listIntegrationConnectionHealth(businessId).catch((err) => {
+          logger.warn("integrations: connection health read failed", {
+            businessId,
+            error: String(err)
+          });
+          return [];
+        })
+      : []
   };
 }
 
@@ -360,7 +378,14 @@ export function computeIntegrationStatuses(
   };
 
   return {
-    google: countStatus(families.google),
+    google: overlayIntegrationStatus(
+      countStatus(families.google),
+      healthStatusesFor(
+        ctx.connectionHealth,
+        "google",
+        families.google.map((row) => row.id)
+      )
+    ),
     microsoft: countStatus(families.microsoft),
     vagaro: connectedOrReconnect(ctx.vagaroConnection, connected, disconnected),
     acuity: connectedOrReconnect(ctx.acuityConnection, connected, disconnected),
@@ -368,7 +393,14 @@ export function computeIntegrationStatuses(
       !ctx.calConnection || ctx.calConnection.is_active === false
         ? disconnected
         : connectedOrReconnect(ctx.calConnection, connected, disconnected),
-    calendly: calendlyTileStatus(ctx.calendlyConnections),
+    calendly: overlayIntegrationStatus(
+      calendlyTileStatus(ctx.calendlyConnections),
+      healthStatusesFor(
+        ctx.connectionHealth,
+        "calendly",
+        ctx.calendlyConnections.map((row) => row.id)
+      )
+    ),
     setmore:
       setmoreSettingsActive(ctx.setmoreSettings ?? null) ||
       (ctx.setmoreConnection?.is_active !== false && ctx.setmoreConnection?.has_refresh_token === true)
@@ -377,7 +409,14 @@ export function computeIntegrationStatuses(
     caldav: connectedOrReconnect(ctx.caldavConnection, connected, disconnected),
     meta: metaStatus,
     whatsapp: whatsappStatus,
-    zoom: zoomStatus,
+    zoom: overlayIntegrationStatus(
+      zoomStatus,
+      healthStatusesFor(
+        ctx.connectionHealth,
+        "zoom",
+        ctx.zoomConnection ? [ctx.zoomConnection.id] : []
+      )
+    ),
     square: squareStatus,
     slack: slackStatus,
     telegram: telegramStatus,

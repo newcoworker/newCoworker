@@ -41,6 +41,7 @@ import {
   type WorkspaceFamily
 } from "@/lib/integrations/workspace-families";
 import { GOOGLE_KEYS, OUTLOOK_KEYS } from "@/lib/workspace/reconnect";
+import { healthStatusesFor, overlayIntegrationStatus } from "@/lib/connections/health";
 
 export const dynamic = "force-dynamic";
 
@@ -65,7 +66,11 @@ function workspaceRowsFor(ctx: IntegrationsContext, family: WorkspaceFamily) {
     connectionId: r.connection_id,
     createdAt: r.created_at,
     metadata: r.metadata,
-    needsReauth: r.needs_reauth === true
+    needsReauth: r.needs_reauth === true, // pragma: allowlist secret
+    healthStatus:
+      family === "google"
+        ? (healthStatusesFor(ctx.connectionHealth, "google", [r.id])[0] ?? null)
+        : null
   }));
 }
 
@@ -108,11 +113,14 @@ function IntegrationBody({
           description="Gmail and Google Calendar, including a personal Google account."
           icon={getIntegration("google")!.icon}
           status={
-            rows.some((r) => r.needsReauth)
-              ? "attention"
-              : rows.length > 0
-                ? "connected"
-                : "disconnected"
+            overlayIntegrationStatus(
+              rows.some((r) => r.needsReauth)
+                ? { state: "attention", label: "Needs reconnect" }
+                : rows.length > 0
+                  ? { state: "connected", label: "Connected" }
+                  : { state: "disconnected", label: "Not connected" },
+              rows.flatMap((r) => (r.healthStatus ? [r.healthStatus] : []))
+            ).state
           }
         >
           <div className="space-y-3">
@@ -193,6 +201,11 @@ function IntegrationBody({
           businessId={businessId}
           initialConnections={ctx.calendlyConnections}
           reconnectConnectionId={reconnectConnectionId}
+          healthByConnectionId={Object.fromEntries(
+            ctx.connectionHealth
+              .filter((row) => row.provider === "calendly")
+              .map((row) => [row.connection_id, row.status])
+          )}
         />
       );
     case "setmore":
@@ -222,7 +235,17 @@ function IntegrationBody({
       );
     case "zoom":
       return (
-        <ZoomIntegrationCard businessId={businessId} initialConnection={ctx.zoomConnection} />
+        <ZoomIntegrationCard
+          businessId={businessId}
+          initialConnection={ctx.zoomConnection}
+          healthStatus={
+            healthStatusesFor(
+              ctx.connectionHealth,
+              "zoom",
+              ctx.zoomConnection ? [ctx.zoomConnection.id] : []
+            )[0] ?? null
+          }
+        />
       );
     case "square":
       return (

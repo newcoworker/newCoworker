@@ -199,7 +199,8 @@ describe("markConnectionNeedsReauth (Zoom)", () => {
     expect(dispatchUrgentNotification).toHaveBeenCalledTimes(1);
     const dispatched = vi.mocked(dispatchUrgentNotification).mock.calls[0][0];
     expect(dispatched.kind).toBe(CONNECTION_REAUTH_KIND);
-    expect(dispatched.ctaPath).toContain(ZOOM_A);
+    expect(dispatched.ctaPath).toBe(`/api/integrations/zoom/connect?businessId=${BIZ}`);
+    expect(dispatched.smsBody).toContain(`/api/integrations/zoom/connect?businessId=${BIZ}`);
     expect(dispatched.summary).toContain("Acme Zoom");
     expect(dispatched.emailTemplate?.("en").subject).toBe("Zoom needs to be reconnected");
     expect(dispatched.emailTemplate?.("es").subject).toContain("Zoom");
@@ -260,9 +261,8 @@ describe("markConnectionNeedsReauth (Google sibling stays healthy)", () => {
     expect(write.eq).not.toHaveBeenCalledWith("id", GOOGLE_B);
     const dispatched = vi.mocked(dispatchUrgentNotification).mock.calls[0][0];
     expect(dispatched.emailTemplate?.("en").subject).toBe("Google needs to be reconnected");
-    expect(dispatched.ctaPath).toBe(
-      `/dashboard/integrations/google?reconnect=${GOOGLE_A}`
-    );
+    expect(dispatched.ctaPath).toBe(`/api/integrations/google/connect?businessId=${BIZ}`);
+    expect(dispatched.smsBody).toContain(`/api/integrations/google/connect?businessId=${BIZ}`);
     expect(dispatched.summary).toContain("James Lee");
     expect(dispatched.payload).toEqual(
       expect.objectContaining({

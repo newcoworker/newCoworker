@@ -50,6 +50,8 @@ import {
 } from "@/lib/db/workspace-oauth-connections";
 import { GoogleOAuthError, refreshGoogleTokens } from "@/lib/google/oauth";
 import { markConnectionNeedsReauth, stampConnectionHealthy } from "@/lib/connections/reauth";
+import { isTransientProviderStatus, missingGoogleWorkspaceScopes } from "@/lib/connections/health";
+import { providerCallBlocked, recordProviderSignal } from "@/lib/connections/health-monitor";
 
 /** Refresh when less than this much validity remains. */
 export const GOOGLE_TOKEN_REFRESH_MARGIN_MS = 60_000;
@@ -75,11 +77,38 @@ async function refreshAndPersist(row: WorkspaceConnectionSecrets): Promise<strin
         connectionId: row.id
       });
       await markConnectionNeedsReauth("workspace_oauth_connections", row.id);
+      if (row.businessId) {
+        await recordProviderSignal({
+          provider: "google",
+          businessId: row.businessId,
+          connectionId: row.id,
+          status: "needs_reauth",
+          httpStatus: err.status ?? null,
+          notify: false
+        });
+      }
       return null;
+    }
+    if (
+      err instanceof GoogleOAuthError &&
+      (err.code === "upstream_timeout" ||
+        err.code === "upstream_unreachable" ||
+        isTransientProviderStatus(err.status))
+    ) {
+      if (row.businessId) {
+        await recordProviderSignal({
+          provider: "google",
+          businessId: row.businessId,
+          connectionId: row.id,
+          status: "degraded",
+          httpStatus: err.status ?? null
+        });
+      }
     }
     // Transient (timeout, 5xx) or our own misconfiguration (invalid_client).
     // Propagate: the caller degrades this request, and the connection stays
-    // enabled so it recovers on its own once the cause is fixed.
+    // enabled so it recovers on its own once the cause is fixed. invalid_client
+    // is not recorded as needs_reauth: that would disable every tenant at once.
     throw err;
   }
 
@@ -103,6 +132,17 @@ async function refreshAndPersist(row: WorkspaceConnectionSecrets): Promise<strin
         error: String(err)
       });
     });
+    if (row.businessId) {
+      const missing = missingGoogleWorkspaceScopes(tokens.grantedScope);
+      await recordProviderSignal({
+        provider: "google",
+        businessId: row.businessId,
+        connectionId: row.id,
+        status: missing.length > 0 ? "missing_scope" : "healthy",
+        detail: missing.length > 0 ? missing.join(" ") : null,
+        notify: missing.length > 0
+      });
+    }
   }
   return tokens.accessToken;
 }
@@ -126,6 +166,14 @@ export async function getGoogleAccessToken(
   const expiresAt = new Date(row.tokenExpiresAt).getTime();
   if (Number.isFinite(expiresAt) && expiresAt - now > GOOGLE_TOKEN_REFRESH_MARGIN_MS) {
     return row.accessToken;
+  }
+
+  if (row.businessId && (await providerCallBlocked("google", row.id))) {
+    throw new GoogleOAuthError(
+      "request_failed",
+      "Google token refresh skipped during provider backoff",
+      503
+    );
   }
 
   const existing = inflightRefreshes.get(connectionRowId);
