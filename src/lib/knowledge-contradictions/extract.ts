@@ -1536,11 +1536,18 @@ function hoursPlaceToken(text: string, at: number): string | null {
   return placeNamedBefore(clauses, clauseIndex);
 }
 
-/** One "at" or "for" place, or null when the clause does not attach that way. */
+/**
+ * One "at" or "for" place, and only when the clause is that phrase.
+ * "at the downtown location" attaches. "parking is at the north studio"
+ * is a separate note and does not replace the place named before the hours.
+ */
 function explicitPlace(text: string): string | null {
   const places = placesIn(text, [NAMED_PLACE_RE]);
   if (places.length !== 1) return null;
-  return (places[0] as { token: string }).token;
+  const place = places[0] as { index: number; end: number; token: string };
+  const rest = `${text.slice(0, place.index)}${text.slice(place.end)}`.replace(/[^a-z0-9]+/gi, " ").trim();
+  if (rest !== "") return null;
+  return place.token;
 }
 
 /** One place in `text`, or null when it names none or more than one. */

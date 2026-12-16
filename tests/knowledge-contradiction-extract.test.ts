@@ -2109,6 +2109,11 @@ describe("dayQualifiedExcerptSpans", () => {
         (fact) => fact.kind === "hours"
       )?.factKey
     ).toBe("hours@downtown");
+    expect(
+      extractFacts(input("Downtown location, open 9am-5pm, parking is at the north studio.")).find(
+        (fact) => fact.kind === "hours"
+      )?.factKey
+    ).toBe("hours@downtown");
     const leaked = extractFacts(
       input("Open 9am-5pm, at the north studio, 10am-6pm, Saturday 11am-3pm.")
     ).filter((fact) => fact.kind === "hours");
