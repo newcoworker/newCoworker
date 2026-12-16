@@ -54,7 +54,7 @@ const PAYLOAD = {
   toAddresses: ["Vendor <vendor@example.com>"],
   inReplyTo: "<root@example.com>",
   references: "<root@example.com> <msg-1@example.com>",
-  authenticationResults: "mx.example.net; spf=pass smtp.mailfrom=ada@example.com"
+  authenticationResults: "mx.cloudflare.net; spf=pass smtp.mailfrom=ada@example.com"
 };
 
 const RULE = {
@@ -100,6 +100,24 @@ describe("ingestOwnerDelegatedEmail", () => {
       await ingestOwnerDelegatedEmail(
         "biz",
         { ...PAYLOAD, authenticationResults: "spf=pass smtp.mailfrom=evil@other.test" },
+        db as never
+      )
+    ).toEqual({ handled: false });
+    expect(
+      await ingestOwnerDelegatedEmail(
+        "biz",
+        {
+          ...PAYLOAD,
+          authenticationResults:
+            "mx.cloudflare.net; spf=pass smtp.helo=x; spf=fail smtp.mailfrom=ada@example.com"
+        },
+        db as never
+      )
+    ).toEqual({ handled: false });
+    expect(
+      await ingestOwnerDelegatedEmail(
+        "biz",
+        { ...PAYLOAD, authenticationResults: "other.example; spf=pass smtp.mailfrom=ada@example.com" },
         db as never
       )
     ).toEqual({ handled: false });

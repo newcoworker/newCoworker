@@ -407,30 +407,60 @@ export function sortApprovalsNewestFirst(gates: readonly OpenApproval[]): OpenAp
 }
 
 /**
- * The From address is only trusted when SPF or DKIM passed for that same
- * domain. A header that merely contains "pass" for some other domain does
- * not count. Missing results are not authenticated.
+ * Authserv-id Cloudflare Email Routing stamps on mail it accepted.
+ * A sender-supplied Authentication-Results header uses some other id, so
+ * only a block that starts with this id is ours.
+ */
+export const INBOUND_AUTHSERV_ID = "mx.cloudflare.net";
+
+/**
+ * The From address is trusted only when OUR receiving server recorded SPF
+ * or DKIM pass for that same identity, in the same result clause.
+ * `spf=pass` next to one address and `smtp.mailfrom` next to another does
+ * not count. A header with no authserv-id, or a different one, does not count.
  */
 export function emailSenderAuthenticated(
   authenticationResults: string | null | undefined,
-  fromEmail: string
+  fromEmail: string,
+  authservId: string = INBOUND_AUTHSERV_ID
 ): boolean {
-  const text = (authenticationResults ?? "").toLowerCase();
+  const text = (authenticationResults ?? "").toLowerCase().trim();
   const email = fromEmail.trim().toLowerCase();
   const domain = email.split("@")[1] ?? "";
-  if (!domain || !text) return false;
-  if (text.includes("spf=pass")) {
-    for (const match of text.matchAll(/smtp\.mailfrom=<?([^>\s;]+)>?/g)) {
-      const mailfrom = match[1] as string;
+  const trustedId = authservId.trim().toLowerCase();
+  if (!domain || !text || !trustedId) return false;
+  const blocks = text.split(/,\s+(?=[a-z0-9.-]+\s*(?:\(\d+\))?\s*;)/);
+  for (const block of blocks) {
+    const semi = block.indexOf(";");
+    if (semi < 0) continue;
+    const token = block.slice(0, semi).trim().split(/\s+/)[0];
+    if (!token) continue;
+    if (token.replace(/[()]/g, "") !== trustedId) continue;
+    for (const clause of block.slice(semi + 1).split(";")) {
+      if (clauseAuthenticates(clause.trim(), email, domain)) return true; // pragma: allowlist secret
+    }
+    // The first block from our server is the one it just added. A later
+    // block, even with the same id, is not a second opinion we accept.
+    return false;
+  }
+  return false;
+}
+
+function clauseAuthenticates(clause: string, email: string, domain: string): boolean {
+  if (/\bspf=pass\b/.test(clause)) {
+    const mailfrom = /smtp\.mailfrom=<?([^>\s]+)>?/.exec(clause)?.[1] ?? "";
+    if (mailfrom) {
       const at = mailfrom.lastIndexOf("@");
       const mailDomain = at >= 0 ? mailfrom.slice(at + 1) : mailfrom;
       if (mailfrom === email || mailDomain === domain) return true; // pragma: allowlist secret
     }
   }
-  if (text.includes("dkim=pass")) {
-    for (const match of text.matchAll(/header\.d=([^\s;]+)/g)) {
-      if (match[1] === domain) return true; // pragma: allowlist secret
-    }
+  if (/\bdkim=pass\b/.test(clause)) {
+    const signedDomain = /header\.d=<?([^>\s]+)>?/.exec(clause)?.[1];
+    const identity = /header\.i=<?([^>\s]+)>?/.exec(clause)?.[1] ?? "";
+    const at = identity.lastIndexOf("@");
+    const identityDomain = at >= 0 ? identity.slice(at + 1) : identity;
+    if (signedDomain === domain || identityDomain === domain) return true; // pragma: allowlist secret
   }
   return false;
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  INBOUND_AUTHSERV_ID,
   alwaysAllowScopeAllowed,
   delegatedTaskStatus,
   flowRunStatusForDecision,
@@ -332,21 +333,57 @@ describe("openApprovalGates", () => {
 });
 
 describe("email sender authentication", () => {
-  it("accepts SPF or DKIM only when they pass for the sender domain", () => {
+  const trusted = (clause: string) => `${INBOUND_AUTHSERV_ID}; ${clause}`;
+
+  it("accepts SPF or DKIM only from our server, in the same clause", () => {
     expect(emailSenderAuthenticated(null, "ada@example.com")).toBe(false);
     expect(emailSenderAuthenticated(undefined, "ada@example.com")).toBe(false);
     expect(emailSenderAuthenticated("", "ada@example.com")).toBe(false);
-    expect(emailSenderAuthenticated("spf=pass", "not-an-email")).toBe(false);
-    expect(emailSenderAuthenticated("spf=pass smtp.mailfrom=ada@example.com", "ada@example.com")).toBe(true); // pragma: allowlist secret
-    expect(emailSenderAuthenticated("spf=pass smtp.mailfrom=a@", "ada@example.com")).toBe(false);
-    expect(emailSenderAuthenticated("spf=pass smtp.mailfrom=example.com", "ada@example.com")).toBe(true); // pragma: allowlist secret
-    expect(emailSenderAuthenticated("spf=pass smtp.mailfrom=bounce@example.com", "ada@example.com")).toBe(true); // pragma: allowlist secret
-    expect(emailSenderAuthenticated("spf=pass smtp.mailfrom=evil@other.test", "ada@example.com")).toBe(false);
-    expect(emailSenderAuthenticated("spf=pass", "ada@example.com")).toBe(false);
-    expect(emailSenderAuthenticated("dkim=pass header.d=example.com", "ada@example.com")).toBe(true); // pragma: allowlist secret
-    expect(emailSenderAuthenticated("dkim=pass header.d=other.test", "ada@example.com")).toBe(false);
-    expect(emailSenderAuthenticated("dkim=pass", "ada@example.com")).toBe(false);
-    expect(emailSenderAuthenticated("dmarc=pass", "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated(trusted("spf=pass smtp.mailfrom=ada@example.com"), "not-an-email")).toBe(false);
+    expect(emailSenderAuthenticated(trusted("spf=pass smtp.mailfrom=ada@example.com"), "ada@example.com", " ")).toBe(false);
+    expect(emailSenderAuthenticated("spf=pass smtp.mailfrom=ada@example.com", "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated(`other.example; spf=pass smtp.mailfrom=ada@example.com`, "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated(trusted("spf=pass smtp.mailfrom=ada@example.com"), "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(`${INBOUND_AUTHSERV_ID} (1); spf=pass smtp.mailfrom=ada@example.com`, "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(`(mx.cloudflare.net); spf=pass smtp.mailfrom=ada@example.com`, "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(trusted("spf=pass smtp.mailfrom=<ada@example.com>"), "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(
+      emailSenderAuthenticated(
+        trusted("spf=pass (sender is allowed) smtp.mailfrom=ada@example.com"),
+        "Ada@Example.com"
+      )
+    ).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(trusted("spf=pass smtp.mailfrom=a@"), "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated(trusted("spf=pass smtp.mailfrom=example.com"), "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(trusted("spf=pass smtp.mailfrom=bounce@example.com"), "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(trusted("spf=pass smtp.mailfrom=evil@other.test"), "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated(trusted("spf=pass"), "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated(trusted("spf=pass smtp.helo=x; spf=fail smtp.mailfrom=ada@example.com"), "ada@example.com")).toBe(false);
+    expect(
+      emailSenderAuthenticated(
+        `${INBOUND_AUTHSERV_ID}; spf=fail smtp.mailfrom=ada@example.com, ${INBOUND_AUTHSERV_ID}; spf=pass smtp.mailfrom=ada@example.com`,
+        "ada@example.com"
+      )
+    ).toBe(false);
+    expect(
+      emailSenderAuthenticated(
+        `other.example; spf=pass smtp.mailfrom=ada@example.com, ${INBOUND_AUTHSERV_ID}; spf=pass smtp.mailfrom=ada@example.com`,
+        "ada@example.com"
+      )
+    ).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(`not a result, ${trusted("spf=pass smtp.mailfrom=ada@example.com")}`, "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(`; ignored, ${trusted("spf=pass smtp.mailfrom=ada@example.com")}`, "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated("no semicolon here", "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated(trusted("dkim=pass header.d=example.com"), "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(trusted("dkim=pass header.d=other.test header.i=@example.com"), "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(trusted("dkim=pass header.i=example.com"), "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(trusted("dkim=pass header.i=@example.com"), "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(trusted("dkim=pass header.d=other.test header.i=@nope.test"), "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated(trusted("dkim=pass; header.d=example.com"), "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated(trusted("dkim=pass header.d=other.test"), "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated(trusted("dkim=pass"), "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated(trusted("spf=pass dkim=pass header.d=example.com"), "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(trusted("dmarc=pass header.from=example.com"), "ada@example.com")).toBe(false);
   });
 });
 
