@@ -766,6 +766,11 @@ describe("zoom connection health", () => {
       "zoom connection health note failed",
       expect.objectContaining({ businessId: BIZ, status: "healthy", error: "health write failed" })
     );
+    recordProviderSignal.mockRejectedValueOnce("health write failed");
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { id: "meeting-2" }));
+    await expect(
+      zoomRequestForBusiness(BIZ, { endpoint: "/users/me/meetings", method: "POST" })
+    ).resolves.toEqual({ data: { id: "meeting-2" } });
   });
 
   it("keeps the original Zoom error when the health note cannot read the row", async () => {
@@ -779,6 +784,16 @@ describe("zoom connection health", () => {
       "zoom connection health note failed",
       expect.objectContaining({ status: "degraded", error: "db down" })
     );
+    getZoomConnection.mockResolvedValueOnce(row()).mockRejectedValueOnce("db down");
+    fetchMock.mockResolvedValueOnce(jsonResponse(503, {}));
+    await expect(
+      zoomRequestForBusiness(BIZ, { endpoint: "/users/me", method: "GET" })
+    ).rejects.toMatchObject({ status: 503 });
+    fetchMock.mockResolvedValueOnce(jsonResponse(400, { message: "bad request" }));
+    getZoomConnection.mockResolvedValue(row());
+    await expect(
+      zoomRequestForBusiness(BIZ, { endpoint: "/users/me", method: "GET" })
+    ).rejects.toMatchObject({ status: 400 });
   });
 
   it("clears a degraded Zoom connection after a successful API call", async () => {

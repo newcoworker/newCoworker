@@ -114,6 +114,7 @@ import {
 } from "@/lib/connections/reauth";
 import { calendlyCalendarPauseState } from "@/lib/db/calendly-connections";
 import {
+  commitPausedReauthNotice,
   gatePausedReauthNotice,
   providerCallBlocked,
   recordProviderSignal
@@ -1297,6 +1298,22 @@ describe("pollCalendarTriggers", () => {
     expect(recordSystemLog).not.toHaveBeenCalledWith(
       expect.objectContaining({ event: "ai_flow_calendar_poll_failed" })
     );
+  });
+
+  it("does not remember a paused Calendly warning when the log row is not stored", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "calendly",
+      providerConfigKey: "calendly-direct",
+      connectionId: "cx-dead"
+    } as never);
+    vi.mocked(listCalendlyCalendarConnections).mockResolvedValue([]);
+    vi.mocked(calendlyCalendarPauseState).mockResolvedValue({
+      pausedCopy: "Paused until Calendly is reconnected.",
+      needingReauth: [{ id: "cx-dead" }] as never
+    });
+    vi.mocked(recordSystemLog).mockResolvedValueOnce(false);
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(commitPausedReauthNotice).not.toHaveBeenCalled();
   });
 
   it("Calendly: calendar_not_connected becomes a paused log when every PAT needs reconnect", async () => {

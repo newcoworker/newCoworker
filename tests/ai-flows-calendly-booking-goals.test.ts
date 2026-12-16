@@ -75,6 +75,7 @@ import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { recordSystemLog } from "@/lib/db/system-logs";
 import { logger } from "@/lib/logger";
 import {
+  commitPausedReauthNotice,
   gatePausedReauthNotice,
   providerCallBlocked,
   recordProviderSignal
@@ -599,6 +600,21 @@ describe("sweepCalendlyBookingGoals", () => {
     expect(recordSystemLog).not.toHaveBeenCalledWith(
       expect.objectContaining({ event: "ai_flow_booking_goal_sweep_paused_reauth" })
     );
+
+    vi.mocked(recordSystemLog).mockResolvedValueOnce(false);
+    vi.mocked(gatePausedReauthNotice).mockResolvedValueOnce({
+      emit: true, // pragma: allowlist secret
+      reconnectPath: "/dashboard/integrations/calendly?reconnect=cx-1",
+      reconnectUrl: "https://example.com/dashboard/integrations/calendly?reconnect=cx-1"
+    });
+    await sweepCalendlyBookingGoals(
+      fakeDb({
+        ai_flows: [{ data: [goalFlowRow("f1")] }],
+        ai_flow_runs: [{ data: [{ id: "run-1" }] }]
+      }).db,
+      deps({ listConnections: vi.fn().mockResolvedValue([]), pauseState: pauseState as never })
+    );
+    expect(commitPausedReauthNotice).not.toHaveBeenCalled();
 
     vi.mocked(gatePausedReauthNotice).mockResolvedValueOnce({
       emit: true, // pragma: allowlist secret // pragma: allowlist secret

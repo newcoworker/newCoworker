@@ -423,6 +423,14 @@ describe("getGoogleAccessToken", () => {
     });
     recordProviderSignal.mockRejectedValueOnce(new Error("health write failed"));
     await expect(getGoogleAccessToken(ROW, NOW)).resolves.toBe("at-fresh");
+    recordProviderSignal.mockRejectedValueOnce("health write failed");
+    vi.mocked(refreshGoogleTokens).mockResolvedValueOnce({
+      accessToken: "at-fresh",
+      refreshToken: null,
+      expiresAt: new Date(NOW + 3_600_000),
+      grantedScope: FULL_SCOPE
+    });
+    await expect(getGoogleAccessToken(ROW, NOW)).resolves.toBe("at-fresh");
 
     recordProviderSignal.mockRejectedValueOnce(new Error("health write failed"));
     vi.mocked(refreshGoogleTokens).mockRejectedValueOnce(

@@ -258,8 +258,9 @@ export async function recordProviderSignal(
       previous?.status === transition.memory.status ? previous.lastNoticeAt : null;
   }
   if (willSendOutage) {
-    initialMemory.lastOutageNoticeAt =
-      previous?.status === "degraded" ? previous.lastOutageNoticeAt : null;
+    // An outage notice only emits while the stored row is still degraded,
+    // so the prior stamp is on that row.
+    initialMemory.lastOutageNoticeAt = previous!.lastOutageNoticeAt;
   }
   const identity = {
     businessId: input.businessId,

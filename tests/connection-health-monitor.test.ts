@@ -402,6 +402,96 @@ describe("recordProviderSignal", () => {
     expect(upsert.mock.calls[0]?.[0]?.status).toBe("degraded");
   });
 
+  it("logs a notice stamp that cannot be saved, including a non-Error failure", async () => {
+    const upsert = vi
+      .fn(async () => undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce("stamp down");
+    const dispatch = vi.fn(async (_note: SentNote) => ({
+      results: [{ channel: "email", status: "sent" as const }]
+    }));
+    await recordProviderSignal(
+      {
+        provider: "zoom",
+        businessId: BIZ,
+        connectionId: CONN,
+        status: "missing_scope"
+      },
+      deps({ get: async () => null, upsert, dispatch: dispatch as never })
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      "connection health notice stamp failed",
+      expect.objectContaining({ connectionId: CONN, error: "stamp down" })
+    );
+  });
+
+  it("keeps the previous notice time until a reminder email is sent", async () => {
+    const prior = new Date(T0 - 25 * 60 * 60_000).toISOString();
+    const upsert = vi.fn(async (_row: { last_notice_at: string | null; last_outage_notice_at: string | null }) => undefined);
+    const dispatch = vi.fn(async (_note: SentNote) => ({
+      results: [{ channel: "email", status: "sent" as const }]
+    }));
+    await recordProviderSignal(
+      {
+        provider: "zoom",
+        businessId: BIZ,
+        connectionId: CONN,
+        status: "missing_scope"
+      },
+      deps({
+        get: async () => row({ provider: "zoom", status: "missing_scope", last_notice_at: prior }),
+        upsert,
+        dispatch: dispatch as never
+      })
+    );
+    expect(upsert.mock.calls[0]?.[0]?.last_notice_at).toBe(prior);
+    expect(upsert.mock.calls.at(-1)?.[0]?.last_notice_at).toBe(new Date(T0).toISOString());
+
+    upsert.mockClear();
+    const since = new Date(T0 - 25 * 60 * 60_000).toISOString();
+    await recordProviderSignal(
+      {
+        provider: "google",
+        businessId: BIZ,
+        connectionId: CONN,
+        status: "degraded"
+      },
+      deps({
+        get: async () =>
+          row({
+            provider: "google",
+            status: "degraded",
+            fail_count: 4,
+            degraded_since: since,
+            last_outage_notice_at: prior
+          }),
+        upsert,
+        dispatch: dispatch as never
+      })
+    );
+    expect(upsert.mock.calls[0]?.[0]?.last_outage_notice_at).toBe(prior);
+  });
+
+  it("logs a pause stamp that cannot be saved", async () => {
+    await commitPausedReauthNotice(
+      { provider: "zoom", businessId: BIZ, connectionIds: [CONN] },
+      deps({
+        get: async () => {
+          throw "db down";
+        }
+      })
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      "connection health pause stamp failed",
+      expect.objectContaining({ provider: "zoom", error: "db down" })
+    );
+    await commitPausedReauthNotice({
+      provider: "zoom",
+      businessId: BIZ,
+      connectionIds: []
+    });
+  });
+
   it("sends one missing-permission note with the reconnect link, and stamps without sending when notify is off", async () => {
     const upsert = vi.fn(async () => undefined);
     const dispatch = vi.fn(async (_note: SentNote) => ({
