@@ -29,10 +29,19 @@ export const CLEVER_BRIEFING_INTRO = "I agree, introduce me";
 /**
  * Clever's accept call is a GET with a 30s client timeout, and the button
  * reads "Claiming…" the whole time. The briefing (Continue) does not exist
- * until that GET finishes. 34s covers the request without spending the
- * render service's whole request budget.
+ * until that GET finishes. 32s covers that request.
+ *
+ * The heading check is a separate, shorter wait. It runs only after Continue
+ * has already waited out the GET, so it only has to cover the intro click.
+ * The two waits are sequential, and the render response also has to fit the
+ * page load under the tunnel's ~100s ceiling. A second 30s wait on top of
+ * this one would be cut off, and the worker would retry a claim that may
+ * already have landed.
  */
-export const CLEVER_ACCEPT_SETTLE_MS = 34_000;
+export const CLEVER_ACCEPT_SETTLE_MS = 32_000;
+
+/** Heading check after the briefing clicks. Not a second copy of the GET wait. */
+export const CLEVER_ACCEPT_EXPECT_MS = 15_000;
 
 /** Skip the briefing clicks when the contact card is already up. */
 export const CLEVER_ACCEPT_UNTIL_TEXT = "You just accepted";
@@ -82,7 +91,7 @@ export function isCleverAcceptBrowse(step: BriefingStep): boolean {
 
 /** How long the render service should wait for the contact-card heading. */
 export function cleverAcceptExpectTimeoutMs(step: BriefingStep): number {
-  return isCleverAcceptBrowse(step) ? CLEVER_ACCEPT_SETTLE_MS : 0;
+  return isCleverAcceptBrowse(step) ? CLEVER_ACCEPT_EXPECT_MS : 0;
 }
 
 function settledContinue<T extends BriefingAction>(action: T): T {

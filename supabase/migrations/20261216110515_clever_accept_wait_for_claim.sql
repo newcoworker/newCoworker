@@ -3,7 +3,7 @@
 -- The accept call is a GET that the portal allows up to 30 seconds. While it
 -- runs the button reads "Claiming" and the briefing is not on the page, so a
 -- Continue click fired immediately does nothing. The heading check then fails
--- on that in-flight page. This stamps the Continue action with a 34s appear
+-- on that in-flight page. This stamps the Continue action with a 32s appear
 -- wait and tells it to skip the clicks when "You just accepted" is already up.
 --
 -- Idempotent. A Continue action that already carries both fields is left as it is.
@@ -61,10 +61,10 @@ begin
                and lower(btrim(coalesce(action->>'target', ''))) = 'continue'
                and (
                  coalesce(action->>'untilText', '') <> 'You just accepted'
-                 or coalesce(action->>'appearWithinMs', '') <> '34000'
+                 or coalesce(action->>'appearWithinMs', '') <> '32000'
                ) then
               action := action || jsonb_build_object(
-                'appearWithinMs', 34000,
+                'appearWithinMs', 32000,
                 'untilText', 'You just accepted'
               );
               dirty := (1 = 1);

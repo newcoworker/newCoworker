@@ -4,6 +4,7 @@ import { planStep, type StepScope } from "../supabase/functions/_shared/ai_flows
 import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
 import {
   CLEVER_ACCEPT_MARKER,
+  CLEVER_ACCEPT_EXPECT_MS,
   CLEVER_ACCEPT_SETTLE_MS,
   CLEVER_ACCEPT_UNTIL_TEXT,
   CLEVER_BRIEFING_CONTINUE,
@@ -120,6 +121,21 @@ describe("withCleverAcceptBriefing", () => {
     ]);
   });
 
+  it("stamps the wait onto a Continue that is already next to the intro click", () => {
+    const actions = [
+      NEXT,
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE },
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO }
+    ];
+    expect(
+      withCleverAcceptBriefing({ type: "browse_action", expectText: "You just accepted" }, actions)
+    ).toEqual([
+      NEXT,
+      CONTINUE,
+      { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO }
+    ]);
+  });
+
   it("returns the same action list when both briefing clicks are already present", () => {
     const actions = [
       NEXT,
@@ -174,7 +190,8 @@ describe("planStep Clever accept briefing", () => {
     ]);
     expect(planned.action.expectText).toBe("You just accepted");
     expect(planned.action.expectText?.toLowerCase()).toContain(CLEVER_ACCEPT_MARKER);
-    expect(planned.action.expectTimeoutMs).toBe(CLEVER_ACCEPT_SETTLE_MS);
+    expect(planned.action.expectTimeoutMs).toBe(CLEVER_ACCEPT_EXPECT_MS);
+    expect(CLEVER_ACCEPT_SETTLE_MS + CLEVER_ACCEPT_EXPECT_MS).toBeLessThan(50_000);
     expect(cleverAcceptExpectTimeoutMs({ type: "browse_extract" })).toBe(0);
   });
 

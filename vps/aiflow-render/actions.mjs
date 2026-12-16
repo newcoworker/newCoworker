@@ -2607,7 +2607,14 @@ export async function performActions(page, actions, opts = {}) {
         // (text, CSS selector, or placeholder).
         const protectHint = a.kind === "click_role" ? a.value ?? "" : a.target;
         let err = firstErr;
-        if ((await dismissBlockingOverlays(page, protectHint)) > 0) {
+        // A hung Clever accept already spent its settle budget. Dismissing an
+        // overlay and running the action again would spend that budget twice
+        // and can outlast the tunnel, which then retries a claim that may
+        // already have landed.
+        if (
+          firstErr?.code !== "claim_still_in_progress" &&
+          (await dismissBlockingOverlays(page, protectHint)) > 0
+        ) {
           try {
             await runAction(page, a, clickOpts);
             err = null;
@@ -2768,7 +2775,9 @@ export async function waitForWhilePresentCue(page, action) {
     await page.waitForTimeout(Math.min(WHILE_PRESENT_APPEAR_POLL_MS, left));
   }
   if (await pageHasText(page, "Claiming")) {
-    throw new Error(`claim still in progress after ${Math.floor(budget)}ms`);
+    const hung = new Error(`claim still in progress after ${Math.floor(budget)}ms`);
+    hung.code = "claim_still_in_progress";
+    throw hung;
   }
   return "click";
 }

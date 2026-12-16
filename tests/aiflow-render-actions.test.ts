@@ -270,6 +270,50 @@ describe("waitForWhilePresentCue", () => {
     ).rejects.toThrow("claim still in progress");
   });
 
+  it("does not spend a second settle budget when an overlay could be closed", async () => {
+    let overlays = 0;
+    const locator = {
+      first: () => locator,
+      or: () => locator,
+      and: () => locator,
+      count: async () => 0,
+      waitFor: async () => {
+        throw new Error("absent");
+      },
+      isEnabled: async () => 0,
+      click: async () => {}
+    };
+    const page = {
+      evaluate: async (_fn: unknown, arg: unknown) => {
+        if (arg && typeof arg === "object") {
+          overlays += 1;
+          return "Close";
+        }
+        return "claiming the lead".includes(String(arg));
+      },
+      waitForTimeout: async (ms: number) => {
+        await new Promise((resolve) => setTimeout(resolve, ms));
+      },
+      waitForLoadState: async () => {},
+      getByRole: () => locator,
+      getByText: () => locator,
+      locator: () => locator
+    };
+
+    const acted = await performActions(page, [
+      {
+        kind: "click_text_while_present",
+        target: "Continue",
+        value: "",
+        appearWithinMs: 30,
+        untilText: "You just accepted"
+      }
+    ]);
+
+    expect(acted.error).toContain("claim still in progress");
+    expect(overlays).toBe(0);
+  });
+
   it("does not wait, and survives a page text read error, when there is no budget", async () => {
     await expect(waitForWhilePresentCue({ evaluate: async () => "" }, { target: "Next" })).resolves.toBe(
       "click"
