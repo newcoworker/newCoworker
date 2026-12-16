@@ -2566,6 +2566,8 @@ async function finishWithContactCard(page, actions, opts, result) {
 
 const HEALABLE_ERROR =
   /no matching control on the page|timeout \d+ms exceeded|waiting for locator/i;
+/** A timeout can fire after the click was sent. Do not press that control again. */
+const CLICK_MAY_HAVE_LANDED = /timeout \d+ms exceeded/i;
 
 /**
  * Interactive controls currently on the page: buttons, links, and submits,
@@ -2679,6 +2681,17 @@ export async function tryHealFailedAction(page, action, error, opts = {}) {
     if (decision.decision === "already_done") {
       return { recovered: true, clicked: false, report: asStoredHeal(decision, { applied: true }) }; // pragma: allowlist secret
     }
+    if (decision.decision === "retry_control" && CLICK_MAY_HAVE_LANDED.test(message)) {
+      return {
+        recovered: false,
+        clicked: false,
+        report: asStoredHeal(decision, {
+          decision: "handoff",
+          applied: false,
+          reason: "the click timed out and may already have landed, so it was not pressed again"
+        })
+      };
+    }
     if (decision.decision === "retry_control") {
       try {
         await clickHealControl(page, decision.healedTarget, opts.onDispatch);
@@ -2740,8 +2753,9 @@ export async function recoverExpectText(page, opts) {
       })
     };
   }
-  const after = await readHealPageText(page);
-  if (pageShowsExpected(expectText, after)) {
+  const appeared = await waitForExpectedText(page, expectText);
+  const after = appeared ? expectText : await readHealPageText(page);
+  if (appeared || pageShowsExpected(expectText, after)) {
     return {
       ok: true, // pragma: allowlist secret
       report: asStoredHeal(decision, { decision: "retried", applied: true }) // pragma: allowlist secret

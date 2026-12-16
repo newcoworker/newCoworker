@@ -14,9 +14,11 @@ import { systemLog } from "../system_log.ts";
 import { tenantHostLabel } from "../tenant_host.ts";
 import { normalizeBrowseUrl } from "./browse.ts";
 
-export const PORTAL_DRIFT_BUDGET_MS = 110_000;
-export const PORTAL_DRIFT_MAX_SNAPSHOTS = 4;
-export const PORTAL_DRIFT_FETCH_MS = 20_000;
+/** One logged-in page, including navigation and login, inside the 150s cron chain. */
+export const PORTAL_DRIFT_BUDGET_MS = 120_000;
+export const PORTAL_DRIFT_MAX_SNAPSHOTS = 1;
+/** Sidecar navigation alone is 30s, and login sits on top. 20s aborted real reads. */
+export const PORTAL_DRIFT_FETCH_MS = 90_000;
 
 export type PortalLabel = { role: string; name: string };
 
@@ -169,7 +171,32 @@ export function diffPortalSnapshot(
   const missing = expected.map((label) => label.trim()).filter((label) => label && !hasExpected(next, label));
   const same = previousHash !== null && previousHash === hash;
   if (same) {
-    return { hash, drifted: false, changed: false, detail: "" };
+    const beforeNames = new Set(
+      (previousLabels ? canonicalLabels(previousLabels) : []).map((label) =>
+        label.name
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+      )
+    );
+    const lost = missing.filter((label) => {
+      const needle = label
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      return needle.length > 0 && beforeNames.has(needle);
+    });
+    if (lost.length === 0) {
+      return { hash, drifted: false, changed: false, detail: "" };
+    }
+    return {
+      hash,
+      drifted: true, // pragma: allowlist secret
+      changed: true, // pragma: allowlist secret
+      detail: `Missing expected: ${lost.slice(0, 8).join(", ")}`.slice(0, 500)
+    };
   }
   const before = previousLabels ? namesOf(previousLabels) : null;
   const after = namesOf(next);
@@ -467,6 +494,17 @@ export async function runPortalDriftSweep(
       watch.expectedLabels
     );
     snapshotted += 1;
+    if (diff.changed && !diff.drifted && watch.alertPending && prior?.drifted) {
+      drifted.push({
+        businessId: watch.businessId,
+        portalKey: watch.portalKey,
+        watchId: watch.id,
+        detail: prior.detail || "the page changed and the dashboard note was not sent"
+      });
+      const touchError = await touchWatch(db, watch.id, nowIso);
+      if (touchError) errors.push(`${watch.portalKey}: ${touchError}`);
+      continue;
+    }
     if (!diff.changed) {
       if (watch.alertPending && prior?.drifted) {
         drifted.push({

@@ -129,6 +129,17 @@ describe("portal snapshot diff", () => {
   it("flags a real label change once, and stays quiet when the hash matches", () => {
     const next = labels("Continue", "Accept");
     const hash = portalStructureHash(next);
+    const acceptHash = portalStructureHash(labels("Accept"));
+    const lostClose = diffPortalSnapshot(
+      acceptHash,
+      labels("Accept"),
+      labels("Accept", "Close"),
+      ["Close"]
+    );
+    expect(portalStructureHash(labels("Accept", "Close"))).toBe(portalStructureHash(labels("Accept")));
+    expect(lostClose.drifted).toBe(true); // pragma: allowlist secret
+    expect(lostClose.detail).toContain("Close");
+    expect(diffPortalSnapshot(acceptHash, labels("Accept"), null, ["Accept"]).changed).toBe(false);
     expect(diffPortalSnapshot(hash, next, labels("Accept", "Continue", "Close"), ["Accept"])).toEqual({
       hash,
       drifted: false,
@@ -396,6 +407,66 @@ describe("runPortalDriftSweep", () => {
       expect(result.unchanged).toBe(0);
     }
     expect(pending.inserts.some((row) => row.table === "browse_portal_snapshots")).toBe(false);
+
+    const quietHash = portalStructureHash([{ role: "link", name: "Accept" }]);
+    const kept = makeDb({
+      watches: {
+        data: [presentRow(watch({ id: "kept", portalKey: "kept", alertPending: true }))], // pragma: allowlist secret
+        error: null
+      },
+      previous: {
+        data: [
+          {
+            structure_hash: quietHash,
+            labels: [{ role: "link", name: "Accept" }],
+            drifted: true, // pragma: allowlist secret
+            drift_detail: ""
+          }
+        ],
+        error: null
+      },
+      updateError: "pending touch failed"
+    });
+    const keptResult = await runPortalDriftSweep(kept, {
+      ...deps,
+      fetchImpl: okFetch({
+        labels: [{ role: "button", name: "Accept" }],
+        finalUrl: "https://portal.example.com/kept"
+      }) as typeof fetch
+    });
+    expect(keptResult.ok).toBe(true); // pragma: allowlist secret
+    if (keptResult.ok) {
+      expect(keptResult.drifted[0]?.detail).toContain("dashboard note");
+      expect(keptResult.errors).toContain("kept: pending touch failed");
+    }
+    expect(kept.inserts.some((row) => row.table === "browse_portal_snapshots")).toBe(false);
+
+    const keptQuiet = makeDb({
+      watches: {
+        data: [presentRow(watch({ id: "kept", portalKey: "kept", alertPending: true }))], // pragma: allowlist secret
+        error: null
+      },
+      previous: {
+        data: [
+          {
+            structure_hash: quietHash,
+            labels: [{ role: "link", name: "Accept" }],
+            drifted: true, // pragma: allowlist secret
+            drift_detail: "Removed: Next"
+          }
+        ],
+        error: null
+      }
+    });
+    const keptQuietResult = await runPortalDriftSweep(keptQuiet, {
+      ...deps,
+      fetchImpl: okFetch({
+        labels: [{ role: "button", name: "Accept" }],
+        finalUrl: "https://portal.example.com/kept"
+      }) as typeof fetch
+    });
+    expect(keptQuietResult.ok).toBe(true); // pragma: allowlist secret
+    if (keptQuietResult.ok) expect(keptQuietResult.errors).toEqual([]);
 
     const held = makeDb({
       watches: {

@@ -84,6 +84,14 @@ describe("browse heal decisions", () => {
     expect(pageShowsExpected("You just accepted", "You just accepted a Clever referral")).toBe(true); // pragma: allowlist secret
     expect(pageShowsExpected("You just accepted", "Referral claimed. Here is the phone.")).toBe(true); // pragma: allowlist secret
     expect(pageShowsExpected("Update saved", "Referral claimed")).toBe(false);
+    const filled = decideBrowseHeal({
+      failure: "missing_control",
+      action: { kind: "fill_selector", target: "input[name=note]" },
+      pageText: "You just accepted",
+      expectText: "You just accepted",
+      controls: []
+    });
+    expect(filled.decision).toBe("handoff");
     const decision = decideBrowseHeal({
       failure: "missing_control",
       action: { kind: "click_text", target: "Accept" },
@@ -215,6 +223,22 @@ describe("browse heal decisions", () => {
     expect(moved.healedTarget).toBe("Continue");
     expect(moved.destructive).toBe(false);
 
+    const earlier = decideBrowseHeal({
+      failure: "expect_text",
+      expectText: "You just accepted",
+      actions: [
+        { kind: "click_text", target: "Contact Details" },
+        { kind: "click_text", target: "Next" }
+      ],
+      controls: [
+        { role: "button", name: "Contact Details" },
+        { role: "button", name: "Continue" }
+      ],
+      pageText: "Lead is now reserved"
+    });
+    expect(earlier.decision).toBe("retry_control");
+    expect(earlier.healedTarget).toBe("Continue");
+
     const stuck = decideBrowseHeal({
       failure: "expect_text",
       expectText: "You just accepted",
@@ -306,7 +330,7 @@ function healPage(opts: {
         clicks += 1;
         if (opts.clickError && clicks === 1) throw opts.clickError;
         if (!opts.clickError && name !== "Continue") {
-          throw new Error("locator.click: Timeout 10000ms exceeded.");
+          throw new Error("no matching control on the page");
         }
         opts.onClick?.(name ?? "");
       },
@@ -416,6 +440,20 @@ describe("browse heal inside the render session", () => {
     );
     expect(ignored.report).toBeNull();
     expect(ignored.recovered).toBe(false);
+
+    const { page: timed, clicks } = healPage({
+      text: "Still open",
+      controls: [{ role: "button", name: "Accept" }]
+    });
+    const repeated = await tryHealFailedAction(
+      timed,
+      { kind: "click_text", target: "Accept" },
+      new Error("locator.click: Timeout 10000ms exceeded.")
+    );
+    expect(repeated.recovered).toBe(false);
+    expect(repeated.clicked).toBe(false);
+    expect(repeated.report?.reason).toContain("may already have landed");
+    expect(clicks()).toBe(0);
   });
 
   it("recovers a missed confirmation by clicking Continue, then re-reads the page", async () => {

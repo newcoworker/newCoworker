@@ -202,6 +202,12 @@ const EXEMPT: Record<string, string> = {
   ai_flow_library_downloads: "library install ledger",
   ai_flows: "flow definitions authored by the owner",
   aiflow_url_memory: "flow URL fetch cache keyed by URL",
+  browse_portal_watches:
+    "operator configuration of which portal page to snapshot (url and expected button labels). No end-customer columns. Rows cascade with the business",
+  browse_portal_snapshots:
+    "label lists from those portal pages, so a button rename can be seen before a lead fails. UI structure, not a customer ledger. Rows cascade with the watch and the business",
+  browse_heal_events:
+    "telemetry of a browse recovery: which control was missing and whether a person was asked. Not a system of record for a person. Rows cascade with the business",
   api_keys: "tenant API credentials",
   acuity_appointment_state: "provider appointment ids + timestamps only",
   booking_busy_cache: "provider free/busy block cache, no identifiers",

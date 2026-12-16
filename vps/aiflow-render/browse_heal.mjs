@@ -315,8 +315,13 @@ export function decideBrowseHeal(input) {
     configuredTarget: configuredTarget.slice(0, 200),
     controls: controls.slice(0, 12)
   });
+  // A fill or select that failed must not be skipped just because the
+  // confirmation is already on the page. Only a click, or the postcondition
+  // check after the clicks have already run, can be "already done".
+  const clickMiss = failure === "missing_control" && wanted.mode !== "none" && Boolean(wanted.label);
+  const mayAlreadyBeDone = failure === "expect_text" || clickMiss;
 
-  if (expectText && pageShowsExpected(expectText, pageText)) {
+  if (mayAlreadyBeDone && expectText && pageShowsExpected(expectText, pageText)) {
     return {
       ...base,
       decision: "already_done",
@@ -327,6 +332,7 @@ export function decideBrowseHeal(input) {
   }
   const vision = input?.vision;
   if (
+    mayAlreadyBeDone &&
     vision &&
     visionEvidenceHolds(pageText, vision) &&
     pageShowsExpected(String(vision.evidence ?? ""), pageText)
@@ -374,7 +380,9 @@ export function decideBrowseHeal(input) {
   for (const candidateAction of actions) {
     const intent = actionWantedLabel(candidateAction);
     if (intent.mode === "none" || !intent.label) continue;
-    if (isDestructiveLabel(intent.label)) continue;
+    // Only a wizard advance (Next, Continue, Proceed). An earlier opener
+    // such as Contact Details already ran, and clicking it again goes backward.
+    if (!NAV_GROUP.includes(normalizeLabel(intent.label))) continue;
     const picked = pickControl(intent.label, controls, intent.mode);
     if (!suggestionTo && picked.suggestion) {
       suggestionFrom = intent.label;
