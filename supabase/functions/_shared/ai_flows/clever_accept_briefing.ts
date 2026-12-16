@@ -26,6 +26,26 @@ export const CLEVER_BRIEFING_CONTINUE = "Continue";
 /** Briefing step 3. Sends the introduction, then the contact card replaces it. */
 export const CLEVER_BRIEFING_INTRO = "I agree, introduce me";
 
+/**
+ * Clever's accept call is a GET with a 30s client timeout, and the button
+ * reads "Claiming…" the whole time. The briefing (Continue) does not exist
+ * until that GET finishes. 32s covers that request.
+ *
+ * The heading check is a separate, shorter wait. It runs only after Continue
+ * has already waited out the GET, so it only has to cover the intro click.
+ * The two waits are sequential, and the render response also has to fit the
+ * page load under the tunnel's ~100s ceiling. A second 30s wait on top of
+ * this one would be cut off, and the worker would retry a claim that may
+ * already have landed.
+ */
+export const CLEVER_ACCEPT_SETTLE_MS = 32_000;
+
+/** Heading check after the briefing clicks. Not a second copy of the GET wait. */
+export const CLEVER_ACCEPT_EXPECT_MS = 15_000;
+
+/** Skip the briefing clicks when the contact card is already up. */
+export const CLEVER_ACCEPT_UNTIL_TEXT = "You just accepted";
+
 type BriefingStep = {
   type?: string;
   expectText?: string;
@@ -36,6 +56,8 @@ type BriefingStep = {
 type BriefingAction = {
   kind: string;
   target: string;
+  appearWithinMs?: number;
+  untilText?: string;
 };
 
 function confirmationMarker(step: BriefingStep): string {
@@ -58,43 +80,75 @@ function isWhile(action: BriefingAction, target: string): boolean {
   );
 }
 
+/** Clever accept browse, and not a list loop (a loop has no single after-page). */
+export function isCleverAcceptBrowse(step: BriefingStep): boolean {
+  return (
+    step.type === "browse_action" &&
+    !step.forEachLink &&
+    confirmationMarker(step).includes(CLEVER_ACCEPT_MARKER)
+  );
+}
+
+/** How long the render service should wait for the contact-card heading. */
+export function cleverAcceptExpectTimeoutMs(step: BriefingStep): number {
+  return isCleverAcceptBrowse(step) ? CLEVER_ACCEPT_EXPECT_MS : 0;
+}
+
+function settledContinue<T extends BriefingAction>(action: T): T {
+  if (!isWhile(action, CLEVER_BRIEFING_CONTINUE)) return action;
+  if (
+    action.appearWithinMs === CLEVER_ACCEPT_SETTLE_MS &&
+    action.untilText === CLEVER_ACCEPT_UNTIL_TEXT
+  ) {
+    return action;
+  }
+  return {
+    ...action,
+    appearWithinMs: CLEVER_ACCEPT_SETTLE_MS,
+    untilText: CLEVER_ACCEPT_UNTIL_TEXT
+  };
+}
+
 /**
- * Insert the briefing clicks after the old "Next" loop. Idempotent: a
- * definition that already names both labels is returned unchanged.
- * Any other browse step is returned unchanged, including a Next loop whose
- * success text is not the Clever accept heading.
+ * Insert the briefing clicks after the old "Next" loop, and make Continue
+ * wait for the accept request to finish. Idempotent: a definition that
+ * already has both labels and the settle fields is returned unchanged.
+ * Any other browse step is returned unchanged.
  */
 export function withCleverAcceptBriefing<T extends BriefingAction>(
   step: BriefingStep,
   actions: readonly T[]
 ): T[] {
-  if (
-    step.type !== "browse_action" ||
-    Boolean(step.forEachLink) ||
-    !confirmationMarker(step).includes(CLEVER_ACCEPT_MARKER)
-  ) {
-    return actions as T[];
-  }
+  if (!isCleverAcceptBrowse(step)) return actions as T[];
   const hasContinue = actions.some((action) => isWhile(action, CLEVER_BRIEFING_CONTINUE));
   const hasIntro = actions.some((action) => isWhile(action, CLEVER_BRIEFING_INTRO));
-  if (hasContinue && hasIntro) return actions as T[];
 
-  const extra: T[] = [];
-  if (!hasContinue) {
-    extra.push({ kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE } as T);
-  }
-  if (!hasIntro) {
-    extra.push({ kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO } as T);
-  }
-
-  let insertAt = actions.length;
-  for (let i = 0; i < actions.length; i++) {
-    if (isWhile(actions[i], "Next")) insertAt = i + 1;
-  }
-  if (hasContinue) {
-    for (let i = 0; i < actions.length; i++) {
-      if (isWhile(actions[i], CLEVER_BRIEFING_CONTINUE)) insertAt = i + 1;
+  let next: T[] = actions as T[];
+  if (!hasContinue || !hasIntro) {
+    const extra: T[] = [];
+    if (!hasContinue) {
+      extra.push({ kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE } as T);
     }
+    if (!hasIntro) {
+      extra.push({ kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO } as T);
+    }
+    let insertAt = actions.length;
+    for (let i = 0; i < actions.length; i++) {
+      if (isWhile(actions[i], "Next")) insertAt = i + 1;
+    }
+    if (hasContinue) {
+      for (let i = 0; i < actions.length; i++) {
+        if (isWhile(actions[i], CLEVER_BRIEFING_CONTINUE)) insertAt = i + 1;
+      }
+    }
+    next = [...actions.slice(0, insertAt), ...extra, ...actions.slice(insertAt)];
   }
-  return [...actions.slice(0, insertAt), ...extra, ...actions.slice(insertAt)];
+
+  let changed = next !== (actions as T[]);
+  const settled = next.map((action) => {
+    const upgraded = settledContinue(action);
+    if (upgraded !== action) changed = changed || upgraded !== action;
+    return upgraded;
+  });
+  return changed ? settled : (actions as T[]);
 }

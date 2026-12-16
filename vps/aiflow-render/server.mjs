@@ -847,7 +847,8 @@ async function respondWithActions(
   expectText,
   referralId,
   debugCapture = null,
-  navigateFrames = []
+  navigateFrames = [],
+  expectTimeoutMs = 0
 ) {
   const actionOpts = {
     ...(referralId ? { referralId } : {}),
@@ -937,7 +938,8 @@ async function respondWithActions(
   // A miss is reported exactly like an action failure so the worker's existing
   // classification (permanent fail, page-marker skip/continue, failure shots)
   // applies unchanged.
-  if (!acted.error && expectText && !(await waitForExpectedText(page, expectText))) {
+  const expectWaitMs = expectTimeoutMs > 0 ? expectTimeoutMs : undefined;
+  if (!acted.error && expectText && !(await waitForExpectedText(page, expectText, expectWaitMs))) {
     acted = failedActionResult(
       acted,
       condenseError(
@@ -1159,6 +1161,13 @@ const renderHandler = async (req, res) => {
   if (expectText && (forEachLink || !actions)) {
     return res.status(400).json({ error: "invalid_expect_text" });
   }
+  // Optional. An older caller omits it and the service keeps its 10s default.
+  // A bad value is dropped, not rejected.
+  const expectTimeoutRaw = Number(req.body?.expectTimeoutMs);
+  const expectTimeoutMs =
+    Number.isFinite(expectTimeoutRaw) && expectTimeoutRaw > 0
+      ? Math.min(60000, Math.floor(expectTimeoutRaw))
+      : 0;
   // Optional. Old renderers ignore it. A bad value is dropped, not rejected,
   // so a flow that is not opening a HomeLight referral is unchanged.
   const referralId = referralIdFromRequest(req.body?.referralId);
@@ -1191,7 +1200,8 @@ const renderHandler = async (req, res) => {
               expectText,
               referralId,
               debugCapture,
-              navigateFrames
+              navigateFrames,
+              expectTimeoutMs
             );
       await dismissAnnouncementsBeforeCapture(page);
       const html = await page.content();
@@ -1295,7 +1305,8 @@ const renderHandler = async (req, res) => {
             expectText,
             referralId,
             debugCapture,
-            navigateFrames
+            navigateFrames,
+            expectTimeoutMs
           );
 
     await dismissAnnouncementsBeforeCapture(page);

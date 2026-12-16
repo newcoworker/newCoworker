@@ -6,6 +6,8 @@ import {
 } from "../scripts/oneshot/seed-clever-lead-accept-aiflow";
 import { clickAttemptTargets } from "../vps/aiflow-render/actions.mjs";
 import {
+  CLEVER_ACCEPT_SETTLE_MS,
+  CLEVER_ACCEPT_UNTIL_TEXT,
   CLEVER_BRIEFING_CONTINUE,
   CLEVER_BRIEFING_INTRO
 } from "../supabase/functions/_shared/ai_flows/clever_accept_briefing";
@@ -39,7 +41,12 @@ describe("seed-clever-lead-accept-aiflow", () => {
         alternateTargets: ["Claim this referral"]
       },
       { kind: "click_text_while_present", target: "Next" },
-      { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE },
+      {
+        kind: "click_text_while_present",
+        target: CLEVER_BRIEFING_CONTINUE,
+        appearWithinMs: CLEVER_ACCEPT_SETTLE_MS,
+        untilText: CLEVER_ACCEPT_UNTIL_TEXT
+      },
       { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO }
     ]);
   });

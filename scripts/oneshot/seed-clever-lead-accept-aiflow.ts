@@ -68,6 +68,8 @@ import {
   AiFlowValidationError
 } from "@/lib/ai-flows/schema";
 import {
+  CLEVER_ACCEPT_SETTLE_MS,
+  CLEVER_ACCEPT_UNTIL_TEXT,
   CLEVER_BRIEFING_CONTINUE,
   CLEVER_BRIEFING_INTRO
 } from "../../supabase/functions/_shared/ai_flows/clever_accept_briefing.ts";
@@ -104,7 +106,13 @@ const DEFAULT_BUSINESS_ID = "621a5b0d-c2ad-449f-9d74-9d50e7b27fa3";
 export const DEFAULT_ACCEPT_ACTIONS = [
   { kind: "click_text", target: "Accept", alternateTargets: ["Claim this referral"] },
   { kind: "click_text_while_present", target: "Next" },
-  { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE },
+  {
+    kind: "click_text_while_present",
+    target: CLEVER_BRIEFING_CONTINUE,
+    // The accept GET can take ~30s. Continue does not exist until it finishes.
+    appearWithinMs: CLEVER_ACCEPT_SETTLE_MS,
+    untilText: CLEVER_ACCEPT_UNTIL_TEXT
+  },
   { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO }
 ];
 

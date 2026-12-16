@@ -31,6 +31,10 @@ export interface RenderAction {
    * starts with `[`, `.`, `#`, or `tag[` is a CSS selector.
    */
   alternateTargets?: string[];
+  /** Wait this long for a while-present target before treating it as absent. */
+  appearWithinMs?: number;
+  /** Skip the while-present clicks when the page already shows this text. */
+  untilText?: string;
 }
 
 export const NAV_TIMEOUT_MS: number;
@@ -259,6 +263,15 @@ export function runAction(
   action: RenderAction,
   opts?: { appearTimeoutMs?: number; clickTimeoutMs?: number; onDispatch?: () => void }
 ): Promise<void>;
+export function waitForWhilePresentCue(
+  page: RenderPage,
+  action: {
+    appearWithinMs?: number;
+    untilText?: string;
+    target?: unknown;
+    alternateTargets?: unknown;
+  }
+): Promise<"satisfied" | "click">;
 export function waitForExpectedText(
   page: RenderPage,
   text: unknown,

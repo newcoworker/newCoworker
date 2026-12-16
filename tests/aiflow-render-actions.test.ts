@@ -13,6 +13,7 @@ import {
   referralDetailUrl,
   referralIdFromRequest,
   runAction,
+  waitForWhilePresentCue,
   condenseError,
   parseActions,
   isCssSelectorTarget,
@@ -214,6 +215,134 @@ describe("click_text_while_present", () => {
 
     await expect(runAction(page, NEXT)).rejects.toThrow("Timeout 10000ms exceeded");
     expect(run.clicks).toBe(0);
+  });
+});
+
+describe("waitForWhilePresentCue", () => {
+  function cuePage(text: string, count = 0) {
+    const locator = {
+      first: () => locator,
+      or: () => locator,
+      and: () => locator,
+      count: async () => count,
+      waitFor: async () => {
+        if (count === 0) throw new Error("absent");
+      },
+      isEnabled: async () => 1,
+      click: async () => {}
+    };
+    return {
+      evaluate: async (_fn: unknown, q: string) => text.toLowerCase().includes(String(q)),
+      waitForTimeout: async () => {},
+      getByRole: () => locator,
+      getByText: () => locator,
+      locator: () => locator
+    };
+  }
+
+  it("skips the click when the contact card is already showing", async () => {
+    await expect(
+      waitForWhilePresentCue(cuePage("You just accepted a referral"), {
+        target: "Continue",
+        appearWithinMs: 5000,
+        untilText: "You just accepted"
+      })
+    ).resolves.toBe("satisfied");
+  });
+
+  it("runs the loop once the briefing button can be clicked", async () => {
+    await expect(
+      waitForWhilePresentCue(cuePage("Lead is now reserved", 1), {
+        target: "Continue",
+        appearWithinMs: 5000,
+        untilText: "You just accepted"
+      })
+    ).resolves.toBe("click");
+  });
+
+  it("fails when the claim button is still working after the budget", async () => {
+    await expect(
+      waitForWhilePresentCue(cuePage("Claiming…"), {
+        target: "Continue",
+        appearWithinMs: 30,
+        untilText: "You just accepted"
+      })
+    ).rejects.toThrow("claim still in progress");
+  });
+
+  it("does not spend a second settle budget when an overlay could be closed", async () => {
+    let overlays = 0;
+    const locator = {
+      first: () => locator,
+      or: () => locator,
+      and: () => locator,
+      count: async () => 0,
+      waitFor: async () => {
+        throw new Error("absent");
+      },
+      isEnabled: async () => 0,
+      click: async () => {}
+    };
+    const page = {
+      evaluate: async (_fn: unknown, arg: unknown) => {
+        if (arg && typeof arg === "object") {
+          overlays += 1;
+          return "Close";
+        }
+        return "claiming the lead".includes(String(arg));
+      },
+      waitForTimeout: async (ms: number) => {
+        await new Promise((resolve) => setTimeout(resolve, ms));
+      },
+      waitForLoadState: async () => {},
+      getByRole: () => locator,
+      getByText: () => locator,
+      locator: () => locator
+    };
+
+    const acted = await performActions(page, [
+      {
+        kind: "click_text_while_present",
+        target: "Continue",
+        value: "",
+        appearWithinMs: 30,
+        untilText: "You just accepted"
+      }
+    ]);
+
+    expect(acted.error).toContain("claim still in progress");
+    expect(overlays).toBe(0);
+  });
+
+  it("does not wait, and survives a page text read error, when there is no budget", async () => {
+    await expect(waitForWhilePresentCue({ evaluate: async () => "" }, { target: "Next" })).resolves.toBe(
+      "click"
+    );
+    await expect(
+      waitForWhilePresentCue(cuePage(""), {
+        target: "Continue",
+        appearWithinMs: 20,
+        untilText: "You just accepted"
+      })
+    ).resolves.toBe("click");
+  });
+
+  it("keeps the settle fields on a while-present action and caps the wait", () => {
+    const parsed = parseActions([
+      {
+        kind: "click_text_while_present",
+        target: "Continue",
+        appearWithinMs: 90000,
+        untilText: "  You just accepted  "
+      },
+      { kind: "click_text", target: "Accept", appearWithinMs: 1000, untilText: "nope" }
+    ]);
+    expect(parsed?.[0]).toMatchObject({
+      appearWithinMs: 60000,
+      untilText: "You just accepted"
+    });
+    expect(parsed?.[1]).not.toHaveProperty("appearWithinMs");
+    expect(parsed?.[1]).not.toHaveProperty("untilText");
   });
 });
 

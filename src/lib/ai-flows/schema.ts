@@ -835,7 +835,12 @@ const browseActionItemSchema = z
     // the visible label moves, and the stable control is
     // [data-test="submit-claim-referral"]. The primary target still waits
     // out the appear window first, so a late button is not skipped.
-    alternateTargets: z.array(z.string().min(1).max(300)).max(4).optional()
+    alternateTargets: z.array(z.string().min(1).max(300)).max(4).optional(),
+    // click_text_while_present only. Wait this long for the target to become
+    // clickable before the loop. A page that already shows untilText skips
+    // the clicks. Absent keeps a missing label as an immediate success.
+    appearWithinMs: z.number().int().min(1).max(60000).optional(),
+    untilText: z.string().min(1).max(200).optional()
   })
   .refine(
     (a) => !VALUE_REQUIRING_KINDS.has(a.kind) || (a.valueTemplate ?? "").length > 0,
