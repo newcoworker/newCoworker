@@ -676,7 +676,7 @@ describe("compiler reject paths", () => {
       }))
     ];
     const result = compileDeterministicScript({
-      definition,
+      definition: definition as { steps: FlowStep[] },
       definitionHash: HASH,
       phoneCountry: "MX",
       traces
@@ -1020,14 +1020,10 @@ describe("executeCompiledStep guards", () => {
     ).toMatchObject({ outcome: "fallback", reason: "runtime_error" });
     const phoneLine = script.steps[0];
     if (phoneLine.stepType === "classify") throw new Error("expected extract");
-    phoneLine.fields = phoneLine.fields.map((field) =>
-      field.name === "lead_phone"
-        ? {
-            ...field,
-            binding: { ...field.binding, valueKind: "phone" as const }
-          }
-        : field
-    );
+    phoneLine.fields = phoneLine.fields.map((field) => {
+      if (field.name !== "lead_phone" || field.binding.kind === "builtin_email") return field;
+      return { ...field, binding: { ...field.binding, valueKind: "phone" as const } };
+    });
     expect(
       executeCompiledStep(script, { ...base, sourceText: "Name: Ada\nPhone: abc" })
     ).toMatchObject({ outcome: "fallback", reason: "unsafe_value" });
@@ -1252,7 +1248,11 @@ function memoryDb(): CompiledScriptDb & { rows(table: string): Row[]; fail(table
       return builder;
     }
   };
-  return api as CompiledScriptDb & { rows(table: string): Row[]; fail(table: string): void; explode: boolean };
+  return api as unknown as CompiledScriptDb & {
+    rows(table: string): Row[];
+    fail(table: string): void;
+    explode: boolean;
+  };
 }
 
 describe("compiled script store", () => {
