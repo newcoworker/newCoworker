@@ -13,6 +13,10 @@
  *   - copies that archive onto the box over SSH stdin and rsyncs it into
  *     /opt/voice-bridge (excluding .env, node_modules, dist), so the existing
  *     STREAM_URL_SIGNING_SECRET / SUPABASE_* / etc. are preserved,
+ *   - rewrites GEMINI_LIVE_MODEL when it is still the previous fleet
+ *     default (gemini-3.8-live) or blank. An enterprise geminiLiveModel
+ *     wins. A leftover GEMINI_LIVE_KEEP_MODEL does not, so clearing the
+ *     pin migrates the tenant on the next redeploy,
  *   - verifies the contacts-aware bridge code landed (reads the unified
  *     `contacts` table, not the retired `customer_memories`), and
  *   - rebuilds ONLY the voice-bridge container, then health-checks :8090.
@@ -102,7 +106,7 @@ if (source.worktreeDiffers) {
     `[redeploy-voice-bridge] WARN: vps/voice-bridge in the working tree differs from ${source.commit}. Shipping the committed tree at that ref.`
   );
 }
-const remoteScript = buildVoiceBridgeRemoteScript(source);
+const { parseEnterpriseModels } = await import("../src/lib/plans/enterprise-models.ts");
 
 const { getActiveVpsSshKeyForBusiness, listActiveVpsSshKeys, newestKeyPerBusiness } =
   await import("../src/lib/db/vps-ssh-keys.ts");
@@ -194,6 +198,19 @@ const results: Array<{ businessId: string; status: "ok" | "failed" | "skipped"; 
 
 const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+/** Enterprise voice-model pin, or "" when this tenant uses the fleet default. */
+async function enterpriseGeminiLiveModel(businessId: string): Promise<string> {
+  const db = await createSupabaseServiceClient();
+  const { data, error } = await db
+    .from("businesses")
+    .select("enterprise_models")
+    .eq("id", businessId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  const row = data as { enterprise_models?: unknown } | null;
+  return parseEnterpriseModels(row?.enterprise_models)?.geminiLiveModel ?? "";
+}
+
 /**
  * Redeploy ONE tenant, converting any throw into a recorded failure.
  *
@@ -218,6 +235,22 @@ async function redeployOne(key: NonNullable<KeyRow>): Promise<(typeof results)[n
   console.log(`\n========== ${businessId} (vps ${key.hostinger_vps_id} @ ${ip}) ==========`);
   console.log(`User     : ${key.ssh_username || "root"}`);
   console.log(`Commit   : ${source.commit} (runner checkout, not a fetch on this box)`);
+
+  let enterpriseLiveModel = "";
+  try {
+    enterpriseLiveModel = await enterpriseGeminiLiveModel(businessId);
+  } catch (err) {
+    console.error(`[fail] could not read enterprise live model: ${errText(err)}`);
+    return { businessId, status: "failed", note: `enterprise-models: ${errText(err)}` };
+  }
+  console.log(
+    `Live pin : ${enterpriseLiveModel || "(none; a baked gemini-3.8-live migrates to gemini-live-1)"}`
+  );
+  const remoteScript = buildVoiceBridgeRemoteScript({
+    commit: source.commit,
+    archiveBase64: source.archiveBase64,
+    enterpriseLiveModel
+  });
 
   if (DRY_RUN) {
     console.log("[dry-run] target resolved; not connecting.");

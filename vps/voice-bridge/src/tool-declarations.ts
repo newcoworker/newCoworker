@@ -27,10 +27,12 @@ export type VoiceToolDeclaration = {
 };
 
 /**
- * Gemini 3.8 Live defaults tool calls to NON_BLOCKING: the model keeps
- * talking while the tool is still running. The phone bridge is written
- * the other way (transfer, book, hang up, then tell the model the result).
- * BLOCKING is the backwards-compatible mode Google documents for that.
+ * Gemini 3.8 Live and Gemini Live 1 default tool calls to NON_BLOCKING:
+ * the model keeps talking while the tool is still running. The phone
+ * bridge is written the other way (transfer, book, hang up, then tell
+ * the model the result). BLOCKING is the backwards-compatible mode
+ * Google documents for that. Live 1 honors BLOCKING only while
+ * thinkingLevel is omitted or MINIMAL, which is what live-model.ts sends.
  * The string matches @google/genai Behavior.BLOCKING. This file stays
  * free of that import so root tests can load the declarations.
  *

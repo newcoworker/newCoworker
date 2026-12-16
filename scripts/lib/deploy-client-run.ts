@@ -24,6 +24,7 @@ import {
   parseEnterpriseModels,
   type EnterpriseModels
 } from "@/lib/plans/enterprise-models";
+import { deployLiveModelEnv } from "../../vps/voice-bridge/src/live-model";
 import { cloudflareTunnelProvisionerFromEnv } from "@/lib/cloudflare/tunnel";
 import { quoteShellEnvValue } from "@/lib/provisioning/orchestrate";
 import { resolveDeployedVpsSize } from "@/lib/vps/size";
@@ -64,6 +65,10 @@ function buildDeployEnvPrefix(
   // No new secret on the box: the per-tenant token is already its ROWBOAT_GATEWAY_TOKEN,
   // so the in-deploy progress callback authenticates via the inbound binding.
   const progressToken = process.env.PROVISIONING_PROGRESS_TOKEN ?? gatewayToken;
+  const liveDeploy = deployLiveModelEnv({
+    enterpriseLiveModel: modelOverrides?.geminiLiveModel,
+    envLiveModel: process.env.GEMINI_LIVE_MODEL
+  });
 
   const explicitTunnel = typeof tunnelToken === "string" ? tunnelToken.trim() : "";
   const pairs: Array<[string, string]> = [
@@ -94,7 +99,8 @@ function buildDeployEnvPrefix(
     // stamp the internal key onto a customer box (which would misattribute
     // tenant spend as engineering spend in AI Studio).
     ["GOOGLE_API_KEY", process.env.GOOGLE_API_KEY_TENANTS ?? process.env.GOOGLE_API_KEY ?? ""],
-    ["GEMINI_LIVE_MODEL", modelOverrides?.geminiLiveModel ?? process.env.GEMINI_LIVE_MODEL ?? ""],
+    ["GEMINI_LIVE_MODEL", liveDeploy.model],
+    ["GEMINI_LIVE_KEEP_MODEL", liveDeploy.keepModel],
     // Prebuilt Gemini Live voice: per-BOX ops override only. The tenant's choice
     // lives in `business_telnyx_settings.voice_name`, read per call by the bridge
     // (no redeploy). Blank falls through to the platform default in the bridge.

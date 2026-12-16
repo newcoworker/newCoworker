@@ -82,7 +82,10 @@ export function isUnstableGeminiId(id: string): boolean {
     n.includes("-tts") ||
     n.includes("robotics") ||
     n.includes("transcribe") ||
-    n.includes("translate")
+    n.includes("translate") ||
+    // Gemini Live Duplex 1 is full-duplex Live Interactions, not the
+    // phone bridge's BidiGenerateContent session.
+    n.includes("duplex")
   );
 }
 
@@ -118,6 +121,21 @@ export function parseGeminiModelId(raw: string): GeminiParsedModel | null {
     family = "flagship";
   } else {
     family = "other";
+  }
+
+  // Gemini Live 1 naming (GA 2026-12-16): `gemini-live-1` and
+  // `gemini-live-duplex-1`. The trailing digit is a product generation,
+  // not gemini-N. Live 1 is the production successor of gemini-4-live,
+  // so it versions as [4, generation]. A later gemini-5-live still
+  // outranks it. Duplex stays unstable via isUnstableGeminiId.
+  const namedLive = /^gemini-live-(?:duplex-)?(\d+)(?:-|$)/i.exec(lower);
+  if (namedLive) {
+    return {
+      id: lower,
+      family,
+      version: [4, Number(namedLive[1])],
+      unstable
+    };
   }
 
   const versionMatch = /^gemini-(\d+)(?:\.(\d+))?/i.exec(lower);
@@ -211,19 +229,19 @@ export const GEMINI_MODEL_PINS: readonly GeminiModelPin[] = [
     id: "gemini-live",
     workers: ["Voice bridge (Gemini Live native audio)"],
     envVar: "GEMINI_LIVE_MODEL",
-    defaultModel: "gemini-3.8-live", // pragma: allowlist secret
+    defaultModel: "gemini-live-1", // pragma: allowlist secret
     family: "live",
     acceptsFamilies: ["live"],
     needsOpenAiCompat: false,
     autoAdopt: false,
     sources: [
       {
-        file: "vps/voice-bridge/src/index.ts",
-        mustContain: 'process.env.GEMINI_LIVE_MODEL ?? "gemini-3.8-live"' // pragma: allowlist secret
+        file: "vps/voice-bridge/src/live-model.ts",
+        mustContain: 'export const GEMINI_LIVE_MODEL_DEFAULT = "gemini-live-1"' // pragma: allowlist secret
       },
       {
         file: "vps/scripts/deploy-client.sh",
-        mustContain: "GEMINI_LIVE_MODEL=${GEMINI_LIVE_MODEL:-gemini-3.8-live}" // pragma: allowlist secret
+        mustContain: "GEMINI_LIVE_MODEL=${GEMINI_LIVE_MODEL:-gemini-live-1}" // pragma: allowlist secret
       }
     ]
   },

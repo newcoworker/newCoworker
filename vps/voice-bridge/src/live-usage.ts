@@ -21,6 +21,11 @@ export type GeminiLiveUsage = {
   promptAudioTokens: number;
   /** Portion of `outputTokens` that were AUDIO (assistant speech out). */
   outputAudioTokens: number;
+  /**
+   * Portion of `promptTokens` reported as cached input. Live 1 bills this
+   * slice at the implicit-cache rate. 0 when the frame has no cache count.
+   */
+  cachedPromptTokens: number;
   /** Gemini's own `totalTokenCount` (used to pick the latest cumulative frame). */
   totalTokens: number;
 };
@@ -44,6 +49,7 @@ export function readLiveUsage(message: unknown): GeminiLiveUsage | null {
       promptTokenCount?: number;
       responseTokenCount?: number;
       totalTokenCount?: number;
+      cachedContentTokenCount?: number;
       promptTokensDetails?: Array<{ modality?: unknown; tokenCount?: unknown }>;
       responseTokensDetails?: Array<{ modality?: unknown; tokenCount?: unknown }>;
     };
@@ -69,6 +75,24 @@ export function readLiveUsage(message: unknown): GeminiLiveUsage | null {
     outputTokens: typeof um.responseTokenCount === "number" ? um.responseTokenCount : 0,
     promptAudioTokens: audioOf(um.promptTokensDetails),
     outputAudioTokens: audioOf(um.responseTokensDetails),
+    cachedPromptTokens:
+      typeof um.cachedContentTokenCount === "number" && um.cachedContentTokenCount > 0
+        ? um.cachedContentTokenCount
+        : 0,
     totalTokens: typeof um.totalTokenCount === "number" ? um.totalTokenCount : 0
   };
+}
+
+/**
+ * Audio-weighted spend proxy used to choose between a usageMetadata frame
+ * and the duration floor. Uncached input at $3/1M, cached input at 5% of
+ * that ($0.15/1M, Live 1's audio cached rate), output at $12/1M. A missing
+ * cache count contributes nothing, so the proxy never undercounts a frame
+ * that did not report cache.
+ */
+export function liveUsageCostProxy(usage: GeminiLiveUsage | null): number {
+  if (!usage) return 0;
+  const prompt = Math.max(0, usage.promptTokens);
+  const cached = Math.min(prompt, Math.max(0, usage.cachedPromptTokens));
+  return (prompt - cached) * 3 + cached * 0.15 + Math.max(0, usage.outputTokens) * 12;
 }

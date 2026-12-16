@@ -79,12 +79,17 @@ because webchat is still on 2.5-flash-lite, then scored wait against
 Live. Those ids are older than the mid/flagship pins and cost more than
 webchat, so they are not candidates.
 
-The phone pin is `gemini-3.8-live` (issue #1879, adopted by hand). A
-`generateContent` 400 on that id means the Live API is WebSocket-only.
-`gemini-3.8-live-extended-thinking` is the same version and the wrong
-product: it needs async tools, and the bridge stamps `behavior: BLOCKING`
-on every declaration. Do not put extended-thinking, transcribe, or
-translate on `GEMINI_LIVE_MODEL`. The next newer live id still waits.
+The phone pin is `gemini-live-1` (GA 2026-12-16, adopted by hand, issue
+#2491). Connect falls back to `gemini-3.8-live` if Live 1 rejects the
+session. A `generateContent` 400 on a live id means the Live API is
+WebSocket-only. `gemini-live-1` versions as [4, 1], the production
+successor of `gemini-4-live`, so `gemini-4-live` does not outrank the
+pin. `gemini-3.8-live-extended-thinking` needs async tools, and the
+bridge stamps `behavior: BLOCKING` on every declaration (legal on Live 1
+only while thinkingLevel is omitted or MINIMAL). Do not put
+extended-thinking, transcribe, translate, or duplex
+(`gemini-live-duplex-1` is Live Interactions full-duplex) on
+`GEMINI_LIVE_MODEL`. The next newer live id still waits.
 
 ## Cursor Automation prompt
 

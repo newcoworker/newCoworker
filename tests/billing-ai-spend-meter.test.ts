@@ -70,6 +70,11 @@ describe("geminiPriceFor", () => {
     };
     expect(geminiPriceFor("gemini-3.1-flash-live-preview")).toEqual(liveRates); // pragma: allowlist secret
     expect(geminiPriceFor("gemini-3.8-live")).toEqual(liveRates);
+    expect(geminiPriceFor("gemini-live-1")).toEqual({
+      ...liveRates,
+      cachedIn: 0.0375,
+      cachedAudioIn: 0.15
+    });
   });
 });
 
@@ -142,6 +147,40 @@ describe("geminiCostMicrosFromUsage", () => {
         outputAudioTokens: 999
       })
     ).toBe(Math.ceil(100 * 3.0 + 200 * 12.0));
+  });
+
+  it("bills Live 1 cached input at 95% off and leaves uncached audio at the full rate", () => {
+    // 10k prompt: 9k audio + 1k text, and the 1k text is the cached prefix.
+    // 20k output: 19.5k audio + 500 text.
+    expect(
+      geminiCostMicrosFromUsage("gemini-live-1", {
+        promptTokens: 10_000,
+        outputTokens: 20_000,
+        promptAudioTokens: 9_000,
+        outputAudioTokens: 19_500,
+        cachedPromptTokens: 1_000
+      })
+    ).toBe(Math.ceil(1_000 * 0.0375 + 9_000 * 3.0 + 500 * 4.5 + 19_500 * 12.0));
+  });
+
+  it("assigns cache past the text prefix to audio, and does not discount 3.8-live", () => {
+    expect(
+      geminiCostMicrosFromUsage("gemini-live-1", {
+        promptTokens: 10_000,
+        outputTokens: 0,
+        promptAudioTokens: 9_000,
+        outputAudioTokens: 0,
+        cachedPromptTokens: 2_500
+      })
+    ).toBe(Math.ceil(1_000 * 0.0375 + 1_500 * 0.15 + 7_500 * 3.0));
+    // No cached rate on 3.8-live: a reported cache count still bills at full audio.
+    expect(
+      geminiCostMicrosFromUsage("gemini-3.8-live", {
+        promptTokens: 1_000,
+        outputTokens: 500,
+        cachedPromptTokens: 200
+      })
+    ).toBe(Math.ceil(1_000 * 3.0 + 500 * 12.0));
   });
 
   it("uses the text rate for audio tokens on a model without audio rates (fallback)", () => {

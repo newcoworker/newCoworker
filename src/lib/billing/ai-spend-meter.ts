@@ -54,7 +54,19 @@ function chatSpendWarningJustCrossed(
  * coordinator cues, tool JSON) stays on `in`/`out`. Omit the audio fields for
  * text-only models, everything then prices at `in`/`out`.
  */
-export type GeminiPricePer1M = { in: number; out: number; audioIn?: number; audioOut?: number };
+export type GeminiPricePer1M = {
+  in: number;
+  out: number;
+  audioIn?: number;
+  audioOut?: number;
+  /**
+   * Cached text input, per 1M. Absent means a reported cached-token count
+   * still bills at `in` (no invented discount).
+   */
+  cachedIn?: number;
+  /** Cached audio input, per 1M. Absent means cached audio bills at `audioIn`. */
+  cachedAudioIn?: number;
+};
 
 /** USD per 1M tokens, Google list prices (standard interactive tier). */
 export const GEMINI_PRICES_PER_1M: Record<string, GeminiPricePer1M> = {
@@ -77,10 +89,26 @@ export const GEMINI_PRICES_PER_1M: Record<string, GeminiPricePer1M> = {
   // cutover still hit this row. Google's pricing page lists the same
   // Standard rates for both ids (no separate intro promo on this SKU).
   "gemini-3.1-flash-live-preview": { in: 0.75, out: 4.5, audioIn: 3.0, audioOut: 12.0 },
-  // Gemini 3.8 Live (GA Sep 2026): the voice-bridge default. Same Standard
-  // list price as the 3.1 preview: text $0.75/$4.50, audio $3.00/$12.00
-  // ($0.005/min in, $0.018/min out at 25 audio tokens/sec).
+  // Gemini 3.8 Live (GA Sep 2026): previous voice-bridge default, still
+  // the connect fallback. Same Standard list price as the 3.1 preview:
+  // text $0.75/$4.50, audio $3.00/$12.00 ($0.005/min in, $0.018/min out
+  // at 25 audio tokens/sec). No cached-input rate: a cache count on this
+  // id bills at the full audio/text rate.
   "gemini-3.8-live": { in: 0.75, out: 4.5, audioIn: 3.0, audioOut: 12.0 },
+  // Gemini Live 1 (GA 2026-12-16): the voice-bridge default. Same Standard
+  // text and audio list price as 3.8-live. Implicit session-prefix caching
+  // only (explicit caches are rejected): cached input is 95% off, text
+  // $0.0375 and audio $0.15 per 1M. No storage fee. Meter the cached rate
+  // only for tokens Google reports as cached; the rest stays at full rate
+  // so a missing cache field never undercounts the fuse.
+  "gemini-live-1": {
+    in: 0.75,
+    out: 4.5,
+    audioIn: 3.0,
+    audioOut: 12.0,
+    cachedIn: 0.0375,
+    cachedAudioIn: 0.15
+  },
   // Gemini 3.5 Flash (GA May 2026). Output price includes thinking tokens, so
   // a medium/high reasoning compile is billed entirely at this rate.
   "gemini-3.5-flash": { in: 1.5, out: 9.0 },
@@ -146,11 +174,25 @@ export function geminiCostMicrosFromUsage(model: string, usage: GeminiUsage): nu
   }
   const promptText = promptTokens - promptAudio;
   const outputText = outputTokens - outputAudio;
+  // Cached tokens are a subset of prompt tokens. Live 1's implicit cache
+  // is the session prefix (instructions and tool declarations), so assign
+  // the cached count to text first, then to audio. When the audio split
+  // was missing, promptText is 0 and the whole cache bills at the audio
+  // cached rate, which does not undercount a text prefix.
+  const cached = Math.min(promptTokens, Math.max(0, usage.cachedPromptTokens ?? 0));
+  const cachedText = Math.min(cached, promptText);
+  const cachedAudio = Math.min(cached - cachedText, promptAudio);
+  const fullText = promptText - cachedText;
+  const fullAudio = promptAudio - cachedAudio;
   const audioIn = price.audioIn ?? price.in;
   const audioOut = price.audioOut ?? price.out;
+  const cachedIn = price.cachedIn ?? price.in;
+  const cachedAudioIn = price.cachedAudioIn ?? audioIn;
   return Math.ceil(
-    promptText * price.in +
-      promptAudio * audioIn +
+    fullText * price.in +
+      cachedText * cachedIn +
+      fullAudio * audioIn +
+      cachedAudio * cachedAudioIn +
       outputText * price.out +
       outputAudio * audioOut
   );

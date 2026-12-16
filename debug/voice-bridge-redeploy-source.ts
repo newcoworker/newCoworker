@@ -183,14 +183,31 @@ function assertArchiveBase64(archiveBase64: string): void {
  * and rebuilds only that container. No git. Each command is its own
  * statement so `set -e` stops on the first failure (an `&&` list would not).
  */
+/** Model ids this script may embed into the remote bash. Empty means no pin. */
+export function shellSingleQuoteLiveModel(value: string): string {
+  if (value === "") return "''";
+  if (!/^gemini-[a-z0-9][a-z0-9.-]*$/.test(value)) {
+    throw new Error(`refusing to embed live model id ${JSON.stringify(value)}`);
+  }
+  return `'${value}'`;
+}
+
 export function buildVoiceBridgeRemoteScript(source: {
   commit: string;
   archiveBase64: string;
+  /**
+   * Enterprise `geminiLiveModel` for this box, or "". The remote script
+   * migrates a baked `gemini-3.8-live` to `gemini-live-1` unless this pin
+   * or `GEMINI_LIVE_KEEP_MODEL=1` says to keep the current id.
+   * Lockstep with `planPreservedLiveModelEnv`.
+   */
+  enterpriseLiveModel?: string;
 }): string {
   assertCommitSha(source.commit);
   assertArchiveBase64(source.archiveBase64);
   const commit = source.commit;
   const archiveBase64 = source.archiveBase64;
+  const enterpriseLiveModel = shellSingleQuoteLiveModel(source.enterpriseLiveModel ?? "");
   return `set -euo pipefail
 DEST=/opt/voice-bridge
 COMMIT='${commit}'
@@ -216,6 +233,49 @@ if ! grep -q '${CONTACTS_MARKER}' "$SRC/src/index.ts"; then
 fi
 echo "== rsync voice-bridge (preserve .env + node_modules + dist) =="
 rsync -a --delete --exclude .env --exclude node_modules --exclude dist "$SRC/" "$DEST/"
+echo "== migrate preserved GEMINI_LIVE_MODEL (planPreservedLiveModelEnv) =="
+ENV_FILE="$DEST/.env"
+ENTERPRISE_LIVE_MODEL=${enterpriseLiveModel}
+current_model=""
+if grep -qE '^GEMINI_LIVE_MODEL=' "$ENV_FILE"; then
+  current_model=$(grep -E '^GEMINI_LIVE_MODEL=' "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d "\\"'")
+fi
+next_model="$current_model"
+next_keep=""
+if [ -n "$ENTERPRISE_LIVE_MODEL" ]; then
+  next_model="$ENTERPRISE_LIVE_MODEL"
+  if [ "$ENTERPRISE_LIVE_MODEL" = "gemini-3.8-live" ]; then
+    next_keep=1
+  fi
+elif [ -z "$current_model" ]; then
+  next_model="gemini-live-1"
+elif [ "$current_model" = "gemini-3.8-live" ]; then
+  next_model="gemini-live-1"
+fi
+rewrite_env_key() {
+  key="$1"
+  value="$2"
+  file="$3"
+  tmp=$(mktemp)
+  awk -v key="$key" -v value="$value" '
+    BEGIN { found = 0 }
+    index($0, key "=") == 1 {
+      if (found == 0) {
+        print key "=" value
+        found = 1
+      }
+      next
+    }
+    { print }
+    END {
+      if (found == 0) print key "=" value
+    }
+  ' "$file" > "$tmp"
+  mv "$tmp" "$file"
+}
+rewrite_env_key GEMINI_LIVE_MODEL "$next_model" "$ENV_FILE"
+rewrite_env_key GEMINI_LIVE_KEEP_MODEL "$next_keep" "$ENV_FILE"
+echo "GEMINI_LIVE_MODEL=$next_model GEMINI_LIVE_KEEP_MODEL=\${next_keep:-<empty>}"
 echo "== verify contacts-aware bridge code landed =="
 if ! grep -q '${CONTACTS_MARKER}' "$DEST/src/index.ts"; then
   echo "ERROR: bridge source does not read the unified contacts table, wrong/old code synced" >&2

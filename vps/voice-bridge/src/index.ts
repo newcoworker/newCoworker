@@ -8,6 +8,8 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { WebSocketServer, type RawData, type WebSocket } from "ws";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { loadEnv } from "./load-env.js";
+import { resolveGeminiLiveModel } from "./live-model.js";
+import { liveUsageCostProxy } from "./live-usage.js";
 import { notifyInboundCallCompleted } from "./inbound-call-completed-notify.js";
 import {
   createGeminiTelnyxBridge,
@@ -757,6 +759,7 @@ function estimateLiveUsageFromDuration(
     outputTokens: tokens,
     promptAudioTokens: tokens,
     outputAudioTokens: tokens,
+    cachedPromptTokens: 0,
     totalTokens: tokens * 2
   };
 }
@@ -814,7 +817,8 @@ async function meterGeminiLiveSpend(params: {
           promptTokens: params.usage.promptTokens,
           outputTokens: params.usage.outputTokens,
           promptAudioTokens: params.usage.promptAudioTokens,
-          outputAudioTokens: params.usage.outputAudioTokens
+          outputAudioTokens: params.usage.outputAudioTokens,
+          cachedPromptTokens: params.usage.cachedPromptTokens
         }
       })
     });
@@ -2481,7 +2485,18 @@ async function bootGeminiCall(args: {
       }
       const warnBeforeMs = readPositiveMs("GEMINI_LIVE_SESSION_WARN_BEFORE_MS", 60 * 1000);
       const finalNudgeBeforeMs = readPositiveMs("GEMINI_LIVE_SESSION_FINAL_NUDGE_MS", 15 * 1000);
-      const model = process.env.GEMINI_LIVE_MODEL ?? "gemini-3.8-live";
+      const resolvedLive = resolveGeminiLiveModel(
+        process.env.GEMINI_LIVE_MODEL,
+        process.env.GEMINI_LIVE_KEEP_MODEL
+      );
+      if (resolvedLive.rejected) {
+        console.warn("voice-bridge: ignoring incompatible GEMINI_LIVE_MODEL", {
+          callControlId,
+          rejected: resolvedLive.rejected,
+          model: resolvedLive.model
+        });
+      }
+      const model = resolvedLive.model;
 
       if (
         !ws &&
@@ -2782,6 +2797,7 @@ async function bootGeminiCall(args: {
         callControlId,
         apiKey,
         model,
+        fallbackModel: resolvedLive.fallback,
         sessionMaxMs,
         budgetCapped,
         warnBeforeMs,
@@ -2885,7 +2901,7 @@ async function bootGeminiCall(args: {
       geminiGetIvrGateOutcome = bridge.getIvrGateOutcome;
       geminiGetCallbackBooking = bridge.getCallbackBooking;
       attachTelnyxSocket = bridge.attachTelnyxSocket;
-      geminiLiveModel = model;
+      geminiLiveModel = bridge.model;
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
       console.error("voice-bridge: Gemini Live unavailable (continuing without AI audio)", reason);
@@ -3383,12 +3399,10 @@ function main(): void {
               // Meter whichever implies MORE spend (never undercount). A sparse or
               // early cumulative usageMetadata frame can under-report a long call
               // (e.g. only a small promptTokenCount was ever seen), so when the
-              // duration-based floor is larger we use it instead. Compare by a
-              // Live-audio cost proxy (input ≈ $3/1M, output ≈ $12/1M).
-              const liveCostProxy = (u: GeminiLiveUsage | null): number =>
-                u ? u.promptTokens * 3 + u.outputTokens * 12 : 0;
+              // duration-based floor is larger we use it instead. The proxy
+              // discounts only a reported cached slice (Live 1 implicit cache).
               const useCaptured =
-                liveCostProxy(captured) >= liveCostProxy(durationEstimate);
+                liveUsageCostProxy(captured) >= liveUsageCostProxy(durationEstimate);
               const usage = useCaptured ? captured : durationEstimate;
               // A truthy-but-zero usage (session opened, no tokens billed) must
               // still RELEASE the hold, meterGeminiLiveSpend skips the settle
