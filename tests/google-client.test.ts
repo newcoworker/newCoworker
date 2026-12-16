@@ -408,4 +408,31 @@ describe("getGoogleAccessToken", () => {
       expect.objectContaining({ status: "healthy", notify: false })
     );
   });
+
+  it("keeps the refresh outcome when the health note fails", async () => {
+    vi.mocked(getWorkspaceConnectionSecrets).mockResolvedValue(
+      secrets({ businessId: BIZ, tokenExpiresAt: new Date(NOW).toISOString() }) as never
+    );
+    vi.mocked(updateWorkspaceConnectionAccessToken).mockResolvedValue("stored" as never);
+    vi.mocked(refreshGoogleTokens).mockResolvedValueOnce({
+      accessToken: "at-fresh",
+      refreshToken: null,
+      expiresAt: new Date(NOW + 3_600_000),
+      grantedScope: FULL_SCOPE
+    });
+    recordProviderSignal.mockRejectedValueOnce(new Error("health write failed"));
+    await expect(getGoogleAccessToken(ROW, NOW)).resolves.toBe("at-fresh");
+
+    recordProviderSignal.mockRejectedValueOnce(new Error("health write failed"));
+    vi.mocked(refreshGoogleTokens).mockRejectedValueOnce(
+      new GoogleOAuthError("invalid_grant", "revoked", 400)
+    );
+    await expect(getGoogleAccessToken(ROW, NOW)).resolves.toBeNull();
+
+    recordProviderSignal.mockRejectedValueOnce(new Error("health write failed"));
+    vi.mocked(refreshGoogleTokens).mockRejectedValueOnce(
+      new GoogleOAuthError("request_failed", "Google token endpoint failed (503)", 503)
+    );
+    await expect(getGoogleAccessToken(ROW, NOW)).rejects.toThrow(/503/);
+  });
 });

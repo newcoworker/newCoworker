@@ -372,6 +372,38 @@ describe("getZoomAccessToken", () => {
     expect(updateZoomTokens).not.toHaveBeenCalled();
   });
 
+  it("keeps the refresh outcome when the health note fails", async () => {
+    const stale = row({ token_expires_at: new Date(NOW - 1000).toISOString() });
+    getZoomConnection.mockResolvedValue(stale);
+    refreshZoomTokens.mockResolvedValueOnce({
+      accessToken: "new-access",
+      refreshToken: "new-refresh",
+      expiresAt: new Date(NOW + 3_600_000),
+      scope: "meeting:read"
+    });
+    updateZoomTokens.mockResolvedValueOnce("stored");
+    recordProviderSignal.mockRejectedValueOnce(new Error("health write failed"));
+    await expect(getZoomAccessToken(BIZ, NOW)).resolves.toBe("new-access");
+    expect(logger.warn).toHaveBeenCalledWith(
+      "zoom connection health note failed",
+      expect.objectContaining({ status: "healthy", error: "health write failed" })
+    );
+
+    recordProviderSignal.mockRejectedValueOnce(new Error("health write failed"));
+    refreshZoomTokens.mockRejectedValueOnce(new ZoomOAuthError("invalid_grant", "revoked", 400));
+    await expect(getZoomAccessToken(BIZ, NOW)).resolves.toBeNull();
+    expect(markNeedsReauth).toHaveBeenCalled();
+
+    recordProviderSignal.mockRejectedValueOnce(new Error("health write failed"));
+    refreshZoomTokens.mockRejectedValueOnce(
+      new ZoomOAuthError("request_failed", "Zoom token endpoint failed (503)", 503)
+    );
+    await expect(getZoomAccessToken(BIZ, NOW)).rejects.toMatchObject({
+      code: "request_failed",
+      status: 503
+    });
+  });
+
   it("adopts a concurrent instance's rotation instead of deactivating on invalid_grant", async () => {
     getZoomConnection.mockResolvedValueOnce(
       row({ token_expires_at: new Date(NOW - 1000).toISOString() })

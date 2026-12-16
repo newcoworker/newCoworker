@@ -53,6 +53,40 @@ import { markConnectionNeedsReauth, stampConnectionHealthy } from "@/lib/connect
 import { isTransientProviderStatus, missingGoogleWorkspaceScopes } from "@/lib/connections/health";
 import { providerCallBlocked, recordProviderSignal } from "@/lib/connections/health-monitor";
 
+/**
+ * Health rows are advisory. A write failure must not turn a finished refresh
+ * into an error: invalid_grant has to return null, and a live access token
+ * has to be handed out.
+ */
+async function noteGoogleHealth(signal: {
+  businessId: string;
+  connectionId: string;
+  status: "healthy" | "degraded" | "needs_reauth" | "missing_scope";
+  httpStatus?: number | null;
+  detail?: string | null;
+  notify?: boolean;
+  provider?: "google";
+}): Promise<void> {
+  try {
+    await recordProviderSignal({
+      provider: "google",
+      businessId: signal.businessId,
+      connectionId: signal.connectionId,
+      status: signal.status,
+      httpStatus: signal.httpStatus,
+      detail: signal.detail,
+      notify: signal.notify
+    });
+  } catch (err) {
+    logger.warn("google connection health note failed", {
+      businessId: signal.businessId,
+      connectionId: signal.connectionId,
+      status: signal.status,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+}
+
 /** Refresh when less than this much validity remains. */
 export const GOOGLE_TOKEN_REFRESH_MARGIN_MS = 60_000;
 
@@ -78,7 +112,7 @@ async function refreshAndPersist(row: WorkspaceConnectionSecrets): Promise<strin
       });
       await markConnectionNeedsReauth("workspace_oauth_connections", row.id);
       if (row.businessId) {
-        await recordProviderSignal({
+        await noteGoogleHealth({
           provider: "google",
           businessId: row.businessId,
           connectionId: row.id,
@@ -96,7 +130,7 @@ async function refreshAndPersist(row: WorkspaceConnectionSecrets): Promise<strin
         isTransientProviderStatus(err.status))
     ) {
       if (row.businessId) {
-        await recordProviderSignal({
+        await noteGoogleHealth({
           provider: "google",
           businessId: row.businessId,
           connectionId: row.id,
@@ -134,7 +168,7 @@ async function refreshAndPersist(row: WorkspaceConnectionSecrets): Promise<strin
     });
     if (row.businessId) {
       const missing = missingGoogleWorkspaceScopes(tokens.grantedScope);
-      await recordProviderSignal({
+      await noteGoogleHealth({
         provider: "google",
         businessId: row.businessId,
         connectionId: row.id,

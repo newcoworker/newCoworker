@@ -95,7 +95,7 @@ async function refreshAndPersist(
         connectionId: row.id
       });
       await markConnectionNeedsReauth("zoom_connections", row.id);
-      await recordProviderSignal({
+      await noteZoomHealth({
         provider: "zoom",
         businessId,
         connectionId: row.id,
@@ -110,7 +110,7 @@ async function refreshAndPersist(
         err.code === "upstream_unreachable" ||
         isTransientProviderStatus(err.status))
     ) {
-      await recordProviderSignal({
+      await noteZoomHealth({
         provider: "zoom",
         businessId,
         connectionId: row.id,
@@ -146,7 +146,7 @@ async function refreshAndPersist(
         error: String(err)
       });
     });
-    await recordProviderSignal({
+    await noteZoomHealth({
       provider: "zoom",
       businessId,
       connectionId: row.id,
@@ -283,34 +283,52 @@ export async function zoomApiRequest(
   return result;
 }
 
+type ZoomHealthSignal = {
+  businessId: string;
+  connectionId: string;
+  status: "healthy" | "degraded" | "needs_reauth" | "missing_scope";
+  httpStatus?: number | null;
+  detail?: string | null;
+  notify?: boolean;
+  preserveMissingScope?: boolean;
+  provider?: "zoom";
+};
+
 /**
- * Health rows are advisory. A lookup or write failure must not turn a
- * finished Zoom call into an error: creating a meeting is not idempotent,
- * and a thrown bookkeeping error would also hide the original API error.
+ * Health rows are advisory. A write failure must not hide a finished refresh
+ * or a finished API call: the new Zoom refresh token is already the only one
+ * that works, and creating a meeting is not idempotent.
  */
-async function noteZoomRequestHealth(
-  businessId: string,
-  signal: {
-    status: "healthy" | "degraded" | "needs_reauth" | "missing_scope";
-    httpStatus?: number;
-    detail?: string;
-    notify?: boolean;
-    preserveMissingScope?: boolean;
-  }
-): Promise<void> {
+async function noteZoomHealth(signal: ZoomHealthSignal): Promise<void> {
   try {
-    const row = await getZoomConnection(businessId);
-    if (!row) return;
     await recordProviderSignal({
       provider: "zoom",
-      businessId,
-      connectionId: row.id,
+      businessId: signal.businessId,
+      connectionId: signal.connectionId,
       status: signal.status,
       httpStatus: signal.httpStatus,
       detail: signal.detail,
       notify: signal.notify,
       preserveMissingScope: signal.preserveMissingScope
     });
+  } catch (err) {
+    logger.warn("zoom connection health note failed", {
+      businessId: signal.businessId,
+      connectionId: signal.connectionId,
+      status: signal.status,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+}
+
+async function noteZoomRequestHealth(
+  businessId: string,
+  signal: Omit<ZoomHealthSignal, "businessId" | "connectionId" | "provider">
+): Promise<void> {
+  try {
+    const row = await getZoomConnection(businessId);
+    if (!row) return;
+    await noteZoomHealth({ ...signal, businessId, connectionId: row.id });
   } catch (err) {
     logger.warn("zoom connection health note failed", {
       businessId,
