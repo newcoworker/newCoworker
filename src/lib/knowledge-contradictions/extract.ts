@@ -1464,18 +1464,41 @@ function placesIn(sentence: string): Array<{ index: number; end: number; token: 
   return kept;
 }
 
-/** Comma and semicolon clauses. "and" stays inside a clause so two places joined by "and" stay ambiguous. */
-function hourClauses(sentence: string): Array<{ start: number; end: number; text: string }> {
-  const clauses: Array<{ start: number; end: number; text: string }> = [];
+type HourClause = { start: number; end: number; text: string };
+
+function clauseHasHours(text: string): boolean {
+  return new RegExp(HOURS_RE.source, "i").test(text);
+}
+
+/**
+ * Comma and semicolon always split. "and" splits only when both sides
+ * state hours ("downtown 9am-5pm and uptown 10am-6pm"). "downtown and
+ * uptown, open 9am-5pm" stays one place list, so it is not one location.
+ */
+function hourClauses(sentence: string): HourClause[] {
+  const clauses: HourClause[] = [];
   const breaks = /[,;]/g;
   let start = 0;
   let match: RegExpExecArray | null;
   while ((match = breaks.exec(sentence)) !== null) {
-    clauses.push({ start, end: match.index, text: sentence.slice(start, match.index) });
+    clauses.push(...splitAndRanges({ start, end: match.index, text: sentence.slice(start, match.index) }));
     start = match.index + match[0].length;
   }
-  clauses.push({ start, end: sentence.length, text: sentence.slice(start) });
+  clauses.push(...splitAndRanges({ start, end: sentence.length, text: sentence.slice(start) }));
   return clauses;
+}
+
+function splitAndRanges(clause: HourClause): HourClause[] {
+  const parts = clause.text.split(/\band\b/i);
+  if (parts.length < 2 || !parts.every((part) => clauseHasHours(part))) return [clause];
+  const pieces: HourClause[] = [];
+  let cursor = 0;
+  for (const part of parts) {
+    const local = clause.text.indexOf(part, cursor);
+    pieces.push({ start: clause.start + local, end: clause.start + local + part.length, text: part });
+    cursor = local + part.length;
+  }
+  return pieces;
 }
 
 /**
@@ -1495,13 +1518,26 @@ function hoursPlaceToken(text: string, at: number): string | null {
   // The last clause runs through the end of the sentence, so local is inside one.
   /* c8 ignore next */
   if (clauseIndex < 0) clauseIndex = clauses.length - 1;
-  const clause = clauses[clauseIndex] as { start: number; end: number; text: string };
+  const clause = clauses[clauseIndex] as HourClause;
   const own = placesIn(clause.text);
   if (own.length === 1) return (own[0] as { token: string }).token;
   if (own.length > 1) return null;
+  const next = clauses[clauseIndex + 1];
+  // "9am-5pm, at the north studio": the place sits in the next clause
+  // and that clause has no hours of its own.
+  if (next && !clauseHasHours(next.text)) {
+    const trailing = placesIn(next.text);
+    if (trailing.length === 1) return (trailing[0] as { token: string }).token;
+  }
   if (clauseIndex === 0) return null;
-  const previous = clauses[clauseIndex - 1] as { text: string };
-  if (new RegExp(HOURS_RE.source, "i").test(previous.text)) return null;
+  const previous = clauses[clauseIndex - 1] as HourClause;
+  if (clauseHasHours(previous.text)) return null;
+  // That place-only clause already belongs to an earlier range
+  // ("9am-5pm, at the north studio, 10am-6pm").
+  const beforePrevious = clauseIndex >= 2 ? (clauses[clauseIndex - 2] as HourClause) : undefined;
+  if (beforePrevious && clauseHasHours(beforePrevious.text) && placesIn(beforePrevious.text).length === 0) {
+    return null;
+  }
   const inherited = placesIn(previous.text);
   if (inherited.length === 1) return (inherited[0] as { token: string }).token;
   return null;
@@ -2509,9 +2545,6 @@ function labelFromRole(match: RegExpExecArray): string {
   return "business line";
 }
 
-/** A courtesy title that marks the words before "business line" as a person. */
-const PERSON_TITLE = /^(?:Coach|Dr|Mr|Mrs|Ms|Miss|Prof)$/;
-
 /**
  * A titled person immediately before the business-line phrase in this
  * window ("Coach Brett business line"). One modifier ("Current business
@@ -2524,10 +2557,14 @@ function personBeforeBusinessPhrase(window: string): boolean {
   const match = roleRe.exec(window);
   if (!match) return false;
   const before = window.slice(0, match.index).replace(/[\s:;|/-]+$/g, "");
-  const name = /([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})$/.exec(before);
+  // "Dr. Smith" and "Head Coach Brett". The title may carry a period
+  // and need not be the first word.
+  const name =
+    /((?:[A-Z][a-z]+\s+){0,2}(?:Coach|Dr|Mr|Mrs|Ms|Miss|Prof)\.?\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)$/.exec(
+      before
+    );
   if (!name) return false;
-  const parts = (name[1] as string).split(/\s+/);
-  if (!PERSON_TITLE.test(parts[0] as string)) return false;
+  const parts = (name[1] as string).replace(/\./g, "").split(/\s+/);
   return !parts.some((part) => PHONE_NAME_BLOCK.has(part));
 }
 

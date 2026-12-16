@@ -2043,6 +2043,13 @@ describe("dayQualifiedExcerptSpans", () => {
     expect(
       extractFacts(input("Coach Main business line: (480) 555-0102.")).find((fact) => fact.kind === "phone")?.label
     ).toBe("business line");
+    expect(
+      extractFacts(input("Dr. Smith business line: (480) 555-0103.")).find((fact) => fact.kind === "phone")?.label
+    ).toBe("staff line");
+    expect(
+      extractFacts(input("Head Coach Brett business line: (612) 888-9005.")).find((fact) => fact.kind === "phone")
+        ?.label
+    ).toBe("staff line");
     const team = extractFacts(input("### Team & handoffs\nKingsley Moyo 7808003760"));
     expect(team.find((fact) => fact.kind === "phone")?.label).toBe("kingsley moyo's number");
     const bareName = extractFacts(input("BA Fitness 6128889005"));
@@ -2060,6 +2067,20 @@ describe("dayQualifiedExcerptSpans", () => {
       input("Downtown location open 9am-5pm, uptown location open 10am-6pm.")
     ).filter((fact) => fact.kind === "hours");
     expect(places.map((fact) => fact.factKey).sort()).toEqual(["hours@downtown", "hours@uptown"]);
+    const joined = extractFacts(
+      input("Downtown location open 9am-5pm and uptown location open 10am-6pm.")
+    ).filter((fact) => fact.kind === "hours");
+    expect(joined.map((fact) => fact.factKey).sort()).toEqual(["hours@downtown", "hours@uptown"]);
+    expect(
+      extractFacts(input("Open 9am-5pm, at the north studio.")).find((fact) => fact.kind === "hours")?.factKey
+    ).toBe("hours@north");
+    const afterComma = extractFacts(input("Open 9am-5pm, at the north studio, 10am-6pm.")).filter(
+      (fact) => fact.kind === "hours"
+    );
+    expect(afterComma.map((fact) => `${fact.factKey}:${fact.displayValue}`).sort()).toEqual([
+      "hours:10am-6pm",
+      "hours@north:9am-5pm"
+    ]);
     expect(
       extractFacts(input("Downtown location, open 9am-5pm.")).find((fact) => fact.kind === "hours")?.factKey
     ).toBe("hours@downtown");
