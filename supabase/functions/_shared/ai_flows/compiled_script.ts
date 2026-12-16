@@ -529,6 +529,14 @@ function previewBinding(
   return finishValue(scanned, binding.absentValue);
 }
 
+// A single owner word is not safe once the lead negates it. "don't call"
+// still contains "call", so the model has to decide.
+function hasNegation(text: string): boolean {
+  const lower = text.toLowerCase();
+  if (lower.includes("n't")) return true; // pragma: allowlist secret
+  return /\b(?:not|no|never|dont|cannot|cant)\b/.test(lower);
+}
+
 function containsNeedle(haystack: string, needle: string): boolean {
   const text = haystack.toLowerCase();
   const want = needle.toLowerCase();
@@ -878,7 +886,14 @@ export function executeCompiledStep(raw: unknown, request: ExecuteRequest): Comp
     if (plan.stepType === "classify") {
       if (request.saveAs !== plan.saveAs) return { outcome: "fallback", reason: "schema_mismatch" };
       const categories = (request.categories ?? []).map((category) => category.value);
-      return runClassify(plan, request.sourceText, categories);
+      const ran = runClassify(plan, request.sourceText, categories);
+      // Replay still sees the keyword hit, so a plan whose needle matches a
+      // text the model left unclear is rejected. A live hit on negated wording
+      // ("don't call") is not trusted and goes back to the model.
+      if (ran.outcome === "hit" && hasNegation(request.sourceText)) {
+        return { outcome: "fallback", reason: "negated_classify" };
+      }
+      return ran;
     }
     const usesPhone = plan.fields.some((field) => field.binding.valueKind === "phone");
     if (usesPhone && script.phoneCountry !== request.phoneCountry) {

@@ -351,6 +351,39 @@ describe("compileDeterministicScript", () => {
     expect(result.ok).toBe(false);
   });
 
+  it("falls back to the model when a classify hit is negated", async () => {
+    const definition = classifyDefinition();
+    const definitionHash = await hashFlowDefinition(definition);
+    const result = compileDeterministicScript({
+      definition,
+      definitionHash,
+      phoneCountry: "unset",
+      traces: classifyTraces()
+    });
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (!result.ok) return;
+    const request = {
+      definitionHash,
+      stepId: "s_classify",
+      stepType: "classify",
+      phoneCountry: "unset" as const,
+      categories: [{ value: "wants_call" }, { value: "not_interested" }],
+      saveAs: "intent"
+    };
+    expect(executeCompiledStep(result.script, { ...request, sourceText: "don't call me" })).toMatchObject({
+      outcome: "fallback",
+      reason: "negated_classify"
+    });
+    expect(executeCompiledStep(result.script, { ...request, sourceText: "do not call me" })).toMatchObject({
+      outcome: "fallback",
+      reason: "negated_classify"
+    });
+    expect(executeCompiledStep(result.script, { ...request, sourceText: "Please call me" })).toMatchObject({
+      outcome: "hit",
+      vars: { intent: "wants_call" }
+    });
+  });
+
   it("refuses a classify plan while a declared category has never been seen", () => {
     const definition = classifyDefinition();
     const step = definition.steps[0];
