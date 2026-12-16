@@ -8,6 +8,7 @@ import {
   destructiveVerbs,
   isDestructiveLabel,
   normalizeLabel,
+  expectedOutcomeNeedles,
   pageShowsExpected,
   visionEvidenceHolds
 } from "../vps/aiflow-render/browse_heal.mjs";
@@ -92,6 +93,17 @@ describe("browse heal decisions", () => {
       controls: []
     });
     expect(filled.decision).toBe("handoff");
+    const unlabeled = decideBrowseHeal({
+      failure: "missing_control",
+      action: { kind: "click_selector", target: "#claim" },
+      pageText: "You just accepted",
+      expectText: "You just accepted",
+      controls: [{ role: "button", name: "Accept" }]
+    });
+    expect(unlabeled.decision).toBe("already_done");
+    expect(expectedOutcomeNeedles("")).toEqual([]);
+    expect(expectedOutcomeNeedles("You just accepted")).toContain("referral claimed");
+    expect(expectedOutcomeNeedles("Saved locally")).toEqual(["saved locally"]);
     const decision = decideBrowseHeal({
       failure: "missing_control",
       action: { kind: "click_text", target: "Accept" },
@@ -454,6 +466,32 @@ describe("browse heal inside the render session", () => {
     expect(repeated.clicked).toBe(false);
     expect(repeated.report?.reason).toContain("may already have landed");
     expect(clicks()).toBe(0);
+
+    const { page: rolePage, clicks: roleClicks } = healPage({
+      text: "Step 2",
+      controls: [{ role: "button", name: "Continue" }]
+    });
+    const roleMiss = await tryHealFailedAction(
+      rolePage,
+      { kind: "click_role", target: "button", value: "Next" },
+      new Error("locator.click: Timeout 10000ms exceeded.\nwaiting for locator('button')")
+    );
+    expect(roleMiss.recovered).toBe(true); // pragma: allowlist secret
+    expect(roleMiss.clicked).toBe(true); // pragma: allowlist secret
+    expect(roleClicks()).toBe(1);
+
+    const { page: started, clicks: startedClicks } = healPage({
+      text: "Still open",
+      controls: [{ role: "button", name: "Accept" }]
+    });
+    const startedClick = await tryHealFailedAction(
+      started,
+      { kind: "click_selector", target: 'button:has-text("Accept")' },
+      new Error("locator.click: Timeout 10000ms exceeded. attempting click action")
+    );
+    expect(startedClick.clicked).toBe(false);
+    expect(startedClick.report?.reason).toContain("may already have landed");
+    expect(startedClicks()).toBe(0);
   });
 
   it("recovers a missed confirmation by clicking Continue, then re-reads the page", async () => {
@@ -492,6 +530,33 @@ describe("browse heal inside the render session", () => {
     });
     expect(blocked.ok).toBe(false);
     expect(blocked.report?.reason).toContain("did not accept the click");
+
+    const synonym = healPage({
+      text: ["Lead is now reserved", "Referral claimed. Here is the phone."],
+      controls: [{ role: "button", name: "Continue" }]
+    });
+    let needles: string[] = [];
+    (synonym.page as { waitForFunction?: unknown }).waitForFunction = async (
+      fn: (list: string[]) => boolean,
+      arg: string[]
+    ) => {
+      needles = arg;
+      const previous = (globalThis as { document?: unknown }).document;
+      (globalThis as { document?: unknown }).document = {
+        body: { innerText: "Referral claimed. Here is the phone." }
+      };
+      try {
+        if (!fn(arg)) throw new Error("timeout");
+      } finally {
+        (globalThis as { document?: unknown }).document = previous;
+      }
+    };
+    const synonymResult = await recoverExpectText(synonym.page, {
+      expectText: "You just accepted",
+      actions: [{ kind: "click_text", target: "Next" }]
+    });
+    expect(synonymResult.ok).toBe(true); // pragma: allowlist secret
+    expect(needles).toContain("referral claimed");
   });
 
   it("counts a healed click as a completed action inside performActions", async () => {

@@ -162,6 +162,36 @@ export function pageShowsExpected(expectText, pageText) {
 }
 
 /**
+ * Phrases that satisfy the postcondition, including accepted confirmation
+ * synonyms. The render wait uses this list so a page that already says
+ * "Referral claimed" is not held for the raw "You just accepted" timeout.
+ */
+export function expectedOutcomeNeedles(expectText) {
+  const needle = normalizeLabel(expectText);
+  if (!needle) return [];
+  const out = [needle];
+  for (const group of SUCCESS_GROUPS) {
+    const inGroup = group.some((phrase) => phrase === needle || needle.includes(phrase));
+    if (!inGroup) continue;
+    for (const phrase of group) {
+      if (phrase.length >= 8 && !out.includes(phrase)) out.push(phrase);
+    }
+  }
+  return out;
+}
+
+const CLICK_KINDS = new Set([
+  "click_text",
+  "click_text_while_present",
+  "click_selector",
+  "click_role"
+]);
+
+function isClickAction(action) {
+  return CLICK_KINDS.has(String(action?.kind ?? ""));
+}
+
+/**
  * A model hint counts as "already done" only when it quotes a phrase that
  * is actually on the page. The model does not get to declare success.
  */
@@ -316,10 +346,11 @@ export function decideBrowseHeal(input) {
     controls: controls.slice(0, 12)
   });
   // A fill or select that failed must not be skipped just because the
-  // confirmation is already on the page. Only a click, or the postcondition
-  // check after the clicks have already run, can be "already done".
-  const clickMiss = failure === "missing_control" && wanted.mode !== "none" && Boolean(wanted.label);
-  const mayAlreadyBeDone = failure === "expect_text" || clickMiss;
+  // confirmation is already on the page. Any click can, including a CSS
+  // selector with no readable label: the outcome is what matters, and a
+  // claim that already landed must not be reported as a miss.
+  const mayAlreadyBeDone =
+    failure === "expect_text" || (failure === "missing_control" && isClickAction(action));
 
   if (mayAlreadyBeDone && expectText && pageShowsExpected(expectText, pageText)) {
     return {

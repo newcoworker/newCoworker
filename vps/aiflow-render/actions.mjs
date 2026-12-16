@@ -13,7 +13,7 @@
  *   condenseError(msg)        -> bounded error string that keeps the reason
  */
 
-import { decideBrowseHeal, pageShowsExpected } from "./browse_heal.mjs";
+import { decideBrowseHeal, expectedOutcomeNeedles, pageShowsExpected } from "./browse_heal.mjs";
 
 // Per-navigation timeout. Also the ceiling on the post-action network-quiet wait.
 export const NAV_TIMEOUT_MS = Number(process.env.AIFLOW_RENDER_TIMEOUT_MS ?? 30000);
@@ -2568,6 +2568,43 @@ const HEALABLE_ERROR =
   /no matching control on the page|timeout \d+ms exceeded|waiting for locator/i;
 /** A timeout can fire after the click was sent. Do not press that control again. */
 const CLICK_MAY_HAVE_LANDED = /timeout \d+ms exceeded/i;
+// click_text resolves the control first and throws "no matching control"
+// when it is absent, so a timeout there means the click itself was attempted.
+// click_selector and click_role report a missing control with the same
+// Playwright timeout. Only a log that shows the click started counts as
+// "may already have landed" for those kinds.
+const CLICK_WAS_ATTEMPTED =
+  /attempting click action|intercepts pointer events|element is not stable|waiting for element to be visible, enabled and stable/i;
+
+function clickMayHaveLanded(action, message) {
+  if (!CLICK_MAY_HAVE_LANDED.test(message)) return false;
+  const kind = String(action?.kind ?? "");
+  if (kind === "click_text" || kind === "click_text_while_present") return true; // pragma: allowlist secret
+  return CLICK_WAS_ATTEMPTED.test(message);
+}
+
+/**
+ * Wait until the page shows the expected outcome or an accepted synonym.
+ * Returns as soon as either is visible. A page with no waitForFunction
+ * falls through and the caller reads the text itself.
+ */
+async function waitForHealOutcome(page, expectText) {
+  const needles = expectedOutcomeNeedles(expectText);
+  if (needles.length === 0) return false;
+  try {
+    await page.waitForFunction(
+      (list) => {
+        const hay = (document.body?.innerText ?? "").toLowerCase();
+        return list.some((needle) => hay.includes(needle));
+      },
+      needles,
+      { timeout: EXPECT_TEXT_TIMEOUT_MS }
+    );
+    return true; // pragma: allowlist secret
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Interactive controls currently on the page: buttons, links, and submits,
@@ -2681,7 +2718,7 @@ export async function tryHealFailedAction(page, action, error, opts = {}) {
     if (decision.decision === "already_done") {
       return { recovered: true, clicked: false, report: asStoredHeal(decision, { applied: true }) }; // pragma: allowlist secret
     }
-    if (decision.decision === "retry_control" && CLICK_MAY_HAVE_LANDED.test(message)) {
+    if (decision.decision === "retry_control" && clickMayHaveLanded(action, message)) {
       return {
         recovered: false,
         clicked: false,
@@ -2753,7 +2790,7 @@ export async function recoverExpectText(page, opts) {
       })
     };
   }
-  const appeared = await waitForExpectedText(page, expectText);
+  const appeared = await waitForHealOutcome(page, expectText);
   const after = appeared ? expectText : await readHealPageText(page);
   if (appeared || pageShowsExpected(expectText, after)) {
     return {

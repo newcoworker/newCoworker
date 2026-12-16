@@ -9,6 +9,7 @@ export function destructiveVerbs(label: unknown): string[];
 export function isDestructiveLabel(label: unknown): boolean;
 export function actionWantedLabel(action: unknown): { label: string; mode: string };
 export function pageShowsExpected(expectText: unknown, pageText: unknown): boolean;
+export function expectedOutcomeNeedles(expectText: unknown): string[];
 export function visionEvidenceHolds(pageText: unknown, hint: unknown): boolean;
 export function controlsWithVisionHint(
   controls: unknown,
