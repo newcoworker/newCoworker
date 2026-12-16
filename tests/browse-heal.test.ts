@@ -273,7 +273,7 @@ describe("browse heal decisions", () => {
     expect(hinted.healedTarget).toBe("Continue");
   });
 
-  it("trusts a vision quote only when that phrase is on the page", () => {
+  it("does not let a vision quote mark the step done", () => {
     expect(visionEvidenceHolds("hello", { evidence: "short" })).toBe(false);
     expect(visionEvidenceHolds("hello", null)).toBe(false);
     expect(visionEvidenceHolds("You just accepted", { evidence: "You just accepted" })).toBe(true); // pragma: allowlist secret
@@ -286,13 +286,22 @@ describe("browse heal decisions", () => {
 
     const quoted = decideBrowseHeal({
       failure: "expect_text",
-      expectText: "Update saved",
+      expectText: "You just accepted",
       pageText: "Referral claimed by the team",
       actions: [],
       vision: { evidence: "Referral claimed", control: "Decline" }
     });
     expect(quoted.decision).toBe("already_done");
-    expect(quoted.confidence).toBe("synonym");
+    expect(quoted.confidence).toBe("exact");
+
+    const unrelated = decideBrowseHeal({
+      failure: "expect_text",
+      expectText: "Update saved",
+      pageText: "Referral claimed by the team",
+      actions: [],
+      vision: { evidence: "Referral claimed", control: "Decline" }
+    });
+    expect(unrelated.decision).toBe("handoff");
 
     const punctuation = decideBrowseHeal({
       failure: "missing_control",

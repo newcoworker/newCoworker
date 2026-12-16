@@ -192,8 +192,8 @@ function isClickAction(action) {
 }
 
 /**
- * A model hint counts as "already done" only when it quotes a phrase that
- * is actually on the page. The model does not get to declare success.
+ * Whether a model quote is actually on the page. A quote never marks the
+ * step done by itself. The page text has to satisfy the expected outcome.
  */
 export function visionEvidenceHolds(pageText, hint) {
   const evidence = String(hint?.evidence ?? "").trim();
@@ -361,21 +361,10 @@ export function decideBrowseHeal(input) {
       reason: "the page already shows the expected outcome"
     };
   }
-  const vision = input?.vision;
-  if (
-    mayAlreadyBeDone &&
-    vision &&
-    visionEvidenceHolds(pageText, vision) &&
-    pageShowsExpected(String(vision.evidence ?? ""), pageText)
-  ) {
-    return {
-      ...base,
-      decision: "already_done",
-      applied: true, // pragma: allowlist secret
-      confidence: "synonym",
-      reason: "the page already shows the outcome the vision check quoted"
-    };
-  }
+  // A vision quote never marks the step done on its own. The page text
+  // has to satisfy the configured expectation. A heading or an unrelated
+  // status line the model quotes is not an outcome. The quote can still
+  // name a candidate control, through controlsWithVisionHint above.
   if (healClicks >= HEAL_MAX_CLICKS) {
     return { ...base, reason: "heal click budget is spent" };
   }
