@@ -595,16 +595,36 @@ function compileExtract(meta: ExtractMeta, traces: CompileTrace[], country: Phon
   return plan;
 }
 
+/**
+ * A saved classify choice, or null when the plan does not claim this text.
+ * `expected` is the model's category, or null when the model chose none
+ * (`unclear` or any value the step does not declare).
+ */
+function classifyPlanMisses(
+  plan: CompiledClassifyPlan,
+  source: string,
+  categories: string[],
+  expected: string | null
+): boolean {
+  const ran = runClassify(plan, source, categories);
+  const choice = ran.outcome === "hit" ? ran.vars[plan.saveAs] : null;
+  return choice !== expected;
+}
+
 function compileClassify(meta: ClassifyMeta, traces: CompileTrace[]): CompiledClassifyPlan | null {
   const grouped = new Map<string, string[]>();
+  const negatives: string[] = [];
   let kept = 0;
   const keys = new Set<string>();
   for (const trace of traces) {
     if (trace.stepType !== "classify") continue;
     if (!trace.sourceText.trim() || trace.sourceText.length > MAX_STORED_SOURCE_CHARS) continue;
     const choice = trace.output[meta.saveAs];
-    if (typeof choice !== "string" || !VAR_NAME.test(choice)) continue;
-    if (!meta.categories.some((category) => category.value === choice)) continue;
+    if (typeof choice !== "string") continue;
+    if (!meta.categories.some((category) => category.value === choice)) {
+      negatives.push(trace.sourceText);
+      continue;
+    }
     const list = grouped.get(choice) ?? [];
     list.push(trace.sourceText);
     grouped.set(choice, list);
@@ -625,6 +645,15 @@ function compileClassify(meta: ClassifyMeta, traces: CompileTrace[]): CompiledCl
     saveAs: meta.saveAs,
     rules
   };
+  const categories = meta.categories.map((category) => category.value);
+  const checks: { source: string; expected: string | null }[] = [];
+  for (const [categoryValue, sources] of grouped) {
+    for (const source of sources) checks.push({ source, expected: categoryValue });
+  }
+  for (const source of negatives) checks.push({ source, expected: null });
+  for (const check of checks) {
+    if (classifyPlanMisses(plan, check.source, categories, check.expected)) return null;
+  }
   return plan;
 }
 

@@ -309,6 +309,48 @@ describe("compileDeterministicScript", () => {
     ).toMatchObject({ outcome: "fallback", reason: "source_too_large" });
   });
 
+  it("rejects a classify needle that also matches a text the model left unclear", () => {
+    const result = compileDeterministicScript({
+      definition: classifyDefinition(),
+      definitionHash: HASH,
+      phoneCountry: "unset",
+      traces: [
+        ...classifyTraces(),
+        {
+          stepId: "s_classify",
+          stepType: "classify",
+          sourceText: "please call me but I have not decided",
+          output: { intent: "unclear" }
+        }
+      ]
+    });
+    expect(result.ok).toBe(false);
+  });
+
+  it("rejects a call needle that also matches a decline phrased as do not call", () => {
+    const result = compileDeterministicScript({
+      definition: classifyDefinition(),
+      definitionHash: HASH,
+      phoneCountry: "unset",
+      traces: [
+        ...classifyTraces().filter((trace) => trace.output.intent === "wants_call"),
+        {
+          stepId: "s_classify",
+          stepType: "classify",
+          sourceText: "do not call me",
+          output: { intent: "not_interested" }
+        },
+        {
+          stepId: "s_classify",
+          stepType: "classify",
+          sourceText: "do not call again",
+          output: { intent: "not_interested" }
+        }
+      ]
+    });
+    expect(result.ok).toBe(false);
+  });
+
   it("refuses unstable, thin, or unsafe training sets", () => {
     expect(
       compileDeterministicScript({
