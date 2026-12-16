@@ -2,7 +2,14 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import WebSocket from "ws";
-import { GoogleGenAI, Modality, Type, type LiveServerMessage, type Session } from "@google/genai";
+import {
+  GoogleGenAI,
+  Modality,
+  ThinkingLevel,
+  Type,
+  type LiveServerMessage,
+  type Session
+} from "@google/genai";
 import {
   GEMINI_DEVELOPER_API_VERSION,
   geminiDeveloperClientOptions
@@ -73,6 +80,12 @@ import { buildVoiceToolDeclarations, withBlockingToolBehavior } from "./tool-dec
 import { resolveVoiceName } from "./voice-name.js";
 import { voicemailPlausiblyDelivered } from "./voicemail-timing.js";
 import { liveTranscriptionConfig } from "./asr-language-hints.js";
+import {
+  buildLiveSpeechConfig,
+  connectGeminiLiveWithFallback,
+  firstAudioLatencyMs,
+  liveConnectExtras
+} from "./live-model.js";
 import { createBookingSlotLog } from "./booking-slot-log.js";
 import {
   decideIvrPress,
@@ -515,6 +528,11 @@ export type GeminiBridgeOptions = {
   callControlId: string;
   apiKey: string;
   model: string;
+  /**
+   * Opened once when `model` throws during connect. Null skips the retry.
+   * A mid-call socket close does not switch models.
+   */
+  fallbackModel?: string | null;
   /** Hard stop for this Live session (ms). */
   sessionMaxMs: number;
   /**
@@ -963,6 +981,8 @@ async function callVoiceTool(
  * Gemini Live (native audio) ↔ Telnyx bidirectional L16 @16 kHz JSON media frames.
  */
 export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promise<{
+  /** Model id that actually accepted the Live session (fallback when the primary threw). */
+  model: string;
   onTelnyxMessage: (rawUtf8: string) => void;
   teardown: () => Promise<void>;
   /** Hand a pre-opened session the Telnyx socket once the call is answered. */
@@ -2174,8 +2194,9 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       parameters: { type: Type.OBJECT, properties: {}, required: [] }
     });
   }
-  // Stamp BLOCKING on the way out. Gemini 3.8 Live otherwise keeps
-  // talking while transfer, booking, or hangup is still in flight.
+  // Stamp BLOCKING on the way out. Live otherwise keeps talking while
+  // transfer, booking, or hangup is still in flight. Live 1 only accepts
+  // BLOCKING while thinking stays MINIMAL, which liveConnectExtras sends.
   const toolsForSession =
     declarations.length > 0
       ? [{ functionDeclarations: withBlockingToolBehavior(declarations) as never }]
@@ -2222,9 +2243,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     tenantVoiceName: opts.tenantVoiceName,
     envVoiceName: process.env.VOICE_NAME
   });
-  const speechConfig = {
-    speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } }
-  };
+  const speechConfig = buildLiveSpeechConfig(voiceName);
 
   // Hoisted so the spoken-number guard learns every number the instruction
   // legitimately carries (the vault profile phone, flow-context numbers, the
@@ -2283,17 +2302,42 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       );
   numberGuard?.allowText(systemInstructionText);
 
-  session = await ai.live.connect({
+  let connectedModel = opts.model;
+  let setupCompleteAtMs: number | null = null;
+  // A rejected connect can still emit onclose after the throw. That close
+  // must not mark the call ended, or the fallback session would ignore
+  // every message. Callbacks from an older attempt no-op.
+  let liveAttempt = 0;
+  const opened = await connectGeminiLiveWithFallback({
     model: opts.model,
-    config: {
-      responseModalities: [Modality.AUDIO],
-      ...(speechConfig as Record<string, unknown>),
-      ...(transcriptionConfig as Record<string, unknown>),
-      systemInstruction: systemInstructionText,
-      tools: toolsForSession
+    fallbackModel: opts.fallbackModel ?? null,
+    onFallback: ({ from, to, error }) => {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn("gemini-bridge: Live model refused the session, retrying on fallback", {
+        callControlId: opts.callControlId,
+        from,
+        to,
+        message
+      });
+      emitDiag("voice_bridge_gemini_model_fallback", { from, to, message });
     },
-    callbacks: {
+    connect: (model) => {
+      const mine = ++liveAttempt;
+      return ai.live.connect({
+        model,
+        config: {
+          responseModalities: [Modality.AUDIO],
+          ...(speechConfig as Record<string, unknown>),
+          ...(transcriptionConfig as Record<string, unknown>),
+          ...(liveConnectExtras(model).thinkingConfig
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+            : {}),
+          systemInstruction: systemInstructionText,
+          tools: toolsForSession
+        },
+        callbacks: {
       onmessage: (message: LiveServerMessage) => {
+        if (mine !== liveAttempt) return;
         if (ended) return;
         // Capture cumulative token usage for billing. Gemini Live reports
         // running session totals, so keep the frame with the largest total,
@@ -2347,7 +2391,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         }
         if (!diag.setupCompleteLogged && message.setupComplete) {
           diag.setupCompleteLogged = true;
-          const msFromCallStart = Date.now() - callStartedAtMs;
+          setupCompleteAtMs = Date.now();
+          const msFromCallStart = setupCompleteAtMs - callStartedAtMs;
           console.log("gemini-bridge: setupComplete", {
             callControlId: opts.callControlId,
             msFromCallStart
@@ -2518,12 +2563,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               if (outSamples.length === 0) continue;
               if (!diag.firstDownlinkLogged) {
                 diag.firstDownlinkLogged = true;
+                const msFromSetupComplete =
+                  setupCompleteAtMs === null
+                    ? null
+                    : firstAudioLatencyMs(setupCompleteAtMs, Date.now());
                 console.log("gemini-bridge: first downlink chunk", {
                   callControlId: opts.callControlId,
                   mimeType: chunk.mimeType,
                   inRate,
                   inSamples: inSamples.length,
-                  outSamples: outSamples.length
+                  outSamples: outSamples.length,
+                  msFromSetupComplete
                 });
               }
               diag.downlinkFrames += 1;
@@ -2540,6 +2590,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         if (transcriptFrame.turnComplete) suppressTurnAudio = false;
       },
       onerror: (e: ErrorEvent) => {
+        if (mine !== liveAttempt) return;
         console.error("gemini-bridge: Live API error", {
           callControlId: opts.callControlId,
           message: e.message ?? String(e),
@@ -2554,6 +2605,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         }
       },
       onclose: (e?: CloseEvent) => {
+        if (mine !== liveAttempt) return;
         // Always log; previously this was silent and masked upstream session
         // drops (quota / model rejects / config error) as "silence after
         // ringback" because the bridge looked healthy from the Telnyx side.
@@ -2593,7 +2645,11 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         }
       }
     }
+    });
+    }
   });
+  session = opened.session;
+  connectedModel = opened.model;
 
   // Feed every coordinator text cue to the spoken-number guard from ONE
   // choke point rather than at each of the dozen cue sites: a cue site added
@@ -2637,7 +2693,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   emitDiag("voice_bridge_gemini_session_start", {
     sdk_version: GENAI_SDK_VERSION,
     api_version: GEMINI_DEVELOPER_API_VERSION,
-    model: opts.model,
+    model: connectedModel,
+    fell_back: connectedModel !== opts.model,
     transcription_enabled: Boolean(transcriptRecorder),
     number_guard: Boolean(numberGuard),
     deterministic_voicemail: Boolean(opts.deterministicVoicemail),
@@ -4041,6 +4098,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   };
 
   return {
+    model: connectedModel,
     onTelnyxMessage,
     teardown,
     attachTelnyxSocket,

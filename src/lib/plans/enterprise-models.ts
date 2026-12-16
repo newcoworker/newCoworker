@@ -166,6 +166,10 @@ const liveModel = z
   .refine((m) => !m.includes("extended-thinking"), {
     message:
       "Extended-thinking live models require async tools, and the phone bridge waits for each tool result"
+  })
+  .refine((m) => !m.includes("duplex"), {
+    message:
+      "Duplex live models are full-duplex Live Interactions sessions, and the phone bridge uses BidiGenerateContent"
   });
 
 export const enterpriseModelsSchema = z

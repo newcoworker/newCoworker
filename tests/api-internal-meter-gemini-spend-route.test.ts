@@ -101,6 +101,31 @@ describe("POST /api/internal/meter-gemini-spend", () => {
     });
   });
 
+  it("forwards a Live 1 cached prompt token count", async () => {
+    vi.mocked(verifyGatewayTokenForBusiness).mockResolvedValue(true); // pragma: allowlist secret
+    const body = {
+      businessId: VALID_BIZ,
+      model: "gemini-live-1",
+      callControlId: "v3:abc123",
+      usage: {
+        promptTokens: 4_000,
+        outputTokens: 100,
+        promptAudioTokens: 800,
+        outputAudioTokens: 100,
+        cachedPromptTokens: 3_200
+      }
+    };
+    const res = await post(body, { Authorization: "Bearer per-tenant" });
+    expect(res.status).toBe(200);
+    expect(meterGeminiSpendForBusiness).toHaveBeenCalledWith({
+      businessId: VALID_BIZ,
+      model: "gemini-live-1",
+      surface: "vps_voice_live",
+      callControlId: "v3:abc123",
+      usage: body.usage
+    });
+  });
+
   it("400s on a negative audio token count", async () => {
     vi.mocked(verifyGatewayTokenForBusiness).mockResolvedValue(true);
     const res = await post(

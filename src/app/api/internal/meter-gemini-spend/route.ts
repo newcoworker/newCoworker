@@ -39,7 +39,10 @@ const bodySchema = z.object({
     // Optional modality split (Gemini Live voice): the audio portion of the
     // prompt/output tokens, priced at the audio rate. Omitted for text surfaces.
     promptAudioTokens: z.number().finite().nonnegative().optional(),
-    outputAudioTokens: z.number().finite().nonnegative().optional()
+    outputAudioTokens: z.number().finite().nonnegative().optional(),
+    // Live 1 implicit session-prefix cache. Omitted on text surfaces and on
+    // frames that did not report cachedContentTokenCount.
+    cachedPromptTokens: z.number().finite().nonnegative().optional()
   })
 });
 

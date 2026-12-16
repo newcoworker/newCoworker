@@ -57,6 +57,12 @@ describe("enterpriseModelsSchema", () => {
       }).success
     ).toBe(false);
     expect(
+      enterpriseModelsSchema.safeParse({ geminiLiveModel: "gemini-live-duplex-1" }).success
+    ).toBe(false);
+    expect(
+      enterpriseModelsSchema.safeParse({ geminiLiveModel: "gemini-live-1" }).success
+    ).toBe(true); // pragma: allowlist secret
+    expect(
       enterpriseModelsSchema.safeParse({ geminiLiveModel: "gemini-3.8-live" }).success
     ).toBe(true);
   });

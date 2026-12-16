@@ -251,11 +251,20 @@ describe("recommendForPin", () => {
   };
 
   it("waits on a live-family successor and skips a text Flash on the live pin", () => {
-    const rec = recommendForPin(pinByIdRequired("gemini-live"), "gemini-3.9-live", ctx);
+    const rec = recommendForPin(pinByIdRequired("gemini-live"), "gemini-5-live", ctx);
     expect(rec.verdict).toBe("wait");
-    expect(recommendForPin(pinByIdRequired("gemini-live"), "gemini-3.8-live", ctx).verdict).toBe(
+    expect(recommendForPin(pinByIdRequired("gemini-live"), "gemini-live-1", ctx).verdict).toBe(
       "already"
     );
+    expect(recommendForPin(pinByIdRequired("gemini-live"), "gemini-3.8-live", ctx).verdict).toBe(
+      "skip"
+    );
+    expect(recommendForPin(pinByIdRequired("gemini-live"), "gemini-4-live", ctx).verdict).toBe(
+      "skip"
+    );
+    expect(
+      recommendForPin(pinByIdRequired("gemini-live"), "gemini-live-duplex-1", ctx).verdict
+    ).toBe("skip");
     // Same numeric version as the GA pin: extended-thinking is a different
     // product (async tools), not a newer voice. Issue #1879.
     expect(
@@ -435,9 +444,12 @@ describe("findNewerCandidates / evaluateListedModels", () => {
     expect(
       findNewerCandidates(
         [
-          "gemini-3.9-live",
+          "gemini-5-live",
+          "gemini-live-1",
+          "gemini-4-live",
           "gemini-3.8-live",
           "gemini-3.8-live-extended-thinking",
+          "gemini-live-duplex-1",
           "gemini-3.1-flash-native-audio",
           "gemini-3.5-live-translate-preview",
           "gemini-2.5-flash-native-audio-preview-09-2025"
@@ -445,7 +457,7 @@ describe("findNewerCandidates / evaluateListedModels", () => {
         GEMINI_MODEL_PINS,
         PRICES
       )
-    ).toEqual(["gemini-3.9-live"]);
+    ).toEqual(["gemini-5-live"]);
   });
 
   it("drops transcribe and translate Live SKUs as unstable, not wait candidates", () => {
@@ -456,12 +468,13 @@ describe("findNewerCandidates / evaluateListedModels", () => {
         [
           "gemini-3.5-transcribe-live",
           "gemini-3.5-live-translate",
-          "gemini-3.9-live"
+          "gemini-live-duplex-1",
+          "gemini-5-live"
         ],
         GEMINI_MODEL_PINS,
         PRICES
       )
-    ).toEqual(["gemini-3.9-live"]);
+    ).toEqual(["gemini-5-live"]);
   });
 
   it("surfaces a cheap-pin successor that is newer than webchat but older than the mid pins", () => {
@@ -707,14 +720,14 @@ describe("formatEvalReport", () => {
 
   it("renders wait for a live-family successor, not for a text Flash", () => {
     const report = evaluateListedModels({
-      listedIds: ["gemini-3.9-live"],
+      listedIds: ["gemini-5-live"],
       pins: GEMINI_MODEL_PINS,
-      probes: { "gemini-3.9-live": okProbe("gemini-3.9-live") },
+      probes: { "gemini-5-live": okProbe("gemini-5-live") },
       prices: PRICES,
       generatedAt: "t"
     });
     const text = formatEvalReport(report);
-    expect(text).toContain("## gemini-3.9-live");
+    expect(text).toContain("## gemini-5-live");
     expect(text).toContain("### wait");
     expect(text).not.toContain("### adopt");
     expect(reportHasWait(report)).toBe(true);

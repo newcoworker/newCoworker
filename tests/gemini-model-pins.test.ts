@@ -37,6 +37,7 @@ describe("isUnstableGeminiId", () => {
     expect(isUnstableGeminiId("gemini-robotics-er-1.5-preview")).toBe(true);
     expect(isUnstableGeminiId("gemini-3.5-transcribe-live")).toBe(true);
     expect(isUnstableGeminiId("gemini-3.5-live-translate")).toBe(true);
+    expect(isUnstableGeminiId("gemini-live-duplex-1")).toBe(true); // pragma: allowlist secret
   });
 
   it("lets a GA flash id through", () => {
@@ -180,7 +181,19 @@ describe("GEMINI_MODEL_PINS", () => {
     const live = pinById("gemini-live");
     expect(live).toBeDefined();
     expect(live?.autoAdopt).toBe(false);
-    expect(live?.defaultModel).toBe("gemini-3.8-live");
+    expect(live?.defaultModel).toBe("gemini-live-1");
+    expect(parseGeminiModelId("gemini-live-1")).toEqual({
+      id: "gemini-live-1",
+      family: "live",
+      version: [4, 1],
+      unstable: false
+    });
+    expect(parseGeminiModelId("gemini-live-duplex-1")).toMatchObject({
+      family: "live",
+      version: [4, 1],
+      unstable: true // pragma: allowlist secret
+    });
+    expect(parseGeminiModelId("gemini-4-live")?.version).toEqual([4, 0]);
     expect(parseGeminiModelId(live!.defaultModel)?.unstable).toBe(false);
     expect(parseGeminiModelId(live!.defaultModel)?.family).toBe("live");
     for (const source of live!.sources) {

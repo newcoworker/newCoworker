@@ -103,7 +103,7 @@ export function EnterpriseModelsEditor({
             className={inputCls}
             value={geminiLiveModel}
             onChange={(e) => setGeminiLiveModel(e.target.value)}
-            placeholder="gemini-3.8-live"
+            placeholder="gemini-live-1"
             maxLength={64}
           />
         </label>

@@ -79,6 +79,12 @@ export type GeminiUsage = {
    */
   promptAudioTokens?: number;
   outputAudioTokens?: number;
+  /**
+   * Portion of `promptTokens` Google billed as cached input (Live 1
+   * implicit session-prefix cache, or generateContent implicit cache).
+   * Absent means no discount.
+   */
+  cachedPromptTokens?: number;
 };
 
 export type GeminiGenerateTextResult = {
