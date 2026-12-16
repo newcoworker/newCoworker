@@ -290,6 +290,12 @@ export function maxReplyPromptAtMs(args: {
   ownerPromptAt?: readonly unknown[];
   countOwnerPrompts: boolean;
   countWaitingReplies?: boolean;
+  /**
+   * When false, sibling approval stamps do not count. The owner-reply
+   * prompt table still does, so an answered relay keeps an older gate closed.
+   * Defaults to counting the stamps.
+   */
+  countApprovalStamps?: boolean;
 }): number | null {
   let best: number | null = null;
   for (const run of args.runs) {
@@ -309,11 +315,13 @@ export function maxReplyPromptAtMs(args: {
       }
     }
     if (!args.countOwnerPrompts) continue;
-    const approval = run.context?.approval;
-    if (approval && typeof approval === "object" && !Array.isArray(approval) && approval.prompted_at != null) {
-      best = consider(best, approval.prompted_at);
-    } else if (run.status === "awaiting_approval") {
-      best = consider(best, run.updated_at);
+    if (args.countApprovalStamps !== false) {
+      const approval = run.context?.approval;
+      if (approval && typeof approval === "object" && !Array.isArray(approval) && approval.prompted_at != null) {
+        best = consider(best, approval.prompted_at);
+      } else if (run.status === "awaiting_approval") {
+        best = consider(best, run.updated_at);
+      }
     }
   }
   if (args.countOwnerPrompts) {
@@ -337,7 +345,7 @@ export async function lookupLatestReplyPromptAtMs(
   supabase: AnyClient,
   businessId: string,
   sender: string,
-  opts: { countOwnerPrompts: boolean; countWaitingReplies?: boolean }
+  opts: { countOwnerPrompts: boolean; countWaitingReplies?: boolean; countApprovalStamps?: boolean }
 ): Promise<{ ok: true; atMs: number | null } | { ok: false }> {
   try {
     const recent = await supabase
@@ -388,7 +396,8 @@ export async function lookupLatestReplyPromptAtMs(
         sender,
         ownerPromptAt,
         countOwnerPrompts: opts.countOwnerPrompts,
-        countWaitingReplies: opts.countWaitingReplies !== false
+        countWaitingReplies: opts.countWaitingReplies !== false,
+        countApprovalStamps: opts.countApprovalStamps
       })
     };
   } catch (e) {

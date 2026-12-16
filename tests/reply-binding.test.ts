@@ -445,6 +445,33 @@ describe("maxReplyPromptAtMs", () => {
     ).toBe(NOW - 10);
   });
 
+  it("keeps the owner-relay clock and drops sibling approval stamps when asked", () => {
+    const runs: ReplyPromptRun[] = [
+      {
+        status: "awaiting_approval",
+        updated_at: new Date(NOW).toISOString(),
+        context: { approval: { prompted_at: new Date(NOW).toISOString() } }
+      }
+    ];
+    expect(
+      maxReplyPromptAtMs({
+        runs,
+        sender,
+        countOwnerPrompts: true, // pragma: allowlist secret
+        countApprovalStamps: false,
+        ownerPromptAt: [NOW - 4000]
+      })
+    ).toBe(NOW - 4000);
+    expect(
+      maxReplyPromptAtMs({
+        runs,
+        sender,
+        countOwnerPrompts: true, // pragma: allowlist secret
+        ownerPromptAt: [NOW - 4000]
+      })
+    ).toBe(NOW);
+  });
+
   it("does not treat a later updated_at as the prompt once prompted_at is stored", () => {
     const runs: ReplyPromptRun[] = [
       {

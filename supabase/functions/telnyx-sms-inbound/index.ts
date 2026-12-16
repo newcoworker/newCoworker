@@ -3667,21 +3667,7 @@ async function settleOwnerApprovalReply(
   }
 ): Promise<SmsApprovalSettlement> {
   if (!looksLikeApprovalCommand(args.reply)) return { kind: "none" };
-  // The latest owner-relay prompt blocks an older gate even after it was
-  // answered. Offers and waits are already in newerOtherAtMs. An answered
-  // prompt must keep counting, or a later digit would reopen a stale gate.
-  let newerOtherAtMs = args.newerOtherAtMs;
-  const prompt = await supabase
-    .from("sms_owner_reply_prompts")
-    .select("created_at")
-    .eq("business_id", args.businessId)
-    .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  if (!prompt.error) {
-    const at = timeOf((prompt.data as { created_at?: unknown } | null)?.created_at);
-    if (at != null && (newerOtherAtMs == null || at > newerOtherAtMs)) newerOtherAtMs = at;
-  }
+  const newerOtherAtMs = args.newerOtherAtMs;
   const taskQuery = await supabase
     .from("owner_delegated_tasks")
     .select("id, subject, body, action_label, created_at, expires_at")
@@ -5266,7 +5252,8 @@ serve(async (req: Request) => {
           if (ownerForward && from === ownerForward) {
             const appr = await loadPendingApproval();
             const newerOther = await lookupLatestReplyPromptAtMs(supabase, businessId, from, {
-              countOwnerPrompts: false
+              countOwnerPrompts: true, // pragma: allowlist secret
+              countApprovalStamps: false
             });
             if (newerOther.ok && cachedApprovalRows) {
               const settled = await settleOwnerApprovalReply(supabase, {
@@ -5737,7 +5724,8 @@ serve(async (req: Request) => {
         .limit(10);
       if (apprErr) return null;
       const newerOther = await lookupLatestReplyPromptAtMs(supabase, businessId, from, {
-        countOwnerPrompts: false
+        countOwnerPrompts: true, // pragma: allowlist secret
+        countApprovalStamps: false
       });
       if (!newerOther.ok) return null;
       const settled = await settleOwnerApprovalReply(supabase, {
