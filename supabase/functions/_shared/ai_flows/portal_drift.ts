@@ -262,7 +262,7 @@ async function loadWatches(db: PortalDriftDb): Promise<{ watches: PortalWatch[];
 type PreviousLoad =
   | { ok: false; error: string }
   | {
-      ok: true;
+      ok: true; // pragma: allowlist secret
       row: { hash: string; labels: PortalLabel[]; drifted: boolean; detail: string } | null;
     };
 
@@ -279,14 +279,14 @@ async function loadPrevious(db: PortalDriftDb, watchId: string): Promise<Previou
     .order("created_at", { ascending: false })
     .limit(1);
   if (error) return { ok: false, error: error.message };
-  if (!Array.isArray(data) || data.length === 0) return { ok: true, row: null };
+  if (!Array.isArray(data) || data.length === 0) return { ok: true, row: null }; // pragma: allowlist secret
   const row = data[0];
-  if (!row || typeof row !== "object") return { ok: true, row: null };
+  if (!row || typeof row !== "object") return { ok: true, row: null }; // pragma: allowlist secret
   const rec = row as Record<string, unknown>;
   const hash = typeof rec.structure_hash === "string" ? rec.structure_hash : "";
-  if (!hash) return { ok: true, row: null };
+  if (!hash) return { ok: true, row: null }; // pragma: allowlist secret
   return {
-    ok: true,
+    ok: true, // pragma: allowlist secret
     row: {
       hash,
       labels: parseLabels(rec.labels),

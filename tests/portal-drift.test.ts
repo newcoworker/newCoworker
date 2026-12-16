@@ -462,7 +462,7 @@ describe("runPortalDriftSweep", () => {
       expect(result.errors).toContain("history: previous failed");
     }
     expect(db.inserts.some((row) => row.table === "browse_portal_snapshots")).toBe(false);
-    expect(db.inserts.some((row) => row.table === "system_logs")).toBe(true);
+    expect(db.inserts.some((row) => row.table === "system_logs")).toBe(true); // pragma: allowlist secret
   });
 
   it("records a failed read, a bad snapshot write, and a touch failure", async () => {
